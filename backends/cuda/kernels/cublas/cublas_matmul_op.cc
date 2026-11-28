@@ -34,6 +34,11 @@ static bool tune_bfloat16_product(int64 rows, int64 inner, int64 columns) {
     return (rows >= 128 && rows <= 1024 && columns >= 1536)
         || (rows == 1 && inner * columns >= (32ll << 20));
 }
+
+static bool tune_wide_float32_projection(int64 rows, int64 inner, int64 columns) {
+    return rows >= 512 && rows <= 2048 && inner >= 512 && columns >= 2048
+        && columns / 2 >= inner;
+}
 #endif
 
 #ifndef JIT
@@ -263,7 +268,12 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
             flatten_2d(b->shape, b_rows, b_cols);
             const bool short_batch = !trans_a && !trans_b
                 && a_rows >= 64 && a_rows <= 512 && b_cols >= 512 && a_cols >= 2048;
-            if (!short_batch) return;
+            bool tune = short_batch;
+#if CUDART_VERSION >= 11000
+            tune = tune || (!trans_a && trans_b && c->is_stop_grad()
+                && tune_wide_float32_projection(a_rows, a_cols, b_rows));
+#endif
+            if (!tune) return;
         }
     }
 #endif
@@ -504,9 +514,14 @@ void CublasMatmulOp::jit_run() {
 #if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
     // A wide matrix times a short batch can leave cuBLAS' default tile
     // underutilized. Compare cuBLASLt's candidates while warming the shape.
-    if (('@Trans_b' == 'N' || bias) && '@Trans_a' == 'N' && mode.tier == F32_HIGHEST
+    bool tune_fp32 = ('@Trans_b' == 'N' || bias) && n >= 64 && n <= 512
+        && k >= 512 && m >= (bias ? 512 : 2048);
+#if !defined(IS_COREX)
+    tune_fp32 = tune_fp32 || ('@Trans_b' == 'T' && !bias && c->is_stop_grad()
+        && tune_wide_float32_projection(n, m, k));
+#endif
+    if (tune_fp32 && '@Trans_a' == 'N' && mode.tier == F32_HIGHEST
             && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
-            && n >= 64 && n <= 512 && k >= 512 && m >= (bias ? 512 : 2048)
             && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)
                  | reinterpret_cast<uintptr_t>(c->mem_ptr)
                  | (bias ? reinterpret_cast<uintptr_t>(bias->mem_ptr) : 0)) & 15) == 0
