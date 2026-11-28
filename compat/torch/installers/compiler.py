@@ -88,7 +88,7 @@ def compile(model=None, *args, **kwargs):
         release_auto_replay(owner)
     # A function -- typically a whole training step, forward, backward and
     # optimizer update -- is captured and replayed as one graph.
-    return StepCapture(model, _guard_external_backward=True)
+    return StepCapture(model, _guard_external_backward=True, _module_regions=True)
 
 
 def script(obj=None, **kwargs):
@@ -176,7 +176,7 @@ class OptimizedModule(jt.nn.Module):
                     from jittor._runtime.step_capture import StepCapture
                     replay.invalidate()
                     self.__dict__["_replay"] = StepCapture(
-                        self._orig_mod, _guard_external_backward=True)
+                        self._orig_mod, _guard_external_backward=True, _module_regions=True)
             return result
         return self._orig_mod(*args, **kwargs)
 

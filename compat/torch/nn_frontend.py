@@ -4,6 +4,7 @@ import inspect
 from functools import partial
 
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import adopt_owned_children
@@ -54,6 +55,16 @@ _NATIVE_CALL = None
 
 
 def module_call(module, *args, **kwargs):
+    regions = _module_regions.get()
+    if regions is not None:
+        return regions.call(module, args, kwargs, _eager_module_call)
+    native = _NATIVE_CALL
+    if native is not None:
+        return native(module, args, kwargs)
+    return python_module_call(module, *args, **kwargs)
+
+
+def _eager_module_call(module, args, kwargs):
     native = _NATIVE_CALL
     if native is not None:
         return native(module, args, kwargs)

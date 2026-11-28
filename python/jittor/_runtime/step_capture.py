@@ -684,13 +684,15 @@ class StepCapture:
     """A callable that replays `fn`'s captured step. See the module docstring."""
 
     def __init__(self, fn, *, record=True, exact_random=False, max_retained_bytes=None,
-                 _guard_external_backward=False):
+                 _guard_external_backward=False, _module_regions=False):
         """`exact_random` refuses a step that draws random numbers rather than
         drawing them from a capture's own stream; `max_retained_bytes` bounds
         what a device recording may keep allocated (see `_record_cuda_graph`).
         """
         self._fn = fn
         self._guard_external_backward = _guard_external_backward
+        self._module_regions = _module_regions
+        self._regions = None
         self._exact_random = exact_random
         self._max_retained_bytes = max_retained_bytes
         self._capture = None
@@ -743,6 +745,16 @@ class StepCapture:
         self.stats["eager"] += 1
         with _no_auto():
             if not self._guard_external_backward or self._refused is not None:
+                if (self._regions is not None and jt.flags.no_grad and jt.flags.use_cuda
+                        and not _core._state_capture_active() and not _core.graph_capture_active()):
+                    launches = self.stats["region_graph"]
+                    with self._regions.scope():
+                        result = self._fn(*args, **kwargs)
+                    # The outer call used CUDA graphs even when its host
+                    # control flow required more than one region launch.
+                    if self.stats["region_graph"] != launches:
+                        self.stats["graph"] += 1
+                    return result
                 return self._fn(*args, **kwargs)
             grad_enabled = not bool(jt.flags.no_grad)
             token = _core._begin_step_backward_probe()
@@ -841,6 +853,10 @@ class StepCapture:
                 cap.short_attention.clear()
                 cap.mask_terms.clear()
         if _core._host_readback_count() != readbacks:
+            if (self._module_regions and jt.flags.no_grad and jt.flags.use_cuda
+                    and _core.graph_capture_supported()):
+                from .module_replay import ModuleRegions
+                self._regions = ModuleRegions(self.stats)
             cap.refused = cap.refused or (
                 "the step read a value back to the host, so its path depends on "
                 "tensor values and cannot be replayed")
