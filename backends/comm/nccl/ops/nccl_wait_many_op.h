@@ -4,9 +4,11 @@
 #include "core/op.h"
 
 namespace jittor {
+struct NcclBucketCompletion;
 struct NcclWaitManyOp : Op {
     int tensor_count;
     bool first_only;
+    std::shared_ptr<NcclBucketCompletion> completion;
     // @attrs(multiple_outputs)
     NcclWaitManyOp(vector<Var*>&& inputs);
     // @attrs(multiple_outputs)

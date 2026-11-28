@@ -48,7 +48,8 @@ VarPtr NcclWaitManyOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 void NcclWaitManyOp::jit_run() {
     // This is executable ordering, even though the outputs alias the inputs.
     // Treating it as a storage-only view would silently drop the stream join.
-    nccl_comm_wait();
+    if (completion) nccl_wait_bucket(*completion);
+    else nccl_comm_wait();
 }
 #endif
 #endif

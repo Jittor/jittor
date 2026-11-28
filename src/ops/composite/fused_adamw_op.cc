@@ -233,10 +233,21 @@ void FusedAdamwOp::jit_run() {
     AdamwLaunch launch;
     launch.count = 0;
     int blocks = 0;
+    int block_limit = 1 << 30;
+    if (step->loop_options && step->loop_options.data().count("adamw_collective_overlap")) {
+        // Host-staged collectives and AdamW share device bandwidth. A small
+        // grid lets the update progress without holding up the NCCL kernels.
+        int device, multiprocessors;
+        CHECK(cudaGetDevice(&device) == cudaSuccess) << "Unable to read the AdamW device";
+        CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) == cudaSuccess)
+            << "Unable to read the AdamW device's multiprocessor count";
+        block_limit = std::max(1, multiprocessors / 8);
+    }
     auto flush = [&]() {
         if (!launch.count) return;
         launch.first_block[launch.count] = blocks;
-        fused_adamw_kernel<<<blocks, kThreads>>>(launch, step_ptr, lr, lr_in_step,
+        const int grid = std::min(blocks, block_limit);
+        fused_adamw_kernel<<<grid, kThreads>>>(launch, step_ptr, lr, lr_in_step,
                                                  skip_in_step, hyper_in_step, beta1, beta2,
                                                  weight_decay, eps);
         launch.count = 0;

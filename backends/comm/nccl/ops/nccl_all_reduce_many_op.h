@@ -4,11 +4,13 @@
 #include "core/op.h"
 
 namespace jittor {
+struct NcclBucketCompletion;
 
 // One graph node brackets the NCCL group at execution time, including replay.
 struct NcclAllReduceManyOp : Op {
     int tensor_count, group_id;
     bool mean, defer_join;
+    std::shared_ptr<NcclBucketCompletion> completion;
 
     // @attrs(multiple_outputs)
     NcclAllReduceManyOp(vector<Var*>&& inputs, int group_id=0, bool mean=false);
