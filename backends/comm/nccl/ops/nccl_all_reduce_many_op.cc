@@ -55,7 +55,7 @@ void NcclAllReduceManyOp::jit_run() {
     // half-open group for the next unrelated collective.
     if (!mean) for (int i=0; i<tensor_count; ++i) nccl_dtype(input(i)->dtype());
     auto comm = nccl_process_group_comm(group_id);
-    if (defer_join) nccl_bucket_begin_deferred();
+    if (defer_join) nccl_bucket_begin_deferred(completion.get());
     else nccl_bucket_begin(false);
     bool wait_for_compute = true;
     try {

@@ -112,7 +112,9 @@ join is still outstanding, rather than quietly stacking held blocks.
 // @pyjt(nccl_bucket_begin)
 void nccl_bucket_begin(bool defer_join=true);
 // Start another group on the same ordered stream before the graph's join.
-void nccl_bucket_begin_deferred();
+struct NcclBucketCompletion;
+void nccl_bucket_begin_deferred(NcclBucketCompletion* completion = nullptr);
+void nccl_wait_bucket(NcclBucketCompletion& completion);
 // @pyjt(nccl_bucket_end)
 void nccl_bucket_end();
 
@@ -125,10 +127,16 @@ window existed rather than assuming it.
 // @pyjt(nccl_comm_wait)
 bool nccl_comm_wait();
 
-// Build ordered reductions and their shared compute-stream join.
+// Submit ordered reductions. Large eager plans publish a completion per
+// bucket so that consumers can run before the later reductions finish.
 // @pyjt(nccl_all_reduce_buckets)
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
                                          const vector<int>& bucket_sizes);
+// Return rank-stable completion order for independent updates, or an empty
+// vector if a gradient has other producers or the writes may overlap.
+// @pyjt(nccl_gradient_ready_order)
+vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
+                                        const vector<VarHolder*>& written);
 
 /**
 Wait on the host until every point-to-point operation already issued on this

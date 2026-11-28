@@ -1,4 +1,6 @@
-"""Captured CUDA buckets retain shared gradients and a rank-agreed order."""
+"""CUDA buckets retain shared gradients and a rank-agreed order."""
+import os
+
 import numpy as np
 import pytest
 import torch
@@ -154,3 +156,55 @@ def test_eager_backward_joins_buckets_after_no_sync_accumulation():
         assert param.grad is grad
         np.testing.assert_array_equal(grad.cpu().numpy(), 4.5 * (index + 1))
     assert jt.core.backend_fallback_count() == before
+
+
+@jt.flag_scope(backend_fallback='error', auto_flush_ops=0)
+def test_eager_ddp_adamw_consumes_ordered_buckets():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weights = torch.nn.ParameterList([
+                torch.nn.Parameter(torch.ones(16, device='cuda')) for _ in range(96)
+            ])
+
+        def forward(self, x):
+            return sum((i + 1) * weight.square().sum() * x
+                       for i, weight in enumerate(self.weights))
+
+    model = Model()
+    ddp = torch.nn.parallel.DistributedDataParallel(model, bucket_cap_mb=512 / 1024**2)
+    optimizer = torch.optim.AdamW(ddp.parameters(), lr=.01, weight_decay=.02)
+    rank = dist.get_rank()
+    x = torch.full((), rank + 1.0, device='cuda')
+    reference = np.ones(len(model.weights), dtype='float64')
+    moment = np.zeros_like(reference)
+    variance = np.zeros_like(reference)
+    nccl = jt.compile_extern.nccl
+
+    for step in range(1, 4):
+        ddp(x).backward()
+        params = list(model.weights)
+        gradients = [p.grad for p in params]
+        # All collectives must be submitted even if ranks read different
+        # subsets before the optimizer. The WAW guard also rejects aliases.
+        order = nccl.nccl_gradient_ready_order(gradients, params)
+        if os.environ.get('NCCL_P2P_DISABLE') == '1':
+            assert len(order) == len(params)
+            assert len(set(order)) > 3
+        else:
+            assert not order
+        assert not nccl.nccl_gradient_ready_order(gradients, [params[0], params[0]])
+        want_grad = 3 * np.arange(1, len(params) + 1) * reference
+        if step == 1:
+            index = 0 if rank == 0 else len(params) - 1
+            np.testing.assert_allclose(gradients[index].cpu().numpy(), want_grad[index], rtol=2e-6)
+
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        moment = .9 * moment + .1 * want_grad
+        variance = .999 * variance + .001 * want_grad**2
+        reference *= 1 - .01 * .02
+        reference -= .01 * (moment / (1 - .9**step)) / (
+            np.sqrt(variance / (1 - .999**step)) + 1e-8)
+        for weight, expected in zip(params, reference):
+            np.testing.assert_allclose(weight.detach().cpu().numpy(), expected, rtol=2e-6)
