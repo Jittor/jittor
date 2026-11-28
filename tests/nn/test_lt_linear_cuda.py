@@ -170,7 +170,7 @@ class TestLtLinearCuda(unittest.TestCase):
                     expected = jt.array(values @ wn.T).cast("bfloat16")
                     actual = runner(x)
                     np.testing.assert_array_equal(actual.float32().numpy(), expected.float32().numpy())
-                self.assertTrue(any(call.kwargs.get("deep_dot") for call in source.call_args_list))
+                self.assertTrue(any(call.kwargs.get("bf16_inference") for call in source.call_args_list))
                 self.assertGreater(runner.stats["graph"], 0)
         finally:
             runner.invalidate()

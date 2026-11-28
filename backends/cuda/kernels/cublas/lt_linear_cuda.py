@@ -822,7 +822,7 @@ _GEMMS_IO = {
 
 @functools.lru_cache(maxsize=256)
 def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=False,
-                 transposed_weight=False, forward_bias=False, deep_dot=False):
+                 transposed_weight=False, forward_bias=False, bf16_inference=False):
     candidates = 32 if capture_tuning else _CANDIDATES
     unsplit_candidates = 8 if capture_tuning else 0
     small_workspace_candidates = 8 if capture_tuning else 0
@@ -838,12 +838,12 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
         CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
                                                    &reduction, sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
-""" if deep_dot else ""
+""" if bf16_inference else ""
     deep_dot_plans = """
         jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, 8);
-""" if deep_dot else ""
-    blas_handle = "jittor::cublas_bind_stream()" if deep_dot else "jt_blas_handle()"
-    blas_stream = "" if deep_dot else """
+""" if bf16_inference and cin >= 2 * max(rows, cout) else ""
+    blas_handle = "jittor::cublas_bind_stream()" if bf16_inference else "jt_blas_handle()"
+    blas_stream = "" if bf16_inference else """
         CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
 """
     if forward_bias:
@@ -1228,8 +1228,8 @@ def lt_linear_cuda(x, weight, bias):
     return result
 
 
-def lt_linear_deep_dot_cuda(x, weight):
-    """Tune bias-free BF16 projections with a long reduction during step capture."""
+def lt_linear_capture_cuda(x, weight):
+    """Tune bias-free BF16 projections with a long reduction or wide output."""
     if (jt.flags.keep_graph != 2 or not jt.flags.no_grad or jt.flags.amp_reg
             or not jt.flags.use_cuda or not _CUDA_BUILD
             or not isinstance(x, jt.Var) or not isinstance(weight, jt.Var)
@@ -1239,8 +1239,12 @@ def lt_linear_deep_dot_cuda(x, weight):
         return None
     rows = _rows_of(x)
     cout, cin = map(int, weight.shape)
-    if (rows < 16 or cout < 128 or cin < 2 * max(rows, cout)
-            or rows * cout * cin < (1 << 27) or rows * cout > (1 << 21)):
+    product = rows * cin * cout
+    long_reduction = (rows >= 16 and cout >= 128 and cin >= 2 * max(rows, cout)
+                      and product >= (1 << 27) and rows * cout <= (1 << 21))
+    wide_output = (min(rows, cin) >= 128 and cout >= 2 * max(rows, cin)
+                   and product >= (1 << 30))
+    if not (long_reduction or wide_output):
         return None
     if not _on_the_device(x, weight) or any(
             not value._storage_is_contiguous() or value._storage_offset() % 8
@@ -1251,7 +1255,8 @@ def lt_linear_deep_dot_cuda(x, weight):
 
     from jittor._runtime.step_capture import _remember_pure_code
 
-    source = _gemm_source("fwd", rows, cin, cout, "bfloat16", capture_tuning=True, deep_dot=True)
+    source = _gemm_source("fwd", rows, cin, cout, "bfloat16", capture_tuning=True,
+                          bf16_inference=True)
     result = jt.code(list(x.shape[:-1]) + [cout], x.dtype, [x, weight],
                      cuda_header=_BIASLESS_HEADER, cuda_src=source)
     return _remember_pure_code(result)
