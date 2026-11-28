@@ -416,7 +416,21 @@ const string* code_source_tail(const string& token) {
     return found == by_token.end() ? nullptr : &found->second->tail;
 }
 
+CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native)
+    : CodeOp(shape, dtype, move(inputs), "", {}, "", "", {}, "", {}, "cuda") {
+    CHECK(native.launch && _outputs[0]->is_stop_grad() && accelerator_backend_id() == BackendId::Cuda)
+        << "precompiled CUDA code requires CUDA inference";
+    native_cuda_code = native;
+    set_flag(OpFlags::_cuda);
+}
+
+void CodeOp::run() {
+    CHECK(native_cuda_code.launch);
+    native_cuda_code.launch(_inputs.data(), _outputs[0], native_cuda_code);
+}
+
 void CodeOp::jit_prepare(JK& jk) {
+    if (native_cuda_code.launch && execution_backend() == BackendId::Cuda) return;
     for (auto* output : _outputs)
         USER_CHECK(output->is_contiguous())
             << "CodeOp output buffers require contiguous storage";

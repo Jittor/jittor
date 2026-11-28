@@ -113,7 +113,14 @@ void bind_eager_neox_rope(PyObject* provider, PyObject* supports, PyObject* sour
 // no saved tensors. Build that CodeOp without the general Python overload.
 // @pyjt(_cuda_inference_unary_code)
 VarHolder* cuda_inference_unary_code(VarHolder* input, PyObject* source, PyObject* header,
-                                    bool plain_row_softmax=false);
+                                    bool plain_row_softmax=false, PyObject* scaled_source=nullptr);
+
+// @pyjt(_cuda_inference_gelu)
+PyObject* cuda_inference_gelu(PyObject* input, bool tanh);
+
+PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var* bias,
+                                    int64 width, double eps);
+VarPtr cuda_inference_row_linear(Var* input, Var* weight);
 
 // Built-in inference providers can share interned source across calls with
 // different inputs or extents without copying the Python source strings.

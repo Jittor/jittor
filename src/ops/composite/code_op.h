@@ -11,6 +11,15 @@ namespace jittor {
 
 typedef unordered_map<string,double> DataMap;
 
+struct CodeOp;
+
+struct NativeCudaCode {
+    void (*launch)(Var* const*, Var*, const NativeCudaCode&);
+    int64 first = 0;
+    int64 second = 0;
+    double scalar = 0;
+};
+
 struct CodeOp : Op {
     vector<Var*> _inputs;
     vector<Var*> _outputs;
@@ -24,6 +33,7 @@ struct CodeOp : Op {
     string backend;
     bool order_bound_outputs = false;
     const string* prepared_cuda_source = nullptr;
+    NativeCudaCode native_cuda_code{};
     /**
     Code Operator for easily customized op.
 
@@ -328,6 +338,9 @@ struct CodeOp : Op {
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void grads(Var** douts, VarPtr* dins) override;
     void configure_grad();
+    // @pybind(None)
+    CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native);
+    void run() override;
     DECLARE_jit_run;
 };
 

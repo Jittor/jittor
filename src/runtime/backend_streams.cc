@@ -193,6 +193,10 @@ void backend_compute_stream_acquire() {
     }
 }
 
+bool backend_compute_stream_owned_here() {
+    return !handoff_owner_known || handoff_owner == std::this_thread::get_id();
+}
+
 // `devices` is the batch's touched-device set, so a batch that ran entirely on
 // the host records nothing and leaves the previous owner in place.
 void backend_compute_stream_release(uint64 devices) {

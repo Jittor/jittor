@@ -2599,9 +2599,37 @@ ScalarRead* scalar_read_slot(const ScalarReadKey& key) {
     for (uint64 word : key.words) hash = (hash ^ word) * 0x100000001b3ULL;
     return &slots[(hash ^ (hash >> 32)) % 256];
 }
+
+bool use_scalar_read_cache(const Var* value, bool migrate) {
+    return !migrate && no_grad && !keep_graph && !save_mem
+        && value->placement.explicit_backend && value->placement.device.backend == BackendId::Cuda
+        && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
+}
+
+ScalarRead* prepare_scalar_read_key(Var* value, ScalarReadKey& key) {
+    key.push(value->placement.device.index);
+    return key.append(value) ? scalar_read_slot(key) : nullptr;
+}
+
+bool scalar_read_key_matches(const ScalarReadKey& key, const ScalarRead& entry) {
+    return key.words.size() == entry.key.size()
+        && std::equal(key.words.begin(), key.words.end(), entry.key.begin());
+}
 } // namespace
 
 ItemData VarHolder::read_item(bool migrate) {
+    if (!check_graph && async_exec_inflight.load(std::memory_order_acquire)
+            && use_scalar_read_cache(var, migrate)) {
+        // An inference shape read can hit the scalar cache while unrelated
+        // device work is still being submitted. The graph lock protects
+        // storage versions and completed nodes. An unresolved expression
+        // still uses the regular executor entry, where the holder is read
+        // again after acquiring the execution lock.
+        std::lock_guard<GraphMutationMutex> graph(graph_mutation_mutex());
+        ScalarReadKey key;
+        if (auto* prior = prepare_scalar_read_key(var, key))
+            if (scalar_read_key_matches(key, *prior)) return prior->item;
+    }
     // Keep the entry lock through the final scalar copy, including managed
     // allocations which migrate_to_cpu deliberately leaves on the device.
     ExecutorEntryScope entry;
@@ -2622,16 +2650,9 @@ ItemData VarHolder::read_item(bool migrate) {
         auto dsize = data.dtype.dsize();
         ScalarReadKey key;
         ScalarRead* prior = nullptr;
-        if (!migrate && no_grad && !keep_graph && !save_mem && var->placement.explicit_backend
-                && var->placement.device.backend == BackendId::Cuda && !graph_capture_active()
-                && runtime_jit_policy().cuda_kernel_math == "strict") {
-            key.push(var->placement.device.index);
-            if (key.append(var)) {
-                prior = scalar_read_slot(key);
-                if (key.words.size() == prior->key.size()
-                        && std::equal(key.words.begin(), key.words.end(), prior->key.begin()))
-                    return prior->item;
-            }
+        if (use_scalar_read_cache(var, migrate)) {
+            prior = prepare_scalar_read_key(var, key);
+            if (prior && scalar_read_key_matches(key, *prior)) return prior->item;
         }
         if (!host_value_ready(var)) {
             // A blocking backend host copy waits for its producer stream.

@@ -17,6 +17,7 @@
 #include "cublas_batched_matmul_op.h"
 #include "cublas_wrapper.h"
 #include "cublas_compute_type.h"
+#include "runtime/cuda_fast_ops.h"
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
 #include "cublas_row_product.h"
 #endif
@@ -172,7 +173,53 @@ void CublasBatchedMatmulOp::infer_shape(){
 #endif
 }
 
+void CublasBatchedMatmulOp::run() {
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
+    if (!c->num) return;
+    if (!a->num || !b->num) {
+        auto handle = cublas_bind_stream();
+        cudaStream_t stream;
+        checkCudaErrors(cublasGetStream(handle, &stream));
+        checkCudaErrors(cudaMemsetAsync(c->mem_ptr, 0, c->size, stream));
+        return;
+    }
+
+    const auto& as = a->shape;
+    const auto& bs = b->shape;
+    const int rank = as.size();
+    const auto a_rows = as[rank - 2], a_cols = as[rank - 1];
+    const auto b_rows = bs[rank - 2], b_cols = bs[rank - 1];
+    const auto rows = trans_a ? a_cols : a_rows;
+    const auto inner = trans_a ? a_rows : a_cols;
+    const auto columns = trans_b ? b_rows : b_cols;
+    const auto batches = a->num / (a_rows * a_cols);
+    const auto mode = cublas_gemm_mode(false, false, false);
+    if (!trans_a && trans_b && rows == 1 && alpha == 1.0f && c->is_stop_grad()
+            && mode.tier == F32_HIGHEST
+            && cuda_fast_row_product_f32(a->ptr<float>(), b->ptr<float>(), c->ptr<float>(),
+                                         inner, columns, batches))
+        return;
+
+    const float beta = 0.0f;
+    checkCudaErrors(cublasGemmStridedBatchedEx(cublas_bind_stream(),
+        trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, trans_a ? CUBLAS_OP_T : CUBLAS_OP_N,
+        columns, rows, inner, &alpha,
+        b->mem_ptr, CUDA_R_32F, b_cols, b_rows * b_cols,
+        a->mem_ptr, CUDA_R_32F, a_cols, a_rows * a_cols, &beta,
+        c->mem_ptr, CUDA_R_32F, columns, rows * columns,
+        batches, mode.compute, mode.algo));
+#endif
+}
+
 void CublasBatchedMatmulOp::jit_prepare(JK& jk) {
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
+    // The strided cuBLAS call and the vectorized row kernel both accept dense
+    // operands without code generation. Matrix-pointer setup for pitched
+    // operands remains in the JIT implementation.
+    if (a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
+            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous())
+        return;
+#endif
     // Alpha is read from the op instance, so different scales share this kernel.
     jk << "«T:" << a->dtype();
     jk << "«Trans_a:" << (trans_a ? 'T' : 'N');

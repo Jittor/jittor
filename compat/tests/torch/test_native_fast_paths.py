@@ -68,6 +68,47 @@ class TestFastCat(unittest.TestCase):
             self.assertEqual(result.location(), "device")
             np.testing.assert_array_equal(result.cpu().numpy(), expected)
 
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_cuda_precompiled_ops_with_resident_inputs(self):
+        values = np.linspace(-1, 1, 1024, dtype=np.float32).reshape(1, 1, -1)
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error", auto_graph_replay=0,
+                                            async_flush_ops=0, auto_flush_ops=0):
+            x = torch.tensor(values, device="cuda")
+            y = torch.full_like(x, 0.5)
+            norm = torch.nn.LayerNorm(1024, bias=False).cuda()
+            linear = torch.nn.Linear(1024, 256, bias=False).cuda()
+            linear.weight.fill_(0.125)
+            norm_call = torch.nn.Sequential(norm).eval()
+            linear_call = torch.nn.Sequential(linear).eval()
+            norm_call(x)
+            linear_call(x)
+            jt.sync_all()
+
+            product = x * y
+            total = product + y
+            joined = torch.cat((product, total), dim=-1)
+            normalized = norm_call(x)
+            activated = torch.nn.functional.gelu(total, approximate="tanh")
+            projected = linear_call(x)
+            for name, result in (("multiply", product), ("add", total), ("cat", joined),
+                                 ("layer norm", normalized), ("GELU", activated),
+                                 ("linear", projected)):
+                with self.subTest(operator=name):
+                    self.assertTrue(result.is_cuda)
+                    self.assertTrue(result.is_finished)
+
+            scaled = values * np.float32(0.5)
+            shifted = scaled + np.float32(0.5)
+            np.testing.assert_array_equal(joined.cpu().numpy(),
+                                          np.concatenate((scaled, shifted), axis=-1))
+            centered = values - values.mean(axis=-1, keepdims=True)
+            expected = centered / np.sqrt((centered ** 2).mean(axis=-1, keepdims=True) + norm.eps)
+            np.testing.assert_allclose(normalized.cpu().numpy(), expected, atol=1e-6, rtol=1e-6)
+            cdf = 1 + np.tanh(np.sqrt(2 / np.pi) * (shifted + 0.044715 * shifted ** 3))
+            np.testing.assert_allclose(activated.cpu().numpy(), 0.5 * shifted * cdf,
+                                       atol=1e-6, rtol=1e-6)
+            np.testing.assert_allclose(projected.cpu().numpy(), 0, atol=1e-6)
+
 
     @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
     def test_rotate_half_cat_reads_original_strides(self):
@@ -139,11 +180,15 @@ class TestFastCat(unittest.TestCase):
         rhs = rng.integers(-8, 8, size=(2, 3, 1, 8)).astype(np.float32)
         for dtype in (torch.float32, torch.bfloat16):
             with self.subTest(dtype=dtype), torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
-                a = torch.tensor(lhs, dtype=dtype, device="cuda").requires_grad_(True)
+                a = torch.tensor(lhs, dtype=dtype, device="cuda").clone().requires_grad_(True)
                 b = torch.tensor(rhs, dtype=dtype, device="cuda")
                 for _ in range(3):
+                    ready = a.is_finished and b.is_finished
                     joined = torch.cat((a, b), dim=-2)
-                    self.assertEqual(joined._producer_name(), "code")
+                    if joined.is_finished:
+                        self.assertTrue(ready)
+                    else:
+                        self.assertEqual(joined._producer_name(), "code")
                     self.assertFalse(joined.requires_grad)
                     expected = np.concatenate((a.detach().float().cpu().numpy(), rhs), axis=2)
                     jt.sync([joined], device_sync=True)

@@ -1300,19 +1300,33 @@ def _weight_only_source(hidden, warp, offset_value=0.0):
 
 
 @functools.lru_cache(maxsize=128)
-def _residual_layer_norm_source(hidden, clipped, narrow):
+def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True):
     pack = 8 if narrow else 4
     vectors, threads, _ = _ln_vec_threads(hidden, pack)
+    lower_index = 4 if has_bias else 3
+    upper_index = lower_index + 1
     clipping = (
-        "const float lower = float(in4_p[0]), upper = float(in5_p[0]);"
+        f"const float lower = float(in{lower_index}_p[0]), upper = float(in{upper_index}_p[0]);"
         if clipped else ""
     )
     clamp_value = """
                 value = isnan(lower) || value < lower ? lower : value;
                 value = isnan(upper) || value > upper ? upper : value;
     """ if clipped else ""
-    bound_parameters = ", const in4_type* in4_p, const in5_type* in5_p" if clipped else ""
-    bounds = ", in4_p, in5_p" if clipped else ""
+    bound_parameters = (
+        f", const in{lower_index}_type* in{lower_index}_p, const in{upper_index}_type* in{upper_index}_p"
+        if clipped else ""
+    )
+    bounds = f", in{lower_index}_p, in{upper_index}_p" if clipped else ""
+    bias_parameter = ", const in3_type* bias" if has_bias else ""
+    bias_argument = ", in3_p" if has_bias else ""
+    vector_bias = """
+                const uint4 offset = residual_ln_load(bias, v,
+                    (reinterpret_cast<uintptr_t>(bias) & 15) == 0);
+                const auto* b = reinterpret_cast<const in3_type*>(&offset);
+    """ if has_bias else ""
+    offset_f = "float(b[k])" if has_bias else "0.0f"
+    offset_d = "double(bias[j])" if has_bias else "0.0"
     accumulation = "sum += value;" if narrow else ""
     vector_sum = "" if narrow else "sum += cached[i][0] + cached[i][1] + cached[i][2] + cached[i][3];"
     header = f"""
@@ -1346,8 +1360,8 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
 
     template<int threads>
     __global__ __launch_bounds__(threads) static void residual_layer_norm(
-            const in0_type* left, const in1_type* right, const in2_type* weight,
-            const in3_type* bias, out0_type* output, out1_type* residual,
+            const in0_type* left, const in1_type* right, const in2_type* weight{bias_parameter},
+            out0_type* output, out1_type* residual,
             double eps{bound_parameters}) {{
         constexpr int vecs = {vectors}, pack = {pack}, warps = threads / 32;
         constexpr int per_thread = (vecs + threads - 1) / threads;
@@ -1404,13 +1418,11 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
                 auto* values = reinterpret_cast<out0_type*>(&result);
                 const uint4 scale = residual_ln_load(weight, v,
                     (reinterpret_cast<uintptr_t>(weight) & 15) == 0);
-                const uint4 offset = residual_ln_load(bias, v,
-                    (reinterpret_cast<uintptr_t>(bias) & 15) == 0);
                 const auto* w = reinterpret_cast<const in2_type*>(&scale);
-                const auto* b = reinterpret_cast<const in3_type*>(&offset);
+                {vector_bias}
                 #pragma unroll
                 for (int k = 0; k < pack; ++k) {{
-                    values[k] = out0_type((cached[i][k] - mean) * inv_std * float(w[k]) + float(b[k]));
+                    values[k] = out0_type((cached[i][k] - mean) * inv_std * float(w[k]) + {offset_f});
                 }}
                 output_vec[v] = result;
             }}
@@ -1429,13 +1441,13 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
             const double inv_std = 1.0 / sqrt(double_var / {hidden}.0 + eps);
             for (int j = threadIdx.x; j < {hidden}; j += threads) {{
                 const double centered = double(residual[first + j]) - double_mean;
-                output[first + j] = out0_type(centered * inv_std * double(weight[j]) + double(bias[j]));
+                output[first + j] = out0_type(centered * inv_std * double(weight[j]) + {offset_d});
             }}
         }}
     }}
     }} // namespace jittor
     """
-    arguments = f'in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, data["eps"]{bounds}'
+    arguments = f'in0_p, in1_p, in2_p{bias_argument}, out0_p, out1_p, data["eps"]{bounds}'
     source = f"const auto rows = in0->num / {hidden};\n"
     if narrow and 128 < vectors <= 256:
         # Two vectors per thread allow more resident blocks when many rows

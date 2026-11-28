@@ -46,9 +46,9 @@ __global__ static void compute(const T* input, const T* weight, const T* bias,
     }
 }
 
-template <typename T, bool AddBias = false, bool Batched = false>
-inline bool launch(const T* input, const T* weight, const T* bias, T* output,
-                   int64_t inner, int64_t columns, int64_t batches = 1) {
+template <typename T>
+inline bool supports(const T* input, const T* weight, int64_t inner,
+                     int64_t columns, int64_t batches) {
     constexpr int width = sizeof(uint4) / sizeof(T);
     // Keep large streaming products in cuBLAS. Enough weight rows are
     // necessary to expose parallelism across the device.
@@ -60,9 +60,15 @@ inline bool launch(const T* input, const T* weight, const T* bias, T* output,
     constexpr int64_t max_weight_bytes = sizeof(T) == 2 ? (64 << 20) : (32 << 20);
     if (rows < 256 || rows * inner * sizeof(T) > max_weight_bytes)
         return false;
-    if ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & (sizeof(uint4) - 1))
-        return false;
+    return ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight))
+            & (sizeof(uint4) - 1)) == 0;
+}
 
+template <typename T, bool AddBias = false, bool Batched = false>
+inline bool launch(const T* input, const T* weight, const T* bias, T* output,
+                   int64_t inner, int64_t columns, int64_t batches = 1) {
+    if (!supports(input, weight, inner, columns, batches)) return false;
+    const int64_t rows = columns * batches;
     constexpr int threads = 128;
     constexpr int warps = threads / 32;
     compute<T, AddBias, Batched><<<(rows + warps - 1) / warps, threads, 0, cudaStreamPerThread>>>(

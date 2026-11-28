@@ -7,20 +7,21 @@ from jittor._runtime.fallback import forbid_backend_fallbacks
 
 
 @pytest.mark.parametrize("clipped", [False, True])
+@pytest.mark.parametrize("bias", [True, False])
 @pytest.mark.parametrize("device, dtype", [
     ("cpu", torch.float32),
     ("cuda", torch.float32),
     ("cuda", torch.float16),
     ("cuda", torch.bfloat16),
 ])
-def test_layer_norm_preserves_the_residual(clipped, device, dtype):
+def test_layer_norm_preserves_the_residual(clipped, bias, device, dtype):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
     rng = np.random.default_rng(618)
     shape = (2, 65, 384)
     left, right = (torch.tensor(rng.normal(size=shape), device=device, dtype=dtype)
                    for _ in range(2))
-    norm = torch.nn.LayerNorm(shape[-1]).to(device=device, dtype=dtype).eval()
+    norm = torch.nn.LayerNorm(shape[-1], bias=bias).to(device=device, dtype=dtype).eval()
 
     def residual(a, b):
         value = a + b

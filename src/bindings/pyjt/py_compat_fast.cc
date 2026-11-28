@@ -19,12 +19,19 @@
 #include <cstring>
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/backend_streams.h"
 #include "runtime/dispatch_context.h"
+#include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
 #include "runtime/float32_precision.h"
 #include "runtime/async_exec.h"
+#include "runtime/launch_diagnostics.h"
+#include "runtime/profiler/step_trace.h"
+#include "runtime/profiler/profiler.h"
+#include "runtime/runtime.h"
 #include "runtime/tensor_placement.h"
 #include "runtime/cuda_fast_ops.h"
+#include "mem/swap.h"
 #include "ops/composite/index_bounds.h"
 #include <stdexcept>
 #include <descrobject.h>
@@ -752,41 +759,84 @@ auto make_prepared_code = op_constructor<VarPtr, NanoVector, NanoString, vector<
 auto make_strided_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, DataMap&&, string&&, bool>("code");
 
-// Copy both portions of a dense row in one launch. The widths travel with
-// the op so a growing sequence can reuse the same compiled CUDA kernel.
-const char* cat_pair_cuda_header = R"(
-template <class T>
-__global__ static void cat_pair_cuda(const T* left, const T* right,
-                                    T* output, unsigned left_width,
-                                    unsigned right_width, unsigned count) {
-    const unsigned row_width = left_width + right_width;
-    const unsigned step = blockDim.x * gridDim.x;
-    for (unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
-            index < count; index += step) {
-        const unsigned row = index / row_width;
-        const unsigned column = index % row_width;
-        output[index] = column < left_width ? left[row * left_width + column]
-            : right[row * right_width + column - left_width];
+#if defined(IS_CUDA) && !defined(IS_COREX)
+auto make_native_cuda_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    NativeCudaCode>("code");
+
+inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar);
+
+VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const* inputs,
+                           size_t count, NativeCudaCode kernel, const char* name) {
+    if (!no_grad || keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire))
+        return {};
+    const auto placement = inputs[0]->placement;
+    if (!placement.explicit_backend || placement.device.backend != BackendId::Cuda
+            || placement.device.index != current_device()
+            || placement.device.index < 0 || placement.device.index >= 64)
+        return {};
+    const auto ambient = frontend_placement_request();
+    if (ambient.explicit_backend && ambient != placement) return {};
+    for (size_t i = 0; i != count; ++i) {
+        const auto* input = inputs[i];
+        if (!input->is_finished() || input->flag(VarFlags::_kept)
+                || input->flag(VarFlags::_execution_failed) || !input->mem_ptr
+                || !input->allocator || !input->allocator->is_cuda()
+                || input->placement != placement || input->device_id != placement.device.index
+                || !input->is_contiguous())
+            return {};
     }
+    TryExecutorEntryScope entry;
+    if (!entry.owns || !backend_compute_stream_owned_here()) return {};
+    // Normal batches acquire/release this same stream under the same lock.
+    // Decline a handoff so a small eager kernel never waits for the worker.
+    VarPtr output = alloc_cuda_var(shape, dtype, placement.device.index, shape.size() == 0);
+    LaunchRecord launch;
+    launch.origin = capture_launch_origin();
+    std::strncpy(launch.name, name, sizeof(launch.name) - 1);
+    LaunchOperationScope launch_scope(launch);
+    record_active_launch(backend_stream(placement.device, BackendStreamKind::Compute));
+    const auto traced = step_trace_mode.load(std::memory_order_relaxed) & st_ops;
+    const int64 trace = traced ? step_trace_range_begin(name) : -1;
+    try {
+        kernel.launch(inputs, output, kernel);
+    } catch (...) {
+        if (traced) step_trace_range_end(trace);
+        throw;
+    }
+    if (traced) step_trace_range_end(trace);
+    backend_compute_stream_release(1ull << placement.device.index);
+    output->finish_pending_liveness();
+    return output;
 }
-)";
-const char* cat_pair_cuda_source = R"(
-const unsigned count = out0->num;
-const unsigned left_width = data["left_width"], right_width = data["right_width"];
-constexpr unsigned pack_width = sizeof(uint4) / sizeof(out0_type);
-if (pack_width > 1 && left_width % pack_width == 0 && right_width % pack_width == 0
-        && ((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)
-             | reinterpret_cast<uintptr_t>(out0_p)) & 15u) == 0) {
-    const unsigned packs = count / pack_width;
-    cat_pair_cuda<<<std::min((packs + 255) / 256, 4096u), 256>>>(
-        reinterpret_cast<const uint4*>(in0_p), reinterpret_cast<const uint4*>(in1_p),
-        reinterpret_cast<uint4*>(out0_p), left_width / pack_width, right_width / pack_width, packs);
-} else {
-    cat_pair_cuda<<<std::min((count + 255) / 256, 4096u), 256>>>(
-        in0_p, in1_p, out0_p, left_width, right_width, count);
+
+void run_cat_pair(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_cat_pair(inputs[0]->ptr<void>(), inputs[1]->ptr<void>(), out->ptr<void>(),
+        out->dsize(), kernel.first, kernel.second, out->num);
 }
-CHECK(cudaGetLastError() == cudaSuccess);
-)";
+
+void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_binary_f32(static_cast<FastBinaryOp>(kernel.first), inputs[0]->ptr<float>(),
+        inputs[1]->ptr<float>(), out->ptr<float>(), out->num);
+}
+
+void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_unary_f32(static_cast<FastUnaryOp>(kernel.first), inputs[0]->ptr<float>(),
+        out->ptr<float>(), out->num, 0, 0, 0);
+}
+
+void run_eager_layer_norm(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_layer_norm_f32(inputs[0]->ptr<float>(), inputs[1]->ptr<float>(),
+        kernel.second ? inputs[2]->ptr<float>() : nullptr, out->ptr<float>(),
+        out->num / kernel.first, kernel.first, kernel.scalar);
+}
+
+void run_eager_row_product(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    CHECK(cuda_fast_row_product_f32(inputs[0]->ptr<float>(), inputs[1]->ptr<float>(),
+        out->ptr<float>(), kernel.first, kernel.second));
+}
+#endif
 
 struct ConcatAmpScope {
     int saved = amp_reg;
@@ -958,6 +1008,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     NanoVector out_shape;
     for (int d = 0; d < ndim; d++) out_shape.push_back(d == dim ? total : shape[d]);
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
     // A vectorized copy of a dense pair writes both pieces in one launch.
     // Keep wider scalar copies in the slice path, where each input can
     // select its own vector width. The pair is also safe inside a capture.
@@ -975,13 +1026,14 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         const int64 alignment = (left * dtype.dsize()) | (right * dtype.dsize())
             | vars[0]->storage_offset_bytes | vars[1]->storage_offset_bytes;
         if (vars[0]->num + vars[1]->num <= max_scalar_elements || (alignment & 15) == 0) {
-            DataMap widths{{"left_width", double(left)}, {"right_width", double(right)}};
-            static const auto& source = code_source_token(cat_pair_cuda_header, cat_pair_cuda_source);
-            auto result = make_prepared_code(out_shape, dtype, move(vars),
-                                             &source, move(widths), "cuda");
+            NativeCudaCode kernel{run_cat_pair, left, right};
+            auto result = try_eager_cuda_code(out_shape, dtype, vars.data(), 2, kernel,
+                                              "cuda_eager_cat");
+            if (!result) result = make_native_cuda_code(out_shape, dtype, move(vars), kernel);
             return to_py_object<VarHolder*>(new VarHolder(move(result)));
         }
     }
+#endif
     PyObjHolder capturing(PyObject_CallObject(tracing_fn, nullptr));
     if (!capturing.obj) return nullptr;
     int active = PyObject_IsTrue(capturing.obj);
@@ -1582,15 +1634,115 @@ const string* inference_code_source(PyObject* source, PyObject* header) {
 } // namespace
 
 VarHolder* cuda_inference_unary_code(VarHolder* input, PyObject* source, PyObject* header,
-                                    bool plain_row_softmax) {
+                                    bool plain_row_softmax, PyObject* scaled_source) {
     USER_CHECK(no_grad) << "unary inference code requires no_grad";
     auto* value = input->grad_input();
     if (plain_row_softmax && !graph_capture_active()) {
         if (auto fused = try_masked_row_softmax(value))
             return new VarHolder(move(fused));
+        // The scalar multiply rounds at the same FP32 boundary in the
+        // softmax kernel. Preserve the original multiply for any other
+        // readers, and exclude storage that could have been overwritten.
+        auto* multiply = pending_producer(value);
+        if (scaled_source && scaled_source != Py_None && value->dtype() == ns_float32
+                && !amp_reg && runtime_flag_cuda_kernel_math() == "strict"
+                && value->is_contiguous() && can_read_original_storage(value)
+                && multiply && multiply->is_op(op_ids::binary())
+                && multiply->ns == ns_multiply && multiply->_inputs.size() == 2) {
+            Var* scores = multiply->input(0);
+            float scale;
+            if (scores->dtype() == ns_float32 && scores->shape == value->shape
+                    && scores->is_contiguous() && scores->placement == value->placement
+                    && !((scores->storage_offset_bytes
+                          | reinterpret_cast<uintptr_t>(scores->mem_ptr)) & 15)
+                    && read_scalar(multiply->input(1), scale)) {
+                const auto* token = inference_code_source(scaled_source, header);
+                return new VarHolder(make_prepared_code(value->shape, ns_float32,
+                    {scores}, token, {{"scale", scale}}, ""));
+            }
+        }
     }
     const auto* token = inference_code_source(source, header);
     return new VarHolder(make_prepared_code(value->shape, value->dtype(), {value}, token, {}, ""));
+}
+
+PyObject* cuda_inference_gelu(PyObject* input, bool tanh) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (no_grad && !amp_reg && !keep_graph && accelerator_backend_id() == BackendId::Cuda
+            && PyObject_TypeCheck(input, &PyjtVarHolder.ht_type)
+            && runtime_flag_cuda_kernel_math() == "strict") {
+        auto* value = GET_RAW_PTR(VarHolder, input)->grad_input();
+        if (value->dtype() == ns_float32 && value->num > 0 && value->is_contiguous()
+                && value->placement.explicit_backend
+                && value->placement.device.backend == BackendId::Cuda) {
+            const auto op = tanh ? FastUnaryOp::GeluTanh : FastUnaryOp::Gelu;
+            NativeCudaCode kernel{run_eager_gelu, static_cast<int>(op)};
+            PyTensorFrontendScope scope(input);
+            auto output = try_eager_cuda_code(value->shape, ns_float32, &value, 1, kernel,
+                                              "cuda_eager_gelu");
+            if (!output)
+                output = make_native_cuda_code(value->shape, ns_float32, {value}, kernel);
+            return to_py_object<VarHolder*>(new VarHolder(move(output)));
+        }
+    }
+#else
+    (void)input; (void)tanh;
+#endif
+    Py_RETURN_NONE;
+}
+
+PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var* bias,
+                                    int64 width, double eps) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!no_grad || keep_graph || width < 128 || width > 4096 || width % 4
+            || input->num <= 0 || input->num / width >= 1024
+            || ((input->storage_offset_bytes | reinterpret_cast<uintptr_t>(input->mem_ptr)) & 15)
+            || !input->placement.explicit_backend
+            || input->placement.device.backend != BackendId::Cuda
+            || accelerator_backend_id() != BackendId::Cuda
+            || runtime_flag_cuda_kernel_math() != "strict")
+        return nullptr;
+    Var* inputs[] = {input, weight, bias};
+    const size_t count = bias ? 3 : 2;
+    for (size_t i = 0; i != count; ++i)
+        if (inputs[i]->dtype() != ns_float32 || !inputs[i]->is_contiguous()
+                || inputs[i]->placement != input->placement)
+            return nullptr;
+    NativeCudaCode kernel{run_eager_layer_norm, width, (int64)count - 2, eps};
+    PyTensorFrontendScope scope(like);
+    auto output = try_eager_cuda_code(input->shape, ns_float32, inputs, count, kernel,
+                                      "cuda_eager_layer_norm");
+    if (!output)
+        output = make_native_cuda_code(input->shape, ns_float32, {inputs, inputs + count}, kernel);
+    return to_py_object<VarHolder*>(new VarHolder(move(output)));
+#else
+    (void)like; (void)input; (void)weight; (void)bias; (void)width; (void)eps;
+    return nullptr;
+#endif
+}
+
+VarPtr cuda_inference_row_linear(Var* input, Var* weight) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!no_grad || amp_reg || keep_graph || input->dtype() != ns_float32
+            || float32_matmul_tier() != F32_HIGHEST
+            || !input->is_finished() || !weight->is_finished())
+        return {};
+    const int64 width = weight->shape[1], columns = weight->shape[0];
+    if (input->num != width || !input->mem_ptr || !weight->mem_ptr
+            || !cuda_fast_row_product_f32_supports(static_cast<const float*>(input->mem_ptr),
+                static_cast<const float*>(weight->mem_ptr), width, columns))
+        return {};
+    const auto rank = input->shape.size();
+    NanoVector shape;
+    for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
+    shape.push_back_check_overflow(columns);
+    Var* inputs[] = {input, weight};
+    return try_eager_cuda_code(shape, ns_float32, inputs, 2,
+        {run_eager_row_product, width, columns}, "cuda_eager_linear");
+#else
+    (void)input; (void)weight;
+    return {};
+#endif
 }
 
 VarHolder* cuda_inference_code(NanoVector shape, NanoString dtype,
@@ -2427,6 +2579,17 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 // The reflected methods select the other operand as the left
                 // input while keeping the original frontend scope.
                 if (Code % 2) std::swap(a, b);
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                if (dtype == ns_float32 && a->num > 0 && a->shape == b->shape
+                        && runtime_flag_cuda_kernel_math() == "strict") {
+                    const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
+                        : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
+                    Var* inputs[] = {a, b};
+                    if (auto out = try_eager_cuda_code(a->shape, dtype, inputs, 2,
+                            {run_eager_binary, static_cast<int>(eager_op)}, "cuda_eager_binary"))
+                        return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                }
+#endif
                 PyObjHolder result(to_py_object<VarHolder*>(
                     new VarHolder(make_eager_binary(a, b, op))));
                 if (Code == B_MUL || Code == B_RMUL) {

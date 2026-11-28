@@ -14,6 +14,7 @@
 #include "core/grad.h"
 #include "core/var_holder.h"
 #include "runtime/float32_precision.h"
+#include "bindings/pyjt/py_compat_fast.h"
 #include <stdexcept>
 #include <tuple>
 #include "runtime/device_state.h"
@@ -196,7 +197,7 @@ PyObject* layer_norm_weight_only_source_fn = nullptr;
 PyObject* residual_layer_norm_source_fn = nullptr;
 PyObject* layer_norm_name = nullptr;
 std::map<std::tuple<int64, bool, bool>, const string*> layer_norm_sources;
-std::map<std::tuple<int64, bool, bool>, std::pair<string, string>> residual_layer_norm_sources;
+std::map<std::tuple<int64, bool, bool, bool>, const string*> residual_layer_norm_sources;
 
 // Keep fixed dictionary keys, never the values: hooks and module attributes
 // may change between calls and must be read from the live dictionary.
@@ -439,6 +440,10 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
         if (kernel.obj != matmul_kernel) return nullptr;
     }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
+    if (native_provider) {
+        if (auto output = cuda_inference_row_linear(a, w))
+            return to_py_object<VarHolder*>(new VarHolder(move(output)));
+    }
     return to_py_object<VarHolder*>(new VarHolder(make_cublas_matmul(a, w, false, true, false)));
 }
 
@@ -1227,7 +1232,7 @@ Var* scalar_bound(Var* bound) {
 }
 
 PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, double eps) {
-    if (!residual_layer_norm_source_fn || !beta || !no_grad || keep_graph == 1
+    if (!residual_layer_norm_source_fn || !no_grad || keep_graph == 1
             || accelerator_backend_id() != BackendId::Cuda || hidden < 128
             || hidden > 4096 || hidden % 8)
         return nullptr;
@@ -1265,37 +1270,37 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
     Var* left = addition->input(0);
     Var* right = addition->input(1);
     for (Var* value : {left, right, gamma, beta})
-        if (value->dtype() != dtype || !value->is_contiguous()) return nullptr;
+        if (value && (value->dtype() != dtype || !value->is_contiguous())) return nullptr;
     if (left->shape != residual->shape || right->shape != residual->shape)
         return nullptr;
 
     bool narrow = dtype != ns_float32;
-    auto key = std::make_tuple(hidden, lower != nullptr, narrow);
+    auto key = std::make_tuple(hidden, lower != nullptr, narrow, beta != nullptr);
     auto found = residual_layer_norm_sources.find(key);
     if (found == residual_layer_norm_sources.end()) {
-        PyObjHolder source(PyObject_CallFunction(residual_layer_norm_source_fn, "LOO",
+        PyObjHolder source(PyObject_CallFunction(residual_layer_norm_source_fn, "LOOO",
             static_cast<long long>(hidden), lower ? Py_True : Py_False,
-            narrow ? Py_True : Py_False));
+            narrow ? Py_True : Py_False, beta ? Py_True : Py_False));
         if (!source.obj || !PyTuple_Check(source.obj) || PyTuple_GET_SIZE(source.obj) != 2)
             return nullptr;
         const char* header = PyUnicode_AsUTF8(PyTuple_GET_ITEM(source.obj, 0));
         const char* launch = PyUnicode_AsUTF8(PyTuple_GET_ITEM(source.obj, 1));
         if (!header || !launch) return nullptr;
-        found = residual_layer_norm_sources.emplace(key, std::make_pair(header, launch)).first;
+        const auto& token = code_source_token(header, launch);
+        found = residual_layer_norm_sources.emplace(key, &token).first;
     }
 
     static auto make_code_multi = op_constructor<vector<VarPtr>, vector<NanoVector>&&,
-        vector<NanoString>&&, vector<Var*>&&, string&&, vector<string>&&, string&&,
-        string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
-    vector<Var*> inputs{left, right, gamma, beta};
+        vector<NanoString>&&, vector<Var*>&&, const string*, DataMap&&, string&&>("code");
+    vector<Var*> inputs{left, right, gamma};
+    if (beta) inputs.push_back(beta);
     if (lower) {
         inputs.push_back(lower);
         inputs.push_back(upper);
     }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     auto outputs = make_code_multi({residual->shape, residual->shape}, {dtype, dtype},
-        move(inputs), "", {}, "", string(found->second.second), {}, string(found->second.first),
-        {{"eps", eps}}, "cuda");
+        move(inputs), found->second, {{"eps", eps}}, "cuda");
     unique_ptr<VarHolder> normalized(new VarHolder(move(outputs[0])));
     normalized->stop_grad();
     PyObject* result = to_py_object<VarHolder*>(normalized.release());
@@ -1357,6 +1362,9 @@ PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
     }
     PyObject* fused = residual_layer_norm(x, gamma, beta, hidden, epsilon);
     if (fused || PyErr_Occurred()) return fused;
+    if (auto* eager = cuda_inference_layer_norm(x, a, gamma, beta, hidden, epsilon))
+        return eager;
+    if (PyErr_Occurred()) return nullptr;
     bool warp = hidden <= 1024 && a->num / hidden >= 1024;
     auto key = std::make_tuple(hidden, warp, has_bias);
     auto found = layer_norm_sources.find(key);

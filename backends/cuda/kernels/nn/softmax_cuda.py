@@ -276,7 +276,7 @@ __global__ void softmax_warp_rows(in0_type* x, out0_type* y, int len, int rows) 
     }}
 }}
 """ if length <= 256 else ""
-    launch = f"kernel<<<bnum, {tnum}>>>(in0_p, out0_p, len);"
+    launch = f"kernel<<<bnum, {tnum}>>>(in0_p, out0_p, len, @Factor@);"
     if warp_source:
         launch = f"""
 constexpr bool narrow_half_rows = sizeof(in0_type) == 2 && {length} <= 128;
@@ -289,7 +289,8 @@ if (bnum >= (narrow_half_rows ? 1024 : 4096)
 """
 
     execute_source = warp_source + f'''
-__global__ void kernel(in0_type* x, out0_type* y, int len) {{
+__global__ void kernel(in0_type* x, out0_type* y, int len, float scale) {{
+    constexpr bool scale_input = @Scale@;
     typedef cub::BlockReduce<float, {tnum}> BlockReduce;
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
@@ -304,6 +305,7 @@ __global__ void kernel(in0_type* x, out0_type* y, int len) {{
     {for_loop}
         #pragma unroll
         for (int j=0; j<{ILP}; j++) {{
+            if (scale_input) v[i][j] = float(v[i][j]) * scale;
             v1 = ::max(v1, float(v[i][j]));
         }}
     __shared__ float vmax;
@@ -398,12 +400,18 @@ kernel<<<bnum, {tnum}>>>(in0_p, in1_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 """
 
+    ordinary_source = execute_source.replace("@Scale@", "false").replace("@Factor@", "1.f")
+    # Long rows amortize the load/normalize kernel. Read a pending scaled
+    # product in place so the full scaled logits matrix needs no allocation.
+    scaled_source = (execute_source.replace("@Scale@", "true").replace("@Factor@", 'data.at("scale")')
+                     if length > 256 and not log and not zero_all_neg_inf else None)
+
     def forward(x, inference):
         header = _softmax_header(library_resource("cub", "home"))
         if inference:
             return jt.core._cuda_inference_unary_code(
-                x, execute_source, header, not log and not zero_all_neg_inf)
-        return jt.code(x.shape, x.dtype, [x], cuda_header=header, cuda_src=execute_source)
+                x, ordinary_source, header, not log and not zero_all_neg_inf, scaled_source)
+        return jt.code(x.shape, x.dtype, [x], cuda_header=header, cuda_src=ordinary_source)
 
     class CodeSoftmax(jt.Function):
         @staticmethod

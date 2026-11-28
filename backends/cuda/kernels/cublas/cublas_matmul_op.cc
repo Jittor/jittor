@@ -12,6 +12,7 @@
 #include "cublas_matmul_op.h"
 #include "cublas_wrapper.h"
 #include "cublas_compute_type.h"
+#include "runtime/cuda_fast_ops.h"
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
 #include "cublas_row_product.h"
 #endif
@@ -186,8 +187,8 @@ void CublasMatmulOp::infer_shape() {
 
 void CublasMatmulOp::run() {
     if (!c->num) return;
-    auto handle = cublas_bind_stream();
     if (!a->num || !b->num) {
+        auto handle = cublas_bind_stream();
         cudaStream_t stream;
         checkCudaErrors(cublasGetStream(handle, &stream));
         checkCudaErrors(cudaMemsetAsync(c->mem_ptr, 0, c->size, stream));
@@ -201,6 +202,14 @@ void CublasMatmulOp::run() {
     const int64 m = trans_a ? a_rows : a_cols;
     const int64 k = trans_b ? b_rows : b_cols;
     const auto dtype = a->dtype();
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
+    if (dtype == ns_float32 && !trans_a && trans_b && n == 1 && c->is_stop_grad()
+            && float32_matmul_tier() == F32_HIGHEST
+            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()
+            && cuda_fast_row_product_f32(a->ptr<float>(), b->ptr<float>(), c->ptr<float>(), m, k))
+        return;
+#endif
+    auto handle = cublas_bind_stream();
     const auto mode = cublas_gemm_mode(dtype == ns_float16, dtype == ns_bfloat16, false);
     const float alpha = 1.0f, beta = 0.0f;
     LOGvvv << "cublas_matmul algo select:"
@@ -218,8 +227,8 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
     // The cuBLAS ABI accepts opaque data pointers and runtime dtypes. Ordinary
     // unbiased products can therefore use the precompiled relay without forming
-    // a JIT key, while biased, mixed-output, single-row, and short-batch FP32
-    // cuBLASLt paths continue through jit_run().
+    // a JIT key. Mixed-output and short-batch cuBLASLt products still use
+    // jit_run(), as do the low-precision single-row kernels.
     const auto dtype = a->dtype();
     if (!bias && c->dtype() == dtype) {
         if (dtype == ns_float16 || dtype == ns_bfloat16) {
@@ -238,10 +247,9 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
             int64 a_rows, a_cols, b_rows, b_cols;
             flatten_2d(a->shape, a_rows, a_cols);
             flatten_2d(b->shape, b_rows, b_cols);
-            const bool single_row = !trans_a && trans_b && a_rows == 1 && c->is_stop_grad();
             const bool short_batch = !trans_a && !trans_b
                 && a_rows >= 64 && a_rows <= 512 && b_cols >= 512 && a_cols >= 2048;
-            if (!single_row && !short_batch) return;
+            if (!short_batch) return;
         }
     }
 #endif

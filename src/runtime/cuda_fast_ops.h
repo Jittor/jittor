@@ -53,6 +53,7 @@ enum class FastUnaryOp : int {
     Gelu = 37,
     Silu = 38,
     LeakyRelu = 39,    // p0=negative_slope
+    GeluTanh = 40,
 };
 
 enum class FastBinaryOp : int {
@@ -69,6 +70,21 @@ enum class FastBinaryOp : int {
 };
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
+
+EXTERN_LIB bool cuda_fast_row_product_f32(
+    const float* input, const float* weight, float* output,
+    int64_t inner, int64_t columns, int64_t batches = 1);
+
+EXTERN_LIB bool cuda_fast_row_product_f32_supports(
+    const float* input, const float* weight, int64_t inner, int64_t columns);
+
+EXTERN_LIB void cuda_fast_cat_pair(
+    const void* left, const void* right, void* output, int bytes,
+    unsigned left_width, unsigned right_width, unsigned count);
+
+EXTERN_LIB void cuda_fast_layer_norm_f32(
+    const float* input, const float* weight, const float* bias, float* output,
+    int64_t rows, int width, double eps);
 
 EXTERN_LIB void cuda_fast_unary_f32(
     FastUnaryOp op, const float* x, float* y, int64_t n,

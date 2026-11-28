@@ -319,6 +319,9 @@ def _install_gelu_training_cuda(jt, output_requires_grad, optional_kernel):
         "nn.gelu.inference", "cuda", dtypes=_GELU_DTYPES, supports=supports_inference,
     )
     def gelu_inference_cuda(x, approximate="none"):
+        fast = jt.core._cuda_inference_gelu(x, approximate == "tanh")
+        if fast is not None:
+            return fast
         if approximate == "tanh":
             source = _GELU_TANH_INFERENCE_FWD
         elif dtype_name(x.dtype) == "float16":

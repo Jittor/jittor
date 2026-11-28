@@ -16,6 +16,7 @@
 
 #include "core/common.h"
 #include "helper_cuda.h"
+#include "cublas_row_product.h"
 #include "ops/composite/index_bounds.h"
 #include "runtime/cuda_fast_ops.h"
 
@@ -149,6 +150,11 @@ __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, in
             return m - ::log1pf(::expf(-::fabsf(x)));
         }
         case (int)FastUnaryOp::Gelu:        return 0.5f * x * (1.0f + ::erff(x * 0.7071067811865476f));
+        case (int)FastUnaryOp::GeluTanh: {
+            const float cubic = x * x * x;
+            const float inner = 0.7978845608028654f * __fadd_rn(x, __fmul_rn(0.044715f, cubic));
+            return (0.5f * x) * (1.0f + ::tanhf(inner));
+        }
         case (int)FastUnaryOp::Silu:        return x / (1.0f + ::expf(-x));
         case (int)FastUnaryOp::LeakyRelu:   return x >= 0.0f ? x : p0 * x;
         default:                            return x;
@@ -1048,6 +1054,174 @@ __global__ void k_trace_f32(
 
 } // namespace
 
+bool cuda_fast_row_product_f32(
+        const float* input, const float* weight, float* output,
+        int64_t inner, int64_t columns, int64_t batches) {
+    return batches == 1
+        ? row_product::launch<float>(input, weight, nullptr, output, inner, columns)
+        : row_product::launch<float, false, true>(
+            input, weight, nullptr, output, inner, columns, batches);
+}
+
+bool cuda_fast_row_product_f32_supports(
+        const float* input, const float* weight, int64_t inner, int64_t columns) {
+    return row_product::supports(input, weight, inner, columns, 1);
+}
+
+namespace {
+template<class T>
+__global__ void cat_pair(
+        const T* left, const T* right, T* output, unsigned left_width,
+        unsigned right_width, unsigned count) {
+    const unsigned width = left_width + right_width;
+    const unsigned step = blockDim.x * gridDim.x;
+    for (unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+            index < count; index += step) {
+        const unsigned row = index / width;
+        const unsigned column = index - row * width;
+        output[index] = column < left_width ? left[row * left_width + column]
+            : right[row * right_width + column - left_width];
+    }
+}
+
+template<class T>
+void launch_cat(const void* left, const void* right, void* output,
+                unsigned left_width, unsigned right_width, unsigned count) {
+    cat_pair<<<std::min((count + 255) / 256, 4096u), 256, 0, cudaStreamPerThread>>>(
+        static_cast<const T*>(left), static_cast<const T*>(right), static_cast<T*>(output),
+        left_width, right_width, count);
+}
+
+template<int Warps, class T>
+__device__ T norm_row_sum(T value, T* partial, T* result) {
+    const int lane = threadIdx.x % 32;
+    for (int offset = 16; offset; offset /= 2)
+        value += __shfl_down_sync(0xffffffff, value, offset);
+    if (Warps == 1) return __shfl_sync(0xffffffff, value, 0);
+    if (lane == 0) partial[threadIdx.x / 32] = value;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        T sum = lane < Warps ? partial[lane] : T(0);
+        for (int offset = 16; offset; offset /= 2)
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+        if (lane == 0) *result = sum;
+    }
+    __syncthreads();
+    return *result;
+}
+
+__device__ __forceinline__ float4 norm_load(const float* data, int pack, bool aligned) {
+    if (aligned) return reinterpret_cast<const float4*>(data)[pack];
+    data += 4 * pack;
+    return make_float4(data[0], data[1], data[2], data[3]);
+}
+
+template<int Threads, int PacksPerThread>
+__global__ void layer_norm_f32(const float* input, const float* weight,
+                               const float* bias, float* output, int width, double eps) {
+    const auto first = int64_t(blockIdx.x) * width;
+    input += first;
+    output += first;
+    const int packs = width / 4;
+    const bool aligned = is_aligned16(input);
+    constexpr int warps = Threads / 32;
+    __shared__ float sums[warps], squares[warps], sum, square;
+    float4 values[PacksPerThread];
+    float total = 0;
+    #pragma unroll
+    for (int block = 0; block < PacksPerThread; ++block) {
+        const int pack = block * blockDim.x + threadIdx.x;
+        if (pack >= packs) break;
+        const auto v = values[block] = norm_load(input, pack, aligned);
+        total += v.x + v.y + v.z + v.w;
+    }
+    const float mean = norm_row_sum<warps>(total, sums, &sum) / float(width);
+    total = 0;
+    #pragma unroll
+    for (int block = 0; block < PacksPerThread; ++block) {
+        const int pack = block * blockDim.x + threadIdx.x;
+        if (pack >= packs) break;
+        auto& v = values[block];
+        v.x -= mean;
+        v.y -= mean;
+        v.z -= mean;
+        v.w -= mean;
+        total += __fmul_rn(v.x, v.x) + __fmul_rn(v.y, v.y)
+            + __fmul_rn(v.z, v.z) + __fmul_rn(v.w, v.w);
+    }
+    const float variance = norm_row_sum<warps>(total, squares, &square);
+    if (isfinite(variance)) {
+        const float rstd = rsqrtf(variance / float(width) + float(eps));
+        const bool weight_aligned = is_aligned16(weight);
+        const bool bias_aligned = is_aligned16(bias);
+        #pragma unroll
+        for (int block = 0; block < PacksPerThread; ++block) {
+            const int pack = block * blockDim.x + threadIdx.x;
+            if (pack >= packs) break;
+            const auto v = values[block];
+            const auto w = norm_load(weight, pack, weight_aligned);
+            const auto b = bias ? norm_load(bias, pack, bias_aligned) : make_float4(0, 0, 0, 0);
+            reinterpret_cast<float4*>(output)[pack] = make_float4(
+                __fadd_rn(__fmul_rn(v.x * rstd, w.x), b.x),
+                __fadd_rn(__fmul_rn(v.y * rstd, w.y), b.y),
+                __fadd_rn(__fmul_rn(v.z * rstd, w.z), b.z),
+                __fadd_rn(__fmul_rn(v.w * rstd, w.w), b.w));
+        }
+    } else {
+        // As in the JIT kernel, finite large inputs can overflow an FP32
+        // partial sum or variance even though the normalized result is finite.
+        __shared__ double wide_sums[warps], wide_squares[warps], wide_sum, wide_square;
+        double local = 0;
+        for (int i = threadIdx.x; i < width; i += blockDim.x) local += double(input[i]);
+        const double average = norm_row_sum<warps>(local, wide_sums, &wide_sum) / double(width);
+        local = 0;
+        for (int i = threadIdx.x; i < width; i += blockDim.x) {
+            const double centered = double(input[i]) - average;
+            local += __dmul_rn(centered, centered);
+        }
+        const double var = norm_row_sum<warps>(local, wide_squares, &wide_square) / double(width);
+        const double rstd = 1.0 / sqrt(var + eps);
+        for (int i = threadIdx.x; i < width; i += blockDim.x)
+            output[i] = __dadd_rn(__dmul_rn((double(input[i]) - average) * rstd, double(weight[i])),
+                                  bias ? double(bias[i]) : 0.0);
+    }
+}
+} // namespace
+
+void cuda_fast_layer_norm_f32(const float* input, const float* weight, const float* bias,
+                              float* output, int64_t rows, int width, double eps) {
+    if (width <= 128)
+        layer_norm_f32<32, 1><<<rows, 32, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+    else if (width <= 256)
+        layer_norm_f32<64, 1><<<rows, 64, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+    else if (width <= 512)
+        layer_norm_f32<128, 1><<<rows, 128, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+    else if (width <= 1024)
+        layer_norm_f32<256, 1><<<rows, 256, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+    else if (width <= 2048)
+        layer_norm_f32<256, 2><<<rows, 256, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+    else
+        layer_norm_f32<256, 4><<<rows, 256, 0, cudaStreamPerThread>>>(input, weight, bias, output, width, eps);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_cat_pair(const void* left, const void* right, void* output, int bytes,
+                        unsigned left_width, unsigned right_width, unsigned count) {
+    const unsigned pack = sizeof(uint4) / bytes;
+    if (left_width % pack == 0 && right_width % pack == 0
+            && is_aligned16(left) && is_aligned16(right) && is_aligned16(output)) {
+        launch_cat<uint4>(left, right, output, left_width / pack, right_width / pack, count / pack);
+    } else {
+        switch (bytes) {
+            case 1: launch_cat<uint8_t>(left, right, output, left_width, right_width, count); break;
+            case 2: launch_cat<uint16_t>(left, right, output, left_width, right_width, count); break;
+            case 4: launch_cat<uint32_t>(left, right, output, left_width, right_width, count); break;
+            case 8: launch_cat<uint64_t>(left, right, output, left_width, right_width, count); break;
+        }
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 void cuda_fast_unary_f32(
     FastUnaryOp op, const float* x, float* y, int64_t n,
     float p0, float p1, int flags
@@ -1092,6 +1266,7 @@ void cuda_fast_unary_f32(
         case FastUnaryOp::Mish:        launch_unary<(int)FastUnaryOp::Mish>(x, y, n, p0, p1, flags); break;
         case FastUnaryOp::Logsigmoid:  launch_unary<(int)FastUnaryOp::Logsigmoid>(x, y, n, p0, p1, flags); break;
         case FastUnaryOp::Gelu:        launch_unary<(int)FastUnaryOp::Gelu>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::GeluTanh:    launch_unary<(int)FastUnaryOp::GeluTanh>(x, y, n, p0, p1, flags); break;
         case FastUnaryOp::Silu:        launch_unary<(int)FastUnaryOp::Silu>(x, y, n, p0, p1, flags); break;
         case FastUnaryOp::LeakyRelu:   launch_unary<(int)FastUnaryOp::LeakyRelu>(x, y, n, p0, p1, flags); break;
     }
