@@ -70,6 +70,13 @@ def _python_call(module, args, kwargs):
     return python_module_call(module, *args, **kwargs)
 
 
+def _call_replay_region(eager, module, args, kwargs):
+    regions = _module_regions.get()
+    if regions is None:
+        return eager(module, args, kwargs)
+    return regions.call(module, args, kwargs, eager)
+
+
 @contextmanager
 def module_replay_scope(replay):
     """Install the replay dispatcher for the duration of a broken step."""
@@ -78,13 +85,7 @@ def module_replay_scope(replay):
         if _region_scope_count == 0:
             original = _NATIVE_CALL
             eager = _python_call if original is None else original
-
-            def dispatch(module, args, kwargs):
-                regions = _module_regions.get()
-                if regions is None:
-                    return eager(module, args, kwargs)
-                return regions.call(module, args, kwargs, eager)
-
+            dispatch = partial(_call_replay_region, eager)
             _region_dispatch = original, dispatch
             _NATIVE_CALL = dispatch
         _region_scope_count += 1
