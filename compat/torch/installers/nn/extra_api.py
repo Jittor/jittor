@@ -118,12 +118,18 @@ class _DistributedDataParallel(_DataParallel):
         self.broadcast_buffers = bool(kwargs.get(
             "broadcast_buffers", args[3] if len(args) > 3 else True))
         bucket_mb = kwargs.get('bucket_cap_mb', args[5] if len(args) > 5 else None)
-        bucket_mb = 25 if bucket_mb is None else float(bucket_mb)
+        first_bucket_bytes = 1 << 20 if bucket_mb is None else None
+        # Native eager NCCL groups consume the original gradient buffers.
+        # A larger group amortizes launches without growing a packing buffer.
+        eager_bucket_mb = 64 if bucket_mb is None else float(bucket_mb)
+        bucket_mb = 25 if bucket_mb is None else eager_bucket_mb
         if not _math.isfinite(bucket_mb) or bucket_mb <= 0:
             raise ValueError('bucket_cap_mb must be finite and positive')
         state = _types_nn_private.SimpleNamespace(
             sync_enabled=True, world_size=_ddp_world_size(),
             bucket_cap_bytes=max(1, int(bucket_mb * 1024**2)),
+            eager_bucket_cap_bytes=max(1, int(eager_bucket_mb * 1024**2)),
+            eager_first_bucket_bytes=first_bucket_bytes,
             # The native optimizer's step guard (_assert_ddp_step_ready in
             # jittor/nn/parallel/distributed_data_parallel.py) reads this field
             # whenever world_size > 1. Compat DDP synchronises gradients at

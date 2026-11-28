@@ -35,6 +35,9 @@ namespace jittor {
 #include "type/nano_string.h"
 #include "runtime/device.h"
 #include "runtime/cuda_streams.h"
+#ifndef JIT
+#include "core/var_holder.h"
+#endif
 
 // helper_cuda.h guards this overload behind `#ifdef NCCL_H_`, so it only appears
 // when nccl.h was included BEFORE it. Its own include guard makes the include
@@ -53,6 +56,7 @@ EXTERN_LIB ncclUniqueId id;
 EXTERN_LIB int nccl_device_id;
 
 struct Var;
+struct VarHolder;
 
 /**
 Put the collective on this device's communication stream, ordered after the
@@ -108,6 +112,8 @@ join is still outstanding, rather than quietly stacking held blocks.
 */
 // @pyjt(nccl_bucket_begin)
 void nccl_bucket_begin(bool defer_join=true);
+// Start another group on the same ordered stream before the graph's join.
+void nccl_bucket_begin_deferred();
 // @pyjt(nccl_bucket_end)
 void nccl_bucket_end();
 
@@ -119,6 +125,11 @@ window existed rather than assuming it.
 */
 // @pyjt(nccl_comm_wait)
 bool nccl_comm_wait();
+
+// Build ordered reductions and their shared compute-stream join.
+// @pyjt(nccl_all_reduce_buckets)
+vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
+                                         const vector<int>& bucket_sizes);
 
 /**
 Wait on the host until every point-to-point operation already issued on this

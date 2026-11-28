@@ -12,10 +12,15 @@ static auto make_all_reduce = op_constructor<VarPtr, Var*, int>("nccl_all_reduce
 static auto make_many = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool>("nccl_all_reduce_many");
 
 NcclAllReduceManyOp::NcclAllReduceManyOp(vector<Var*>&& inputs, int group_id, bool mean)
-    : tensor_count(inputs.size()), group_id(group_id), mean(mean) {
+    : NcclAllReduceManyOp(move(inputs), group_id, mean, false) {}
+
+NcclAllReduceManyOp::NcclAllReduceManyOp(vector<Var*>&& inputs, int group_id,
+        bool mean, bool defer_join)
+    : tensor_count(inputs.size()), group_id(group_id), mean(mean), defer_join(defer_join) {
     USER_CHECK(tensor_count) << "nccl_all_reduce_many requires at least one tensor";
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
+    if (defer_join) set_flag(OpFlags::_must_stay_pending);
     // The maker registers variadic edges after construction, so leave the
     // argument intact. Read Op edges during execution: cached Var* vectors
     // would also miss the input replacements performed by IR replay.
@@ -48,8 +53,10 @@ VarPtr NcclAllReduceManyOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 void NcclAllReduceManyOp::jit_run() {
     // Validate before opening a group; an unsupported dtype must not leave a
     // half-open group for the next unrelated collective.
-    for (int i=0; i<tensor_count; ++i) nccl_dtype(input(i)->dtype());
-    nccl_bucket_begin(false);
+    if (!mean) for (int i=0; i<tensor_count; ++i) nccl_dtype(input(i)->dtype());
+    auto comm = nccl_process_group_comm(group_id);
+    if (defer_join) nccl_bucket_begin_deferred();
+    else nccl_bucket_begin(false);
     bool wait_for_compute = true;
     try {
         for (int i=0; i<tensor_count; ++i) {
@@ -62,15 +69,15 @@ void NcclAllReduceManyOp::jit_run() {
             wait_for_compute = false;
             checkCudaErrors(ncclAllReduce(
                 x->mem_ptr, y->mem_ptr, x->num,
-                nccl_dtype(x->dtype()), mean ? ncclAvg : ncclSum,
-                nccl_process_group_comm(group_id), stream));
+                mean ? ncclFloat : nccl_dtype(x->dtype()), mean ? ncclAvg : ncclSum,
+                comm, stream));
             nccl_stream_end(x, y);
         }
     } catch (...) {
         nccl_bucket_end();
+        if (defer_join) nccl_comm_wait();
         throw;
     }
-    // Results become readable only after the native group's single join.
     nccl_bucket_end();
 }
 #endif

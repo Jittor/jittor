@@ -11,7 +11,9 @@
 #include "nccl_wrapper.h"
 #include "stream_compat.h"
 #include "core/var.h"
+#include "core/var_holder.h"
 #include "mem/allocator.h"
+#include "ops/op_register.h"
 #include "runtime/collective_dtype.h"
 #include "runtime/file_rendezvous.h"
 #include <atomic>
@@ -81,6 +83,7 @@ static bool nccl_group_opened = false;
 // block cannot be pinned, because holding the block is what makes running
 // ahead of the collective safe.
 static bool nccl_bucket_defer = false;
+static bool nccl_bucket_joins_in_graph = false;
 // Device the collectives in this bucket ran on. nccl_bucket_end() records the
 // done event there, and it is not necessarily whatever device is current when
 // Python closes the scope.
@@ -91,14 +94,18 @@ static bool nccl_hold(int device, Var* v) {
     if (!v->allocator->can_share()) return false;
     // Take the extra reference first; cuda_side_stream_hold_block owns it and
     // drops it when the join resolves.
-    v->allocator->share_with(v->size, v->allocation);
+    if (!v->allocator->share_with(v->size, v->allocation, v->storage_offset_bytes))
+        return false;
     return cuda_side_stream_hold_block(
         CUDA_COMMUNICATION_STREAM, device,
         v->mem_ptr, v->allocation, v->size, v->allocator);
 }
 
 cudaStream_t nccl_stream_begin(bool wait_for_compute) {
-    int device = current_device();
+    // A bucket that already ordered the compute stream can reuse its device
+    // for the subsequent inputs, including an empty group restarted below.
+    int device = !wait_for_compute && nccl_bucket_open && nccl_bucket_device >= 0
+        ? nccl_bucket_device : current_device();
     if (wait_for_compute)
         cuda_side_stream_wait_default(CUDA_COMMUNICATION_STREAM, device, device);
     if (nccl_bucket_open) {
@@ -112,12 +119,13 @@ cudaStream_t nccl_stream_begin(bool wait_for_compute) {
 }
 
 void nccl_stream_end(Var* x, Var* y) {
-    int device = current_device();
     if (!nccl_bucket_open) {
+        int device = current_device();
         cuda_default_stream_wait_side(
             CUDA_COMMUNICATION_STREAM, device, device);
         return;
     }
+    const int device = nccl_bucket_device;
     // Inside a bucket the join belongs to nccl_bucket_end(), for both join
     // policies. Joining here would record a done event on a communication
     // stream that has nothing on it yet -- ncclGroupEnd() has not run, so none
@@ -156,14 +164,12 @@ void nccl_stream_end(Var* x, Var* y) {
         CUDA_COMMUNICATION_STREAM, device, device);
 }
 
-void nccl_bucket_begin(bool defer_join) {
+static void begin_bucket(bool defer_join, bool joins_in_graph) {
     if (nccl_bucket_open)
         LOGf << "nccl_bucket_begin inside another bucket";
-    if (cuda_side_stream_any_join_pending(CUDA_COMMUNICATION_STREAM))
-        LOGf << "nccl_bucket_begin with a join still outstanding:"
-             << "call nccl_comm_wait() before opening the next bucket";
     nccl_bucket_open = true;
     nccl_bucket_defer = defer_join;
+    nccl_bucket_joins_in_graph = joins_in_graph;
     nccl_bucket_device = -1;
     // ncclGroupStart is issued lazily, at the first collective, so a bucket
     // that ends up containing none (the graph was already synced, say) does
@@ -171,33 +177,96 @@ void nccl_bucket_begin(bool defer_join) {
     nccl_group_opened = false;
 }
 
+void nccl_bucket_begin(bool defer_join) {
+    if (cuda_side_stream_any_join_pending(CUDA_COMMUNICATION_STREAM))
+        LOGf << "nccl_bucket_begin with a join still outstanding:"
+             << "call nccl_comm_wait() before opening the next bucket";
+    begin_bucket(defer_join, false);
+}
+
+void nccl_bucket_begin_deferred() {
+    begin_bucket(true, true);
+}
+
 void nccl_bucket_end() {
     if (!nccl_bucket_open)
         LOGf << "nccl_bucket_end without nccl_bucket_begin";
     nccl_bucket_open = false;
+    ncclResult_t status = ncclSuccess;
     if (nccl_group_opened) {
         // Everything the bucket recorded is submitted to the communication
         // stream here, as one group. Only after this is there anything on the
         // stream for a join to order against.
-        checkCudaErrors(ncclGroupEnd());
+        status = ncclGroupEnd();
         nccl_group_opened = false;
     }
-    bool defer = nccl_bucket_defer;
+    bool defer = nccl_bucket_defer && status == ncclSuccess;
     nccl_bucket_defer = false;
     if (nccl_bucket_device < 0) return;   // the bucket held no collectives
     if (defer) {
-        cuda_side_stream_defer_join(
-            CUDA_COMMUNICATION_STREAM, nccl_bucket_device);
+        // Graph buckets have reserved blocks. The final join will record
+        // the completion event once, after all of those groups are queued.
+        if (!nccl_bucket_joins_in_graph)
+            cuda_side_stream_defer_join(
+                CUDA_COMMUNICATION_STREAM, nccl_bucket_device);
         return;
     }
     // Synchronous bucket: group the launches but keep the old ordering, so the
     // default stream is behind the collectives when the scope closes. Also
     // releases the blocks the grouping had to reserve.
     cuda_side_stream_resolve_join(CUDA_COMMUNICATION_STREAM);
+    checkCudaErrors(status);
 }
 
 bool nccl_comm_wait() {
     return cuda_side_stream_resolve_join(CUDA_COMMUNICATION_STREAM) > 0;
+}
+
+vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
+        const vector<int>& bucket_sizes) {
+    static auto reduce = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool, bool>(
+        "nccl_all_reduce_many");
+    static auto join = op_constructor<vector<VarPtr>, vector<Var*>&&, bool>("nccl_wait_many");
+    struct OrderScope {
+        uint8& order = construction_node_order();
+        uint8 previous = order;
+        ~OrderScope() { order = previous; }
+    } scope;
+    scope.order = 1;
+    vector<VarPtr> futures;
+    futures.reserve(gradients.size());
+    for (int size : bucket_sizes) {
+        USER_CHECK(size > 0 && size_t(size) <= gradients.size() - futures.size())
+            << "invalid gradient bucket length" << size;
+        vector<Var*> inputs;
+        inputs.reserve(size);
+        for (int i = 0; i < size; ++i)
+            inputs.push_back(gradients[futures.size() + i]->grad_input());
+        auto values = reduce(move(inputs), 0, true, true);
+        if (!futures.empty()) {
+            Op* producer = values.front()->input();
+            producer->add_inputs(vector<Node*>{futures.back().ptr});
+            producer->_inputs.back().reverse().index = -1;
+        }
+        for (auto& value : values) futures.emplace_back(move(value));
+    }
+    USER_CHECK(futures.size() == gradients.size())
+        << "gradient buckets must include every input";
+    if (futures.empty()) return {};
+    scope.order = 2;
+    vector<Var*> pending;
+    pending.reserve(futures.size());
+    for (const auto& future : futures) pending.push_back(future.ptr);
+    auto completion = join(move(pending), true);
+    scope.order = scope.previous;
+    // An eager submission can join with one sink and publish the already
+    // completed futures. Captured consumers still use alias outputs.
+    VarHolder ready(move(completion.front()));
+    sync({&ready}, false, false);
+    vector<VarHolder*> result;
+    result.reserve(futures.size());
+    for (auto& value : futures) result.push_back(new VarHolder(move(value)));
+    return result;
 }
 
 void nccl_p2p_sync() {

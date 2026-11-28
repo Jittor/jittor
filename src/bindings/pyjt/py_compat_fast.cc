@@ -49,7 +49,7 @@ PyObject* grad_optional_prepare(VarHolder* loss,
         inputs.push_back(target->var);
     }
     // Use the same differentiation and alias observation as grad_optional.
-    // No forward, backward graph or gradient value survives between calls.
+    const int64 before_backward = total_node.load(std::memory_order_relaxed);
     auto grads = grad(loss->var, inputs, retain_graph, false);
     bool prepared = !graph_capture_active();
     for (size_t i = 0; i < grads.size(); ++i)
@@ -61,7 +61,14 @@ PyObject* grad_optional_prepare(VarHolder* loss,
             holders.emplace_back(nullptr);
             continue;
         }
-        if (prepared && !create_graph) {
+        // A newly produced, unaliased gradient with one owner can become
+        // the stopped leaf directly. Saved values and gradients returned by
+        // a hook can still belong to another tensor and need a detach view.
+        bool fresh = !value->is_finished() && value->id > before_backward
+            && value->liveness.forward.count() == 1 && !value->autograd_alias
+            && !value->share_src && !value->share_next && value->input()
+            && !value->input()->is_storage_view();
+        if (prepared && !create_graph && !fresh) {
             auto placement = value->placement;
             TensorPlacementScope scope(placement.explicit_backend
                 ? placement : current_tensor_placement());

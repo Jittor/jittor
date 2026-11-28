@@ -323,11 +323,7 @@ def _torch_prune_leaf_registry(keep_ids=None, keep_non_parameters=False):
     try:
         reg = get_tensor_state(jt).leaf_params
         keep = None if keep_ids is None else set(keep_ids)
-        for k, v in list(reg.items()):
-            if reg.is_weak(k):
-                # Neither another optimizer nor an unrelated graph decides
-                # whether this live holder can receive a future gradient.
-                continue
+        for k, v in reg.legacy_items():
             if (
                 keep is not None
                 and k not in keep

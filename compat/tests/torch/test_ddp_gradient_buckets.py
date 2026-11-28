@@ -117,3 +117,40 @@ def test_grouped_reduction_orders_all_inputs_with_one_wait():
         for i, value in enumerate(reduced[1:]):
             assert value.device.type == 'cuda'
             np.testing.assert_array_equal(value.cpu().numpy(), np.arange(1024) + i + .5)
+
+
+@jt.flag_scope(backend_fallback='error')
+def test_eager_backward_joins_buckets_after_no_sync_accumulation():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weights = torch.nn.ParameterList([
+                torch.nn.Parameter(torch.ones(4, 4, device='cuda')) for _ in range(4)
+            ])
+
+        def forward(self, x):
+            return sum(weight * x * (index + 1) for index, weight in enumerate(self.weights))
+
+    model = Model()
+    ddp = torch.nn.parallel.DistributedDataParallel(model, bucket_cap_mb=128 / 1024**2)
+    opt = torch.optim.SGD(ddp.parameters(), lr=.1)
+    rank = dist.get_rank()
+    device = torch.cuda.current_device()
+    x = torch.full((4, 4), rank + 1.0, device='cuda')
+    before = jt.core.backend_fallback_count()
+    ddp(x).sum().backward()
+    opt.zero_grad(set_to_none=True)
+    events = jt.core._cuda_stream_dependency_count(1, device)
+    with ddp.no_sync():
+        ddp(x).sum().backward()
+        for index, param in enumerate(model.weights):
+            np.testing.assert_array_equal(param.grad.cpu().numpy(), (rank + 1) * (index + 1))
+    assert jt.core._cuda_stream_dependency_count(1, device) == events
+
+    held = [param.grad for param in model.weights]
+    ddp(2 * x).sum().backward()
+    assert jt.core._cuda_stream_dependency_count(1, device) == events + 3
+    for index, (param, grad) in enumerate(zip(model.weights, held)):
+        assert param.grad is grad
+        np.testing.assert_array_equal(grad.cpu().numpy(), 4.5 * (index + 1))
+    assert jt.core.backend_fallback_count() == before

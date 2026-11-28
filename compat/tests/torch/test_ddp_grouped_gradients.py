@@ -85,3 +85,22 @@ def test_ddp_bucket_layout_preserves_alignment_and_isolates_large_gradients(monk
     np.testing.assert_array_equal(submitted[0], [1, 1, 1, 1, 0, 0, 0])
     for original, value in zip(gradients, reduced, strict=True):
         np.testing.assert_array_equal(value.numpy(), original.numpy() + 10)
+
+
+def test_deferred_grouped_means_join_once_in_gradient_order(monkeypatch):
+    gradients = [torch.full((size,), float(index))
+                 for index, size in enumerate((3, 4, 12, 5))]
+    calls = []
+
+    def reduce_buckets(values, sizes):
+        calls.append((sizes, [value.numel() for value in values]))
+        return [value + 4 for value in values]
+
+    monkeypatch.setattr(collectives, '_world_size', lambda: 2)
+    nccl = SimpleNamespace(nccl_all_reduce_buckets=reduce_buckets)
+    monkeypatch.setattr(collectives, 'jt',
+                        SimpleNamespace(compile_extern=SimpleNamespace(nccl=nccl)))
+    reduced = collectives._all_reduce_mean_bucketed(gradients, 48, grouped=True)
+    assert calls == [([2, 1, 1], [3, 4, 12, 5])]
+    for original, value in zip(gradients, reduced):
+        np.testing.assert_array_equal(value.numpy(), original.numpy() + 4)

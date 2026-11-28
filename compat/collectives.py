@@ -155,7 +155,7 @@ def _all_reduce_mean_many(variables):
     return [_all_reduce_mean(value) for value in variables]
 
 
-def _all_reduce_mean_bucketed(variables, bucket_bytes):
+def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_bucket_bytes=None):
     """Overlap ordered FP32 CUDA buckets, then publish only joined results."""
     from jittor._runtime.dispatch import select_kernel
 
@@ -164,21 +164,32 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes):
         return variables
     ops = _nccl_ops()
     buckets, bucket, size = [], [], 0
+    limit = first_bucket_bytes or bucket_bytes
     for value in variables:
-        value_bytes = value.numel() * value.element_size()
+        value_bytes = value.nbytes
+        if grouped and bucket and size + value_bytes > limit:
+            buckets.append(bucket)
+            bucket, size = [], 0
+            limit = min(bucket_bytes, 4 * limit)
         if value_bytes >= bucket_bytes:
             if bucket:
                 buckets.append(bucket)
             buckets.append([value])
             bucket, size = [], 0
+            limit = bucket_bytes
             continue
         bucket.append(value)
         size += value_bytes
-        if size >= bucket_bytes:
+        if size >= limit:
             buckets.append(bucket)
             bucket, size = [], 0
+            limit = min(bucket_bytes, 4 * limit)
     if bucket:
         buckets.append(bucket)
+    if grouped:
+        return jt.compile_extern.nccl.nccl_all_reduce_buckets(
+            variables, [len(bucket) for bucket in buckets])
+
     futures, layouts = [], []
     for bucket in buckets:
         # A rank-agreed readiness order is supplied by DDP. Start each bucket as
