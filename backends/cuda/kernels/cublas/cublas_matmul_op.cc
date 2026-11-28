@@ -222,7 +222,17 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
     // cuBLASLt paths continue through jit_run().
     const auto dtype = a->dtype();
     if (!bias && c->dtype() == dtype) {
-        if (dtype == ns_float16 || dtype == ns_bfloat16) return;
+        if (dtype == ns_float16 || dtype == ns_bfloat16) {
+            const auto inner = a->shape[a->shape.size() - 1];
+            const auto columns = b->shape[0];
+            // A dense single row does not need the cuBLAS handle or its
+            // GEMM parameter setup. Use the vectorized FP32 accumulator.
+            if (trans_a || !trans_b || a->num != inner || !c->is_stop_grad()
+                    || inner < 64 || inner > 8192 || inner % 8
+                    || columns < 256 || columns > 32768
+                    || columns * inner > (16 << 20))
+                return;
+        }
         if (dtype == ns_float32) {
             if (float32_matmul_tier() != F32_HIGHEST) return;
             int64 a_rows, a_cols, b_rows, b_cols;
@@ -423,6 +433,18 @@ void CublasMatmulOp::jit_run() {
         k = bn;
     }
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
+    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
+            && a->dtype() == b->dtype() && a->dtype() == c->dtype()
+            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()) {
+        if (a->dtype() == ns_bfloat16
+                && row_product::launch<bfloat16>(a->ptr<bfloat16>(), b->ptr<bfloat16>(),
+                    nullptr, c->ptr<bfloat16>(), m, k))
+            return;
+        if (a->dtype() == ns_float16
+                && row_product::launch<float16>(a->ptr<float16>(), b->ptr<float16>(),
+                    nullptr, c->ptr<float16>(), m, k))
+            return;
+    }
     if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
             && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
             && float32_matmul_tier() == F32_HIGHEST

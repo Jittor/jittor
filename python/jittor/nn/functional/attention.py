@@ -372,6 +372,7 @@ def _repeated_heads(tensor):
 #: answered with one, for a caller that remembers the route (the Torch
 #: frontend's `scaled_dot_product_attention`); the caller clears it.
 LAST_FUSED_KERNEL = [None]
+LAST_GROUPED_KERNEL = [None]
 
 
 def _capture_prefers_batched_fp32(query, key):
@@ -456,19 +457,15 @@ def _scaled_dot_product_attention(
     if enable_gqa and (
         int(key.shape[-3]) != int(query.shape[-3]) or int(value.shape[-3]) != int(query.shape[-3])
     ):
-        fused = try_dispatch(
-            "nn.fused_attention_gqa",
-            query,
-            key,
-            value,
-            attn_mask=attn_mask,
-            dropout_p=float(dropout_p or 0.0),
-            is_causal=is_causal,
-            scale=scale,
-            **precision_options,
-        ) if use_fused else None
-        if fused is not None:
-            return fused
+        options = dict(attn_mask=attn_mask, dropout_p=float(dropout_p or 0.0),
+                       is_causal=is_causal, scale=scale, **precision_options)
+        grouped_kernel = select_kernel("nn.fused_attention_gqa", query, key, value,
+                                       **options) if use_fused else None
+        if grouped_kernel is not None:
+            fused = grouped_kernel(query, key, value, **options)
+            if fused is not None:
+                LAST_GROUPED_KERNEL[0] = grouped_kernel
+                return fused
         grouped_inputs = (key, value)
         key = _expand_heads(query, key, "key")
         value = _expand_heads(query, value, "value")

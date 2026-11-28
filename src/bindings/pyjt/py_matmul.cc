@@ -1,5 +1,6 @@
 #include "bindings/pyjt/py_matmul.h"
 #include "bindings/pyjt/py_converter.h"
+#include "bindings/pyjt/py_compat_fast.h"
 #include "bindings/pyjt/py_kernel_select.h"
 #include "core/var_holder.h"
 #include "ops/op_register.h"
@@ -111,6 +112,8 @@ PyObject* cublas_matmul_frontend(PyObject* a, PyObject* b,
     // and the frontend's precision and result type.
     PyTensorFrontendScope frontend(Py_TYPE(a));
     MatmulPrecisionScope precision(false);
+    if (auto product = try_masked_attention_value(av, bv))
+        return to_py_object<VarHolder*>(new VarHolder(move(product)));
     unique_ptr<VarHolder> a_base, b_base;
     if (left->is_last2_transpose_view()) a_base.reset(left->transpose_view_base());
     if (right->is_last2_transpose_view()) b_base.reset(right->transpose_view_base());

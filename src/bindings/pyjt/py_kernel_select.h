@@ -33,6 +33,10 @@ bool kernel_op_registered(const char* op);
 // true only if the built-in registered provider would take that dtype.
 bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype);
 
+// A builder which implements the sole CUDA provider's support predicate can
+// take it directly while the live registration still agrees.
+bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports);
+
 // Declares that the Python `supports` predicate `fn` answers what the named
 // native rule answers, so the loop below can evaluate the rule instead of
 // calling back into Python for it. A rule may also say it does not know --

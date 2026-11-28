@@ -127,6 +127,8 @@ auto make_linear_bias_add = op_constructor<VarPtr, Var*, Var*, NanoString>("bina
 // The fused RMS norm `_standard_rms_norm` reaches on an inference call.
 PyObject* rms_inference_impl = nullptr;
 PyObject* rms_source_fn = nullptr;
+PyObject* add_rms_source_fn = nullptr;
+std::map<std::pair<int64, uint32>, const string*> add_rms_sources;
 bool acl_possible = true;
 PyObject* rms_training_name = nullptr;
 PyObject* rms_inference_name = nullptr;
@@ -315,8 +317,10 @@ PyObject* first_var(PyObject* args, PyObject* kwargs) {
 // the way there.
 bool shortcut(PyObject* module, const TypeInfo& info) {
     if (!info.frontend_dispatch) return false;
-    PyObject* dict = PyObject_GenericGetDict(module, nullptr);
-    if (!dict) { PyErr_Clear(); return false; }
+    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
+    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
+    if (!dict) return false;
+    Py_INCREF(dict);
     PyObjHolder dict_holder(dict);
     const char* hooks[] = {"_forward_pre_hooks", "_forward_hooks",
                           "_input_backward_hooks", "_output_backward_hooks",
@@ -1064,6 +1068,57 @@ PyObject* rms_norm_registered_inference(PyObject* module, PyObject* dict, PyObje
     return Py_None;
 }
 
+
+PyObject* residual_rms_norm(PyObject* x, Var* gamma, int64 hidden, int64 threads, double eps) {
+    if (!add_rms_source_fn || !no_grad || keep_graph == 1 || amp_reg || hidden % 8
+            || accelerator_backend_id() != BackendId::Cuda) return nullptr;
+    auto* holder = GET_RAW_PTR(VarHolder, x);
+    Var* residual = holder->var;
+    const auto dtype = residual->dtype();
+    if (residual->holder != holder || holder->view || holder->views || holder->capture_record
+            || residual->is_finished() || residual->mem_ptr || residual->share_src
+            || residual->share_next || !residual->_outputs.empty()
+            || residual->liveness.backward.count() != 1 || residual->num <= 0
+            || !residual->placement.explicit_backend
+            || residual->placement.device.backend != BackendId::Cuda
+            || (dtype != ns_bfloat16 && dtype != ns_float16 && dtype != ns_float32))
+        return nullptr;
+    auto version = residual->peek_storage_version();
+    if (version && (version->value.load(std::memory_order_relaxed)
+            || version->externally_visible.load(std::memory_order_relaxed))) return nullptr;
+    auto* addition = residual->input();
+    if (!addition || !addition->is_op(op_ids::binary()) || addition->ns != ns_add
+            || addition->_inputs.size() != 2) return nullptr;
+    Var* left = addition->input(0);
+    Var* right = addition->input(1);
+    for (const Var* value : {left, right, gamma})
+        if (value->dtype() != dtype || !value->is_contiguous()
+                || value->placement != residual->placement) return nullptr;
+    if (left->shape != residual->shape || right->shape != residual->shape) return nullptr;
+    const auto key = std::make_pair(hidden, uint32(dtype));
+    auto found = add_rms_sources.find(key);
+    if (found == add_rms_sources.end()) {
+        PyObjHolder src(PyObject_CallFunction(add_rms_source_fn, "LLs",
+            (long long)hidden, (long long)threads, dtype.to_cstring()));
+        const char* source = PyUnicode_AsUTF8(src.obj);
+        if (!source) return nullptr;
+        found = add_rms_sources.emplace(key, &code_source_token("", source)).first;
+    }
+    static auto make_code = op_constructor<vector<VarPtr>, vector<NanoVector>&&,
+        vector<NanoString>&&, vector<Var*>&&, const string*, DataMap&&, string&&>("code");
+    PyTensorFrontendScope scope(x, nullptr, 0, false);
+    auto outputs = make_code({residual->shape, residual->shape}, {dtype, dtype},
+                             {left, right, gamma}, found->second, {{"eps", eps}}, "cuda");
+    unique_ptr<VarHolder> normalized(new VarHolder(move(outputs[0])));
+    normalized->stop_grad();
+    PyObject* result = to_py_object<VarHolder*>(normalized.release());
+    if (!result) return nullptr;
+    VarHolder replacement(move(outputs[1]));
+    replacement.var->set_storage_version(move(version));
+    holder->swap(&replacement);
+    return result;
+}
+
 // `_standard_rms_norm` on an inference call, natively: no training kernel
 // takes it, the dispatcher picks `_rms_norm_cuda` for it, and that builds its
 // code operator from `_rms_norm_source`. nullptr for anything else.
@@ -1136,6 +1191,9 @@ PyObject* rms_norm_inference(PyObject* module, PyObject* dict, PyObject* x) {
     int64 hidden = a->shape[a->shape.size() - 1];
     int64 threads = 32;
     while (threads < std::min<int64>(hidden, 1024)) threads *= 2;
+    if (PyObject* fused = residual_rms_norm(x, gamma, hidden, threads, epsilon))
+        return fused;
+    if (PyErr_Occurred()) return nullptr;
     auto found = rms_sources.find(hidden);
     if (found == rms_sources.end()) {
         PyObjHolder src(PyObject_CallFunction(rms_source_fn, "LLLd",
@@ -1169,7 +1227,7 @@ Var* scalar_bound(Var* bound) {
 }
 
 PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, double eps) {
-    if (!residual_layer_norm_source_fn || !beta || !no_grad || keep_graph != 2
+    if (!residual_layer_norm_source_fn || !beta || !no_grad || keep_graph == 1
             || accelerator_backend_id() != BackendId::Cuda || hidden < 128
             || hidden > 4096 || hidden % 8)
         return nullptr;
@@ -1464,6 +1522,8 @@ void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
     part(matmul_kernel, "matmul_kernel");
     part(rms_inference_impl, "rms_norm_inference");
     part(rms_source_fn, "rms_norm_source");
+    part(add_rms_source_fn, "add_rms_norm_source");
+    add_rms_sources.clear();
     part(dropout_execute, "dropout_execute");
     part(function_module_execute, "function_module_execute");
     part(nn_namespace, "nn_namespace");

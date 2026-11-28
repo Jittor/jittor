@@ -13,10 +13,10 @@ extern PyHeapTypeObject PyjtVarHolder;
 void bind_python_tensor_owner(PyObject* object) {
     bool retain = false;
     if (Py_TYPE(object) != &PyjtVarHolder.ht_type) {
+        static PyObject* ownership = PyUnicode_InternFromString("_frontend_view_base_ownership");
+        if (!ownership) throw std::runtime_error("cannot intern frontend view ownership");
         PyObjHolder requested;
-        requested.obj = PyObject_GetAttrString(
-            reinterpret_cast<PyObject*>(Py_TYPE(object)),
-            "_frontend_view_base_ownership");
+        requested.obj = PyObject_GetAttr(reinterpret_cast<PyObject*>(Py_TYPE(object)), ownership);
         if (!requested.obj) {
             if (!PyErr_ExceptionMatches(PyExc_AttributeError))
                 throw std::runtime_error("cannot read frontend view ownership");
@@ -550,7 +550,7 @@ PyTensorFrontendScope::PyTensorFrontendScope(
 void PyTensorFrontendScope::restore() noexcept {
     if (!token_ && previous_policy_ < 0 && !restore_placement_ && !restore_precision_) return;
     PyObject *error_type = nullptr, *error_value = nullptr, *error_traceback = nullptr;
-    PyErr_Fetch(&error_type, &error_value, &error_traceback);
+    if (PyErr_Occurred()) PyErr_Fetch(&error_type, &error_value, &error_traceback);
     if (restore_precision_) {
         set_float32_precision_policy(previous_precision_);
         restore_precision_ = false;
@@ -571,8 +571,10 @@ void PyTensorFrontendScope::restore() noexcept {
         Py_DECREF(token_);
         token_ = nullptr;
     }
-    PyErr_Clear();
-    PyErr_Restore(error_type, error_value, error_traceback);
+    if (error_type)
+        PyErr_Restore(error_type, error_value, error_traceback);
+    else if (PyErr_Occurred())
+        PyErr_Clear();
 }
 
 PyTensorFrontendScope::~PyTensorFrontendScope() noexcept {

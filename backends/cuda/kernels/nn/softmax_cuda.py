@@ -7,7 +7,7 @@ from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import optional_kernel, select_kernel
 
 
-_MASKED_ROW_SOFTMAX = r"""
+_MASKED_ROW_SOFTMAX_HEADER = r"""
 __device__ __forceinline__ static float score_reduce(float value, bool maximum) {
     __shared__ float groups[4];
     __shared__ float result;
@@ -35,20 +35,24 @@ __device__ __forceinline__ static long long score_row_offset(
     return offset * dims.w;
 }
 
+template <bool Project>
 __global__ static void masked_row_softmax(
         const float* scores, const bool* mask, const float* bias, float* probabilities,
-        int heads, int queries, int keys, int4 mask_shape, int4 bias_shape, float scale, float fill) {
+        int heads, int queries, int keys, longlong4 mask_strides, int4 bias_shape,
+        float scale, float fill, bool invert_mask, const float* values,
+        longlong4 value_strides, int columns) {
     const int row = blockIdx.x;
     const int batch = row / (heads * queries);
     const int head = (row / queries) % heads;
     const int query = row % queries;
-    const bool* mask_row = mask + score_row_offset(batch, head, query, mask_shape);
+    const bool* mask_row = mask
+        + batch * mask_strides.x + head * mask_strides.y + query * mask_strides.z;
     const float* bias_row = bias + score_row_offset(batch, head, query, bias_shape);
     const long long base = (long long)row * keys;
     extern __shared__ float weights[];
     float maximum = -INFINITY;
     for (int k = threadIdx.x; k < keys; k += blockDim.x) {
-        float score = mask_row[mask_shape.w == 1 ? 0 : k]
+        float score = (mask_row[k * mask_strides.w] != invert_mask)
             ? fill : scores[base + k] * scale;
         score += bias_row[bias_shape.w == 1 ? 0 : k];
         weights[k] = score;
@@ -62,22 +66,72 @@ __global__ static void masked_row_softmax(
         sum += weight;
     }
     sum = score_reduce(sum, false);
+    if (!Project) {
+        for (int k = threadIdx.x; k < keys; k += blockDim.x)
+            probabilities[base + k] = weights[k] / sum;
+        return;
+    }
     for (int k = threadIdx.x; k < keys; k += blockDim.x)
-        probabilities[base + k] = weights[k] / sum;
+        weights[k] /= sum;
+    __syncthreads();
+
+    // Each warp reads adjacent value channels; the four warps divide the
+    // reduction over keys and combine their FP32 partial sums in shared memory.
+    const int lane = threadIdx.x & 31;
+    const int group = threadIdx.x >> 5;
+    const int col = blockIdx.y * 32 + lane;
+    const float* value = values + batch * value_strides.x + head * value_strides.y + col;
+    float product = 0.f;
+    if (col < columns)
+        for (int k = group; k < keys; k += 4)
+            product = fmaf(weights[k], value[k * value_strides.z], product);
+    __shared__ float partial[4][32];
+    partial[group][lane] = product;
+    __syncthreads();
+    if (group == 0 && col < columns)
+        probabilities[(long long)row * columns + col] =
+            (partial[0][lane] + partial[1][lane]) + (partial[2][lane] + partial[3][lane]);
 }
+"""
+
+_MASKED_ROW_SOFTMAX_LAUNCH = r"""
 const auto broadcast_shape = [](Var* input) {
     int dims[4] = {1, 1, 1, 1};
     const int rank = input->shape.size();
     for (int i = 0; i < rank; ++i) dims[4 - rank + i] = input->shape[i];
     return make_int4(dims[0], dims[1], dims[2], dims[3]);
 };
-masked_row_softmax<<<in0->num / in0_shape3, 128, in0_shape3 * sizeof(float)>>>(
+long long mask_strides[4] = {};
+for (int i = 0; i < in1->shape.size(); ++i)
+    mask_strides[4 - in1->shape.size() + i] = in1->shape[i] == 1 ? 0 : in1->storage_stride(i);
+masked_row_softmax<@expand(Project)><<<@expand(Grid), 128, in0_shape3 * sizeof(float)>>>(
     in0_p, in1_p, in2_p, out0_p, in0_shape1, in0_shape2, in0_shape3,
-    broadcast_shape(in1), broadcast_shape(in2), data.at("scale"), data.at("fill"));
+    make_longlong4(mask_strides[0], mask_strides[1], mask_strides[2], mask_strides[3]),
+    broadcast_shape(in2), data.at("scale"), data.at("fill"), bool(data.at("invert_mask")),
+    @expand(Value), @expand(ValueStrides), @expand(Columns));
 CHECK(0 == cudaGetLastError());
 """
+
+
+def _masked_row_source(project):
+    replacements = {
+        "Project": "true" if project else "false",
+        "Grid": ("dim3(in0->num / in0_shape3, (in3_shape3 + 31) / 32)"
+                 if project else "in0->num / in0_shape3"),
+        "Value": "in3_p" if project else "nullptr",
+        "ValueStrides": ("make_longlong4(in3->storage_stride(0), in3->storage_stride(1), "
+                         "in3->storage_stride(2), 1)" if project else "longlong4{}"),
+        "Columns": "in3_shape3" if project else "0",
+    }
+    code = _MASKED_ROW_SOFTMAX_LAUNCH
+    for name, replacement in replacements.items():
+        code = code.replace(f"@expand({name})", replacement)
+    return code
+
+
 if hasattr(jt.core, "_bind_masked_row_softmax"):
-    jt.core._bind_masked_row_softmax(_MASKED_ROW_SOFTMAX)
+    jt.core._bind_masked_row_softmax(
+        _MASKED_ROW_SOFTMAX_HEADER, _masked_row_source(False), _masked_row_source(True))
 
 
 def _supports_softmax(a, log=False, zero_all_neg_inf=False, dim=-1):

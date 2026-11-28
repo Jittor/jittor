@@ -718,10 +718,10 @@ struct DeferredGraphWork {
     };
     ExecPlan& plan;
     FusedOp& fused;
-    vector<Item> items;
+    SmallVector<Item, 16> items;
     // One reusable buffer per batch, including all of its pending segments.
-    vector<Op*> fused_ops;
-    vector<Var*> fused_outputs;
+    SmallVector<Op*, 32> fused_ops;
+    SmallVector<Var*, 16> fused_outputs;
     size_t front = 0;
     int64 lag_bytes = 0;
     vector<Var*> outputs_bk;
@@ -744,7 +744,7 @@ struct DeferredGraphWork {
         Item item;
         item.first_op = fused_ops.size();
         item.op_count = segment.ops.size();
-        fused_ops.insert(fused_ops.end(), segment.ops.begin(), segment.ops.end());
+        for (auto* op : segment.ops) fused_ops.push_back(op);
         item.first_output = fused_outputs.size();
         for (Var* var : segment.outputs()) fused_outputs.push_back(var);
         item.output_count = fused_outputs.size() - item.first_output;
@@ -759,9 +759,9 @@ struct DeferredGraphWork {
             } else if (item.op) {
                 finish_unfused(item.op, outputs_bk);
             } else {
-                propagate_needed_flags(fused_ops.data() + item.first_op, item.op_count, fused);
+                propagate_needed_flags(fused_ops.begin() + item.first_op, item.op_count, fused);
                 if (item.output_count)
-                    finish_fused_outputs(fused_outputs.data() + item.first_output, item.output_count);
+                    finish_fused_outputs(fused_outputs.begin() + item.first_output, item.output_count);
             }
         }
         items.clear();
@@ -785,7 +785,7 @@ struct DeferredGraphWork {
     void step() {
         if (lag_bytes > async_release_lag_bytes) {
             apply_now();
-        } else if (items.size() - front >= 8 && try_apply_and_hold()) {
+        } else if (items.size() - front >= 32 && try_apply_and_hold()) {
             graph_mutation_mutex().unlock();
         }
     }

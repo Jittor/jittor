@@ -1650,6 +1650,7 @@ def _install_module_methods(nn, registry=None):
     from jittor.nn.functional import normalization as _normalization
     from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as _lt_linear
     from jittor.backends.cuda.kernels.nn import layer_norm_cuda as _layer_norm_cuda
+    from jittor.backends.cuda.kernels.nn import rms_norm_cuda as _rms_backend
     from jittor.nn.modules.normalization import LayerNorm as _NativeLayerNorm
     from jittor.nn.modules.activation import _FunctionModule as _NativeFunctionModule
     from jittor.nn.functional import activation as _activation
@@ -1681,6 +1682,7 @@ def _install_module_methods(nn, registry=None):
         "matmul_kernel": _matrix._cublas_matmul,
         "rms_norm_inference": _rms_norm_cuda.__wrapped__,
         "rms_norm_source": _rms_norm_source,
+        "add_rms_norm_source": _rms_backend._add_rms_norm_source,
         "dropout_execute": _NativeDropout.execute,
         "function_module_execute": _NativeFunctionModule.execute,
         "nn_namespace": jt.nn,

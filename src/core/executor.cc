@@ -132,6 +132,16 @@ void Executor::auto_flush() {
     const bool deferrable = deferrable_flush();
     if (!policy.supports_auto_flush && !(policy.async_auto_flush_only && deferrable))
         return;
+    // If the previous CUDA inference batch still has work, let Python build
+    // a little more before entering the executor and waiting on it. Bound
+    // the extension in operators. Explicit synchronization still submits
+    // its roots immediately, and capture keeps its fixed boundaries.
+    if (deferrable && no_grad && !keep_graph && lazy_execution
+            && accelerator_backend_id() == BackendId::Cuda
+            && async_exec_inflight.load(std::memory_order_acquire)
+            && Op::number_of_created_ops - pipeline.last_run_ops
+                < 2LL * std::max(auto_flush_ops, async_flush_ops))
+        return;
     vector<Var*> vars;
     int64 pending_bytes = 0;
     auto& holder_state = runtime_holder_state();

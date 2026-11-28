@@ -50,6 +50,7 @@ struct Forward {
     bool tune = false;
     std::shared_ptr<fe::graph::Graph> graph;
     std::shared_ptr<fe::graph::Tensor_attributes> q, k, v, bias, o, stats;
+    std::unordered_map<int64_t, void*> bindings;
 };
 
 struct Backward {
@@ -123,9 +124,20 @@ std::shared_ptr<Forward> forward_graph(cudnnHandle_t handle, int dtype, int64_t 
         int layout, int64_t bias_b, int64_t bias_h) {
     Key key{0, dtype, b, h, hk, sq, skv, d, (layout * 2 + causal) * 2 + training, bits(scale),
             bias_b, bias_h, handle};
+    // A handle uses the same shape repeatedly between decode steps. The
+    // owning cache keeps the plan stable for both workspace and execution.
+    struct Recent {
+        Key key{};
+        std::shared_ptr<Forward> plan;
+    };
+    static thread_local Recent recent;
+    if (recent.plan && recent.key == key) return recent.plan;
     std::lock_guard<std::mutex> lock(cache_mutex);
     auto found = forward_cache.find(key);
-    if (found != forward_cache.end()) return found->second;
+    if (found != forward_cache.end()) {
+        recent = {key, found->second};
+        return recent.plan;
+    }
     if (unsupported.count(key)) return nullptr;
     auto entry = std::make_shared<Forward>();
     entry->graph = std::make_shared<fe::graph::Graph>();
@@ -172,7 +184,10 @@ std::shared_ptr<Forward> forward_graph(cudnnHandle_t handle, int dtype, int64_t 
         unsupported[key] = true;
         return nullptr;
     }
+    for (const auto& tensor : {entry->q, entry->k, entry->v, entry->o, entry->stats, entry->bias})
+        if (tensor) entry->bindings.emplace(tensor->get_uid(), nullptr);
     forward_cache[key] = entry;
+    recent = {key, entry};
     return entry;
 }
 
@@ -308,11 +323,14 @@ int jt_cudnn_sdpa_forward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h,
         auto forward = forward_graph(handle, dtype, b, h, hk, sq, skv, d, scale, causal, training,
                                      layout, bias_b, bias_h);
         if (!forward) return 1;
-        std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> pack = {
-            {forward->q, q}, {forward->k, k}, {forward->v, v}, {forward->o, o}};
-        if (training) pack[forward->stats] = stats;
-        if (bias_b) pack[forward->bias] = bias;
         std::lock_guard<std::mutex> lock(forward->plan_mutex);
+        auto& pack = forward->bindings;
+        pack.at(forward->q->get_uid()) = q;
+        pack.at(forward->k->get_uid()) = k;
+        pack.at(forward->v->get_uid()) = v;
+        pack.at(forward->o->get_uid()) = o;
+        if (training) pack.at(forward->stats->get_uid()) = stats;
+        if (bias_b) pack.at(forward->bias->get_uid()) = bias;
         if (forward->tune) {
             cudaStream_t stream;
             cudaStreamCaptureStatus capture;
@@ -330,7 +348,10 @@ int jt_cudnn_sdpa_forward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h,
                 forward->tune = false;
             }
         }
-        return run(*forward->graph, handle, pack, workspace);
+        auto status = forward->graph->execute(handle, pack, workspace);
+        if (status.is_good()) return 0;
+        last_error = status.get_message();
+        return 1;
     } catch (const std::exception& e) {
         last_error = e.what();
         return 1;

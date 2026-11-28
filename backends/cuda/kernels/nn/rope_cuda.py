@@ -703,4 +703,9 @@ def _interleaved_rope_cuda(x, cos, sin, *, pair_coefficients=False):
     return jt.code(x.shape, x.dtype, [dense, cos, sin], cuda_header=header, cuda_src=launch).stop_grad()
 
 
+if hasattr(jt.core, "_bind_eager_neox_rope"):
+    jt.core._bind_eager_neox_rope(
+        _neox_rope_cuda.__wrapped__, _neox_rope_supported, _neox_rope_source)
+
+
 __all__ = ["partial_rotary_embedding_cuda"]

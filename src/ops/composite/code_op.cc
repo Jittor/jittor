@@ -84,6 +84,16 @@ CodeOp::CodeOp(
     configure_grad();
 }
 
+CodeOp::CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes,
+               vector<Var*>&& inputs, const string* cuda_token, DataMap&& data, string&& backend)
+    : CodeOp(move(shapes), move(dtypes), move(inputs), "", {}, "", "", {}, "",
+             move(data), move(backend)) {
+    CHECK(cuda_token && is_code_source_token(*cuda_token))
+        << "prepared device code requires an interned source token";
+    prepared_cuda_source = cuda_token;
+    set_flag(OpFlags::_cuda);
+}
+
 CodeOp::CodeOp(
     vector<Var*>&& inputs, vector<Var*>&& outputs, 
     string&& cpu_src, vector<string>&& cpu_grad_src, string&& cpu_header, 

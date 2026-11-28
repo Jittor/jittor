@@ -106,6 +106,9 @@ PyObject* neox_rope_cosine(PyObject* product, PyObject* source);
 // @pyjt(_neox_rope)
 PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_fn=nullptr);
 
+// @pyjt(_bind_eager_neox_rope)
+void bind_eager_neox_rope(PyObject* provider, PyObject* supports, PyObject* source);
+
 // CUDA inference providers sometimes have a single same-shaped input and
 // no saved tensors. Build that CodeOp without the general Python overload.
 // @pyjt(_cuda_inference_unary_code)
@@ -118,8 +121,17 @@ VarHolder* cuda_inference_unary_code(VarHolder* input, PyObject* source, PyObjec
 VarHolder* cuda_inference_code(NanoVector shape, NanoString dtype,
                               vector<VarHolder*>&& inputs, PyObject* source, PyObject* header);
 
+// Build a dense unmasked inference attention operator when its provider
+// supports the operand geometry.
+// @pyjt(_cuda_dense_attention_code)
+PyObject* cuda_dense_attention_code(PyObject* query, PyObject* key, PyObject* value,
+                                    PyObject* scale, bool grouped, PyObject* prepare);
+
 // @pyjt(_bind_masked_row_softmax)
-void bind_masked_row_softmax(const string& source);
+void bind_masked_row_softmax(const string& header, const string& source, const string& project);
+
+// Combine a pending masked row softmax with a compatible value product.
+VarPtr try_masked_attention_value(Var* probabilities, Var* value);
 
 // `tensor[index]` for a basic index -- ints, slices, None and Ellipsis,
 // alone or in a tuple -- on a frontend tensor that carries no CPU residency
@@ -145,6 +157,12 @@ PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt
 // @pyjt(_compat_fast_bind_binary)
 void compat_fast_bind_binary(PyObject* natives, PyObject* mark_cpu_like,
                              bool widen_scalar_division=false);
+
+// Install native entry points for the plain eager CUDA case and retain the
+// frontend implementations for promotion, overrides and autograd.
+// @pyjt(_compat_eager_arithmetic)
+PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
+                                  PyObject* autocast_order, PyObject* cat);
 
 // `tensor <op> other` for the common case of `method_api._promoting_binary`
 // and `_true_division`: a Var of the same dtype (not unsigned; floating for a

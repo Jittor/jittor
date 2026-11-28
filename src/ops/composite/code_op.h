@@ -279,6 +279,11 @@ struct CodeOp : Op {
     // @attrs(multiple_outputs)
     CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs={}, string&& cpu_src="", vector<string>&& cpu_grad_src={}, string&& cpu_header="", string&& cuda_src="", vector<string>&& cuda_grad_src={}, string&& cuda_header="", DataMap&& data={}, string&& backend="");
 
+    // @pybind(None)
+    // @attrs(multiple_outputs)
+    CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs,
+           const string* cuda_token, DataMap&& data, string&& backend);
+
     /* Explicit-output form: the kernel writes into the given output Vars.
 
     The outputs are passed in and keep their own storage, shapes and dtypes;

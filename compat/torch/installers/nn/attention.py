@@ -9,6 +9,7 @@ from jittor.nn.functional.attention import (
     scaled_dot_product_attention as _native_scaled_dot_product_attention,
     _scaled_dot_product_attention as _native_attention_dispatch,
     LAST_FUSED_KERNEL as _NATIVE_LAST_FUSED,
+    LAST_GROUPED_KERNEL as _NATIVE_LAST_GROUPED,
 )
 from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats
 
@@ -333,12 +334,13 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     they were built, so a key whose producer is a reshape is not remembered.
     """
     if not jt.flags.no_grad or not jt.flags.use_cuda or jt.flags.amp_reg \
-            or enable_gqa or dropout_p or not isinstance(query, jt.Var) \
+            or dropout_p or not isinstance(query, jt.Var) \
             or not isinstance(key, jt.Var) or not isinstance(value, jt.Var):
         return None
     if scale is not None and type(scale) not in (int, float):
         return None
-    if key._producer_name() == "reshape" or value._producer_name() == "reshape":
+    if not enable_gqa and (key._producer_name() == "reshape"
+                           or value._producer_name() == "reshape"):
         return None
     if attn_mask is None:
         mask = None
@@ -365,7 +367,8 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
             str(query.dtype), str(key.dtype), str(value.dtype), mask, bool(is_causal),
             None if scale is None else float(scale), jt.flags.device_id,
             int(query.placement_backend), int(query.device_id),
-            _dispatch_state[0].generation, token, _sdpa_flash_float32_cast_target())
+            bool(enable_gqa), _dispatch_state[0].generation, token,
+            _sdpa_flash_float32_cast_target())
 
 
 _flash_loader = [None]
@@ -443,7 +446,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             miss, kernel = route
             out = kernel(query, key, value, attn_mask=attn_mask, dropout_p=0.0,
                          is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
-                         **precision_options)
+                         **({} if enable_gqa else precision_options))
             if out is not None:
                 _sdpa_flash_miss(miss)
                 return out
@@ -460,6 +463,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         return flash
     miss = _LAST_MISS[0]
     _NATIVE_LAST_FUSED[0] = None
+    _NATIVE_LAST_GROUPED[0] = None
     out = _native_scaled_dot_product_attention(
         query,
         key,
@@ -476,7 +480,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     # it does not take (float32, with no cast asked for: BERT-base in its
     # bench precision walked all of it 12 times a step) or a head size it
     # has no kernel for.
-    kernel = _NATIVE_LAST_FUSED[0]
+    kernel = (_NATIVE_LAST_GROUPED if enable_gqa else _NATIVE_LAST_FUSED)[0]
     if route_key is not None and kernel is not None \
             and miss in ("mask", "no_backend", "dtype", "head_dim") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)

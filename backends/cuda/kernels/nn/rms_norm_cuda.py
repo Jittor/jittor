@@ -1258,6 +1258,17 @@ def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
         return None
     hidden_size, threads, warps, epsilon_value = contract
     x_dtype = _jittor_dtype_name(x.dtype)
+    cuda_src = _add_rms_norm_source(
+        hidden_size, threads, x_dtype, round_before_weight, fp32_residual, weight_offset)
+    return _stop_grad_outputs(jt.code(
+        [x.shape, x.shape], [x.dtype, x.dtype], [x, residual, gamma],
+        cuda_src=cuda_src,
+        data={"eps": epsilon_value},
+    ))
+
+
+def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True,
+                         fp32_residual=False, weight_offset=0.0):
     if not fp32_residual and x_dtype in ("float16", "bfloat16") and hidden_size % 8 == 0:
         vec_n = hidden_size // 8
         launch_threads = 32
@@ -1271,7 +1282,7 @@ def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
     else:
         launch_threads = min(threads, 256 if (fp32_residual or hidden_size <= 1024) else 512)
     launch_warps = launch_threads // 32
-    cuda_src = cached_source(r"""
+    return cached_source(r"""
     __device__ __forceinline__ float warp_sum(float value) {
         for (int offset = 16; offset > 0; offset >>= 1)
             value += __shfl_down_sync(0xffffffff, value, offset);
@@ -1613,11 +1624,6 @@ def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
         "has_weight_offset": int(bool(weight_offset)),
         "weight_offset": repr(float(weight_offset)),
     })
-    return _stop_grad_outputs(jt.code(
-        [x.shape, x.shape], [x.dtype, x.dtype], [x, residual, gamma],
-        cuda_src=cuda_src,
-        data={"eps": epsilon_value},
-    ))
 
 
 def _multihead_rms_norm_contract(x, gamma, scale=None, min_norm=1e-12):

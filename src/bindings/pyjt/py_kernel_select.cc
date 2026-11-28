@@ -332,6 +332,14 @@ bool kernel_op_registered(const char* op) {
     return present != 0;
 }
 
+bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports) {
+    if (!registered_ops || !kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, "cuda");
+    return entries.size() == 1 && entries.front().implementation == provider
+        && entries.front().supports == supports && !entries.front().runtime_modes
+        && !entries.front().dtypes;
+}
+
 bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype) {
     if (!registered_ops || !kernel_op_registered(op)) return false;
     const auto& entries = lookup(op, "cuda");

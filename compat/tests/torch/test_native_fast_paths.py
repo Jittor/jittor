@@ -56,6 +56,31 @@ class TestFastCat(unittest.TestCase):
         self.assertTrue(joined.is_cuda)
         np.testing.assert_array_equal(joined.cpu().numpy(), np.arange(6))
 
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_eager_arithmetic_and_cat_preserve_operand_order(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            a = torch.tensor([[2., 3.]], device="cuda")
+            b = torch.tensor([[5.], [7.]], device="cuda")
+            result = torch.cat((b - a, a.__rsub__(other=b), a * b, a + b), dim=-1)
+            expected = np.array([[3., 2., 3., 2., 10., 15., 7., 8.],
+                                 [5., 4., 5., 4., 14., 21., 9., 10.]])
+            result.sync()
+            self.assertEqual(result.location(), "device")
+            np.testing.assert_array_equal(result.cpu().numpy(), expected)
+
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_rotate_half_cat_reads_original_strides(self):
+        values = np.arange(80, dtype=np.float32).reshape(1, 5, 2, 8)
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error", auto_flush_ops=0,
+                                             async_flush_ops=0):
+            x = torch.tensor(values, device="cuda").transpose(1, 2)
+            result = torch.cat((-x[..., 4:], x[..., :4]), dim=-1)
+            result.sync()
+            expected = np.concatenate((-values[..., 4:], values[..., :4]), axis=-1)
+            self.assertEqual(result.location(), "device")
+            np.testing.assert_array_equal(result.cpu().numpy(), expected.swapaxes(1, 2))
+
     def test_torch_autocast_cat_preserves_float32_values_and_gradients(self):
         values = np.array([1.00123, -3.14159, 0.12345, -2.71828], dtype=np.float32)
         for device in ("cpu", _cuda()):
@@ -1557,6 +1582,18 @@ class TestSdpaRoutes(unittest.TestCase):
 
 
 class TestNativeRules(unittest.TestCase):
+    @unittest.skipUnless(_CUDA_KERNELS, "scalar reads need CUDA")
+    def test_cached_scalar_expression_tracks_edits(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error", auto_flush_ops=0,
+                                             async_flush_ops=0):
+            padding = torch.tensor(6, dtype=torch.int64, device="cuda")
+            padding.sync()
+            self.assertTrue(bool(padding + 2 > 7))
+            self.assertTrue(bool(padding + 2 > 7))
+            padding.fill_(2)
+            self.assertFalse(bool(padding + 2 > 7))
+
+
     @unittest.skipUnless(_CUDA_KERNELS, "masked row softmax needs CUDA")
     def test_softmax_reads_scale_mask_and_bias_from_pending_scores(self):
         rng = np.random.default_rng(87)
@@ -1570,6 +1607,26 @@ class TestNativeRules(unittest.TestCase):
             scores = (x * .125).masked_fill(hide, torch.finfo(torch.float32).min) + add
             out = torch.nn.functional.softmax(scores, dim=-1)
             self.assertEqual(len(out._inputs()), 3)
+            scores.sync()
+            reference = torch.nn.functional.softmax(scores, dim=-1)
+            out.sync()
+            self.assertEqual(out.location(), "device")
+            np.testing.assert_allclose(out.cpu().numpy(), reference.cpu().numpy(),
+                                       rtol=2e-5, atol=2e-7)
+
+    @unittest.skipUnless(_CUDA_KERNELS, "masked row softmax needs CUDA")
+    def test_softmax_reads_a_strided_boolean_mask_before_inversion(self):
+        rng = np.random.default_rng(183)
+        raw = rng.normal(size=(2, 3, 2, 127)).astype(np.float32)
+        mask = rng.random((2, 1, 2, 137)) > .25
+        bias = rng.normal(size=(1, 1, 1, 127)).astype(np.float32)
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error", auto_flush_ops=0,
+                                             async_flush_ops=0):
+            x, allowed, add = (torch.tensor(data, device="cuda") for data in (raw, mask, bias))
+            scores = (x * .125).masked_fill(allowed[..., 5:132] == 0,
+                                             torch.finfo(torch.float32).min) + add
+            out = torch.nn.functional.softmax(scores, dim=-1)
+            self.assertFalse(out._inputs()[1]._storage_is_contiguous())
             scores.sync()
             reference = torch.nn.functional.softmax(scores, dim=-1)
             out.sync()

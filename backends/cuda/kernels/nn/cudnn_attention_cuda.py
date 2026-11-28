@@ -384,6 +384,30 @@ def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
 #: `_header()`, formatted once: the descriptor's path does not move.
 _HEADER_TEXT = [None]
 _INFERENCE_CODE = getattr(jt.core, "_cuda_inference_code", None)
+_DENSE_ATTENTION_CODE = getattr(jt.core, "_cuda_dense_attention_code", None)
+
+
+
+def _prepare_dense_attention(device, dtype, b, h, hk, sq, skv, d, scale):
+    if jt.core.current_device() != device:
+        return None
+    library = _library()
+    if library is None:
+        return None
+    probe = getattr(library, "jt_cudnn_sdpa_supported_host", None)
+    if probe is None:
+        return None
+    probe.argtypes = [
+        ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+    ]
+    probe.restype = ctypes.c_int
+    if not probe(dtype, b, h, hk, sq, skv, d, scale, 0, 0, 0, 0, 0):
+        return None
+    if _HEADER_TEXT[0] is None:
+        _HEADER_TEXT[0] = _header()
+    return _forward_source(dtype, 0, scale, False, False, False, 0, 0), _HEADER_TEXT[0]
 
 
 @functools.lru_cache(maxsize=256)
@@ -555,7 +579,15 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     """
     if float(dropout_p or 0.0) != 0.0:
         return None
-    query_shape, key_shape, value_shape = query.shape, key.shape, value.shape
+    query_shape = query.shape
+    if (optimize_inference and attn_mask is None and not is_causal
+            and len(query_shape) == 4 and query_shape[3] >= 32
+            and _DENSE_ATTENTION_CODE is not None):
+        output = _DENSE_ATTENTION_CODE(
+            query, key, value, scale, grouped or enable_gqa, _prepare_dense_attention)
+        if output is not None:
+            return output
+    key_shape, value_shape = key.shape, value.shape
     if len(query_shape) != 4 or len(key_shape) != 4 or len(value_shape) != 4:
         return None
     if tuple(key_shape) != tuple(value_shape) or query_shape[0] != key_shape[0] \
@@ -602,6 +634,20 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         # The public mask may carry more precision than Q/K/V.
         return None
     scale = float(scale) if scale is not None else float(query_shape[3]) ** -0.5
+    if (optimize_inference and not training and attn_mask is None and not is_causal
+            and dtype == "bfloat16" and min(query_shape[2], key_shape[2]) >= 256
+            and jt.flags.keep_graph == 2):
+        tensors = (query, key, value)
+        pending = tuple(_pending_sequence_input(tensor) for tensor in tensors)
+        if any(tensor is not None for tensor in pending):
+            physical = tuple((source, True) if source is not None else _physical(tensor)
+                             for tensor, source in zip(tensors, pending))
+            operands = tuple(tensor for tensor, _ in physical)
+            layout = sum(bit for bit, (_, seq_major) in zip((_Q, _K, _V), physical) if seq_major)
+            for mode in (layout | _TUNE_FORWARD, layout):
+                if _supported(*operands[:2], scale, False, False, layout=mode):
+                    out = _forward(*operands, scale, False, False, layout=mode)[0]
+                    return out.transpose(0, 2, 1, 3) if layout & _Q else out
     if (optimize_inference and not training and attn_mask is None and not is_causal
             and dtype == "float16" and min(query_shape[2], key_shape[2]) >= 256
             and jt.flags.keep_graph == 2):
