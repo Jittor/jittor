@@ -1,7 +1,9 @@
 """Installation-owned NN types; implementation lives outside type factories."""
 import types
 import inspect
+from contextlib import contextmanager
 from functools import partial
+from threading import Lock
 
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
@@ -52,23 +54,52 @@ def module_setattr(module, name, value):
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
 _NATIVE_CALL = None
+_region_scope_lock = Lock()
+_region_scope_count = 0
+_region_dispatch = None
 
 
 def module_call(module, *args, **kwargs):
-    regions = _module_regions.get()
-    if regions is not None:
-        return regions.call(module, args, kwargs, _eager_module_call)
     native = _NATIVE_CALL
     if native is not None:
         return native(module, args, kwargs)
     return python_module_call(module, *args, **kwargs)
 
 
-def _eager_module_call(module, args, kwargs):
-    native = _NATIVE_CALL
-    if native is not None:
-        return native(module, args, kwargs)
+def _python_call(module, args, kwargs):
     return python_module_call(module, *args, **kwargs)
+
+
+@contextmanager
+def module_replay_scope(replay):
+    """Install the replay dispatcher for the duration of a broken step."""
+    global _NATIVE_CALL, _region_scope_count, _region_dispatch
+    with _region_scope_lock:
+        if _region_scope_count == 0:
+            original = _NATIVE_CALL
+            eager = _python_call if original is None else original
+
+            def dispatch(module, args, kwargs):
+                regions = _module_regions.get()
+                if regions is None:
+                    return eager(module, args, kwargs)
+                return regions.call(module, args, kwargs, eager)
+
+            _region_dispatch = original, dispatch
+            _NATIVE_CALL = dispatch
+        _region_scope_count += 1
+    token = _module_regions.set(replay)
+    try:
+        yield
+    finally:
+        _module_regions.reset(token)
+        with _region_scope_lock:
+            _region_scope_count -= 1
+            if _region_scope_count == 0:
+                original, dispatch = _region_dispatch
+                if _NATIVE_CALL is dispatch:
+                    _NATIVE_CALL = original
+                _region_dispatch = None
 
 
 def module_init(module, *args, **kwargs):
