@@ -4,7 +4,7 @@ import jittor as jt
 from jittor._runtime.dispatch import register_kernel, select_kernel
 from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
     lt_linear_cuda as _lt_linear_cuda,
-    lt_linear_deep_dot_cuda as _lt_linear_deep_dot_cuda,
+    lt_linear_capture_cuda as _lt_linear_capture_cuda,
     lt_linear_train_cuda as _lt_linear_train_cuda,
     compute_dtype_name,
 )
@@ -35,7 +35,7 @@ def _unpacked_linear(x, weight, bias):
         if fast is not None:
             return fast
     elif jt.flags.keep_graph == 2:
-        fast = _lt_linear_deep_dot_cuda(x, weight)
+        fast = _lt_linear_capture_cuda(x, weight)
         if fast is not None:
             return fast
     accumulator_kernel = (
