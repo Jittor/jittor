@@ -10,6 +10,7 @@ everything a caller does with a compiled module besides calling it.
 
 import dataclasses
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -176,6 +177,91 @@ class _Case:
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
 class TestCompileReplayCuda(_Case, unittest.TestCase):
+    def test_readback_replays_nested_calls_with_replaced_tensor_state(self):
+        class State:
+            def __init__(self, data):
+                self.data = data
+
+        class Child(nn.Module):
+            def forward(self, x, state):
+                state.data = torch.cat((state.data, x * 2))
+                return state, state.data + 1
+
+        child = Child().eval()
+
+        def step(x, gate, state):
+            if gate.cpu().numpy().item() > 0:
+                x = x + 3
+            first_state, first = child(x, state=state)
+            second_state, second = child(x, state=state)
+            return first_state, second_state, first, second
+
+        compiled = torch.compile(step, mode="reduce-overhead")
+        held = []
+        scope = patch("jittor._runtime.module_replay._MIN_HOST_TIME", 0.0)
+        with scope, torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback="error"):
+            state = State(None)
+            for i in range(9):
+                initial = torch.tensor([float(i)], device="cuda")
+                x = torch.tensor([float(i + 1)], device="cuda")
+                gate = torch.tensor((-1) ** i, device="cuda")
+                if i < 2:
+                    state.data = initial
+                else:
+                    state = State(initial)
+                first_state, second_state, first, second = compiled(x, gate, state)
+                self.assertIs(first_state, state)
+                self.assertIs(second_state, state)
+                value = 2 * (i + 1 + (3 if i % 2 == 0 else 0))
+                held.append((initial, first, second, state.data, i, value))
+
+            self.assertGreater(compiled.stats["region_graph"], 0)
+            self.assertGreater(compiled.stats["graph"], 0)
+            calls = []
+            handle = child.register_forward_hook(lambda *_: calls.append(1))
+            try:
+                state = State(x)
+                compiled(x, gate, state)
+            finally:
+                handle.remove()
+            self.assertEqual(calls, [1, 1])
+
+        for initial, first, second, final, i, value in held:
+            np.testing.assert_array_equal(initial.cpu().numpy(), [i])
+            np.testing.assert_array_equal(first.cpu().numpy(), [i + 1, value + 1])
+            np.testing.assert_array_equal(second.cpu().numpy(), [i + 1, value + 1, value + 1])
+            np.testing.assert_array_equal(final.cpu().numpy(), [i, value, value])
+
+    def test_readback_keeps_in_place_state_updates_eager(self):
+        class State:
+            def __init__(self, data):
+                self.data = data
+
+        class Child(nn.Module):
+            def forward(self, x, state):
+                state.data.add_(x)
+                return state.data
+
+        child = Child().eval()
+
+        def step(x, gate, state):
+            if gate.cpu().numpy().item() < 0:
+                x = -x
+            return child(x, state=state)
+
+        compiled = torch.compile(step, mode="reduce-overhead")
+        with torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback="error"):
+            state = State(None)
+            for i in range(6):
+                initial = torch.tensor([4.0], device="cuda")
+                state.data = initial
+                x = torch.tensor([float(i)], device="cuda")
+                gate = torch.tensor(1, device="cuda")
+                output = compiled(x, gate, state)
+                self.assertIs(output, initial)
+                np.testing.assert_array_equal(output.cpu().numpy(), [4 + i])
+        self.assertEqual(compiled.stats["region_graph"], 0)
+
     device = "cuda"
 
     def test_the_step_is_recorded_as_one_launch(self):

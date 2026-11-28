@@ -101,6 +101,7 @@ speedup is worse than none.
 """
 
 from contextlib import contextmanager, nullcontext as _nullcontext
+from contextvars import ContextVar
 import copy as _copy
 import dataclasses as _dataclasses
 import threading
@@ -126,6 +127,7 @@ _NONDETERMINISTIC_OPS = ("random", "curand_random")
 
 
 _capture_state = threading.local()
+_module_regions = ContextVar("module regions", default=None)
 
 
 def graph_replay_barrier(reason):
@@ -156,17 +158,20 @@ class _no_auto:
     would take turns answering with each other's buffers.
     """
 
-    __slots__ = ("_call_state", "_depth")
+    __slots__ = ("_call_state", "_depth", "_regions")
 
     def __enter__(self):
         from jittor._core.module import _CALL_STATE
         self._call_state = _CALL_STATE
         self._depth = _CALL_STATE.depth
         _CALL_STATE.depth = self._depth + 1
+        self._regions = _module_regions.set(None) if _module_regions.get() is not None else None
         return self
 
     def __exit__(self, *exc):
         self._call_state.depth = self._depth
+        if self._regions is not None:
+            _module_regions.reset(self._regions)
         return False
 
 
@@ -262,6 +267,8 @@ def _output_template(value, leaves, index, passthrough=()):
                 [(f.name, _output_template(getattr(value, f.name), leaves, index, passthrough))
                  for f in _dataclasses.fields(value)])
     if id(value) in passthrough:
+        if isinstance(passthrough, dict):
+            return ("var", passthrough[id(value)])
         return ("const", value)
     raise _Unreplayable(f"the module returned a {type(value).__name__}, which "
                         "replay cannot rebuild")
