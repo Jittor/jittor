@@ -217,13 +217,22 @@ void CublasMatmulOp::run() {
 void CublasMatmulOp::jit_prepare(JK& jk) {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
     // The cuBLAS ABI accepts opaque data pointers and runtime dtypes. Ordinary
-    // products can therefore use the same relay without forming a JIT key.
+    // unbiased products can therefore use the precompiled relay without forming
+    // a JIT key, while biased, mixed-output, single-row, and short-batch FP32
+    // cuBLASLt paths continue through jit_run().
     const auto dtype = a->dtype();
-    if (dtype == ns_float16 || dtype == ns_bfloat16) return;
-    if (dtype == ns_float32) {
-        const bool single_row = !trans_a && trans_b && a->num == a->shape[a->shape.size() - 1];
-        if (!single_row || !c->is_stop_grad() || float32_matmul_tier() != F32_HIGHEST)
-            return;
+    if (!bias && c->dtype() == dtype) {
+        if (dtype == ns_float16 || dtype == ns_bfloat16) return;
+        if (dtype == ns_float32) {
+            if (float32_matmul_tier() != F32_HIGHEST) return;
+            int64 a_rows, a_cols, b_rows, b_cols;
+            flatten_2d(a->shape, a_rows, a_cols);
+            flatten_2d(b->shape, b_rows, b_cols);
+            const bool single_row = !trans_a && trans_b && a_rows == 1 && c->is_stop_grad();
+            const bool short_batch = !trans_a && !trans_b
+                && a_rows >= 64 && a_rows <= 512 && b_cols >= 512 && a_cols >= 2048;
+            if (!single_row && !short_batch) return;
+        }
     }
 #endif
     jk << "«T:" << a->dtype();
