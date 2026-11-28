@@ -1050,7 +1050,7 @@ def _nchw_physical(x):
         src = x._transpose_view_source()
     elif tuple(x._producer_transpose_axes()) == (0, 2, 3, 1):
         src = x._input(0)
-    if not isinstance(src, jt.Var) or len(src.shape) != 4:
+    if not isinstance(src, jt.Var) or len(src.shape) != 4 or not src._storage_is_contiguous():
         return None
     if int(src.shape[1]) != int(x.shape[3]):
         return None
