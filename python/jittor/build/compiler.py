@@ -99,10 +99,12 @@ def compile_backend_sources(config, common_flags):
             # here only because a user-supplied `cc_flags`/`nvcc_flags` can
             # still carry it in.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " -O2 "
-        elif "tier0_cuda" in path:
-            # Precompiled Tier-0 CUDA kernels enforce strict IEEE math parity
-            # with default Tier-1 strict CUDA kernels.
-            flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " --fmad=false --prec-div=true --prec-sqrt=true "
+        elif "tier0_cuda" in path or "fast_ops_cuda" in path:
+            # Precompiled Tier-0 and eager fast CUDA kernels keep strict IEEE
+            # div/sqrt accuracy without --use_fast_math.
+            flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " --prec-div=true --prec-sqrt=true "
+            if "tier0_cuda" in path:
+                flags += " --fmad=false "
         prefix = ""
         if source.language not in ("cuda", "hip"):
             prefix, map_flags_str = ccache_compile_prefix(driver, config.jittor_path)
@@ -717,8 +719,21 @@ if os.path.isfile(ex_python_path):
 def _discover_cuda_compiler(requested_backend):
     if requested_backend not in (None, "cuda"):
         return ""
+    # Honor explicit JT_BUILD_NVCC_PATH / nvcc_path first (including "" to
+    # force a CPU-only build before probing any cached/system installation).
+    if build_env("nvcc_path", None) is not None:
+        return env_or_try_find("nvcc_path", "nvcc")
     nvcc = None
-    if install_cuda.has_installation() or os.name == 'nt':
+    # Standard CUDA_HOME / CUDA_PATH take precedence just like PyTorch, so
+    # users do not need to duplicate CUDA_HOME into JT_BUILD_NVCC_PATH.
+    nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+    for env_name in ("CUDA_HOME", "CUDA_PATH"):
+        cuda_root = os.environ.get(env_name, "").strip()
+        if cuda_root:
+            nvcc = try_find_exe(os.path.join(cuda_root, "bin", nvcc_exe))
+            if nvcc:
+                break
+    if not nvcc and (install_cuda.has_installation() or os.name == 'nt'):
         nvcc = install_cuda.install_cuda()
         if nvcc:
             nvcc = try_find_exe(nvcc)
@@ -750,7 +765,7 @@ if nvcc_path:
     v = jit_utils.get_version(nvcc_path)[1:-1]
     nvcc_version = list(map(int,v.split('.')))
     cu += v
-    cuda_wheel_stack = install_cuda.get_cuda_wheel_stack(v)
+    cuda_wheel_stack = install_cuda.get_cuda_wheel_stack(v, nvcc_path=nvcc_path)
     if cuda_wheel_stack:
         cu += "_" + cuda_wheel_stack.fingerprint
     archs = query_cuda_archs()
@@ -1128,6 +1143,8 @@ build_config = BuildConfig(
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/strided_copy.cu"),
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/tier0_cuda.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops_cuda.cu"),
                     language="cuda", flags=cuda_sdk_flags),
     ) if has_cuda else (),
     backend_link_flags=cuda_link_flags,

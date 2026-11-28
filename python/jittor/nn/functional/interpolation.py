@@ -8,8 +8,17 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import dispatch_context, try_dispatch
-from jittor.backends.cuda.kernels.nn import resize_cuda as _resize_cuda  # noqa: F401
 from ._layout import channels_last_source, channels_last_view, records_no_grad
+
+_CUDA_RESIZE_LOADED = False
+_CUDA_EAGER_RESIZE_BILINEAR = getattr(jt.core, "_cuda_eager_resize_bilinear", None)
+
+
+def _ensure_cuda_resize():
+    global _CUDA_RESIZE_LOADED
+    if not _CUDA_RESIZE_LOADED:
+        _CUDA_RESIZE_LOADED = True
+        from jittor.backends.cuda.kernels.nn import resize_cuda as _cuda_resize_kernels  # noqa: F401
 
 
 def _bicubic(x, a, func):
@@ -253,6 +262,13 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
         raise ValueError("unsupported interpolation mode: {}".format(mode))
     if mode == "nearest-exact" and (align_corners or tf_mode):
         raise ValueError("nearest-exact requires align_corners=False and tf_mode=False")
+    if mode == "bilinear" and _CUDA_EAGER_RESIZE_BILINEAR is not None and not (
+        records_no_grad(img) and channels_last_source(img) is not None
+    ):
+        eager = _CUDA_EAGER_RESIZE_BILINEAR(img, int(H), int(W), bool(align_corners), bool(tf_mode))
+        if eager is not None:
+            return eager
+    _ensure_cuda_resize()
     fast = try_dispatch("nn.resize", img, (H, W), mode, align_corners, tf_mode)
     if fast is not None:
         return fast
@@ -319,10 +335,10 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
         x, y = jt.meshgrid(jt.arange(0, H, 1), jt.arange(0, W, 1))
         startH = jt.floor(x * h / H).int32()
         endH = jt.ceil((x + 1) * h / H).int32()
-        maxH = int(jt.max(endH - startH).data)
+        maxH = max(((i + 1) * h + H - 1) // H - (i * h) // H for i in range(H))
         startW = jt.floor(y * w / W).int32()
         endW = jt.ceil((y + 1) * w / W).int32()
-        maxW = int(jt.max(endW - startW).data)
+        maxW = max(((i + 1) * w + W - 1) // W - (i * w) // W for i in range(W))
         pixel_count = (endH - startH) * (endW - startW)
         adaptive_output = img.reindex(
             [img.shape[0], img.shape[1], H, W, maxH, maxW],

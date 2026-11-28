@@ -131,6 +131,7 @@ include backends/comm/hccl/ops/hccl_broadcast_op.cc
 include backends/comm/hccl/ops/hccl_broadcast_op.h
 include backends/comm/hccl/ops/hccl_reduce_op.cc
 include backends/comm/hccl/ops/hccl_reduce_op.h
+include backends/comm/hccl/src/hccl_mpi_bootstrap.cc
 include backends/comm/hccl/src/hccl_wrapper.cc
 include backends/comm/mpi/inc/mpi_wrapper.h
 include backends/comm/mpi/ops/mpi_all_reduce_op.cc
@@ -143,7 +144,6 @@ include backends/comm/mpi/ops/mpi_test_op.cc
 include backends/comm/mpi/ops/mpi_test_op.h
 include backends/comm/mpi/src/mpi_wrapper.cc
 include backends/comm/nccl/inc/nccl_wrapper.h
-include backends/comm/nccl/nompi_inc/mpi.h
 include backends/comm/nccl/ops/nccl_all_gather_op.cc
 include backends/comm/nccl/ops/nccl_all_gather_op.h
 include backends/comm/nccl/ops/nccl_all_reduce_deferred_op.cc
@@ -168,6 +168,7 @@ include backends/comm/nccl/ops/nccl_test_op.cc
 include backends/comm/nccl/ops/nccl_test_op.h
 include backends/comm/nccl/ops/nccl_wait_many_op.cc
 include backends/comm/nccl/ops/nccl_wait_many_op.h
+include backends/comm/nccl/src/nccl_mpi_bootstrap.cc
 include backends/comm/nccl/src/nccl_wrapper.cc
 include backends/corex/include/jittor_accelerator.h
 include backends/corex/runtime/corex_backend.cc
@@ -303,6 +304,7 @@ include backends/cuda/libraries/cudnn/src/cudnn_wrapper.cc
 include backends/cuda/libraries/cudnn/src/helper_cudnn.cc
 include backends/cuda/libraries/cufft/include/cufft_utils.h
 include backends/cuda/libraries/cufft/include/cufft_wrapper.h
+include backends/cuda/libraries/cufft/src/cufft_scale.cu
 include backends/cuda/libraries/cufft/src/cufft_wrapper.cc
 include backends/cuda/libraries/cufft/src/helper_cufft.cc
 include backends/cuda/libraries/curand/include/curand_wrapper.h
@@ -320,6 +322,7 @@ include backends/cuda/libraries/cusparse/src/helper_cusparse.cc
 include backends/cuda/libraries/cutt/include/cutt_wrapper.h
 include backends/cuda/libraries/cutt/src/cutt_wrapper.cc
 include backends/cuda/runtime/driver.cc
+include backends/cuda/runtime/fast_ops_cuda.cu
 include backends/cuda/runtime/nan_checker.cc
 include backends/cuda/runtime/strided_copy.cu
 include backends/cuda/runtime/tier0_cuda.cu
@@ -883,6 +886,7 @@ include src/runtime/backends/cuda_streams.h
 include src/runtime/collective_dtype.h
 include src/runtime/configuration.cc
 include src/runtime/configuration.h
+include src/runtime/cuda_fast_ops.h
 include src/runtime/cuda_streams.h
 include src/runtime/device.cc
 include src/runtime/device.h

@@ -33,7 +33,7 @@ register_library_resources("cub", home="")
 # read the real environment instead, and the test would then pass or fail on
 # whatever the session before it happened to export.
 use_mkl = build_flag("use_mkl", True, os.environ)
-use_cutt = build_flag("use_cutt", True, os.environ)
+use_cutt = build_flag("use_cutt", False, os.environ)
 use_nccl = build_flag("use_nccl", True, os.environ)
 use_blas = build_flag("use_blas", True, os.environ)
 
@@ -157,14 +157,15 @@ _mkl_obtainable_answer = None
 
 
 def _mkl_obtainable():
-    """Whether oneDNN can be had at all: given explicitly, built, or buildable.
+    """Whether oneDNN can be had at all: given explicitly, built, or opted-in.
 
-    ``use_mkl`` is on by default, and the default install builds oneDNN from
-    source on first use, which needs cmake. Without cmake (and without an
-    existing build or explicit paths) that build cannot even start, so the
-    library is reported as unavailable -- the CPU products then take the
-    generic kernels -- instead of failing every first CPU matmul. A build that
-    starts and fails still raises; ``JITTOR_NO_BUILD=1`` keeps its own error.
+    ``use_mkl`` is on by default so an installed or previously built oneDNN v3
+    is picked up automatically. Without an existing installation, starting a
+    ~1200-file GitHub download + cmake build during the first CPU matmul/conv
+    hangs interactive runs and fails offline machines; source builds therefore
+    require explicit opt-in via ``JT_AUTO_BUILD_ONEDNN=1`` or
+    ``python -m jittor.build.onednn``. Otherwise CPU products use OpenBLAS and
+    Jittor's built-in kernels cleanly.
     """
     global _mkl_obtainable_answer
     if _mkl_obtainable_answer is None:
@@ -175,11 +176,15 @@ def _mkl_obtainable():
             or _onednn_provider.source_build_available(
                 _mkl_root(), manifest.mkl_asset(), manifest.ONEDNN_VERSION, cc_path))
         if not _mkl_obtainable_answer:
-            LOG.w("use_mkl is on, but oneDNN v3 is not installed and cannot be built "
-                  "here: building it requires cmake, which is not on PATH. CPU matmul "
-                  "and convolution use Jittor's generic kernels. Install cmake, or set "
-                  "JT_BUILD_MKL_INCLUDE_PATH/JT_BUILD_MKL_LIB_PATH, to enable oneDNN; "
-                  "set use_mkl=0 to silence this warning.")
+            # Only emit a prominent warning when the user explicitly requested
+            # oneDNN; otherwise log verbosely so ordinary CPU runs without cmake
+            # do not force users to set JT_BUILD_USE_MKL=0 to stay quiet.
+            explicit_mkl = build_env("use_mkl", None, os.environ) is not None
+            log_fn = LOG.w if explicit_mkl else LOG.v
+            log_fn("oneDNN v3 is not installed (CPU matmul/conv uses OpenBLAS and "
+                   "built-in kernels). Run `python -m jittor.build.onednn`, set "
+                   "JT_AUTO_BUILD_ONEDNN=1 (requires cmake), or set "
+                   "JT_BUILD_MKL_INCLUDE_PATH/JT_BUILD_MKL_LIB_PATH to enable oneDNN.")
     return _mkl_obtainable_answer
 
 
@@ -384,10 +389,7 @@ def setup_cuda_extern():
         if "cuda" in cp and \
             "lib" in cp and \
             "jtcuda" not in cp:
-            LOG.w("CUDA related path found in LD_LIBRARY_PATH or PATH, "
-            "This path may cause jittor found the wrong libs, "
-            "please unset LD_LIBRARY_PATH and remove cuda lib path in Path. \n"
-            "Or you can let jittor install cuda for you: `python3.x -m jittor_utils.install_cuda`")
+            LOG.v("CUDA related path found in LD_LIBRARY_PATH or PATH: " + cp)
             break
     LOG.vv("setup cuda extern...")
     cache_path_cuda = os.path.join(cache_path, "cuda")
@@ -420,29 +422,41 @@ def setup_cuda_extern():
         line = traceback.format_exc()
         LOG.w(f"CUDA found but cub is not loaded:\n{line}")
 
-    libs = ["cublas", "cudnn", "curand", "cufft", "cusparse"]
-    # in cuda 11.4, module memory comsumptions:
-    # default context: 259 MB
-    # cublas: 340 MB
-    # cudnn: 340 MB
-    if build_flag("conv_opt", False, os.environ):
-        libs = ["cublas", "curand"]
-    for lib_name in libs:
+    # Core CUDA math/RNG libraries loaded at startup; cufft and cusparse are
+    # loaded lazily on first use (via register_library_loader below) so jobs
+    # that do not call FFT or sparse ops neither compile nor fail on them.
+    eager_libs = ["cublas", "curand"]
+    for lib_name in eager_libs:
         try:
             setup_cuda_lib(lib_name, extra_flags=link_cuda_extern)
         except Exception as e:
-            msg = f"CUDA found but {lib_name} could not be loaded: {e}"
-            if lib_name == "cudnn":
-                msg += ("\nThe cuDNN headers and library were not found. Install "
-                        "them with `pip install nvidia-cudnn-cu12` (included in "
-                        "`pip install jittor[cuda12]`), or follow "
-                        "https://docs.nvidia.com/deeplearning/cudnn/install-guide/index.html. "
-                        "To run without cuDNN, set JT_BUILD_CONV_OPT=1: convolutions "
-                        "then use Jittor's own kernels.")
-            else:
-                msg += (f"\n{lib_name} ships with the CUDA toolkit; check that "
-                        "the toolkit that nvcc belongs to is complete.")
+            msg = (f"CUDA found but {lib_name} could not be loaded: {e}\n"
+                   f"{lib_name} ships with the CUDA toolkit; check that "
+                   "the toolkit that nvcc belongs to is complete (or install "
+                   "`pip install jittor[cuda12]` / `jittor[cuda13]`).")
             raise RuntimeError(msg) from e
+
+    # cuDNN accelerates convolutions, RNNs, and fused attention when present.
+    # If its headers/libraries are simply not installed, degrade gracefully to
+    # Jittor's built-in kernels instead of aborting `import jittor` (no need to
+    # set JT_BUILD_CONV_OPT=1). Build/load failures when cuDNN *is* installed
+    # and BuildNotAllowed policy stops still raise.
+    if not build_flag("conv_opt", False, os.environ):
+        try:
+            setup_cuda_lib("cudnn", extra_flags=link_cuda_extern)
+        except compiler.BuildNotAllowed:
+            raise
+        except RuntimeError as e:
+            if "not found. Searched:" in str(e):
+                LOG.i("CUDA found without cuDNN; convolutions and attention "
+                      "use Jittor's built-in kernels. Install "
+                      "`nvidia-cudnn-cu12` / `nvidia-cudnn-cu13` to enable cuDNN.")
+            else:
+                msg = (f"CUDA found but cudnn could not be loaded: {e}\n"
+                       "Install matching cuDNN wheels (`pip install nvidia-cudnn-cu12` "
+                       "or `nvidia-cudnn-cu13`), or set JT_BUILD_CONV_OPT=1 to "
+                       "disable cuDNN.")
+                raise RuntimeError(msg) from e
 
 def _cuda_library_sources(lib_name):
     root = backend_root(jittor_path, "cuda")
@@ -660,6 +674,12 @@ def install_cutt(root_folder):
         if CUTT_PATH:
             dirname = CUTT_PATH
         else:
+            if not os.path.isfile(fullname) and os.environ.get("JT_AUTO_INSTALL_CUTT", "0") != "1":
+                raise RuntimeError(
+                    "cuTT source archive is not cached locally and automatic "
+                    "download is disabled. Set JT_AUTO_INSTALL_CUTT=1 or "
+                    "CUTT_PATH to build cuTT, or keep JT_BUILD_USE_CUTT=0 to "
+                    "use Jittor's built-in transpose kernel.")
             LOG.i("Downloading cutt...")
             download_url_to_local(url, filename, root_folder, true_md5)
 
@@ -696,7 +716,7 @@ def setup_cutt():
     if not has_cuda or not (is_cuda or has_corex):
         use_cutt = False
         return
-    use_cutt = build_flag("use_cutt", True, os.environ)
+    use_cutt = build_flag("use_cutt", False, os.environ)
     if not use_cutt:
         return
     cutt_include_path = build_env("cutt_include_path", environ=os.environ)
@@ -771,6 +791,12 @@ def install_nccl(root_folder):
         # and that path has to be able to fetch NCCL too.
         if not inside_mpi() and os.environ.get("JT_NCCL_WORLD_SIZE") is None:
             return
+        if os.environ.get("JT_BUILD_NCCL_FROM_SOURCE", "0") != "1":
+            raise RuntimeError(
+                "No NCCL pip wheel or system libnccl was found. Install a "
+                "wheel (`pip install nvidia-nccl-cu12` or `nvidia-nccl-cu13`) "
+                "or system libnccl-dev, or set JT_BUILD_NCCL_FROM_SOURCE=1 "
+                "to download and build NCCL from source.")
         if not os.path.isfile(os.path.join(root_folder, filename)):
             LOG.i("Downloading nccl...")
         download_url_to_local(url, filename, root_folder, true_md5)
@@ -973,7 +999,36 @@ def _init_nccl_from_store(nccl_module, store=None):
 # Looked for in this order, and only reached when the env vars and the wheels
 # have not already answered, so it cannot override an explicit choice.
 def find_system_nccl():
-    """Locate an installed NCCL, or None. Returns (include_dir, lib_dir, lib)."""
+    """Locate an installed NCCL (pip wheel or system), or None.
+
+    Returns ``(include_dir, lib_dir, lib)``.
+    """
+    # Check active Python environment's nvidia-nccl wheel (e.g. nvidia-nccl-cu13
+    # or nvidia-nccl-cu12 installed alongside a system/CUDA_HOME nvcc).
+    import site
+    wheel_roots = []
+    for base in list(dict.fromkeys(
+        list(site.getsitepackages() if hasattr(site, "getsitepackages") else [])
+        + ([site.getusersitepackages()] if hasattr(site, "getusersitepackages") else [])
+        + list(sys.path)
+    )):
+        if not base or not os.path.isdir(base):
+            continue
+        candidate_root = os.path.join(base, "nvidia", "nccl")
+        if os.path.isdir(candidate_root):
+            wheel_roots.append(candidate_root)
+    for root in wheel_roots:
+        inc = os.path.join(root, "include")
+        lib_dir = os.path.join(root, "lib")
+        if os.path.isfile(os.path.join(inc, "nccl.h")) and os.path.isdir(lib_dir):
+            for name in ("libnccl.so.2", "libnccl.so"):
+                candidate = os.path.join(lib_dir, name)
+                if os.path.isfile(candidate):
+                    return inc, lib_dir, candidate
+            matches = sorted(glob.glob(os.path.join(lib_dir, "libnccl.so.*")))
+            if matches:
+                return inc, lib_dir, matches[0]
+
     cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or ""
     include_dirs = [
         os.path.join(cuda_home, "include") if cuda_home else None,
@@ -1093,21 +1148,19 @@ def setup_nccl(store=None):
         ctypes.CDLL(nccl_lib_name, dlopen_flags)
 
     nccl_src_dir = os.path.join(backend_root(jittor_path, "comm"), "nccl")
+    # Launcher metadata (for example SLURM_NTASKS) does not imply MPI was
+    # built. A disabled/unavailable MPI backend must use the MPI-free recipe,
+    # omitting nccl_mpi_bootstrap.cc so no MPI headers are ever required.
+    _nccl_no_mpi = _nccl_envfile and (not has_mpi or not inside_mpi())
     nccl_src_files = []
     for r, _, f in os.walk(nccl_src_dir):
         for fname in f:
+            if _nccl_no_mpi and fname == "nccl_mpi_bootstrap.cc":
+                continue
             nccl_src_files.append(os.path.join(r, fname))
 
-    # no MPI -> compile out the MPI_Bcast bootstrap. jittor's include scanner is
-    # not #ifdef-aware, so it still must LOCATE mpi_wrapper.h (in the compiled-out
-    # #else) and the <mpi.h> it includes; add their dirs + a stub mpi.h WITHOUT
-    # any libmpi link, so no MPI install is required (#15).
-    # Launcher metadata (for example SLURM_NTASKS) does not imply MPI was
-    # built. A disabled/unavailable MPI backend must use the no-MPI recipe.
-    if _nccl_envfile and (not has_mpi or not inside_mpi()):
-        _mpi_inc = os.path.join(backend_root(jittor_path, "comm"), "mpi", "inc")
-        _stub_inc = os.path.join(backend_root(jittor_path, "comm"), "nccl", "nompi_inc")
-        _mpi_flags = f' -DJT_NCCL_NO_MPI -I"{_mpi_inc}" -I"{_stub_inc}" '
+    if _nccl_no_mpi:
+        _mpi_flags = " -DJT_NCCL_NO_MPI "
     else:
         _mpi_flags = mpi_compile_flags
     nccl = compile_custom_ops(nccl_src_files, backend="accelerator",
@@ -1163,6 +1216,8 @@ def setup_hccl(no_mpi=False):
     hccl_src_files = []
     for r, _, f in os.walk(hccl_src_dir):
         for fname in f:
+            if no_mpi and fname == "hccl_mpi_bootstrap.cc":
+                continue
             hccl_src_files.append(os.path.join(r, fname))
 
     ascend_home = os.environ.get("ASCEND_TOOLKIT_HOME")
@@ -1186,19 +1241,9 @@ def setup_hccl(no_mpi=False):
     from jittor import compiler
     extra = f" -I\"{hccl_include_path}\" "
     if no_mpi:
-        # MPI-free build: env/file rendezvous, no libmpi linked. BUT jittor's
-        # include scanner does not honor #ifdef, so it still needs to *locate*
-        # mpi_wrapper.h (referenced in the guarded-out #else branch) and the
-        # <mpi.h> it pulls in. Add the include dirs only -- NOT the link flags --
-        # so nothing from libmpi is actually compiled in or linked.
+        # MPI-free build: env/file rendezvous, hccl_mpi_bootstrap.cc omitted,
+        # no MPI headers or libmpi needed at all.
         extra += " -DJT_HCCL_NO_MPI "
-        mpi_inc = os.path.join(backend_root(jittor_path, "comm"), "mpi", "inc")
-        extra += f" -I\"{mpi_inc}\" "
-        if 'mpi_compile_flags' in globals() and mpi_compile_flags:
-            # reuse just the -I parts of the mpi compile flags (for <mpi.h>)
-            for tok in mpi_compile_flags.split():
-                if tok.startswith("-I"):
-                    extra += f" {tok} "
         gen_name = "jittor_hccl_core_nompi"
         LOG.i("setup_hccl: compiling hccl ops (MPI-free)...")
     else:
@@ -1275,7 +1320,10 @@ def inside_mpi():
 def setup_mpi():
     global use_mpi
     global mpicc_path, has_mpi
-    use_mpi = build_flag("use_mpi", True, os.environ)
+    # Avoid probing/compiling/dlopening libmpi on single-process non-MPI runs
+    # unless the caller explicitly requested JT_BUILD_USE_MPI=1.
+    explicit_mpi = build_env("use_mpi", None, os.environ)
+    use_mpi = build_flag("use_mpi", inside_mpi(), os.environ) if explicit_mpi is None else build_flag("use_mpi", True, os.environ)
     has_mpi = False
     if not use_mpi:
         return

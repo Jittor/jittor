@@ -602,18 +602,21 @@ static std::string emit_binary_expr(
             return emit_from_float(
                 "_jt_signed_pow_f32(" + emit_as_float(x, tx) + ", " + emit_as_float(y, ty) + ")", tz);
         }
-        // Match common_op_type_cuda_map: jittor::_signed_pow(double, double) cast to tz
-        const std::string base = emit_as_double(x, tx);
-        const std::string exponent = emit_as_double(y, ty);
-        const std::string power = "_jt_signed_pow_f64(" + base + ", " + exponent + ")";
-        if (tz == NvrtcDType::F32 && tx == NvrtcDType::F32) {
-            const std::string f32 = emit_as_float(x, tx);
-            return "((" + exponent + " == 2.0) ? __fmul_rn(" + f32 + ", " + f32
-                + ") : (float)((" + exponent + " == 3.0) ? " + base + " * " + base
-                + " * " + base + " : " + power + "))";
+        if (tz == NvrtcDType::F32) {
+            const std::string f32_exp = emit_as_float(y, ty);
+            const std::string f32_base = emit_as_float(x, tx);
+            if (tx == NvrtcDType::F32) {
+                const std::string base = emit_as_double(x, tx);
+                return "((" + f32_exp + " == 2.0f) ? __fmul_rn(" + f32_base + ", " + f32_base
+                    + ") : ((" + f32_exp + " == 3.0f) ? (float)(" + base + " * " + base
+                    + " * " + base + ") : _jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")))";
+            }
+            return "_jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")";
         }
-        if (tz == NvrtcDType::F64) return power;
-        return "((" + std::string(storage_ctype(tz)) + ")(" + power + "))";
+        // Match common_op_type_cuda_map: float64 and integer pow compute in double then cast to tz
+        std::string d = "_jt_signed_pow_f64(" + emit_as_double(x, tx) + ", " + emit_as_double(y, ty) + ")";
+        if (tz == NvrtcDType::F64) return d;
+        return "((" + std::string(storage_ctype(tz)) + ")(" + d + "))";
     }
 
     if (op == ns_floor_divide) {

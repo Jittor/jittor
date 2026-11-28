@@ -550,9 +550,23 @@ def triu(input: Var, diagonal:int=0) -> Var:
 
     '''
     import jittor as jt
+    eager_tri = getattr(jt.core, "_cuda_eager_triu_tril", None)
+    if eager_tri is not None:
+        eager = eager_tri(input, int(diagonal), False)
+        if eager is not None:
+            return eager
     result = try_dispatch("tensor.triu", input, diagonal)
     if result is not None:
         return result
+    nd = input.ndim
+    if nd >= 2:
+        d = int(diagonal)
+        return input.reindex(
+            input.shape,
+            [f"i{k}" for k in range(nd)],
+            overflow_conditions=[f"i{nd - 2} > i{nd - 1} - ({d})"],
+            overflow_value=0,
+        )
     index = input.index()
     mask = index[-2] <= index[-1] - diagonal
     return jt.ternary(mask, input, jt.zeros_like(input))
@@ -578,6 +592,20 @@ def tril(input: Var, diagonal:int=0) -> Var:
 
     '''
     import jittor as jt
+    eager_tri = getattr(jt.core, "_cuda_eager_triu_tril", None)
+    if eager_tri is not None:
+        eager = eager_tri(input, int(diagonal), True)
+        if eager is not None:
+            return eager
+    nd = input.ndim
+    if nd >= 2:
+        d = int(diagonal)
+        return input.reindex(
+            input.shape,
+            [f"i{k}" for k in range(nd)],
+            overflow_conditions=[f"i{nd - 2} < i{nd - 1} - ({d})"],
+            overflow_value=0,
+        )
     index = input.index()
     mask = index[-2] >= index[-1] - diagonal
     return jt.ternary(mask, input, jt.zeros_like(input))

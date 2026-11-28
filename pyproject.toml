@@ -33,15 +33,24 @@ dependencies = [
 [project.optional-dependencies]
 triton = ["triton==3.9.0; sys_platform == 'linux' and python_version >= '3.10'"]
 tilelang = ["tilelang==0.1.15; sys_platform == 'linux' and python_version >= '3.10'"]
-# Compiler/runtime/CCCL only. Math libraries (cuBLAS, cuDNN, etc.) must also
-# be present in the selected toolkit. Exact transitive pins prevent nvcc's
-# unbounded dependencies from silently upgrading to an unvalidated minor.
+# Full CUDA 13 wheel stack (compiler, runtime, CCCL, math libraries, cuDNN,
+# and NCCL) matching `cuda12` so `pip install jittor[cuda13]` works without a
+# separate system CUDA toolkit. Exact transitive pins prevent nvcc's unbounded
+# dependencies from silently upgrading to an unvalidated minor.
 cuda13 = [
     "nvidia-cuda-nvcc==13.0.88; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
     "nvidia-cuda-runtime==13.0.96; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
     "nvidia-cuda-crt==13.0.88; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
     "nvidia-nvvm==13.0.88; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
     "nvidia-cuda-cccl==13.0.85; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-cublas==13.1.1.3; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-curand==10.4.0.35; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-cufft==12.0.0.61; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-cusparse==12.6.3.3; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-cuda-nvrtc==13.0.88; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-nvjitlink==13.4.92; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-cudnn-cu13>=9,<10; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
+    "nvidia-nccl-cu13>=2.27,<3; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
 ]
 cuda12 = [
     "cuda-toolkit[cublas,cudart,cufft,curand,cusparse,nvjitlink,nvrtc,nvtx]==12.2.2; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.8'",
@@ -266,4 +275,5 @@ markers = [
     "network: tests requiring external network access",
     "manual: tests or probes that must be selected explicitly",
     "load_sensitive: asserts an upper bound on wall-clock time; only meaningful on an idle machine",
+    "xdist_group: group tests on the same pytest-xdist worker when pytest-xdist is installed",
 ]
