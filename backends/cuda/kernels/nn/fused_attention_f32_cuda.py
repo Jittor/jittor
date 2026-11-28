@@ -509,7 +509,7 @@ __global__ void __launch_bounds__(THREADS) forward(
         }
         // Keep the maximum and normalization separate: at finfo.min,
         // adding log(l) loses it, and exp(score - lse) would return 1.
-        if (tx == 0) {
+        if (tx == 0 && normalizer) {
             const size_t index = ((size_t)bh * lq + row) * 2;
             normalizer[index] = m[r];
             normalizer[index + 1] = inv;
@@ -1296,9 +1296,10 @@ _SHORT_FORWARD_SOURCES = {}
 
 
 def _use_short_forward(lq, lk, depth, batch_heads):
-    # With enough independent wide heads to fill the device, sharing K and V
-    # across the query tile outweighs the warp kernel's lower setup cost.
-    prefer_tiled = batch_heads >= _SM_BLOCKS and depth >= 64 and lq >= 16
+    # With enough independent heads to fill the device, the query tile can
+    # reuse K and V even at one warp of feature depth. The warp-per-row kernel
+    # reloads K and V for each query and is much slower at that occupancy.
+    prefer_tiled = batch_heads >= _SM_BLOCKS and depth >= 32 and lq >= 16
     return lk <= 32 or (lq <= 64 and lk <= 128 and not prefer_tiled)
 
 
@@ -1354,8 +1355,13 @@ def _forward_view(query, key, value, scale, causal, mask):
         return None
     b, h, lq, d = (int(size) for size in query.shape)
     lk = int(key.shape[2])
+    # When the query packs heads within each token, write the result the
+    # same way. Unpacking the head axis then needs only a storage view.
+    _, query_strides, _ = layouts[0]
+    sequence_major = h > 1 and lq > 1 and query_strides[1] == d and query_strides[2] >= h * d
+    output_shape = (b, lq, h, d) if sequence_major else query.shape
+    output_rows = _rows_args('out0', sequence_major, str(h), 1)
     call = _Call(scale, causal, mask, (False, False, False), 0.)
-    rpt = 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
     pointers, rows = [], []
     for index, (_, strides, offset) in enumerate(layouts):
         pointers.append(f"(in{index}_p + {offset})")
@@ -1367,24 +1373,24 @@ def _forward_view(query, key, value, scale, causal, mask):
             f"<<<dim3({-(-lq // rows_per_block)}, {b * h}), {rows_per_block * 32}>>>("
             f"{', '.join(pointers)}, out0_p, {lq}, {lk}, {scale!r}f, "
             f"{_mask_args(mask, str(h), 3 if mask[0] else 0)}, {', '.join(rows)}, "
-            f"{_rows_args('out0', False, str(h), 1)});\n"
+            f"{output_rows});\n"
         )
-        return jt.code(
-            query.shape, "float32",
-            [layout[0] for layout in layouts] + call.extras(),
-            cuda_header=header, cuda_src=src)
-    src = _launch(
-        f"mea_fwd::forward<{d}, {rpt}, {call.forward_template()}>",
-        f"{(lq + 16 * rpt - 1) // (16 * rpt)}, {b * h}",
-        _smem_register_forward(d, rpt),
-        f"{', '.join(pointers)}, out0_p, out1_p, {lq}, {lk}, {scale!r}f, "
-        f"{_mask_args(mask, str(h), 3 if mask[0] else 0)}, {', '.join(rows)}, "
-        f"mea::Dropout{{nullptr, 1.f}}, {_rows_args('out0', False, str(h), 1)}",
-        threads="mea_fwd::THREADS")
-    return jt.code(
-        [query.shape, (b, h, lq, 2)], ["float32", "float32"],
+    else:
+        rpt = 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
+        header = _KERNELS
+        src = _launch(
+            f"mea_fwd::forward<{d}, {rpt}, {call.forward_template()}>",
+            f"{(lq + 16 * rpt - 1) // (16 * rpt)}, {b * h}",
+            _smem_register_forward(d, rpt),
+            f"{', '.join(pointers)}, out0_p, nullptr, {lq}, {lk}, {scale!r}f, "
+            f"{_mask_args(mask, str(h), 3 if mask[0] else 0)}, {', '.join(rows)}, "
+            f"mea::Dropout{{nullptr, 1.f}}, {output_rows}",
+            threads="mea_fwd::THREADS")
+    output = jt.code(
+        output_shape, "float32",
         [layout[0] for layout in layouts] + call.extras(),
-        cuda_header=_KERNELS, cuda_src=src)[0]
+        cuda_header=header, cuda_src=src)
+    return output._storage_permute((0, 2, 1, 3)) if sequence_major else output
 
 
 @lru_cache(maxsize=1)
