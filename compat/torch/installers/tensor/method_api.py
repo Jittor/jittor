@@ -317,7 +317,7 @@ def _torch_setitem(self, slices, value):
         # DLPack and retained aliases), like copy_ and the other in-place ops.
         fused, pair_tag = interleaved_rope.try_pair_assignment(self, slices, value)
         result = _ip(self, fused if fused is not None else self.setitem(slices, value),
-                     preserve_storage=True)
+                     preserve_storage=True, fresh_result=True)
         interleaved_rope.remember_pair_assignment(self, pair_tag)
         return result
     result = _orig_setitem(self, slices, value)
