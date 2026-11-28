@@ -70,6 +70,14 @@ def test_residual_layer_norm_vectorizes_dense_affine_parameters():
     x, y = (torch.tensor(rng.normal(size=(rows, hidden)), device="cuda", dtype=torch.float16)
             for _ in range(2))
     norm = torch.nn.LayerNorm(hidden).to(device="cuda", dtype=torch.float16).eval()
+
+    def forward(left, right):
+        value = left + right
+        actual = norm(value)
+        if jt.flags.keep_graph == 2:
+            assert value._producer_op() == "code"
+        return actual
+
     with torch.no_grad(), forbid_backend_fallbacks():
         norm.weight.copy_(torch.tensor(rng.uniform(0.5, 1.5, hidden), device="cuda"))
         # A dense bias view can have a different alignment from the weight.
@@ -77,10 +85,11 @@ def test_residual_layer_norm_vectorizes_dense_affine_parameters():
                             device="cuda", dtype=torch.float16)
         norm.bias = torch.nn.Parameter(bias[1:])
         assert norm.bias._storage_offset() == 1
-        residual = x + y
-        expected = norm(residual).float().cpu().numpy()
-        with jt.flag_scope(keep_graph=2, auto_graph_replay=0):
-            value = x + y
-            actual = norm(value)
-            assert value._producer_op() == "code"
+        expected = forward(x, y).float().cpu().numpy()
+        with jt.flag_scope(auto_graph_replay=0):
+            run = torch.compile(forward, mode="reduce-overhead")
+            for _ in range(6):
+                actual = run(x, y)
+                jt.sync([actual])
+            assert run.stats["graph"] > 0
             np.testing.assert_allclose(actual.float().cpu().numpy(), expected, atol=0.002, rtol=0.005)
