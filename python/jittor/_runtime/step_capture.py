@@ -865,7 +865,6 @@ class StepCapture:
                             for holder in published.values()]
         roots = _unique([source for _, source in gradient_sources]
                         + outputs + [new for _, _, new in records] + cap.shape_dependencies)
-        ready_roots = {id(root) for root in roots if root.is_finished}
         # Everything that can refuse is decided before the graph runs: a
         # refused step then runs exactly once, as written. Deciding after --
         # running it kept, then putting the state back and running it again --
@@ -939,6 +938,9 @@ class StepCapture:
         cap.pure_code.clear()
         if packed_leaves:
             cap.folded_leaves = (cap.folded_leaves or []) + packed_leaves
+        # Folding can finish a returned intermediate while evaluating one of
+        # its consumers. Treat it as a leaf of the kept batch below.
+        ready_roots = {id(root) for root in roots if root.is_finished}
         # Finish pending outputs without repeating already executed updates.
         jt.flags.keep_graph = 2
         if rank_before > 4:

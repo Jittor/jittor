@@ -182,6 +182,39 @@ def test_ready_output_does_not_invalidate_captured_work(device):
         np.testing.assert_array_equal(ready.cpu().numpy(), [1, 3])
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])
+def test_output_used_by_a_folded_consumer_stays_replayable(device):
+    if device == "cuda":
+        require_accelerator("cuda")
+    data = np.arange(24, dtype=np.float32).reshape(3, 8)
+    signal = torch.tensor(data, device=device)
+    signal.sync()
+
+    def forward(feed):
+        center = signal.mean(dim=-1, keepdim=True)
+        return (signal - center) * feed, center
+
+    with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+        compiled = torch.compile(forward, mode="reduce-overhead")
+        expected_center = data.mean(axis=-1, keepdims=True)
+        for factor in range(1, 8):
+            feed = torch.full(data.shape, float(factor), device=device)
+            result, center = compiled(feed)
+            assert result.device.type == center.device.type == device
+            np.testing.assert_array_equal(result.cpu().numpy(), (data - expected_center) * factor)
+            np.testing.assert_array_equal(center.cpu().numpy(), expected_center)
+        assert compiled.stats["captured"] == 1, compiled.last_invalidated
+        assert compiled.stats["replayed"]
+        if device == "cuda":
+            assert compiled.stats["graph"], compiled.graph_refused
+
+        signal.mul_(2)
+        result, updated_center = compiled(feed)
+        np.testing.assert_array_equal(result.cpu().numpy(), 2 * (data - expected_center) * factor)
+        np.testing.assert_array_equal(updated_center.cpu().numpy(), 2 * expected_center)
+        np.testing.assert_array_equal(center.cpu().numpy(), expected_center)
+
+
 @pytest.mark.cuda
 def test_trace_predicate_guards_a_closed_over_tensor():
     require_accelerator("cuda")
