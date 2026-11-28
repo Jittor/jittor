@@ -122,7 +122,7 @@ class _DistributedDataParallel(_DataParallel):
         first_bucket_bytes = 256 << 10 if bucket_mb is None else None
         # Native eager NCCL groups consume the original gradient buffers.
         # A larger group amortizes launches without growing a packing buffer.
-        eager_bucket_mb = 64 if bucket_mb is None else float(bucket_mb)
+        eager_bucket_mb = 96 if bucket_mb is None else float(bucket_mb)
         bucket_mb = 25 if bucket_mb is None else eager_bucket_mb
         if not _math.isfinite(bucket_mb) or bucket_mb <= 0:
             raise ValueError('bucket_cap_mb must be finite and positive')
