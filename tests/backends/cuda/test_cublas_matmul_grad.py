@@ -230,6 +230,62 @@ class TestCublasMatmulGrad(unittest.TestCase):
         np.testing.assert_array_equal(da.numpy(), [[[1.5, 2.5]]])
         np.testing.assert_array_equal(db.numpy(), [[[1.0], [2.0]]])
 
+    def test_batched_pitched_inputs_keep_view_edges_in_backward(self):
+        rng = np.random.default_rng(90)
+        a_np = rng.normal(size=(12, 37, 8, 80)).astype("float32")
+        b_np = rng.normal(size=(12, 48, 8, 80)).astype("float32")
+        g_np = rng.normal(size=(12, 8, 37, 48)).astype("float32")
+        with jt.flag_scope(use_cuda=1, transpose_storage_view=1, auto_flush_ops=0,
+                           backend_fallback="error"):
+            a = jt.array(a_np).transpose(0, 2, 1, 3)
+            b = jt.array(b_np).transpose(0, 2, 1, 3)
+            self.assertFalse(a._storage_is_contiguous())
+            self.assertFalse(b._storage_is_contiguous())
+            out = jt.compile_extern.cublas_ops.cublas_batched_matmul(a, b, False, True, .5)
+            self.assertEqual([v.var_ptr for v in out._inputs()], [a.var_ptr, b.var_ptr])
+            da, db = jt.grad((out * jt.array(g_np)).sum(), [a, b])
+            self.assertFalse(da._storage_is_contiguous())
+            self.assertFalse(db._storage_is_contiguous())
+            jt.sync([out, da, db], True, False)
+            self.assertTrue(all(v.location() == "device" for v in (out, da, db)))
+            a_ref = a_np.transpose(0, 2, 1, 3).astype("float64")
+            b_ref = b_np.transpose(0, 2, 1, 3).astype("float64")
+            for value, expected in (
+                    (out, a_ref @ b_ref.swapaxes(-2, -1)),
+                    (da, g_np @ b_ref),
+                    (db, g_np.swapaxes(-2, -1) @ a_ref)):
+                np.testing.assert_allclose(value.numpy(), .5 * expected, atol=2e-5, rtol=2e-5)
+
+    def test_short_batch_dense_linear_bias_and_gradients(self):
+        rng = np.random.default_rng(31)
+        inputs = [rng.integers(-8, 9, size=shape).astype("float32") / 32
+                  for shape in ((2, 32, 768), (2048, 768), (2048,), (2, 32, 2048))]
+        x_ref, w_ref, b_ref, g_ref = inputs
+        with jt.flag_scope(use_cuda=1, amp_reg=0, backend_fallback="error"):
+            x, w, b, g = map(jt.array, inputs)
+            op = jt.compile_extern.cublas_ops.cublas_matmul
+            out = op(x, w, False, True, False, b)
+            dx, dw, db = jt.grad((out * g).sum(), [x, w, b])
+            jt.sync([out, dx, dw, db], True, False)
+            self.assertTrue(all(v.location() == "device" for v in (out, dx, dw, db)))
+        for value, expected in (
+                (out, x_ref @ w_ref.T + b_ref),
+                (dx, g_ref @ w_ref),
+                (dw, g_ref.reshape(-1, 2048).T @ x_ref.reshape(-1, 768)),
+                (db, g_ref.sum((0, 1)))):
+            np.testing.assert_array_equal(value.numpy(), expected)
+
+    def test_short_batch_dense_linear_rejects_invalid_bias(self):
+        with jt.flag_scope(use_cuda=1, amp_reg=0, backend_fallback="error"):
+            op = jt.compile_extern.cublas_ops.cublas_matmul
+            x, w = jt.ones((2, 3)), jt.ones((4, 3))
+            dtype_mismatch = jt.ones((4,), dtype="float64")
+            expect_error(lambda: op(x, w, False, True, False, dtype_mismatch),
+                         exc_type=RuntimeError, match="fused bias requires a float32 linear product")
+            size_mismatch = jt.ones((3,))
+            expect_error(lambda: op(x, w, False, True, False, size_mismatch),
+                         exc_type=RuntimeError, match="bias must match the product's output columns")
+
     def test_half_gradients_from_a_float32_consumer(self):
         """A float32 cotangent for a half/bf16 product gives half/bf16 gradients.
 

@@ -11,6 +11,8 @@
 
 // cublas_batched_matmul_op.cc
 #include "core/var.h"
+#include "core/executor.h"
+#include <climits>
 
 #include "cublas_batched_matmul_op.h"
 #include "cublas_wrapper.h"
@@ -25,14 +27,42 @@ namespace jittor {
 
 #ifndef JIT
 
-static auto make_cublas_batched_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, float>("cublas_batched_matmul");
+static auto make_batched_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, float, bool>(
+    "cublas_batched_matmul");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+
+static bool supports_pitched_matrices(Var* value) {
+#ifdef IS_ROCM
+    return false;
+#else
+    // Each matrix has unit column stride and its own leading dimension.
+    // Independent batch pointers address both batch axes without a copy.
+    return value->dtype() == ns_float32 && value->shape.size() == 4
+        && value->num >= (1 << 18) && value->storage_stride(3) == 1
+        && value->storage_stride(2) >= value->shape[3]
+        && value->storage_stride(2) <= INT_MAX
+        && value->storage_stride(0) >= 0 && value->storage_stride(1) >= 0;
+#endif
+}
+
+static bool is_sequence_major(Var* value) {
+    if (value->is_contiguous() || !supports_pitched_matrices(value)) return false;
+    const auto& shape = value->shape;
+    return value->storage_stride(1) == shape[3]
+        && value->storage_stride(2) == shape[1] * shape[3]
+        && value->storage_stride(0) == shape[2] * value->storage_stride(2);
+}
 
 CublasBatchedMatmulOp::CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b)
     : CublasBatchedMatmulOp(a, b, trans_a, trans_b, 1.0f) {}
 
 CublasBatchedMatmulOp::CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, float alpha)
-    : a(a), b(b), trans_a(trans_a), trans_b(trans_b), alpha(alpha) {
+    : CublasBatchedMatmulOp(a, b, trans_a, trans_b, alpha, false) {}
+
+CublasBatchedMatmulOp::CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b,
+        float alpha, bool sequence_major_output)
+    : a(a), b(b), trans_a(trans_a), trans_b(trans_b), alpha(alpha),
+      sequence_major_output(sequence_major_output) {
     // TODO: support int8 * int8
     bool complex_pair = a->dtype().is_complex() || b->dtype().is_complex();
     USER_CHECK((a->dtype().is_float() && b->dtype().is_float())
@@ -49,8 +79,13 @@ CublasBatchedMatmulOp::CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool 
     auto dtype = dtype_infer(a->ns, b->ns);
     auto at = cast_operand_to_compute_dtype(a, dtype);
     auto bt = cast_operand_to_compute_dtype(b, dtype);
+    if (!at && !a->is_contiguous() && !supports_pitched_matrices(a))
+        at = contiguous_storage(a);
+    if (!bt && !b->is_contiguous() && !supports_pitched_matrices(b))
+        bt = contiguous_storage(b);
     if (at || bt) {
-        auto cp = make_cublas_batched_matmul(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, alpha);
+        auto cp = make_batched_matmul(at ? at.ptr : a, bt ? bt.ptr : b,
+                                      trans_a, trans_b, alpha, sequence_major_output);
         forward(cp);
         return;
     }
@@ -78,18 +113,21 @@ VarPtr CublasBatchedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         other_conj = make_unary(other, ns_conj);
         other = other_conj.ptr;
     }
+    // Match the saved interleaved operand's layout so its transpose backward
+    // can feed the preceding projection with a dense view.
+    const bool sequence_major = is_sequence_major(v);
     if (v_index == 0) {
         if (trans_a)
-            return make_cublas_batched_matmul(other, dout, trans_b, 1, alpha);
+            return make_batched_matmul(other, dout, trans_b, 1, alpha, sequence_major);
         else
             // da = dc*b^T
-            return make_cublas_batched_matmul(dout, other, 0, trans_b^1, alpha);
+            return make_batched_matmul(dout, other, 0, trans_b^1, alpha, sequence_major);
     } else {
         if (trans_b)
-            return make_cublas_batched_matmul(dout, other, 1, trans_a, alpha);
+            return make_batched_matmul(dout, other, 1, trans_a, alpha, sequence_major);
         else
             // db = a^T*dc
-            return make_cublas_batched_matmul(other, dout, trans_a^1, 0, alpha);
+            return make_batched_matmul(other, dout, trans_a^1, 0, alpha, sequence_major);
     }
 }
 
@@ -128,6 +166,10 @@ void CublasBatchedMatmulOp::infer_shape(){
     c_shape.push_back(k);
 
     c->set_shape(c_shape);
+#ifndef IS_ROCM
+    if (sequence_major_output && c_shape.size() == 4 && c->dtype() == ns_float32)
+        c->set_storage_strides(vector<int64>{c_shape[1] * n * k, k, c_shape[1] * k, 1});
+#endif
 }
 
 void CublasBatchedMatmulOp::jit_prepare(JK& jk) {
@@ -140,6 +182,23 @@ void CublasBatchedMatmulOp::jit_prepare(JK& jk) {
 
 #else // JIT
 #ifdef JIT_cuda
+
+#ifndef IS_ROCM
+template<class Element>
+__global__ static void batched_matrix_pointers(
+        Element** a_ptrs, Element** b_ptrs, Element** c_ptrs, Element* a, Element* b, Element* c,
+        int count, int inner_batches, int64 a_outer, int64 a_inner,
+        int64 b_outer, int64 b_inner, int64 c_outer, int64 c_inner) {
+    int batch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (batch >= count) return;
+    int outer = batch / inner_batches;
+    int inner = batch % inner_batches;
+    a_ptrs[batch] = a + outer * a_outer + inner * a_inner;
+    b_ptrs[batch] = b + outer * b_outer + inner * b_inner;
+    c_ptrs[batch] = c + outer * c_outer + inner * c_inner;
+}
+#endif
+
 #pragma clang diagnostic ignored "-Wtautological-compare"
 void CublasBatchedMatmulOp::jit_run() {
     if (!c->num) return;
@@ -204,6 +263,47 @@ void CublasBatchedMatmulOp::jit_run() {
         << "precision=" >> float32_precision_tier_name(mode.tier)
         << "computeType=" >> cublas_compute_type_name(computeType)
         << "algo=" >> cublas_gemm_algo_name(algo);
+#ifndef IS_ROCM
+    if (!a->is_contiguous() || !b->is_contiguous() || !c->is_contiguous()) {
+        const auto lda = a->is_contiguous() ? as[3] : a->storage_stride(2);
+        const auto ldb = b->is_contiguous() ? bs[3] : b->storage_stride(2);
+        const auto ldc = c->is_contiguous() ? k : c->storage_stride(2);
+#if CUDART_VERSION >= 11000
+        // The FAST modes require aligned matrix pointers for an eight-wide
+        // contraction. Use FP32 math if a view or the output pitch breaks it.
+        if (mode.tier != F32_HIGHEST && m % 8 == 0
+                && ((reinterpret_cast<uintptr_t>(a->mem_ptr)
+                        | reinterpret_cast<uintptr_t>(b->mem_ptr)
+                        | reinterpret_cast<uintptr_t>(c->mem_ptr)) % 16
+                    || (a->storage_stride(0) | a->storage_stride(1)
+                        | b->storage_stride(0) | b->storage_stride(1)
+                        | c->storage_stride(0) | c->storage_stride(1)) % 4)) {
+            computeType = CUBLAS_COMPUTE_32F;
+            algo = CUBLAS_GEMM_DEFAULT;
+        }
+#endif
+        auto pointers = runtime_executor().alloc_temp(3 * sizeof(T*) * batch_size);
+        auto** a_ptrs = static_cast<T**>(pointers.ptr);
+        auto** b_ptrs = a_ptrs + batch_size;
+        auto** c_ptrs = b_ptrs + batch_size;
+        cudaStream_t stream;
+        checkCudaErrors(cublasGetStream(handle_, &stream));
+        batched_matrix_pointers<<<(batch_size + 127) / 128, 128, 0, stream>>>(
+            a_ptrs, b_ptrs, c_ptrs, a->ptr<T>(), b->ptr<T>(), c->ptr<T>(),
+            batch_size, as[1], a->storage_stride(0), a->storage_stride(1),
+            b->storage_stride(0), b->storage_stride(1),
+            c->storage_stride(0), c->storage_stride(1));
+        checkCudaErrors(cudaGetLastError());
+        checkCudaErrors(cublasGemmBatchedEx(handle_,
+            CUBLAS_OP_@Trans_b, CUBLAS_OP_@Trans_a,
+            k, n, m, alpha_p,
+            reinterpret_cast<const void* const*>(b_ptrs), get_dtype(b->dtype()), ldb,
+            reinterpret_cast<const void* const*>(a_ptrs), get_dtype(a->dtype()), lda,
+            beta_p, reinterpret_cast<void**>(c_ptrs), get_dtype(c->dtype()), ldc,
+            batch_size, computeType, algo));
+        return;
+    }
+#endif
     checkCudaErrors(cublasGemmStridedBatchedEx(handle_,
     CUBLAS_OP_@Trans_b, CUBLAS_OP_@Trans_a,
     k, n, m, alpha_p,

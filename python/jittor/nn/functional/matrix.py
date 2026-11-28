@@ -169,7 +169,11 @@ def _cublas_matmul(a, b, trans_a=False, trans_b=False):
     return get_library_ops("cublas").cublas_matmul(a, b, trans_a, trans_b)
 
 
-def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0):
+def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0,
+                           *, sequence_major_output=False):
+    if sequence_major_output:
+        a, b = _broadcast_batch_dims(a, b)
+        return get_library_ops("cublas").cublas_batched_matmul(a, b, trans_a, trans_b, alpha, True)
     if (jt.flags.keep_graph == 2 and jt.flags.no_grad and not trans_a
             and alpha == 1.0 and _jittor_dtype_name(a.dtype) == "float32"):
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (

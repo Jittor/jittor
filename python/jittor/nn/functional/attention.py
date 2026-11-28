@@ -735,7 +735,21 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
         weights = jt.nn.dropout(weights, p=probability, is_train=True)
     if _jittor_dtype_name(weights.dtype) != _jittor_dtype_name(value.dtype):
         weights = weights.cast(value.dtype)
-    output = jt.nn.matmul(weights, value)
+    output = None
+    if (compute_dtype == "float32" and len(query.shape) == len(value.shape) == 4
+            and dispatch_context(query, value).backend == "cuda"
+            and query.numel() >= (1 << 18) and not query._storage_is_contiguous()):
+        _, heads, rows, width = query.shape
+        if tuple(query._storage_strides()) == (rows * heads * width, width, heads * width, 1):
+            from jittor.nn.functional.matrix import _cublas_batched_matmul
+
+            kernel = select_kernel("batched_matmul", weights, value, False, False)
+            if kernel is _cublas_batched_matmul:
+                # Keep the sequence dimension outside the heads in storage.
+                # A consumer can merge the heads after a metadata transpose.
+                output = kernel(weights, value, sequence_major_output=True)
+    if output is None:
+        output = jt.nn.matmul(weights, value)
     return output if _jittor_dtype_name(output.dtype) == query_dtype else output.cast(query_dtype)
 
 

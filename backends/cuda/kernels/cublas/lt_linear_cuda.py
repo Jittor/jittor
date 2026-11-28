@@ -377,11 +377,13 @@ def _source(rows, cin, cout, dtype, capture=False):
     ct, kt = _LT_TYPES[dtype]
     # A single generous workspace limit can fill the heuristic shortlist with
     # split-K variants and omit faster unsplit kernels. Check lower limits for
-    # large BF16 products and captured FP16 products where the search amortizes.
+    # large BF16/FP32 products and captured FP16 products where the search amortizes.
     tuned_half = (capture and dtype == "float16" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 30))
     tune_large = (dtype == "bfloat16" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
+    large_fp32 = (dtype == "float32" and min(rows, cin, cout) >= 128
+                  and rows * cin * cout >= (1 << 31))
     shortlist = 24 if (tune_large or tuned_half) else _CANDIDATES
     repeats = 12 if tuned_half else 3
     workspace = (32 << 20) if tuned_half else _WORKSPACE
@@ -392,7 +394,7 @@ def _source(rows, cin, cout, dtype, capture=False):
 """ if tune_large else ("""
         add_candidates(op, lc, 1 << 20, false);
         add_candidates(op, lc, 0, false);
-""" if tuned_half else "")
+""" if (tuned_half or large_fp32) else "")
     deep_dot_plans = """
         jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize);
 """ if tune_large and cin >= 2 * max(rows, cout) else ""
@@ -651,6 +653,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
                  transposed_weight=False, forward_bias=False):
     candidates = 32 if capture_tuning else _CANDIDATES
     unsplit_candidates = 8 if capture_tuning else 0
+    small_workspace_candidates = 8 if capture_tuning else 0
     workspace = (32 << 20) if capture_tuning else _WORKSPACE
     passes, repeats = (3, 10) if capture_tuning else (1, 3)
     ct, kt = _LT_TYPES[dtype]
@@ -659,6 +662,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     lda, ldb, ldc = a_rows, b_rows, m
     fold_bias = fold_bias and kind == "dw"
     forward_bias = forward_bias and kind == "fwd"
+    compare_blas = int(capture_tuning and not fold_bias and not forward_bias)
     if forward_bias:
         epilogue = "CUBLASLT_EPILOGUE_BIAS"
     elif fold_bias:
@@ -706,18 +710,31 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         JtLtWorkspace probe({workspace});
         void* ws = probe.ptr;
         size_t wsize = ws ? (size_t){workspace} : 0;
-        auto probe_once = [&](const cublasLtMatmulAlgo_t* algo) {{
+        auto probe_once = [&](const cublasLtMatmulHeuristicResult_t& candidate) {{
             return cublasLtMatmul(lt, op, &alpha, {a}, la, {b}, lb, &beta,
-                                  out0_p, lc, out0_p, lc, algo, ws, wsize, cudaStreamPerThread);
+                                  out0_p, lc, out0_p, lc, &candidate.algo, ws,
+                                  candidate.workspaceSize, cudaStreamPerThread);
         }};
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsize, sizeof(wsize));
-        cublasLtMatmulHeuristicResult_t cand[{candidates + unsplit_candidates}];
+        cublasLtMatmulHeuristicResult_t cand[{candidates + unsplit_candidates
+                                            + small_workspace_candidates}];
         int found = 0;
         cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
                                        {candidates}, cand, &found);
+        const size_t small_workspace = 1 << 20;
+        if ({small_workspace_candidates} && small_workspace < wsize) {{
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                &small_workspace, sizeof(small_workspace));
+            int additional = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
+                    {small_workspace_candidates}, cand + found, &additional) == CUBLAS_STATUS_SUCCESS)
+                found += additional;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                &wsize, sizeof(wsize));
+        }}
         if ({unsplit_candidates}) {{
             const uint32_t scheme = CUBLASLT_REDUCTION_SCHEME_NONE;
             int unsplit = 0;
@@ -730,16 +747,16 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         }}
         cudaEvent_t beg, end;
         cudaEventCreate(&beg); cudaEventCreate(&end);
-        // Repeat the candidate sweep after the device and libraries warm up.
-        // Keep the final sweep: cold clocks can otherwise pick a slower GEMM
-        // for every subsequent replay of a long training run.
-        for (int pass = 0; pass < {passes}; pass++) {{
+        // Sample the candidates after warming each on the compute stream.
+        // Keep the fastest observed trial so scheduling stalls in one sweep
+        // cannot discard a plan that has already run faster.
         float best = 1e30f;
+        for (int pass = 0; pass < {passes}; pass++) {{
         for (int c = 0; c < found; c++) {{
-            if (probe_once(&cand[c].algo) != CUBLAS_STATUS_SUCCESS) continue;
-            cudaDeviceSynchronize();
+            if (cand[c].state != CUBLAS_STATUS_SUCCESS || cand[c].workspaceSize > wsize
+                    || probe_once(cand[c]) != CUBLAS_STATUS_SUCCESS) continue;
             cudaEventRecord(beg, cudaStreamPerThread);
-            for (int r = 0; r < {repeats}; r++) probe_once(&cand[c].algo);
+            for (int r = 0; r < {repeats}; r++) probe_once(cand[c]);
             cudaEventRecord(end, cudaStreamPerThread);
             if (cudaEventSynchronize(end) != cudaSuccess) continue;
             float ms = 0.0f;
@@ -752,21 +769,44 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
             }}
         }}
         }}
+        if ({compare_blas}) {{
+            cublasHandle_t blas = jt_blas_handle();
+            CHECK(cublasSetStream(blas, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+            auto run_blas = [&]() {{
+                return cublasGemmEx(blas, {ta}, {tb}, {m}, {n}, {k}, &alpha,
+                    {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
+                    compute, CUBLAS_GEMM_DEFAULT);
+            }};
+            for (int pass = 0; pass < {passes}; pass++) {{
+                if (run_blas() != CUBLAS_STATUS_SUCCESS) break;
+                cudaEventRecord(beg, cudaStreamPerThread);
+                for (int r = 0; r < {repeats}; r++) run_blas();
+                cudaEventRecord(end, cudaStreamPerThread);
+                if (cudaEventSynchronize(end) != cudaSuccess) continue;
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, beg, end);
+                if (ms > 0.0f && ms < best) {{
+                    best = ms;
+                    choice.usable = false;
+                }}
+            }}
+        }}
         cudaEventDestroy(beg); cudaEventDestroy(end);
         cublasLtMatmulPreferenceDestroy(pref);
     }}
 
     if (choice.usable) {{
         JtLtWorkspace workspace(choice.workspace);
-        cublasLtMatmul(lt, op, &alpha, {a}, la, {b}, lb, &beta,
-                       out0_p, lc, out0_p, lc, &choice.algo,
-                       workspace.ptr, workspace.ptr ? choice.workspace : 0,
-                       cudaStreamPerThread);
+        CHECK(cublasLtMatmul(lt, op, &alpha, {a}, la, {b}, lb, &beta,
+                            out0_p, lc, out0_p, lc, &choice.algo,
+                            workspace.ptr, workspace.ptr ? choice.workspace : 0,
+                            cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
     }} else {{
         cublasHandle_t h = jt_blas_handle();
-        cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
-                     {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
-                     compute, CUBLAS_GEMM_DEFAULT);
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
+                          {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
+                          compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
         {column_sum}
         {fallback_bias}
     }}
@@ -869,12 +909,16 @@ class _LtLinearProduct(jt.Function):
             if self.has_bias and grad.nbytes <= _l2_bytes() * _FOLD_L2_FRACTION:
                 dw, db = lt_linear_wgrad_cuda(x, grad, transposed_weight=self.transposed_weight)
             else:
+                if self.has_bias:
+                    from jittor.backends.cuda.kernels.nn.gelu_training_cuda import _gelu_backward_bias_cuda
+
+                    folded = _gelu_backward_bias_cuda(grad)
+                    if folded is not None:
+                        grad, db = folded
+                    else:
+                        db = grad.sum(tuple(range(grad.ndim - 1)))
                 dw = lt_linear_gemm_cuda("dw", x, grad, rows, cin, cout,
                                          transposed_weight=self.transposed_weight)
-                if self.has_bias:
-                    # Over the leading dimensions as they are: a reshape in
-                    # between keeps the sum out of the kernel producing `grad`.
-                    db = grad.sum(tuple(range(grad.ndim - 1)))
             dx = lt_linear_gemm_cuda("dx", grad, self.weight, rows, cin, cout,
                                      transposed_weight=self.transposed_weight) \
                 if self.wants_dx else None

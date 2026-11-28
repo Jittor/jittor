@@ -544,6 +544,13 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
     for (auto* holder : {xh, wh, bh}) holder->observe_alias_history();
     if (!eligible()) return nullptr;
     PyTensorFrontendScope scope(x, nullptr, 0, false);
+    const int64 rows = xh->var->num / wh->var->shape[1];
+    if (rows >= 64 && rows <= 512 && wh->var->shape[0] >= 512 && wh->var->shape[1] >= 512) {
+        static auto make_biased = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>(
+            "cublas_matmul");
+        return to_py_object<VarHolder*>(new VarHolder(
+            make_biased(xh->var, wh->var, false, true, false, bh->var)));
+    }
     auto product = make_cublas_matmul(xh->var, wh->var, false, true, false);
     return to_py_object<VarHolder*>(new VarHolder(
         make_linear_bias_add(product, bh->var, ns_add)));

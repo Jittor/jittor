@@ -63,3 +63,24 @@ def test_exact_half_gelu_reads_pending_dense_gemm():
         with override_kernel(op, "cuda", None):
             expected = jt.nn.gelu(product)
         np.testing.assert_array_equal(result.float32().numpy(), expected.float32().numpy())
+
+
+@pytest.mark.cuda
+def test_exact_gelu_backward_can_accumulate_bias_in_the_same_pass():
+    require_accelerator("cuda")
+    from jittor.backends.cuda.kernels.nn.gelu_training_cuda import _gelu_backward_bias_cuda
+
+    rng = np.random.default_rng(19)
+    shape = (3, 43, 73)
+    with jt.flag_scope(use_cuda=1, auto_flush_ops=0, backend_fallback="error", cuda_kernel_math="strict"):
+        x = jt.array(rng.normal(size=shape).astype(np.float32)).start_grad()
+        cotangent = jt.array(rng.normal(size=shape).astype(np.float32)).stop_grad()
+        (original,) = jt.grad((jt.nn.gelu(x) * cotangent).sum(), [x])
+        fused = _gelu_backward_bias_cuda(original)
+        assert fused is not None
+        dx, db = fused
+        jt.sync([original, dx, db], True, False)
+        assert dx.location() == db.location() == "device"
+        expected = original.numpy()
+        np.testing.assert_array_equal(dx.numpy(), expected)
+        np.testing.assert_allclose(db.numpy(), expected.sum(axis=(0, 1)), rtol=2e-5, atol=2e-5)

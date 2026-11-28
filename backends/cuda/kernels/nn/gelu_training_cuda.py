@@ -69,12 +69,15 @@ __device__ __forceinline__ float jt_gelu_fwd(float v) {
 }
 """ + _GELU_FWD.replace("GELU_VECTOR_THREADS", "256")
 
-_GELU_EXACT_BWD = r"""
+_GELU_EXACT_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_gelu_exact_bwd(float dy, float v) {
     float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865476f));
     float pdf = 0.3989422804014327f * expf(-0.5f * v * v);
     return dy * (cdf + v * pdf);
 }
+"""
+
+_GELU_EXACT_BWD = _GELU_EXACT_DERIVATIVE + r"""
 __global__ static void gelu_backward_vec16(
         const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
         out0_type* __restrict__ grad_x, long long n) {
@@ -128,6 +131,46 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 
     gelu_backward<<<(unsigned)blocks, 256>>>(in0_p, in1_p, out0_p, n);
 }
 """
+
+_GELU_BIAS_BACKWARD = _GELU_EXACT_DERIVATIVE + r"""
+__global__ static void gelu_backward_with_bias(const float* dy, const float* x,
+        float* dx, float* partial, int64_t rows, int64_t columns) {
+    constexpr int tile_rows = 32;
+    const int64_t column = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (column >= columns) return;
+    const int64_t begin = (int64_t)blockIdx.y * tile_rows;
+    const int64_t end = min(begin + tile_rows, rows);
+    float sum = 0.0f;
+    for (int64_t row = begin; row < end; ++row) {
+        const int64_t index = row * columns + column;
+        const float grad = jt_gelu_exact_bwd(dy[index], x[index]);
+        dx[index] = grad;
+        sum += grad;
+    }
+    partial[(int64_t)blockIdx.y * columns + column] = sum;
+}
+const int64_t columns = out1->shape[1];
+gelu_backward_with_bias<<<dim3((columns + 255) / 256, out1->shape[0]), 256>>>(
+    in0_p, in1_p, out0_p, out1_p, out0->num / columns, columns);
+"""
+
+
+def _gelu_backward_bias_cuda(grad):
+    """Collect column sums while evaluating a pending FP32 exact GELU VJP."""
+    import jittor as jt
+
+    if (dtype_name(grad.dtype) != "float32"
+            or not jt.core._pending_cuda_code_is(grad, _GELU_EXACT_BWD, "")):
+        return None
+    columns = grad.shape[-1]
+    if not columns:
+        return None
+    tiles = (grad.numel() // columns + 31) // 32
+    if not 0 < tiles <= 65535:
+        return None
+    dx, partial = jt.code([grad.shape, (tiles, columns)], ["float32", "float32"],
+                          grad._inputs(), cuda_src=_GELU_BIAS_BACKWARD)
+    return dx, partial.sum(0)
 
 _GELU_TANH_FWD = r"""
 __device__ __forceinline__ float jt_gelu_fwd(float v) {

@@ -757,9 +757,9 @@ def test_cutt_transpose_scalar_rank_is_a_catchable_user_error():
 
 def test_cublas_matmul_dtype_user_boundary_migration_is_explicit_and_bounded():
     source = (ROOT / "backends/cuda/kernels/cublas/cublas_matmul_op.cc").read_text()
-    # Keep the new b-rank cohort independent from the existing dtype/rank/inner
-    # ledger represented by this historical count.
+    # The b-rank and fused bias checks have their own contracts below.
     actual = source.count("USER_CHECK(")
+    actual -= source.count("USER_CHECK(!bias ||")
     actual += source.count("USER_CHECKop(a->shape.size(),>=,2)")
     actual += source.count("USER_CHECKop(m,==,m_)")
     assert actual == MIGRATED_CUBLAS_MATMUL_DTYPE_USER_BOUNDARIES[
@@ -770,6 +770,15 @@ def test_cublas_matmul_dtype_user_boundary_migration_is_explicit_and_bounded():
     accumulator_negative = (
         ROOT / "tests/backends/cuda/test_cublas_matmul_amp_dtype.py").read_text()
     assert "test_fp32_accumulator_option_rejects_other_compute_dtypes" in accumulator_negative
+
+
+def test_cublas_matmul_bias_has_explicit_dtype_and_shape_boundaries():
+    source = (ROOT / "backends/cuda/kernels/cublas/cublas_matmul_op.cc").read_text()
+    assert source.count("USER_CHECK(!bias ||") == 2
+    assert '<< "cuBLAS fused bias requires a float32 linear product"' in source
+    assert '<< "cuBLAS bias must match the product\'s output columns"' in source
+    negative = (ROOT / "tests/backends/cuda/test_cublas_matmul_grad.py").read_text()
+    assert "test_short_batch_dense_linear_rejects_invalid_bias" in negative
 
 
 def test_cublas_matmul_b_rank_is_a_catchable_user_error():
