@@ -290,7 +290,7 @@ def _supports_blas(a, b, trans_a=False, trans_b=False):
 
 
 def _blas_matmul(a, b, trans_a=False, trans_b=False):
-    return get_library_ops("blas").blas_matmul(a, b, trans_a, trans_b)
+    return get_library_ops("blas").blas_matmul(a, b, bool(trans_a), bool(trans_b))
 
 
 @native_rule("same_blas:blas_batched_matmul")
