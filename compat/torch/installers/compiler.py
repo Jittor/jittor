@@ -164,7 +164,17 @@ class OptimizedModule(jt.nn.Module):
         if jt.flags.no_grad:
             if self._orig_mod.training:
                 return self.__dict__["_training_replay"](*args, **kwargs)
-            return self.__dict__["_replay"](*args, **kwargs)
+            replay = self.__dict__["_replay"]
+            out = replay(*args, **kwargs)
+            if (replay.refused is not None
+                    and "in-place storage update" in replay.refused
+                    and not self.__dict__.get("_promoted_eval_step")):
+                from jittor._runtime.step_capture import StepCapture
+                self.__dict__["_promoted_eval_step"] = True
+                self.__dict__["_replay"] = StepCapture(
+                    self._orig_mod, exact_random=True,
+                    _guard_external_backward=True)
+            return out
         return self._orig_mod(*args, **kwargs)
 
     def forward(self, *args, **kwargs):

@@ -491,7 +491,6 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
                 dtype is get_install_context(jt).target_namespace.int64):
             out = orig(*args, dtype="int64")
             out._jittor_torch_ext_mutable = True
-            out.requires_grad_(False)
             return out
     if (orig is _FRESH_CONSTANT_LIKE.get(name)
             and len(args) == (2 if name == "full_like" else 1)

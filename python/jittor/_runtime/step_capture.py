@@ -540,13 +540,14 @@ def _adopt(holder, old):
 
     The captured graph reads `old`; the caller rebound `holder` -- a cache
     reset between two `generate()` calls, a `load_state_dict`, an EMA update
-    done outside the step. When the new value has the same shape and dtype,
-    it is copied into `old` and the holder pointed back there, and the
-    capture, device recording included, stays valid. Anything else is a
+    done outside the step. When the new value has the same shape, dtype and
+    gradient policy, it is copied into `old` and the holder pointed back there,
+    and the capture, device recording included, stays valid. Anything else is a
     different step, and the caller re-captures.
     """
     if (tuple(holder.shape) != tuple(old.shape)
-            or str(_native_dtype(holder)) != str(_native_dtype(old))):
+            or str(_native_dtype(holder)) != str(_native_dtype(old))
+            or bool(holder.requires_grad) != bool(old.requires_grad)):
         return False
     with jt.no_grad():
         old._copy_into(holder)
@@ -632,6 +633,7 @@ class StepCapture:
         self._refused = None
         self._seen = None
         self._recaptures = 0
+        self._replays_since_capture = 0
         self._cuda_graph = 0
         self._pool = None
         self._graph_out = None
@@ -777,6 +779,12 @@ class StepCapture:
                             for holder in published.values()]
         roots = _unique([source for _, source in gradient_sources]
                         + outputs + [new for _, _, new in records])
+        # Pass-through outputs (e.g. a model dataclass echoing an already-
+        # materialized input tensor like `output.input_ids`) are finished
+        # leaves rather than pending graph roots; keeping them in `cap.roots`
+        # would make `_first_finished(cap.roots)` invalidate the capture on
+        # the very next call.
+        roots = [r for r in roots if not r.is_finished]
         # Everything that can refuse is decided before the graph runs: a
         # refused step then runs exactly once, as written. Deciding after --
         # running it kept, then putting the state back and running it again --
@@ -909,9 +917,10 @@ class StepCapture:
             return "the captured graph was finished, most likely by a read"
         if self._call_signature(args, kwargs) != cap.signature:
             return "the inputs changed shape or dtype, or the gradient mode changed"
-        if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
-            return "a captured leaf was rebound or changed its gradient policy"
-        # One native pass over the holders; `_adopt` only for those rebound.
+        # Adopt rebound state holders (e.g. a StaticCache reset/prefill between
+        # generate() calls) BEFORE checking leaf var_ptrs: _adopt restores each
+        # state holder back to its captured `old` Var when shape, dtype and
+        # gradient policy still match.
         holders, olds = cap.state_lists
         start = 0
         while True:
@@ -922,6 +931,8 @@ class StepCapture:
             if not _adopt(holders[index], olds[index]):
                 return "state the step updates was replaced from outside it"
             start = index + 1
+        if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
+            return "a captured leaf was rebound or changed its gradient policy"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
@@ -1155,7 +1166,13 @@ class StepCapture:
             self.last_invalidated = reason
             self.invalidate()
             cap = None
-            self._recaptures += 1
+            # A capture that amortized across many replays (e.g. a full static
+            # KV-cache generate() session) is a session boundary, not thrashing.
+            if self._replays_since_capture >= 4:
+                self._recaptures = 0
+            else:
+                self._recaptures += 1
+            self._replays_since_capture = 0
             if self._recaptures >= _GIVE_UP_AFTER:
                 self._refused = "the step kept changing, so it was re-captured too often"
                 return self._eager(args, kwargs)
@@ -1173,6 +1190,8 @@ class StepCapture:
                 self.stats["eager"] += 1
                 return result
             self._capture = cap
+            self._replays_since_capture = 0
+            self._record_at = self.stats["replayed"] + 2
             return result
         if (not self._cuda_graph and self._graph_refused is None
                 and self.stats["replayed"] >= self._record_at):
@@ -1191,6 +1210,7 @@ class StepCapture:
             # unmarked pending readers, executing the stale update once more.
             return self._eager(args, kwargs)
         self.stats["replayed"] += 1
+        self._replays_since_capture += 1
         return out
 
     def _record_before_replay(self, cap, args, kwargs):

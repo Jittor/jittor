@@ -97,8 +97,8 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         return False
     if dispatch_context().backend not in ("cuda", "cpu"):
         return False
-    from jittor._runtime.step_capture import tracing
-    if tracing():
+    from jittor._runtime import graph_replay, step_capture
+    if step_capture.tracing() or bool(graph_replay._TRACING[0]):
         return False
     return _exactly_causal(attn_mask, int(query.shape[-2]), int(key.shape[-2]),
                            int(query.shape[0]))
@@ -370,6 +370,15 @@ def _scaled_dot_product_attention(
     """
     if type(allow_reduced_precision) is not bool:
         raise TypeError("allow_reduced_precision must be bool")
+    if use_fused and len(query.shape) == 4 and int(query.shape[2]) == 1:
+        decoded = try_dispatch(
+            "nn.sdpa_decode",
+            query, key, value,
+            attn_mask=attn_mask, dropout_p=dropout_p,
+            is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+        )
+        if decoded is not None:
+            return decoded
     if causal_mask_rewrite(query, key, attn_mask, is_causal):
         # The mask says exactly what `is_causal` says, and a fused kernel runs
         # the latter as one engine call where the former becomes a bias.

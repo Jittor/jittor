@@ -436,6 +436,15 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                      is_causal, scale, enable_gqa, precision_options)
     if selected is not None:
         return selected
+    if len(query.shape) == 4 and int(query.shape[2]) == 1:
+        decoded = _dispatch_module.try_dispatch(
+            "nn.sdpa_decode",
+            query, key, value,
+            attn_mask=attn_mask, dropout_p=dropout_p,
+            is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+        )
+        if decoded is not None:
+            return decoded
     route_key = _route_key(query, key, value, attn_mask, dropout_p, is_causal,
                            scale, enable_gqa)
     if route_key is not None:

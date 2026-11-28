@@ -34,6 +34,7 @@ from jittor.backends.cuda.kernels.nn import (
 from jittor.backends.cuda.kernels.nn import (
     cudnn_attention_cuda as cudnn_attention_cuda,
     fused_attention_f32_cuda as fused_attention_f32_cuda,
+    sdpa_decode_cuda as sdpa_decode_cuda,
 )
 
 # Compatibility attribute for ``from jittor.other import code_softmax``. The

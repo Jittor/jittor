@@ -719,6 +719,8 @@ auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
 auto make_cat_cast = op_constructor<VarPtr, Var*, NanoString>("unary");
+auto make_fast_cat2 = op_constructor<VarPtr, Var*, Var*, int>("fast_cat2");
+auto make_fast_cat_n = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
 
 struct ConcatAmpScope {
     int saved = amp_reg;
@@ -834,6 +836,16 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // `jittor.concat` switches devices for the allocation.
     int device = first->device_id;
     if (device >= 0 && device != current_device()) return not_implemented();
+    // Preserve ambient-placement conflict guard previously checked in Python.
+    if (first->placement.explicit_backend) {
+        auto ambient = current_tensor_placement();
+        if (ambient.explicit_backend) {
+            int first_dev = first->device_id >= 0 ? first->device_id : 0;
+            if (ambient.device.backend != first->placement.device.backend
+                    || ambient.device.index != first_dev)
+                return not_implemented();
+        }
+    }
     const bool registered = kernel_op_registered("tensor.concat");
     if ((registered || concat_selector_state) && !concat_selector_unchanged())
         return not_implemented();
@@ -877,6 +889,30 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         PyObjHolder dtype_name(PyUnicode_FromString(dtype.to_cstring()));
         PyObjHolder fallback_args(PyTuple_Pack(3, normalized.obj, axis.obj, dtype_name.obj));
         return PyObject_CallObject(continuation.obj, fallback_args.obj);
+    }
+    // Single-kernel precompiled 2..8-tensor CUDA concatenation for no_grad
+    // inference (works inside eager execution, GraphReplay, and StepCapture
+    // because FastCat2Op/FastCatNOp are purely functional with no setitem).
+    if (no_grad && runtime_use_cuda()
+            && accelerator_backend_id() == BackendId::Cuda
+            && (dtype.dsize() == 1 || dtype.dsize() == 2
+                || dtype.dsize() == 4 || dtype.dsize() == 8)) {
+        if (n == 2
+                && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)
+                && query_dispatch_context(vars).backend == "cuda") {
+            VarPtr out = make_fast_cat2(vars[0], vars[1], (int)dim);
+            return to_py_object<VarHolder*>(new VarHolder(move(out)));
+        }
+        if (n >= 3 && n <= 8 && query_dispatch_context(vars).backend == "cuda") {
+            bool all_contig = true;
+            for (auto* v : vars) {
+                if (!v->is_contiguous()) { all_contig = false; break; }
+            }
+            if (all_contig) {
+                VarPtr out = make_fast_cat_n(move(vars), (int)dim);
+                return to_py_object<VarHolder*>(new VarHolder(move(out)));
+            }
+        }
     }
     PyObject* capture = PyObject_CallObject(tracing_fn, nullptr);
     if (!capture) return nullptr;

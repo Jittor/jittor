@@ -961,6 +961,12 @@ def _align_advanced_index(data, index):
 
 
 def _torch_getitem(self, slices):
+    # Try the C++ basic-index fast path FIRST: it handles int/slice/None/Ellipsis
+    # and tuples of them (e.g. RoPE's `x[..., :64]`) directly in C++ and returns
+    # NotImplemented immediately for bool/list/ndarray/Var advanced indices.
+    fast = _owner.jt.core._fast_getitem(self, slices)
+    if fast is not NotImplemented:
+        return fast
     slices = _normalize_index_sequence(slices)
     # Convert advanced masks before the native fast path or dispatcher.
     def normalize(index):
