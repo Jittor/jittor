@@ -1,14 +1,13 @@
 """Replay inference calls with explicit tensor state inside a broken step."""
 
-from contextlib import contextmanager
 from time import perf_counter
 import weakref
 
 import jittor as jt
 
 from .graph_replay import (
-    _Unreplayable, _capture_barriers, _element_size, _module_regions,
-    _module_vars, _no_auto, _output_template, _plain_output_state, _rebuild,
+    _Unreplayable, _capture_barriers, _element_size, _module_vars,
+    _no_auto, _output_template, _plain_output_state, _rebuild,
 )
 from .step_capture import StepCapture, _GraphPool
 
@@ -234,13 +233,10 @@ class ModuleRegions:
         self.device = device
         self.budget = min(_MAX_RETAINED, free // 2, total // 3)
 
-    @contextmanager
     def scope(self):
-        token = _module_regions.set(self)
-        try:
-            yield
-        finally:
-            _module_regions.reset(token)
+        from jittor.compat.torch.nn_frontend import module_replay_scope
+
+        return module_replay_scope(self)
 
     def call(self, module, args, kwargs, eager):
         if module._has_hooks():

@@ -178,6 +178,8 @@ class _Case:
                  "no usable CUDA in this build")
 class TestCompileReplayCuda(_Case, unittest.TestCase):
     def test_readback_replays_nested_calls_with_replaced_tensor_state(self):
+        from jittor.compat.torch import nn_frontend
+
         class State:
             def __init__(self, data):
                 self.data = data
@@ -197,6 +199,7 @@ class TestCompileReplayCuda(_Case, unittest.TestCase):
             return first_state, second_state, first, second
 
         compiled = torch.compile(step, mode="reduce-overhead")
+        native_call = nn_frontend._NATIVE_CALL
         held = []
         scope = patch("jittor._runtime.module_replay._MIN_HOST_TIME", 0.0)
         with scope, torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback="error"):
@@ -226,6 +229,7 @@ class TestCompileReplayCuda(_Case, unittest.TestCase):
                 handle.remove()
             self.assertEqual(calls, [1, 1])
 
+        self.assertIs(nn_frontend._NATIVE_CALL, native_call)
         for initial, first, second, final, i, value in held:
             np.testing.assert_array_equal(initial.cpu().numpy(), [i])
             np.testing.assert_array_equal(first.cpu().numpy(), [i + 1, value + 1])
