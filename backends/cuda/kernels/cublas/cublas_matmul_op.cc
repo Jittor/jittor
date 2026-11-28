@@ -28,6 +28,14 @@ using namespace std;
 
 namespace jittor {
 
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX) && CUDART_VERSION >= 11000
+static bool tune_bfloat16_product(int64 rows, int64 inner, int64 columns) {
+    if (inner < 512 || columns < 512 || inner % 8 || columns % 8) return false;
+    return (rows >= 128 && rows <= 1024 && columns >= 1536)
+        || (rows == 1 && inner * columns >= (32ll << 20));
+}
+#endif
+
 #ifndef JIT
 
 static auto make_cublas_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("cublas_matmul");
@@ -234,12 +242,18 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
         if (dtype == ns_float16 || dtype == ns_bfloat16) {
             const auto inner = a->shape[a->shape.size() - 1];
             const auto columns = b->shape[0];
+            bool tune = false;
+#if CUDART_VERSION >= 11000
+            // The warmup selects a cuBLASLt algorithm before capture.
+            tune = dtype == ns_bfloat16 && !trans_a && trans_b && c->is_stop_grad()
+                && inner > 0 && tune_bfloat16_product(a->num / inner, inner, columns);
+#endif
             // A dense single row does not need the cuBLAS handle or its
             // GEMM parameter setup. Use the vectorized FP32 accumulator.
-            if (trans_a || !trans_b || a->num != inner || !c->is_stop_grad()
+            if (!tune && (trans_a || !trans_b || a->num != inner || !c->is_stop_grad()
                     || inner < 64 || inner > 8192 || inner % 8
                     || columns < 256 || columns > 32768
-                    || columns * inner > (16 << 20))
+                    || columns * inner > (16 << 20)))
                 return;
         }
         if (dtype == ns_float32) {
@@ -294,13 +308,14 @@ struct ShortGemmPlan {
     }
 };
 
-bool short_fp32_gemm(cublasHandle_t blas, int m, int n, int k,
-        const float* a, const float* b, float* c, const float* bias) {
-    static std::map<std::tuple<int, int, int, int, bool>, ShortGemmPlan> plans;
+bool short_gemm(cublasHandle_t blas, int m, int n, int k,
+        const void* a, const void* b, void* c, cudaDataType_t dtype,
+        bool transpose_a, const float* bias) {
+    static std::map<std::tuple<int, int, int, int, int, bool, bool>, ShortGemmPlan> plans;
     static cublasLtHandle_t lt = nullptr;
     constexpr size_t workspace = 8 << 20;
     const float alpha = 1.f, beta = 0.f;
-    const auto key = std::make_tuple(current_device(), m, n, k, bias != nullptr);
+    const auto key = std::make_tuple(current_device(), m, n, k, dtype, transpose_a, bias != nullptr);
     auto found = plans.find(key);
     if (found == plans.end()) {
         cudaStreamCaptureStatus capture;
@@ -309,16 +324,16 @@ bool short_fp32_gemm(cublasHandle_t blas, int m, int n, int k,
         auto& plan = plans[key];
         if ((!lt && cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS)
                 || cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS
-                || cublasLtMatrixLayoutCreate(&plan.a, CUDA_R_32F,
-                    bias ? k : m, bias ? m : k, bias ? k : m) != CUBLAS_STATUS_SUCCESS
-                || cublasLtMatrixLayoutCreate(&plan.b, CUDA_R_32F, k, n, k) != CUBLAS_STATUS_SUCCESS
-                || cublasLtMatrixLayoutCreate(&plan.c, CUDA_R_32F, m, n, m) != CUBLAS_STATUS_SUCCESS)
+                || cublasLtMatrixLayoutCreate(&plan.a, dtype,
+                    transpose_a ? k : m, transpose_a ? m : k, transpose_a ? k : m) != CUBLAS_STATUS_SUCCESS
+                || cublasLtMatrixLayoutCreate(&plan.b, dtype, k, n, k) != CUBLAS_STATUS_SUCCESS
+                || cublasLtMatrixLayoutCreate(&plan.c, dtype, m, n, m) != CUBLAS_STATUS_SUCCESS)
             return false;
+        const cublasOperation_t trans = transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+        checkCudaErrors(cublasLtMatmulDescSetAttribute(plan.operation,
+            CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
         if (bias) {
-            const cublasOperation_t trans = CUBLAS_OP_T;
             const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-            checkCudaErrors(cublasLtMatmulDescSetAttribute(plan.operation,
-                CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)));
             checkCudaErrors(cublasLtMatmulDescSetAttribute(plan.operation,
                 CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
             checkCudaErrors(cublasLtMatmulDescSetAttribute(plan.operation,
@@ -336,6 +351,12 @@ bool short_fp32_gemm(cublasHandle_t blas, int m, int n, int k,
                                                                  &alignment, sizeof(alignment)));
         checkCudaErrors(cublasLtMatmulPreferenceSetAttribute(preference,
             CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &scratch.size, sizeof(scratch.size)));
+        if (dtype == CUDA_R_16BF) {
+            // Keep split-K partials in the FP32 accumulation type.
+            const uint32_t schemes = CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+            checkCudaErrors(cublasLtMatmulPreferenceSetAttribute(preference,
+                CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &schemes, sizeof(schemes)));
+        }
         cublasLtMatmulHeuristicResult_t candidates[8];
         int count = 0;
         auto status = cublasLtMatmulAlgoGetHeuristic(lt, plan.operation, plan.a, plan.b,
@@ -358,12 +379,11 @@ bool short_fp32_gemm(cublasHandle_t blas, int m, int n, int k,
             return elapsed;
         };
         float best = measure([&] {
-            auto result = cublasGemmEx(blas, bias ? CUBLAS_OP_T : CUBLAS_OP_N,
-                CUBLAS_OP_N, m, n, k, &alpha,
-                a, CUDA_R_32F, bias ? k : m, b, CUDA_R_32F, k, &beta, c, CUDA_R_32F, m,
+            auto result = cublasGemmEx(blas, trans, CUBLAS_OP_N, m, n, k, &alpha,
+                a, dtype, transpose_a ? k : m, b, dtype, k, &beta, c, dtype, m,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (result == CUBLAS_STATUS_SUCCESS && bias)
-                launch_gemm_bias(c, bias, (int64)m * n, m);
+                launch_gemm_bias(static_cast<float*>(c), bias, (int64)m * n, m);
             return result;
         });
         for (int i = 0; i < count; ++i) {
@@ -375,7 +395,7 @@ bool short_fp32_gemm(cublasHandle_t blas, int m, int n, int k,
                     c, plan.c, c, plan.c, &candidate.algo, scratch.ptr,
                     candidate.workspaceSize, cudaStreamPerThread);
             });
-            if (elapsed < best) {
+            if (elapsed < best * (dtype == CUDA_R_16BF ? 0.985f : 1.0f)) {
                 best = elapsed;
                 plan.algorithm = candidate.algo;
                 plan.bytes = candidate.workspaceSize;
@@ -490,9 +510,19 @@ void CublasMatmulOp::jit_run() {
             && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)
                  | reinterpret_cast<uintptr_t>(c->mem_ptr)
                  | (bias ? reinterpret_cast<uintptr_t>(bias->mem_ptr) : 0)) & 15) == 0
-            && short_fp32_gemm(handle_, k, n, m, b->ptr<float>(), a->ptr<float>(), c->ptr<float>(),
-                               bias ? bias->ptr<float>() : nullptr))
+            && short_gemm(handle_, k, n, m, b->ptr<float>(), a->ptr<float>(), c->ptr<float>(),
+                          CUDA_R_32F, '@Trans_b' == 'T', bias ? bias->ptr<float>() : nullptr))
         return;
+#if !defined(IS_COREX)
+    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && !bias && c->is_stop_grad()
+            && a->dtype() == ns_bfloat16 && b->dtype() == ns_bfloat16 && c->dtype() == ns_bfloat16
+            && tune_bfloat16_product(n, m, k)
+            && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)
+                 | reinterpret_cast<uintptr_t>(c->mem_ptr)) & 15) == 0
+            && short_gemm(handle_, k, n, m, b->ptr<void>(), a->ptr<void>(), c->ptr<void>(),
+                          CUDA_R_16BF, true, nullptr))
+        return;
+#endif
 #endif
     checkCudaErrors(cublasGemmEx(handle_, 
     CUBLAS_OP_@Trans_b, CUBLAS_OP_@Trans_a, 
