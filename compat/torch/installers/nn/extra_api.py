@@ -118,7 +118,8 @@ class _DistributedDataParallel(_DataParallel):
         self.broadcast_buffers = bool(kwargs.get(
             "broadcast_buffers", args[3] if len(args) > 3 else True))
         bucket_mb = kwargs.get('bucket_cap_mb', args[5] if len(args) > 5 else None)
-        first_bucket_bytes = 1 << 20 if bucket_mb is None else None
+        # Submit early-ready gradients while the remaining buckets grow.
+        first_bucket_bytes = 256 << 10 if bucket_mb is None else None
         # Native eager NCCL groups consume the original gradient buffers.
         # A larger group amortizes launches without growing a packing buffer.
         eager_bucket_mb = 64 if bucket_mb is None else float(bucket_mb)
