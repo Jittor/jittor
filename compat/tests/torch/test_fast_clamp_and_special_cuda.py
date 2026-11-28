@@ -1,10 +1,13 @@
 """Regression tests for GPU grid-stride lgamma/digamma, FP32 pow, fast_clamp, and selu."""
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+
+import jittor as jt
 
 
 _DEVICES = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
@@ -57,3 +60,52 @@ def test_fast_clamp_and_activations_on_torch_tensor(device):
     a_out = torch.atan2(x_fin, y_fin)
     assert a_out.device.type == device
     np.testing.assert_allclose(a_out.cpu().numpy(), np.arctan2(x_fin.cpu().numpy(), y_fin.cpu().numpy()), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not jt.has_cuda, reason="requires CUDA")
+def test_eager_activation_waits_for_another_compute_stream():
+    # The producer returns while its device stream still holds the write.
+    # Warm both kernels and their allocations before testing that handoff.
+    source = r"""
+    __global__ static void delayed_fill(float* out, float value) {
+        const auto start = clock64();
+        while (clock64() - start < 240000000ULL) {}
+        out[0] = value;
+    }
+    delayed_fill<<<1, 1>>>(out0_p, data["value"]);
+    """
+
+    def value(fill):
+        return jt.code([1], "float32", [], cuda_src=source, data={"value": fill}).stop_grad()
+
+    with jt.no_grad(), jt.flag_scope(use_cuda=1, backend_fallback="error",
+                                      auto_flush_ops=0, async_flush_ops=0):
+        warm = value(-6.75)
+        warm.sync(device_sync=True)
+        jt.core._cuda_eager_unary(warm, 16).sync(device_sync=True)
+        del warm
+        x = value(19.125)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(x.sync, False).result(timeout=30)
+            assert x.is_finished
+            out = jt.core._cuda_eager_unary(x, 16)
+            assert out is not None
+            assert out.location() == "device"
+            np.testing.assert_array_equal(out.numpy(), [19.125])
+
+
+@pytest.mark.skipif(not jt.has_cuda, reason="requires CUDA")
+def test_eager_activation_defers_to_the_graph_during_step_capture():
+    with torch.no_grad(), jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        x = torch.tensor([-2.0, 3.0], device="cuda")
+        x.sync(device_sync=True)
+        jt.core._state_capture_begin()
+        try:
+            assert jt.core._cuda_eager_unary(x, 16) is None
+            out = F.relu(x)
+        finally:
+            jt.core._state_capture_end()
+        assert not out.is_finished
+        out.sync()
+        assert out.device.type == "cuda"
+        np.testing.assert_array_equal(out.cpu().numpy(), [0.0, 3.0])
