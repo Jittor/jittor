@@ -60,3 +60,27 @@ def test_layer_norm_preserves_the_residual(clipped, device, dtype):
             np.testing.assert_allclose(normalized.float().cpu().numpy(), expected,
                                        atol=0.015 if dtype == torch.bfloat16 else 0.002,
                                        rtol=0.005)
+
+
+def test_residual_layer_norm_vectorizes_dense_affine_parameters():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    rows, hidden = 1088, 1152
+    rng = np.random.default_rng(619)
+    x, y = (torch.tensor(rng.normal(size=(rows, hidden)), device="cuda", dtype=torch.float16)
+            for _ in range(2))
+    norm = torch.nn.LayerNorm(hidden).to(device="cuda", dtype=torch.float16).eval()
+    with torch.no_grad(), forbid_backend_fallbacks():
+        norm.weight.copy_(torch.tensor(rng.uniform(0.5, 1.5, hidden), device="cuda"))
+        # A dense bias view can have a different alignment from the weight.
+        bias = torch.tensor(rng.uniform(-0.2, 0.2, hidden + 1),
+                            device="cuda", dtype=torch.float16)
+        norm.bias = torch.nn.Parameter(bias[1:])
+        assert norm.bias._storage_offset() == 1
+        residual = x + y
+        expected = norm(residual).float().cpu().numpy()
+        with jt.flag_scope(keep_graph=2, auto_graph_replay=0):
+            value = x + y
+            actual = norm(value)
+            assert value._producer_op() == "code"
+            np.testing.assert_allclose(actual.float().cpu().numpy(), expected, atol=0.002, rtol=0.005)

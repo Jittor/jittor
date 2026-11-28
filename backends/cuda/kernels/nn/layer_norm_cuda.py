@@ -1302,7 +1302,7 @@ def _weight_only_source(hidden, warp, offset_value=0.0):
 @functools.lru_cache(maxsize=128)
 def _residual_layer_norm_source(hidden, clipped, narrow):
     pack = 8 if narrow else 4
-    vectors, threads, warps = _ln_vec_threads(hidden, pack)
+    vectors, threads, _ = _ln_vec_threads(hidden, pack)
     clipping = (
         "const float lower = float(in4_p[0]), upper = float(in5_p[0]);"
         if clipped else ""
@@ -1317,34 +1317,45 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
     vector_sum = "" if narrow else "sum += cached[i][0] + cached[i][1] + cached[i][2] + cached[i][3];"
     header = f"""
     namespace jittor {{
-    template<class Acc>
+    template<class T>
+    __device__ __forceinline__ uint4 residual_ln_load(
+            const T* data, int64_t vector, bool aligned) {{
+        if (aligned) return reinterpret_cast<const uint4*>(data)[vector];
+        uint4 packed;
+        auto* values = reinterpret_cast<T*>(&packed);
+        #pragma unroll
+        for (int k = 0; k < {pack}; ++k)
+            values[k] = data[vector * {pack} + k];
+        return packed;
+    }}
+
+    template<int warps, class Acc>
     __device__ __forceinline__ Acc residual_ln_sum(Acc value, Acc* scratch) {{
         for (int stride = 16; stride > 0; stride >>= 1)
             value += __shfl_down_sync(0xffffffff, value, stride);
         const int lane = threadIdx.x & 31;
-        if ({warps} == 1)
+        if (warps == 1)
             return __shfl_sync(0xffffffff, value, 0);
         if (lane == 0) scratch[threadIdx.x >> 5] = value;
         __syncthreads();
-        value = lane < {warps} ? scratch[lane] : Acc(0);
+        value = lane < warps ? scratch[lane] : Acc(0);
         for (int stride = 16; stride > 0; stride >>= 1)
             value += __shfl_down_sync(0xffffffff, value, stride);
         return __shfl_sync(0xffffffff, value, 0);
     }}
 
-    __global__ __launch_bounds__({threads}) static void residual_layer_norm(
+    template<int threads>
+    __global__ __launch_bounds__(threads) static void residual_layer_norm(
             const in0_type* left, const in1_type* right, const in2_type* weight,
             const in3_type* bias, out0_type* output, out1_type* residual,
             double eps{bound_parameters}) {{
-        constexpr int vecs = {vectors}, pack = {pack}, threads = {threads};
+        constexpr int vecs = {vectors}, pack = {pack}, warps = threads / 32;
         constexpr int per_thread = (vecs + threads - 1) / threads;
         const int64_t first = int64_t(blockIdx.x) * {hidden};
-        const uint4* left_vec = reinterpret_cast<const uint4*>(left + first);
-        const uint4* right_vec = reinterpret_cast<const uint4*>(right + first);
         uint4* residual_vec = reinterpret_cast<uint4*>(residual + first);
         uint4* output_vec = reinterpret_cast<uint4*>(output + first);
-        __shared__ float sums[{warps}], variances[{warps}];
-        __shared__ double wide_sums[{warps}], wide_variances[{warps}];
+        __shared__ float sums[warps], variances[warps];
+        __shared__ double wide_sums[warps], wide_variances[warps];
         float cached[per_thread][pack];
         float sum = 0.0f;
         {clipping}
@@ -1352,19 +1363,10 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
         for (int i = 0; i < per_thread; ++i) {{
             const int v = threadIdx.x + i * threads;
             if (v >= vecs) break;
-            uint4 a, b;
-            if (((reinterpret_cast<uintptr_t>(left) | reinterpret_cast<uintptr_t>(right)) & 15) == 0) {{
-                a = left_vec[v];
-                b = right_vec[v];
-            }} else {{
-                auto* av = reinterpret_cast<in0_type*>(&a);
-                auto* bv = reinterpret_cast<in1_type*>(&b);
-                #pragma unroll
-                for (int k = 0; k < pack; ++k) {{
-                    av[k] = left[first + v * pack + k];
-                    bv[k] = right[first + v * pack + k];
-                }}
-            }}
+            const uint4 a = residual_ln_load(left + first, v,
+                (reinterpret_cast<uintptr_t>(left) & 15) == 0);
+            const uint4 b = residual_ln_load(right + first, v,
+                (reinterpret_cast<uintptr_t>(right) & 15) == 0);
             const auto* av = reinterpret_cast<const in0_type*>(&a);
             const auto* bv = reinterpret_cast<const in1_type*>(&b);
             uint4 result;
@@ -1380,7 +1382,7 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
             {vector_sum}
             residual_vec[v] = result;
         }}
-        const float mean = residual_ln_sum(sum, sums) / {hidden}.0f;
+        const float mean = residual_ln_sum<warps>(sum, sums) / {hidden}.0f;
         float variance = 0.0f;
         #pragma unroll
         for (int i = 0; i < per_thread; ++i) {{
@@ -1391,7 +1393,7 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
                 variance += centered * centered;
             }}
         }}
-        variance = residual_ln_sum(variance, variances);
+        variance = residual_ln_sum<warps>(variance, variances);
         if (isfinite(variance)) {{
             const float inv_std = rsqrtf(variance / {hidden}.0f + float(eps));
             #pragma unroll
@@ -1400,10 +1402,15 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
                 if (v >= vecs) break;
                 uint4 result;
                 auto* values = reinterpret_cast<out0_type*>(&result);
+                const uint4 scale = residual_ln_load(weight, v,
+                    (reinterpret_cast<uintptr_t>(weight) & 15) == 0);
+                const uint4 offset = residual_ln_load(bias, v,
+                    (reinterpret_cast<uintptr_t>(bias) & 15) == 0);
+                const auto* w = reinterpret_cast<const in2_type*>(&scale);
+                const auto* b = reinterpret_cast<const in3_type*>(&offset);
                 #pragma unroll
                 for (int k = 0; k < pack; ++k) {{
-                    const int j = v * pack + k;
-                    values[k] = out0_type((cached[i][k] - mean) * inv_std * float(weight[j]) + float(bias[j]));
+                    values[k] = out0_type((cached[i][k] - mean) * inv_std * float(w[k]) + float(b[k]));
                 }}
                 output_vec[v] = result;
             }}
@@ -1412,13 +1419,13 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
             double double_sum = 0.0;
             for (int j = threadIdx.x; j < {hidden}; j += threads)
                 double_sum += double(residual[first + j]);
-            const double double_mean = residual_ln_sum(double_sum, wide_sums) / {hidden}.0;
+            const double double_mean = residual_ln_sum<warps>(double_sum, wide_sums) / {hidden}.0;
             double double_var = 0.0;
             for (int j = threadIdx.x; j < {hidden}; j += threads) {{
                 const double centered = double(residual[first + j]) - double_mean;
                 double_var += centered * centered;
             }}
-            double_var = residual_ln_sum(double_var, wide_variances);
+            double_var = residual_ln_sum<warps>(double_var, wide_variances);
             const double inv_std = 1.0 / sqrt(double_var / {hidden}.0 + eps);
             for (int j = threadIdx.x; j < {hidden}; j += threads) {{
                 const double centered = double(residual[first + j]) - double_mean;
@@ -1428,10 +1435,19 @@ def _residual_layer_norm_source(hidden, clipped, narrow):
     }}
     }} // namespace jittor
     """
-    source = f"""
-    residual_layer_norm<<<in0->num / {hidden}, {threads}>>>(
-        in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, data["eps"]{bounds});
-    CHECK(cudaGetLastError() == cudaSuccess);
+    arguments = f'in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, data["eps"]{bounds}'
+    source = f"const auto rows = in0->num / {hidden};\n"
+    if narrow and 128 < vectors <= 256:
+        # Two vectors per thread allow more resident blocks when many rows
+        # are ready. A short grid benefits from the wider block.
+        source += f"""
+        if (rows >= 1024)
+            residual_layer_norm<128><<<rows, 128>>>({arguments});
+        else
+        """
+    source += f"""
+        residual_layer_norm<{threads}><<<rows, {threads}>>>({arguments});
+        CHECK(cudaGetLastError() == cudaSuccess);
     """
     return header, source
 
