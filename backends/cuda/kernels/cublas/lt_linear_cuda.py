@@ -185,7 +185,7 @@ static void jt_lt_add_candidate(std::vector<JtLtCandidate>& candidates,
 // products. Try supported stages for similarly sized Tensor Core tiles too.
 static void jt_lt_check_deep_dot_plans(cublasLtHandle_t lt, cublasLtMatmulDesc_t op,
         cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b, cublasLtMatrixLayout_t d,
-        std::vector<JtLtCandidate>& candidates, size_t workspace) {
+        std::vector<JtLtCandidate>& candidates, size_t workspace, bool try_split) {
     int ids[64], count = 0;
     if (cublasLtMatmulAlgoGetIds(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
             CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, 64, ids, &count))
@@ -213,8 +213,22 @@ static void jt_lt_check_deep_dot_plans(cublasLtHandle_t lt, cublasLtMatmulDesc_t
                         &stages[stage], sizeof(stages[stage])) != CUBLAS_STATUS_SUCCESS)
                     continue;
                 cublasLtMatmulHeuristicResult_t result;
-                if (cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &algo, &result) == CUBLAS_STATUS_SUCCESS)
-                    jt_lt_add_candidate(candidates, result, false, workspace);
+                if (cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &algo, &result) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                jt_lt_add_candidate(candidates, result, false, workspace);
+                if (!try_split) continue;
+                auto split_algo = algo;
+                const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                if (cublasLtMatmulAlgoConfigSetAttribute(&split_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                        &reduction, sizeof(reduction)) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                for (uint32_t chunks : {2u, 4u}) {
+                    if (cublasLtMatmulAlgoConfigSetAttribute(&split_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                            &chunks, sizeof(chunks)) == CUBLAS_STATUS_SUCCESS
+                            && cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &split_algo, &result)
+                               == CUBLAS_STATUS_SUCCESS)
+                        jt_lt_add_candidate(candidates, result, false, workspace);
+                }
             }
         }
     }
@@ -380,13 +394,18 @@ def _source(rows, cin, cout, dtype, capture=False):
     # large BF16/FP32 products and captured FP16 products where the search amortizes.
     tuned_half = (capture and dtype == "float16" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 30))
-    tune_large = (dtype == "bfloat16" and min(rows, cin, cout) >= 128
+    tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
     large_fp32 = (dtype == "float32" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 31))
+    deep_dot = tune_large and cin >= 2 * max(rows, cout)
+    # Four FP32 slices of this output fit in the larger probe workspace.
+    # On a deep reduction, space for the partials can pay for the wider
+    # parallelism while preserving the bias-before-rounding boundary.
+    split_deep_dot = deep_dot and rows * cout <= (1 << 21)
     shortlist = 24 if (tune_large or tuned_half) else _CANDIDATES
-    repeats = 12 if tuned_half else 3
-    workspace = (32 << 20) if tuned_half else _WORKSPACE
+    repeats = 12 if (tuned_half or split_deep_dot) else 3
+    workspace = (32 << 20) if (tuned_half or split_deep_dot) else _WORKSPACE
     workspace_tiers = """
         add_candidates(op, lc, 1 << 20, false);
         add_candidates(op, lc, 0, false);
@@ -395,9 +414,9 @@ def _source(rows, cin, cout, dtype, capture=False):
         add_candidates(op, lc, 1 << 20, false);
         add_candidates(op, lc, 0, false);
 """ if (tuned_half or large_fp32) else "")
-    deep_dot_plans = """
-        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize);
-""" if tune_large and cin >= 2 * max(rows, cout) else ""
+    deep_dot_plans = f"""
+        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, {int(split_deep_dot)});
+""" if deep_dot else ""
     # In-place and output-type Split-K both round to BF16 before the full
     # dot product is available. Some GEMV plans also round before the bias
     # with compute-type Split-K, so use the unsplit kernels for single rows.
@@ -409,26 +428,46 @@ def _source(rows, cin, cout, dtype, capture=False):
             pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction,
             sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
 """ if dtype == "bfloat16" or tuned_half else ""
+    wide_product = ""
+    compare_wide = ""
     if dtype == "bfloat16":
-        # Split-K may reduce partial sums into BF16. If no plan keeps the
-        # accumulator wide, preserve that rounding boundary with an FP32 GEMM
-        # result and a CUDA cast that adds the bias before rounding.
-        fallback = f"""
-        const int64_t total = (int64_t)rows * cout;
-        JtLtWorkspace product(total * sizeof(float));
+        # The wide product is also a candidate when a deep or narrow
+        # reduction gives the FP32-output GEMM a better decomposition.
+        wide_product = f"""
+    const int64_t total = (int64_t)rows * cout;
+    auto launch_wide = [&](void* product) {{
+        cublasHandle_t h = jt_blas_handle();
         const auto math = static_cast<cublasMath_t>(
             CUBLAS_DEFAULT_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
         CHECK(cublasSetMathMode(h, math) == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
-                          in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, product.ptr,
-                          CUDA_R_32F, cout, compute, CUBLAS_GEMM_DEFAULT)
-              == CUBLAS_STATUS_SUCCESS);
-        int blocks = std::min<int64_t>((total + 255) / 256, 65535);
-        jt_lt_round_bias<<<blocks, 256>>>(static_cast<const float*>(product.ptr),
-                                          in2_p, out0_p, total, cout);
+        auto status = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
+                                   in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, product,
+                                   CUDA_R_32F, cout, compute, CUBLAS_GEMM_DEFAULT);
+        if (status == CUBLAS_STATUS_SUCCESS) {{
+            int blocks = std::min<int64_t>((total + 255) / 256, 65535);
+            jt_lt_round_bias<<<blocks, 256>>>(static_cast<const float*>(product),
+                                              in2_p, out0_p, total, cout);
+        }}
+        return status;
+    }};
+"""
+        if split_deep_dot or (tune_large and rows < 128):
+            compare_wide = """
+        if (total * sizeof(float) <= wsize) {
+            float ms = measure([&]() { return launch_wide(ws); });
+            if (ms > 0.0f && ms < best)
+                choice.usable = false;
+        }
+"""
+        fallback = """
+        JtLtWorkspace product(total * sizeof(float));
+        CHECK(launch_wide(product.ptr) == CUBLAS_STATUS_SUCCESS);
 """
     else:
         fallback = f"""
+        cublasHandle_t h = jt_blas_handle();
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
         CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
                           in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, out0_p,
                           {ct}, cout, compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
@@ -440,6 +479,11 @@ def _source(rows, cin, cout, dtype, capture=False):
         row_product = """
     if (tier == jittor::F32_HIGHEST &&
         jittor::row_product::launch<float, true>(in0_p, in1_p, in2_p, out0_p, cin, cout))
+        return;
+        """
+    elif rows == 1 and dtype == "bfloat16":
+        row_product = """
+    if (jittor::row_product::launch<__nv_bfloat16, true>(in0_p, in1_p, in2_p, out0_p, cin, cout))
         return;
         """
     return f"""
@@ -513,6 +557,7 @@ def _source(rows, cin, cout, dtype, capture=False):
                               bias_as_c ? in2_p : out0_p, bias_as_c ? bias_layout : lc,
                               out0_p, lc, &algo, ws, size, cudaStreamPerThread);
     }};
+    {wide_product}
 
     static JtLtChoice choices[3];
     JtLtChoice& choice = choices[slot];
@@ -545,20 +590,24 @@ def _source(rows, cin, cout, dtype, capture=False):
         {deep_dot_plans}
         cudaEvent_t beg, end;
         cudaEventCreate(&beg); cudaEventCreate(&end);
+        auto measure = [&](auto once) {{
+            if (once() != CUBLAS_STATUS_SUCCESS) return 0.0f;
+            {"" if tuned_half or split_deep_dot else "cudaDeviceSynchronize();"}
+            cudaEventRecord(beg, cudaStreamPerThread);
+            for (int r = 0; r < {repeats}; r++)
+                if (once() != CUBLAS_STATUS_SUCCESS) return 0.0f;
+            cudaEventRecord(end, cudaStreamPerThread);
+            if (cudaEventSynchronize(end) != cudaSuccess) return 0.0f;
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, beg, end);
+            return ms;
+        }};
         float best = 1e30f;
         for (const auto& candidate : candidates) {{
             const auto& result = candidate.result;
-            auto once = [&]() {{
+            float ms = measure([&]() {{
                 return launch(result.algo, candidate.bias_as_c, ws, result.workspaceSize);
-            }};
-            if (once() != CUBLAS_STATUS_SUCCESS) continue;
-            {"" if tuned_half else "cudaDeviceSynchronize();"}
-            cudaEventRecord(beg, cudaStreamPerThread);
-            for (int r = 0; r < {repeats}; r++) once();
-            cudaEventRecord(end, cudaStreamPerThread);
-            if (cudaEventSynchronize(end) != cudaSuccess) continue;
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, beg, end);
+            }});
             if (ms > 0.0f && ms < best) {{
                 best = ms;
                 choice.algo = result.algo;
@@ -567,6 +616,7 @@ def _source(rows, cin, cout, dtype, capture=False):
                 choice.usable = true;
             }}
         }}
+        {compare_wide}
         cudaEventDestroy(beg); cudaEventDestroy(end);
         cublasLtMatmulPreferenceDestroy(pref);
     }}
@@ -582,8 +632,6 @@ def _source(rows, cin, cout, dtype, capture=False):
         // The handle is hoisted: creating and destroying one per call here
         // turned a 17 s decode into a 48 s one, so a route that has fallen
         // back must at least not pay for that on every layer.
-        cublasHandle_t h = jt_blas_handle();
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
         {fallback}
     }}
     """

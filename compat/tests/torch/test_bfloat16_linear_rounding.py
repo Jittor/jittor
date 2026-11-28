@@ -53,24 +53,24 @@ class TestBFloat16LinearRounding:
                                           [2.046875 * x.numel()])
 
     def test_large_biased_linear_preserves_output_rounding(self, device):
-        rows, features, outputs = 512, 896, 384
-        with torch.no_grad():
-            values = np.zeros((2, rows // 2, features), dtype=np.float32)
-            values[..., 0] = 1.0078125
-            weights = np.zeros((outputs, features), dtype=np.float32)
-            weights[:, 0] = 1.0078125
-            x = torch.tensor(values, dtype=torch.bfloat16, device=device)
-            weight = torch.tensor(weights, dtype=x.dtype, device=device)
-            bias = torch.full((outputs,), 1 / 256, dtype=x.dtype, device=device)
-            from jittor._runtime.fallback import forbid_backend_fallbacks
+        for rows, features, outputs in ((512, 896, 384), (256, 1536, 384)):
+            with torch.no_grad():
+                values = np.zeros((2, rows // 2, features), dtype=np.float32)
+                values[..., 0] = 1.0078125
+                weights = np.zeros((outputs, features), dtype=np.float32)
+                weights[:, 0] = 1.0078125
+                x = torch.tensor(values, dtype=torch.bfloat16, device=device)
+                weight = torch.tensor(weights, dtype=x.dtype, device=device)
+                bias = torch.full((outputs,), 1 / 256, dtype=x.dtype, device=device)
+                from jittor._runtime.fallback import forbid_backend_fallbacks
 
-            with forbid_backend_fallbacks():
-                out = torch.nn.functional.linear(x, weight, bias)
-                assert out.dtype == x.dtype and out.device.type == device
-                if device == "cuda":
-                    assert out._producer_name() == "code"
-                np.testing.assert_array_equal(
-                    out.float().cpu().numpy(), np.full((2, rows // 2, outputs), 1.0234375))
+                with forbid_backend_fallbacks():
+                    out = torch.nn.functional.linear(x, weight, bias)
+                    assert out.dtype == x.dtype and out.device.type == device
+                    if device == "cuda":
+                        assert out._producer_name() == "code"
+                    np.testing.assert_array_equal(
+                        out.float().cpu().numpy(), np.full((2, rows // 2, outputs), 1.0234375))
 
     def test_single_row_linear_preserves_output_rounding(self, device):
         features, outputs = 2048, 256

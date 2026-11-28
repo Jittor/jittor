@@ -56,7 +56,9 @@ inline bool launch(const T* input, const T* weight, const T* bias, T* output,
             || columns <= 0 || columns > 32768 || batches <= 0 || batches > 256)
         return false;
     const int64_t rows = columns * batches;
-    if (rows < 256 || rows * inner * sizeof(T) > (32 << 20))
+    // Narrow row products remain competitive for larger streaming weights.
+    constexpr int64_t max_weight_bytes = sizeof(T) == 2 ? (64 << 20) : (32 << 20);
+    if (rows < 256 || rows * inner * sizeof(T) > max_weight_bytes)
         return false;
     if ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & (sizeof(uint4) - 1))
         return false;
