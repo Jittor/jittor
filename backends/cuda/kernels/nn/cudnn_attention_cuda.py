@@ -812,11 +812,14 @@ def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
             query, key, value, attn_mask, dropout_p, is_causal)))
 
 
+def _cudnn_fused_attention_auto(query, key, value, **kwargs):
+    return _cudnn_fused_attention(query, key, value, optimize_inference=True, **kwargs)
+
+
 # Not `dtypes=`: the registry filters on every tensor argument, and a bool mask
 # would take a float16 call off this kernel. `supports` looks at the query
 # only, which also keeps float32 for `fused_attention_f32_cuda.py`.
-register_kernel("nn.fused_attention", "cuda",
-                functools.partial(_cudnn_fused_attention, optimize_inference=True), supports=_supports)
+register_kernel("nn.fused_attention", "cuda", _cudnn_fused_attention_auto, supports=_supports)
 register_kernel("nn.cudnn_attention", "cuda", _cudnn_fused_attention, supports=_supports)
 
 

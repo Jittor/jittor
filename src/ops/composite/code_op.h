@@ -284,6 +284,12 @@ struct CodeOp : Op {
     CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs,
            const string* cuda_token, DataMap&& data, string&& backend);
 
+    // Internal CUDA source which reads every strided input through its layout.
+    // @pybind(None)
+    // @attrs(strided_inputs)
+    CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
+           const string* cuda_token, DataMap&& data, string&& backend, bool strided_inputs);
+
     /* Explicit-output form: the kernel writes into the given output Vars.
 
     The outputs are passed in and keep their own storage, shapes and dtypes;

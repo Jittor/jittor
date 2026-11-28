@@ -61,6 +61,12 @@ CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
 }
 
 
+CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
+               const string* cuda_token, DataMap&& data, string&& backend, bool strided_inputs)
+    : CodeOp(move(shape), dtype, move(inputs), cuda_token, move(data), move(backend)) {
+    CHECK(strided_inputs) << "prepared CUDA source must explicitly accept strided inputs";
+}
+
 CodeOp::CodeOp(
     vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs, 
     string&& cpu_src, vector<string>&& cpu_grad_src, string&& cpu_header, 

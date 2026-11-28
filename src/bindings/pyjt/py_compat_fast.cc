@@ -21,6 +21,7 @@
 #include "runtime/backend.h"
 #include "runtime/dispatch_context.h"
 #include "runtime/graph_capture.h"
+#include "runtime/float32_precision.h"
 #include "runtime/async_exec.h"
 #include "runtime/tensor_placement.h"
 #include <stdexcept>
@@ -745,6 +746,9 @@ auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, 
     vector<string>&&, string&&, string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
 auto make_prepared_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, DataMap&&, string&&>("code");
+
+auto make_strided_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    const string*, DataMap&&, string&&, bool>("code");
 
 // Copy both portions of a dense row in one launch. The widths travel with
 // the op so a growing sequence can reuse the same compiled CUDA kernel.
@@ -1507,9 +1511,9 @@ VarPtr try_masked_row_softmax(Var* scores) {
             || !accepts_score_operand(unscaled, scores) || !read_scalar(multiplication->input(1), scale))
         return {};
     Var* inverted = inverted_mask_source(mask, scores);
-    return make_prepared_code(scores->shape, ns_float32, {unscaled, inverted ? inverted : mask, bias},
+    return make_strided_code(scores->shape, ns_float32, {unscaled, inverted ? inverted : mask, bias},
         masked_softmax_code, DataMap{{"scale", scale}, {"fill", fill}, {"invert_mask", bool(inverted)}},
-        "cuda");
+        "cuda", true);
 }
 } // namespace
 
@@ -1519,10 +1523,10 @@ void bind_masked_row_softmax(const string& header, const string& source, const s
 }
 
 VarPtr try_masked_attention_value(Var* probabilities, Var* value) {
-    if (!masked_value_code || probabilities->shape.size() != 4
+    if (!masked_value_code || probabilities->shape.size() != 4 || value->shape.size() != 4
             || probabilities->shape[2] > 4 || probabilities->shape[3] > 512
             || value->shape[3] < 32 || value->shape[3] > 256 || value->storage_stride(3) != 1
-            || !can_read_original_storage(probabilities))
+            || float32_matmul_tier() != F32_HIGHEST || !can_read_original_storage(probabilities))
         return {};
     auto* op = pending_producer(probabilities);
     static const auto code = get_op_id("code");
@@ -1531,9 +1535,9 @@ VarPtr try_masked_attention_value(Var* probabilities, Var* value) {
     if (softmax->prepared_cuda_source != masked_softmax_code || softmax->_inputs.size() != 3)
         return {};
     auto shape = probabilities->shape;
-    return make_prepared_code({shape[0], shape[1], shape[2], value->shape[3]}, ns_float32,
+    return make_strided_code({shape[0], shape[1], shape[2], value->shape[3]}, ns_float32,
         {softmax->input(0), softmax->input(1), softmax->input(2), value}, masked_value_code,
-        DataMap(softmax->data), "cuda");
+        DataMap(softmax->data), "cuda", true);
 }
 
 namespace {
@@ -2344,7 +2348,7 @@ PyObject* eager_rotate_half(PyObject* like, Var* source) {
     PyTensorFrontendScope scope(like);
     PyObjHolder original(to_py_object<VarHolder*>(new VarHolder(source)));
     PyObjHolder rotated(to_py_object<VarHolder*>(new VarHolder(
-        make_prepared_code(source->shape, dtype, {source}, &code, {}, "cuda"))));
+        make_strided_code(source->shape, dtype, {source}, &code, {}, "cuda", true))));
     if (PyObject_SetAttr(rotated.obj, rotate_half_key, original.obj) < 0) return nullptr;
     return rotated.release();
 }
@@ -2464,6 +2468,10 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                             Var* positive = GET_RAW_PTR(VarHolder, items[1])->var;
                             if (can_read_original_storage(negative) && can_read_original_storage(positive))
                                 source = matching_rotate_half_source(negative, positive, 3);
+                            if (source && (source->dtype() != negative->dtype()
+                                    || source->dtype() != positive->dtype()
+                                    || !same_cuda_placement(source, positive)))
+                                source = nullptr;
                         }
                         PyObject* result = source ? eager_rotate_half(items[1], source)
                                                   : fast_cat(tensors, axis);
