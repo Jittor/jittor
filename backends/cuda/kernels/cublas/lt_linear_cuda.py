@@ -324,7 +324,7 @@ static size_t jt_lt_tune(size_t count, Launch launch) {
 // products. Try supported stages for similarly sized Tensor Core tiles too.
 static void jt_lt_check_deep_dot_plans(cublasLtHandle_t lt, cublasLtMatmulDesc_t op,
         cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b, cublasLtMatrixLayout_t d,
-        std::vector<JtLtCandidate>& candidates, size_t workspace, bool try_split) {
+        std::vector<JtLtCandidate>& candidates, size_t workspace, uint32_t max_splits) {
     int ids[64], count = 0;
     if (cublasLtMatmulAlgoGetIds(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
             CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, 64, ids, &count))
@@ -355,13 +355,13 @@ static void jt_lt_check_deep_dot_plans(cublasLtHandle_t lt, cublasLtMatmulDesc_t
                 if (cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &algo, &result) != CUBLAS_STATUS_SUCCESS)
                     continue;
                 jt_lt_add_candidate(candidates, result, false, workspace);
-                if (!try_split) continue;
+                    if (max_splits < 2) continue;
                 auto split_algo = algo;
                 const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
                 if (cublasLtMatmulAlgoConfigSetAttribute(&split_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
                         &reduction, sizeof(reduction)) != CUBLAS_STATUS_SUCCESS)
                     continue;
-                for (uint32_t chunks : {2u, 4u}) {
+                for (uint32_t chunks = 2; chunks <= max_splits; chunks *= 2) {
                     if (cublasLtMatmulAlgoConfigSetAttribute(&split_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
                             &chunks, sizeof(chunks)) == CUBLAS_STATUS_SUCCESS
                             && cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &split_algo, &result)
@@ -385,6 +385,11 @@ __global__ static void jt_lt_column_sum(const T* g, T* out, int rows, int cols) 
     for (int r = 0; r < rows; r++) s += (float)g[(size_t)r * cols + c];
     out[c] = (T)s;
 }
+"""
+
+_BIASLESS_HEADER = _WGRAD_HEADER + r"""
+// The cuBLAS library loaded by get_library_ops provides the native handle.
+namespace jittor { cublasHandle_t cublas_bind_stream(); }
 """
 
 #: cuBLASLt's name and the kernel's for each element type the training route
@@ -553,7 +558,7 @@ def _source(rows, cin, cout, dtype, capture=False):
         add_candidates(op, lc, 0, false);
 """ if (tuned_half or large_fp32) else "")
     deep_dot_plans = f"""
-        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, {int(split_deep_dot)});
+        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, {4 if split_deep_dot else 0});
 """ if deep_dot else ""
     # In-place and output-type Split-K both round to BF16 before the full
     # dot product is available. Some GEMV plans also round before the bias
@@ -817,7 +822,7 @@ _GEMMS_IO = {
 
 @functools.lru_cache(maxsize=256)
 def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=False,
-                 transposed_weight=False, forward_bias=False):
+                 transposed_weight=False, forward_bias=False, deep_dot=False):
     candidates = 32 if capture_tuning else _CANDIDATES
     unsplit_candidates = 8 if capture_tuning else 0
     small_workspace_candidates = 8 if capture_tuning else 0
@@ -829,6 +834,18 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     fold_bias = fold_bias and kind == "dw"
     forward_bias = forward_bias and kind == "fwd"
     compare_blas = int(capture_tuning and not fold_bias and not forward_bias)
+    reduction_policy = """
+        const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                   &reduction, sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
+""" if deep_dot else ""
+    deep_dot_plans = """
+        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, 8);
+""" if deep_dot else ""
+    blas_handle = "jittor::cublas_bind_stream()" if deep_dot else "jt_blas_handle()"
+    blas_stream = "" if deep_dot else """
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+"""
     if forward_bias:
         epilogue = "CUBLASLT_EPILOGUE_BIAS"
     elif fold_bias:
@@ -884,6 +901,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsize, sizeof(wsize));
+        {reduction_policy}
         cublasLtMatmulHeuristicResult_t cand[{candidates + unsplit_candidates
                                             + small_workspace_candidates}];
         int found = 0;
@@ -913,14 +931,15 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         std::vector<JtLtCandidate> candidates;
         for (int i = 0; i < found; ++i)
             jt_lt_add_candidate(candidates, cand[i], false, wsize);
-        cublasHandle_t blas = nullptr;
+        {deep_dot_plans}
+        cublasHandle_t h = nullptr;
         if ({compare_blas}) {{
-            blas = jt_blas_handle();
-            CHECK(cublasSetStream(blas, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+            h = {blas_handle};
+            {blas_stream}
         }}
         size_t selected = jt_lt_tune(candidates.size() + {compare_blas}, [&](size_t index) {{
             if ({compare_blas} && index == candidates.size())
-                return cublasGemmEx(blas, {ta}, {tb}, {m}, {n}, {k}, &alpha,
+                return cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
                     {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
                     compute, CUBLAS_GEMM_DEFAULT);
             return probe_once(candidates[index].result);
@@ -942,8 +961,8 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
                             workspace.ptr, workspace.ptr ? choice.workspace : 0,
                             cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
     }} else {{
-        cublasHandle_t h = jt_blas_handle();
-        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        cublasHandle_t h = {blas_handle};
+        {blas_stream}
         CHECK(cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
                           {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
                           compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
@@ -1207,6 +1226,35 @@ def lt_linear_cuda(x, weight, bias):
         from jittor._runtime.step_capture import _remember_pure_code
         return _remember_pure_code(result)
     return result
+
+
+def lt_linear_deep_dot_cuda(x, weight):
+    """Tune bias-free BF16 projections with a long reduction during step capture."""
+    if (jt.flags.keep_graph != 2 or not jt.flags.no_grad or jt.flags.amp_reg
+            or not jt.flags.use_cuda or not _CUDA_BUILD
+            or not isinstance(x, jt.Var) or not isinstance(weight, jt.Var)
+            or _jittor_dtype_name(x.dtype) != "bfloat16" or weight.dtype != x.dtype):
+        return None
+    if x.ndim < 2 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
+        return None
+    rows = _rows_of(x)
+    cout, cin = map(int, weight.shape)
+    if (rows < 16 or cout < 128 or cin < 2 * max(rows, cout)
+            or rows * cout * cin < (1 << 27) or rows * cout > (1 << 21)):
+        return None
+    if not _on_the_device(x, weight) or any(
+            not value._storage_is_contiguous() or value._storage_offset() % 8
+            for value in (x, weight)):
+        return None
+    if get_library_ops("cublas") is None:
+        return None
+
+    from jittor._runtime.step_capture import _remember_pure_code
+
+    source = _gemm_source("fwd", rows, cin, cout, "bfloat16", capture_tuning=True, deep_dot=True)
+    result = jt.code(list(x.shape[:-1]) + [cout], x.dtype, [x, weight],
+                     cuda_header=_BIASLESS_HEADER, cuda_src=source)
+    return _remember_pure_code(result)
 
 
 __all__ = ["lt_linear_cuda", "lt_linear_train_cuda", "lt_linear_wgrad_cuda", "lt_addmm_train_cuda",

@@ -21,6 +21,7 @@ makes every fp16 algorithm query fail, and the fallback hides it.
 
 from _helpers import capability as _test_capability
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -152,6 +153,27 @@ class TestLtLinearCuda(unittest.TestCase):
             np.testing.assert_allclose(fused.numpy().astype("float32"),
                                        portable.numpy().astype("float32"),
                                        rtol=2e-3, atol=2e-3)
+
+    def test_bias_free_bfloat16_deep_projection_replays(self):
+        xn = self.rs.randint(-7, 8, size=(2, 64, 2048)).astype("float32") / 32
+        wn = self.rs.randint(-7, 8, size=(512, 2048)).astype("float32") / 32
+        weight = jt.array(wn).cast("bfloat16")
+        runner = jt.capture_step(lambda x: nn.linear(x, weight))
+        try:
+            with jt.no_grad(), patch.object(_lt, "_gemm_source", wraps=_lt._gemm_source) as source:
+                # The discovery call uses the ordinary cuBLAS linear. Exercise
+                # the FP32-reduction plans once the step enters capture.
+                runner(jt.array(xn).cast("bfloat16")).sync()
+                for step in range(6):
+                    values = xn + np.float32((step % 2) / 32)
+                    x = jt.array(values).cast("bfloat16")
+                    expected = jt.array(values @ wn.T).cast("bfloat16")
+                    actual = runner(x)
+                    np.testing.assert_array_equal(actual.float32().numpy(), expected.float32().numpy())
+                self.assertTrue(any(call.kwargs.get("deep_dot") for call in source.call_args_list))
+                self.assertGreater(runner.stats["graph"], 0)
+        finally:
+            runner.invalidate()
 
     def test_repeated_calls_answer_the_same(self):
         # The algorithm is chosen once by timing and then fixed; the answer
