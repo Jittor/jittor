@@ -97,7 +97,9 @@ _HEADER = r"""
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include "cublas_row_product.h"
 #include <vector>
 #include "core/executor.h"
@@ -178,6 +180,143 @@ static void jt_lt_add_candidate(std::vector<JtLtCandidate>& candidates,
                 && !std::memcmp(&result.algo, &previous.result.algo, sizeof(result.algo)))
             return;
     candidates.push_back({result, bias_as_c});
+}
+
+// An uncached shape can run during a device recording. Only time it when
+// the stream can execute and synchronize the trials.
+static bool jt_lt_can_tune() {
+    cudaStreamCaptureStatus capture;
+    checkCudaErrors(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    return capture == cudaStreamCaptureStatusNone;
+}
+
+struct JtLtTimer {
+    cudaEvent_t start = nullptr, stop = nullptr;
+
+    JtLtTimer() {
+        checkCudaErrors(cudaEventCreate(&start));
+        auto status = cudaEventCreate(&stop);
+        if (status != cudaSuccess) {
+            cudaEventDestroy(start);
+            checkCudaErrors(status);
+        }
+    }
+    JtLtTimer(const JtLtTimer&) = delete;
+    JtLtTimer& operator=(const JtLtTimer&) = delete;
+    ~JtLtTimer() {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+    }
+
+    void begin() const {
+        checkCudaErrors(cudaEventRecord(start, cudaStreamPerThread));
+    }
+    float elapsed() const {
+        checkCudaErrors(cudaEventRecord(stop, cudaStreamPerThread));
+        checkCudaErrors(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        checkCudaErrors(cudaEventElapsedTime(&ms, start, stop));
+        return ms;
+    }
+};
+
+struct JtLtTrial {
+    size_t index;
+    float screen_ms;
+    float replay_ms = std::numeric_limits<float>::infinity();
+};
+
+struct JtLtGraph {
+    cudaGraphExec_t executable = nullptr;
+    ~JtLtGraph() {
+        if (executable) cudaGraphExecDestroy(executable);
+    }
+};
+
+template <typename Launch>
+static size_t jt_lt_tune(size_t count, Launch launch) {
+    if (!count) return count;
+    constexpr size_t finalists = 6;
+    constexpr int screening_repeats = 3;
+    constexpr int replay_repeats = 10;
+    constexpr int passes = 3;
+
+    JtLtTimer timer;
+    std::vector<JtLtTrial> trials;
+    trials.reserve(count);
+    // Warm the first usable kernel and keep enqueuing on the compute stream
+    // so a device-wide idle gap does not precede each measured candidate.
+    for (size_t index = 0; index < count; ++index) {
+        if (launch(index) != CUBLAS_STATUS_SUCCESS) continue;
+        if (trials.empty()) {
+            for (int i = 0; i < screening_repeats; ++i)
+                if (launch(index) != CUBLAS_STATUS_SUCCESS) break;
+        }
+        timer.begin();
+        bool valid = true;
+        for (int i = 0; i < screening_repeats; ++i) {
+            if (launch(index) != CUBLAS_STATUS_SUCCESS) {
+                valid = false;
+                break;
+            }
+        }
+        const float ms = timer.elapsed();
+        if (valid && ms > 0.0f) trials.push_back({index, ms});
+    }
+    if (trials.empty()) return count;
+    if (trials.size() == 1) return trials.front().index;
+
+    const size_t keep = std::min(finalists, trials.size());
+    std::partial_sort(trials.begin(), trials.begin() + keep, trials.end(),
+        [](const JtLtTrial& a, const JtLtTrial& b) {
+            return a.screen_ms < b.screen_ms
+                || (a.screen_ms == b.screen_ms && a.index < b.index);
+        });
+
+    // Time a batch of identical launches in each graph. This measures kernel
+    // time even when a small GEMM runs faster than the host can enqueue it.
+    JtLtGraph graphs[finalists];
+    for (size_t i = 0; i < keep; ++i) {
+        const auto& trial = trials[i];
+        checkCudaErrors(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        bool valid = true;
+        for (int r = 0; r < replay_repeats; ++r) {
+            if (launch(trial.index) != CUBLAS_STATUS_SUCCESS) {
+                valid = false;
+                break;
+            }
+        }
+        cudaGraph_t graph = nullptr;
+        auto status = cudaStreamEndCapture(cudaStreamPerThread, &graph);
+        if (status == cudaErrorStreamCaptureInvalidated) {
+            cudaGetLastError();
+            continue;
+        }
+        checkCudaErrors(status);
+        if (valid && graph)
+            status = cudaGraphInstantiate(&graphs[i].executable, graph, nullptr, nullptr, 0);
+        if (graph) checkCudaErrors(cudaGraphDestroy(graph));
+        checkCudaErrors(status);
+    }
+
+    // Try each finalist at different positions in the sweep. The minimum
+    // discards slow samples from transient scheduling or clock changes.
+    for (int pass = 0; pass < passes; ++pass) {
+        for (size_t i = 0; i < keep; ++i) {
+            const size_t index = (i + pass) % keep;
+            auto executable = graphs[index].executable;
+            if (!executable) continue;
+            auto& trial = trials[index];
+            checkCudaErrors(cudaGraphLaunch(executable, cudaStreamPerThread));
+            timer.begin();
+            checkCudaErrors(cudaGraphLaunch(executable, cudaStreamPerThread));
+            float ms = timer.elapsed();
+            if (ms > 0.0f) trial.replay_ms = std::min(trial.replay_ms, ms);
+        }
+    }
+    const auto winner = std::min_element(trials.begin(), trials.begin() + keep,
+        [](const JtLtTrial& a, const JtLtTrial& b) { return a.replay_ms < b.replay_ms; });
+    return winner->index;
 }
 
 // The reduction mask limits the heuristic to FP32 partials. The remaining
@@ -404,7 +543,6 @@ def _source(rows, cin, cout, dtype, capture=False):
     # parallelism while preserving the bias-before-rounding boundary.
     split_deep_dot = deep_dot and rows * cout <= (1 << 21)
     shortlist = 24 if (tune_large or tuned_half) else _CANDIDATES
-    repeats = 12 if (tuned_half or split_deep_dot) else 3
     workspace = (32 << 20) if (tuned_half or split_deep_dot) else _WORKSPACE
     workspace_tiers = """
         add_candidates(op, lc, 1 << 20, false);
@@ -429,7 +567,8 @@ def _source(rows, cin, cout, dtype, capture=False):
             sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
 """ if dtype == "bfloat16" or tuned_half else ""
     wide_product = ""
-    compare_wide = ""
+    use_wide = "false"
+    probe_wide = ""
     if dtype == "bfloat16":
         # The wide product is also a candidate when a deep or narrow
         # reduction gives the FP32-output GEMM a better decomposition.
@@ -453,12 +592,9 @@ def _source(rows, cin, cout, dtype, capture=False):
     }};
 """
         if split_deep_dot or (tune_large and rows < 128):
-            compare_wide = """
-        if (total * sizeof(float) <= wsize) {
-            float ms = measure([&]() { return launch_wide(ws); });
-            if (ms > 0.0f && ms < best)
-                choice.usable = false;
-        }
+            use_wide = "total * sizeof(float) <= wsize"
+            probe_wide = """
+            if (index == candidates.size()) return launch_wide(ws);
 """
         fallback = """
         JtLtWorkspace product(total * sizeof(float));
@@ -561,8 +697,7 @@ def _source(rows, cin, cout, dtype, capture=False):
 
     static JtLtChoice choices[3];
     JtLtChoice& choice = choices[slot];
-    if (!choice.ready) {{
-        choice.ready = true;
+    if (!choice.ready && jt_lt_can_tune()) {{
         JtLtWorkspace probe({workspace});
         void* ws = probe.ptr;
         size_t wsize = ws ? (size_t){workspace} : 0;
@@ -588,36 +723,20 @@ def _source(rows, cin, cout, dtype, capture=False):
         add_candidates(op, lc, wsize, false);
         {workspace_tiers}
         {deep_dot_plans}
-        cudaEvent_t beg, end;
-        cudaEventCreate(&beg); cudaEventCreate(&end);
-        auto measure = [&](auto once) {{
-            if (once() != CUBLAS_STATUS_SUCCESS) return 0.0f;
-            {"" if tuned_half or split_deep_dot else "cudaDeviceSynchronize();"}
-            cudaEventRecord(beg, cudaStreamPerThread);
-            for (int r = 0; r < {repeats}; r++)
-                if (once() != CUBLAS_STATUS_SUCCESS) return 0.0f;
-            cudaEventRecord(end, cudaStreamPerThread);
-            if (cudaEventSynchronize(end) != cudaSuccess) return 0.0f;
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, beg, end);
-            return ms;
-        }};
-        float best = 1e30f;
-        for (const auto& candidate : candidates) {{
+        size_t selected = jt_lt_tune(candidates.size() + ({use_wide}), [&](size_t index) {{
+            {probe_wide}
+            const auto& candidate = candidates[index];
             const auto& result = candidate.result;
-            float ms = measure([&]() {{
-                return launch(result.algo, candidate.bias_as_c, ws, result.workspaceSize);
-            }});
-            if (ms > 0.0f && ms < best) {{
-                best = ms;
-                choice.algo = result.algo;
-                choice.workspace = result.workspaceSize;
-                choice.bias_as_c = candidate.bias_as_c;
-                choice.usable = true;
-            }}
+            return launch(result.algo, candidate.bias_as_c, ws, result.workspaceSize);
+        }});
+        if (selected < candidates.size()) {{
+            const auto& winner = candidates[selected];
+            choice.algo = winner.result.algo;
+            choice.workspace = winner.result.workspaceSize;
+            choice.bias_as_c = winner.bias_as_c;
+            choice.usable = true;
         }}
-        {compare_wide}
-        cudaEventDestroy(beg); cudaEventDestroy(end);
+        choice.ready = true;
         cublasLtMatmulPreferenceDestroy(pref);
     }}
 
@@ -703,7 +822,6 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     unsplit_candidates = 8 if capture_tuning else 0
     small_workspace_candidates = 8 if capture_tuning else 0
     workspace = (32 << 20) if capture_tuning else _WORKSPACE
-    passes, repeats = (3, 10) if capture_tuning else (1, 3)
     ct, kt = _LT_TYPES[dtype]
     products = _GEMMS_IO if transposed_weight else _GEMMS
     m, n, k, a, ta, a_rows, a_cols, b, tb, b_rows, b_cols = products[kind]
@@ -753,8 +871,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
 
     static JtLtChoice choices[3];
     JtLtChoice& choice = choices[slot];
-    if (!choice.ready) {{
-        choice.ready = true;
+    if (!choice.ready && jt_lt_can_tune()) {{
         JtLtWorkspace probe({workspace});
         void* ws = probe.ptr;
         size_t wsize = ws ? (size_t){workspace} : 0;
@@ -793,53 +910,28 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
                     == CUBLAS_STATUS_SUCCESS)
                 found += unsplit;
         }}
-        cudaEvent_t beg, end;
-        cudaEventCreate(&beg); cudaEventCreate(&end);
-        // Sample the candidates after warming each on the compute stream.
-        // Keep the fastest observed trial so scheduling stalls in one sweep
-        // cannot discard a plan that has already run faster.
-        float best = 1e30f;
-        for (int pass = 0; pass < {passes}; pass++) {{
-        for (int c = 0; c < found; c++) {{
-            if (cand[c].state != CUBLAS_STATUS_SUCCESS || cand[c].workspaceSize > wsize
-                    || probe_once(cand[c]) != CUBLAS_STATUS_SUCCESS) continue;
-            cudaEventRecord(beg, cudaStreamPerThread);
-            for (int r = 0; r < {repeats}; r++) probe_once(cand[c]);
-            cudaEventRecord(end, cudaStreamPerThread);
-            if (cudaEventSynchronize(end) != cudaSuccess) continue;
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, beg, end);
-            if (ms > 0.0f && ms < best) {{
-                best = ms;
-                choice.algo = cand[c].algo;
-                choice.workspace = cand[c].workspaceSize;
-                choice.usable = true;
-            }}
-        }}
-        }}
+        std::vector<JtLtCandidate> candidates;
+        for (int i = 0; i < found; ++i)
+            jt_lt_add_candidate(candidates, cand[i], false, wsize);
+        cublasHandle_t blas = nullptr;
         if ({compare_blas}) {{
-            cublasHandle_t blas = jt_blas_handle();
+            blas = jt_blas_handle();
             CHECK(cublasSetStream(blas, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
-            auto run_blas = [&]() {{
+        }}
+        size_t selected = jt_lt_tune(candidates.size() + {compare_blas}, [&](size_t index) {{
+            if ({compare_blas} && index == candidates.size())
                 return cublasGemmEx(blas, {ta}, {tb}, {m}, {n}, {k}, &alpha,
                     {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
                     compute, CUBLAS_GEMM_DEFAULT);
-            }};
-            for (int pass = 0; pass < {passes}; pass++) {{
-                if (run_blas() != CUBLAS_STATUS_SUCCESS) break;
-                cudaEventRecord(beg, cudaStreamPerThread);
-                for (int r = 0; r < {repeats}; r++) run_blas();
-                cudaEventRecord(end, cudaStreamPerThread);
-                if (cudaEventSynchronize(end) != cudaSuccess) continue;
-                float ms = 0.0f;
-                cudaEventElapsedTime(&ms, beg, end);
-                if (ms > 0.0f && ms < best) {{
-                    best = ms;
-                    choice.usable = false;
-                }}
-            }}
+            return probe_once(candidates[index].result);
+        }});
+        if (selected < candidates.size()) {{
+            const auto& winner = candidates[selected].result;
+            choice.algo = winner.algo;
+            choice.workspace = winner.workspaceSize;
+            choice.usable = true;
         }}
-        cudaEventDestroy(beg); cudaEventDestroy(end);
+        choice.ready = true;
         cublasLtMatmulPreferenceDestroy(pref);
     }}
 
