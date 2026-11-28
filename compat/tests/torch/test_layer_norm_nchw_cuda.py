@@ -21,6 +21,23 @@ class TestLayerNormNchwViewsCuda(unittest.TestCase):
         self.scope.enter_context(forbid_backend_fallbacks())
         self.addCleanup(self.scope.close)
 
+    def test_channels_last_source_uses_the_dense_row_kernel(self):
+        dtype = torch.float16
+        x = torch.randn(2, 11, 13, 48, dtype=dtype, device="cuda")
+        scale = torch.randn(48, dtype=dtype, device="cuda")
+        bias = torch.randn(48, dtype=dtype, device="cuda")
+        nchw = x.permute(0, 3, 1, 2)
+        with torch.no_grad():
+            # An elementwise producer preserves the channels-last storage of
+            # its input. The final permutation already exposes dense rows.
+            view = (nchw * 2).permute(0, 2, 3, 1)
+            self.assertTrue(view.is_contiguous())
+            self.assertIsNone(kernel._nchw_physical(view))
+            actual = F.layer_norm(view, (48,), scale, bias)
+            expected = F.layer_norm(x * 2, (48,), scale, bias)
+            self.assertEqual(actual.device.type, "cuda")
+            np.testing.assert_array_equal(actual.cpu().numpy(), expected.cpu().numpy())
+
     def test_nchw_permute_matches_contiguous(self):
         # Cover small feature maps and a large FP32 map that uses a tiled
         # copy before the dense affine kernel.
