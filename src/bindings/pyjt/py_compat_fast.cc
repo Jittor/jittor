@@ -1015,6 +1015,33 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         PyObjHolder fallback_args(PyTuple_Pack(3, normalized.obj, axis.obj, dtype_name.obj));
         return PyObject_CallObject(continuation.obj, fallback_args.obj);
     }
+    NanoVector out_shape;
+    for (int d = 0; d < ndim; d++) out_shape.push_back(d == dim ? total : shape[d]);
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    // Eager fast path when both contiguous inputs are already materialized on
+    // CUDA outside capture: launches directly without constructing graph nodes.
+    constexpr int64 max_pair_elements = 1 << 24;
+    constexpr int64 max_scalar_elements = 1 << 20;
+    if (n == 2 && no_grad && runtime_use_cuda()
+            && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
+            && vars[0]->num <= max_pair_elements
+            && vars[1]->num <= max_pair_elements - vars[0]->num
+            && vars[0]->is_contiguous() && vars[1]->is_contiguous()
+            && query_dispatch_context(vars).backend == "cuda") {
+        int64 outer = 1;
+        for (int axis = 0; axis < dim; ++axis) outer *= shape[axis];
+        const int64 left = vars[0]->num / outer, right = vars[1]->num / outer;
+        const int64 alignment = (left * dtype.dsize()) | (right * dtype.dsize())
+            | vars[0]->storage_offset_bytes | vars[1]->storage_offset_bytes;
+        if (vars[0]->num + vars[1]->num <= max_scalar_elements || (alignment & 15) == 0) {
+            NativeCudaCode kernel{run_cat_pair, left, right};
+            auto result = try_eager_cuda_code(out_shape, dtype, vars.data(), 2, kernel,
+                                              "cuda_eager_cat");
+            if (result) return to_py_object<VarHolder*>(new VarHolder(move(result)));
+        }
+    }
+#endif
     // Single-kernel precompiled 2..8-tensor CUDA concatenation for no_grad
     // inference (works inside eager execution, GraphReplay, and StepCapture
     // because FastCat2Op/FastCatNOp are purely functional with no setitem).
@@ -1039,17 +1066,8 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
             }
         }
     }
-    // The frontend and placement the generated bindings of `empty` and
-    // `setitem` would each have entered.
-    NanoVector out_shape;
-    for (int d = 0; d < ndim; d++) out_shape.push_back(d == dim ? total : shape[d]);
-
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    // A vectorized copy of a dense pair writes both pieces in one launch.
-    // Keep wider scalar copies in the slice path, where each input can
-    // select its own vector width. The pair is also safe inside a capture.
-    constexpr int64 max_pair_elements = 1 << 24;
-    constexpr int64 max_scalar_elements = 1 << 20;
+    // Fallback vectorized pair copy for dtypes outside FastCat2Op's 1..8B set.
     if (n == 2 && no_grad && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
@@ -1063,9 +1081,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
             | vars[0]->storage_offset_bytes | vars[1]->storage_offset_bytes;
         if (vars[0]->num + vars[1]->num <= max_scalar_elements || (alignment & 15) == 0) {
             NativeCudaCode kernel{run_cat_pair, left, right};
-            auto result = try_eager_cuda_code(out_shape, dtype, vars.data(), 2, kernel,
-                                              "cuda_eager_cat");
-            if (!result) result = make_native_cuda_code(out_shape, dtype, move(vars), kernel);
+            auto result = make_native_cuda_code(out_shape, dtype, move(vars), kernel);
             return to_py_object<VarHolder*>(new VarHolder(move(result)));
         }
     }

@@ -54,7 +54,7 @@ class _Case:
                 def concatenate(x, y):
                     output = torch.cat((x, y), dim)
                     if x.device.type == "cuda" and tracing():
-                        self.assertEqual(output._producer_name(), "code")
+                        self.assertIn(output._producer_name(), ("code", "fast_cat2"))
                     return output
 
                 run = torch.compile(concatenate, mode="reduce-overhead")

@@ -188,7 +188,7 @@ class TestFastCat(unittest.TestCase):
                     if joined.is_finished:
                         self.assertTrue(ready)
                     else:
-                        self.assertEqual(joined._producer_name(), "code")
+                        self.assertIn(joined._producer_name(), ("code", "fast_cat2"))
                     self.assertFalse(joined.requires_grad)
                     expected = np.concatenate((a.detach().float().cpu().numpy(), rhs), axis=2)
                     jt.sync([joined], device_sync=True)

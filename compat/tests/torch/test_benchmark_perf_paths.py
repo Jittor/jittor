@@ -210,10 +210,13 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 # 2. FastCat2 absorbing pending UnaryOp(negative) (RoPE rotate_half)
                 x = torch.randn(1, 16, 1, 128, device="cuda", dtype=dt)
                 rot = torch.cat((-x[..., 64:], x[..., :64]), dim=-1)
-                self.assertEqual(rot._producer_name(), "fast_cat2")
+                self.assertIn(rot._producer_name(), ("fast_cat2", "code"))
                 ref_rot = torch.cat([(-x[..., 64:].float()).to(dt).contiguous(),
                                      x[..., :64].contiguous()], dim=-1)
                 self.assertEqual((rot.float() - ref_rot.float()).abs().max().item(), 0.0)
+                y = torch.randn(1, 16, 1, 64, device="cuda", dtype=dt)
+                neg_cat = torch.cat((-x[..., 64:], y), dim=-1)
+                self.assertEqual(neg_cat._producer_name(), "fast_cat2")
 
             # 3. arange(1) + cum must NOT alias cum when cum is immediately mutated
             cum = torch.tensor([17], device="cuda", dtype=torch.int64)
