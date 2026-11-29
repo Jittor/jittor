@@ -25,7 +25,8 @@ NcclAllReduceManyOp::NcclAllReduceManyOp(vector<Var*>&& inputs, int group_id,
     // argument intact. Read Op edges during execution: cached Var* vectors
     // would also miss the input replacements performed by IR replay.
     for (auto* x : inputs) {
-        USER_CHECK(!mean || x->dtype() == ns_float32) << "grouped native mean requires float32";
+        USER_CHECK(!mean || x->dtype() == ns_float32 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float16)
+            << "grouped native mean requires float32, bfloat16, or float16";
         create_output(nullptr, x->dtype());
     }
 }
@@ -53,7 +54,7 @@ VarPtr NcclAllReduceManyOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 void NcclAllReduceManyOp::jit_run() {
     // Validate before opening a group; an unsupported dtype must not leave a
     // half-open group for the next unrelated collective.
-    if (!mean) for (int i=0; i<tensor_count; ++i) nccl_dtype(input(i)->dtype());
+    for (int i=0; i<tensor_count; ++i) nccl_dtype(input(i)->dtype());
     auto comm = nccl_process_group_comm(group_id);
     if (defer_join) nccl_bucket_begin_deferred(completion.get());
     else nccl_bucket_begin(false);
@@ -69,7 +70,7 @@ void NcclAllReduceManyOp::jit_run() {
             wait_for_compute = false;
             checkCudaErrors(ncclAllReduce(
                 x->mem_ptr, y->mem_ptr, x->num,
-                mean ? ncclFloat : nccl_dtype(x->dtype()), mean ? ncclAvg : ncclSum,
+                nccl_dtype(x->dtype()), mean ? ncclAvg : ncclSum,
                 comm, stream));
             nccl_stream_end(x, y);
         }

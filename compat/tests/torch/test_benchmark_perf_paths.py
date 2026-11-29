@@ -1090,7 +1090,9 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             req_out.sum().backward()
             self.assertLess(float(np.abs(ones_req.grad.cpu().numpy() - 1.0).max()), 1e-5)
 
-            cp_d0 = torch.cumprod(xs, dim=0)
+            # Use a lazy (non-finished) input so torch.cumprod runs through the
+            # graph-captured _cumprod_cuda_fast path rather than cuda_eager_scan.
+            cp_d0 = torch.cumprod(xs + 0.0, dim=0)
             cp_d0_np = np.cumprod(xs_np, axis=0)
             ones_d0 = torch.ones((1, 5, 8), device="cuda")
             d0_pre = torch.cat((ones_d0, cp_d0[:-1, :, :]), dim=0)
@@ -1193,11 +1195,13 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                             y_cu = F.grid_sample(
                                 x_cu, g_cu, mode="bilinear", padding_mode=pad, align_corners=align
                             ).float().cpu().numpy()
+                            x_q = x_cu.float().cpu().numpy()
+                            g_q = g_cu.float().cpu().numpy()
                         with jt.flag_scope(use_cuda=0):
                             with torch.no_grad():
                                 y_cpu = F.grid_sample(
-                                    torch.tensor(x_np),
-                                    torch.tensor(g_np),
+                                    torch.tensor(x_q),
+                                    torch.tensor(g_q),
                                     mode="bilinear",
                                     padding_mode=pad,
                                     align_corners=align,

@@ -114,10 +114,16 @@ def _ddp_all_reduce_grouped(pending):
     ops = getattr(owner.jt.compile_extern, 'nccl_ops', None)
     base = owner.jt.core.Var
     dtype = getattr(base, "_frontend_native_dtype", None) or base.__dict__["dtype"]
-    float32 = owner.jt.core.NanoString("float32")
+    first_dtype = dtype.__get__(pending[0][1])
+    supported_dtypes = (
+        owner.jt.core.NanoString("float32"),
+        owner.jt.core.NanoString("bfloat16"),
+        owner.jt.core.NanoString("float16"),
+    )
     bucketed = (state is not None
             and all(item[2] is state for item in pending)
-            and all(dtype.__get__(item[1]) == float32 for item in pending)
+            and first_dtype in supported_dtypes
+            and all(dtype.__get__(item[1]) == first_dtype for item in pending)
             and sum(grad.nbytes for _, grad, _ in pending) >= cap
             and callable(getattr(ops, 'nccl_all_reduce_deferred', None))
             and callable(getattr(ops, 'nccl_wait_many', None)))
@@ -149,10 +155,11 @@ def _ddp_all_reduce_grouped(pending):
         else:
             gradients = None
         if gradients is not None:
-            first_bucket = None
             if eager_buckets:
                 cap = getattr(state, 'eager_bucket_cap_bytes', cap)
                 first_bucket = getattr(state, 'eager_first_bucket_bytes', None)
+            else:
+                first_bucket = getattr(state, 'first_bucket_bytes', None)
             reduced = owner._collectives._all_reduce_mean_bucketed(
                 gradients, cap, grouped=eager_buckets, first_bucket_bytes=first_bucket)
             for grad, value in zip(gradients, reduced):

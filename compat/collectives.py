@@ -148,7 +148,7 @@ def _all_reduce_mean_many(variables):
     ops = _nccl_ops()
     grouped = getattr(ops, 'nccl_all_reduce_many', None) if ops is not None else None
     if callable(grouped):
-        if all(str(value.dtype).rsplit('.', 1)[-1] == 'float32' for value in variables):
+        if all(str(value.dtype).rsplit('.', 1)[-1] in ('float32', 'bfloat16', 'float16') for value in variables):
             return grouped([value.contiguous() for value in variables], mean=True)
         reduced = grouped([value.contiguous() for value in variables])
         return [value / _world_size() for value in reduced]
@@ -194,7 +194,8 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_b
     for bucket in buckets:
         # A rank-agreed readiness order is supplied by DDP. Start each bucket as
         # soon as its local gradients are ready, in the same order per rank.
-        layout = sorted(range(len(bucket)), key=lambda index: bucket[index].numel() % 4 != 0)
+        vec_elems = max(1, 16 // max(1, bucket[0].element_size()))
+        layout = sorted(range(len(bucket)), key=lambda index: bucket[index].numel() % vec_elems != 0)
         layouts.append(layout)
         with jt.flag_scope(node_order=1):
             pieces = [bucket[index].reshape((-1,)) for index in layout]
