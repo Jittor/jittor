@@ -2795,7 +2795,7 @@ constexpr int kFastCatNMax = 32;
 struct CatNArgs {
     const void* ptrs[kFastCatNMax];
     int64_t ends[kFastCatNMax];
-    int64_t widths[kFastCatNMax];
+    int64_t row_strides[kFastCatNMax];
     int64_t uniform_w;
     int n;
 };
@@ -2814,7 +2814,7 @@ __global__ void k_cat_n_contig(
             int k = static_cast<int>(col / args.uniform_w);
             int64_t off = col - static_cast<int64_t>(k) * args.uniform_w;
             const T* src = static_cast<const T*>(args.ptrs[k]);
-            out[idx] = __ldg(src + o * args.uniform_w + off);
+            out[idx] = __ldg(src + o * args.row_strides[k] + off);
         } else {
             int lo = 0, hi = args.n - 1;
             while (lo < hi) {
@@ -2824,7 +2824,7 @@ __global__ void k_cat_n_contig(
             }
             int64_t prev = lo > 0 ? args.ends[lo - 1] : 0;
             const T* src = static_cast<const T*>(args.ptrs[lo]);
-            out[idx] = __ldg(src + o * args.widths[lo] + (col - prev));
+            out[idx] = __ldg(src + o * args.row_strides[lo] + (col - prev));
         }
     }
 }
@@ -2833,7 +2833,7 @@ __global__ void k_cat_n_contig(
 
 void cuda_fast_cat_n_contig(
     const void* const* ptrs, const int64_t* dim_bytes, int n,
-    void* out, int64_t outer
+    void* out, int64_t outer, const int64_t* src_row_strides
 ) {
     if (n <= 0 || n > kFastCatNMax || outer <= 0) return;
     int64_t row_bytes = 0;
@@ -2841,10 +2841,11 @@ void cuda_fast_cat_n_contig(
     bool ok4 = (reinterpret_cast<uintptr_t>(out) & 3u) == 0;
     bool ok2 = (reinterpret_cast<uintptr_t>(out) & 1u) == 0;
     for (int i = 0; i < n; ++i) {
+        int64_t rs = src_row_strides ? src_row_strides[i] : dim_bytes[i];
         row_bytes += dim_bytes[i];
-        ok16 = ok16 && ((dim_bytes[i] & 15) == 0) && is_aligned16(ptrs[i]);
-        ok4 = ok4 && ((dim_bytes[i] & 3) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 3u) == 0);
-        ok2 = ok2 && ((dim_bytes[i] & 1) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 1u) == 0);
+        ok16 = ok16 && ((dim_bytes[i] & 15) == 0) && ((rs & 15) == 0) && is_aligned16(ptrs[i]);
+        ok4 = ok4 && ((dim_bytes[i] & 3) == 0) && ((rs & 3) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 3u) == 0);
+        ok2 = ok2 && ((dim_bytes[i] & 1) == 0) && ((rs & 1) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 1u) == 0);
     }
     if (row_bytes <= 0) return;
     int shift = ok16 ? 4 : (ok4 ? 2 : (ok2 ? 1 : 0));
@@ -2856,7 +2857,8 @@ void cuda_fast_cat_n_contig(
     for (int i = 0; i < n; ++i) {
         args.ptrs[i] = ptrs[i];
         int64_t w = dim_bytes[i] >> shift;
-        args.widths[i] = w;
+        int64_t rs = src_row_strides ? src_row_strides[i] : dim_bytes[i];
+        args.row_strides[i] = rs >> shift;
         if (w != first_w) uniform = false;
         acc += w;
         args.ends[i] = acc;

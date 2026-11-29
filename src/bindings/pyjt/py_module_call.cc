@@ -179,7 +179,8 @@ PyObject* partial_type = nullptr;
 PyObject* group_norm_name = nullptr;
 PyObject* lt_linear_header = nullptr;
 PyObject* lt_linear_source_fn = nullptr;
-std::map<std::tuple<int64, int64, int64, bool, bool>, const string*> lt_linear_sources;
+PyObject* lt_linear_act_build_fn = nullptr;
+std::map<std::tuple<int64, int64, int64, bool, bool, string>, const string*> lt_linear_sources;
 string lt_linear_header_text;
 auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&,
     vector<string>&&, string&&, string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
@@ -957,6 +958,38 @@ PyObject* group_norm_inference(PyObject* dict, PyObject* x) {
 // outside autocast, all three operands one dtype it serves, dense, and a
 // product large enough for it -- so the operator is the one the Python path
 // builds. 8.6 us of host time to build in Python, 74 times a BERT-base forward.
+PyObject* build_lt_linear_inference(PyObject* x, PyObject* weight, PyObject* bias,
+                                    int64 rows, int64 cin, int64 cout,
+                                    bool half, bool capture, const string& act) {
+    if (!lt_linear_source_fn || lt_linear_header_text.empty()) return nullptr;
+    Var* a = GET_RAW_PTR(VarHolder, x)->var;
+    Var* w = GET_RAW_PTR(VarHolder, weight)->var;
+    Var* b = GET_RAW_PTR(VarHolder, bias)->var;
+    int rank = a->shape.size();
+    NanoString dtype = half ? ns_float16 : ns_float32;
+    auto key = std::make_tuple(rows, cin, cout, half, capture, act);
+    auto found = lt_linear_sources.find(key);
+    if (found == lt_linear_sources.end()) {
+        PyObjHolder src(PyObject_CallFunction(lt_linear_source_fn, "LLLsOs",
+            (long long)rows, (long long)cin, (long long)cout, half ? "float16" : "float32",
+            capture ? Py_True : Py_False, act.c_str()));
+        if (!src.obj) return nullptr;
+        Py_ssize_t size;
+        const char* text = PyUnicode_AsUTF8AndSize(src.obj, &size);
+        if (!text) return nullptr;
+        const auto& source = code_source_token(lt_linear_header_text, string(text, size));
+        found = lt_linear_sources.emplace(key, &source).first;
+    }
+    NanoVector shape;
+    for (int i = 0; i < rank - 1; i++) shape.push_back(a->shape[i]);
+    shape.push_back(cout);
+    PyTensorFrontendScope scope(x, nullptr, 0, false);
+    unique_ptr<VarHolder> out(new VarHolder(make_prepared_code(shape, dtype, {a, w, b},
+        found->second, {}, "")));
+    out->stop_grad();
+    return to_py_object<VarHolder*>(out.release());
+}
+
 PyObject* linear_with_bias_inference(PyObject* dict, PyObject* x) {
     // A cuBLASLt kernel: CUDA only. `use_cuda` is also set on ACL.
     if (!lt_linear_source_fn || lt_linear_header_text.empty() || !no_grad || amp_reg
@@ -993,26 +1026,26 @@ PyObject* linear_with_bias_inference(PyObject* dict, PyObject* x) {
     if (rows * cout * cin < (int64(1) << 18)) return nullptr;
     bool half = dtype == ns_float16;
     bool capture = half && keep_graph == 2;
-    auto key = std::make_tuple(rows, cin, cout, half, capture);
-    auto found = lt_linear_sources.find(key);
-    if (found == lt_linear_sources.end()) {
-        PyObjHolder src(PyObject_CallFunction(lt_linear_source_fn, "LLLsO",
-            (long long)rows, (long long)cin, (long long)cout, half ? "float16" : "float32",
-            capture ? Py_True : Py_False));
-        Py_ssize_t size;
-        const char* text = PyUnicode_AsUTF8AndSize(src.obj, &size);
-        if (!text) return nullptr;
-        const auto& source = code_source_token(lt_linear_header_text, string(text, size));
-        found = lt_linear_sources.emplace(key, &source).first;
+    PyObject* y = build_lt_linear_inference(x, weight, bias, rows, cin, cout, half, capture, "");
+    if (!y) return nullptr;
+    if (rows >= 16 && lt_linear_act_build_fn && partial_type) {
+        PyObjHolder holder(y);
+        PyObjHolder build(PyObject_CallFunction(
+            partial_type, "OOOOLLLOO", lt_linear_act_build_fn, x, weight, bias,
+            (long long)rows, (long long)cin, (long long)cout,
+            half ? Py_True : Py_False, capture ? Py_True : Py_False));
+        if (!build.obj) return nullptr;
+        if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
+        PyObjHolder id(PyLong_FromLongLong(GET_RAW_PTR(VarHolder, y)->var->id));
+        PyObjHolder entry(PyTuple_Pack(2, id.obj, build.obj));
+        PyObject** ydict = _PyObject_GetDictPtr(y);
+        if (!ydict) return nullptr;
+        if (!*ydict) *ydict = PyDict_New();
+        if (!*ydict || PyDict_SetItem(*ydict, fuse_activation_key, entry.obj) < 0) return nullptr;
+        Py_INCREF(y);
+        return y;
     }
-    NanoVector shape;
-    for (int i = 0; i < rank - 1; i++) shape.push_back(a->shape[i]);
-    shape.push_back(cout);
-    PyTensorFrontendScope scope(x, nullptr, 0, false);
-    unique_ptr<VarHolder> out(new VarHolder(make_prepared_code(shape, dtype, {a, w, b},
-        found->second, {}, "")));
-    out->stop_grad();
-    return to_py_object<VarHolder*>(out.release());
+    return y;
 }
 
 // The Python owners remain authoritative. A registry override is handled by
@@ -1568,6 +1601,7 @@ void module_call_bind(PyObject* module_cls_, PyObject* dispatch_call_,
     }
     part(lt_linear_header, "lt_linear_header");
     part(lt_linear_source_fn, "lt_linear_source");
+    part(lt_linear_act_build_fn, "lt_linear_act_build");
     lt_linear_header_text.clear();
     if (lt_linear_header && PyUnicode_Check(lt_linear_header)) {
         Py_ssize_t size;
@@ -1602,6 +1636,22 @@ PyObject* group_norm_nhwc_build(PyObject* source, PyObject* weight, PyObject* bi
     if (!out && !PyErr_Occurred())
         throw std::runtime_error("_group_norm_nhwc_build could not build the group norm");
     return out;
+}
+
+PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
+                              int64 rows, int64 cin, int64 cout,
+                              bool half, bool capture, const string& act) {
+    if (act != "relu" && act != "gelu_tanh") {
+        Py_INCREF(Py_None);
+        return Py_None;
+    }
+    if (!is_var(x) || !is_var(weight) || !is_var(bias))
+        throw std::runtime_error("_lt_linear_act_build needs three tensors");
+    if (!lt_linear_source_fn || lt_linear_header_text.empty()) {
+        Py_INCREF(Py_None);
+        return Py_None;
+    }
+    return build_lt_linear_inference(x, weight, bias, rows, cin, cout, half, capture, act);
 }
 
 PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs) {

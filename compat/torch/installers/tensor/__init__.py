@@ -986,7 +986,8 @@ def stack(tensors, dim=0, *, axis=None, out=None):
             if (0 <= d <= nd and first.numel() > 0
                     and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
                             and t.placement_backend in (-1, 1) for t in values)):
-                if all(t._storage_is_contiguous() for t in values):
+                if (all(t._storage_is_contiguous() for t in values)
+                        or (n >= 3 and nd == 1 and d == 1)):
                     fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
                     if fast_cat_n is not None:
                         res = fast_cat_n([t.unsqueeze(d) for t in values], d)

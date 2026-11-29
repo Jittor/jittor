@@ -364,11 +364,14 @@ void AtomicTunerPass::run() {
                             LOGvvvv << "change rvalue to" << rvalue;
                             if (para_opt_level >= 2) {
                                 // keep at least 32 threads (5 bits) on the
-                                // atomic dimension by borrowing from the
-                                // dimensions declared before it
+                                // atomic dimension when its range can fill a
+                                // warp; borrowing 5 bits for tiny reductions
+                                // (range < 32, e.g. 3D dot products or small-k
+                                // sums) leaves most warp lanes idle and
+                                // amplifies atomic contention.
                                 string tn_name = "tn" + S(max_tn);
                                 for (auto& prev : prev_tns) {
-                                    call->insert(ci + 1, "if (" + tn_name + "<5) {int _ = std::min(5-" +
+                                    call->insert(ci + 1, "if ((" + range + ")>=32 && " + tn_name + "<5) {int _ = std::min(5-" +
                                                  tn_name + "," + prev + "); " + tn_name + "+=_; " + prev + "-=_;}");
                                 }
                             }

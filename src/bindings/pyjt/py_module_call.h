@@ -58,4 +58,13 @@ PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs)
 PyObject* group_norm_nhwc_build(PyObject* source, PyObject* weight, PyObject* bias,
                                 int64 groups, double eps, const string& act);
 
+// Inference cuBLASLt linear + bias + fused epilogue activation ("relu" or
+// "gelu_tanh"), matching `lt_linear_cuda._build_act`. Used as the offer left
+// by `linear_with_bias_inference` for a following `nn.ReLU` / `F.relu` /
+// `F.gelu(..., approximate='tanh')`.
+// @pyjt(_lt_linear_act_build)
+PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
+                              int64 rows, int64 cin, int64 cout,
+                              bool half, bool capture, const string& act);
+
 } // namespace jittor

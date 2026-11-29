@@ -1709,6 +1709,7 @@ def _install_module_methods(nn, registry=None):
         "bn_coefficients_key": _normalization._EVAL_COEFFICIENTS,
         "lt_linear_header": _lt_linear._HEADER,
         "lt_linear_source": _lt_linear._source,
+        "lt_linear_act_build": jt.core._lt_linear_act_build,
         "layer_norm_execute": _NativeLayerNorm.execute,
         "layer_norm_inference": _layer_norm_cuda._layer_norm_no_grad_cuda.__wrapped__,
         "layer_norm_source": _layer_norm_cuda._affine_source,

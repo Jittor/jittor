@@ -13,6 +13,7 @@
 #include "ops/composite/code_source.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/fuse_transpose_op.h"
+#include "ops/composite/fast_cat_n_op.h"
 #include "mem/allocator.h"
 #include <array>
 #include <cmath>
@@ -1056,11 +1057,15 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
             return to_py_object<VarHolder*>(new VarHolder(move(out)));
         }
         if (n >= 3 && n <= 32 && query_dispatch_context(vars).backend == "cuda") {
-            bool all_contig = true;
+            bool all_supported = true;
             for (auto* v : vars) {
-                if (!v->is_contiguous()) { all_contig = false; break; }
+                int64_t rs = 0;
+                if (!fast_cat_n_row_stride_bytes(v, (int)dim, rs)) {
+                    all_supported = false;
+                    break;
+                }
             }
-            if (all_contig) {
+            if (all_supported) {
                 VarPtr out = make_fast_cat_n(move(vars), (int)dim);
                 return to_py_object<VarHolder*>(new VarHolder(move(out)));
             }

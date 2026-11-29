@@ -174,6 +174,86 @@ __global__ void _jt_grid_sample_2d_fwd_k(
 }
 
 template <typename T, typename AccT>
+__global__ void _jt_grid_sample_2d_fwd_pts_k(
+    const T* __restrict__ xp,
+    const T* __restrict__ gp,
+    T* __restrict__ yp,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t oH, int64_t oW,
+    int mode, int padding_mode, int align_corners
+) {
+    // 1 thread per spatial point (n, oh, ow), looping over channels C so grid
+    // loads, coordinate unnormalization, boundary padding, and bilinear weights
+    // are computed once instead of C times.
+    const int64_t oHW = oH * oW;
+    const int64_t HW = H * W;
+    const int64_t total_pts = N * oHW;
+    for (int64_t pt = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         pt < total_pts;
+         pt += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t n = pt / oHW;
+        const int64_t hw = pt - n * oHW;
+        const int64_t g_off = pt * 2;
+
+        AccT ix = _jt_gs_compute_coord((AccT)gp[g_off], W, padding_mode, align_corners);
+        AccT iy = _jt_gs_compute_coord((AccT)gp[g_off + 1], H, padding_mode, align_corners);
+
+        const int64_t base_nc = n * C;
+        if (mode == 1) {
+            int64_t ix_n = (int64_t)_jt_gs_rint(ix);
+            int64_t iy_n = (int64_t)_jt_gs_rint(iy);
+            if (ix_n >= 0 && ix_n < W && iy_n >= 0 && iy_n < H) {
+                const int64_t pix = iy_n * W + ix_n;
+                for (int64_t c = 0; c < C; ++c) {
+                    const int64_t nc = base_nc + c;
+                    yp[nc * oHW + hw] = xp[nc * HW + pix];
+                }
+            } else {
+                for (int64_t c = 0; c < C; ++c) {
+                    yp[(base_nc + c) * oHW + hw] = (T)0;
+                }
+            }
+        } else {
+            int64_t ix_nw = (int64_t)_jt_gs_floor(ix);
+            int64_t iy_nw = (int64_t)_jt_gs_floor(iy);
+            int64_t ix_ne = ix_nw + 1;
+            int64_t iy_sw = iy_nw + 1;
+
+            AccT dx = ix - (AccT)ix_nw;
+            AccT dy = iy - (AccT)iy_nw;
+            AccT dnx = (AccT)ix_ne - ix;
+            AccT dny = (AccT)iy_sw - iy;
+
+            const bool nw_ok = (iy_nw >= 0 && iy_nw < H && ix_nw >= 0 && ix_nw < W);
+            const bool sw_ok = (iy_sw >= 0 && iy_sw < H && ix_nw >= 0 && ix_nw < W);
+            const bool ne_ok = (iy_nw >= 0 && iy_nw < H && ix_ne >= 0 && ix_ne < W);
+            const bool se_ok = (iy_sw >= 0 && iy_sw < H && ix_ne >= 0 && ix_ne < W);
+
+            const AccT w_nw = dnx * dny;
+            const AccT w_sw = dnx * dy;
+            const AccT w_ne = dx * dny;
+            const AccT w_se = dx * dy;
+
+            const int64_t off_nw = iy_nw * W + ix_nw;
+            const int64_t off_sw = iy_sw * W + ix_nw;
+            const int64_t off_ne = iy_nw * W + ix_ne;
+            const int64_t off_se = iy_sw * W + ix_ne;
+
+            for (int64_t c = 0; c < C; ++c) {
+                const int64_t nc = base_nc + c;
+                const T* plane = xp + nc * HW;
+                AccT val = (AccT)0;
+                if (nw_ok) val += (AccT)plane[off_nw] * w_nw;
+                if (sw_ok) val += (AccT)plane[off_sw] * w_sw;
+                if (ne_ok) val += (AccT)plane[off_ne] * w_ne;
+                if (se_ok) val += (AccT)plane[off_se] * w_se;
+                yp[nc * oHW + hw] = (T)val;
+            }
+        }
+    }
+}
+
+template <typename T, typename AccT>
 __global__ void _jt_grid_sample_2d_bwd_k(
     const T* __restrict__ xp,
     const T* __restrict__ gp,
@@ -371,15 +451,26 @@ def _grid_sample_2d_fwd_code(x, grid, mode_id, pad_id, align_corners):
         const int64_t W = (int64_t)in0->shape[3];
         const int64_t oH = (int64_t)out0->shape[2];
         const int64_t oW = (int64_t)out0->shape[3];
-        const int64_t total = N * C * oH * oW;
+        const int64_t oHW = oH * oW;
+        const int64_t total_pts = N * oHW;
+        const int64_t total = total_pts * C;
         if (total > 0) {{
             constexpr int threads = 256;
-            const int64_t raw_blocks = (total + threads - 1) / threads;
-            const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-            _jt_grid_sample_2d_fwd_k<in0_type, {acc_t}><<<blocks, threads>>>(
-                in0_p, in1_p, out0_p, N, C, H, W, oH, oW,
-                (int)data["mode"], (int)data["pad"], (int)data["align"]
-            );
+            if (C >= 4 && total_pts >= 1024) {{
+                const int64_t raw_blocks = (total_pts + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_grid_sample_2d_fwd_pts_k<in0_type, {acc_t}><<<blocks, threads>>>(
+                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW,
+                    (int)data["mode"], (int)data["pad"], (int)data["align"]
+                );
+            }} else {{
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_grid_sample_2d_fwd_k<in0_type, {acc_t}><<<blocks, threads>>>(
+                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW,
+                    (int)data["mode"], (int)data["pad"], (int)data["align"]
+                );
+            }}
             CHECK(0 == cudaGetLastError());
         }}
         """,
@@ -466,12 +557,12 @@ def _supports_grid_sample_2d(input, grid, mode="bilinear", padding_mode="zeros",
 
 
 def _grid_sample_cuda(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
-    if (jt.flags.keep_graph == 2 and _dtype_name(input.dtype) == "float32"
-            and _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners)):
-        return _grid_sample_capture_bilinear(input, grid, mode, padding_mode, align_corners)
     mode_id = _MODE_MAP[mode]
     pad_id = _PAD_MAP[padding_mode]
     with device_scope_like(input):
+        if (jt.flags.no_grad and _dtype_name(input.dtype) == "float32"
+                and _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners)):
+            return _grid_sample_capture_bilinear(input, grid, mode, padding_mode, align_corners)
         if jt.flags.no_grad:
             return _grid_sample_2d_fwd_code(
                 input.contiguous(), grid.contiguous(), mode_id, pad_id, bool(align_corners)
@@ -624,16 +715,75 @@ __global__ static void bilinear_grid_sample(
         }
     }
 }
+
+template<bool align_corners>
+__global__ static void bilinear_grid_sample_pts(
+        const float* __restrict__ input, const float* __restrict__ grid,
+        float* __restrict__ output,
+        int64_t batches, int64_t channels, int64_t height, int64_t width,
+        int64_t points) {
+    const int64_t hw = height * width;
+    const int64_t total_pts = batches * points;
+    for (int64_t pt = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         pt < total_pts;
+         pt += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t n = pt / points;
+        const int64_t point = pt - n * points;
+        const float* loc = grid + pt * 2;
+        const float x = grid_coordinate<align_corners>(loc[0], width);
+        const float y = grid_coordinate<align_corners>(loc[1], height);
+        const int64_t base_nc = n * channels;
+        if (!isfinite(x) || !isfinite(y)) {
+            for (int64_t c = 0; c < channels; ++c)
+                output[(base_nc + c) * points + point] = NAN;
+        } else if (x >= -1.0f && x < float(width) && y >= -1.0f && y < float(height)) {
+            const int64_t left = int64_t(floorf(x)), top = int64_t(floorf(y));
+            const int64_t right = left + 1, bottom = top + 1;
+            const float dx = x - float(left), dy = y - float(top);
+            const float dnx = float(right) - x, dny = float(bottom) - y;
+            const bool nw_ok = (top >= 0 && top < height && left >= 0 && left < width);
+            const bool sw_ok = (bottom >= 0 && bottom < height && left >= 0 && left < width);
+            const bool ne_ok = (top >= 0 && top < height && right >= 0 && right < width);
+            const bool se_ok = (bottom >= 0 && bottom < height && right >= 0 && right < width);
+            const float w_nw = dnx * dny, w_sw = dnx * dy, w_ne = dx * dny, w_se = dx * dy;
+            const int64_t off_nw = top * width + left;
+            const int64_t off_sw = bottom * width + left;
+            const int64_t off_ne = top * width + right;
+            const int64_t off_se = bottom * width + right;
+            for (int64_t c = 0; c < channels; ++c) {
+                const int64_t row = base_nc + c;
+                const float* image = input + row * hw;
+                float val = 0.0f;
+                if (nw_ok) val += image[off_nw] * w_nw;
+                if (sw_ok) val += image[off_sw] * w_sw;
+                if (ne_ok) val += image[off_ne] * w_ne;
+                if (se_ok) val += image[off_se] * w_se;
+                output[row * points + point] = val;
+            }
+        } else {
+            for (int64_t c = 0; c < channels; ++c)
+                output[(base_nc + c) * points + point] = 0.0f;
+        }
+    }
+}
 """
 
 _LAUNCH = r"""
-    const int threads = 128;
     const int64_t points = int64_t(out0_shape2) * out0_shape3;
-    const int64_t rows = int64_t(out0_shape0) * out0_shape1;
-    const dim3 blocks(std::min<int64_t>((points + threads - 1) / threads, 65535),
-                      std::min<int64_t>(rows, 65535));
-    bilinear_grid_sample<ALIGN_CORNERS><<<blocks, threads>>>(
-        in0_p, in1_p, out0_p, in0_shape1, in0_shape2, in0_shape3, points, rows);
+    const int64_t total_pts = int64_t(out0_shape0) * points;
+    if (in0_shape1 >= 4 && total_pts >= 1024) {
+        const int threads = 256;
+        const int blocks = (int)std::min<int64_t>((total_pts + threads - 1) / threads, 65535);
+        bilinear_grid_sample_pts<ALIGN_CORNERS><<<blocks, threads>>>(
+            in0_p, in1_p, out0_p, out0_shape0, in0_shape1, in0_shape2, in0_shape3, points);
+    } else {
+        const int threads = 128;
+        const int64_t rows = int64_t(out0_shape0) * out0_shape1;
+        const dim3 blocks(std::min<int64_t>((points + threads - 1) / threads, 65535),
+                          std::min<int64_t>(rows, 65535));
+        bilinear_grid_sample<ALIGN_CORNERS><<<blocks, threads>>>(
+            in0_p, in1_p, out0_p, in0_shape1, in0_shape2, in0_shape3, points, rows);
+    }
     CHECK(0 == cudaGetLastError());
 """
 
@@ -642,7 +792,7 @@ _SOURCES = tuple(_LAUNCH.replace("ALIGN_CORNERS", align) for align in ("false", 
 
 def _grid_sample_capture_bilinear(input, grid, mode, padding_mode, align_corners):
     output_shape = (input.shape[0], input.shape[1], grid.shape[1], grid.shape[2])
-    return jt.code(output_shape, input.dtype, [input, grid],
+    return jt.code(output_shape, input.dtype, [input.contiguous(), grid.contiguous()],
                    cuda_header=_HEADER, cuda_src=_SOURCES[bool(align_corners)], backend="cuda")
 
 def _dense_input(value, op):
@@ -676,7 +826,12 @@ def _stacked_samples(value, shape):
         return None
     stack_src, _ = _stack_sources(levels, points, None)
     same_code = jt.core._pending_cuda_code_is
-    stack = _dense_input(stacked, lambda t: same_code(t, stack_src, ""))
+    stack = _dense_input(stacked, lambda t: (
+        same_code(t, stack_src, "")
+        or (t._producer_name() == "fast_cat_n"
+            and tuple(t.shape) == (batches, channels, queries, levels, points)
+            and len(t._inputs()) == levels)
+    ))
     if stack is None:
         return None
     inputs = []

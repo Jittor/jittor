@@ -657,6 +657,72 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertLess((res.float() - ref_res.float()).abs().max().item(), tol)
                 self.assertLess((out.float() - ref_out.float()).abs().max().item(), tol)
 
+    def test_wave26c_small_k_lt_linear_module_act_fusion_grid_sample_pts_and_strided_cat_n(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. C++ nn.Linear inference path attaches _fuse_activation for ReLU & GELU(tanh)
+            with torch.no_grad():
+                for dt, tol in ((torch.float32, 1e-4), (torch.float16, 2e-2)):
+                    for rows, cin, cout in ((2048, 24, 64), (2048, 31, 64), (1024, 64, 64), (2048, 3, 64)):
+                        lin = torch.nn.Linear(cin, cout).to(device="cuda", dtype=dt)
+                        relu_mod = torch.nn.ReLU()
+                        gelu_mod = torch.nn.GELU(approximate="tanh")
+                        x = torch.randn(rows, cin, device="cuda", dtype=dt) * 0.25
+                        y_relu = relu_mod(lin(x))
+                        self.assertEqual(y_relu._producer_name(), "code")
+                        ref_lin = torch.matmul(x.float(), lin.weight.float().t()) + lin.bias.float()
+                        self.assertLess(
+                            (y_relu.float() - torch.clamp(ref_lin, min=0.0)).abs().max().item(), tol
+                        )
+                        y_gelu = gelu_mod(lin(x))
+                        self.assertEqual(y_gelu._producer_name(), "code")
+                        ref_gelu = F.gelu(ref_lin, approximate="tanh")
+                        self.assertLess((y_gelu.float() - ref_gelu).abs().max().item(), tol)
+
+            # 2. Spatial-point-parallel grid_sample_2d (C >= 4, total_pts >= 1024)
+            with torch.no_grad():
+                rng = np.random.RandomState(26)
+                x_np = rng.randn(2, 16, 12, 14).astype(np.float32) * 0.5
+                g_np = rng.uniform(-1.3, 1.3, size=(2, 1, 1024, 2)).astype(np.float32)
+                x = torch.tensor(x_np, device="cuda")
+                g = torch.tensor(g_np, device="cuda")
+                for mode in ("bilinear", "nearest"):
+                    for pad in ("zeros", "border", "reflection"):
+                        for align in (False, True):
+                            got = F.grid_sample(x, g, mode=mode, padding_mode=pad, align_corners=align)
+                            # C=1 uses the scalar element kernel as exact reference
+                            refs = [
+                                F.grid_sample(x[:, c:c + 1], g, mode=mode, padding_mode=pad, align_corners=align)
+                                for c in range(16)
+                            ]
+                            ref = torch.cat(refs, dim=1)
+                            self.assertLess((got - ref).abs().max().item(), 1e-5)
+
+            # 3. 2D-strided inputs in fast_cat_n (cat & 1D stack, fwd + bwd)
+            dirs = torch.randn(1024, 3, device="cuda", requires_grad=True)
+            x0, x1, x2 = dirs[:, 0:1], dirs[:, 1:2], dirs[:, 2:3]
+            enc = torch.cat(
+                (x0, x1, x2, torch.sin(x0), torch.cos(x0), torch.sin(x1), torch.cos(x1), torch.sin(x2), torch.cos(x2)),
+                dim=-1,
+            )
+            self.assertEqual(enc._producer_name(), "fast_cat_n")
+            ref_enc = torch.cat(
+                [t.contiguous() for t in (x0, x1, x2, torch.sin(x0), torch.cos(x0), torch.sin(x1), torch.cos(x1), torch.sin(x2), torch.cos(x2))],
+                dim=-1,
+            )
+            self.assertLess((enc.detach() - ref_enc.detach()).abs().max().item(), 1e-6)
+            gw = torch.randn_like(enc)
+            (enc * gw).sum().backward()
+            grad_got = dirs.grad.clone()
+            dirs.grad = None
+            (ref_enc * gw).sum().backward()
+            self.assertLess((grad_got - dirs.grad).abs().max().item(), 1e-4)
+
+            st_strided = torch.stack((dirs[:, 0], dirs[:, 1], dirs[:, 2]), dim=-1)
+            self.assertEqual(st_strided._producer_name(), "fast_cat_n")
+            self.assertLess((st_strided.detach() - dirs.detach()).abs().max().item(), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

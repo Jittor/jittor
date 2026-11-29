@@ -683,13 +683,13 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
                   and rows * cin * cout >= (1 << 30))
     tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
-    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 64
-                 and rows * cin * cout >= (1 << 24))
+    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 16
+                 and rows * cin * cout >= (1 << 22))
     large_fp32 = (dtype == "float32" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 31))
     wt_bytes = ((cin * cout * 4) + 255) & ~255
     fp32_nn = (dtype == "float32" and act in ("", "relu") and rows >= 512
-               and min(cin, cout) >= 64 and rows * cin * cout >= (1 << 24)
+               and min(cin, cout) >= 16 and rows * cin * cout >= (1 << 22)
                and wt_bytes <= (32 << 20))
     use_broadcast = bool(tune_large or tuned_half or fp32_tune)
     deep_dot = tune_large and cin >= 2 * max(rows, cout)
@@ -1059,8 +1059,8 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     wt_bytes = ((cin * cout * 4) + 255) & ~255
     use_broadcast = bool(kind == "fwd" and forward_bias and dtype == "float32" and capture_tuning)
     fp32_nn = bool(kind == "fwd" and not transposed_weight and dtype == "float32"
-                   and capture_tuning and rows >= 512 and min(cin, cout) >= 256
-                   and rows * cin * cout >= (1 << 28) and wt_bytes <= (32 << 20))
+                   and capture_tuning and rows >= 512 and min(cin, cout) >= 16
+                   and rows * cin * cout >= (1 << 24) and wt_bytes <= (32 << 20))
     if fp32_nn:
         workspace = max(workspace, wt_bytes + (8 << 20))
     compare_blas = int(capture_tuning and not fold_bias and not forward_bias)

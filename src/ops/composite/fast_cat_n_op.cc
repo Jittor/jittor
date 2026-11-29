@@ -12,6 +12,51 @@
 
 namespace jittor {
 
+static VarPtr make_fast_cat_n_self(vector<Var*>&& tensors, int dim) {
+    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+    return ctor(move(tensors), dim);
+}
+
+bool fast_cat_n_row_stride_bytes(const Var* v, int dim, int64_t& row_stride_bytes) {
+    int nd = (int)v->shape.size();
+    if (nd <= 0 || dim < 0 || dim >= nd) return false;
+    int64_t dsize = v->dtype().dsize();
+    if (v->is_contiguous()) {
+        int64_t row_elems = 1;
+        for (int i = dim; i < nd; ++i) row_elems *= v->shape[i];
+        row_stride_bytes = row_elems * dsize;
+        return true;
+    }
+    if ((int)v->storage_strides.size() != nd) return false;
+    // Axes [dim .. nd-1] must be packed contiguously within each outer row.
+    int64_t expected = 1;
+    for (int i = nd - 1; i >= dim; --i) {
+        int64_t sz = v->shape[i];
+        if (sz > 1 && v->storage_strides[i] != expected) return false;
+        expected *= sz;
+    }
+    // Axes [0 .. dim-1] must advance with a single non-negative row stride.
+    int64_t outer_stride = 0;
+    int64_t expected_outer = 0;
+    bool have_outer = false;
+    for (int i = dim - 1; i >= 0; --i) {
+        int64_t sz = v->shape[i];
+        if (sz <= 1) continue;
+        int64_t st = v->storage_strides[i];
+        if (st < 0) return false;
+        if (!have_outer) {
+            outer_stride = st;
+            expected_outer = st * sz;
+            have_outer = true;
+        } else {
+            if (st != expected_outer) return false;
+            expected_outer *= sz;
+        }
+    }
+    row_stride_bytes = outer_stride * dsize;
+    return true;
+}
+
 FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
     : tensors(tensors), out(nullptr), dim(dim) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat_n requires CUDA";
@@ -20,6 +65,35 @@ FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
     auto dtype = this->tensors[0]->dtype();
     for (auto* v : this->tensors) {
         USER_CHECK(v->dtype() == dtype) << "fast_cat_n requires matching dtypes";
+    }
+    int nd = (int)this->tensors[0]->shape.size();
+    int d = dim < 0 ? dim + nd : dim;
+    if (nd > 0 && d >= 0 && d < nd) {
+        bool need_contig = false;
+        for (auto* v : this->tensors) {
+            int64_t rs = 0;
+            if ((int)v->shape.size() == nd && !fast_cat_n_row_stride_bytes(v, d, rs)) {
+                need_contig = true;
+                break;
+            }
+        }
+        if (need_contig) {
+            vector<VarPtr> held;
+            vector<Var*> raw;
+            held.reserve(this->tensors.size());
+            raw.reserve(this->tensors.size());
+            for (auto* v : this->tensors) {
+                int64_t rs = 0;
+                if (fast_cat_n_row_stride_bytes(v, d, rs)) {
+                    raw.push_back(v);
+                } else {
+                    held.push_back(contiguous_storage(v));
+                    raw.push_back(held.back().ptr);
+                }
+            }
+            forward(make_fast_cat_n_self(move(raw), dim));
+            return;
+        }
     }
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
@@ -81,12 +155,19 @@ void FastCatNOp::run() {
     for (int i = dim + 1; i < nd; ++i) inner *= out->shape[i];
     const void* ptrs[32];
     int64_t dim_bytes[32];
+    int64_t src_row_strides[32];
     int n = (int)tensors.size();
     for (int i = 0; i < n; ++i) {
         ptrs[i] = tensors[i]->mem_ptr;
         dim_bytes[i] = tensors[i]->shape[dim] * inner;
+        int64_t rs = dim_bytes[i];
+        if (!tensors[i]->is_contiguous()) {
+            USER_CHECK(fast_cat_n_row_stride_bytes(tensors[i], dim, rs))
+                << "fast_cat_n unsupported strided layout";
+        }
+        src_row_strides[i] = rs;
     }
-    cuda_fast_cat_n_contig(ptrs, dim_bytes, n, out->mem_ptr, outer);
+    cuda_fast_cat_n_contig(ptrs, dim_bytes, n, out->mem_ptr, outer, src_row_strides);
 #else
     USER_ERROR << "fast_cat_n requires CUDA";
 #endif
