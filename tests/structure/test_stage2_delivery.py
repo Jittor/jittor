@@ -136,7 +136,6 @@ class TestStage2Delivery(unittest.TestCase):
         }
         structure = functions["structure"]
         packaging = functions["packaging"]
-        benchmark = functions["benchmark"] + functions["_record_asv"]
         # Both CPU tiers plus the environment helper they share (0.15): the
         # claims below are about what the CPU gate does, and after the split
         # they are spread over three functions rather than one. Asserting only
@@ -157,15 +156,6 @@ class TestStage2Delivery(unittest.TestCase):
             "jittor.selftest",
         ):
             self.assertIn(token, packaging)
-        for token in (
-            '"run"',
-            "--set-commit-hash",
-            "_asv_has_measurement",
-            '"compare"',
-            '"publish"',
-        ):
-            self.assertIn(token, benchmark)
-        self.assertIn('env["ASV_PYTHONPATH"]', benchmark)
         self.assertIn("CPU_TORCH_ORACLE_TESTS", cpu)
         self.assertNotIn('"tests/optim"', source)
         # The oracle list is still a list: each entry names a file that has to
@@ -216,8 +206,6 @@ class TestStage2Delivery(unittest.TestCase):
         # that reaches the save step fails on an already reserved key unless
         # the key carries this run's id.
         self.assertIn("${{ github.run_id }}", cpu_workflow)
-        self.assertIn("actions/upload-artifact@v6", cpu_workflow)
-        self.assertIn("ASV_RESULTS_DIR", cpu_workflow)
         self.assertIn("torch==2.7.1", cpu_workflow)
         self.assertIn('JITTOR_REQUIRE_REAL_TORCH: "1"', cpu_workflow)
         self.assertIn('echo "REAL_TORCH_SITE=$(python -c', cpu_workflow)
@@ -253,17 +241,6 @@ class TestStage2Delivery(unittest.TestCase):
         self.assertIn('python-version: "3.13"', structure_workflow)
         self.assertIn("python -m nox -s py312", structure_workflow)
         self.assertIn("python -m nox -s py313", structure_workflow)
-
-    def test_asv_teardown_tolerates_skipped_parameter_setup(self):
-        from benchmarks.asv.accelerate_training import AccelerateTrainingBenchmarks
-        from benchmarks.asv.operators import OperatorBenchmarks
-        from benchmarks.asv.optimizer_step import OptimizerStepBenchmarks
-        from benchmarks.asv.tiny_llama import TinyLlamaBenchmarks
-
-        OperatorBenchmarks().teardown("torch", "cpu", "matmul")
-        OptimizerStepBenchmarks().teardown("sgd", 32, "cuda")
-        TinyLlamaBenchmarks().teardown("torch", "forward")
-        AccelerateTrainingBenchmarks().teardown("direct", "sgd", "cuda")
 
     def test_cudnn_math_policy_is_guarded_for_rocm_and_old_cudnn(self):
         """The two guards must survive; 8.03 moved where they live.

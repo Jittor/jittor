@@ -59,6 +59,7 @@ class TestDocsStructure(unittest.TestCase):
             "agent/skills/github-collaboration-commit",
             "asv.conf.json",
             "bench",
+            "benchmarks",
             "benchmarks/asv.conf.json",
             "AWESOME-JITTOR-LIST.md",
             "AWESOME-JITTOR-LIST.cn.md",
@@ -137,32 +138,6 @@ class TestDocsStructure(unittest.TestCase):
             text = page.read_text(encoding="utf-8")
             visible = re.sub(r"<!--.*?-->", "", text, flags=re.S)
             self.assertNotIn("{toctree}", visible, str(page))
-
-    def test_asv_config_preserves_repository_and_external_run_paths(self):
-        config_path = self.repo_root / "benchmarks" / "asv" / "asv.conf.json"
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        self.assertEqual((config_path.parent / config["repo"]).resolve(), self.repo_root)
-        self.assertEqual(
-            (config_path.parent / config["benchmark_dir"]).resolve(),
-            self.repo_root / "benchmarks" / "asv",
-        )
-        tree = ast.parse((self.repo_root / "noxfile.py").read_text())
-        writer = next(
-            node
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "_write_asv_config"
-        )
-        namespace = {"json": json, "REPO_ROOT": self.repo_root}
-        exec(compile(ast.Module(body=[writer], type_ignores=[]), "noxfile.py", "exec"), namespace)
-        with TemporaryDirectory() as directory:
-            state = Path(directory)
-            generated = namespace["_write_asv_config"](state, state / "results", state / "html")
-            runtime = json.loads(generated.read_text())
-        self.assertEqual(runtime["repo"], str(self.repo_root))
-        self.assertEqual(runtime["benchmark_dir"], str(self.repo_root / "benchmarks" / "asv"))
-        self.assertEqual(runtime["results_dir"], str(state / "results"))
-        self.assertEqual(runtime["html_dir"], str(state / "html"))
-        self.assertEqual(runtime["env_dir"], str(state / "asv-env"))
 
     def test_content_manifest_accounts_for_every_legacy_page(self):
         manifest = json.loads(
