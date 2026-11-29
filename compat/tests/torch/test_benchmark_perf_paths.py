@@ -980,10 +980,11 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     w = torch.softmax((qv - kv + dv) * scale, dim=2)
                     return (w * (kv + dv)).sum(dim=2)
 
-            infer_step(feat, idx, q, delta).sync()
-            runner = torch.compile(infer_step, mode="reduce-overhead")
-            for _ in range(5):
-                runner(feat, idx, q, delta).sync()
+            with torch.no_grad():
+                infer_step(feat, idx, q, delta).sync()
+                runner = torch.compile(infer_step, mode="reduce-overhead")
+                for _ in range(5):
+                    runner(feat, idx, q, delta).sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
 
