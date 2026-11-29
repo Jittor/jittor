@@ -1888,7 +1888,9 @@ VarHolder* VarHolder::start_grad() {
     auto alias_state = var->autograd_alias;
     auto dvar = jittor::detach(var);
     dvar->grad_hook = var->grad_hook;
+    release_holder();
     std::swap(dvar.ptr, var);
+    own_holder();
     track_pending();
     var->autograd_alias = move(alias_state);
     if (var->autograd_alias) {

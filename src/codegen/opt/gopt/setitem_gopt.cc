@@ -379,34 +379,34 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     for (int i = 1; i < nin; ++i) {
         if (op->i_to_vs[i] != -1 || op->i_to_o[i] < 0) return;
     }
-    int out_internal = 1 + (!op->is_stop_grad() && op->liveness.forward.active() ? 1 : 0);
     if (out->is_finished() || out->is_sharing() || out->allocator || out->mem_ptr
             || out->holder || out->flag(VarFlags::_kept) || out->flags.get(NodeFlags::_fetch)
-            || out->liveness.forward.count() > out_internal || out->_outputs.empty())
+            || out->_outputs.empty())
         return;
 
     Var* target_var = nullptr;
     int target_lead = 1;
+    SmallVector<Op*, 3> folded_reshapes;
     if (all_fusable_consumers(out)) {
         target_var = out;
         target_lead = 1;
     } else {
         static OpId reshape_id = get_op_id("reshape");
+        static OpId clone_id = get_op_id("clone");
         Var* cur = out;
-        for (int hop = 0; hop < 2; ++hop) {
-            if (cur->outputs().size() != 1) break;
+        for (int hop = 0; hop < 3; ++hop) {
+            if (cur->_outputs.size() != 1) break;
             Op* rop = cur->outputs().front();
-            if (!rop->is_op(reshape_id) || rop->outputs().size() != 1
+            if ((!rop->is_op(reshape_id) && !rop->is_op(clone_id)) || rop->outputs().size() != 1
                     || rop->is_finished() || is_kept_op(rop)
                     || rop->flags.get(NodeFlags::_queued_for_free))
                 break;
             Var* r = rop->outputs().front();
-            int r_internal = 1 + (!rop->is_stop_grad() && rop->liveness.forward.active() ? 1 : 0);
             if (r->is_finished() || r->allocator || r->mem_ptr || r->holder
                     || r->flag(VarFlags::_kept) || r->flags.get(NodeFlags::_fetch)
-                    || r->share_src != cur || r->share_offset != 0 || r->share_next
-                    || r->liveness.forward.count() > r_internal)
+                    || r->share_src != cur || r->share_offset != 0 || r->share_next)
                 break;
+            folded_reshapes.push_back(rop);
             cur = r;
             int nr = (int)cur->shape.size();
             int lead = nr - (nin - 1);
@@ -453,6 +453,12 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     target_var->set_inputs({rop_new});
     rv->release_inputs();
     rop_new->_outputs[0].index = 0;
+    // Detach the replaced GetitemOp (and any folded ReshapeOps) from their inputs
+    // so weak_sync cannot pull the dead gather back into the execution batch.
+    for (int i = (int)folded_reshapes.size() - 1; i >= 0; --i) {
+        folded_reshapes[i]->release_inputs();
+    }
+    op->release_inputs();
 }
 
 void GetitemOp::graph_optimize() {
