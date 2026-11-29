@@ -2787,13 +2787,16 @@ void cuda_fast_cat2_strided4d(
     checkCudaErrors(cudaGetLastError());
 }
 
-// ---- Fast N-way Cat (2..8 contiguous tensors in 1 kernel) ----
+// ---- Fast N-way Cat (2..32 contiguous tensors in 1 kernel) ----
 namespace {
 
+constexpr int kFastCatNMax = 32;
+
 struct CatNArgs {
-    const void* ptrs[8];
-    int64_t ends[8];
-    int64_t widths[8];
+    const void* ptrs[kFastCatNMax];
+    int64_t ends[kFastCatNMax];
+    int64_t widths[kFastCatNMax];
+    int64_t uniform_w;
     int n;
 };
 
@@ -2807,16 +2810,21 @@ __global__ void k_cat_n_contig(
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         int64_t o = idx / row_w;
         int64_t col = idx - o * row_w;
-        int64_t prev = 0;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            if (k >= args.n) break;
-            if (col < args.ends[k]) {
-                const T* src = static_cast<const T*>(args.ptrs[k]);
-                out[idx] = __ldg(src + o * args.widths[k] + (col - prev));
-                break;
+        if (args.uniform_w > 0) {
+            int k = static_cast<int>(col / args.uniform_w);
+            int64_t off = col - static_cast<int64_t>(k) * args.uniform_w;
+            const T* src = static_cast<const T*>(args.ptrs[k]);
+            out[idx] = __ldg(src + o * args.uniform_w + off);
+        } else {
+            int lo = 0, hi = args.n - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (col < args.ends[mid]) hi = mid;
+                else lo = mid + 1;
             }
-            prev = args.ends[k];
+            int64_t prev = lo > 0 ? args.ends[lo - 1] : 0;
+            const T* src = static_cast<const T*>(args.ptrs[lo]);
+            out[idx] = __ldg(src + o * args.widths[lo] + (col - prev));
         }
     }
 }
@@ -2827,7 +2835,7 @@ void cuda_fast_cat_n_contig(
     const void* const* ptrs, const int64_t* dim_bytes, int n,
     void* out, int64_t outer
 ) {
-    if (n <= 0 || n > 8 || outer <= 0) return;
+    if (n <= 0 || n > kFastCatNMax || outer <= 0) return;
     int64_t row_bytes = 0;
     bool ok16 = is_aligned16(out);
     bool ok4 = (reinterpret_cast<uintptr_t>(out) & 3u) == 0;
@@ -2843,13 +2851,17 @@ void cuda_fast_cat_n_contig(
     CatNArgs args;
     args.n = n;
     int64_t acc = 0;
+    int64_t first_w = dim_bytes[0] >> shift;
+    bool uniform = first_w > 0;
     for (int i = 0; i < n; ++i) {
         args.ptrs[i] = ptrs[i];
         int64_t w = dim_bytes[i] >> shift;
         args.widths[i] = w;
+        if (w != first_w) uniform = false;
         acc += w;
         args.ends[i] = acc;
     }
+    args.uniform_w = uniform ? first_w : 0;
     int64_t row_w = acc;
     int blocks = grid_blocks(outer * row_w);
     if (shift == 4) {

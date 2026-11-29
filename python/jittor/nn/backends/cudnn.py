@@ -187,10 +187,14 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
 # work out the output size cuDNN needs told.
 
 def _supports_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
-    return get_library_ops("cudnn") is not None
+    if get_library_ops("cudnn") is None:
+        return False
+    xd = _jittor_dtype_name(x.dtype)
+    wd = _jittor_dtype_name(weight.dtype)
+    return xd == wd or (xd == "float32" and wd == "float32")
 
 
-@optional_kernel("conv_transpose2d", "cuda", dtypes={"float32"},
+@optional_kernel("conv_transpose2d", "cuda", dtypes={"float16", "float32", "bfloat16"},
                  supports=_supports_conv_transpose2d)
 def _try_cudnn_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
     ''' cuDNN-backed conv_transpose2d, or None to fall back to the reindex path. '''
@@ -289,7 +293,7 @@ for _backend in ("rocm_legacy", "corex_legacy"):
                     dtypes={"float16", "float32", "bfloat16"},
                     supports=_supports_conv2d, priority=10)
     register_kernel("conv_transpose2d", _backend, _try_cudnn_conv_transpose2d.__wrapped__,
-                    dtypes={"float32"}, supports=_supports_conv_transpose2d)
+                    dtypes={"float16", "float32", "bfloat16"}, supports=_supports_conv_transpose2d)
     register_kernel("conv3d", _backend, _try_cudnn_conv3d.__wrapped__,
                     supports=_supports_conv3d)
     register_kernel("conv_transpose3d", _backend, _try_cudnn_conv_transpose3d.__wrapped__,

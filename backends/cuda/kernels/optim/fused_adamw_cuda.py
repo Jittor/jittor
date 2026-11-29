@@ -56,7 +56,7 @@ def _supports(entries, *args, **kwargs):
         if (not parameter._storage_is_contiguous()
                 or get_dtype(moment) != dtype or not moment._storage_is_contiguous()
                 or get_dtype(variance) != dtype or not variance._storage_is_contiguous()
-                or get_dtype(gradient) != dtype or not gradient._storage_is_contiguous()):
+                or get_dtype(gradient) != dtype):
             return False
     return True
 
@@ -133,7 +133,9 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
                     batch_step = overlap_step
                 out = jt.fused_adamw(
                     [entries[i][0] for i in batch], [entries[i][1] for i in batch],
-                    [entries[i][2] for i in batch], [entries[i][3] for i in batch],
+                    [entries[i][2] for i in batch],
+                    [entries[i][3] if entries[i][3]._storage_is_contiguous() else entries[i][3].contiguous()
+                     for i in batch],
                     batch_step, float(lr), float(beta1), float(beta2), float(weight_decay), float(eps))
                 for position, index in enumerate(batch):
                     results[index] = (out[position], out[count + position], out[2 * count + position])

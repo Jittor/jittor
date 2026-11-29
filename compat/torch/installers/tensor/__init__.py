@@ -975,7 +975,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
 
     values = list(tensors)
     n = len(values)
-    if (2 <= n <= 8 and jt.flags.no_grad and jt.flags.use_cuda and jt.has_cuda
+    if (2 <= n <= 32 and jt.flags.no_grad and jt.flags.use_cuda and jt.has_cuda
             and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
         first = values[0]
         if isinstance(first, jt.Var) and first.placement_backend in (-1, 1):
@@ -985,15 +985,23 @@ def stack(tensors, dim=0, *, axis=None, out=None):
             d = dim + nd + 1 if dim < 0 else dim
             if (0 <= d <= nd and first.numel() > 0
                     and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
-                            and t.placement_backend in (-1, 1) and t._storage_is_contiguous()
-                            for t in values)):
-                fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
-                if fast_cat_n is not None:
-                    res = fast_cat_n([t.unsqueeze(d) for t in values], d)
-                    if out is not None:
-                        out.assign(res)
-                        return out
-                    return tag_stack(values, dim, res)
+                            and t.placement_backend in (-1, 1) for t in values)):
+                if all(t._storage_is_contiguous() for t in values):
+                    fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
+                    if fast_cat_n is not None:
+                        res = fast_cat_n([t.unsqueeze(d) for t in values], d)
+                        if out is not None:
+                            out.assign(res)
+                            return out
+                        return tag_stack(values, dim, res)
+                elif n == 2 and nd <= 3:
+                    fast_cat2 = getattr(jt.core.ops, "fast_cat2", None)
+                    if fast_cat2 is not None:
+                        res = fast_cat2(values[0].unsqueeze(d), values[1].unsqueeze(d), d, False)
+                        if out is not None:
+                            out.assign(res)
+                            return out
+                        return tag_stack(values, dim, res)
     res = _jt_stack(values, dim)
     if out is not None:
         out.assign(res)

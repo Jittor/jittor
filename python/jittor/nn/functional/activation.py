@@ -128,15 +128,15 @@ def relu(x, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    # A producer (linear, batch norm, etc.) that can fuse ReLU into its own pass
+    # advertises an activation offer on its unexecuted output.
+    fused = _fused_activation(x, "relu")
+    if fused is not None:
+        return fused
     if _CUDA_EAGER_UNARY is not None:
         eager = _CUDA_EAGER_UNARY(x, 16)
         if eager is not None:
             return eager
-    # A normalization that can apply the activation in its own last pass
-    # (the training batch norm) says so on its unexecuted output.
-    fused = _fused_activation(x, "relu")
-    if fused is not None:
-        return fused
     fast = try_dispatch("nn.relu", x, inplace=inplace)
     if fast is not None:
         return fast

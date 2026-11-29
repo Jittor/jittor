@@ -16,8 +16,8 @@ FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
     : tensors(tensors), out(nullptr), dim(dim) {
     USER_CHECK(no_grad) << "fast_cat_n requires no_grad";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat_n requires CUDA";
-    USER_CHECK(this->tensors.size() >= 2 && this->tensors.size() <= 8)
-        << "fast_cat_n supports 2..8 inputs, got " << this->tensors.size();
+    USER_CHECK(this->tensors.size() >= 2 && this->tensors.size() <= 32)
+        << "fast_cat_n supports 2..32 inputs, got " << this->tensors.size();
     auto dtype = this->tensors[0]->dtype();
     for (auto* v : this->tensors) {
         USER_CHECK(v->dtype() == dtype) << "fast_cat_n requires matching dtypes";
@@ -63,8 +63,8 @@ void FastCatNOp::run() {
     int64_t outer = 1, inner = out->dtype().dsize();
     for (int i = 0; i < dim; ++i) outer *= out->shape[i];
     for (int i = dim + 1; i < nd; ++i) inner *= out->shape[i];
-    const void* ptrs[8];
-    int64_t dim_bytes[8];
+    const void* ptrs[32];
+    int64_t dim_bytes[32];
     int n = (int)tensors.size();
     for (int i = 0; i < n; ++i) {
         ptrs[i] = tensors[i]->mem_ptr;

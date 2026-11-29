@@ -502,6 +502,67 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                         np.testing.assert_array_equal(flat_i[r], exp_i)
                         np.testing.assert_array_equal(flat_v[r], row[exp_i])
 
+    def test_wave25b_fast_cat32_conv_transpose_bf16_relu_linear_and_strided_grad_adamw(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. fast_cat_n up to 16 tensors (uniform stack + non-uniform cat) & strided stack(2)
+            xs = [torch.randn(128, device="cuda", dtype=torch.float32) for _ in range(16)]
+            st16 = torch.stack(xs, dim=-1)
+            self.assertEqual(st16._producer_name(), "fast_cat_n")
+            for i in range(16):
+                self.assertEqual((st16[:, i] - xs[i]).abs().max().item(), 0.0)
+            parts = [torch.randn(64, 1 + (i % 3), device="cuda") for i in range(12)]
+            cat12 = torch.cat(parts, dim=-1)
+            self.assertEqual(cat12._producer_name(), "fast_cat_n")
+            off = 0
+            for p in parts:
+                w = p.shape[-1]
+                self.assertEqual((cat12[:, off:off + w] - p).abs().max().item(), 0.0)
+                off += w
+            mat = torch.randn(256, 3, device="cuda")
+            st2 = torch.stack((mat[:, 0], mat[:, 2]), dim=-1)
+            self.assertEqual(st2._producer_name(), "fast_cat2")
+            self.assertEqual((st2[:, 0] - mat[:, 0]).abs().max().item(), 0.0)
+            self.assertEqual((st2[:, 1] - mat[:, 2]).abs().max().item(), 0.0)
+
+            # 2. ConvTranspose2d BF16 / FP16 via cuDNN
+            for dt in (torch.float16, torch.bfloat16):
+                x = torch.randn(2, 32, 8, 8, device="cuda", dtype=dt)
+                w = torch.randn(32, 16, 2, 2, device="cuda", dtype=dt)
+                b = torch.randn(16, device="cuda", dtype=dt)
+                got = F.conv_transpose2d(x, w, b, stride=2)
+                ref = F.conv_transpose2d(x.float(), w.float(), b.float(), stride=2).to(dt)
+                self.assertLess((got.float() - ref.float()).abs().max().item(), 5e-2)
+
+            # 3. Fused Linear + ReLU (cuBLASLt epilogue + tiny-K FP32)
+            for rows, cin, cout in ((2048, 3, 128), (1024, 128, 128)):
+                x = torch.randn(rows, cin, device="cuda", dtype=torch.float32) * 0.2
+                w = torch.randn(cout, cin, device="cuda", dtype=torch.float32) * 0.2
+                b = torch.randn(cout, device="cuda", dtype=torch.float32) * 0.1
+                got = F.relu(F.linear(x, w, b))
+                ref = torch.clamp(torch.matmul(x, w.t()) + b, min=0.0)
+                self.assertLess((got - ref).abs().max().item(), 1e-4)
+
+        # 4. fused_adamw accepts non-contiguous parameter grad inside StepCapture
+        with jt.flag_scope(use_cuda=1):
+            p = torch.nn.Parameter(torch.randn(16, 4, device="cuda"))
+            opt = torch.optim.AdamW([p], lr=1e-2)
+
+            def step(x):
+                y = (p.unsqueeze(1).expand(16, 4, 4).reshape(64, 4) * x).sum()
+                y.backward()
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                return y.detach()
+
+            x = torch.randn(64, 4, device="cuda")
+            step(x).sync()
+            runner = torch.compile(step, mode="reduce-overhead")
+            for _ in range(5):
+                runner(x).sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
 
 if __name__ == "__main__":
     unittest.main()

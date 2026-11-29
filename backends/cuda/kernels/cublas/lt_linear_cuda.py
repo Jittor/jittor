@@ -166,6 +166,16 @@ __global__ static void jt_lt_add_bias_gelu(T* out, const T* bias,
 }
 
 template <typename T>
+__global__ static void jt_lt_add_bias_relu(T* out, const T* bias,
+                                           int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = float(out[i]) + float(bias[i % cout]);
+        out[i] = T(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <typename T>
 __global__ static void jt_lt_round_bias(
         const float* product, const T* bias, T* out, int64_t total, int cout) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -180,6 +190,42 @@ __global__ static void jt_lt_round_bias_gelu(
     for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
         float v = product[i] + float(bias[i % cout]);
         out[i] = T(jt_lt_gelu_tanh(v));
+    }
+}
+
+template <typename T>
+__global__ static void jt_lt_round_bias_relu(
+        const float* product, const T* bias, T* out, int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = product[i] + float(bias[i % cout]);
+        out[i] = T(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <int CIN, bool RELU>
+__global__ static void jt_lt_tiny_k_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows, int cout) {
+    __shared__ float sw[512 * 8];
+    __shared__ float sb[512];
+    const int wn = cout * CIN;
+    for (int i = threadIdx.x; i < wn; i += blockDim.x) sw[i] = w[i];
+    for (int i = threadIdx.x; i < cout; i += blockDim.x) sb[i] = bias[i];
+    __syncthreads();
+    const int64_t total = rows * cout;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx / cout;
+        const int c = (int)(idx - r * cout);
+        const float* xr = x + r * CIN;
+        const float* wc = sw + c * CIN;
+        float acc = sb[c];
+        #pragma unroll
+        for (int k = 0; k < CIN; ++k)
+            acc = __fmaf_rn(xr[k], wc[k], acc);
+        out[idx] = RELU ? (acc > 0.0f ? acc : 0.0f) : acc;
     }
 }
 
@@ -577,11 +623,11 @@ def _supports(x, weight, bias, *args, **kwargs):
 
 
 @functools.lru_cache(maxsize=256)
-def _source(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
+def _source(rows, cin, cout, dtype, capture=False, act=""):
     # Precompiled vectorized warp-reduction GEMV+bias for small-batch decode
     # (rows = 1..4). Bypasses cuBLASLt GEMM tiles (34-168 GB/s at M=1) and
     # achieves ~850 GB/s with exact FP32 accumulation and CUDA graph support.
-    if not gelu_tanh and 1 <= rows <= 4 and cout >= 64 and cin >= 64:
+    if not act and 1 <= rows <= 4 and cout >= 64 and cin >= 64:
         if dtype == "float32" and (cin % 4) == 0:
             return f"""
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
@@ -594,7 +640,7 @@ def _source(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
             {rows}, {cout}, {cin}, (void*)cudaStreamPerThread);
         return;
     }}
-    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, gelu_tanh=False)
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act="")
         if dtype in ("float16", "bfloat16") and (cin % 8) == 0:
             is_bf16 = 1 if dtype == "bfloat16" else 0
             return f"""
@@ -605,11 +651,27 @@ def _source(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
             {rows}, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
         return;
     }}
-    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, gelu_tanh=False)
-    return _source_cublaslt(rows, cin, cout, dtype, capture=capture, gelu_tanh=gelu_tanh)
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act="")
+    if (dtype == "float32" and act in ("", "relu")
+            and 1 <= cin <= 8 and 16 <= cout <= 512 and rows >= 1024):
+        relu_flag = "true" if act == "relu" else "false"
+        return f"""
+    if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST) {{
+        int64_t total = (int64_t){rows} * {cout};
+        int blocks = (int)std::min<int64_t>((total + 255) / 256, 65535);
+        jt_lt_tiny_k_f32<{cin}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows}, {cout});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+    return _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
 
 
-def _source_cublaslt(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
+def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     # The one place the element type enters the kernel. The accumulate is
     # float32 for both -- `cublas_gemm_mode`'s choice for float16 -- so alpha
     # and beta stay floats either way.
@@ -621,13 +683,13 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
                   and rows * cin * cout >= (1 << 30))
     tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
-    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 128
-                 and rows * cin * cout >= (1 << 27))
+    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 64
+                 and rows * cin * cout >= (1 << 24))
     large_fp32 = (dtype == "float32" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 31))
     wt_bytes = ((cin * cout * 4) + 255) & ~255
-    fp32_nn = (dtype == "float32" and not gelu_tanh and rows >= 512
-               and min(cin, cout) >= 256 and rows * cin * cout >= (1 << 28)
+    fp32_nn = (dtype == "float32" and act in ("", "relu") and rows >= 512
+               and min(cin, cout) >= 64 and rows * cin * cout >= (1 << 24)
                and wt_bytes <= (32 << 20))
     use_broadcast = bool(tune_large or tuned_half or fp32_tune)
     deep_dot = tune_large and cin >= 2 * max(rows, cout)
@@ -685,14 +747,27 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
     wide_product = ""
     use_wide = "false"
     probe_wide = ""
-    round_bias_kernel = "jt_lt_round_bias_gelu" if gelu_tanh else "jt_lt_round_bias"
-    add_bias_kernel = "jt_lt_add_bias_gelu" if gelu_tanh else "jt_lt_add_bias"
-    epilogue_enum = "CUBLASLT_EPILOGUE_GELU_BIAS" if gelu_tanh else "CUBLASLT_EPILOGUE_BIAS"
-    broadcast_epilogue_set = """
-            cublasLtEpilogue_t bep = CUBLASLT_EPILOGUE_GELU;
+    round_bias_kernel = {
+        "gelu_tanh": "jt_lt_round_bias_gelu",
+        "relu": "jt_lt_round_bias_relu",
+    }.get(act, "jt_lt_round_bias")
+    add_bias_kernel = {
+        "gelu_tanh": "jt_lt_add_bias_gelu",
+        "relu": "jt_lt_add_bias_relu",
+    }.get(act, "jt_lt_add_bias")
+    epilogue_enum = {
+        "gelu_tanh": "CUBLASLT_EPILOGUE_GELU_BIAS",
+        "relu": "CUBLASLT_EPILOGUE_RELU_BIAS",
+    }.get(act, "CUBLASLT_EPILOGUE_BIAS")
+    bep_enum = {
+        "gelu_tanh": "CUBLASLT_EPILOGUE_GELU",
+        "relu": "CUBLASLT_EPILOGUE_RELU",
+    }.get(act)
+    broadcast_epilogue_set = f"""
+            cublasLtEpilogue_t bep = {bep_enum};
             CHECK(cublasLtMatmulDescSetAttribute(broadcast_op, CUBLASLT_MATMUL_DESC_EPILOGUE,
                   &bep, sizeof(bep)) == CUBLAS_STATUS_SUCCESS);
-""" if gelu_tanh else ""
+""" if bep_enum else ""
     if dtype == "bfloat16":
         # The wide product is also a candidate when a deep or narrow
         # reduction gives the FP32-output GEMM a better decomposition.
@@ -736,13 +811,13 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
         {add_bias_kernel}<{kt}><<<blocks, 256>>>(out0_p, in2_p, total, cout);
 """
     row_product = ""
-    if not gelu_tanh and rows == 1 and dtype == "float32":
+    if not act and rows == 1 and dtype == "float32":
         row_product = """
     if (tier == jittor::F32_HIGHEST &&
         jittor::row_product::launch<float, true>(in0_p, in1_p, in2_p, out0_p, cin, cout))
         return;
         """
-    elif not gelu_tanh and rows == 1 and dtype == "bfloat16":
+    elif not act and rows == 1 and dtype == "bfloat16":
         row_product = """
     if (jittor::row_product::launch<__nv_bfloat16, true>(in0_p, in1_p, in2_p, out0_p, cin, cout))
         return;
@@ -827,7 +902,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, gelu_tanh=False):
         if (bias_layout) {{
             cublasLtMatmulDescCreate(&broadcast_ops_nn[slot], compute, CUDA_R_32F);
             cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_n, sizeof(ta_n));
-            cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));
+            cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));{broadcast_epilogue_set.replace("broadcast_op", "broadcast_ops_nn[slot]")}
         }}
     }}
     cublasLtMatmulDesc_t op_nn = ops_nn[slot];
@@ -1452,11 +1527,11 @@ def lt_linear_cuda(x, weight, bias):
         from jittor.nn.functional.activation import offer_activation
         def _build_act(act, _x=x, _w=weight, _b=bias, _shape=shape, _rows=rows,
                        _cin=cin, _cout=cout, _dtype=dtype, _cap=capture):
-            if act != "gelu_tanh":
+            if act not in ("gelu_tanh", "relu"):
                 return None
             out = jt.code(_shape[:-1] + [_cout], _dtype, [_x, _w, _b],
                           cuda_header=_HEADER,
-                          cuda_src=_source(_rows, _cin, _cout, _dtype, _cap, True))
+                          cuda_src=_source(_rows, _cin, _cout, _dtype, _cap, act))
             if jt.flags.keep_graph == 2:
                 from jittor._runtime.step_capture import _remember_pure_code
                 return _remember_pure_code(out)
