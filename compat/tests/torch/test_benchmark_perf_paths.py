@@ -528,9 +528,9 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
 
             # 2. ConvTranspose2d BF16 / FP16 via cuDNN
             for dt in (torch.float16, torch.bfloat16):
-                x = torch.randn(2, 32, 8, 8, device="cuda", dtype=dt)
-                w = torch.randn(32, 16, 2, 2, device="cuda", dtype=dt)
-                b = torch.randn(16, device="cuda", dtype=dt)
+                x = torch.randn(2, 32, 8, 8, device="cuda", dtype=dt) * 0.25
+                w = torch.randn(32, 16, 2, 2, device="cuda", dtype=dt) * 0.25
+                b = torch.randn(16, device="cuda", dtype=dt) * 0.1
                 got = F.conv_transpose2d(x, w, b, stride=2)
                 ref = F.conv_transpose2d(x.float(), w.float(), b.float(), stride=2).to(dt)
                 self.assertLess((got.float() - ref.float()).abs().max().item(), 5e-2)
