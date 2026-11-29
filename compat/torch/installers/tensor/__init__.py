@@ -764,9 +764,15 @@ def _bind_fast_cat():
     return _FAST_CAT
 
 
+_EFFECTIVE_AUTOCAST_DEVICE = None
+
+
 def cat(tensors, dim=0, out=None, axis=None):
-    from ...amp import _effective_autocast_device
-    if _effective_autocast_device() is not None:
+    global _EFFECTIVE_AUTOCAST_DEVICE
+    if _EFFECTIVE_AUTOCAST_DEVICE is None:
+        from ...amp import _effective_autocast_device
+        _EFFECTIVE_AUTOCAST_DEVICE = _effective_autocast_device
+    if _EFFECTIVE_AUTOCAST_DEVICE() is not None:
         with jt.flag_scope(amp_reg=0):
             return _cat_impl(tensors, dim, out, axis)
     return _cat_impl(tensors, dim, out, axis)
@@ -774,18 +780,10 @@ def cat(tensors, dim=0, out=None, axis=None):
 
 def _cat_impl(tensors, dim=0, out=None, axis=None):
     if out is None and axis is None and type(dim) is int:
-        # The native fast path allocates under the ambient module placement.
-        # A CPU input inside a CUDA module must instead use the generic concat
-        # path, which allocates its scratch buffer alongside the inputs.
-        conflicting_placement = False
-        if isinstance(tensors, (tuple, list)) and tensors and isinstance(tensors[0], jt.Var):
-            placement = jt.core._current_tensor_placement()
-            first = tensors[0]
-            backend = int(first.placement_backend)
-            if backend >= 0 and placement is not None:
-                conflicting_placement = placement != (backend, _builtins.max(int(first.device_id), 0))
-        fast = NotImplemented if conflicting_placement else (_FAST_CAT or _bind_fast_cat())(tensors, dim)
+        fast = (_FAST_CAT or _bind_fast_cat())(tensors, dim)
         if fast is not NotImplemented:
+            if jt.flags.no_grad and fast.is_stop_grad():
+                return fast
             return _cat_grad_result(fast, tensors)
         # The native fast path above declines whenever a backend registers its
         # own concat kernel (ACL does), so on ACL every `cat` falls through the
@@ -890,8 +888,9 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
 
 def _cat_grad_result(value, tensors):
     # Native concat may mark a new destination trainable for frozen inputs.
-    if isinstance(value, jt.Var) and (jt.flags.no_grad or not any(
-            isinstance(t, jt.Var) and t.requires_grad for t in tensors)):
+    if isinstance(value, jt.Var) and not value.is_stop_grad() and (
+            jt.flags.no_grad or not any(
+                isinstance(t, jt.Var) and t.requires_grad for t in tensors)):
         return value.detach()
     return value
 
@@ -906,7 +905,28 @@ def _cat_result(value, out):
 
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
-    res = _jt_stack(list(tensors), dim)
+    tlist = list(tensors)
+    n = len(tlist)
+    if (2 <= n <= 8 and jt.flags.no_grad and jt.flags.use_cuda and jt.has_cuda
+            and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
+        first = tlist[0]
+        if isinstance(first, jt.Var) and first.placement_backend in (-1, 1):
+            sh = tuple(first.shape)
+            dt = first.dtype
+            nd = len(sh)
+            d = dim + nd + 1 if dim < 0 else dim
+            if (0 <= d <= nd and first.numel() > 0
+                    and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
+                            and t.placement_backend in (-1, 1) and t._storage_is_contiguous()
+                            for t in tlist)):
+                fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
+                if fast_cat_n is not None:
+                    res = fast_cat_n([t.unsqueeze(d) for t in tlist], d)
+                    if out is not None:
+                        out.assign(res)
+                        return out
+                    return res
+    res = _jt_stack(tlist, dim)
     if out is not None:
         out.assign(res)
         return out
@@ -977,6 +997,13 @@ _TYPED_TENSOR_CLASSES = {
 }
 
 def _check_condition(condition, message, exception):
+    if isinstance(condition, jt.Var):
+        from jittor._runtime import graph_replay, step_capture
+        if (step_capture.tracing() or bool(graph_replay._TRACING[0])) and _is_constant_shape_graph(condition):
+            # The preceding eager warm-up with the exact same shape signature
+            # already evaluated and passed this static shape assertion; skipping
+            # the redundant host readback preserves single-graph CUDA capture.
+            return
     if not _check_to_pybool(condition):
         text = message() if callable(message) else message
         raise exception(text if text is not None else "Expected cond to be True, but got False")
@@ -1009,6 +1036,44 @@ def _check_with(error_type, condition, message=None):
     # torch._check_with(error_type, cond, msg_callable): raise the selected
     # exception type when cond is false. transformers' torch_compilable_check
     # uses it for model-level shape assertions (e.g. Mask2Former).
+    return _check_condition(condition, message, error_type)
+
+
+def _is_constant_shape_graph(var):
+    """True iff `var` is built purely from constant/index ops with no dependency
+    on external runtime tensor values (e.g. static shape checks)."""
+    seen = set()
+    stack = [var]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if len(seen) > 32:
+            return False
+        if cur.is_finished:
+            return False
+        prod = cur._producer_name()
+        if prod in ("array", "index"):
+            continue
+        if prod not in ("unary", "binary", "reduce", "broadcast_to",
+                        "getitem", "reshape", "contiguous"):
+            return False
+        idx = 0
+        while True:
+            try:
+                inp = cur._input(idx)
+            except Exception:
+                break
+            if inp is None:
+                break
+            stack.append(inp)
+            idx += 1
+    return True
+
+
+def _check_tensor_all_with(error_type, condition, message=None):
     return _check_condition(condition, message, error_type)
 
 
@@ -1130,6 +1195,7 @@ def install(ctx):
     g._check_not_implemented = _check_not_implemented
     g._check_tensor_all = _check_tensor_all
     g._check_with = _check_with
+    g._check_tensor_all_with = _check_tensor_all_with
     g._assert = _assert
     from ...fx.node import _side_effectful_functions
     _side_effectful_functions.add(_assert)

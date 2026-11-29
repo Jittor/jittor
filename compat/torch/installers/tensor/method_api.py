@@ -961,6 +961,12 @@ def _align_advanced_index(data, index):
 
 
 def _torch_getitem(self, slices):
+    # Try the C++ basic-index fast path FIRST: it handles int/slice/None/Ellipsis
+    # and tuples of them (e.g. RoPE's `x[..., :64]`) directly in C++ and returns
+    # NotImplemented immediately for bool/list/ndarray/Var advanced indices.
+    fast = _owner.jt.core._fast_getitem(self, slices)
+    if fast is not NotImplemented:
+        return fast
     slices = _normalize_index_sequence(slices)
     # Convert advanced masks before the native fast path or dispatcher.
     def normalize(index):
@@ -1119,6 +1125,36 @@ def _to(self, *args, **kwargs):
         placement = self.placement_backend
         if placement == 0 or (placement > 0 and self.location() != "cpu"):
             return self
+    # Same-device no-op (e.g. ``mask.to(device)`` or ``x.to(device=device)``).
+    if not getattr(self, "_jittor_torch_meta", False):
+        if len(args) == 1 and not kwargs and isinstance(args[0], _owner.device):
+            tgt = args[0]
+            placement = self.placement_backend
+            if tgt.type == "cpu" and placement == 0:
+                return self
+            if tgt.type == "cuda" and placement == 1 and self.location() != "cpu":
+                tgt_idx = tgt.index
+                if tgt_idx is None:
+                    tgt_idx = max(int(_owner.jt.core.current_device()), 0)
+                if int(tgt_idx) == int(self.device_id):
+                    return self
+        elif not args and len(kwargs) == 1 and "device" in kwargs:
+            tgt = kwargs["device"]
+            placement = self.placement_backend
+            if isinstance(tgt, _owner.device):
+                if tgt.type == "cpu" and placement == 0:
+                    return self
+                if tgt.type == "cuda" and placement == 1 and self.location() != "cpu":
+                    tgt_idx = tgt.index
+                    if tgt_idx is None:
+                        tgt_idx = max(int(_owner.jt.core.current_device()), 0)
+                    if int(tgt_idx) == int(self.device_id):
+                        return self
+            elif tgt == "cpu" and placement == 0:
+                return self
+            elif tgt == "cuda" and placement == 1 and self.location() != "cpu":
+                if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
+                    return self
     # Matching another tensor need not turn its explicit placement into a
     # Python device and resolve it again. Keep copies, casts, meta tensors and
     # accelerator storage parked on the host on the ordinary conversion path.

@@ -78,16 +78,23 @@ def _is_meta_device_request(value):
     return name == "meta"
 
 
+_TENSOR_FRONTEND = None
+
+
 def _invoke_factory(name, args, kwargs):
+    global _TENSOR_FRONTEND
     context = get_install_context(jt)
     implementation = context.state.get("factory_implementations", {}).get(name)
     if implementation is None:
         raise RuntimeError("torch.%s is not installed" % name)
-    from ..frontend import tensor_frontend
+    tensor_frontend = _TENSOR_FRONTEND
+    if tensor_frontend is None:
+        from ..frontend import tensor_frontend
+        _TENSOR_FRONTEND = tensor_frontend
     like = args[0] if args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT) else None
     if name == "randn_like" and not args:
         like = kwargs.get("input", kwargs.get("x"))
-    if name == "normal":
+    elif name == "normal":
         mean = kwargs.get("mean", args[0] if args else None)
         std = kwargs.get("std", args[1] if len(args) > 1 else None)
         like = mean if isinstance(mean, jt.Var) else std if isinstance(std, jt.Var) else None
@@ -108,7 +115,7 @@ def _invoke_factory(name, args, kwargs):
             or (isinstance(like, jt.Var) and getattr(like, "_jittor_torch_meta", False))
         )
     )
-    if not meta and name in ("empty", "empty_like"):
+    if not meta and (name == "empty" or name == "empty_like"):
         result = _fresh_cuda_empty(context.target_namespace, name, implementation, args,
                                    kwargs, requested, like)
         if result is not None:
@@ -128,19 +135,26 @@ def _invoke_factory(name, args, kwargs):
     return result
 
 
+def _is_floating_bound(value):
+    if isinstance(value, jt.Var):
+        return _jittor_dtype_name(value.dtype).startswith(("float", "bfloat"))
+    return isinstance(value, (float, np.floating))
+
+
 def arange(*args, **kwargs):
     # Torch infers int64 for all-integer bounds and the current default
     # floating dtype for any floating bound. Explicit dtype=None has the same
     # inference semantics as omitting dtype, unlike the size factories.
     if kwargs.get("dtype") is None:
-        bounds = tuple(args[:3]) + tuple(kwargs[k] for k in ("start", "end", "step") if k in kwargs)
-        def is_floating(value):
-            if isinstance(value, jt.Var):
-                return _jittor_dtype_name(value.dtype).startswith(("float", "bfloat"))
-            return isinstance(value, (float, np.floating))
-        kwargs = dict(kwargs)
-        kwargs["dtype"] = (get_install_context(jt).target_namespace.get_default_dtype()
-                           if any(is_floating(value) for value in bounds) else "int64")
+        if (args and len(args) <= 3 and all(type(v) is int for v in args)
+                and "start" not in kwargs and "end" not in kwargs and "step" not in kwargs):
+            kwargs = dict(kwargs)
+            kwargs["dtype"] = "int64"
+        else:
+            bounds = tuple(args[:3]) + tuple(kwargs[k] for k in ("start", "end", "step") if k in kwargs)
+            kwargs = dict(kwargs)
+            kwargs["dtype"] = (get_install_context(jt).target_namespace.get_default_dtype()
+                               if any(_is_floating_bound(value) for value in bounds) else "int64")
     return _invoke_factory("arange", args, kwargs)
 
 
@@ -491,7 +505,6 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
                 dtype is get_install_context(jt).target_namespace.int64):
             out = orig(*args, dtype="int64")
             out._jittor_torch_ext_mutable = True
-            out.requires_grad_(False)
             return out
     if (orig is _FRESH_CONSTANT_LIKE.get(name)
             and len(args) == (2 if name == "full_like" else 1)

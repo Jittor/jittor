@@ -322,7 +322,7 @@ def _call(self, *args, **kwargs):
     # `_fsdp_state` is set only by fsdp2, so a module carrying one is proof
     # that fsdp2 was imported and therefore registered -- see
     # jittor/compat/fsdp_hooks.py for why this file must not import it.
-    state = getattr(self, "_fsdp_state", None)
+    state = self.__dict__.get("_fsdp_state")
     if state is not None and getattr(state, "true_fsdp_initialized", False):
         _fsdp = _fsdp_hooks.provider()
         if _fsdp is not None:
