@@ -159,7 +159,7 @@ int jt_cudnn_sdpa_backward(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_
 # in. `layout` has a bit per tensor (q 1, k 2, v 4) for one given to the kernel
 # as [batch, seq, heads, head_dim] -- the tensor a transpose view was taken of
 # -- rather than [batch, heads, seq, head_dim]; see cudnn_sdpa.cc.
-_Q, _K, _V, _PACKED_QKV, _TUNE_FORWARD, _DENSE_OUTPUT = 1, 2, 4, 8, 16, 32
+_Q, _K, _V, _PACKED_QKV, _TUNE_FORWARD, _DENSE_OUTPUT, _PACKED_KV = 1, 2, 4, 8, 16, 32, 64
 
 
 def _dims(layout):
@@ -167,6 +167,9 @@ def _dims(layout):
         return ("in0->shape[0], in0->shape[3], in0->shape[3], in0->shape[1], "
                 "in0->shape[1], in0->shape[4]")
     q_seq, k_seq = layout & _Q, layout & _K
+    if layout & _PACKED_KV:
+        return ("in0->shape[0], in0->shape[%d], in1->shape[3], in0->shape[%d], "
+                "in1->shape[1], in0->shape[3]" % (2 if q_seq else 1, 1 if q_seq else 2))
     return ("in0->shape[0], in0->shape[%d], in1->shape[%d], in0->shape[%d], "
             "in1->shape[%d], in0->shape[3]" % (2 if q_seq else 1, 2 if k_seq else 1,
                                                1 if q_seq else 2, 1 if k_seq else 2))
@@ -239,6 +242,37 @@ def _packed_qkv_view(query, key, value):
             if dim_size > 1 and actual_s != exp_s:
                 return None
     return root.detach().reshape((b, s, 3, h, d))
+
+
+def _packed_kv_view(key, value):
+    """Return a dense ``(b, s, 2, h, d)`` view if ``k, v`` are slices of one
+    packed KV projection ``[b, s, 2, h, d]`` (or ``[b, s, 2*h*d]``), else None.
+    """
+    if tuple(key.shape) != tuple(value.shape):
+        return None
+    b, h, s, d = (int(size) for size in key.shape)
+    if b <= 0 or h <= 0 or s <= 0 or d <= 0:
+        return None
+    if key._storage_is_contiguous() and value._storage_is_contiguous():
+        return None
+    layouts = [_dense_storage_layout(t) for t in (key, value)]
+    if any(layout is None for layout in layouts):
+        return None
+    if layouts[0][0].var_ptr != layouts[1][0].var_ptr:
+        return None
+    root = layouts[0][0]
+    if int(root.numel()) != b * s * 2 * h * d:
+        return None
+    if [layout[2] for layout in layouts] != [0, h * d]:
+        return None
+    expected = (2 * s * h * d, d, 2 * h * d, 1)
+    for _, st, _ in layouts:
+        if len(st) != 4:
+            return None
+        for dim_size, actual_s, exp_s in zip((b, h, s, d), st, expected):
+            if dim_size > 1 and actual_s != exp_s:
+                return None
+    return root.detach().reshape((b, s, 2, h, d))
 
 
 def _physical(t):
@@ -360,14 +394,17 @@ def _supported(query, key, scale, causal, training, bias=None, layout=0):
 def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     bias_b, bias_h = _bias_dims(bias)
-    packed = bool(layout & _PACKED_QKV)
+    packed_qkv = bool(layout & _PACKED_QKV)
+    packed_kv = bool(layout & _PACKED_KV)
     b, h, sq, d = _logical(query, layout & _Q)
     out_shape = (b, h, sq, d) if layout & _DENSE_OUTPUT else (
-        (b, sq, h, d) if packed else query.shape)
+        (b, sq, h, d) if packed_qkv else query.shape)
     stats_shape = (b, h, sq, 1)
     if _HEADER_TEXT[0] is None:
         _HEADER_TEXT[0] = _header()
-    inputs = ([query] if packed else [query, key, value]) + ([] if bias is None else [bias])
+    inputs = (
+        [query] if packed_qkv else ([query, key] if packed_kv else [query, key, value])
+    ) + ([] if bias is None else [bias])
     source = _forward_source(dtype, layout, float(scale), bool(causal), bool(training),
                              bias is not None, bias_b, bias_h)
     if _INFERENCE_CODE is not None and not training and jt.flags.no_grad:
@@ -420,6 +457,11 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
         k_ptr = "(in0_p + (int64_t)in0->shape[3] * in0->shape[4])"
         v_ptr = "(in0_p + 2LL * (int64_t)in0->shape[3] * in0->shape[4])"
         bias_ptr = "in1_p" if has_bias else "nullptr"
+    elif layout & _PACKED_KV:
+        q_ptr = "in0_p"
+        k_ptr = "in1_p"
+        v_ptr = "(in1_p + (int64_t)in1->shape[3] * in1->shape[4])"
+        bias_ptr = "in2_p" if has_bias else "nullptr"
     else:
         q_ptr, k_ptr, v_ptr = "in0_p", "in1_p", "in2_p"
         bias_ptr = "in3_p" if has_bias else "nullptr"
@@ -663,15 +705,22 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                 return out
     packed_qkv = (None if training or query_shape != key_shape
                   else _packed_qkv_view(query, key, value))
+    orig_key, orig_value = key, value
     if packed_qkv is not None:
         query = key = value = packed_qkv
         q_seq = k_seq = v_seq = True
         layout = _PACKED_QKV
     else:
         query, q_seq = _physical(query)
-        key, k_seq = _physical(key)
-        value, v_seq = _physical(value)
-        layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+        packed_kv = None if training else _packed_kv_view(key, value)
+        if packed_kv is not None:
+            key = value = packed_kv
+            k_seq = v_seq = True
+            layout = (_Q if q_seq else 0) | _PACKED_KV
+        else:
+            key, k_seq = _physical(key)
+            value, v_seq = _physical(value)
+            layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
 
     def logical(out):
         # The output is laid out as the query is; hand it back as the
@@ -689,7 +738,14 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                 return logical(_forward(query, key, value, scale, bool(is_causal), False,
                                         layout=tuned_layout)[0])
         if not _supported(query, key, scale, is_causal, training, layout=layout):
-            return None
+            if layout & _PACKED_KV:
+                key, k_seq = _physical(orig_key)
+                value, v_seq = _physical(orig_value)
+                layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+                if not _supported(query, key, scale, is_causal, training, layout=layout):
+                    return None
+            else:
+                return None
         if training:
             implementation = _CudnnRoundedAttention if reduced_precision else _CudnnAttention
             return logical(implementation.apply(

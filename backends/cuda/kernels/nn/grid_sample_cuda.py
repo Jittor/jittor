@@ -254,6 +254,98 @@ __global__ void _jt_grid_sample_2d_fwd_pts_k(
 }
 
 template <typename T, typename AccT>
+__global__ void _jt_grid_sample_2d_fwd_tiled_k(
+    const T* __restrict__ xp,
+    const T* __restrict__ gp,
+    T* __restrict__ yp,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t oH, int64_t oW,
+    int padding_mode, int align_corners
+) {
+    // 8 warps per block (32 x 8): warp 0 computes 32 spatial bilinear taps once
+    // in shared memory; all 8 warps read 8 channels in parallel with coalesced
+    // 32-thread output stores along oHW.
+    __shared__ int64_t s_nw[32], s_sw[32], s_ne[32], s_se[32];
+    __shared__ AccT s_wnw[32], s_wsw[32], s_wne[32], s_wse[32];
+    __shared__ unsigned char s_mask[32];
+    const int64_t oHW = oH * oW;
+    const int64_t HW = H * W;
+    const int lane = threadIdx.x;
+    for (int64_t n = blockIdx.z; n < N; n += gridDim.z) {
+        const int64_t base_nc = n * C;
+        for (int64_t tile_hw = (int64_t)blockIdx.x * 32;
+             tile_hw < oHW;
+             tile_hw += (int64_t)gridDim.x * 32) {
+            const int64_t hw = tile_hw + lane;
+            if (threadIdx.y == 0) {
+                if (hw < oHW) {
+                    const int64_t g_off = (n * oHW + hw) * 2;
+                    AccT ix = _jt_gs_compute_coord((AccT)gp[g_off], W, padding_mode, align_corners);
+                    AccT iy = _jt_gs_compute_coord((AccT)gp[g_off + 1], H, padding_mode, align_corners);
+                    int64_t ix_nw = (int64_t)_jt_gs_floor(ix);
+                    int64_t iy_nw = (int64_t)_jt_gs_floor(iy);
+                    int64_t ix_ne = ix_nw + 1;
+                    int64_t iy_sw = iy_nw + 1;
+                    AccT dx = ix - (AccT)ix_nw;
+                    AccT dy = iy - (AccT)iy_nw;
+                    AccT dnx = (AccT)ix_ne - ix;
+                    AccT dny = (AccT)iy_sw - iy;
+                    unsigned char m = 0;
+                    if (iy_nw >= 0 && iy_nw < H && ix_nw >= 0 && ix_nw < W) m |= 1;
+                    if (iy_sw >= 0 && iy_sw < H && ix_nw >= 0 && ix_nw < W) m |= 2;
+                    if (iy_nw >= 0 && iy_nw < H && ix_ne >= 0 && ix_ne < W) m |= 4;
+                    if (iy_sw >= 0 && iy_sw < H && ix_ne >= 0 && ix_ne < W) m |= 8;
+                    s_mask[lane] = m;
+                    s_nw[lane] = iy_nw * W + ix_nw;
+                    s_sw[lane] = iy_sw * W + ix_nw;
+                    s_ne[lane] = iy_nw * W + ix_ne;
+                    s_se[lane] = iy_sw * W + ix_ne;
+                    s_wnw[lane] = dnx * dny;
+                    s_wsw[lane] = dnx * dy;
+                    s_wne[lane] = dx * dny;
+                    s_wse[lane] = dx * dy;
+                } else {
+                    s_mask[lane] = 0;
+                }
+            }
+            __syncthreads();
+            if (hw < oHW) {
+                const unsigned char m = s_mask[lane];
+                const int64_t o_nw = s_nw[lane];
+                const int64_t o_sw = s_sw[lane];
+                const int64_t o_ne = s_ne[lane];
+                const int64_t o_se = s_se[lane];
+                const AccT w_nw = s_wnw[lane];
+                const AccT w_sw = s_wsw[lane];
+                const AccT w_ne = s_wne[lane];
+                const AccT w_se = s_wse[lane];
+                for (int64_t c = (int64_t)blockIdx.y * 8 + threadIdx.y;
+                     c < C;
+                     c += (int64_t)gridDim.y * 8) {
+                    const int64_t nc = base_nc + c;
+                    const T* plane = xp + nc * HW;
+                    AccT val;
+                    if (m == 15) {
+                        val = (AccT)plane[o_nw] * w_nw
+                            + (AccT)plane[o_sw] * w_sw
+                            + (AccT)plane[o_ne] * w_ne
+                            + (AccT)plane[o_se] * w_se;
+                    } else {
+                        val = (AccT)0;
+                        if (m & 1) val += (AccT)plane[o_nw] * w_nw;
+                        if (m & 2) val += (AccT)plane[o_sw] * w_sw;
+                        if (m & 4) val += (AccT)plane[o_ne] * w_ne;
+                        if (m & 8) val += (AccT)plane[o_se] * w_se;
+                    }
+                    yp[nc * oHW + hw] = (T)val;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <typename T, typename AccT>
 __global__ void _jt_grid_sample_2d_bwd_k(
     const T* __restrict__ xp,
     const T* __restrict__ gp,
@@ -456,19 +548,31 @@ def _grid_sample_2d_fwd_code(x, grid, mode_id, pad_id, align_corners):
         const int64_t total = total_pts * C;
         if (total > 0) {{
             constexpr int threads = 256;
-            if (C >= 4 && total_pts >= 1024) {{
+            const int mode_v = (int)data["mode"];
+            const int pad_v = (int)data["pad"];
+            const int align_v = (int)data["align"];
+            if (mode_v == 0 && C >= 8 && oHW >= 32) {{
+                const dim3 t_threads(32, 8);
+                const int64_t raw_gx = (oHW + 31) >> 5;
+                const int64_t raw_gy = (C + 7) >> 3;
+                const dim3 t_blocks(
+                    (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
+                    (unsigned)(raw_gy > 65535 ? 65535 : raw_gy),
+                    (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_fwd_tiled_k<in0_type, {acc_t}><<<t_blocks, t_threads>>>(
+                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW, pad_v, align_v
+                );
+            }} else if (C >= 4 && total_pts >= 1024) {{
                 const int64_t raw_blocks = (total_pts + threads - 1) / threads;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
                 _jt_grid_sample_2d_fwd_pts_k<in0_type, {acc_t}><<<blocks, threads>>>(
-                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW,
-                    (int)data["mode"], (int)data["pad"], (int)data["align"]
+                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW, mode_v, pad_v, align_v
                 );
             }} else {{
                 const int64_t raw_blocks = (total + threads - 1) / threads;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
                 _jt_grid_sample_2d_fwd_k<in0_type, {acc_t}><<<blocks, threads>>>(
-                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW,
-                    (int)data["mode"], (int)data["pad"], (int)data["align"]
+                    in0_p, in1_p, out0_p, N, C, H, W, oH, oW, mode_v, pad_v, align_v
                 );
             }}
             CHECK(0 == cudaGetLastError());

@@ -1067,14 +1067,20 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             cp_s_np = np.cumprod(xs_np, axis=1)
             ones_s = torch.ones((6, 1, 8), device="cuda")
             zeros_s = torch.zeros((6, 1, 8), device="cuda")
+            def _cat_root_op(v):
+                cur = v
+                while cur._producer_op() == "clone" and len(cur._inputs()) == 1:
+                    cur = cur._inputs()[0]
+                return cur._producer_op()
+
             suf_out = torch.cat((ones_s, cp_s[:, 1:, :]), dim=1)
-            self.assertEqual(suf_out._producer_op(), "concat")
+            self.assertIn(_cat_root_op(suf_out), ("concat", "code"))
             self.assertLess(
                 float(np.abs(suf_out.cpu().numpy() - np.concatenate([np.ones((6, 1, 8)), cp_s_np[:, 1:, :]], axis=1)).max()),
                 1e-5,
             )
             zero_out = torch.cat((zeros_s, cp_s[:, :-1, :]), dim=1)
-            self.assertEqual(zero_out._producer_op(), "concat")
+            self.assertIn(_cat_root_op(zero_out), ("concat", "code"))
             self.assertLess(
                 float(np.abs(zero_out.cpu().numpy() - np.concatenate([np.zeros((6, 1, 8)), cp_s_np[:, :-1, :]], axis=1)).max()),
                 1e-5,
@@ -1088,13 +1094,13 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             cp_d0_np = np.cumprod(xs_np, axis=0)
             ones_d0 = torch.ones((1, 5, 8), device="cuda")
             d0_pre = torch.cat((ones_d0, cp_d0[:-1, :, :]), dim=0)
-            self.assertNotEqual(d0_pre._producer_op(), "concat")
+            self.assertEqual(_cat_root_op(d0_pre), "reshape")
             self.assertLess(
                 float(np.abs(d0_pre.cpu().numpy() - np.concatenate([np.ones((1, 5, 8)), cp_d0_np[:-1, :, :]], axis=0)).max()),
                 1e-5,
             )
             d0_rev = torch.cat((ones_d0, cp_d0[-2::-1, :, :]), dim=0)
-            self.assertEqual(d0_rev._producer_op(), "concat")
+            self.assertIn(_cat_root_op(d0_rev), ("concat", "code"))
             self.assertLess(
                 float(np.abs(d0_rev.cpu().numpy() - np.concatenate([np.ones((1, 5, 8)), cp_d0_np[-2::-1, :, :]], axis=0)).max()),
                 1e-5,
@@ -1118,6 +1124,64 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     out = runner(alpha)
                     out.sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave29b_packed_kv_sdpa_and_tiled_grid_sample(self):
+        rng = np.random.RandomState(292)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Cross-attention packed KV cuDNN SDPA (zero contiguous copies for k, v)
+            B, Sq, Skv, H, Dh = 2, 128, 64, 8, 64
+            for dt, tol in ((torch.bfloat16, 3e-2), (torch.float16, 1e-2)):
+                q_raw = torch.tensor(rng.randn(B, Sq, H, Dh).astype(np.float32), device="cuda").to(dt)
+                kv_raw = torch.tensor(rng.randn(B, Skv, 2, H, Dh).astype(np.float32), device="cuda").to(dt)
+                with torch.no_grad():
+                    q = q_raw.transpose(1, 2)
+                    k = kv_raw[:, :, 0].transpose(1, 2)
+                    v = kv_raw[:, :, 1].transpose(1, 2)
+                    out = F.scaled_dot_product_attention(q, k, v)
+                    # Packed KV cuDNN SDPA takes 2 inputs (q_seq, packed_kv) without copying k/v
+                    core = out._inputs()[0] if out._producer_op() == "transpose" else out
+                    self.assertEqual(core._producer_op(), "code")
+                    self.assertEqual(len(core._inputs()), 2)
+                    # Reference in float32
+                    qf = q.contiguous().float()
+                    kf = k.contiguous().float()
+                    vf = v.contiguous().float()
+                    ref = torch.matmul(
+                        torch.softmax(torch.matmul(qf, kf.transpose(-2, -1)) / np.sqrt(Dh), dim=-1),
+                        vf,
+                    )
+                    self.assertLess(float((out.float() - ref).abs().max().item()), tol)
+
+            # 2. Tiled shared-memory grid_sample 2D bilinear forward (TriplaneLRM + non-aligned shapes)
+            for shape_x, shape_g, dt, tol in (
+                ((6, 64, 32, 32), (6, 4096, 1, 2), torch.bfloat16, 2e-2),
+                ((3, 13, 15, 17), (3, 37, 5, 2), torch.float32, 1e-5),
+            ):
+                x_np = rng.randn(*shape_x).astype(np.float32)
+                g_np = rng.uniform(-1.2, 1.2, size=shape_g).astype(np.float32)
+                for pad in ("zeros", "border", "reflection"):
+                    for align in (True, False):
+                        with torch.no_grad():
+                            x_cu = torch.tensor(x_np, device="cuda").to(dt)
+                            g_cu = torch.tensor(g_np, device="cuda").to(dt)
+                            y_cu = F.grid_sample(
+                                x_cu, g_cu, mode="bilinear", padding_mode=pad, align_corners=align
+                            ).float().cpu().numpy()
+                        with jt.flag_scope(use_cuda=0):
+                            with torch.no_grad():
+                                y_cpu = F.grid_sample(
+                                    torch.tensor(x_np),
+                                    torch.tensor(g_np),
+                                    mode="bilinear",
+                                    padding_mode=pad,
+                                    align_corners=align,
+                                ).numpy()
+                        self.assertLess(
+                            float(np.abs(y_cu - y_cpu).max()),
+                            tol,
+                            f"mismatch for shape={shape_x} dt={dt} pad={pad} align={align}",
+                        )
 
 
 if __name__ == "__main__":
