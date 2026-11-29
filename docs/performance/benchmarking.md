@@ -63,40 +63,30 @@ ASV 启动一个已有环境时会清掉普通的 `PYTHONPATH`，所以 `ASV_PYT
 缓存和生成的 ASV 状态放到 checkout 之外。`ASV_RESULTS_DIR` 与 `ASV_HTML_DIR` 可以为
 原始 JSON 和发布报告选择持久的外部位置。
 
-## 规范的 nox 运行
+## 在独立基准仓库中运行
 
-安装钉住版本的开发工具，记录维护中的 CPU 选择：
+所有基准套件（ASV、Torch 兼容层与 OpInfo 扫频、分布式集合通信、昇腾 ACL、构图与 Roofline 探针，以及 SQLite 历史看板）统一维护在独立仓库
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark)。
+
+在该仓库根目录通过 `JITTOR_ROOT` 指向待测 Jittor 源码 checkout 运行：
 
 ```bash
-python -m pip install -r requirements/dev-tools.txt
-python -m nox -s benchmark -- \
+export JITTOR_ROOT=/path/to/jittor
+export BENCH_STATE_ROOT=/path/to/jittor-lab/_state/jittor-benchmark
+
+# 1. 运行 ASV 回归套件（CPU / CUDA）
+export ASV_PYTHONPATH="$JITTOR_ROOT/python"
+export JITTOR_HOME="$BENCH_STATE_ROOT/asv/cache" cache_name=asv-standalone
+asv machine --config benchmarks/asv/asv.conf.json --yes
+asv run --config benchmarks/asv/asv.conf.json --python=same \
   --bench '^(operators|optimizer_step|convolution)\.'
+
+# 2. 运行主线 Torch 兼容层对照与 134 项 CUDA 看板
+python benchmarks/torch_compat/run.py --list
+python runners/run_all_and_update.py --suite all --dry-run
 ```
 
-在打了标签、装好钉住版本 CUDA 基准依赖的 CUDA 主机上：
-
-```bash
-python -m nox -s benchmark_cuda -- \
-  --bench '^(operators|optimizer_step|convolution|reductions|transfer|tiny_llama)\.'
-```
-
-两个会话都执行完整的 ASV 流程：`check`、注册机器、对**确切的当前提交** `run` 并采样、
-与最近的缓存祖先（或显式的 `ASV_COMPARE_BASE`）`compare`，然后 `publish` HTML 报告。
-`ASV_COMPARE_FACTOR` 控制回归倍数，必须大于 1。首次运行会以自身为基线自举。
-
-Accelerate 的包装开销使用独立进程与缓存，按需运行：
-
-```bash
-# JITTOR_CI_PYTHON 指向已安装 ASV、NumPy 和 Accelerate 的解释器
-python -m nox -s benchmark_accelerate
-# 使用 CUDA 编译环境时，额外要求真实设备及 nvcc
-ASV_ACCELERATE_DEVICE=cuda python -m nox -s benchmark_accelerate
-```
-
-此入口默认仅选择 `accelerate_training`，比较同一 Jittor Torch 前端的直接训练与
-`Accelerator.prepare/backward` 包装；它不是与真实 PyTorch 的速度对照，不进入默认 CI。
-未安装依赖、前端激活失败或实际计算失败会直接报错。
-**只有结果 JSON 与 `index.html` 都存在，这次运行才算成功。**
+详细参数、Slurm/本地批量调度及离线看板说明见 [jittor-benchmark README](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/README.md) 与 [基准目录说明](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/README.md)。
 
 ## 生态对比
 
@@ -131,8 +121,9 @@ CUDA 参数抛出显式的 ASV skip。真实 PyTorch 是**可选的 oracle**，�
 ## 昇腾 NPU 的手工对照
 
 ASV 套件不覆盖昇腾。ACL 后端与同机 `torch + torch_npu` 的速度和数值对照放在
-[`benchmarks/acl/`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/acl/README.md)：`bench_jittor.py` / `bench_torch.py` 跑同一组网络
-（规格见 [`benchmarks/acl/models.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/acl/models.md)），`benchmarks/acl/xval/` 把 Jittor 的权重和
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) 的
+[`benchmarks/acl/`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/README.md)：`bench_jittor.py` / `bench_torch.py` 跑同一组网络
+（规格见 [`benchmarks/acl/models.md`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/models.md)），`benchmarks/acl/xval/` 把 Jittor 的权重和
 输入灌进 torch 逐步比对 loss 与梯度，`benchmarks/acl/probes/` 是绕开 Jittor 直接调 aclnn 的
 探针。这些都需要真实设备，**手工运行**，不进 CI，并且要与 ASV 用不同的编译缓存。
 
@@ -152,42 +143,17 @@ export OMP_PLACES=cores
 重复测量，报告中位数、离散度和亲和性设置。`/proc/stat` 表示实际活跃程度，不是可用配额；排查容器限制时查看 `/sys/fs/cgroup/cpu.max`。
 
 
-## 记录选定的修订
+## 记录选定的修订与历史留存
 
-已有环境无法让 ASV 构建任意历史。只在与结果标签一致的 checkout 里运行套件，并记录
-那个确切的提交：
+跨提交对比应使用独立的干净 Jittor worktree 与外部状态目录（`BENCH_STATE_ROOT` / `JITTOR_LAB_ROOT`），切到待对比的固定提交后在 `jittor-benchmark` 中运行对应套件或批量运行器：
 
 ```bash
-commit=$(git rev-parse HEAD)
+commit=$(git -C "$JITTOR_ROOT" rev-parse HEAD)
 asv --config benchmarks/asv/asv.conf.json run --python=same --set-commit-hash "$commit"
+asv --config benchmarks/asv/asv.conf.json compare <base> <candidate>
 ```
 
-做对比时，建**一个专用的基准 worktree**，只把这个 worktree 切到那两三个被评审的修订，
-每次切换后运行上面的命令。保持相同的编译器、加速器、依赖版本、缓存预热策略和 ASV
-结果目录。**不要跑 `ALL` 或无界的修订区间。** 两个选定提交都有结果之后，用
-`asv --config benchmarks/asv/asv.conf.json compare <base> <candidate>`。
-
-这些直接命令要从仓库根目录运行。配置由 `benchmarks/asv/` 拥有，其 `repo: "../.."` 相对于
-配置文件解析；`benchmark_dir: "."` 与输出目录也相对于配置目录解析。源配置把默认
-输出放到仓库同级的 `jittor-lab/_state/asv/`；自定义 `JITTOR_LAB_ROOT` 时使用 nox 入口，
-由它生成相应的绝对状态路径。维护中的
-`nox -s benchmark` 入口会生成一份使用绝对仓库、基准和外部状态路径的配置，因此移动
-源配置不会把 CI 产物重定向进 checkout。
-
-## CI 留存与节奏
-
-CPU 工作流在基线 CPU 容器里跑 `nox -s benchmark`：可用时恢复先前的结果 JSON，记录
-当前提交，比较并发布，然后保存更新后的结果缓存。原始 JSON 与生成的 HTML 作为留存的
-CI 产物一起上传。
-
-PR 与普通 push 选择 `operators`、`optimizer_step`、`convolution`；定时及手动运行还会选择
-`reductions`。大尺寸归约不增加每个 PR 的等待时间。
-
-**CUDA 基准刻意不作为 PR 门禁。** CUDA 工作流在其真实设备测试门禁之后，按周计划与
-手动触发运行 `nox -s benchmark_cuda`。它使用打了标签的 CUDA 12.2 RTX 4090 runner、
-独立的结果缓存，上传独立的 CUDA JSON/HTML 产物。这个节奏让加速器回归可见，又不必为
-每次源码推送占用专用硬件。
-CUDA 定时选择包括算子、卷积、优化器、归约、传输和 Tiny Llama。
+保持相同的编译器、加速器、依赖版本、缓存预热策略和结果目录；**不要跑 `ALL` 或无界的修订区间**。CUDA 预设的跨提交结果由 `jittor-benchmark` 的 `runners/` 与 SQLite 看板（`dashboard/` + `data/benchmark.db`）统一留存。
 
 ## 当前基准集
 

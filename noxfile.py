@@ -84,7 +84,6 @@ NOX_JITTOR_ASSETS = NOX_STATE_ROOT / "cache" / "jittor-assets"
 
 RUFF = "ruff==0.15.22"
 MYPY = "mypy==1.8.0"
-ASV = "asv==0.6.6"
 BUILD = "build==1.3.0"
 PYTEST = "pytest==7.4.4"
 PYTEST_TIMEOUT = "pytest-timeout==2.3.1"
@@ -624,7 +623,6 @@ def _by_process_mode(targets):
 #: fast tier and fails in the full one because a dependency was only in the
 #: latter is a difference nobody can read off the failure.
 CPU_GATE_REQUIREMENTS = (
-    ASV,
     "astunparse==1.6.3",
     IPYKERNEL,
     JUPYTEXT,
@@ -991,81 +989,6 @@ def _run_with_cann(session, python, args, env):
     )
 
 
-def _asv_state_path(variable, fallback):
-    raw_path = os.environ.get(variable)
-    path = Path(raw_path).expanduser() if raw_path else fallback
-    path = path.resolve()
-    if path == REPO_ROOT or REPO_ROOT in path.parents:
-        raise RuntimeError("%s must point outside the source checkout: %s" % (variable, path))
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def _write_asv_config(root, results_dir, html_dir):
-    config = json.loads(
-        (REPO_ROOT / "benchmarks" / "asv" / "asv.conf.json").read_text(encoding="utf-8")
-    )
-    config.update(
-        {
-            "repo": str(REPO_ROOT),
-            # The checkout being measured, whatever it is called. `asv run`
-            # resolves every configured branch before it looks at
-            # --set-commit-hash. Keep the generated selection tied to HEAD
-            # even when the source config is customized with other branches.
-            # `asv publish` then graphs HEAD's first-parent line.
-            "branches": ["HEAD"],
-            "benchmark_dir": str(REPO_ROOT / "benchmarks" / "asv"),
-            "env_dir": str(root / "asv-env"),
-            "results_dir": str(results_dir),
-            "html_dir": str(html_dir),
-        }
-    )
-    config_path = root / "asv-ci.conf.json"
-    config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return config_path
-
-
-def _asv_result_commits(results_dir):
-    commits = set()
-    for path in results_dir.glob("*/*.json"):
-        if path.name in ("benchmarks.json", "machine.json"):
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        commit = data.get("commit_hash")
-        if isinstance(commit, str) and commit:
-            commits.add(commit)
-    return commits
-
-
-def _asv_has_measurement(results_dir, commit_hash):
-    def has_finite_number(value):
-        if isinstance(value, bool):
-            return False
-        if isinstance(value, (int, float)):
-            return math.isfinite(float(value))
-        if isinstance(value, list):
-            return any(has_finite_number(item) for item in value)
-        return False
-
-    for path in results_dir.glob("*/*.json"):
-        if path.name in ("benchmarks.json", "machine.json"):
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if data.get("commit_hash") != commit_hash:
-            continue
-        for result in data.get("results", {}).values():
-            measurements = result[0] if isinstance(result, list) and result else result
-            if has_finite_number(measurements):
-                return True
-    return False
-
-
 def _git_output(*arguments):
     result = subprocess.run(
         ("git",) + arguments,
@@ -1078,40 +1001,6 @@ def _git_output(*arguments):
     if result.returncode != 0:
         return None
     return result.stdout.strip()
-
-
-def _asv_compare_base(results_dir, current_commit):
-    commits = _asv_result_commits(results_dir)
-    commits.discard(current_commit)
-    requested = os.environ.get("ASV_COMPARE_BASE", "").strip()
-    if requested:
-        resolved = _git_output("rev-parse", "--verify", "%s^{commit}" % requested)
-        if resolved in commits:
-            is_ancestor = subprocess.run(
-                ("git", "merge-base", "--is-ancestor", resolved, current_commit),
-                cwd=str(REPO_ROOT),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            if is_ancestor.returncode == 0:
-                return resolved
-
-    ancestors = []
-    for commit in commits:
-        is_ancestor = subprocess.run(
-            ("git", "merge-base", "--is-ancestor", commit, current_commit),
-            cwd=str(REPO_ROOT),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if is_ancestor.returncode != 0:
-            continue
-        timestamp = _git_output("show", "-s", "--format=%ct", commit)
-        if timestamp and timestamp.isdigit():
-            ancestors.append((int(timestamp), commit))
-    return max(ancestors)[1] if ancestors else None
 
 
 _PREFETCH_SCRIPT = """
@@ -1226,7 +1115,6 @@ def structure(session):
         }
     )
     session.install(
-        ASV,
         PYTEST,
         PYTEST_TIMEOUT,
         PYTEST_XDIST,
@@ -1471,247 +1359,6 @@ def tutorials(session):
         "tqdm==4.67.1",
     )
     _run_pytest(session, ("tests/integration/test_notebooks.py",), env)
-
-
-def _asv_run_arguments(arguments, default_pattern=None):
-    arguments = tuple(arguments)
-    selected = any(
-        argument in ("--bench", "-b") or argument.startswith(("--bench=", "-b"))
-        for argument in arguments
-    )
-    if default_pattern is not None and not selected:
-        return ("--bench", default_pattern) + arguments
-    return arguments
-
-
-def _record_asv(
-    session, root, env, asv_command, default_machine, external=False, default_pattern=None
-):
-    asv_home = root / "jittor-asv-home"
-    asv_home.mkdir(parents=True, exist_ok=True)
-    env["JITTOR_HOME"] = str(asv_home)
-    env["JITTOR_ASV_HOME"] = str(asv_home)
-    env["ASV_CONF_DIR"] = str(REPO_ROOT)
-    # ASV deliberately removes PYTHONPATH before launching an existing
-    # environment. ASV_PYTHONPATH is its supported source-tree escape hatch.
-    env["ASV_PYTHONPATH"] = str(REPO_ROOT / "python")
-    machine = os.environ.get("ASV_MACHINE", default_machine)
-    factor = os.environ.get("ASV_COMPARE_FACTOR", "1.10")
-    try:
-        if float(factor) <= 1.0:
-            raise ValueError
-    except ValueError:
-        session.error("ASV_COMPARE_FACTOR must be a number greater than 1.0")
-
-    results_dir = _asv_state_path("ASV_RESULTS_DIR", root / "asv-results")
-    html_dir = _asv_state_path("ASV_HTML_DIR", root / "asv-html")
-    config_path = _write_asv_config(root, results_dir, html_dir)
-    current_commit = _git_output("rev-parse", "HEAD")
-    if not current_commit:
-        session.error("cannot resolve the current commit for ASV")
-    dirty = _git_output("status", "--porcelain", "--untracked-files=all")
-    if dirty and os.environ.get("ASV_ALLOW_DIRTY") != "1":
-        session.error(
-            "ASV refuses to label a dirty checkout as %s; commit changes first" % current_commit
-        )
-    compare_base = _asv_compare_base(results_dir, current_commit)
-
-    with session.chdir(REPO_ROOT):
-        session.run(
-            *(tuple(asv_command) + ("check", "--config", str(config_path), "--python=same")),
-            env=env,
-            external=external,
-        )
-        session.run(
-            *(
-                tuple(asv_command)
-                + (
-                    "machine",
-                    "--config",
-                    str(config_path),
-                    "--machine",
-                    machine,
-                    "--yes",
-                )
-            ),
-            env=env,
-            external=external,
-        )
-        if not external and default_machine == "jittor-ci-cpu":
-            # The first timed ASV case is matmul. A trivial tensor only warms
-            # jittor_core; matmul also builds oneDNN, which can exceed ASV's
-            # per-case timeout. Use the same cache, interpreter, and shape.
-            warm_env = dict(env)
-            warm_env["PYTHONPATH"] = str(REPO_ROOT / "python")
-            session.run(
-                "python",
-                "-c",
-                "import jittor as jt; "
-                "jt.matmul(jt.ones((8, 256, 256), dtype='float32'), "
-                "jt.ones((8, 256, 256), dtype='float32')).sync()",
-                env=warm_env,
-            )
-        session.run(
-            *(
-                tuple(asv_command)
-                + (
-                    "run",
-                    "--config",
-                    str(config_path),
-                    "--python=same",
-                    "--set-commit-hash",
-                    current_commit,
-                    "--machine",
-                    machine,
-                    "--record-samples",
-                    "--show-stderr",
-                    "--no-pull",
-                )
-                + _asv_run_arguments(session.posargs, default_pattern)
-            ),
-            env=env,
-            external=external,
-        )
-        if not _asv_has_measurement(results_dir, current_commit):
-            session.error("ASV produced no finite measurements for %s" % current_commit)
-        if compare_base is None:
-            compare_base = current_commit
-            session.log("no cached ancestor result; bootstrapping ASV comparison")
-        session.run(
-            *(
-                tuple(asv_command)
-                + (
-                    "compare",
-                    "--config",
-                    str(config_path),
-                    "--python=same",
-                    "--machine",
-                    machine,
-                    "--factor",
-                    factor,
-                    "--split",
-                    compare_base,
-                    current_commit,
-                )
-            ),
-            env=env,
-            external=external,
-        )
-        session.run(
-            *(
-                tuple(asv_command)
-                + (
-                    "publish",
-                    "--config",
-                    str(config_path),
-                    "--no-pull",
-                    "--html-dir",
-                    str(html_dir),
-                )
-            ),
-            env=env,
-            external=external,
-        )
-
-    if not any(results_dir.glob("*/*.json")):
-        session.error("ASV produced no result files in %s" % results_dir)
-    if not (html_dir / "index.html").is_file():
-        session.error("ASV publish did not create %s" % (html_dir / "index.html"))
-    session.log("ASV results: %s" % results_dir)
-    session.log("ASV HTML: %s" % html_dir)
-
-
-@nox.session(python="3.11")
-def benchmark(session):
-    """Record selected CPU benchmarks for this commit and publish ASV HTML."""
-    root, env = _session_env(session, "asv-cpu")
-    env["cache_name"] = "asv-nox-cpu"
-    env["nvcc_path"] = ""
-    session.install(
-        ASV,
-        "astunparse==1.6.3",
-        "numpy==1.26.4",
-        "pillow==11.0.0",
-        SETUPTOOLS,
-        "tqdm==4.67.1",
-    )
-    _record_asv(session, root, env, ("asv",), "jittor-ci-cpu")
-
-
-@nox.session(python=False)
-def benchmark_cuda(session):
-    """Record scheduled operator, model, training and transfer results on CUDA."""
-    root, env = _session_env(session, "asv-cuda")
-    python = _hardware_python()
-    _set_hardware_python_config(session, python, env)
-    nvcc = os.environ.get("nvcc_path") or shutil.which("nvcc")
-    if not nvcc:
-        session.error("CUDA benchmark requires nvcc_path or nvcc on PATH")
-    env["nvcc_path"] = nvcc
-    env["cache_name"] = "asv-nox-cuda"
-    session.run("nvidia-smi", external=True, env=env)
-    session.run(nvcc, "--version", external=True, env=env)
-    dependency_probe = (
-        "import asv, numpy, transformers; "
-        "assert transformers.__version__ == '4.56.2'; "
-        "print('CUDA ASV dependencies OK')"
-    )
-    session.run(python, "-c", dependency_probe, external=True, env=env)
-    _record_asv(
-        session,
-        root,
-        env,
-        (python, "-m", "asv"),
-        "jittor-ci-rtx4090-cuda12-2",
-        external=True,
-    )
-
-
-@nox.session(python=False)
-def benchmark_accelerate(session):
-    """Opt-in Accelerate training, in its own Torch frontend and JIT cache."""
-    device = os.environ.get("ASV_ACCELERATE_DEVICE", "cpu")
-    if device not in ("cpu", "cuda"):
-        session.error("ASV_ACCELERATE_DEVICE must be cpu or cuda")
-    root, env = _session_env(session, "asv-accelerate-" + device)
-    python = _hardware_python()
-    _set_hardware_python_config(session, python, env)
-    env["cache_name"] = "asv-accelerate"
-    env["JITTOR_TORCH_SHIM"] = "1"
-    if device == "cuda":
-        nvcc = (
-            os.environ.get("JT_BUILD_NVCC_PATH")
-            or os.environ.get("nvcc_path")
-            or shutil.which("nvcc")
-        )
-        if not nvcc:
-            session.error("Accelerate CUDA benchmark requires nvcc")
-        env["nvcc_path"] = nvcc
-        env["JT_BUILD_NVCC_PATH"] = nvcc
-        session.run("nvidia-smi", external=True, env=env)
-    else:
-        env["nvcc_path"] = ""
-        env["JT_BUILD_NVCC_PATH"] = ""
-    session.run(
-        python,
-        "-c",
-        "from importlib.util import find_spec; "
-        "from importlib.metadata import version; "
-        "assert all(find_spec(name) is not None for name in ('asv', 'numpy', 'accelerate')), "
-        "'install ASV, NumPy and Accelerate in JITTOR_CI_PYTHON first'; "
-        "print('Accelerate benchmark dependencies:', version('accelerate'))",
-        external=True,
-        env=env,
-    )
-    _record_asv(
-        session,
-        root,
-        env,
-        (python, "-m", "asv"),
-        "jittor-accelerate-" + device,
-        external=True,
-        default_pattern=r"^accelerate_training\.",
-    )
 
 
 @nox.session(python="3.7", venv_backend="venv")

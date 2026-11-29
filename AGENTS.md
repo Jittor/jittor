@@ -65,9 +65,9 @@
 - 主仓只保留本 `AGENTS.md` 作为开发代理规则与导航入口，不保留 `agent/`。
 - 可复用技能在 [JittorEcosystem/jittor-dev-skills](https://github.com/JittorEcosystem/jittor-dev-skills) 维护；
   需要本地读取时克隆到 `$JITTOR_LAB_ROOT/jittor-dev-skills`，不要复制回主仓。
-- 技能中的命令从目标 Jittor checkout 根目录执行；主仓测试所需工具继续在 `tools/`、`benchmarks/` 随源码维护。
+- 技能中的命令从目标 Jittor checkout 根目录执行；主仓测试与维护工具继续在 `tools/` 随源码维护。
 - 下游专属流程在 `JittorEcosystem` 对应仓库维护；主仓只保留统一的问题分流规则。
-- 仍被主仓门禁调用的生态验证脚本位于 `tools/ecosystem/`，性能探针位于 `benchmarks/`；不要将它们藏在逐库技能目录中，也不要将工具存在视为支持验收。
+- 仍被主仓门禁调用的生态验证脚本位于 `tools/ecosystem/`；性能基准套件与探针统一在 [JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) 维护，不要将它们藏在逐库技能目录中，也不要将工具存在视为支持验收。
 - 协作规则在根 `AGENTS.md` 维护；问题状态与执行记录使用 GitHub issue/PR。
 
 ## 单测分层

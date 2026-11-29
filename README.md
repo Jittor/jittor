@@ -139,7 +139,7 @@ vLLM、Transformers、verl 等下游集成在
 | 系统学习原生 Jittor 或 Torch 兼容接口 | [教程目录](examples/notebooks/README.md) |
 | 查 API、设备、精度与执行机制 | [API 参考](docs/api/index.md) · [核心概念](docs/notes/index.md) |
 | 配置分布式训练或排查错误 | [使用指南](docs/guides/index.md) |
-| 分析性能和显存 | [性能优化](docs/performance/index.md) · [基准工具](benchmarks/README.md) |
+| 分析性能和显存 | [性能优化](docs/performance/index.md) · [基准仓库](https://github.com/JittorEcosystem/jittor-benchmark) |
 | 查看可运行示例和社区模型 | [示例](examples/README.md) · [社区项目](docs/project/community/projects.md) |
 
 完整入口：[当前分支文档](docs/index.md)。教程以 Markdown 维护，生成 notebook 的方法见
@@ -160,7 +160,7 @@ vLLM、Transformers、verl 等下游集成在
 | `compat/` | 可选 Torch 兼容发行物及其测试 |
 | `tests/` | 核心与仓库契约测试 |
 | `docs/`、`examples/` | 文档与示例 |
-| `tools/`、`benchmarks/` | 维护工具与性能测试 |
+| `tools/` | 维护工具 |
 
 目录和打包规则见[仓库布局](docs/development/repository-layout.md)。参与项目请遵守
 [行为准则](CODE_OF_CONDUCT.md)与[治理规则](docs/project/community/governance.md)。

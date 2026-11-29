@@ -7,8 +7,10 @@ must remain absent from wheels.
 Most commands write state below
 `${JITTOR_LAB_ROOT:-../jittor-lab}/_state`.
 
-Benchmark commands live in the root `benchmarks/` tree (ASV regressions,
-Torch comparisons, graph profiling, and ACL measurements).
+Benchmark suites (ASV regressions, Torch comparisons, distributed collectives,
+graph profiling, and ACL measurements) live in the dedicated
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark)
+repository.
 
 - `build/`: explicit source and asset builders.
 - `containers/`: source-development container recipes; build from the repository root.

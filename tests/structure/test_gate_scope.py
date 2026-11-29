@@ -402,7 +402,7 @@ def test_backend_workflow_caches_use_the_same_runner_temp_root_as_nox():
     expected_cache = "${{ runner.temp }}/jittor-lab/_state/nox/cache"
     jobs = {
         "cpu.yml": ("smoke", "cpu"),
-        "cuda.yml": ("cuda", "benchmark-cuda"),
+        "cuda.yml": ("cuda",),
     }
     for filename, job_names in jobs.items():
         workflow = yaml.safe_load(
@@ -425,6 +425,26 @@ def test_backend_workflow_caches_use_the_same_runner_temp_root_as_nox():
             assert cache_steps
             assert all(step["with"]["path"] == expected_cache for step in cache_steps)
             assert all(".." not in step["with"]["path"] for step in cache_steps)
+
+
+def test_cpu_test_jobs_install_git_and_ca_trust_before_checkout():
+    jobs = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "cpu.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    for name in ("smoke", "cpu"):
+        steps = jobs[name]["steps"]
+        install_index = next(
+            i
+            for i, step in enumerate(steps)
+            if step.get("name") == "Install native CPU toolchain"
+        )
+        checkout_index = next(
+            i for i, step in enumerate(steps) if step.get("name") == "Check out source"
+        )
+        packages = steps[install_index]["run"].split()
+        assert "git" in packages, name
+        assert "ca-certificates" in packages, name
+        assert install_index < checkout_index, name
 
 
 def test_skip_reason_buckets_are_stable_and_other_is_counted(monkeypatch):

@@ -37,7 +37,6 @@ REQUIRED_DOCUMENTS = (
     "docs/development/source-architecture.md",
     "docs/development/backends/acl-backend-contracts.md",
     "docs/development/compatibility/install-transactions.md",
-    "benchmarks/asv/asv.conf.json",
     "docs/development/compatibility/principles.md",
     "docs/notes/numerics/complex-dtype.md",
     "docs/development/testing/test-system.md",
