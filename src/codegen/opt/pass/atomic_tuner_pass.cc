@@ -8,8 +8,10 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <sstream>
+#include <unordered_set>
 #include <omp.h>
 #include "core/var.h"
+#include "ops/op_register.h"
 #include "codegen/opt/expr.h"
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/atomic_tuner_pass.h"
@@ -82,9 +84,26 @@ string get_reduce_init_code(Op* op, Var* var, bool is_cuda) {
 // range declarations at the call site:
 //   loop_orders     -- for each rewritten kernel, the new loop order
 //   loop_func_names -- the name of the kernel function it belongs to
+struct DirectReduceFlush {
+    KernelIR* ir;
+    string dst;
+    string store_val;
+    bool is_add;
+};
+
+struct DirectReduceInfo {
+    bool eligible = false;
+    vector<DirectReduceFlush> flushes;
+    std::unordered_set<string> output_ptrs;
+};
+
 static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
-                        vector<vector<int>>& loop_orders, vector<string>& loop_func_names) {
+                        vector<vector<int>>& loop_orders, vector<string>& loop_func_names,
+                        vector<DirectReduceInfo>& direct_infos) {
     LOGvvvv << "tune_atomic" << func->children;
+    int top_level_loops = 0;
+    for (auto& c : func->children)
+        if (c->type == KernelIRType::loop) top_level_loops++;
     // loop_lvalues[i]: induction variable of the i-th loop of the nest,
     // counted from the outside in, in the *original* order
     vector<string> loop_lvalues;
@@ -174,6 +193,9 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
         for (int j = (int)order.size() - 1; j >= (int)split_pos; j--) new_order.push_back(order[j]);
         loop_orders.push_back(new_order);
         loop_func_names.push_back(func->attrs[kir::lvalue]);
+        direct_infos.emplace_back();
+        auto& dinfo = direct_infos.back();
+        dinfo.eligible = is_cuda && top_level_loops == 1 && loops.size() >= 2;
 
         // Interchange the loop headers so that nesting position p holds the
         // loop named loop_lvalues[order[p]].
@@ -189,6 +211,12 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
 
         for (uint ai = 0; ai < atomic_stmts.size(); ai++) {
             KernelIR* stmt = atomic_stmts[ai];
+            for (KernelIR* p = stmt->father; p && p != func; p = p->father) {
+                if (p->type == KernelIRType::branch) {
+                    dinfo.eligible = false;
+                    break;
+                }
+            }
             auto rely = split(stmt->get_attr(kir::rely), ",");
             // innermost nesting position this atomic's address depends on
             int last_rely_pos = -1;
@@ -208,7 +236,9 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             //   cpu_flush / cuda_flush   the single atomic emitted afterwards
             auto try_atomic = [&](const string& acc_code, const vector<string>& syms,
                                   const string& cpu_pat, const string& cuda_pat,
-                                  const string& cpu_flush, const string& cuda_flush) -> bool {
+                                  const string& cpu_flush, const string& cuda_flush,
+                                  bool is_add_op = false,
+                                  const string& direct_val_tmpl = "") -> bool {
                 auto pattern = is_cuda ? expr::make(cuda_pat) : expr::make(cpu_pat);
                 if (!expr::match(e.get(), pattern.get(), syms, {}, matches)) return false;
                 unordered_map<string, string> smap;
@@ -223,7 +253,10 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 ASSERT(index_def != nullptr);
                 // the address already changes in the innermost dependent loop,
                 // so there is nothing to hoist
-                if (last_rely_pos >= 0 && index_def->father == loops[last_rely_pos]) return true;
+                if (last_rely_pos >= 0 && index_def->father == loops[last_rely_pos]) {
+                    dinfo.eligible = false;
+                    return true;
+                }
                 auto& target = loops.at(last_rely_pos + 1);
                 target->push_back(OpCompiler::precompile(smap, is_cuda ? cuda_flush : cpu_flush) + ";",
                                   &target->after);
@@ -232,6 +265,19 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 Var* var;
                 // ptr is "op{i}_{name}p"; drop the trailing 'p' to get the var
                 pass->pm->oc->get_op_var_by_name(ptr.substr(0, ptr.length() - 1), op_id, opvar_id, op, var);
+                if (!is_cuda || !op->is_op(op_ids::reduce())
+                        || last_rely_pos != (int)loops.size() - 2
+                        || direct_val_tmpl.empty()) {
+                    dinfo.eligible = false;
+                } else {
+                    dinfo.output_ptrs.insert(ptr);
+                    dinfo.flushes.push_back({
+                        target->after.back().get(),
+                        dst,
+                        OpCompiler::precompile(smap, direct_val_tmpl),
+                        is_add_op,
+                    });
+                }
                 auto init_code = get_reduce_init_code(op, var, is_cuda);
                 if (var->dtype() != op->input(0)->dtype()) {
                     // accumulate in the output dtype, not the input one
@@ -255,34 +301,43 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             // atomic below would never see one.
             if (try_atomic(tmp_name + "=" + tmp_name + "+@b", {"a", "b"},
                     "cpu_atomic_add(&a,b)", "atomicAdd(&a,b)",
-                    "cpu_atomic_add(&@a," + tmp_name + ")", "atomicAdd(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_add(&@a," + tmp_name + ")", "atomicAdd(&@a," + tmp_name + ")",
+                    true, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "-@b", {"a", "b"},
                     "cpu_atomic_sub(&a,b)", "atomicSub(&a,b)",
                     "cpu_atomic_sub(&@a," + tmp_name + ")", "atomicSub(&@a," + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "*@b", {"a", "b"},
                     "cpu_atomic_mul(&a,b)", "cuda_atomic_mul(&a,b)",
-                    "cpu_atomic_mul(&@a," + tmp_name + ")", "cuda_atomic_mul(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_mul(&@a," + tmp_name + ")", "cuda_atomic_mul(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=jittor::_max(@T@@(" + tmp_name + "),@T@@(@b))", {"a", "b", "T"},
                     "cpu_atomic_max(&a,T(b))", "cuda_atomic_max(&a,T(b))",
-                    "cpu_atomic_max(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_max(&@a,@T@@(" + tmp_name + "))") ||
+                    "cpu_atomic_max(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_max(&@a,@T@@(" + tmp_name + "))",
+                    false, "@T@@(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=jittor::_min(@T@@(" + tmp_name + "),@T@@(@b))", {"a", "b", "T"},
                     "cpu_atomic_min(&a,T(b))", "cuda_atomic_min(&a,T(b))",
-                    "cpu_atomic_min(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_min(&@a,@T@@(" + tmp_name + "))") ||
+                    "cpu_atomic_min(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_min(&@a,@T@@(" + tmp_name + "))",
+                    false, "@T@@(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "&@b", {"a", "b"},
                     "cpu_atomic_and(&a,b)", "atomicAnd(&a,b)",
-                    "cpu_atomic_and(&@a," + tmp_name + ")", "atomicAnd(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_and(&@a," + tmp_name + ")", "atomicAnd(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "|@b", {"a", "b"},
                     "cpu_atomic_or(&a,b)", "atomicOr(&a,b)",
-                    "cpu_atomic_or(&@a," + tmp_name + ")", "atomicOr(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_or(&@a," + tmp_name + ")", "atomicOr(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "^@b", {"a", "b"},
                     "cpu_atomic_xor(&a,b)", "atomicXor(&a,b)",
-                    "cpu_atomic_xor(&@a," + tmp_name + ")", "atomicXor(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_xor(&@a," + tmp_name + ")", "atomicXor(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "&&@b", {"a", "b"},
                     "cpu_atomic_and(&a,bool(b))", "atomicAnd(&a,bool(b))",
-                    "cpu_atomic_and(&@a,bool(" + tmp_name + "))", "atomicAnd(&@a,bool(" + tmp_name + "))") ||
+                    "cpu_atomic_and(&@a,bool(" + tmp_name + "))", "atomicAnd(&@a,bool(" + tmp_name + "))",
+                    false, "bool(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "||@b", {"a", "b"},
                     "cpu_atomic_or(&a,bool(b))", "atomicOr(&a,bool(b))",
-                    "cpu_atomic_or(&@a,bool(" + tmp_name + "))", "atomicOr(&@a,bool(" + tmp_name + "))") ||
+                    "cpu_atomic_or(&@a,bool(" + tmp_name + "))", "atomicOr(&@a,bool(" + tmp_name + "))",
+                    false, "bool(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=((bool(" + tmp_name + "))!=(bool(@b)))", {"a", "b"},
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))",
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))"))
@@ -292,6 +347,36 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
     }
 }
 
+static bool is_pure_reduce_init_kernel(KernelIR* init_func,
+                                       const std::unordered_set<string>& output_ptrs) {
+    bool ok = true;
+    int writes = 0;
+    init_func->dfs([&](unique_ptr<KernelIR>& node) {
+        if (!ok) return;
+        if (node->type == KernelIRType::branch) {
+            ok = false;
+            return;
+        }
+        if (!node->has_attr(kir::code)) return;
+        const auto& code = node->attrs[kir::code];
+        if (code.find("atomic") != string::npos) {
+            ok = false;
+            return;
+        }
+        auto eq = code.find('=');
+        auto br = code.find('[');
+        if (br == string::npos || eq == string::npos || br > eq) return;
+        string lhs = strip(code.substr(0, br));
+        string rhs = code.substr(eq + 1);
+        if (rhs.find('[') != string::npos || !output_ptrs.count(lhs)) {
+            ok = false;
+            return;
+        }
+        writes++;
+    });
+    return ok && writes >= (int)output_ptrs.size();
+}
+
 void AtomicTunerPass::run() {
     auto parallel = op->get_loop_option("parallel");
     bool is_cuda = op->executes_on_accelerator();
@@ -299,10 +384,11 @@ void AtomicTunerPass::run() {
     if (!parallel) return;
     vector<vector<int>> loop_orders;
     vector<string> loop_func_names;
+    vector<DirectReduceInfo> direct_infos;
     for (uint i = 0; i < ir->before.size(); i++) {
         auto& kernel = ir->before[i];
         if (kernel->get_attr(kir::dtype).find("__global__ void") == string::npos) continue;
-        tune_atomic(this, kernel.get(), is_cuda, loop_orders, loop_func_names);
+        tune_atomic(this, kernel.get(), is_cuda, loop_orders, loop_func_names, direct_infos);
     }
     // tune_atomic reordered the loops inside each kernel; the thread range
     // declarations at the call site (tn0, tn1, ...) have to follow, because
@@ -351,6 +437,7 @@ void AtomicTunerPass::run() {
                     }
                 if (max_pos > 0 && loop_orders[fi][max_pos - 1] < max_tn) {
                     vector<string> prev_tns;
+                    string inner_range;
                     for (uint ci = 0; ci < call->children.size(); ci++) {
                         auto& stmt = call->children[ci];
                         if (stmt->has_attr(kir::lvalue) && startswith(stmt->attrs[kir::lvalue], "tn" + S(max_tn))) {
@@ -359,8 +446,91 @@ void AtomicTunerPass::run() {
                             LOGvvvv << "change rvalue from" << rvalue;
                             auto range = split(rvalue, ",").at(1);
                             range = split(range, ")").at(0);
-                            rvalue = "get_thread_range_log(thread_num_left, std::min<int64>(" + range +
-                                     ", std::max<int64>(" + range + "/4,32)))";
+                            inner_range = range;
+                            string range_product;
+                            for (auto& prev : prev_tns) {
+                                auto* def = call->find_define(prev);
+                                ASSERT(def);
+                                auto& prv = def->attrs[kir::rvalue];
+                                auto pr = split(prv, ",").at(1);
+                                pr = split(pr, ")").at(0);
+                                if (range_product.size()) range_product += '*';
+                                range_product += '(';
+                                range_product += pr;
+                                range_product += ')';
+                            }
+                            KernelIR* target_func = nullptr;
+                            for (auto& kf : ir->before) {
+                                if (kf->get_attr(kir::lvalue) == loop_func_names[fi]) {
+                                    target_func = kf.get();
+                                    break;
+                                }
+                            }
+                            string tnum_inner = "tnum" + S(max_tn);
+                            const auto& dinfo = direct_infos[fi];
+                            bool can_direct = is_cuda && dinfo.eligible && !dinfo.flushes.empty()
+                                && !range_product.empty()
+                                && op->get_loop_option("use_shared_reduce", 1) != 2
+                                && target_func && target_func->find_define(tnum_inner) != nullptr;
+                            if (can_direct) {
+                                // For small inner reductions (range < 32) with ample outer
+                                // parallelism (outer >= 256), keep 1 thread per output
+                                // (tn_inner = 0, tnum_inner = 1): overwrite the output
+                                // directly without atomics and skip the zero-init kernel.
+                                string small_cond = "((" + range + ")<32 && (" + range_product + ")>=256)";
+                                rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                         ", std::max<int64>(" + range + "/4,32)))";
+                                for (const auto& fl : dinfo.flushes) {
+                                    if (fl.is_add) {
+                                        fl.ir->attrs[kir::direct_store_tnum] = tnum_inner;
+                                    } else {
+                                        fl.ir->attrs[kir::code] = "if (" + tnum_inner + "==1) { "
+                                            + fl.dst + "=" + fl.store_val + "; } else { "
+                                            + fl.ir->attrs[kir::code] + " }";
+                                    }
+                                }
+                                if (i > 0) {
+                                    auto& prev_block = ir->children[i - 1];
+                                    KernelIR* init_call = nullptr;
+                                    for (auto& ps : prev_block->children) {
+                                        if (ps->has_attr(kir::loop_func)) {
+                                            init_call = ps.get();
+                                            break;
+                                        }
+                                    }
+                                    KernelIR* init_func = nullptr;
+                                    if (init_call) {
+                                        for (auto& kf : ir->before) {
+                                            if (kf->get_attr(kir::lvalue) == init_call->attrs[kir::loop_func]) {
+                                                init_func = kf.get();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (init_call && init_func && is_pure_reduce_init_kernel(init_func, dinfo.output_ptrs)) {
+                                        auto cond_expr = expr::make(small_cond);
+                                        bool syms_ok = true;
+                                        cond_expr->dfs([&](expr::Expr* sym) {
+                                            if (!sym->is_sym()) return;
+                                            bool found_def = false;
+                                            for (uint di = 0; di < i - 1; ++di) {
+                                                if (ir->children[di]->type == KernelIRType::define &&
+                                                    ir->children[di]->attrs[kir::lvalue] == sym->str) {
+                                                    found_def = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!found_def) syms_ok = false;
+                                        });
+                                        if (syms_ok) {
+                                            init_call->attrs[kir::code] = "if (!" + small_cond + ") " + init_call->attrs[kir::code];
+                                        }
+                                    }
+                                }
+                            } else {
+                                rvalue = "get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                         ", std::max<int64>(" + range + "/4,32)))";
+                            }
                             LOGvvvv << "change rvalue to" << rvalue;
                             if (para_opt_level >= 2) {
                                 // keep at least 32 threads (5 bits) on the

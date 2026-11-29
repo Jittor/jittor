@@ -56,9 +56,11 @@ void WarpReducePass::run() {
     if (!op->executes_on_accelerator()) return;
     const auto& policy = backend_ops(op->execution_backend()).execution;
     if (!policy.supports_generated_device_kernels || policy.warp_shuffle_width != 32) return;
-    if (op->get_loop_option("no_warp_reduce")) return;
+    bool no_warp_reduce = op->get_loop_option("no_warp_reduce");
     ir->dfs([&](unique_ptr<KernelIR>& i) {
         if (!i->has_attr(kir::code)) return;
+        bool has_direct = i->has_attr(kir::direct_store_tnum);
+        if (no_warp_reduce && !has_direct) return;
         auto& code = i->attrs[kir::code];
         if (!startswith(code, "atomicAdd")) return;
         // Someone upstream already decided which thread writes. SharedReducePass
@@ -104,27 +106,39 @@ void WarpReducePass::run() {
         // complex64 sum of 2^20 terms was 200x less accurate than the float
         // sum of the same magnitudes (9e-6 against 4e-8).
         bool complex = var->dtype() == ns_complex64 || var->dtype() == ns_complex128;
-        if (!shuffleable(var->dtype()) && !complex) return;
-        string shuffle = complex
-            ? " { _wr_value.real += __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
-              " _wr_value.imag += __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off); }"
-            : " _wr_value += __shfl_down_sync(_wr_mask, _wr_value, _wr_off);";
         string fallback = "atomicAdd(&(" + pointer + "[" + index + "]), " + value + ");";
-        code =
-            "{ auto _wr_mask = __activemask();"
-            // A lane is its linear thread index modulo 32; blockDim.x alone
-            // only says so for a one-dimensional block. The parallel pass
-            // emits one today, but the leader test should not depend on that.
-            " unsigned _wr_tid = threadIdx.x + blockDim.x *"
-            " (threadIdx.y + blockDim.y * threadIdx.z);"
-            " auto _wr_value = " + value + ";"
-            " if (_wr_mask == 0xffffffffu && __all_sync(_wr_mask,"
-            " " + index + " == __shfl_sync(_wr_mask, " + index + ", 0))) {"
-            " for (int _wr_off = 16; _wr_off > 0; _wr_off >>= 1)"
-            + shuffle +
-            " if ((_wr_tid & 31) == 0)"
-            " atomicAdd(&(" + pointer + "[" + index + "]), _wr_value);"
-            " } else " + fallback + " }";
+        string body;
+        if (!no_warp_reduce && (shuffleable(var->dtype()) || complex)) {
+            string shuffle = complex
+                ? " { _wr_value.real += __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
+                  " _wr_value.imag += __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off); }"
+                : " _wr_value += __shfl_down_sync(_wr_mask, _wr_value, _wr_off);";
+            body =
+                "{ auto _wr_mask = __activemask();"
+                // A lane is its linear thread index modulo 32; blockDim.x alone
+                // only says so for a one-dimensional block. The parallel pass
+                // emits one today, but the leader test should not depend on that.
+                " unsigned _wr_tid = threadIdx.x + blockDim.x *"
+                " (threadIdx.y + blockDim.y * threadIdx.z);"
+                " auto _wr_value = " + value + ";"
+                " if (_wr_mask == 0xffffffffu && __all_sync(_wr_mask,"
+                " " + index + " == __shfl_sync(_wr_mask, " + index + ", 0))) {"
+                " for (int _wr_off = 16; _wr_off > 0; _wr_off >>= 1)"
+                + shuffle +
+                " if ((_wr_tid & 31) == 0)"
+                " atomicAdd(&(" + pointer + "[" + index + "]), _wr_value);"
+                " } else " + fallback + " }";
+        } else if (has_direct) {
+            body = "{ " + fallback + " }";
+        } else {
+            return;
+        }
+        if (has_direct) {
+            string tnum_var = i->attrs[kir::direct_store_tnum];
+            code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value + "; } else " + body;
+        } else {
+            code = body;
+        }
         LOGvvvv << "warp reduce" << pointer << index;
     });
 }

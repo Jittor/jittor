@@ -197,6 +197,12 @@ PyObject* fast_silu(PyObject* x);
 // @pyjt(_pending_cuda_code_is)
 bool pending_cuda_code_is(VarHolder* value, const string& source, const string& header);
 
+// Read the host-known numeric value of a pending 1-element ArrayOp (optionally
+// wrapped by clone/broadcast_to/cast) without syncing or recording a host read.
+// Returns None if the value is not a known host literal.
+// @pyjt(_pending_host_scalar)
+PyObject* pending_host_scalar(VarHolder* value);
+
 // `tensor.view(*shape)` / `reshape(*shape)` of a dense tensor, shape given as
 // ints or one tuple or list of them: the reshape op, recorded as a storage
 // view of `self`, as `jittor.view` does. None for anything else.

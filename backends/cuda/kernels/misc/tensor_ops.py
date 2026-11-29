@@ -1160,22 +1160,10 @@ def _cumprod_cuda_fast(x, dim):
 def _is_const_ones_var(v):
     if not isinstance(v, jt.Var) or not v.is_stop_grad() or v.is_finished:
         return False
-    cur = v
-    for _ in range(4):
-        op = cur._producer_op()
-        if op in ("clone", "broadcast_to", "cast"):
-            ins = cur._inputs()
-            if len(ins) != 1:
-                return False
-            cur = ins[0]
-            continue
-        break
-    if cur.numel() != 1 or cur._producer_op() != "array":
-        return False
-    try:
-        return float(cur.item()) == 1.0
-    except (TypeError, ValueError, RuntimeError):
-        return False
+    reader = getattr(jt.core, "_pending_host_scalar", None)
+    if reader is not None:
+        return reader(v) == 1.0
+    return False
 
 
 def _cat_exclusive_cumprod_cuda(a, b, dim):

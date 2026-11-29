@@ -902,30 +902,13 @@ def _unwrap_pending_scalar_scale(a):
         return a, 1.0
     lhs, rhs = ins
 
-    def _read_scalar(node):
-        cur = node
-        for _ in range(4):
-            if cur._producer_op() == "broadcast_to":
-                sub = cur._inputs()
-                if len(sub) != 1:
-                    return None
-                cur = sub[0]
-                continue
-            break
-        if cur.numel() != 1 or cur._producer_name() != "array":
-            return None
-        try:
-            v = float(cur.item())
-        except (TypeError, ValueError, RuntimeError):
-            return None
-        if not math.isfinite(v):
-            return None
-        return v
-
-    scalar = _read_scalar(rhs)
+    reader = getattr(jt.core, "_pending_host_scalar", None)
+    if reader is None:
+        return a, 1.0
+    scalar = reader(rhs)
     src = lhs
     if scalar is None and op == "binary.multiply":
-        scalar = _read_scalar(lhs)
+        scalar = reader(lhs)
         src = rhs
     if scalar is None:
         return a, 1.0

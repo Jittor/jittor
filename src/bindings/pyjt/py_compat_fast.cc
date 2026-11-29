@@ -48,6 +48,87 @@ bool pending_cuda_code_is(VarHolder* value, const string& source, const string& 
     return code->cuda_src == source && code->cuda_header == header;
 }
 
+static double decode_ieee_fp16(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03ffu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return static_cast<double>(f);
+}
+
+PyObject* pending_host_scalar(VarHolder* value) {
+    if (!value || !value->var) Py_RETURN_NONE;
+    Var* v = value->var;
+    static const auto clone_id = get_op_id("clone");
+    for (int hop = 0; hop < 4; ++hop) {
+        if (v->is_finished()) break;
+        Op* op = v->input();
+        if (!op) break;
+        if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to())
+                || (op->is_op(op_ids::unary()) && op->ns == ns_cast))
+                && op->_inputs.size() == 1) {
+            v = op->input(0);
+            continue;
+        }
+        break;
+    }
+    if (v->is_finished() || v->num != 1) Py_RETURN_NONE;
+    auto version = v->peek_storage_version();
+    if (version && (version->value.load(std::memory_order_relaxed)
+            || version->externally_visible.load(std::memory_order_relaxed)))
+        Py_RETURN_NONE;
+    Op* op = v->input();
+    if (!op || !op->is_op(op_ids::array())) Py_RETURN_NONE;
+    auto* arr = static_cast<ArrayOp*>(op);
+    if (!arr->host_value_known()) Py_RETURN_NONE;
+    double out = 0.0;
+    const NanoString dt = v->dtype();
+    if (dt == ns_float32) {
+        out = static_cast<double>(*arr->ptr<float32>());
+    } else if (dt == ns_float64) {
+        out = static_cast<double>(*arr->ptr<float64>());
+    } else if (dt == ns_bfloat16) {
+        uint32_t bits = static_cast<uint32_t>(*arr->ptr<uint16_t>()) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        out = static_cast<double>(f);
+    } else if (dt == ns_float16) {
+        out = decode_ieee_fp16(*arr->ptr<uint16_t>());
+    } else if (dt == ns_int32) {
+        out = static_cast<double>(*arr->ptr<int32>());
+    } else if (dt == ns_int64) {
+        out = static_cast<double>(*arr->ptr<int64>());
+    } else if (dt == ns_int16) {
+        out = static_cast<double>(*arr->ptr<int16>());
+    } else if (dt == ns_int8) {
+        out = static_cast<double>(*arr->ptr<int8>());
+    } else if (dt == ns_uint8) {
+        out = static_cast<double>(*arr->ptr<uint8>());
+    } else if (dt == ns_bool) {
+        out = *arr->ptr<bool>() ? 1.0 : 0.0;
+    } else {
+        Py_RETURN_NONE;
+    }
+    if (!std::isfinite(out)) Py_RETURN_NONE;
+    return PyFloat_FromDouble(out);
+}
+
 DECLARE_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);

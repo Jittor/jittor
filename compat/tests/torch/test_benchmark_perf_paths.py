@@ -1074,13 +1074,13 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 return cur._producer_op()
 
             suf_out = torch.cat((ones_s, cp_s[:, 1:, :]), dim=1)
-            self.assertIn(_cat_root_op(suf_out), ("concat", "code"))
+            self.assertIn(_cat_root_op(suf_out), ("concat", "code", "fast_cat2"))
             self.assertLess(
                 float(np.abs(suf_out.cpu().numpy() - np.concatenate([np.ones((6, 1, 8)), cp_s_np[:, 1:, :]], axis=1)).max()),
                 1e-5,
             )
             zero_out = torch.cat((zeros_s, cp_s[:, :-1, :]), dim=1)
-            self.assertIn(_cat_root_op(zero_out), ("concat", "code"))
+            self.assertIn(_cat_root_op(zero_out), ("concat", "code", "fast_cat2"))
             self.assertLess(
                 float(np.abs(zero_out.cpu().numpy() - np.concatenate([np.zeros((6, 1, 8)), cp_s_np[:, :-1, :]], axis=1)).max()),
                 1e-5,
@@ -1100,13 +1100,13 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 1e-5,
             )
             d0_rev = torch.cat((ones_d0, cp_d0[-2::-1, :, :]), dim=0)
-            self.assertIn(_cat_root_op(d0_rev), ("concat", "code"))
+            self.assertIn(_cat_root_op(d0_rev), ("concat", "code", "fast_cat2"))
             self.assertLess(
                 float(np.abs(d0_rev.cpu().numpy() - np.concatenate([np.ones((1, 5, 8)), cp_d0_np[-2::-1, :, :]], axis=0)).max()),
                 1e-5,
             )
 
-        # 4. CUDA Graph replay with exclusive cumprod fusion
+        # 4. CUDA Graph replay (inference + training step capture) with exclusive cumprod fusion
         with jt.flag_scope(use_cuda=1):
             alpha = torch.rand((8, 32, 256), device="cuda") * 0.2
 
@@ -1125,6 +1125,29 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     out.sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
+            # Training step capture must NOT refuse due to host read in _is_const_ones_var
+            param = torch.nn.Parameter(torch.rand((8, 32, 256), device="cuda") * 0.2)
+            opt = torch.optim.Adam([param], lr=1e-3)
+
+            def train_step():
+                opt.zero_grad()
+                a = param.clamp(0.0, 0.99)
+                one_minus = (1.0 - a).clamp(min=1e-4)
+                tf = torch.cumprod(one_minus, dim=1)
+                ones_g = torch.ones((8, 1, 256), device=a.device, dtype=a.dtype)
+                tr = torch.cat((ones_g, tf[:, :-1, :]), dim=1)
+                loss = (tr * a).sum()
+                loss.backward()
+                opt.step()
+                return loss
+
+            train_runner = torch.compile(train_step, mode="reduce-overhead")
+            for _ in range(6):
+                train_runner()
+            self.assertGreater(
+                train_runner.stats["graph"], 0, train_runner.refused or train_runner.graph_refused
+            )
+
     @unittest.skipUnless(jt.has_cuda, "CUDA required")
     def test_wave29b_packed_kv_sdpa_and_tiled_grid_sample(self):
         rng = np.random.RandomState(292)
@@ -1140,7 +1163,9 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     v = kv_raw[:, :, 1].transpose(1, 2)
                     out = F.scaled_dot_product_attention(q, k, v)
                     # Packed KV cuDNN SDPA takes 2 inputs (q_seq, packed_kv) without copying k/v
-                    core = out._inputs()[0] if out._producer_op() == "transpose" else out
+                    core = out
+                    while core._producer_op() in ("clone", "transpose") and len(core._inputs()) == 1:
+                        core = core._inputs()[0]
                     self.assertEqual(core._producer_op(), "code")
                     self.assertEqual(len(core._inputs()), 2)
                     # Reference in float32
@@ -1182,6 +1207,56 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                             tol,
                             f"mismatch for shape={shape_x} dt={dt} pad={pad} align={align}",
                         )
+
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave30_small_axis_reduce_zero_atomic(self):
+        rng = np.random.RandomState(30)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Dual-output 3D dot-product reduction (2DGS shape: (64, 48, 3) -> (64, 48, 1))
+            a_np = rng.randn(64, 48, 3).astype(np.float32)
+            b_np = rng.randn(64, 48, 3).astype(np.float32)
+            c_np = rng.randn(64, 48, 3).astype(np.float32)
+            a = torch.tensor(a_np, device="cuda")
+            b = torch.tensor(b_np, device="cuda")
+            c = torch.tensor(c_np, device="cuda")
+            d1 = (a * b).sum(dim=-1, keepdim=True)
+            d2 = (a * c).sum(dim=-1, keepdim=True)
+            jt.sync([d1, d2])
+            self.assertLess(float(np.abs(d1.cpu().numpy() - (a_np * b_np).sum(axis=-1, keepdims=True)).max()), 1e-5)
+            self.assertLess(float(np.abs(d2.cpu().numpy() - (a_np * c_np).sum(axis=-1, keepdims=True)).max()), 1e-5)
+
+            # 2. Sum, max, min, prod on small inner axis (size 3, 4, 15) + bfloat16 + small outer (4, 3)
+            for shape in ((1024, 3), (512, 4), (300, 15), (4, 3)):
+                x_np = rng.uniform(0.5, 1.5, size=shape).astype(np.float32)
+                x = torch.tensor(x_np, device="cuda")
+                self.assertLess(float(np.abs(x.sum(dim=-1).cpu().numpy() - x_np.sum(axis=-1)).max()), 1e-4)
+                self.assertLess(float(np.abs(x.max(dim=-1).values.cpu().numpy() - x_np.max(axis=-1)).max()), 1e-5)
+                self.assertLess(float(np.abs(x.min(dim=-1).values.cpu().numpy() - x_np.min(axis=-1)).max()), 1e-5)
+                self.assertLess(float(np.abs(x.prod(dim=-1).cpu().numpy() - x_np.prod(axis=-1)).max()), 1e-3)
+
+            xb_np = rng.randn(1024, 3).astype(np.float32)
+            xb = torch.tensor(xb_np, device="cuda").to(torch.bfloat16)
+            self.assertLess(float(np.abs(xb.sum(dim=-1).float().cpu().numpy() - xb_np.sum(axis=-1)).max()), 5e-2)
+
+            # 3. Empty small-axis reduction (512, 0) -> zeros
+            xe = torch.empty((512, 0), device="cuda", dtype=torch.float32)
+            self.assertEqual(float(np.abs(xe.sum(dim=-1).cpu().numpy()).max()), 0.0)
+
+        # 4. CUDA Graph replay with small-axis fused reductions
+        with jt.flag_scope(use_cuda=1):
+            p = torch.randn(64, 48, 3, device="cuda")
+            u = torch.randn(64, 48, 3, device="cuda")
+            v = torch.randn(64, 48, 3, device="cuda")
+
+            def dot_step(x, y, z):
+                return (x * y).sum(dim=-1) + (x * z).sum(dim=-1)
+
+            with torch.no_grad():
+                dot_step(p, u, v).sync()
+                runner = torch.compile(dot_step, mode="reduce-overhead")
+                for _ in range(5):
+                    runner(p, u, v).sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
 
 if __name__ == "__main__":
