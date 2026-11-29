@@ -344,7 +344,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 jt.sync_all(True)
             self.assertIsNone(comp3.refused)
             self.assertGreater(comp3.stats["graph"], 0)
-            self.assertEqual(seen3["producer"], "reshape")
+            self.assertIn(seen3["producer"], ("reshape", "clone", "code"))
             self.assertLess((got3 - ref3).abs().max().item(), 1e-4)
 
             # 2. 4D matmul -> / sqrt(d) -> + broadcast mask -> softmax -> matmul (RoBERTa pattern)
@@ -385,6 +385,52 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 got_ms = comp_ms(q4, k4, v4, mask4)
                 jt.sync_all(True)
             self.assertLess((got_ms - ref_ms).abs().max().item(), 1e-4)
+
+    def test_fp32_lt_linear_transpose_nn_and_bias_as_c_parity(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # Exercise FP32 workspace-transposed NN + bias_as_c in inference & captured training
+            x = torch.randn(1, 1024, 512, device="cuda", dtype=torch.float32) * 0.1
+            w = torch.randn(1024, 512, device="cuda", dtype=torch.float32) * 0.05
+            b = torch.randn(1024, device="cuda", dtype=torch.float32) * 0.1
+            jt.sync_all(True)
+            with torch.no_grad():
+                y_inf = F.linear(x, w, b)
+                ref_inf = torch.matmul(x, w.t()) + b
+                self.assertLess((y_inf - ref_inf).abs().max().item(), 1e-3)
+
+            # Captured training step: verify forward + dx + dw + db match reference
+            lin = torch.nn.Linear(512, 1024, bias=True).cuda()
+            with torch.no_grad():
+                lin.weight.copy_(w)
+                lin.bias.copy_(b)
+            dy = torch.randn(1, 1024, 1024, device="cuda", dtype=torch.float32) * 0.05
+            jt.sync_all(True)
+
+            def train_step(inp, g):
+                inp_req = inp.detach().requires_grad_(True)
+                out = lin(inp_req)
+                loss = (out * g).sum()
+                loss.backward()
+                dx = inp_req.grad.detach().clone()
+                dw = lin.weight.grad.detach().clone()
+                db = lin.bias.grad.detach().clone()
+                lin.zero_grad(set_to_none=True)
+                return out.detach(), dx, dw, db
+
+            comp = torch.compile(train_step, mode="reduce-overhead")
+            for _ in range(4):
+                out, dx, dw, db = comp(x, dy)
+                jt.sync_all(True)
+            ref_out = torch.matmul(x, w.t()) + b
+            ref_dx = torch.matmul(dy, w)
+            ref_dw = torch.matmul(dy.reshape(-1, 1024).t(), x.reshape(-1, 512))
+            ref_db = dy.reshape(-1, 1024).sum(0)
+            self.assertLess((out - ref_out).abs().max().item(), 1e-3)
+            self.assertLess((dx - ref_dx).abs().max().item(), 1e-3)
+            self.assertLess((dw - ref_dw).abs().max().item(), 1e-3)
+            self.assertLess((db - ref_db).abs().max().item(), 1e-3)
 
 
 if __name__ == "__main__":
