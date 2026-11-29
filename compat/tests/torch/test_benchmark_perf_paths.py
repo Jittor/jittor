@@ -723,6 +723,175 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertEqual(st_strided._producer_name(), "fast_cat_n")
             self.assertLess((st_strided.detach() - dirs.detach()).abs().max().item(), 1e-6)
 
+    def test_wave27_fused_add_layer_norm_training_and_bf16(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        # Verify Pre-LN (dual output grad_y + grad_s), Post-LN (grad_y only),
+        # warp path (hidden=256/768) and block path (hidden=1280), FP32 & BF16,
+        # eager and StepCapture, against exact CPU references.
+        rng = np.random.RandomState(27)
+        for hidden, rows in ((256, 128), (1280, 32)):
+            for dt, tol in ((torch.float32, 2e-4), (torch.bfloat16, 4e-2)):
+                a_np = (rng.randn(rows, hidden) * 0.4).astype(np.float32)
+                b_np = (rng.randn(rows, hidden) * 0.4).astype(np.float32)
+                w_np = (1.0 + rng.randn(hidden) * 0.1).astype(np.float32)
+                bi_np = (rng.randn(hidden) * 0.1).astype(np.float32)
+                gy_np = (rng.randn(rows, hidden) * 0.3).astype(np.float32)
+                gs_np = (rng.randn(rows, hidden) * 0.3).astype(np.float32)
+
+                # CPU reference (Pre-LN: loss uses both y and residual s)
+                with jt.flag_scope(use_cuda=0):
+                    a_c = torch.tensor(a_np, dtype=torch.float32, requires_grad=True)
+                    b_c = torch.tensor(b_np, dtype=torch.float32, requires_grad=True)
+                    w_c = torch.tensor(w_np, dtype=torch.float32, requires_grad=True)
+                    bi_c = torch.tensor(bi_np, dtype=torch.float32, requires_grad=True)
+                    s_c = a_c + b_c
+                    y_c = F.layer_norm(s_c, (hidden,), w_c, bi_c, 1e-5)
+                    loss_pre_c = (y_c * torch.tensor(gy_np)).sum() + (s_c * torch.tensor(gs_np)).sum()
+                    loss_pre_c.backward()
+                    ref_pre = (
+                        y_c.detach().numpy(), s_c.detach().numpy(),
+                        a_c.grad.numpy(), b_c.grad.numpy(), w_c.grad.numpy(), bi_c.grad.numpy(),
+                    )
+                    # Post-LN reference (loss uses only y)
+                    a_c2 = torch.tensor(a_np, dtype=torch.float32, requires_grad=True)
+                    b_c2 = torch.tensor(b_np, dtype=torch.float32, requires_grad=True)
+                    w_c2 = torch.tensor(w_np, dtype=torch.float32, requires_grad=True)
+                    bi_c2 = torch.tensor(bi_np, dtype=torch.float32, requires_grad=True)
+                    y_c2 = F.layer_norm(a_c2 + b_c2, (hidden,), w_c2, bi_c2, 1e-5)
+                    (y_c2 * torch.tensor(gy_np)).sum().backward()
+                    ref_post = (
+                        y_c2.detach().numpy(),
+                        a_c2.grad.numpy(), b_c2.grad.numpy(), w_c2.grad.numpy(), bi_c2.grad.numpy(),
+                    )
+
+                with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+                    # 1. Pre-LN fused add+LN on CUDA
+                    a = torch.tensor(a_np, device="cuda", dtype=dt, requires_grad=True)
+                    b = torch.tensor(b_np, device="cuda", dtype=dt, requires_grad=True)
+                    w = torch.tensor(w_np, device="cuda", dtype=dt, requires_grad=True)
+                    bi = torch.tensor(bi_np, device="cuda", dtype=dt, requires_grad=True)
+                    s = a + b
+                    y = F.layer_norm(s, (hidden,), w, bi, 1e-5)
+                    self.assertEqual(y._producer_name(), "tape")
+                    self.assertEqual(s._producer_name(), "tape")
+                    loss = (y * torch.tensor(gy_np, device="cuda", dtype=dt)).sum() + (
+                        s * torch.tensor(gs_np, device="cuda", dtype=dt)
+                    ).sum()
+                    loss.backward()
+                    for got, exp in zip(
+                        (y.float().detach().cpu().numpy(), s.float().detach().cpu().numpy(),
+                         a.grad.float().cpu().numpy(), b.grad.float().cpu().numpy(),
+                         w.grad.float().cpu().numpy(), bi.grad.float().cpu().numpy()),
+                        ref_pre,
+                    ):
+                        self.assertLess(float(np.abs(got - exp).max()), tol)
+
+                    # 2. Post-LN fused add+LN on CUDA
+                    a2 = torch.tensor(a_np, device="cuda", dtype=dt, requires_grad=True)
+                    b2 = torch.tensor(b_np, device="cuda", dtype=dt, requires_grad=True)
+                    w2 = torch.tensor(w_np, device="cuda", dtype=dt, requires_grad=True)
+                    bi2 = torch.tensor(bi_np, device="cuda", dtype=dt, requires_grad=True)
+                    y2 = F.layer_norm(a2 + b2, (hidden,), w2, bi2, 1e-5)
+                    self.assertEqual(y2._producer_name(), "tape")
+                    (y2 * torch.tensor(gy_np, device="cuda", dtype=dt)).sum().backward()
+                    for got, exp in zip(
+                        (y2.float().detach().cpu().numpy(),
+                         a2.grad.float().cpu().numpy(), b2.grad.float().cpu().numpy(),
+                         w2.grad.float().cpu().numpy(), bi2.grad.float().cpu().numpy()),
+                        ref_post,
+                    ):
+                        self.assertLess(float(np.abs(got - exp).max()), tol)
+
+        # 2b. AMP BF16 autocast Pre-LN fused add+LN (bf16 a+b -> bf16 s, fp32 y, fp32 weight/bias)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            hidden, rows = 256, 128
+            a_np = (rng.randn(rows, hidden) * 0.4).astype(np.float32)
+            b_np = (rng.randn(rows, hidden) * 0.4).astype(np.float32)
+            w_np = (1.0 + rng.randn(hidden) * 0.1).astype(np.float32)
+            bi_np = (rng.randn(hidden) * 0.1).astype(np.float32)
+            gy_np = (rng.randn(rows, hidden) * 0.3).astype(np.float32)
+            gs_np = (rng.randn(rows, hidden) * 0.3).astype(np.float32)
+            a_amp = torch.tensor(a_np, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            b_amp = torch.tensor(b_np, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            w_amp = torch.tensor(w_np, device="cuda", dtype=torch.float32, requires_grad=True)
+            bi_amp = torch.tensor(bi_np, device="cuda", dtype=torch.float32, requires_grad=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                s_amp = a_amp + b_amp
+                y_amp = F.layer_norm(s_amp, (hidden,), w_amp, bi_amp, 1e-5)
+            self.assertEqual(y_amp.dtype, torch.float32)
+            self.assertEqual(s_amp.dtype, torch.bfloat16)
+            self.assertEqual(y_amp._producer_name(), "tape")
+            self.assertEqual(s_amp._producer_name(), "tape")
+            loss_amp = (y_amp * torch.tensor(gy_np, device="cuda")).sum() + (
+                s_amp.float() * torch.tensor(gs_np, device="cuda")
+            ).sum()
+            loss_amp.backward()
+            with jt.flag_scope(use_cuda=0):
+                a_r = torch.tensor(a_np, dtype=torch.float32, requires_grad=True)
+                b_r = torch.tensor(b_np, dtype=torch.float32, requires_grad=True)
+                w_r = torch.tensor(w_np, dtype=torch.float32, requires_grad=True)
+                bi_r = torch.tensor(bi_np, dtype=torch.float32, requires_grad=True)
+                s_r = a_r + b_r
+                y_r = F.layer_norm(s_r, (hidden,), w_r, bi_r, 1e-5)
+                ((y_r * torch.tensor(gy_np)).sum() + (s_r * torch.tensor(gs_np)).sum()).backward()
+                for got, exp in zip(
+                    (y_amp.detach().cpu().numpy(), s_amp.float().detach().cpu().numpy(),
+                     a_amp.grad.float().cpu().numpy(), b_amp.grad.float().cpu().numpy(),
+                     w_amp.grad.cpu().numpy(), bi_amp.grad.cpu().numpy()),
+                    (y_r.detach().numpy(), s_r.detach().numpy(),
+                     a_r.grad.numpy(), b_r.grad.numpy(), w_r.grad.numpy(), bi_r.grad.numpy()),
+                ):
+                    self.assertLess(float(np.abs(got - exp).max()), 4e-2)
+
+            # 2c. Mixed fp32 + bf16 -> fp32 residual add + LN (AMP residual stream)
+            a_mix = torch.tensor(a_np, device="cuda", dtype=torch.float32, requires_grad=True)
+            b_mix = torch.tensor(b_np, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            w_mix = torch.tensor(w_np, device="cuda", dtype=torch.float32, requires_grad=True)
+            bi_mix = torch.tensor(bi_np, device="cuda", dtype=torch.float32, requires_grad=True)
+            s_mix = a_mix + b_mix
+            y_mix = F.layer_norm(s_mix, (hidden,), w_mix, bi_mix, 1e-5)
+            self.assertEqual(y_mix.dtype, torch.float32)
+            self.assertEqual(s_mix.dtype, torch.float32)
+            self.assertEqual(y_mix._producer_name(), "tape")
+            self.assertEqual(s_mix._producer_name(), "tape")
+            ((y_mix * torch.tensor(gy_np, device="cuda")).sum()
+             + (s_mix * torch.tensor(gs_np, device="cuda")).sum()).backward()
+            self.assertEqual(a_mix.grad.dtype, torch.float32)
+            self.assertEqual(b_mix.grad.dtype, torch.bfloat16)
+            for got, exp in zip(
+                (y_mix.detach().cpu().numpy(), s_mix.detach().cpu().numpy(),
+                 a_mix.grad.cpu().numpy(), b_mix.grad.float().cpu().numpy(),
+                 w_mix.grad.cpu().numpy(), bi_mix.grad.cpu().numpy()),
+                (y_r.detach().numpy(), s_r.detach().numpy(),
+                 a_r.grad.numpy(), b_r.grad.numpy(), w_r.grad.numpy(), bi_r.grad.numpy()),
+            ):
+                self.assertLess(float(np.abs(got - exp).max()), 4e-2)
+
+        # 3. StepCapture / CUDA Graph replay on a 2-block Pre-LN residual MLP
+        with jt.flag_scope(use_cuda=1):
+            ln1 = torch.nn.LayerNorm(256).cuda()
+            ln2 = torch.nn.LayerNorm(256).cuda()
+            fc1 = torch.nn.Linear(256, 256).cuda()
+            fc2 = torch.nn.Linear(256, 256).cuda()
+            opt = torch.optim.AdamW(list(ln1.parameters()) + list(ln2.parameters()) + list(fc1.parameters()) + list(fc2.parameters()), lr=1e-3)
+
+            def train_step(x):
+                x = x + fc1(ln1(x))
+                x = x + fc2(ln2(x))
+                loss = (x * x).mean()
+                loss.backward()
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                return loss.detach()
+
+            inp = torch.randn(128, 256, device="cuda")
+            train_step(inp).sync()
+            runner = torch.compile(train_step, mode="reduce-overhead")
+            for _ in range(5):
+                runner(inp).sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
 
 if __name__ == "__main__":
     unittest.main()

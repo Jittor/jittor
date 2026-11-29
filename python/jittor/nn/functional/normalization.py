@@ -496,8 +496,15 @@ def layer_norm(
         # it describes itself only through the register, whose inferred result
         # dtype for a half input is half, so that path keeps the narrowing.
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-            wide = layer_norm(x.float32(), normalized_shape, weight, bias,
-                              eps, elementwise_affine)
+            wide = None
+            if (_output_requires_grad(x, weight, bias) and len(normalized_shape) == 1
+                    and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)):
+                from jittor._runtime.dispatch import try_dispatch
+                wide = try_dispatch("nn.add_layer_norm.amp_training",
+                                    x, normalized_shape, weight, bias, eps)
+            if wide is None:
+                wide = layer_norm(x.float32(), normalized_shape, weight, bias,
+                                  eps, elementwise_affine)
         if _torch_autocast_active():
             return wide
         return wide.cast(_jittor_dtype_name(x.dtype))

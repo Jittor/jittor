@@ -334,4 +334,13 @@ bool can_replace_pending_var(PyObject* x, PyObject* ignore_consumer=nullptr);
 // @pyjt(_replace_pending_var)
 bool replace_pending_var(PyObject* target, PyObject* replacement, PyObject* ignore_consumer=nullptr);
 
+// Training-mode counterparts of _can_replace_pending_var / _replace_pending_var
+// for fusing a sole-handle pending residual add `x = a + b` into a following
+// differentiable multi-output kernel `(y, s) = fused_add_norm(a, b, ...)`.
+// @pyjt(_can_replace_pending_var_training)
+bool can_replace_pending_var_training(PyObject* x);
+
+// @pyjt(_replace_pending_var_training)
+bool replace_pending_var_training(PyObject* target, PyObject* replacement);
+
 } // namespace jittor
