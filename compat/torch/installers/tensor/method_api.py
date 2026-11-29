@@ -768,7 +768,21 @@ def _nonzero(self, as_tuple=False, **kw):
         if as_tuple:
             return (flat.reshape(-1),)
         return flat[:, :0]
-    idx = _native_nonzero(self)
+    idx = None
+    if (_owner.jt.flags.keep_graph == 2 and self.placement_backend == 1
+            and _jittor_dtype_name(self.dtype) == "bool"):
+        from jittor._runtime.step_capture import guarded_array
+
+        # Python may use the coordinates themselves for branches and slice
+        # bounds. An extent guard alone cannot establish that they are stable.
+        # Fold small, pure masks during tracing under the same storage-version
+        # guards used for scalar shape reads.
+        mask = guarded_array(self)
+        if mask is not None:
+            idx = _context.target_namespace.tensor(
+                _owner.np.argwhere(mask), dtype="int64", device=self.device)
+    if idx is None:
+        idx = _native_nonzero(self)
     if not as_tuple:
         return idx
     # idx is (N, ndim); split into one 1-D index Var per dimension. For a

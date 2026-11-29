@@ -141,7 +141,8 @@ class PackedLinears:
             live = tuple(t for _, operands, _ in calls for t in operands)
             checks = tuple(v for _, _, versions in calls for v in versions)
             size = sum(t.numel() for t in live) * (4 if dtype == "float32" else 2)
-            if size > budget or tuple(_version(t) for t in live) != checks:
+            if (size > budget or tuple(_version(t) for t in live) != checks
+                    or any(not t._step_guarded_storage_version() for t in live)):
                 continue
             weights = jt.concat(tuple(operands[0] for _, operands, _ in calls), 0)
             bias = jt.concat(tuple(operands[1] for _, operands, _ in calls), 0) if has_bias else None

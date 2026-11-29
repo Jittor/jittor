@@ -1,4 +1,6 @@
 """Coordinate counts used by Python must be guarded before replay."""
+import ctypes
+
 import numpy as np
 import pytest
 import torch
@@ -32,6 +34,46 @@ def test_boolean_index_from_basic_views_replays_with_live_coordinates():
         changed = torch.tensor(np.stack([row, row + 1]), device="cuda")
         np.testing.assert_array_equal(compiled(changed).cpu().numpy(), row * 2 + 1)
         assert "dynamic prefix changed" in compiled.last_invalidated
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("exported", [False, True])
+def test_capture_guards_nonzero_coordinates_used_by_python(exported):
+    require_accelerator("cuda")
+    tags = torch.tensor([[0, 4, 0, 4]], device="cuda")
+    pointer = tags.data_ptr() if exported else None
+
+    def forward(source):
+        coordinates = torch.nonzero(tags == 4)
+        if coordinates.shape[0] == 0:
+            return source - 1
+        column = coordinates[0, 1].item()
+        return source + column
+
+    with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+        compiled = torch.compile(forward, mode="reduce-overhead")
+        for value in range(8):
+            source = torch.full((64,), float(value), device="cuda")
+            result = compiled(source)
+            assert result.is_cuda
+            np.testing.assert_array_equal(result.cpu().numpy(), np.full(64, value + 1))
+        assert compiled.stats["graph"], compiled.refused or compiled.graph_refused
+
+        # A different set of coordinates can have the same extent.
+        if exported:
+            write = ctypes.CDLL("libcuda.so.1").cuMemcpyHtoD_v2
+            write.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
+            write.restype = ctypes.c_int
+            updated = np.array([[0, 0, 4, 4]], dtype=np.int64)
+            stamp = tags._saved_storage_version()
+            assert write(pointer, updated.ctypes.data, updated.nbytes) == 0
+            assert tags._saved_storage_version() == stamp
+        else:
+            tags[0, 1] = 0
+            tags[0, 2] = 4
+        np.testing.assert_array_equal(compiled(source).cpu().numpy(), np.full(64, value + 2))
+        tags.zero_()
+        np.testing.assert_array_equal(compiled(source).cpu().numpy(), np.full(64, value - 1))
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda)])

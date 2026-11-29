@@ -2431,7 +2431,8 @@ vector<uint64> VarHolder::step_guarded_storage_version() {
 
 // Keep the executor entry lock held across validation and the read.
 static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
-                                             size_t max_nodes, int64 max_elements) {
+                                             size_t max_nodes, int64 max_elements,
+                                             int64 exposed_bytes = 0) {
     std::unordered_set<Var*> seen;
     vector<Var*> stack{var};
     PyObjHolder guards(PyList_New(0));
@@ -2460,10 +2461,30 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                 if (!owner) Py_RETURN_NONE;
             }
             auto version = owner->step_guarded_storage_version();
-            if (version.empty()) Py_RETURN_NONE;
+            Py_INCREF(owner->python_owner);
+            PyObjHolder source(owner->python_owner);
+            PyObjHolder snapshot;
+            if (version.empty()) {
+                // An exported device pointer can change bytes without bumping
+                // the version. Small integral metadata leaves can instead be
+                // checked by value before every replay.
+                if (exposed_bytes <= 0 || value->size > exposed_bytes || !value->is_contiguous()
+                        || !(value->dtype().is_int() || value->dtype().is_bool())
+                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator)
+                        || allocation_device(value->allocator).backend != BackendId::Cuda)
+                    Py_RETURN_NONE;
+                version = owner->saved_storage_version();
+                const int64 size = value->size;
+                auto array = owner->read_array(false);
+                PyObject* bytes = PyBytes_FromStringAndSize(static_cast<const char*>(array.ptr), size);
+                if (!bytes) return nullptr;
+                snapshot.assign(bytes);
+                exposed_bytes -= size;
+            }
             PyObjHolder version_obj(to_py_object(std::move(version)));
             if (!version_obj.obj) return nullptr;
-            PyObjHolder guard(PyTuple_Pack(2, owner->python_owner, version_obj.obj));
+            PyObjHolder guard(PyTuple_Pack(3, source.obj, version_obj.obj,
+                                         snapshot.obj ? snapshot.obj : Py_None));
             if (!guard.obj || PyList_Append(guards.obj, guard.obj) < 0) return nullptr;
             continue;
         }
@@ -2504,7 +2525,8 @@ PyObject* VarHolder::step_guarded_scalar(int64 epoch) {
 PyObject* VarHolder::step_guarded_array(int64 epoch) {
     if (!can_guard_step_readback() || save_mem) Py_RETURN_NONE;
     ExecutorEntryScope entry;
-    PyObjHolder guards(collect_step_readback_guards(var, epoch, 64, 4096));
+    const int64 exposed_bytes = var->dtype().is_bool() ? 4096 : 0;
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 64, 4096, exposed_bytes));
     if (!guards.obj) return nullptr;
     if (guards.obj == Py_None) Py_RETURN_NONE;
     check_backward_storage_read(var);

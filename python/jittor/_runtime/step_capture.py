@@ -154,10 +154,20 @@ def _guarded_read(read):
     if result is None:
         return None
     value, guards = result
-    for source, version in guards:
-        cap.scalar_guards.setdefault(id(source), (source, version))
+    for source, version, snapshot in guards:
+        cap.scalar_guards.setdefault(id(source), (source, version, snapshot))
     cap.used_guarded_scalar = True
     return value
+
+
+def _scalar_guards_unchanged(cap):
+    for source, version, snapshot in cap.scalar_guards.values():
+        if snapshot is None:
+            if source._step_guarded_storage_version() != version:
+                return False
+        elif source._saved_storage_version() != version or source.numpy().tobytes() != snapshot:
+            return False
+    return True
 
 
 def guarded_scalar(value):
@@ -166,7 +176,7 @@ def guarded_scalar(value):
 
 
 def guarded_array(value):
-    """Read a small pure tensor as an independent copy for Python list conversion."""
+    """Read a small pure tensor as an independent copy for Python metadata."""
     return _guarded_read(value._step_guarded_array)
 
 
@@ -902,8 +912,7 @@ class StepCapture:
                            "again on every run")
         if cap.used_guarded_scalar and cap.refused is None:
             if (records or gradient_sources or cap.prologue or cap.frozen_random
-                    or any(source._step_guarded_storage_version() != version
-                           for source, version in cap.scalar_guards.values())):
+                    or not _scalar_guards_unchanged(cap)):
                 cap.refused = "the step baked a scalar while updating captured state"
         if cap.refused is None:
             prefix = _core._step_shape_prefix_create(roots)
@@ -928,7 +937,7 @@ class StepCapture:
                 and cap.dynamic_prefix is None):
             private_ptrs = {v.var_ptr for v in private_inputs}
             guarded_leaves = [v for v in _core._step_leaf_holders(roots)
-                              if v.var_ptr not in private_ptrs]
+                              if v.var_ptr not in private_ptrs and v._step_guarded_storage_version()]
             # A stable, versioned argument can feed the same constant
             # subgraphs as closure parameters. Use its private copy as the
             # leaf, and validate the caller's version before every replay.
@@ -1085,10 +1094,9 @@ class StepCapture:
             return "a captured leaf was rebound or changed its gradient policy"
         if cap.folded_leaves:
             for holder, ptr, ver in cap.folded_leaves:
-                if holder.var_ptr != ptr or holder._saved_storage_version() != ver:
+                if holder.var_ptr != ptr or holder._step_guarded_storage_version() != ver:
                     return "a folded constant leaf was replaced or mutated"
-        if any(source._step_guarded_storage_version() != version
-               for source, version in cap.scalar_guards.values()):
+        if not _scalar_guards_unchanged(cap):
             return "a scalar dependency was replaced or mutated"
         # One native pass over the holders; `_adopt` only for those rebound.
         holders, olds = cap.state_lists
