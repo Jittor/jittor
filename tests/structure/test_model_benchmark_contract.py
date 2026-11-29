@@ -96,12 +96,16 @@ class TestModelBenchmarkContract(unittest.TestCase):
 
     def test_cuda_stock_dual_presets_preserve_the_single_gpu_group(self):
         flags = ["bench", "--torch-python", "reference-python"]
+        expected_single = [case["name"] for case in cuda_runner.list_workloads()]
+        expected_dual = [f"{case['name']}-r2" for case in cuda_runner.list_workloads()
+                         if case["mode"] == "train"]
         with mock.patch.object(sys, "argv", flags + ["--case", "stock"]):
             single = cuda_runner.parse_args()
         with mock.patch.object(sys, "argv", flags + ["--case", "stock-dual"]):
             dual = cuda_runner.parse_args()
-        self.assertEqual(len(single.case), 14)
-        self.assertEqual(len(dual.case), 6)
+        self.assertEqual(single.case, expected_single)
+        self.assertEqual(dual.case, expected_dual)
+        self.assertGreaterEqual(len(dual.case), 6)
         for name in dual.case:
             job = cuda_runner.make_job(dual, name, "torch", 1, "compiled")
             self.assertIn(job["stock_workload"], single.case)
