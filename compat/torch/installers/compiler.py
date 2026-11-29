@@ -167,16 +167,19 @@ class OptimizedModule(jt.nn.Module):
             replay = self.__dict__["_replay"]
             result = replay(*args, **kwargs)
             refused = getattr(replay, "refused", None)
-            if refused and (
-                "requires step capture" in refused
-                or "read a value back to the host" in refused
-            ):
-                from jittor._runtime.graph_replay import GraphReplay
-                if isinstance(replay, GraphReplay):
-                    from jittor._runtime.step_capture import StepCapture
-                    replay.invalidate()
-                    self.__dict__["_replay"] = StepCapture(
-                        self._orig_mod, _guard_external_backward=True, _module_regions=True)
+            if refused and not self.__dict__.get("_promoted_eval_step"):
+                inplace_refused = "in-place storage update" in refused
+                if (inplace_refused
+                        or "requires step capture" in refused
+                        or "read a value back to the host" in refused):
+                    from jittor._runtime.graph_replay import GraphReplay
+                    if isinstance(replay, GraphReplay):
+                        from jittor._runtime.step_capture import StepCapture
+                        replay.invalidate()
+                        self.__dict__["_promoted_eval_step"] = True
+                        self.__dict__["_replay"] = StepCapture(
+                            self._orig_mod, exact_random=inplace_refused,
+                            _guard_external_backward=True, _module_regions=True)
             return result
         return self._orig_mod(*args, **kwargs)
 

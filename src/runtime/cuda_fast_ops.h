@@ -163,6 +163,47 @@ EXTERN_LIB void cuda_fast_triu_tril_f32(
 EXTERN_LIB void cuda_fast_trace_f32(
     const float* x, float* out, int64_t size, int64_t stride);
 
+EXTERN_LIB void cuda_fast_gemv_16f(
+    const void* a, const void* b, void* c,
+    int64_t M, int64_t N, int64_t K,
+    int is_bf16, int out_is_f32, void* stream);
+
+EXTERN_LIB void cuda_fast_gemv_16f_bias(
+    const void* a, const void* b, const void* bias, void* c,
+    int64_t M, int64_t N, int64_t K,
+    int is_bf16, int out_is_f32, void* stream);
+
+EXTERN_LIB void cuda_fast_gemv_f32(
+    const float* a, const float* b, const float* bias, float* c,
+    int64_t M, int64_t N, int64_t K, void* stream);
+
+EXTERN_LIB void cuda_fast_sdpa_decode(
+    const void* q, const void* k, const void* v,
+    const void* mask, void* out,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t S, int64_t D,
+    int64_t q_sb, int64_t q_sh,
+    int64_t k_sb, int64_t k_sh, int64_t k_ss,
+    int64_t v_sb, int64_t v_sh, int64_t v_ss,
+    int64_t m_sb, int64_t m_sh, int64_t m_ss,
+    int dtype_id, int mask_dtype_id, float scale);
+
+EXTERN_LIB void cuda_fast_cat2_contig(
+    const void* a, const void* b, void* out,
+    int64_t outer, int64_t a_bytes, int64_t b_bytes,
+    int neg_a_elem_bytes);
+
+EXTERN_LIB void cuda_fast_cat2_strided4d(
+    const void* a, const void* b, void* out,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    int cat_dim, int64_t a_dim_size,
+    int64_t sa0, int64_t sa1, int64_t sa2, int64_t sa3,
+    int64_t sb0, int64_t sb1, int64_t sb2, int64_t sb3,
+    int elem_bytes, int neg_a);
+
+EXTERN_LIB void cuda_fast_cat_n_contig(
+    const void* const* ptrs, const int64_t* dim_bytes, int n,
+    void* out, int64_t outer);
+
 #endif
 
 } // namespace jittor

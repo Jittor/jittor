@@ -415,15 +415,28 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
     if inplace:
         _arg_policy.ignored("jittor.nn.silu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 38)
-        if eager is not None:
-            return eager
     # A normalization that can apply the activation in its own last pass
     # (group norm, see `group_norm_cuda.py`) says so on its unexecuted output.
     fused = _fused_activation(x, "silu")
     if fused is not None:
         return fused
+    dtype_name = _jittor_dtype_name(x.dtype)
+    if dtype_name in ("float16", "bfloat16"):
+        # SiLU rounds once at its public boundary. A narrow sigmoid followed
+        # by a narrow multiply adds a rounding step absent from the opmath
+        # implementation. Keep native AD connected through the widening cast.
+        # Skip the float32-only CUDA eager and dispatch probes below.
+        dtype = x.dtype
+        if jt.flags.amp_reg:
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                wide = x.float32()
+                return (wide * wide.sigmoid()).cast(dtype)
+        wide = x.float32()
+        return (wide * wide.sigmoid()).cast(dtype)
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 38)
+        if eager is not None:
+            return eager
     # Register lazily, then retain the shared dispatch entry for every backend.
     from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda  # noqa: F401
     fast = try_dispatch("nn.silu", x, inplace=inplace)

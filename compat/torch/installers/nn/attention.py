@@ -375,14 +375,29 @@ _flash_loader = [None]
 _dispatch_state = [_dispatch_module]
 
 
+_autocast_dtype_fn = None
+_cuda_backends_cache = (None, None)
+
+
+def _get_cuda_backends():
+    global _cuda_backends_cache
+    ctx = get_install_context(jt)
+    if _cuda_backends_cache[0] is ctx:
+        return _cuda_backends_cache[1]
+    cuda = ctx.target_namespace.backends.cuda
+    _cuda_backends_cache = (ctx, cuda)
+    return cuda
+
+
 def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, precision):
     """Honor explicit backend policies before consulting cached automatic routes."""
-    cuda = get_install_context(jt).target_namespace.backends.cuda
-    flags = tuple(getattr(cuda, name+'_sdp_enabled')() for name in
-                  ('flash', 'mem_efficient', 'math', 'cudnn'))
-    if flags == (True, True, True, True):
+    cuda = _get_cuda_backends()
+    flash = cuda.flash_sdp_enabled()
+    efficient = cuda.mem_efficient_sdp_enabled()
+    math = cuda.math_sdp_enabled()
+    cudnn = cuda.cudnn_sdp_enabled()
+    if flash and efficient and math and cudnn:
         return None
-    flash, efficient, math, cudnn = flags
     sf = 1./_math.sqrt(int(query.shape[-1])) if scale is None else scale
     if flash:
         output = _try_flash_scaled_dot_product_attention(
@@ -408,9 +423,13 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
 def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                  dropout_p=0.0, is_causal=False,
                                  scale=None, enable_gqa=False, **kw):
+    global _autocast_dtype_fn
     del kw
-    from ...amp import autocast_dtype
-    target = autocast_dtype('cuda')
+    ac_dtype = _autocast_dtype_fn
+    if ac_dtype is None:
+        from ...amp import autocast_dtype as ac_dtype
+        _autocast_dtype_fn = ac_dtype
+    target = ac_dtype('cuda')
     if target is not None and _dispatch_module.dispatch_context(query, key, value).backend != 'cuda':
         target = None
     if target is not None:
@@ -419,7 +438,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                              else tensor for tensor in (query, key, value)]
         if attn_mask is not None and _jittor_dtype_name(attn_mask.dtype) in eligible:
             attn_mask = attn_mask.to(target)
-    if causal_mask_rewrite(query, key, attn_mask, is_causal):
+    if attn_mask is not None and causal_mask_rewrite(query, key, attn_mask, is_causal):
         # The mask states exactly what `is_causal` states, and every backend
         # runs the latter more cheaply: cuDNN one engine call instead of a
         # score-sized bias. Decided here, before the flash hook and the native
@@ -427,6 +446,20 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         # Ascend out of it: the verdict's host read defeats that backend's
         # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
         attn_mask, is_causal = None, True
+    q_shape = query.shape
+    if len(q_shape) == 4 and q_shape[2] == 1:
+        # Fast-path single-token decode when all default SDPA backends are enabled.
+        cuda = _get_cuda_backends()
+        if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
+                and cuda.math_sdp_enabled() and cuda.cudnn_sdp_enabled()):
+            decoded = _dispatch_module.try_dispatch(
+                "nn.sdpa_decode",
+                query, key, value,
+                attn_mask=attn_mask, dropout_p=dropout_p,
+                is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+            )
+            if decoded is not None:
+                return decoded
     # Torch's default fused attention rounds probability products in BF16.
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.

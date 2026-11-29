@@ -758,6 +758,8 @@ auto make_prepared_code = op_constructor<VarPtr, NanoVector, NanoString, vector<
 
 auto make_strided_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, DataMap&&, string&&, bool>("code");
+auto make_fast_cat2 = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
+auto make_fast_cat_n = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
 auto make_native_cuda_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
@@ -959,6 +961,16 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // `jittor.concat` switches devices for the allocation.
     int device = first->device_id;
     if (device >= 0 && device != current_device()) return not_implemented();
+    // Preserve ambient-placement conflict guard previously checked in Python.
+    if (first->placement.explicit_backend) {
+        auto ambient = current_tensor_placement();
+        if (ambient.explicit_backend) {
+            int first_dev = first->device_id >= 0 ? first->device_id : 0;
+            if (ambient.device.backend != first->placement.device.backend
+                    || ambient.device.index != first_dev)
+                return not_implemented();
+        }
+    }
     const bool registered = kernel_op_registered("tensor.concat");
     if ((registered || concat_selector_state) && !concat_selector_unchanged())
         return not_implemented();
@@ -1002,6 +1014,30 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         PyObjHolder dtype_name(PyUnicode_FromString(dtype.to_cstring()));
         PyObjHolder fallback_args(PyTuple_Pack(3, normalized.obj, axis.obj, dtype_name.obj));
         return PyObject_CallObject(continuation.obj, fallback_args.obj);
+    }
+    // Single-kernel precompiled 2..8-tensor CUDA concatenation for no_grad
+    // inference (works inside eager execution, GraphReplay, and StepCapture
+    // because FastCat2Op/FastCatNOp are purely functional with no setitem).
+    if (no_grad && runtime_use_cuda()
+            && accelerator_backend_id() == BackendId::Cuda
+            && (dtype.dsize() == 1 || dtype.dsize() == 2
+                || dtype.dsize() == 4 || dtype.dsize() == 8)) {
+        if (n == 2
+                && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)
+                && query_dispatch_context(vars).backend == "cuda") {
+            VarPtr out = make_fast_cat2(vars[0], vars[1], (int)dim, false);
+            return to_py_object<VarHolder*>(new VarHolder(move(out)));
+        }
+        if (n >= 3 && n <= 8 && query_dispatch_context(vars).backend == "cuda") {
+            bool all_contig = true;
+            for (auto* v : vars) {
+                if (!v->is_contiguous()) { all_contig = false; break; }
+            }
+            if (all_contig) {
+                VarPtr out = make_fast_cat_n(move(vars), (int)dim);
+                return to_py_object<VarHolder*>(new VarHolder(move(out)));
+            }
+        }
     }
     // The frontend and placement the generated bindings of `empty` and
     // `setitem` would each have entered.
@@ -2400,8 +2436,35 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
     bool division = code >= B_TRUEDIV;
     bool scalar = false;
     if (is_var(other)) {
-        if (GET_RAW_PTR(VarHolder, other)->var->dtype() != own) return none();
+        Var* sv = GET_RAW_PTR(VarHolder, self)->var;
+        Var* ov = GET_RAW_PTR(VarHolder, other)->var;
+        if (ov->dtype() != own) return none();
         if (division ? !(is_floating(own) || own.is_complex()) : is_uint(own)) return none();
+        // Algebraic identity: adding a length-1 IndexOp (always [0], e.g.
+        // `torch.arange(1, device=dev) + cumulative_length` in StaticCache)
+        // to an integer tensor of identical shape (1,) and backend is a no-op
+        // clone that avoids launching two scalar kernels per layer.
+        if ((code == B_ADD || code == B_RADD) && no_grad
+                && own.is_int() && own != ns_bool
+                && sv->shape.size() == 1 && sv->num == 1
+                && ov->shape.size() == 1 && ov->num == 1
+                && construction_target_backend(sv) == construction_target_backend(ov)) {
+            auto is_zero_index1 = [](Var* v) {
+                if (v->is_finished()) return false;
+                Op* p = v->input();
+                return p && p->is_op(op_ids::index());
+            };
+            Var* keep = nullptr;
+            if (is_zero_index1(sv)) keep = ov;
+            else if (is_zero_index1(ov)) keep = sv;
+            if (keep) {
+                static auto make_copy_op = op_constructor<VarPtr, Var*>("copy");
+                VarPtr copied = make_copy_op(keep);
+                copied->set_stop_grad();
+                PyObject* out = wrap_like(self, new VarHolder(copied.ptr));
+                return mark_like(out, self, other);
+            }
+        }
     } else if (division) {
         // A float divisor of a floating tensor, built as `_true_division`
         // builds it; anything else -- an int, a reflected division -- stays

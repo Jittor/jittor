@@ -799,6 +799,10 @@ include src/ops/composite/empty_op.cc
 include src/ops/composite/empty_op.h
 include src/ops/composite/external_kernel_op.cc
 include src/ops/composite/external_kernel_op.h
+include src/ops/composite/fast_cat2_op.cc
+include src/ops/composite/fast_cat2_op.h
+include src/ops/composite/fast_cat_n_op.cc
+include src/ops/composite/fast_cat_n_op.h
 include src/ops/composite/fetch_op.cc
 include src/ops/composite/fetch_op.h
 include src/ops/composite/fuse_transpose_op.cc
@@ -837,6 +841,8 @@ include src/ops/composite/reshape_op.cc
 include src/ops/composite/reshape_op.h
 include src/ops/composite/safe_clip_op.cc
 include src/ops/composite/safe_clip_op.h
+include src/ops/composite/sdpa_decode_op.cc
+include src/ops/composite/sdpa_decode_op.h
 include src/ops/composite/setitem_op.cc
 include src/ops/composite/setitem_op.h
 include src/ops/composite/stack_scalars_op.cc

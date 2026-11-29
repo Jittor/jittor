@@ -1,0 +1,254 @@
+"""Targeted regression tests for CUDA decode GEMV, SDPA decode, fast cat/stack,
+StepCapture / OptimizedModule replay fixes, and Torch compat helpers."""
+
+import math
+import unittest
+
+import numpy as np
+import jittor as jt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class _InPlaceEvalModel(nn.Module):
+    """Eval module with an in-place slice update that triggers GraphReplay's
+    in-place storage barrier and must promote cleanly to StepCapture."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(16, 16)
+
+    def forward(self, x):
+        y = self.proj(x)
+        buf = torch.zeros_like(y)
+        buf[:, :8] = y[:, :8]
+        buf[:, 8:] = y[:, 8:] * 2.0
+        return buf
+
+
+class _PassThroughModel(nn.Module):
+    """Model that echoes an already-materialized input alongside computed outputs
+    (like GroundingDinoObjectDetectionOutput.input_ids)."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(16, 16)
+
+    def forward(self, x, ids):
+        return {"out": self.proj(x), "input_ids": ids}
+
+
+class TestBenchmarkPerfPaths(unittest.TestCase):
+    def test_torch_special_logit_and_check_tensor_all_with(self):
+        x = torch.tensor([0.1, 0.5, 0.9], dtype=torch.float32)
+        got = torch.special.logit(x, eps=1e-5).cpu().numpy()
+        want = np.log(np.clip([0.1, 0.5, 0.9], 1e-5, 1 - 1e-5)
+                      / (1.0 - np.clip([0.1, 0.5, 0.9], 1e-5, 1 - 1e-5)))
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(torch.logit(x, eps=1e-5).cpu().numpy(), want, rtol=1e-5, atol=1e-5)
+
+        torch._check_tensor_all_with(ValueError, torch.tensor([True, True]), lambda: "ok")
+        with self.assertRaisesRegex(ValueError, "bad shape"):
+            torch._check_tensor_all_with(ValueError, torch.tensor([True, False]), lambda: "bad shape")
+
+    def test_conv_transpose1d_tuple_attributes(self):
+        conv = nn.ConvTranspose1d(4, 8, kernel_size=3, stride=2, padding=1, output_padding=1, dilation=1)
+        self.assertEqual(conv.kernel_size, (3,))
+        self.assertEqual(conv.stride, (2,))
+        self.assertEqual(conv.padding, (1,))
+        self.assertEqual(conv.output_padding, (1,))
+        self.assertEqual(conv.dilation, (1,))
+        y = conv(torch.randn(2, 4, 10))
+        self.assertEqual(tuple(y.shape), (2, 8, 20))
+
+    def test_step_capture_passthrough_output_and_adopt_rebound_state(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            mod = _PassThroughModel().eval().cuda()
+            x = torch.randn(2, 16, device="cuda")
+            ids = torch.tensor([[1, 2, 3]], device="cuda", dtype=torch.long)
+            ref = mod(x, ids)
+            compiled = torch.compile(lambda: mod(x, ids), mode="reduce-overhead")
+            for _ in range(5):
+                got = compiled()
+                jt.sync_all(True)
+            self.assertIsNone(compiled.refused)
+            self.assertEqual(compiled.stats["captured"], 1)
+            self.assertGreaterEqual(compiled.stats["replayed"], 3)
+            np.testing.assert_allclose(got["out"].cpu().numpy(), ref["out"].cpu().numpy(), atol=1e-5)
+            self.assertTrue(torch.equal(got["input_ids"], ids))
+
+            # State buffer rebinding across sessions (like StaticCache reset):
+            # `_adopt` must adopt the rebound state without invalidating the capture.
+            state = torch.zeros(2, 16, device="cuda")
+            w = torch.randn(16, 16, device="cuda")
+
+            def stateful_step(inp):
+                state.add_(inp @ w)
+                return state.clone()
+
+            cap_fn = torch.compile(stateful_step, mode="reduce-overhead")
+            inp = torch.randn(2, 16, device="cuda")
+            for _ in range(4):
+                cap_fn(inp)
+                jt.sync_all(True)
+            captured_before = cap_fn.stats["captured"]
+            # Rebind state storage externally (simulating a cache reset between generate() calls)
+            state._update(torch.zeros(2, 16, device="cuda"))
+            out_after = cap_fn(inp)
+            jt.sync_all(True)
+            self.assertEqual(cap_fn.stats["captured"], captured_before)
+            expected = (inp @ w).cpu().numpy()
+            np.testing.assert_allclose(out_after.cpu().numpy(), expected, atol=1e-4)
+
+    def test_optimized_module_promotes_inplace_eval_to_step_capture(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            mod = _InPlaceEvalModel().eval().cuda()
+            x = torch.randn(4, 16, device="cuda")
+            ref = mod(x).cpu().numpy()
+            compiled = torch.compile(mod, mode="reduce-overhead")
+            for _ in range(6):
+                got = compiled(x)
+                jt.sync_all(True)
+            replay = compiled.__dict__["_replay"]
+            self.assertIsNone(replay.refused)
+            self.assertGreater(replay.stats["replayed"], 0)
+            np.testing.assert_allclose(got.cpu().numpy(), ref, atol=1e-5)
+
+    def test_cuda_gemv_16f_and_f32_with_and_without_bias(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            for dt, tol in ((torch.float32, 1e-4), (torch.float16, 1e-1), (torch.bfloat16, 0.5)):
+                for m in (1, 2, 4):
+                    for n, k in ((64, 64), (256, 128), (768, 768)):
+                        x = torch.randn(m, k, device="cuda", dtype=dt)
+                        w = torch.randn(n, k, device="cuda", dtype=dt)
+                        b = torch.randn(n, device="cuda", dtype=dt)
+                        y_nb = F.linear(x, w)
+                        ref_nb = (x.float() @ w.float().T).to(dt)
+                        self.assertLessEqual((y_nb.float() - ref_nb.float()).abs().max().item(), tol)
+                        y_b = F.linear(x, w, b)
+                        ref_b = (x.float() @ w.float().T + b.float()).to(dt)
+                        self.assertLessEqual((y_b.float() - ref_b.float()).abs().max().item(), tol)
+
+    def test_cuda_sdpa_decode_and_fast_cat_sliced_views(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # Non-zero storage_offset sliced view (split() + view + transpose)
+            big = torch.randn(1, 1, 2304, device="cuda", dtype=torch.float32)
+            q, k, v = big.split(768, dim=2)
+            qh = q.view(1, 1, 12, 64).transpose(1, 2)
+            kh = k.view(1, 1, 12, 64).transpose(1, 2)
+            vh = v.view(1, 1, 12, 64).transpose(1, 2)
+            pk = torch.randn(1, 12, 64, 64, device="cuda", dtype=torch.float32)
+            pv = torch.randn(1, 12, 64, 64, device="cuda", dtype=torch.float32)
+            ck = torch.cat([pk, kh], dim=-2)
+            cv = torch.cat([pv, vh], dim=-2)
+            self.assertEqual(ck._producer_name(), "fast_cat2")
+            self.assertEqual((ck[:, :, :64, :] - pk).abs().max().item(), 0.0)
+            self.assertEqual((ck[:, :, 64:, :] - kh.contiguous()).abs().max().item(), 0.0)
+
+            out = F.scaled_dot_product_attention(qh, ck, cv)
+            self.assertEqual(out._producer_name(), "sdpa_decode")
+            ref = torch.softmax((qh.contiguous() @ ck.transpose(-2, -1)) / math.sqrt(64), dim=-1) @ cv
+            self.assertLess((out - ref).abs().max().item(), 1e-5)
+
+            # GQA BF16 with finfo.min additive mask (StaticCache pattern)
+            qg = torch.randn(1, 16, 1, 128, device="cuda", dtype=torch.bfloat16)
+            kg = torch.randn(1, 8, 128, 128, device="cuda", dtype=torch.bfloat16)
+            vg = torch.randn(1, 8, 128, 128, device="cuda", dtype=torch.bfloat16)
+            mask = torch.zeros(1, 1, 1, 128, device="cuda", dtype=torch.bfloat16)
+            mask[..., 64:] = torch.finfo(torch.bfloat16).min
+            og = F.scaled_dot_product_attention(qg, kg, vg, attn_mask=mask, enable_gqa=True)
+            self.assertEqual(og._producer_name(), "sdpa_decode")
+            kr = kg.repeat_interleave(2, dim=1)
+            vr = vg.repeat_interleave(2, dim=1)
+            rg = (torch.softmax((qg.float() @ kr.float().transpose(-2, -1)) / math.sqrt(128) + mask.float(), dim=-1) @ vr.float()).to(torch.bfloat16)
+            self.assertLess((og.float() - rg.float()).abs().max().item(), 2e-2)
+
+            # FastCatN via torch.stack and torch.cat (4 tensors)
+            xs = [torch.randn(4, 16, 32, 4, device="cuda") for _ in range(4)]
+            st = torch.stack(xs, dim=-2)
+            self.assertEqual(st._producer_name(), "fast_cat_n")
+            for i in range(4):
+                self.assertEqual((st[:, :, :, i, :] - xs[i]).abs().max().item(), 0.0)
+            c4 = torch.cat(xs, dim=-1)
+            self.assertEqual(c4._producer_name(), "fast_cat_n")
+            for i in range(4):
+                self.assertEqual((c4[:, :, :, i * 4:(i + 1) * 4] - xs[i]).abs().max().item(), 0.0)
+
+    def test_splitk_sdpa_repeat_kv_unwrap_neg_cat2_and_captured_index_copy(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. Split-K FlashDecoding (S=255 >= 64, D=128) + repeat_kv clone unwrapping
+            for dt, tol in ((torch.float32, 1e-5), (torch.float16, 2e-2), (torch.bfloat16, 3e-2)):
+                q = torch.randn(1, 16, 1, 128, device="cuda", dtype=dt)
+                k = torch.randn(1, 8, 255, 128, device="cuda", dtype=dt)
+                v = torch.randn(1, 8, 255, 128, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                # Mimic transformers' repeat_kv (includes clone wrappers in no_grad)
+                kr_lazy = k[:, :, None, :, :].expand(1, 8, 2, 255, 128).reshape(1, 16, 255, 128)
+                vr_lazy = v[:, :, None, :, :].expand(1, 8, 2, 255, 128).reshape(1, 16, 255, 128)
+                mask = torch.zeros(1, 1, 1, 255, device="cuda", dtype=torch.bool)
+                mask[..., :130] = True
+                got = F.scaled_dot_product_attention(q, kr_lazy, vr_lazy, attn_mask=mask)
+                self.assertEqual(got._producer_name(), "sdpa_decode")
+                kr = k.repeat_interleave(2, dim=1).float()
+                vr = v.repeat_interleave(2, dim=1).float()
+                scores = (q.float() @ kr.transpose(-2, -1)) / math.sqrt(128)
+                scores = scores.masked_fill(~mask, float("-inf"))
+                ref = (torch.softmax(scores, dim=-1) @ vr).to(dt)
+                self.assertLess((got.float() - ref.float()).abs().max().item(), tol)
+
+                # 2. FastCat2 absorbing pending UnaryOp(negative) (RoPE rotate_half)
+                x = torch.randn(1, 16, 1, 128, device="cuda", dtype=dt)
+                rot = torch.cat((-x[..., 64:], x[..., :64]), dim=-1)
+                self.assertEqual(rot._producer_name(), "fast_cat2")
+                ref_rot = torch.cat([(-x[..., 64:].float()).to(dt).contiguous(),
+                                     x[..., :64].contiguous()], dim=-1)
+                self.assertEqual((rot.float() - ref_rot.float()).abs().max().item(), 0.0)
+
+            # 3. arange(1) + cum must NOT alias cum when cum is immediately mutated
+            cum = torch.tensor([17], device="cuda", dtype=torch.int64)
+            cpos = torch.arange(1, device="cuda") + cum
+            cum.add_(1)
+            self.assertEqual(cpos.item(), 17)
+            self.assertEqual(cum.item(), 18)
+
+            # 4. In-place captured index_copy_ along non-zero dim=2 (StaticCache pattern)
+            cache = torch.zeros(1, 8, 64, 128, device="cuda", dtype=torch.bfloat16)
+            step_idx = torch.tensor([0], device="cuda", dtype=torch.int64)
+            jt.sync_all(True)
+
+            def update_cache(new_kv):
+                pos = torch.arange(1, device="cuda") + step_idx
+                step_idx.add_(1)
+                cache.index_copy_(2, pos, new_kv)
+                return cache[:, :, :8, :].sum()
+
+            compiled = torch.compile(update_cache, mode="reduce-overhead")
+            written = []
+            for i in range(6):
+                val = torch.full((1, 8, 1, 128), float(i + 1), device="cuda", dtype=torch.bfloat16)
+                written.append(val.clone())
+                compiled(val)
+                jt.sync_all(True)
+            self.assertIsNone(compiled.refused)
+            self.assertGreater(compiled.stats["graph"], 0)
+            in_place_cache = [s for s in compiled._capture.state if tuple(s[0].shape) == (1, 8, 64, 128)]
+            self.assertEqual(len(in_place_cache), 1)
+            self.assertTrue(in_place_cache[0][3], "StaticCache dim=2 index_copy_ should stay in-place")
+            for i in range(6):
+                got_slot = cache[:, :, i:i + 1, :].float().cpu().numpy()
+                np.testing.assert_allclose(got_slot, np.full((1, 8, 1, 128), float(i + 1)), atol=1e-2)
+
+
+if __name__ == "__main__":
+    unittest.main()

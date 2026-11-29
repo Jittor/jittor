@@ -104,6 +104,7 @@ _HEADER = r"""
 #include <vector>
 #include "core/executor.h"
 #include "mem/allocator.h"
+#include "runtime/cuda_fast_ops.h"
 #include "runtime/float32_precision.h"
 
 static cublasLtHandle_t jt_lt_handle() {
@@ -529,6 +530,38 @@ def _supports(x, weight, bias, *args, **kwargs):
 
 @functools.lru_cache(maxsize=256)
 def _source(rows, cin, cout, dtype, capture=False):
+    # Precompiled vectorized warp-reduction GEMV+bias for small-batch decode
+    # (rows = 1..4). Bypasses cuBLASLt GEMM tiles (34-168 GB/s at M=1) and
+    # achieves ~850 GB/s with exact FP32 accumulation and CUDA graph support.
+    if 1 <= rows <= 4 and cout >= 64 and cin >= 64:
+        if dtype == "float32" and (cin % 4) == 0:
+            return f"""
+    if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        jittor::cuda_fast_gemv_f32(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows}, {cout}, {cin}, (void*)cudaStreamPerThread);
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture)
+        if dtype in ("float16", "bfloat16") and (cin % 8) == 0:
+            is_bf16 = 1 if dtype == "bfloat16" else 0
+            return f"""
+    if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        jittor::cuda_fast_gemv_16f_bias(
+            in0_p, in1_p, in2_p, out0_p,
+            {rows}, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture)
+    return _source_cublaslt(rows, cin, cout, dtype, capture=capture)
+
+
+def _source_cublaslt(rows, cin, cout, dtype, capture=False):
     # The one place the element type enters the kernel. The accumulate is
     # float32 for both -- `cublas_gemm_mode`'s choice for float16 -- so alpha
     # and beta stay floats either way.

@@ -110,6 +110,19 @@ def index_copy_(input, dim, index, source):
     from . import (
         jt,
     )
+    if (jt.flags.no_grad
+            and jt.core._state_capture_active()
+            and isinstance(input, jt.Var)
+            and isinstance(source, jt.Var)
+            and isinstance(index, jt.Var)
+            and getattr(input, "_torch_data_owner", None) is None):
+        d = int(dim) % input.ndim
+        idx = index if index.ndim == 1 else index.reshape((-1,))
+        if not idx.is_contiguous():
+            idx = idx.contiguous()
+        src = source if source.is_contiguous() else source.contiguous()
+        if input._try_indexed_storage_write(src, [idx], [d]):
+            return input
     if jt.flags.no_grad or not (
         getattr(input, "requires_grad", False)
         or getattr(source, "requires_grad", False)

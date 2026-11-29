@@ -547,11 +547,11 @@ class ConvTranspose1d(nn.Module):
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.kernel_size = single(kernel_size)
-        self.stride = single(stride)
-        self.padding = single(padding)
-        self.output_padding = single(output_padding)
-        self.dilation = single(dilation)
+        self.kernel_size = tuple(int(v) for v in single(kernel_size))
+        self.stride = tuple(int(v) for v in single(stride))
+        self.padding = tuple(int(v) for v in single(padding))
+        self.output_padding = tuple(int(v) for v in single(output_padding))
+        self.dilation = tuple(int(v) for v in single(dilation))
         self.groups = groups
         self.weight = _jt2.init.invariant_uniform(
             [in_channels, out_channels // groups, self.kernel_size[0]], dtype="float")
@@ -580,8 +580,8 @@ class ConvTranspose1d(nn.Module):
         x2 = x.unsqueeze(2)                       # (N,Cin,1,L)
         w2 = self.weight.unsqueeze(2)             # (Cin,Cout/g,1,K)
         y = _jt2.nn.conv_transpose2d(
-            x2, w2, None, (1, *self.stride), (0, *self.padding),
-            (0, *self.output_padding), self.groups, (1, *self.dilation))
+            x2, w2, None, (1, self.stride[0]), (0, self.padding[0]),
+            (0, self.output_padding[0]), self.groups, (1, self.dilation[0]))
         y = y.squeeze(2)                          # (N,Cout,Lout)
         if self.bias is not None:
             # The bias is added here rather than inside the fused conv, so it

@@ -12,7 +12,9 @@
 #include "cublas_matmul_op.h"
 #include "cublas_wrapper.h"
 #include "cublas_compute_type.h"
+#if defined(IS_CUDA) && !defined(IS_COREX)
 #include "runtime/cuda_fast_ops.h"
+#endif
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
 #include "cublas_row_product.h"
 #endif
@@ -499,6 +501,43 @@ void CublasMatmulOp::jit_run() {
     bool has_fp64 = a->dtype() == ns_float64
         || b->dtype() == ns_float64 || c->dtype() == ns_float64
         || c->dtype() == ns_complex128;
+    // Precompiled int4-vectorized warp-reduction GEMV for small-batch
+    // BF16/FP16 linear projections (M = 1..4, Trans_a = N, Trans_b = T).
+    // cuBLAS dispatches tensor-core GEMM tiles here at ~418 GB/s; direct GEMV
+    // saturates memory bandwidth (~850-900 GB/s) with exact FP32 accumulation
+    // and native CUDA graph capture compatibility.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!bias && '@Trans_a' == 'N' && '@Trans_b' == 'T'
+        && n >= 1 && n <= 4 && k >= 64 && m >= 64
+        && a->dtype() == b->dtype()
+        && ((reinterpret_cast<uintptr_t>(a->mem_ptr) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(b->mem_ptr) & 15u) == 0)) {
+        if ((m & 7) == 0
+            && (a->dtype() == ns_bfloat16 || a->dtype() == ns_float16)
+            && (c->dtype() == a->dtype() || c->dtype() == ns_float32)) {
+            cudaStream_t stream;
+            checkCudaErrors(cublasGetStream(handle_, &stream));
+            cuda_fast_gemv_16f(
+                a->mem_ptr, b->mem_ptr, c->mem_ptr,
+                n, k, m,
+                a->dtype() == ns_bfloat16 ? 1 : 0,
+                c->dtype() == ns_float32 ? 1 : 0,
+                static_cast<void*>(stream));
+            return;
+        }
+        if ((m & 3) == 0 && a->dtype() == ns_float32 && c->dtype() == ns_float32) {
+            cudaStream_t stream;
+            checkCudaErrors(cublasGetStream(handle_, &stream));
+            cuda_fast_gemv_f32(
+                static_cast<const float*>(a->mem_ptr),
+                static_cast<const float*>(b->mem_ptr),
+                nullptr,
+                static_cast<float*>(c->mem_ptr),
+                n, k, m, static_cast<void*>(stream));
+            return;
+        }
+    }
+#endif
     // a: [n,m], b: [m,k], c: [n,k]
     CublasGemmMode mode = cublas_gemm_mode(has_fp16, has_bf16, has_fp64, c->dtype().is_complex());
     auto computeType = mode.compute;

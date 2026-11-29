@@ -615,13 +615,14 @@ def _adopt(holder, old):
 
     The captured graph reads `old`; the caller rebound `holder` -- a cache
     reset between two `generate()` calls, a `load_state_dict`, an EMA update
-    done outside the step. When the new value has the same shape and dtype,
-    it is copied into `old` and the holder pointed back there, and the
-    capture, device recording included, stays valid. Anything else is a
+    done outside the step. When the new value has the same shape, dtype and
+    gradient policy, it is copied into `old` and the holder pointed back there,
+    and the capture, device recording included, stays valid. Anything else is a
     different step, and the caller re-captures.
     """
     if (tuple(holder.shape) != tuple(old.shape)
-            or str(_native_dtype(holder)) != str(_native_dtype(old))):
+            or str(_native_dtype(holder)) != str(_native_dtype(old))
+            or bool(holder.requires_grad) != bool(old.requires_grad)):
         return False
     with jt.no_grad():
         old._copy_into(holder)
@@ -1090,15 +1091,16 @@ class StepCapture:
             objects, host_state, reads = cap.object_arguments
             if _host_state(objects) != host_state or any(v.var_ptr != ptr for v, ptr in reads):
                 return "Python argument state changed"
-        if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
-            return "a captured leaf was rebound or changed its gradient policy"
         if cap.folded_leaves:
             for holder, ptr, ver in cap.folded_leaves:
                 if holder.var_ptr != ptr or holder._step_guarded_storage_version() != ver:
                     return "a folded constant leaf was replaced or mutated"
         if not _scalar_guards_unchanged(cap):
             return "a scalar dependency was replaced or mutated"
-        # One native pass over the holders; `_adopt` only for those rebound.
+        # Adopt rebound state holders (e.g. a StaticCache reset/prefill between
+        # generate() calls) BEFORE checking leaf var_ptrs: _adopt restores each
+        # state holder back to its captured `old` Var when shape, dtype and
+        # gradient policy still match.
         holders, olds = cap.state_lists
         start = 0
         while True:
@@ -1109,6 +1111,8 @@ class StepCapture:
             if not _adopt(holders[index], olds[index]):
                 return "state the step updates was replaced from outside it"
             start = index + 1
+        if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
+            return "a captured leaf was rebound or changed its gradient policy"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
@@ -1361,7 +1365,9 @@ class StepCapture:
             self.last_invalidated = reason
             self.invalidate()
             cap = None
-            if reused >= 8:
+            # A capture that amortized across many replays (e.g. a full static
+            # KV-cache generate() session) is a session boundary, not thrashing.
+            if reused >= 4:
                 self._recaptures = 0
             else:
                 self._recaptures += 1
@@ -1392,6 +1398,7 @@ class StepCapture:
                 self.stats["eager"] += 1
                 return result
             self._capture = cap
+            self._record_at = self.stats["replayed"] + 2
             return result
         if (not self._cuda_graph and self._graph_refused is None
                 and self.stats["replayed"] >= self._record_at):

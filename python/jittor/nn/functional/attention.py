@@ -117,7 +117,9 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         return False
     if dispatch_context().backend not in ("cuda", "cpu"):
         return False
-    from jittor._runtime import step_capture
+    from jittor._runtime import graph_replay, step_capture
+    if bool(graph_replay._TRACING[0]):
+        return False
     if step_capture.tracing():
         cap = step_capture._ACTIVE
         if cap is None or cap.scalar_epoch is None:
@@ -332,6 +334,22 @@ def _shape(tensor):
     return tuple(int(size) for size in tensor.shape)
 
 
+def _skip_clones(var):
+    """Unwrap pending zero-copy ``clone`` nodes without dropping a grad barrier."""
+    flags = getattr(jt, "flags", None)
+    no_grad = bool(getattr(flags, "no_grad", False))
+    while (
+        getattr(var, "_producer_name", None) is not None
+        and not var.is_finished
+        and var._producer_name() == "clone"
+    ):
+        inp = var._input(0)
+        if not no_grad and var.is_stop_grad() and not inp.is_stop_grad():
+            break
+        var = inp
+    return var
+
+
 def _repeated_heads(tensor):
     """``(source, group)`` when `tensor` is a repeat of `source`'s heads still to run.
 
@@ -341,30 +359,32 @@ def _repeated_heads(tensor):
     place, the copy of every key and value head `group` times is never made,
     and the backward does not keep it.
     """
+    tensor = _skip_clones(tensor)
     producer_name = getattr(tensor, "_producer_name", None)
-    if producer_name is None or producer_name() != "reshape":
+    if producer_name is None or tensor.is_finished or producer_name() != "reshape":
         return None
-    expanded = tensor._input(0)
-    while expanded._producer_name() in ("contiguous", "clone"):
-        expanded = expanded._input(0)
+    expanded = _skip_clones(tensor._input(0))
+    if expanded.is_finished:
+        return None
+    if expanded._producer_name() == "contiguous":
+        expanded = _skip_clones(expanded._input(0))
+        if expanded.is_finished:
+            return None
     if expanded._producer_name() != "broadcast_to":
         return None
     shape = _shape(expanded)
     if len(shape) != 5 or _shape(tensor) != (shape[0], shape[1] * shape[2]) + shape[3:]:
         return None
     b, heads, group, length, dim = shape
-    unsqueezed = expanded._input(0)
-    while unsqueezed._producer_name() in ("contiguous", "clone"):
-        unsqueezed = unsqueezed._input(0)
+    unsqueezed = _skip_clones(expanded._input(0))
+    while not unsqueezed.is_finished and unsqueezed._producer_name() == "contiguous":
+        unsqueezed = _skip_clones(unsqueezed._input(0))
     if _shape(unsqueezed) != (b, heads, 1, length, dim):
         return None
-    if unsqueezed._producer_name() == "getitem" and _shape(unsqueezed._input(0)) == (
-        b,
-        heads,
-        length,
-        dim,
-    ):
-        return unsqueezed._input(0), group
+    if not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem":
+        src = _skip_clones(unsqueezed._input(0))
+        if _shape(src) == (b, heads, length, dim):
+            return src, group
     return unsqueezed.reshape((b, heads, length, dim)), group
 
 
@@ -422,6 +442,15 @@ def _scaled_dot_product_attention(
     """
     if type(allow_reduced_precision) is not bool:
         raise TypeError("allow_reduced_precision must be bool")
+    if use_fused and len(query.shape) == 4 and int(query.shape[2]) == 1:
+        decoded = try_dispatch(
+            "nn.sdpa_decode",
+            query, key, value,
+            attn_mask=attn_mask, dropout_p=dropout_p,
+            is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+        )
+        if decoded is not None:
+            return decoded
     if causal_mask_rewrite(query, key, attn_mask, is_causal):
         # The mask says exactly what `is_causal` says, and a fused kernel runs
         # the latter as one engine call where the former becomes a bias.

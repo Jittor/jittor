@@ -7,10 +7,78 @@ struct IndexedStorageLayout {
     int axes[16], free_axes[16], is64[16];
     int rank, nindex, nfree;
     int64 count, row_size;
+    int src_axis;     // -1: leading-axis values [rows, *free]; >=0: rank-preserving values [*pre, rows, *post]
+    int dst_contig;   // 1 when dst is standard C-contiguous
+    int64 outer_size, inner_size, index_rows;
 };
+
 template<class T>
 __global__ void indexed_storage_write_cuda(T* dst, const T* src,
                                       IndexedStorageLayout layout, IndexFault* fault) {
+    if (layout.src_axis >= 0) {
+        const int axis = layout.src_axis;
+        const int64 dst_axis_len = layout.shape[axis];
+        const int64 inner = layout.inner_size;
+        const int64 rows = layout.index_rows;
+        if (layout.dst_contig) {
+            constexpr int64 VEC = 16 / (int64)sizeof(T);
+            if (VEC > 1 && (inner % VEC) == 0 &&
+                (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0) {
+                const int64 inner_v = inner / VEC;
+                const int64 total_v = layout.outer_size * rows * inner_v;
+                uint4* dst_v = reinterpret_cast<uint4*>(dst);
+                const uint4* src_v = reinterpret_cast<const uint4*>(src);
+                for (int64 linear = int64(blockIdx.x) * blockDim.x + threadIdx.x;
+                        linear < total_v; linear += int64(blockDim.x) * gridDim.x) {
+                    const int64 iv = linear % inner_v;
+                    const int64 tmp = linear / inner_v;
+                    const int64 r = tmp % rows;
+                    const int64 o = tmp / rows;
+                    const int64 idx = layout.is64[0]
+                        ? static_cast<const int64*>(layout.indices[0])[r]
+                        : static_cast<const int32*>(layout.indices[0])[r];
+                    const int64 b = ::jittor::bounded_index(idx, dst_axis_len, axis, fault);
+                    dst_v[(o * dst_axis_len + b) * inner_v + iv] = src_v[linear];
+                }
+                return;
+            }
+            for (int64 linear = int64(blockIdx.x) * blockDim.x + threadIdx.x;
+                    linear < layout.count; linear += int64(blockDim.x) * gridDim.x) {
+                const int64 i = linear % inner;
+                const int64 tmp = linear / inner;
+                const int64 r = tmp % rows;
+                const int64 o = tmp / rows;
+                const int64 idx = layout.is64[0]
+                    ? static_cast<const int64*>(layout.indices[0])[r]
+                    : static_cast<const int32*>(layout.indices[0])[r];
+                const int64 b = ::jittor::bounded_index(idx, dst_axis_len, axis, fault);
+                dst[(o * dst_axis_len + b) * inner + i] = src[linear];
+            }
+            return;
+        }
+        for (int64 linear = int64(blockIdx.x) * blockDim.x + threadIdx.x;
+                linear < layout.count; linear += int64(blockDim.x) * gridDim.x) {
+            int64 i = linear % inner;
+            const int64 tmp = linear / inner;
+            const int64 r = tmp % rows;
+            int64 o = tmp / rows;
+            int64 offset = 0;
+            for (int d = layout.rank - 1; d > axis; --d) {
+                offset += (i % layout.shape[d]) * layout.stride[d];
+                i /= layout.shape[d];
+            }
+            for (int d = axis - 1; d >= 0; --d) {
+                offset += (o % layout.shape[d]) * layout.stride[d];
+                o /= layout.shape[d];
+            }
+            const int64 idx = layout.is64[0]
+                ? static_cast<const int64*>(layout.indices[0])[r]
+                : static_cast<const int32*>(layout.indices[0])[r];
+            offset += ::jittor::bounded_index(idx, dst_axis_len, axis, fault) * layout.stride[axis];
+            dst[offset] = src[linear];
+        }
+        return;
+    }
     for (int64 linear=int64(blockIdx.x)*blockDim.x+threadIdx.x;
             linear<layout.count;linear+=int64(blockDim.x)*gridDim.x) {
         int64 row=linear/layout.row_size, rest=linear%layout.row_size, offset=0;
