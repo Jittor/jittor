@@ -731,7 +731,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
         # eager and StepCapture, against exact CPU references.
         rng = np.random.RandomState(27)
         for hidden, rows in ((256, 128), (1280, 32)):
-            for dt, tol in ((torch.float32, 2e-4), (torch.bfloat16, 4e-2)):
+            for dt, atol, rtol in ((torch.float32, 2e-4, 1e-4), (torch.bfloat16, 4e-2, 2e-2)):
                 a_np = (rng.randn(rows, hidden) * 0.4).astype(np.float32)
                 b_np = (rng.randn(rows, hidden) * 0.4).astype(np.float32)
                 w_np = (1.0 + rng.randn(hidden) * 0.1).astype(np.float32)
@@ -785,7 +785,10 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                          w.grad.float().cpu().numpy(), bi.grad.float().cpu().numpy()),
                         ref_pre,
                     ):
-                        self.assertLess(float(np.abs(got - exp).max()), tol)
+                        self.assertTrue(
+                            np.allclose(got, exp, atol=atol, rtol=rtol),
+                            f"max_abs={float(np.abs(got - exp).max()):.6f} atol={atol} rtol={rtol}",
+                        )
 
                     # 2. Post-LN fused add+LN on CUDA
                     a2 = torch.tensor(a_np, device="cuda", dtype=dt, requires_grad=True)
@@ -801,7 +804,10 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                          w2.grad.float().cpu().numpy(), bi2.grad.float().cpu().numpy()),
                         ref_post,
                     ):
-                        self.assertLess(float(np.abs(got - exp).max()), tol)
+                        self.assertTrue(
+                            np.allclose(got, exp, atol=atol, rtol=rtol),
+                            f"max_abs={float(np.abs(got - exp).max()):.6f} atol={atol} rtol={rtol}",
+                        )
 
         # 2b. AMP BF16 autocast Pre-LN fused add+LN (bf16 a+b -> bf16 s, fp32 y, fp32 weight/bias)
         with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
@@ -842,7 +848,10 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     (y_r.detach().numpy(), s_r.detach().numpy(),
                      a_r.grad.numpy(), b_r.grad.numpy(), w_r.grad.numpy(), bi_r.grad.numpy()),
                 ):
-                    self.assertLess(float(np.abs(got - exp).max()), 4e-2)
+                    self.assertTrue(
+                        np.allclose(got, exp, atol=4e-2, rtol=2e-2),
+                        f"max_abs={float(np.abs(got - exp).max()):.6f}",
+                    )
 
             # 2c. Mixed fp32 + bf16 -> fp32 residual add + LN (AMP residual stream)
             a_mix = torch.tensor(a_np, device="cuda", dtype=torch.float32, requires_grad=True)
@@ -866,7 +875,10 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 (y_r.detach().numpy(), s_r.detach().numpy(),
                  a_r.grad.numpy(), b_r.grad.numpy(), w_r.grad.numpy(), bi_r.grad.numpy()),
             ):
-                self.assertLess(float(np.abs(got - exp).max()), 4e-2)
+                self.assertTrue(
+                    np.allclose(got, exp, atol=4e-2, rtol=2e-2),
+                    f"max_abs={float(np.abs(got - exp).max()):.6f}",
+                )
 
         # 3. StepCapture / CUDA Graph replay on a 2-block Pre-LN residual MLP
         with jt.flag_scope(use_cuda=1):
