@@ -252,6 +252,70 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 got_slot = cache[:, :, i:i + 1, :].float().cpu().numpy()
                 np.testing.assert_allclose(got_slot, np.full((1, 8, 1, 128), float(i + 1)), atol=1e-2)
 
+    def test_cublaslt_gelu_bias_strided4d_cat2_and_captured_silu_cse(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. Linear(bias=True) -> F.gelu(..., approximate="tanh") fuses into cuBLASLt GELU_BIAS
+            for dt, tol in ((torch.bfloat16, 5e-2), (torch.float16, 2e-2), (torch.float32, 1e-4)):
+                x = torch.randn(1, 64, 256, device="cuda", dtype=dt)
+                w = torch.randn(512, 256, device="cuda", dtype=dt) * 0.05
+                b = torch.randn(512, device="cuda", dtype=dt) * 0.1
+                jt.sync_all(True)
+                y_fused = F.gelu(F.linear(x, w, b), approximate="tanh")
+                self.assertEqual(y_fused._producer_name(), "code")
+                lin_ref = F.linear(x.float(), w.float(), b.float())
+                y_ref = F.gelu(lin_ref, approximate="tanh").to(dt)
+                self.assertLess((y_fused.float() - y_ref.float()).abs().max().item(), tol)
+
+            # 2. 16-byte vectorized strided4d fast_cat2 (dim=2 head-transposed + dim=3 with neg)
+            for dt in (torch.bfloat16, torch.float16, torch.float32):
+                a_base = torch.randn(1, 32, 24, 64, device="cuda", dtype=dt)
+                b_base = torch.randn(1, 16, 24, 64, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                a = a_base.transpose(1, 2)
+                b = b_base.transpose(1, 2)
+                c = torch.cat([a, b], dim=2)
+                ref = torch.cat([a.contiguous(), b.contiguous()], dim=2)
+                self.assertEqual((c.float() - ref.float()).abs().max().item(), 0.0)
+                c_neg = torch.cat([-a[:, :, :, 32:], a[:, :, :, :32]], dim=3)
+                ref_neg = torch.cat([(-a[:, :, :, 32:].float()).to(dt).contiguous(),
+                                     a[:, :, :, :32].contiguous()], dim=3)
+                self.assertEqual((c_neg.float() - ref_neg.float()).abs().max().item(), 0.0)
+
+            # 3. StepCapture pure unary silu CSE + invalidation on input/output mutation
+            seen = {}
+
+            def step_fn(t):
+                s1 = F.silu(t)
+                s2 = F.silu(t)
+                seen["same_ptr"] = (s1.var_ptr == s2.var_ptr)
+                s1_clone = s1.clone()
+                s1_clone.add_(1.0)
+                s3 = F.silu(t)
+                seen["after_clone_mut"] = (s3.var_ptr == s1.var_ptr)
+                s2.add_(2.0)
+                s4 = F.silu(t)
+                seen["after_out_mut"] = (s4.var_ptr != s2.var_ptr)
+                t_mut = t.clone()
+                a = F.silu(t_mut)
+                t_mut.add_(1.0)
+                b = F.silu(t_mut)
+                seen["after_in_mut"] = (a.var_ptr != b.var_ptr)
+                return s4.sum() + b.sum()
+
+            compiled = torch.compile(step_fn, mode="reduce-overhead")
+            t = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16)
+            jt.sync_all(True)
+            out = compiled(t)
+            jt.sync_all(True)
+            self.assertTrue(seen["same_ptr"])
+            self.assertTrue(seen["after_clone_mut"])
+            self.assertTrue(seen["after_out_mut"])
+            self.assertTrue(seen["after_in_mut"])
+            expected = F.silu(t).float().sum() + F.silu(t + 1.0).float().sum()
+            self.assertLess(abs(out.float().item() - expected.item()), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

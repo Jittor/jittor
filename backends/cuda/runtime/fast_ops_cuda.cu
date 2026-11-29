@@ -2510,6 +2510,44 @@ __global__ void k_cat2_strided4d(
     }
 }
 
+template <typename T, int NEG_ELEM_BYTES = 0>
+__global__ void k_cat2_strided4d_vec(
+    const T* __restrict__ a,
+    const T* __restrict__ b,
+    T* __restrict__ out,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    int cat_dim, int64_t a_dim_size,
+    int64_t sa0, int64_t sa1, int64_t sa2,
+    int64_t sb0, int64_t sb1, int64_t sb2
+) {
+    int64_t total = d0 * d1 * d2 * d3;
+    int64_t s23 = d2 * d3;
+    int64_t s123 = d1 * s23;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t rem = idx;
+        int64_t i0 = rem / s123; rem -= i0 * s123;
+        int64_t i1 = rem / s23;  rem -= i1 * s23;
+        int64_t i2 = rem / d3;
+        int64_t i3 = rem - i2 * d3;
+        int64_t ic = (cat_dim == 0) ? i0 : (cat_dim == 1 ? i1 : (cat_dim == 2 ? i2 : i3));
+        if (ic < a_dim_size) {
+            T v = __ldg(a + i0 * sa0 + i1 * sa1 + i2 * sa2 + i3);
+            if constexpr (NEG_ELEM_BYTES > 0) {
+                v = maybe_neg_bits<T, NEG_ELEM_BYTES>(v);
+            }
+            out[idx] = v;
+        } else {
+            int64_t j0 = (cat_dim == 0) ? (i0 - a_dim_size) : i0;
+            int64_t j1 = (cat_dim == 1) ? (i1 - a_dim_size) : i1;
+            int64_t j2 = (cat_dim == 2) ? (i2 - a_dim_size) : i2;
+            int64_t j3 = (cat_dim == 3) ? (i3 - a_dim_size) : i3;
+            out[idx] = __ldg(b + j0 * sb0 + j1 * sb1 + j2 * sb2 + j3);
+        }
+    }
+}
+
 } // anonymous namespace
 
 void cuda_fast_gemv_16f_bias(
@@ -2654,6 +2692,45 @@ void cuda_fast_cat2_strided4d(
 ) {
     int64_t total = d0 * d1 * d2 * d3;
     if (total <= 0) return;
+    // Vectorize 4D strided cat when the innermost axis is unit-stride and
+    // aligned (e.g. head-transposed attention Q/K/V concat or RoPE halves).
+    if (sa3 == 1 && sb3 == 1 && elem_bytes > 0 && elem_bytes <= 8) {
+        auto aligned = [](const void* p, uintptr_t mask) {
+            return (reinterpret_cast<uintptr_t>(p) & mask) == 0;
+        };
+        const int vec16 = 16 / elem_bytes;
+        if (vec16 > 1 && (d3 % vec16) == 0
+                && (cat_dim != 3 || (a_dim_size % vec16) == 0)
+                && (sa0 % vec16) == 0 && (sa1 % vec16) == 0 && (sa2 % vec16) == 0
+                && (sb0 % vec16) == 0 && (sb1 % vec16) == 0 && (sb2 % vec16) == 0
+                && aligned(a, 15) && aligned(b, 15) && aligned(out, 15)) {
+            int64_t d3_v = d3 / vec16;
+            int64_t a_sz_v = (cat_dim == 3) ? (a_dim_size / vec16) : a_dim_size;
+            int vblocks = grid_blocks(d0 * d1 * d2 * d3_v);
+            if (neg_a && elem_bytes == 2)
+                k_cat2_strided4d_vec<int4, 2><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
+                    d0, d1, d2, d3_v, cat_dim, a_sz_v,
+                    sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
+            else if (neg_a && elem_bytes == 4)
+                k_cat2_strided4d_vec<int4, 4><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
+                    d0, d1, d2, d3_v, cat_dim, a_sz_v,
+                    sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
+            else if (neg_a && elem_bytes == 8)
+                k_cat2_strided4d_vec<int4, 8><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
+                    d0, d1, d2, d3_v, cat_dim, a_sz_v,
+                    sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
+            else
+                k_cat2_strided4d_vec<int4, 0><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(a), static_cast<const int4*>(b), static_cast<int4*>(out),
+                    d0, d1, d2, d3_v, cat_dim, a_sz_v,
+                    sa0 / vec16, sa1 / vec16, sa2 / vec16, sb0 / vec16, sb1 / vec16, sb2 / vec16);
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
     int blocks = grid_blocks(total);
     if (neg_a) {
         switch (elem_bytes) {

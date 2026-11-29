@@ -571,7 +571,7 @@ class _Capture:
                  "frozen_random", "exact", "graph_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
                  "shape_dependencies", "pending_roots", "folded_leaves", "scalar_epoch", "scalar_guards",
-                 "used_guarded_scalar", "short_attention", "mask_terms",
+                 "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
                  "object_arguments", "pure_code", "constant_inputs")
 
     def __init__(self):
@@ -592,6 +592,7 @@ class _Capture:
         self.used_guarded_scalar = False
         self.short_attention = {}
         self.mask_terms = {}
+        self.pure_unary = {}
         self.object_arguments = None
         self.pure_code = []
         self.constant_inputs = ()
@@ -863,6 +864,7 @@ class StepCapture:
                 _ACTIVE = None
                 cap.short_attention.clear()
                 cap.mask_terms.clear()
+                cap.pure_unary.clear()
         if _core._host_readback_count() != readbacks:
             if (self._module_regions and jt.flags.no_grad and jt.flags.use_cuda
                     and _core.graph_capture_supported()):
