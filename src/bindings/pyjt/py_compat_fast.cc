@@ -3800,4 +3800,55 @@ PyObject* cuda_eager_trace(PyObject* x) {
 #endif
 }
 
+bool can_replace_pending_var(PyObject* x, PyObject* ignore_consumer) {
+    if (!no_grad || keep_graph == 1 || !is_var(x)) return false;
+    auto* holder = GET_RAW_PTR(VarHolder, x);
+    Var* residual = holder->var;
+    if (residual->holder != holder || holder->view || holder->views || holder->capture_record
+            || residual->is_finished() || residual->mem_ptr || residual->share_src
+            || residual->share_next || residual->num <= 0 || !residual->is_contiguous())
+        return false;
+    auto version = residual->peek_storage_version();
+    if (version && (version->value.load(std::memory_order_relaxed)
+            || version->externally_visible.load(std::memory_order_relaxed)))
+        return false;
+    Op* allowed_op = nullptr;
+    if (ignore_consumer && ignore_consumer != Py_None) {
+        if (!is_var(ignore_consumer)) return false;
+        auto* ig_h = GET_RAW_PTR(VarHolder, ignore_consumer);
+        Var* ig = ig_h->var;
+        Op* op = ig->input();
+        if (!op || ig->is_finished() || ig->mem_ptr
+                || ig_h->view || ig_h->views || ig_h->capture_record)
+            return false;
+        allowed_op = op;
+    }
+    int64 expected_refs = 1;
+    for (Op* consumer : residual->outputs()) {
+        if (consumer != allowed_op) return false;
+        ++expected_refs;
+    }
+    if (residual->liveness.backward.count() != expected_refs) return false;
+    return true;
+}
+
+bool replace_pending_var(PyObject* target, PyObject* replacement, PyObject* ignore_consumer) {
+    if (!can_replace_pending_var(target, ignore_consumer) || !is_var(replacement)) return false;
+    auto* holder = GET_RAW_PTR(VarHolder, target);
+    auto* rep_holder = GET_RAW_PTR(VarHolder, replacement);
+    Var* residual = holder->var;
+    Var* rep = rep_holder->var;
+    if (rep_holder == holder || rep->holder != rep_holder || rep_holder->view
+            || rep_holder->views || rep_holder->capture_record
+            || rep->is_finished() || rep->mem_ptr || rep->share_src
+            || rep->share_next || !rep->_outputs.empty()
+            || rep->shape != residual->shape || rep->dtype() != residual->dtype()
+            || rep->placement != residual->placement)
+        return false;
+    auto version = residual->peek_storage_version();
+    if (version) rep->set_storage_version(move(version));
+    holder->swap(rep_holder);
+    return true;
+}
+
 } // namespace jittor

@@ -1423,7 +1423,8 @@ def _cast_if_needed(tensor, dtype):
                 from jittor._runtime.dispatch import try_dispatch
 
                 narrowed = try_dispatch("nn.layer_norm.modulated.mixed", *operands, eps,
-                                        one_plus=one_plus, output_dtype=dtype)
+                                        one_plus=one_plus, output_dtype=dtype,
+                                        ignore_consumer=tensor)
                 if narrowed is not None:
                     return narrowed
     if dtype in ("float16", "bfloat16") and _owner.jt.flags.no_grad:
@@ -1432,7 +1433,11 @@ def _cast_if_needed(tensor, dtype):
             result = offer[1](dtype)
             if result is not None:
                 return result
-    return tensor.cast(dtype)
+    out = tensor.cast(dtype)
+    if (dtype == "float32" and _owner.jt.flags.no_grad
+            and _jittor_dtype_name(tensor.dtype) in ("float16", "bfloat16")):
+        out._jt_widen_src = (tensor, _modulated_ln_stamp(tensor))
+    return out
 
 
 def _var_type(self, dst_type=None, non_blocking=False, **kw):
@@ -2214,7 +2219,11 @@ def _try_fused_mod_ln_add(mod_ln, shift):
     jt_mod = _owner.jt
     if not isinstance(shift, jt_mod.Var):
         return None
-    x, eps, scale_expr = mod_ln
+    if len(mod_ln) == 4:
+        x, eps, scale_expr, plain_ln_var = mod_ln
+    else:
+        x, eps, scale_expr = mod_ln
+        plain_ln_var = None
     if not isinstance(x, jt_mod.Var) or not isinstance(scale_expr, jt_mod.Var):
         return None
     one_plus_src = getattr(scale_expr, "_jt_one_plus_src", None)
@@ -2227,9 +2236,18 @@ def _try_fused_mod_ln_add(mod_ln, shift):
     from jittor._runtime.dispatch import try_dispatch
 
     if jt_mod.flags.no_grad and x._producer_unary() == "float32":
-        inputs = x._inputs()
-        if len(inputs) == 1 and _jittor_dtype_name(inputs[0].dtype) in ("float16", "bfloat16"):
-            operands = inputs[0], scale_tensor, shift
+        widen = getattr(x, "_jt_widen_src", None)
+        src = None
+        if (widen is not None and isinstance(widen[0], jt_mod.Var)
+                and _modulated_ln_stamp(widen[0]) == widen[1]
+                and _jittor_dtype_name(widen[0].dtype) in ("float16", "bfloat16")):
+            src = widen[0]
+        else:
+            inputs = x._inputs()
+            if len(inputs) == 1 and _jittor_dtype_name(inputs[0].dtype) in ("float16", "bfloat16"):
+                src = inputs[0]
+        if src is not None:
+            operands = src, scale_tensor, shift
             fused = try_dispatch("nn.layer_norm.modulated.mixed", *operands, eps,
                                  one_plus=one_plus, output_dtype="float32")
             if fused is not None:
@@ -2239,7 +2257,8 @@ def _try_fused_mod_ln_add(mod_ln, shift):
                 )
                 return _owner._mark_cpu_like(fused, x)
     fused = try_dispatch(
-        "nn.layer_norm.modulated", x, scale_tensor, shift, eps, one_plus=one_plus,
+        "nn.layer_norm.modulated", x, scale_tensor, shift, eps,
+        one_plus=one_plus, ignore_consumer=plain_ln_var,
     )
     if fused is None:
         return None
@@ -2380,11 +2399,11 @@ def _tag_rope_sin_mul(left, right, out):
             out._jt_rope_sin = (rh_src, left)
     plain_ln = getattr(left, "_jt_plain_ln", None)
     if plain_ln is not None and isinstance(right, _owner.jt.Var):
-        out._jt_mod_ln_mul = (plain_ln[0], plain_ln[1], right)
+        out._jt_mod_ln_mul = (plain_ln[0], plain_ln[1], right, left)
     elif isinstance(right, _owner.jt.Var):
         plain_ln = getattr(right, "_jt_plain_ln", None)
         if plain_ln is not None:
-            out._jt_mod_ln_mul = (plain_ln[0], plain_ln[1], left)
+            out._jt_mod_ln_mul = (plain_ln[0], plain_ln[1], left, right)
     rotated = getattr(left, "_jt_interleaved_rope", None)
     if rotated is not None:
         return interleaved_rope.tag_product(left, right, out, rotated)

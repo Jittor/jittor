@@ -322,4 +322,16 @@ PyObject* cuda_eager_triu_tril(PyObject* x, int64 diagonal, bool is_lower);
 // @pyjt(_cuda_eager_trace)
 PyObject* cuda_eager_trace(PyObject* x);
 
+// Check whether a pending no-grad tensor can be replaced in-place by an
+// equivalent multi-output kernel output without affecting any external readers,
+// views, or storage aliases. An optional unmaterialized consumer tensor whose
+// producer op is the sole pending reader of `x` may be ignored.
+// @pyjt(_can_replace_pending_var)
+bool can_replace_pending_var(PyObject* x, PyObject* ignore_consumer=nullptr);
+
+// Atomically re-verify `can_replace_pending_var` and swap `target` with
+// `replacement`, preserving storage version metadata.
+// @pyjt(_replace_pending_var)
+bool replace_pending_var(PyObject* target, PyObject* replacement, PyObject* ignore_consumer=nullptr);
+
 } // namespace jittor

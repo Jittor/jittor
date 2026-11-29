@@ -168,3 +168,97 @@ def test_pending_modulation_views_survive_auto_flush(device):
             np.testing.assert_array_equal(result.float().cpu().numpy(), (values + offsets)[:, :, i])
         # Other consumers can still request the full value.
         np.testing.assert_array_equal(combined.cpu().numpy(), values + offsets)
+
+
+def test_modulated_layer_norm_fuses_residual_and_gated_residual():
+    import jittor as jt
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+
+    rng = np.random.default_rng(109)
+    width = 256
+    shape = (2, 17, width)
+
+    with torch.no_grad(), forbid_backend_fallbacks():
+        def make_t(s, dtype=torch.bfloat16):
+            t = torch.tensor(rng.normal(scale=0.5, size=s), dtype=dtype, device="cuda")
+            t.sync()
+            return t
+
+        a = make_t(shape)
+        b1 = make_t(shape)
+        b2 = make_t(shape)
+        g1 = make_t((2, 1, width))
+        g2 = make_t((2, 1, width))
+        scale = make_t((2, 1, width))
+        shift = make_t((2, 1, width))
+
+        # 1. Single gated residual: h = a + g1 * b1; y = LN(h) * (1 + scale) + shift
+        h_ref = a + g1 * b1
+        h_ref.sync()
+        y_ref = F.layer_norm(h_ref, (width,), eps=1e-6) * (1 + scale) + shift
+        y_ref.sync()
+
+        h = a + g1 * b1
+        y = F.layer_norm(h, (width,), eps=1e-6) * (1 + scale) + shift
+        assert y._producer_name() == "code"
+        assert h._producer_name() == "code"
+        jt.sync([y, h], True, False)
+        np.testing.assert_array_equal(h.float().cpu().numpy(), h_ref.float().cpu().numpy())
+        np.testing.assert_array_equal(y.float().cpu().numpy(), y_ref.float().cpu().numpy())
+
+        # 2. Dual gated residual: h = (a + g1 * b1) + g2 * b2; y = LN(h) * (1 + scale) + shift
+        hd_ref = (a + g1 * b1) + g2 * b2
+        hd_ref.sync()
+        yd_ref = F.layer_norm(hd_ref, (width,), eps=1e-6) * (1 + scale) + shift
+        yd_ref.sync()
+
+        hd = (a + g1 * b1) + g2 * b2
+        yd = F.layer_norm(hd, (width,), eps=1e-6) * (1 + scale) + shift
+        assert yd._producer_name() == "code"
+        assert hd._producer_name() == "code"
+        jt.sync([yd, hd], True, False)
+        np.testing.assert_array_equal(hd.float().cpu().numpy(), hd_ref.float().cpu().numpy())
+        np.testing.assert_array_equal(yd.float().cpu().numpy(), yd_ref.float().cpu().numpy())
+
+        # 3. Plain residual: h = a + b1; y = LN(h) * (1 + scale) + shift
+        hp_ref = a + b1
+        hp_ref.sync()
+        yp_ref = F.layer_norm(hp_ref, (width,), eps=1e-6) * (1 + scale) + shift
+        yp_ref.sync()
+
+        hp = a + b1
+        yp = F.layer_norm(hp, (width,), eps=1e-6) * (1 + scale) + shift
+        assert yp._producer_name() == "code"
+        assert hp._producer_name() == "code"
+        jt.sync([yp, hp], True, False)
+        np.testing.assert_array_equal(hp.float().cpu().numpy(), hp_ref.float().cpu().numpy())
+        np.testing.assert_array_equal(yp.float().cpu().numpy(), yp_ref.float().cpu().numpy())
+
+        # 4. Wan mixed FP32 gated residual:
+        #    h = (a.float() + b1.float() * g_fp32).type_as(a)
+        #    y = (LN(h.float()) * (1 + s_fp32) + sh_fp32).type_as(h)
+        packed = make_t((2, 1, 3, width), dtype=torch.float32)
+        s_f, sh_f, g_f = packed[:, :, 0, :], packed[:, :, 1, :], packed[:, :, 2, :]
+        hw_ref = (a.float() + b1.float() * g_f).type_as(a)
+        hw_ref.sync()
+        yw_ref = (F.layer_norm(hw_ref.float(), (width,), eps=1e-6) * (1 + s_f) + sh_f).type_as(hw_ref)
+        yw_ref.sync()
+
+        hw = (a.float() + b1.float() * g_f).type_as(a)
+        yw = (F.layer_norm(hw.float(), (width,), eps=1e-6) * (1 + s_f) + sh_f).type_as(hw)
+        assert yw._producer_name() == "code"
+        assert hw._producer_name() == "code"
+        jt.sync([yw, hw], True, False)
+        np.testing.assert_array_equal(hw.float().cpu().numpy(), hw_ref.float().cpu().numpy())
+        np.testing.assert_array_equal(yw.float().cpu().numpy(), yw_ref.float().cpu().numpy())
+
+        # 5. Extra live reader on pending residual must preserve original graph.
+        hx = a + g1 * b1
+        other_reader = hx * 2.0
+        yx = F.layer_norm(hx, (width,), eps=1e-6) * (1 + scale) + shift
+        assert hx._producer_name() == "binary"
+        jt.sync([yx, other_reader, hx], True, False)
+        np.testing.assert_array_equal(hx.float().cpu().numpy(), h_ref.float().cpu().numpy())
+        np.testing.assert_array_equal(yx.float().cpu().numpy(), y_ref.float().cpu().numpy())
