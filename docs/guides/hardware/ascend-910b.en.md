@@ -466,12 +466,14 @@ and timings measured with them enabled are not evidence.
 ### Benchmark against torch_npu
 
 Measure the end-to-end gap between the Jittor compatibility layer and `torch + torch_npu` for
-the same model code with the maintained comparison suite (the reference side needs a separate
-Python environment with a matching `torch_npu`; source CANN's `set_env.sh` on both sides
-first):
+the same model code with the maintained comparison suite in
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark)
+(the reference side needs a separate Python environment with a matching `torch_npu`; source
+CANN's `set_env.sh` on both sides first):
 
 ```bash
 source "$CANN_SET_ENV"
+export JITTOR_ROOT=/path/to/jittor
 python benchmarks/torch_compat/run.py --device npu --gpu <分配到的设备> \
   --torch-python /path/to/torch-npu-env/bin/python
 ```
@@ -481,6 +483,6 @@ usage in the `npu-smi` process table. CPU fallback is forbidden by default; add
 `--allow-fallback` only while investigating. For the measurement conventions, how the table
 is read, and a probe that bypasses Jittor to call aclnn directly, see
 [Benchmarking](../../performance/benchmarking.en.md) and
-[`benchmarks/acl/README.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/acl/README.md).
+[`benchmarks/acl/README.md`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/README.md).
 **Benchmarks must use a different compile cache from unit tests, and must not share a card
 with others.**

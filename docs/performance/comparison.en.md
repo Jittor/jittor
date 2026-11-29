@@ -6,7 +6,7 @@ Jittor executes asynchronously and compiles operators on first use. A meaningful
 must therefore **separate compilation from steady-state execution** and synchronize the
 device before and after the measurement interval.
 
-Choose the tool for the comparison: use [benchmarking](benchmarking.en.md) for local operations and cross-commit ASV results, or the [Torch comparison suite](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/torch_compat/README.md) for the same `import torch` workload in two interpreters. Library-specific workloads belong to the corresponding ecosystem repository.
+Choose the tool for the comparison: use [benchmarking](benchmarking.en.md) for local operations and cross-commit ASV results, or the [Torch comparison suite](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/torch_compat/README.md) in [JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) for the same `import torch` workload in two interpreters. Library-specific workloads belong to the corresponding ecosystem repository.
 
 ## Prepare a fair comparison
 

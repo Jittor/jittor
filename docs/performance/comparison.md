@@ -5,7 +5,7 @@
 Jittor 异步执行，并在首次使用时编译算子。所以一次有意义的基准测试必须**把编译和
 稳态执行分开**，并在测量区间前后同步设备。
 
-按比较目标选择工具：[基准测试](benchmarking.md)覆盖本地算子和跨提交 ASV 结果；[Torch 对照套件](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/torch_compat/README.md)在两个解释器中运行同一份 `import torch` 负载。库专属负载由对应生态仓库维护。
+按比较目标选择工具：[基准测试](benchmarking.md)覆盖本地算子和跨提交 ASV 结果；[Torch 对照套件](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/torch_compat/README.md)在两个解释器中运行同一份 `import torch` 负载（维护于 [JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark)）。库专属负载由对应生态仓库维护。
 
 ## 先准备可比较的输入
 
