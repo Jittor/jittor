@@ -987,6 +987,138 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     runner(feat, idx, q, delta).sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave29_exclusive_cumprod_cat_and_vec4(self):
+        rng = np.random.RandomState(29)
+
+        def np_cumprod_bwd(x_np, g_np, axis, exclusive=False):
+            x_m = np.moveaxis(x_np, axis, -1).astype(np.float64)
+            g_m = np.moveaxis(g_np, axis, -1).astype(np.float64)
+            D = x_m.shape[-1]
+            if exclusive:
+                y_m = np.ones_like(x_m)
+                for k in range(1, D):
+                    y_m[..., k] = y_m[..., k - 1] * x_m[..., k - 1]
+                dx_m = np.zeros_like(x_m)
+                suf = np.zeros(x_m.shape[:-1], dtype=np.float64)
+                for k in range(D - 2, -1, -1):
+                    suf = g_m[..., k + 1] if k == D - 2 else g_m[..., k + 1] + x_m[..., k + 1] * suf
+                    dx_m[..., k] = y_m[..., k] * suf
+            else:
+                y_m = np.cumprod(x_m, axis=-1)
+                dx_m = np.zeros_like(x_m)
+                suf = np.zeros(x_m.shape[:-1], dtype=np.float64)
+                for k in range(D - 1, -1, -1):
+                    suf = g_m[..., k] if k == D - 1 else g_m[..., k] + x_m[..., k + 1] * suf
+                    excl = np.ones(x_m.shape[:-1], dtype=np.float64) if k == 0 else y_m[..., k - 1]
+                    dx_m[..., k] = excl * suf
+            return (
+                np.moveaxis(y_m, -1, axis).astype(np.float32),
+                np.moveaxis(dx_m, -1, axis).astype(np.float32),
+            )
+
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Strided float4 vec4 exclusive cumprod (2DGS/3DGS shape: inner=256)
+            x_np = rng.uniform(0.7, 1.0, size=(6, 24, 256)).astype(np.float32)
+            x_np[1, 10, 7] = 0.0
+            x_np[3, 0, 128] = 0.0
+            g_np = rng.randn(6, 24, 256).astype(np.float32)
+            x = torch.tensor(x_np, device="cuda", requires_grad=True)
+            cp = torch.cumprod(x, dim=1)
+            ones = torch.ones((6, 1, 256), device="cuda", dtype=x.dtype)
+            trans = torch.cat((ones, cp[:, :-1, :]), dim=1)
+            self.assertNotEqual(trans._producer_op(), "concat")
+            loss = (trans * torch.tensor(g_np, device="cuda")).sum()
+            loss.backward()
+            y_ref, dx_ref = np_cumprod_bwd(x_np, g_np, axis=1, exclusive=True)
+            self.assertLess(float(np.abs(trans.detach().cpu().numpy() - y_ref).max()), 1e-5)
+            self.assertLess(float(np.abs(x.grad.cpu().numpy() - dx_ref).max()), 2e-4)
+
+            # 2. Warp-shuffle exclusive & inclusive cumprod (InstantNGP inner=1, multi-tile + non-32)
+            for width in (1, 17, 32, 45, 64):
+                x2_np = rng.uniform(0.85, 1.0, size=(32, width)).astype(np.float32)
+                if width > 5:
+                    x2_np[3, 4] = 0.0
+                    x2_np[7, width - 1] = 0.0
+                g2_np = rng.randn(32, width).astype(np.float32)
+                # Inclusive
+                x_inc = torch.tensor(x2_np, device="cuda", requires_grad=True)
+                y_inc = torch.cumprod(x_inc, dim=1)
+                (y_inc * torch.tensor(g2_np, device="cuda")).sum().backward()
+                yi_ref, dxi_ref = np_cumprod_bwd(x2_np, g2_np, axis=1, exclusive=False)
+                self.assertLess(float(np.abs(y_inc.detach().cpu().numpy() - yi_ref).max()), 1e-5)
+                self.assertLess(float(np.abs(x_inc.grad.cpu().numpy() - dxi_ref).max()), 2e-4)
+                # Exclusive via cat (when width >= 2)
+                if width >= 2:
+                    x_exc = torch.tensor(x2_np, device="cuda", requires_grad=True)
+                    cp2 = torch.cumprod(x_exc, dim=1)
+                    ones2 = torch.ones((32, 1), device="cuda", dtype=x_exc.dtype)
+                    y_exc = torch.cat((ones2, cp2[:, :-1]), dim=1)
+                    self.assertNotEqual(y_exc._producer_op(), "concat")
+                    (y_exc * torch.tensor(g2_np, device="cuda")).sum().backward()
+                    ye_ref, dxe_ref = np_cumprod_bwd(x2_np, g2_np, axis=1, exclusive=True)
+                    self.assertLess(float(np.abs(y_exc.detach().cpu().numpy() - ye_ref).max()), 1e-5)
+                    self.assertLess(float(np.abs(x_exc.grad.cpu().numpy() - dxe_ref).max()), 2e-4)
+
+            # 3. Non-fusion safety guards (suffix slice, non-ones prefix, requires_grad prefix, dim=0 rev)
+            xs_np = rng.uniform(0.7, 1.0, size=(6, 5, 8)).astype(np.float32)
+            xs = torch.tensor(xs_np, device="cuda")
+            cp_s = torch.cumprod(xs, dim=1)
+            cp_s_np = np.cumprod(xs_np, axis=1)
+            ones_s = torch.ones((6, 1, 8), device="cuda")
+            zeros_s = torch.zeros((6, 1, 8), device="cuda")
+            suf_out = torch.cat((ones_s, cp_s[:, 1:, :]), dim=1)
+            self.assertEqual(suf_out._producer_op(), "concat")
+            self.assertLess(
+                float(np.abs(suf_out.cpu().numpy() - np.concatenate([np.ones((6, 1, 8)), cp_s_np[:, 1:, :]], axis=1)).max()),
+                1e-5,
+            )
+            zero_out = torch.cat((zeros_s, cp_s[:, :-1, :]), dim=1)
+            self.assertEqual(zero_out._producer_op(), "concat")
+            self.assertLess(
+                float(np.abs(zero_out.cpu().numpy() - np.concatenate([np.zeros((6, 1, 8)), cp_s_np[:, :-1, :]], axis=1)).max()),
+                1e-5,
+            )
+            ones_req = torch.ones((6, 1, 8), device="cuda", requires_grad=True)
+            req_out = torch.cat((ones_req, cp_s[:, :-1, :]), dim=1)
+            req_out.sum().backward()
+            self.assertLess(float(np.abs(ones_req.grad.cpu().numpy() - 1.0).max()), 1e-5)
+
+            cp_d0 = torch.cumprod(xs, dim=0)
+            cp_d0_np = np.cumprod(xs_np, axis=0)
+            ones_d0 = torch.ones((1, 5, 8), device="cuda")
+            d0_pre = torch.cat((ones_d0, cp_d0[:-1, :, :]), dim=0)
+            self.assertNotEqual(d0_pre._producer_op(), "concat")
+            self.assertLess(
+                float(np.abs(d0_pre.cpu().numpy() - np.concatenate([np.ones((1, 5, 8)), cp_d0_np[:-1, :, :]], axis=0)).max()),
+                1e-5,
+            )
+            d0_rev = torch.cat((ones_d0, cp_d0[-2::-1, :, :]), dim=0)
+            self.assertEqual(d0_rev._producer_op(), "concat")
+            self.assertLess(
+                float(np.abs(d0_rev.cpu().numpy() - np.concatenate([np.ones((1, 5, 8)), cp_d0_np[-2::-1, :, :]], axis=0)).max()),
+                1e-5,
+            )
+
+        # 4. CUDA Graph replay with exclusive cumprod fusion
+        with jt.flag_scope(use_cuda=1):
+            alpha = torch.rand((8, 32, 256), device="cuda") * 0.2
+
+            def render_step(a):
+                one_minus = (1.0 - a).clamp(min=1e-4)
+                tf = torch.cumprod(one_minus, dim=1)
+                ones_g = torch.ones((8, 1, 256), device=a.device, dtype=a.dtype)
+                tr = torch.cat((ones_g, tf[:, :-1, :]), dim=1)
+                return (tr * a).sum(dim=1)
+
+            with torch.no_grad():
+                render_step(alpha).sync()
+                runner = torch.compile(render_step, mode="reduce-overhead")
+                for _ in range(5):
+                    out = runner(alpha)
+                    out.sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
 
 if __name__ == "__main__":
     unittest.main()

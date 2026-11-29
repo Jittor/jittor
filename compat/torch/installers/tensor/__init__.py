@@ -831,6 +831,15 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
             fused = try_dispatch("nn.neox_rope_concat.inference", *tensors)
             if fused is not None:
                 return fused
+        if (jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
+                and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
+                and tensors[0].ndim > 0 and -tensors[0].ndim <= dim < tensors[0].ndim
+                and tensors[0].shape[dim] == 1 and tensors[0].is_stop_grad()):
+            from jittor._runtime.dispatch import try_dispatch
+
+            fused = try_dispatch("tensor.cat_exclusive_cumprod", tensors[0], tensors[1], dim)
+            if fused is not None:
+                return fused
         fast = (_FAST_CAT or _bind_fast_cat())(tensors, dim)
         if fast is not NotImplemented:
             if jt.flags.no_grad and fast.is_stop_grad():
