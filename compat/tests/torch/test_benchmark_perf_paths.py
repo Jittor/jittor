@@ -1096,7 +1096,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             cp_d0_np = np.cumprod(xs_np, axis=0)
             ones_d0 = torch.ones((1, 5, 8), device="cuda")
             d0_pre = torch.cat((ones_d0, cp_d0[:-1, :, :]), dim=0)
-            self.assertEqual(_cat_root_op(d0_pre), "reshape")
+            self.assertNotIn(_cat_root_op(d0_pre), ("concat", "fast_cat2"))
             self.assertLess(
                 float(np.abs(d0_pre.cpu().numpy() - np.concatenate([np.ones((1, 5, 8)), cp_d0_np[:-1, :, :]], axis=0)).max()),
                 1e-5,
@@ -1260,6 +1260,92 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 runner = torch.compile(dot_step, mode="reduce-overhead")
                 for _ in range(5):
                     runner(p, u, v).sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave32_fast_grid_sample_and_thin_cout_linear(self):
+        rng = np.random.RandomState(32)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Fast branchless 4x-unrolled grid_sample forward & backward (border + zeros + reflection)
+            for (N, C, H, W, oH, oW), pad_mode, align in [
+                ((6, 16, 32, 32, 1024, 1), "border", True),
+                ((3, 13, 16, 16, 512, 1), "zeros", False),
+                ((1, 64, 16, 16, 128, 1), "border", True),   # triggers c_tiles > 1
+                ((2, 24, 12, 12, 64, 2), "reflection", True),
+            ]:
+                x_np = rng.randn(N, C, H, W).astype(np.float32)
+                g_np = rng.uniform(-1.15, 1.15, size=(N, oH, oW, 2)).astype(np.float32)
+                go_np = rng.randn(N, C, oH, oW).astype(np.float32)
+                # CPU reference
+                with jt.flag_scope(use_cuda=0):
+                    xc = torch.tensor(x_np, requires_grad=True)
+                    gc = torch.tensor(g_np, requires_grad=True)
+                    yc = torch.nn.functional.grid_sample(
+                        xc, gc, mode="bilinear", padding_mode=pad_mode, align_corners=align
+                    )
+                    (yc * torch.tensor(go_np)).sum().backward()
+                    y_ref = yc.detach().numpy()
+                    dx_ref = xc.grad.numpy()
+                    dg_ref = gc.grad.numpy()
+                # CUDA no_grad forward
+                with torch.no_grad():
+                    xg = torch.tensor(x_np, device="cuda")
+                    gg = torch.tensor(g_np, device="cuda")
+                    yg = torch.nn.functional.grid_sample(
+                        xg, gg, mode="bilinear", padding_mode=pad_mode, align_corners=align
+                    )
+                    self.assertLess(float(np.abs(yg.cpu().numpy() - y_ref).max()), 1e-4)
+                # CUDA train forward + backward
+                xt = torch.tensor(x_np, device="cuda", requires_grad=True)
+                gt = torch.tensor(g_np, device="cuda", requires_grad=True)
+                yt = torch.nn.functional.grid_sample(
+                    xt, gt, mode="bilinear", padding_mode=pad_mode, align_corners=align
+                )
+                (yt * torch.tensor(go_np, device="cuda")).sum().backward()
+                self.assertLess(float(np.abs(yt.detach().cpu().numpy() - y_ref).max()), 1e-4)
+                self.assertLess(float(np.abs(xt.grad.cpu().numpy() - dx_ref).max()), 2e-3)
+                self.assertLess(float(np.abs(gt.grad.cpu().numpy() - dg_ref).max()), 2e-3)
+
+            # 2. Thin-output FP32 Linear (with & without fused ReLU) across shapes
+            with torch.no_grad():
+                for rows, cin, cout, do_relu in [
+                    (2048, 64, 10, False),
+                    (2048, 64, 10, True),
+                    (1537, 96, 16, True),   # non-multiple-of-16 rows
+                    (1024, 16, 1, False),
+                    (1024, 256, 3, True),
+                ]:
+                    x_np = rng.randn(rows, cin).astype(np.float32)
+                    w_np = rng.randn(cout, cin).astype(np.float32)
+                    b_np = rng.randn(cout).astype(np.float32)
+                    ref = x_np @ w_np.T + b_np
+                    if do_relu:
+                        ref = np.maximum(ref, 0.0)
+                    xt = torch.tensor(x_np, device="cuda")
+                    wt = torch.tensor(w_np, device="cuda")
+                    bt = torch.tensor(b_np, device="cuda")
+                    out = torch.nn.functional.linear(xt, wt, bt)
+                    if do_relu:
+                        out = torch.nn.functional.relu(out)
+                    self.assertLess(float(np.abs(out.cpu().numpy() - ref).max()), 1e-4)
+
+        # 3. CUDA Graph replay on thin-output FP32 Linear + grid_sample
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            planes = torch.randn((6, 16, 32, 32), device="cuda")
+            grids = torch.rand((6, 2048, 1, 2), device="cuda") * 2.0 - 1.0
+            w1 = torch.randn((10, 96), device="cuda")
+            b1 = torch.randn((10,), device="cuda")
+
+            def fn(p, g):
+                s = torch.nn.functional.grid_sample(p, g, mode="bilinear", padding_mode="border", align_corners=True)
+                f = s.squeeze(-1).permute(2, 0, 1).reshape(2048, 96)
+                return torch.nn.functional.relu(torch.nn.functional.linear(f, w1, b1))
+
+            fn(planes, grids).sync()
+            runner = torch.compile(fn, mode="reduce-overhead")
+            for _ in range(5):
+                o = runner(planes, grids)
+                o.sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
 

@@ -229,6 +229,64 @@ __global__ static void jt_lt_tiny_k_f32(
     }
 }
 
+template <int COUT, bool RELU>
+__global__ static void jt_lt_thin_cout_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows, int cin4) {
+    // 16 threads per row (16 rows per 256-thread block): coalesced float4 loads
+    // across K, conflict-free SMEM weight cache (<= 16 KB), half-warp shuffle
+    // reduction, and coalesced output store across lanes 0..COUT-1.
+    __shared__ float4 sw[COUT * 64];
+    __shared__ float sb[COUT];
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    const int wn4 = COUT * cin4;
+    for (int i = threadIdx.x; i < wn4; i += blockDim.x) sw[i] = w4[i];
+    if (threadIdx.x < COUT) sb[threadIdx.x] = bias[threadIdx.x];
+    __syncthreads();
+
+    const int lane16 = threadIdx.x & 15;
+    const int row_in_blk = threadIdx.x >> 4;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int64_t r_base = (int64_t)blockIdx.x * 16;
+         r_base < rows;
+         r_base += (int64_t)gridDim.x * 16) {
+        const int64_t r = r_base + row_in_blk;
+        const bool active = (r < rows);
+        float acc[COUT];
+        #pragma unroll
+        for (int c = 0; c < COUT; ++c) acc[c] = 0.0f;
+        if (active) {
+            const float4* xr = x4 + r * cin4;
+            for (int k = lane16; k < cin4; k += 16) {
+                const float4 xv = xr[k];
+                #pragma unroll
+                for (int c = 0; c < COUT; ++c) {
+                    const float4 wv = sw[c * cin4 + k];
+                    acc[c] = __fmaf_rn(xv.x, wv.x, acc[c]);
+                    acc[c] = __fmaf_rn(xv.y, wv.y, acc[c]);
+                    acc[c] = __fmaf_rn(xv.z, wv.z, acc[c]);
+                    acc[c] = __fmaf_rn(xv.w, wv.w, acc[c]);
+                }
+            }
+        }
+        float my_out = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < COUT; ++c) {
+            float v = acc[c];
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane16 == c) my_out = v;
+        }
+        if (active && lane16 < COUT) {
+            my_out += sb[lane16];
+            out[r * COUT + lane16] = RELU ? (my_out > 0.0f ? my_out : 0.0f) : my_out;
+        }
+    }
+}
+
 __global__ static void jt_lt_transpose_f32(
         const float* __restrict__ src, float* __restrict__ dst, int rows, int cols) {
     __shared__ float tile[32][33];
@@ -668,6 +726,24 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+    if (dtype == "float32" and act in ("", "relu")
+            and 1 <= cout <= 16 and 16 <= cin <= 256 and (cin % 4) == 0
+            and rows >= 1024):
+        relu_flag = "true" if act == "relu" else "false"
+        cin4 = cin // 4
+        return f"""
+    if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        int blocks = (int)std::min<int64_t>(((int64_t){rows} + 15) / 16, 65535);
+        jt_lt_thin_cout_f32<{cout}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows}, {cin4});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
     return _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
 
 
@@ -683,7 +759,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
                   and rows * cin * cout >= (1 << 30))
     tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
-    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 16
+    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 8
                  and rows * cin * cout >= (1 << 22))
     large_fp32 = (dtype == "float32" and min(rows, cin, cout) >= 128
                   and rows * cin * cout >= (1 << 31))
