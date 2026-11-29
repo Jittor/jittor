@@ -1045,28 +1045,66 @@ PyObject* rms_norm_inference(PyObject* module, PyObject* dict, PyObject* x) {
     if (!dict || !is_var(x)) return nullptr;
     // Match the public contract guard in `_standard_rms_norm` before
     // kernel selection sees even an intentionally unused affine tensor.
-    // Resolve attributes normally so class options/descriptors also agree.
-    for (const char* name : {"has_weight", "pass_weight", "variance_size_override"}) {
-        PyObject* option_value = PyObject_GetAttrString(module, name);
+    // Fast-path missing optional attributes via dict + MRO lookup when the
+    // class uses the standard Module.__getattr__ (avoids raising 4 Python
+    // AttributeErrors per RMSNorm call), falling back to PyObject_GetAttr
+    // whenever the attribute exists on the instance/class or a subclass
+    // overrides __getattr__.
+    PyTypeObject* type = Py_TYPE(module);
+    static PyObject* key_has_weight = nullptr;
+    static PyObject* key_pass_weight = nullptr;
+    static PyObject* key_var_override = nullptr;
+    static PyObject* key_forward_native = nullptr;
+    static PyObject* key_getattr = nullptr;
+    PyObject* base_getattr = module_cls ? _PyType_Lookup((PyTypeObject*)module_cls, interned(key_getattr, "__getattr__")) : nullptr;
+    PyObject* cur_getattr = _PyType_Lookup(type, interned(key_getattr, "__getattr__"));
+    bool standard_getattr = (!cur_getattr || cur_getattr == base_getattr);
+    auto lookup_opt = [&](PyObject*& key_slot, const char* name, bool& found) -> PyObject* {
+        PyObject* k = interned(key_slot, name);
+        if (standard_getattr && !PyDict_GetItem(dict, k) && !_PyType_Lookup(type, k)) {
+            found = false;
+            return nullptr;
+        }
+        found = true;
+        PyObject* val = PyObject_GetAttr(module, k);
+        if (!val) {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                PyErr_Clear();
+                found = false;
+            }
+            return nullptr;
+        }
+        return val;
+    };
+    struct OptSpec { PyObject** key; const char* name; bool is_override; };
+    const OptSpec opts[3] = {
+        {&key_has_weight, "has_weight", false},
+        {&key_pass_weight, "pass_weight", false},
+        {&key_var_override, "variance_size_override", true},
+    };
+    for (const auto& opt : opts) {
+        bool found = false;
+        PyObject* option_value = lookup_opt(*opt.key, opt.name, found);
         if (!option_value) {
-            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return nullptr;
-            PyErr_Clear();
+            if (PyErr_Occurred()) return nullptr;
             continue;
         }
         PyObjHolder option(option_value);
-        if (std::strcmp(name, "variance_size_override") == 0) {
+        if (opt.is_override) {
             if (option.obj != Py_None) return nullptr;
         } else if (option.obj == Py_False) {
             return nullptr;
         }
     }
-    PyObject* native_forward_value = PyObject_GetAttrString(module, "forward_native");
-    if (native_forward_value) {
-        PyObjHolder native_forward(native_forward_value);
-        if (PyCallable_Check(native_forward.obj)) return nullptr;
-    } else {
-        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return nullptr;
-        PyErr_Clear();
+    {
+        bool found = false;
+        PyObject* native_forward_value = lookup_opt(key_forward_native, "forward_native", found);
+        if (native_forward_value) {
+            PyObjHolder native_forward(native_forward_value);
+            if (PyCallable_Check(native_forward.obj)) return nullptr;
+        } else if (PyErr_Occurred()) {
+            return nullptr;
+        }
     }
     // These public contract guards apply to backend providers too, before
     // selection can inspect a weight the module has explicitly disabled.

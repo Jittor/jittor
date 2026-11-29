@@ -183,6 +183,72 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             for i in range(4):
                 self.assertEqual((c4[:, :, :, i * 4:(i + 1) * 4] - xs[i]).abs().max().item(), 0.0)
 
+    def test_splitk_sdpa_repeat_kv_unwrap_neg_cat2_and_captured_index_copy(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. Split-K FlashDecoding (S=255 >= 64, D=128) + repeat_kv clone unwrapping
+            for dt, tol in ((torch.float32, 1e-5), (torch.float16, 2e-2), (torch.bfloat16, 3e-2)):
+                q = torch.randn(1, 16, 1, 128, device="cuda", dtype=dt)
+                k = torch.randn(1, 8, 255, 128, device="cuda", dtype=dt)
+                v = torch.randn(1, 8, 255, 128, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                # Mimic transformers' repeat_kv (includes clone wrappers in no_grad)
+                kr_lazy = k[:, :, None, :, :].expand(1, 8, 2, 255, 128).reshape(1, 16, 255, 128)
+                vr_lazy = v[:, :, None, :, :].expand(1, 8, 2, 255, 128).reshape(1, 16, 255, 128)
+                mask = torch.zeros(1, 1, 1, 255, device="cuda", dtype=torch.bool)
+                mask[..., :130] = True
+                got = F.scaled_dot_product_attention(q, kr_lazy, vr_lazy, attn_mask=mask)
+                self.assertEqual(got._producer_name(), "sdpa_decode")
+                kr = k.repeat_interleave(2, dim=1).float()
+                vr = v.repeat_interleave(2, dim=1).float()
+                scores = (q.float() @ kr.transpose(-2, -1)) / math.sqrt(128)
+                scores = scores.masked_fill(~mask, float("-inf"))
+                ref = (torch.softmax(scores, dim=-1) @ vr).to(dt)
+                self.assertLess((got.float() - ref.float()).abs().max().item(), tol)
+
+                # 2. FastCat2 absorbing pending UnaryOp(negative) (RoPE rotate_half)
+                x = torch.randn(1, 16, 1, 128, device="cuda", dtype=dt)
+                rot = torch.cat((-x[..., 64:], x[..., :64]), dim=-1)
+                self.assertEqual(rot._producer_name(), "fast_cat2")
+                ref_rot = torch.cat([(-x[..., 64:].float()).to(dt).contiguous(),
+                                     x[..., :64].contiguous()], dim=-1)
+                self.assertEqual((rot.float() - ref_rot.float()).abs().max().item(), 0.0)
+
+            # 3. arange(1) + cum must NOT alias cum when cum is immediately mutated
+            cum = torch.tensor([17], device="cuda", dtype=torch.int64)
+            cpos = torch.arange(1, device="cuda") + cum
+            cum.add_(1)
+            self.assertEqual(cpos.item(), 17)
+            self.assertEqual(cum.item(), 18)
+
+            # 4. In-place captured index_copy_ along non-zero dim=2 (StaticCache pattern)
+            cache = torch.zeros(1, 8, 64, 128, device="cuda", dtype=torch.bfloat16)
+            step_idx = torch.tensor([0], device="cuda", dtype=torch.int64)
+            jt.sync_all(True)
+
+            def update_cache(new_kv):
+                pos = torch.arange(1, device="cuda") + step_idx
+                step_idx.add_(1)
+                cache.index_copy_(2, pos, new_kv)
+                return cache[:, :, :8, :].sum()
+
+            compiled = torch.compile(update_cache, mode="reduce-overhead")
+            written = []
+            for i in range(6):
+                val = torch.full((1, 8, 1, 128), float(i + 1), device="cuda", dtype=torch.bfloat16)
+                written.append(val.clone())
+                compiled(val)
+                jt.sync_all(True)
+            self.assertIsNone(compiled.refused)
+            self.assertGreater(compiled.stats["graph"], 0)
+            in_place_cache = [s for s in compiled._capture.state if tuple(s[0].shape) == (1, 8, 64, 128)]
+            self.assertEqual(len(in_place_cache), 1)
+            self.assertTrue(in_place_cache[0][3], "StaticCache dim=2 index_copy_ should stay in-place")
+            for i in range(6):
+                got_slot = cache[:, :, i:i + 1, :].float().cpu().numpy()
+                np.testing.assert_allclose(got_slot, np.full((1, 8, 1, 128), float(i + 1)), atol=1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

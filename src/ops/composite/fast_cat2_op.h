@@ -17,8 +17,9 @@ struct FastCat2Op : Op {
     Var* b;
     Var* out;
     int dim;
+    bool neg_a;
 
-    FastCat2Op(Var* a, Var* b, int dim=0);
+    FastCat2Op(Var* a, Var* b, int dim=0, bool neg_a=false);
 
     const char* name() const override { return "fast_cat2"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

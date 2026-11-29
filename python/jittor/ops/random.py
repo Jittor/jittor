@@ -10,8 +10,17 @@ def bernoulli(input, generator=None):
     return (input > jt.random(input.shape, input.dtype, generator=generator)).cast(input.dtype)
 
 
+_JT_MOD = None
+
+
 def arange(start=0, end=None, step=1,dtype=None):
-    import jittor as jt
+    global _JT_MOD
+    jt = _JT_MOD
+    if jt is None:
+        import jittor as jt
+        _JT_MOD = jt
+    if end is None and step == 1 and type(start) is int and start >= 0 and dtype == "int64":
+        return jt.index((start,), 0, dtype="int64")
     if isinstance(start, Var): start = start.item()
     if isinstance(end, Var): end = end.item()
     if isinstance(step, Var): step = step.item()

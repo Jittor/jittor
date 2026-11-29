@@ -173,7 +173,8 @@ EXTERN_LIB void cuda_fast_sdpa_decode(
 
 EXTERN_LIB void cuda_fast_cat2_contig(
     const void* a, const void* b, void* out,
-    int64_t outer, int64_t a_bytes, int64_t b_bytes);
+    int64_t outer, int64_t a_bytes, int64_t b_bytes,
+    int neg_a_elem_bytes);
 
 EXTERN_LIB void cuda_fast_cat2_strided4d(
     const void* a, const void* b, void* out,
@@ -181,7 +182,7 @@ EXTERN_LIB void cuda_fast_cat2_strided4d(
     int cat_dim, int64_t a_dim_size,
     int64_t sa0, int64_t sa1, int64_t sa2, int64_t sa3,
     int64_t sb0, int64_t sb1, int64_t sb2, int64_t sb3,
-    int elem_bytes);
+    int elem_bytes, int neg_a);
 
 EXTERN_LIB void cuda_fast_cat_n_contig(
     const void* const* ptrs, const int64_t* dim_bytes, int n,

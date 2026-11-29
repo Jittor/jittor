@@ -2167,8 +2167,10 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int rank = target->shape.size();
     const int count = indices.size();
     const auto dtype = target->dtype();
+    const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
     if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
-            || axes[0] != 0 || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
+            || (!single_axis && axes[0] != 0)
+            || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
             || !source->is_contiguous() || source->shape.size() != rank - count + 1
             || construction_target_backend(target) != BackendId::Cuda
@@ -2181,22 +2183,31 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     auto* allocation = canonical(root->var);
     if (!allocation->mem_ptr) return false;
     auto may_alias = [&](Var* value) {
-        if (canonical(value) == allocation || value->shares_allocation_with(allocation)) return true;
-        if (value->mem_ptr) {
-            const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
-            const uintptr_t end = begin + allocation->storage_span_bytes();
-            const uintptr_t candidate = reinterpret_cast<uintptr_t>(value->mem_ptr);
-            return candidate < end && candidate + value->storage_span_bytes() > begin;
+        Var* cur = value;
+        for (int hop = 0; hop < 8 && cur; ++hop) {
+            if (canonical(cur) == allocation || cur->shares_allocation_with(allocation)) return true;
+            if (cur->mem_ptr) {
+                const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
+                const uintptr_t end = begin + allocation->storage_span_bytes();
+                const uintptr_t candidate = reinterpret_cast<uintptr_t>(cur->mem_ptr);
+                return candidate < end && candidate + cur->storage_span_bytes() > begin;
+            }
+            auto* producer = cur->input();
+            if (!producer) return false;
+            if (producer->is_op(op_ids::getitem()) || producer->is_op(op_ids::setitem())) return true;
+            if (producer->is_storage_view()) {
+                if (producer->_inputs.empty()) return true;
+                cur = producer->input(0);
+                continue;
+            }
+            return false;
         }
-        // These pending producers can become storage aliases during graph
-        // optimization. Keep them on the ordinary assignment path.
-        auto* producer = value->input();
-        return producer && (producer->is_storage_view()
-            || producer->is_op(op_ids::getitem()) || producer->is_op(op_ids::setitem()));
+        return true;
     };
     if (may_alias(source)) return false;
     const int64 rows = indices[0]->var->num;
-    if (!rows || source->shape[0] != rows || !source->num) return false;
+    const int64 src_rows = single_axis ? source->shape[axes[0]] : source->shape[0];
+    if (!rows || src_rows != rows || !source->num) return false;
     vector<bool> indexed(rank, false);
     vector<Var*> native_indices;
     for (int i = 0; i < count; ++i) {
@@ -2213,7 +2224,9 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     int dimension = 1;
     for (int i = 0; i < rank; ++i) {
         const int64 stride = target->storage_stride(i);
-        if (stride < 0 || (!indexed[i] && source->shape[dimension++] != target->shape[i])) return false;
+        const int src_dim = single_axis ? i : dimension;
+        if (stride < 0 || (!indexed[i] && source->shape[src_dim] != target->shape[i])) return false;
+        if (!indexed[i]) ++dimension;
         if (target->shape[i] > 1) layout.emplace_back(stride, target->shape[i]);
     }
     std::sort(layout.begin(), layout.end());

@@ -13,23 +13,43 @@ namespace jittor {
 
 DECLARE_FLAG(bool, no_grad);
 
-static VarPtr make_fast_cat2_self(Var* a, Var* b, int dim) {
-    static auto ctor = op_constructor<VarPtr, Var*, Var*, int>("fast_cat2");
-    return ctor(a, b, dim);
+static VarPtr make_fast_cat2_self(Var* a, Var* b, int dim, bool neg_a) {
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
+    return ctor(a, b, dim, neg_a);
 }
 
-FastCat2Op::FastCat2Op(Var* a, Var* b, int dim) : a(a), b(b), out(nullptr), dim(dim) {
+static Var* unwrap_pending_float_neg(Var* x) {
+    if (!x || x->is_finished() || !x->dtype().is_float()) return nullptr;
+    Op* p = x->input();
+    if (!p || !p->is_op(op_ids::unary()) || p->ns != ns_negative || p->_inputs.empty())
+        return nullptr;
+    Var* src = p->input(0);
+    if (!src || src->dtype() != x->dtype() || src->shape != x->shape) return nullptr;
+    int dsize = src->dtype().dsize();
+    if (dsize != 2 && dsize != 4 && dsize != 8) return nullptr;
+    if (!src->is_contiguous() && (int)src->shape.size() > 4) return nullptr;
+    return src;
+}
+
+FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
+    : a(a), b(b), out(nullptr), dim(dim), neg_a(neg_a) {
     USER_CHECK(no_grad) << "fast_cat2 requires no_grad";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat2 requires CUDA";
     USER_CHECK(a->dtype() == b->dtype()) << "fast_cat2 requires matching dtypes";
     int dsize = a->dtype().dsize();
     USER_CHECK(dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)
         << "fast_cat2 unsupported dtype size " << dsize;
+    if (!neg_a) {
+        if (Var* src = unwrap_pending_float_neg(a)) {
+            forward(make_fast_cat2_self(src, b, dim, true));
+            return;
+        }
+    }
     int nd = (int)a->shape.size();
     if ((!a->is_contiguous() || !b->is_contiguous()) && nd > 4) {
         VarPtr ac = a->is_contiguous() ? VarPtr() : contiguous_storage(a);
         VarPtr bc = b->is_contiguous() ? VarPtr() : contiguous_storage(b);
-        forward(make_fast_cat2_self(ac ? ac.ptr : a, bc ? bc.ptr : b, dim));
+        forward(make_fast_cat2_self(ac ? ac.ptr : a, bc ? bc.ptr : b, dim, neg_a));
         return;
     }
     set_flag(OpFlags::_cuda, 1);
@@ -89,7 +109,9 @@ void FastCat2Op::run() {
         int64_t outer = 1, inner = dsize;
         for (int i = 0; i < dim; ++i) outer *= out->shape[i];
         for (int i = dim + 1; i < nd; ++i) inner *= out->shape[i];
-        cuda_fast_cat2_contig(a_ptr, b_ptr, out->mem_ptr, outer, a->shape[dim] * inner, b->shape[dim] * inner);
+        cuda_fast_cat2_contig(
+            a_ptr, b_ptr, out->mem_ptr, outer, a->shape[dim] * inner, b->shape[dim] * inner,
+            neg_a ? dsize : 0);
         return;
     }
     int pad = 4 - nd;
@@ -104,7 +126,7 @@ void FastCat2Op::run() {
         pad + dim, a->shape[dim],
         sa[0], sa[1], sa[2], sa[3],
         sb[0], sb[1], sb[2], sb[3],
-        dsize);
+        dsize, neg_a ? 1 : 0);
 #else
     USER_ERROR << "fast_cat2 requires CUDA";
 #endif
