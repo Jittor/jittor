@@ -10,6 +10,7 @@
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/op_register.h"
+#include "runtime/cuda_fast_ops.h"
 #ifndef JIT
 #include "utils/stack_vector.h"
 #endif
@@ -322,7 +323,57 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
     dins[0] = make_setitem(x, VarSlices(vs, true), y, ns_void);
 }
 
+bool GetitemOp::can_fast_cuda_gather() {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (storage_view || outputs().size() != 1 || ns.get(GetitemOp::_inplace))
+        return false;
+    auto* in = inputs().front();
+    auto* out = outputs().front();
+    int nin = (int)in->shape.size();
+    if (nin <= 0 || !in->is_contiguous() || in->shape[0] <= 0 || out->num <= 0)
+        return false;
+    if ((int)i_to_vs.size() != nin || i_to_vs[0] < 0 || i_to_o[0] != -1)
+        return false;
+    const auto& s0 = vs.slices[i_to_vs[0]];
+    if (!s0.is_var()) return false;
+    Var* idx = s0.var;
+    if (!idx || !idx->is_contiguous() || idx->num <= 0) return false;
+    if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64) return false;
+    if (first_oid_of_var != 0 || var_dim != (int)idx->shape.size()) return false;
+    if ((int)out->shape.size() != var_dim + (nin - 1)) return false;
+    for (int i = 1; i < nin; ++i) {
+        if (i_to_vs[i] != -1 || i_to_o[i] < 0) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void GetitemOp::run() {
+    if (storage_view) return;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    auto* in = inputs().front();
+    auto* out = outputs().front();
+    if (out->num == 0) return;
+    if (ns.get(GetitemOp::_inplace) && in->shares_allocation_with(out)) return;
+    if (can_fast_cuda_gather()) {
+        Var* idx = vs.slices[i_to_vs[0]].var;
+        int64_t row_bytes = in->dsize();
+        for (size_t i = 1; i < in->shape.size(); ++i) row_bytes *= in->shape[i];
+        cuda_fast_gather_rows(
+            in->mem_ptr, idx->mem_ptr, out->mem_ptr,
+            in->shape[0], idx->num, row_bytes,
+            idx->dtype() == ns_int64 ? 1 : 0,
+            device_index_fault());
+        return;
+    }
+#endif
+}
+
 void GetitemOp::jit_prepare(JK& jk) {
+    if (execution_backend() == BackendId::Cuda && can_fast_cuda_gather())
+        return;
     auto in = inputs().front();
     int idim = i_to_vs.size();
     jk << "«Ti:" << in->dtype();

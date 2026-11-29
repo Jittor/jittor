@@ -1445,11 +1445,108 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True):
             }}
         }}
     }}
-    }} // namespace jittor
+    """ + (f"""
+    __global__ __launch_bounds__(256) static void residual_layer_norm_warp(
+            const in0_type* left, const in1_type* right, const in2_type* weight{bias_parameter},
+            out0_type* output, out1_type* residual,
+            long long rows, double eps{bound_parameters}) {{
+        constexpr int vecs = {vectors}, pack = {pack};
+        constexpr int per_lane = (vecs + 31) / 32;
+        const long long row = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+        const int lane = threadIdx.x & 31;
+        if (row >= rows) return;
+        const int64_t first = int64_t(row) * {hidden};
+        uint4* residual_vec = reinterpret_cast<uint4*>(residual + first);
+        uint4* output_vec = reinterpret_cast<uint4*>(output + first);
+        float cached[per_lane][pack];
+        float sum = 0.0f;
+        {clipping}
+        #pragma unroll
+        for (int i = 0; i < per_lane; ++i) {{
+            const int v = lane + i * 32;
+            if (v >= vecs) break;
+            const uint4 a = residual_ln_load(left + first, v,
+                (reinterpret_cast<uintptr_t>(left) & 15) == 0);
+            const uint4 b = residual_ln_load(right + first, v,
+                (reinterpret_cast<uintptr_t>(right) & 15) == 0);
+            const auto* av = reinterpret_cast<const in0_type*>(&a);
+            const auto* bv = reinterpret_cast<const in1_type*>(&b);
+            uint4 result;
+            auto* values = reinterpret_cast<out1_type*>(&result);
+            #pragma unroll
+            for (int k = 0; k < pack; ++k) {{
+                float value = float(in0_type(float(av[k]) + float(bv[k])));
+                {clamp_value}
+                values[k] = out1_type(value);
+                cached[i][k] = value;
+                {accumulation}
+            }}
+            {vector_sum}
+            residual_vec[v] = result;
+        }}
+        for (int s = 16; s > 0; s >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, s);
+        const float mean = sum / {hidden}.0f;
+        float variance = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < per_lane; ++i) {{
+            if (lane + i * 32 >= vecs) break;
+            #pragma unroll
+            for (int k = 0; k < pack; ++k) {{
+                const float centered = cached[i][k] - mean;
+                variance += centered * centered;
+            }}
+        }}
+        for (int s = 16; s > 0; s >>= 1) variance += __shfl_xor_sync(0xffffffffu, variance, s);
+        if (isfinite(variance)) {{
+            const float inv_std = rsqrtf(variance / {hidden}.0f + float(eps));
+            #pragma unroll
+            for (int i = 0; i < per_lane; ++i) {{
+                const int v = lane + i * 32;
+                if (v >= vecs) break;
+                uint4 result;
+                auto* values = reinterpret_cast<out0_type*>(&result);
+                const uint4 scale = residual_ln_load(weight, v,
+                    (reinterpret_cast<uintptr_t>(weight) & 15) == 0);
+                const auto* w = reinterpret_cast<const in2_type*>(&scale);
+                {vector_bias}
+                #pragma unroll
+                for (int k = 0; k < pack; ++k) {{
+                    values[k] = out0_type((cached[i][k] - mean) * inv_std * float(w[k]) + {offset_f});
+                }}
+                output_vec[v] = result;
+            }}
+        }} else {{
+            double double_sum = 0.0;
+            for (int j = lane; j < {hidden}; j += 32)
+                double_sum += double(residual[first + j]);
+            for (int s = 16; s > 0; s >>= 1) double_sum += __shfl_xor_sync(0xffffffffu, double_sum, s);
+            const double double_mean = double_sum / {hidden}.0;
+            double double_var = 0.0;
+            for (int j = lane; j < {hidden}; j += 32) {{
+                const double centered = double(residual[first + j]) - double_mean;
+                double_var += centered * centered;
+            }}
+            for (int s = 16; s > 0; s >>= 1) double_var += __shfl_xor_sync(0xffffffffu, double_var, s);
+            const double inv_std = 1.0 / sqrt(double_var / {hidden}.0 + eps);
+            for (int j = lane; j < {hidden}; j += 32) {{
+                const double centered = double(residual[first + j]) - double_mean;
+                output[first + j] = out0_type(centered * inv_std * double(weight[j]) + {offset_d});
+            }}
+        }}
+    }}
+    """ if hidden <= 1024 else "") + """
+    } // namespace jittor
     """
     arguments = f'in0_p, in1_p, in2_p{bias_argument}, out0_p, out1_p, data["eps"]{bounds}'
+    warp_arguments = f'in0_p, in1_p, in2_p{bias_argument}, out0_p, out1_p, (long long)rows, data["eps"]{bounds}'
     source = f"const auto rows = in0->num / {hidden};\n"
-    if narrow and 128 < vectors <= 256:
+    if hidden <= 1024:
+        source += f"""
+        if (rows >= 1024)
+            residual_layer_norm_warp<<<(rows + 7) / 8, 256>>>({warp_arguments});
+        else
+        """
+    elif narrow and 128 < vectors <= 256:
         # Two vectors per thread allow more resident blocks when many rows
         # are ready. A short grid benefits from the wider block.
         source += f"""

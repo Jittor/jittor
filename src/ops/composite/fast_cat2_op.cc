@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/composite/fast_cat2_op.h"
 #include "core/var.h"
+#include "core/var_slices.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -33,13 +34,12 @@ static Var* unwrap_pending_float_neg(Var* x) {
 
 FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
     : a(a), b(b), out(nullptr), dim(dim), neg_a(neg_a) {
-    USER_CHECK(no_grad) << "fast_cat2 requires no_grad";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat2 requires CUDA";
     USER_CHECK(a->dtype() == b->dtype()) << "fast_cat2 requires matching dtypes";
     int dsize = a->dtype().dsize();
     USER_CHECK(dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)
         << "fast_cat2 unsupported dtype size " << dsize;
-    if (!neg_a) {
+    if (!neg_a && no_grad) {
         if (Var* src = unwrap_pending_float_neg(a)) {
             forward(make_fast_cat2_self(src, b, dim, true));
             return;
@@ -56,12 +56,31 @@ FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, a->dtype());
-    out->set_stop_grad();
 }
 
-VarPtr FastCat2Op::grad(Var*, Var*, Var*, int) {
-    USER_ERROR << "fast_cat2 is inference-only and has no backward";
-    return nullptr;
+VarPtr FastCat2Op::grad(Var* out, Var* dout, Var* v, int v_index) {
+    static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
+    static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+    int nd = (int)out->shape.size();
+    int64 offset = v_index == 0 ? 0 : a->shape[dim];
+    VarSlices slices(nd);
+    for (int d = 0; d < nd; ++d) {
+        auto& s = slices.slices[d].slice;
+        if (d == dim) {
+            s.start = offset;
+            s.stop = offset + v->shape[dim];
+            s.step = 1;
+            s.mask = 4;
+        } else {
+            s.start = 0;
+            s.stop = 0;
+            s.step = 1;
+            s.mask = 7;
+        }
+    }
+    VarPtr g = make_getitem(dout, move(slices));
+    if (v_index == 0 && neg_a) g = make_unary(g, ns_negative);
+    return g;
 }
 
 void FastCat2Op::infer_shape() {

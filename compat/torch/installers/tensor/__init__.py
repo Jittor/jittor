@@ -975,7 +975,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
 
     values = list(tensors)
     n = len(values)
-    if (2 <= n <= 32 and jt.flags.no_grad and jt.flags.use_cuda and jt.has_cuda
+    if (2 <= n <= 32 and jt.flags.use_cuda and jt.has_cuda
             and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
         first = values[0]
         if isinstance(first, jt.Var) and first.placement_backend in (-1, 1):
@@ -990,6 +990,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                     fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
                     if fast_cat_n is not None:
                         res = fast_cat_n([t.unsqueeze(d) for t in values], d)
+                        res = _cat_grad_result(res, values)
                         if out is not None:
                             out.assign(res)
                             return out
@@ -998,6 +999,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                     fast_cat2 = getattr(jt.core.ops, "fast_cat2", None)
                     if fast_cat2 is not None:
                         res = fast_cat2(values[0].unsqueeze(d), values[1].unsqueeze(d), d, False)
+                        res = _cat_grad_result(res, values)
                         if out is not None:
                             out.assign(res)
                             return out

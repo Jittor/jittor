@@ -563,6 +563,100 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 runner(x).sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
+    def test_wave26a_strided_softmax_training_fast_cat_push_bcast_and_fast_gather(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Non-last-dim fused CUDA softmax (fwd + bwd, register K<=32 and streaming K>32)
+            for dt in (torch.float32, torch.float16, torch.bfloat16):
+                tol = 1e-4 if dt == torch.float32 else 2e-2
+                for shape, dim in (((2, 16, 16, 64), -2), ((4, 48, 32), 1), ((3, 8, 1), 1)):
+                    for log_mode in (False, True):
+                        x_np = np.random.RandomState(42).randn(*shape).astype(np.float32) * 0.5
+                        x = torch.tensor(x_np, device="cuda", dtype=dt, requires_grad=True)
+                        y = F.log_softmax(x, dim=dim) if log_mode else F.softmax(x, dim=dim)
+                        x_ref = x_np.astype(np.float64)
+                        m = x_ref.max(axis=dim, keepdims=True)
+                        ex = np.exp(x_ref - m)
+                        s = ex.sum(axis=dim, keepdims=True)
+                        y_ref = (x_ref - m - np.log(s)) if log_mode else (ex / s)
+                        self.assertLess(
+                            float(np.abs(y.float().detach().cpu().numpy() - y_ref).max()),
+                            tol,
+                        )
+                        w_np = np.random.RandomState(7).randn(*shape).astype(np.float32) * 0.25
+                        w = torch.tensor(w_np, device="cuda", dtype=dt)
+                        (y * w).sum().backward()
+                        g = x.grad.float().cpu().numpy()
+                        if log_mode:
+                            g_ref = w_np - np.exp(y_ref) * w_np.sum(axis=dim, keepdims=True)
+                        else:
+                            g_ref = y_ref * (w_np - (y_ref * w_np).sum(axis=dim, keepdims=True))
+                        self.assertLess(float(np.abs(g - g_ref).max()), tol)
+
+            # 2. Training fast_cat_n and fast_cat2 (fwd + bwd)
+            xs = [torch.randn(32, 4, device="cuda", requires_grad=True) for _ in range(10)]
+            st = torch.stack(xs, dim=1)
+            self.assertEqual(st._producer_name(), "fast_cat_n")
+            wt = torch.randn_like(st)
+            (st * wt).sum().backward()
+            for i, t in enumerate(xs):
+                self.assertLess((t.grad - wt[:, i]).abs().max().item(), 1e-5)
+
+            a = torch.randn(16, 6, device="cuda", requires_grad=True)
+            b = torch.randn(16, 6, device="cuda", requires_grad=True)
+            c2 = torch.cat((a[:, ::2], b[:, 1::2]), dim=-1)
+            self.assertEqual(c2._producer_name(), "fast_cat2")
+            w2 = torch.randn_like(c2)
+            (c2 * w2).sum().backward()
+            self.assertLess((a.grad[:, ::2] - w2[:, :3]).abs().max().item(), 1e-5)
+            self.assertLess((b.grad[:, 1::2] - w2[:, 3:]).abs().max().item(), 1e-5)
+
+            # 3. Small-factor broadcast push-down (fwd + bwd)
+            frac = torch.randn(128, 3, device="cuda", requires_grad=True)
+            v0 = torch.randn(128, 2, device="cuda")
+            v1 = torch.randn(128, 2, device="cuda")
+            wx = frac[:, 0:1]
+            lerp_out = v0 * (1.0 - wx) + v1 * wx
+            lerp_out.sum().backward()
+            ref_val = v0 * (1.0 - frac.detach()[:, 0:1].expand(128, 2)) + v1 * frac.detach()[:, 0:1].expand(128, 2)
+            self.assertLess((lerp_out.detach() - ref_val).abs().max().item(), 1e-5)
+            self.assertLess((frac.grad[:, 0] - (v1 - v0).sum(dim=-1)).abs().max().item(), 1e-4)
+
+            # 4. Vectorized CUDA GetitemOp dim-0 gather (1D, 2D F=2/3/4/128, int32 & int64, neg idx, fwd + bwd)
+            for idx_dt in (torch.int32, torch.int64):
+                for cols in (1, 2, 3, 4, 16, 128):
+                    table = torch.randn(64, cols, device="cuda", requires_grad=True)
+                    raw_idx = np.random.RandomState(cols).randint(-64, 64, size=(256,))
+                    idx = torch.tensor(raw_idx, device="cuda", dtype=idx_dt)
+                    got = table[idx]
+                    ref_np = table.detach().cpu().numpy()[raw_idx]
+                    self.assertLess(
+                        float(np.abs(got.detach().cpu().numpy() - ref_np).max()),
+                        1e-6,
+                    )
+                    gw = torch.randn_like(got)
+                    (got * gw).sum().backward()
+                    grad_ref = np.zeros_like(table.detach().cpu().numpy())
+                    np.add.at(grad_ref, raw_idx, gw.cpu().numpy())
+                    self.assertLess(
+                        float(np.abs(table.grad.cpu().numpy() - grad_ref).max()),
+                        1e-4,
+                    )
+
+        # 5. Warp-per-row fused residual + LayerNorm (hidden <= 1024, rows >= 1024)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 3e-2)):
+                ln = torch.nn.LayerNorm(512).to(device="cuda", dtype=dt)
+                a = torch.randn(2, 1024, 512, device="cuda", dtype=dt) * 0.25
+                b = torch.randn(2, 1024, 512, device="cuda", dtype=dt) * 0.25
+                res = a + b
+                out = ln(res)
+                ref_res = (a.float() + b.float()).to(dt)
+                ref_out = F.layer_norm(ref_res.float(), (512,), ln.weight.float(), ln.bias.float(), ln.eps).to(dt)
+                self.assertLess((res.float() - ref_res.float()).abs().max().item(), tol)
+                self.assertLess((out.float() - ref_out.float()).abs().max().item(), tol)
+
 
 if __name__ == "__main__":
     unittest.main()

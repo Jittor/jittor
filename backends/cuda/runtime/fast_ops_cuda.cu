@@ -2876,4 +2876,186 @@ void cuda_fast_cat_n_contig(
     checkCudaErrors(cudaGetLastError());
 }
 
+namespace {
+
+__device__ __forceinline__ int64_t gather_check_row(
+    int64_t raw, int64_t num_in_rows, IndexFault* fault
+) {
+    int64_t r = raw < 0 ? raw + num_in_rows : raw;
+    if ((uint64_t)r >= (uint64_t)num_in_rows) {
+        if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+            fault->index = raw;
+            fault->size = num_in_rows;
+            __threadfence_system();
+            fault->dim = 0;
+            __threadfence_system();
+        } else {
+            printf("[jittor] index %lld is out of bounds for dimension 0 with size %lld\n",
+                   (long long)raw, (long long)num_in_rows);
+        }
+        __trap();
+        return 0;
+    }
+    return r;
+}
+
+template <typename IdxT, typename ElemT, int VecN>
+__global__ void k_gather_rows_1t(
+    const ElemT* __restrict__ src, const IdxT* __restrict__ idx,
+    ElemT* __restrict__ dst, int64_t num_in_rows, int64_t num_idx,
+    IndexFault* fault
+) {
+    int64_t r = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; r < num_idx; r += stride) {
+        int64_t sr = gather_check_row((int64_t)__ldg(idx + r), num_in_rows, fault);
+        const ElemT* sp = src + sr * VecN;
+        ElemT* dp = dst + r * VecN;
+        #pragma unroll
+        for (int k = 0; k < VecN; ++k) {
+            dp[k] = __ldg(sp + k);
+        }
+    }
+}
+
+template <typename IdxT, typename WordT, int SubWarp>
+__global__ void k_gather_rows_subwarp(
+    const WordT* __restrict__ src, const IdxT* __restrict__ idx,
+    WordT* __restrict__ dst, int64_t num_in_rows, int64_t num_idx,
+    int64_t row_words, IndexFault* fault
+) {
+    int lane = threadIdx.x & (SubWarp - 1);
+    unsigned sub_mask = (SubWarp == 32)
+        ? 0xffffffffu
+        : (((1u << SubWarp) - 1u) << (threadIdx.x & (32 - SubWarp)));
+    int64_t group_id = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / SubWarp;
+    int64_t group_stride = ((int64_t)gridDim.x * blockDim.x) / SubWarp;
+    for (int64_t r = group_id; r < num_idx; r += group_stride) {
+        int64_t sr = 0;
+        if (lane == 0) {
+            sr = gather_check_row((int64_t)__ldg(idx + r), num_in_rows, fault);
+        }
+        int lo = __shfl_sync(sub_mask, (int)(sr & 0xffffffffLL), 0, SubWarp);
+        int hi = __shfl_sync(sub_mask, (int)((uint64_t)sr >> 32), 0, SubWarp);
+        sr = ((int64_t)(uint32_t)hi << 32) | (uint32_t)lo;
+        const WordT* sp = src + sr * row_words;
+        WordT* dp = dst + r * row_words;
+        for (int64_t w = lane; w < row_words; w += SubWarp) {
+            dp[w] = __ldg(sp + w);
+        }
+    }
+}
+
+template <typename IdxT>
+static void dispatch_gather_rows(
+    const void* src, const IdxT* idx, void* dst,
+    int64_t num_in_rows, int64_t num_idx, int64_t row_bytes,
+    IndexFault* fault
+) {
+    uintptr_t s_addr = reinterpret_cast<uintptr_t>(src);
+    uintptr_t d_addr = reinterpret_cast<uintptr_t>(dst);
+    bool a16 = ((s_addr | d_addr) & 15u) == 0 && (row_bytes & 15) == 0;
+    bool a8 = ((s_addr | d_addr) & 7u) == 0 && (row_bytes & 7) == 0;
+    bool a4 = ((s_addr | d_addr) & 3u) == 0 && (row_bytes & 3) == 0;
+    bool a2 = ((s_addr | d_addr) & 1u) == 0 && (row_bytes & 1) == 0;
+
+    if (row_bytes == 16 && a16) {
+        int blocks = grid_blocks(num_idx);
+        k_gather_rows_1t<IdxT, int4, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const int4*>(src), idx, static_cast<int4*>(dst),
+            num_in_rows, num_idx, fault);
+        return;
+    }
+    if (row_bytes == 8 && a8) {
+        int blocks = grid_blocks(num_idx);
+        k_gather_rows_1t<IdxT, uint64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint64_t*>(src), idx, static_cast<uint64_t*>(dst),
+            num_in_rows, num_idx, fault);
+        return;
+    }
+    if (row_bytes == 4 && a4) {
+        int blocks = grid_blocks(num_idx);
+        k_gather_rows_1t<IdxT, uint32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint32_t*>(src), idx, static_cast<uint32_t*>(dst),
+            num_in_rows, num_idx, fault);
+        return;
+    }
+    if (row_bytes == 12 && a4) {
+        int blocks = grid_blocks(num_idx);
+        k_gather_rows_1t<IdxT, uint32_t, 3><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint32_t*>(src), idx, static_cast<uint32_t*>(dst),
+            num_in_rows, num_idx, fault);
+        return;
+    }
+    if (row_bytes == 2 && a2) {
+        int blocks = grid_blocks(num_idx);
+        k_gather_rows_1t<IdxT, uint16_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint16_t*>(src), idx, static_cast<uint16_t*>(dst),
+            num_in_rows, num_idx, fault);
+        return;
+    }
+    if (row_bytes == 1) {
+        int blocks = grid_blocks(num_idx);
+        k_gather_rows_1t<IdxT, uint8_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const uint8_t*>(src), idx, static_cast<uint8_t*>(dst),
+            num_in_rows, num_idx, fault);
+        return;
+    }
+
+    auto launch_sw = [&](auto tag, int64_t words) {
+        using W = decltype(tag);
+        if (words >= 16) {
+            int blocks = grid_blocks(num_idx * 32);
+            k_gather_rows_subwarp<IdxT, W, 32><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const W*>(src), idx, static_cast<W*>(dst),
+                num_in_rows, num_idx, words, fault);
+        } else if (words >= 8) {
+            int blocks = grid_blocks(num_idx * 16);
+            k_gather_rows_subwarp<IdxT, W, 16><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const W*>(src), idx, static_cast<W*>(dst),
+                num_in_rows, num_idx, words, fault);
+        } else if (words >= 4) {
+            int blocks = grid_blocks(num_idx * 8);
+            k_gather_rows_subwarp<IdxT, W, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const W*>(src), idx, static_cast<W*>(dst),
+                num_in_rows, num_idx, words, fault);
+        } else {
+            int blocks = grid_blocks(num_idx * 4);
+            k_gather_rows_subwarp<IdxT, W, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const W*>(src), idx, static_cast<W*>(dst),
+                num_in_rows, num_idx, words, fault);
+        }
+    };
+
+    if (a16) {
+        launch_sw(int4{}, row_bytes >> 4);
+    } else if (a4) {
+        launch_sw(uint32_t{}, row_bytes >> 2);
+    } else if (a2) {
+        launch_sw(uint16_t{}, row_bytes >> 1);
+    } else {
+        launch_sw(uint8_t{}, row_bytes);
+    }
+}
+
+} // anonymous namespace
+
+void cuda_fast_gather_rows(
+    const void* src, const void* indices, void* dst,
+    int64_t num_in_rows, int64_t num_idx, int64_t row_bytes,
+    int idx_is_i64, IndexFault* fault
+) {
+    if (num_idx <= 0 || row_bytes <= 0 || num_in_rows <= 0) return;
+    if (idx_is_i64) {
+        dispatch_gather_rows<int64_t>(
+            src, static_cast<const int64_t*>(indices), dst,
+            num_in_rows, num_idx, row_bytes, fault);
+    } else {
+        dispatch_gather_rows<int32_t>(
+            src, static_cast<const int32_t*>(indices), dst,
+            num_in_rows, num_idx, row_bytes, fault);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // namespace jittor

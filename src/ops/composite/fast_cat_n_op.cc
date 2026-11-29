@@ -5,16 +5,15 @@
 // ***************************************************************
 #include "ops/composite/fast_cat_n_op.h"
 #include "core/var.h"
+#include "core/var_slices.h"
+#include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
-
 FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
     : tensors(tensors), out(nullptr), dim(dim) {
-    USER_CHECK(no_grad) << "fast_cat_n requires no_grad";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat_n requires CUDA";
     USER_CHECK(this->tensors.size() >= 2 && this->tensors.size() <= 32)
         << "fast_cat_n supports 2..32 inputs, got " << this->tensors.size();
@@ -26,12 +25,29 @@ FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, dtype);
-    out->set_stop_grad();
 }
 
-VarPtr FastCatNOp::grad(Var*, Var*, Var*, int) {
-    USER_ERROR << "fast_cat_n is inference-only and has no backward";
-    return nullptr;
+VarPtr FastCatNOp::grad(Var* out, Var* dout, Var* v, int v_index) {
+    static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
+    int nd = (int)out->shape.size();
+    int64 offset = 0;
+    for (int i = 0; i < v_index; ++i) offset += tensors[i]->shape[dim];
+    VarSlices slices(nd);
+    for (int d = 0; d < nd; ++d) {
+        auto& s = slices.slices[d].slice;
+        if (d == dim) {
+            s.start = offset;
+            s.stop = offset + v->shape[dim];
+            s.step = 1;
+            s.mask = 4;
+        } else {
+            s.start = 0;
+            s.stop = 0;
+            s.step = 1;
+            s.mask = 7;
+        }
+    }
+    return make_getitem(dout, move(slices));
 }
 
 void FastCatNOp::infer_shape() {

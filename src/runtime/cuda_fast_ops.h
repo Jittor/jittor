@@ -204,6 +204,11 @@ EXTERN_LIB void cuda_fast_cat_n_contig(
     const void* const* ptrs, const int64_t* dim_bytes, int n,
     void* out, int64_t outer);
 
+EXTERN_LIB void cuda_fast_gather_rows(
+    const void* src, const void* indices, void* dst,
+    int64_t num_in_rows, int64_t num_idx, int64_t row_bytes,
+    int idx_is_i64, IndexFault* fault);
+
 #endif
 
 } // namespace jittor

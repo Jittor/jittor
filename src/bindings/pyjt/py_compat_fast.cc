@@ -1042,10 +1042,10 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         }
     }
 #endif
-    // Single-kernel precompiled 2..8-tensor CUDA concatenation for no_grad
-    // inference (works inside eager execution, GraphReplay, and StepCapture
-    // because FastCat2Op/FastCatNOp are purely functional with no setitem).
-    if (no_grad && runtime_use_cuda()
+    // Single-kernel precompiled 2..32-tensor CUDA concatenation (works in both
+    // inference and training, eager, GraphReplay, and StepCapture because
+    // FastCat2Op/FastCatNOp are purely functional with exact slice backward).
+    if (runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda
             && (dtype.dsize() == 1 || dtype.dsize() == 2
                 || dtype.dsize() == 4 || dtype.dsize() == 8)) {

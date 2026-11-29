@@ -141,6 +141,7 @@ static void append_cuda_indexing_key(NanoVector shape, JK& key) {
 void GetitemOp::configure_accelerator_codegen(Codegen& codegen) {
     codegen.fragment = [](Op* op, JK& key) {
         auto* indexing = static_cast<GetitemOp*>(op);
+        if (indexing->can_fast_cuda_gather()) return;
         indexing->GetitemOp::jit_prepare(key);
         append_cuda_indexing_key(indexing->o_shape, key);
     };

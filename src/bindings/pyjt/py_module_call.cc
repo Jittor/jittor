@@ -1243,8 +1243,7 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
     if (residual->holder != holder || holder->view || holder->views || holder->capture_record
             || residual->is_finished() || residual->mem_ptr || residual->share_src
             || residual->share_next || !residual->_outputs.empty()
-            || residual->liveness.backward.count() != 1 || residual->num <= 0
-            || (hidden <= 1024 && residual->num / hidden >= 1024))
+            || residual->liveness.backward.count() != 1 || residual->num <= 0)
         return nullptr;
     auto version = residual->peek_storage_version();
     if (version && (version->value.load(std::memory_order_relaxed)
