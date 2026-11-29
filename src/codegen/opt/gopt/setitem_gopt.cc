@@ -9,9 +9,12 @@
 #include "core/var.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/reindex_op.h"
 #include "ops/op_register.h"
 
 namespace jittor {
+
+static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 
 // add dependency b -> a
 static inline void add_dependency(Node* a, Node* b) {
@@ -341,6 +344,117 @@ void SetitemOp::graph_optimize() {
     (void*)setitem_inplace;
 }
 
+static bool all_fusable_consumers(Var* v) {
+    if (v->_outputs.empty()) return false;
+    for (Op* c : v->outputs()) {
+        if (c->is_finished() || c->flags.get(NodeFlags::_queued_for_free) || is_kept_op(c))
+            return false;
+        auto t = c->type();
+        if (t != OpType::element && t != OpType::reduce && t != OpType::broadcast)
+            return false;
+    }
+    return true;
+}
+
+static void getitem_to_fusable_reindex(GetitemOp* op) {
+    if (op->storage_view || op->outputs().size() != 1 || op->ns.get(GetitemOp::_inplace)
+            || op->flag(OpFlags::_custom_flag) || is_kept_op(op))
+        return;
+    Var* in = op->inputs().front();
+    Var* out = op->outputs().front();
+    int nin = (int)in->shape.size();
+    if (nin <= 0 || nin > 5 || !in->is_contiguous() || in->shape[0] <= 0 || out->num <= 0)
+        return;
+    if ((int)op->i_to_vs.size() != nin || op->i_to_vs[0] < 0 || op->i_to_o[0] != -1)
+        return;
+    const auto& s0 = op->vs.slices[op->i_to_vs[0]];
+    if (!s0.is_var()) return;
+    Var* idx = s0.var;
+    if (!idx || !idx->is_contiguous() || idx->num <= 0 || idx->shape.size() != 1)
+        return;
+    if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64)
+        return;
+    if (op->first_oid_of_var != 0 || op->var_dim != 1 || (int)out->shape.size() != nin)
+        return;
+    for (int i = 1; i < nin; ++i) {
+        if (op->i_to_vs[i] != -1 || op->i_to_o[i] < 0) return;
+    }
+    int out_internal = 1 + (!op->is_stop_grad() && op->liveness.forward.active() ? 1 : 0);
+    if (out->is_finished() || out->is_sharing() || out->allocator || out->mem_ptr
+            || out->holder || out->flag(VarFlags::_kept) || out->flags.get(NodeFlags::_fetch)
+            || out->liveness.forward.count() > out_internal || out->_outputs.empty())
+        return;
+
+    Var* target_var = nullptr;
+    int target_lead = 1;
+    if (all_fusable_consumers(out)) {
+        target_var = out;
+        target_lead = 1;
+    } else {
+        static OpId reshape_id = get_op_id("reshape");
+        Var* cur = out;
+        for (int hop = 0; hop < 2; ++hop) {
+            if (cur->outputs().size() != 1) break;
+            Op* rop = cur->outputs().front();
+            if (!rop->is_op(reshape_id) || rop->outputs().size() != 1
+                    || rop->is_finished() || is_kept_op(rop)
+                    || rop->flags.get(NodeFlags::_queued_for_free))
+                break;
+            Var* r = rop->outputs().front();
+            int r_internal = 1 + (!rop->is_stop_grad() && rop->liveness.forward.active() ? 1 : 0);
+            if (r->is_finished() || r->allocator || r->mem_ptr || r->holder
+                    || r->flag(VarFlags::_kept) || r->flags.get(NodeFlags::_fetch)
+                    || r->share_src != cur || r->share_offset != 0 || r->share_next
+                    || r->liveness.forward.count() > r_internal)
+                break;
+            cur = r;
+            int nr = (int)cur->shape.size();
+            int lead = nr - (nin - 1);
+            if (lead < 1 || nr > 6) continue;
+            bool shape_ok = true;
+            for (int d = 1; d < nin; ++d) {
+                if (cur->shape[lead + d - 1] != in->shape[d]) {
+                    shape_ok = false;
+                    break;
+                }
+            }
+            if (!shape_ok) continue;
+            int64 lead_prod = 1;
+            for (int d = 0; d < lead; ++d) lead_prod *= cur->shape[d];
+            if (lead_prod == idx->num && all_fusable_consumers(cur)) {
+                target_var = cur;
+                target_lead = lead;
+                break;
+            }
+        }
+    }
+    if (!target_var) return;
+
+    string flat = "i0";
+    for (int d = 1; d < target_lead; ++d) {
+        flat = "(" + flat + ")*yshape" + S(d) + "+i" + S(d);
+    }
+    vector<string> indexes;
+    indexes.reserve(nin);
+    indexes.push_back("@e0(" + flat + ")");
+    for (int d = 1; d < nin; ++d) {
+        indexes.push_back("i" + S(target_lead + d - 1));
+    }
+
+    VarPtr rv = make_reindex(in, target_var->shape, move(indexes), 0.0, {}, {idx});
+    auto* rop_new = static_cast<ReindexOp*>(rv->input());
+    rop_new->wrap_neg = true;
+    if (target_var != out) {
+        target_var->share_src = nullptr;
+        target_var->share_offset = 0;
+        target_var->storage_offset_bytes = 0;
+    }
+    rop_new->y = target_var;
+    target_var->set_inputs({rop_new});
+    rv->release_inputs();
+    rop_new->_outputs[0].index = 0;
+}
+
 void GetitemOp::graph_optimize() {
     // This optimize is still WIP
     // LOGir << "hello getitem graph_optimize";
@@ -350,6 +464,7 @@ void GetitemOp::graph_optimize() {
     (void*)getitem_inplace;
     getitem_contiguous_inplace(this);
     (void*)getitem_contiguous_inplace;
+    getitem_to_fusable_reindex(this);
 }
 
 }

@@ -1,5 +1,6 @@
 """CUDA softmax kernels owned by the neural-network backend domain."""
 
+import math
 import jittor as jt
 from jittor import nn
 from functools import lru_cache
@@ -762,7 +763,7 @@ def _softmax_strided_cls(reg_k, log=False, zero_all_neg_inf=False):
         execute_source = f'''
 __global__ void softmax_strided_reg(
     const in0_type* __restrict__ x, out0_type* __restrict__ y,
-    long long outer, long long inner
+    long long outer, long long inner, float mul_scale
 ) {{
     constexpr int K = {reg_k};
     constexpr int need_log = {int(log)};
@@ -777,7 +778,7 @@ __global__ void softmax_strided_reg(
     float vmax = -INFINITY;
     #pragma unroll
     for (int k = 0; k < K; ++k) {{
-        float v = float(x[base + (long long)k * inner]);
+        float v = float(x[base + (long long)k * inner]) * mul_scale;
         vals[k] = v;
         vmax = fmaxf(vmax, v);
     }}
@@ -805,6 +806,7 @@ __global__ void softmax_strided_reg(
     }}
 }}
 int d = (int)data.at("dim");
+float mul_scale = (float)data.at("scale");
 int nd = (int)in0->shape.size();
 long long outer = 1, inner = 1;
 for (int i = 0; i < d; ++i) outer *= in0->shape[i];
@@ -812,7 +814,7 @@ for (int i = d + 1; i < nd; ++i) inner *= in0->shape[i];
 long long total = outer * inner;
 if (total > 0) {{
     int blocks = (int)((total + 255) / 256);
-    softmax_strided_reg<<<blocks, 256>>>(in0_p, out0_p, outer, inner);
+    softmax_strided_reg<<<blocks, 256>>>(in0_p, out0_p, outer, inner, mul_scale);
     CHECK(0 == cudaGetLastError());
 }}
 '''
@@ -820,7 +822,7 @@ if (total > 0) {{
         execute_source = f'''
 __global__ void softmax_strided_stream(
     const in0_type* __restrict__ x, out0_type* __restrict__ y,
-    long long outer, int K, long long inner
+    long long outer, int K, long long inner, float mul_scale
 ) {{
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
@@ -832,7 +834,7 @@ __global__ void softmax_strided_stream(
     long long base = o * (long long)K * inner + c;
     float vmax = -INFINITY;
     for (int k = 0; k < K; ++k) {{
-        vmax = fmaxf(vmax, float(x[base + (long long)k * inner]));
+        vmax = fmaxf(vmax, float(x[base + (long long)k * inner]) * mul_scale);
     }}
     if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
         for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
@@ -840,16 +842,17 @@ __global__ void softmax_strided_stream(
     }}
     float vsum = 0.0f;
     for (int k = 0; k < K; ++k) {{
-        vsum += expf(float(x[base + (long long)k * inner]) - vmax);
+        vsum += expf(float(x[base + (long long)k * inner]) * mul_scale - vmax);
     }}
     float scale = need_log ? logf(vsum) : (1.0f / vsum);
     for (int k = 0; k < K; ++k) {{
         long long off = base + (long long)k * inner;
-        float shifted = float(x[off]) - vmax;
+        float shifted = float(x[off]) * mul_scale - vmax;
         y[off] = out0_type(need_log ? (shifted - scale) : (expf(shifted) * scale));
     }}
 }}
 int d = (int)data.at("dim");
+float mul_scale = (float)data.at("scale");
 int nd = (int)in0->shape.size();
 long long outer = 1, inner = 1;
 for (int i = 0; i < d; ++i) outer *= in0->shape[i];
@@ -858,17 +861,17 @@ int K = (int)in0->shape[d];
 long long total = outer * inner;
 if (total > 0) {{
     int blocks = (int)((total + 255) / 256);
-    softmax_strided_stream<<<blocks, 256>>>(in0_p, out0_p, outer, K, inner);
+    softmax_strided_stream<<<blocks, 256>>>(in0_p, out0_p, outer, K, inner, mul_scale);
     CHECK(0 == cudaGetLastError());
 }}
 '''
 
     class CodeSoftmaxStrided(jt.Function):
         @staticmethod
-        def inference(x, norm_dim):
+        def inference(x, norm_dim, mul_scale=1.0):
             return jt.code(
                 x.shape, x.dtype, [x],
-                data={"dim": int(norm_dim)},
+                data={"dim": int(norm_dim), "scale": float(mul_scale)},
                 cuda_header='#include <type/fp16_compute.h>\n',
                 cuda_src=execute_source)
 
@@ -876,7 +879,7 @@ if (total > 0) {{
             self._dim = int(norm_dim)
             self.save_vars = jt.code(
                 x.shape, x.dtype, [x],
-                data={"dim": self._dim},
+                data={"dim": self._dim, "scale": 1.0},
                 cuda_header='#include <type/fp16_compute.h>\n',
                 cuda_src=execute_source)
             return self.save_vars
@@ -885,6 +888,57 @@ if (total > 0) {{
             return _softmax_strided_grad(self.save_vars, grad_x, self._dim, bool(log))
 
     return CodeSoftmaxStrided
+
+
+def _unwrap_pending_scalar_scale(a):
+    """Unwrap pending ``src * scalar`` or ``src / scalar`` for inference softmax."""
+    if not jt.flags.no_grad or a.is_finished:
+        return a, 1.0
+    op = a._producer_op()
+    if op not in ("binary.multiply", "binary.divide"):
+        return a, 1.0
+    ins = a._inputs()
+    if len(ins) != 2:
+        return a, 1.0
+    lhs, rhs = ins
+
+    def _read_scalar(node):
+        cur = node
+        for _ in range(4):
+            if cur._producer_op() == "broadcast_to":
+                sub = cur._inputs()
+                if len(sub) != 1:
+                    return None
+                cur = sub[0]
+                continue
+            break
+        if cur.numel() != 1 or cur._producer_name() != "array":
+            return None
+        try:
+            v = float(cur.item())
+        except (TypeError, ValueError, RuntimeError):
+            return None
+        if not math.isfinite(v):
+            return None
+        return v
+
+    scalar = _read_scalar(rhs)
+    src = lhs
+    if scalar is None and op == "binary.multiply":
+        scalar = _read_scalar(lhs)
+        src = rhs
+    if scalar is None:
+        return a, 1.0
+    if op == "binary.divide":
+        if scalar == 0.0:
+            return a, 1.0
+        scale = 1.0 / scalar
+    else:
+        scale = scalar
+    if (tuple(src.shape) != tuple(a.shape) or src.dtype != a.dtype
+            or not src._storage_is_contiguous()):
+        return a, 1.0
+    return src, float(scale)
 
 
 @optional_kernel("nn.softmax", "cuda", dtypes=("float16", "bfloat16", "float32"),
@@ -903,7 +957,10 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
                 bool(log),
                 bool(zero_all_neg_inf),
             )
-            return cls.inference(a, norm_dim) if jt.flags.no_grad else cls()(a, norm_dim)
+            if jt.flags.no_grad:
+                src, mul_scale = _unwrap_pending_scalar_scale(a)
+                return cls.inference(src, norm_dim, mul_scale)
+            return cls()(a, norm_dim)
         # Trailing singleton dimensions: reshape so the softmax axis is last.
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)

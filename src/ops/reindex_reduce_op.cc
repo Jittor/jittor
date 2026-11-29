@@ -9,6 +9,9 @@
 #include "core/var.h"
 #include "ops/reindex_reduce_op.h"
 #include "ops/op_register.h"
+#ifndef JIT
+#include "ops/reindex_op.h"
+#endif
 
 namespace jittor {
 
@@ -42,18 +45,23 @@ ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector
 VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
+    auto mk_reindex = [&](Var* src) {
+        VarPtr r = make_reindex(src, v->shape, clone(indexes), 0, clone(overflow_conditions), clone(extras));
+        if (wrap_neg) static_cast<ReindexOp*>(r->input())->wrap_neg = true;
+        return r;
+    };
     if (ns == ns_add)
-        return make_reindex(dout, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
+        return mk_reindex(dout);
     if (ns == ns_multiply) {
         VarPtr a = make_binary(dout, out, ns_multiply);
-        VarPtr b = make_reindex(a, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
+        VarPtr b = mk_reindex(a);
         return make_binary(b, v, ns_divide);
     }
     if (ns == ns_maximum || ns == ns_minimum) {
         VarPtr zeros = make_number(0, v);
-        VarPtr a = make_reindex(out, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
+        VarPtr a = mk_reindex(out);
         VarPtr cond = make_binary(v, a, ns_equal);
-        VarPtr dv = make_reindex(dout, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
+        VarPtr dv = mk_reindex(dout);
         return make_ternary(cond, dv, zeros);
     }
     return nullptr;
@@ -84,6 +92,7 @@ void ReindexReduceOp::jit_prepare(JK& jk) {
         jk << "«EDIM" << JK::dec(i) << '=' << JK::hex(extras[i]->shape.size());
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
+    if (wrap_neg) jk << "«WRAP_NEG=1";
 }
 
 #else // JIT
@@ -118,6 +127,7 @@ void ReindexReduceOp::jit_run() {
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
         auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
         @for(d, 0, XDIM, index_t xid@d = @expand_macro(INDEX@d);)
+        @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid@d < 0) xid@d += xshape@d;))
         auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
         bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
         if (!check_overflow)

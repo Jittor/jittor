@@ -892,6 +892,88 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 runner(inp).sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
+    def test_wave28_fusable_gather_and_softmax_scale(self):
+        rng = np.random.RandomState(20261130)
+        # 1. Fused pending scalar multiply / divide in strided softmax (no_grad)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            x_np = rng.randn(4, 16, 16, 32).astype(np.float32)
+            x = torch.tensor(x_np, device="cuda")
+            scale = 1.0 / np.sqrt(32.0)
+            with torch.no_grad():
+                y_mul = torch.softmax(x * float(scale), dim=2)
+                y_div = torch.softmax(x / float(1.0 / scale), dim=2)
+            # Producer of y_mul should read x directly (unwrapping pending scalar multiply)
+            self.assertEqual(y_mul._producer_name(), "code")
+            self.assertIs(y_mul._inputs()[0], x)
+            self.assertIs(y_div._inputs()[0], x)
+            scaled = x_np * float(scale)
+            scaled -= scaled.max(axis=2, keepdims=True)
+            exp_x = np.exp(scaled)
+            ref = exp_x / exp_x.sum(axis=2, keepdims=True)
+            self.assertLess(float(np.abs(y_mul.cpu().numpy() - ref).max()), 1e-5)
+            self.assertLess(float(np.abs(y_div.cpu().numpy() - ref).max()), 1e-5)
+
+        # 2. Fusable GetitemOp -> ReindexOp (PointTransformer + InstantNGP + neg index training)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            B, N, K, C = 2, 32, 8, 16
+            feat_np = rng.randn(B * N, C).astype(np.float32)
+            idx_np = rng.randint(0, B * N, size=(B * N * K,)).astype(np.int64)
+            q_np = rng.randn(B, N, 1, C).astype(np.float32)
+            d_np = rng.randn(B, N, K, C).astype(np.float32)
+            w_np = rng.randn(B, N, K, C).astype(np.float32)
+            feat = torch.tensor(feat_np, device="cuda")
+            idx = torch.tensor(idx_np, device="cuda")
+            q = torch.tensor(q_np, device="cuda")
+            delta = torch.tensor(d_np, device="cuda")
+            w = torch.tensor(w_np, device="cuda")
+            with torch.no_grad():
+                k = feat.index_select(0, idx).reshape(B, N, K, C)
+                v = feat.index_select(0, idx).reshape(B, N, K, C)
+                out1 = q - k + delta
+                out2 = (w * (v + delta)).sum(dim=2)
+                jt.sync([out1, out2])
+            kv_ref = feat_np[idx_np].reshape(B, N, K, C)
+            self.assertLess(float(np.abs(out1.cpu().numpy() - (q_np - kv_ref + d_np)).max()), 1e-5)
+            self.assertLess(
+                float(np.abs(out2.cpu().numpy() - (w_np * (kv_ref + d_np)).sum(axis=2)).max()), 1e-4
+            )
+
+            # Training with negative indices through index_select -> reshape -> elementwise
+            tbl_np = rng.randn(16, 4).astype(np.float32)
+            neg_np = np.array([0, -1, 3, -16, 7, -2], dtype=np.int64)
+            tbl = torch.tensor(tbl_np, device="cuda", requires_grad=True)
+            neg_idx = torch.tensor(neg_np, device="cuda")
+            g = tbl.index_select(0, neg_idx).reshape(2, 3, 4)
+            loss = (g * 2.5 + 1.0).sum()
+            loss.backward()
+            ref_loss = (tbl_np[neg_np].reshape(2, 3, 4) * 2.5 + 1.0).sum()
+            ref_grad = np.zeros_like(tbl_np)
+            for i in neg_np:
+                ref_grad[i] += 2.5
+            self.assertLess(abs(float(loss.cpu().numpy()) - float(ref_loss)), 1e-4)
+            self.assertLess(float(np.abs(tbl.grad.cpu().numpy() - ref_grad).max()), 1e-5)
+
+        # 3. CUDA Graph replay with fusable gather + scaled strided softmax
+        with jt.flag_scope(use_cuda=1):
+            B, N, K, C = 2, 32, 8, 16
+            feat = torch.randn(B * N, C, device="cuda")
+            idx = torch.randint(0, B * N, (B * N * K,), device="cuda")
+            q = torch.randn(B, N, 1, C, device="cuda")
+            delta = torch.randn(B, N, K, C, device="cuda")
+            scale = float(1.0 / np.sqrt(C))
+
+            def infer_step(f, ix, qv, dv):
+                with torch.no_grad():
+                    kv = f.index_select(0, ix).reshape(B, N, K, C)
+                    w = torch.softmax((qv - kv + dv) * scale, dim=2)
+                    return (w * (kv + dv)).sum(dim=2)
+
+            infer_step(feat, idx, q, delta).sync()
+            runner = torch.compile(infer_step, mode="reduce-overhead")
+            for _ in range(5):
+                runner(feat, idx, q, delta).sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
 
 if __name__ == "__main__":
     unittest.main()
