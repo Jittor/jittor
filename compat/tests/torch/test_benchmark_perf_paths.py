@@ -432,6 +432,76 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertLess((dw - ref_dw).abs().max().item(), 1e-3)
             self.assertLess((db - ref_db).abs().max().item(), 1e-3)
 
+    def test_cuda_fused_cdist_and_general_block_topk(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        import numpy as np
+        from jittor.backends.cuda.kernels.misc.cdist_cuda import supports_cdist_l2
+        from jittor.backends.cuda.kernels.misc.topk_cuda import supports_wide_topk
+
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            rng = np.random.default_rng(123)
+            # 1. Fused CUDA cdist(p=2): D<=32 fast path (D=3) and D>32 tiled path (D=40), 2D and 3D
+            for shape1, shape2 in (((2, 45, 3), (2, 71, 3)), ((37, 40), (53, 40))):
+                a_np = rng.standard_normal(shape1).astype(np.float32)
+                b_np = rng.standard_normal(shape2).astype(np.float32)
+                if shape1 == shape2:
+                    b_np[0] = a_np[0]
+                a = torch.tensor(a_np, device="cuda")
+                b = torch.tensor(b_np, device="cuda")
+                self.assertTrue(supports_cdist_l2(a, b, p=2.0))
+                got = torch.cdist(a, b, p=2.0).cpu().numpy()
+                diff = a_np[..., :, None, :] - b_np[..., None, :, :]
+                ref = np.sqrt(np.sum(diff * diff, axis=-1))
+                np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+
+            # 2. General block topk: 1D/2D/3D, largest=True/False, 1-pass (<=1024) and 2-stage (>1024)
+            for shape, k, largest, dtype in (
+                ((128,), 16, False, torch.float32),
+                ((2, 33, 512), 16, False, torch.float32),
+                ((2, 17, 1024), 32, True, torch.float32),
+                ((2, 9, 2048), 32, False, torch.float32),
+                ((3, 5, 600), 12, False, torch.float16),
+                ((3, 5, 600), 12, True, torch.bfloat16),
+            ):
+                x_np = rng.standard_normal(shape).astype(np.float32)
+                if dtype == torch.float32:
+                    x_np.reshape(-1, shape[-1])[0, 7] = np.nan
+                    x_np.reshape(-1, shape[-1])[0, 11] = -np.inf
+                    x_np.reshape(-1, shape[-1])[0, 13] = np.inf
+                x = torch.tensor(x_np, device="cuda", dtype=dtype)
+                self.assertTrue(supports_wide_topk(x, k, dim=-1, largest=largest, sorted=True))
+                res = torch.topk(x, k, dim=-1, largest=largest, sorted=True)
+                self.assertEqual(res.values.dtype, dtype)
+                self.assertEqual(res.indices.dtype, torch.int64)
+                x_ref = x.float().cpu().numpy()
+                if largest:
+                    key = np.where(np.isnan(x_ref), np.inf, x_ref)
+                    # Put NaN ahead of +inf
+                    flat_r = x_ref.reshape(-1, shape[-1])
+                    flat_v = res.values.float().cpu().numpy().reshape(-1, k)
+                    flat_i = res.indices.cpu().numpy().reshape(-1, k)
+                    for r in range(flat_r.shape[0]):
+                        row = flat_r[r]
+                        nans = np.where(np.isnan(row))[0]
+                        non_nans = np.where(~np.isnan(row))[0]
+                        order = non_nans[np.argsort(-row[non_nans], kind="stable")]
+                        exp_i = np.concatenate([nans, order])[:k]
+                        np.testing.assert_array_equal(flat_i[r], exp_i)
+                        np.testing.assert_array_equal(flat_v[r], row[exp_i])
+                else:
+                    flat_r = x_ref.reshape(-1, shape[-1])
+                    flat_v = res.values.float().cpu().numpy().reshape(-1, k)
+                    flat_i = res.indices.cpu().numpy().reshape(-1, k)
+                    for r in range(flat_r.shape[0]):
+                        row = flat_r[r]
+                        nans = np.where(np.isnan(row))[0]
+                        non_nans = np.where(~np.isnan(row))[0]
+                        order = non_nans[np.argsort(row[non_nans], kind="stable")]
+                        exp_i = np.concatenate([order, nans])[:k]
+                        np.testing.assert_array_equal(flat_i[r], exp_i)
+                        np.testing.assert_array_equal(flat_v[r], row[exp_i])
+
 
 if __name__ == "__main__":
     unittest.main()

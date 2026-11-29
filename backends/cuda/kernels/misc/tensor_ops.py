@@ -3,6 +3,7 @@
 import jittor as jt
 import numpy as np
 
+from .cdist_cuda import cdist_l2_cuda, supports_cdist_l2
 from .topk_cuda import supports_wide_topk, wide_topk_cuda
 
 from jittor._runtime.dispatch import optional_kernel, register_kernel
@@ -11,6 +12,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.flags import _output_requires_grad, _stop_grad_outputs
 
 
+register_kernel("tensor.cdist", "cuda", cdist_l2_cuda, supports=supports_cdist_l2)
 register_kernel("tensor.topk", "cuda", wide_topk_cuda, supports=supports_wide_topk)
 
 _CUDA_CODE_BACKENDS = ("cuda", "rocm_legacy", "corex_legacy")
