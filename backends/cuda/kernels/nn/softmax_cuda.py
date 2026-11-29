@@ -709,8 +709,9 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
            _softmax_streaming_cls(threads, bool(log), bool(zero_all_neg_inf)))
     no_grad = jt.flags.no_grad
     result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
-    if (not log and not zero_all_neg_inf and a.ndim == 4 and no_grad
-            and 16 <= length <= 64 and a.numel() // length >= 1024):
+    if (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
+            and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                 or length >= 128)):
         from .short_attention_cuda import record_softmax
 
         record_softmax(result, a)

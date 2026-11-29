@@ -68,8 +68,8 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
         import jittor as jt
         _JT_FLAGS = jt.flags
         _SDPA_DECODE_OP = getattr(jt.core.ops, "sdpa_decode", None)
-        _ALLOWED_DTYPES_SET = {jt.bfloat16, jt.float16, jt.float32}
-        _ALLOWED_MASK_DTYPES_SET = {jt.bool, jt.float32, jt.float16, jt.bfloat16}
+        _ALLOWED_DTYPES_SET = (jt.bfloat16, jt.float16, jt.float32)
+        _ALLOWED_MASK_DTYPES_SET = (jt.bool, jt.float32, jt.float16, jt.bfloat16)
         _SDPA_DECODE_PROBED = True
     if not _JT_FLAGS.no_grad or dropout_p:
         return None

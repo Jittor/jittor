@@ -319,6 +319,73 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             expected = F.silu(t) + F.silu(t + 1.0)
             self.assertLess((out.float() - expected.float()).abs().max().item(), 2e-2)
 
+    def test_captured_eager_attention_fusion(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. 3D bmm -> softmax -> bmm (Owlv2 / RT-DETR pattern)
+            q3 = torch.randn(4, 256, 64, device="cuda", dtype=torch.float32) * (64 ** -0.5)
+            k3 = torch.randn(4, 256, 64, device="cuda", dtype=torch.float32)
+            v3 = torch.randn(4, 256, 64, device="cuda", dtype=torch.float32)
+            jt.sync_all(True)
+            seen3 = {}
+
+            def eager_bmm_attn(q, k, v):
+                scores = torch.bmm(q, k.transpose(1, 2))
+                probs = F.softmax(scores, dim=-1)
+                out = torch.bmm(probs, v)
+                seen3["producer"] = out._producer_name()
+                return out
+
+            ref3 = eager_bmm_attn(q3, k3, v3)
+            comp3 = torch.compile(eager_bmm_attn, mode="reduce-overhead")
+            for _ in range(6):
+                got3 = comp3(q3, k3, v3)
+                jt.sync_all(True)
+            self.assertIsNone(comp3.refused)
+            self.assertGreater(comp3.stats["graph"], 0)
+            self.assertEqual(seen3["producer"], "reshape")
+            self.assertLess((got3 - ref3).abs().max().item(), 1e-4)
+
+            # 2. 4D matmul -> / sqrt(d) -> + broadcast mask -> softmax -> matmul (RoBERTa pattern)
+            q4 = torch.randn(1, 4, 256, 64, device="cuda", dtype=torch.float32)
+            k4 = torch.randn(1, 4, 256, 64, device="cuda", dtype=torch.float32)
+            v4 = torch.randn(1, 4, 256, 64, device="cuda", dtype=torch.float32)
+            mask4 = torch.zeros(1, 1, 1, 256, device="cuda", dtype=torch.float32)
+            mask4[..., 200:] = -1e4
+            jt.sync_all(True)
+            seen4 = {}
+
+            def eager_roberta_attn(q, k, v, m):
+                scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(64)
+                scores = scores + m
+                probs = F.softmax(scores, dim=-1)
+                out = torch.matmul(probs, v)
+                seen4["producer"] = out._producer_name()
+                return out
+
+            ref4 = eager_roberta_attn(q4, k4, v4, mask4)
+            comp4 = torch.compile(eager_roberta_attn, mode="reduce-overhead")
+            for _ in range(6):
+                got4 = comp4(q4, k4, v4, mask4)
+                jt.sync_all(True)
+            self.assertIsNone(comp4.refused)
+            self.assertGreater(comp4.stats["graph"], 0)
+            self.assertEqual(seen4["producer"], "code")
+            self.assertLess((got4 - ref4).abs().max().item(), 1e-4)
+
+            # 3. Scaling AFTER mask must NOT mis-fuse (parity preserved)
+            def masked_then_scaled(q, k, v, m):
+                scores = (torch.matmul(q, k.transpose(-1, -2)) + m) * 0.5
+                return torch.matmul(F.softmax(scores, dim=-1), v)
+
+            ref_ms = masked_then_scaled(q4, k4, v4, mask4)
+            comp_ms = torch.compile(masked_then_scaled, mode="reduce-overhead")
+            for _ in range(6):
+                got_ms = comp_ms(q4, k4, v4, mask4)
+                jt.sync_all(True)
+            self.assertLess((got_ms - ref_ms).abs().max().item(), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

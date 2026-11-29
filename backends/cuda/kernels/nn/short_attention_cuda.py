@@ -229,6 +229,18 @@ def _fp16_cuda(tensor):
     return tensor.placement_backend == 1 and dtype_name(tensor.dtype) == "float16"
 
 
+def _attention_capture(tensor):
+    from jittor._runtime import step_capture
+
+    capture = step_capture._ACTIVE
+    if (capture is not None and jt.flags.no_grad
+            and not (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
+            and tensor.placement_backend == 1
+            and dtype_name(tensor.dtype) in ("float32", "float16", "bfloat16")):
+        return capture
+    return None
+
+
 def _capture(tensor):
     from jittor._runtime import step_capture
 
@@ -251,19 +263,36 @@ def _unchanged(stamp):
 
 def record_matmul(result, lhs, rhs):
     capture = _capture(result)
-    if (capture is None or result._producer_name() != "cublas_batched_matmul"
-            or not _fp16_cuda(lhs) or not _fp16_cuda(rhs)
-            or lhs.shape[:2] != rhs.shape[:2] or lhs.shape[0] * lhs.shape[1] > 65535
-            or any(not 16 <= dim <= 64 for dim in (*lhs.shape[-2:], rhs.shape[-1]))):
+    if (capture is not None and result._producer_name() == "cublas_batched_matmul"
+            and _fp16_cuda(lhs) and _fp16_cuda(rhs)
+            and lhs.ndim == 4 and rhs.ndim == 4
+            and lhs.shape[:2] == rhs.shape[:2] and lhs.shape[0] * lhs.shape[1] <= 65535
+            and all(16 <= dim <= 64 for dim in (*lhs.shape[-2:], rhs.shape[-1]))):
+        capture.short_attention[result.var_ptr] = ("matmul", _stamp(result), (_stamp(lhs), _stamp(rhs)))
         return
-    capture.short_attention[result.var_ptr] = ("matmul", _stamp(result), (_stamp(lhs), _stamp(rhs)))
+    ac = _attention_capture(result)
+    if (ac is not None and result._producer_name() in ("cublas_batched_matmul", "code")
+            and result.ndim in (3, 4) and lhs.ndim == result.ndim and rhs.ndim == result.ndim
+            and lhs.dtype == result.dtype and rhs.dtype == result.dtype
+            and lhs.shape[:-2] == rhs.shape[:-2]):
+        lq, d = int(lhs.shape[-2]), int(lhs.shape[-1])
+        lk = int(rhs.shape[-1])
+        if 0 < d <= 128 and max(lq, lk) >= 128 and lq * lk >= 16384:
+            ac.short_attention[result.var_ptr] = (
+                "score_matmul", _stamp(result), (_stamp(lhs), _stamp(rhs)))
 
 
 def record_softmax(result, scores):
     capture = _capture(result)
-    if capture is None or not capture.short_attention:
+    if (capture is not None and capture.short_attention and result.ndim == 4
+            and 16 <= int(result.shape[-1]) <= 64):
+        capture.short_attention[result.var_ptr] = ("softmax", _stamp(result), (_stamp(scores),))
         return
-    capture.short_attention[result.var_ptr] = ("softmax", _stamp(result), (_stamp(scores),))
+    ac = _attention_capture(result)
+    if (ac is not None and ac.short_attention and result.ndim in (3, 4)
+            and int(result.shape[-1]) >= 128):
+        ac.short_attention[result.var_ptr] = (
+            "attn_softmax", _stamp(result), (_stamp(scores),))
 
 
 def _source(capture, value, op):
@@ -378,3 +407,203 @@ def try_contiguous(value):
     cuda_src = _attention_source(layouts)
     return jt.code(value.shape, value.dtype, roots, cuda_src=cuda_src,
                    cuda_header='#include <cuda_fp16.h>\n#include <type/fp16_compute.h>')
+
+
+def _scalar_constant(value):
+    """Read a positive finite scalar constant without forcing GPU execution."""
+    cur = value
+    for _ in range(4):
+        if cur._producer_op() == "broadcast_to":
+            ins = cur._inputs()
+            if len(ins) != 1:
+                return None
+            cur = ins[0]
+            continue
+        break
+    if cur.numel() != 1 or cur._producer_name() != "array":
+        return None
+    try:
+        scalar = float(cur.item())
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    if not (scalar > 0.0 and scalar < float("inf")):
+        return None
+    return scalar
+
+
+def _unwrap_broadcast_mask(mask):
+    if mask._producer_op() == "broadcast_to":
+        ins = mask._inputs()
+        if len(ins) == 1 and ins[0].placement_backend == 1:
+            return ins[0]
+    return mask
+
+
+def _trace_score_matmul(capture, node, target_dtype, lq, lk, depth=0):
+    """Walk backwards from softmax input to a recorded ``score_matmul``."""
+    if depth > 12 or node.is_finished:
+        return None
+    pair = _source(capture, node, "score_matmul")
+    if pair is not None:
+        return pair, 1.0, (), None
+    op = node._producer_op()
+    if op == "cast":
+        ins = node._inputs()
+        if (len(ins) == 1 and dtype_name(node.dtype) == "float32"
+                and dtype_name(ins[0].dtype) == target_dtype):
+            return _trace_score_matmul(capture, ins[0], target_dtype, lq, lk, depth + 1)
+        return None
+    if op in ("clone", "reshape") and node._storage_is_contiguous():
+        ins = node._inputs()
+        if len(ins) == 1 and ins[0]._storage_is_contiguous() and ins[0].numel() == node.numel():
+            found = _trace_score_matmul(capture, ins[0], target_dtype, lq, lk, depth + 1)
+            if found is None:
+                return None
+            pair, scale, masks, bh_4d = found
+            if bh_4d is None and node.ndim == 4 and tuple(int(s) for s in node.shape[-2:]) == (lq, lk):
+                bh_4d = (int(node.shape[0]), int(node.shape[1]))
+            return pair, scale, masks, bh_4d
+        return None
+    if op in ("binary.multiply", "binary.divide"):
+        ins = node._inputs()
+        if len(ins) != 2:
+            return None
+        lhs, rhs = ins
+        scalar = _scalar_constant(rhs)
+        src = lhs
+        if scalar is None and op == "binary.multiply":
+            scalar = _scalar_constant(lhs)
+            src = rhs
+        if scalar is None:
+            return None
+        found = _trace_score_matmul(capture, src, target_dtype, lq, lk, depth + 1)
+        if found is None:
+            return None
+        pair, inner_scale, masks, bh_4d = found
+        if masks:
+            return None
+        factor = scalar if op == "binary.multiply" else (1.0 / scalar)
+        return pair, inner_scale * factor, masks, bh_4d
+    if op == "binary.add":
+        ins = node._inputs()
+        if len(ins) != 2:
+            return None
+        lhs, rhs = ins
+        for src, other in ((lhs, rhs), (rhs, lhs)):
+            found = _trace_score_matmul(capture, src, target_dtype, lq, lk, depth + 1)
+            if found is None:
+                continue
+            pair, scale, masks, bh_4d = found
+            if len(masks) >= 2:
+                return None
+            mask = _unwrap_broadcast_mask(other)
+            if mask.placement_backend != 1:
+                return None
+            if bh_4d is None and node.ndim == 4 and tuple(int(s) for s in node.shape[-2:]) == (lq, lk):
+                bh_4d = (int(node.shape[0]), int(node.shape[1]))
+            return pair, scale, (*masks, mask), bh_4d
+    return None
+
+
+def _normalize_mask_4d(masks, b, h, lq, lk, target_dtype):
+    if not masks:
+        return None
+    mask = masks[0] if len(masks) == 1 else (masks[0] + masks[1])
+    if dtype_name(mask.dtype) != target_dtype:
+        if target_dtype == "float32" and dtype_name(mask.dtype) in ("float16", "bfloat16"):
+            mask = mask.cast("float32")
+        else:
+            return False
+    shape = tuple(int(s) for s in mask.shape)
+    if len(shape) == 3 and shape == (b * h, lq, lk):
+        mask = mask.reshape((b, h, lq, lk))
+        shape = (b, h, lq, lk)
+    if len(shape) != 4:
+        return False
+    target = (b, h, lq, lk)
+    if any(dim not in (1, t) for dim, t in zip(shape, target)):
+        return False
+    return mask
+
+
+def try_fused_attention_matmul(probs, value):
+    """Fuse eager ``matmul(softmax(matmul(Q, K^T) [+ mask]), V)`` during capture."""
+    if probs.ndim not in (3, 4) or value.ndim != probs.ndim:
+        return None
+    if probs.dtype != value.dtype or probs.shape[:-2] != value.shape[:-2]:
+        return None
+    capture = _attention_capture(probs)
+    if capture is None or not capture.short_attention:
+        return None
+    lq, lk = int(probs.shape[-2]), int(probs.shape[-1])
+    d = int(value.shape[-1])
+    if int(value.shape[-2]) != lk or not 0 < d <= 128 or max(lq, lk) < 128 or lq * lk < 16384:
+        return None
+    target_dtype = dtype_name(value.dtype)
+    cur = probs
+    softmax_inputs = None
+    for _ in range(4):
+        if cur.is_finished:
+            return None
+        softmax_inputs = _source(capture, cur, "attn_softmax")
+        if softmax_inputs is not None:
+            break
+        op = cur._producer_op()
+        ins = cur._inputs()
+        if (op == "cast" and len(ins) == 1
+                and target_dtype in ("float16", "bfloat16")
+                and dtype_name(ins[0].dtype) == "float32"):
+            cur = ins[0]
+            continue
+        if (op in ("clone", "reshape") and len(ins) == 1
+                and cur._storage_is_contiguous() and ins[0]._storage_is_contiguous()
+                and ins[0].numel() == cur.numel()):
+            cur = ins[0]
+            continue
+        return None
+    if softmax_inputs is None:
+        return None
+    traced = _trace_score_matmul(capture, softmax_inputs[0], target_dtype, lq, lk)
+    if traced is None:
+        return None
+    (query, key_t), scale, masks, bh_4d = traced
+    if (query.dtype != value.dtype or key_t.dtype != value.dtype
+            or query.ndim != probs.ndim or key_t.ndim != probs.ndim
+            or query.shape[:-2] != probs.shape[:-2] or key_t.shape[:-2] != probs.shape[:-2]
+            or int(query.shape[-2]) != lq or int(query.shape[-1]) != d
+            or int(key_t.shape[-2]) != d or int(key_t.shape[-1]) != lk):
+        return None
+    from jittor.nn.functional.matrix import _transpose_base_last2
+    key_base = _transpose_base_last2(key_t)
+    if key_base is not None:
+        key = key_base
+    else:
+        axes = tuple(range(key_t.ndim - 2)) + (key_t.ndim - 1, key_t.ndim - 2)
+        key = key_t.transpose(axes)
+    if probs.ndim == 4:
+        b, h = int(probs.shape[0]), int(probs.shape[1])
+        q4, k4, v4 = query, key, value
+    else:
+        bh = int(probs.shape[0])
+        if bh_4d is not None and bh_4d[0] * bh_4d[1] == bh:
+            b, h = bh_4d
+        else:
+            b, h = 1, bh
+        q4 = query.reshape((b, h, lq, d))
+        k4 = key.reshape((b, h, lk, d))
+        v4 = value.reshape((b, h, lk, d))
+    mask4 = _normalize_mask_4d(masks, b, h, lq, lk, target_dtype)
+    if mask4 is False:
+        return None
+    if target_dtype == "float32":
+        from .fused_attention_f32_cuda import _fused_attention_f32
+        out4 = _fused_attention_f32(
+            q4, k4, v4, attn_mask=mask4, dropout_p=0.0, is_causal=False, scale=scale)
+    else:
+        from jittor._runtime.dispatch import try_dispatch
+        out4 = try_dispatch(
+            "nn.fused_attention", q4, k4, v4, attn_mask=mask4,
+            dropout_p=0.0, is_causal=False, scale=scale)
+    if out4 is None:
+        return None
+    return out4.reshape((int(probs.shape[0]), lq, d)) if probs.ndim == 3 else out4

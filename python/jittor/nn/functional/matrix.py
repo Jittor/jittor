@@ -796,6 +796,13 @@ def _matmul_impl(a, b):
     if len_a >= 3 and len_a == len_b:
         # bmm
         # a: [..., n, m], b: [..., m, k], c:[..., n, k]
+        if (len_a in (3, 4) and jt.flags.no_grad and a.placement_backend == 1
+                and _jittor_dtype_name(a.dtype) in ("float32", "float16", "bfloat16")):
+            from jittor.backends.cuda.kernels.nn.short_attention_cuda import try_fused_attention_matmul
+
+            fused_attn = try_fused_attention_matmul(a, b)
+            if fused_attn is not None:
+                return fused_attn
         a_base = _transpose_base_last2(a)
         b_base = _transpose_base_last2(b)
         aa = a_base if a_base is not None else a
@@ -803,8 +810,8 @@ def _matmul_impl(a, b):
         trans_a, trans_b = a_base is not None, b_base is not None
         fast = _matmul_kernel_dispatch("batched_matmul", aa, bb, trans_a, trans_b)
         if fast is not None:
-            if (len_a == 4 and jt.flags.no_grad and fast.placement_backend == 1
-                    and _jittor_dtype_name(fast.dtype) == "float16"):
+            if (len_a in (3, 4) and jt.flags.no_grad and fast.placement_backend == 1
+                    and _jittor_dtype_name(fast.dtype) in ("float32", "float16", "bfloat16")):
                 from jittor.backends.cuda.kernels.nn.short_attention_cuda import record_matmul
 
                 record_matmul(fast, a, b)
