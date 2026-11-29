@@ -302,19 +302,22 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 t_mut.add_(1.0)
                 b = F.silu(t_mut)
                 seen["after_in_mut"] = (a.var_ptr != b.var_ptr)
-                return s4.sum() + b.sum()
+                return s4 + b
 
             compiled = torch.compile(step_fn, mode="reduce-overhead")
             t = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16)
             jt.sync_all(True)
-            out = compiled(t)
-            jt.sync_all(True)
+            for _ in range(6):
+                out = compiled(t)
+                jt.sync_all(True)
+            self.assertIsNone(compiled.refused)
+            self.assertGreater(compiled.stats["graph"], 0)
             self.assertTrue(seen["same_ptr"])
             self.assertTrue(seen["after_clone_mut"])
             self.assertTrue(seen["after_out_mut"])
             self.assertTrue(seen["after_in_mut"])
-            expected = F.silu(t).float().sum() + F.silu(t + 1.0).float().sum()
-            self.assertLess(abs(out.float().item() - expected.item()), 1.0)
+            expected = F.silu(t) + F.silu(t + 1.0)
+            self.assertLess((out.float() - expected.float()).abs().max().item(), 2e-2)
 
 
 if __name__ == "__main__":
