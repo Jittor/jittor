@@ -447,7 +447,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
         attn_mask, is_causal = None, True
     q_shape = query.shape
-    if len(q_shape) == 4 and q_shape[2] == 1:
+    if len(q_shape) == 4 and q_shape[2] == 1 and len(key.shape) == 4 and key.shape[2] > 1:
         # Fast-path single-token decode when all default SDPA backends are enabled.
         cuda = _get_cuda_backends()
         if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
