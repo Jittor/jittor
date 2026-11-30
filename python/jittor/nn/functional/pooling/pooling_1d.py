@@ -98,7 +98,16 @@ def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride
             padding=padding, stride=stride))
 
 
+_CUDA_EAGER_AP1D = getattr(jt.core, "_cuda_eager_avg_pool1d", None)
+
+
 def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
+    if _CUDA_EAGER_AP1D is not None:
+        eager = _CUDA_EAGER_AP1D(
+            x, int(kernel_size), int(stride), int(padding),
+            bool(ceil_mode), bool(count_include_pad))
+        if eager is not None:
+            return eager
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
     if ceil_mode:

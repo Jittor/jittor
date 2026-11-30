@@ -4,17 +4,26 @@ import jittor as jt
 from jittor._runtime.dispatch import register_kernel, select_kernel
 from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
     lt_linear_cuda as _lt_linear_cuda,
+    lt_linear_capture_cuda as _lt_linear_capture_cuda,
     lt_linear_train_cuda as _lt_linear_train_cuda,
     compute_dtype_name,
 )
 from jittor._core.dtypes import dtype_name
 
 from ._amp import bias_for_compute_dtype
+from ._parallel_linear import try_parallel_linear
 from .matrix import _bfloat16_matmul_accumulator, _check_matmul_shapes
 
 
 def linear(x, weight, bias=None):
     """Return ``x * weight.T`` with an optional bias."""
+    packed = try_parallel_linear(x, weight, bias, _unpacked_linear)
+    if packed is not None:
+        return packed
+    return _unpacked_linear(x, weight, bias)
+
+
+def _unpacked_linear(x, weight, bias):
     if bias is not None:
         # cuBLASLt folds the bias into the GEMM's epilogue, which is the same
         # one-rounding order the bf16 accumulator below exists to preserve:
@@ -23,6 +32,10 @@ def linear(x, weight, bias=None):
         # Diffusers' own Linear reaches this function directly, so the module
         # below is not where the fold has to live.
         fast = _lt_linear_cuda(x, weight, bias)
+        if fast is not None:
+            return fast
+    elif jt.flags.keep_graph == 2:
+        fast = _lt_linear_capture_cuda(x, weight)
         if fast is not None:
             return fast
     accumulator_kernel = (

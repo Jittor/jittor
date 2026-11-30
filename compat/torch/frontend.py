@@ -83,6 +83,25 @@ def set_default_device_spelling(device):
     _DEFAULT_DEVICE = device
 
 
+_BACKEND_IDS = {"cuda": 1, "acl": 2, "acl_legacy": 2, "rocm": 3, "corex": 4}
+_PLACEMENT_CACHE = {}
+
+
+def _backend_accel_info(core):
+    key = (id(core), core.registered_backends)
+    cached = _PLACEMENT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    registered = frozenset(core.registered_backends()) - {"cpu"}
+    default_accel = next(iter(registered), "cuda")
+    counts = {name: core.backend_device_count(name) for name in registered}
+    info = (registered, default_accel, counts)
+    if len(_PLACEMENT_CACHE) > 8:
+        _PLACEMENT_CACHE.clear()
+    _PLACEMENT_CACHE[key] = info
+    return info
+
+
 def _placement_request(backend, device, like=None, default_placement=True):
     """Resolve native placement without changing Runtime flags or materializing.
 
@@ -97,8 +116,11 @@ def _placement_request(backend, device, like=None, default_placement=True):
     ``with torch.device(...)`` still applies.
     """
     if device is None:
-        if isinstance(like, backend.Var) and like.placement_backend >= 0:
-            return int(like.placement_backend), max(int(like.device_id), 0)
+        if like is not None and isinstance(like, backend.Var):
+            pb = like.placement_backend
+            if pb >= 0:
+                did = like.device_id
+                return int(pb), did if did > 0 else 0
         # `with torch.device(d):` -- torch builds new tensors on `d`. `like`
         # keeps priority above because `torch.empty_like(x)` inherits x's
         # device rather than the ambient context's.
@@ -108,55 +130,67 @@ def _placement_request(backend, device, like=None, default_placement=True):
             from .types import active_device_context
             _active_device_context = active_device_context
         device = active_device_context()
-        if device is None and not default_placement:
-            return None
         if device is None:
+            if not default_placement:
+                return None
             # torch's default device is CPU, and stays CPU until somebody calls
-            # `set_default_device`. This used to return None -- "no placement,
-            # let jittor decide" -- which means jittor's global `use_cuda`, and
-            # that flag says *the accelerator is enabled*, not *the accelerator
-            # is the default device*. torch keeps those apart.
-            #
-            # The cost of conflating them: MiniMax-H3's VAE does
-            # `latent = latent.float().cpu()` and then builds its normalisation
-            # constants with a plain `torch.tensor(...)`. Under torch both are
-            # on the CPU; here the constants landed on cuda:0 and the subtract
-            # died in device_copy_op with "Expected all tensor inputs on the
-            # same backend and device".
+            # `set_default_device`.
             device = default_device()
-    numeric_index = isinstance(device, int) and not isinstance(device, bool)
-    if numeric_index:
+    dev_type = type(device)
+    if dev_type is str:
+        if device == "cpu" or device == "meta":
+            return 0, 0
+        if ":" in device:
+            name, idx_str = device.split(":", 1)
+            index = int(idx_str)
+        else:
+            name = device
+            index = None
+    elif dev_type is int:
         name = "cuda"
-    elif isinstance(device, str):
-        # ``str, Enum`` device values (DeepSpeed's OffloadDeviceEnum) compare
-        # and split like their public value even though ``str(value)`` spells
-        # the enum member name on modern Python.
-        name = device.split(":", 1)[0]
+        index = device
     else:
-        name = getattr(device, "type", None) or str(device).split(":", 1)[0]
+        numeric_index = isinstance(device, int) and not isinstance(device, bool)
+        if numeric_index:
+            name = "cuda"
+            index = int(device)
+        elif isinstance(device, str):
+            name = device.split(":", 1)[0]
+            index = int(device.split(":", 1)[1]) if ":" in device else None
+        else:
+            name = getattr(device, "type", None)
+            if name is not None:
+                index = getattr(device, "index", None)
+            else:
+                s = str(device)
+                if ":" in s:
+                    name, idx_str = s.split(":", 1)
+                    index = int(idx_str)
+                else:
+                    name = s
+                    index = None
     # Jittor has no meta storage backend. Transformers uses ``device='meta'``
     # while inspecting checkpoint shapes; materialize those temporary tensors
     # on host so the subsequent real-weight load can proceed.
-    if name == "meta":
-        return 0, 0
-    if name == "cpu":
+    if name == "meta" or name == "cpu":
         return 0, 0
     if name not in ("cuda", "npu"):
         raise NotImplementedError("native Tensor placement does not support device %r" % str(device))
-    registered = set(backend.core.registered_backends()) - {"cpu"}
-    selected = "acl" if name == "npu" else next(iter(registered), "cuda")
+    core = backend.core
+    registered, default_accel, counts = _backend_accel_info(core)
+    selected = "acl" if name == "npu" else default_accel
     if selected not in registered:
         raise RuntimeError("Tensor placement requires an available %s backend" % name)
-    index = int(device) if numeric_index else (None if isinstance(device, str) else getattr(device, "index", None))
-    if index is None and ":" in str(device):
-        index = int(str(device).split(":", 1)[1])
     if index is None:
-        index = max(int(backend.core.current_device()), 0)
-    count = backend.core.backend_device_count(selected)
-    if not 0 <= int(index) < count:
+        cur = int(core.current_device())
+        index = cur if cur > 0 else 0
+    else:
+        index = int(index)
+    count = counts[selected]
+    if not 0 <= index < count:
         raise RuntimeError("Invalid %s device index %s; visible device count is %s" %
                            (name, index, count))
-    return {"cuda": 1, "acl": 2, "acl_legacy": 2, "rocm": 3, "corex": 4}[selected], int(index)
+    return _BACKEND_IDS[selected], index
 
 
 class tensor_frontend:
@@ -170,8 +204,7 @@ class tensor_frontend:
     autograd `policy_scope` cost more than the native calls they wrap.
     """
 
-    __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend",
-                 "_token", "_placement_token", "_precision_token", "_policy_bits")
+    __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend", "_token")
 
     def __init__(self, tensor_type, *, device=None, like=None, default_placement=True):
         self._type = tensor_type
@@ -185,44 +218,18 @@ class tensor_frontend:
         self._backend = backend
         if backend is None:
             return None
-        core = backend.core
-        self._token = core._set_tensor_frontend_type(self._type)
-        self._placement_token = self._precision_token = self._policy_bits = None
-        try:
-            self._precision_token = core._set_float32_precision(
-                *self._type._frontend_precision_policy())
-            placement = _placement_request(backend, self._device, self._like,
-                                           self._default_placement)
-            if placement is not None:
-                self._placement_token = core._set_tensor_placement(*placement)
-            # backend.autograd.policy_scope(EXPLICIT_REQUIRES_GRAD), inline.
-            policy = backend.autograd.EXPLICIT_REQUIRES_GRAD
-            self._policy_bits = core._get_autograd_policy()
-            core._set_autograd_policy(policy.stop_outputs_when_inputs_stopped,
-                                      policy.preserve_requires_grad_on_assignment)
-        except BaseException:
-            self._restore()
-            raise
+        policy = backend.autograd.EXPLICIT_REQUIRES_GRAD
+        self._token = backend.core._enter_tensor_frontend_scope(
+            self._type, _placement_request,
+            (backend, self._device, self._like, self._default_placement),
+            policy.stop_outputs_when_inputs_stopped,
+            policy.preserve_requires_grad_on_assignment)
         return None
 
     def __exit__(self, *exc):
         if self._backend is not None:
-            self._restore()
+            self._backend.core._leave_tensor_frontend_scope(self._token)
         return False
-
-    def _restore(self):
-        backend = self._backend
-        if backend is None:
-            return
-        core = backend.core
-        bits = self._policy_bits
-        if bits is not None:
-            core._set_autograd_policy(bool(bits & 1), bool(bits & 2))
-        if self._precision_token is not None:
-            core._reset_float32_precision(self._precision_token)
-        if self._placement_token is not None:
-            core._reset_tensor_placement(self._placement_token)
-        core._reset_tensor_frontend_type(self._token)
 
 
 class FrontendFactory:

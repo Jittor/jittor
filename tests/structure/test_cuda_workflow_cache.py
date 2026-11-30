@@ -17,7 +17,7 @@ def test_cuda_jobs_restore_and_save_a_configuration_partitioned_jittor_cache():
         "cuda_archs-${{ steps.cuda-config.outputs.cuda_archs }}",
         "nvcc_flags-${{ steps.cuda-config.outputs.nvcc_flags_hash }}",
     )
-    for name in ("cuda", "benchmark-cuda"):
+    for name in ("cuda",):
         steps = jobs[name]["steps"]
         # Both jobs explicitly place JITTOR_LAB_ROOT outside the checkout.
         assert any('JITTOR_LAB_ROOT=${RUNNER_TEMP}/jittor-lab' in step.get("run", "")

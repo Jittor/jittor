@@ -43,6 +43,21 @@ class TestBackwardGradientPreparation:
         assert not value.grad.requires_grad
         np.testing.assert_array_equal(value.grad.cpu().numpy(), [2., 2.])
 
+    def test_hook_gradient_keeps_its_autograd_history(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        source = torch.tensor([4., 5.], device=device, requires_grad=True)
+        result = source.square()
+        handle = value.register_hook(lambda gradient: result)
+        try:
+            value.sum().backward()
+            assert not value.grad.requires_grad and value.grad.grad_fn is None
+            assert result.requires_grad and result.grad_fn is not None
+            (derivative,) = torch.autograd.grad(result.sum(), source)
+            np.testing.assert_array_equal(value.grad.cpu().numpy(), [16., 25.])
+            np.testing.assert_array_equal(derivative.cpu().numpy(), [8., 10.])
+        finally:
+            handle.remove()
+
     def test_scalar_gradient_and_fresh_calls(self, device):
         value = torch.tensor(3., device=device, requires_grad=True)
         value.square().backward()

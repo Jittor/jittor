@@ -41,9 +41,16 @@ jittor-torch-shim --check
 
 ## 可选的 torch_xla 模拟层
 
-`jittor-compat` 随包提供一个 `torch_xla` 客户端模拟层，使按 PyTorch/XLA 客户端 API 编写的程序可以运行在 Jittor 上。`jittor-torch-shim` 会像部署其它随包 stub 一样部署它。它不是 XLA：`distributed.xla_multiprocessing.spawn` 按可见 CUDA 设备为每个进程分配一张卡，`core.xla_model` 把设备、序号和 rendezvous 调用映射到 Jittor 的 CUDA/CPU 设备，集合通信通过 rendezvous 目录做文件交换。没有 TPU、没有 XLA 编译、没有 SPMD 分片，也不支持 XLA FSDP。
+`jittor-compat` 随包提供一个 `torch_xla` 客户端模拟层，使按 PyTorch/XLA 客户端 API 编写的程序可以运行在 Jittor 上。由于 `torch_xla` 一旦可导入就会让 Transformers 与 Accelerate 默认进入 XLA 分支（除非显式设置 `USE_TORCH_XLA=0`），`jittor-torch-shim` **默认不部署** `torch_xla` stub，让常规 CUDA/CPU 用户无需设置 `USE_TORCH_XLA=0`。
 
-注意：`torch_xla` 一旦可导入，Transformers 与 Accelerate 默认会按 XLA 环境处理（`USE_TORCH_XLA` 默认为真）。运行原生 Jittor CUDA 任务时，应设置 `USE_TORCH_XLA=0`，或不部署该 stub；否则无关的 Trainer 路径也会进入模拟的 XLA 分支。
+确实需要运行 PyTorch/XLA 客户端程序时，显式带上 `--with-xla` 部署即可：
+
+```bash
+jittor-torch-shim --with-xla
+jittor-torch-shim --with-xla --check
+```
+
+它不是 XLA：`distributed.xla_multiprocessing.spawn` 按可见 CUDA 设备为每个进程分配一张卡，`core.xla_model` 把设备、序号和 rendezvous 调用映射到 Jittor 的 CUDA/CPU 设备，集合通信通过 rendezvous 目录做文件交换。没有 TPU、没有 XLA 编译、没有 SPMD 分片，也不支持 XLA FSDP。若已部署 `--with-xla` 但要跑原生 CUDA 任务，仍需设置 `USE_TORCH_XLA=0`。
 
 启动方式与上游一致，`--num_cores` 不得超过本进程可见的 CUDA 设备数；纯 CPU 主机只支持单进程：
 
@@ -53,9 +60,11 @@ python examples/pytorch/xla_spawn.py --num_cores 2 train_script.py ...
 
 ## 缓存与项目扩展
 
-需要固定兼容运行时位置时，可在启动应用前设置 `JITTOR_TORCH_RUNTIME_ROOT`。默认运行时位于 `${XDG_CACHE_HOME:-~/.cache}/jittor/torch-shim/`。原生 Jittor 的编译缓存与兼容运行时不是同一个概念，维护多个环境时应分别确认其位置。
+兼容引导默认保留进程原有的 `HOME`、`XDG_CACHE_HOME`、`PIP_CACHE_DIR` 和 `TMPDIR`（不再为了保持真实主目录而设置 `JITTOR_TORCH_KEEP_HOME=1`），并在未显式指定 `JITTOR_HOME` 时默认复用用户级 Jittor 编译缓存以及 `JITTOR_SHARED_CACHE` 共享缓存；单进程默认不加载 MPI/NCCL，且自动识别 `CUDA_HOME` / `CUDA_PATH` 下的 `nvcc`（无需手工重复设置 `JT_BUILD_NVCC_PATH` 或 `JT_BUILD_USE_MPI=0` / `JT_BUILD_USE_NCCL=0`）。
 
-兼容引导可以发现项目的源码扩展并通过 Jittor 支撑的构建接口处理；这并不意味着任意 PyTorch 二进制扩展都能直接加载。遇到构建失败，应保留编译器输出并核对集成仓库的扩展要求。
+- 需要按项目隔离沙盒主目录与临时目录时，显式设置 `JITTOR_TORCH_ISOLATE_HOME=1`（或传入 `activate(local_home=True)`）。
+- 需要固定兼容运行时位置时，可在启动应用前设置 `JITTOR_TORCH_RUNTIME_ROOT`（默认位于 `${XDG_CACHE_HOME:-~/.cache}/jittor/torch-shim/`）。
+- 兼容引导默认不会在 `import torch` / `activate()` 时自动编译当前工作目录下的源码扩展（不再需要设置 `JITTOR_TORCH_SKIP_EXT_BUILD=1`）；需要自动构建项目扩展时，显式设置 `JITTOR_TORCH_AUTO_BUILD_EXT=1` 或传入 `activate(build_extensions=True)`。这并不意味着任意 PyTorch 二进制扩展都能直接加载；遇到构建失败时，应保留编译器输出并核对集成仓库的扩展要求。
 
 ## 下游适配器
 

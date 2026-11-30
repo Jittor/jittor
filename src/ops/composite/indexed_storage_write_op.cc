@@ -25,12 +25,18 @@ IndexedStorageWriteOp::IndexedStorageWriteOp(Var* storage_root, Var* x, Var* val
 
 void IndexedStorageWriteOp::infer_shape() {
     int rank=x->shape.size();
-    USER_CHECK(rank>0 && rank<=16 && indices.size()>0 && indices.size()==axes.size() && axes[0]==0);
+    bool single_axis = (indices.size() == 1 && axes.size() == 1 && axes[0] > 0);
+    USER_CHECK(rank>0 && rank<=16 && indices.size()>0 && indices.size()==axes.size()
+        && (axes[0]==0 || single_axis));
     USER_CHECK(values->dtype()==x->dtype() && values->is_contiguous());
     int nfree=rank-indices.size();
     USER_CHECK(values->shape.size()==nfree+1);
     int64 rows=indices[0]->num;
-    USER_CHECK(values->shape[0]==rows);
+    if (single_axis) {
+        USER_CHECK(values->shape[axes[0]]==rows);
+    } else {
+        USER_CHECK(values->shape[0]==rows);
+    }
     vector<bool> indexed(rank,false);
     for (int i=0;i<(int)indices.size();++i) {
         int a=axes[i];
@@ -43,7 +49,10 @@ void IndexedStorageWriteOp::infer_shape() {
     vector<std::pair<int64,int64>> layout;
     for (int i=0;i<rank;++i) {
         USER_CHECK(x->storage_stride(i)>=0);
-        if (!indexed[i]) USER_CHECK(values->shape[v++]==x->shape[i]);
+        if (!indexed[i]) {
+            int src_dim = single_axis ? i : v++;
+            USER_CHECK(values->shape[src_dim]==x->shape[i]);
+        }
         if (x->shape[i]>1) layout.emplace_back(x->storage_stride(i),x->shape[i]);
     }
     std::sort(layout.begin(),layout.end());
@@ -53,13 +62,15 @@ void IndexedStorageWriteOp::infer_shape() {
     if (!ordered) {ordered=true;order_after_readers(this,{x});}
 }
 void IndexedStorageWriteOp::jit_prepare(JK& jk) {
-    jk << "«T:" << x->dtype() << "«N=" << indices.size();
+    jk << "«T:" << x->dtype() << "«N=" << indices.size()
+       << "«SA=" << ((indices.size() == 1 && axes[0] > 0) ? 1 : 0);
 }
 #else
 #ifdef JIT_cuda
 void IndexedStorageWriteOp::jit_run() {
     IndexedStorageLayout layout{};
     layout.rank=x->shape.size();layout.nindex=indices.size();layout.count=values->num;
+    layout.src_axis = (indices.size() == 1 && axes[0] > 0) ? axes[0] : -1;
     uintptr_t begin=reinterpret_cast<uintptr_t>(x->mem_ptr);
     uintptr_t end=begin+x->storage_span_bytes();
     auto disjoint=[&](Var* value) {
@@ -78,9 +89,34 @@ void IndexedStorageWriteOp::jit_run() {
         for (int i=0;i<layout.nindex;++i) indexed|=layout.axes[i]==d;
         if (!indexed) {layout.free_axes[layout.nfree++]=d;layout.row_size*=x->shape[d];}
     }
+    int64 launch_work = layout.count;
+    if (layout.src_axis >= 0) {
+        const int ax = layout.src_axis;
+        int64 outer = 1, inner = 1;
+        for (int d = 0; d < ax; ++d) outer *= layout.shape[d];
+        for (int d = ax + 1; d < layout.rank; ++d) inner *= layout.shape[d];
+        layout.outer_size = outer;
+        layout.inner_size = inner;
+        layout.index_rows = indices[0]->num;
+        bool contig = true;
+        int64 expected_stride = 1;
+        for (int d = layout.rank - 1; d >= 0; --d) {
+            if (layout.shape[d] > 1 && layout.stride[d] != expected_stride) {
+                contig = false;
+                break;
+            }
+            expected_stride *= layout.shape[d];
+        }
+        layout.dst_contig = contig ? 1 : 0;
+        constexpr int64 VEC = 16 / (int64)sizeof(T);
+        if (contig && VEC > 1 && (inner % VEC) == 0 &&
+            (((uintptr_t)x->mem_ptr | (uintptr_t)values->mem_ptr) & 15u) == 0) {
+            launch_work = outer * layout.index_rows * (inner / VEC);
+        }
+    }
     x->note_storage_mutation();
     if (x->autograd_alias) ++*x->autograd_alias->version;
-    if (layout.count) ::jittor::indexed_storage_write_cuda<T><<<std::min<int64>((layout.count+255)/256,4096),256>>>(
+    if (launch_work) ::jittor::indexed_storage_write_cuda<T><<<std::min<int64>((launch_work+255)/256,4096),256>>>(
         x->ptr<T>(),values->ptr<T>(),layout,device_index_fault());
 }
 #else

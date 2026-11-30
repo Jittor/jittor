@@ -146,7 +146,7 @@ not establish support for every training, inference, or distributed path.
 | Learn native Jittor or Torch-compatible APIs | [Tutorial catalog](examples/notebooks/README.md) |
 | Look up APIs, devices, precision, and execution | [API reference](docs/api/index.en.md) · [Core concepts](docs/notes/index.en.md) |
 | Configure distributed training or debug errors | [User guides](docs/guides/index.en.md) |
-| Investigate speed and memory | [Performance](docs/performance/index.en.md) · [Benchmark tools](benchmarks/README.md) |
+| Investigate speed and memory | [Performance](docs/performance/index.en.md) · [Benchmark repository](https://github.com/JittorEcosystem/jittor-benchmark) |
 | Find runnable examples and community models | [Examples](examples/README.md) · [Community projects](docs/project/community/projects.en.md) |
 
 Full entry point: [branch documentation](docs/index.en.md). Tutorials are maintained as Markdown;
@@ -169,7 +169,7 @@ Report issues with versions, device details, a minimal script, and the full erro
 | `compat/` | Optional Torch-compatible distribution and its tests |
 | `tests/` | Core tests and repository contracts |
 | `docs/`, `examples/` | Documentation and examples |
-| `tools/`, `benchmarks/` | Maintenance tools and performance tests |
+| `tools/` | Maintenance tools |
 
 See [repository layout](docs/development/repository-layout.en.md) for directory and packaging rules.
 Participation follows the [code of conduct](CODE_OF_CONDUCT.en.md) and

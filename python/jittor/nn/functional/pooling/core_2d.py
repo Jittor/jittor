@@ -2,11 +2,45 @@
 
 import math
 import jittor as jt
-from jittor._runtime.dispatch import try_dispatch
+from jittor._core.dtypes import dtype_name
+from jittor._runtime.dispatch import dispatch_context, try_dispatch
 from jittor.backends.cuda.kernels.pooling.pool2d import pool2d_cuda_options
 from .average import avg_pool2d
 from . import _state
 from .._layout import channels_last_source, channels_last_view
+
+
+def _affine_relu_inputs(x, source):
+    """Recognize a pending channelwise affine map followed by ReLU."""
+    if tuple(x._producer_transpose_axes()) == (0, 3, 1, 2):
+        source = x._input(0)
+    if source._producer_op() != "unary.relu":
+        return None
+    operands = source._inputs()
+    if len(operands) != 1:
+        return None
+    affine = operands[0]
+    if affine._producer_op() != "binary.add":
+        return None
+    operands = affine._inputs()
+    if len(operands) != 2:
+        return None
+    product, bias = operands
+    if product._producer_op() != "binary.multiply":
+        return None
+    operands = product._inputs()
+    if len(operands) != 2:
+        return None
+    value, scale = operands
+    if (value.shape != source.shape or not value._storage_is_contiguous()
+            or any(v.dtype != source.dtype for v in (affine, product, value, scale, bias))):
+        return None
+    for coefficient in (scale, bias):
+        if (coefficient.shape != source.shape or coefficient._storage_strides()[-1] != 1
+                or any(size > 1 and stride for size, stride in
+                       zip(coefficient.shape[:-1], coefficient._storage_strides()[:-1]))):
+            return None
+    return value, scale[0, 0, 0], bias[0, 0, 0]
 
 
 def _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w):
@@ -65,6 +99,41 @@ def _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w):
         '''],
     )
     return channels_last_view(out)
+
+
+def _max_pool2d_affine_relu_nhwc(inputs, kernel_size, stride, padding, h, w):
+    x, _, _ = inputs
+    n, height, width, channels = x.shape
+    kh, kw = kernel_size
+    sh, sw = stride
+    ph, pw = padding
+    body = f'''
+        const auto scale = @in1(i3);
+        const auto bias = @in2(i3);
+        const int first_h = i1 * {sh} - {ph};
+        const int first_w = i2 * {sw} - {pw};
+        auto result = @expand_op(init_maximum, @out_type);
+        #pragma unroll
+        for (int row = 0; row < {kh}; ++row) {{
+            const int r = first_h + row;
+            if ((unsigned)r >= {height}) continue;
+            #pragma unroll
+            for (int column = 0; column < {kw}; ++column) {{
+                const int c = first_w + column;
+                if ((unsigned)c >= {width}) continue;
+                // Preserve the rounding of each materialized elementwise op.
+                const auto scaled = static_cast<out0_type>(float(@in0(i0, r, c, i3)) * float(scale));
+                const auto shifted = static_cast<out0_type>(float(scaled) + float(bias));
+                const auto active = @expand_op(relu, @out_type, shifted, @out_type);
+                result = @expand_op(maximum, @out_type, result, @out_type, active, @out_type);
+            }}
+        }}
+        @out(i0, i1, i2, i3) = result;
+    '''
+    options = pool2d_cuda_options(body, "")
+    return channels_last_view(jt.code(
+        [n, h, w, channels], x.dtype, list(inputs),
+        cuda_header=options["cuda_header"], cuda_src=options["cuda_src"]))
 
 
 def _pool2d_parameters(kernel_size, stride=None, padding=0, dilation=None, return_indices=None, ceil_mode=False, count_include_pad=True, op='maximum'):
@@ -146,6 +215,13 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     if use_code_op and _state.pool_use_code_op and not return_indices:
         source = channels_last_source(x)
         if source is not None:
+            if (jt.flags.no_grad and not jt.flags.amp_reg and op == "maximum"
+                    and dtype_name(x.dtype) == "float16" and x.numel() >= (1 << 20)
+                    and kernel_size[0] * kernel_size[1] <= 16
+                    and dispatch_context(x).backend == "cuda"):
+                inputs = _affine_relu_inputs(x, source)
+                if inputs is not None:
+                    return _max_pool2d_affine_relu_nhwc(inputs, kernel_size, stride, padding, h, w)
             return _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w)
     if use_code_op and _state.pool_use_code_op:
         forward_body = f'''

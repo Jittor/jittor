@@ -1,4 +1,5 @@
 """Nested tensor, tensor-size, and leaf-parameter compatibility."""
+from operator import index
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import numpy as np
@@ -15,8 +16,7 @@ class _TorchSize(tuple):
     def __new__(cls, sizes=()):
         # torch.Size stores plain ints read through __index__, so
         # torch.Size((2, np.int64(1))) compares equal to a tensor's shape.
-        import operator
-        return super().__new__(cls, (operator.index(d) for d in sizes))
+        return super().__new__(cls, map(index, sizes))
 
     def numel(self):
         n = 1
@@ -212,8 +212,20 @@ class _NestedTensor:
     def cpu(self):
         return _NestedTensor.from_tensors([cast(Any, t).cpu() for t in self._tensors], self._ragged_idx)
 
+    def bool(self):
+        from .tensor_state import compatibility_owner
+        return self.to(dtype=compatibility_owner(jt).bool)
+
     def to(self, *args, **kwargs):
-        return _NestedTensor.from_tensors([cast(Any, t).to(*args, **kwargs) for t in self._tensors], self._ragged_idx)
+        values = self._values.to(*args, **kwargs)
+        if values is self._values:
+            return self
+        # A values dtype conversion must not cast offsets or erase packed holes.
+        offsets = self._offsets.to(device=values.device)
+        lengths = (None if self._lengths is None else
+                   self._lengths.to(device=values.device))
+        return type(self).from_jagged(
+            values, offsets, ragged_idx=self._ragged_idx, lengths=lengths)
 
     def unsqueeze(self, dim):
         sample_dim = self._tensors[0].ndim
@@ -323,11 +335,7 @@ def _torch_prune_leaf_registry(keep_ids=None, keep_non_parameters=False):
     try:
         reg = get_tensor_state(jt).leaf_params
         keep = None if keep_ids is None else set(keep_ids)
-        for k, v in list(reg.items()):
-            if reg.is_weak(k):
-                # Neither another optimizer nor an unrelated graph decides
-                # whether this live holder can receive a future gradient.
-                continue
+        for k, v in reg.legacy_items():
             if (
                 keep is not None
                 and k not in keep

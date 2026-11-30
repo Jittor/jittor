@@ -154,7 +154,8 @@ struct VarHolder {
     void clear_collectable_view_base();
     // @pyjt(_view_base_object)
     PyObject* view_base_object();
-    list<VarHolder*>::iterator iter;
+    HolderLink holder_link;
+    HolderLink pending_link;
     // Set when this holder is a view of another one; see VarView.
     VarView* view = nullptr;
     // Head of the list of views onto this holder, so that destruction can tell
@@ -181,9 +182,14 @@ struct VarHolder {
      */
     // @pyjt(fetch_sync,numpy)
     ArrayArgs fetch_sync();
+    ArrayArgs read_array(bool weak_sync);
 
     inline void release_holder() {var->holder = nullptr;}
     inline void own_holder() {var->holder = this;}
+    inline void track_pending() {
+        if (var && !var->is_finished() && holder_link.linked() && !pending_link.linked())
+            runtime_holder_state().mark_pending(holder_link, pending_link, this);
+    }
 
     /**
      * assign the data from another Var.
@@ -222,6 +228,7 @@ struct VarHolder {
         }
         std::swap(var, v->var);
         own_holder(); v->own_holder();
+        track_pending(); v->track_pending();
         return this; 
     };
 
@@ -643,6 +650,9 @@ public:
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
+    // @pyjt(_step_guarded_storage_version)
+    vector<uint64> step_guarded_storage_version();
+
     // @pyjt(__get__raw_ptr)
     uint64 raw_ptr();
 
@@ -726,6 +736,18 @@ public:
      */
     // @pyjt(item)
     ItemData item();
+    // @pyjt(_item_without_migration)
+    ItemData item_without_migration();
+    ItemData read_item(bool migrate);
+
+    // @pyjt(_step_guarded_scalar)
+    PyObject* step_guarded_scalar(int64 epoch);
+
+    // @pyjt(_step_guarded_array)
+    PyObject* step_guarded_array(int64 epoch);
+
+    // @pyjt(_step_guarded_predicate)
+    PyObject* step_guarded_predicate(int64 epoch);
 
     /**
      * return the number of dimensions.
@@ -1075,6 +1097,8 @@ public:
  */
 // @pyjt(_host_readback_count)
 int64 host_readback_count();
+// @pyjt(_step_scalar_epoch)
+int64 step_scalar_epoch();
 // An implicit dynamic-shape read can make a trace ineligible before the
 // optimizer runs, just as an explicit value read does.
 // @pyjt(_state_capture_active)
@@ -1184,6 +1208,7 @@ int preserve_step_readers(const vector<VarHolder*>& storages);
 
 // Complete new readouts against this call's already-executed kept values.
 // Does not finish or alter the original graph needed by later replays.
+void materialize_step_values(const vector<Var*>& roots, bool device_sync=false);
 // @pyjt(_materialize_step_readouts)
 void materialize_step_readouts(const vector<VarHolder*>& roots, bool device_sync=false);
 

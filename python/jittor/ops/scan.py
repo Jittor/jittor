@@ -170,6 +170,22 @@ class _Cumsum(Function):
         return _Cumsum(not self.reverse)(g)
 
 
+_JT_SCAN = None
+_CUDA_EAGER_SCAN = None
+_CUDA_EAGER_CUMMINMAX = None
+_SCAN_BOUND = False
+
+
+def _ensure_scan_bindings():
+    global _JT_SCAN, _CUDA_EAGER_SCAN, _CUDA_EAGER_CUMMINMAX, _SCAN_BOUND
+    if not _SCAN_BOUND:
+        import jittor as jt
+        _JT_SCAN = jt
+        _CUDA_EAGER_SCAN = getattr(jt.core, "_cuda_eager_scan", None)
+        _CUDA_EAGER_CUMMINMAX = getattr(jt.core, "_cuda_eager_cumminmax", None)
+        _SCAN_BOUND = True
+
+
 def cumsum(x, dim=None):
     '''
     Parameters:
@@ -185,8 +201,14 @@ def cumsum(x, dim=None):
     ``jt.flags.use_cuda``: CUB on CUDA and a numpy host callback on CPU, with a
     gradient rule each and a ``dim`` guard each.
     '''
-    import jittor as jt
-    dim = jt.misc._cumsum_dim(dim, x.ndim)
+    if not _SCAN_BOUND:
+        _ensure_scan_bindings()
+    jt = _JT_SCAN
+    dim = _cumsum_dim(dim, x.ndim)
+    if _CUDA_EAGER_SCAN is not None:
+        eager = _CUDA_EAGER_SCAN(x, dim, False)
+        if eager is not None:
+            return eager
     result = try_dispatch("tensor.cumsum", x, dim)
     if result is not None:
         return result
@@ -223,7 +245,19 @@ def cumprod(x,dim=None):
     # Zeros are masked out (mag clamped to 1 for the log so we never hit log(0)=-inf,
     # which can trip jittor's inf/nan JIT codegen; positions at/after the first zero are
     # forced to 0). Reduces to the old behaviour for all-positive input.
-    import jittor as jt
+    if not _SCAN_BOUND:
+        _ensure_scan_bindings()
+    jt = _JT_SCAN
+    dim = _cumsum_dim(dim, x.ndim)
+    if x.numel() == 0:
+        return x.clone()
+    if _CUDA_EAGER_SCAN is not None:
+        eager = _CUDA_EAGER_SCAN(x, dim, True)
+        if eager is not None:
+            return eager
+    result = try_dispatch("tensor.cumprod", x, dim)
+    if result is not None:
+        return result
     mag = jt.abs(x)
     is_zero = (mag == 0)
     mag_safe = jt.ternary(is_zero, jt.ones_like(mag), mag)
@@ -253,41 +287,57 @@ _CumMax = _collections.namedtuple("cummax", ["values", "indices"])
 _CumMin = _collections.namedtuple("cummin", ["values", "indices"])
 
 def _cummax_min(x, dim, is_max):
-    ''' prefix max/min + argmax/argmin along dim. O(L^2) masked reduction (fine for
-    typical L): M[...,i,j] = x[...,j] if j<=i else sentinel, reduce over j. Uses a
-    FINITE sentinel (not +/-inf) to dodge jittor's inf/nan JIT codegen segfault, and
-    jt.argmax (which picks the FIRST max -> matches torch's cummax tie behavior). '''
-    import jittor as jt
+    ''' prefix max/min + argmax/argmin along dim. Uses O(L) precompiled CUDA
+    warp/fiber scan on materialized CUDA float32 inputs, falling back to O(L^2)
+    masked reduction for training/CPU/other dtypes. '''
+    if not _SCAN_BOUND:
+        _ensure_scan_bindings()
+    jt = _JT_SCAN
     if dim is None:
         dim = x.ndim - 1
     d = dim if dim >= 0 else dim + x.ndim
+    if _CUDA_EAGER_CUMMINMAX is not None:
+        eager = _CUDA_EAGER_CUMMINMAX(x, int(d), not is_max)
+        if eager is not None:
+            return eager
+    from jittor._core.var import device_scope_like
     perm = [k for k in range(x.ndim) if k != d] + [d]      # move dim d to last
     xt = x.permute(perm)
     L = xt.shape[-1]
     tgt = list(xt.shape[:-1]) + [L, L]
     xe = xt.unsqueeze(-2).broadcast(tgt)                   # [...,i,j] = xt[...,j]
-    ii = jt.index((L, L), dim=0)
-    jj = jt.index((L, L), dim=1)
-    mask = (jj <= ii).broadcast(tgt)                       # valid where j<=i
     sentinel = -3.4e38 if is_max else 3.4e38
-    sval = jt.array(sentinel).cast(xt.dtype).broadcast(tgt)
-    masked = jt.ternary(mask, xe, sval)
-    # NB: native jt.argmax returns (indices, values); the torch_compat layer overrides
-    # it to indices-only, and overrides Var.max/min to return a (values, indices)
-    # namedtuple. Handle both so cummax works regardless of install state.
-    def _argidx(am):
-        return am[0] if isinstance(am, (tuple, list)) else am
-    def _vals(mm):
-        return mm.values if hasattr(mm, "values") else (
-            mm[0] if isinstance(mm, (tuple, list)) else mm)
-    if is_max:
-        vals = _vals(masked.max(dim=-1)); idxs = _argidx(jt.argmax(masked, -1))
-    else:
-        vals = _vals(masked.min(dim=-1)); idxs = _argidx(jt.argmin(masked, -1))
-    inv = [0] * x.ndim
-    for newpos, oldpos in enumerate(perm):
-        inv[oldpos] = newpos
-    return vals.permute(inv), idxs.int64().permute(inv)
+    backend = getattr(xt, "placement_backend", -1)
+    placement_token = None
+    if backend >= 0:
+        placement_token = jt.core._set_tensor_placement(
+            int(backend), max(int(getattr(xt, "device_id", 0)), 0))
+    try:
+        with device_scope_like(xt):
+            ii = jt.index((L, L), dim=0)
+            jj = jt.index((L, L), dim=1)
+            mask = (jj <= ii).broadcast(tgt)                   # valid where j<=i
+            sval = jt.array(sentinel).cast(xt.dtype).broadcast(tgt)
+            masked = jt.ternary(mask, xe, sval)
+            # NB: native jt.argmax returns (indices, values); the torch_compat layer overrides
+            # it to indices-only, and overrides Var.max/min to return a (values, indices)
+            # namedtuple. Handle both so cummax works regardless of install state.
+            def _argidx(am):
+                return am[0] if isinstance(am, (tuple, list)) else am
+            def _vals(mm):
+                return mm.values if hasattr(mm, "values") else (
+                    mm[0] if isinstance(mm, (tuple, list)) else mm)
+            if is_max:
+                vals = _vals(masked.max(dim=-1)); idxs = _argidx(jt.argmax(masked, -1))
+            else:
+                vals = _vals(masked.min(dim=-1)); idxs = _argidx(jt.argmin(masked, -1))
+            inv = [0] * x.ndim
+            for newpos, oldpos in enumerate(perm):
+                inv[oldpos] = newpos
+            return vals.permute(inv), idxs.int64().permute(inv)
+    finally:
+        if placement_token is not None:
+            jt.core._reset_tensor_placement(placement_token)
 
 
 def cummax(x, dim=None):
