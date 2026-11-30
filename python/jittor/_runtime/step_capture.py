@@ -718,6 +718,8 @@ class StepCapture:
         self._cuda_graph = 0
         self._pool = None
         self._graph_out = None
+        self._fast_replay = None
+        self._fast_replay_output_kind = -1
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
@@ -1104,17 +1106,18 @@ class StepCapture:
         # state holder back to its captured `old` Var when shape, dtype and
         # gradient policy still match.
         holders, olds = cap.state_lists
-        start = 0
-        while True:
-            rebound = _core._first_rebound(
-                holders if start == 0 else holders[start:],
-                olds if start == 0 else olds[start:])
-            if rebound < 0:
-                break
-            index = start + rebound
-            if not _adopt(holders[index], olds[index]):
-                return "state the step updates was replaced from outside it"
-            start = index + 1
+        if holders:
+            start = 0
+            while True:
+                rebound = _core._first_rebound(
+                    holders if start == 0 else holders[start:],
+                    olds if start == 0 else olds[start:])
+                if rebound < 0:
+                    break
+                index = start + rebound
+                if not _adopt(holders[index], olds[index]):
+                    return "state the step updates was replaced from outside it"
+                start = index + 1
         if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
             return "a captured leaf was rebound or changed its gradient policy"
         for read, value in cap.guards:
@@ -1160,12 +1163,13 @@ class StepCapture:
             return
         # Caller readouts must finish before capture begins: recording their
         # snapshots would repeat the copy on every later graph launch.
-        before = jt.flags.keep_graph
-        jt.flags.keep_graph = 0
-        try:
-            _core._preserve_step_readers(cap.state_lists[1])
-        finally:
-            jt.flags.keep_graph = before
+        if cap.state_lists[1]:
+            before = jt.flags.keep_graph
+            jt.flags.keep_graph = 0
+            try:
+                _core._preserve_step_readers(cap.state_lists[1])
+            finally:
+                jt.flags.keep_graph = before
         outs = [_empty_like(o) for o in cap.outputs]
         before = jt.flags.keep_graph
         rank_before = jt.flags.auto_compile_shapes_rank
@@ -1273,14 +1277,15 @@ class StepCapture:
             # their memory must be retained as an ordinary batch retains it
             # (`keep_graph=2` would free it after the batch, and the backward
             # would recompute the reader from the value the replay then wrote).
-            outer_keep = jt.flags.keep_graph
-            jt.flags.keep_graph = 0
-            try:
-                preserved = _core._preserve_step_readers(cap.state_lists[1])
-            finally:
-                jt.flags.keep_graph = outer_keep
-            if preserved:
-                self.stats["preserved"] = self.stats.get("preserved", 0) + 1
+            if cap.state_lists[1]:
+                outer_keep = jt.flags.keep_graph
+                jt.flags.keep_graph = 0
+                try:
+                    preserved = _core._preserve_step_readers(cap.state_lists[1])
+                finally:
+                    jt.flags.keep_graph = outer_keep
+                if preserved:
+                    self.stats["preserved"] = self.stats.get("preserved", 0) + 1
             if not dynamic_prefix:
                 # Dynamic replay has already staged the inputs for preflight.
                 with jt.no_grad():
@@ -1314,6 +1319,8 @@ class StepCapture:
                 _core.graph_release(self._cuda_graph)
                 self._cuda_graph = 0
                 self._graph_out = None
+                self._fast_replay = None
+                self._fast_replay_output_kind = -1
                 self._graph_has_host_prefix = False
                 self._graph_has_dynamic_prefix = False
                 self._graph_host_prefix_bytes = 0
@@ -1341,7 +1348,50 @@ class StepCapture:
         finally:
             jt.flags.keep_graph = before
 
+    def _build_fast_replay(self, cap, args, kwargs):
+        self._fast_replay = None
+        self._fast_replay_output_kind = -1
+        if (not self._cuda_graph or self._graph_out is None
+                or self._graph_has_host_prefix or cap.state or cap.host_inputs
+                or cap.dynamic_prefix is not None or cap.prologue or cap.guards
+                or cap.object_arguments is not None or cap.scalar_guards
+                or not jt.flags.no_grad):
+            return
+        builder = getattr(_core, "_build_fast_cuda_step_replay", None)
+        if builder is None:
+            return
+        template = cap.template
+        n_outs = len(self._graph_out)
+        if template == ("var", 0) and n_outs == 1:
+            output_kind = 0
+        elif (isinstance(template, tuple) and len(template) == 3
+              and template[0] == "seq" and template[1] in (tuple, list)
+              and len(template[2]) == n_outs
+              and all(child == ("var", i) for i, child in enumerate(template[2]))):
+            output_kind = 1 if template[1] is tuple else 2
+        else:
+            output_kind = 3
+        pool_handle = self._pool.handle if self._pool is not None else 0
+        cap_obj = builder(
+            self._cuda_graph, pool_handle, bool(self._guard_external_backward),
+            args, kwargs if kwargs else None, cap.inputs, cap.pending_roots,
+            cap.folded_leaves, cap.gradient_leaves or None,
+            cap.constant_inputs or None, self._graph_out, output_kind)
+        if cap_obj is not None:
+            self._fast_replay = cap_obj
+            self._fast_replay_output_kind = output_kind
+
     def __call__(self, *args, **kwargs):
+        fast = self._fast_replay
+        if fast is not None:
+            out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
+            if out is not None:
+                self._cap_replays += 1
+                self.stats["replayed"] += 1
+                self.stats["graph"] += 1
+                if self._fast_replay_output_kind == 3:
+                    return _rebuild(self._capture.template, out)
+                return out
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
             return self._eager(args, kwargs)
@@ -1435,7 +1485,9 @@ class StepCapture:
         """
         _core.graph_wait()
         self._record_cuda_graph(cap)
-        if not self._cuda_graph:
+        if self._cuda_graph:
+            self._build_fast_replay(cap, args, kwargs)
+        else:
             self._pool = None
 
     def invalidate(self):
@@ -1445,6 +1497,8 @@ class StepCapture:
         marks come off, so the graph is an ordinary pending one, and with the
         capture's references gone nothing holds the part that updates state.
         """
+        self._fast_replay = None
+        self._fast_replay_output_kind = -1
         if self._cuda_graph:
             _core.graph_release(self._cuda_graph)
             self._cuda_graph = 0

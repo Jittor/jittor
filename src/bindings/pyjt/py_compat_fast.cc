@@ -3521,7 +3521,7 @@ struct EagerCudaStreamScope {
     ExecutorEntryScope entry;
     int dev_id;
     explicit EagerCudaStreamScope(int d) : dev_id(d) {
-        ensure_cuda_dev(d);
+        if (d != current_device()) set_current_device(d);
         backend_compute_stream_acquire();
     }
     ~EagerCudaStreamScope() {

@@ -532,7 +532,7 @@ static void validate_logical_copy_alias(VarHolder* target, VarHolder* source) {
         << "_copy_into source and destination have overlapping logical view storage";
 }
 
-static void materialize_step_values(const vector<Var*>& roots, bool device_sync);
+void materialize_step_values(const vector<Var*>& roots, bool device_sync);
 
 int preserve_step_readers(const vector<VarHolder*>& storages) {
     vector<Var*> written;
@@ -560,7 +560,7 @@ void VarHolder::validate_copy_from(VarHolder* src) {
     (void)validate_storage_copy(var, src->var);
 }
 
-static void materialize_step_values(const vector<Var*>& roots, bool device_sync) {
+void materialize_step_values(const vector<Var*>& roots, bool device_sync) {
     ExecutorEntryScope entry;
     auto& pipeline = runtime_submission_pipeline();
     struct ReadoutScope {

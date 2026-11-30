@@ -2330,6 +2330,82 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertEqual(seen, [1])
                 self.assertEqual(float(out_custom.abs().max().item()), 0.0)
 
+    def test_constant_folding_fast_cat_and_fast_cuda_step_replay(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Constant folding folds fast_cat_n / fast_cat2 / fast_silu subgraphs
+            #    (e.g. quaternion->rotmat in 2DGS/3DGS/4DGS) and invalidates on param mutation.
+            quats = torch.nn.Parameter(torch.randn(512, 4, device="cuda"))
+            scales = torch.nn.Parameter(torch.randn(512, 2, device="cuda") * 0.1)
+            jt.sync_all(True)
+
+            def gs_step(viewmat, projmat, scale_mul=1.0):
+                q = quats / (quats.norm(dim=-1, keepdim=True) + 1e-8)
+                w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+                r0 = torch.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], dim=-1)
+                r1 = torch.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], dim=-1)
+                r2 = torch.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], dim=-1)
+                rot = torch.stack([r0, r1, r2], dim=1)
+                s = torch.cat([torch.exp(scales), torch.ones(512, 1, device="cuda")], dim=-1)
+                feat = rot * s.unsqueeze(1)
+                out = torch.matmul(feat.reshape(512, 9), viewmat) + projmat * scale_mul
+                return out
+
+            vmat = torch.randn(9, 4, device="cuda")
+            pmat = torch.randn(512, 4, device="cuda")
+            jt.sync_all(True)
+
+            compiled = torch.compile(gs_step, mode="reduce-overhead")
+            with torch.no_grad():
+                for _ in range(6):
+                    got = compiled(vmat, pmat, scale_mul=0.5)
+                ref = gs_step(vmat, pmat, scale_mul=0.5)
+                self.assertIsNone(compiled.refused)
+                self.assertGreater(compiled.stats["graph"], 0)
+                self.assertIsNotNone(compiled._fast_replay)
+                self.assertTrue(compiled._capture.folded_leaves)
+                self.assertLess((got - ref).abs().max().item(), 1e-4)
+
+                # Pending input still works cleanly through fast replay
+                got_pending = compiled(vmat + 0.1, pmat * 2.0, scale_mul=0.5)
+                ref_pending = gs_step(vmat + 0.1, pmat * 2.0, scale_mul=0.5)
+                self.assertLess((got_pending - ref_pending).abs().max().item(), 1e-4)
+
+                # Parameter mutation invalidates folded constant cleanly
+                quats.add_(0.25)
+                got_mut = compiled(vmat, pmat, scale_mul=0.5)
+                ref_mut = gs_step(vmat, pmat, scale_mul=0.5)
+                self.assertLess((got_mut - ref_mut).abs().max().item(), 1e-4)
+
+                # Scalar kwarg change invalidates cleanly
+                got_kw = compiled(vmat, pmat, scale_mul=2.0)
+                ref_kw = gs_step(vmat, pmat, scale_mul=2.0)
+                self.assertLess((got_kw - ref_kw).abs().max().item(), 1e-4)
+
+                # Shape change invalidates cleanly
+                vmat2 = torch.randn(9, 6, device="cuda")
+                pmat2 = torch.randn(512, 6, device="cuda")
+                got_sh = compiled(vmat2, pmat2, scale_mul=2.0)
+                ref_sh = gs_step(vmat2, pmat2, scale_mul=2.0)
+                self.assertLess((got_sh - ref_sh).abs().max().item(), 1e-4)
+
+            # 2. Tuple & dict outputs through fast CUDA step replay
+            def multi_out(a, b):
+                return {"sum": a + b, "diff": a - b}
+
+            comp_dict = torch.compile(multi_out, mode="reduce-overhead")
+            a = torch.randn(16, 16, device="cuda")
+            b = torch.randn(16, 16, device="cuda")
+            jt.sync_all(True)
+            with torch.no_grad():
+                for _ in range(6):
+                    res = comp_dict(a, b)
+                self.assertIsNotNone(comp_dict._fast_replay)
+                self.assertEqual(comp_dict._fast_replay_output_kind, 3)
+                self.assertLess((res["sum"] - (a + b)).abs().max().item(), 1e-5)
+                self.assertLess((res["diff"] - (a - b)).abs().max().item(), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

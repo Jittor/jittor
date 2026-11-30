@@ -1208,6 +1208,7 @@ int preserve_step_readers(const vector<VarHolder*>& storages);
 
 // Complete new readouts against this call's already-executed kept values.
 // Does not finish or alter the original graph needed by later replays.
+void materialize_step_values(const vector<Var*>& roots, bool device_sync=false);
 // @pyjt(_materialize_step_readouts)
 void materialize_step_readouts(const vector<VarHolder*>& roots, bool device_sync=false);
 
