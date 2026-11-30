@@ -6,6 +6,8 @@ bridge. Mutable dispatch state belongs to the active installation context.
 
 from __future__ import absolute_import
 
+from contextvars import ContextVar
+import inspect
 import enum
 import re
 from typing import Any, Optional, Tuple, cast
@@ -13,6 +15,10 @@ import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..transaction import InstallTransaction, current_transaction, _MISSING
 from .library_metadata import _infer_schema, _install_dispatch_key_surface
+
+_EMPTY = inspect.Parameter.empty
+# Active only while a bounded schema check observes actual kernel dispatch.
+_schema_audit_observer = ContextVar("jittor_schema_audit_observer", default=None)
 
 
 def _set_item(mapping, key, value):
@@ -271,6 +277,9 @@ class _RegisteredOp:
         return self._call_impl(*args, **kwargs)
 
     def _call_impl(self, *args, **kwargs):
+        observer = _schema_audit_observer.get()
+        if observer is not None:
+            observer(self)
         function = self.select_impl(args, kwargs)
         if self._backward is None:
             return function(*args, **kwargs)
@@ -561,6 +570,29 @@ def custom_op(name=None, fn=None, *args, **kwargs):
         namespace, op_name = name.split("::")
         override = _integration_custom_op_overrides().get(name)
         op = _library_state()["dispatcher"].get_or_create(namespace, op_name)
+        schema = kwargs.get("schema")
+        if schema is not None:
+            if not isinstance(schema, str) or not schema.startswith("("):
+                raise ValueError("custom_op schema must start with its argument list")
+            schema = op_name + schema
+            from .opcheck import _parse_schema
+            _, arguments, _ = _parse_schema(schema)
+            declared = {argument for argument, spec in arguments.items() if spec[2]}
+            if declared != set(kwargs.get("mutates_args", ())):
+                raise ValueError("custom_op schema and mutates_args must describe the same mutations")
+        elif "mutates_args" in kwargs:
+            signature = inspect.signature(implementation)
+            # Preserve legacy eager definitions without annotations. They
+            # have no asserted schema and opcheck must reject that absence;
+            # guessing Tensor arguments would fabricate mutation contracts.
+            if (signature.return_annotation is not _EMPTY and
+                    all(parameter.annotation is not _EMPTY
+                        for parameter in signature.parameters.values())):
+                schema = infer_schema(implementation, mutates_args=kwargs["mutates_args"],
+                                      op_name=op_name)
+        if schema is not None:
+            from .python_dispatch import FunctionSchema
+            _set_attr(op, "_schema", FunctionSchema(namespace + "::" + schema))
         if override is not None:
             _set_attr(op, "_overridden_by_integration", name)
         definition = CustomOpDef(op, implementation)
@@ -644,18 +676,9 @@ def get_ctx():
     return None
 
 
-_OPCHECK_EFFECT = (
-    "return None from every operator-correctness check, so a user's "
-    "custom-op test suite passes unconditionally whatever the operator does")
-_OPCHECK_HINT = "Test the operator directly against a reference implementation."
-
-
 def opcheck(*args, **kwargs):
-    from ..stub_policy import unimplemented
-    return unimplemented("torch.library.opcheck", _OPCHECK_EFFECT, _OPCHECK_HINT)
-
-
-setattr(cast(Any, opcheck), "_jittor_unimplemented", "torch.library.opcheck")
+    from .opcheck import opcheck as check
+    return check(*args, **kwargs)
 
 
 def infer_schema(prototype_function, *, mutates_args, op_name=None):
@@ -684,9 +707,7 @@ def install_torch_library(torch_module, modules):
     from ..functional_collectives import install_dispatcher as install_collective_dispatcher
     from .context import get_install_context
     from .fidelity import Fidelity, register_api_bindings
-    from ..stub_policy import record_unimplemented
     ctx = get_install_context(torch_module)
-    record_unimplemented("torch.library.opcheck", _OPCHECK_EFFECT, _OPCHECK_HINT)
     state = ctx.state.get("library_api")
     if state is None:
         dispatcher = getattr(torch_module, "ops", None)
@@ -739,10 +760,14 @@ def install_torch_library(torch_module, modules):
                           "native Function/Var gradient graph; fake kernels are metadata only. "
                           "Schema inference supports the documented Python annotation subset.")
     register_api_bindings(library_module, "torch.library",
-                          ("register_torch_dispatch", "register_vmap", "opcheck", "get_ctx"),
+                          ("register_torch_dispatch", "register_vmap", "get_ctx"),
                           Fidelity.UNIMPLEMENTED,
                           "Dispatch/vmap annotations do not install transforms; no fake context. "
-                          "opcheck is unsupported under the configured stub policy.")
+                          "No fake execution context is fabricated.")
+    register_api_bindings(library_module, "torch.library", ("opcheck",),
+                          Fidelity.APPROXIMATE,
+                          "Executes bounded real storage/schema and autograd-registration checks; "
+                          "unsupported sample layouts and FakeTensor/AOT checks fail explicitly.")
     register_api_bindings(ops_module, "torch._ops", ("OpOverload", "OpOverloadPacket"),
                           Fidelity.APPROXIMATE, "One default overload backed by the native execution graph.")
     register_api_bindings(ops_module, "torch._ops", ("HigherOrderOperator",),

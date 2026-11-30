@@ -837,6 +837,17 @@ def _install_amp_namespace(g, _modules):
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
+    # A real provider replaces any permissive import namespace. Unknown
+    # reference operations remain absent instead of manufacturing no-op APIs.
+    from ..refs import _check_close_args
+    from ..fidelity import Fidelity, register_fidelity
+    refs = _types2.ModuleType("torch._refs")
+    refs._check_close_args = _check_close_args
+    refs.__all__ = ["_check_close_args"]
+    _modules["torch._refs"] = refs
+    g._refs = refs
+    register_fidelity("torch._refs._check_close_args", _check_close_args,
+                      Fidelity.EXACT, "Validate equal dtype and nonnegative tolerances.")
     # ---- torch._utils ----
     _tutils = _types2.ModuleType("torch._utils")
     _tutils._flatten_dense_tensors = _flatten_dense_tensors
