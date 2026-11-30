@@ -600,11 +600,11 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
     int device = target.backend == BackendId::Cpu ? source.index : target.index;
     on_device_void(device, [&] {
         if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {
-            // Small same-device feeds need compute order, not a separate
-            // transfer engine. Two event joins cost more than copying these
-            // bytes and serialize every input of a replayed step. Keep large
-            // and peer transfers on the existing copy-stream path.
-            if (source.index == target.index && size <= (64u << 10)) {
+            // Same-device ordered D2D copies already need compute-stream order:
+            // routing them to the copy stream forces two event joins and a
+            // cross-stream handoff with zero overlap opportunity. Keep peer
+            // transfers on the copy stream.
+            if (source.index == target.index) {
                 copy_async(dst, target, src, source, size,
                            backend_stream(target, BackendStreamKind::Compute));
                 return;
