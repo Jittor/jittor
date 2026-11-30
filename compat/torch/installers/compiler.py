@@ -9,6 +9,7 @@ from ...permissive import install_permissive_package
 from ...transaction import active_transaction
 from ..fidelity import Fidelity, register_fidelity
 from ..library import infer_schema as _api_library_infer_schema
+from ..jit_overloads import OverloadRegistry, qualified_name
 from ..library import install_torch_library
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
@@ -93,11 +94,15 @@ def compile(model=None, *args, **kwargs):
 
 def script(obj=None, **kwargs):
     """TorchScript scripting remains an explicit eager pass-through."""
-    return obj if obj is not None else (lambda value: value)
+    if obj is None:
+        return lambda value: script(value, **kwargs)
+    _compiler_context().state["jit_overloads"].reject_compilation(obj)
+    return obj
 
 
 def trace(func=None, example_inputs=None, *args, **kwargs):
     """Expose eager tracing behavior as a stable module-level object."""
+    _compiler_context().state["jit_overloads"].reject_compilation(func)
     from ...stub_policy import degraded, unimplemented
     if kwargs.get("check_trace"):
         unimplemented(
@@ -725,10 +730,6 @@ def _prims_maybe_convert_to_dtype(value, dtype):
         return value.to(dtype)
     return value
 
-def _api_jit_overload(fn):
-    return fn
-
-
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
@@ -916,6 +917,13 @@ def install(ctx):
     _modules["torch._opaque_base"] = _opaque_base
     g._opaque_base = _opaque_base
     _jit = _types2.SimpleNamespace()
+    overloads = ctx.state.setdefault("jit_overloads", OverloadRegistry())
+    internal = ctx.registry.ensure("torch._jit_internal")
+    internal._qualified_name = qualified_name
+    internal._get_fn_overloads = overloads.get_functions
+    internal._clear_fn_overloads = overloads.clear_functions
+    internal._get_overloaded_methods = overloads.get_methods
+    g._jit_internal = internal
 
 
     _jit.script = script
@@ -939,8 +947,8 @@ def install(ctx):
     # The private spelling torchvision applies at module scope.
     _jit._script_if_tracing = _api_jit_script_if_tracing
     # Script overload decorators are registration-only in eager execution.
-    _jit._overload = _api_jit_overload
-    _jit._overload_method = _api_jit_overload
+    _jit._overload = overloads.function
+    _jit._overload_method = overloads.method
     _jit.ignore = _api_jit_ignore
     _jit.unused = _api_jit_unused
     _jit.export = _api_jit_export
