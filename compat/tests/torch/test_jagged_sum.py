@@ -40,6 +40,20 @@ class TestJaggedSum(cu.JittorTestCase):
             with self.assertRaises(IndexError):
                 nested.sum(dim=3)
 
+    def test_functional_torch_sum_and_empty_row(self, device):
+        with forbid_backend_fallbacks():
+            values = torch.nn.Parameter(torch.tensor([[1., 2.], [3., 4.]], device=device))
+            offsets = torch.tensor([0, 0, 2], dtype=torch.int64, device=device)
+            nested = torch.nested.nested_tensor_from_jagged(values, offsets)
+            result = torch.sum(nested, dim=1)
+            result.sum().backward()
+            result.sync()
+            values.grad.sync()
+            self.assertEqual(result.location(), 'cpu' if device == 'cpu' else 'device')
+            np.testing.assert_array_equal(result.detach().cpu().numpy(), [[0., 0.], [4., 6.]])
+            np.testing.assert_array_equal(values.grad.detach().cpu().numpy(), np.ones((2, 2)))
+            self.assertEqual(torch.sum(nested).item(), 10.)
+
 
 instantiate_device_type_tests(TestJaggedSum, globals())
 if __name__ == '__main__':

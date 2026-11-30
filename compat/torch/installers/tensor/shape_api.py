@@ -298,6 +298,8 @@ def _torch_sum(input, *a, **k):
     _orig_module_sum = _native['_orig_module_sum']
     if isinstance(input, (Var, jt.Var)):
         return _torch_var_sum(input, *a, **k)
+    if getattr(input, "is_nested", False) and hasattr(input, "sum"):
+        return input.sum(*a, **k)
     return _orig_module_sum(input, *a, **k)
 
 
