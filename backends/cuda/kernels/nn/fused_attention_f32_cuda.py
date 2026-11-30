@@ -320,9 +320,12 @@ __device__ __forceinline__ int tile_visibility(const mea::Mask& mask, long long 
 
 template <int RPT>
 __device__ __forceinline__ void load_rows(const float* p, float (&out)[RPT]) {
-    if (RPT == 4) {
+    if constexpr (RPT == 4) {
         const float4 v = *reinterpret_cast<const float4*>(p);
         out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+    } else if constexpr (RPT == 2) {
+        const float2 v = *reinterpret_cast<const float2*>(p);
+        out[0] = v.x; out[1] = v.y;
     } else {
         #pragma unroll
         for (int r = 0; r < RPT; r++) out[r] = p[r];
@@ -330,13 +333,13 @@ __device__ __forceinline__ void load_rows(const float* p, float (&out)[RPT]) {
 }
 
 template <int D, int RPT, bool CAUSAL, int MASK, bool DROPOUT, int KEY_WIDTH = 0>
-__global__ void __launch_bounds__(THREADS) forward(
+__global__ void __launch_bounds__(THREADS, (RPT * ((D + 15) / 16) <= 16) ? 2 : 1) forward(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, float* __restrict__ o, float* __restrict__ normalizer,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
         mea::Rows vl, mea::Dropout dropout, mea::Rows ol) {
     constexpr int BQ = 16 * RPT, BK = 64;
-    constexpr int QP = BQ + 4, KP = BK + 4, DPT = (D + 15) / 16;
+    constexpr int QP = BQ, KP = BK + 4, DPT = (D + 15) / 16;
     constexpr int KV = D * KP > BK * D ? D * KP : BK * D;
     extern __shared__ float smem[];
     float* sq = smem;               // Q^T, [D][QP]
@@ -347,9 +350,38 @@ __global__ void __launch_bounds__(THREADS) forward(
     const mea::RowPtr<float> obase(o, ol, bh);
     const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
     const long long mask_base = MASK ? mask.base(bh) : 0;
-    for (int i = threadIdx.x; i < BQ * D; i += THREADS) {
-        const int r = i / D, c = i - r * D;
-        sq[c * QP + r] = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+    const bool q_al = ((D & 3) == 0) && ((reinterpret_cast<size_t>(qb.p) & 15u) == 0) && ((qb.stride & 3) == 0);
+    const bool k_al = ((D & 3) == 0) && ((reinterpret_cast<size_t>(kb.p) & 15u) == 0) && ((kb.stride & 3) == 0);
+    const bool v_al = ((D & 3) == 0) && ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
+    if constexpr ((D & 3) == 0) {
+        if (q_al) {
+            constexpr int D4 = D / 4;
+            for (int i = threadIdx.x; i < BQ * D4; i += THREADS) {
+                const int r = i / D4, c4 = (i - r * D4) * 4;
+                if (q0 + r < lq) {
+                    const float4 q4 = *reinterpret_cast<const float4*>(qb[q0 + r] + c4);
+                    sq[(c4 + 0) * QP + r] = q4.x * scale;
+                    sq[(c4 + 1) * QP + r] = q4.y * scale;
+                    sq[(c4 + 2) * QP + r] = q4.z * scale;
+                    sq[(c4 + 3) * QP + r] = q4.w * scale;
+                } else {
+                    sq[(c4 + 0) * QP + r] = 0.f;
+                    sq[(c4 + 1) * QP + r] = 0.f;
+                    sq[(c4 + 2) * QP + r] = 0.f;
+                    sq[(c4 + 3) * QP + r] = 0.f;
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < BQ * D; i += THREADS) {
+                const int r = i / D, c = i - r * D;
+                sq[c * QP + r] = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < BQ * D; i += THREADS) {
+            const int r = i / D, c = i - r * D;
+            sq[c * QP + r] = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+        }
     }
 
     float m[RPT], l[RPT], acc[RPT][DPT];
@@ -402,9 +434,35 @@ __global__ void __launch_bounds__(THREADS) forward(
                 if (shown >= 0) continue;
             }
             __syncthreads();
-            for (int i = threadIdx.x; i < BK * D; i += THREADS) {
-                const int r = i / D, c = i - r * D;
-                skv[c * KP + r] = k0 + r < lk ? kb[k0 + r][c] : 0.f;
+            if constexpr ((D & 3) == 0) {
+                if (k_al) {
+                    constexpr int D4 = D / 4;
+                    for (int i = threadIdx.x; i < BK * D4; i += THREADS) {
+                        const int r = i / D4, c4 = (i - r * D4) * 4;
+                        if (k0 + r < lk) {
+                            const float4 k4 = *reinterpret_cast<const float4*>(kb[k0 + r] + c4);
+                            skv[(c4 + 0) * KP + r] = k4.x;
+                            skv[(c4 + 1) * KP + r] = k4.y;
+                            skv[(c4 + 2) * KP + r] = k4.z;
+                            skv[(c4 + 3) * KP + r] = k4.w;
+                        } else {
+                            skv[(c4 + 0) * KP + r] = 0.f;
+                            skv[(c4 + 1) * KP + r] = 0.f;
+                            skv[(c4 + 2) * KP + r] = 0.f;
+                            skv[(c4 + 3) * KP + r] = 0.f;
+                        }
+                    }
+                } else {
+                    for (int i = threadIdx.x; i < BK * D; i += THREADS) {
+                        const int r = i / D, c = i - r * D;
+                        skv[c * KP + r] = k0 + r < lk ? kb[k0 + r][c] : 0.f;
+                    }
+                }
+            } else {
+                for (int i = threadIdx.x; i < BK * D; i += THREADS) {
+                    const int r = i / D, c = i - r * D;
+                    skv[c * KP + r] = k0 + r < lk ? kb[k0 + r][c] : 0.f;
+                }
             }
             __syncthreads();
             float s[RPT][4];
@@ -469,9 +527,26 @@ __global__ void __launch_bounds__(THREADS) forward(
                 #pragma unroll
                 for (int r = 0; r < RPT; r++) sp[(tx * 4 + c) * QP + ty * RPT + r] = s[r][c];
             __syncthreads();
-            for (int i = threadIdx.x; i < BK * D; i += THREADS) {
-                const int r = i / D, c = i - r * D;
-                skv[r * D + c] = k0 + r < lk ? vb[k0 + r][c] : 0.f;
+            if constexpr ((D & 3) == 0) {
+                if (v_al) {
+                    constexpr int D4 = D / 4;
+                    for (int i = threadIdx.x; i < BK * D4; i += THREADS) {
+                        const int r = i / D4, c4 = (i - r * D4) * 4;
+                        *reinterpret_cast<float4*>(skv + r * D + c4) =
+                            (k0 + r < lk) ? *reinterpret_cast<const float4*>(vb[k0 + r] + c4)
+                                          : make_float4(0.f, 0.f, 0.f, 0.f);
+                    }
+                } else {
+                    for (int i = threadIdx.x; i < BK * D; i += THREADS) {
+                        const int r = i / D, c = i - r * D;
+                        skv[r * D + c] = k0 + r < lk ? vb[k0 + r][c] : 0.f;
+                    }
+                }
+            } else {
+                for (int i = threadIdx.x; i < BK * D; i += THREADS) {
+                    const int r = i / D, c = i - r * D;
+                    skv[r * D + c] = k0 + r < lk ? vb[k0 + r][c] : 0.f;
+                }
             }
             __syncthreads();
             #pragma unroll 2
@@ -1203,7 +1278,11 @@ def _mask_args(layout, heads, index):
 
 def _smem_register_forward(d, rpt):
     bq, bk = 16 * rpt, 64
-    return (d * (bq + 4) + max(d * (bk + 4), bk * d) + bk * (bq + 4)) * 4
+    return (d * bq + max(d * (bk + 4), bk * d) + bk * bq) * 4
+
+
+def _choose_rpt(lq, b, h, d):
+    return 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
 
 
 def _smem_register_backward(d):
@@ -1377,7 +1456,7 @@ def _forward_view(query, key, value, scale, causal, mask):
             f"{output_rows});\n"
         )
     else:
-        rpt = 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
+        rpt = _choose_rpt(lq, b, h, d)
         header = _KERNELS
         src = _launch(
             f"mea_fwd::forward<{d}, {rpt}, {call.forward_template()}>",
@@ -1442,7 +1521,7 @@ def _native_forward(query, key, value, call):
     b, h, lq, d = (int(size) for size in query.shape)
     if call.seq[0]:
         h, lq = lq, h
-    rpt = 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
+    rpt = _choose_rpt(lq, b, h, d)
     sources = _native_vjp_programs(
         d, rpt, call.causal, call.mask[0], tuple(call.mask[2]), tuple(call.seq),
         float(call.scale), call.keep, call.seed is not None)
@@ -1484,7 +1563,7 @@ def _forward(query, key, value, call, native_vjp=False, need_normalizer=True):
         return out, None
     # Four query rows a thread; one where that leaves the grid smaller than
     # the device, which is what BERT at batch 1 (24 tiles of 64) did.
-    rpt = 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
+    rpt = _choose_rpt(lq, b, h, d)
     key_ = (d, rpt, call.causal, call.mask[0], call.mask[2], call.seq, call.group,
             float(call.scale), call.seed is not None, call.keep)
     src = _FORWARD_SOURCES.get(key_)

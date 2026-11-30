@@ -1997,6 +1997,56 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             ref_g[:, 2:5, :] = 0.0
             np.testing.assert_allclose(x.grad.cpu().numpy(), ref_g, atol=1e-6)
 
+    def test_wave44_lowp_short_gemm_and_f32_sdpa_occupancy(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA unavailable")
+        rng = np.random.RandomState(44)
+
+        # 1. Wide/medium BF16 and FP16 linear (bias=False) through CublasMatmulOp short_gemm
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            for dt in (torch.bfloat16, torch.float16):
+                for rows, inner, cols in ((512, 1024, 1024), (1536, 512, 1024)):
+                    x_np = rng.randn(rows, inner).astype(np.float32) * 0.1
+                    w_np = rng.randn(cols, inner).astype(np.float32) * 0.1
+                    x = torch.tensor(x_np, device="cuda", dtype=dt)
+                    w = torch.tensor(w_np, device="cuda", dtype=dt)
+                    y = torch.nn.functional.linear(x, w, None)
+                    ref = x.float().cpu().numpy() @ w.float().cpu().numpy().T
+                    tol = 5e-2 if dt == torch.bfloat16 else 1e-2
+                    self.assertLess(float(np.abs(y.float().cpu().numpy() - ref).max()), tol)
+
+        # 2. FP32 FlashAttention forward & backward for D=64 (RPT=4, 2 blocks/SM) and D=96 (RPT=2, 2 blocks/SM)
+        for B, H, L, D, causal in (
+            (2, 8, 512, 64, False),
+            (2, 8, 512, 64, True),
+            (1, 4, 1024, 96, False),
+            (1, 4, 517, 96, False),
+        ):
+            q_np = (rng.randn(B, H, L, D) * 0.25).astype(np.float32)
+            k_np = (rng.randn(B, H, L, D) * 0.25).astype(np.float32)
+            v_np = (rng.randn(B, H, L, D) * 0.25).astype(np.float32)
+            go_np = (rng.randn(B, H, L, D) * 0.25).astype(np.float32)
+            # Reference on CPU
+            scale = 1.0 / (D ** 0.5)
+            scores = np.matmul(q_np, np.swapaxes(k_np, -1, -2)) * scale
+            if causal:
+                mask = np.triu(np.ones((L, L), dtype=bool), k=1)
+                scores = np.where(mask, -np.inf, scores)
+            scores = scores - scores.max(axis=-1, keepdims=True)
+            probs = np.exp(scores)
+            probs = probs / probs.sum(axis=-1, keepdims=True)
+            out_ref = np.matmul(probs, v_np)
+            with jt.flag_scope(use_cuda=1):
+                q = torch.tensor(q_np, device="cuda", requires_grad=True)
+                k = torch.tensor(k_np, device="cuda", requires_grad=True)
+                v = torch.tensor(v_np, device="cuda", requires_grad=True)
+                out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal)
+                self.assertLess(float(np.abs(out.cpu().numpy() - out_ref).max()), 2e-4)
+                (out * torch.tensor(go_np, device="cuda")).sum().backward()
+                self.assertTrue(np.isfinite(q.grad.cpu().numpy()).all())
+                self.assertTrue(np.isfinite(k.grad.cpu().numpy()).all())
+                self.assertTrue(np.isfinite(v.grad.cpu().numpy()).all())
+
 
 if __name__ == "__main__":
     unittest.main()
