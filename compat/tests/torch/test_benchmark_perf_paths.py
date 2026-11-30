@@ -1535,6 +1535,43 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
             self.assertLess(float(np.abs(o.float().cpu().numpy() - ref).max()), 2e-2)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave36_half_adamw_vec2_and_small_mlp_16k(self):
+        rng = np.random.RandomState(36)
+        # 1. Small-MLP SMEM FP32 kernel on 16384x96->64 (4DGS deformation MLP scale)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            x_np = rng.randn(16384, 96).astype(np.float32)
+            w_np = (rng.randn(64, 96) * 0.1).astype(np.float32)
+            b_np = (rng.randn(64) * 0.1).astype(np.float32)
+            ref = np.maximum(x_np @ w_np.T + b_np, 0.0)
+            y = torch.nn.functional.relu(
+                torch.nn.functional.linear(
+                    torch.tensor(x_np, device="cuda"),
+                    torch.tensor(w_np, device="cuda"),
+                    torch.tensor(b_np, device="cuda"),
+                )
+            )
+            self.assertLess(float(np.abs(y.cpu().numpy() - ref).max()), 1e-4)
+
+        # 2. Vectorized uint2 FP16/BF16 fused_adamw matches exact scalar update (aligned & unaligned sizes)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            for dtype, tol in ((torch.bfloat16, 2e-2), (torch.float16, 5e-3)):
+                for shape in ((1024,), (1027,)):
+                    p0 = rng.randn(*shape).astype(np.float32)
+                    g0 = rng.randn(*shape).astype(np.float32) * 0.1
+                    p = torch.nn.Parameter(torch.tensor(p0, device="cuda").to(dtype))
+                    opt = torch.optim.AdamW([p], lr=1e-2, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05)
+                    p.grad = torch.tensor(g0, device="cuda").to(dtype)
+                    opt.step()
+                    # Reference 1-step AdamW in FP32
+                    pf = p0.copy()
+                    gf = g0.copy()
+                    pf = pf * (1.0 - 1e-2 * 0.05)
+                    m = 0.1 * gf
+                    v = 0.001 * gf * gf
+                    pf = pf - m * (1e-2 / 0.1) / (np.sqrt(v) / np.sqrt(0.001) + 1e-8)
+                    self.assertLess(float(np.abs(p.detach().float().cpu().numpy() - pf).max()), tol)
+
 
 if __name__ == "__main__":
     unittest.main()

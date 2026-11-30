@@ -212,6 +212,31 @@ __global__ void fused_adamw_kernel(AdamwLaunch launch, const StepT* step, double
             reinterpret_cast<float4*>(v)[i] = vv;
             continue;
         }
+        if (sizeof(T) == 2 && launch.vector[t]) {
+            // Vectorize 16-bit (fp16/bf16) parameters as 4-element uint2 (64-bit) loads/stores.
+            const int64 i = base / 4 + threadIdx.x;
+            if (i * 4 >= launch.numel[t]) continue;
+            uint2 gr = reinterpret_cast<const uint2*>(g)[i];
+            uint2 pr = reinterpret_cast<const uint2*>(p)[i];
+            uint2 mr = reinterpret_cast<const uint2*>(m)[i];
+            uint2 vr = reinterpret_cast<const uint2*>(v)[i];
+            const T* ge = reinterpret_cast<const T*>(&gr);
+            T* pe = reinterpret_cast<T*>(&pr);
+            T* me = reinterpret_cast<T*>(&mr);
+            T* ve = reinterpret_cast<T*>(&vr);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float pf = float(pe[k]), mf = float(me[k]), vf = float(ve[k]);
+                adamw_element(scalars, float(ge[k]), pf, mf, vf);
+                me[k] = T(mf);
+                ve[k] = T(vf);
+                pe[k] = T(pf);
+            }
+            reinterpret_cast<uint2*>(p)[i] = pr;
+            reinterpret_cast<uint2*>(m)[i] = mr;
+            reinterpret_cast<uint2*>(v)[i] = vr;
+            continue;
+        }
         for (int k = 0; k < kPerThread; k++) {
             const int64 i = base + (int64)k * kThreads + threadIdx.x;
             if (i >= launch.numel[t]) break;
@@ -265,15 +290,16 @@ void FusedAdamwOp::jit_run() {
         launch.v[c] = new_variances[i]->ptr<T>();
         launch.g[c] = gradients[i]->ptr<T>();
         launch.numel[c] = numel;
-        launch.vector[c] = sizeof(T) == 4 && numel % 4 == 0
+        const size_t align_mask = (sizeof(T) == 4) ? 15u : 7u;
+        launch.vector[c] = (sizeof(T) == 4 || sizeof(T) == 2) && numel % 4 == 0
             && (((size_t)launch.p[c] | (size_t)launch.m[c] | (size_t)launch.v[c]
-                 | (size_t)launch.g[c]) & 15) == 0;
+                 | (size_t)launch.g[c]) & align_mask) == 0;
         auto disjoint = [numel](T* a, T* b) {
             auto lhs = reinterpret_cast<uintptr_t>(a), rhs = reinterpret_cast<uintptr_t>(b);
             const auto distance = lhs > rhs ? lhs - rhs : rhs - lhs;
             return distance / sizeof(T) >= static_cast<uint64_t>(numel);
         };
-        launch.skip_zero_moments[c] = launch.vector[c] && numel >= (1 << 20)
+        launch.skip_zero_moments[c] = (sizeof(T) == 4) && launch.vector[c] && numel >= (1 << 20)
             && disjoint(launch.p[c], launch.m[c]) && disjoint(launch.p[c], launch.v[c]);
         launch.first_block[c] = blocks;
         blocks += (int)need;

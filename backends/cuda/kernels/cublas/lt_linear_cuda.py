@@ -910,7 +910,7 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
     if (dtype == "float32" and act in ("", "relu")
             and 16 <= cin <= 128 and 16 <= cout <= 128
             and (cin % 4) == 0 and (cout % 4) == 0 and cin * cout <= 8192
-            and rows >= 512 and rows * cin * cout <= (1 << 26)):
+            and rows >= 512 and rows * cin * cout <= (1 << 28)):
         relu_flag = "true" if act == "relu" else "false"
         threads = 8 * (cout // 4)
         return f"""
@@ -951,7 +951,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
                and min(cin, cout) >= 16 and rows * cin * cout >= (1 << 22)
                and wt_bytes <= (32 << 20))
     use_broadcast = bool(tune_large or tuned_half or fp32_tune)
-    deep_dot = tune_large and cin >= 2 * max(rows, cout)
+    deep_dot = (tune_large or tuned_half) and cin >= 2 * max(rows, cout)
     # Four FP32 slices of this output fit in the larger probe workspace.
     # On a deep reduction, space for the partials can pay for the wider
     # parallelism while preserving the bias-before-rounding boundary.
@@ -1843,18 +1843,17 @@ def lt_linear_capture_cuda(x, weight):
     from jittor.nn.functional.activation import offer_activation
 
     shape = list(x.shape[:-1]) + [cout]
-    bf16_inf = (dtype == "bfloat16")
     source = _gemm_source("fwd", rows, cin, cout, dtype, capture_tuning=True,
-                          bf16_inference=bf16_inf)
+                          bf16_inference=True)
     result = _remember_pure_code(
         jt.code(shape, x.dtype, [x, weight], cuda_header=_BIASLESS_HEADER, cuda_src=source))
 
     def _build_act(act, _x=x, _w=weight, _shape=shape, _rows=rows,
-                   _cin=cin, _cout=cout, _dtype=dtype, _bf16=bf16_inf):
+                   _cin=cin, _cout=cout, _dtype=dtype):
         if act not in ("gelu_tanh", "relu"):
             return None
         act_src = _gemm_source("fwd", _rows, _cin, _cout, _dtype, capture_tuning=True,
-                               bf16_inference=_bf16, act=act)
+                               bf16_inference=True, act=act)
         return _remember_pure_code(
             jt.code(_shape, _x.dtype, [_x, _w], cuda_header=_BIASLESS_HEADER, cuda_src=act_src))
 
