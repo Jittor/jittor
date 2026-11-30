@@ -273,8 +273,6 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     _NativeVar = _owner.jt.Var
     _install_expand_shape_adapter(Var)
     _install_expand_as_grad_adapter(Var)
-    from .shape_api import _shape_unbind
-    Var.unbind = _shape_unbind
     Var.__iter__ = _api_iter
     _native_operators = {name: getattr(Var, name, None)
                          for name in (*_BINARY_APIS, '__ne__')}

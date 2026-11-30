@@ -50,6 +50,21 @@ class TestUnbindSplitBackward(cu.JittorTestCase):
             with self.assertRaises(IndexError):
                 scalar.unbind(0)
 
+    def test_functional_unbind_and_1d_tensor_gradient(self, device):
+        with forbid_backend_fallbacks():
+            x = torch.nn.Parameter(torch.tensor([1., 2., 3.], device=device))
+            with patch.object(torch, 'split', wraps=torch.split) as split:
+                items = torch.unbind(x, 0)
+            self.assertEqual(split.call_count, 1)
+            self.assertEqual(len(items), 3)
+            for item, expected in zip(items, (1., 2., 3.)):
+                self.assertEqual(tuple(item.shape), ())
+                self.assertEqual(item.item(), expected)
+            (items[0] + 2. * items[1] + 3. * items[2]).backward()
+            x.grad.sync()
+            self.assertEqual(x.grad.location(), 'cpu' if device == 'cpu' else 'device')
+            np.testing.assert_array_equal(x.grad.detach().cpu().numpy(), [1., 2., 3.])
+
 
 instantiate_device_type_tests(TestUnbindSplitBackward, globals())
 if __name__ == '__main__':
