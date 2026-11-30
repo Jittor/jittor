@@ -288,11 +288,12 @@ class DomainRouting(unittest.TestCase):
             shape = [2, 2]
             dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
 
-        jt = SimpleNamespace(Var=Var, misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
+        jt = SimpleNamespace(Var=Var, core=SimpleNamespace(),
+                             misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
         owners = {
             "numerical": {"all", "any"},
             "shape_ops": {"flip", "split", "roll", "triu"},
-            "scan": {"cumsum", "cub_cumsum"},
+            "scan": {"cumsum", "cub_cumsum", "_cumsum_dim", "_ensure_scan_bindings"},
             "advanced_indexing": {"nonzero", "gather", "_scatter_into",
                                   "_indexing_dim", "_indexing_index"},
         }
