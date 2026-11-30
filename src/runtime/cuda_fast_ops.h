@@ -216,6 +216,45 @@ EXTERN_LIB void cuda_fast_gather_rows(
     int64_t num_in_rows, int64_t num_idx, int64_t row_bytes,
     int idx_is_i64, IndexFault* fault);
 
+EXTERN_LIB void cuda_fast_layer_norm(
+    const void* x, const void* weight, const void* bias, void* y,
+    int64_t rows, int64_t hidden, float eps, int dtype_id);
+
+EXTERN_LIB void cuda_fast_rms_norm(
+    const void* x, const void* weight, void* y,
+    int64_t rows, int64_t hidden, float eps, int dtype_id,
+    int round_before_weight = 1);
+
+EXTERN_LIB void cuda_fast_silu(
+    const void* x, void* y, int64_t n, int dtype_id);
+
+EXTERN_LIB void cuda_fast_cumminmax_f32(
+    const float* x, float* vals, int64_t* idxs,
+    int64_t outer, int64_t dim_size, int64_t inner, int is_min);
+
+EXTERN_LIB void cuda_fast_histc_f32(
+    const float* x, float* out,
+    int64_t n, int64_t bins, float min_val, float max_val);
+
+EXTERN_LIB void cuda_fast_cross_f32(
+    const float* a, const float* b, float* out,
+    int64_t outer, int64_t inner);
+
+EXTERN_LIB void cuda_fast_dot_f32(
+    const float* a, const float* b, float* out, float* part_buf,
+    int64_t n, int n_blocks);
+
+EXTERN_LIB void cuda_fast_dot_16f(
+    const void* a, const void* b, void* out, float* part_buf,
+    int64_t n, int n_blocks, int is_bf16);
+
+EXTERN_LIB void cuda_fast_where(
+    const uint8_t* cond, const void* a, const void* b, void* out,
+    int64_t n, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_arange_i64(
+    int64_t* out, int64_t start, int64_t step, int64_t n);
+
 #endif
 
 } // namespace jittor

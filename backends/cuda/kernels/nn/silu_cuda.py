@@ -7,15 +7,8 @@ from jittor._runtime.dispatch import optional_kernel
 
 
 def _supports_silu_no_grad(x, inplace=False):
-    if _output_requires_grad(x) or not x._storage_is_contiguous():
-        return False
-    size = int(x.numel())
-    if dtype_name(x.dtype) == "float32":
-        return size > 0
-    # The elementwise implementation can vectorize low-precision I/O and
-    # fuse with adjacent ops. Use a separate launch for a materialized input
-    # with at least one full block of eight-element vectors.
-    return x.is_finished and size >= 256 * 8
+    return (not jt.flags.amp_reg and not _output_requires_grad(x)
+            and int(x.numel()) > 0 and x._storage_is_contiguous())
 
 
 _SILU_CUDA_SRC = r'''
@@ -70,4 +63,7 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)out0_p) & 15) == 0)) {
 @optional_kernel("nn.silu", "cuda", dtypes={"float32", "float16", "bfloat16"},
                  supports=_supports_silu_no_grad)
 def _silu_no_grad_cuda(x, inplace=False):
+    fast_silu = getattr(jt.core.ops, "fast_silu", None)
+    if fast_silu is not None and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False):
+        return fast_silu(x)
     return jt.code(x.shape, x.dtype, [x], cuda_src=_SILU_CUDA_SRC).stop_grad()

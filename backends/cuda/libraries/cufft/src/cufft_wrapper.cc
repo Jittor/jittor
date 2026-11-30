@@ -12,6 +12,8 @@
 #include "cufft_wrapper.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/async_exec.h"
+#include "runtime/backend_streams.h"
 #include "runtime/graph_capture.h"
 #include "runtime/tensor_placement.h"
 #include "core/var_holder.h"
@@ -162,16 +164,27 @@ inline PyObject* cufft_none() {
 }
 
 inline bool cufft_can_eager(PyObject* obj, Var*& out_var, int& dev_id) {
-    if (graph_capture_active() || accelerator_backend_id() != BackendId::Cuda) return false;
+    if (graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Cuda)
+        return false;
     if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
     PyTypeObject* t = Py_TYPE(obj);
     if (t != &PyjtVarHolder.ht_type
             && (!t->tp_dict || PyDict_GetItemString(t->tp_dict, "_frontend_backend") == nullptr))
         return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
-    if (vh->view) return false;
     Var* v = vh->var;
-    if (!no_grad && !v->is_stop_grad()) return false;
+    if (vh->view) {
+        if (v->storage_offset_bytes != 0) return false;
+        v->refresh_alias_requires_grad();
+        if (!no_grad && v->autograd_alias && !v->autograd_alias->created_without_grad
+                && v->autograd_alias->source
+                && v->autograd_alias->creation_version != *v->autograd_alias->version)
+            return false;
+    }
+    if (!no_grad && !v->is_stop_grad()
+            && !v->flag(VarFlags::_requires_grad_disabled)) return false;
     if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda()) return false;
     if (!v->is_contiguous() || v->device_id < 0 || v->num <= 0 || v->shape.size() == 0) return false;
     out_var = v;
@@ -193,9 +206,25 @@ inline VarPtr cufft_alloc_var(const NanoVector& shape, NanoString dtype, int dev
     vp->placement = TensorPlacement(dev);
     vp->device_id = dev_id;
     vp->set_flag(VarFlags::_stop_fuse, 1);
-    vp->flags.set(NodeFlags::_stop_grad, 1);
+    vp->set_stop_grad();
+    vp->finish_pending_liveness();
     return vp;
 }
+
+struct CufftEagerStreamScope {
+    int dev_id;
+    explicit CufftEagerStreamScope(int d) : dev_id(d) {
+        if (d != current_device()) set_current_device(d);
+        backend_compute_stream_acquire();
+    }
+    ~CufftEagerStreamScope() {
+        if (dev_id >= 0 && dev_id < 64) {
+            try {
+                backend_compute_stream_release(1ull << dev_id);
+            } catch (...) {}
+        }
+    }
+};
 
 inline PyObject* cufft_wrap(PyObject* like, VarPtr&& vp) {
     unique_ptr<VarHolder> owned(new VarHolder(std::move(vp)));
@@ -216,7 +245,7 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
     if (L <= 0) return cufft_none();
     int64 keep = L / 2 + 1;
     int64 batch = xv->num / L;
-    if (dev_id != current_device()) set_current_device(dev_id);
+    CufftEagerStreamScope stream_scope(dev_id);
 
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
@@ -257,7 +286,7 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     int64 keep = length / 2 + 1;
     if (length <= 0 || xv->shape[nd - 1] != keep) return cufft_none();
     int64 batch = xv->num / keep;
-    if (dev_id != current_device()) set_current_device(dev_id);
+    CufftEagerStreamScope stream_scope(dev_id);
 
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
@@ -303,7 +332,7 @@ PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale) {
     int64 L = xv->shape[nd - 1];
     if (L <= 0) return cufft_none();
     int64 batch = xv->num / L;
-    if (dev_id != current_device()) set_current_device(dev_id);
+    CufftEagerStreamScope stream_scope(dev_id);
 
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
@@ -343,7 +372,7 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     if (L <= 0) return cufft_none();
     int64 keep = L / 2 + 1;
     int64 batch = xv->num / L;
-    if (dev_id != current_device()) set_current_device(dev_id);
+    CufftEagerStreamScope stream_scope(dev_id);
 
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));

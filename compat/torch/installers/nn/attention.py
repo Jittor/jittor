@@ -377,6 +377,17 @@ _dispatch_state = [_dispatch_module]
 
 _autocast_dtype_fn = None
 _cuda_backends_cache = (None, None)
+_FAST_SDPA_DECODE = getattr(jt.core, "_fast_sdpa_decode", None)
+_DEFAULT_SDPA_DECODE_IMPL = None
+
+
+def _get_default_sdpa_decode_impl():
+    global _DEFAULT_SDPA_DECODE_IMPL
+    impl = _DEFAULT_SDPA_DECODE_IMPL
+    if impl is None:
+        from jittor.backends.cuda.kernels.nn.sdpa_decode_cuda import _sdpa_decode_cuda as impl
+        _DEFAULT_SDPA_DECODE_IMPL = impl
+    return impl
 
 
 def _get_cuda_backends():
@@ -452,6 +463,14 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         cuda = _get_cuda_backends()
         if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
                 and cuda.math_sdp_enabled() and cuda.cudnn_sdp_enabled()):
+            if _FAST_SDPA_DECODE is not None and not dropout_p:
+                decoded = _FAST_SDPA_DECODE(
+                    query, key, value, attn_mask,
+                    0.0, bool(is_causal), scale, bool(enable_gqa),
+                    _get_default_sdpa_decode_impl(),
+                )
+                if decoded is not None:
+                    return decoded
             decoded = _dispatch_module.try_dispatch(
                 "nn.sdpa_decode",
                 query, key, value,

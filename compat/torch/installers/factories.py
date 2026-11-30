@@ -141,7 +141,48 @@ def _is_floating_bound(value):
     return isinstance(value, (float, np.floating))
 
 
+_CUDA_EAGER_ARANGE_I64 = getattr(jt.core, "_cuda_eager_arange_i64", None)
+
+
 def arange(*args, **kwargs):
+    # Fast-path materialized CUDA int64 arange with integer bounds (e.g.
+    # transformers' `prepare_inputs_for_generation` creating `cache_position`
+    # and `position_ids` every decode step): skips `tensor_frontend`,
+    # `_invoke_factory`, lazy `index`+`add`, and pending syncs in StepCapture.
+    if (_CUDA_EAGER_ARANGE_I64 is not None and args and len(args) <= 3
+            and not (kwargs.keys() - {"device", "dtype"})
+            and all(type(v) is int for v in args)):
+        req_dtype = kwargs.get("dtype")
+        if req_dtype is None or req_dtype == "int64" or getattr(req_dtype, "name", None) == "int64":
+            dev = kwargs.get("device")
+            if dev is not None and _device_is_cuda(dev):
+                if len(args) == 1:
+                    start, end, step = 0, args[0], 1
+                elif len(args) == 2:
+                    start, end, step = args[0], args[1], 1
+                else:
+                    start, end, step = args[0], args[1], args[2]
+                if step != 0:
+                    if (step > 0 and end <= start) or (step < 0 and end >= start):
+                        length = 0
+                    elif step > 0:
+                        length = (end - start + step - 1) // step
+                    else:
+                        length = (start - end - step - 1) // (-step)
+                    if type(dev) is str:
+                        dev_id = int(dev.split(":", 1)[1]) if ":" in dev else -1
+                    elif type(dev) is int:
+                        dev_id = dev
+                    else:
+                        idx = getattr(dev, "index", None)
+                        dev_id = int(idx) if isinstance(idx, int) else -1
+                    res = _CUDA_EAGER_ARANGE_I64(
+                        start, length, step,
+                        get_install_context(jt).target_namespace.Var,
+                        dev_id,
+                    )
+                    if res is not None:
+                        return res
     # Torch infers int64 for all-integer bounds and the current default
     # floating dtype for any floating bound. Explicit dtype=None has the same
     # inference semantics as omitting dtype, unlike the size factories.

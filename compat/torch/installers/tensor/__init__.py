@@ -978,12 +978,22 @@ def _cat_result(value, out):
     return out
 
 
+_CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
+
+
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
     from .interleaved_rope import tag_stack
 
     values = list(tensors)
     n = len(values)
+    if 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
+        eager = _CUDA_EAGER_STACK(values, dim)
+        if eager is not None:
+            if out is not None:
+                out.assign(eager)
+                return out
+            return tag_stack(values, dim, eager)
     if (2 <= n <= 32 and jt.flags.use_cuda and jt.has_cuda
             and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
         first = values[0]
@@ -1148,16 +1158,8 @@ def _is_constant_shape_graph(var):
         if prod not in ("unary", "binary", "reduce", "broadcast_to",
                         "getitem", "reshape", "contiguous"):
             return False
-        idx = 0
-        while True:
-            try:
-                inp = cur._input(idx)
-            except (IndexError, RuntimeError):
-                break
-            if inp is None:
-                break
+        for inp in cur._inputs():
             stack.append(inp)
-            idx += 1
     return True
 
 

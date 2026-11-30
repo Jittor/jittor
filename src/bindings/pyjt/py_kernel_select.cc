@@ -38,6 +38,7 @@ std::unordered_map<string, bool> native_membership;
 std::unordered_map<string, vector<Candidate>> resolved;   // "op\0backend"
 std::unordered_map<string, PyObject*> dtype_names;        // raw -> canonical str
 std::unordered_map<PyObject*, NativeRule> native_rules;   // supports -> rule
+uint64_t registry_epoch = 1;
 
 PyObject* attr_or_null(PyObject* obj, const char* name) {
     PyObject* value = PyObject_GetAttrString(obj, name);
@@ -229,24 +230,31 @@ Verdict evaluate(const NativeRule& rule, PyObject* args, PyObject* kwargs) {
         return no_grad ? declines : unknown;
     if (rule.kind == NativeRule::ln_inference) {
         // `_supports_layer_norm_inference(x, normalized_shape, weight, bias, eps)`
-        // for a Var weight and bias; scalar ones read the environment, so
-        // Python answers those.
+        // for a Var weight (with Var bias, None, or scalar 0); scalar-only
+        // affine reads the environment, so Python answers that.
         if (n != 5 || !is_var(PyTuple_GET_ITEM(args, 0))) return unknown;
         PyObject* shape = PyTuple_GET_ITEM(args, 1);
         PyObject* weight = PyTuple_GET_ITEM(args, 2);
         PyObject* bias = PyTuple_GET_ITEM(args, 3);
         if (!PyTuple_Check(shape)) return unknown;
         Var* x = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 0))->var;
-        bool has_weight = is_var(weight);
-        bool has_bias = is_var(bias);
-        if (!has_weight && !has_bias) return unknown;
-        if (!has_weight && has_bias) return declines;
+        bool w_is_var = is_var(weight);
+        bool b_is_var = is_var(bias);
+        bool b_is_zero = (bias == Py_None)
+            || (PyFloat_CheckExact(bias) && PyFloat_AS_DOUBLE(bias) == 0.0)
+            || (PyLong_CheckExact(bias) && PyLong_AsLongLong(bias) == 0 && !PyErr_Occurred());
+        if (PyErr_Occurred()) { PyErr_Clear(); return unknown; }
+        if (!w_is_var) return b_is_var ? declines : unknown;
+        if (!b_is_var && !b_is_zero) return declines;
         Var* w = GET_RAW_PTR(VarHolder, weight)->var;
-        Var* b = has_bias ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
+        Var* b = b_is_var ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
         // Grad mode is the Python side's to judge.
         if (!no_grad && (requires_grad(x) || requires_grad(w) || (b && requires_grad(b))))
             return unknown;
         if (x->dtype() != ns_float16 && x->dtype() != ns_bfloat16 && x->dtype() != ns_float32)
+            return declines;
+        if (x->dtype() == ns_bfloat16
+                && (w->dtype() != ns_bfloat16 || (b && b->dtype() != ns_bfloat16)))
             return declines;
         if (PyTuple_GET_SIZE(shape) != 1) return declines;
         PyObject* size = PyTuple_GET_ITEM(shape, 0);
@@ -316,6 +324,42 @@ void kernel_select_native_rule(PyObject* fn, const string& rule) {
     // Resolved candidates carry their rule; take them again.
     for (auto& kv : resolved) release(kv.second);
     resolved.clear();
+    ++registry_epoch;
+}
+
+uint64_t kernel_registry_epoch() {
+    return registry_epoch;
+}
+
+bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl) {
+    if (!candidates_fn || !registered_ops || !expected_impl) return false;
+    if (!kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, "cuda");
+    if (entries.size() != 1 || entries[0].implementation != expected_impl) return false;
+    if (entries[0].runtime_modes) {
+        long mode = runtime_use_cuda() ? runtime_use_cuda() : 1;
+        PyObjHolder boxed(PyLong_FromLong(mode));
+        int in = PySet_Contains(entries[0].runtime_modes, boxed.obj);
+        if (in <= 0) { PyErr_Clear(); return false; }
+    }
+    return true;
+}
+
+bool kernel_cuda_has_no_candidates(const char* op) {
+    if (!candidates_fn || !registered_ops) return false;
+    if (!kernel_op_registered(op)) return true;
+    const auto& entries = lookup(op, "cuda");
+    return entries.empty();
+}
+
+bool kernel_cuda_declines_no_grad_rms_training(const char* op) {
+    if (!candidates_fn || !registered_ops) return false;
+    if (!kernel_op_registered(op)) return true;
+    const auto& entries = lookup(op, "cuda");
+    for (const auto& e : entries) {
+        if (e.rule.kind != NativeRule::rms_training) return false;
+    }
+    return true;
 }
 
 bool kernel_op_registered(const char* op) {
@@ -360,6 +404,7 @@ void kernel_select_bind(PyObject* candidates, PyObject* dtype_name) {
     Py_XDECREF(dtype_name_fn);
     candidates_fn = candidates;
     dtype_name_fn = dtype_name;
+    ++registry_epoch;
 }
 
 void kernel_select_invalidate(PyObject* op_names) {
@@ -369,6 +414,7 @@ void kernel_select_invalidate(PyObject* op_names) {
     Py_XINCREF(op_names);
     Py_XDECREF(registered_ops);
     registered_ops = op_names;
+    ++registry_epoch;
 }
 
 PyObject* kernel_select(PyObject* op, PyObject* args, PyObject* kwargs) {

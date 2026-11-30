@@ -37,6 +37,22 @@ bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype)
 // take it directly while the live registration still agrees.
 bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports);
 
+// Monotonically incremented whenever kernel registrations or native rules
+// change, allowing C++ hot paths to cache dispatch queries without allocations.
+uint64_t kernel_registry_epoch();
+
+// True iff the CUDA candidate list for `op` contains exactly one registration
+// whose implementation is `expected_impl` and whose runtime_modes (if any) do
+// not restrict it away from the current runtime mode.
+bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl);
+
+// True iff the CUDA candidate list for `op` is empty (or `op` is unregistered).
+bool kernel_cuda_has_no_candidates(const char* op);
+
+// True iff every CUDA candidate for `op` declines under `no_grad` via the
+// native `rms_training` rule (or `op` has no CUDA candidates).
+bool kernel_cuda_declines_no_grad_rms_training(const char* op);
+
 // Declares that the Python `supports` predicate `fn` answers what the named
 // native rule answers, so the loop below can evaluate the rule instead of
 // calling back into Python for it. A rule may also say it does not know --

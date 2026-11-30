@@ -103,6 +103,7 @@ def _fused_activation(x, act):
 
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_CUDA_EAGER_SILU = getattr(jt.core, "_cuda_eager_silu", None)
 
 
 def relu(x, inplace=False):
@@ -440,25 +441,10 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                         return cached
                 if len(cse_cap.pure_unary) >= 64:
                     cse_key = None
-    if dtype_name in ("float16", "bfloat16"):
-        # SiLU rounds once at its public boundary. A narrow sigmoid followed
-        # by a narrow multiply adds a rounding step absent from the opmath
-        # implementation. Keep native AD connected through the widening cast.
-        # Skip the float32-only CUDA eager and dispatch probes below.
-        dtype = x.dtype
-        if jt.flags.amp_reg:
-            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-                wide = x.float32()
-                result = (wide * wide.sigmoid()).cast(dtype)
-        else:
-            wide = x.float32()
-            result = (wide * wide.sigmoid()).cast(dtype)
-        result = result if inplace else _remember_silu_operand(x, result)
-        if cse_key is not None:
-            cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
-        return result
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 38)
+    if (not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
+            and _CUDA_EAGER_SILU is not None
+            and dtype_name in ("float32", "float16", "bfloat16")):
+        eager = _CUDA_EAGER_SILU(x)
         if eager is not None:
             if cse_key is not None:
                 cse_cap.pure_unary[cse_key] = (x, eager, tuple(eager._saved_storage_version()))
@@ -468,6 +454,22 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
     fast = try_dispatch("nn.silu", x, inplace=inplace)
     if fast is not None:
         result = fast if inplace else _remember_silu_operand(x, fast)
+        if cse_key is not None:
+            cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
+        return result
+    if dtype_name in ("float16", "bfloat16"):
+        # SiLU rounds once at its public boundary. A narrow sigmoid followed
+        # by a narrow multiply adds a rounding step absent from the opmath
+        # implementation. Keep native AD connected through the widening cast.
+        dtype = x.dtype
+        if jt.flags.amp_reg:
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                wide = x.float32()
+                result = (wide * wide.sigmoid()).cast(dtype)
+        else:
+            wide = x.float32()
+            result = (wide * wide.sigmoid()).cast(dtype)
+        result = result if inplace else _remember_silu_operand(x, result)
         if cse_key is not None:
             cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
         return result
