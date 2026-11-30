@@ -4,7 +4,6 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
 
 import jittor as jt
-import numpy as np
 
 from .interpolation import _interpolate
 from ..._runtime.dispatch import register_kernel, select_kernel
@@ -149,6 +148,7 @@ def affine_grid_generator_4D(theta, N, C, H, W, align_corners):
         if eager is not None:
             return eager
     from ..._runtime.dispatch import try_dispatch
+
     _ensure_cuda_grid_sample()
     fast = try_dispatch("nn.affine_grid_4d", theta, N, C, H, W, align_corners)
     if fast is not None:

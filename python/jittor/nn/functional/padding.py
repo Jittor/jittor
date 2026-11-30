@@ -9,7 +9,6 @@ from ..backends import hooks as _backend_hooks
 from ._layout import channels_last_source, channels_last_view
 
 
-
 def _concat_pad(x, left, right, mode, value):
     """Pad by slicing + broadcast + concat, without a reindex op.
 
@@ -113,8 +112,11 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
 
     # Spatial padding can run in storage order, keeping the channel axis
     # contiguous for the next convolution.
-    source = (channels_last_source(x)
-              if backend == "cuda" and mode == "constant" and len(padding) <= 4 else None)
+    source = (
+        channels_last_source(x)
+        if backend == "cuda" and mode == "constant" and len(padding) <= 4
+        else None
+    )
     if source is not None:
         x = source
         left = [left[i] for i in (0, 2, 3, 1)]

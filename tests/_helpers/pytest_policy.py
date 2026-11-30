@@ -85,6 +85,7 @@ class _NativeShimImportGuard:
             return None
         try:
             from _helpers import torch_runtime
+
             spec = importlib.machinery.PathFinder.find_spec("torch", path)
         except (ImportError, ValueError):
             return None

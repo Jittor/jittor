@@ -124,16 +124,22 @@ def _historical_target(repo_root, revision, path, kind, raw_target):
     def object_type(name):
         result = subprocess.run(
             ("git", "--no-replace-objects", "cat-file", "-t", name),
-            cwd=str(repo_root), env=environment,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            universal_newlines=True, check=False,
+            cwd=str(repo_root),
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            check=False,
         )
         return result.stdout.strip() if result.returncode == 0 else None
 
     if object_type(revision) != "commit":
-        return ("historical repository commit unavailable locally: {}; "
-                "fetch the referenced history (CI checkout: fetch-depth: 0): {}"
-                .format(revision, raw_target))
+        return (
+            "historical repository commit unavailable locally: {}; "
+            "fetch the referenced history (CI checkout: fetch-depth: 0): {}".format(
+                revision, raw_target
+            )
+        )
     actual = object_type(revision + ":" + path)
     if actual is None:
         return "missing historical repository URL target: {} at {}".format(path, revision)
