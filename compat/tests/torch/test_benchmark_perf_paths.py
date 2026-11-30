@@ -249,6 +249,289 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 got_slot = cache[:, :, i:i + 1, :].float().cpu().numpy()
                 np.testing.assert_allclose(got_slot, np.full((1, 8, 1, 128), float(i + 1)), atol=1e-2)
 
+    def test_fast_layer_norm_rms_norm_silu_and_conv_transpose2d_bf16(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. LayerNorm: affine, weight-only (Bark bias=False), non-affine across f32/f16/bf16
+            for dt, atol in ((torch.float32, 1e-5), (torch.float16, 1e-2), (torch.bfloat16, 2e-2)):
+                for rows, hidden in ((6, 768), (128, 320), (4, 2560)):
+                    x = torch.randn(rows, hidden, device="cuda", dtype=dt)
+                    x_f32 = x.float().cpu().numpy()
+                    mean = x_f32.mean(axis=-1, keepdims=True)
+                    var = ((x_f32 - mean) ** 2).mean(axis=-1, keepdims=True)
+                    xhat = (x_f32 - mean) / np.sqrt(var + 1e-5)
+
+                    # weight + bias
+                    ln_wb = nn.LayerNorm(hidden, eps=1e-5, bias=True).to(device="cuda", dtype=dt)
+                    ln_wb.weight.copy_(torch.randn(hidden, device="cuda", dtype=dt))
+                    ln_wb.bias.copy_(torch.randn(hidden, device="cuda", dtype=dt))
+                    w_np = ln_wb.weight.float().cpu().numpy()
+                    b_np = ln_wb.bias.float().cpu().numpy()
+                    # Run twice so module call enters native shortcut path
+                    ln_wb(x)
+                    got_wb = ln_wb(x).float().cpu().numpy()
+                    np.testing.assert_allclose(got_wb, xhat * w_np + b_np, rtol=atol, atol=atol)
+
+                    # weight only (bias=False, Bark pattern)
+                    ln_w = nn.LayerNorm(hidden, eps=1e-5, bias=False).to(device="cuda", dtype=dt)
+                    ln_w.weight.copy_(ln_wb.weight)
+                    ln_w(x)
+                    got_w = ln_w(x).float().cpu().numpy()
+                    np.testing.assert_allclose(got_w, xhat * w_np, rtol=atol, atol=atol)
+                    got_fw = F.layer_norm(x, (hidden,), ln_w.weight, None, 1e-5).float().cpu().numpy()
+                    np.testing.assert_allclose(got_fw, xhat * w_np, rtol=atol, atol=atol)
+
+                    # non-affine
+                    ln_na = nn.LayerNorm(hidden, eps=1e-5, elementwise_affine=False).to(device="cuda", dtype=dt)
+                    ln_na(x)
+                    got_na = ln_na(x).float().cpu().numpy()
+                    np.testing.assert_allclose(got_na, xhat, rtol=atol, atol=atol)
+
+            # Large-value overflow double-precision fallback in FastLayerNormOp
+            big_x = torch.tensor([[1e20, 1e20 + 1e13, 1e20 - 1e13, 1e20]], device="cuda", dtype=torch.float32)
+            big_out = F.layer_norm(big_x, (4,), None, None, 1e-5).cpu().numpy()
+            self.assertTrue(np.isfinite(big_out).all())
+
+            # 2. FastRmsNormOp via custom RMSNorm module (bit-exact BF16 round_before_weight)
+            class _DemoRMSNorm(nn.Module):
+                def __init__(self, hidden, eps=1e-6):
+                    super().__init__()
+                    self.weight = nn.Parameter(torch.ones(hidden))
+                    self.variance_epsilon = eps
+
+                def forward(self, hidden_states):
+                    dt0 = hidden_states.dtype
+                    h = hidden_states.to(torch.float32)
+                    v = (h * h).mean(-1, keepdim=True)
+                    h = h * torch.rsqrt(v + self.variance_epsilon)
+                    return self.weight * h.to(dt0)
+
+            for dt, atol in ((torch.float32, 1e-5), (torch.float16, 1e-2), (torch.bfloat16, 2e-2)):
+                for hidden in (128, 2048):
+                    rms = _DemoRMSNorm(hidden, eps=1e-6).to(device="cuda", dtype=dt)
+                    rms.weight.copy_(torch.randn(hidden, device="cuda", dtype=dt))
+                    x = torch.randn(2, 4, hidden, device="cuda", dtype=dt)
+                    rms(x)
+                    got = rms(x)
+                    self.assertEqual(got._producer_name(), "fast_rms_norm")
+                    h = x.float()
+                    ref = ((h * torch.rsqrt((h * h).mean(-1, keepdim=True) + 1e-6)).to(dt).float()
+                           * rms.weight.float()).to(dt)
+                    np.testing.assert_allclose(got.float().cpu().numpy(), ref.float().cpu().numpy(), rtol=atol, atol=atol)
+
+            # 3. FastSiluOp via nn.SiLU and F.silu across f32/f16/bf16
+            silu_mod = nn.SiLU()
+            for dt, atol in ((torch.float32, 1e-5), (torch.float16, 1e-2), (torch.bfloat16, 2e-2)):
+                x = torch.randn(4, 128, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                y_mod = silu_mod(x)
+                y_fn = F.silu(x)
+                xf = x.float().cpu().numpy()
+                ref = xf / (1.0 + np.exp(-xf))
+                np.testing.assert_allclose(y_mod.float().cpu().numpy(), ref, rtol=atol, atol=atol)
+                np.testing.assert_allclose(y_fn.float().cpu().numpy(), ref, rtol=atol, atol=atol)
+
+            # 4. conv_transpose2d in bfloat16/float16/float32 via cuDNN (no illegal address)
+            for dt, atol in ((torch.float32, 1e-4), (torch.float16, 2e-2), (torch.bfloat16, 5e-2)):
+                x_ct = torch.randn(2, 16, 8, 8, device="cuda", dtype=dt)
+                w_ct = torch.randn(16, 16, 4, 4, device="cuda", dtype=dt) * 0.1
+                y_ct = F.conv_transpose2d(x_ct, w_ct, stride=2, padding=1)
+                y_ref = F.conv_transpose2d(x_ct.float(), w_ct.float(), stride=2, padding=1)
+                self.assertEqual(y_ct.dtype, dt)
+                self.assertEqual(tuple(y_ct.shape), (2, 16, 16, 16))
+                np.testing.assert_allclose(y_ct.float().cpu().numpy(), y_ref.cpu().numpy(), rtol=atol, atol=atol)
+
+    def test_eager_index_copy_deferred_setitem_and_opinfo_fast_kernels(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Eager index_copy_ on fresh unallocated zeros (StaticCache prefill) & materialized cache
+            with torch.no_grad():
+                cache = torch.zeros(1, 8, 32, 128, device="cuda", dtype=torch.bfloat16)
+                pos = torch.arange(0, 8, device="cuda")
+                src = torch.randn(1, 8, 8, 128, device="cuda", dtype=torch.bfloat16)
+                cache.index_copy_(2, pos, src)
+                np.testing.assert_allclose(cache[:, :, :8, :].float().cpu().numpy(), src.float().cpu().numpy(), atol=0.0)
+                pos2 = torch.arange(8, 9, device="cuda")
+                src2 = torch.randn(1, 8, 1, 128, device="cuda", dtype=torch.bfloat16)
+                cache.index_copy_(2, pos2, src2)
+                np.testing.assert_allclose(cache[:, :, 8:9, :].float().cpu().numpy(), src2.float().cpu().numpy(), atol=0.0)
+
+                # 2. Deferred / ordered SetitemOp (Bark logits_process pattern)
+                scores = (torch.randn(1, 64, device="cuda") * 2.0).float()
+                suppress = torch.tensor([1, 5, 17, 63], device="cuda", dtype=torch.long)
+                scores[:, suppress] = float("-inf")
+                scores[:, 0] = -1e9
+                got_s = scores.cpu().numpy()
+                for idx in (1, 5, 17, 63):
+                    self.assertTrue(np.isneginf(got_s[0, idx]))
+                self.assertAlmostEqual(float(got_s[0, 0]), -1e9, delta=1.0)
+
+            # 3. OpInfo CUDA eager fast kernels (without no_grad, matching bench_opinfo)
+            # cummax / cummin (first-index tie breaking + NaN propagation)
+            x_cm = torch.tensor([[1.0, 3.0, 3.0, 2.0, 5.0],
+                                 [4.0, 2.0, float("nan"), 9.0, 1.0]], device="cuda")
+            jt.sync_all(True)
+            cm_v, cm_i = torch.cummax(x_cm, dim=-1)
+            np.testing.assert_array_equal(cm_i[0].cpu().numpy(), [0, 1, 1, 1, 4])
+            np.testing.assert_array_equal(cm_v[0].cpu().numpy(), [1.0, 3.0, 3.0, 3.0, 5.0])
+            self.assertTrue(np.isnan(cm_v[1, 2:].cpu().numpy()).all())
+            np.testing.assert_array_equal(cm_i[1, :3].cpu().numpy(), [0, 0, 2])
+            cmin_v, cmin_i = torch.cummin(x_cm, dim=-1)
+            np.testing.assert_array_equal(cmin_v[0].cpu().numpy(), [1.0, 1.0, 1.0, 1.0, 1.0])
+            np.testing.assert_array_equal(cmin_i[0].cpu().numpy(), [0, 0, 0, 0, 0])
+
+            # Non-last dim cummax
+            x_cm3 = torch.randn(3, 12, 5, device="cuda")
+            jt.sync_all(True)
+            v3, i3 = torch.cummax(x_cm3, dim=1)
+            x_np = x_cm3.cpu().numpy()
+            ref_v3 = np.maximum.accumulate(x_np, axis=1)
+            np.testing.assert_allclose(v3.cpu().numpy(), ref_v3, atol=1e-6)
+
+            # histc (shared-mem and global-mem paths, including max boundary & NaN)
+            h_in = torch.tensor([-3.0, -1.5, 0.0, 1.5, 3.0, 5.0, float("nan")], device="cuda")
+            jt.sync_all(True)
+            h_got = torch.histc(h_in, bins=4, min=-3.0, max=3.0).cpu().numpy()
+            np.testing.assert_array_equal(h_got, [1.0, 1.0, 1.0, 2.0])
+
+            # cross (last dim & middle dim)
+            a_cr = torch.randn(17, 3, 5, device="cuda")
+            b_cr = torch.randn(17, 3, 5, device="cuda")
+            jt.sync_all(True)
+            cr_got = torch.linalg.cross(a_cr, b_cr, dim=1).cpu().numpy()
+            cr_ref = np.cross(a_cr.cpu().numpy(), b_cr.cpu().numpy(), axis=1)
+            np.testing.assert_allclose(cr_got, cr_ref, rtol=1e-5, atol=1e-5)
+
+            # dot (f32 / f16 / bf16) & 2D inner
+            for dt, tol in ((torch.float32, 1e-3), (torch.float16, 1e-1), (torch.bfloat16, 0.5)):
+                u = torch.randn(1025, device="cuda", dtype=dt)
+                v = torch.randn(1025, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                d_got = torch.dot(u, v)
+                self.assertEqual(d_got.shape, ())
+                d_ref = float((u.float().cpu().numpy() * v.float().cpu().numpy()).sum())
+                self.assertAlmostEqual(float(d_got.float().item()), d_ref, delta=tol * max(1.0, abs(d_ref) * 1e-2))
+            u2 = torch.randn(8, 32, device="cuda")
+            v2 = torch.randn(6, 32, device="cuda")
+            jt.sync_all(True)
+            np.testing.assert_allclose(torch.inner(u2, v2).cpu().numpy(),
+                                       u2.cpu().numpy() @ v2.cpu().numpy().T, rtol=1e-4, atol=1e-4)
+
+            # where, sign, trunc, exp2, stack, avg_pool1d, arange
+            cond = torch.tensor([True, False, True, False], device="cuda", dtype=torch.bool)
+            wa = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda")
+            wb = torch.tensor([-1.0, -2.0, -3.0, -4.0], device="cuda")
+            jt.sync_all(True)
+            np.testing.assert_array_equal(torch.where(cond, wa, wb).cpu().numpy(), [1.0, -2.0, 3.0, -4.0])
+
+            sx = torch.tensor([-2.5, -0.0, 0.0, 3.5, float("nan")], device="cuda")
+            jt.sync_all(True)
+            np.testing.assert_array_equal(torch.sign(sx).cpu().numpy(), [-1.0, 0.0, 0.0, 1.0, 0.0])
+            np.testing.assert_array_equal(torch.trunc(sx[:4]).cpu().numpy(), [-2.0, 0.0, 0.0, 3.0])
+            np.testing.assert_allclose(torch.exp2(sx[:4]).cpu().numpy(), np.exp2([-2.5, 0.0, 0.0, 3.5]), rtol=1e-5)
+
+            st_xs = [torch.randn(3, 4, device="cuda") for _ in range(4)]
+            jt.sync_all(True)
+            for d in (0, 1, 2):
+                st_got = torch.stack(st_xs, dim=d).cpu().numpy()
+                st_ref = np.stack([t.cpu().numpy() for t in st_xs], axis=d)
+                np.testing.assert_array_equal(st_got, st_ref)
+
+            ap_x = torch.randn(2, 4, 15, device="cuda")
+            jt.sync_all(True)
+            ap_got = F.avg_pool1d(ap_x, kernel_size=3, stride=2, padding=1, count_include_pad=False).cpu().numpy()
+            ap_x_np = ap_x.cpu().numpy()
+            for i in range(ap_got.shape[2]):
+                lo, hi = max(0, i * 2 - 1), min(15, i * 2 + 2)
+                np.testing.assert_allclose(ap_got[:, :, i], ap_x_np[:, :, lo:hi].mean(axis=2), rtol=1e-5, atol=1e-5)
+
+            np.testing.assert_array_equal(torch.arange(5, device="cuda").cpu().numpy(), [0, 1, 2, 3, 4])
+            np.testing.assert_array_equal(torch.arange(3, 10, 2, device="cuda").cpu().numpy(), [3, 5, 7, 9])
+            np.testing.assert_array_equal(torch.arange(5, 1, -2, device="cuda").cpu().numpy(), [5, 3])
+            self.assertEqual(torch.arange(5, 5, device="cuda").numel(), 0)
+
+            # Fresh unexecuted stack outside no_grad (exercises fast_cat_n with _requires_grad_disabled views)
+            st_fresh = [torch.randn(3, 4, device="cuda") for _ in range(4)]
+            st_fresh_out = torch.stack(st_fresh, dim=0)
+            np.testing.assert_array_equal(
+                st_fresh_out.cpu().numpy(),
+                np.stack([t.cpu().numpy() for t in st_fresh], axis=0),
+            )
+            self.assertFalse(st_fresh_out.requires_grad)
+
+            # Eager outputs must be marked finished so chained eager ops hit fast paths
+            # (e.g. fft -> ifft, rfft -> irfft, arange -> index_copy_, sliced contiguous -> cumsum)
+            fx = torch.randn(4, 8, 64, device="cuda")
+            jt.sync_all(True)
+            spec = torch.fft.rfft(fx, dim=-1)
+            self.assertTrue(spec.is_finished)
+            rec = torch.fft.irfft(spec, n=64, dim=-1)
+            self.assertTrue(rec.is_finished)
+            np.testing.assert_allclose(rec.cpu().numpy(), fx.cpu().numpy(), rtol=1e-4, atol=1e-4)
+            fspec = torch.fft.fft(fx, dim=-1)
+            self.assertTrue(fspec.is_finished)
+            frec = torch.fft.ifft(fspec, dim=-1).real
+            np.testing.assert_allclose(frec.cpu().numpy(), fx.cpu().numpy(), rtol=1e-4, atol=1e-4)
+            fv = fx[:, :, :32].contiguous()
+            jt.sync_all(True)
+            cs = torch.cumsum(fv, dim=-1)
+            self.assertTrue(cs.is_finished)
+            np.testing.assert_allclose(cs.cpu().numpy(),
+                                       np.cumsum(fv.cpu().numpy(), axis=-1), rtol=1e-4, atol=1e-4)
+
+            # Functional rms_norm eager path across f32/f16/bf16 (with and without weight, round_before_weight=False)
+            for dt, rtol, atol in ((torch.float32, 1e-5, 1e-5), (torch.float16, 2e-3, 2e-3), (torch.bfloat16, 2e-2, 2e-2)):
+                rx = torch.randn(4, 16, 64, device="cuda", dtype=dt)
+                rw = torch.randn(64, device="cuda", dtype=dt)
+                jt.sync_all(True)
+                for w_arg in (rw, None):
+                    ry = F.rms_norm(rx, (64,), w_arg, eps=1e-6)
+                    self.assertTrue(ry.is_finished)
+                    self.assertEqual(ry.dtype, dt)
+                    x32 = rx.float().cpu().numpy()
+                    ref = x32 / np.sqrt(np.mean(x32 * x32, axis=-1, keepdims=True) + 1e-6)
+                    if w_arg is not None:
+                        ref = ref * w_arg.float().cpu().numpy()
+                    np.testing.assert_allclose(ry.float().cpu().numpy(), ref, rtol=rtol, atol=atol)
+
+            # Async execution + eager arange + StaticCache index_copy_ stream handoff safety
+            with jt.flag_scope(async_execution=1), torch.no_grad():
+                cache = torch.zeros((1, 8, 64, 128), device="cuda", dtype=torch.bfloat16)
+                cum = torch.tensor(0, device="cuda", dtype=torch.long)
+                w1 = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
+                h = torch.randn((1, 8, 16, 128), device="cuda", dtype=torch.bfloat16)
+                for _ in range(12):
+                    h = torch.matmul(h, w1)
+                pos = torch.arange(16, device="cuda") + cum
+                cum.add_(16)
+                cache.index_copy_(2, pos, h)
+                for _ in range(32):
+                    k1 = torch.randn((1, 8, 1, 128), device="cuda", dtype=torch.bfloat16)
+                    for _ in range(4):
+                        k1 = torch.matmul(k1, w1)
+                    p1 = torch.arange(1, device="cuda") + cum
+                    cum.add_(1)
+                    cache.index_copy_(2, p1, k1)
+                jt.sync_all(True)
+                self.assertEqual(int(cum.item()), 48)
+
+            # _fast_sdpa_decode honors override_kernel("nn.sdpa_decode", "cuda", ...)
+            from jittor._runtime.dispatch import override_kernel
+            with torch.no_grad():
+                q = torch.randn(1, 4, 1, 64, device="cuda", dtype=torch.bfloat16)
+                k = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
+                v = torch.randn(1, 4, 16, 64, device="cuda", dtype=torch.bfloat16)
+                seen = []
+                def custom_sdpa(*a, **kw):
+                    seen.append(1)
+                    return torch.zeros_like(a[0])
+                with override_kernel("nn.sdpa_decode", "cuda", custom_sdpa):
+                    out_custom = F.scaled_dot_product_attention(q, k, v)
+                self.assertEqual(seen, [1])
+                self.assertEqual(float(out_custom.abs().max().item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

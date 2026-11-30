@@ -258,7 +258,8 @@ def _cufft_1d(value, size, dim, inverse, norm=None, keep=None):
         out_pair = ops.cufft_fft(pair.reshape([batch, 1, length, 2]), bool(inverse))
         scale = _fft_norm_scale(length, inverse, norm)
         out_len = keep if (keep is not None and keep < length) else length
-        if jt.flags.no_grad and (out_len < length or scale != 1.0):
+        grad_free = jt.flags.no_grad or (isinstance(probe, jt.Var) and not probe.requires_grad)
+        if grad_free and (out_len < length or scale != 1.0):
             out_pair = jt.code(
                 [batch, 1, out_len, 2],
                 out_pair.dtype,
@@ -540,9 +541,10 @@ def _resize_at(value, dim, size):
 
 def _cufft_irfft_1d(value, length, dim, norm=None):
     ops = _get_cufft_ops()
-    if ops is None or not jt.flags.no_grad:
-        return None
     probe = value.real if isinstance(value, _ComplexNumber) else value
+    grad_free = jt.flags.no_grad or (isinstance(probe, jt.Var) and not probe.requires_grad)
+    if ops is None or not grad_free:
+        return None
     with device_scope_like(probe):
         moved, restore = _to_last(value, dim)
         pair = _as_real_pair(moved, None)
@@ -603,6 +605,18 @@ def _cufft_irfft_1d(value, length, dim, norm=None):
 
 
 def irfft(input, n=None, dim=-1, norm=None):
+    # Check eager cuFFT BEFORE `_real_imag(input)`, which allocates two lazy
+    # views (`.real` and `.imag`) on every call for native complex Vars.
+    if isinstance(input, jt.Var) and input.ndim > 0 and (dim == -1 or dim == input.ndim - 1):
+        length = (2 * (int(input.shape[-1]) - 1)) if n is None else int(n)
+        if length >= 1:
+            if not _cufft_eager_checked:
+                _ensure_cufft_eager()
+            if _cufft_eager_irfft is not None:
+                scale = _fft_norm_scale(length, True, norm)
+                res = _cufft_eager_irfft(input, length, float(scale))
+                if res is not None:
+                    return res
     # ``_real_imag`` is the accessor that tells a real input apart from a
     # complex one; ``input.real``/``input.imag`` cannot, because a real Var
     # answers both (returning itself and a zero Var).
@@ -613,14 +627,6 @@ def irfft(input, n=None, dim=-1, norm=None):
     if length < 1:
         raise RuntimeError(
             f"irfft: invalid number of data points ({length}) specified")
-    if isinstance(input, jt.Var) and (dim == -1 or dim == input.ndim - 1):
-        if not _cufft_eager_checked:
-            _ensure_cufft_eager()
-        if _cufft_eager_irfft is not None:
-            scale = _fft_norm_scale(length, True, norm)
-            res = _cufft_eager_irfft(input, int(length), float(scale))
-            if res is not None:
-                return res
     if dispatch_context(real).backend == "cuda":
         fast = _cufft_irfft_1d(input, length, dim, norm=norm)
         if fast is not None:

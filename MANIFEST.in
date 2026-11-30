@@ -800,6 +800,12 @@ include src/ops/composite/fast_cat2_op.cc
 include src/ops/composite/fast_cat2_op.h
 include src/ops/composite/fast_cat_n_op.cc
 include src/ops/composite/fast_cat_n_op.h
+include src/ops/composite/fast_layer_norm_op.cc
+include src/ops/composite/fast_layer_norm_op.h
+include src/ops/composite/fast_rms_norm_op.cc
+include src/ops/composite/fast_rms_norm_op.h
+include src/ops/composite/fast_silu_op.cc
+include src/ops/composite/fast_silu_op.h
 include src/ops/composite/fetch_op.cc
 include src/ops/composite/fetch_op.h
 include src/ops/composite/fuse_transpose_op.cc

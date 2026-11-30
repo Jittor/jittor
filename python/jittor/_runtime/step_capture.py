@@ -924,7 +924,9 @@ class StepCapture:
         holders, olds = cap.state_lists
         start = 0
         while True:
-            rebound = _core._first_rebound(holders[start:], olds[start:])
+            rebound = _core._first_rebound(
+                holders if start == 0 else holders[start:],
+                olds if start == 0 else olds[start:])
             if rebound < 0:
                 break
             index = start + rebound
