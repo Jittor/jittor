@@ -268,6 +268,15 @@ def keep_shape_dependency(indices):
         _ACTIVE.shape_dependencies.append(indices)
 
 
+def _observe_dynamic_indices(values):
+    """Retain coordinate lookups whose shape Python can inspect."""
+    if _ACTIVE is not None:
+        if any(value.is_finished for value in values):
+            refuse("the step materialized dynamic indices outside the kept graph")
+            return
+        _ACTIVE.shape_dependencies.extend(values)
+
+
 def guard(read):
     """Re-capture whenever `read()` differs from its value now."""
     if _ACTIVE is not None:
