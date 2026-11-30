@@ -1300,24 +1300,31 @@ def _weight_only_source(hidden, warp, offset_value=0.0):
 
 
 @functools.lru_cache(maxsize=128)
-def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True):
+def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bounds=False):
     pack = 8 if narrow else 4
     vectors, threads, _ = _ln_vec_threads(hidden, pack)
     lower_index = 4 if has_bias else 3
     upper_index = lower_index + 1
-    clipping = (
-        f"const float lower = float(in{lower_index}_p[0]), upper = float(in{upper_index}_p[0]);"
-        if clipped else ""
-    )
+    if clipped and const_bounds:
+        clipping = ""
+        bound_parameters = ", float lower, float upper"
+        bounds = ', float(data["lower"]), float(data["upper"])'
+    elif clipped:
+        clipping = (
+            f"const float lower = float(in{lower_index}_p[0]), upper = float(in{upper_index}_p[0]);"
+        )
+        bound_parameters = (
+            f", const in{lower_index}_type* in{lower_index}_p, const in{upper_index}_type* in{upper_index}_p"
+        )
+        bounds = f", in{lower_index}_p, in{upper_index}_p"
+    else:
+        clipping = ""
+        bound_parameters = ""
+        bounds = ""
     clamp_value = """
                 value = isnan(lower) || value < lower ? lower : value;
                 value = isnan(upper) || value > upper ? upper : value;
     """ if clipped else ""
-    bound_parameters = (
-        f", const in{lower_index}_type* in{lower_index}_p, const in{upper_index}_type* in{upper_index}_p"
-        if clipped else ""
-    )
-    bounds = f", in{lower_index}_p, in{upper_index}_p" if clipped else ""
     bias_parameter = ", const in3_type* bias" if has_bias else ""
     bias_argument = ", in3_p" if has_bias else ""
     vector_bias = """

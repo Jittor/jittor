@@ -1729,6 +1729,64 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 ref = np.clip(x_np, -1.25, 1.25)
                 self.assertLess(float(np.abs(y.float().cpu().numpy() - ref).max()), tol)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave40_dx_tn_gelu_bias_vec16_and_const_clamp_ln(self):
+        rng = np.random.RandomState(40)
+        # 1. FP32 training linear dx TN-vs-NN + vec16 GELU backward with bias (captured step)
+        with jt.flag_scope(use_cuda=1):
+            lin = torch.nn.Linear(256, 512).cuda()
+            x_np = (rng.randn(512, 256) * 0.25).astype(np.float32)
+            g_np = (rng.randn(512, 512) * 0.25).astype(np.float32)
+            w_np = lin.weight.detach().cpu().numpy().copy()
+            b_np = lin.bias.detach().cpu().numpy().copy()
+            # Reference on CPU
+            with jt.flag_scope(use_cuda=0):
+                xc = torch.tensor(x_np, requires_grad=True)
+                wc = torch.tensor(w_np, requires_grad=True)
+                bc = torch.tensor(b_np, requires_grad=True)
+                yc = torch.nn.functional.gelu(torch.nn.functional.linear(xc, wc, bc))
+                (yc * torch.tensor(g_np)).sum().backward()
+                dx_ref = xc.grad.numpy()
+                dw_ref = wc.grad.numpy()
+                db_ref = bc.grad.numpy()
+            x = torch.tensor(x_np, device="cuda", requires_grad=True)
+            g = torch.tensor(g_np, device="cuda")
+
+            def step(inp, grad_out):
+                if inp.grad is not None:
+                    inp.grad = None
+                lin.zero_grad(set_to_none=True)
+                y = torch.nn.functional.gelu(lin(inp))
+                (y * grad_out).sum().backward()
+                return inp.grad, lin.weight.grad, lin.bias.grad
+
+            runner = torch.compile(step, mode="reduce-overhead")
+            for _ in range(3):
+                dx, dw, db = runner(x, g)
+                jt.sync([dx, dw, db])
+            self.assertLess(float(np.abs(dx.cpu().numpy() - dx_ref).max()), 1e-3)
+            self.assertLess(float(np.abs(dw.cpu().numpy() - dw_ref).max()), 2e-3)
+            self.assertLess(float(np.abs(db.cpu().numpy() - db_ref).max()), 2e-3)
+
+        # 2. Clamped residual LayerNorm passes host-known bounds via data (4 inputs, not 6)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            ln = torch.nn.LayerNorm(256).to("cuda", torch.float16).eval()
+            a_np = (rng.randn(2, 64, 256) * 2.0).astype(np.float32)
+            b_np = (rng.randn(2, 64, 256) * 2.0).astype(np.float32)
+            a = torch.tensor(a_np, device="cuda").half()
+            b = torch.tensor(b_np, device="cuda").half()
+            s = torch.clamp(a + b, min=-1.5, max=1.5)
+            y = ln(s)
+            self.assertEqual(y._producer_name(), "code")
+            self.assertEqual(len(y._inputs()), 4)
+            with jt.flag_scope(use_cuda=0):
+                s_ref = torch.clamp(a.float().cpu() + b.float().cpu(), min=-1.5, max=1.5)
+                y_ref = torch.nn.functional.layer_norm(
+                    s_ref, (256,), ln.weight.float().cpu(), ln.bias.float().cpu(), ln.eps
+                ).numpy()
+            self.assertLess(float(np.abs(y.float().cpu().numpy() - y_ref).max()), 2e-2)
+            self.assertLess(float(np.abs(s.float().cpu().numpy() - s_ref.numpy()).max()), 2e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

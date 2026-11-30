@@ -5,8 +5,10 @@
 #include "bindings/pyjt/py_kernel_select.h"
 #include "bindings/pyjt/py_compat_fast.h"
 #include "ops/op_register.h"
+#include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
+#include "type/fp16_compute.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -198,7 +200,7 @@ PyObject* layer_norm_weight_only_source_fn = nullptr;
 PyObject* residual_layer_norm_source_fn = nullptr;
 PyObject* layer_norm_name = nullptr;
 std::map<std::tuple<int64, bool, bool>, const string*> layer_norm_sources;
-std::map<std::tuple<int64, bool, bool, bool>, const string*> residual_layer_norm_sources;
+std::map<std::tuple<int64, bool, bool, bool, bool>, const string*> residual_layer_norm_sources;
 
 // Keep fixed dictionary keys, never the values: hooks and module attributes
 // may change between calls and must be read from the live dictionary.
@@ -1282,6 +1284,19 @@ Var* scalar_bound(Var* bound) {
     return bound->num == 1 ? bound : nullptr;
 }
 
+bool host_float_bound(Var* var, float& out) {
+    if (!var || var->num != 1 || var->is_finished()) return false;
+    Op* producer = var->input();
+    if (!producer || !producer->is_op(op_ids::array())) return false;
+    auto* array = static_cast<ArrayOp*>(producer);
+    if (!array->host_value_known()) return false;
+    if (var->dtype() == ns_float32) { out = *array->ptr<float32>(); return true; }
+    if (var->dtype() == ns_float16) { out = float(*array->ptr<float16>()); return true; }
+    if (var->dtype() == ns_bfloat16) { out = float(*array->ptr<bfloat16>()); return true; }
+    if (var->dtype() == ns_float64) { out = static_cast<float>(*array->ptr<float64>()); return true; }
+    return false;
+}
+
 PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, double eps) {
     if (!residual_layer_norm_source_fn || !no_grad || keep_graph == 1
             || accelerator_backend_id() != BackendId::Cuda || hidden < 128
@@ -1325,12 +1340,16 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
         return nullptr;
 
     bool narrow = dtype != ns_float32;
-    auto key = std::make_tuple(hidden, lower != nullptr, narrow, beta != nullptr);
+    float lower_val = 0.0f, upper_val = 0.0f;
+    bool const_bounds = lower && upper
+        && host_float_bound(lower, lower_val) && host_float_bound(upper, upper_val);
+    auto key = std::make_tuple(hidden, lower != nullptr, narrow, beta != nullptr, const_bounds);
     auto found = residual_layer_norm_sources.find(key);
     if (found == residual_layer_norm_sources.end()) {
-        PyObjHolder source(PyObject_CallFunction(residual_layer_norm_source_fn, "LOOO",
+        PyObjHolder source(PyObject_CallFunction(residual_layer_norm_source_fn, "LOOOO",
             static_cast<long long>(hidden), lower ? Py_True : Py_False,
-            narrow ? Py_True : Py_False, beta ? Py_True : Py_False));
+            narrow ? Py_True : Py_False, beta ? Py_True : Py_False,
+            const_bounds ? Py_True : Py_False));
         if (!source.obj || !PyTuple_Check(source.obj) || PyTuple_GET_SIZE(source.obj) != 2)
             return nullptr;
         const char* header = PyUnicode_AsUTF8(PyTuple_GET_ITEM(source.obj, 0));
@@ -1344,13 +1363,19 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
         vector<NanoString>&&, vector<Var*>&&, const string*, DataMap&&, string&&>("code");
     vector<Var*> inputs{left, right, gamma};
     if (beta) inputs.push_back(beta);
+    DataMap data{{"eps", eps}};
     if (lower) {
-        inputs.push_back(lower);
-        inputs.push_back(upper);
+        if (const_bounds) {
+            data["lower"] = static_cast<double>(lower_val);
+            data["upper"] = static_cast<double>(upper_val);
+        } else {
+            inputs.push_back(lower);
+            inputs.push_back(upper);
+        }
     }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     auto outputs = make_code_multi({residual->shape, residual->shape}, {dtype, dtype},
-        move(inputs), found->second, {{"eps", eps}}, "cuda");
+        move(inputs), found->second, move(data), "cuda");
     unique_ptr<VarHolder> normalized(new VarHolder(move(outputs[0])));
     normalized->stop_grad();
     PyObject* result = to_py_object<VarHolder*>(normalized.release());

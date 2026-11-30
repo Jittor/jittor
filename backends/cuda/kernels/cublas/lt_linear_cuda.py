@@ -1003,10 +1003,15 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     if fp32_nn:
         workspace = max(workspace, wt_bytes + (8 << 20))
     workspace_tiers = """
+        if (wsize > (8 << 20)) add_candidates(op, la, lc, 8 << 20, false, false);
         add_candidates(op, la, lc, 1 << 20, false, false);
         add_candidates(op, la, lc, 0, false, false);
-        if (bias_layout && broadcast_op) add_candidates(broadcast_op, la, bias_layout, wsize, true, false);
+        if (bias_layout && broadcast_op) {
+            add_candidates(broadcast_op, la, bias_layout, wsize, true, false);
+            if (wsize > (8 << 20)) add_candidates(broadcast_op, la, bias_layout, 8 << 20, true, false);
+        }
 """ if use_broadcast else ("""
+        if (wsize > (8 << 20)) add_candidates(op, la, lc, 8 << 20, false, false);
         add_candidates(op, la, lc, 1 << 20, false, false);
         add_candidates(op, la, lc, 0, false, false);
 """ if large_fp32 else "")
@@ -1109,9 +1114,12 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
         }}""" if has_post_act else "(void)post_act;"
     post_act_candidates = """
         add_candidates(plain_op, la, lc, wsize, false, false, true);
+        if (wsize > (8 << 20)) add_candidates(plain_op, la, lc, 8 << 20, false, false, true);
         if (wsize > (1 << 20)) add_candidates(plain_op, la, lc, 1 << 20, false, false, true);
-        if (bias_layout && plain_broadcast_op)
+        if (bias_layout && plain_broadcast_op) {
             add_candidates(plain_broadcast_op, la, bias_layout, wsize, true, false, true);
+            if (wsize > (8 << 20)) add_candidates(plain_broadcast_op, la, bias_layout, 8 << 20, true, false, true);
+        }
 """ if has_post_act else ""
     if dtype == "bfloat16":
         # The wide product is also a candidate when a deep or narrow
@@ -1411,7 +1419,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     act = act if (kind == "fwd" and not forward_bias) else ""
     wt_bytes = ((cin * cout * 4) + 255) & ~255
     use_broadcast = bool(kind == "fwd" and forward_bias and dtype == "float32" and capture_tuning)
-    fp32_nn = bool(kind == "fwd" and not transposed_weight and dtype == "float32"
+    fp32_nn = bool(kind in ("fwd", "dx") and not transposed_weight and dtype == "float32"
                    and capture_tuning and rows >= 512 and min(cin, cout) >= 16
                    and rows * cin * cout >= (1 << 24) and wt_bytes <= (32 << 20))
     if fp32_nn:
@@ -1552,7 +1560,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     cublasLtMatmulDesc_t broadcast_op = broadcast_ops[slot];
     if ({int(fp32_nn)} && la_nn && !ops_nn[slot]) {{
         cublasLtMatmulDescCreate(&ops_nn[slot], compute, CUDA_R_32F);
-        cublasOperation_t ta_n = CUBLAS_OP_N, tb_n = CUBLAS_OP_N;
+        cublasOperation_t ta_n = {"CUBLAS_OP_T" if kind == "dx" else "CUBLAS_OP_N"}, tb_n = CUBLAS_OP_N;
         cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_n, sizeof(ta_n));
         cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));
         cublasLtEpilogue_t ep = {epilogue};

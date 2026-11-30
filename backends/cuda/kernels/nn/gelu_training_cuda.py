@@ -133,10 +133,53 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 
 """
 
 _GELU_BIAS_BACKWARD_BODY = r"""
+__global__ static void gelu_backward_with_bias_vec16(const in0_type* __restrict__ dy,
+        const in1_type* __restrict__ x, out0_type* __restrict__ dx,
+        float* __restrict__ partial, int64_t rows, int64_t columns) {
+    constexpr int VEC = 16 / (int)sizeof(in0_type);
+    constexpr int tile_rows = 64;
+    const int64_t col_vec = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t cols_vec = columns / VEC;
+    if (col_vec >= cols_vec) return;
+    const int64_t begin = (int64_t)blockIdx.y * tile_rows;
+    const int64_t end = min(begin + tile_rows, rows);
+    float sum[VEC];
+    #pragma unroll
+    for (int k = 0; k < VEC; ++k) sum[k] = 0.0f;
+    const uint4* __restrict__ dyv = reinterpret_cast<const uint4*>(dy);
+    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+    uint4* __restrict__ dxv = reinterpret_cast<uint4*>(dx);
+    for (int64_t row = begin; row < end; ++row) {
+        const int64_t vidx = row * cols_vec + col_vec;
+        uint4 dy_raw = dyv[vidx];
+        uint4 x_raw = xv[vidx];
+        uint4 dx_raw;
+        const in0_type* dye = reinterpret_cast<const in0_type*>(&dy_raw);
+        const in1_type* xe = reinterpret_cast<const in1_type*>(&x_raw);
+        out0_type* dxe = reinterpret_cast<out0_type*>(&dx_raw);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            const float grad = GELU_BWD_FN(static_cast<float>(dye[k]), static_cast<float>(xe[k]));
+            dxe[k] = out0_type(grad);
+            sum[k] += grad;
+        }
+        dxv[vidx] = dx_raw;
+    }
+    float* pout = partial + (int64_t)blockIdx.y * columns + col_vec * VEC;
+    if (VEC == 4) {
+        *reinterpret_cast<float4*>(pout) = make_float4(sum[0], sum[1], sum[2], sum[3]);
+    } else if (VEC == 8) {
+        reinterpret_cast<float4*>(pout)[0] = make_float4(sum[0], sum[1], sum[2], sum[3]);
+        reinterpret_cast<float4*>(pout)[1] = make_float4(sum[4], sum[5], sum[6], sum[7]);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) pout[k] = sum[k];
+    }
+}
 __global__ static void gelu_backward_with_bias(const in0_type* __restrict__ dy,
         const in1_type* __restrict__ x, out0_type* __restrict__ dx,
         float* __restrict__ partial, int64_t rows, int64_t columns) {
-    constexpr int tile_rows = 32;
+    constexpr int tile_rows = 64;
     const int64_t column = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= columns) return;
     const int64_t begin = (int64_t)blockIdx.y * tile_rows;
@@ -151,8 +194,17 @@ __global__ static void gelu_backward_with_bias(const in0_type* __restrict__ dy,
     partial[(int64_t)blockIdx.y * columns + column] = sum;
 }
 const int64_t columns = out1->shape[1];
-gelu_backward_with_bias<<<dim3((columns + 255) / 256, out1->shape[0]), 256>>>(
-    in0_p, in1_p, out0_p, out1_p, out0->num / columns, columns);
+const int64_t rows = out0->num / columns;
+constexpr int VEC = 16 / (int)sizeof(in0_type);
+if (VEC > 1 && (columns % VEC) == 0
+        && ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p | (size_t)out1_p) & 15) == 0)) {
+    const int64_t cols_vec = columns / VEC;
+    gelu_backward_with_bias_vec16<<<dim3((cols_vec + 255) / 256, out1->shape[0]), 256>>>(
+        in0_p, in1_p, out0_p, out1_p, rows, columns);
+} else {
+    gelu_backward_with_bias<<<dim3((columns + 255) / 256, out1->shape[0]), 256>>>(
+        in0_p, in1_p, out0_p, out1_p, rows, columns);
+}
 """
 
 _GELU_BIAS_BACKWARD = (_GELU_EXACT_DERIVATIVE
@@ -189,7 +241,7 @@ def _gelu_backward_bias_cuda(grad):
     columns = grad.shape[-1]
     if not columns:
         return None
-    tiles = (grad.numel() // columns + 31) // 32
+    tiles = (grad.numel() // columns + 63) // 64
     if not 0 < tiles <= 65535:
         return None
     dx, partial = jt.code([grad.shape, (tiles, columns)], [dt, "float32"],
