@@ -9,6 +9,7 @@
 #include <list>
 #include <algorithm>
 #include <sstream>
+#include <limits>
 #include "core/var_holder.h"
 #include "core/step_readouts.h"
 #include "ops/layout_propagation.h"
@@ -100,6 +101,139 @@ VarHolder* meta_empty(NanoVector shape, NanoString dtype) {
     value->device_id = -1;
     value->placement = TensorPlacement{};
     return new VarHolder(std::move(value));
+}
+
+namespace {
+// Validate before constructing a Var: Var::numel and storage_span_bytes use
+// signed arithmetic and assume their shape/stride metadata already fits.
+int64 checked_meta_product(int64 a, int64 b) {
+    USER_CHECK(a >= 0 && b >= 0
+        && (!a || b <= std::numeric_limits<int64>::max() / a))
+        << "meta_strided_view metadata overflow";
+    return a * b;
+}
+
+int64 checked_meta_sum(int64 a, int64 b) {
+    USER_CHECK(a >= 0 && b >= 0 && b <= std::numeric_limits<int64>::max() - a)
+        << "meta_strided_view metadata overflow";
+    return a + b;
+}
+
+int64 checked_meta_span(const vector<int64>& shape, const vector<int64>& strides, int64 itemsize) {
+    USER_CHECK(shape.size() == strides.size())
+        << "meta_strided_view shape and stride rank must match";
+    int64 elements = 1;
+    for (uint i = 0; i < shape.size(); ++i) {
+        USER_CHECK(shape[i] >= 0 && strides[i] >= 0)
+            << "meta_strided_view requires non-negative dimensions and strides";
+        elements = checked_meta_product(elements, shape[i]);
+    }
+    checked_meta_product(elements, itemsize);
+    // Dense-stride normalization traverses dimensions from the right, even
+    // for an empty tensor. Keep its intermediate products representable too.
+    int64 dense_stride = 1;
+    for (int i = (int)shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, shape[i]);
+    if (!elements) return 0;
+    int64 span = 1;
+    for (uint i = 0; i < shape.size(); ++i)
+        span = checked_meta_sum(span, checked_meta_product(shape[i] - 1, strides[i]));
+    checked_meta_product(span, itemsize);
+    return span;
+}
+
+// Public getters repack these values into NanoVector. Reject values whose
+// packed width cannot round-trip, even when a singleton dimension uses no span.
+NanoVector meta_layout_vector(const vector<int64>& values) {
+    NanoVector result;
+    for (auto value : values) {
+        USER_CHECK(value < (int64(1) << 61))
+            << "meta_strided_view metadata overflow: unsupported packed width";
+        result.push_back(value);
+    }
+    return result;
+}
+
+// Deliberately graph-only: its edges own the source even after the caller
+// drops the base holder. Its definition has no implementation or kernel.
+struct MetaStridedViewOp final : Op {
+    Var* base;
+    Var* output;
+    NanoVector view_shape, view_strides;
+    size_t byte_offset;
+    MetaStridedViewOp(Var* base, NanoVector shape, NanoVector strides, size_t offset)
+        : base(base), view_shape(shape), view_strides(strides), byte_offset(offset) {
+        set_stop_grad();
+        set_flag(OpFlags::_manual_set_vnbb);
+        output = create_output(shape, base->dtype());
+        output->is_meta = true;
+    }
+    const char* name() const override { return "meta_strided_view"; }
+    bool is_storage_view() const override { return true; }
+    void infer_shape() override {
+        output->set_shape(view_shape);
+        output->storage_strides = view_strides;
+        output->share_with(base, byte_offset);
+    }
+    void run() override {
+        USER_ERROR << "Cannot execute meta_strided_view: no data storage";
+    }
+};
+}
+
+VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
+        vector<int64> strides, int64 offset) {
+    Var* source = base->var;
+    USER_CHECK(source->is_meta && !source->mem_ptr && !source->allocator)
+        << "meta_strided_view requires a metadata-only base tensor";
+    USER_CHECK(offset >= 0) << "meta_strided_view requires a non-negative offset";
+    vector<int64> source_strides;
+    // Validate the dense product first, before storage_stride multiplies it.
+    int64 source_elements = 1;
+    for (auto extent : source->shape) {
+        USER_CHECK(extent >= 0) << "meta_strided_view requires a static base shape";
+        source_elements = checked_meta_product(source_elements, extent);
+    }
+    checked_meta_product(source_elements, source->dsize());
+    int64 dense_stride = 1;
+    for (int i = (int)source->shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, source->shape[i]);
+    for (uint i = 0; i < source->shape.size(); ++i)
+        source_strides.push_back(source->storage_stride(i));
+    auto capacity = checked_meta_span(source->shape.to_vector(), source_strides, source->dsize());
+    auto span = checked_meta_span(shape, strides, source->dsize());
+    USER_CHECK(offset <= capacity && span <= capacity - offset)
+        << "meta_strided_view exceeds the base metadata storage span";
+    auto byte_offset = checked_meta_product(offset, source->dsize());
+    USER_CHECK(source->storage_offset_bytes <= (size_t)std::numeric_limits<int64>::max())
+        << "meta_strided_view metadata overflow";
+    checked_meta_sum(checked_meta_sum((int64)source->storage_offset_bytes, byte_offset),
+        checked_meta_product(span, source->dsize()));
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta_strided_view tensor rank exceeds the native limit";
+    static const bool registered = [] {
+        // Graph consumers query operator identity even without execution.
+        // Register only that identity, with no CPU or accelerator kernel.
+        op_registry().register_op({"meta_strided_view", __FILE__, ""});
+        return true;
+    }();
+    (void)registered;
+    auto* op = new MetaStridedViewOp(source, meta_layout_vector(shape),
+        meta_layout_vector(strides), (size_t)byte_offset);
+    op->outputs_holder[0]->set_inputs({op});
+    VarPtr output(move(op->outputs_holder[0]));
+    op->set_inputs({source});
+    op->init();
+    if (!source->autograd_alias) {
+        source->autograd_alias = std::make_shared<AutogradAliasState>();
+        source->autograd_alias->own_requires_grad = !source->is_stop_grad()
+            && !source->flag(VarFlags::_requires_grad_disabled);
+    }
+    output->autograd_alias = std::make_shared<AutogradAliasState>();
+    output->autograd_alias->version = source->autograd_alias->version;
+    output->autograd_alias->own_requires_grad = !output->is_stop_grad()
+        && !output->flag(VarFlags::_requires_grad_disabled);
+    return new VarHolder(move(output));
 }
 
 static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) {

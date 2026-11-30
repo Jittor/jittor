@@ -29,6 +29,12 @@ VarPtr ready_storage_alias(VarHolder* source);
 void submit_pending_fetches();
 // @pyjt(meta_empty)
 VarHolder* meta_empty(NanoVector shape, NanoString dtype=ns_float32);
+// Metadata-only detached view. Offset is in elements from base's logical
+// origin; the requested physical window must fit inside base's own span.
+// @pyjt(meta_strided_view)
+VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
+    vector<int64> strides, int64 offset=0);
+
 // Return the previous setting so nested frontend scopes restore it exactly.
 // @pyjt(_set_meta_construction)
 bool set_meta_construction(bool enabled);
