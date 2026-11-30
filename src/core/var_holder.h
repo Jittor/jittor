@@ -27,6 +27,11 @@ struct GradCallback;
 VarPtr ready_storage_alias(VarHolder* source);
 // @pyjt(submit_pending_fetches)
 void submit_pending_fetches();
+// @pyjt(meta_empty)
+VarHolder* meta_empty(NanoVector shape, NanoString dtype=ns_float32);
+// Return the previous setting so nested frontend scopes restore it exactly.
+// @pyjt(_set_meta_construction)
+bool set_meta_construction(bool enabled);
 VarPtr detach(Var* x);
 VarPtr device_copy(Var* x, int device);
 
@@ -251,6 +256,10 @@ struct VarHolder {
      * (see ``location``): a Var migrated to host memory keeps the device it
      * belongs to and goes back to it.
      */
+    // Native read-only state, independent of Python attributes.
+    // @pyjt(__get___is_meta)
+    inline bool is_meta() { return var->is_meta; }
+
     // @pyjt(__get__device_id)
     inline int device_id() { return var->device_id; }
 
@@ -273,6 +282,7 @@ struct VarHolder {
 
     // @pyjt(location)
     inline string location() {
+        if (var->is_meta) return "meta";
         if (var->flag(VarFlags::_is_swapped))
             return "disk";
         if (var->mem_ptr == nullptr)
@@ -654,6 +664,7 @@ public:
 
     // @pyjt(__get___storage_address)
     inline uint64 storage_address() {
+        if (var->is_meta) return 0;
         // Materialize the tensor in its current placement without migrating
         // it merely to observe the first element's address.
         sync(true, false);

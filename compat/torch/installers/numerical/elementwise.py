@@ -356,6 +356,8 @@ def div(input, other, *, rounding_mode=None, out=None):
         jt,
     )
 
+    from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
+    _check_meta_binary_devices(input, other)
     if rounding_mode not in (None, "trunc", "floor"):
         raise RuntimeError(
             "div expected rounding_mode to be one of None, 'trunc', or 'floor' "

@@ -51,6 +51,11 @@ struct AutogradAliasState {
 
 struct Var final : Node {
     JT_DECLARE_NODE_POOL()
+    // Metadata-only tensors never own or materialize a storage allocation.
+    bool is_meta = false;
+    void require_storage(const char* action) const {
+        USER_CHECK(!is_meta) << action << "is unavailable for a meta tensor: no data storage";
+    }
     NanoVector shape;
     // Element strides; empty means the canonical dense layout. Offset remains
     // represented by mem_ptr relative to the shared allocation's base.
@@ -161,7 +166,7 @@ struct Var final : Node {
     inline NanoString dtype() const { CHECK_EXIST; return ns; }
     inline NanoString& dtype() { CHECK_EXIST; return ns; }
     template <typename T>
-    inline T* ptr() { CHECK_EXIST; check_backward_storage_read(this); return (T*)mem_ptr; }
+    inline T* ptr() { CHECK_EXIST; require_storage("data access"); check_backward_storage_read(this); return (T*)mem_ptr; }
     inline Op* input() { CHECK_EXIST; return _inputs.size() ? (Op*)_inputs.front() : (Op*)nullptr; }
     // Whether anything will read this var's value: a downstream op on a path to
     // a requested result, or a holder (a Python reference, a sync target). This
@@ -187,6 +192,10 @@ struct Var final : Node {
     bool alloc(Allocator* allocator);
     inline void share_with(Var* x, size_t offset = 0) {
         CHECK_EXIST;
+        if (x->is_meta) {
+            USER_CHECK(!mem_ptr && !allocator) << "Cannot alias meta tensor into real storage";
+            is_meta = true;
+        }
         set_storage_version(x->storage_version_token());
         share_src = x;
         share_offset = offset;

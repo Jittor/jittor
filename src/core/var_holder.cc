@@ -84,8 +84,27 @@ PyObject* new_var_data_owner(VarHolder* vh) {
     return capsule;
 }
 
+extern thread_local bool meta_construction;
+
+bool set_meta_construction(bool enabled) {
+    bool previous = meta_construction;
+    meta_construction = enabled;
+    return previous;
+}
+
+VarHolder* meta_empty(NanoVector shape, NanoString dtype) {
+    for (auto extent : shape)
+        USER_CHECK(extent >= 0) << "meta_empty requires non-negative dimensions";
+    VarPtr value(shape, dtype);
+    value->is_meta = true;
+    value->device_id = -1;
+    value->placement = TensorPlacement{};
+    return new VarHolder(std::move(value));
+}
+
 static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) {
     Var* original = source->var;
+    original->require_storage("materialized storage alias");
     USER_CHECK(original->num >= 0 && !original->flag(VarFlags::_execution_failed)
             && original->allocator && (original->mem_ptr || !original->size))
         << "rematerialization needs successfully materialized output storage";
@@ -123,6 +142,7 @@ VarPtr ready_storage_alias(VarHolder* source) {
 extern bool no_grad;
 
 VarHolder* VarHolder::physical_storage_window() {
+    var->require_storage("physical storage window");
     USER_CHECK(no_grad && var->is_finished() && var->num > 0
             && var->allocator && allocation_device(var->allocator).backend == BackendId::Cuda)
         << "physical storage window requires a materialized CUDA tensor in no_grad mode";
@@ -340,6 +360,7 @@ static inline bool host_value_ready(Var* var) {
 }
 
 DataView VarHolder::data() {
+    var->require_storage("data access");
     check_backward_storage_read(var);
     note_readback();
     // A host-resident value is read in place: no sync, no GIL release, so the
@@ -382,6 +403,7 @@ DataView VarHolder::data() {
 }
 
 uint64 VarHolder::raw_ptr() {
+    var->require_storage("raw data pointer");
     note_readback();
     ExecutorEntryScope entry;
     graph_check();
@@ -544,6 +566,8 @@ int preserve_step_readers(const vector<VarHolder*>& storages) {
 }
 
 void VarHolder::validate_copy_from(VarHolder* src) {
+    var->require_storage("physical copy validation");
+    src->var->require_storage("physical copy validation");
     // Reject the unsupported transaction before the custom Function can store
     // bytes. Materialize the real root before constructing its temporary alias.
     USER_CHECK(!state_capture || !view || !view->base)
@@ -604,6 +628,8 @@ bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
             || state_capture_active() || graph_capture_active())
         return false;
     if (targets.empty()) return true;
+    for (size_t i = 0; i < targets.size(); ++i)
+        if (targets[i]->var->is_meta || sources[i]->var->is_meta) return false;
 
     async_exec_wait();
     ExecutorEntryScope entry;
@@ -711,11 +737,29 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
     return true;
 }
 
+// A write into metadata has no bytes to change. Validate its logical contract
+// without submitting the source graph; real destinations cannot read meta data.
+static bool metadata_write(VarHolder* target, VarHolder* source) {
+    if (!target->var->is_meta) {
+        source->var->require_storage("copy from meta into real tensor");
+        return false;
+    }
+    USER_CHECK(target->var->shape == source->var->shape)
+        << "Meta assignment requires matching shapes";
+    USER_CHECK(target->var->dtype() == source->var->dtype())
+        << "Meta assignment requires matching dtypes";
+    target->check_inplace_autograd();
+    target->record_inplace_write();
+    return true;
+}
+
 void VarHolder::copy_into(VarHolder* src, bool sync_src) {
+    if (metadata_write(this, src)) return;
     copy_into_impl(src, sync_src, nullptr);
 }
 
 bool VarHolder::try_fill_bool_cuda(bool value) {
+    if (var->is_meta) return false;
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!no_grad || state_capture_active() || graph_capture_active()
             || var->dtype() != ns_bool || var->num <= 0 || !var->is_contiguous()
@@ -745,6 +789,8 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 
 void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions) {
+    var->require_storage("physical storage copy");
+    src->var->require_storage("physical storage copy");
     check_inplace_autograd();
     ExecutorEntryScope entry;
     // Preserve saved values before a physical write can invalidate their
@@ -1501,6 +1547,7 @@ bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy) {
 }
 
 bool VarHolder::copy_view_into(VarHolder* src) {
+    if (metadata_write(this, src)) return true;
     check_inplace_autograd();
     ExecutorEntryScope entry;
     auto* base = view && view->base ? view->base : this;
@@ -1960,6 +2007,7 @@ VarHolder* VarHolder::assign(VarHolder* v) {
 }
 
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy) {
+    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
     if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
@@ -2044,6 +2092,9 @@ void retain_copy_storage(Allocation& held, Var* var) {
 }
 
 void copy_into_async(VarHolder* dst, VarHolder* src) {
+    CHECK(dst && src && dst->var && src->var);
+    dst->var->require_storage("asynchronous storage copy");
+    src->var->require_storage("asynchronous storage copy");
     async_exec_wait();
     ExecutorEntryScope entry;
     CHECK(dst && src && dst->var && src->var);
@@ -2107,6 +2158,8 @@ void copy_into_async(VarHolder* dst, VarHolder* src) {
 }
 
 void copy_wait(VarHolder* dst) {
+    CHECK(dst && dst->var);
+    dst->var->require_storage("asynchronous storage copy wait");
     async_exec_wait();
     ExecutorEntryScope entry;
     CHECK(dst && dst->var);
@@ -2157,6 +2210,9 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
 
 bool VarHolder::try_indexed_storage_write(VarHolder* values,
         vector<VarHolder*>&& indices, NanoVector axes) {
+    if (var->is_meta || values->var->is_meta) return false;
+    for (auto* index : indices)
+        if (index->var->is_meta) return false;
     if (!no_grad || graph_capture_active()) return false;
     const bool capturing_step = state_capture_active();
     auto* root = is_view() ? view->base : this;
@@ -2270,6 +2326,12 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
 }
 
 VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
+    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
+    if (!logical_write && var->is_meta) {
+        USER_CHECK(var->shape == v->var->shape && var->dtype() == v->var->dtype())
+            << "Meta data replacement requires matching metadata";
+        return this;
+    }
     if (!logical_write) {
         ExecutorEntryScope entry;
         // Finish readers of the old storage before replacing it. The Var and
@@ -2374,6 +2436,7 @@ static bool host_copy_without_migration(Var* var, ArrayArgs& result) {
 #endif
 
 ArrayArgs VarHolder::fetch_sync() {
+    var->require_storage("numpy/fetch");
     check_backward_storage_read(var);
     note_readback();
     ArrayArgs result;
@@ -2445,6 +2508,7 @@ inline static void cast_item_data(ItemData& data) {
 }
 
 ItemData VarHolder::item() {
+    var->require_storage("item");
     note_readback();
     // Keep the entry lock through the final scalar copy, including managed
     // allocations which migrate_to_cpu deliberately leaves on the device.
@@ -2529,7 +2593,7 @@ void sync_all(bool device_sync) {
     vars.reserve(holder_state.pending_size() + fetcher.size());
     holder_state.for_each_pending([&](VarHolder* v) -> bool {
         Var* var = v->var;
-        if (var->is_finished()) return false;
+        if (var->is_meta || var->is_finished()) return false;
         // Same reason `top_weak_sync` skips these: a kept graph is run on
         // purpose by whoever kept it. `sync_all` cannot finish one anyway --
         // `keep_graph` is what leaves it pending -- so sweeping it up here

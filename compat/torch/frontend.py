@@ -138,7 +138,9 @@ def _placement_request(backend, device, like=None, default_placement=True):
             device = default_device()
     dev_type = type(device)
     if dev_type is str:
-        if device == "cpu" or device == "meta":
+        if device == "meta":
+            return None
+        if device == "cpu":
             return 0, 0
         if ":" in device:
             name, idx_str = device.split(":", 1)
@@ -169,10 +171,10 @@ def _placement_request(backend, device, like=None, default_placement=True):
                 else:
                     name = s
                     index = None
-    # Jittor has no meta storage backend. Transformers uses ``device='meta'``
-    # while inspecting checkpoint shapes; materialize those temporary tensors
-    # on host so the subsequent real-weight load can proceed.
-    if name == "meta" or name == "cpu":
+    # Metadata-only Vars have no allocator or physical backend.
+    if name == "meta":
+        return None
+    if name == "cpu":
         return 0, 0
     if name not in ("cuda", "npu"):
         raise NotImplementedError("native Tensor placement does not support device %r" % str(device))
@@ -193,6 +195,19 @@ def _placement_request(backend, device, like=None, default_placement=True):
     return _BACKEND_IDS[selected], index
 
 
+def check_meta_binary_devices(left, right):
+    import jittor as jt
+    if (not isinstance(left, jt.Var) or not isinstance(right, jt.Var)
+            or bool(left._is_meta) == bool(right._is_meta)):
+        return
+    real = right if left._is_meta else left
+    # Native permits a real CPU scalar alongside a metadata-only operand,
+    # but never silently relocates a real non-scalar Tensor to meta.
+    if real.device.type != "cpu" or real.ndim != 0:
+        raise RuntimeError("Tensor on device %s is not on the expected device meta!" % real.device)
+
+
+
 class tensor_frontend:
     """Build/run under the frontend's tensor type, precision and placement.
 
@@ -205,7 +220,7 @@ class tensor_frontend:
     """
 
     __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend",
-                 "_token", "_placement_token", "_precision_token", "_policy_bits")
+                 "_token", "_placement_token", "_precision_token", "_policy_bits", "_meta_token")
 
     def __init__(self, tensor_type, *, device=None, like=None, default_placement=True):
         self._type = tensor_type
@@ -221,8 +236,25 @@ class tensor_frontend:
             return None
         core = backend.core
         self._token = core._set_tensor_frontend_type(self._type)
-        self._placement_token = self._precision_token = self._policy_bits = None
+        self._placement_token = self._precision_token = self._policy_bits = self._meta_token = None
         try:
+            # Explicit devices and existing operands override ambient construction.
+            # An unspecified inner native initializer inherits its outer scope.
+            requested = self._device
+            meta = None
+            if requested is not None:
+                meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
+            elif isinstance(self._like, backend.Var):
+                meta = bool(self._like._is_meta)
+            elif self._default_placement:
+                from .types import active_device_context
+                requested = active_device_context()
+                if requested is None and default_device() == "meta":
+                    requested = "meta"
+                if requested is not None:
+                    meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
+            if meta is not None:
+                self._meta_token = core._set_meta_construction(meta)
             self._precision_token = core._set_float32_precision(
                 *self._type._frontend_precision_policy())
             placement = _placement_request(backend, self._device, self._like,
@@ -256,6 +288,8 @@ class tensor_frontend:
         if backend is None:
             return
         core = backend.core
+        if self._meta_token is not None:
+            core._set_meta_construction(self._meta_token)
         bits = self._policy_bits
         if bits is not None:
             core._set_autograd_policy(bool(bits & 1), bool(bits & 2))

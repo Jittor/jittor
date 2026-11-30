@@ -136,8 +136,7 @@ class FunctionalTensor:
     """Annotation placeholder; no functionalization semantics."""
 
 
-class TorchDispatchMode:
-    """Annotation placeholder; native dispatch does not consult this mode."""
+from ..python_dispatch import TorchDispatchMode
 
 
 class FakeTensorMode(_PlaceholderContext):
@@ -690,8 +689,9 @@ def _api_fake_tensor_unset_fake_temporarily():
     return _ctxlib_utils.nullcontext()
 
 
-def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
-    return None
+def _api_python_dispatch__get_current_dispatch_mode():
+    from ..python_dispatch import _get_current_dispatch_mode
+    return _get_current_dispatch_mode()
 
 
 _INTRA_OP_THREADS = None
@@ -1058,7 +1058,16 @@ def install_parity(ctx):
     )
     python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
+    from .. import python_dispatch as _dispatch_modes
+    python_dispatch._get_current_dispatch_mode_stack = _dispatch_modes._get_current_dispatch_mode_stack
+    python_dispatch._pop_mode_temporarily = _dispatch_modes._pop_mode_temporarily
+    python_dispatch._disable_current_modes = _dispatch_modes._disable_current_modes
     g.utils._python_dispatch = python_dispatch
+    from .factories import _install_dispatch_factories
+    _install_dispatch_factories(ctx)
+    from ..cpu_capabilities import _is_avx512_bf16_supported
+    cpu = ctx.registry.ensure("torch.cpu")
+    cpu._is_avx512_bf16_supported = _is_avx512_bf16_supported
     _register_utility_fidelity(ctx)
 
 
