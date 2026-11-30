@@ -1579,6 +1579,60 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 pf = pf - m * (1e-2 / 0.1) / (np.sqrt(v) / np.sqrt(0.01) + 1e-3)
                 self.assertLess(float(np.abs(p_al.detach().float().cpu().numpy() - pf).max()), tol)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave37_strided_warp_reduce_reshape_grad_and_tiled_depthwise(self):
+        rng = np.random.RandomState(37)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. Fused strided-lane warp reduction on small-inner-dim axis-0 sums (range1 = 2, 3, 5, 10, 16)
+            for c in (2, 3, 5, 10, 16):
+                a_np = rng.randn(8192, c).astype(np.float32)
+                b_np = rng.randn(8192, c).astype(np.float32)
+                a = torch.tensor(a_np, device="cuda")
+                b = torch.tensor(b_np, device="cuda")
+                y = ((1.0 - a) * b * a).sum(dim=0)
+                ref = ((1.0 - a_np) * b_np * a_np).sum(axis=0)
+                self.assertLess(float(np.abs(y.cpu().numpy() - ref).max()), 1e-2)
+
+            # 2. Zero-copy stride-compatible ReshapeOp::grad through torch.stack backward
+            xs_np = [rng.randn(2048).astype(np.float32) for _ in range(16)]
+            xs = [torch.nn.Parameter(torch.tensor(v, device="cuda")) for v in xs_np]
+            w_np = rng.randn(2048, 16).astype(np.float32)
+            loss = (torch.stack(xs, dim=-1) * torch.tensor(w_np, device="cuda")).sum()
+            loss.backward()
+            for i, p in enumerate(xs):
+                self.assertLess(float(np.abs(p.grad.cpu().numpy() - w_np[:, i]).max()), 1e-5)
+
+            # 3. Spatially-tiled 5x5 depthwise conv fwd + bwd with frozen filter (need_dw=False) and trainable filter
+            x_np = rng.randn(1, 3, 64, 64).astype(np.float32)
+            k_np = (rng.randn(3, 1, 5, 5) * 0.1).astype(np.float32)
+            # Frozen filter (SSIM pattern)
+            x_f = torch.nn.Parameter(torch.tensor(x_np, device="cuda"))
+            k_f = torch.tensor(k_np, device="cuda")
+            y_f = torch.nn.functional.conv2d(x_f, k_f, padding=2, groups=3)
+            g_np = rng.randn(*y_f.shape).astype(np.float32)
+            (y_f * torch.tensor(g_np, device="cuda")).sum().backward()
+            # Trainable filter with stride=2 (exercises tiled KernelDepthwiseConv + InputGrad + FilterGrad)
+            x_t = torch.nn.Parameter(torch.tensor(x_np, device="cuda"))
+            k_t = torch.nn.Parameter(torch.tensor(k_np, device="cuda"))
+            y_t = torch.nn.functional.conv2d(x_t, k_t, stride=2, padding=2, groups=3)
+            g_t = rng.randn(*y_t.shape).astype(np.float32)
+            (y_t * torch.tensor(g_t, device="cuda")).sum().backward()
+            # Verify against explicit numpy convolution
+            ref_y = np.zeros_like(x_np)
+            pad_x = np.pad(x_np, ((0, 0), (0, 0), (2, 2), (2, 2)))
+            for kh in range(5):
+                for kw in range(5):
+                    ref_y += k_np[:, :, kh, kw][None, :, None, None] * pad_x[:, :, kh:kh+64, kw:kw+64]
+            self.assertLess(float(np.abs(y_f.detach().cpu().numpy() - ref_y).max()), 1e-4)
+            ref_dx = np.zeros_like(x_np)
+            pad_g = np.pad(g_np, ((0, 0), (0, 0), (2, 2), (2, 2)))
+            for kh in range(5):
+                for kw in range(5):
+                    ref_dx += k_np[:, :, 4 - kh, 4 - kw][None, :, None, None] * pad_g[:, :, kh:kh+64, kw:kw+64]
+            self.assertLess(float(np.abs(x_f.grad.cpu().numpy() - ref_dx).max()), 1e-4)
+            self.assertIsNotNone(x_t.grad)
+            self.assertIsNotNone(k_t.grad)
+
 
 if __name__ == "__main__":
     unittest.main()

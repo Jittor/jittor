@@ -74,7 +74,8 @@ class DepthwiseConv(Function):
     def grad(self, grad):
         x, weight = self.save_vars
         gradients = depthwise_backward(
-            x, weight, grad, weight.shape[-2:], self.stride, self.padding, self.dilation)
+            x, weight, grad, weight.shape[-2:], self.stride, self.padding, self.dilation,
+            need_dx=not x.is_stop_grad(), need_dw=not weight.is_stop_grad())
         if self.has_bias:
             return (*gradients, grad.sum((0, 2, 3)))
         return gradients

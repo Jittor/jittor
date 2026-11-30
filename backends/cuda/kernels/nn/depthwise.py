@@ -171,15 +171,15 @@ def _depthwise_forward_rows(x, weight, output_shape, padding, bias=None):
 
 def _supports_depthwise_rows(x, weight, output_shape, stride, dilation):
     kh, kw = weight.shape[-2:]
-    # Large filters reuse input pixels across adjacent output rows and
-    # columns. Each output still accumulates in row-major order. The bounds
-    # keep this unrolled kernel within a practical register budget.
-    return (stride == dilation == (1, 1) and 49 <= kh * kw and max(kh, kw) <= 9
+    # Reuse input pixels across 4x2 output tiles for 3x3..9x9 stride-1 FP32
+    # depthwise convolutions with full spatial grid parallelism.
+    return (stride == dilation == (1, 1) and 9 <= kh * kw and max(kh, kw) <= 9
             and dtype_name(x.dtype) == dtype_name(weight.dtype) == "float32"
+            and x._storage_is_contiguous() and weight._storage_is_contiguous()
             and x.shape[0] <= 65535 and x.shape[1] <= 65535
             and 4 <= output_shape[2] and output_shape[2] * output_shape[3] < (1 << 30)
             and x.shape[2] * x.shape[3] < (1 << 30)
-            and x.numel() >= (1 << 18))
+            and x.numel() >= 4096)
 
 
 def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
@@ -205,57 +205,54 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
             int stride_height,
             int stride_width>
         __global__ void KernelDepthwiseConv(
-            const T *const input_data, const T *const filter_data, const int batch_size,
-            const int output_channels, const int output_height,
+            const T *const __restrict__ input_data, const T *const __restrict__ filter_data,
+            const int batch_size, const int output_channels, const int output_height,
             const int output_width, const int input_channels,
             const int input_height, const int input_width,
             const int padding_height, const int padding_width,
-            const int dilate_height, const int dilate_width, T *const output_data) {
-            const int kWeghtSize = filter_height * filter_width;
-            T r_weight[kWeghtSize];
-            const int batch = blockIdx.y;
-            const int c_out = blockIdx.x;
-            const T* weight = filter_data + c_out * filter_height * filter_width;
-            for (int i = 0; i < filter_height * filter_width; i++) r_weight[i] = weight[i];
+            const int dilate_height, const int dilate_width,
+            const int tiles_w, T *const __restrict__ output_data) {
+            constexpr int kWeightSize = filter_height * filter_width;
+            __shared__ alignas(T) unsigned char s_weight_raw[kWeightSize * sizeof(T)];
+            T* s_weight = reinterpret_cast<T*>(s_weight_raw);
+            const int batch = blockIdx.z;
+            const int c_out = blockIdx.y;
+            const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+            const int bthreads = blockDim.x * blockDim.y;
+            const T* weight = filter_data + c_out * kWeightSize;
+            for (int i = tid; i < kWeightSize; i += bthreads) s_weight[i] = weight[i];
+            __syncthreads();
 
-            for (int w_out = threadIdx.x; w_out < output_width; w_out += blockDim.x) {
-                for (int h_out = threadIdx.y; h_out < output_height; h_out += blockDim.y) {
-                    const int batch = blockIdx.y;
-                    const int c_out = blockIdx.x;
+            const int tile_x = blockIdx.x % tiles_w;
+            const int tile_y = blockIdx.x / tiles_w;
+            const int w_out = tile_x * blockDim.x + threadIdx.x;
+            const int h_out = tile_y * blockDim.y + threadIdx.y;
+            if (w_out >= output_width || h_out >= output_height) return;
 
-                    const int c_in = c_out;
-                    T value = 0;
-                    const int h_in_start = -padding_height + h_out * stride_height;
-                    const int w_in_start = -padding_width + w_out * stride_width;
-                    const int h_in_end = h_in_start + filter_height * dilate_height;
-                    const int w_in_end = w_in_start + filter_width * dilate_width;
-
-                    const int in_offset =
-                        ((batch * input_channels + c_in) * input_height) * input_width;
-
-                    const int h_end = h_in_end < input_height ? h_in_end : input_height;
-                    const int w_end = w_in_end < input_width ? w_in_end : input_width;
-                    const int h_start = h_in_start > 0 ? h_in_start : 0;
-                    const int w_start = w_in_start > 0 ? w_in_start : 0;
-
-                    for (int h_in = h_in_start, h_f = 0; h_f < filter_height;
-                        h_in += dilate_height, h_f++) {
-                        for (int w_in = w_in_start, w_f = 0; w_f < filter_width;
-                            w_in += dilate_width, w_f++) {
-                            if (h_in >= 0 && h_in < input_height && w_in >= 0 &&
-                                w_in < input_width) {
-                                const int offset = in_offset + h_in * input_width + w_in;
-                                value = jt_depthwise_accumulate(
-                                    r_weight[h_f * filter_width + w_f], input_data[offset], value);
-                            }
+            const size_t in_offset =
+                ((size_t)batch * input_channels + c_out) * input_height * input_width;
+            const int h_in_start = -padding_height + h_out * stride_height;
+            const int w_in_start = -padding_width + w_out * stride_width;
+            T value = 0;
+            #pragma unroll
+            for (int h_f = 0; h_f < filter_height; ++h_f) {
+                const int h_in = h_in_start + h_f * dilate_height;
+                if ((unsigned)h_in < (unsigned)input_height) {
+                    const T* x_row = input_data + in_offset + (size_t)h_in * input_width;
+                    #pragma unroll
+                    for (int w_f = 0; w_f < filter_width; ++w_f) {
+                        const int w_in = w_in_start + w_f * dilate_width;
+                        if ((unsigned)w_in < (unsigned)input_width) {
+                            value = jt_depthwise_accumulate(
+                                s_weight[h_f * filter_width + w_f], x_row[w_in], value);
                         }
                     }
-                    int index =
-                        ((batch * gridDim.x + c_out) * output_height + h_out) * output_width +
-                        w_out;
-                    output_data[index] = value;
                 }
             }
+            const size_t index =
+                (((size_t)batch * output_channels + c_out) * output_height + h_out)
+                * output_width + w_out;
+            output_data[index] = value;
         }
         """,
         cuda_src=f"""
@@ -279,40 +276,88 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
             const int dilate_height = {dilation[0]};
             const int dilate_width = {dilation[1]};
 
-            int thread = 512;
-            if (output_width > 1024 && output_width <= 2048)
-                thread = (output_width - 1) / 2 + 1;
-            else if (output_width > 512 && output_width <= 1024)
-                thread = output_width;
-            // The kernel caches the whole filter in per-thread registers, so a
-            // large filter (11x11: 158 registers) lowers maxThreadsPerBlock
-            // below the 384-512 threads requested above and the launch fails
-            // with cudaErrorLaunchOutOfResources. Clamp the block size to the
-            // kernel's own limit before deriving the y dimension.
-            cudaFuncAttributes attributes;
-            if (cudaFuncGetAttributes(&attributes,
-                    KernelDepthwiseConv<input_type, ksize_height, ksize_width,
-                        stride_height, stride_width>) == cudaSuccess
-                    && attributes.maxThreadsPerBlock > 0)
-                thread = std::min(thread, attributes.maxThreadsPerBlock);
-            int blocks = std::min(std::max(thread / output_width, 1), output_height);
-            dim3 threads(std::min(output_width, thread), blocks, 1);
-            dim3 grid(output_channels, batch_size, 1);
-            KernelDepthwiseConv<
-                input_type, ksize_height, ksize_width,
-                stride_height, stride_width>
-            <<<grid, threads>>>(
-                input_p, filter_p, batch_size, output_channels, output_height,
-                output_width, input_channels, input_height, input_width,
-                padding_height, padding_width, dilate_height,
-                dilate_width, output_p);
+            if (output->num > 0) {{
+                const int tx = std::min(32, output_width);
+                const int ty = std::min(std::max(256 / tx, 1), output_height);
+                const int tiles_w = (output_width + tx - 1) / tx;
+                const int tiles_h = (output_height + ty - 1) / ty;
+                dim3 threads(tx, ty, 1);
+                dim3 grid(tiles_w * tiles_h, output_channels, batch_size);
+                KernelDepthwiseConv<
+                    input_type, ksize_height, ksize_width,
+                    stride_height, stride_width>
+                <<<grid, threads>>>(
+                    input_p, filter_p, batch_size, output_channels, output_height,
+                    output_width, input_channels, input_height, input_width,
+                    padding_height, padding_width, dilate_height,
+                    dilate_width, tiles_w, output_p);
+            }}
         """
         )
 
 
-def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation):
+def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation,
+                       *, need_dx=True, need_dw=True):
     Kh, Kw = kernel_size
-    return jt.code([x.shape, weight.shape], [x.dtype, weight.dtype], [x, weight, grad],
+    if not need_dx and not need_dw:
+        return [None, None]
+    out_shapes = []
+    out_dtypes = []
+    if need_dx:
+        out_shapes.append(x.shape)
+        out_dtypes.append(x.dtype)
+    if need_dw:
+        out_shapes.append(weight.shape)
+        out_dtypes.append(weight.dtype)
+    dx_alias = "@alias(input_grad, out0)" if need_dx else ""
+    dw_alias = "@alias(filter_grad, out1)" if (need_dx and need_dw) else ("@alias(filter_grad, out0)" if need_dw else "")
+    dx_launch = """
+        if (input_grad->num > 0) {
+            const int tx = std::min(32, input_width);
+            const int ty = std::min(std::max(256 / tx, 1), input_height);
+            const int tiles_w = (input_width + tx - 1) / tx;
+            const int tiles_h = (input_height + ty - 1) / ty;
+            dim3 threads(tx, ty, 1);
+            dim3 grid(tiles_w * tiles_h, input_channels, batch_size);
+            KernelDepthwiseConvInputGradCFilter<
+                input_type, ksize_height, ksize_width,
+                stride_height, stride_width>
+                <<<grid, threads, 0>>>(
+                input_p, output_grad_p, filter_p, batch_size,
+                output_channels, output_height, output_width, input_channels,
+                input_height, input_width, padding_height,
+                padding_width, dilate_height, dilate_width, tiles_w, input_grad_p);
+        }
+    """ if need_dx else ""
+    dw_launch = """
+        {
+            int block_size = 512;
+            if (output_width > 1024 && output_width <= 2048)
+                block_size = (output_width - 1) / 2 + 1;
+            else if (output_width > 512 && output_width <= 1024)
+                block_size = output_width;
+            cudaFuncAttributes filter_grad_attributes;
+            if (cudaFuncGetAttributes(&filter_grad_attributes,
+                    KernelDepthwiseConvFilterGrad<input_type>) == cudaSuccess
+                    && filter_grad_attributes.maxThreadsPerBlock > 0)
+                block_size = std::min(block_size, filter_grad_attributes.maxThreadsPerBlock);
+            int crop_output_height =
+                std::min(std::max(block_size / output_width, 1), output_height);
+
+            dim3 fgrid(ksize_width, ksize_height, output_channels);
+            dim3 fthreads(std::min(output_width, block_size), crop_output_height, 1);
+            cudaMemsetAsync(filter_grad_p, 0, filter_grad->size);
+
+            KernelDepthwiseConvFilterGrad<
+                input_type><<<fgrid, fthreads, 0>>>(
+                output_grad_p, input_p, batch_size, output_channels,
+                output_height, output_width, input_channels, input_height,
+                input_width, ksize_height, ksize_width,
+                stride_height, stride_width, padding_height, padding_width,
+                dilate_height, dilate_width, filter_grad_p);
+        }
+    """ if need_dw else ""
+    res = jt.code(out_shapes, out_dtypes, [x, weight, grad],
         cuda_header = f"#include <{library_resource('cub', 'home')}cub/cub.cuh>"+"""
     template <typename T>
     __device__ __inline__ void CudaAtomicAddWithWarp(T* sum, T value) {
@@ -336,68 +381,68 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation):
         atomicAdd(sum, value);
     }
 
-    // CUDA kernel to compute the depthwise convolution backprop w.r.t input.
+    // Spatially-tiled CUDA kernel to compute depthwise convolution backprop w.r.t. input.
     template <typename T,
         int filter_height,
         int filter_width,
         int stride_height,
         int stride_width>
     __global__ void KernelDepthwiseConvInputGradCFilter(
-        const T *const input_data, const T *const output_grad_data,
-        const T *const filter_data, const int batch_size,
+        const T *const __restrict__ input_data, const T *const __restrict__ output_grad_data,
+        const T *const __restrict__ filter_data, const int batch_size,
         const int output_channels, const int output_height,
         const int output_width, const int input_channels,
         const int input_height, const int input_width,
         const int padding_height, const int padding_width,
         const int dilate_height, const int dilate_width,
-        T *const input_grad_data) {
-        const int kWeghtSize = filter_height * filter_width + 1;
-        T r_weight[kWeghtSize];
-        const int batch = blockIdx.y;
-        const int c_in = blockIdx.x;
+        const int tiles_w, T *const __restrict__ input_grad_data) {
+        constexpr int kWeightSize = filter_height * filter_width;
+        __shared__ alignas(T) unsigned char s_weight_raw[kWeightSize * sizeof(T)];
+        T* s_weight = reinterpret_cast<T*>(s_weight_raw);
+        const int batch = blockIdx.z;
+        const int c_in = blockIdx.y;
+        const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const int bthreads = blockDim.x * blockDim.y;
+        const T* weight = filter_data + c_in * kWeightSize;
+        for (int i = tid; i < kWeightSize; i += bthreads)
+            s_weight[i] = weight[kWeightSize - 1 - i];
+        __syncthreads();
 
-        const T* weight = filter_data + c_in * filter_height * filter_width;
-        for (int i = 0; i < filter_height * filter_width; i++)
-            r_weight[i] =
-                weight[filter_height * filter_width - i - 1];
+        const int tile_x = blockIdx.x % tiles_w;
+        const int tile_y = blockIdx.x / tiles_w;
+        const int w_in = tile_x * blockDim.x + threadIdx.x;
+        const int h_in = tile_y * blockDim.y + threadIdx.y;
+        if (w_in >= input_width || h_in >= input_height) return;
 
-        for (int w_in = threadIdx.x; w_in < input_width; w_in += blockDim.x) {
-            for (int h_in = threadIdx.y; h_in < input_height; h_in += blockDim.y) {
-                const int batch = blockIdx.y;
-                const int c_in = blockIdx.x;
-
-                int h_out_start = h_in - (filter_height - 1) * dilate_height + padding_height;
-
-                int w_out_start = w_in - (filter_width - 1) * dilate_width + padding_width;
-
-                T value = 0;
-                int index =
-                    ((batch * gridDim.x + c_in) * input_height + h_in) * input_width +
-                    w_in;
-
-                for (int h_out = h_out_start, h_f = 0; h_f < filter_height;
-                    h_out += dilate_height, h_f++) {
-                    for (int w_out = w_out_start, w_f = 0; w_f < filter_width;
-                        w_out += dilate_width, w_f++) {
-                        int s_h_out = h_out / stride_height;
-                        int s_w_out = w_out / stride_width;
-                        if (h_out % stride_height == 0 && w_out % stride_width == 0 &&
-                            s_h_out >= 0 && s_h_out < output_height && s_w_out >= 0 &&
-                            s_w_out < output_width) {
-                        const int output_grad_offset =
-                            ((batch * output_channels + c_in) * output_height +
-                            s_h_out) *
-                                output_width +
-                            s_w_out;
-                        value +=
-                            output_grad_data[output_grad_offset] *
-                            r_weight[h_f * filter_width + w_f];
+        const int h_out_start = h_in - (filter_height - 1) * dilate_height + padding_height;
+        const int w_out_start = w_in - (filter_width - 1) * dilate_width + padding_width;
+        const size_t grad_base =
+            ((size_t)batch * output_channels + c_in) * output_height * output_width;
+        T value = 0;
+        #pragma unroll
+        for (int h_f = 0; h_f < filter_height; ++h_f) {
+            const int h_out = h_out_start + h_f * dilate_height;
+            if (h_out >= 0 && (stride_height == 1 || (h_out % stride_height == 0))) {
+                const int s_h_out = stride_height == 1 ? h_out : (h_out / stride_height);
+                if (s_h_out < output_height) {
+                    const T* g_row = output_grad_data + grad_base + (size_t)s_h_out * output_width;
+                    #pragma unroll
+                    for (int w_f = 0; w_f < filter_width; ++w_f) {
+                        const int w_out = w_out_start + w_f * dilate_width;
+                        if (w_out >= 0 && (stride_width == 1 || (w_out % stride_width == 0))) {
+                            const int s_w_out = stride_width == 1 ? w_out : (w_out / stride_width);
+                            if (s_w_out < output_width) {
+                                value += g_row[s_w_out] * s_weight[h_f * filter_width + w_f];
+                            }
                         }
                     }
                 }
-                input_grad_data[index] = value;
             }
         }
+        const size_t index =
+            (((size_t)batch * input_channels + c_in) * input_height + h_in)
+            * input_width + w_in;
+        input_grad_data[index] = value;
     }
 
     // Cuda kernel to compute the depthwise convolution backprop w.r.t. filter.
@@ -417,7 +462,6 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation):
         for (int image_w = threadIdx.x; image_w < output_width;
             image_w += blockDim.x) {
             for (int bid = 0; bid < num; bid++) {
-            //for (int bid = threadIdx.z; bid < num; bid+=blockDim.z) {
                 for (int image_h = threadIdx.y; image_h < output_height;
                     image_h += blockDim.y) {
                     int kernel_id = blockIdx.z;
@@ -447,12 +491,11 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation):
     }
         """,
     cuda_src=f"""
-    // source for backward to data
         @alias(input, in0)
         @alias(filter, in1)
         @alias(output_grad, in2)
-        @alias(input_grad, out0)
-        @alias(filter_grad, out1)
+        {dx_alias}
+        {dw_alias}
 
         const int batch_size = input_shape0;
         const int input_channels = input_shape1;
@@ -469,58 +512,12 @@ def depthwise_backward(x, weight, grad, kernel_size, stride, padding, dilation):
         const int padding_width = {padding[1]};
         const int dilate_height = {dilation[0]};
         const int dilate_width = {dilation[1]};
-
-        int thread = 512;
-        if (input_width > 1024 && input_width <= 2048)
-        thread = (input_width - 1) / 2 + 1;
-        else if (input_width > 512 && input_width <= 1024)
-        thread = input_width;
-        // The input-gradient kernel caches the filter in per-thread registers
-        // (11x11: well above 128 registers), so clamp the block size to the
-        // kernel limit before deriving the y dimension.
-        cudaFuncAttributes input_grad_attributes;
-        if (cudaFuncGetAttributes(&input_grad_attributes,
-                KernelDepthwiseConvInputGradCFilter<input_type, ksize_height,
-                    ksize_width, stride_height, stride_width>) == cudaSuccess
-                && input_grad_attributes.maxThreadsPerBlock > 0)
-            thread = std::min(thread, input_grad_attributes.maxThreadsPerBlock);
-        int blocks = std::min(std::max(thread / input_width, 1), input_height);
-        dim3 threads(std::min(input_width, thread), blocks, 1);
-        dim3 grid(input_channels, batch_size, 1);
-        KernelDepthwiseConvInputGradCFilter<
-            input_type, ksize_height, ksize_width
-            , stride_height, stride_width>
-            <<<grid, threads, 0>>>(
-            input_p, output_grad_p, filter_p, batch_size,
-            output_channels, output_height, output_width, input_channels,
-            input_height, input_width, padding_height,
-            padding_width, dilate_height, dilate_width, input_grad_p);
-
-    // source for backward to filter
-
-        int block_size = 512;
-        if (output_width > 1024 && output_width <= 2048)
-        block_size = (output_width - 1) / 2 + 1;
-        else if (output_width > 512 && output_width <= 1024)
-        block_size = output_width;
-        cudaFuncAttributes filter_grad_attributes;
-        if (cudaFuncGetAttributes(&filter_grad_attributes,
-                KernelDepthwiseConvFilterGrad<input_type>) == cudaSuccess
-                && filter_grad_attributes.maxThreadsPerBlock > 0)
-            block_size = std::min(block_size, filter_grad_attributes.maxThreadsPerBlock);
-        int crop_output_height =
-            std::min(std::max(block_size / output_width, 1), output_height);
-
-        grid = dim3(ksize_width, ksize_height, output_channels);
-        threads = dim3(std::min(output_width, block_size), crop_output_height, 1);
-        cudaMemsetAsync(filter_grad_p, 0, filter_grad->size);
-
-        KernelDepthwiseConvFilterGrad<
-            input_type><<<grid, threads, 0>>>(
-            output_grad_p, input_p, batch_size, output_channels,
-            output_height, output_width, input_channels, input_height,
-            input_width, ksize_height, ksize_width,
-            stride_height, stride_width, padding_height, padding_width,
-            dilate_height, dilate_width, filter_grad_p);
+        {dx_launch}
+        {dw_launch}
     """
     )
+    if need_dx and need_dw:
+        return res
+    if need_dx:
+        return [res[0], None]
+    return [None, res[0]]

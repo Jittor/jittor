@@ -113,6 +113,12 @@ void WarpReducePass::run() {
                 ? " { _wr_value.real += __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
                   " _wr_value.imag += __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off); }"
                 : " _wr_value += __shfl_down_sync(_wr_mask, _wr_value, _wr_off);";
+            string strided_shuffle = complex
+                ? " { auto _wr_pr = __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
+                  " auto _wr_pi = __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off);"
+                  " if (_wr_strided && _wr_off >= _wr_s) { _wr_value.real += _wr_pr; _wr_value.imag += _wr_pi; } }"
+                : " { auto _wr_pv = __shfl_down_sync(_wr_mask, _wr_value, _wr_off);"
+                  " if (_wr_strided && _wr_off >= _wr_s) _wr_value += _wr_pv; }";
             body =
                 "{ auto _wr_mask = __activemask();"
                 // A lane is its linear thread index modulo 32; blockDim.x alone
@@ -127,7 +133,31 @@ void WarpReducePass::run() {
                 + shuffle +
                 " if ((_wr_tid & 31) == 0)"
                 " atomicAdd(&(" + pointer + "[" + index + "]), _wr_value);"
-                " } else " + fallback + " }";
+                " }\n#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700\n"
+                " else {"
+                " unsigned _wr_peers = __match_any_sync(_wr_mask, (unsigned long long)(" + index + "));"
+                " unsigned _wr_lane = _wr_tid & 31u;"
+                " unsigned _wr_leader = (unsigned)(__ffs(_wr_peers) - 1);"
+                " unsigned _wr_rest = _wr_peers ^ (1u << _wr_leader);"
+                " int _wr_s = _wr_rest ? (__ffs(_wr_rest) - 1 - (int)_wr_leader) : 0;"
+                " unsigned _wr_expect = _wr_s == 1 ? 0xffffffffu"
+                " : _wr_s == 2 ? 0x55555555u"
+                " : _wr_s == 4 ? 0x11111111u"
+                " : _wr_s == 8 ? 0x01010101u"
+                " : _wr_s == 16 ? 0x00010001u : 0u;"
+                " bool _wr_strided = (_wr_expect != 0u) && (_wr_leader < (unsigned)_wr_s)"
+                " && (_wr_peers == (_wr_expect << _wr_leader));"
+                " if (__any_sync(_wr_mask, _wr_strided)) {"
+                " for (int _wr_off = 16; _wr_off > 0; _wr_off >>= 1)"
+                + strided_shuffle +
+                " }"
+                " if (_wr_strided) {"
+                " if (_wr_lane == _wr_leader)"
+                " atomicAdd(&(" + pointer + "[" + index + "]), _wr_value);"
+                " } else " + fallback +
+                " }\n#else\n"
+                " else " + fallback +
+                "\n#endif\n }";
         } else if (has_direct) {
             body = "{ " + fallback + " }";
         } else {
