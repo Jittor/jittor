@@ -19,17 +19,27 @@ def _permutation_view(input, axes):
 
 
 def _torch_unbind(input, dim=0):
-    """Return one indexed storage view for each slice along the axis."""
+    """Return slices along the axis; share split backward when autograd tracks input."""
+    if getattr(input, "is_nested", False) and hasattr(input, "unbind"):
+        return input.unbind(dim)
     from jittor._core.var import _transpose_axis
 
     rank = input.ndim
     if not rank:
         raise IndexError("unbind requires a tensor with at least one dimension")
     axis = _transpose_axis(dim, rank, 0)
+    length = int(input.shape[axis])
+    if not length:
+        return ()
+    if getattr(input, "requires_grad", False) and not jt.flags.no_grad:
+        # Share one native multi-output split backward instead of building a
+        # full-input setitem-gradient graph per independently indexed slice.
+        owner = get_install_context(jt).target_namespace
+        return tuple(part.squeeze(axis) for part in owner.split(input, [1] * length, dim=axis))
     prefix = (slice(None),) * axis
     # The native CUDA unbind can copy several slices in one launch. Torch
     # exposes a view even for large slices whose innermost stride is > 1.
-    return tuple(input[prefix + (index,)] for index in range(input.shape[axis]))
+    return tuple(input[prefix + (index,)] for index in range(length))
 
 
 def _torch_permute(input, *dims, **kwargs):
