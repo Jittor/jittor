@@ -1517,6 +1517,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 )
 
             # FP16 bias-free capture linear keeps tight FP32-accum split-K parity
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
             x_np = rng.randn(128, 1280).astype(np.float16)
             w_np = (rng.randn(2048, 1280) * 0.02).astype(np.float16)
             ref = x_np.astype(np.float32) @ w_np.astype(np.float32).T
@@ -1528,7 +1529,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
 
             lm_head(xh).sync()
             runner = torch.compile(lm_head, mode="reduce-overhead")
-            for _ in range(4):
+            for _ in range(5):
                 o = runner(xh)
                 o.sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
