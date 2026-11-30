@@ -281,6 +281,7 @@ include backends/cuda/kernels/cutt/cutt_transpose_op.cc
 include backends/cuda/kernels/cutt/cutt_transpose_op.h
 include backends/cuda/kernels/debug/nan_checker.cu
 include backends/cuda/kernels/math/src/gamma_grad.h
+include backends/cuda/kernels/nn/cudnn_conv_epilogue.cc
 include backends/cuda/kernels/nn/cudnn_sdpa.cc
 include backends/cuda/kernels/nn/efficient_attention.cu
 include backends/cuda/kernels/nn/efficient_attention.h

@@ -5,7 +5,7 @@ import math
 import os
 
 import jittor as jt
-from jittor._runtime.dispatch import dispatch_context, native_rule, optional_kernel, register_kernel
+from jittor._runtime.dispatch import dispatch_context, native_rule, optional_kernel, register_kernel, select_kernel
 from jittor._runtime.backend_libraries import get_library_ops
 from jittor._runtime.core_api import _output_requires_grad
 from jittor.nn.functional._amp import bias_for_compute_dtype
@@ -153,12 +153,67 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
     cudnn = get_library_ops("cudnn")
 
     def channels_last(source):
+        x_in = x if source is None else source
+        x_nchw = source is None
+        w_oihw = (layout == "oihw")
         y = cudnn.cudnn_conv(
-            x if source is None else source, filter_, sh, sw, ph, pw, dh, dw, groups,
-            "abcd" if source is None else "acdb", layout, "acdb")
+            x_in, filter_, sh, sw, ph, pw, dh, dw, groups,
+            "abcd" if x_nchw else "acdb", layout, "acdb")
         if bias is not None:
-            y = y + bias_for_compute_dtype(y, bias)
-        return channels_last_view(y)
+            y_out = y + bias_for_compute_dtype(y, bias)
+        else:
+            y_out = y
+        view = channels_last_view(y_out)
+        if (jt.flags.no_grad and not jt.flags.amp_reg and groups == 1
+                and _jittor_dtype_name(x.dtype) in _HALF
+                and x_in._storage_is_contiguous() and filter_._storage_is_contiguous()):
+            x_ver = x_in._saved_storage_version()
+            w_ver = filter_._saved_storage_version()
+            b_var = bias_for_compute_dtype(y, bias) if bias is not None else None
+            b_ver = b_var._saved_storage_version() if isinstance(b_var, jt.Var) else None
+
+            def _build_epilogue(scale=None, shift=None, residual=None, act=""):
+                if (not jt.flags.no_grad or jt.flags.amp_reg
+                        or x_in._saved_storage_version() != x_ver
+                        or filter_._saved_storage_version() != w_ver):
+                    return None
+                if b_var is not None:
+                    if b_var._saved_storage_version() != b_ver or scale is not None or shift is not None:
+                        return None
+                    eff_bias = b_var
+                else:
+                    eff_bias = shift
+                epilogue = select_kernel("conv2d.epilogue", x_in)
+                if epilogue is None:
+                    return None
+                return epilogue(
+                    x_in, filter_,
+                    x_nchw=x_nchw, w_oihw=w_oihw,
+                    stride=(sh, sw), padding=(ph, pw), dilation=(dh, dw),
+                    scale=scale, bias=eff_bias, residual=residual, act=act,
+                )
+
+            from jittor.nn.functional.activation import offer_activation
+
+            def _activate(kind):
+                if kind not in ("relu", "silu", "gelu_tanh", "sigmoid"):
+                    return None
+                res = _build_epilogue(act=kind)
+                return None if res is None else res[0]
+
+            def _residual(kind, r, storage=False):
+                if kind not in ("relu", "silu", "gelu_tanh", "sigmoid"):
+                    return None
+                r_nhwc = r if storage else channels_last_source(r)
+                if r_nhwc is None:
+                    return None
+                res = _build_epilogue(residual=r_nhwc, act=kind)
+                return None if res is None else res[0]
+
+            if b_var is None:
+                view.__dict__["_jt_conv_affine"] = (view.id, _build_epilogue)
+            offer_activation(view, _activate, residual=_residual, storage=y_out)
+        return view
 
     dtype = _jittor_dtype_name(x.dtype)
     training = _training_channels_last(x, weight, bias, groups, dtype)

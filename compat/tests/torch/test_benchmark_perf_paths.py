@@ -1348,6 +1348,74 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 o.sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave33_cudnn_conv_epilogue(self):
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            for dtype in (torch.float16, torch.bfloat16):
+                tol = 3e-2 if dtype == torch.bfloat16 else 1.5e-2
+                # 1. NCHW first conv -> BN -> ReLU (ResNet stem)
+                c1 = torch.nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3, bias=False).to("cuda", dtype).eval()
+                bn1 = torch.nn.BatchNorm2d(64).to("cuda", dtype).eval()
+                bn1.running_mean.uniform_(-0.2, 0.2)
+                bn1.running_var.uniform_(0.5, 1.5)
+                bn1.weight.uniform_(0.5, 1.5)
+                bn1.bias.uniform_(-0.2, 0.2)
+                x0 = torch.randn((4, 3, 32, 32), device="cuda", dtype=dtype)
+                # Reference with FP32 CPU
+                with jt.flag_scope(use_cuda=0):
+                    y1_ref = torch.nn.functional.relu(
+                        torch.nn.functional.batch_norm(
+                            torch.nn.functional.conv2d(x0.float().cpu(), c1.weight.float().cpu(), None, 2, 3),
+                            bn1.running_mean.float().cpu(), bn1.running_var.float().cpu(),
+                            bn1.weight.float().cpu(), bn1.bias.float().cpu(), training=False, eps=bn1.eps,
+                        )
+                    ).numpy()
+                y1 = torch.nn.functional.relu(bn1(c1(x0)))
+                self.assertLess(float(np.abs(y1.float().cpu().numpy() - y1_ref).max()), tol)
+
+                # 2. ResNet bottleneck: Conv -> BN + Residual -> ReLU & Conv -> BN -> SiLU
+                c2 = torch.nn.Conv2d(64, 64, kernel_size=3, stride=1, padding=1, bias=False).to("cuda", dtype).eval()
+                bn2 = torch.nn.BatchNorm2d(64).to("cuda", dtype).eval()
+                bn2.running_mean.uniform_(-0.2, 0.2)
+                bn2.running_var.uniform_(0.5, 1.5)
+                bn2.weight.uniform_(0.5, 1.5)
+                bn2.bias.uniform_(-0.2, 0.2)
+                c3 = torch.nn.Conv2d(64, 64, kernel_size=1, stride=1, padding=0, bias=True).to("cuda", dtype).eval()
+
+                with jt.flag_scope(use_cuda=0):
+                    y1_cpu = torch.tensor(y1.float().cpu().numpy())
+                    b2_cpu = torch.nn.functional.batch_norm(
+                        torch.nn.functional.conv2d(y1_cpu, c2.weight.float().cpu(), None, 1, 1),
+                        bn2.running_mean.float().cpu(), bn2.running_var.float().cpu(),
+                        bn2.weight.float().cpu(), bn2.bias.float().cpu(), training=False, eps=bn2.eps,
+                    )
+                    y2_ref = torch.nn.functional.relu(b2_cpu + y1_cpu).numpy()
+                    y3_ref = torch.nn.functional.silu(
+                        torch.nn.functional.conv2d(torch.tensor(y2_ref), c3.weight.float().cpu(), c3.bias.float().cpu())
+                    ).numpy()
+
+                h = bn2(c2(y1))
+                h = h + y1
+                y2 = torch.nn.functional.relu(h)
+                y3 = torch.nn.functional.silu(c3(y2))
+                self.assertLess(float(np.abs(y2.float().cpu().numpy() - y2_ref).max()), tol)
+                self.assertLess(float(np.abs(y3.float().cpu().numpy() - y3_ref).max()), tol)
+
+        # 3. CUDA Graph replay on ResNet block with fused Conv+BN+Residual+ReLU
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            conv = torch.nn.Conv2d(64, 64, 3, padding=1, bias=False).to("cuda", torch.float16).eval()
+            bn = torch.nn.BatchNorm2d(64).to("cuda", torch.float16).eval()
+            inp = torch.randn((4, 64, 16, 16), device="cuda", dtype=torch.float16)
+
+            def block(x):
+                return torch.nn.functional.relu(bn(conv(x)) + x)
+
+            block(inp).sync()
+            runner = torch.compile(block, mode="reduce-overhead")
+            for _ in range(5):
+                runner(inp).sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+
 
 if __name__ == "__main__":
     unittest.main()

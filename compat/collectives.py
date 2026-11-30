@@ -190,6 +190,23 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_b
         return jt.compile_extern.nccl.nccl_all_reduce_buckets(
             variables, [len(bucket) for bucket in buckets])
 
+    # For low-precision (BF16/FP16) models with large parameter tensors, avoid
+    # copying gigabytes into flat pack buffers: issue zero-copy grouped
+    # deferred NCCL all-reduces per bucket and join once at the end.
+    first_dtype = str(variables[0].dtype).rsplit('.', 1)[-1]
+    many_op = getattr(ops, 'nccl_all_reduce_many', None)
+    if first_dtype in ('bfloat16', 'float16') and callable(many_op):
+        futures = []
+        for bucket in buckets:
+            with jt.flag_scope(node_order=1):
+                pieces = [v.contiguous() for v in bucket]
+                vals = list(many_op(pieces, 0, True, True))
+                if futures and vals:
+                    vals[0]._add_dependency([futures[-1]])
+                futures.extend(vals)
+        with jt.flag_scope(node_order=2):
+            return list(ops.nccl_wait_many(futures))
+
     futures, layouts = [], []
     for bucket in buckets:
         # A rank-agreed readiness order is supplied by DDP. Start each bucket as
