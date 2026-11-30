@@ -132,7 +132,10 @@ def routing(monkeypatch):
 ])
 def test_activation_function_and_existing_class_share_registration(routing, name, key, kwargs):
     routing.namespace["_RESIDUAL_OFFERS"] = {}
-    ns = _definitions("nn/functional/activation.py", [name, "_fused_activation"], routing.namespace,
+    helpers = ["_fused_activation"]
+    if name == "silu":
+        helpers.append("_remember_silu_operand")
+    ns = _definitions("nn/functional/activation.py", [name, *helpers], routing.namespace,
                       constants=("_CUDA_EAGER_UNARY", "_CUDA_EAGER_SILU"))
     routing.register(key)
     function = ns[name]
