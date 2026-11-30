@@ -11,11 +11,17 @@
 
 namespace jittor {
 
+struct NcclBucketCompletion;
+
 struct NcclAllGatherOp : Op {
     Var* x, * y;
     int group_id;
+    bool defer_join;
+    std::shared_ptr<NcclBucketCompletion> completion;
 
     NcclAllGatherOp(Var* x, int group_id=0);
+    // Deferred result must be joined before being read.
+    NcclAllGatherOp(Var* x, int group_id, bool defer_join);
     void infer_shape() override;
     
     const char* name() const override { return "nccl_all_gather"; }

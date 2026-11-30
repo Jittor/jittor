@@ -156,19 +156,21 @@ def _all_reduce_mean_many(variables):
 
 
 def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False,
-                              first_bucket_bytes=None, inplace_inputs=False):
+                              first_bucket_bytes=None, inplace_inputs=False,
+                              sparse_gathers=None):
     """Overlap ordered CUDA buckets, then publish only joined results."""
     from jittor._runtime.dispatch import select_kernel
 
     variables = list(variables)
-    if not variables or _world_size() <= 1:
-        return variables
+    has_sparse = sparse_gathers is not None and len(sparse_gathers) > 0
+    if (not variables and not has_sparse) or _world_size() <= 1:
+        return (variables, []) if sparse_gathers is not None else variables
     ops = _nccl_ops()
     real_nccl = ops is not None and ops is getattr(jt.compile_extern, 'nccl_ops', None)
     nccl_mod = getattr(jt.compile_extern, 'nccl', None) if real_nccl else None
     wait_buckets = getattr(nccl_mod, 'nccl_wait_buckets', None) if nccl_mod is not None else None
     many_op = getattr(ops, 'nccl_all_reduce_many', None)
-    first_dtype = str(variables[0].dtype).rsplit('.', 1)[-1]
+    first_dtype = str(variables[0].dtype).rsplit('.', 1)[-1] if variables else 'float32'
     use_many = (not grouped) and callable(many_op) and (
         real_nccl or first_dtype in ('bfloat16', 'float16'))
     split_on_overflow = grouped or use_many
@@ -220,10 +222,48 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False,
                 if futures and vals:
                     vals[0]._add_dependency([futures[-1]])
                 futures.extend(vals)
-        if callable(wait_buckets) and len(buckets) > 1:
-            return list(wait_buckets(futures))
-        with jt.flag_scope(node_order=2):
-            return list(ops.nccl_wait_many(futures))
+        dense_count = len(futures)
+        if has_sparse:
+            gather_op = ops.nccl_all_gather
+            inv_world = 1.0 / _world_size()
+            for idx_var, val_var, shape, _base_pos in sparse_gathers:
+                idx_flat = idx_var.reshape((-1,))
+                if not idx_flat._storage_is_contiguous():
+                    idx_flat = idx_flat.contiguous()
+                val_flat = val_var.reshape((-1,) + tuple(shape[1:]))
+                scale = jt.array(inv_world, dtype=val_flat.dtype).stop_grad()
+                scaled_val = val_flat * scale
+                if not scaled_val._storage_is_contiguous():
+                    scaled_val = scaled_val.contiguous()
+                with jt.flag_scope(node_order=1):
+                    g_idx = gather_op(idx_flat, 0, True)
+                    if futures:
+                        g_idx._add_dependency([futures[-1]])
+                    futures.append(g_idx)
+                    g_val = gather_op(scaled_val, 0, True)
+                    g_val._add_dependency([futures[-1]])
+                    futures.append(g_val)
+        if callable(wait_buckets) and (len(buckets) + (2 * len(sparse_gathers) if has_sparse else 0)) > 1:
+            joined = list(wait_buckets(futures))
+        else:
+            with jt.flag_scope(node_order=2):
+                joined = list(ops.nccl_wait_many(futures))
+        dense_out = joined[:dense_count]
+        if sparse_gathers is None:
+            return dense_out
+        sparse_out = []
+        scatter_add = nccl_mod.nccl_scatter_add_inplace
+        cursor = dense_count
+        for _idx_var, _val_var, shape, base_pos in sparse_gathers:
+            w_idx = joined[cursor]
+            w_val = joined[cursor + 1]
+            cursor += 2
+            if base_pos is not None:
+                base_ready = dense_out[base_pos]
+            else:
+                base_ready = jt.zeros(shape, dtype=w_val.dtype)
+            sparse_out.append(scatter_add(base_ready, w_idx, w_val))
+        return dense_out, sparse_out
 
     futures, layouts = [], []
     for bucket in buckets:

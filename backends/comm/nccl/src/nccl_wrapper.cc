@@ -9,9 +9,15 @@
 // ***************************************************************
 #include "runtime/device.h"
 #include "nccl_wrapper.h"
+#include "nccl_all_gather_op.h"
 #include "nccl_all_reduce_deferred_op.h"
 #include "nccl_all_reduce_many_op.h"
 #include "nccl_wait_many_op.h"
+#include "ops/binary_op.h"
+#include "ops/composite/array_op.h"
+#include "ops/composite/setitem_op.h"
+#include "ops/composite/tape_op.h"
+#include "ops/unary_op.h"
 #include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
 #include "stream_compat.h"
@@ -448,7 +454,8 @@ vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures) {
         Op* prod = v ? v->input() : nullptr;
         auto* deferred = dynamic_cast<NcclAllReduceDeferredOp*>(prod);
         auto* many = dynamic_cast<NcclAllReduceManyOp*>(prod);
-        if (!deferred && !(many && many->defer_join)) {
+        auto* gather = dynamic_cast<NcclAllGatherOp*>(prod);
+        if (!deferred && !(many && many->defer_join) && !(gather && gather->defer_join)) {
             supported = false;
             break;
         }
@@ -483,6 +490,8 @@ vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures) {
             deferred->completion = completion;
         else if (auto* many = dynamic_cast<NcclAllReduceManyOp*>(buckets[i].producer))
             many->completion = completion;
+        else if (auto* gather = dynamic_cast<NcclAllGatherOp*>(buckets[i].producer))
+            gather->completion = completion;
         auto outputs = join(move(buckets[i].vars), false);
         auto* wait_op = static_cast<NcclWaitManyOp*>(outputs.front()->input());
         wait_op->completion = move(completion);
@@ -521,6 +530,174 @@ vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
     for (size_t i = 1; i < ranges.size(); ++i)
         if (ranges[i].first - ranges[i - 1].first < ranges[i - 1].second) return {};
     return order;
+}
+
+static bool is_pending_zero_broadcast(Var* v) {
+    if (!v || v->is_finished()) return false;
+    Var* cur = v;
+    for (int depth = 0; depth < 4; ++depth) {
+        Op* prod = cur->input();
+        if (!prod) return false;
+        if (prod->is_op(op_ids::unary())) {
+            auto* u = static_cast<UnaryOp*>(prod);
+            if (!u->ns.is_dtype() || u->inputs().size() != 1) return false;
+            cur = u->input(0);
+            if (!cur || cur->is_finished()) return false;
+            continue;
+        }
+        if (prod->is_op(op_ids::broadcast_to())) {
+            if (prod->inputs().size() == 0) return false;
+            cur = prod->input(0);
+            if (!cur || cur->is_finished()) return false;
+            continue;
+        }
+        if (prod->is_op(op_ids::array())) {
+            auto* arr = static_cast<ArrayOp*>(prod);
+            if (cur->num != 1 || !arr->host_value_known()) return false;
+            int dsize = cur->dtype().dsize();
+            if (dsize <= 0 || dsize > 8) return false;
+            uint64_t raw = 0;
+            std::memcpy(&raw, arr->ptr<char>(), dsize);
+            if (cur->dtype() == ns_float32) {
+                float f = 0.0f;
+                std::memcpy(&f, &raw, sizeof(f));
+                return f == 0.0f;
+            }
+            if (cur->dtype() == ns_float64) {
+                double d = 0.0;
+                std::memcpy(&d, &raw, sizeof(d));
+                return d == 0.0;
+            }
+            return raw == 0;
+        }
+        return false;
+    }
+    return false;
+}
+
+static int count_data_readers(Var* v) {
+    int count = 0;
+    for (auto out : v->outputs_with_index()) {
+        if (out.index >= 0) ++count;
+    }
+    return count;
+}
+
+static Var* unwrap_passthrough(Var* v) {
+    static OpId clone_id = get_op_id("clone");
+    Var* cur = v;
+    for (int depth = 0; depth < 4 && cur && !cur->is_finished(); ++depth) {
+        Op* prod = cur->input();
+        if (!prod) break;
+        if ((dynamic_cast<TapeOp*>(prod) || prod->is_storage_view() || prod->is_op(clone_id))
+                && prod->inputs().size() == 1) {
+            Var* src = prod->input(0);
+            if (src && !src->is_finished() && src->shape == cur->shape
+                    && src->dtype() == cur->dtype() && count_data_readers(src) == 1) {
+                cur = src;
+                continue;
+            }
+        }
+        break;
+    }
+    return cur;
+}
+
+static bool match_row_scatter_setitem(Var* v, Var*& out_base, Var*& out_idx, Var*& out_val) {
+    v = unwrap_passthrough(v);
+    if (!v || v->is_finished()) return false;
+    auto* si = dynamic_cast<SetitemOp*>(v->input());
+    if (!si || si->op != ns_add || si->has_const_val) return false;
+    if (si->vs.n != 1 || !si->vs.slices[0].is_var()) return false;
+    if (si->inputs().size() < 3) return false;
+    Var* base = si->input(0);
+    Var* val = si->input(1);
+    Var* idx = si->vs.slices[0].var;
+    if (!base || !val || !idx) return false;
+    if (v->shape.size() < 2) return false;
+    if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
+    if (val->dtype() != v->dtype()) return false;
+    if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64) return false;
+    if (idx->shape.size() < 1 || idx->num <= 0 || val->num <= 0) return false;
+    if (val->shape.size() != idx->shape.size() + v->shape.size() - 1) return false;
+    for (size_t i = 0; i < idx->shape.size(); ++i)
+        if (val->shape[i] != idx->shape[i]) return false;
+    for (size_t j = 1; j < v->shape.size(); ++j)
+        if (val->shape[idx->shape.size() + j - 1] != v->shape[j]) return false;
+    out_base = base;
+    out_idx = idx;
+    out_val = val;
+    return true;
+}
+
+vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_size) {
+    ExecutorEntryScope entry;
+    if (!gradient || !gradient->var || world_size <= 1) return {};
+    Var* g = unwrap_passthrough(gradient->var);
+    if (g->is_finished() || g->num <= 0 || g->size <= 0) return {};
+    NanoString dt = g->dtype();
+    if (dt != ns_float32 && dt != ns_bfloat16 && dt != ns_float16) return {};
+    if (g->shape.size() < 2) return {};
+
+    Var* base = nullptr;
+    Var* idx = nullptr;
+    Var* val = nullptr;
+    bool zero_base = false;
+    if (match_row_scatter_setitem(g, base, idx, val)) {
+        zero_base = is_pending_zero_broadcast(base);
+    } else if (auto* bin = dynamic_cast<BinaryOp*>(g->input())) {
+        if (bin->ns != ns_add || bin->inputs().size() < 2) return {};
+        Var* bx = bin->input(0);
+        Var* by = bin->input(1);
+        Var* sb = nullptr;
+        if (match_row_scatter_setitem(by, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+            base = unwrap_passthrough(bx);
+            zero_base = is_pending_zero_broadcast(base);
+        } else if (match_row_scatter_setitem(bx, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+            base = unwrap_passthrough(by);
+            zero_base = is_pending_zero_broadcast(base);
+        } else {
+            return {};
+        }
+    } else {
+        return {};
+    }
+
+    if (!zero_base) {
+        if (!base || base->is_finished() || base->shape != g->shape || base->dtype() != dt)
+            return {};
+        if (count_data_readers(base) != 1) return {};
+    }
+
+    // Require at least 8 MiB table and >= 2x communication volume reduction
+    // (AllGather of idx + val vs dense AllReduce of the full table).
+    const size_t table_bytes = static_cast<size_t>(g->size);
+    const size_t val_bytes = static_cast<size_t>(val->num) * static_cast<size_t>(val->dsize());
+    const size_t idx_bytes = static_cast<size_t>(idx->num) * static_cast<size_t>(idx->dsize());
+    const size_t gather_bytes = static_cast<size_t>(world_size) * (val_bytes + idx_bytes);
+    if (table_bytes < (8u << 20) || gather_bytes * 2 > table_bytes) return {};
+
+    vector<VarHolder*> out;
+    out.reserve(zero_base ? 2 : 3);
+    out.push_back(new VarHolder(idx));
+    out.push_back(new VarHolder(val));
+    if (!zero_base) out.push_back(new VarHolder(base));
+    return out;
+}
+
+VarHolder* nccl_scatter_add_inplace(VarHolder* base, VarHolder* idx, VarHolder* val) {
+    static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+    USER_CHECK(base && base->var && idx && idx->var && val && val->var)
+        << "nccl_scatter_add_inplace requires non-null tensors";
+    VarSlices vs(1);
+    vs.slices[0].set_var(idx->var);
+    VarPtr out = make_setitem(base->var, move(vs), val->var, ns_add);
+    Var* b = base->var;
+    if (b && !b->is_finished() && b->num >= 0 && !b->mem_ptr
+            && b->is_contiguous() && count_data_readers(b) == 1) {
+        out->share_with(b);
+    }
+    return new VarHolder(move(out));
 }
 
 void nccl_p2p_sync() {

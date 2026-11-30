@@ -23,18 +23,24 @@ static auto nccl_reduce_scatter =
     op_constructor<VarPtr, Var*, int>("nccl_reduce_scatter");
 
 NcclAllGatherOp::NcclAllGatherOp(Var* x, int group_id)
-    : x(x), group_id(group_id) {
+    : NcclAllGatherOp(x, group_id, false) {}
+
+NcclAllGatherOp::NcclAllGatherOp(Var* x, int group_id, bool defer_join)
+    : x(x), group_id(group_id), defer_join(defer_join) {
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
+    if (defer_join) set_flag(OpFlags::_must_stay_pending);
     y = create_output(nullptr, x->dtype());
 }
 
 void NcclAllGatherOp::infer_shape() {
+    auto* in = input(0);
+    auto* out = output(0);
     NanoVector yshape;
-    yshape.push_back(nccl_process_group_size(group_id) * x->shape[0]);
-    for (int i=1; i<x->shape.size(); i++)
-        yshape.push_back(x->shape[i]);
-    y->set_shape(yshape);
+    yshape.push_back(nccl_process_group_size(group_id) * in->shape[0]);
+    for (int i=1; i<in->shape.size(); i++)
+        yshape.push_back(in->shape[i]);
+    out->set_shape(yshape);
 }
 
 VarPtr NcclAllGatherOp::grad(Var* out, Var* dout, Var* v, int v_index) {
@@ -51,13 +57,31 @@ void NcclAllGatherOp::jit_prepare(JK& jk) {
 void NcclAllGatherOp::jit_run() {
     // dtype -> ncclDataType_t goes through the single table in
     // nccl_wrapper.cc (see runtime/collective_dtype.h).
-    auto* __restrict__ xp = x->ptr<Tx>();
-    auto* __restrict__ yp = y->ptr<Tx>();
+    // Always read current Op edges: IR replay can replace inputs/outputs.
+    Var* in = input(0);
+    Var* out = output(0);
+    if (!in->num) return;
+    auto dtype = nccl_dtype(in->dtype());
+    auto comm = nccl_process_group_comm(group_id);
+    if (defer_join) {
+        nccl_bucket_begin_deferred(completion.get());
+        try {
+            auto stream = nccl_stream_begin(true);
+            checkCudaErrors(ncclAllGather(
+                in->mem_ptr, out->mem_ptr, in->num, dtype, comm, stream));
+            nccl_stream_end(in, out);
+        } catch (...) {
+            nccl_bucket_end();
+            nccl_comm_wait();
+            throw;
+        }
+        nccl_bucket_end();
+        return;
+    }
     auto stream = nccl_stream_begin();
     checkCudaErrors(ncclAllGather(
-        xp, yp, x->num, nccl_dtype(x->dtype()),
-        nccl_process_group_comm(group_id), stream));
-    nccl_stream_end(x, y);
+        in->mem_ptr, out->mem_ptr, in->num, dtype, comm, stream));
+    nccl_stream_end(in, out);
 }
 
 #endif
