@@ -793,6 +793,7 @@ def _install_ecosystem_adapter(session, env, python, library):
             "Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
             % (variable, library)
         )
+    assert selected is not None
     source = Path(selected).expanduser().resolve()
     if not (source / "pyproject.toml").is_file():
         session.error("%s is not an adapter project: %s" % (variable, source))
@@ -837,7 +838,10 @@ def _run_pytest_checked(session, argv, env, *, external=False):
     failure this check exists to make impossible.
     """
     sentinel = Path(session.create_tmp()) / "session-complete.json"
-    sentinel.unlink(missing_ok=True)
+    try:
+        sentinel.unlink()
+    except FileNotFoundError:
+        pass
     env = env.copy()
     env["JITTOR_SESSION_SENTINEL"] = str(sentinel)
     try:
