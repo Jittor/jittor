@@ -212,7 +212,35 @@ def empty_like(*args, **kwargs):
 
 
 def full(*args, **kwargs):
-    return _invoke_factory("full", args, kwargs)
+    # Infer from the original scalar before constructor shape normalization
+    # converts NumPy scalars. Unlike size factories, full is integral/bool
+    # when its fill is integral/bool; only floating fills use the default dtype.
+    if kwargs.get("dtype") is None and kwargs.get("out") is None:
+        if len(args) > 1 and "fill_value" not in kwargs:
+            fill = args[1]
+        elif len(args) < 2 and "fill_value" in kwargs:
+            fill = kwargs["fill_value"]
+        else:
+            return _invoke_factory("full", args, kwargs)
+        dtype = None
+        if isinstance(fill, bool):
+            dtype = "bool"
+        elif isinstance(fill, (int, np.integer)):
+            dtype = "int64"
+        elif isinstance(fill, (float, np.floating)):
+            dtype = get_install_context(jt).target_namespace.get_default_dtype()
+        if dtype is not None:
+            kwargs = dict(kwargs)
+            kwargs["dtype"] = dtype
+    result = _invoke_factory("full", args, kwargs)
+    # Let the constructor reject malformed calls before checking gradient
+    # eligibility, as Torch does. These fresh integral results cannot carry grad.
+    if (kwargs.get("requires_grad") and kwargs.get("out") is None
+            and _jittor_dtype_name(result.dtype) in (
+                "bool", "uint8", "uint16", "uint32", "uint64",
+                "int8", "int16", "int32", "int64")):
+        raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
+    return result
 
 
 def full_like(*args, **kwargs):
