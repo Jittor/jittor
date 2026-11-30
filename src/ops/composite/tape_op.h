@@ -56,6 +56,11 @@ struct Tapes final : Op {
         const vector<VarHolder*>& taped_outputs,
         GradCallback&& grad_callback
     );
+    Tapes(
+        vector<Var*>&& raw_inputs,
+        VarHolder* taped_output,
+        GradCallback&& grad_callback
+    );
     const char* name() const override { return "tapes"; }
     void grads(Var** douts, VarPtr* dins) override;
 };

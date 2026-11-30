@@ -129,6 +129,36 @@ Tapes::Tapes(
     }
 }
 
+Tapes::Tapes(
+    vector<Var*>&& raw_inputs,
+    VarHolder* taped_output,
+    GradCallback&& grad_callback
+) {
+    set_flag(OpFlags::_cpu);
+    set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_grads);
+    set_flag(OpFlags::_manual_set_vnbb);
+    set_flag(OpFlags::_no_input_storage);
+    set_flag(OpFlags::_manual_device);
+    callback = move(grad_callback);
+
+    for (Var* in : raw_inputs) {
+        in->refresh_alias_requires_grad();
+        if (!no_grad) in->check_alias_history();
+    }
+    VarPtr out(0, taped_output->var->dtype());
+    out->add_inputs({this});
+    auto v = taped_output->var;
+    auto op = v->input();
+    ASSERT(op && !op->is_finished())
+        << "tape output must still be pending when taped together";
+    op->add_inputs(vector<Node*>{out.ptr});
+
+    add_inputs(raw_inputs);
+    init();
+    taped_output->var->input()->inputs().front()->set_stop_grad();
+}
+
 void tape_together(
     const vector<VarHolder*>& taped_inputs,
     const vector<VarHolder*>& taped_outputs,

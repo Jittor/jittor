@@ -2406,6 +2406,72 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertLess((res["sum"] - (a + b)).abs().max().item(), 1e-5)
                 self.assertLess((res["diff"] - (a - b)).abs().max().item(), 1e-5)
 
+    def test_wave46_stateful_training_fast_cuda_replay_and_tapes_preserve(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # Build two identical small MLPs + AdamW optimizers: eager vs compiled
+            torch.manual_seed(42)
+            m_ref = torch.nn.Sequential(
+                torch.nn.Linear(64, 128), torch.nn.GELU(), torch.nn.Linear(128, 32)
+            ).cuda()
+            m_cmp = torch.nn.Sequential(
+                torch.nn.Linear(64, 128), torch.nn.GELU(), torch.nn.Linear(128, 32)
+            ).cuda()
+            with torch.no_grad():
+                for pr, pc in zip(m_ref.parameters(), m_cmp.parameters()):
+                    pc.copy_(pr)
+            opt_ref = torch.optim.AdamW(m_ref.parameters(), lr=1e-3)
+            opt_cmp = torch.optim.AdamW(m_cmp.parameters(), lr=1e-3)
+
+            def make_step(model, opt):
+                def step(x, y):
+                    out = model(x)
+                    loss = ((out - y) ** 2).mean()
+                    loss.backward()
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    return [loss]  # non-detached loss (exact benchmark pattern)
+                return step
+
+            ref_step = make_step(m_ref, opt_ref)
+            cmp_step = torch.compile(make_step(m_cmp, opt_cmp), mode="reduce-overhead")
+            batches = [
+                (torch.randn(16, 64, device="cuda"), torch.randn(16, 32, device="cuda"))
+                for _ in range(12)
+            ]
+            jt.sync_all(True)
+
+            ref_losses, cmp_losses = [], []
+            last_loss = None
+            for i, (bx, by) in enumerate(batches):
+                lr_val = ref_step(bx, by)[0]
+                lc_val = cmp_step(bx, by)[0]
+                last_loss = lc_val
+                if i < 5:
+                    jt.sync_all(True)
+                ref_losses.append(float(lr_val.item()))
+                cmp_losses.append(float(lc_val.item()))
+            jt.sync_all(True)
+
+            self.assertIsNone(cmp_step.refused)
+            self.assertGreater(cmp_step.stats["graph"], 0)
+            self.assertIsNotNone(cmp_step._fast_replay)
+            self.assertEqual(cmp_step.stats.get("preserved", 0), 0)
+            for r, c in zip(ref_losses, cmp_losses):
+                self.assertAlmostEqual(r, c, delta=2e-4)
+            for pr, pc in zip(m_ref.parameters(), m_cmp.parameters()):
+                self.assertLess((pr - pc).abs().max().item(), 2e-4)
+
+            # Backward through replayed non-detached loss must still raise
+            p0 = next(m_cmp.parameters())
+            with self.assertRaisesRegex(RuntimeError, "no autograd history"):
+                jt.grad(last_loss, p0)
+            # Differentiating an unrelated variable combined with last_loss works
+            unrelated = jt.array([2.0]).start_grad()
+            g_unrel = jt.grad(last_loss * unrelated.sum() + unrelated.sum(), unrelated)
+            self.assertAlmostEqual(float(g_unrel.item()), cmp_losses[-1] + 1.0, delta=1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

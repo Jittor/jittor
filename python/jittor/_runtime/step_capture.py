@@ -551,6 +551,9 @@ _ReplayedResult = None
 def _replayed_result(value, sources):
     """``value``, a replayed step's result, as an output of ``sources`` -- what
     the step read that asks for a gradient -- whose backward raises."""
+    tag = getattr(_core, "_tag_replayed_result", None)
+    if tag is not None:
+        return tag(value, sources)
     global _ReplayedResult
     if _ReplayedResult is None:
         class _ReplayedResult(jt.Function):
@@ -690,6 +693,9 @@ def _write_back_in_graph(state, roots):
         holder, old, new, _ = state[i]
         state[i] = (holder, old, new, True)
     return state
+
+
+_DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS = getattr(_core, "_try_stage_cuda_step_inputs", None)
 
 
 class StepCapture:
@@ -1051,35 +1057,35 @@ class StepCapture:
         return cap, self._results(cap, outputs, (args, kwargs))
 
     def _results(self, cap, sources, call_inputs):
-        if jt.flags.no_grad and self._cuda_graph and sources is self._graph_out:
+        if self._cuda_graph and sources is self._graph_out:
             outs = []
+            no_grad = bool(jt.flags.no_grad)
             for value, source in zip(cap.outputs, sources):
-                out = _core._try_snapshot_cuda_step_output(source)
+                req = (not no_grad) and bool(value.requires_grad)
+                out = _core._try_snapshot_cuda_step_output(source, req)
                 if out is None:
                     out = _empty_like(value)
-                    out._copy_into(source, False)
+                    with jt.no_grad():
+                        out._copy_into(source, False)
                 outs.append(out)
+            if not no_grad:
+                guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
+                if guarded:
+                    extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+                    differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
+                    if differentiable:
+                        for i in guarded:
+                            outs[i] = _replayed_result(outs[i], differentiable)
             return _rebuild(cap.template, outs)
 
         outs = [_empty_like(o) for o in cap.outputs]
         with jt.no_grad():
             for out, src in zip(outs, sources):
                 out._copy_into(src, False)
-        # The values are copies out of the recorded step, with no autograd
-        # edge to this call's inputs or to the step's parameters: a grad
-        # through them used to answer zero (`jt.grad(step(x), x)` was 4, 0,
-        # 0 for x = 2, 3, 4), and the step's part of a grad that also had
-        # another path was dropped without a word (`step(x) + x.sum()` gave
-        # 1, where 7 is right). Each result is given that edge back through
-        # `_ReplayedResult`, whose backward raises: a grad that would flow
-        # into the step fails, one that does not is untouched.
-        # Detached readouts already have no gradient path into the step.
-        # Building a Function for them tapes every parameter despite its
-        # output being nondifferentiable (hundreds of tapes per scalar loss).
         guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
         if not jt.flags.no_grad and guarded:
-            differentiable = _unique(cap.differentiable_leaves + [
-                v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)])
+            extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+            differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
             if differentiable:
                 for i in guarded:
                     outs[i] = _replayed_result(outs[i], differentiable)
@@ -1352,10 +1358,9 @@ class StepCapture:
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         if (not self._cuda_graph or self._graph_out is None
-                or self._graph_has_host_prefix or cap.state or cap.host_inputs
-                or cap.dynamic_prefix is not None or cap.prologue or cap.guards
-                or cap.object_arguments is not None or cap.scalar_guards
-                or not jt.flags.no_grad):
+                or self._graph_has_host_prefix or cap.host_inputs
+                or cap.dynamic_prefix is not None
+                or cap.object_arguments is not None or cap.scalar_guards):
             return
         builder = getattr(_core, "_build_fast_cuda_step_replay", None)
         if builder is None:
@@ -1372,18 +1377,27 @@ class StepCapture:
         else:
             output_kind = 3
         pool_handle = self._pool.handle if self._pool is not None else 0
+        holders, olds = cap.state_lists
+        out_reqs = [bool(o.requires_grad) for o in cap.outputs]
         cap_obj = builder(
             self._cuda_graph, pool_handle, bool(self._guard_external_backward),
-            args, kwargs if kwargs else None, cap.inputs, cap.pending_roots,
-            cap.folded_leaves, cap.gradient_leaves or None,
-            cap.constant_inputs or None, self._graph_out, output_kind)
+            bool(jt.flags.no_grad), args, kwargs if kwargs else None,
+            cap.inputs, cap.pending_roots, cap.folded_leaves,
+            cap.gradient_leaves or None, cap.constant_inputs or None,
+            holders if holders else None, olds if olds else None,
+            cap.guards if cap.guards else None,
+            cap.prologue if cap.prologue else None, out_reqs,
+            cap.differentiable_leaves if cap.differentiable_leaves else None,
+            self._graph_out, output_kind)
         if cap_obj is not None:
             self._fast_replay = cap_obj
             self._fast_replay_output_kind = output_kind
 
     def __call__(self, *args, **kwargs):
         fast = self._fast_replay
-        if fast is not None:
+        if (fast is not None
+                and getattr(_core, "_try_stage_cuda_step_inputs", None)
+                is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
             out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
             if out is not None:
                 self._cap_replays += 1
@@ -1392,6 +1406,7 @@ class StepCapture:
                 if self._fast_replay_output_kind == 3:
                     return _rebuild(self._capture.template, out)
                 return out
+        fast = None
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
             return self._eager(args, kwargs)

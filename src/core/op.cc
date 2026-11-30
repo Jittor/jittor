@@ -595,7 +595,7 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
             if (marks) marks->mark_expanded(value);
         }
         for (Op* reader : value->outputs()) {
-            if (reader == writer) continue;
+            if (reader == writer || reader->flag(OpFlags::_no_input_storage)) continue;
             bool memoize = !writer && written.size() > 1 && reader->_outputs.size() > 1;
             if (memoize && settled_readers.count(reader)) continue;
             bool settled = true;
