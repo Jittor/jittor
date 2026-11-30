@@ -16,19 +16,23 @@ class Declared(torch.nn.Module):
         return value[0] + 1 if isinstance(value, list) else value * 2
 
 
-@torch.jit._overload
-def free_overload(value: int) -> int:
-    pass
+def _declare_free_overloads():
+    @torch.jit._overload
+    def free_overload(value: int) -> int:
+        pass
 
 
-@torch.jit._overload
-def free_overload(value: float) -> float:
-    ...
+    @torch.jit._overload
+    def free_overload(value: float) -> float:
+        ...
 
 
-def free_overload(value):
-    return value + 1
+    def free_overload(value):
+        return value + 1
+    return free_overload
 
+
+free_overload = _declare_free_overloads()
 
 def invalid_declaration(value: int) -> int:
     return value + 1
