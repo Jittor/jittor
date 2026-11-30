@@ -1143,6 +1143,10 @@ def install(ctx):
 
     Size = _TorchSize
     g.Size = Size
+    # Size is owned by this installer; publish the annotation union only once
+    # its real public class has been installed.
+    from typing import List, Tuple, Union
+    _modules["torch.types"]._size = Union[Size, List[int], Tuple[int, ...]]
 
     g.broadcast_shapes = broadcast_shapes
 

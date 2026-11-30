@@ -443,6 +443,9 @@ class Storage:
 
 def make_torch_types_module():
     module = cast(typing.Any, _python_types.ModuleType("torch.types"))
+    # These are Native Torch type identities, not device-like unions.
+    setattr(module, "_device", device)
+    setattr(module, "_dtype", dtype)
     setattr(module, "Number", Number)
     setattr(module, "Device", Device)
     setattr(module, "FileLike", FileLike)
