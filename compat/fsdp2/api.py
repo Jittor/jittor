@@ -624,11 +624,21 @@ class ShardedGradScaler(_TorchGradScaler):
     def __init__(self, device="cuda", init_scale=2.0 ** 16, backoff_factor=0.5,
                  growth_factor=2.0, growth_interval=2000, enabled=True,
                  process_group=None):
+        if device is None:
+            device = "cuda"
         super().__init__(device=device, init_scale=init_scale,
                          growth_factor=growth_factor,
                          backoff_factor=backoff_factor,
                          growth_interval=growth_interval, enabled=enabled)
         self.process_group = process_group
+
+    def scale(self, outputs):
+        if self._enabled:
+            from jittor._runtime import step_capture
+            if step_capture.active() or self._device is not None:
+                raise NotImplementedError(
+                    "ShardedGradScaler collective replay is not implemented")
+        return super().scale(outputs)
 
     def unscale_(self, optimizer):
         if self._enabled:
@@ -650,9 +660,15 @@ class ShardedGradScaler(_TorchGradScaler):
             raise RuntimeError("ShardedGradScaler requires an initialized process group")
         # Communicator placement is independent of CPU parameter offload.
         # Every rank, even one with no local gradients, enters this collective.
-        backend = dist.get_backend(self.process_group)
-        target = (torch.device("cuda", torch.cuda.current_device())
-                  if backend == "nccl" else torch.device(self._device_type))
+        backend = str(dist.get_backend(self.process_group)).lower()
+        if backend == "nccl":
+            target = torch.device("cuda", torch.cuda.current_device())
+        elif backend == "hccl" and hasattr(torch, "npu"):
+            target = torch.device("npu", torch.npu.current_device())
+        elif backend in ("gloo", "mpi"):
+            target = torch.device("cpu")
+        else:
+            target = torch.device(self._device_type)
         flag = torch.tensor([float(self._found_inf)], dtype=torch.float32,
                             device=target)
         work = dist.all_reduce(flag, op=dist.ReduceOp.SUM,

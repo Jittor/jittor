@@ -155,38 +155,62 @@ class TestShardedGradScaler(cu.JittorTestCase):
             with self.assertRaisesRegex(RuntimeError, "already been called"):
                 scaler.unscale_(opt)
 
-    def test_captured_scale_cannot_reuse_device_state_in_eager_unscale(self, device):
+    def test_captured_scale_is_rejected_without_poisoning_scaler(self, device):
         from jittor._runtime import step_capture
 
         with forbid_backend_fallbacks(), _local_collective(device) as calls:
             scaler = ShardedGradScaler(device, init_scale=8., growth_interval=1)
-            # Use the real capture entry, not a mocked active flag or a fake
-            # _device slot. The second call runs scale() while capture is live
-            # and initializes the native device scale/tracker tensors.
+            # Reject during capture before creating device state so the scaler
+            # stays clean for subsequent eager training steps.
             run = jt.capture_step(lambda value: scaler.scale(value), record=False)
             value = torch.tensor(1., device=device)
             run(value).sync()
-            run(value).sync()
-            self.assertIsNotNone(scaler._device)
+            with self.assertRaisesRegex(NotImplementedError, "collective replay"):
+                run(value).sync()
+            self.assertIsNone(scaler._device)
             self.assertFalse(step_capture.active())
+            self.assertListEqual(calls, [])
 
             p = torch.nn.Parameter(torch.tensor([1.], dtype=torch.float16, device=device))
             opt = torch.optim.SGD([p], lr=0.25)
-            p.grad = torch.tensor([8.], dtype=torch.float16, device=device)
-            with self.assertRaisesRegex(NotImplementedError, "fresh scaler"):
-                scaler.unscale_(opt)
-            # Refusal must precede all gradient mutation and collectives.
-            np.testing.assert_array_equal(p.grad.numpy(), [8.])
-            self.assertListEqual(calls, [])
-
-            restored = ShardedGradScaler(device, init_scale=8., growth_interval=1)
             opt.zero_grad()
-            restored.scale(p.float().sum()).backward()
-            restored.step(opt)
-            restored.update()
+            scaler.scale(p.float().sum()).backward()
+            scaler.step(opt)
+            scaler.update()
             np.testing.assert_array_equal(p.numpy(), [.75])
-            self.assertEqual(restored.get_scale(), 16.)
+            self.assertEqual(scaler.get_scale(), 16.)
             self.assertEqual(len(calls), 1)
+
+    def test_device_none_defaults_to_cuda_and_gloo_places_flag_on_cpu(self, device):
+        for scaler in (ShardedGradScaler(device=None, init_scale=8.),
+                       ShardedGradScaler(None, 8.)):
+            self.assertEqual(scaler._device_type, "cuda")
+            self.assertEqual(scaler.get_scale(), 8.)
+
+        flag_locations = []
+
+        class Work:
+            def wait(self):
+                return None
+
+        def gloo_all_reduce(value, op=None, group=None, async_op=False):
+            value.sync()
+            flag_locations.append(value.location())
+            return Work()
+
+        with forbid_backend_fallbacks(), \
+                mock.patch.object(torch.distributed, "is_initialized", return_value=True), \
+                mock.patch.object(torch.distributed, "get_backend", return_value="gloo"), \
+                mock.patch.object(torch.distributed, "all_reduce", side_effect=gloo_all_reduce):
+            p = torch.nn.Parameter(torch.tensor([1.], dtype=torch.float16, device=device))
+            opt = torch.optim.SGD([p], lr=0.25)
+            scaler = ShardedGradScaler(device, init_scale=8.)
+            opt.zero_grad()
+            scaler.scale(p.float().sum()).backward()
+            scaler.step(opt)
+            scaler.update()
+            self.assertEqual(flag_locations, ["cpu"])
+            np.testing.assert_array_equal(p.numpy(), [.75])
 
     def test_disabled_scaler_needs_no_collective(self, device):
         scaler = ShardedGradScaler(device, enabled=False)
