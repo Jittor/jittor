@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import nullcontext
+from operator import index
 import importlib.util
 from pathlib import Path
 import sys
@@ -106,7 +107,7 @@ def routing(monkeypatch):
         raise ValueError("non-default inplace rejected before dispatch")
 
     namespace = {
-        "jt": native, "Module": Module,
+        "jt": native, "Module": Module, "index": index,
         "try_dispatch": dispatch.try_dispatch, "select_kernel": dispatch.select_kernel,
         # matrix.py's own import; the extracted routing functions only reach it
         # for a pair whose two dtypes differ, which these Tensors never are.

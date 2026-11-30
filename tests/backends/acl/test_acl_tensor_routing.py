@@ -374,15 +374,19 @@ class DomainRouting(unittest.TestCase):
             native_calls.append((inputs, dim, dtype))
             return result
 
+        import jittor as native_jt
         jt = SimpleNamespace(flag_scope=lambda **kwargs: nullcontext(),
                              flags=SimpleNamespace(amp_reg=0),
                              amp_flags=SimpleNamespace(keep_reduce=4),
+                             core=SimpleNamespace(
+                                 _rotate_half_source=native_jt.core._rotate_half_source),
                              binary_dtype_infer=lambda *args: "float32")
         # Keep the real validation/selection/decline continuation. Only the
         # lazy runtime lookup, tracing state and native graph construction are
         # supplied by this host fixture.
         owner = definitions("ops/concatenation.py",
-                            {"concat", "_concat", "_merge_dtypes", "_concat_after_kernel"},
+                            {"concat", "_concat", "_merge_dtypes", "_concat_after_kernel",
+                             "_detect_rotate_half_source"},
                             jt=jt, _jt=lambda: jt, Sequence=(list, tuple),
                             select_kernel=select, _tracing=lambda: False,
                             _concat_bounded=native_concat, _jittor_dtype_name=str)
