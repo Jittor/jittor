@@ -25,7 +25,11 @@ from ..diagnostics import EXPECTED, swallowed
 def _deploy_torch_shim(target: pathlib.Path) -> None:
     from jittor.compat.shim import deploy
 
-    deploy.deploy(os.fspath(target))
+    value = os.environ.get("JITTOR_TORCH_DEPLOY_OPTIONAL_STUBS", "1").strip().lower()
+    if value not in ("0", "1", "false", "true", "no", "yes", "off", "on"):
+        raise ValueError("JITTOR_TORCH_DEPLOY_OPTIONAL_STUBS must be a boolean")
+    include_stubs = value in ("1", "true", "yes", "on")
+    deploy.deploy(os.fspath(target), include_optional_stubs=include_stubs)
 
 
 def _write_build_sitecustomize(target: pathlib.Path) -> None:

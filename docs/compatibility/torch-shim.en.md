@@ -82,3 +82,6 @@ Adapters register patches or extension discovery policies through `jittor.module
 | A downstream version is rejected | Use a version supported by the integration repository instead of bypassing its check. |
 
 `torch.__version__` may reflect the Jittor version; it does not establish that a particular native PyTorch release is installed. The deployment helper prints a command to inspect the entry point and Torch API version.
+
+
+Independent Host validation can retain installed optional providers by setting `JITTOR_TORCH_DEPLOY_OPTIONAL_STUBS=0` in a fresh runtime directory. Only the Torch entrypoint and its metadata are deployed; optional stubs and flash-attn metadata are omitted. Public Python deployment/check helpers also accept `include_optional_stubs=False`. Default deployment and the existing `include_xla` option remain unchanged. This option does not delete files from an old deployment; use a fresh private directory.

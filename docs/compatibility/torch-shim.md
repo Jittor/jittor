@@ -82,3 +82,6 @@ python examples/pytorch/xla_spawn.py --num_cores 2 train_script.py ...
 | 下游库版本被拒绝 | 使用集成仓库声明支持的版本，不要绕过版本检查。 |
 
 Python 代码中的 `torch.__version__` 可能反映 Jittor 版本；不能据此认定已安装某版原生 PyTorch。部署助手会打印用于检查入口与 Torch API 版本的命令。
+
+
+独立 Host 验证若需使用真实安装的可选依赖，可在新运行目录设置 `JITTOR_TORCH_DEPLOY_OPTIONAL_STUBS=0`。运行时将只部署 Torch 入口及其元数据，不部署第三方 stub 或 flash-attn 元数据。公开 Python 部署/核验接口同样接受 `include_optional_stubs=False`；默认部署行为及 `include_xla` 参数保留。该选项不删除旧部署目录中的文件，建议使用新的独立目录。
