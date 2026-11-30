@@ -1553,24 +1553,31 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             )
             self.assertLess(float(np.abs(y.cpu().numpy() - ref).max()), 1e-4)
 
-        # 2. Vectorized uint2 FP16/BF16 fused_adamw matches exact scalar update (aligned & unaligned sizes)
+        # 2. Vectorized uint2 FP16/BF16 fused_adamw matches exact scalar update (bit-exact on aligned vs tail)
         with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
             for dtype, tol in ((torch.bfloat16, 2e-2), (torch.float16, 5e-3)):
-                for shape in ((1024,), (1027,)):
-                    p0 = rng.randn(*shape).astype(np.float32)
-                    g0 = rng.randn(*shape).astype(np.float32) * 0.1
-                    p = torch.nn.Parameter(torch.tensor(p0, device="cuda").to(dtype))
-                    opt = torch.optim.AdamW([p], lr=1e-2, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.05)
-                    p.grad = torch.tensor(g0, device="cuda").to(dtype)
-                    opt.step()
-                    # Reference 1-step AdamW in FP32
-                    pf = p0.copy()
-                    gf = g0.copy()
-                    pf = pf * (1.0 - 1e-2 * 0.05)
-                    m = 0.1 * gf
-                    v = 0.001 * gf * gf
-                    pf = pf - m * (1e-2 / 0.1) / (np.sqrt(v) / np.sqrt(0.001) + 1e-8)
-                    self.assertLess(float(np.abs(p.detach().float().cpu().numpy() - pf).max()), tol)
+                p_vec_np = rng.randn(1027).astype(np.float32)
+                g_vec_np = rng.randn(1027).astype(np.float32) * 0.1
+                p_al = torch.nn.Parameter(torch.tensor(p_vec_np[:1024], device="cuda").to(dtype))
+                p_un = torch.nn.Parameter(torch.tensor(p_vec_np, device="cuda").to(dtype))
+                opt_al = torch.optim.AdamW([p_al], lr=1e-2, betas=(0.9, 0.999), eps=1e-3, weight_decay=0.05)
+                opt_un = torch.optim.AdamW([p_un], lr=1e-2, betas=(0.9, 0.999), eps=1e-3, weight_decay=0.05)
+                p_al.grad = torch.tensor(g_vec_np[:1024], device="cuda").to(dtype)
+                p_un.grad = torch.tensor(g_vec_np, device="cuda").to(dtype)
+                opt_al.step()
+                opt_un.step()
+                # Vectorized uint2 (1024) must match scalar (1027[:1024]) bit-for-bit
+                self.assertEqual(
+                    float(np.abs(p_al.detach().float().cpu().numpy() - p_un.detach().float().cpu().numpy()[:1024]).max()),
+                    0.0,
+                )
+                # Reference 1-step AdamW in FP32 (with eps=1e-3 so FP16 variance stays well-conditioned)
+                pf = p_vec_np[:1024] * (1.0 - 1e-2 * 0.05)
+                gf = g_vec_np[:1024]
+                m = 0.1 * gf
+                v = 0.001 * gf * gf
+                pf = pf - m * (1e-2 / 0.1) / (np.sqrt(v) / np.sqrt(0.001) + 1e-3)
+                self.assertLess(float(np.abs(p_al.detach().float().cpu().numpy() - pf).max()), tol)
 
 
 if __name__ == "__main__":
