@@ -13,6 +13,8 @@
 #include <cstring>
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/async_exec.h"
+#include "runtime/backend_streams.h"
 #include "runtime/dispatch_context.h"
 #include "runtime/graph_capture.h"
 #include "runtime/tensor_placement.h"
@@ -890,10 +892,20 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
         PyObjHolder fallback_args(PyTuple_Pack(3, normalized.obj, axis.obj, dtype_name.obj));
         return PyObject_CallObject(continuation.obj, fallback_args.obj);
     }
-    // Single-kernel precompiled 2..8-tensor CUDA concatenation for no_grad
-    // inference (works inside eager execution, GraphReplay, and StepCapture
+    // Single-kernel precompiled 2..8-tensor CUDA concatenation for gradient-free
+    // execution (works inside eager execution, GraphReplay, and StepCapture
     // because FastCat2Op/FastCatNOp are purely functional with no setitem).
-    if (no_grad && runtime_use_cuda()
+    bool cat_grad_free = no_grad;
+    if (!cat_grad_free) {
+        cat_grad_free = true;
+        for (auto* v : vars) {
+            if (!v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled)) {
+                cat_grad_free = false;
+                break;
+            }
+        }
+    }
+    if (cat_grad_free && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda
             && (dtype.dsize() == 1 || dtype.dsize() == 2
                 || dtype.dsize() == 4 || dtype.dsize() == 8)) {
@@ -1829,7 +1841,11 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     if (a->allocator != get_allocator(Device{BackendId::Cuda, a->device_id}, false))
         return false;
     Op* update = b->input();
-    if (!update || !update->is_op(op_ids::binary())) return false;
+    if (!update) return false;
+    bool ok_update = update->is_op(op_ids::binary())
+        || (update->is_op(op_ids::setitem())
+            && !update->_inputs.empty() && update->inputs().front() == a);
+    if (!ok_update) return false;
     bool consumes_target = false;
     for (Var* input : update->inputs())
         consumes_target = consumes_target || input == a;
@@ -1889,24 +1905,48 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     // output aliased with an input. Broader producers retain the store path.
     Op* producer = a->input();
     if (!producer || !producer->saved_storage_versions.empty()) return false;
-    bool dtype_cast = fresh_result && producer->is_op(op_ids::unary()) && producer->ns == ns_cast;
-    if (!dtype_cast && !((has_op("cublas_matmul")
+    bool fresh_non_alias = false;
+    if (fresh_result) {
+        static OpId copy_id = has_op("copy") ? get_op_id("copy") : OpId{};
+        static OpId fln_id = has_op("fast_layer_norm") ? get_op_id("fast_layer_norm") : OpId{};
+        static OpId frms_id = has_op("fast_rms_norm") ? get_op_id("fast_rms_norm") : OpId{};
+        static OpId fsilu_id = has_op("fast_silu") ? get_op_id("fast_silu") : OpId{};
+        static OpId fcat2_id = has_op("fast_cat2") ? get_op_id("fast_cat2") : OpId{};
+        static OpId fcatn_id = has_op("fast_cat_n") ? get_op_id("fast_cat_n") : OpId{};
+        fresh_non_alias = producer->is_op(op_ids::unary())
+            || producer->is_op(op_ids::binary())
+            || producer->is_op(op_ids::setitem())
+            || producer->is_op(op_ids::empty())
+            || producer->is_op(op_ids::broadcast_to())
+            || producer->is_op(op_ids::code())
+            || (has_op("copy") && producer->is_op(copy_id))
+            || (has_op("fast_layer_norm") && producer->is_op(fln_id))
+            || (has_op("fast_rms_norm") && producer->is_op(frms_id))
+            || (has_op("fast_silu") && producer->is_op(fsilu_id))
+            || (has_op("fast_cat2") && producer->is_op(fcat2_id))
+            || (has_op("fast_cat_n") && producer->is_op(fcatn_id));
+    }
+    if (!fresh_non_alias && !((has_op("cublas_matmul")
                 && producer->is_op(get_op_id("cublas_matmul")))
             || (has_op("cublas_batched_matmul")
                 && producer->is_op(get_op_id("cublas_batched_matmul"))))) return false;
     Op* update = b->input();
-    if (!update || !update->is_op(op_ids::binary())
-            || !update->saved_storage_versions.empty()) return false;
+    if (!update || !update->saved_storage_versions.empty()) return false;
+    bool ok_update = update->is_op(op_ids::binary())
+        || (update->is_op(op_ids::setitem())
+            && !update->_inputs.empty() && update->inputs().front() == a);
+    if (!ok_update) return false;
     int readers = 0;
     for (auto* consumer : a->outputs())
         if (consumer != update || ++readers > 1) return false;
     if (readers != 1) return false;
     auto version = a->peek_storage_version();
-    if (version && version.use_count() != 2) return false;
+    if (version && (version.use_count() != 2
+            || version->externally_visible.load(std::memory_order_relaxed))) return false;
     if (a->autograd_alias && (a->autograd_alias.use_count() != 1
             || a->autograd_alias->version.use_count() != 1)) return false;
     if (!version) version = a->storage_version_token();
-    if (dtype_cast) {
+    if (fresh_result) {
         target->assign(replacement);
     } else {
         // copy_(rhs) must leave the destination independent of its live RHS.
@@ -2055,12 +2095,22 @@ inline bool is_plain_frontend_var(PyObject* obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
 
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
-    if (graph_capture_active() || accelerator_backend_id() != BackendId::Cuda) return false;
+    if (graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Cuda) return false;
     if (!is_plain_frontend_var(obj)) return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
-    if (vh->view) return false;
     Var* v = vh->var;
-    if (check_grad && !no_grad && !v->is_stop_grad()) return false;
+    if (vh->view) {
+        if (v->storage_offset_bytes != 0) return false;
+        v->refresh_alias_requires_grad();
+        if (!no_grad && v->autograd_alias && !v->autograd_alias->created_without_grad
+                && v->autograd_alias->source
+                && v->autograd_alias->creation_version != *v->autograd_alias->version)
+            return false;
+    }
+    if (check_grad && !no_grad && !v->is_stop_grad()
+            && !v->flag(VarFlags::_requires_grad_disabled)) return false;
     if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda()) return false;
     if (!v->is_contiguous() || v->device_id < 0 || v->num <= 0) return false;
     out_var = v;
@@ -2071,6 +2121,21 @@ inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool c
 inline void ensure_cuda_dev(int dev_id) {
     if (dev_id != current_device()) set_current_device(dev_id);
 }
+
+struct EagerCudaStreamScope {
+    int dev_id;
+    explicit EagerCudaStreamScope(int d) : dev_id(d) {
+        ensure_cuda_dev(d);
+        backend_compute_stream_acquire();
+    }
+    ~EagerCudaStreamScope() {
+        if (dev_id >= 0 && dev_id < 64) {
+            try {
+                backend_compute_stream_release(1ull << dev_id);
+            } catch (...) {}
+        }
+    }
+};
 
 inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar = false) {
     VarPtr vp(shape, dtype);
@@ -2087,7 +2152,8 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
     vp->placement = TensorPlacement(dev);
     vp->device_id = dev_id;
     vp->set_flag(VarFlags::_stop_fuse, 1);
-    vp->flags.set(NodeFlags::_stop_grad, 1);
+    vp->set_stop_grad();
+    vp->finish_pending_liveness();
     return vp;
 }
 
@@ -2107,7 +2173,7 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
     Var* xv = nullptr;
     int dev_id = -1;
     if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_id, xv->shape.size() == 0);
     cuda_fast_unary_f32(
         static_cast<FastUnaryOp>(op_id),
@@ -2129,7 +2195,7 @@ PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id) {
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(y, yv, dev_y)) return none();
     if (dev_x != dev_y || xv->dtype() != ns_float32 || yv->dtype() != ns_float32) return none();
     if (xv->shape != yv->shape) return none();
-    ensure_cuda_dev(dev_x);
+    EagerCudaStreamScope stream_scope(dev_x);
     VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_x, xv->shape.size() == 0);
     cuda_fast_binary_f32(
         static_cast<FastBinaryOp>(op_id),
@@ -2159,7 +2225,7 @@ PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepd
     NanoVector out_shape;
     for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
     if (keepdim) out_shape.push_back(1);
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
     cuda_fast_var_std_lastdim_f32(
         static_cast<const float*>(xv->mem_ptr),
@@ -2187,7 +2253,7 @@ PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim) {
     NanoVector out_shape;
     for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
     if (keepdim) out_shape.push_back(1);
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
     cuda_fast_prod_lastdim_f32(
         static_cast<const float*>(xv->mem_ptr),
@@ -2214,7 +2280,7 @@ PyObject* cuda_eager_minmax_dim(PyObject* x, int dim, bool keepdim, bool is_min)
     NanoVector out_shape;
     for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
     if (keepdim) out_shape.push_back(1);
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr vals = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
     VarPtr idxs = alloc_cuda_var(out_shape, ns_int64, dev_id, out_shape.size() == 0);
     cuda_fast_arg_reduce_lastdim_f32(
@@ -2250,7 +2316,7 @@ PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod) {
     int64 dim_size = xv->shape[dim];
     for (int i = dim + 1; i < nd; ++i) inner *= xv->shape[i];
     if (dim_size > 2048 || (inner == 1 && outer < 8 && dim_size > 256)) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_id);
     cuda_fast_scan_f32(
         static_cast<const float*>(xv->mem_ptr),
@@ -2284,7 +2350,7 @@ PyObject* cuda_eager_cross_entropy(PyObject* x, PyObject* target, PyObject* weig
         wp = static_cast<const float*>(wv->mem_ptr);
     }
     int64 N = xv->shape[0], C = xv->shape[1];
-    ensure_cuda_dev(dev_x);
+    EagerCudaStreamScope stream_scope(dev_x);
     NanoVector out_shape = (red_mode == 0) ? NanoVector{N} : NanoVector{};
     VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_x, red_mode != 0);
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_x}, true);
@@ -2324,7 +2390,7 @@ PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
         wp = static_cast<const float*>(wv->mem_ptr);
     }
     int64 N = xv->shape[0], C = xv->shape[1];
-    ensure_cuda_dev(dev_x);
+    EagerCudaStreamScope stream_scope(dev_x);
     NanoVector out_shape = (red_mode == 0) ? NanoVector{N} : NanoVector{};
     VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_x, red_mode != 0);
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_x}, true);
@@ -2351,7 +2417,7 @@ PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(target, tv, dev_t)) return none();
     if (dev_x != dev_t || xv->dtype() != ns_float32 || tv->dtype() != ns_float32) return none();
     if (xv->shape != tv->shape) return none();
-    ensure_cuda_dev(dev_x);
+    EagerCudaStreamScope stream_scope(dev_x);
     NanoVector out_shape = (red_mode == 0) ? xv->shape : NanoVector{};
     VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_x, red_mode != 0);
     int n_blocks = (int)std::min<int64>(std::max<int64>((xv->num + 255) / 256, 1), 256);
@@ -2376,7 +2442,7 @@ PyObject* cuda_eager_adaptive_avg_pool2d(PyObject* x, int64 oh, int64 ow) {
     int dev_id = -1;
     if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32 || xv->shape.size() != 4) return none();
     if (oh <= 0 || ow <= 0) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var({xv->shape[0], xv->shape[1], oh, ow}, ns_float32, dev_id);
     cuda_fast_adaptive_avg_pool2d_f32(
         static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2397,7 +2463,7 @@ PyObject* cuda_eager_avg_pool2d(PyObject* x, int64 kh, int64 kw, int64 sh, int64
     int64 oh = pool_out_size_c(xv->shape[2], kh, sh, ph, ceil_mode);
     int64 ow = pool_out_size_c(xv->shape[3], kw, sw, pw, ceil_mode);
     if (oh <= 0 || ow <= 0) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var({xv->shape[0], xv->shape[1], oh, ow}, ns_float32, dev_id);
     cuda_fast_avg_pool2d_f32(
         static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2421,7 +2487,7 @@ PyObject* cuda_eager_avg_pool3d(PyObject* x, int64 kd, int64 kh, int64 kw,
     int64 oh = pool_out_size_c(xv->shape[3], kh, sh, ph, ceil_mode);
     int64 ow = pool_out_size_c(xv->shape[4], kw, sw, pw, ceil_mode);
     if (od <= 0 || oh <= 0 || ow <= 0) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var({xv->shape[0], xv->shape[1], od, oh, ow}, ns_float32, dev_id);
     cuda_fast_avg_pool3d_f32(
         static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2443,7 +2509,7 @@ PyObject* cuda_eager_grid_sample_2d(PyObject* x, PyObject* grid, int mode_id, in
     if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(grid, gv, dev_g)) return none();
     if (dev_x != dev_g || xv->dtype() != ns_float32 || gv->dtype() != ns_float32) return none();
     if (xv->shape.size() != 4 || gv->shape.size() != 4 || gv->shape[3] != 2 || xv->shape[0] != gv->shape[0]) return none();
-    ensure_cuda_dev(dev_x);
+    EagerCudaStreamScope stream_scope(dev_x);
     VarPtr out = alloc_cuda_var({xv->shape[0], xv->shape[1], gv->shape[1], gv->shape[2]}, ns_float32, dev_x);
     cuda_fast_grid_sample_2d_f32(
         static_cast<const float*>(xv->mem_ptr),
@@ -2464,7 +2530,7 @@ PyObject* cuda_eager_resize_bilinear(PyObject* x, int64 oh, int64 ow, bool align
     int dev_id = -1;
     if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32 || xv->shape.size() != 4) return none();
     if (oh <= 0 || ow <= 0) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var({xv->shape[0], xv->shape[1], oh, ow}, ns_float32, dev_id);
     cuda_fast_resize_bilinear_f32(
         static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2484,7 +2550,7 @@ PyObject* cuda_eager_affine_grid_4d(PyObject* theta, int64 n, int64 h, int64 w, 
     if (!can_eager_cuda_var(theta, tv, dev_id) || tv->dtype() != ns_float32) return none();
     if (tv->shape.size() != 3 || tv->shape[0] != n || tv->shape[1] != 2 || tv->shape[2] != 3) return none();
     if (n <= 0 || h <= 0 || w <= 0) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var({n, h, w, 2}, ns_float32, dev_id);
     cuda_fast_affine_grid_4d_f32(
         static_cast<const float*>(tv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2505,7 +2571,7 @@ PyObject* cuda_eager_triu_tril(PyObject* x, int64 diagonal, bool is_lower) {
     if (nd < 2) return none();
     int64 rows = xv->shape[nd - 2], cols = xv->shape[nd - 1];
     int64 batch = xv->num / (rows * cols);
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_id);
     cuda_fast_triu_tril_f32(
         static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2525,7 +2591,7 @@ PyObject* cuda_eager_trace(PyObject* x) {
     int64 rows = xv->shape[0], cols = xv->shape[1];
     int64 size = rows < cols ? rows : cols;
     if (size <= 0) return none();
-    ensure_cuda_dev(dev_id);
+    EagerCudaStreamScope stream_scope(dev_id);
     VarPtr out = alloc_cuda_var({}, ns_float32, dev_id, true);
     cuda_fast_trace_f32(
         static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
@@ -2533,6 +2599,493 @@ PyObject* cuda_eager_trace(PyObject* x) {
     return wrap_like(x, new VarHolder(std::move(out)));
 #else
     (void)x;
+    return none();
+#endif
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+namespace {
+inline int eager_fp_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    return -1;
+}
+} // namespace
+#endif
+
+PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
+    int dt_id = eager_fp_dtype_id(xv->dtype());
+    if (dt_id < 0 || xv->shape.size() < 1) return none();
+    int64 hidden = xv->shape[xv->shape.size() - 1];
+    if (hidden <= 0) return none();
+    const void* wp = nullptr;
+    if (weight != Py_None) {
+        Var* wv = nullptr;
+        int dev_w = -1;
+        if (!can_eager_cuda_var(weight, wv, dev_w) || dev_w != dev_id
+                || wv->dtype() != xv->dtype() || wv->shape.size() != 1 || wv->shape[0] != hidden)
+            return none();
+        wp = wv->mem_ptr;
+    }
+    const void* bp = nullptr;
+    if (bias != Py_None) {
+        Var* bv = nullptr;
+        int dev_b = -1;
+        if (!can_eager_cuda_var(bias, bv, dev_b) || dev_b != dev_id
+                || bv->dtype() != xv->dtype() || bv->shape.size() != 1 || bv->shape[0] != hidden)
+            return none();
+        bp = bv->mem_ptr;
+    }
+    int64 rows = xv->num / hidden;
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var(xv->shape, xv->dtype(), dev_id);
+    cuda_fast_layer_norm(xv->mem_ptr, wp, bp, out->mem_ptr, rows, hidden, static_cast<float>(eps), dt_id);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)weight; (void)bias; (void)eps;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_silu(PyObject* x) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
+    int dt_id = eager_fp_dtype_id(xv->dtype());
+    if (dt_id < 0) return none();
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var(xv->shape, xv->dtype(), dev_id, xv->shape.size() == 0);
+    cuda_fast_silu(xv->mem_ptr, out->mem_ptr, xv->num, dt_id);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
+    int nd = (int)xv->shape.size();
+    if (nd == 0) return none();
+    if (dim < 0) dim += nd;
+    if (dim < 0 || dim >= nd) return none();
+    int64 outer = 1, inner = 1;
+    for (int i = 0; i < dim; ++i) outer *= xv->shape[i];
+    int64 dim_size = xv->shape[dim];
+    for (int i = dim + 1; i < nd; ++i) inner *= xv->shape[i];
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr vals = alloc_cuda_var(xv->shape, ns_float32, dev_id);
+    VarPtr idxs = alloc_cuda_var(xv->shape, ns_int64, dev_id);
+    cuda_fast_cumminmax_f32(
+        static_cast<const float*>(xv->mem_ptr),
+        static_cast<float*>(vals->mem_ptr),
+        static_cast<int64_t*>(idxs->mem_ptr),
+        outer, dim_size, inner, is_min ? 1 : 0);
+    PyObject* py_val = wrap_like(x, new VarHolder(std::move(vals)));
+    if (!py_val) return nullptr;
+    PyObject* py_idx = wrap_like(x, new VarHolder(std::move(idxs)));
+    if (!py_idx) { Py_DECREF(py_val); return nullptr; }
+    PyObject* tup = PyTuple_New(2);
+    PyTuple_SET_ITEM(tup, 0, py_val);
+    PyTuple_SET_ITEM(tup, 1, py_idx);
+    return tup;
+#else
+    (void)x; (void)dim; (void)is_min;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
+    if (bins <= 0 || !(max_val > min_val)) return none();
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var({bins}, ns_float32, dev_id);
+    cuda_fast_histc_f32(
+        static_cast<const float*>(xv->mem_ptr),
+        static_cast<float*>(out->mem_ptr),
+        xv->num, bins, static_cast<float>(min_val), static_cast<float>(max_val));
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)bins; (void)min_val; (void)max_val;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_cross(PyObject* a, PyObject* b, int dim) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* av = nullptr;
+    Var* bv = nullptr;
+    int dev_a = -1, dev_b = -1;
+    if (!can_eager_cuda_var(a, av, dev_a) || !can_eager_cuda_var(b, bv, dev_b)) return none();
+    if (dev_a != dev_b || av->dtype() != ns_float32 || bv->dtype() != ns_float32) return none();
+    if (av->shape != bv->shape) return none();
+    int nd = (int)av->shape.size();
+    if (nd == 0) return none();
+    if (dim < 0) dim += nd;
+    if (dim < 0 || dim >= nd || av->shape[dim] != 3) return none();
+    int64 outer = 1, inner = 1;
+    for (int i = 0; i < dim; ++i) outer *= av->shape[i];
+    for (int i = dim + 1; i < nd; ++i) inner *= av->shape[i];
+    EagerCudaStreamScope stream_scope(dev_a);
+    VarPtr out = alloc_cuda_var(av->shape, ns_float32, dev_a);
+    cuda_fast_cross_f32(
+        static_cast<const float*>(av->mem_ptr),
+        static_cast<const float*>(bv->mem_ptr),
+        static_cast<float*>(out->mem_ptr),
+        outer, inner);
+    return wrap_like(a, new VarHolder(std::move(out)));
+#else
+    (void)a; (void)b; (void)dim;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_dot(PyObject* a, PyObject* b) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* av = nullptr;
+    Var* bv = nullptr;
+    int dev_a = -1, dev_b = -1;
+    if (!can_eager_cuda_var(a, av, dev_a) || !can_eager_cuda_var(b, bv, dev_b)) return none();
+    if (dev_a != dev_b || av->dtype() != bv->dtype()) return none();
+    int dt_id = eager_fp_dtype_id(av->dtype());
+    if (dt_id < 0 || av->shape.size() != 1 || bv->shape.size() != 1 || av->shape[0] != bv->shape[0])
+        return none();
+    int64 n = av->shape[0];
+    if (n <= 0) return none();
+    EagerCudaStreamScope stream_scope(dev_a);
+    VarPtr out = alloc_cuda_var({}, av->dtype(), dev_a, true);
+    int64 elems_per_block = (dt_id == 0) ? 1024 : 512;
+    int n_blocks = (int)std::min<int64>(std::max<int64>((n + elems_per_block - 1) / elems_per_block, 1), 256);
+    Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_a}, true);
+    Allocation tmp_p(talloc, (size_t)n_blocks * sizeof(float));
+    float* part = static_cast<float*>(tmp_p.ptr);
+    if (dt_id == 0) {
+        cuda_fast_dot_f32(
+            static_cast<const float*>(av->mem_ptr),
+            static_cast<const float*>(bv->mem_ptr),
+            static_cast<float*>(out->mem_ptr), part, n, n_blocks);
+    } else {
+        cuda_fast_dot_16f(av->mem_ptr, bv->mem_ptr, out->mem_ptr, part, n, n_blocks, dt_id == 2 ? 1 : 0);
+    }
+    return wrap_like(a, new VarHolder(std::move(out)));
+#else
+    (void)a; (void)b;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* cv = nullptr;
+    Var* av = nullptr;
+    Var* bv = nullptr;
+    int dev_c = -1, dev_a = -1, dev_b = -1;
+    if (!can_eager_cuda_var(cond, cv, dev_c, false)
+            || !can_eager_cuda_var(a, av, dev_a)
+            || !can_eager_cuda_var(b, bv, dev_b))
+        return none();
+    if (dev_c != dev_a || dev_a != dev_b) return none();
+    if (cv->dtype() != ns_bool && cv->dtype() != ns_uint8) return none();
+    if (av->dtype() != bv->dtype()) return none();
+    int eb = (int)av->dsize();
+    if (eb != 1 && eb != 2 && eb != 4 && eb != 8) return none();
+    if (cv->shape != av->shape || av->shape != bv->shape) return none();
+    EagerCudaStreamScope stream_scope(dev_a);
+    VarPtr out = alloc_cuda_var(av->shape, av->dtype(), dev_a, av->shape.size() == 0);
+    cuda_fast_where(
+        static_cast<const uint8_t*>(cv->mem_ptr),
+        av->mem_ptr, bv->mem_ptr, out->mem_ptr, av->num, eb);
+    return wrap_like(a, new VarHolder(std::move(out)));
+#else
+    (void)cond; (void)a; (void)b;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!(PyList_CheckExact(tensors) || PyTuple_CheckExact(tensors))) return none();
+    PyObjHolder seq(PySequence_Fast(tensors, "tensors"));
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+    if (n < 2 || n > 8) return none();
+    PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+    Var* first = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(items[0], first, dev_id)) return none();
+    int eb = (int)first->dsize();
+    if (eb != 1 && eb != 2 && eb != 4 && eb != 8) return none();
+    int nd = (int)first->shape.size();
+    int d = dim < 0 ? dim + nd + 1 : dim;
+    if (d < 0 || d > nd) return none();
+    const void* ptrs[8];
+    int64_t dim_bytes[8];
+    ptrs[0] = first->mem_ptr;
+    for (Py_ssize_t i = 1; i < n; ++i) {
+        Var* vi = nullptr;
+        int dev_i = -1;
+        if (!can_eager_cuda_var(items[i], vi, dev_i) || dev_i != dev_id
+                || vi->dtype() != first->dtype() || vi->shape != first->shape)
+            return none();
+        ptrs[i] = vi->mem_ptr;
+    }
+    int64_t outer = 1, inner = 1;
+    for (int i = 0; i < d; ++i) outer *= first->shape[i];
+    for (int i = d; i < nd; ++i) inner *= first->shape[i];
+    int64_t chunk_bytes = inner * eb;
+    for (Py_ssize_t i = 0; i < n; ++i) dim_bytes[i] = chunk_bytes;
+    NanoVector out_shape;
+    for (int i = 0; i < d; ++i) out_shape.push_back(first->shape[i]);
+    out_shape.push_back((int64)n);
+    for (int i = d; i < nd; ++i) out_shape.push_back(first->shape[i]);
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var(out_shape, first->dtype(), dev_id);
+    cuda_fast_cat_n_contig(ptrs, dim_bytes, (int)n, out->mem_ptr, outer);
+    return wrap_like(items[0], new VarHolder(std::move(out)));
+#else
+    (void)tensors; (void)dim;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_avg_pool1d(PyObject* x, int64 k, int64 s, int64 p,
+    bool ceil_mode, bool count_include_pad) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32 || xv->shape.size() != 3)
+        return none();
+    int64 ol = pool_out_size_c(xv->shape[2], k, s, p, ceil_mode);
+    if (ol <= 0) return none();
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var({xv->shape[0], xv->shape[1], ol}, ns_float32, dev_id);
+    cuda_fast_avg_pool2d_f32(
+        static_cast<const float*>(xv->mem_ptr), static_cast<float*>(out->mem_ptr),
+        xv->shape[0], xv->shape[1], 1, xv->shape[2], 1, ol,
+        1, k, 1, s, 0, p, count_include_pad ? 1 : 0);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)k; (void)s; (void)p; (void)ceil_mode; (void)count_include_pad;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool round_before_weight) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
+    int dt_id = eager_fp_dtype_id(xv->dtype());
+    if (dt_id < 0 || xv->shape.size() < 1) return none();
+    int64 hidden = xv->shape[xv->shape.size() - 1];
+    if (hidden <= 0) return none();
+    const void* wp = nullptr;
+    if (weight != Py_None) {
+        Var* wv = nullptr;
+        int dev_w = -1;
+        if (!can_eager_cuda_var(weight, wv, dev_w) || dev_w != dev_id
+                || wv->dtype() != xv->dtype() || wv->shape.size() != 1 || wv->shape[0] != hidden)
+            return none();
+        wp = wv->mem_ptr;
+    }
+    int64 rows = xv->num / hidden;
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var(xv->shape, xv->dtype(), dev_id);
+    cuda_fast_rms_norm(
+        xv->mem_ptr, wp, out->mem_ptr, rows, hidden, static_cast<float>(eps),
+        dt_id, round_before_weight ? 1 : 0);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)weight; (void)eps; (void)round_before_weight;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
+    PyObject* tensor_type, int dev_id) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || length < 0 || !PyType_Check(tensor_type))
+        return none();
+    if (dev_id < 0) dev_id = current_device();
+    if (dev_id < 0) dev_id = 0;
+    EagerCudaStreamScope stream_scope(dev_id);
+    VarPtr out = alloc_cuda_var({length}, ns_int64, dev_id);
+    if (length > 0) {
+        cuda_fast_arange_i64(static_cast<int64_t*>(out->mem_ptr), start, step, length);
+    }
+    PyTensorFrontendScope scope(reinterpret_cast<PyTypeObject*>(tensor_type));
+    return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
+#else
+    (void)start; (void)length; (void)step; (void)tensor_type; (void)dev_id;
+    return none();
+#endif
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+namespace {
+Var* skip_pending_clones(Var* v) {
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    if (!has_op("clone")) return v;
+    while (v && !v->is_finished()) {
+        Op* op = v->input();
+        if (!op || !op->is_op(clone_id) || op->_inputs.empty()) break;
+        v = op->inputs().front();
+    }
+    return v;
+}
+
+bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    if (!has_op("reshape")) return false;
+    tensor = skip_pending_clones(tensor);
+    if (!tensor || tensor->is_finished()) return false;
+    Op* r_op = tensor->input();
+    if (!r_op || !r_op->is_op(reshape_id) || r_op->_inputs.empty()) return false;
+    Var* expanded = skip_pending_clones(r_op->inputs().front());
+    if (!expanded || expanded->is_finished()) return false;
+    Op* e_op = expanded->input();
+    if (e_op && e_op->is_op(op_ids::contiguous()) && !e_op->_inputs.empty()) {
+        expanded = skip_pending_clones(e_op->inputs().front());
+        if (!expanded || expanded->is_finished()) return false;
+        e_op = expanded->input();
+    }
+    if (!e_op || !e_op->is_op(op_ids::broadcast_to()) || e_op->_inputs.empty()) return false;
+    if (expanded->shape.size() != 5 || tensor->shape.size() != 4) return false;
+    int64 b = expanded->shape[0], heads = expanded->shape[1], group = expanded->shape[2],
+          length = expanded->shape[3], dim = expanded->shape[4];
+    if (tensor->shape[0] != b || tensor->shape[1] != heads * group
+            || tensor->shape[2] != length || tensor->shape[3] != dim)
+        return false;
+    Var* unsqueezed = skip_pending_clones(e_op->inputs().front());
+    if (!unsqueezed || unsqueezed->shape.size() != 5
+            || unsqueezed->shape[0] != b || unsqueezed->shape[1] != heads
+            || unsqueezed->shape[2] != 1 || unsqueezed->shape[3] != length
+            || unsqueezed->shape[4] != dim)
+        return false;
+    if (!unsqueezed->is_finished()) {
+        Op* u_op = unsqueezed->input();
+        if (u_op && u_op->is_op(op_ids::getitem()) && !u_op->_inputs.empty()) {
+            Var* src = skip_pending_clones(u_op->inputs().front());
+            if (src && src->shape.size() == 4
+                    && src->shape[0] == b && src->shape[1] == heads
+                    && src->shape[2] == length && src->shape[3] == dim) {
+                out_src = VarPtr(src);
+                out_group = group;
+                return true;
+            }
+        }
+    }
+    static auto make_reshape_sdpa = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    out_src = make_reshape_sdpa(unsqueezed, {b, heads, length, dim});
+    out_group = group;
+    return true;
+}
+
+inline bool sdpa_var_on_cuda(const Var* v) {
+    if (v->placement.explicit_backend)
+        return v->placement.device.backend == BackendId::Cuda;
+    auto ambient = current_tensor_placement();
+    return !ambient.explicit_backend || ambient.device.backend == BackendId::Cuda;
+}
+} // namespace
+#endif
+
+PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn_mask,
+    double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,
+    PyObject* default_impl) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!no_grad || dropout_p != 0.0 || !runtime_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda
+            || !is_var(q) || !is_var(k) || !is_var(v)
+            || !has_op("sdpa_decode"))
+        return none();
+    static uint64_t sdpa_epoch = 0;
+    static PyObject* sdpa_cached_impl = nullptr;
+    static bool sdpa_sole_ok = false;
+    uint64_t cur_epoch = kernel_registry_epoch();
+    if (sdpa_epoch != cur_epoch || sdpa_cached_impl != default_impl) {
+        sdpa_epoch = cur_epoch;
+        sdpa_cached_impl = default_impl;
+        sdpa_sole_ok = kernel_cuda_sole_candidate("nn.sdpa_decode", default_impl);
+    }
+    if (!sdpa_sole_ok) return none();
+    Var* qv = GET_RAW_PTR(VarHolder, q)->var;
+    Var* kv = GET_RAW_PTR(VarHolder, k)->var;
+    Var* vv = GET_RAW_PTR(VarHolder, v)->var;
+    if (qv->shape.size() != 4 || qv->shape[2] != 1
+            || kv->shape.size() != 4 || vv->shape.size() != 4)
+        return none();
+    int64 B = qv->shape[0], Hq = qv->shape[1], D = qv->shape[3];
+    int64 Hkv = kv->shape[1], S = kv->shape[2];
+    if ((is_causal && S > 1) || B <= 0 || Hq <= 0 || Hkv <= 0 || S <= 0 || D <= 0 || D > 256)
+        return none();
+    if (kv->shape[0] != B || kv->shape[3] != D
+            || vv->shape[0] != B || vv->shape[1] != Hkv
+            || vv->shape[2] != S || vv->shape[3] != D)
+        return none();
+    NanoString dt = qv->dtype();
+    if ((dt != ns_bfloat16 && dt != ns_float16 && dt != ns_float32)
+            || kv->dtype() != dt || vv->dtype() != dt)
+        return none();
+    if (!sdpa_var_on_cuda(qv) || !sdpa_var_on_cuda(kv) || !sdpa_var_on_cuda(vv))
+        return none();
+    Var* mv = nullptr;
+    if (attn_mask != Py_None) {
+        if (!is_var(attn_mask)) return none();
+        mv = GET_RAW_PTR(VarHolder, attn_mask)->var;
+        NanoString mdt = mv->dtype();
+        if (mdt != ns_bool && mdt != ns_float32 && mdt != ns_float16 && mdt != ns_bfloat16)
+            return none();
+        if (!sdpa_var_on_cuda(mv)) return none();
+        int mnd = (int)mv->shape.size();
+        if (mnd < 1 || mnd > 4) return none();
+        int64 ms[4] = {1, 1, 1, 1};
+        for (int i = 0; i < mnd; ++i) ms[4 - mnd + i] = mv->shape[i];
+        if ((ms[0] != 1 && ms[0] != B) || (ms[1] != 1 && ms[1] != Hq)
+                || ms[2] != 1 || (ms[3] != 1 && ms[3] != S))
+            return none();
+    }
+    double eff_scale = 0.0;
+    if (scale_obj != Py_None) {
+        if (!(PyFloat_Check(scale_obj) || PyLong_Check(scale_obj))) return none();
+        eff_scale = PyFloat_AsDouble(scale_obj);
+        if (PyErr_Occurred() || eff_scale == 0.0) { PyErr_Clear(); return none(); }
+    }
+    VarPtr unwrapped_k, unwrapped_v;
+    if (Hkv != Hq) {
+        if (!enable_gqa || (Hq % Hkv) != 0) return none();
+    } else {
+        int64 gk = 0, gv = 0;
+        if (unwrap_repeated_kv_heads(kv, unwrapped_k, gk)
+                && unwrap_repeated_kv_heads(vv, unwrapped_v, gv)
+                && gk == gv && unwrapped_k->shape[1] > 0
+                && (Hq % unwrapped_k->shape[1]) == 0) {
+            kv = unwrapped_k.ptr;
+            vv = unwrapped_v.ptr;
+        }
+    }
+    static auto make_sdpa3 = op_constructor<VarPtr, Var*, Var*, Var*, float64>("sdpa_decode");
+    static auto make_sdpa4 = op_constructor<VarPtr, Var*, Var*, Var*, Var*, float64>("sdpa_decode");
+    PyTensorFrontendScope scope(q, nullptr, 0, false);
+    VarPtr out = mv ? make_sdpa4(qv, kv, vv, mv, eff_scale) : make_sdpa3(qv, kv, vv, eff_scale);
+    return to_py_object<VarHolder*>(new VarHolder(std::move(out)));
+#else
+    (void)q; (void)k; (void)v; (void)attn_mask; (void)dropout_p;
+    (void)is_causal; (void)scale_obj; (void)enable_gqa; (void)default_impl;
     return none();
 #endif
 }

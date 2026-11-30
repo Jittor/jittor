@@ -186,7 +186,7 @@ def _supports_conv_transpose2d(x, weight, bias, stride, padding, output_padding,
     return get_library_ops("cudnn") is not None
 
 
-@optional_kernel("conv_transpose2d", "cuda", dtypes={"float32"},
+@optional_kernel("conv_transpose2d", "cuda", dtypes={"float16", "float32", "bfloat16"},
                  supports=_supports_conv_transpose2d)
 def _try_cudnn_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
     ''' cuDNN-backed conv_transpose2d, or None to fall back to the reindex path. '''

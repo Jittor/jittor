@@ -14,7 +14,17 @@ DECLARE_FLAG(bool, no_grad);
 
 FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
     : tensors(tensors), out(nullptr), dim(dim) {
-    USER_CHECK(no_grad) << "fast_cat_n requires no_grad";
+    bool grad_free = no_grad;
+    if (!grad_free) {
+        grad_free = true;
+        for (auto* v : this->tensors) {
+            if (!v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled)) {
+                grad_free = false;
+                break;
+            }
+        }
+    }
+    USER_CHECK(grad_free) << "fast_cat_n requires no_grad or non-differentiable inputs";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat_n requires CUDA";
     USER_CHECK(this->tensors.size() >= 2 && this->tensors.size() <= 8)
         << "fast_cat_n supports 2..8 inputs, got " << this->tensors.size();

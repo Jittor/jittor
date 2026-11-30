@@ -109,11 +109,12 @@ def index_copy_(input, dim, index, source):
     """Reuse native index update and storage-preserving copy for true aliases."""
     from . import jt
     if (jt.flags.no_grad
-            and jt.core._state_capture_active()
             and isinstance(input, jt.Var)
             and isinstance(source, jt.Var)
             and isinstance(index, jt.Var)
             and getattr(input, "_torch_data_owner", None) is None):
+        if input._mem_ptr_now and not jt.core._state_capture_active():
+            jt.graph_replay_barrier("an in-place storage update requires step capture")
         d = int(dim) % input.ndim
         idx = index if index.ndim == 1 else index.reshape((-1,))
         if not idx.is_contiguous():

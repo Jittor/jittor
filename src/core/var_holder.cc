@@ -2157,7 +2157,8 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
 
 bool VarHolder::try_indexed_storage_write(VarHolder* values,
         vector<VarHolder*>&& indices, NanoVector axes) {
-    if (!state_capture_active() || !no_grad || graph_capture_active()) return false;
+    if (!no_grad || graph_capture_active()) return false;
+    const bool capturing_step = state_capture_active();
     auto* root = is_view() ? view->base : this;
     if (!root || (view && !view->physical_storage)) return false;
     for (auto* sibling = root->views; sibling; sibling = sibling->next)
@@ -2181,12 +2182,35 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         return value;
     };
     auto* allocation = canonical(root->var);
-    if (!allocation->mem_ptr) return false;
+    if (!allocation->mem_ptr) {
+        // Outside step capture, allow writing directly into a freshly created,
+        // unaliased, unread tensor (e.g. StaticCache prefill into torch.zeros)
+        // by stopping fusion on the fresh producer so its buffer materializes
+        // before IndexedStorageWriteOp writes in place.
+        if (capturing_step || root != this || root->view || root->views
+                || allocation != root->var || allocation->share_src || allocation->share_next
+                || allocation->liveness.forward.count() != 1
+                || !allocation->_outputs.empty()
+                || allocation->flag(VarFlags::_kept))
+            return false;
+        Op* prod = allocation->input();
+        if (!prod || !prod->saved_storage_versions.empty()) return false;
+        const bool fresh_prod = prod->is_op(op_ids::broadcast_to())
+            || prod->is_op(op_ids::empty())
+            || prod->is_op(op_ids::array());
+        if (!fresh_prod) return false;
+    } else if (!capturing_step) {
+        if (allocation->flag(VarFlags::_kept)) return false;
+        if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
+            return false;
+        for (Op* reader : allocation->outputs())
+            if (!reader->saved_storage_versions.empty()) return false;
+    }
     auto may_alias = [&](Var* value) {
         Var* cur = value;
         for (int hop = 0; hop < 8 && cur; ++hop) {
             if (canonical(cur) == allocation || cur->shares_allocation_with(allocation)) return true;
-            if (cur->mem_ptr) {
+            if (cur->mem_ptr && allocation->mem_ptr) {
                 const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
                 const uintptr_t end = begin + allocation->storage_span_bytes();
                 const uintptr_t candidate = reinterpret_cast<uintptr_t>(cur->mem_ptr);
@@ -2236,6 +2260,8 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         extent = item.first * item.second;
     }
     check_inplace_autograd();
+    if (!allocation->mem_ptr)
+        allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
         "indexed_storage_write");
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
