@@ -200,6 +200,13 @@ EXTERN_LIB void cuda_fast_cat2_strided4d(
     int64_t sb0, int64_t sb1, int64_t sb2, int64_t sb3,
     int elem_bytes, int neg_a);
 
+EXTERN_LIB void cuda_fast_cat2_const(
+    const void* x, void* out,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    int cat_dim, int64_t fill_len, int fill_first,
+    int64_t sx0, int64_t sx1, int64_t sx2, int64_t sx3,
+    int elem_bytes, uint64_t fill_bits);
+
 EXTERN_LIB void cuda_fast_cat_n_contig(
     const void* const* ptrs, const int64_t* dim_bytes, int n,
     void* out, int64_t outer, const int64_t* src_row_strides = nullptr);

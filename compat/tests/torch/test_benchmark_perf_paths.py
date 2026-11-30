@@ -1860,6 +1860,143 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertEqual(torch.argmin(t, dim=-1).cpu().numpy().tolist(),
                                  np.argmin(arr, axis=-1).tolist())
 
+    def test_wave42_non_last_dim_reduce_smem_grid_sample_and_const_cat(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA unavailable")
+        rng = np.random.RandomState(42)
+
+        # 1. Non-last-dim reductions (dim=1 of 3D with K=48 and dim=0 of 2D)
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            a_np = rng.randn(64, 48, 256).astype(np.float32)
+            b_np = rng.randn(64, 48, 256).astype(np.float32)
+            a = torch.tensor(a_np, device="cuda")
+            b = torch.tensor(b_np, device="cuda")
+            s1 = (a * b).sum(dim=1)
+            m1 = a.max(dim=1).values
+            self.assertLess(float(np.abs(s1.cpu().numpy() - (a_np * b_np).sum(axis=1)).max()), 2e-4)
+            self.assertLess(float(np.abs(m1.cpu().numpy() - a_np.max(axis=1)).max()), 1e-6)
+
+            c_np = rng.randn(48, 4096).astype(np.float32)
+            c = torch.tensor(c_np, device="cuda")
+            self.assertLess(float(np.abs(c.sum(dim=0).cpu().numpy() - c_np.sum(axis=0)).max()), 2e-4)
+
+        # 2. Shared-memory grid_sample 2D backward (N=6, C=16, H=32, W=32, oHW=4096)
+        for pad_mode, align in (("zeros", True), ("border", False)):
+            x_np = rng.randn(6, 16, 32, 32).astype(np.float32)
+            g_np = rng.uniform(-1.1, 1.1, (6, 4096, 1, 2)).astype(np.float32)
+            # Concentrate y coords (like space-time HexPlane) to stress heavy collisions
+            g_np[3:, :, :, 1] = 0.25
+            go_np = rng.randn(6, 16, 4096, 1).astype(np.float32)
+            with jt.flag_scope(use_cuda=0):
+                xc = torch.tensor(x_np, requires_grad=True)
+                gc = torch.tensor(g_np, requires_grad=True)
+                yc = torch.nn.functional.grid_sample(xc, gc, mode="bilinear", padding_mode=pad_mode, align_corners=align)
+                (yc * torch.tensor(go_np)).sum().backward()
+                dx_ref = xc.grad.numpy()
+                dg_ref = gc.grad.numpy()
+            with jt.flag_scope(use_cuda=1):
+                xg = torch.tensor(x_np, device="cuda", requires_grad=True)
+                gg = torch.tensor(g_np, device="cuda", requires_grad=True)
+                yg = torch.nn.functional.grid_sample(xg, gg, mode="bilinear", padding_mode=pad_mode, align_corners=align)
+                (yg * torch.tensor(go_np, device="cuda")).sum().backward()
+                self.assertLess(float(np.abs(xg.grad.cpu().numpy() - dx_ref).max()), 2e-3)
+                self.assertLess(float(np.abs(gg.grad.cpu().numpy() - dg_ref).max()), 1e-3)
+
+        # 3. Constant-fill FastCat2Op (ones/zeros folded into 1-input fast_cat2, strided & grad)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            x_np = rng.randn(8, 48, 64).astype(np.float32)
+            x = torch.tensor(x_np, device="cuda")
+            jt.sync([x])
+            ones = torch.ones((8, 1, 64), device="cuda", dtype=torch.float32)
+            y1 = torch.cat((ones, x[:, :-1, :]), dim=1)
+            self.assertEqual(y1._producer_name(), "fast_cat2")
+            self.assertEqual(len(y1._inputs()), 1)
+            ref1 = np.concatenate([np.ones((8, 1, 64), dtype=np.float32), x_np[:, :-1, :]], axis=1)
+            np.testing.assert_array_equal(y1.cpu().numpy(), ref1)
+
+            zeros = torch.zeros((8, 3, 64), device="cuda", dtype=torch.float32)
+            y2 = torch.cat((x, zeros), dim=1)
+            self.assertEqual(y2._producer_name(), "fast_cat2")
+            self.assertEqual(len(y2._inputs()), 1)
+            ref2 = np.concatenate([x_np, np.zeros((8, 3, 64), dtype=np.float32)], axis=1)
+            np.testing.assert_array_equal(y2.cpu().numpy(), ref2)
+
+        with jt.flag_scope(use_cuda=1):
+            x_np = rng.randn(4, 15, 32).astype(np.float32)
+            go_np = rng.randn(4, 16, 32).astype(np.float32)
+            xg = torch.tensor(x_np, device="cuda", requires_grad=True)
+            ones = torch.ones((4, 1, 32), device="cuda", dtype=torch.float32)
+            yg = torch.cat((ones, xg), dim=1)
+            (yg * torch.tensor(go_np, device="cuda")).sum().backward()
+            np.testing.assert_allclose(xg.grad.cpu().numpy(), go_np[:, 1:, :], atol=1e-6)
+
+    def test_wave43_warp_scatter_add_argsort_and_scalar_setitem(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA unavailable")
+        rng = np.random.RandomState(43)
+
+        # 1. Warp-aggregated 2D row scatter-add (D=1,2,3,4; heavy collisions + negative + int32/int64)
+        for D in (1, 2, 3, 4):
+            for idx_dtype in (torch.int64, torch.int32):
+                N, M = 128, 4099  # non-multiple of 32 to test tail warp
+                w_np = rng.randn(N, D).astype(np.float32)
+                # Mix heavy warp collisions (first half all in [0, 3]) + scattered + negative indices
+                idx_np = np.concatenate([
+                    rng.randint(0, 4, size=M // 2),
+                    rng.randint(-N, N, size=M - M // 2),
+                ]).astype(np.int64 if idx_dtype == torch.int64 else np.int32)
+                go_np = rng.randn(M, D).astype(np.float32)
+                ref = np.zeros_like(w_np)
+                np.add.at(ref, idx_np % N, go_np)
+                with jt.flag_scope(use_cuda=1):
+                    w = torch.tensor(w_np, device="cuda", requires_grad=True)
+                    idx = torch.tensor(idx_np, device="cuda", dtype=idx_dtype)
+                    out = w.index_select(0, idx)
+                    (out * torch.tensor(go_np, device="cuda")).sum().backward()
+                    self.assertLess(float(np.abs(w.grad.cpu().numpy() - ref).max()), 2e-4)
+
+        # 2. Multi-CTA rowwise argsort/topk for small batch wide widths (e.g. (1, 8400), (2, 8400))
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            for rows, width in ((1, 8400), (2, 8400), (4, 4096)):
+                x_np = rng.randn(rows, width).astype(np.float32)
+                x = torch.tensor(x_np, device="cuda")
+                vals, inds = torch.topk(x, 300, dim=-1, largest=True, sorted=True)
+                ref_idx = np.argsort(-x_np, axis=-1, kind="stable")[:, :300]
+                ref_val = np.take_along_axis(x_np, ref_idx, axis=-1)
+                np.testing.assert_allclose(vals.cpu().numpy(), ref_val, atol=0, rtol=0)
+                self.assertEqual(inds.cpu().numpy().tolist(), ref_idx.tolist())
+
+        # 3. Inline scalar constant SetitemOp (zero array input node, void/add/sub + grad)
+        with jt.flag_scope(use_cuda=1, keep_graph=2, auto_graph_replay=0), torch.no_grad():
+            base_np = rng.randn(2, 8, 8, 4).astype(np.float32)
+            base = torch.tensor(base_np, device="cuda")
+            jt.sync([base])
+            y = base + 0.0
+            y[:, 1:4, 2:5, :] = 3
+            self.assertEqual(y._producer_name(), "setitem")
+            self.assertEqual(len(y._inputs()), 1)
+            ref = base_np.copy()
+            ref[:, 1:4, 2:5, :] = 3.0
+            np.testing.assert_allclose(y.cpu().numpy(), ref, atol=1e-6)
+
+            y2 = jt.ops.setitem(base + 0.0, (slice(None), slice(0, 2), slice(None), slice(None)), 5, "add")
+            self.assertEqual(y2._producer_name(), "setitem")
+            self.assertEqual(len(y2._inputs()), 1)
+            ref2 = base_np.copy()
+            ref2[:, 0:2, :, :] += 5.0
+            np.testing.assert_allclose(y2.cpu().numpy(), ref2, atol=1e-5)
+
+        with jt.flag_scope(use_cuda=1):
+            base_np = rng.randn(2, 6, 4).astype(np.float32)
+            x = torch.tensor(base_np, device="cuda", requires_grad=True)
+            y = x.clone()
+            y[:, 2:5, :] = 7
+            go_np = rng.randn(2, 6, 4).astype(np.float32)
+            (y * torch.tensor(go_np, device="cuda")).sum().backward()
+            ref_g = go_np.copy()
+            ref_g[:, 2:5, :] = 0.0
+            np.testing.assert_allclose(x.grad.cpu().numpy(), ref_g, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

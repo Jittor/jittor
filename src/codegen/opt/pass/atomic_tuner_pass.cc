@@ -425,22 +425,32 @@ void AtomicTunerPass::run() {
             call->rebuild_scope();
             if (para_opt_level <= 3) {
                 // The innermost loop after reordering is the one carrying the
-                // atomic. Giving it every remaining thread makes the atomic
-                // contend with itself, so cap it at a quarter of its range and
-                // hand the threads back to the outer dimensions.
-                int max_tn = 0;
-                int max_pos = 0;
-                for (uint j = 0; j < loop_orders[fi].size(); j++)
-                    if (loop_orders[fi][j] > max_tn) {
-                        max_tn = loop_orders[fi][j];
-                        max_pos = j;
-                    }
-                if (max_pos > 0 && loop_orders[fi][max_pos - 1] < max_tn) {
+                // atomic. For eligible single-axis reductions (`dinfo.eligible`),
+                // `loop_orders[fi].back()` is always the reduced axis (even when
+                // reducing a non-last dimension like dim=1 of a 3D tensor).
+                const auto& dinfo = direct_infos[fi];
+                int target_tn = 0;
+                int target_pos = 0;
+                bool apply_tune = false;
+                if (dinfo.eligible && loop_orders[fi].size() >= 2) {
+                    target_pos = (int)loop_orders[fi].size() - 1;
+                    target_tn = loop_orders[fi][target_pos];
+                    apply_tune = true;
+                } else {
+                    for (uint j = 0; j < loop_orders[fi].size(); j++)
+                        if (loop_orders[fi][j] > target_tn) {
+                            target_tn = loop_orders[fi][j];
+                            target_pos = j;
+                        }
+                    apply_tune = target_pos > 0 && loop_orders[fi][target_pos - 1] < target_tn;
+                }
+                if (apply_tune) {
                     vector<string> prev_tns;
                     string inner_range;
+                    string target_tn_name = "tn" + S(target_tn);
                     for (uint ci = 0; ci < call->children.size(); ci++) {
                         auto& stmt = call->children[ci];
-                        if (stmt->has_attr(kir::lvalue) && startswith(stmt->attrs[kir::lvalue], "tn" + S(max_tn))) {
+                        if (stmt->has_attr(kir::lvalue) && stmt->attrs[kir::lvalue] == target_tn_name) {
                             auto& rvalue = stmt->attrs[kir::rvalue];
                             ASSERT(startswith(rvalue, "get_thread_range_log"));
                             LOGvvvv << "change rvalue from" << rvalue;
@@ -466,18 +476,19 @@ void AtomicTunerPass::run() {
                                     break;
                                 }
                             }
-                            string tnum_inner = "tnum" + S(max_tn);
-                            const auto& dinfo = direct_infos[fi];
+                            string tnum_inner = "tnum" + S(target_tn);
                             bool can_direct = is_cuda && dinfo.eligible && !dinfo.flushes.empty()
                                 && !range_product.empty()
                                 && op->get_loop_option("use_shared_reduce", 1) != 2
                                 && target_func && target_func->find_define(tnum_inner) != nullptr;
+                            string small_cond;
                             if (can_direct) {
-                                // For small inner reductions (range < 32) with ample outer
-                                // parallelism (outer >= 256), keep 1 thread per output
+                                // For small/medium reductions with ample outer
+                                // parallelism, keep 1 thread per output
                                 // (tn_inner = 0, tnum_inner = 1): overwrite the output
                                 // directly without atomics and skip the zero-init kernel.
-                                string small_cond = "((" + range + ")<32 && (" + range_product + ")>=256)";
+                                small_cond = "(((" + range + ")<32 && (" + range_product + ")>=256)"
+                                    " || ((" + range + ")<=128 && (" + range_product + ")>=65536))";
                                 rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
                                          ", std::max<int64>(" + range + "/4,32)))";
                                 for (const auto& fl : dinfo.flushes) {
@@ -535,14 +546,11 @@ void AtomicTunerPass::run() {
                             if (para_opt_level >= 2) {
                                 // keep at least 32 threads (5 bits) on the
                                 // atomic dimension when its range can fill a
-                                // warp; borrowing 5 bits for tiny reductions
-                                // (range < 32, e.g. 3D dot products or small-k
-                                // sums) leaves most warp lanes idle and
-                                // amplifies atomic contention.
-                                string tn_name = "tn" + S(max_tn);
+                                // warp and direct-store was not selected.
+                                string direct_guard = can_direct ? ("!(" + small_cond + ") && ") : "";
                                 for (auto& prev : prev_tns) {
-                                    call->insert(ci + 1, "if ((" + range + ")>=32 && " + tn_name + "<5) {int _ = std::min(5-" +
-                                                 tn_name + "," + prev + "); " + tn_name + "+=_; " + prev + "-=_;}");
+                                    call->insert(ci + 1, "if (" + direct_guard + "(" + range + ")>=32 && " + target_tn_name + "<5) {int _ = std::min(5-" +
+                                                 target_tn_name + "," + prev + "); " + target_tn_name + "+=_; " + prev + "-=_;}");
                                 }
                             }
                             break;

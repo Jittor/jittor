@@ -68,10 +68,20 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
     new_func->push_back(func->children.back()->move_out());
     auto& loop = new_func->children.back();
     if (op->execution_backend() == BackendId::Cuda && jd_map["OP"] == "void"
-            && jd_map["Ti"] == jd_map["Td"]) {
+            && jd_map["Ti"] == jd_map["Td"] && !jd_map.count("CONST_VAL")) {
         // The host checks the actual strides and pointers after allocation.
         // Other assignments continue through the generated scatter below.
         func->push_back("if (try_packed_slice_write<index_t>(out, data, vs, op, dp)) return;");
+    }
+    if (op->execution_backend() == BackendId::Cuda && jd_map["OP"] == "add"
+            && jd_map["Ti"] == "float32" && jd_map["Td"] == "float32"
+            && !jd_map.count("CONST_VAL")
+            && jd_map["IDIM"] == "2" && jd_map["ODIM"] == "2"
+            && jd_map["BMASK"] == "3"
+            && jd_map["IV0"] == "0" && jd_map["IO0"] == "-1" && jd_map["VS0"] == "1"
+            && jd_map["IV1"] == "-1" && jd_map["IO1"] == "1"
+            && (jd_map["VST0"] == "int64" || jd_map["VST0"] == "int32")) {
+        func->push_back("if (try_fast_row_scatter_add<index_t, VST0>(out, data, vs.slices[0].var, op, dp, device_fault)) return;");
     }
     int no = o_shape.size();
     STACK_ALLOC(KernelIR*, loops, no);

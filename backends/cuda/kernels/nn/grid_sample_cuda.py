@@ -518,6 +518,138 @@ __global__ void _jt_grid_sample_2d_bwd_k(
         }
     }
 }
+
+template <typename T>
+__global__ void _jt_grid_sample_2d_bwd_smem_k(
+    const T* __restrict__ xp,
+    const T* __restrict__ gp,
+    const T* __restrict__ dop,
+    float* __restrict__ dxp,
+    T* __restrict__ dgp,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t oH, int64_t oW,
+    int padding_mode, int align_corners
+) {
+    // Shared-memory dx accumulation for small/medium feature planes (H*W <= 4096)
+    // sampled by many grid points (e.g. HexPlane/Triplane/K-Planes): collapses
+    // up to 256x global atomicAdd contention per channel into fast block-local
+    // shared-memory atomics + one non-zero global flush per block.
+    extern __shared__ float s_dx[];
+    const int tid = threadIdx.x;
+    const int64_t oHW = oH * oW;
+    const int64_t HW = H * W;
+    const int64_t tile_stride = (int64_t)gridDim.x * blockDim.x;
+    const int64_t num_tiles = (oHW + tile_stride - 1) / tile_stride;
+    for (int64_t n = blockIdx.y; n < N; n += gridDim.y) {
+        const int64_t base_nc = n * C;
+        const int64_t g_base = n * oHW;
+        for (int64_t tile = 0; tile < num_tiles; ++tile) {
+            const int64_t hw = tile * tile_stride + (int64_t)blockIdx.x * blockDim.x + tid;
+            const bool active = hw < oHW;
+            float gix_mult = 1.0f, giy_mult = 1.0f;
+            float dx = 0.0f, dy = 0.0f, dnx = 0.0f, dny = 0.0f;
+            float w_nw = 0.0f, w_sw = 0.0f, w_ne = 0.0f, w_se = 0.0f;
+            int o_nw = 0, o_sw = 0, o_ne = 0, o_se = 0;
+            bool all_ok = false, nw_ok = false, sw_ok = false, ne_ok = false, se_ok = false;
+            int64_t g_off = 0;
+            if (active) {
+                const int64_t pt = g_base + hw;
+                g_off = pt * 2;
+                float gx, gy;
+                _jt_gs_load_xy<T, float>(gp, pt, gx, gy);
+                float ix = _jt_gs_compute_coord_with_grad(gx, W, padding_mode, align_corners, gix_mult);
+                float iy = _jt_gs_compute_coord_with_grad(gy, H, padding_mode, align_corners, giy_mult);
+                const int64_t ix_nw = (int64_t)_jt_gs_floor(ix);
+                const int64_t iy_nw = (int64_t)_jt_gs_floor(iy);
+                const int64_t ix_ne = ix_nw + 1;
+                const int64_t iy_sw = iy_nw + 1;
+                dx = ix - (float)ix_nw;
+                dy = iy - (float)iy_nw;
+                dnx = (float)ix_ne - ix;
+                dny = (float)iy_sw - iy;
+                w_nw = dnx * dny;
+                w_sw = dnx * dy;
+                w_ne = dx * dny;
+                w_se = dx * dy;
+                all_ok = (iy_nw >= 0 && iy_sw < H && ix_nw >= 0 && ix_ne < W);
+                if (all_ok) {
+                    o_nw = (int)(iy_nw * W + ix_nw);
+                    o_sw = o_nw + (int)W;
+                } else {
+                    nw_ok = (iy_nw >= 0 && iy_nw < H && ix_nw >= 0 && ix_nw < W);
+                    sw_ok = (iy_sw >= 0 && iy_sw < H && ix_nw >= 0 && ix_nw < W);
+                    ne_ok = (iy_nw >= 0 && iy_nw < H && ix_ne >= 0 && ix_ne < W);
+                    se_ok = (iy_sw >= 0 && iy_sw < H && ix_ne >= 0 && ix_ne < W);
+                    o_nw = (int)(iy_nw * W + ix_nw);
+                    o_sw = (int)(iy_sw * W + ix_nw);
+                    o_ne = (int)(iy_nw * W + ix_ne);
+                    o_se = (int)(iy_sw * W + ix_ne);
+                }
+            }
+            float gix = 0.0f, giy = 0.0f;
+            const T* xplane = xp + base_nc * HW;
+            float* dxplane = dxp + base_nc * HW;
+            const T* dop_p = dop + base_nc * oHW + hw;
+            for (int64_t c = 0; c < C; ++c) {
+                for (int i = tid; i < (int)HW; i += blockDim.x) s_dx[i] = 0.0f;
+                __syncthreads();
+                if (active) {
+                    const float g_out = (float)_jt_gs_ldg(dop_p);
+                    if (all_ok) {
+                        const float v_nw = (float)_jt_gs_ldg(xplane + o_nw);
+                        const float v_sw = (float)_jt_gs_ldg(xplane + o_sw);
+                        const float v_ne = (float)_jt_gs_ldg(xplane + o_nw + 1);
+                        const float v_se = (float)_jt_gs_ldg(xplane + o_sw + 1);
+                        atomicAdd(s_dx + o_nw, g_out * w_nw);
+                        atomicAdd(s_dx + o_sw, g_out * w_sw);
+                        atomicAdd(s_dx + o_nw + 1, g_out * w_ne);
+                        atomicAdd(s_dx + o_sw + 1, g_out * w_se);
+                        gix += ((v_ne - v_nw) * dny + (v_se - v_sw) * dy) * g_out;
+                        giy += ((v_sw - v_nw) * dnx + (v_se - v_ne) * dx) * g_out;
+                    } else {
+                        if (nw_ok) {
+                            const float v = (float)_jt_gs_ldg(xplane + o_nw);
+                            atomicAdd(s_dx + o_nw, g_out * w_nw);
+                            gix -= v * dny * g_out;
+                            giy -= v * dnx * g_out;
+                        }
+                        if (sw_ok) {
+                            const float v = (float)_jt_gs_ldg(xplane + o_sw);
+                            atomicAdd(s_dx + o_sw, g_out * w_sw);
+                            gix -= v * dy * g_out;
+                            giy += v * dnx * g_out;
+                        }
+                        if (ne_ok) {
+                            const float v = (float)_jt_gs_ldg(xplane + o_ne);
+                            atomicAdd(s_dx + o_ne, g_out * w_ne);
+                            gix += v * dny * g_out;
+                            giy -= v * dx * g_out;
+                        }
+                        if (se_ok) {
+                            const float v = (float)_jt_gs_ldg(xplane + o_se);
+                            atomicAdd(s_dx + o_se, g_out * w_se);
+                            gix += v * dy * g_out;
+                            giy += v * dx * g_out;
+                        }
+                    }
+                }
+                __syncthreads();
+                for (int i = tid; i < (int)HW; i += blockDim.x) {
+                    const float acc = s_dx[i];
+                    if (acc != 0.0f) atomicAdd(dxplane + i, acc);
+                }
+                __syncthreads();
+                xplane += HW;
+                dxplane += HW;
+                dop_p += oHW;
+            }
+            if (active) {
+                dgp[g_off] = (T)(gix * gix_mult);
+                dgp[g_off + 1] = (T)(giy * giy_mult);
+            }
+        }
+    }
+}
 template <typename T, typename AccT>
 __global__ void _jt_affine_grid_4d_fwd_k(
     const T* __restrict__ theta,
@@ -691,16 +823,29 @@ def _grid_sample_2d_bwd_code(x, grid, dout, mode_id, pad_id, align_corners):
         const int64_t oW = (int64_t)in1->shape[2];
         cudaMemsetAsync(out0_p, 0, out0->size);
         const int64_t oHW = oH * oW;
+        const int64_t HW = H * W;
         if (N > 0 && oHW > 0 && C > 0) {{
             constexpr int threads = 256;
-            const int64_t raw_gx = (oHW + threads - 1) / threads;
-            const dim3 b_blocks(
-                (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
-                (unsigned)(N > 65535 ? 65535 : N));
-            _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
-                in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
-                (int)data["mode"], (int)data["pad"], (int)data["align"]
-            );
+            const int mode_i = (int)data["mode"];
+            const int pad_i = (int)data["pad"];
+            const int align_i = (int)data["align"];
+            {"if (mode_i == 0 && HW > 0 && HW <= 4096 && oHW >= HW * 2 && oHW >= 1024) {" if acc_t == "float" else "if (false) {"}
+                const int64_t raw_gx = (oHW + threads - 1) / threads;
+                const int64_t gx = raw_gx > 64 ? 64 : raw_gx;
+                const dim3 smem_blocks((unsigned)gx, (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_bwd_smem_k<in0_type><<<smem_blocks, threads, (size_t)HW * sizeof(float)>>>(
+                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW, pad_i, align_i
+                );
+            }} else {{
+                const int64_t raw_gx = (oHW + threads - 1) / threads;
+                const dim3 b_blocks(
+                    (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
+                    (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
+                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
+                    mode_i, pad_i, align_i
+                );
+            }}
             CHECK(0 == cudaGetLastError());
         }}
         """,

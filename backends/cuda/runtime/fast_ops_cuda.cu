@@ -2548,6 +2548,67 @@ __global__ void k_cat2_strided4d_vec(
     }
 }
 
+template <typename T, bool FILL_FIRST>
+__global__ void k_cat2_const_4d(
+    const T* __restrict__ x,
+    T* __restrict__ out,
+    T fill_val,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    int cat_dim, int64_t a_dim_size,
+    int64_t sx0, int64_t sx1, int64_t sx2, int64_t sx3
+) {
+    int64_t total = d0 * d1 * d2 * d3;
+    int64_t s23 = d2 * d3;
+    int64_t s123 = d1 * s23;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t rem = idx;
+        int64_t i0 = rem / s123; rem -= i0 * s123;
+        int64_t i1 = rem / s23;  rem -= i1 * s23;
+        int64_t i2 = rem / d3;
+        int64_t i3 = rem - i2 * d3;
+        int64_t ic = (cat_dim == 0) ? i0 : (cat_dim == 1 ? i1 : (cat_dim == 2 ? i2 : i3));
+        if constexpr (FILL_FIRST) {
+            if (ic < a_dim_size) {
+                out[idx] = fill_val;
+            } else {
+                int64_t j0 = (cat_dim == 0) ? (i0 - a_dim_size) : i0;
+                int64_t j1 = (cat_dim == 1) ? (i1 - a_dim_size) : i1;
+                int64_t j2 = (cat_dim == 2) ? (i2 - a_dim_size) : i2;
+                int64_t j3 = (cat_dim == 3) ? (i3 - a_dim_size) : i3;
+                out[idx] = __ldg(x + j0 * sx0 + j1 * sx1 + j2 * sx2 + j3 * sx3);
+            }
+        } else {
+            if (ic < a_dim_size) {
+                out[idx] = __ldg(x + i0 * sx0 + i1 * sx1 + i2 * sx2 + i3 * sx3);
+            } else {
+                out[idx] = fill_val;
+            }
+        }
+    }
+}
+
+static inline int4 pack_fill_int4(uint64_t fill_bits, int elem_bytes) {
+    if (elem_bytes == 1) {
+        uint32_t b = static_cast<uint32_t>(fill_bits & 0xffu);
+        uint32_t w = b | (b << 8) | (b << 16) | (b << 24);
+        return make_int4((int)w, (int)w, (int)w, (int)w);
+    }
+    if (elem_bytes == 2) {
+        uint32_t h = static_cast<uint32_t>(fill_bits & 0xffffu);
+        uint32_t w = h | (h << 16);
+        return make_int4((int)w, (int)w, (int)w, (int)w);
+    }
+    if (elem_bytes == 4) {
+        int w = static_cast<int>(static_cast<uint32_t>(fill_bits));
+        return make_int4(w, w, w, w);
+    }
+    int lo = static_cast<int>(static_cast<uint32_t>(fill_bits));
+    int hi = static_cast<int>(static_cast<uint32_t>(fill_bits >> 32));
+    return make_int4(lo, hi, lo, hi);
+}
+
 } // anonymous namespace
 
 void cuda_fast_gemv_16f_bias(
@@ -2782,6 +2843,69 @@ void cuda_fast_cat2_strided4d(
                 static_cast<uint64_t*>(out), d0, d1, d2, d3, cat_dim, a_dim_size,
                 sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
             break;
+        default: break;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_cat2_const(
+    const void* x, void* out,
+    int64_t d0, int64_t d1, int64_t d2, int64_t d3,
+    int cat_dim, int64_t fill_len, int fill_first,
+    int64_t sx0, int64_t sx1, int64_t sx2, int64_t sx3,
+    int elem_bytes, uint64_t fill_bits
+) {
+    int64_t total = d0 * d1 * d2 * d3;
+    if (total <= 0) return;
+    int64_t dim_total = (cat_dim == 0) ? d0 : (cat_dim == 1 ? d1 : (cat_dim == 2 ? d2 : d3));
+    int64_t a_dim_size = fill_first ? fill_len : (dim_total - fill_len);
+    if (sx3 == 1 && elem_bytes > 0 && elem_bytes <= 8) {
+        auto aligned = [](const void* p, uintptr_t mask) {
+            return (reinterpret_cast<uintptr_t>(p) & mask) == 0;
+        };
+        const int vec16 = 16 / elem_bytes;
+        if (vec16 > 1 && (d3 % vec16) == 0
+                && (cat_dim != 3 || (a_dim_size % vec16) == 0)
+                && (sx0 % vec16) == 0 && (sx1 % vec16) == 0 && (sx2 % vec16) == 0
+                && aligned(x, 15) && aligned(out, 15)) {
+            int64_t d3_v = d3 / vec16;
+            int64_t a_sz_v = (cat_dim == 3) ? (a_dim_size / vec16) : a_dim_size;
+            int4 fv = pack_fill_int4(fill_bits, elem_bytes);
+            int vblocks = grid_blocks(d0 * d1 * d2 * d3_v);
+            if (fill_first) {
+                k_cat2_const_4d<int4, true><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(x), static_cast<int4*>(out), fv,
+                    d0, d1, d2, d3_v, cat_dim, a_sz_v,
+                    sx0 / vec16, sx1 / vec16, sx2 / vec16, 1);
+            } else {
+                k_cat2_const_4d<int4, false><<<vblocks, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const int4*>(x), static_cast<int4*>(out), fv,
+                    d0, d1, d2, d3_v, cat_dim, a_sz_v,
+                    sx0 / vec16, sx1 / vec16, sx2 / vec16, 1);
+            }
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
+    }
+    int blocks = grid_blocks(total);
+    auto launch_scalar = [&](auto tag) {
+        using T = decltype(tag);
+        T fv = static_cast<T>(fill_bits);
+        if (fill_first) {
+            k_cat2_const_4d<T, true><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const T*>(x), static_cast<T*>(out), fv,
+                d0, d1, d2, d3, cat_dim, a_dim_size, sx0, sx1, sx2, sx3);
+        } else {
+            k_cat2_const_4d<T, false><<<blocks, 256, 0, cudaStreamPerThread>>>(
+                static_cast<const T*>(x), static_cast<T*>(out), fv,
+                d0, d1, d2, d3, cat_dim, a_dim_size, sx0, sx1, sx2, sx3);
+        }
+    };
+    switch (elem_bytes) {
+        case 1: launch_scalar(uint8_t{}); break;
+        case 2: launch_scalar(uint16_t{}); break;
+        case 4: launch_scalar(uint32_t{}); break;
+        case 8: launch_scalar(uint64_t{}); break;
         default: break;
     }
     checkCudaErrors(cudaGetLastError());

@@ -98,6 +98,7 @@ static void setitem_inplace(SetitemOp* op) {
     if (output->allocator || output->is_sharing()) return;
     output->share_with(input);
     rebase_saved_storage_versions(output);
+    if (op->has_const_val) return;
     
     auto data = op->input(1);
     // if setitem requires type conversion, don't inplace
