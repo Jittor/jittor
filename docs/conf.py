@@ -97,7 +97,9 @@ def _expand_sphinx_only(app, docname, source):
     # IDs from the adjacent MyST targets, so do not emit both HTML anchors.
     source[0] = re.sub(
         r"^<!-- github-only -->\n.*?^<!-- /github-only -->\n?",
-        "\n", source[0], flags=re.DOTALL | re.MULTILINE,
+        "\n",
+        source[0],
+        flags=re.DOTALL | re.MULTILINE,
     )
     source[0] = re.sub(
         r"<!-- sphinx-only\n(.*?)\n-->",
