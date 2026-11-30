@@ -34,7 +34,6 @@ from jittor.backends.cuda.kernels.nn import (
 # memory-efficient float32 kernel, published the same way.
 from jittor.backends.cuda.kernels.nn import (
     cudnn_attention_cuda as cudnn_attention_cuda,
-    cudnn_conv_epilogue_cuda as cudnn_conv_epilogue_cuda,
     fused_attention_f32_cuda as fused_attention_f32_cuda,
     sdpa_decode_cuda as sdpa_decode_cuda,
 )

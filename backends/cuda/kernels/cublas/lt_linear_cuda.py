@@ -176,6 +176,22 @@ __global__ static void jt_lt_add_bias_relu(T* out, const T* bias,
 }
 
 template <typename T>
+__global__ static void jt_lt_act_gelu(T* out, int64_t total) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x)
+        out[i] = T(jt_lt_gelu_tanh(float(out[i])));
+}
+
+template <typename T>
+__global__ static void jt_lt_act_relu(T* out, int64_t total) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = float(out[i]);
+        out[i] = T(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <typename T>
 __global__ static void jt_lt_round_bias(
         const float* product, const T* bias, T* out, int64_t total, int cout) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -755,8 +771,8 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     # A single generous workspace limit can fill the heuristic shortlist with
     # split-K variants and omit faster unsplit kernels. Check lower limits for
     # large BF16/FP32 products and captured FP16 products where the search amortizes.
-    tuned_half = (capture and dtype == "float16" and min(rows, cin, cout) >= 128
-                  and rows * cin * cout >= (1 << 30))
+    tuned_half = (capture and dtype == "float16" and rows >= 16
+                  and min(cin, cout) >= 128 and rows * cin * cout >= (1 << 27))
     tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
     fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 8
@@ -1121,7 +1137,8 @@ _GEMMS_IO = {
 
 @functools.lru_cache(maxsize=256)
 def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=False,
-                 transposed_weight=False, forward_bias=False, bf16_inference=False):
+                 transposed_weight=False, forward_bias=False, bf16_inference=False,
+                 act=""):
     candidates = 32 if capture_tuning else _CANDIDATES
     unsplit_candidates = 8 if capture_tuning else 0
     small_workspace_candidates = 8 if capture_tuning else 0
@@ -1132,6 +1149,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     lda, ldb, ldc = a_rows, b_rows, m
     fold_bias = fold_bias and kind == "dw"
     forward_bias = forward_bias and kind == "fwd"
+    act = act if (kind == "fwd" and not forward_bias) else ""
     wt_bytes = ((cin * cout * 4) + 255) & ~255
     use_broadcast = bool(kind == "fwd" and forward_bias and dtype == "float32" and capture_tuning)
     fp32_nn = bool(kind == "fwd" and not transposed_weight and dtype == "float32"
@@ -1139,12 +1157,13 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
                    and rows * cin * cout >= (1 << 24) and wt_bytes <= (32 << 20))
     if fp32_nn:
         workspace = max(workspace, wt_bytes + (8 << 20))
-    compare_blas = int(capture_tuning and not fold_bias and not forward_bias)
+    compare_blas = int(capture_tuning and not fold_bias and not forward_bias and not act)
+    bf16_safe = bool(bf16_inference or dtype == "bfloat16")
     reduction_policy = """
         const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
         CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
                                                    &reduction, sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
-""" if bf16_inference else ""
+""" if bf16_safe else ""
     deep_dot_plans = """
         jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, 8);
 """ if bf16_inference and cin >= 2 * max(rows, cout) else ""
@@ -1156,6 +1175,10 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         epilogue = "CUBLASLT_EPILOGUE_BIAS"
     elif fold_bias:
         epilogue = "CUBLASLT_EPILOGUE_BGRADA" if transposed_weight else "CUBLASLT_EPILOGUE_BGRADB"
+    elif act == "gelu_tanh":
+        epilogue = "CUBLASLT_EPILOGUE_GELU"
+    elif act == "relu":
+        epilogue = "CUBLASLT_EPILOGUE_RELU"
     else:
         epilogue = "CUBLASLT_EPILOGUE_DEFAULT"
     column_sum = (f"jt_lt_column_sum<{kt}><<<(cout + 255) / 256, 256>>>(\n"
@@ -1163,8 +1186,17 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     bias_value = "in2_p" if forward_bias else "out1_p"
     bias_pointer = (f"void* biasp = (void*){bias_value};\n    cublasLtMatmulDescSetAttribute(op, "
                     "CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));") if fold_bias or forward_bias else ""
-    fallback_bias = (f"jt_lt_add_bias<{kt}><<<((rows * cout) + 255) / 256, 256>>>(\n"
-                     f"            out0_p, (const {kt}*)in2_p, rows * cout, cout);") if forward_bias else ""
+    if forward_bias:
+        fallback_bias = (f"jt_lt_add_bias<{kt}><<<std::min<int64_t>(((int64_t)rows * cout + 255) / 256, 65535), 256>>>(\n"
+                         f"            out0_p, (const {kt}*)in2_p, (int64_t)rows * cout, cout);")
+    elif act == "gelu_tanh":
+        fallback_bias = (f"jt_lt_act_gelu<{kt}><<<std::min<int64_t>(((int64_t)rows * cout + 255) / 256, 65535), 256>>>(\n"
+                         f"            out0_p, (int64_t)rows * cout);")
+    elif act == "relu":
+        fallback_bias = (f"jt_lt_act_relu<{kt}><<<std::min<int64_t>(((int64_t)rows * cout + 255) / 256, 65535), 256>>>(\n"
+                         f"            out0_p, (int64_t)rows * cout);")
+    else:
+        fallback_bias = ""
     nn_bias_ptr = "if (op_nn) cublasLtMatmulDescSetAttribute(op_nn, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));" if (fp32_nn and forward_bias) else ""
     c_ptr_expr = "bias_as_c ? (const void*)in2_p : (const void*)out0_p" if use_broadcast else "(const void*)out0_p"
     c_lay_expr = "bias_as_c ? bias_layout : lc" if use_broadcast else "lc"
@@ -1189,7 +1221,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
             if ({int(use_broadcast)} && broadcast_op_nn && bias_layout)
                 add_group(broadcast_op_nn, la_nn, bias_layout, nn_ws, true, true);
         }}""" if fp32_nn else ""
-    restore_scheme = "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE" if bf16_inference else "CUBLASLT_REDUCTION_SCHEME_MASK"
+    restore_scheme = "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE" if bf16_safe else "CUBLASLT_REDUCTION_SCHEME_MASK"
 
     return f"""
     const int rows = {rows}, cin = {cin}, cout = {cout};
@@ -1354,7 +1386,7 @@ def _rows_of(t):
 
 
 def _capture_tuning(dtype):
-    if dtype != "float32":
+    if dtype not in ("float32", "bfloat16", "float16"):
         return False
     from jittor._runtime import step_capture
     return step_capture.active()
@@ -1508,12 +1540,11 @@ def _supports_training(x, weight, bias, *, transposed_weight=False):
     minimum_product = max(_MIN_PRODUCT, _MIN_PRODUCT_FP32) if dtype == "float32" else _MIN_PRODUCT
     if rows >= _MIN_ROWS and product >= minimum_product:
         return True
-    if dtype == "float32" and rows >= 64 and product >= (1 << 26):
+    if dtype in ("float32", "bfloat16", "float16") and rows >= 64 and product >= (1 << 26):
         # A whole-step capture pays Function/tape construction only once.
         # Short sequence batches still have substantial GEMMs: 180 rows by
         # 1024 by 4096, for example. A 512-row floor left those on the
         # heuristic-only path even though replays amortize the host cost.
-        # Keep the eager and low-precision floors above independent.
         from jittor._runtime import step_capture
         return step_capture.active()
     return False
@@ -1543,7 +1574,8 @@ def lt_linear_train_cuda(x, weight, bias=None):
         return None
     if bias is None:
         return _LtLinearProduct.apply(x, weight)
-    if compute_dtype_name(x, weight) == "float32" and _capture_tuning("float32"):
+    cdtype = compute_dtype_name(x, weight)
+    if cdtype in ("float32", "bfloat16", "float16") and _capture_tuning(cdtype):
         return _LtLinearProduct(fuse_bias=True)(x, weight, bias)
     return _LtLinearProduct.apply(x, weight, bias) + bias.detach()
 
@@ -1552,17 +1584,18 @@ def _supports_addmm_training(x, weight, bias):
     from jittor._runtime import step_capture
     return (step_capture.active() and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
             and isinstance(bias, jt.Var)
-            and len(x.shape) == 2 and compute_dtype_name(x, weight) == "float32"
+            and len(x.shape) == 2
+            and compute_dtype_name(x, weight) in ("float32", "bfloat16", "float16")
             and _supports_training(x, weight, bias, transposed_weight=True))
 
 
 def lt_addmm_train_cuda(x, weight, bias):
-    """FP32 captured addmm with dense [cin, cout] weights and a vector bias."""
+    """Captured addmm with dense [cin, cout] weights and a vector bias."""
     return _LtLinearProduct(transposed_weight=True, fuse_bias=True)(x, weight, bias)
 
 
 register_kernel("addmm_training", "cuda", lt_addmm_train_cuda,
-                dtypes={"float32"}, supports=_supports_addmm_training)
+                dtypes={"float32", "bfloat16", "float16"}, supports=_supports_addmm_training)
 
 
 def lt_linear_cuda(x, weight, bias):
@@ -1617,22 +1650,20 @@ def lt_linear_cuda(x, weight, bias):
 
 
 def lt_linear_capture_cuda(x, weight):
-    """Tune bias-free BF16 projections with a long reduction or wide output."""
+    """Tune bias-free BF16/FP16 projections during CUDA graph capture and offer fused act."""
     if (jt.flags.keep_graph != 2 or not jt.flags.no_grad or jt.flags.amp_reg
             or not jt.flags.use_cuda or not _CUDA_BUILD
-            or not isinstance(x, jt.Var) or not isinstance(weight, jt.Var)
-            or _jittor_dtype_name(x.dtype) != "bfloat16" or weight.dtype != x.dtype):
+            or not isinstance(x, jt.Var) or not isinstance(weight, jt.Var)):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("bfloat16", "float16") or weight.dtype != x.dtype:
         return None
     if x.ndim < 2 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
         return None
     rows = _rows_of(x)
     cout, cin = map(int, weight.shape)
     product = rows * cin * cout
-    long_reduction = (rows >= 16 and cout >= 128 and cin >= 2 * max(rows, cout)
-                      and product >= (1 << 27) and rows * cout <= (1 << 21))
-    wide_output = (min(rows, cin) >= 128 and cout >= 2 * max(rows, cin)
-                   and product >= (1 << 30))
-    if not (long_reduction or wide_output):
+    if rows < 16 or min(cin, cout) < 128 or product < (1 << 27):
         return None
     if not _on_the_device(x, weight) or any(
             not value._storage_is_contiguous() or value._storage_offset() % 8
@@ -1642,12 +1673,26 @@ def lt_linear_capture_cuda(x, weight):
         return None
 
     from jittor._runtime.step_capture import _remember_pure_code
+    from jittor.nn.functional.activation import offer_activation
 
-    source = _gemm_source("fwd", rows, cin, cout, "bfloat16", capture_tuning=True,
-                          bf16_inference=True)
-    result = jt.code(list(x.shape[:-1]) + [cout], x.dtype, [x, weight],
-                     cuda_header=_BIASLESS_HEADER, cuda_src=source)
-    return _remember_pure_code(result)
+    shape = list(x.shape[:-1]) + [cout]
+    bf16_inf = (dtype == "bfloat16")
+    source = _gemm_source("fwd", rows, cin, cout, dtype, capture_tuning=True,
+                          bf16_inference=bf16_inf)
+    result = _remember_pure_code(
+        jt.code(shape, x.dtype, [x, weight], cuda_header=_BIASLESS_HEADER, cuda_src=source))
+
+    def _build_act(act, _x=x, _w=weight, _shape=shape, _rows=rows,
+                   _cin=cin, _cout=cout, _dtype=dtype, _bf16=bf16_inf):
+        if act not in ("gelu_tanh", "relu"):
+            return None
+        act_src = _gemm_source("fwd", _rows, _cin, _cout, _dtype, capture_tuning=True,
+                               bf16_inference=_bf16, act=act)
+        return _remember_pure_code(
+            jt.code(_shape, _x.dtype, [_x, _w], cuda_header=_BIASLESS_HEADER, cuda_src=act_src))
+
+    offer_activation(result, _build_act)
+    return result
 
 
 __all__ = ["lt_linear_cuda", "lt_linear_train_cuda", "lt_linear_wgrad_cuda", "lt_addmm_train_cuda",

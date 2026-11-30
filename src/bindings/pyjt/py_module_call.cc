@@ -422,10 +422,20 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
     // weight gradient the heuristic pick taken here ran 219 us, the best
     // candidate 172. That route makes its own checks and falls back to this
     // same product.
-    if (runtime_flag_use_cuda() && !no_grad && !amp_reg && !w->is_stop_grad()) {
-        int64 rows = a->num / w->shape[1];
-        int64 min_product = int64(1) << (a->dtype() == ns_float32 ? 30 : 28);
-        if (rows >= 1024 && rows * w->shape[0] * w->shape[1] >= min_product) return nullptr;
+    if (runtime_flag_use_cuda() && !amp_reg) {
+        int64 cin = w->shape[1], cout = w->shape[0];
+        int64 rows = cin ? a->num / cin : 0;
+        if (!no_grad && !w->is_stop_grad()) {
+            int64 min_product = int64(1) << (a->dtype() == ns_float32 ? 30 : 28);
+            if (rows >= 1024 && rows * cout * cin >= min_product) return nullptr;
+            if (keep_graph == 2 && rows >= 64 && rows * cout * cin >= (int64(1) << 26))
+                return nullptr;
+        } else if (no_grad && keep_graph == 2
+                && (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
+                && rows >= 16 && std::min(cin, cout) >= 128
+                && rows * cout * cin >= (int64(1) << 27)) {
+            return nullptr;
+        }
     }
     // `matmul_transpose` hands a batched input over flattened in place only
     // when its buffer is dense.
@@ -642,6 +652,11 @@ PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
     int64 oh = (a->shape[2] + 2 * ph - dh * (w->shape[2] - 1) - 1) / sh + 1;
     int64 ow = (a->shape[3] + 2 * pw - dw * (w->shape[3] - 1) - 1) / sw + 1;
     if (oh <= 0 || ow <= 0) return nullptr;
+    // Defer to Python `_try_cudnn_conv2d` during CUDA graph capture (zero
+    // steady-state host cost) or on large outputs so cuDNN Frontend can fuse
+    // Conv + BN + Residual + Act into a single Tensor Core kernel.
+    if (keep_graph == 2 || a->shape[0] * oh * ow * w->shape[0] >= (int64(1) << 19))
+        return nullptr;
     {
         PyObjHolder on(PyObject_GetAttrString(cudnn_backend, "channels_last_activations"));
         if (!on.obj || PyObject_IsTrue(on.obj) != 1) { PyErr_Clear(); return nullptr; }
@@ -706,6 +721,9 @@ PyObject* batch_norm_eval_channels_last(PyObject* dict, PyObject* x) {
     if (!train || PyObject_IsTrue(train) != 0) { PyErr_Clear(); return nullptr; }
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
     if (a->shape.size() != 4 || a->is_contiguous()) return nullptr;
+    static PyObject* conv_affine_key = PyUnicode_InternFromString("_jt_conv_affine");
+    PyObject** xdict = _PyObject_GetDictPtr(x);
+    if (xdict && *xdict && PyDict_GetItem(*xdict, conv_affine_key)) return nullptr;
     PyObject* names[4] = {PyDict_GetItem(dict, name_weight()), PyDict_GetItem(dict, name_bias()),
                           PyDict_GetItemString(dict, "running_mean"),
                           PyDict_GetItemString(dict, "running_var")};

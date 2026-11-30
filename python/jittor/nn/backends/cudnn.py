@@ -36,6 +36,7 @@ _FILTER_OHWI = "_jittor_conv_filter"
 #: into OHWI storage (see `_inference_filter`). The values do not change and
 #: nothing is duplicated; only the weight's strides do.
 channels_last_filters = True
+_epilogue_loaded = False
 
 
 def _is_ohwi_storage(weight):
@@ -185,7 +186,16 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
                     eff_bias = shift
                 epilogue = select_kernel("conv2d.epilogue", x_in)
                 if epilogue is None:
-                    return None
+                    global _epilogue_loaded
+                    if not _epilogue_loaded:
+                        _epilogue_loaded = True
+                        try:
+                            from jittor.backends.cuda.kernels.nn import cudnn_conv_epilogue_cuda as _  # noqa: F401
+                        except ImportError:
+                            pass
+                        epilogue = select_kernel("conv2d.epilogue", x_in)
+                    if epilogue is None:
+                        return None
                 return epilogue(
                     x_in, filter_,
                     x_nchw=x_nchw, w_oihw=w_oihw,

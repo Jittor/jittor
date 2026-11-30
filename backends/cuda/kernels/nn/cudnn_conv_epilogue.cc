@@ -102,6 +102,15 @@ std::shared_ptr<ConvPlan> build_plan(
     }
     if (unsupported.count(key)) return nullptr;
 
+    const bool has_epilogue = ((flags & (FLAG_HAS_SCALE | FLAG_HAS_BIAS | FLAG_HAS_RESIDUAL)) != 0)
+        || (act != ACT_NONE);
+    if (has_epilogue && (flags & (FLAG_X_NCHW | FLAG_W_OIHW))) {
+        // cuDNN Frontend 9 mis-strides virtual conv_fprop outputs when mixing
+        // NCHW input / OIHW filter with NHWC pointwise epilogues.
+        unsupported[key] = true;
+        return nullptr;
+    }
+
     const int64_t oh = (h + 2 * ph - kh * dh + dh - 1) / sh + 1;
     const int64_t ow = (w + 2 * pw - kw * dw + dw - 1) / sw + 1;
     if (oh <= 0 || ow <= 0) {

@@ -16,7 +16,6 @@ import threading
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import register_kernel
-from jittor.nn.functional._layout import channels_last_view
 
 from .cudnn_attention_cuda import _frontend_include, _include_dirs
 
@@ -37,6 +36,7 @@ _lock = threading.Lock()
 _state = {}
 _supported_shapes = {}
 _HEADER_TEXT = [None]
+_INFERENCE_CODE = getattr(jt.core, "_cuda_inference_code", None)
 
 _HEADER_TMPL = """
 #include "{descriptor}"
@@ -117,8 +117,7 @@ def _supported(dtype_id, act_id, flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, 
 
 
 @functools.lru_cache(maxsize=256)
-def _forward_source(dtype_id, act_id, flags, n, cin, h, w, cout, kh, kw,
-                    sh, sw, ph, pw, dh, dw):
+def _forward_source(dtype_id, act_id, flags, sh, sw, ph, pw, dh, dw):
     idx = 2
     scale_ptr = "nullptr"
     if flags & _FLAG_HAS_SCALE:
@@ -132,7 +131,11 @@ def _forward_source(dtype_id, act_id, flags, n, cin, h, w, cout, kh, kw,
     if flags & _FLAG_HAS_RESIDUAL:
         res_ptr = f"in{idx}_p"
         idx += 1
-    dims = f"{n}, {cin}, {h}, {w}, {cout}, {kh}, {kw}, {sh}, {sw}, {ph}, {pw}, {dh}, {dw}"
+    # Input is NHWC (n, h, w, cin) and filter is OHWI (cout, kh, kw, cin).
+    # Reading dims from in0->shape / in1->shape lets one compiled op serve all shapes.
+    dims = (f"in0->shape[0], in0->shape[3], in0->shape[1], in0->shape[2], "
+            f"in1->shape[0], in1->shape[1], in1->shape[2], "
+            f"{sh}, {sw}, {ph}, {pw}, {dh}, {dw}")
     return f"""
         cudnnHandle_t handle = jittor::cudnn_bind_stream();
         int64_t size = jt_cudnn_conv_epilogue_workspace(
@@ -155,6 +158,8 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     """
     if not jt.flags.use_cuda or not jt.flags.no_grad or jt.flags.amp_reg:
         return None
+    if w_oihw:
+        return None
     dtype_name = _jittor_dtype_name(x.dtype)
     dtype_id = _DTYPES.get(dtype_name)
     act_id = _ACTS.get(act)
@@ -169,10 +174,7 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
         n, cin, h, w = (int(v) for v in x.shape)
     else:
         n, h, w, cin = (int(v) for v in x.shape)
-    if w_oihw:
-        cout, w_cin, kh, kw = (int(v) for v in filter_.shape)
-    else:
-        cout, kh, kw, w_cin = (int(v) for v in filter_.shape)
+    cout, kh, kw, w_cin = (int(v) for v in filter_.shape)
     if w_cin != cin:
         return None
 
@@ -184,9 +186,20 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     if oh <= 0 or ow <= 0:
         return None
 
-    flags = (0
-             | (_FLAG_X_NCHW if x_nchw else 0)
-             | (_FLAG_W_OIHW if w_oihw else 0))
+    has_epilogue = (scale is not None or bias is not None or residual is not None or act != "")
+    if not has_epilogue:
+        return None
+    if x_nchw:
+        # Stem / channel-expanding convs (e.g. cin=3 -> cout=64) have a tiny
+        # NCHW input compared to their NHWC output; converting x to NHWC avoids
+        # cuDNN Frontend's mixed-layout epilogue bug and replaces cuDNN's own
+        # internal NCHW->NHWC input reorder while fusing BN+Act.
+        if n * cin * h * w > n * oh * ow * cout:
+            return None
+        x = jt.contiguous(x.transpose(0, 2, 3, 1))
+        x_nchw = False
+
+    flags = 0
     inputs = [x, filter_]
 
     param_dtypes = set()
@@ -229,13 +242,16 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     if _HEADER_TEXT[0] is None:
         _HEADER_TEXT[0] = _HEADER_TMPL.format(descriptor=_DESCRIPTOR)
 
-    src = _forward_source(dtype_id, act_id, flags, n, cin, h, w, cout, kh, kw,
-                          sh, sw, ph, pw, dh, dw)
-    y_storage = jt.code((n, oh, ow, cout), x.dtype, inputs,
-                        cuda_header=_HEADER_TEXT[0], cuda_src=src)
+    src = _forward_source(dtype_id, act_id, flags, sh, sw, ph, pw, dh, dw)
+    if _INFERENCE_CODE is not None and jt.flags.no_grad:
+        y_storage = _INFERENCE_CODE((n, oh, ow, cout), x.dtype, inputs, src, _HEADER_TEXT[0])
+    else:
+        y_storage = jt.code((n, oh, ow, cout), x.dtype, inputs,
+                            cuda_header=_HEADER_TEXT[0], cuda_src=src)
     if jt.flags.keep_graph == 2:
         from jittor._runtime.step_capture import _remember_pure_code
         y_storage = _remember_pure_code(y_storage)
+    from jittor.nn.functional._layout import channels_last_view
     return channels_last_view(y_storage), y_storage
 
 

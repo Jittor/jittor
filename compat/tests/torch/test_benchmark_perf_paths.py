@@ -1371,6 +1371,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                         )
                     ).numpy()
                 y1 = torch.nn.functional.relu(bn1(c1(x0)))
+                self.assertEqual(y1._inputs()[0]._producer_op(), "code")
                 self.assertLess(float(np.abs(y1.float().cpu().numpy() - y1_ref).max()), tol)
 
                 # 2. ResNet bottleneck: Conv -> BN + Residual -> ReLU & Conv -> BN -> SiLU
@@ -1395,9 +1396,11 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     ).numpy()
 
                 h = bn2(c2(y1))
-                h = h + y1
+                h += y1
                 y2 = torch.nn.functional.relu(h)
+                self.assertEqual(y2._inputs()[0]._producer_op(), "code")
                 y3 = torch.nn.functional.silu(c3(y2))
+                self.assertEqual(y3._inputs()[0]._producer_op(), "code")
                 self.assertLess(float(np.abs(y2.float().cpu().numpy() - y2_ref).max()), tol)
                 self.assertLess(float(np.abs(y3.float().cpu().numpy() - y3_ref).max()), tol)
 
@@ -1405,16 +1408,85 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
         with jt.flag_scope(use_cuda=1), torch.no_grad():
             conv = torch.nn.Conv2d(64, 64, 3, padding=1, bias=False).to("cuda", torch.float16).eval()
             bn = torch.nn.BatchNorm2d(64).to("cuda", torch.float16).eval()
+            bn.running_mean.uniform_(-0.2, 0.2)
+            bn.running_var.uniform_(0.5, 1.5)
+            bn.weight.uniform_(0.5, 1.5)
+            bn.bias.uniform_(-0.2, 0.2)
             inp = torch.randn((4, 64, 16, 16), device="cuda", dtype=torch.float16)
 
             def block(x):
-                return torch.nn.functional.relu(bn(conv(x)) + x)
+                out = bn(conv(x))
+                out += x
+                return torch.nn.functional.relu(out)
 
-            block(inp).sync()
+            ref = block(inp).float().cpu().numpy()
             runner = torch.compile(block, mode="reduce-overhead")
             for _ in range(5):
-                runner(inp).sync()
+                o = runner(inp)
+                o.sync()
             self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+            self.assertLess(float(np.abs(o.float().cpu().numpy() - ref).max()), 1.5e-2)
+
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave34_lt_linear_bf16_fp16_tuning(self):
+        # 1. Bias-free BF16/FP16 captured inference + fused gelu_tanh / relu
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            for dtype in (torch.bfloat16, torch.float16):
+                tol = 3e-2 if dtype == torch.bfloat16 else 1.5e-2
+                x = torch.randn((256, 768), device="cuda", dtype=dtype)
+                w = torch.randn((768, 768), device="cuda", dtype=dtype) * 0.02
+
+                def proj_gelu(inp):
+                    return torch.nn.functional.gelu(
+                        torch.nn.functional.linear(inp, w, None), approximate="tanh"
+                    )
+
+                ref = proj_gelu(x).float().cpu().numpy()
+                runner = torch.compile(proj_gelu, mode="reduce-overhead")
+                for _ in range(5):
+                    out = runner(x)
+                    out.sync()
+                self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+                self.assertLess(float(np.abs(out.float().cpu().numpy() - ref).max()), tol)
+
+        # 2. BF16/FP16 captured training with fused forward bias + folded dW/db
+        with jt.flag_scope(use_cuda=1):
+            for dtype in (torch.bfloat16, torch.float16):
+                tol = 4e-2 if dtype == torch.bfloat16 else 2e-2
+                x_np = np.random.RandomState(34).randn(128, 512).astype(np.float32) * 0.1
+                w_np = np.random.RandomState(35).randn(1024, 512).astype(np.float32) * 0.05
+                b_np = np.random.RandomState(36).randn(1024).astype(np.float32) * 0.05
+                g_np = np.random.RandomState(37).randn(128, 1024).astype(np.float32) * 0.1
+                y_ref = x_np @ w_np.T + b_np
+                dx_ref = g_np @ w_np
+                dw_ref = g_np.T @ x_np
+                db_ref = g_np.sum(axis=0)
+
+                x = torch.tensor(x_np, device="cuda", dtype=dtype, requires_grad=True)
+                w = torch.nn.Parameter(torch.tensor(w_np, device="cuda", dtype=dtype))
+                b = torch.nn.Parameter(torch.tensor(b_np, device="cuda", dtype=dtype))
+                g = torch.tensor(g_np, device="cuda", dtype=dtype)
+
+                def step():
+                    if x.grad is not None:
+                        x.grad = None
+                    if w.grad is not None:
+                        w.grad = None
+                    if b.grad is not None:
+                        b.grad = None
+                    y = torch.nn.functional.linear(x, w, b)
+                    (y * g).sum().backward()
+                    return y
+
+                runner = torch.compile(step, mode="reduce-overhead")
+                for _ in range(5):
+                    y = runner()
+                    y.sync()
+                self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+                self.assertLess(float(np.abs(y.detach().float().cpu().numpy() - y_ref).max()), tol)
+                self.assertLess(float(np.abs(x.grad.float().cpu().numpy() - dx_ref).max()), tol)
+                self.assertLess(float(np.abs(w.grad.float().cpu().numpy() - dw_ref).max()), tol)
+                self.assertLess(float(np.abs(b.grad.float().cpu().numpy() - db_ref).max()), tol)
 
 
 if __name__ == "__main__":
