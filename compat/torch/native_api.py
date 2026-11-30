@@ -6,7 +6,7 @@ autograd policy. Native-only utilities are not exposed through missing reads.
 """
 from .api_delegates import bind_delegates
 from .context import get_install_context
-from .frontend import tensor_frontend
+from .frontend import tensor_frontend, check_meta_binary_devices
 from .fidelity import Fidelity, register_fidelity
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 
@@ -104,8 +104,20 @@ class NativeOperation:
             kwargs = dict(kwargs)
             device = kwargs.pop("device", None)
         unique_operation = self._operation_key in ("unique", "unique_consecutive")
-        source = (args[0] if args else kwargs.get("input")) if unique_operation else None
-        with tensor_frontend(context.state["Var"], device=device, like=source):
+        if self._operation_key in ("sub", "subtract", "mul", "multiply") and len(args) >= 2:
+            check_meta_binary_devices(args[0], args[1])
+        def first_tensor(values):
+            for value in values:
+                if isinstance(value, context.native_backend.Var):
+                    return value
+                if isinstance(value, (tuple, list)):
+                    found = first_tensor(value)
+                    if found is not None:
+                        return found
+            return None
+        like = first_tensor(args)
+        with tensor_frontend(context.state["Var"], device=device, like=like,
+                             default_placement=device is not None):
             if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                 implementation = implementation()
             if self._operation_key in ("pow", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract") and _preserve_autocast_arithmetic():

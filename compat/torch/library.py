@@ -77,6 +77,9 @@ _FAKE_ONLY_KEYS = ("Meta", "FakeTensor", "SparseCPU", "SparseCUDA")
 
 
 def _dispatch_order(residency):
+    if residency == "meta":
+        return ("Meta", "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
+                "CompositeImplicitAutograd", "BackendSelect", "")
     order = _CUDA_DISPATCH_ORDER if residency == "cuda" else _CPU_DISPATCH_ORDER
 
     # Autocast is a thread-local dtype policy and its dispatch key outranks the
@@ -99,6 +102,8 @@ def _argument_residency(args, kwargs):
 
     def walk(value):
         if isinstance(value, jt.Var):
+            if value._is_meta:
+                return "meta"
             return "cpu" if _var_is_cpu_resident(value) else "cuda"
         if isinstance(value, (list, tuple)):
             for item in value:
@@ -235,6 +240,9 @@ class _RegisteredOp:
         last, which meant every real call returned an empty fake tensor.
         """
         impls = self._implementations
+        residency = _argument_residency(args, kwargs)
+        if residency == "meta" and self._fake_impl is not None:
+            return self._fake_impl
         if not impls:
             raise NotImplementedError(
                 "operator %s::%s has no Jittor implementation"
@@ -257,6 +265,12 @@ class _RegisteredOp:
             "%s" % (self.namespace, self.name, residency, ", ".join(registered)))
 
     def __call__(self, *args, **kwargs):
+        from .python_dispatch import _get_current_dispatch_mode, dispatch_operator
+        if _get_current_dispatch_mode() is not None:
+            return dispatch_operator(self, self._call_impl, args, kwargs)
+        return self._call_impl(*args, **kwargs)
+
+    def _call_impl(self, *args, **kwargs):
         function = self.select_impl(args, kwargs)
         if self._backward is None:
             return function(*args, **kwargs)
@@ -390,7 +404,8 @@ class Library:
         if "(" not in str(schema):
             raise ValueError("operator schema must contain an argument list")
         op = self._op(schema)
-        _set_attr(op, "_schema", "%s::%s" % (self.ns, schema))
+        from .python_dispatch import FunctionSchema
+        _set_attr(op, "_schema", FunctionSchema("%s::%s" % (self.ns, schema)))
         _set_attr(op, "_tags", tuple(tags))
         return op.name
 

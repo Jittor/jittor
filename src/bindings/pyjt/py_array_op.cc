@@ -23,6 +23,8 @@
 
 namespace jittor {
 
+extern thread_local bool meta_construction;
+
 
 DEFINE_FLAG(int, auto_convert_64_to_32, 1, "auto convert 64bit numpy array into 32bit jittor array");
 DEFINE_FLAG(uint8, reuse_array, 0, "try reuse np.array memory into jt.array");
@@ -61,6 +63,7 @@ VarHolder* reuse_np_array(PyObject* obj) {
     USER_CHECK(is_c_style(arr));
 
     VarPtr vp(shape, dtype);
+    if (vp->is_meta) return new VarHolder(std::move(vp));
     vp->finish_pending_liveness();
     vp->mem_ptr = arr->data;
 
@@ -135,7 +138,12 @@ ArrayOp::ArrayOp(PyObject* obj) {
     } else
     if (PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) {
         auto ptr = GET_RAW_PTR(VarHolder, obj);
-        args = move(fetch_sync({ptr}).at(0));
+        if (meta_construction) {
+            args.shape = ptr->var->shape;
+            args.dtype = ptr->var->dtype();
+        } else {
+            args = move(fetch_sync({ptr}).at(0));
+        }
     } else
     if (Py_TYPE(obj) == PyArray_Type ||
         PyList_CheckExact(obj) || PyTuple_CheckExact(obj) ||
@@ -160,23 +168,28 @@ ArrayOp::ArrayOp(PyObject* obj) {
         // to 32-bit (it's a float32 real/imag pair, not a 64-bit scalar) -> exclude it.
         if ((auto_convert_64_to_32 || holder.obj)
             && args.dtype.dsize() == 8 && args.ptr && !args.dtype.is_complex()) {
-            auto size = PyArray_Size(arr);
-            args.buffer.reset(new char[size]);
-            auto pre_data = args.ptr;
-            args.ptr = args.buffer.get();
-            auto num = size/8;
-            if (args.dtype.is_int()) {
-                auto* __restrict__ i64 = (int64*)pre_data;
-                auto* __restrict__ i32 = (int32*)args.ptr;
-                for (int i=0; i<num; i++)
-                    i32[i] = (int32)i64[i];
-                args.dtype = ns_int32;
-            } else if (args.dtype.is_float()) {
-                auto* __restrict__ f64 = (float64*)pre_data;
-                auto* __restrict__ f32 = (float32*)args.ptr;
-                for (int i=0; i<num; i++)
-                    f32[i] = (float32)f64[i];
-                args.dtype = ns_float32;
+            if (meta_construction) {
+                if (args.dtype.is_int()) args.dtype = ns_int32;
+                else if (args.dtype.is_float()) args.dtype = ns_float32;
+            } else {
+                auto size = PyArray_Size(arr);
+                args.buffer.reset(new char[size]);
+                auto pre_data = args.ptr;
+                args.ptr = args.buffer.get();
+                auto num = size/8;
+                if (args.dtype.is_int()) {
+                    auto* __restrict__ i64 = (int64*)pre_data;
+                    auto* __restrict__ i32 = (int32*)args.ptr;
+                    for (int i=0; i<num; i++)
+                        i32[i] = (int32)i64[i];
+                    args.dtype = ns_int32;
+                } else if (args.dtype.is_float()) {
+                    auto* __restrict__ f64 = (float64*)pre_data;
+                    auto* __restrict__ f32 = (float32*)args.ptr;
+                    for (int i=0; i<num; i++)
+                        f32[i] = (float32)f64[i];
+                    args.dtype = ns_float32;
+                }
             }
         }
     } else {
@@ -207,6 +220,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
         output->set_flag(VarFlags::_is_scalar);
         output->set_flag(VarFlags::_is_constant);
     }
+    if (output->is_meta) return;
     void* host_ptr = nullptr;
     #ifdef HAS_ACCELERATOR
     // Fused scalar values are emitted inside generated kernels on both backends.

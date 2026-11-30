@@ -172,7 +172,12 @@ BackendId execution_target_backend() {
         : static_cast<BackendId>(execution_target_override);
 }
 
+extern thread_local bool meta_construction;
+
 BackendId construction_target_backend(const Var* input) {
+    // Meta construction uses shape inference only, including when the ambient
+    // runtime selects an accelerator with constructor-time capabilities.
+    if (meta_construction || (input && input->is_meta)) return BackendId::Cpu;
     if (input && input->placement.explicit_backend) return input->placement.device.backend;
     auto placement = current_tensor_placement();
     return placement.explicit_backend ? placement.device.backend : execution_target_backend();
@@ -431,6 +436,14 @@ void Op::propagate_device() {
         v->device_id = dev;
 }
 
+bool Op::is_meta() const {
+    for (const auto& edge : _inputs)
+        if (edge.node->var()->is_meta) return true;
+    for (const auto& edge : _outputs)
+        if (edge.node->var()->is_meta) return true;
+    return false;
+}
+
 void Op::init() {
     Float32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_op_init);
@@ -471,10 +484,26 @@ void Op::init() {
                     sources.push_back({v->id, bool(v->flag(VarFlags::_unrecorded_view))});
         }
     }
+    const bool metadata_only = is_meta();
+    if (metadata_only) {
+        for (Var* v : outputs()) {
+            USER_CHECK(!v->mem_ptr && !v->allocator)
+                << "Meta inference cannot replace allocated output storage for" << name();
+            v->is_meta = true;
+            v->device_id = -1;
+            v->placement = TensorPlacement{};
+        }
+    }
     infer_shape();
+    if (metadata_only) {
+        for (Var* v : outputs())
+            for (auto extent : v->shape)
+                USER_CHECK(extent >= 0)
+                    << "Meta tensor does not support data-dependent output shape for" << name();
+    }
     if (!flag(OpFlags::_no_input_storage))
         for (Var* value : inputs()) check_backward_storage_read(value);
-    if (first_init && _inputs.size() && !flag(OpFlags::_manual_device))
+    if (!metadata_only && first_init && _inputs.size() && !flag(OpFlags::_manual_device))
         propagate_device();
     if (first_init && has_first_order_only_input)
         for (Var* v : outputs())
@@ -763,6 +792,7 @@ void Op::prepare_execution(JK& jk) {
 }
 
 void Op::prepare_execution_on(JK& jk, BackendId backend) {
+    USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
     Float32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_jit_key);
     jk.clear();
@@ -782,6 +812,7 @@ void Op::execute_prepared(JK& jk) {
 }
 
 void Op::execute_prepared_on(JK& jk, BackendId backend) {
+    USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
     Float32PrecisionScope precision_scope(float32_precision);
     if (is_storage_view()) return;
     const auto& kernel = implementation_on(backend).kernel;

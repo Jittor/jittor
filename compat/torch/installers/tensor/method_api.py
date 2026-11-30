@@ -4,6 +4,7 @@ from collections.abc import Sequence
 import warnings
 import contextlib
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from ...frontend import check_meta_binary_devices as _check_meta_binary_devices
 from ...context import get_install_context
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _var_is_cpu_resident
@@ -350,6 +351,14 @@ def _copy_detached_storage(self, value):
 
 
 def _ip(self, value, preserve_storage=False):
+    if getattr(self, "_is_meta", False):
+        # The native write primitive validates metadata and increments the
+        # version without allocating data. It never turns a real CPU Var into
+        # a purported meta tensor or reads an initializer's values.
+        if not isinstance(value, _NativeVar):
+            raise TypeError("meta in-place writes require a tensor expression")
+        self._copy_into(value)
+        return self
     self._check_inplace_autograd()
     if preserve_storage or getattr(self, "_torch_data_owner", None) is not None:
         if self.requires_grad and not _owner.jt.flags.no_grad:
@@ -770,6 +779,7 @@ def _dense_arithmetic_operand(other):
 
 def _add(input, other, *, alpha=1, out=None):
     other = _dense_arithmetic_operand(other)
+    _check_meta_binary_devices(input, other)
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_add = _native['_native_add']
@@ -788,21 +798,13 @@ def _invert(self):
 
 
 def _device(self):
-    # A Var built through a factory's `device="meta"` argument keeps its mark:
-    # torch's meta is a real device the tensor reports forever, not just a
-    # context the `with torch.device("meta")` stack below emulates.
-    if getattr(self, "_jittor_torch_meta", False):
+    if getattr(self, "_is_meta", False):
         return _owner.device("meta")
     if self.placement_backend >= 0:
         if self.placement_backend == 0:
             return _owner.device("cpu")
         name = "npu" if self.placement_backend == 2 else "cuda"
         return _owner.device(name, int(self.device_id))
-    # Inside a `with torch.device("meta")` block (transformers'
-    # from_pretrained), report "meta" so its meta-context detection
-    # fires and eager weight init is skipped. See device.__enter__.
-    if _owner._DEVICE_CTX_STACK:
-        return _owner._DEVICE_CTX_STACK[-1]
     # Report the Var's ACTUAL memory residency (matches jtorch's C++
     # is_cpu()/device()): a Var built/migrated to host -- e.g. via
     # torch.zeros(device='cpu') or .cpu() -- is "cpu" even while the
@@ -1039,8 +1041,8 @@ def _to(self, *args, **kwargs):
         if (placement >= 0 and placement == other.placement_backend
                 and self.device_id == other.device_id
                 and _jittor_dtype_name(self.dtype) == _jittor_dtype_name(other.dtype)
-                and not getattr(self, "_jittor_torch_meta", False)
-                and not getattr(other, "_jittor_torch_meta", False)
+                and not getattr(self, "_is_meta", False)
+                and not getattr(other, "_is_meta", False)
                 and (placement == 0 or self.location() != "cpu")):
             return self
     ds = None
@@ -1096,7 +1098,7 @@ def _to(self, *args, **kwargs):
             bare = a.replace("torch.", "")
             if bare in _owner.dtype._registry:
                 ds = bare
-            elif bare.split(":")[0] in ("cpu", "cuda", "npu"):
+            elif bare.split(":")[0] in ("cpu", "cuda", "npu", "meta"):
                 dev = bare
             else:
                 # An unrecognised string used to fall off the end of this
@@ -1119,6 +1121,16 @@ def _to(self, *args, **kwargs):
                     stub_result=None)
     if dev is None:
         dev = self.device
+    target_meta = getattr(dev, "type", str(dev).split(":", 1)[0]) == "meta"
+    if getattr(self, "_is_meta", False) and not target_meta:
+        raise NotImplementedError("Cannot copy out of meta tensor; no data!")
+    if target_meta and not getattr(self, "_is_meta", False):
+        from ...frontend import tensor_frontend
+        owner = get_install_context(_owner.jt).target_namespace
+        with tensor_frontend(owner.Var):
+            out = _owner.jt.core.meta_empty(list(self.shape), ds or _jittor_dtype_name(self.dtype))
+        out.requires_grad_(self.requires_grad)
+        return out
     out = self.clone() if copy else self
     if ds is not None:
         out = _cast_if_needed(out, ds)
@@ -1223,6 +1235,8 @@ def _var_item(self):
 
 
 def _var_cpu(self, *a, **k):
+    if self._is_meta:
+        raise NotImplementedError("Cannot copy out of meta tensor; no data!")
     out = _owner._make_cpu_resident(self)
     if out.placement_backend >= 0:
         return out
@@ -1330,6 +1344,8 @@ def _scalar_dtype_name(x):
 
 
 def _is_cuda(self):
+    if getattr(self, "_is_meta", False):
+        return False
     if self.placement_backend >= 0:
         return self.placement_backend != 0
     if not (_owner.jt.flags.use_cuda or getattr(_owner.jt.compiler, "has_acl", 0)):
@@ -2017,7 +2033,13 @@ _FAST_BINARY_OPERATORS = ('__add__', '__radd__', '__sub__', '__rsub__',
                           '__mul__', '__rmul__', '__truediv__', '__rtruediv__')
 
 
+
+
 def _tensor_add(self, other):
+    _check_meta_binary_devices(self, other)
+    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
+    if _get_current_dispatch_mode() is not None:
+        return call_builtin("aten::add.Tensor", _tensor_add, (self, other))
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 0)
@@ -2027,6 +2049,7 @@ def _tensor_add(self, other):
 
 
 def _tensor_radd(self, other):
+    _check_meta_binary_devices(self, other)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 1)
@@ -2036,6 +2059,10 @@ def _tensor_radd(self, other):
 
 
 def _tensor_sub(self, other):
+    _check_meta_binary_devices(self, other)
+    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
+    if _get_current_dispatch_mode() is not None:
+        return call_builtin("aten::sub.Tensor", _tensor_sub, (self, other))
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 2)
@@ -2045,6 +2072,7 @@ def _tensor_sub(self, other):
 
 
 def _tensor_rsub(self, other):
+    _check_meta_binary_devices(self, other)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 3)
@@ -2075,6 +2103,10 @@ def _cuda_scalar_multiply(self, other):
 
 
 def _tensor_mul(self, other):
+    _check_meta_binary_devices(self, other)
+    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
+    if _get_current_dispatch_mode() is not None:
+        return call_builtin("aten::mul.Tensor", _tensor_mul, (self, other))
     scalar = _cuda_scalar_multiply(self, other)
     if scalar is not None:
         return scalar
@@ -2090,6 +2122,7 @@ def _tensor_mul(self, other):
 
 
 def _tensor_rmul(self, other):
+    _check_meta_binary_devices(self, other)
     scalar = _cuda_scalar_multiply(self, other)
     if scalar is not None:
         return scalar
@@ -2141,6 +2174,10 @@ def _tensor_rpow(self, other):
 
 
 def _tensor_truediv(self, other):
+    _check_meta_binary_devices(self, other)
+    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
+    if _get_current_dispatch_mode() is not None:
+        return call_builtin("aten::div.Tensor", _tensor_truediv, (self, other))
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 6)
@@ -2150,6 +2187,7 @@ def _tensor_truediv(self, other):
 
 
 def _tensor_rtruediv(self, other):
+    _check_meta_binary_devices(self, other)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 7)
@@ -2648,6 +2686,8 @@ def _api_untyped_storage(self):
 
 
 def _api_data_ptr(self):
+    if getattr(self, "_is_meta", False):
+        return 0
     _owner.jt.graph_replay_barrier("Tensor.data_ptr exposes storage to an external consumer")
     return int(self._storage_address)
 
@@ -2698,7 +2738,7 @@ def _api_retains_grad(self):
 
 
 def _api_is_cpu(self):
-    return not _is_cuda(self)
+    return not getattr(self, "_is_meta", False) and not _is_cuda(self)
 
 
 def _api_is_mps(self):

@@ -338,8 +338,8 @@ def _default_collate(batch):
             return result
     if isinstance(elem, (_np.ndarray, _np.generic)):
         values = _np.stack(batch)
-        from ..types import _DEVICE_CTX_STACK
-        if (_get_worker_info() is not None and not _DEVICE_CTX_STACK
+        from ..types import active_device_context
+        if (_get_worker_info() is not None and active_device_context() is None
                 and str(g.get_default_device()) == 'cpu'
                 and type(values) is _np.ndarray and values.dtype.kind in 'fiuc'
                 and values.dtype.isnative and values.flags.c_contiguous

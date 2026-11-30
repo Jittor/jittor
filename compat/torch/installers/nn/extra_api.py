@@ -861,12 +861,19 @@ def _upsample(input, size=None, scale_factor=None, mode="nearest",
 
 def linear_init(self, in_features, out_features, bias=True,
                 device=None, dtype=None):
-    _context = get_install_context(jt)
-    _torch_target = _context.target_namespace
-    native_linear_init = _context.state["nn_extra_native"]['native_linear_init']
-    native_linear_init(self, in_features, out_features, bias)
-    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
-    self.to(device=device, dtype=target_dtype)
+    from ...frontend import tensor_frontend
+    target = get_install_context(jt).target_namespace
+    target_dtype = dtype if dtype is not None else target.get_default_dtype()
+    # Allocate first, then use the public reset hook, as Torch does. This
+    # preserves subclass hooks and the Tensorizer no-initialization context.
+    with tensor_frontend(target.Tensor, device=device):
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = target.nn.Parameter(target.empty(
+            (out_features, in_features), device=device, dtype=target_dtype))
+        self.bias = (target.nn.Parameter(target.empty(
+            (out_features,), device=device, dtype=target_dtype)) if bias else None)
+        self.reset_parameters()
 
 
 def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
@@ -877,12 +884,22 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
     _torch_target = _context.target_namespace
     native_embedding_init = _context.state["nn_extra_native"]['native_embedding_init']
     target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
-    native_embedding_init(
-        self, num_embeddings, embedding_dim, padding_idx,
-        _dtype_to_str(target_dtype), max_norm, norm_type,
-        scale_grad_by_freq, sparse, _weight, _freeze, device,
-    )
+    needs_initialization = _weight is None
+    if needs_initialization:
+        _weight = _torch_target.empty((num_embeddings, embedding_dim),
+                                     device=device, dtype=target_dtype)
+    from ...frontend import tensor_frontend
+    with tensor_frontend(_torch_target.Tensor, device=device):
+        _weight = _torch_target.nn.Parameter(_weight, requires_grad=not _freeze)
+        native_embedding_init(
+            self, num_embeddings, embedding_dim, padding_idx,
+            _dtype_to_str(target_dtype), max_norm, norm_type,
+            scale_grad_by_freq, sparse, _weight, _freeze, device,
+        )
     self.to(device=device, dtype=target_dtype)
+    if needs_initialization:
+        with tensor_frontend(_torch_target.Tensor, like=self.weight, default_placement=False):
+            self.reset_parameters()
 
 
 
