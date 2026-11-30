@@ -100,6 +100,7 @@ many fell back and why -- because a silent fallback that quietly costs the
 speedup is worse than none.
 """
 
+from collections import OrderedDict as _OrderedDict
 from contextlib import contextmanager, nullcontext as _nullcontext
 from contextvars import ContextVar
 import copy as _copy
@@ -121,6 +122,10 @@ _TRACING = [0]
 
 #: Recordings dropped because a leaf moved before recording is given up.
 _RERECORD_LIMIT = 8
+
+#: Cached C++ fast-replay argument matcher, avoiding per-call getattr.
+_MATCH_FAST_CUDA_STEP_REPLAY_ARGS = getattr(_core, "_match_fast_cuda_step_replay_args", None)
+
 
 #: Ops whose output depends on more than their inputs. A captured graph
 #: replays the values it recorded, so a graph containing one of these is not
@@ -360,6 +365,79 @@ def _rebuild(template, values):
     result = _copy.copy(template[1])
     for name, t in template[2]:
         object.__setattr__(result, name, _rebuild(t, values))
+    return result
+
+
+def _compile_rebuilder(template):
+    """Compile a low-overhead closure equivalent to ``_rebuild(template, values)``.
+
+    Avoids per-call recursive dispatch and ``copy.copy`` overhead on common
+    structured outputs such as HuggingFace ``ModelOutput`` / Diffusers
+    ``BaseOutput`` (``OrderedDict`` subclasses with dataclass fields).
+    """
+    kind = template[0]
+    if kind == "var":
+        idx = template[1]
+        return lambda values, _i=idx: values[_i]
+    if kind == "const":
+        val = template[1]
+        return lambda values, _v=val: _v
+    if kind == "seq":
+        cls = template[1]
+        children = tuple(_compile_rebuilder(t) for t in template[2])
+        if cls is tuple:
+            if len(children) == 2:
+                c0, c1 = children
+                return lambda values, _c0=c0, _c1=c1: (_c0(values), _c1(values))
+            return lambda values, _cs=children: tuple(c(values) for c in _cs)
+        if cls is list:
+            return lambda values, _cs=children: [c(values) for c in _cs]
+        return lambda values, _cls=cls, _cs=children: _cls(c(values) for c in _cs)
+    if kind == "namedtuple":
+        cls = template[1]
+        children = tuple(_compile_rebuilder(t) for t in template[2])
+        return lambda values, _cls=cls, _cs=children: _cls(*(c(values) for c in _cs))
+    if kind == "dict":
+        proto = template[1]
+        cls = type(proto)
+        items = tuple((k, _compile_rebuilder(t)) for k, t in template[2])
+        if cls is dict:
+            return lambda values, _it=items: {k: c(values) for k, c in _it}
+        has_slots = any(base.__dict__.get("__slots__") for base in cls.__mro__)
+        proto_dict = getattr(proto, "__dict__", None)
+        if (not has_slots and isinstance(proto_dict, dict)
+                and getattr(cls, "__copy__", None) is None
+                and len(proto) == len(items)):
+            base_new = None
+            if issubclass(cls, _OrderedDict) and cls.__new__ is _OrderedDict.__new__:
+                base_new = _OrderedDict.__new__
+            elif cls.__new__ is dict.__new__:
+                base_new = dict.__new__
+            if base_new is not None:
+                saved_attrs = dict(proto_dict)
+                if saved_attrs:
+                    def _build_dict_sub(values, _new=base_new, _cls=cls,
+                                        _attrs=saved_attrs, _it=items):
+                        res = _new(_cls)
+                        res.__dict__.update(_attrs)
+                        for k, c in _it:
+                            res[k] = c(values)
+                        return res
+                    return _build_dict_sub
+                def _build_dict_sub_noattrs(values, _new=base_new, _cls=cls, _it=items):
+                    res = _new(_cls)
+                    for k, c in _it:
+                        res[k] = c(values)
+                    return res
+                return _build_dict_sub_noattrs
+        return lambda values, _proto=proto, _it=items: _rebuild_dict_copy(_proto, _it, values)
+    return lambda values, _tmpl=template: _rebuild(_tmpl, values)
+
+
+def _rebuild_dict_copy(proto, items, values):
+    result = _copy.copy(proto)
+    for k, c in items:
+        result[k] = c(values)
     return result
 
 
@@ -1168,7 +1246,7 @@ def release_auto_replay(module):
     state.give_up = True
 
 
-def _stateful_call(module, state, args, kw, objects):
+def _stateful_call(module, state, args, kw, objects, nbytes=0):
     """The `_StatefulCall` for a call that passes objects, or None."""
     if state.unstable >= _UNSTABLE_LIMIT:
         state.entries.clear()
@@ -1191,7 +1269,7 @@ def _stateful_call(module, state, args, kw, objects):
                     entries.clear()
                     return None
         try:
-            entry = _StatefulCall(module, state, signature, objects)
+            entry = _StatefulCall(module, state, signature, objects, nbytes)
         except TypeError:
             # An object without weak references: nothing to tell it apart by
             # once it is gone.
@@ -1204,6 +1282,7 @@ def _stateful_call(module, state, args, kw, objects):
     if entry.step is not None and entry.step.refused is not None:
         # Refused for good; running it as written needs no wrapper.
         return None
+    entry.nbytes = nbytes
     entry.objects = objects
     return entry
 
@@ -1218,9 +1297,9 @@ class _StatefulCall:
     that is never captured must not outlive its `generate`.
     """
 
-    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step")
+    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step", "nbytes")
 
-    def __init__(self, module, auto, signature, objects):
+    def __init__(self, module, auto, signature, objects, nbytes=0):
         self.module_ref = weakref.ref(module)
         self.auto = auto
         self.signature = signature
@@ -1229,6 +1308,7 @@ class _StatefulCall:
         self.objects = None
         self.last = None
         self.step = None
+        self.nbytes = nbytes
 
     def holds(self, objects):
         refs = self.refs
@@ -1519,18 +1599,28 @@ def auto_replay_for(module, args, kw):
     attributes = module.__dict__
     if "base_model" in attributes and "_peft_config" in attributes:
         return None
+    state = attributes.get("_auto_graph_replay")
+    retain_bytes = flags.auto_graph_replay_retain_bytes
+    if (state is not None and not state.give_up and state.retain_bytes == retain_bytes
+            and state.previous is not None):
+        prev_entry = state.entries.get(state.previous)
+        if (prev_entry is not None and prev_entry.step is not None
+                and prev_entry.step._fast_replay is not None
+                and prev_entry.nbytes <= flags.auto_graph_replay_bytes):
+            if (_MATCH_FAST_CUDA_STEP_REPLAY_ARGS is not None
+                    and _MATCH_FAST_CUDA_STEP_REPLAY_ARGS(
+                        prev_entry.step._fast_replay, args, kw if kw else None)):
+                return prev_entry.step
     found = _auto_arguments(args, kw)
     if found is None:
         return None
     nbytes, objects = found
-    state = module.__dict__.get("_auto_graph_replay")
     if state is None:
         # Written through __dict__: Module.__setattr__ classifies assignments
         # into parameters and buffers, and this is neither.
-        state = module.__dict__["_auto_graph_replay"] = _AutoState()
+        state = attributes["_auto_graph_replay"] = _AutoState()
     if state.give_up:
         return None
-    retain_bytes = flags.auto_graph_replay_retain_bytes
     if state.retain_bytes != retain_bytes:
         # A runtime scope must also constrain graphs captured before it.
         # Release every signature's recording through its existing owner;
@@ -1547,7 +1637,7 @@ def auto_replay_for(module, args, kw):
     if nbytes > flags.auto_graph_replay_bytes:
         return None
     if objects:
-        return _stateful_call(module, state, args, kw, objects)
+        return _stateful_call(module, state, args, kw, objects, nbytes)
     # Input shapes alone are not stability: diffusion VAEs cast their weights
     # around every decode. Capturing again on every rebind executes the eager
     # warm-up, capture and replay instead of one forward. Wait for unchanged

@@ -65,7 +65,8 @@ import numpy as np
 import jittor as jt
 import jittor_core as _core
 
-from .graph_replay import (_auto_inputs, _capture_barriers, _RERECORD_LIMIT, _Unreplayable, _WorkingSet, _dense, _empty_like,
+from .graph_replay import (_TRACING, _auto_inputs, _capture_barriers, _compile_rebuilder,
+                           _RERECORD_LIMIT, _Unreplayable, _WorkingSet, _dense, _empty_like,
                            _host_state, _module_vars, _native_dtype, _object_ids, _training,
                            _graph_has_nondeterministic_op,
                            _input_vars, _map_inputs, _no_auto, _output_template,
@@ -194,7 +195,6 @@ def tracing():
     checked on the host, as Transformers does to drop an all-ones attention
     mask -- and a capture refuses exactly that.
     """
-    from .graph_replay import _TRACING
     return _ACTIVE is not None or _TRACING[0] > 0
 
 
@@ -579,7 +579,7 @@ def _replayed_result(value, sources):
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
-                 "state_lists", "prologue", "guards", "signature", "refused", "random",
+                 "state_lists", "prologue", "guards", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
                  "shape_dependencies", "pending_roots", "folded_leaves", "scalar_epoch", "scalar_guards",
@@ -589,6 +589,7 @@ class _Capture:
     def __init__(self):
         self.prologue = []
         self.guards = []
+        self.leaf_ptr_guards = None
         self.refused = None
         self.random = None
         self.exact = False
@@ -735,6 +736,7 @@ class StepCapture:
         self._graph_out = None
         self._fast_replay = None
         self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
@@ -1135,6 +1137,10 @@ class StepCapture:
                 start = index + 1
         if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
             return "a captured leaf was rebound or changed its gradient policy"
+        if cap.leaf_ptr_guards:
+            for holder, ptr in cap.leaf_ptr_guards:
+                if holder.var_ptr != ptr:
+                    return "a value the step baked in has changed"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
@@ -1336,6 +1342,7 @@ class StepCapture:
                 self._graph_out = None
                 self._fast_replay = None
                 self._fast_replay_output_kind = -1
+                self._fast_rebuilder = None
                 self._graph_has_host_prefix = False
                 self._graph_has_dynamic_prefix = False
                 self._graph_host_prefix_bytes = 0
@@ -1366,14 +1373,26 @@ class StepCapture:
     def _build_fast_replay(self, cap, args, kwargs):
         self._fast_replay = None
         self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         if (not self._cuda_graph or self._graph_out is None
                 or self._graph_has_host_prefix or cap.host_inputs
-                or cap.dynamic_prefix is not None
-                or cap.object_arguments is not None or cap.scalar_guards):
+                or cap.dynamic_prefix is not None):
             return
         builder = getattr(_core, "_build_fast_cuda_step_replay", None)
         if builder is None:
             return
+        scalar_guards_arg = None
+        if cap.scalar_guards:
+            scalar_guards_arg = []
+            for source, version, snapshot in cap.scalar_guards.values():
+                if snapshot is not None:
+                    return
+                scalar_guards_arg.append((source, version))
+        obj_args_arg = None
+        if cap.object_arguments is not None:
+            objects, _, reads = cap.object_arguments
+            obj_args_arg = (objects, reads if reads else None)
+        leaf_ptr_guards_arg = cap.leaf_ptr_guards if cap.leaf_ptr_guards else None
         template = cap.template
         n_outs = len(self._graph_out)
         if template == ("var", 0) and n_outs == 1:
@@ -1397,23 +1416,26 @@ class StepCapture:
             cap.guards if cap.guards else None,
             cap.prologue if cap.prologue else None, out_reqs,
             cap.differentiable_leaves if cap.differentiable_leaves else None,
-            self._graph_out, output_kind)
+            self._graph_out, output_kind,
+            obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg)
         if cap_obj is not None:
             self._fast_replay = cap_obj
             self._fast_replay_output_kind = output_kind
+            self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
 
     def __call__(self, *args, **kwargs):
         fast = self._fast_replay
         if (fast is not None
-                and getattr(_core, "_try_stage_cuda_step_inputs", None)
-                is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
+                and _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS is not None
+                and _core._try_stage_cuda_step_inputs is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
             out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
             if out is not None:
                 self._cap_replays += 1
                 self.stats["replayed"] += 1
                 self.stats["graph"] += 1
-                if self._fast_replay_output_kind == 3:
-                    return _rebuild(self._capture.template, out)
+                rebuilder = self._fast_rebuilder
+                if rebuilder is not None:
+                    return rebuilder(out)
                 return out
         fast = None
         if _core.graph_capture_active():
@@ -1523,6 +1545,7 @@ class StepCapture:
         """
         self._fast_replay = None
         self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         if self._cuda_graph:
             _core.graph_release(self._cuda_graph)
             self._cuda_graph = 0
@@ -1578,7 +1601,7 @@ class _PolicyStep(StepCapture):
             return None, result
         leaves = [v for v in _module_vars(module) if isinstance(v, jt.Var)]
         ref = self._module_ref
-        cap.guards.append((lambda: [v.var_ptr for v in leaves], [v.var_ptr for v in leaves]))
+        cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
         cap.guards.append((lambda: _training(ref()), _training(module)))
         return cap, result
 

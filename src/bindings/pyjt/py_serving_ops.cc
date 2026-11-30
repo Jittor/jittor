@@ -158,19 +158,139 @@ PyObject* make_replayed_result_obj(Var* val_var, PyTypeObject* py_type,
 }
 
 constexpr const char* kFastCudaStepReplayCapsule = "jittor.fast_cuda_step_replay";
+constexpr size_t kFastHostStateLimit = 4096;
+constexpr int kFastHostStateMaxDepth = 64;
 
 struct FastArgSlot {
-    bool is_var = false;
-    PyTypeObject* py_type = nullptr;
+    enum class Kind : uint8_t { Var, Scalar, Seq, Dict, Object };
+    Kind kind = Kind::Scalar;
+    PyTypeObject* py_type = nullptr; // owned ref for Var/Seq
     NanoVector shape;
     NanoString dtype;
     int input_idx = -1;
-    PyObject* expected = nullptr; // owned ref when !is_var
+    PyObject* expected = nullptr; // owned ref for Scalar/Object
+    vector<FastArgSlot> children;
+    vector<std::pair<PyObject*, FastArgSlot>> dict_entries; // owned keys
+
+    FastArgSlot() = default;
+    FastArgSlot(const FastArgSlot&) = delete;
+    FastArgSlot& operator=(const FastArgSlot&) = delete;
+    FastArgSlot(FastArgSlot&& o) noexcept
+        : kind(o.kind), py_type(o.py_type), shape(move(o.shape)), dtype(o.dtype),
+          input_idx(o.input_idx), expected(o.expected), children(move(o.children)),
+          dict_entries(move(o.dict_entries)) {
+        o.py_type = nullptr;
+        o.expected = nullptr;
+    }
+    FastArgSlot& operator=(FastArgSlot&& o) noexcept {
+        if (this != &o) {
+            release();
+            kind = o.kind;
+            py_type = o.py_type;
+            shape = move(o.shape);
+            dtype = o.dtype;
+            input_idx = o.input_idx;
+            expected = o.expected;
+            children = move(o.children);
+            dict_entries = move(o.dict_entries);
+            o.py_type = nullptr;
+            o.expected = nullptr;
+        }
+        return *this;
+    }
+    void release() {
+        Py_XDECREF((PyObject*)py_type);
+        Py_XDECREF(expected);
+        for (auto& kv : dict_entries) Py_XDECREF(kv.first);
+        py_type = nullptr;
+        expected = nullptr;
+        dict_entries.clear();
+        children.clear();
+    }
+    ~FastArgSlot() { release(); }
 };
 
 struct FastKwargSlot {
     PyObject* key = nullptr; // owned ref
     FastArgSlot slot;
+
+    FastKwargSlot() = default;
+    FastKwargSlot(const FastKwargSlot&) = delete;
+    FastKwargSlot& operator=(const FastKwargSlot&) = delete;
+    FastKwargSlot(FastKwargSlot&& o) noexcept : key(o.key), slot(move(o.slot)) {
+        o.key = nullptr;
+    }
+    FastKwargSlot& operator=(FastKwargSlot&& o) noexcept {
+        if (this != &o) {
+            Py_XDECREF(key);
+            key = o.key;
+            slot = move(o.slot);
+            o.key = nullptr;
+        }
+        return *this;
+    }
+    ~FastKwargSlot() { Py_XDECREF(key); }
+};
+
+struct HostStateOp {
+    enum class Kind : uint8_t {
+        Scalar,
+        VarIdentity,
+        Seen,
+        Seq,
+        Dict,
+        ObjIdentity,
+        Object,
+        KeyCheck,
+        SlotRead,
+        Missing,
+    };
+    Kind kind = Kind::Scalar;
+    PyObject* obj = nullptr;      // owned ref
+    PyTypeObject* type = nullptr; // owned ref
+    int32_t count = 0;            // seen index / seq len / dict len / object dict len (-1 = no dict)
+    int32_t aux = 0;              // n_slots for Object
+
+    HostStateOp() = default;
+    HostStateOp(const HostStateOp&) = delete;
+    HostStateOp& operator=(const HostStateOp&) = delete;
+    HostStateOp(HostStateOp&& o) noexcept
+        : kind(o.kind), obj(o.obj), type(o.type), count(o.count), aux(o.aux) {
+        o.obj = nullptr;
+        o.type = nullptr;
+    }
+    HostStateOp& operator=(HostStateOp&& o) noexcept {
+        if (this != &o) {
+            Py_XDECREF(obj);
+            Py_XDECREF((PyObject*)type);
+            kind = o.kind;
+            obj = o.obj;
+            type = o.type;
+            count = o.count;
+            aux = o.aux;
+            o.obj = nullptr;
+            o.type = nullptr;
+        }
+        return *this;
+    }
+    ~HostStateOp() {
+        Py_XDECREF(obj);
+        Py_XDECREF((PyObject*)type);
+    }
+};
+
+struct FastPtrGuard {
+    PyObject* holder_obj = nullptr; // owned ref
+    VarHolder* holder = nullptr;
+    int64 var_ptr = 0;
+};
+
+struct FastScalarGuard {
+    PyObject* holder_obj = nullptr; // owned ref
+    VarHolder* holder = nullptr;
+    uint64 var_id = 0;
+    uint64 identity = 0;
+    uint64 version = 0;
 };
 
 struct FastFoldedLeaf {
@@ -217,6 +337,11 @@ struct FastCudaStepReplay {
     vector<PyObject*> state_old_objs;
     vector<VarHolder*> state_olds;
     vector<Var*> state_old_vars;
+    vector<PyObject*> obj_arg_roots;
+    vector<vector<HostStateOp>> host_state_tapes;
+    vector<PyObject*> seen_scratch;
+    vector<FastPtrGuard> leaf_ptr_guards;
+    vector<FastScalarGuard> scalar_guards;
     vector<std::pair<PyObject*, PyObject*>> guards;
     vector<PyObject*> prologue_hooks;
     vector<bool> out_requires_grad;
@@ -227,17 +352,15 @@ struct FastCudaStepReplay {
     vector<PyTypeObject*> graph_out_types;
 
     ~FastCudaStepReplay() {
-        for (auto& s : pos_slots) Py_XDECREF(s.expected);
-        for (auto& kw : kw_slots) {
-            Py_XDECREF(kw.key);
-            Py_XDECREF(kw.slot.expected);
-        }
         for (auto* o : target_objs) Py_XDECREF(o);
         for (auto* o : pending_root_objs) Py_XDECREF(o);
         for (auto& fl : folded_leaves) Py_XDECREF(fl.holder_obj);
         for (auto& gl : grad_leaves) Py_XDECREF(gl.holder_obj);
         for (auto* o : state_holder_objs) Py_XDECREF(o);
         for (auto* o : state_old_objs) Py_XDECREF(o);
+        for (auto* o : obj_arg_roots) Py_XDECREF(o);
+        for (auto& pg : leaf_ptr_guards) Py_XDECREF(pg.holder_obj);
+        for (auto& sg : scalar_guards) Py_XDECREF(sg.holder_obj);
         for (auto& g : guards) {
             Py_XDECREF(g.first);
             Py_XDECREF(g.second);
@@ -266,42 +389,436 @@ bool parse_version3(PyObject* seq_obj, uint64& v0, uint64& v1, uint64& v2) {
     return true;
 }
 
-bool build_arg_slot(PyObject* val, int& next_input_idx, FastArgSlot& out) {
+inline bool is_auto_scalar(PyObject* val) {
+    return val == Py_None || PyBool_Check(val) || PyLong_CheckExact(val)
+        || PyFloat_CheckExact(val) || PyUnicode_CheckExact(val);
+}
+
+inline bool same_scalar_or_key(PyObject* val, PyObject* expected) {
+    if (val == expected) return true;
+    if (Py_TYPE(val) != Py_TYPE(expected)) return false;
+    int eq = PyObject_RichCompareBool(val, expected, Py_EQ);
+    if (eq < 0) { PyErr_Clear(); return false; }
+    return eq == 1;
+}
+
+bool build_arg_slot(PyObject* val, int& next_input_idx, FastArgSlot& out, int depth = 0) {
+    if (depth > 16) return false;
     if (PyObject_TypeCheck(val, &PyjtVarHolder.ht_type)) {
         auto* vh = GET_RAW_PTR(VarHolder, val);
-        out.is_var = true;
+        out.kind = FastArgSlot::Kind::Var;
         out.py_type = Py_TYPE(val);
+        Py_INCREF((PyObject*)out.py_type);
         out.shape = vh->var->shape;
         out.dtype = vh->var->dtype();
         out.input_idx = next_input_idx++;
         return true;
     }
-    if (val == Py_None || PyBool_Check(val) || PyLong_CheckExact(val)
-            || PyFloat_CheckExact(val) || PyUnicode_CheckExact(val)) {
-        out.is_var = false;
+    if (is_auto_scalar(val)) {
+        out.kind = FastArgSlot::Kind::Scalar;
         Py_INCREF(val);
         out.expected = val;
         return true;
     }
-    return false;
+    if (PyTuple_CheckExact(val) || PyList_CheckExact(val)) {
+        out.kind = FastArgSlot::Kind::Seq;
+        out.py_type = Py_TYPE(val);
+        Py_INCREF((PyObject*)out.py_type);
+        const bool is_tuple = PyTuple_CheckExact(val);
+        Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(val) : PyList_GET_SIZE(val);
+        out.children.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* item = is_tuple ? PyTuple_GET_ITEM(val, i) : PyList_GET_ITEM(val, i);
+            FastArgSlot child;
+            if (!build_arg_slot(item, next_input_idx, child, depth + 1)) return false;
+            out.children.push_back(move(child));
+        }
+        return true;
+    }
+    if (PyDict_CheckExact(val)) {
+        out.kind = FastArgSlot::Kind::Dict;
+        out.dict_entries.reserve(PyDict_GET_SIZE(val));
+        PyObject *k = nullptr, *v = nullptr;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(val, &pos, &k, &v)) {
+            if (!is_auto_scalar(k)) return false;
+            FastArgSlot child;
+            if (!build_arg_slot(v, next_input_idx, child, depth + 1)) return false;
+            Py_INCREF(k);
+            out.dict_entries.emplace_back(k, move(child));
+        }
+        return true;
+    }
+    // Arbitrary Python object argument matched by exact identity (mirrors
+    // `_spec`'s `("other", type.__name__, id(value))` while keeping it alive).
+    out.kind = FastArgSlot::Kind::Object;
+    Py_INCREF(val);
+    out.expected = val;
+    return true;
 }
 
 bool match_arg_slot(PyObject* val, const FastArgSlot& slot, bool guard_external_backward,
-                    vector<VarHolder*>& given) {
-    if (slot.is_var) {
-        if (Py_TYPE(val) != slot.py_type) return false;
-        auto* vh = GET_RAW_PTR(VarHolder, val);
-        if (guard_external_backward && vh->get_requires_grad()) return false;
-        Var* v = vh->var;
-        if (v->shape != slot.shape || v->dtype() != slot.dtype) return false;
-        given[slot.input_idx] = vh;
+                    vector<VarHolder*>* given) {
+    switch (slot.kind) {
+        case FastArgSlot::Kind::Var: {
+            if (Py_TYPE(val) != slot.py_type) return false;
+            auto* vh = GET_RAW_PTR(VarHolder, val);
+            if (guard_external_backward && vh->get_requires_grad()) return false;
+            Var* v = vh->var;
+            if (v->shape != slot.shape || v->dtype() != slot.dtype) return false;
+            if (given) (*given)[slot.input_idx] = vh;
+            return true;
+        }
+        case FastArgSlot::Kind::Scalar:
+            return same_scalar_or_key(val, slot.expected);
+        case FastArgSlot::Kind::Object:
+            return val == slot.expected;
+        case FastArgSlot::Kind::Seq: {
+            if (Py_TYPE(val) != slot.py_type) return false;
+            const bool is_tuple = PyTuple_CheckExact(val);
+            Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(val) : PyList_GET_SIZE(val);
+            if (n != (Py_ssize_t)slot.children.size()) return false;
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                PyObject* item = is_tuple ? PyTuple_GET_ITEM(val, i) : PyList_GET_ITEM(val, i);
+                if (!match_arg_slot(item, slot.children[i], guard_external_backward, given))
+                    return false;
+            }
+            return true;
+        }
+        case FastArgSlot::Kind::Dict: {
+            if (!PyDict_CheckExact(val)
+                    || PyDict_GET_SIZE(val) != (Py_ssize_t)slot.dict_entries.size())
+                return false;
+            PyObject *k = nullptr, *v = nullptr;
+            Py_ssize_t pos = 0;
+            size_t idx = 0;
+            while (PyDict_Next(val, &pos, &k, &v)) {
+                if (idx >= slot.dict_entries.size()) return false;
+                if (!same_scalar_or_key(k, slot.dict_entries[idx].first)) return false;
+                if (!match_arg_slot(v, slot.dict_entries[idx].second,
+                                    guard_external_backward, given))
+                    return false;
+                ++idx;
+            }
+            return idx == slot.dict_entries.size();
+        }
+    }
+    return false;
+}
+
+bool match_call_args(const FastCudaStepReplay& state, PyObject* args, PyObject* kwargs,
+                     vector<VarHolder*>* given) {
+    if (!PyTuple_Check(args) || PyTuple_GET_SIZE(args) != (Py_ssize_t)state.pos_slots.size())
+        return false;
+    if (kwargs == nullptr || kwargs == Py_None) {
+        if (!state.kw_slots.empty()) return false;
+    } else {
+        if (!PyDict_Check(kwargs)
+                || PyDict_GET_SIZE(kwargs) != (Py_ssize_t)state.kw_slots.size())
+            return false;
+    }
+    for (size_t i = 0; i < state.pos_slots.size(); ++i) {
+        if (!match_arg_slot(PyTuple_GET_ITEM(args, i), state.pos_slots[i],
+                            state.guard_external_backward, given))
+            return false;
+    }
+    if (!state.kw_slots.empty()) {
+        PyObject *key = nullptr, *val = nullptr;
+        Py_ssize_t pos = 0;
+        size_t idx = 0;
+        while (PyDict_Next(kwargs, &pos, &key, &val)) {
+            if (idx >= state.kw_slots.size()) return false;
+            const auto& kw = state.kw_slots[idx];
+            if (!same_scalar_or_key(key, kw.key)) return false;
+            if (!match_arg_slot(val, kw.slot, state.guard_external_backward, given))
+                return false;
+            ++idx;
+        }
+        if (idx != state.kw_slots.size()) return false;
+    }
+    return true;
+}
+
+PyObject* host_state_dict_key() {
+    static PyObject* k = PyUnicode_InternFromString("__dict__");
+    return k;
+}
+
+PyObject* host_state_slots_key() {
+    static PyObject* k = PyUnicode_InternFromString("__slots__");
+    return k;
+}
+
+PyObject* host_state_weakref_key() {
+    static PyObject* k = PyUnicode_InternFromString("__weakref__");
+    return k;
+}
+
+bool build_host_state_node(PyObject* value, vector<HostStateOp>& tape,
+                           vector<PyObject*>& seen, size_t& budget, int depth) {
+    if (depth > kFastHostStateMaxDepth || budget > kFastHostStateLimit) return false;
+    if (is_auto_scalar(value)) {
+        ++budget;
+        HostStateOp op;
+        op.kind = HostStateOp::Kind::Scalar;
+        Py_INCREF(value);
+        op.obj = value;
+        tape.push_back(move(op));
         return true;
     }
-    if (Py_TYPE(val) != Py_TYPE(slot.expected)) return false;
-    if (val == slot.expected) return true;
-    int eq = PyObject_RichCompareBool(val, slot.expected, Py_EQ);
-    if (eq < 0) { PyErr_Clear(); return false; }
-    return eq == 1;
+    if (PyObject_TypeCheck(value, &PyjtVarHolder.ht_type)) {
+        ++budget;
+        HostStateOp op;
+        op.kind = HostStateOp::Kind::VarIdentity;
+        Py_INCREF(value);
+        op.obj = value;
+        tape.push_back(move(op));
+        return true;
+    }
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] == value) {
+            ++budget;
+            HostStateOp op;
+            op.kind = HostStateOp::Kind::Seen;
+            op.count = (int32_t)i;
+            tape.push_back(move(op));
+            return true;
+        }
+    }
+    seen.push_back(value);
+    ++budget; // type entry
+    if (budget > kFastHostStateLimit) return false;
+
+    if (PyTuple_CheckExact(value) || PyList_CheckExact(value)) {
+        const bool is_tuple = PyTuple_CheckExact(value);
+        Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(value) : PyList_GET_SIZE(value);
+        ++budget; // len entry
+        HostStateOp op;
+        op.kind = HostStateOp::Kind::Seq;
+        op.type = Py_TYPE(value);
+        Py_INCREF((PyObject*)op.type);
+        op.count = (int32_t)n;
+        tape.push_back(move(op));
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* item = is_tuple ? PyTuple_GET_ITEM(value, i) : PyList_GET_ITEM(value, i);
+            if (!build_host_state_node(item, tape, seen, budget, depth + 1)) return false;
+        }
+        return true;
+    }
+    if (PyDict_CheckExact(value)) {
+        Py_ssize_t n = PyDict_GET_SIZE(value);
+        ++budget; // len entry
+        HostStateOp op;
+        op.kind = HostStateOp::Kind::Dict;
+        op.count = (int32_t)n;
+        tape.push_back(move(op));
+        PyObject *k = nullptr, *v = nullptr;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(value, &pos, &k, &v)) {
+            if (!build_host_state_node(k, tape, seen, budget, depth + 1)) return false;
+            if (!build_host_state_node(v, tape, seen, budget, depth + 1)) return false;
+        }
+        return true;
+    }
+    if (PyType_Check(value) || PyCallable_Check(value)) {
+        ++budget;
+        HostStateOp op;
+        op.kind = HostStateOp::Kind::ObjIdentity;
+        op.type = Py_TYPE(value);
+        Py_INCREF((PyObject*)op.type);
+        Py_INCREF(value);
+        op.obj = value;
+        tape.push_back(move(op));
+        return true;
+    }
+
+    PyTypeObject* kind = Py_TYPE(value);
+    PyObjHolder attrs;
+    PyObject* raw_attrs = PyObject_GetAttr(value, host_state_dict_key());
+    if (!raw_attrs) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError)) { PyErr_Clear(); return false; }
+        PyErr_Clear();
+    } else if (raw_attrs == Py_None) {
+        Py_DECREF(raw_attrs);
+    } else {
+        attrs.obj = raw_attrs;
+        PyObject** dptr = _PyObject_GetDictPtr(value);
+        if (!dptr || *dptr != attrs.obj || !PyDict_CheckExact(attrs.obj))
+            return false;
+    }
+
+    vector<PyObjHolder> slots;
+    PyObject* mro = kind->tp_mro;
+    if (!mro || !PyTuple_Check(mro)) return false;
+    Py_ssize_t nmro = PyTuple_GET_SIZE(mro);
+    for (Py_ssize_t i = 0; i < nmro; ++i) {
+        PyObject* cls = PyTuple_GET_ITEM(mro, i);
+        PyObject* raw_sl = PyObject_GetAttr(cls, host_state_slots_key());
+        if (!raw_sl) {
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) { PyErr_Clear(); return false; }
+            PyErr_Clear();
+            continue;
+        }
+        PyObjHolder sl(raw_sl);
+        if (PyUnicode_Check(sl.obj)) return false; // unusual str __slots__; let Python handle
+        PyObject* raw_seq = PySequence_Fast(sl.obj, "slots");
+        if (!raw_seq) { PyErr_Clear(); return false; }
+        PyObjHolder seq(raw_seq);
+        Py_ssize_t ns = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        for (Py_ssize_t j = 0; j < ns; ++j) {
+            if (!PyUnicode_Check(items[j])) return false;
+            if (PyUnicode_Compare(items[j], host_state_dict_key()) == 0
+                    || PyUnicode_Compare(items[j], host_state_weakref_key()) == 0)
+                continue;
+            Py_INCREF(items[j]);
+            slots.emplace_back(items[j]);
+        }
+    }
+
+    if (!attrs.obj && slots.empty()) {
+        ++budget;
+        HostStateOp op;
+        op.kind = HostStateOp::Kind::ObjIdentity;
+        op.type = kind;
+        Py_INCREF((PyObject*)op.type);
+        Py_INCREF(value);
+        op.obj = value;
+        tape.push_back(move(op));
+        return true;
+    }
+
+    HostStateOp obj_op;
+    obj_op.kind = HostStateOp::Kind::Object;
+    obj_op.type = kind;
+    Py_INCREF((PyObject*)obj_op.type);
+    obj_op.count = attrs.obj ? (int32_t)PyDict_GET_SIZE(attrs.obj) : -1;
+    obj_op.aux = (int32_t)slots.size();
+    if (attrs.obj) ++budget; // len(attrs)
+    tape.push_back(move(obj_op));
+
+    if (attrs.obj) {
+        PyObject *k = nullptr, *v = nullptr;
+        Py_ssize_t pos = 0;
+        while (PyDict_Next(attrs.obj, &pos, &k, &v)) {
+            ++budget;
+            HostStateOp kop;
+            kop.kind = HostStateOp::Kind::KeyCheck;
+            Py_INCREF(k);
+            kop.obj = k;
+            tape.push_back(move(kop));
+            if (!build_host_state_node(v, tape, seen, budget, depth + 1)) return false;
+        }
+    }
+    for (const auto& sname_holder : slots) {
+        PyObject* sname = sname_holder.obj;
+        ++budget;
+        HostStateOp sop;
+        sop.kind = HostStateOp::Kind::SlotRead;
+        Py_INCREF(sname);
+        sop.obj = sname;
+        tape.push_back(move(sop));
+        PyObject* raw_sval = PyObject_GetAttr(value, sname);
+        if (!raw_sval) {
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) { PyErr_Clear(); return false; }
+            PyErr_Clear();
+            ++budget;
+            HostStateOp mop;
+            mop.kind = HostStateOp::Kind::Missing;
+            tape.push_back(move(mop));
+        } else {
+            PyObjHolder sval(raw_sval);
+            if (!build_host_state_node(sval.obj, tape, seen, budget, depth + 1)) return false;
+        }
+    }
+    return budget <= kFastHostStateLimit;
+}
+
+bool verify_host_state_node(PyObject* value, const vector<HostStateOp>& tape,
+                            size_t& pc, vector<PyObject*>& seen) {
+    if (pc >= tape.size()) return false;
+    if (is_auto_scalar(value)) {
+        const auto& op = tape[pc++];
+        return op.kind == HostStateOp::Kind::Scalar && same_scalar_or_key(value, op.obj);
+    }
+    if (PyObject_TypeCheck(value, &PyjtVarHolder.ht_type)) {
+        const auto& op = tape[pc++];
+        return op.kind == HostStateOp::Kind::VarIdentity && value == op.obj;
+    }
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] == value) {
+            const auto& op = tape[pc++];
+            return op.kind == HostStateOp::Kind::Seen && op.count == (int32_t)i;
+        }
+    }
+    seen.push_back(value);
+    const auto& op = tape[pc++];
+    switch (op.kind) {
+        case HostStateOp::Kind::Seq: {
+            if (Py_TYPE(value) != op.type) return false;
+            const bool is_tuple = PyTuple_CheckExact(value);
+            Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(value) : PyList_GET_SIZE(value);
+            if (n != (Py_ssize_t)op.count) return false;
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                PyObject* item = is_tuple ? PyTuple_GET_ITEM(value, i) : PyList_GET_ITEM(value, i);
+                if (!verify_host_state_node(item, tape, pc, seen)) return false;
+            }
+            return true;
+        }
+        case HostStateOp::Kind::Dict: {
+            if (!PyDict_CheckExact(value) || PyDict_GET_SIZE(value) != (Py_ssize_t)op.count)
+                return false;
+            PyObject *k = nullptr, *v = nullptr;
+            Py_ssize_t pos = 0;
+            while (PyDict_Next(value, &pos, &k, &v)) {
+                if (!verify_host_state_node(k, tape, pc, seen)) return false;
+                if (!verify_host_state_node(v, tape, pc, seen)) return false;
+            }
+            return true;
+        }
+        case HostStateOp::Kind::ObjIdentity:
+            return Py_TYPE(value) == op.type && value == op.obj;
+        case HostStateOp::Kind::Object: {
+            if (Py_TYPE(value) != op.type) return false;
+            if (op.count >= 0) {
+                PyObject** dptr = _PyObject_GetDictPtr(value);
+                if (!dptr || !*dptr || !PyDict_CheckExact(*dptr)
+                        || PyDict_GET_SIZE(*dptr) != (Py_ssize_t)op.count)
+                    return false;
+                PyObject *k = nullptr, *v = nullptr;
+                Py_ssize_t pos = 0;
+                while (PyDict_Next(*dptr, &pos, &k, &v)) {
+                    if (pc >= tape.size()) return false;
+                    const auto& kop = tape[pc++];
+                    if (kop.kind != HostStateOp::Kind::KeyCheck
+                            || !same_scalar_or_key(k, kop.obj))
+                        return false;
+                    if (!verify_host_state_node(v, tape, pc, seen)) return false;
+                }
+            } else {
+                PyObject** dptr = _PyObject_GetDictPtr(value);
+                if (dptr && *dptr) return false;
+            }
+            for (int32_t s = 0; s < op.aux; ++s) {
+                if (pc >= tape.size()) return false;
+                const auto& sop = tape[pc++];
+                if (sop.kind != HostStateOp::Kind::SlotRead) return false;
+                PyObject* raw_sval = PyObject_GetAttr(value, sop.obj);
+                if (!raw_sval) {
+                    if (!PyErr_ExceptionMatches(PyExc_AttributeError)) { PyErr_Clear(); return false; }
+                    PyErr_Clear();
+                    if (pc >= tape.size() || tape[pc++].kind != HostStateOp::Kind::Missing)
+                        return false;
+                } else {
+                    PyObjHolder sval(raw_sval);
+                    if (!verify_host_state_node(sval.obj, tape, pc, seen)) return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
 }
 
 } // namespace
@@ -336,7 +853,8 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* pending_roots, PyObject* folded_leaves, PyObject* grad_leaves,
     PyObject* const_inputs, PyObject* state_holders, PyObject* state_olds,
     PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
-    PyObject* diff_leaves, PyObject* graph_outs, int output_kind) {
+    PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
+    PyObject* object_arguments, PyObject* scalar_guards, PyObject* leaf_ptr_guards) {
     if (!graph_handle || output_kind < 0 || output_kind > 3) Py_RETURN_NONE;
     if (!PyTuple_Check(pos_args)) Py_RETURN_NONE;
     if (kwargs != Py_None && !PyDict_Check(kwargs)) Py_RETURN_NONE;
@@ -549,11 +1067,100 @@ PyObject* build_fast_cuda_step_replay(
         }
     }
 
+    auto append_ptr_guards = [&](PyObject* seq_obj) -> bool {
+        PyObjHolder seq(PySequence_Fast(seq_obj, "ptr_guards"));
+        if (!seq.obj) { PyErr_Clear(); return false; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->leaf_ptr_guards.reserve(state->leaf_ptr_guards.size() + n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObjHolder pair(PySequence_Fast(items[i], "ptr_guard"));
+            if (!pair.obj || PySequence_Fast_GET_SIZE(pair.obj) != 2) {
+                PyErr_Clear();
+                return false;
+            }
+            PyObject** kv = PySequence_Fast_ITEMS(pair.obj);
+            if (!PyObject_TypeCheck(kv[0], &PyjtVarHolder.ht_type)) return false;
+            int64 ptr = PyLong_AsLongLong(kv[1]);
+            if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+            FastPtrGuard pg;
+            Py_INCREF(kv[0]);
+            pg.holder_obj = kv[0];
+            pg.holder = GET_RAW_PTR(VarHolder, kv[0]);
+            pg.var_ptr = ptr;
+            state->leaf_ptr_guards.push_back(pg);
+        }
+        return true;
+    };
+
+    if (object_arguments != nullptr && object_arguments != Py_None) {
+        PyObjHolder tuple_obj(PySequence_Fast(object_arguments, "object_arguments"));
+        if (!tuple_obj.obj || PySequence_Fast_GET_SIZE(tuple_obj.obj) != 2) {
+            PyErr_Clear();
+            Py_RETURN_NONE;
+        }
+        PyObject** parts = PySequence_Fast_ITEMS(tuple_obj.obj);
+        PyObjHolder objs(PySequence_Fast(parts[0], "objects"));
+        if (!objs.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n_objs = PySequence_Fast_GET_SIZE(objs.obj);
+        PyObject** obj_items = PySequence_Fast_ITEMS(objs.obj);
+        state->obj_arg_roots.reserve(n_objs);
+        state->host_state_tapes.reserve(n_objs);
+        size_t budget = 0;
+        for (Py_ssize_t i = 0; i < n_objs; ++i) {
+            vector<HostStateOp> tape;
+            vector<PyObject*> seen;
+            if (!build_host_state_node(obj_items[i], tape, seen, budget, 0))
+                Py_RETURN_NONE;
+            Py_INCREF(obj_items[i]);
+            state->obj_arg_roots.push_back(obj_items[i]);
+            state->host_state_tapes.push_back(move(tape));
+        }
+        if (parts[1] != Py_None && !append_ptr_guards(parts[1]))
+            Py_RETURN_NONE;
+    }
+
+    if (leaf_ptr_guards != nullptr && leaf_ptr_guards != Py_None) {
+        if (!append_ptr_guards(leaf_ptr_guards))
+            Py_RETURN_NONE;
+    }
+
+    if (scalar_guards != nullptr && scalar_guards != Py_None) {
+        PyObjHolder seq(PySequence_Fast(scalar_guards, "scalar_guards"));
+        if (!seq.obj) { PyErr_Clear(); Py_RETURN_NONE; }
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+        PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+        state->scalar_guards.reserve(n);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObjHolder entry(PySequence_Fast(items[i], "scalar_guard"));
+            if (!entry.obj || PySequence_Fast_GET_SIZE(entry.obj) != 2) {
+                PyErr_Clear();
+                Py_RETURN_NONE;
+            }
+            PyObject** sg = PySequence_Fast_ITEMS(entry.obj);
+            if (!PyObject_TypeCheck(sg[0], &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+            FastScalarGuard g;
+            if (!parse_version3(sg[1], g.var_id, g.identity, g.version)) Py_RETURN_NONE;
+            Py_INCREF(sg[0]);
+            g.holder_obj = sg[0];
+            g.holder = GET_RAW_PTR(VarHolder, sg[0]);
+            state->scalar_guards.push_back(g);
+        }
+    }
+
     PyObject* cap = PyCapsule_New(
         state.get(), kFastCudaStepReplayCapsule, fast_cuda_step_replay_destructor);
     if (!cap) return nullptr;
     state.release();
     return cap;
+}
+
+bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObject* kwargs) {
+    auto* state = static_cast<FastCudaStepReplay*>(
+        PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
+    if (!state) { PyErr_Clear(); return false; }
+    if (bool(no_grad) != state->expect_no_grad) return false;
+    return match_call_args(*state, args, kwargs, nullptr);
 }
 
 PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs) {
@@ -565,29 +1172,27 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); Py_RETURN_NONE; }
     if (bool(no_grad) != state->expect_no_grad) Py_RETURN_NONE;
-    if (!PyTuple_Check(args) || PyTuple_GET_SIZE(args) != (Py_ssize_t)state->pos_slots.size())
-        Py_RETURN_NONE;
-    if (kwargs == nullptr || kwargs == Py_None) {
-        if (!state->kw_slots.empty()) Py_RETURN_NONE;
-    } else {
-        if (!PyDict_Check(kwargs)
-                || PyDict_GET_SIZE(kwargs) != (Py_ssize_t)state->kw_slots.size())
-            Py_RETURN_NONE;
-    }
 
     const size_t n_inputs = state->targets.size();
     vector<VarHolder*> given(n_inputs, nullptr);
-    for (size_t i = 0; i < state->pos_slots.size(); ++i) {
-        if (!match_arg_slot(PyTuple_GET_ITEM(args, i), state->pos_slots[i],
-                            state->guard_external_backward, given))
+    if (!match_call_args(*state, args, kwargs, &given))
+        Py_RETURN_NONE;
+
+    for (size_t i = 0; i < state->obj_arg_roots.size(); ++i) {
+        size_t pc = 0;
+        state->seen_scratch.clear();
+        const auto& tape = state->host_state_tapes[i];
+        if (!verify_host_state_node(state->obj_arg_roots[i], tape, pc, state->seen_scratch)
+                || pc != tape.size())
             Py_RETURN_NONE;
     }
-    if (!state->kw_slots.empty()) {
-        for (const auto& kw : state->kw_slots) {
-            PyObject* val = PyDict_GetItem(kwargs, kw.key);
-            if (!val || !match_arg_slot(val, kw.slot, state->guard_external_backward, given))
-                Py_RETURN_NONE;
-        }
+    for (const auto& pg : state->leaf_ptr_guards) {
+        if (pg.holder->var_ptr() != pg.var_ptr) Py_RETURN_NONE;
+    }
+    for (const auto& sg : state->scalar_guards) {
+        auto v = sg.holder->step_guarded_storage_version();
+        if (v.size() != 3 || v[0] != sg.var_id || v[1] != sg.identity || v[2] != sg.version)
+            Py_RETURN_NONE;
     }
 
     for (const auto& ci : state->const_inputs) {
@@ -675,7 +1280,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
             if (ready_on_device(source)) continue;
             if (source->is_finished() || source->flag(VarFlags::_kept)
                     || source->flag(VarFlags::_execution_failed) || !source->is_contiguous()
-                    || source->device_id != device.index
+                    || (source->device_id != device.index && source->device_id != -1)
                     || (source->placement.explicit_backend
                         && source->placement.device.backend != device.backend))
                 Py_RETURN_NONE;

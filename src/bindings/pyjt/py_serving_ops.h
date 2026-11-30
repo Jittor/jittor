@@ -32,7 +32,14 @@ PyObject* build_fast_cuda_step_replay(
     PyObject* pending_roots, PyObject* folded_leaves, PyObject* grad_leaves,
     PyObject* const_inputs, PyObject* state_holders, PyObject* state_olds,
     PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
-    PyObject* diff_leaves, PyObject* graph_outs, int output_kind);
+    PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
+    PyObject* object_arguments=nullptr, PyObject* scalar_guards=nullptr,
+    PyObject* leaf_ptr_guards=nullptr);
+
+// Check whether `(args, kwargs)` matches the captured signature of a
+// FastCudaStepReplay capsule without executing the replay.
+// @pyjt(_match_fast_cuda_step_replay_args)
+bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObject* kwargs);
 
 // Execute a CUDA-Graph StepCapture replay in a single C++ call:
 // validate signature/guards/state/leaves, run prologue, stage inputs, launch
