@@ -9,6 +9,7 @@ from jittor.nn.functional.attention import (
     scaled_dot_product_attention as _native_scaled_dot_product_attention,
     _scaled_dot_product_attention as _native_attention_dispatch,
     LAST_FUSED_KERNEL as _NATIVE_LAST_FUSED,
+    LAST_GROUPED_KERNEL as _NATIVE_LAST_GROUPED,
 )
 from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats
 
@@ -76,7 +77,6 @@ def _sdpa_flash_float32_cast_target():
 def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
                                             dropout_p, is_causal, sf,
                                             enable_gqa=False, *, allow_math_fallback=True):
-    _sdpa_flash_backend_cache = get_install_context(jt).state["sdpa_backend_cache"]
     acl_attention = _backend_hooks.acl_scaled_dot_product_attention
     # The hook answers with whatever kernel the backend registered. On CUDA
     # that is the native flash kernel, which loads the same flash library the
@@ -178,9 +178,9 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
     q_dtype, k_dtype, v_dtype = _jittor_dtype_name(query.dtype), _jittor_dtype_name(key.dtype), _jittor_dtype_name(value.dtype)
     original_dtype = q_dtype
     cast_back = False
-    if not (q_dtype == k_dtype == v_dtype and _jittor_dtype_name(q_dtype) in ("float16", "bfloat16")):
+    if not (q_dtype == k_dtype == v_dtype and q_dtype in ("float16", "bfloat16")):
         cast_target = _sdpa_flash_float32_cast_target()
-        if cast_target is None or not (_jittor_dtype_name(q_dtype) == _jittor_dtype_name(k_dtype) == _jittor_dtype_name(v_dtype) == "float32"):
+        if cast_target is None or not (q_dtype == k_dtype == v_dtype == "float32"):
             _sdpa_flash_miss("dtype")
             return None
         query = query.to(cast_target)
@@ -218,8 +218,8 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
     token_fn = getattr(_fa_jittor, "backend_cache_token", None)
     backend_token = (token_fn() if static_cache and callable(token_fn)
                      else None)
-    cached = (_sdpa_flash_backend_cache.get(cache_key)
-              if static_cache and backend_token is not None else None)
+    backend_cache = get_install_context(jt).state["sdpa_backend_cache"] if static_cache else None
+    cached = backend_cache.get(cache_key) if backend_token is not None else None
     if cached is not None and cached[0] == backend_token:
         backend, capability_miss = cached[1], None
     else:
@@ -234,7 +234,7 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
         if (static_cache and backend_token is not None
                 and publication_token == backend_token
                 and backend is not None and capability_miss is None):
-            _sdpa_flash_backend_cache[cache_key] = (
+            backend_cache[cache_key] = (
                 backend_token,
                 backend,
             )
@@ -334,12 +334,13 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     they were built, so a key whose producer is a reshape is not remembered.
     """
     if not jt.flags.no_grad or not jt.flags.use_cuda or jt.flags.amp_reg \
-            or enable_gqa or dropout_p or not isinstance(query, jt.Var) \
+            or dropout_p or not isinstance(query, jt.Var) \
             or not isinstance(key, jt.Var) or not isinstance(value, jt.Var):
         return None
     if scale is not None and type(scale) not in (int, float):
         return None
-    if key._producer_name() == "reshape" or value._producer_name() == "reshape":
+    if not enable_gqa and (key._producer_name() == "reshape"
+                           or value._producer_name() == "reshape"):
         return None
     if attn_mask is None:
         mask = None
@@ -366,7 +367,8 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
             str(query.dtype), str(key.dtype), str(value.dtype), mask, bool(is_causal),
             None if scale is None else float(scale), jt.flags.device_id,
             int(query.placement_backend), int(query.device_id),
-            _dispatch_state[0].generation, token, _sdpa_flash_float32_cast_target())
+            bool(enable_gqa), _dispatch_state[0].generation, token,
+            _sdpa_flash_float32_cast_target())
 
 
 _flash_loader = [None]
@@ -456,7 +458,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
         attn_mask, is_causal = None, True
     q_shape = query.shape
-    if len(q_shape) == 4 and q_shape[2] == 1:
+    if len(q_shape) == 4 and q_shape[2] == 1 and len(key.shape) == 4 and key.shape[2] > 1:
         # Fast-path single-token decode when all default SDPA backends are enabled.
         cuda = _get_cuda_backends()
         if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
@@ -495,7 +497,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         if route is not None:
             miss, kernel = route
             out = kernel(query, key, value, attn_mask=attn_mask, dropout_p=0.0,
-                         is_causal=is_causal, scale=scale, **precision_options)
+                         is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+                         **({} if enable_gqa else precision_options))
             if out is not None:
                 _sdpa_flash_miss(miss)
                 return out
@@ -512,6 +515,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         return flash
     miss = _LAST_MISS[0]
     _NATIVE_LAST_FUSED[0] = None
+    _NATIVE_LAST_GROUPED[0] = None
     out = _native_scaled_dot_product_attention(
         query,
         key,
@@ -528,7 +532,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     # it does not take (float32, with no cast asked for: BERT-base in its
     # bench precision walked all of it 12 times a step) or a head size it
     # has no kernel for.
-    kernel = _NATIVE_LAST_FUSED[0]
+    kernel = (_NATIVE_LAST_GROUPED if enable_gqa else _NATIVE_LAST_FUSED)[0]
     if route_key is not None and kernel is not None \
             and miss in ("mask", "no_backend", "dtype", "head_dim") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)

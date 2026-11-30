@@ -2,6 +2,7 @@
 
 #include <Python.h>
 #include "core/common.h"
+#include "type/nano_string.h"
 
 namespace jittor {
 
@@ -27,6 +28,14 @@ void kernel_select_invalidate(PyObject* op_names);
 
 // Whether any backend has a registration under `op` (C++ callers).
 bool kernel_op_registered(const char* op);
+
+// The caller checks the operands' common CUDA placement and dtype. Returns
+// true only if the built-in registered provider would take that dtype.
+bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype);
+
+// A builder which implements the sole CUDA provider's support predicate can
+// take it directly while the live registration still agrees.
+bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports);
 
 // Monotonically incremented whenever kernel registrations or native rules
 // change, allowing C++ hot paths to cache dispatch queries without allocations.

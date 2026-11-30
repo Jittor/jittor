@@ -114,3 +114,15 @@ def test_legacy_values_keep_their_existing_strong_ownership():
     registry.clear_legacy()
     gc.collect()
     assert reference() is None
+
+
+def test_filtered_snapshot_keeps_order_and_separates_legacy_items():
+    first = IndependentHolder()
+    legacy = object()
+    last = IndependentHolder()
+    registry = HolderRegistry()
+    for holder in (first, legacy, last):
+        registry[id(holder)] = holder
+
+    assert registry.items(exclude={id(first)}) == [(id(legacy), legacy), (id(last), last)]
+    assert registry.legacy_items() == [(id(legacy), legacy)]

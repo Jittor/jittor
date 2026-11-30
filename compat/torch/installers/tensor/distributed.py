@@ -1,4 +1,44 @@
 """Torch tensor distributed ownership."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_EAGER_BUCKETS = ContextVar("jittor_eager_ddp_buckets", default=False)
+
+
+def _has_cuda_ddp_gradients(leaves):
+    for leaf in leaves:
+        state = getattr(leaf, '_jittor_ddp_state', None)
+        if state is not None and state.sync_enabled and leaf.device.type == 'cuda':
+            return True
+    return False
+
+
+@contextmanager
+def _ddp_backward_bucket_scope(leaves, create_graph):
+    from importlib import import_module
+    from jittor._runtime import step_capture
+
+    owner = import_module(__package__)
+    jt = owner.jt
+    nccl = getattr(jt.compile_extern, 'nccl', None)
+    if (create_graph or not jt.flags.lazy_execution or jt.flags.keep_graph
+            or step_capture.tracing()
+            or not callable(getattr(nccl, 'nccl_all_reduce_buckets', None))
+            or owner._collectives._world_size() <= 1
+            or not _has_cuda_ddp_gradients(leaves)):
+        yield
+        return
+
+    # Returning native gradient holders can trigger auto-flush. Keep their
+    # producers available to the same plan as the buckets and final join.
+    with jt.flag_scope(auto_flush_ops=0, async_flush_ops=0):
+        token = _EAGER_BUCKETS.set(True)
+        try:
+            yield
+        finally:
+            _EAGER_BUCKETS.reset(token)
+
 
 def _ddp_all_reduce_grads(leaves):
     """Average DDP-managed gradients across ranks, in a rank-stable order.
@@ -37,7 +77,8 @@ def _ddp_all_reduce_grads(leaves):
         pending.append((order, grad, state))
         # A lazy native gradient may not yet have resident device storage.
         # The parameter's declared device is authoritative for DDP placement.
-        cuda_parameters = cuda_parameters and leaf.device.type == 'cuda'
+        cuda_parameters = cuda_parameters and (
+            leaf.placement_backend == 1 or leaf.device.type == 'cuda')
     if not pending:
         return
     pending.sort(key=lambda item: item[0])
@@ -68,14 +109,25 @@ def _ddp_all_reduce_grouped(pending):
     from jittor._runtime import step_capture
     state = pending[0][2]
     cap = getattr(state, 'bucket_cap_bytes', 25 * 1024**2)
+    capturing = step_capture.active()
+    eager_buckets = _EAGER_BUCKETS.get() and not capturing
     ops = getattr(owner.jt.compile_extern, 'nccl_ops', None)
+    base = owner.jt.core.Var
+    dtype = getattr(base, "_frontend_native_dtype", None) or base.__dict__["dtype"]
+    first_dtype = dtype.__get__(pending[0][1])
+    supported_dtypes = (
+        owner.jt.core.NanoString("float32"),
+        owner.jt.core.NanoString("bfloat16"),
+        owner.jt.core.NanoString("float16"),
+    )
     bucketed = (state is not None
             and all(item[2] is state for item in pending)
-            and all(str(item[1].dtype).rsplit('.', 1)[-1] == 'float32' for item in pending)
-            and sum(grad.numel()*grad.element_size() for _, grad, _ in pending) >= cap
+            and first_dtype in supported_dtypes
+            and all(dtype.__get__(item[1]) == first_dtype for item in pending)
+            and sum(grad.nbytes for _, grad, _ in pending) >= cap
             and callable(getattr(ops, 'nccl_all_reduce_deferred', None))
             and callable(getattr(ops, 'nccl_wait_many', None)))
-    if bucketed and not step_capture.active() and not hasattr(state, 'bucket_param_order'):
+    if bucketed and not capturing and not hasattr(state, 'bucket_param_order'):
         # Registration order can place shared, late gradients first (e.g.
         # relative-position embeddings), blocking all subsequent buckets.
         # Build once during the ordinary warmup, before tracing. Only rank
@@ -91,18 +143,28 @@ def _ddp_all_reduce_grouped(pending):
         if sorted(agreed) != sorted(order for order, _, _ in pending):
             raise RuntimeError('DDP bucket order does not cover the same parameters on every rank')
         state.bucket_param_order = tuple(int(order) for order in agreed)
-    if bucketed and step_capture.active():
+    if bucketed and (capturing or eager_buckets):
         order = getattr(state, 'bucket_param_order', None)
         lookup = {index: grad for index, grad, _ in pending}
         if order is not None and set(order) == set(lookup):
             gradients = [lookup[index] for index in order]
-            step_capture.guard(lambda s=state: s.bucket_param_order)
-        else:
+            if capturing:
+                step_capture.guard(lambda s=state: s.bucket_param_order)
+        elif capturing:
             gradients = [grad for _, grad, _ in reversed(pending)]
-        reduced = owner._collectives._all_reduce_mean_bucketed(gradients, cap)
-        for grad, value in zip(gradients, reduced):
-            grad.assign(value)
-        return
+        else:
+            gradients = None
+        if gradients is not None:
+            if eager_buckets:
+                cap = getattr(state, 'eager_bucket_cap_bytes', cap)
+                first_bucket = getattr(state, 'eager_first_bucket_bytes', None)
+            else:
+                first_bucket = getattr(state, 'first_bucket_bytes', None)
+            reduced = owner._collectives._all_reduce_mean_bucketed(
+                gradients, cap, grouped=eager_buckets, first_bucket_bytes=first_bucket)
+            for grad, value in zip(gradients, reduced):
+                grad.assign(value)
+            return
     gradients = [grad for _, grad, _ in pending]
     reduced = owner._collectives._all_reduce_mean_many(gradients)
     for grad, value in zip(gradients, reduced):

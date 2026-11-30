@@ -10,6 +10,7 @@ everything a caller does with a compiled module besides calling it.
 
 import dataclasses
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -40,6 +41,32 @@ class _Net(nn.Module):
 
 
 class _Case:
+    def test_dense_concat_replays_two_pitched_inputs(self):
+        from jittor._runtime.step_capture import tracing
+
+        for dim, left_shape, right_shape in (
+                (1, (3, 5, 16), (3, 7, 16)),
+                (-1, (3, 5, 13), (3, 5, 5))):
+            with self.subTest(dim=dim), torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+                left = np.arange(np.prod(left_shape), dtype=np.int32).reshape(left_shape)
+                right = np.arange(np.prod(right_shape), dtype=np.int32).reshape(right_shape)
+
+                def concatenate(x, y):
+                    output = torch.cat((x, y), dim)
+                    if x.device.type == "cuda" and tracing():
+                        self.assertIn(output._producer_name(), ("code", "fast_cat2"))
+                    return output
+
+                run = torch.compile(concatenate, mode="reduce-overhead")
+                for offset in range(7):
+                    actual = run(torch.tensor(left + offset, device=self.device),
+                                 torch.tensor(right - offset, device=self.device))
+                    self.assertEqual(actual.device.type, self.device)
+                    np.testing.assert_array_equal(actual.cpu().numpy(),
+                                                  np.concatenate((left + offset, right - offset), dim))
+                if self.device == "cuda":
+                    self.assertGreater(run.stats["graph"], 0, run.graph_refused)
+
     """The tests, run once per device by the classes below."""
 
     device = "cpu"
@@ -176,6 +203,181 @@ class _Case:
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
 class TestCompileReplayCuda(_Case, unittest.TestCase):
+    def test_readback_replays_nested_calls_with_replaced_tensor_state(self):
+        from jittor.compat.torch import nn_frontend
+
+        class State:
+            def __init__(self, data):
+                self.data = data
+
+        class Child(nn.Module):
+            def forward(self, x, state):
+                state.data = torch.cat((state.data, x * 2))
+                return state, state.data + 1
+
+        child = Child().eval()
+
+        def step(x, gate, state):
+            if gate.cpu().numpy().item() > 0:
+                x = x + 3
+            first_state, first = child(x, state=state)
+            second_state, second = child(x, state=state)
+            return first_state, second_state, first, second
+
+        compiled = torch.compile(step, mode="reduce-overhead")
+        native_call = nn_frontend._NATIVE_CALL
+        held = []
+        scope = patch("jittor._runtime.module_replay._MIN_HOST_TIME", 0.0)
+        with scope, torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback="error"):
+            state = State(None)
+            for i in range(9):
+                initial = torch.tensor([float(i)], device="cuda")
+                x = torch.tensor([float(i + 1)], device="cuda")
+                gate = torch.tensor((-1) ** i, device="cuda")
+                if i < 2:
+                    state.data = initial
+                else:
+                    state = State(initial)
+                first_state, second_state, first, second = compiled(x, gate, state)
+                self.assertIs(first_state, state)
+                self.assertIs(second_state, state)
+                value = 2 * (i + 1 + (3 if i % 2 == 0 else 0))
+                held.append((initial, first, second, state.data, i, value))
+
+            self.assertGreater(compiled.stats["region_graph"], 0)
+            self.assertGreater(compiled.stats["graph"], 0)
+            calls = []
+            handle = child.register_forward_hook(lambda *_: calls.append(1))
+            try:
+                state = State(x)
+                compiled(x, gate, state)
+            finally:
+                handle.remove()
+            self.assertEqual(calls, [1, 1])
+
+        self.assertIs(nn_frontend._NATIVE_CALL, native_call)
+        for initial, first, second, final, i, value in held:
+            np.testing.assert_array_equal(initial.cpu().numpy(), [i])
+            np.testing.assert_array_equal(first.cpu().numpy(), [i + 1, value + 1])
+            np.testing.assert_array_equal(second.cpu().numpy(), [i + 1, value + 1, value + 1])
+            np.testing.assert_array_equal(final.cpu().numpy(), [i, value, value])
+
+    def test_readback_keeps_in_place_state_updates_eager(self):
+        class State:
+            def __init__(self, data):
+                self.data = data
+
+        class Child(nn.Module):
+            def forward(self, x, state):
+                state.data.add_(x)
+                return state.data
+
+        child = Child().eval()
+
+        def step(x, gate, state):
+            if gate.cpu().numpy().item() < 0:
+                x = -x
+            return child(x, state=state)
+
+        compiled = torch.compile(step, mode="reduce-overhead")
+        with torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback="error"):
+            state = State(None)
+            for i in range(6):
+                initial = torch.tensor([4.0], device="cuda")
+                state.data = initial
+                x = torch.tensor([float(i)], device="cuda")
+                gate = torch.tensor(1, device="cuda")
+                output = compiled(x, gate, state)
+                self.assertIs(output, initial)
+                np.testing.assert_array_equal(output.cpu().numpy(), [4 + i])
+        self.assertEqual(compiled.stats["region_graph"], 0)
+
+    def test_small_computed_host_concat_feeds_a_cuda_graph(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            def apply(x):
+                return torch.cat((x + 2, x * 3)).cuda()
+
+            compiled = torch.compile(apply, mode="reduce-overhead")
+            for offset in range(6):
+                x = torch.tensor([offset, offset + 1], device="cpu")
+                out = compiled(x)
+                self.assertEqual(out.device.type, "cuda")
+                self.assertEqual(out.tolist(), [offset + 2, offset + 3, 3 * offset, 3 * (offset + 1)])
+            self.assertGreater(compiled.stats["graph"], 0, compiled.graph_refused)
+
+    def test_step_guards_small_tensor_reads_used_by_python(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            sizes = torch.tensor([3, 1], device=self.device)
+
+            def apply(values):
+                extent = sizes.max().item()
+                prefix = torch.arange(extent, device=self.device).cumsum(0)
+                indices = (prefix + sizes[1]).tolist()
+                return values[indices] * 2
+
+            compiled = torch.compile(apply, mode="reduce-overhead")
+            for offset in range(6):
+                values = torch.arange(10, device=self.device) + offset
+                self.assertEqual(compiled(values).tolist(), [2 + 2 * offset, 4 + 2 * offset, 8 + 2 * offset])
+            self.assertIsNone(compiled.refused)
+            self.assertGreater(compiled.stats["graph"], 0)
+
+            sizes.copy_(torch.tensor([4, 2], device=self.device))
+            self.assertEqual(compiled(values).tolist(), [14, 16, 20, 26])
+            self.assertEqual(compiled.stats["captured"], 2)
+
+    def test_step_refuses_a_list_read_from_a_runtime_input(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            def apply(sizes, values):
+                return values[:sum(sizes.tolist())] + 1
+
+            compiled = torch.compile(apply, mode="reduce-overhead")
+            values = torch.arange(6, device=self.device)
+            for size in (2, 3, 4):
+                sizes = torch.tensor([size, 1], device=self.device)
+                self.assertEqual(compiled(sizes, values).tolist(), list(range(1, size + 2)))
+            self.assertIn("read a value back", compiled.refused)
+            self.assertEqual(compiled.stats["replayed"], 0)
+
+    def test_step_guards_a_read_from_compacted_constant_metadata(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            indices = torch.arange(192, device=self.device)
+            mask = (indices % 2) == 0
+            values = torch.tensor([1], device=self.device)
+
+            def apply(x):
+                return x + sum(indices[mask].tolist())
+
+            compiled = torch.compile(apply, mode="reduce-overhead")
+            for _ in range(6):
+                self.assertEqual(compiled(values).item(), 9121)
+            self.assertIsNone(compiled.refused)
+            self.assertGreater(compiled.stats["graph"], 0)
+            mask.copy_(~mask)
+            self.assertEqual(compiled(values).item(), 9217)
+            self.assertEqual(compiled.stats["captured"], 2)
+
+    def test_no_grad_boolean_row_assignment_replays(self):
+        with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+            update = torch.tensor([[7., 8.], [9., 10.]], device=self.device)
+
+            def apply(values, mask):
+                result = values + 1
+                result[mask, :] = update
+                return result
+
+            compiled = torch.compile(apply, mode="reduce-overhead")
+            for offset in range(6):
+                values = torch.full((4, 2), float(offset), device=self.device)
+                first_row = offset % 2 == 0
+                selection = np.array([first_row, True, not first_row, False])
+                mask = torch.tensor(selection, device=self.device)
+                expected = np.full((4, 2), offset + 1.)
+                expected[selection] = [[7., 8.], [9., 10.]]
+                np.testing.assert_array_equal(compiled(values, mask).cpu().numpy(), expected)
+            self.assertIsNone(compiled.refused)
+            self.assertGreater(compiled.stats["graph"], 0)
+
     device = "cuda"
 
     def test_the_step_is_recorded_as_one_launch(self):

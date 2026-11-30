@@ -18,8 +18,12 @@ struct FastCat2Op : Op {
     Var* out;
     int dim;
     bool neg_a;
+    int fill_side = 0; // 0: two tensors, 1: const first (a is live tensor), 2: const second (a is live tensor)
+    int64 fill_len = 0;
+    int64 fill_bits = 0;
 
     FastCat2Op(Var* a, Var* b, int dim=0, bool neg_a=false);
+    FastCat2Op(Var* x, int dim, int64 fill_len, int64 fill_bits, bool fill_first);
 
     const char* name() const override { return "fast_cat2"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

@@ -158,6 +158,63 @@ def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
     if fast is not None:
         return fast
     scale, shift = _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps)
+    offer = getattr(x, "_jt_depthwise_affine", None)
+    if (offer is not None and offer[0] == x.id and not x.is_finished
+            and jt.flags.no_grad and not jt.flags.amp_reg
+            and all(isinstance(term, jt.Var) and term.dtype == x.dtype
+                    and tuple(term.shape) == (x.shape[1],) for term in (scale, shift))):
+        build = offer[1]
+        fused = build(scale, shift)
+        if fused is not None:
+            from .activation import offer_activation
+
+            stamps = scale._saved_storage_version(), shift._saved_storage_version()
+
+            def activate(kind):
+                if (kind == "silu" and jt.flags.no_grad and not jt.flags.amp_reg
+                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                    return build(scale, shift, silu=True)
+                return None
+
+            offer_activation(fused, activate)
+            return fused
+    conv_offer = getattr(x, "__dict__", {}).get("_jt_conv_affine")
+    if (conv_offer is not None and conv_offer[0] == x.id and not x.is_finished
+            and jt.flags.no_grad and not jt.flags.amp_reg
+            and all(isinstance(term, jt.Var)
+                    and tuple(term.shape) == (x.shape[1],)
+                    and (term.dtype == x.dtype or _jittor_dtype_name(term.dtype) == "float32")
+                    for term in (scale, shift))):
+        build_conv = conv_offer[1]
+        built = build_conv(scale=scale, shift=shift)
+        if built is not None:
+            from .activation import offer_activation
+            from ._layout import channels_last_source
+
+            fused_view, fused_storage = built
+            stamps = scale._saved_storage_version(), shift._saved_storage_version()
+
+            def _conv_activate(kind):
+                if (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
+                        and jt.flags.no_grad and not jt.flags.amp_reg
+                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                    res = build_conv(scale=scale, shift=shift, act=kind)
+                    return None if res is None else res[0]
+                return None
+
+            def _conv_residual(kind, r, storage=False):
+                if (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
+                        and jt.flags.no_grad and not jt.flags.amp_reg
+                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                    r_nhwc = r if storage else channels_last_source(r)
+                    if r_nhwc is None:
+                        return None
+                    res = build_conv(scale=scale, shift=shift, residual=r_nhwc, act=kind)
+                    return None if res is None else res[0]
+                return None
+
+            offer_activation(fused_view, _conv_activate, residual=_conv_residual, storage=fused_storage)
+            return fused_view
     return x * scale.broadcast(x, dims) + shift.broadcast(x, dims)
 
 
@@ -476,8 +533,15 @@ def layer_norm(
         # it describes itself only through the register, whose inferred result
         # dtype for a half input is half, so that path keeps the narrowing.
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-            wide = layer_norm(x.float32(), normalized_shape, weight, bias,
-                              eps, elementwise_affine)
+            wide = None
+            if (_output_requires_grad(x, weight, bias) and len(normalized_shape) == 1
+                    and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)):
+                from jittor._runtime.dispatch import try_dispatch
+                wide = try_dispatch("nn.add_layer_norm.amp_training",
+                                    x, normalized_shape, weight, bias, eps)
+            if wide is None:
+                wide = layer_norm(x.float32(), normalized_shape, weight, bias,
+                                  eps, elementwise_affine)
         if _torch_autocast_active():
             return wide
         return wide.cast(_jittor_dtype_name(x.dtype))

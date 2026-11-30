@@ -16,6 +16,7 @@ bool backend_side_stream_any_join_pending(BackendStreamKind kind);
 // its own, and publish this thread's work for the next one. See the comment
 // on the definitions: the compute stream is per-thread and the graph is not.
 EXTERN_LIB void backend_compute_stream_acquire();
+EXTERN_LIB bool backend_compute_stream_owned_here();
 EXTERN_LIB void backend_compute_stream_release(uint64 devices);
 
 } // namespace jittor

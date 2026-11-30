@@ -40,6 +40,8 @@ struct GetitemOp : Op {
     VarPtr grad_into(Var* acc, Var* dout);
     void grads(Var** dout, VarPtr* dins) override;
     void infer_shape() override;
+    void run() override;
+    bool can_fast_cuda_gather();
 #ifdef HAS_ACCELERATOR
     static void configure_accelerator_codegen(Codegen& codegen);
 #endif

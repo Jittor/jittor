@@ -24,11 +24,34 @@ ReshapeOp::ReshapeOp(Var* x, NanoVector shape) : x(x), shape(shape) {
     y = create_output(nullptr, x->dtype());
 }
 
+static bool reshape_strides_compatible(const Var* x, const NanoVector& yshape) {
+    if (x->is_contiguous() || x->num == 0 || x->shape.size() == 0) return true;
+    int vd = int(yshape.size()) - 1;
+    int64 chunk_stride = x->storage_stride(x->shape.size() - 1);
+    int64 old_count = 1, new_count = 1;
+    for (int d = int(x->shape.size()) - 1; d >= 0; --d) {
+        old_count *= x->shape[d];
+        if (d && (x->shape[d - 1] == 1 || x->storage_stride(d - 1) == old_count * chunk_stride))
+            continue;
+        while (vd >= 0 && (new_count < old_count || yshape[vd] == 1)) {
+            new_count *= yshape[vd--];
+        }
+        if (new_count != old_count) return false;
+        if (d) chunk_stride = x->storage_stride(d - 1);
+        old_count = new_count = 1;
+    }
+    return vd == -1;
+}
+
 VarPtr ReshapeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // The cotangent can arrive as a view over shared storage -- a reduction's
-    // backward hands back a stride-0 expand -- and a view cannot be re-viewed
-    // into the input's dense shape. Materialize it first; `contiguous`
-    // forwards when it is dense already, so the usual path is unchanged.
+    // backward hands back a stride-0 expand or a concat/stack backward hands
+    // back a strided slice. Reuse the view directly whenever `infer_shape` can
+    // compute exact strides for `x->shape` (e.g. squeezing/unsqueezing size-1
+    // axes of strided stack gradients), and materialize only when incompatible.
+    if (!dout->is_contiguous() && dout->num > 0 && x->num > 0
+            && dout->shape.size() > 0 && reshape_strides_compatible(dout, x->shape))
+        return make_reshape(dout, x->shape);
     return make_reshape(make_contiguous(dout), x->shape);
 }
 

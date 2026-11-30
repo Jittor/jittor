@@ -67,6 +67,10 @@ constexpr const char* void_discard = "void_discard";
 // the statement contains a break or continue, so it may not be moved
 //   out of its loop. Set by the parser.
 constexpr const char* has_bc = "has_bc";
+// inner thread-count variable name ("tnumK") for a pure ReduceOp atomic flush
+//   that can overwrite the output directly when tnumK == 1. Set by
+//   AtomicTunerPass, read by WarpReducePass.
+constexpr const char* direct_store_tnum = "direct_store_tnum";
 } // kir
 
 // What kind of statement a node is. This used to be a string compared against

@@ -97,6 +97,11 @@ _HEADER = r"""
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include "cublas_row_product.h"
+#include <vector>
 #include "core/executor.h"
 #include "mem/allocator.h"
 #include "runtime/cuda_fast_ops.h"
@@ -145,13 +150,570 @@ __global__ static void jt_lt_add_bias(T* out, const T* bias,
     if (i < total) out[i] = out[i] + bias[i % cout];
 }
 
+__device__ __forceinline__ float jt_lt_gelu_tanh(float v) {
+    const float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    return 0.5f * v * (1.0f + tanhf(c));
+}
+
+template <typename T>
+__global__ static void jt_lt_add_bias_gelu(T* out, const T* bias,
+                                           int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = float(out[i]) + float(bias[i % cout]);
+        out[i] = T(jt_lt_gelu_tanh(v));
+    }
+}
+
+template <typename T>
+__global__ static void jt_lt_add_bias_relu(T* out, const T* bias,
+                                           int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = float(out[i]) + float(bias[i % cout]);
+        out[i] = T(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <typename T>
+__global__ static void jt_lt_act_gelu(T* out, int64_t total) {
+    constexpr int V = 16 / (int)sizeof(T);
+    if (V > 1 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        const int64_t vec_n = total / V;
+        uint4* out_v = reinterpret_cast<uint4*>(out);
+        for (int64_t vi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+             vi < vec_n; vi += (int64_t)gridDim.x * blockDim.x) {
+            uint4 u = out_v[vi];
+            T* e = reinterpret_cast<T*>(&u);
+            #pragma unroll
+            for (int k = 0; k < V; ++k) e[k] = T(jt_lt_gelu_tanh(float(e[k])));
+            out_v[vi] = u;
+        }
+        for (int64_t tail = vec_n * V + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+             tail < total; tail += (int64_t)gridDim.x * blockDim.x)
+            out[tail] = T(jt_lt_gelu_tanh(float(out[tail])));
+        return;
+    }
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x)
+        out[i] = T(jt_lt_gelu_tanh(float(out[i])));
+}
+
+template <typename T>
+__global__ static void jt_lt_act_relu(T* out, int64_t total) {
+    constexpr int V = 16 / (int)sizeof(T);
+    if (V > 1 && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        const int64_t vec_n = total / V;
+        uint4* out_v = reinterpret_cast<uint4*>(out);
+        for (int64_t vi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+             vi < vec_n; vi += (int64_t)gridDim.x * blockDim.x) {
+            uint4 u = out_v[vi];
+            T* e = reinterpret_cast<T*>(&u);
+            #pragma unroll
+            for (int k = 0; k < V; ++k) {
+                float v = float(e[k]);
+                e[k] = T(v > 0.0f ? v : 0.0f);
+            }
+            out_v[vi] = u;
+        }
+        for (int64_t tail = vec_n * V + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+             tail < total; tail += (int64_t)gridDim.x * blockDim.x) {
+            float v = float(out[tail]);
+            out[tail] = T(v > 0.0f ? v : 0.0f);
+        }
+        return;
+    }
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = float(out[i]);
+        out[i] = T(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <typename T>
+__global__ static void jt_lt_round_bias(
+        const float* product, const T* bias, T* out, int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x)
+        out[i] = T(product[i] + float(bias[i % cout]));
+}
+
+template <typename T>
+__global__ static void jt_lt_round_bias_gelu(
+        const float* product, const T* bias, T* out, int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = product[i] + float(bias[i % cout]);
+        out[i] = T(jt_lt_gelu_tanh(v));
+    }
+}
+
+template <typename T>
+__global__ static void jt_lt_round_bias_relu(
+        const float* product, const T* bias, T* out, int64_t total, int cout) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        float v = product[i] + float(bias[i % cout]);
+        out[i] = T(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <int CIN, bool RELU>
+__global__ static void jt_lt_tiny_k_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows, int cout) {
+    __shared__ float sw[512 * 8];
+    __shared__ float sb[512];
+    const int wn = cout * CIN;
+    for (int i = threadIdx.x; i < wn; i += blockDim.x) sw[i] = w[i];
+    for (int i = threadIdx.x; i < cout; i += blockDim.x) sb[i] = bias[i];
+    __syncthreads();
+    const int64_t total = rows * cout;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx / cout;
+        const int c = (int)(idx - r * cout);
+        const float* xr = x + r * CIN;
+        const float* wc = sw + c * CIN;
+        float acc = sb[c];
+        #pragma unroll
+        for (int k = 0; k < CIN; ++k)
+            acc = __fmaf_rn(xr[k], wc[k], acc);
+        out[idx] = RELU ? (acc > 0.0f ? acc : 0.0f) : acc;
+    }
+}
+
+template <int CIN, int COUT4, bool RELU>
+__global__ static void jt_lt_tiny_k_vec4_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows) {
+    constexpr int COUT = COUT4 * 4;
+    __shared__ float sw_t[CIN * COUT];
+    __shared__ float sb[COUT];
+    const int wn = COUT * CIN;
+    for (int i = threadIdx.x; i < wn; i += blockDim.x) {
+        int c = i / CIN;
+        int k = i - c * CIN;
+        sw_t[k * COUT + c] = w[i];
+    }
+    for (int i = threadIdx.x; i < COUT; i += blockDim.x) sb[i] = bias[i];
+    __syncthreads();
+    const int64_t total4 = rows * COUT4;
+    float4* out4 = reinterpret_cast<float4*>(out);
+    const float4* sb4 = reinterpret_cast<const float4*>(sb);
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total4; idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx / COUT4;
+        const int c4 = (int)(idx - r * COUT4);
+        const float* xr = x + r * CIN;
+        float4 acc = sb4[c4];
+        #pragma unroll
+        for (int k = 0; k < CIN; ++k) {
+            const float xv = xr[k];
+            const float4 wk = reinterpret_cast<const float4*>(sw_t + k * COUT)[c4];
+            acc.x = __fmaf_rn(xv, wk.x, acc.x);
+            acc.y = __fmaf_rn(xv, wk.y, acc.y);
+            acc.z = __fmaf_rn(xv, wk.z, acc.z);
+            acc.w = __fmaf_rn(xv, wk.w, acc.w);
+        }
+        if (RELU) {
+            acc.x = acc.x > 0.0f ? acc.x : 0.0f;
+            acc.y = acc.y > 0.0f ? acc.y : 0.0f;
+            acc.z = acc.z > 0.0f ? acc.z : 0.0f;
+            acc.w = acc.w > 0.0f ? acc.w : 0.0f;
+        }
+        out4[idx] = acc;
+    }
+}
+
+template <int CIN, int COUT, bool RELU>
+__global__ static void jt_lt_small_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows) {
+    constexpr int NT = COUT / 4;
+    constexpr int W_TOTAL = COUT * CIN;
+    __shared__ float sw[CIN * COUT];
+    __shared__ float sb[COUT];
+    __shared__ float sx[32 * 20];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < W_TOTAL; i += blockDim.x) {
+        int c = i / CIN;
+        int k = i - c * CIN;
+        sw[k * COUT + c] = w[i];
+    }
+    for (int c = tid; c < COUT; c += blockDim.x) sb[c] = bias[c];
+    __syncthreads();
+    const int tn = tid % NT;
+    const int tm = tid / NT;
+    const float4 b4 = reinterpret_cast<const float4*>(sb)[tn];
+    for (int64_t row_base = (int64_t)blockIdx.x * 32;
+         row_base < rows; row_base += (int64_t)gridDim.x * 32) {
+        float acc00 = b4.x, acc01 = b4.y, acc02 = b4.z, acc03 = b4.w;
+        float acc10 = b4.x, acc11 = b4.y, acc12 = b4.z, acc13 = b4.w;
+        float acc20 = b4.x, acc21 = b4.y, acc22 = b4.z, acc23 = b4.w;
+        float acc30 = b4.x, acc31 = b4.y, acc32 = b4.z, acc33 = b4.w;
+        for (int k0 = 0; k0 < CIN; k0 += 16) {
+            const int k_len = (k0 + 16 <= CIN) ? 16 : (CIN - k0);
+            const int k_vec = k_len >> 2;
+            const int n_loads = 32 * k_vec;
+            for (int li = tid; li < n_loads; li += blockDim.x) {
+                const int lr = li / k_vec;
+                const int lk4 = li - lr * k_vec;
+                const int64_t gr = row_base + lr;
+                float4 xv = (gr < rows)
+                    ? reinterpret_cast<const float4*>(x + gr * CIN + k0)[lk4]
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float* dst = sx + lr * 20 + (lk4 << 2);
+                dst[0] = xv.x; dst[1] = xv.y; dst[2] = xv.z; dst[3] = xv.w;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                if (kk >= k_len) break;
+                const float4 w4 = reinterpret_cast<const float4*>(sw + (k0 + kk) * COUT)[tn];
+                const float a0 = sx[(tm * 4 + 0) * 20 + kk];
+                const float a1 = sx[(tm * 4 + 1) * 20 + kk];
+                const float a2 = sx[(tm * 4 + 2) * 20 + kk];
+                const float a3 = sx[(tm * 4 + 3) * 20 + kk];
+                acc00 = __fmaf_rn(a0, w4.x, acc00);
+                acc01 = __fmaf_rn(a0, w4.y, acc01);
+                acc02 = __fmaf_rn(a0, w4.z, acc02);
+                acc03 = __fmaf_rn(a0, w4.w, acc03);
+                acc10 = __fmaf_rn(a1, w4.x, acc10);
+                acc11 = __fmaf_rn(a1, w4.y, acc11);
+                acc12 = __fmaf_rn(a1, w4.z, acc12);
+                acc13 = __fmaf_rn(a1, w4.w, acc13);
+                acc20 = __fmaf_rn(a2, w4.x, acc20);
+                acc21 = __fmaf_rn(a2, w4.y, acc21);
+                acc22 = __fmaf_rn(a2, w4.z, acc22);
+                acc23 = __fmaf_rn(a2, w4.w, acc23);
+                acc30 = __fmaf_rn(a3, w4.x, acc30);
+                acc31 = __fmaf_rn(a3, w4.y, acc31);
+                acc32 = __fmaf_rn(a3, w4.z, acc32);
+                acc33 = __fmaf_rn(a3, w4.w, acc33);
+            }
+            __syncthreads();
+        }
+        float* o_base = out + (row_base + tm * 4) * COUT;
+        auto store_row = [&](int m, float v0, float v1, float v2, float v3) {
+            if (row_base + tm * 4 + m < rows) {
+                float4 o4;
+                o4.x = RELU ? (v0 > 0.0f ? v0 : 0.0f) : v0;
+                o4.y = RELU ? (v1 > 0.0f ? v1 : 0.0f) : v1;
+                o4.z = RELU ? (v2 > 0.0f ? v2 : 0.0f) : v2;
+                o4.w = RELU ? (v3 > 0.0f ? v3 : 0.0f) : v3;
+                reinterpret_cast<float4*>(o_base + (int64_t)m * COUT)[tn] = o4;
+            }
+        };
+        store_row(0, acc00, acc01, acc02, acc03);
+        store_row(1, acc10, acc11, acc12, acc13);
+        store_row(2, acc20, acc21, acc22, acc23);
+        store_row(3, acc30, acc31, acc32, acc33);
+    }
+}
+
+template <int COUT, bool RELU>
+__global__ static void jt_lt_thin_cout_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows, int cin4) {
+    // 16 threads per row (16 rows per 256-thread block): coalesced float4 loads
+    // across K, conflict-free SMEM weight cache (<= 16 KB), half-warp shuffle
+    // reduction, and coalesced output store across lanes 0..COUT-1.
+    __shared__ float4 sw[COUT * 64];
+    __shared__ float sb[COUT];
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    const int wn4 = COUT * cin4;
+    for (int i = threadIdx.x; i < wn4; i += blockDim.x) sw[i] = w4[i];
+    if (threadIdx.x < COUT) sb[threadIdx.x] = bias[threadIdx.x];
+    __syncthreads();
+
+    const int lane16 = threadIdx.x & 15;
+    const int row_in_blk = threadIdx.x >> 4;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int64_t r_base = (int64_t)blockIdx.x * 16;
+         r_base < rows;
+         r_base += (int64_t)gridDim.x * 16) {
+        const int64_t r = r_base + row_in_blk;
+        const bool active = (r < rows);
+        float acc[COUT];
+        #pragma unroll
+        for (int c = 0; c < COUT; ++c) acc[c] = 0.0f;
+        if (active) {
+            const float4* xr = x4 + r * cin4;
+            for (int k = lane16; k < cin4; k += 16) {
+                const float4 xv = xr[k];
+                #pragma unroll
+                for (int c = 0; c < COUT; ++c) {
+                    const float4 wv = sw[c * cin4 + k];
+                    acc[c] = __fmaf_rn(xv.x, wv.x, acc[c]);
+                    acc[c] = __fmaf_rn(xv.y, wv.y, acc[c]);
+                    acc[c] = __fmaf_rn(xv.z, wv.z, acc[c]);
+                    acc[c] = __fmaf_rn(xv.w, wv.w, acc[c]);
+                }
+            }
+        }
+        float my_out = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < COUT; ++c) {
+            float v = acc[c];
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane16 == c) my_out = v;
+        }
+        if (active && lane16 < COUT) {
+            my_out += sb[lane16];
+            out[r * COUT + lane16] = RELU ? (my_out > 0.0f ? my_out : 0.0f) : my_out;
+        }
+    }
+}
+
+__global__ static void jt_lt_transpose_f32(
+        const float* __restrict__ src, float* __restrict__ dst, int rows, int cols) {
+    __shared__ float tile[32][33];
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (x < cols && y + j < rows)
+            tile[threadIdx.y + j][threadIdx.x] = src[(size_t)(y + j) * cols + x];
+    }
+    __syncthreads();
+    int ox = blockIdx.y * 32 + threadIdx.x;
+    int oy = blockIdx.x * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (ox < rows && oy + j < cols)
+            dst[(size_t)(oy + j) * rows + ox] = tile[threadIdx.x][threadIdx.y + j];
+    }
+}
+
 struct JtLtChoice {
     bool ready = false;
     bool usable = false;
+    bool bias_as_c = false;
+    bool transpose_w = false;
+    bool post_act = false;
     cublasLtMatmulAlgo_t algo;
     // What the chosen algorithm asks for; most ask for none.
     size_t workspace = 0;
 };
+
+struct JtLtCandidate {
+    cublasLtMatmulHeuristicResult_t result;
+    bool bias_as_c;
+    bool transpose_w;
+    bool post_act;
+};
+
+static void jt_lt_add_candidate(std::vector<JtLtCandidate>& candidates,
+        const cublasLtMatmulHeuristicResult_t& result, bool bias_as_c, size_t limit,
+        bool transpose_w = false, bool post_act = false) {
+    if (result.state != CUBLAS_STATUS_SUCCESS || result.workspaceSize > limit)
+        return;
+    for (const auto& previous : candidates)
+        if (bias_as_c == previous.bias_as_c && transpose_w == previous.transpose_w
+                && post_act == previous.post_act
+                && !std::memcmp(&result.algo, &previous.result.algo, sizeof(result.algo)))
+            return;
+    candidates.push_back({result, bias_as_c, transpose_w, post_act});
+}
+
+// An uncached shape can run during a device recording. Only time it when
+// the stream can execute and synchronize the trials.
+static bool jt_lt_can_tune() {
+    cudaStreamCaptureStatus capture;
+    checkCudaErrors(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    return capture == cudaStreamCaptureStatusNone;
+}
+
+struct JtLtTimer {
+    cudaEvent_t start = nullptr, stop = nullptr;
+
+    JtLtTimer() {
+        checkCudaErrors(cudaEventCreate(&start));
+        auto status = cudaEventCreate(&stop);
+        if (status != cudaSuccess) {
+            cudaEventDestroy(start);
+            checkCudaErrors(status);
+        }
+    }
+    JtLtTimer(const JtLtTimer&) = delete;
+    JtLtTimer& operator=(const JtLtTimer&) = delete;
+    ~JtLtTimer() {
+        cudaEventDestroy(start);
+        cudaEventDestroy(stop);
+    }
+
+    void begin() const {
+        checkCudaErrors(cudaEventRecord(start, cudaStreamPerThread));
+    }
+    float elapsed() const {
+        checkCudaErrors(cudaEventRecord(stop, cudaStreamPerThread));
+        checkCudaErrors(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        checkCudaErrors(cudaEventElapsedTime(&ms, start, stop));
+        return ms;
+    }
+};
+
+struct JtLtTrial {
+    size_t index;
+    float screen_ms;
+    float replay_ms = std::numeric_limits<float>::infinity();
+};
+
+struct JtLtGraph {
+    cudaGraphExec_t executable = nullptr;
+    ~JtLtGraph() {
+        if (executable) cudaGraphExecDestroy(executable);
+    }
+};
+
+template <typename Launch>
+static size_t jt_lt_tune(size_t count, Launch launch) {
+    if (!count) return count;
+    constexpr size_t finalists = 6;
+    constexpr int screening_repeats = 3;
+    constexpr int replay_repeats = 10;
+    constexpr int passes = 3;
+
+    JtLtTimer timer;
+    std::vector<JtLtTrial> trials;
+    trials.reserve(count);
+    // Warm the first usable kernel and keep enqueuing on the compute stream
+    // so a device-wide idle gap does not precede each measured candidate.
+    for (size_t index = 0; index < count; ++index) {
+        if (launch(index) != CUBLAS_STATUS_SUCCESS) continue;
+        if (trials.empty()) {
+            for (int i = 0; i < screening_repeats; ++i)
+                if (launch(index) != CUBLAS_STATUS_SUCCESS) break;
+        }
+        timer.begin();
+        bool valid = true;
+        for (int i = 0; i < screening_repeats; ++i) {
+            if (launch(index) != CUBLAS_STATUS_SUCCESS) {
+                valid = false;
+                break;
+            }
+        }
+        const float ms = timer.elapsed();
+        if (valid && ms > 0.0f) trials.push_back({index, ms});
+    }
+    if (trials.empty()) return count;
+    if (trials.size() == 1) return trials.front().index;
+
+    const size_t keep = std::min(finalists, trials.size());
+    std::partial_sort(trials.begin(), trials.begin() + keep, trials.end(),
+        [](const JtLtTrial& a, const JtLtTrial& b) {
+            return a.screen_ms < b.screen_ms
+                || (a.screen_ms == b.screen_ms && a.index < b.index);
+        });
+
+    // Time a batch of identical launches in each graph. This measures kernel
+    // time even when a small GEMM runs faster than the host can enqueue it.
+    JtLtGraph graphs[finalists];
+    for (size_t i = 0; i < keep; ++i) {
+        const auto& trial = trials[i];
+        checkCudaErrors(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        bool valid = true;
+        for (int r = 0; r < replay_repeats; ++r) {
+            if (launch(trial.index) != CUBLAS_STATUS_SUCCESS) {
+                valid = false;
+                break;
+            }
+        }
+        cudaGraph_t graph = nullptr;
+        auto status = cudaStreamEndCapture(cudaStreamPerThread, &graph);
+        if (status == cudaErrorStreamCaptureInvalidated) {
+            cudaGetLastError();
+            continue;
+        }
+        checkCudaErrors(status);
+        if (valid && graph)
+            status = cudaGraphInstantiate(&graphs[i].executable, graph, nullptr, nullptr, 0);
+        if (graph) checkCudaErrors(cudaGraphDestroy(graph));
+        checkCudaErrors(status);
+    }
+
+    // Try each finalist at different positions in the sweep. The minimum
+    // discards slow samples from transient scheduling or clock changes.
+    for (int pass = 0; pass < passes; ++pass) {
+        for (size_t i = 0; i < keep; ++i) {
+            const size_t index = (i + pass) % keep;
+            auto executable = graphs[index].executable;
+            if (!executable) continue;
+            auto& trial = trials[index];
+            checkCudaErrors(cudaGraphLaunch(executable, cudaStreamPerThread));
+            timer.begin();
+            checkCudaErrors(cudaGraphLaunch(executable, cudaStreamPerThread));
+            float ms = timer.elapsed();
+            if (ms > 0.0f) trial.replay_ms = std::min(trial.replay_ms, ms);
+        }
+    }
+    const auto winner = std::min_element(trials.begin(), trials.begin() + keep,
+        [](const JtLtTrial& a, const JtLtTrial& b) { return a.replay_ms < b.replay_ms; });
+    return winner->index;
+}
+
+// The reduction mask limits the heuristic to FP32 partials. The remaining
+// shortlist can overrepresent a single tile, particularly for deep dot
+// products. Try supported stages for similarly sized Tensor Core tiles too.
+static void jt_lt_check_deep_dot_plans(cublasLtHandle_t lt, cublasLtMatmulDesc_t op,
+        cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b, cublasLtMatrixLayout_t d,
+        std::vector<JtLtCandidate>& candidates, size_t workspace, uint32_t max_splits) {
+    int ids[64], count = 0;
+    if (cublasLtMatmulAlgoGetIds(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+            CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, 64, ids, &count))
+        return;
+    for (int i = 0; i < count; ++i) {
+        cublasLtMatmulAlgo_t algo;
+        if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, ids[i], &algo))
+            continue;
+        uint32_t stages[32];
+        size_t stages_bytes = 0;
+        if (cublasLtMatmulAlgoCapGetAttribute(&algo, CUBLASLT_ALGO_CAP_STAGES_IDS,
+                stages, sizeof(stages), &stages_bytes) != CUBLAS_STATUS_SUCCESS)
+            continue;
+        for (uint32_t tile : {CUBLASLT_MATMUL_TILE_64x128, CUBLASLT_MATMUL_TILE_128x64,
+                              CUBLASLT_MATMUL_TILE_128x128}) {
+            if (cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                    &tile, sizeof(tile)) != CUBLAS_STATUS_SUCCESS)
+                continue;
+            const uint32_t swizzle = 1;
+            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+                                                &swizzle, sizeof(swizzle));
+            for (size_t stage = 0; stage < stages_bytes / sizeof(stages[0]); ++stage) {
+                if (cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                        &stages[stage], sizeof(stages[stage])) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                cublasLtMatmulHeuristicResult_t result;
+                if (cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &algo, &result) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                jt_lt_add_candidate(candidates, result, false, workspace);
+                    if (max_splits < 2) continue;
+                auto split_algo = algo;
+                const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                if (cublasLtMatmulAlgoConfigSetAttribute(&split_algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                        &reduction, sizeof(reduction)) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                for (uint32_t chunks = 2; chunks <= max_splits; chunks *= 2) {
+                    if (cublasLtMatmulAlgoConfigSetAttribute(&split_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                            &chunks, sizeof(chunks)) == CUBLAS_STATUS_SUCCESS
+                            && cublasLtMatmulAlgoCheck(lt, op, a, b, d, d, &split_algo, &result)
+                               == CUBLAS_STATUS_SUCCESS)
+                        jt_lt_add_candidate(candidates, result, false, workspace);
+                }
+            }
+        }
+    }
+}
 """
 
 _WGRAD_HEADER = _HEADER + r"""
@@ -165,6 +727,11 @@ __global__ static void jt_lt_column_sum(const T* g, T* out, int rows, int cols) 
     for (int r = 0; r < rows; r++) s += (float)g[(size_t)r * cols + c];
     out[c] = (T)s;
 }
+"""
+
+_BIASLESS_HEADER = _WGRAD_HEADER + r"""
+// The cuBLAS library loaded by get_library_ops provides the native handle.
+namespace jittor { cublasHandle_t cublas_bind_stream(); }
 """
 
 #: cuBLASLt's name and the kernel's for each element type the training route
@@ -303,11 +870,11 @@ def _supports(x, weight, bias, *args, **kwargs):
 
 
 @functools.lru_cache(maxsize=256)
-def _source(rows, cin, cout, dtype):
+def _source(rows, cin, cout, dtype, capture=False, act=""):
     # Precompiled vectorized warp-reduction GEMV+bias for small-batch decode
     # (rows = 1..4). Bypasses cuBLASLt GEMM tiles (34-168 GB/s at M=1) and
     # achieves ~850 GB/s with exact FP32 accumulation and CUDA graph support.
-    if 1 <= rows <= 4 and cout >= 64 and cin >= 64:
+    if not act and 1 <= rows <= 4 and cout >= 64 and cin >= 64:
         if dtype == "float32" and (cin % 4) == 0:
             return f"""
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
@@ -320,7 +887,7 @@ def _source(rows, cin, cout, dtype):
             {rows}, {cout}, {cin}, (void*)cudaStreamPerThread);
         return;
     }}
-    """ + _source_cublaslt(rows, cin, cout, dtype)
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act="")
         if dtype in ("float16", "bfloat16") and (cin % 8) == 0:
             is_bf16 = 1 if dtype == "bfloat16" else 0
             return f"""
@@ -331,19 +898,286 @@ def _source(rows, cin, cout, dtype):
             {rows}, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
         return;
     }}
-    """ + _source_cublaslt(rows, cin, cout, dtype)
-    return _source_cublaslt(rows, cin, cout, dtype)
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act="")
+    if (dtype == "float32" and act in ("", "relu")
+            and 1 <= cin <= 8 and 16 <= cout <= 512 and rows >= 1024):
+        relu_flag = "true" if act == "relu" else "false"
+        if (cout % 4) == 0:
+            cout4 = cout // 4
+            return f"""
+    if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST
+        && ((reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0)) {{
+        int64_t total4 = (int64_t){rows} * {cout4};
+        int blocks = (int)std::min<int64_t>((total4 + 255) / 256, 65535);
+        jt_lt_tiny_k_vec4_f32<{cin}, {cout4}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+        return f"""
+    if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST) {{
+        int64_t total = (int64_t){rows} * {cout};
+        int blocks = (int)std::min<int64_t>((total + 255) / 256, 65535);
+        jt_lt_tiny_k_f32<{cin}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows}, {cout});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+    if (dtype == "float32" and act in ("", "relu")
+            and 1 <= cout <= 16 and 16 <= cin <= 256 and (cin % 4) == 0
+            and rows >= 1024):
+        relu_flag = "true" if act == "relu" else "false"
+        cin4 = cin // 4
+        return f"""
+    if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        int blocks = (int)std::min<int64_t>(((int64_t){rows} + 15) / 16, 65535);
+        jt_lt_thin_cout_f32<{cout}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows}, {cin4});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+    if (dtype == "float32" and act in ("", "relu")
+            and 16 <= cin <= 128 and 16 <= cout <= 128
+            and (cin % 4) == 0 and (cout % 4) == 0 and cin * cout <= 8192
+            and rows >= 512 and rows * cin * cout <= (1 << 28)):
+        relu_flag = "true" if act == "relu" else "false"
+        threads = 8 * (cout // 4)
+        return f"""
+    if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST
+        && ((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0)) {{
+        int blocks = (int)std::min<int64_t>(((int64_t){rows} + 31) / 32, 65535);
+        jt_lt_small_f32<{cin}, {cout}, {relu_flag}><<<blocks, {threads}, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+    return _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
 
 
-def _source_cublaslt(rows, cin, cout, dtype):
+def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     # The one place the element type enters the kernel. The accumulate is
     # float32 for both -- `cublas_gemm_mode`'s choice for float16 -- so alpha
     # and beta stay floats either way.
     ct, kt = _LT_TYPES[dtype]
+    # A single generous workspace limit can fill the heuristic shortlist with
+    # split-K variants and omit faster unsplit kernels. Check lower limits for
+    # large BF16/FP32 products and captured FP16 products where the search amortizes.
+    tuned_half = (capture and dtype == "float16" and rows >= 16
+                  and min(cin, cout) >= 128 and rows * cin * cout >= (1 << 27))
+    tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
+                  and rows * cin * cout >= (1 << 27))
+    fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 8
+                 and rows * cin * cout >= (1 << 22))
+    large_fp32 = (dtype == "float32" and min(rows, cin, cout) >= 128
+                  and rows * cin * cout >= (1 << 31))
+    wt_bytes = ((cin * cout * 4) + 255) & ~255
+    fp32_nn = (dtype == "float32" and act in ("", "relu") and rows >= 512
+               and min(cin, cout) >= 16 and rows * cin * cout >= (1 << 22)
+               and wt_bytes <= (32 << 20))
+    use_broadcast = bool(tune_large or tuned_half or fp32_tune)
+    deep_dot = (tune_large or tuned_half) and cin >= 2 * max(rows, cout)
+    # Four FP32 slices of this output fit in the larger probe workspace.
+    # On a deep reduction, space for the partials can pay for the wider
+    # parallelism while preserving the bias-before-rounding boundary.
+    split_deep_dot = deep_dot and rows * cout <= (1 << 21)
+    shortlist = 24 if (tune_large or tuned_half or fp32_tune) else _CANDIDATES
+    workspace = (32 << 20) if (tuned_half or tune_large or split_deep_dot) else _WORKSPACE
+    if fp32_nn:
+        workspace = max(workspace, wt_bytes + (8 << 20))
+    workspace_tiers = """
+        if (wsize > (8 << 20)) add_candidates(op, la, lc, 8 << 20, false, false);
+        add_candidates(op, la, lc, 1 << 20, false, false);
+        add_candidates(op, la, lc, 0, false, false);
+        if (bias_layout && broadcast_op) {
+            add_candidates(broadcast_op, la, bias_layout, wsize, true, false);
+            if (wsize > (8 << 20)) add_candidates(broadcast_op, la, bias_layout, 8 << 20, true, false);
+        }
+""" if use_broadcast else ("""
+        if (wsize > (8 << 20)) add_candidates(op, la, lc, 8 << 20, false, false);
+        add_candidates(op, la, lc, 1 << 20, false, false);
+        add_candidates(op, la, lc, 0, false, false);
+""" if large_fp32 else "")
+    nn_candidates = f"""
+        if (tier == jittor::F32_HIGHEST && la_nn && wsize > {wt_bytes}ULL) {{
+            size_t nn_ws = wsize - {wt_bytes}ULL;
+            if (op_nn) add_candidates(op_nn, la_nn, lc, nn_ws, false, true);
+            if (bias_layout && broadcast_op_nn)
+                add_candidates(broadcast_op_nn, la_nn, bias_layout, nn_ws, true, true);
+        }}
+""" if fp32_nn else ""
+    nn_launch = f"""if (transpose_w) {{
+            if (!ws || size < {wt_bytes}ULL) return CUBLAS_STATUS_ALLOC_FAILED;
+            dim3 grid((cin + 31) / 32, (cout + 31) / 32);
+            dim3 block(32, 8);
+            jt_lt_transpose_f32<<<grid, block, 0, cudaStreamPerThread>>>(
+                reinterpret_cast<const float*>(in1_p), reinterpret_cast<float*>(ws), cout, cin);
+            void* gemm_ws = reinterpret_cast<char*>(ws) + {wt_bytes}ULL;
+            size_t gemm_sz = size - {wt_bytes}ULL;
+            return cublasLtMatmul(lt, bias_as_c ? broadcast_op_nn : op_nn, &alpha,
+                                  ws, la_nn, in0_p, lb, bias_as_c ? &alpha : &beta,
+                                  bias_as_c ? in2_p : out0_p, bias_as_c ? bias_layout : lc,
+                                  out0_p, lc, &algo, gemm_ws, gemm_sz, cudaStreamPerThread);
+        }}""" if fp32_nn else "(void)transpose_w;"
+    deep_dot_plans = f"""
+        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, {4 if split_deep_dot else 0});
+""" if deep_dot else ""
+    # In-place and output-type Split-K both round to BF16 before the full
+    # dot product is available. Some GEMV plans also round before the bias
+    # with compute-type Split-K, so use the unsplit kernels for single rows.
+    reduction = ("CUBLASLT_REDUCTION_SCHEME_NONE" if rows == 1
+                 else "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE")
+    reduction_policy = f"""
+        const uint32_t reduction = {reduction};
+        CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction,
+            sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
+""" if dtype == "bfloat16" or tuned_half else ""
+    wide_product = ""
+    use_wide = "false"
+    probe_wide = ""
+    round_bias_kernel = {
+        "gelu_tanh": "jt_lt_round_bias_gelu",
+        "relu": "jt_lt_round_bias_relu",
+    }.get(act, "jt_lt_round_bias")
+    add_bias_kernel = {
+        "gelu_tanh": "jt_lt_add_bias_gelu",
+        "relu": "jt_lt_add_bias_relu",
+    }.get(act, "jt_lt_add_bias")
+    epilogue_enum = {
+        "gelu_tanh": "CUBLASLT_EPILOGUE_GELU_BIAS",
+        "relu": "CUBLASLT_EPILOGUE_RELU_BIAS",
+    }.get(act, "CUBLASLT_EPILOGUE_BIAS")
+    bep_enum = {
+        "gelu_tanh": "CUBLASLT_EPILOGUE_GELU",
+        "relu": "CUBLASLT_EPILOGUE_RELU",
+    }.get(act)
+    post_act_kernel = {
+        "gelu_tanh": "jt_lt_act_gelu",
+        "relu": "jt_lt_act_relu",
+    }.get(act)
+    has_post_act = bool(post_act_kernel)
+    broadcast_epilogue_set = f"""
+            cublasLtEpilogue_t bep = {bep_enum};
+            CHECK(cublasLtMatmulDescSetAttribute(broadcast_op, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                  &bep, sizeof(bep)) == CUBLAS_STATUS_SUCCESS);
+""" if bep_enum else ""
+    post_act_init = f"""
+    static cublasLtMatmulDesc_t plain_ops[3] = {{}};
+    static cublasLtMatmulDesc_t plain_broadcast_ops[3] = {{}};
+    if (!plain_ops[slot]) {{
+        cublasLtMatmulDescCreate(&plain_ops[slot], compute, CUDA_R_32F);
+        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(plain_ops[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(plain_ops[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+        cublasLtEpilogue_t pep = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(plain_ops[slot], CUBLASLT_MATMUL_DESC_EPILOGUE, &pep, sizeof(pep));
+    }}
+    cublasLtMatmulDesc_t plain_op = plain_ops[slot];
+    cublasLtMatmulDescSetAttribute(plain_op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));
+    if ({int(use_broadcast)} && bias_layout && !plain_broadcast_ops[slot]) {{
+        CHECK(cublasLtMatmulDescCreate(&plain_broadcast_ops[slot], compute, CUDA_R_32F)
+              == CUBLAS_STATUS_SUCCESS);
+        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        CHECK(cublasLtMatmulDescSetAttribute(plain_broadcast_ops[slot], CUBLASLT_MATMUL_DESC_TRANSA,
+              &ta, sizeof(ta)) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasLtMatmulDescSetAttribute(plain_broadcast_ops[slot], CUBLASLT_MATMUL_DESC_TRANSB,
+              &tb, sizeof(tb)) == CUBLAS_STATUS_SUCCESS);
+    }}
+    cublasLtMatmulDesc_t plain_broadcast_op = plain_broadcast_ops[slot];
+""" if has_post_act else ""
+    post_act_desc = "post_act ? (bias_as_c ? plain_broadcast_op : plain_op) : (bias_as_c ? broadcast_op : op)" if has_post_act else "(bias_as_c ? broadcast_op : op)"
+    post_act_run = f"""
+        if (status == CUBLAS_STATUS_SUCCESS && post_act) {{
+            const int64_t act_total = (int64_t)rows * cout;
+            constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
+            int act_blocks = (int)std::min<int64_t>(
+                std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
+            {post_act_kernel}<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
+        }}""" if has_post_act else "(void)post_act;"
+    post_act_candidates = """
+        add_candidates(plain_op, la, lc, wsize, false, false, true);
+        if (wsize > (8 << 20)) add_candidates(plain_op, la, lc, 8 << 20, false, false, true);
+        if (wsize > (1 << 20)) add_candidates(plain_op, la, lc, 1 << 20, false, false, true);
+        if (bias_layout && plain_broadcast_op) {
+            add_candidates(plain_broadcast_op, la, bias_layout, wsize, true, false, true);
+            if (wsize > (8 << 20)) add_candidates(plain_broadcast_op, la, bias_layout, 8 << 20, true, false, true);
+        }
+""" if has_post_act else ""
+    if dtype == "bfloat16":
+        # The wide product is also a candidate when a deep or narrow
+        # reduction gives the FP32-output GEMM a better decomposition.
+        wide_product = f"""
+    const int64_t total = (int64_t)rows * cout;
+    auto launch_wide = [&](void* product) {{
+        cublasHandle_t h = jt_blas_handle();
+        const auto math = static_cast<cublasMath_t>(
+            CUBLAS_DEFAULT_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasSetMathMode(h, math) == CUBLAS_STATUS_SUCCESS);
+        auto status = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
+                                   in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, product,
+                                   CUDA_R_32F, cout, compute, CUBLAS_GEMM_DEFAULT);
+        if (status == CUBLAS_STATUS_SUCCESS) {{
+            int blocks = std::min<int64_t>((total + 255) / 256, 65535);
+            {round_bias_kernel}<<<blocks, 256>>>(static_cast<const float*>(product),
+                                              in2_p, out0_p, total, cout);
+        }}
+        return status;
+    }};
+"""
+        if split_deep_dot or (tune_large and rows < 128):
+            use_wide = "total * sizeof(float) <= wsize"
+            probe_wide = """
+            if (index == candidates.size()) return launch_wide(ws);
+"""
+        fallback = """
+        JtLtWorkspace product(total * sizeof(float));
+        CHECK(launch_wide(product.ptr) == CUBLAS_STATUS_SUCCESS);
+"""
+    else:
+        fallback = f"""
+        cublasHandle_t h = jt_blas_handle();
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
+                          in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, out0_p,
+                          {ct}, cout, compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+        int64_t total = (int64_t)rows * cout;
+        int blocks = std::min<int64_t>((total + 255) / 256, 65535);
+        {add_bias_kernel}<{kt}><<<blocks, 256>>>(out0_p, in2_p, total, cout);
+"""
+    row_product = ""
+    if not act and rows == 1 and dtype == "float32":
+        row_product = """
+    if (tier == jittor::F32_HIGHEST &&
+        jittor::row_product::launch<float, true>(in0_p, in1_p, in2_p, out0_p, cin, cout))
+        return;
+        """
+    elif not act and rows == 1 and dtype == "bfloat16":
+        row_product = """
+    if (jittor::row_product::launch<__nv_bfloat16, true>(in0_p, in1_p, in2_p, out0_p, cin, cout))
+        return;
+        """
     return f"""
     const int rows = {rows}, cin = {cin}, cout = {cout};
     const float alpha = 1.0f, beta = 0.0f;
-    cublasLtHandle_t lt = jt_lt_handle();
 
     // float32 follows the float32 matmul policy (`allow_tf32`,
     // `set_float32_matmul_precision`), as `cublas_gemm_mode` does for the
@@ -353,6 +1187,8 @@ def _source_cublaslt(rows, cin, cout, dtype):
     // caller asked for. The tier is read when the op runs, so each tier keeps
     // its own measured algorithm.
     int tier = {"jittor::float32_matmul_tier()" if dtype == "float32" else "0"};
+    {row_product}
+    cublasLtHandle_t lt = jt_lt_handle();
     cublasComputeType_t compute = tier == jittor::F32_HIGH ? CUBLAS_COMPUTE_32F_FAST_TF32
         : tier == jittor::F32_MEDIUM ? CUBLAS_COMPUTE_32F_FAST_16BF : CUBLAS_COMPUTE_32F;
     int slot = tier < 0 || tier > 2 ? 0 : tier;
@@ -374,7 +1210,7 @@ def _source_cublaslt(rows, cin, cout, dtype):
         cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
         cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
         cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
-        cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtEpilogue_t ep = {epilogue_enum};
         cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
     }}
     cublasLtMatmulDesc_t op = ops[slot];
@@ -385,76 +1221,124 @@ def _source_cublaslt(rows, cin, cout, dtype):
     // A[rows,cin] * B[cout,cin]^T is computed as B^T * A with the operands
     // swapped, so `la` describes the weight and `lb` the activations.
     static cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    static cublasLtMatrixLayout_t la_nn = nullptr;
+    static cublasLtMatrixLayout_t bias_layout = nullptr;
+    static cublasLtMatmulDesc_t broadcast_ops[3] = {{}};
+    static cublasLtMatmulDesc_t ops_nn[3] = {{}};
+    static cublasLtMatmulDesc_t broadcast_ops_nn[3] = {{}};
     if (!la) {{
         cublasLtMatrixLayoutCreate(&la, {ct}, cin, cout, cin);
         cublasLtMatrixLayoutCreate(&lb, {ct}, cin, rows, cin);
         cublasLtMatrixLayoutCreate(&lc, {ct}, cout, rows, cout);
+        if ({int(use_broadcast)})
+            cublasLtMatrixLayoutCreate(&bias_layout, {ct}, cout, rows, 0);
+        if ({int(fp32_nn)})
+            cublasLtMatrixLayoutCreate(&la_nn, {ct}, cout, cin, cout);
     }}
+    if ({int(use_broadcast)} && bias_layout && !broadcast_ops[slot]) {{
+        CHECK(cublasLtMatmulDescCreate(&broadcast_ops[slot], compute, CUDA_R_32F)
+              == CUBLAS_STATUS_SUCCESS);
+        cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        CHECK(cublasLtMatmulDescSetAttribute(broadcast_ops[slot], CUBLASLT_MATMUL_DESC_TRANSA,
+              &ta, sizeof(ta)) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasLtMatmulDescSetAttribute(broadcast_ops[slot], CUBLASLT_MATMUL_DESC_TRANSB,
+              &tb, sizeof(tb)) == CUBLAS_STATUS_SUCCESS);{broadcast_epilogue_set.replace("broadcast_op", "broadcast_ops[slot]")}
+    }}
+    cublasLtMatmulDesc_t broadcast_op = broadcast_ops[slot];
+    if ({int(fp32_nn)} && la_nn && !ops_nn[slot]) {{
+        cublasLtMatmulDescCreate(&ops_nn[slot], compute, CUDA_R_32F);
+        cublasOperation_t ta_n = CUBLAS_OP_N, tb_n = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_n, sizeof(ta_n));
+        cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));
+        cublasLtEpilogue_t ep = {epilogue_enum};
+        cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+        if (bias_layout) {{
+            cublasLtMatmulDescCreate(&broadcast_ops_nn[slot], compute, CUDA_R_32F);
+            cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_n, sizeof(ta_n));
+            cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));{broadcast_epilogue_set.replace("broadcast_op", "broadcast_ops_nn[slot]")}
+        }}
+    }}
+    cublasLtMatmulDesc_t op_nn = ops_nn[slot];
+    cublasLtMatmulDesc_t broadcast_op_nn = broadcast_ops_nn[slot];
+    if (op_nn)
+        cublasLtMatmulDescSetAttribute(op_nn, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));
+    {post_act_init}
+    auto launch = [&](const cublasLtMatmulAlgo_t& algo, bool bias_as_c, bool transpose_w,
+                      bool post_act, void* ws, size_t size) {{
+        {nn_launch}
+        auto status = cublasLtMatmul(lt, {post_act_desc}, &alpha,
+                                     in1_p, la, in0_p, lb, bias_as_c ? &alpha : &beta,
+                                     bias_as_c ? in2_p : out0_p, bias_as_c ? bias_layout : lc,
+                                     out0_p, lc, &algo, ws, size, cudaStreamPerThread);
+        {post_act_run}
+        return status;
+    }};
+    {wide_product}
 
     static JtLtChoice choices[3];
     JtLtChoice& choice = choices[slot];
-    if (!choice.ready) {{
-        choice.ready = true;
-        JtLtWorkspace probe({_WORKSPACE});
+    if (!choice.ready && jt_lt_can_tune()) {{
+        JtLtWorkspace probe({workspace});
         void* ws = probe.ptr;
-        size_t wsize = ws ? (size_t){_WORKSPACE} : 0;
+        size_t wsize = ws ? (size_t){workspace} : 0;
         cublasLtMatmulPreference_t pref = nullptr;
-        cublasLtMatmulPreferenceCreate(&pref);
-        cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsize, sizeof(wsize));
-        cublasLtMatmulHeuristicResult_t cand[{_CANDIDATES}];
-        int found = 0;
-        cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
-                                       {_CANDIDATES}, cand, &found);
-        cudaEvent_t beg, end;
-        cudaEventCreate(&beg); cudaEventCreate(&end);
-        float best = 1e30f;
-        for (int c = 0; c < found; c++) {{
-            auto once = [&]() {{
-                // Explicit stream: jittor runs on `cudaStreamPerThread`, which
-                // does not synchronise with the legacy default stream.
-                return cublasLtMatmul(lt, op, &alpha, in1_p, la, in0_p, lb, &beta,
-                                      out0_p, lc, out0_p, lc, &cand[c].algo,
-                                      ws, wsize, cudaStreamPerThread);
-            }};
-            if (once() != CUBLAS_STATUS_SUCCESS) continue;
-            cudaDeviceSynchronize();
-            cudaEventRecord(beg, cudaStreamPerThread);
-            for (int r = 0; r < 3; r++) once();
-            cudaEventRecord(end, cudaStreamPerThread);
-            if (cudaEventSynchronize(end) != cudaSuccess) continue;
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, beg, end);
-            if (ms > 0.0f && ms < best) {{
-                best = ms;
-                choice.algo = cand[c].algo;
-                choice.workspace = cand[c].workspaceSize;
-                choice.usable = true;
-            }}
+        CHECK(cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS);
+        {reduction_policy}
+        std::vector<JtLtCandidate> candidates;
+        auto add_candidates = [&](cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t a_lay,
+                                  cublasLtMatrixLayout_t c, size_t limit,
+                                  bool bias_as_c, bool transpose_w, bool post_act = false) {{
+            if (limit > wsize || cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit))
+                    != CUBLAS_STATUS_SUCCESS)
+                return;
+            cublasLtMatmulHeuristicResult_t results[{shortlist}];
+            int count = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(lt, desc, a_lay, lb, c, lc, pref,
+                                              {shortlist}, results, &count)
+                    != CUBLAS_STATUS_SUCCESS)
+                return;
+            for (int i = 0; i < count; ++i)
+                jt_lt_add_candidate(candidates, results[i], bias_as_c, limit, transpose_w, post_act);
+        }};
+        add_candidates(op, la, lc, wsize, false, false);
+        {workspace_tiers}
+        {nn_candidates}
+        {post_act_candidates}
+        {deep_dot_plans}
+        size_t selected = jt_lt_tune(candidates.size() + ({use_wide}), [&](size_t index) {{
+            {probe_wide}
+            const auto& candidate = candidates[index];
+            const auto& result = candidate.result;
+            size_t trial_ws = candidate.transpose_w ? ({wt_bytes}ULL + result.workspaceSize) : result.workspaceSize;
+            return launch(result.algo, candidate.bias_as_c, candidate.transpose_w,
+                          candidate.post_act, ws, trial_ws);
+        }});
+        if (selected < candidates.size()) {{
+            const auto& winner = candidates[selected];
+            choice.algo = winner.result.algo;
+            choice.workspace = winner.transpose_w ? ({wt_bytes}ULL + winner.result.workspaceSize) : winner.result.workspaceSize;
+            choice.bias_as_c = winner.bias_as_c;
+            choice.transpose_w = winner.transpose_w;
+            choice.post_act = winner.post_act;
+            choice.usable = true;
         }}
-        cudaEventDestroy(beg); cudaEventDestroy(end);
+        choice.ready = true;
         cublasLtMatmulPreferenceDestroy(pref);
     }}
 
+    bool launched = false;
     if (choice.usable) {{
         JtLtWorkspace workspace(choice.workspace);
-        cublasLtMatmul(lt, op, &alpha, in1_p, la, in0_p, lb, &beta,
-                       out0_p, lc, out0_p, lc, &choice.algo,
-                       workspace.ptr, workspace.ptr ? choice.workspace : 0,
-                       cudaStreamPerThread);
-    }} else {{
-        // Nothing cuBLASLt offered was usable. The portable GEMM plus a bias
-        // add is still correct, so do that rather than answer with garbage.
+        launched = launch(choice.algo, choice.bias_as_c, choice.transpose_w, choice.post_act,
+                          workspace.ptr, workspace.ptr ? choice.workspace : 0) == CUBLAS_STATUS_SUCCESS;
+    }}
+    if (!launched) {{
+        // cuBLASLt may have no eligible plan for the operands' alignment.
         // The handle is hoisted: creating and destroying one per call here
         // turned a 17 s decode into a 48 s one, so a route that has fallen
         // back must at least not pay for that on every layer.
-        cublasHandle_t h = jt_blas_handle();
-        cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
-                     in1_p, {ct}, cin, in0_p, {ct}, cin, &beta,
-                     out0_p, {ct}, cout,
-                     compute, CUBLAS_GEMM_DEFAULT);
-        int total = rows * cout;
-        jt_lt_add_bias<{kt}><<<(total + 255) / 256, 256>>>(out0_p, in2_p, total, cout);
+        {fallback}
     }}
     """
 
@@ -520,20 +1404,48 @@ _GEMMS_IO = {
 
 @functools.lru_cache(maxsize=256)
 def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=False,
-                 transposed_weight=False, forward_bias=False):
+                 transposed_weight=False, forward_bias=False, bf16_inference=False,
+                 act=""):
     candidates = 32 if capture_tuning else _CANDIDATES
+    unsplit_candidates = 8 if capture_tuning else 0
+    small_workspace_candidates = 8 if capture_tuning else 0
     workspace = (32 << 20) if capture_tuning else _WORKSPACE
-    passes, repeats = (3, 10) if capture_tuning else (1, 3)
     ct, kt = _LT_TYPES[dtype]
     products = _GEMMS_IO if transposed_weight else _GEMMS
     m, n, k, a, ta, a_rows, a_cols, b, tb, b_rows, b_cols = products[kind]
     lda, ldb, ldc = a_rows, b_rows, m
     fold_bias = fold_bias and kind == "dw"
     forward_bias = forward_bias and kind == "fwd"
+    act = act if (kind == "fwd" and not forward_bias) else ""
+    wt_bytes = ((cin * cout * 4) + 255) & ~255
+    use_broadcast = bool(kind == "fwd" and forward_bias and dtype == "float32" and capture_tuning)
+    fp32_nn = bool(kind in ("fwd", "dx") and not transposed_weight and dtype == "float32"
+                   and capture_tuning and rows >= 512 and min(cin, cout) >= 16
+                   and rows * cin * cout >= (1 << 24) and wt_bytes <= (32 << 20))
+    if fp32_nn:
+        workspace = max(workspace, wt_bytes + (8 << 20))
+    compare_blas = int(capture_tuning and not fold_bias and not forward_bias and not act)
+    half_safe = bool(bf16_inference or dtype in ("bfloat16", "float16"))
+    reduction_policy = """
+        const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                   &reduction, sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
+""" if half_safe else ""
+    deep_dot_plans = """
+        jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, 8);
+""" if bf16_inference and cin >= 2 * max(rows, cout) else ""
+    blas_handle = "jittor::cublas_bind_stream()" if bf16_inference else "jt_blas_handle()"
+    blas_stream = "" if bf16_inference else """
+        CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+"""
     if forward_bias:
         epilogue = "CUBLASLT_EPILOGUE_BIAS"
     elif fold_bias:
         epilogue = "CUBLASLT_EPILOGUE_BGRADA" if transposed_weight else "CUBLASLT_EPILOGUE_BGRADB"
+    elif act == "gelu_tanh":
+        epilogue = "CUBLASLT_EPILOGUE_GELU"
+    elif act == "relu":
+        epilogue = "CUBLASLT_EPILOGUE_RELU"
     else:
         epilogue = "CUBLASLT_EPILOGUE_DEFAULT"
     column_sum = (f"jt_lt_column_sum<{kt}><<<(cout + 255) / 256, 256>>>(\n"
@@ -541,8 +1453,70 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     bias_value = "in2_p" if forward_bias else "out1_p"
     bias_pointer = (f"void* biasp = (void*){bias_value};\n    cublasLtMatmulDescSetAttribute(op, "
                     "CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));") if fold_bias or forward_bias else ""
-    fallback_bias = (f"jt_lt_add_bias<{kt}><<<((rows * cout) + 255) / 256, 256>>>(\n"
-                     f"            out0_p, (const {kt}*)in2_p, rows * cout, cout);") if forward_bias else ""
+    if forward_bias:
+        fallback_bias = (f"jt_lt_add_bias<{kt}><<<std::min<int64_t>(((int64_t)rows * cout + 255) / 256, 65535), 256>>>(\n"
+                         f"            out0_p, (const {kt}*)in2_p, (int64_t)rows * cout, cout);")
+    elif act == "gelu_tanh":
+        fallback_bias = (f"jt_lt_act_gelu<{kt}><<<std::min<int64_t>(((int64_t)rows * cout + 255) / 256, 65535), 256>>>(\n"
+                         f"            out0_p, (int64_t)rows * cout);")
+    elif act == "relu":
+        fallback_bias = (f"jt_lt_act_relu<{kt}><<<std::min<int64_t>(((int64_t)rows * cout + 255) / 256, 65535), 256>>>(\n"
+                         f"            out0_p, (int64_t)rows * cout);")
+    else:
+        fallback_bias = ""
+    nn_bias_ptr = "if (op_nn) cublasLtMatmulDescSetAttribute(op_nn, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));" if (fp32_nn and forward_bias) else ""
+    c_ptr_expr = "bias_as_c ? (const void*)in2_p : (const void*)out0_p" if use_broadcast else "(const void*)out0_p"
+    c_lay_expr = "bias_as_c ? bias_layout : lc" if use_broadcast else "lc"
+    beta_expr = "bias_as_c ? &alpha : &beta" if use_broadcast else "&beta"
+    tn_desc_expr = "bias_as_c ? broadcast_op : op" if use_broadcast else "op"
+    nn_desc_expr = "bias_as_c ? broadcast_op_nn : op_nn" if use_broadcast else "op_nn"
+    gemm_nn_launch = f"""if (transpose_w) {{
+            if (!ws || size < {wt_bytes}ULL) return CUBLAS_STATUS_ALLOC_FAILED;
+            dim3 grid((cin + 31) / 32, (cout + 31) / 32);
+            dim3 block(32, 8);
+            jt_lt_transpose_f32<<<grid, block, 0, cudaStreamPerThread>>>(
+                reinterpret_cast<const float*>(in1_p), reinterpret_cast<float*>(ws), cout, cin);
+            void* gemm_ws = reinterpret_cast<char*>(ws) + {wt_bytes}ULL;
+            size_t gemm_sz = size - {wt_bytes}ULL;
+            return cublasLtMatmul(lt, {nn_desc_expr}, &alpha, ws, la_nn, {b}, lb,
+                                  {beta_expr}, {c_ptr_expr}, {c_lay_expr},
+                                  out0_p, lc, &algo, gemm_ws, gemm_sz, cudaStreamPerThread);
+        }}""" if fp32_nn else "(void)transpose_w;"
+    gemm_nn_candidates = f"""if (tier == jittor::F32_HIGHEST && la_nn && wsize > {wt_bytes}ULL) {{
+            size_t nn_ws = wsize - {wt_bytes}ULL;
+            add_group(op_nn, la_nn, lc, nn_ws, false, true);
+            if ({int(use_broadcast)} && broadcast_op_nn && bias_layout)
+                add_group(broadcast_op_nn, la_nn, bias_layout, nn_ws, true, true);
+        }}""" if fp32_nn else ""
+    gemm_post_act_kernel = {
+        "gelu_tanh": "jt_lt_act_gelu",
+        "relu": "jt_lt_act_relu",
+    }.get(act)
+    gemm_has_post_act = bool(gemm_post_act_kernel)
+    gemm_post_act_init = f"""
+    static cublasLtMatmulDesc_t plain_ops[3] = {{}};
+    if (!plain_ops[slot]) {{
+        cublasLtMatmulDescCreate(&plain_ops[slot], compute, CUDA_R_32F);
+        cublasOperation_t ta = {ta}, tb = {tb};
+        cublasLtMatmulDescSetAttribute(plain_ops[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(plain_ops[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+    }}
+    cublasLtMatmulDesc_t plain_op = plain_ops[slot];
+""" if gemm_has_post_act else ""
+    gemm_tn_desc = f"(post_act ? plain_op : ({tn_desc_expr}))" if gemm_has_post_act else tn_desc_expr
+    gemm_post_act_run = f"""
+        if (status == CUBLAS_STATUS_SUCCESS && post_act) {{
+            const int64_t act_total = (int64_t)rows * cout;
+            constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
+            int act_blocks = (int)std::min<int64_t>(
+                std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
+            {gemm_post_act_kernel}<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
+        }}""" if gemm_has_post_act else "(void)post_act;"
+    gemm_post_act_candidates = """
+        add_group(plain_op, la, lc, wsize, false, false, true);
+        if (small_workspace < wsize) add_group(plain_op, la, lc, small_workspace, false, false, true);
+""" if gemm_has_post_act else ""
+    restore_scheme = "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE" if half_safe else "CUBLASLT_REDUCTION_SCHEME_MASK"
 
     return f"""
     const int rows = {rows}, cin = {cin}, cout = {cout};
@@ -553,6 +1527,9 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         : tier == jittor::F32_MEDIUM ? CUBLAS_COMPUTE_32F_FAST_16BF : CUBLAS_COMPUTE_32F;
     int slot = tier < 0 || tier > 2 ? 0 : tier;
     static cublasLtMatmulDesc_t ops[3] = {{}};
+    static cublasLtMatmulDesc_t broadcast_ops[3] = {{}};
+    static cublasLtMatmulDesc_t ops_nn[3] = {{}};
+    static cublasLtMatmulDesc_t broadcast_ops_nn[3] = {{}};
     if (!ops[slot]) {{
         cublasLtMatmulDescCreate(&ops[slot], compute, CUDA_R_32F);
         cublasOperation_t ta = {ta}, tb = {tb};
@@ -564,70 +1541,138 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     cublasLtMatmulDesc_t op = ops[slot];
     {bias_pointer}
     static cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    static cublasLtMatrixLayout_t la_nn = nullptr, bias_layout = nullptr;
     if (!la) {{
         cublasLtMatrixLayoutCreate(&la, {ct}, {a_rows}, {a_cols}, {lda});
         cublasLtMatrixLayoutCreate(&lb, {ct}, {b_rows}, {b_cols}, {ldb});
         cublasLtMatrixLayoutCreate(&lc, {ct}, {m}, {n}, {ldc});
+        if ({int(use_broadcast)})
+            cublasLtMatrixLayoutCreate(&bias_layout, {ct}, {m}, {n}, 0);
+        if ({int(fp32_nn)})
+            cublasLtMatrixLayoutCreate(&la_nn, {ct}, cout, cin, cout);
     }}
+    if ({int(use_broadcast)} && bias_layout && !broadcast_ops[slot]) {{
+        cublasLtMatmulDescCreate(&broadcast_ops[slot], compute, CUDA_R_32F);
+        cublasOperation_t ta = {ta}, tb = {tb};
+        cublasLtMatmulDescSetAttribute(broadcast_ops[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+        cublasLtMatmulDescSetAttribute(broadcast_ops[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+    }}
+    cublasLtMatmulDesc_t broadcast_op = broadcast_ops[slot];
+    if ({int(fp32_nn)} && la_nn && !ops_nn[slot]) {{
+        cublasLtMatmulDescCreate(&ops_nn[slot], compute, CUDA_R_32F);
+        cublasOperation_t ta_n = {"CUBLAS_OP_T" if kind == "dx" else "CUBLAS_OP_N"}, tb_n = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_n, sizeof(ta_n));
+        cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));
+        cublasLtEpilogue_t ep = {epilogue};
+        cublasLtMatmulDescSetAttribute(ops_nn[slot], CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep));
+        if ({int(use_broadcast)} && bias_layout) {{
+            cublasLtMatmulDescCreate(&broadcast_ops_nn[slot], compute, CUDA_R_32F);
+            cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_n, sizeof(ta_n));
+            cublasLtMatmulDescSetAttribute(broadcast_ops_nn[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_n, sizeof(tb_n));
+        }}
+    }}
+    cublasLtMatmulDesc_t op_nn = ops_nn[slot];
+    cublasLtMatmulDesc_t broadcast_op_nn = broadcast_ops_nn[slot];
+    {nn_bias_ptr}
+    {gemm_post_act_init}
+
+    auto launch = [&](const cublasLtMatmulAlgo_t& algo, bool bias_as_c, bool transpose_w,
+                      bool post_act, void* ws, size_t size) {{
+        {gemm_nn_launch}
+        (void)bias_as_c;
+        auto status = cublasLtMatmul(lt, {gemm_tn_desc}, &alpha, {a}, la, {b}, lb,
+                                     {beta_expr}, {c_ptr_expr}, {c_lay_expr},
+                                     out0_p, lc, &algo, ws, size, cudaStreamPerThread);
+        {gemm_post_act_run}
+        return status;
+    }};
 
     static JtLtChoice choices[3];
     JtLtChoice& choice = choices[slot];
-    if (!choice.ready) {{
-        choice.ready = true;
+    if (!choice.ready && jt_lt_can_tune()) {{
         JtLtWorkspace probe({workspace});
         void* ws = probe.ptr;
         size_t wsize = ws ? (size_t){workspace} : 0;
-        auto probe_once = [&](const cublasLtMatmulAlgo_t* algo) {{
-            return cublasLtMatmul(lt, op, &alpha, {a}, la, {b}, lb, &beta,
-                                  out0_p, lc, out0_p, lc, algo, ws, wsize, cudaStreamPerThread);
-        }};
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsize, sizeof(wsize));
-        cublasLtMatmulHeuristicResult_t cand[{candidates}];
-        int found = 0;
-        cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
-                                       {candidates}, cand, &found);
-        cudaEvent_t beg, end;
-        cudaEventCreate(&beg); cudaEventCreate(&end);
-        // Repeat the candidate sweep after the device and libraries warm up.
-        // Keep the final sweep: cold clocks can otherwise pick a slower GEMM
-        // for every subsequent replay of a long training run.
-        for (int pass = 0; pass < {passes}; pass++) {{
-        float best = 1e30f;
-        for (int c = 0; c < found; c++) {{
-            if (probe_once(&cand[c].algo) != CUBLAS_STATUS_SUCCESS) continue;
-            cudaDeviceSynchronize();
-            cudaEventRecord(beg, cudaStreamPerThread);
-            for (int r = 0; r < {repeats}; r++) probe_once(&cand[c].algo);
-            cudaEventRecord(end, cudaStreamPerThread);
-            if (cudaEventSynchronize(end) != cudaSuccess) continue;
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, beg, end);
-            if (ms > 0.0f && ms < best) {{
-                best = ms;
-                choice.algo = cand[c].algo;
-                choice.workspace = cand[c].workspaceSize;
-                choice.usable = true;
+        {reduction_policy}
+        std::vector<JtLtCandidate> candidates;
+        auto add_group = [&](cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t a_lay,
+                             cublasLtMatrixLayout_t c_lay, size_t limit,
+                             bool bias_as_c, bool transpose_w, bool post_act = false) {{
+            if (!desc || !a_lay || !c_lay || limit > wsize) return;
+            cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit));
+            cublasLtMatmulHeuristicResult_t tmp[{candidates}];
+            int nfound = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(lt, desc, a_lay, lb, c_lay, lc, pref,
+                                               {candidates}, tmp, &nfound) == CUBLAS_STATUS_SUCCESS) {{
+                for (int i = 0; i < nfound; ++i)
+                    jt_lt_add_candidate(candidates, tmp[i], bias_as_c, limit, transpose_w, post_act);
             }}
+        }};
+        add_group(op, la, lc, wsize, false, false);
+        const size_t small_workspace = 1 << 20;
+        if ({small_workspace_candidates} && small_workspace < wsize) {{
+            add_group(op, la, lc, small_workspace, false, false);
         }}
+        if ({unsplit_candidates}) {{
+            const uint32_t scheme = CUBLASLT_REDUCTION_SCHEME_NONE;
+            if (cublasLtMatmulPreferenceSetAttribute(pref,
+                    CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &scheme, sizeof(scheme))
+                    == CUBLAS_STATUS_SUCCESS) {{
+                add_group(op, la, lc, wsize, false, false);
+            }}
+            const uint32_t all_schemes = {restore_scheme};
+            cublasLtMatmulPreferenceSetAttribute(pref,
+                CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &all_schemes, sizeof(all_schemes));
         }}
-        cudaEventDestroy(beg); cudaEventDestroy(end);
+        if ({int(use_broadcast)} && broadcast_op && bias_layout) {{
+            add_group(broadcast_op, la, bias_layout, wsize, true, false);
+        }}
+        {gemm_nn_candidates}
+        {gemm_post_act_candidates}
+        {deep_dot_plans}
+        cublasHandle_t h = nullptr;
+        if ({compare_blas}) {{
+            h = {blas_handle};
+            {blas_stream}
+        }}
+        size_t selected = jt_lt_tune(candidates.size() + {compare_blas}, [&](size_t index) {{
+            if ({compare_blas} && index == candidates.size())
+                return cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
+                    {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
+                    compute, CUBLAS_GEMM_DEFAULT);
+            const auto& cand = candidates[index];
+            size_t trial_ws = cand.transpose_w ? ({wt_bytes}ULL + cand.result.workspaceSize) : cand.result.workspaceSize;
+            return launch(cand.result.algo, cand.bias_as_c, cand.transpose_w,
+                          cand.post_act, ws, trial_ws);
+        }});
+        if (selected < candidates.size()) {{
+            const auto& winner = candidates[selected];
+            choice.algo = winner.result.algo;
+            choice.workspace = winner.transpose_w ? ({wt_bytes}ULL + winner.result.workspaceSize) : winner.result.workspaceSize;
+            choice.bias_as_c = winner.bias_as_c;
+            choice.transpose_w = winner.transpose_w;
+            choice.post_act = winner.post_act;
+            choice.usable = true;
+        }}
+        choice.ready = true;
         cublasLtMatmulPreferenceDestroy(pref);
     }}
 
     if (choice.usable) {{
         JtLtWorkspace workspace(choice.workspace);
-        cublasLtMatmul(lt, op, &alpha, {a}, la, {b}, lb, &beta,
-                       out0_p, lc, out0_p, lc, &choice.algo,
-                       workspace.ptr, workspace.ptr ? choice.workspace : 0,
-                       cudaStreamPerThread);
+        CHECK(launch(choice.algo, choice.bias_as_c, choice.transpose_w, choice.post_act,
+                     workspace.ptr, workspace.ptr ? choice.workspace : 0) == CUBLAS_STATUS_SUCCESS);
     }} else {{
-        cublasHandle_t h = jt_blas_handle();
-        cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
-                     {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
-                     compute, CUBLAS_GEMM_DEFAULT);
+        cublasHandle_t h = {blas_handle};
+        {blas_stream}
+        CHECK(cublasGemmEx(h, {ta}, {tb}, {m}, {n}, {k}, &alpha,
+                          {a}, {ct}, {lda}, {b}, {ct}, {ldb}, &beta, out0_p, {ct}, {ldc},
+                          compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
         {column_sum}
         {fallback_bias}
     }}
@@ -642,7 +1687,7 @@ def _rows_of(t):
 
 
 def _capture_tuning(dtype):
-    if dtype != "float32":
+    if dtype not in ("float32", "bfloat16", "float16"):
         return False
     from jittor._runtime import step_capture
     return step_capture.active()
@@ -730,12 +1775,16 @@ class _LtLinearProduct(jt.Function):
             if self.has_bias and grad.nbytes <= _l2_bytes() * _FOLD_L2_FRACTION:
                 dw, db = lt_linear_wgrad_cuda(x, grad, transposed_weight=self.transposed_weight)
             else:
+                if self.has_bias:
+                    from jittor.backends.cuda.kernels.nn.gelu_training_cuda import _gelu_backward_bias_cuda
+
+                    folded = _gelu_backward_bias_cuda(grad)
+                    if folded is not None:
+                        grad, db = folded
+                    else:
+                        db = grad.sum(tuple(range(grad.ndim - 1)))
                 dw = lt_linear_gemm_cuda("dw", x, grad, rows, cin, cout,
                                          transposed_weight=self.transposed_weight)
-                if self.has_bias:
-                    # Over the leading dimensions as they are: a reshape in
-                    # between keeps the sum out of the kernel producing `grad`.
-                    db = grad.sum(tuple(range(grad.ndim - 1)))
             dx = lt_linear_gemm_cuda("dx", grad, self.weight, rows, cin, cout,
                                      transposed_weight=self.transposed_weight) \
                 if self.wants_dx else None
@@ -792,12 +1841,11 @@ def _supports_training(x, weight, bias, *, transposed_weight=False):
     minimum_product = max(_MIN_PRODUCT, _MIN_PRODUCT_FP32) if dtype == "float32" else _MIN_PRODUCT
     if rows >= _MIN_ROWS and product >= minimum_product:
         return True
-    if dtype == "float32" and rows >= 64 and product >= (1 << 26):
+    if dtype in ("float32", "bfloat16", "float16") and rows >= 64 and product >= (1 << 26):
         # A whole-step capture pays Function/tape construction only once.
         # Short sequence batches still have substantial GEMMs: 180 rows by
         # 1024 by 4096, for example. A 512-row floor left those on the
         # heuristic-only path even though replays amortize the host cost.
-        # Keep the eager and low-precision floors above independent.
         from jittor._runtime import step_capture
         return step_capture.active()
     return False
@@ -827,7 +1875,8 @@ def lt_linear_train_cuda(x, weight, bias=None):
         return None
     if bias is None:
         return _LtLinearProduct.apply(x, weight)
-    if compute_dtype_name(x, weight) == "float32" and _capture_tuning("float32"):
+    cdtype = compute_dtype_name(x, weight)
+    if cdtype in ("float32", "bfloat16", "float16") and _capture_tuning(cdtype):
         return _LtLinearProduct(fuse_bias=True)(x, weight, bias)
     return _LtLinearProduct.apply(x, weight, bias) + bias.detach()
 
@@ -836,17 +1885,18 @@ def _supports_addmm_training(x, weight, bias):
     from jittor._runtime import step_capture
     return (step_capture.active() and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
             and isinstance(bias, jt.Var)
-            and len(x.shape) == 2 and compute_dtype_name(x, weight) == "float32"
+            and len(x.shape) == 2
+            and compute_dtype_name(x, weight) in ("float32", "bfloat16", "float16")
             and _supports_training(x, weight, bias, transposed_weight=True))
 
 
 def lt_addmm_train_cuda(x, weight, bias):
-    """FP32 captured addmm with dense [cin, cout] weights and a vector bias."""
+    """Captured addmm with dense [cin, cout] weights and a vector bias."""
     return _LtLinearProduct(transposed_weight=True, fuse_bias=True)(x, weight, bias)
 
 
 register_kernel("addmm_training", "cuda", lt_addmm_train_cuda,
-                dtypes={"float32"}, supports=_supports_addmm_training)
+                dtypes={"float32", "bfloat16", "float16"}, supports=_supports_addmm_training)
 
 
 def lt_linear_cuda(x, weight, bias):
@@ -877,8 +1927,72 @@ def lt_linear_cuda(x, weight, bias):
         weight = weight.cast(dtype)
     if _jittor_dtype_name(bias.dtype) != dtype:
         bias = bias.cast(dtype)
-    return jt.code(shape[:-1] + [cout], dtype, [x, weight, bias],
-                   cuda_header=_HEADER, cuda_src=_source(rows, cin, cout, dtype))
+    capture = dtype == "float16" and jt.flags.keep_graph == 2
+    result = jt.code(shape[:-1] + [cout], dtype, [x, weight, bias],
+                     cuda_header=_HEADER, cuda_src=_source(rows, cin, cout, dtype, capture))
+    if jt.flags.keep_graph == 2:
+        from jittor._runtime.step_capture import _remember_pure_code
+        result = _remember_pure_code(result)
+    if jt.flags.no_grad and not jt.flags.amp_reg and rows >= 16:
+        from jittor.nn.functional.activation import offer_activation
+        def _build_act(act, _x=x, _w=weight, _b=bias, _shape=shape, _rows=rows,
+                       _cin=cin, _cout=cout, _dtype=dtype, _cap=capture):
+            if act not in ("gelu_tanh", "relu"):
+                return None
+            out = jt.code(_shape[:-1] + [_cout], _dtype, [_x, _w, _b],
+                          cuda_header=_HEADER,
+                          cuda_src=_source(_rows, _cin, _cout, _dtype, _cap, act))
+            if jt.flags.keep_graph == 2:
+                from jittor._runtime.step_capture import _remember_pure_code
+                return _remember_pure_code(out)
+            return out
+        offer_activation(result, _build_act)
+    return result
+
+
+def lt_linear_capture_cuda(x, weight):
+    """Tune bias-free BF16/FP16 projections during CUDA graph capture and offer fused act."""
+    if (jt.flags.keep_graph != 2 or not jt.flags.no_grad or jt.flags.amp_reg
+            or not jt.flags.use_cuda or not _CUDA_BUILD
+            or not isinstance(x, jt.Var) or not isinstance(weight, jt.Var)):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("bfloat16", "float16") or weight.dtype != x.dtype:
+        return None
+    if x.ndim < 2 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
+        return None
+    rows = _rows_of(x)
+    cout, cin = map(int, weight.shape)
+    product = rows * cin * cout
+    if rows < 16 or min(cin, cout) < 128 or product < (1 << 27):
+        return None
+    if not _on_the_device(x, weight) or any(
+            not value._storage_is_contiguous() or value._storage_offset() % 8
+            for value in (x, weight)):
+        return None
+    if get_library_ops("cublas") is None:
+        return None
+
+    from jittor._runtime.step_capture import _remember_pure_code
+    from jittor.nn.functional.activation import offer_activation
+
+    shape = list(x.shape[:-1]) + [cout]
+    source = _gemm_source("fwd", rows, cin, cout, dtype, capture_tuning=True,
+                          bf16_inference=True)
+    result = _remember_pure_code(
+        jt.code(shape, x.dtype, [x, weight], cuda_header=_BIASLESS_HEADER, cuda_src=source))
+
+    def _build_act(act, _x=x, _w=weight, _shape=shape, _rows=rows,
+                   _cin=cin, _cout=cout, _dtype=dtype):
+        if act not in ("gelu_tanh", "relu"):
+            return None
+        act_src = _gemm_source("fwd", _rows, _cin, _cout, _dtype, capture_tuning=True,
+                               bf16_inference=True, act=act)
+        return _remember_pure_code(
+            jt.code(_shape, _x.dtype, [_x, _w], cuda_header=_BIASLESS_HEADER, cuda_src=act_src))
+
+    offer_activation(result, _build_act)
+    return result
 
 
 __all__ = ["lt_linear_cuda", "lt_linear_train_cuda", "lt_linear_wgrad_cuda", "lt_addmm_train_cuda",

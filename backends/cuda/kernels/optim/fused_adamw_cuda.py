@@ -12,7 +12,10 @@ whose CUDA kernel updates every tensor of a launch from one argument table.
 The arithmetic is the one ``optimizer_api._adam_step`` uses per parameter.
 """
 
+from contextlib import nullcontext
+
 import jittor as jt
+from jittor._runtime.backend_libraries import get_library
 from jittor._runtime.dispatch import register_kernel
 
 _DTYPES = frozenset(("float32", "float16", "bfloat16"))
@@ -53,7 +56,7 @@ def _supports(entries, *args, **kwargs):
         if (not parameter._storage_is_contiguous()
                 or get_dtype(moment) != dtype or not moment._storage_is_contiguous()
                 or get_dtype(variance) != dtype or not variance._storage_is_contiguous()
-                or get_dtype(gradient) != dtype or not gradient._storage_is_contiguous()):
+                or get_dtype(gradient) != dtype):
             return False
     return True
 
@@ -65,7 +68,7 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
     this is the update for step ``steps + 1``, as the per-parameter path
     computes it. Entries are grouped by step and dtype, one operator each.
 
-    ``lr`` may instead be a two-element float32 Var ``[step, lr]``, which the
+    ``lr`` may instead be a two-element Var ``[step, lr]``, which the
     kernel reads on the device and which then stands for every entry's step:
     what a captured step passes, so that a replay advances the count and
     follows the learning rate without the optimizer running.
@@ -89,25 +92,59 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
             groups[key] = [index]
         else:
             bucket.append(index)
+    order = ()
+    if hyper is None and len(entries) > _MAX_FUSED_ENTRIES:
+        ready_order = getattr(get_library("nccl"), "nccl_gradient_ready_order", None)
+        if ready_order is not None:
+            order = ready_order([entry[3] for entry in entries],
+                                [value for entry in entries for value in entry[:3]])
+
+    bytes_after = {}
+    if order:
+        sizes = [entry[3].nbytes for entry in entries]
+        bucket_bytes = {}
+        for ready, size in zip(order, sizes):
+            bucket_bytes[ready] = bucket_bytes.get(ready, 0) + size
+        remaining = 0
+        for ready in sorted(bucket_bytes, reverse=True):
+            bytes_after[ready] = remaining
+            remaining += bucket_bytes[ready]
+
     for (steps, _), indices in groups.items():
-        if hyper is not None:
-            step, lr = hyper, 0.0
-        else:
-            step = jt.array(float(steps + 1), dtype="float32").stop_grad()
-        for start in range(0, len(indices), _MAX_FUSED_ENTRIES):
-            batch = indices[start:start + _MAX_FUSED_ENTRIES]
-            count = len(batch)
-            out = jt.fused_adamw(
-                [entries[i][0] for i in batch], [entries[i][1] for i in batch],
-                [entries[i][2] for i in batch], [entries[i][3] for i in batch],
-                step, float(lr), float(beta1), float(beta2), float(weight_decay), float(eps))
-            for position, index in enumerate(batch):
-                results[index] = (out[position], out[count + position], out[2 * count + position])
+        if order:
+            indices.sort(key=order.__getitem__)
+        # Launch a ready update before the executor queues a wait for a later
+        # gradient bucket. Graph edges still order every read and write.
+        with jt.flag_scope(node_order=1) if order else nullcontext():
+            if hyper is not None:
+                step, lr = hyper, 0.0
+            else:
+                step = jt.array(float(steps + 1), dtype="float64").stop_grad()
+            if order:
+                overlap_step = jt.array(float(steps + 1), dtype="float64").stop_grad()
+                overlap_step.compile_options = {"adamw_collective_overlap": 1}
+            for start in range(0, len(indices), _MAX_FUSED_ENTRIES):
+                batch = indices[start:start + _MAX_FUSED_ENTRIES]
+                count = len(batch)
+                batch_step = step
+                # Leave full bandwidth for updates with little communication
+                # left, including the optimizer work after the final bucket.
+                if order and bytes_after[order[batch[-1]]] >= sum(sizes[i] for i in batch):
+                    batch_step = overlap_step
+                out = jt.fused_adamw(
+                    [entries[i][0] for i in batch], [entries[i][1] for i in batch],
+                    [entries[i][2] for i in batch],
+                    [entries[i][3] if entries[i][3]._storage_is_contiguous() else entries[i][3].contiguous()
+                     for i in batch],
+                    batch_step, float(lr), float(beta1), float(beta2), float(weight_decay), float(eps))
+                for position, index in enumerate(batch):
+                    results[index] = (out[position], out[count + position], out[2 * count + position])
     return results
 
 
 #: Takes ``[step, lr]`` as a device Var in place of the learning rate.
 _cuda_fused_adamw_updates.accepts_live_step = True
 _cuda_fused_adamw_updates.accepts_live_hyperparameters = True
+_cuda_fused_adamw_updates.live_hyperparameter_dtype = "float64"
 
 register_kernel("optim.adamw_fused", "cuda", _cuda_fused_adamw_updates, supports=_supports)

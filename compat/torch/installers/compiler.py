@@ -88,7 +88,7 @@ def compile(model=None, *args, **kwargs):
         release_auto_replay(owner)
     # A function -- typically a whole training step, forward, backward and
     # optimizer update -- is captured and replayed as one graph.
-    return StepCapture(model, _guard_external_backward=True)
+    return StepCapture(model, _guard_external_backward=True, _module_regions=True)
 
 
 def script(obj=None, **kwargs):
@@ -165,16 +165,22 @@ class OptimizedModule(jt.nn.Module):
             if self._orig_mod.training:
                 return self.__dict__["_training_replay"](*args, **kwargs)
             replay = self.__dict__["_replay"]
-            out = replay(*args, **kwargs)
-            if (replay.refused is not None
-                    and "in-place storage update" in replay.refused
-                    and not self.__dict__.get("_promoted_eval_step")):
-                from jittor._runtime.step_capture import StepCapture
-                self.__dict__["_promoted_eval_step"] = True
-                self.__dict__["_replay"] = StepCapture(
-                    self._orig_mod, exact_random=True,
-                    _guard_external_backward=True)
-            return out
+            result = replay(*args, **kwargs)
+            refused = getattr(replay, "refused", None)
+            if refused and not self.__dict__.get("_promoted_eval_step"):
+                inplace_refused = "in-place storage update" in refused
+                if (inplace_refused
+                        or "requires step capture" in refused
+                        or "read a value back to the host" in refused):
+                    from jittor._runtime.graph_replay import GraphReplay
+                    if isinstance(replay, GraphReplay):
+                        from jittor._runtime.step_capture import StepCapture
+                        replay.invalidate()
+                        self.__dict__["_promoted_eval_step"] = True
+                        self.__dict__["_replay"] = StepCapture(
+                            self._orig_mod, exact_random=inplace_refused,
+                            _guard_external_backward=True, _module_regions=True)
+            return result
         return self._orig_mod(*args, **kwargs)
 
     def forward(self, *args, **kwargs):
@@ -958,6 +964,12 @@ def install(ctx):
     except ImportError:  # Python 3.7
         from typing_extensions import Final as _Final
     _jit.Final = _Final
+    class TracerWarning(UserWarning):
+        pass
+    class TracingCheckError(Exception):
+        pass
+    _jit.TracerWarning = TracerWarning
+    _jit.TracingCheckError = TracingCheckError
     _bind_missing(g, "jit", _jit)
     _bind_missing(g, "ScriptModule", _jit.ScriptModule)
     _modules.setdefault("torch.jit", _jit)

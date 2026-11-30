@@ -23,6 +23,7 @@
 #include "core/graph.h"
 #include "core/grad.h"
 #include "mem/allocator/cuda_dual_allocator.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "ops/op_register.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/fuse_transpose_op.h"
@@ -32,6 +33,7 @@
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
 #include "runtime/holder_state.h"
+#include "runtime/jit_policy.h"
 #include "runtime/submission_pipeline.h"
 #include "bindings/pyjt/py_converter.h"
 
@@ -80,6 +82,7 @@ PyObject* new_var_data_owner(VarHolder* vh) {
         Py_DECREF(owner->holder);
         return nullptr;
     }
+    var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
     owner.release();
     return capsule;
 }
@@ -272,6 +275,7 @@ VarHolder* VarHolder::migrate_to_cpu_() {
 // first time.
 static int64 host_readbacks = 0;
 int64 host_readback_count() { return host_readbacks; }
+int64 step_scalar_epoch() { return total_node.load(std::memory_order_relaxed); }
 
 int first_finished(const vector<VarHolder*>& vars) {
     for (int i = 0; i < (int)vars.size(); i++)
@@ -528,7 +532,7 @@ static void validate_logical_copy_alias(VarHolder* target, VarHolder* source) {
         << "_copy_into source and destination have overlapping logical view storage";
 }
 
-static void materialize_step_values(const vector<Var*>& roots, bool device_sync);
+void materialize_step_values(const vector<Var*>& roots, bool device_sync);
 
 int preserve_step_readers(const vector<VarHolder*>& storages) {
     vector<Var*> written;
@@ -556,7 +560,7 @@ void VarHolder::validate_copy_from(VarHolder* src) {
     (void)validate_storage_copy(var, src->var);
 }
 
-static void materialize_step_values(const vector<Var*>& roots, bool device_sync) {
+void materialize_step_values(const vector<Var*>& roots, bool device_sync) {
     ExecutorEntryScope entry;
     auto& pipeline = runtime_submission_pipeline();
     struct ReadoutScope {
@@ -1884,7 +1888,9 @@ VarHolder* VarHolder::start_grad() {
     auto alias_state = var->autograd_alias;
     auto dvar = jittor::detach(var);
     dvar->grad_hook = var->grad_hook;
+    release_holder();
     std::swap(dvar.ptr, var);
+    own_holder();
     track_pending();
     var->autograd_alias = move(alias_state);
     if (var->autograd_alias) {
@@ -2376,6 +2382,11 @@ static bool host_copy_without_migration(Var* var, ArrayArgs& result) {
 ArrayArgs VarHolder::fetch_sync() {
     check_backward_storage_read(var);
     note_readback();
+    // Ordinary host reads also flush the pending backlog.
+    return read_array(true);
+}
+
+ArrayArgs VarHolder::read_array(bool weak_sync) {
     ArrayArgs result;
     // A host-resident value is read in place: no sync, no GIL release, so the
     // holder cannot change before the bytes are copied.
@@ -2394,9 +2405,6 @@ ArrayArgs VarHolder::fetch_sync() {
     {
         ReadSnapshot snapshot(var);
         Var* target = snapshot.var;
-        // Same batch policy `VarHolder::sync()` defaults to: a read may also
-        // flush the pending backlog it did not ask for.
-        const bool weak_sync = true;
         result.shape = target->shape;
         result.dtype = target->dtype();
         result.storage_strides = target->storage_strides;
@@ -2446,6 +2454,245 @@ inline static void cast_item_data(ItemData& data) {
 
 ItemData VarHolder::item() {
     note_readback();
+    return read_item(true);
+}
+
+ItemData VarHolder::item_without_migration() {
+    note_readback();
+    return read_item(false);
+}
+
+vector<uint64> VarHolder::step_guarded_storage_version() {
+    if (!var->is_finished() || !var->mem_ptr || !var->allocator
+            || dynamic_cast<ForeignAllocator*>(var->allocator)) return {};
+    auto token = var->storage_version_token();
+    if (token->externally_visible.load(std::memory_order_relaxed)) return {};
+    return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+}
+
+// Keep the executor entry lock held across validation and the read.
+static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
+                                             size_t max_nodes, int64 max_elements,
+                                             int64 exposed_bytes = 0) {
+    std::unordered_set<Var*> seen;
+    vector<Var*> stack{var};
+    PyObjHolder guards(PyList_New(0));
+    if (!guards.obj) return nullptr;
+    static const std::unordered_set<string> pure_ops{
+        "array", "unary", "binary", "ternary", "broadcast_to", "reduce",
+        "reindex", "reshape", "transpose", "getitem", "index", "clone",
+        "copy", "where", "contiguous", "cub_cumsum", "cub_where",
+    };
+    while (!stack.empty()) {
+        auto* value = stack.back();
+        stack.pop_back();
+        if (!seen.insert(value).second) continue;
+        if (seen.size() > max_nodes || value->num < 0 || value->num > max_elements)
+            Py_RETURN_NONE;
+        if (value->id <= epoch) {
+            if (!value->is_finished() || !value->mem_ptr) Py_RETURN_NONE;
+            auto* owner = value->holder;
+            if (!owner || owner->var != value || !owner->python_owner) {
+                owner = nullptr;
+                for (auto* candidate : runtime_holder_state().holders())
+                    if (candidate->var == value && candidate->python_owner) {
+                        owner = candidate;
+                        break;
+                    }
+                if (!owner) Py_RETURN_NONE;
+            }
+            auto version = owner->step_guarded_storage_version();
+            Py_INCREF(owner->python_owner);
+            PyObjHolder source(owner->python_owner);
+            PyObjHolder snapshot;
+            if (version.empty()) {
+                // An exported device pointer can change bytes without bumping
+                // the version. Small integral metadata leaves can instead be
+                // checked by value before every replay.
+                if (exposed_bytes <= 0 || value->size > exposed_bytes || !value->is_contiguous()
+                        || !(value->dtype().is_int() || value->dtype().is_bool())
+                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator)
+                        || allocation_device(value->allocator).backend != BackendId::Cuda)
+                    Py_RETURN_NONE;
+                version = owner->saved_storage_version();
+                const int64 size = value->size;
+                auto array = owner->read_array(false);
+                PyObject* bytes = PyBytes_FromStringAndSize(static_cast<const char*>(array.ptr), size);
+                if (!bytes) return nullptr;
+                snapshot.assign(bytes);
+                exposed_bytes -= size;
+            }
+            PyObjHolder version_obj(to_py_object(std::move(version)));
+            if (!version_obj.obj) return nullptr;
+            PyObjHolder guard(PyTuple_Pack(3, source.obj, version_obj.obj,
+                                         snapshot.obj ? snapshot.obj : Py_None));
+            if (!guard.obj || PyList_Append(guards.obj, guard.obj) < 0) return nullptr;
+            continue;
+        }
+        auto* op = value->input();
+        if (!op || op->flag(OpFlags::_manual_device)) Py_RETURN_NONE;
+        // A lazy in-place spelling can rebind an unallocated temporary to a
+        // fresh producer and advance the version before it has any storage.
+        // Once allocated, retain the version check because a write can
+        // change the bytes without changing the producer.
+        auto version = value->peek_storage_version();
+        if (version && (version->externally_visible.load(std::memory_order_relaxed)
+                        || ((value->is_finished() || value->mem_ptr)
+                            && version->value.load(std::memory_order_relaxed)))) Py_RETURN_NONE;
+        if (!op->is_storage_view() && !pure_ops.count(op->name()))
+            Py_RETURN_NONE;
+        for (auto* input : op->inputs()) stack.push_back(input);
+    }
+    return guards.release();
+}
+
+static bool can_guard_step_readback() {
+    return no_grad && state_capture && !capture_saw_readback && keep_graph == 2;
+}
+
+PyObject* VarHolder::step_guarded_scalar(int64 epoch) {
+    const auto dtype = var->dtype();
+    if (!can_guard_step_readback() || var->num != 1
+            || !(dtype.is_int() || dtype.is_bool() || dtype.is_float())) Py_RETURN_NONE;
+    ExecutorEntryScope entry;
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 64, 4096));
+    if (!guards.obj) return nullptr;
+    if (guards.obj == Py_None) Py_RETURN_NONE;
+    PyObjHolder scalar(to_py_object(read_item(false)));
+    if (!scalar.obj) return nullptr;
+    return PyTuple_Pack(2, scalar.obj, guards.obj);
+}
+
+PyObject* VarHolder::step_guarded_array(int64 epoch) {
+    if (!can_guard_step_readback() || save_mem) Py_RETURN_NONE;
+    ExecutorEntryScope entry;
+    const int64 exposed_bytes = var->dtype().is_bool() ? 4096 : 0;
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 64, 4096, exposed_bytes));
+    if (!guards.obj) return nullptr;
+    if (guards.obj == Py_None) Py_RETURN_NONE;
+    check_backward_storage_read(var);
+    PyObjHolder array(to_py_object(read_array(false)));
+    if (!array.obj) return nullptr;
+    return PyTuple_Pack(2, array.obj, guards.obj);
+}
+
+PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
+    if (!can_guard_step_readback() || var->num != 1 || !var->dtype().is_bool())
+        Py_RETURN_NONE;
+    ExecutorEntryScope entry;
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 4ll * 1024ll * 1024ll));
+    if (!guards.obj) return nullptr;
+    if (guards.obj == Py_None) Py_RETURN_NONE;
+    PyObjHolder scalar(to_py_object(read_item(false)));
+    if (!scalar.obj) return nullptr;
+    return PyTuple_Pack(2, scalar.obj, guards.obj);
+}
+
+
+namespace {
+// A scalar read can depend on persistent device tensors (for example, a
+// registered integer buffer used in shape arithmetic). Reuse a prior device
+// result only when the complete pending expression and its leaves agree.
+struct ScalarReadKey {
+    SmallVector<uint64, 48> words;
+    unsigned budget = 32;
+
+    void push(uint64 value) { words.push_back(value); }
+
+    bool append(Var* value) {
+        if (!budget || value->num != 1 || value->shape.size() > 1
+                || value->flag(VarFlags::_execution_failed) || value->flag(VarFlags::_kept))
+            return false;
+        --budget;
+        const auto type = value->dtype();
+        if (type != ns_bool && type != ns_int32 && type != ns_int64
+                && type != ns_float32 && type != ns_float64) return false;
+        auto version = value->peek_storage_version();
+        if (version && version->externally_visible.load(std::memory_order_relaxed)) return false;
+        push(type.data);
+        push(value->shape.size());
+        if (value->is_finished()) {
+            if (!value->mem_ptr || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator))
+                return false;
+            auto storage = value->storage_version_token();
+            push(0);
+            push(value->id);
+            push(storage->identity);
+            push(storage->value.load(std::memory_order_relaxed));
+            return true;
+        }
+        if (version && version->value.load(std::memory_order_relaxed)) return false;
+        Op* op = value->input();
+        if (!op || op->flag(OpFlags::_manual_device)) return false;
+        if (op->is_op(op_ids::array())) {
+            auto* literal = static_cast<ArrayOp*>(op);
+            if (!literal->host_value_known()) return false;
+            uint64 bits = 0;
+            std::memcpy(&bits, literal->ptr<void>(), type.dsize());
+            push(1);
+            push(bits);
+            return true;
+        }
+        const NanoString operation = op->ns;
+        const bool unary = op->is_op(op_ids::unary())
+            && (operation == ns_cast || operation == ns_ceil || operation == ns_negative);
+        const bool binary = op->is_op(op_ids::binary())
+            && (operation == ns_add || operation == ns_subtract || operation == ns_multiply
+                || operation == ns_divide || operation == ns_floor_divide
+                || operation == ns_less || operation == ns_less_equal
+                || operation == ns_greater || operation == ns_greater_equal
+                || operation == ns_equal || operation == ns_not_equal);
+        if ((!unary && !binary) || op->_inputs.size() != (unary ? 1 : 2)) return false;
+        push(unary ? 2 : 3);
+        push(operation.data);
+        for (Var* input : op->inputs())
+            if (!append(input)) return false;
+        return true;
+    }
+};
+
+struct ScalarRead {
+    vector<uint64> key;
+    ItemData item;
+};
+
+ScalarRead* scalar_read_slot(const ScalarReadKey& key) {
+    static thread_local ScalarRead slots[256]{};
+    uint64 hash = 0xcbf29ce484222325ULL;
+    for (uint64 word : key.words) hash = (hash ^ word) * 0x100000001b3ULL;
+    return &slots[(hash ^ (hash >> 32)) % 256];
+}
+
+bool use_scalar_read_cache(const Var* value, bool migrate) {
+    return !migrate && no_grad && !keep_graph && !save_mem
+        && value->placement.explicit_backend && value->placement.device.backend == BackendId::Cuda
+        && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
+}
+
+ScalarRead* prepare_scalar_read_key(Var* value, ScalarReadKey& key) {
+    key.push(value->placement.device.index);
+    return key.append(value) ? scalar_read_slot(key) : nullptr;
+}
+
+bool scalar_read_key_matches(const ScalarReadKey& key, const ScalarRead& entry) {
+    return key.words.size() == entry.key.size()
+        && std::equal(key.words.begin(), key.words.end(), entry.key.begin());
+}
+} // namespace
+
+ItemData VarHolder::read_item(bool migrate) {
+    if (!check_graph && async_exec_inflight.load(std::memory_order_acquire)
+            && use_scalar_read_cache(var, migrate)) {
+        // An inference shape read can hit the scalar cache while unrelated
+        // device work is still being submitted. The graph lock protects
+        // storage versions and completed nodes. An unresolved expression
+        // still uses the regular executor entry, where the holder is read
+        // again after acquiring the execution lock.
+        std::lock_guard<GraphMutationMutex> graph(graph_mutation_mutex());
+        ScalarReadKey key;
+        if (auto* prior = prepare_scalar_read_key(var, key))
+            if (scalar_read_key_matches(key, *prior)) return prior->item;
+    }
     // Keep the entry lock through the final scalar copy, including managed
     // allocations which migrate_to_cpu deliberately leaves on the device.
     ExecutorEntryScope entry;
@@ -2464,6 +2711,12 @@ ItemData VarHolder::item() {
         // PyLong_FromUnsignedLongLong).
         data.dtype = var->dtype();
         auto dsize = data.dtype.dsize();
+        ScalarReadKey key;
+        ScalarRead* prior = nullptr;
+        if (use_scalar_read_cache(var, migrate)) {
+            prior = prepare_scalar_read_key(var, key);
+            if (prior && scalar_read_key_matches(key, *prior)) return prior->item;
+        }
         if (!host_value_ready(var)) {
             // A blocking backend host copy waits for its producer stream.
             sync_owned_vars({var}, false, false);
@@ -2476,7 +2729,7 @@ ItemData VarHolder::item() {
             // A var of its own still moves: that is the element alone, and every
             // later read of it is then a host copy rather than a readback.
             bool in_place = var->share_next && var->mem_ptr && var->allocator->is_cuda();
-            if (save_mem || (_HAS_ACCELERATOR && !in_place))
+            if (migrate && (save_mem || (_HAS_ACCELERATOR && !in_place)))
                 migrate_to_cpu(var, runtime_executor().allocator);
         }
         #ifdef HAS_ACCELERATOR
@@ -2490,6 +2743,10 @@ ItemData VarHolder::item() {
         }
         if (data.dtype == ns_float16 || data.dtype == ns_bfloat16)
             cast_item_data(data);
+        if (prior) {
+            prior->key.assign(key.words.begin(), key.words.end());
+            prior->item = data;
+        }
     }
     graph_check();
     return data;

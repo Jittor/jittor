@@ -5,6 +5,11 @@ def _cdist_impl(x1, x2, p=2.0, compute_mode=None, **kwargs):
         jt,
     )
     from ...types import _dtype_to_str
+    if p == 2:
+        from jittor._runtime.dispatch import try_dispatch
+        fused = try_dispatch("tensor.cdist", x1, x2, p=p)
+        if fused is not None:
+            return fused
     diff = x1.unsqueeze(-2) - x2.unsqueeze(-3)
     if p == 0 or p == float("inf"):
         class BoundaryDistance(jt.Function):

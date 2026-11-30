@@ -4,10 +4,13 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/composite/fast_cat2_op.h"
+#include "ops/composite/array_op.h"
 #include "core/var.h"
+#include "core/var_slices.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
+#include <cstring>
 
 namespace jittor {
 
@@ -16,6 +19,35 @@ DECLARE_FLAG(bool, no_grad);
 static VarPtr make_fast_cat2_self(Var* a, Var* b, int dim, bool neg_a) {
     static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
     return ctor(a, b, dim, neg_a);
+}
+
+static VarPtr make_fast_cat2_const(Var* x, int dim, int64 fill_len, int64 fill_bits, bool fill_first) {
+    static auto ctor = op_constructor<VarPtr, Var*, int, int64, int64, bool>("fast_cat2");
+    return ctor(x, dim, fill_len, fill_bits, fill_first);
+}
+
+static bool extract_pending_const_fill(Var* x, int64& bits_out) {
+    if (!x || x->is_finished() || !x->is_stop_grad()) return false;
+    static OpId clone_id = get_op_id("clone");
+    Op* op = x->input();
+    while (op && op->is_op(clone_id) && op->_inputs.size() == 1) {
+        x = op->input(0);
+        if (!x || x->is_finished() || !x->is_stop_grad()) return false;
+        op = x->input();
+    }
+    if (!op || !op->is_op(op_ids::broadcast_to()) || op->_inputs.size() != 1) return false;
+    Var* src = op->input(0);
+    if (!src || src->num != 1 || src->is_finished() || src->dtype() != x->dtype()) return false;
+    Op* arr_op = src->input();
+    if (!arr_op || !arr_op->is_op(op_ids::array())) return false;
+    auto* arr = static_cast<ArrayOp*>(arr_op);
+    if (!arr->host_value_known()) return false;
+    int dsize = x->dtype().dsize();
+    if (dsize != 1 && dsize != 2 && dsize != 4 && dsize != 8) return false;
+    uint64_t raw = 0;
+    std::memcpy(&raw, arr->ptr<char>(), dsize);
+    bits_out = static_cast<int64>(raw);
+    return true;
 }
 
 static Var* unwrap_pending_float_neg(Var* x) {
@@ -31,24 +63,60 @@ static Var* unwrap_pending_float_neg(Var* x) {
     return src;
 }
 
+FastCat2Op::FastCat2Op(Var* x, int dim, int64 fill_len, int64 fill_bits, bool fill_first)
+    : a(x), b(nullptr), out(nullptr), dim(dim), neg_a(false),
+      fill_side(fill_first ? 1 : 2), fill_len(fill_len), fill_bits(fill_bits) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat2 requires CUDA";
+    int dsize = x->dtype().dsize();
+    USER_CHECK(dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)
+        << "fast_cat2 unsupported dtype size " << dsize;
+    int nd = (int)x->shape.size();
+    if (!x->is_contiguous() && nd > 4) {
+        VarPtr xc = contiguous_storage(x);
+        forward(make_fast_cat2_const(xc.ptr, dim, fill_len, fill_bits, fill_first));
+        return;
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+}
+
 FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
-    : a(a), b(b), out(nullptr), dim(dim), neg_a(neg_a) {
-    USER_CHECK(no_grad
-        || ((a->is_stop_grad() || a->flag(VarFlags::_requires_grad_disabled))
-            && (b->is_stop_grad() || b->flag(VarFlags::_requires_grad_disabled))))
-        << "fast_cat2 requires no_grad or non-differentiable inputs";
+    : a(a), b(b), out(nullptr), dim(dim), neg_a(neg_a),
+      fill_side(0), fill_len(0), fill_bits(0) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat2 requires CUDA";
     USER_CHECK(a->dtype() == b->dtype()) << "fast_cat2 requires matching dtypes";
     int dsize = a->dtype().dsize();
     USER_CHECK(dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)
         << "fast_cat2 unsupported dtype size " << dsize;
-    if (!neg_a) {
+    int nd = (int)a->shape.size();
+    if (!neg_a && nd > 0 && (int)b->shape.size() == nd) {
+        int d = dim < 0 ? dim + nd : dim;
+        if (d >= 0 && d < nd) {
+            bool shapes_ok = true;
+            for (int i = 0; i < nd; ++i) {
+                if (i != d && a->shape[i] != b->shape[i]) { shapes_ok = false; break; }
+            }
+            if (shapes_ok) {
+                int64 fbits = 0;
+                if (extract_pending_const_fill(a, fbits)) {
+                    forward(make_fast_cat2_const(b, d, a->shape[d], fbits, true));
+                    return;
+                }
+                if (extract_pending_const_fill(b, fbits)) {
+                    forward(make_fast_cat2_const(a, d, b->shape[d], fbits, false));
+                    return;
+                }
+            }
+        }
+    }
+    if (!neg_a && no_grad) {
         if (Var* src = unwrap_pending_float_neg(a)) {
             forward(make_fast_cat2_self(src, b, dim, true));
             return;
         }
     }
-    int nd = (int)a->shape.size();
     if ((!a->is_contiguous() || !b->is_contiguous()) && nd > 4) {
         VarPtr ac = a->is_contiguous() ? VarPtr() : contiguous_storage(a);
         VarPtr bc = b->is_contiguous() ? VarPtr() : contiguous_storage(b);
@@ -59,16 +127,52 @@ FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, a->dtype());
-    out->set_stop_grad();
 }
 
-VarPtr FastCat2Op::grad(Var*, Var*, Var*, int) {
-    USER_ERROR << "fast_cat2 is inference-only and has no backward";
-    return nullptr;
+VarPtr FastCat2Op::grad(Var* out, Var* dout, Var* v, int v_index) {
+    static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
+    static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+    int nd = (int)out->shape.size();
+    int64 offset = 0;
+    if (fill_side != 0) {
+        offset = (fill_side == 1) ? fill_len : 0;
+    } else {
+        offset = v_index == 0 ? 0 : a->shape[dim];
+    }
+    VarSlices slices(nd);
+    for (int d = 0; d < nd; ++d) {
+        auto& s = slices.slices[d].slice;
+        if (d == dim) {
+            s.start = offset;
+            s.stop = offset + v->shape[dim];
+            s.step = 1;
+            s.mask = 4;
+        } else {
+            s.start = 0;
+            s.stop = 0;
+            s.step = 1;
+            s.mask = 7;
+        }
+    }
+    VarPtr g = make_getitem(dout, move(slices));
+    if (fill_side == 0 && v_index == 0 && neg_a) g = make_unary(g, ns_negative);
+    return g;
 }
 
 void FastCat2Op::infer_shape() {
     int nd = (int)a->shape.size();
+    if (fill_side != 0) {
+        USER_CHECK(nd > 0) << "fast_cat2 requires non-zero rank";
+        int d = dim < 0 ? dim + nd : dim;
+        USER_CHECK(d >= 0 && d < nd) << "fast_cat2 dim out of range: " << dim;
+        dim = d;
+        NanoVector shape;
+        for (int i = 0; i < nd; ++i) {
+            shape.push_back_check_overflow(i == d ? (a->shape[i] + fill_len) : a->shape[i]);
+        }
+        out->set_shape(shape);
+        return;
+    }
     USER_CHECK(nd > 0 && (int)b->shape.size() == nd)
         << "fast_cat2 requires matching non-zero ranks";
     int d = dim < 0 ? dim + nd : dim;
@@ -106,6 +210,33 @@ void FastCat2Op::run() {
     if (!out->num) return;
     int nd = (int)out->shape.size();
     int dsize = out->dtype().dsize();
+    if (fill_side != 0) {
+        if (a->is_contiguous()) {
+            int64_t outer = 1, inner = 1;
+            for (int i = 0; i < dim; ++i) outer *= out->shape[i];
+            for (int i = dim + 1; i < nd; ++i) inner *= out->shape[i];
+            int64_t x_dim = a->shape[dim];
+            cuda_fast_cat2_const(
+                a->mem_ptr, out->mem_ptr,
+                1, outer, out->shape[dim], inner,
+                2, fill_len, fill_side == 1 ? 1 : 0,
+                0, x_dim * inner, inner, 1,
+                dsize, static_cast<uint64_t>(fill_bits));
+            return;
+        }
+        int pad = 4 - nd;
+        int64_t dims4[4] = {1, 1, 1, 1};
+        for (int i = 0; i < nd; ++i) dims4[pad + i] = out->shape[i];
+        int64_t sx[4];
+        fill_strides_4d(a, nd, sx);
+        cuda_fast_cat2_const(
+            a->mem_ptr, out->mem_ptr,
+            dims4[0], dims4[1], dims4[2], dims4[3],
+            pad + dim, fill_len, fill_side == 1 ? 1 : 0,
+            sx[0], sx[1], sx[2], sx[3],
+            dsize, static_cast<uint64_t>(fill_bits));
+        return;
+    }
     const void* a_ptr = a->mem_ptr;
     const void* b_ptr = b->mem_ptr;
     if (a->is_contiguous() && b->is_contiguous()) {

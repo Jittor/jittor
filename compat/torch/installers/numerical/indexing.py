@@ -106,8 +106,10 @@ def index_copy(input, dim, index, source):
 
 
 def index_copy_(input, dim, index, source):
-    """Reuse native index update and storage-preserving copy for true aliases."""
-    from . import jt
+    """Copy rows/slices in place along ``dim`` (Torch inplace form)."""
+    from . import (
+        jt,
+    )
     if (jt.flags.no_grad
             and isinstance(input, jt.Var)
             and isinstance(source, jt.Var)
@@ -122,6 +124,19 @@ def index_copy_(input, dim, index, source):
         src = source if source.is_contiguous() else source.contiguous()
         if input._try_indexed_storage_write(src, [idx], [d]):
             return input
+    if jt.flags.no_grad or not (
+        getattr(input, "requires_grad", False)
+        or getattr(source, "requires_grad", False)
+    ):
+        d = dim % input.ndim
+        idx = index if isinstance(index, jt.Var) else jt.array(index)
+        if d == 0:
+            input[idx] = source
+        else:
+            slices = [slice(None)] * input.ndim
+            slices[d] = idx
+            input[tuple(slices)] = source
+        return input
     return input.copy_(index_copy(input, dim, index, source))
 
 

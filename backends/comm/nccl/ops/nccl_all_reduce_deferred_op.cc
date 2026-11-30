@@ -10,8 +10,8 @@ namespace jittor {
 #ifndef JIT
 NcclAllReduceDeferredOp::NcclAllReduceDeferredOp(Var* x, int group_id, bool mean)
     : group_id(group_id), mean(mean) {
-    USER_CHECK(!mean || x->dtype() == ns_float32)
-        << "deferred native mean requires float32";
+    USER_CHECK(!mean || x->dtype() == ns_float32 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float16)
+        << "deferred native mean requires float32, bfloat16, or float16";
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
     create_output(nullptr, x->dtype());
