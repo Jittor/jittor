@@ -6,12 +6,15 @@ from jittor._runtime.dispatch import optional_kernel
 
 
 def _supports_silu_no_grad(x, inplace=False):
-    return (not _output_requires_grad(x) and int(x.numel()) > 0
-            and x._storage_is_contiguous())
+    return (not jt.flags.amp_reg and not _output_requires_grad(x)
+            and int(x.numel()) > 0 and x._storage_is_contiguous())
 
 
-@optional_kernel("nn.silu", "cuda", dtypes={"float32"}, supports=_supports_silu_no_grad)
+@optional_kernel("nn.silu", "cuda", dtypes={"float32", "float16", "bfloat16"}, supports=_supports_silu_no_grad)
 def _silu_no_grad_cuda(x, inplace=False):
+    fast_silu = getattr(jt.core.ops, "fast_silu", None)
+    if fast_silu is not None and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False):
+        return fast_silu(x)
     return jt.code(x.shape, "float32", [x], cuda_src=r'''
         __global__ static void jt_silu_forward(const float* x, float* y, long long n) {
             long long stride = (long long)gridDim.x * blockDim.x;

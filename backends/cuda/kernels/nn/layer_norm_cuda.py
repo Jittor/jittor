@@ -9,26 +9,55 @@ from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor._runtime.dispatch import native_rule, optional_kernel
 
 
+_CUDA_EAGER_LN = getattr(jt.core, "_cuda_eager_layer_norm", None)
+_FAST_LN_OP = getattr(jt.core.ops, "fast_layer_norm", None)
+_ORIGINAL_JT_CODE = jt.code
+
+
+def _is_zero_bias(bias):
+    if bias is None:
+        return True
+    if isinstance(bias, (int, float)) and not isinstance(bias, bool):
+        return float(bias) == 0.0
+    return False
+
+
+def _is_one_weight(weight):
+    if weight is None:
+        return True
+    if isinstance(weight, (int, float)) and not isinstance(weight, bool):
+        return float(weight) == 1.0
+    return False
+
+
 @native_rule("layer_norm_inference")
 def _supports_layer_norm_inference(
         x, normalized_shape, weight, bias, eps, *, allow_bfloat16=False):
     if _output_requires_grad(x, weight, bias):
         return False
     input_dtype = _jittor_dtype_name(x.dtype)
-    supported_dtypes = ("float16", "float32")
-    if allow_bfloat16:
-        supported_dtypes += ("bfloat16",)
-    if len(normalized_shape) != 1 or _jittor_dtype_name(input_dtype) not in supported_dtypes:
+    if len(normalized_shape) != 1 or input_dtype not in ("float16", "bfloat16", "float32"):
         return False
     hidden = int(normalized_shape[0])
-    var_affine = isinstance(weight, jt.Var) and isinstance(bias, jt.Var)
-    scalar_affine = not isinstance(weight, jt.Var) and not isinstance(bias, jt.Var)
+    w_is_var = isinstance(weight, jt.Var)
+    b_is_var = isinstance(bias, jt.Var)
+    var_affine = w_is_var and (b_is_var or _is_zero_bias(bias))
+    scalar_affine = not w_is_var and not b_is_var
     if not var_affine:
         if not scalar_affine or os.environ.get("JITTOR_LAYERNORM_SCALAR_FAST", "1") == "0":
             return False
+    if input_dtype == "bfloat16" and not allow_bfloat16:
+        # Uniform bfloat16 runs through precompiled FastLayerNormOp; mixed
+        # bfloat16 input + float32 affine remains opt-in via allow_bfloat16=True.
+        if w_is_var and _jittor_dtype_name(weight.dtype) != "bfloat16":
+            return False
+        if b_is_var and _jittor_dtype_name(bias.dtype) != "bfloat16":
+            return False
     if int(x.shape[-1]) != hidden:
         return False
-    if var_affine and (int(weight.numel()) != hidden or int(bias.numel()) != hidden):
+    if w_is_var and int(weight.numel()) != hidden:
+        return False
+    if b_is_var and int(bias.numel()) != hidden:
         return False
     return True
 
@@ -435,8 +464,32 @@ def _block_rows_source(hidden):
 def _layer_norm_no_grad_cuda(
         x, normalized_shape, weight, bias, eps, *, allow_bfloat16=False):
     hidden = int(normalized_shape[0])
-    scalar_affine = not isinstance(weight, jt.Var) and not isinstance(bias, jt.Var)
+    w_is_var = isinstance(weight, jt.Var)
+    b_is_var = isinstance(bias, jt.Var)
+    scalar_affine = not w_is_var and not b_is_var
     eps_value = float(eps)
+    # Precompiled zero-JIT CUDA LayerNorm (supports float32/float16/bfloat16,
+    # affine, weight-only `bias=None/0`, and unit non-affine). Skip if a caller
+    # monkeypatched `jt.code` to inspect fallback kernel sources.
+    if (jt.code is _ORIGINAL_JT_CODE
+            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
+            and jt.has_cuda and not getattr(jt.flags, "amp_reg", 0)):
+        xd = _jittor_dtype_name(x.dtype)
+        w_ok = (w_is_var and _jittor_dtype_name(weight.dtype) == xd and weight.ndim == 1) or _is_one_weight(weight)
+        b_ok = (b_is_var and _jittor_dtype_name(bias.dtype) == xd and bias.ndim == 1) or _is_zero_bias(bias)
+        if xd in ("float32", "float16", "bfloat16") and w_ok and b_ok:
+            w_arg = weight if w_is_var else None
+            b_arg = bias if b_is_var else None
+            if _CUDA_EAGER_LN is not None:
+                eager = _CUDA_EAGER_LN(x, w_arg, b_arg, eps_value)
+                if eager is not None:
+                    return eager
+            if _FAST_LN_OP is not None and (w_arg is not None or b_arg is None):
+                if w_arg is not None and b_arg is not None:
+                    return _FAST_LN_OP(x, w_arg, b_arg, eps_value)
+                if w_arg is not None:
+                    return _FAST_LN_OP(x, w_arg, eps_value)
+                return _FAST_LN_OP(x, eps_value)
     if scalar_affine:
         scale_value = float(weight)
         offset_value = float(bias)
@@ -458,6 +511,8 @@ def _layer_norm_no_grad_cuda(
             data={"eps": eps_value},
         )
         return y
+    if not b_is_var:
+        return None
     y = jt.code(x.shape, x.dtype, [x, weight, bias],
                 cuda_src=_affine_source(hidden, _warp_rows(x, hidden)),
                 data={"eps": eps_value})

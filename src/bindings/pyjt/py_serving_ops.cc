@@ -24,14 +24,19 @@ auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
 
 PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
                            PyObject* source_fn) {
-    if (!no_grad || amp_reg || !PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)
+    if (amp_reg || !PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)
             || !PyObject_TypeCheck(weight, &PyjtVarHolder.ht_type)
             || !(PyFloat_CheckExact(epsilon) || PyLong_CheckExact(epsilon)))
         Py_RETURN_NONE;
     Var* input = GET_RAW_PTR(VarHolder, x)->var;
     Var* gamma = GET_RAW_PTR(VarHolder, weight)->var;
-    if (input->dtype() != ns_float32 || gamma->dtype() != ns_float32
-            || !input->shape.size())
+    if (!no_grad
+            && ((!input->is_stop_grad() && !input->flag(VarFlags::_requires_grad_disabled))
+                || (!gamma->is_stop_grad() && !gamma->flag(VarFlags::_requires_grad_disabled))))
+        Py_RETURN_NONE;
+    NanoString dt = input->dtype();
+    if ((dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+            || gamma->dtype() != dt || !input->shape.size())
         Py_RETURN_NONE;
     for (int i = 0; i < input->shape.size(); ++i)
         if (input->shape[i] <= 0) Py_RETURN_NONE;
@@ -47,6 +52,13 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
     }
     if (!std::isfinite(eps) || eps <= 0) Py_RETURN_NONE;
     if (query_dispatch_context({input, gamma}).backend != "cuda") Py_RETURN_NONE;
+
+    if (accelerator_backend_id() == BackendId::Cuda && has_op("fast_rms_norm")) {
+        static auto make_fast_rms = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
+        PyTensorFrontendScope scope(x, nullptr, 0, false);
+        return to_py_object<VarHolder*>(new VarHolder(make_fast_rms(input, gamma, eps)));
+    }
+    if (dt != ns_float32) Py_RETURN_NONE;
 
     int64 threads = 32;
     while (threads < std::min<int64>(hidden, 1024)) threads *= 2;

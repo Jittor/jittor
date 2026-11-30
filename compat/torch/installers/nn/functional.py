@@ -8,6 +8,7 @@ from jittor import nn
 from ...types import _dtype_to_str
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 
 def _pixel_shuffle(input, upscale_factor):
     r = upscale_factor
@@ -44,6 +45,16 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     name = _dtype_to_str(input.dtype)
     normalized = ((normalized_shape,) if isinstance(normalized_shape, int)
                   else tuple(normalized_shape))
+    if (_CUDA_EAGER_RMS_NORM is not None and not jt.flags.amp_reg
+            and name in ("float32", "float16", "bfloat16")
+            and len(normalized) == 1
+            and tuple(input.shape[-1:]) == normalized
+            and (weight is None or (
+                _dtype_to_str(weight.dtype) == name
+                and tuple(weight.shape) == normalized))):
+        eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
+        if eager is not None:
+            return eager
     if (name == "float32" and weight is not None
             and _dtype_to_str(weight.dtype) == "float32"
             and len(normalized) == 1

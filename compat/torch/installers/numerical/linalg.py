@@ -140,9 +140,17 @@ def _run_in_frontend(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+_CUDA_EAGER_DOT = None
+_DOT_BOUND = False
+
+
 def dot(input, tensor, *, out=None):
     """torch.dot: 1-D inner product returning a 0-D scalar tensor."""
+    global _CUDA_EAGER_DOT, _DOT_BOUND
     from . import jt
+    if not _DOT_BOUND:
+        _CUDA_EAGER_DOT = getattr(jt.core, "_cuda_eager_dot", None)
+        _DOT_BOUND = True
     if input.ndim != 1 or tensor.ndim != 1:
         raise RuntimeError(
             "1D tensors expected, but got %dD and %dD tensors"
@@ -151,7 +159,11 @@ def dot(input, tensor, *, out=None):
         raise RuntimeError(
             "inconsistent tensor size, expected tensor [%d] and src [%d] to have the same number of elements"
             % (int(input.shape[0]), int(tensor.shape[0])))
-    result = _run_in_frontend(lambda a, b: jt.sum(a * b).reshape(()), input, tensor)
+    result = None
+    if _CUDA_EAGER_DOT is not None:
+        result = _CUDA_EAGER_DOT(input, tensor)
+    if result is None:
+        result = _run_in_frontend(lambda a, b: jt.sum(a * b).reshape(()), input, tensor)
     if out is not None:
         out.copy_(result)
         return out
@@ -168,8 +180,17 @@ def inner(input, other, *, out=None):
             raise RuntimeError(
                 "inner: last dimensions must match, got %d and %d"
                 % (int(input.shape[-1]), int(other.shape[-1])))
-        result = _run_in_frontend(
-            lambda a, b: jt.tensordot(a, b, dims=([-1], [-1])), input, other)
+        if (input.ndim == 1 and other.ndim == 1
+                and _CUDA_EAGER_DOT is not None):
+            result = _CUDA_EAGER_DOT(input, other)
+        elif input.ndim == 2 and other.ndim == 2 and input.dtype == other.dtype:
+            result = _run_in_frontend(
+                lambda a, b: jt.nn.matmul_transpose(a, b), input, other)
+        else:
+            result = None
+        if result is None:
+            result = _run_in_frontend(
+                lambda a, b: jt.tensordot(a, b, dims=([-1], [-1])), input, other)
     if out is not None:
         out.copy_(result)
         return out

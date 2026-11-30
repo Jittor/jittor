@@ -248,5 +248,33 @@ PyObject* cuda_eager_affine_grid_4d(PyObject* theta, int64 n, int64 h, int64 w, 
 PyObject* cuda_eager_triu_tril(PyObject* x, int64 diagonal, bool is_lower);
 // @pyjt(_cuda_eager_trace)
 PyObject* cuda_eager_trace(PyObject* x);
+// @pyjt(_cuda_eager_layer_norm)
+PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps);
+// @pyjt(_cuda_eager_silu)
+PyObject* cuda_eager_silu(PyObject* x);
+// @pyjt(_cuda_eager_cumminmax)
+PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
+// @pyjt(_cuda_eager_histc)
+PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
+// @pyjt(_cuda_eager_cross)
+PyObject* cuda_eager_cross(PyObject* a, PyObject* b, int dim);
+// @pyjt(_cuda_eager_dot)
+PyObject* cuda_eager_dot(PyObject* a, PyObject* b);
+// @pyjt(_cuda_eager_where)
+PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b);
+// @pyjt(_cuda_eager_stack)
+PyObject* cuda_eager_stack(PyObject* tensors, int dim);
+// @pyjt(_cuda_eager_avg_pool1d)
+PyObject* cuda_eager_avg_pool1d(PyObject* x, int64 k, int64 s, int64 p,
+    bool ceil_mode, bool count_include_pad);
+// @pyjt(_cuda_eager_rms_norm)
+PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool round_before_weight);
+// @pyjt(_cuda_eager_arange_i64)
+PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
+    PyObject* tensor_type, int dev_id);
+// @pyjt(_fast_sdpa_decode)
+PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn_mask,
+    double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,
+    PyObject* default_impl);
 
 } // namespace jittor

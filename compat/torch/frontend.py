@@ -230,14 +230,17 @@ class tensor_frontend:
             if placement is not None:
                 self._placement_token = core._set_tensor_placement(*placement)
             # backend.autograd.policy_scope(EXPLICIT_REQUIRES_GRAD), inline.
-            policy = backend.autograd.EXPLICIT_REQUIRES_GRAD
-            stop_out = policy.stop_outputs_when_inputs_stopped
-            preserve_rg = policy.preserve_requires_grad_on_assignment
-            target_bits = (1 if stop_out else 0) | (2 if preserve_rg else 0)
+            # EXPLICIT_REQUIRES_GRAD has stop_outputs_when_inputs_stopped=True
+            # and preserve_requires_grad_on_assignment=True (bits == 3).
             cur_bits = core._get_autograd_policy()
-            if cur_bits != target_bits:
-                self._policy_bits = cur_bits
-                core._set_autograd_policy(stop_out, preserve_rg)
+            if cur_bits != 3:
+                policy = backend.autograd.EXPLICIT_REQUIRES_GRAD
+                stop_out = policy.stop_outputs_when_inputs_stopped
+                preserve_rg = policy.preserve_requires_grad_on_assignment
+                target_bits = (1 if stop_out else 0) | (2 if preserve_rg else 0)
+                if cur_bits != target_bits:
+                    self._policy_bits = cur_bits
+                    core._set_autograd_policy(stop_out, preserve_rg)
         except BaseException:
             self._restore()
             raise

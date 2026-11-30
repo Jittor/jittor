@@ -33,7 +33,10 @@ static Var* unwrap_pending_float_neg(Var* x) {
 
 FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
     : a(a), b(b), out(nullptr), dim(dim), neg_a(neg_a) {
-    USER_CHECK(no_grad) << "fast_cat2 requires no_grad";
+    USER_CHECK(no_grad
+        || ((a->is_stop_grad() || a->flag(VarFlags::_requires_grad_disabled))
+            && (b->is_stop_grad() || b->flag(VarFlags::_requires_grad_disabled))))
+        << "fast_cat2 requires no_grad or non-differentiable inputs";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat2 requires CUDA";
     USER_CHECK(a->dtype() == b->dtype()) << "fast_cat2 requires matching dtypes";
     int dsize = a->dtype().dsize();

@@ -903,30 +903,43 @@ def _cat_result(value, out):
     return out
 
 
+_CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
+
+
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
-    tlist = list(tensors)
+    tlist = tensors if type(tensors) in (list, tuple) else list(tensors)
     n = len(tlist)
-    if (2 <= n <= 8 and jt.flags.no_grad and jt.flags.use_cuda and jt.has_cuda
-            and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
-        first = tlist[0]
-        if isinstance(first, jt.Var) and first.placement_backend in (-1, 1):
-            sh = tuple(first.shape)
-            dt = first.dtype
-            nd = len(sh)
-            d = dim + nd + 1 if dim < 0 else dim
-            if (0 <= d <= nd and first.numel() > 0
-                    and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
-                            and t.placement_backend in (-1, 1) and t._storage_is_contiguous()
-                            for t in tlist)):
-                fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
-                if fast_cat_n is not None:
-                    res = fast_cat_n([t.unsqueeze(d) for t in tlist], d)
-                    if out is not None:
-                        out.assign(res)
-                        return out
-                    return res
-    res = _jt_stack(tlist, dim)
+    if 2 <= n <= 8:
+        if _CUDA_EAGER_STACK is not None and type(dim) is int:
+            eager = _CUDA_EAGER_STACK(tlist, dim)
+            if eager is not None:
+                if out is not None:
+                    out.assign(eager)
+                    return out
+                return eager
+        if (jt.flags.use_cuda and jt.has_cuda
+                and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
+            first = tlist[0]
+            if (isinstance(first, jt.Var) and first.placement_backend in (-1, 1)
+                    and (jt.flags.no_grad or all(
+                        isinstance(t, jt.Var) and not t.requires_grad for t in tlist))):
+                sh = tuple(first.shape)
+                dt = first.dtype
+                nd = len(sh)
+                d = dim + nd + 1 if dim < 0 else dim
+                if (0 <= d <= nd and first.numel() > 0
+                        and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
+                                and t.placement_backend in (-1, 1) and t._storage_is_contiguous()
+                                for t in tlist)):
+                    fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
+                    if fast_cat_n is not None:
+                        res = fast_cat_n([t.unsqueeze(d) for t in tlist], d)
+                        if out is not None:
+                            out.assign(res)
+                            return out
+                        return res
+    res = _jt_stack(list(tlist), dim)
     if out is not None:
         out.assign(res)
         return out
@@ -1060,16 +1073,8 @@ def _is_constant_shape_graph(var):
         if prod not in ("unary", "binary", "reduce", "broadcast_to",
                         "getitem", "reshape", "contiguous"):
             return False
-        idx = 0
-        while True:
-            try:
-                inp = cur._input(idx)
-            except Exception:
-                break
-            if inp is None:
-                break
+        for inp in cur._inputs():
             stack.append(inp)
-            idx += 1
     return True
 
 

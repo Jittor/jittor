@@ -233,6 +233,10 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
         return indices
 
 
+_CUDA_EAGER_HISTC = None
+_HISTC_BOUND = False
+
+
 def histc(input, bins, min=0., max=0.):
     ''' Return the histogram of the input N-d array.
 
@@ -247,13 +251,28 @@ def histc(input, bins, min=0., max=0.):
         joup = jt.histc(x, bins=10)
 
     '''
-    import jittor as jt
+    global _JT_MOD, _CUDA_EAGER_HISTC, _HISTC_BOUND
+    if not _HISTC_BOUND:
+        if _JT_MOD is None:
+            import jittor as jt
+            _JT_MOD = jt
+        _CUDA_EAGER_HISTC = getattr(_JT_MOD.core, "_cuda_eager_histc", None)
+        _HISTC_BOUND = True
+    jt = _JT_MOD
+    if bins <= 0:
+        raise RuntimeError(f"bins must be > 0, but got {bins}")
+    if _CUDA_EAGER_HISTC is not None and not (min == 0 and max == 0):
+        min_f = float(min)
+        max_f = float(max)
+        if min_f >= max_f:
+            raise ValueError("histc: min must be less than max")
+        eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
+        if eager is not None:
+            return eager
     if min == 0 and max == 0:
         min, max = input.min(), input.max()
     if min >= max:
         raise ValueError("histc: min must be less than max")
-    if bins <= 0:
-        raise RuntimeError(f"bins must be > 0, but got {bins}")
     bin_length = (max - min) / bins
     histc = jt.floor((input[jt.logical_and(input >= min, input < max)] - min) / bin_length).int().reshape(-1)
     # Build the unit weights from ``histc`` itself so they always share

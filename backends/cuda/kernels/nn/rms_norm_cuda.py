@@ -88,7 +88,7 @@ _RMS_NORM_SOURCE = r"""
                 && ((((size_t)x | (size_t)y) & 15u) == 0)) {
             constexpr int kVecN = %(hidden_size)d / 4;
             constexpr int kVecPer = (kVecN + %(launch_threads)d - 1) / %(launch_threads)d;
-            constexpr bool kVecCache = kVecPer <= 4;
+            constexpr bool kVecCache = kVecPer > 0 && kVecPer <= 4;
             const float4* x4 = reinterpret_cast<const float4*>(x + row_offset);
             float4* y4 = reinterpret_cast<float4*>(y + row_offset);
             float4 cache[kVecCache ? kVecPer : 1];
@@ -175,7 +175,7 @@ _RMS_NORM_SOURCE = r"""
                 && ((((size_t)x | (size_t)y) & 15u) == 0)) {
             constexpr int kVecN = %(hidden_size)d / 8;
             constexpr int kVecPer = (kVecN + %(launch_threads)d - 1) / %(launch_threads)d;
-            constexpr bool kVecCache = kVecPer <= 2;
+            constexpr bool kVecCache = kVecPer > 0 && kVecPer <= 2;
             const uint4* x8 = reinterpret_cast<const uint4*>(x + row_offset);
             uint4* y8 = reinterpret_cast<uint4*>(y + row_offset);
             uint4 cache[kVecCache ? kVecPer : 1];
@@ -545,7 +545,7 @@ def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
                 && ((((size_t)x | (size_t)residual | (size_t)y | (size_t)residual_out) & 15u) == 0)) {
             constexpr int kVecN = %(hidden_size)d / 4;
             constexpr int kVecPer = (kVecN + %(launch_threads)d - 1) / %(launch_threads)d;
-            constexpr bool kVecCache = kVecPer <= 4;
+            constexpr bool kVecCache = kVecPer > 0 && kVecPer <= 4;
             const float4* x4 = reinterpret_cast<const float4*>(x + row_offset);
             const float4* r4 = reinterpret_cast<const float4*>(residual + row_offset);
             float4* y4 = reinterpret_cast<float4*>(y + row_offset);
@@ -654,7 +654,7 @@ def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
                 && ((((size_t)x | (size_t)residual | (size_t)y | (size_t)residual_out) & 15u) == 0)) {
             constexpr int kVecN = %(hidden_size)d / 8;
             constexpr int kVecPer = (kVecN + %(launch_threads)d - 1) / %(launch_threads)d;
-            constexpr bool kVecCache = kVecPer <= 2;
+            constexpr bool kVecCache = kVecPer > 0 && kVecPer <= 2;
             const uint4* x8 = reinterpret_cast<const uint4*>(x + row_offset);
             const uint4* r8 = reinterpret_cast<const uint4*>(residual + row_offset);
             uint4* y8 = reinterpret_cast<uint4*>(y + row_offset);

@@ -96,7 +96,14 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
     return (input.abs() ** pv).sum(dim=dim, keepdims=keepdim) ** (1.0 / pv)
 
 
+_CUDA_EAGER_WHERE = getattr(jt.core, "_cuda_eager_where", None)
+
+
 def _torch_where_select(condition, input, other):
+    if _CUDA_EAGER_WHERE is not None:
+        eager = _CUDA_EAGER_WHERE(condition, input, other)
+        if eager is not None:
+            return eager
     vals = []
     for x in (condition, input, other):
         vals.append(x if isinstance(x, jt.Var) else jt.array(x))

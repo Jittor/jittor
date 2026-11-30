@@ -121,6 +121,43 @@ PyObject* empty_kwargs = nullptr;
 PyObject* matmul_name = nullptr;
 auto make_cublas_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("cublas_matmul");
 auto make_linear_bias_add = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+auto make_fast_layer_norm_0 = op_constructor<VarPtr, Var*, float64>("fast_layer_norm");
+auto make_fast_layer_norm_1 = op_constructor<VarPtr, Var*, Var*, float64>("fast_layer_norm");
+auto make_fast_layer_norm_2 = op_constructor<VarPtr, Var*, Var*, Var*, float64>("fast_layer_norm");
+auto make_fast_rms_norm = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
+auto make_fast_silu = op_constructor<VarPtr, Var*>("fast_silu");
+
+struct CudaSoleCache {
+    uint64_t epoch = 0;
+    PyObject* impl = nullptr;
+    bool ok = false;
+    bool check(const char* op, PyObject* expected) {
+        uint64_t cur = kernel_registry_epoch();
+        if (epoch != cur || impl != expected) {
+            epoch = cur;
+            impl = expected;
+            ok = kernel_cuda_sole_candidate(op, expected);
+        }
+        return ok;
+    }
+};
+CudaSoleCache matmul_sole_cache;
+CudaSoleCache rms_inf_sole_cache;
+CudaSoleCache ln_inf_sole_cache;
+uint64_t rms_train_epoch = 0;
+bool rms_train_declines_no_grad = false;
+uint64_t silu_empty_epoch = 0;
+bool silu_has_no_cuda_override = false;
+
+inline bool var_on_cuda_or_ambient(const Var* v) {
+    if (v->placement.explicit_backend)
+        return v->placement.device.backend == BackendId::Cuda;
+    auto ambient = current_tensor_placement();
+    return !ambient.explicit_backend || ambient.device.backend == BackendId::Cuda;
+}
+inline bool is_fast_norm_dtype(NanoString dt) {
+    return dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16;
+}
 // The fused RMS norm `_standard_rms_norm` reaches on an inference call.
 PyObject* rms_inference_impl = nullptr;
 PyObject* rms_source_fn = nullptr;
@@ -414,10 +451,18 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
     // `matmul_transpose` hands a batched input over flattened in place only
     // when its buffer is dense.
     if (rank > 2 && !a->is_contiguous()) return nullptr;
-    PyObjHolder zero(PyLong_FromLong(0)), one(PyLong_FromLong(1));
-    PyObjHolder call_args(PyTuple_Pack(4, x, weight, zero.obj, one.obj));
-    PyObjHolder kernel(kernel_select(matmul_name, call_args.obj, nullptr));
-    if (kernel.obj != matmul_kernel) return nullptr;
+    bool fast_cuda_ok = runtime_flag_use_cuda()
+        && accelerator_backend_id() == BackendId::Cuda
+        && var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(w)
+        && !(a->dtype() == ns_float32 && (amp_reg & (amp_prefer16 | amp_prefer_bfloat16)))
+        && has_op("cublas_matmul")
+        && matmul_sole_cache.check("matmul", matmul_kernel);
+    if (!fast_cuda_ok) {
+        PyObjHolder zero(PyLong_FromLong(0)), one(PyLong_FromLong(1));
+        PyObjHolder call_args(PyTuple_Pack(4, x, weight, zero.obj, one.obj));
+        PyObjHolder kernel(kernel_select(matmul_name, call_args.obj, nullptr));
+        if (kernel.obj != matmul_kernel) return nullptr;
+    }
     PyTensorFrontendScope scope(x, nullptr, 0, false);
     return to_py_object<VarHolder*>(new VarHolder(make_cublas_matmul(a, w, false, true, false)));
 }
@@ -805,9 +850,27 @@ PyObject* activation_module(PyTypeObject* type, PyObject* dict, PyObject* x) {
             Py_DECREF(fused);
         }
     }
-    if (kernel_op_registered(relu ? "nn.relu" : "nn.silu")) return nullptr;
+    if (relu) {
+        if (kernel_op_registered("nn.relu")) return nullptr;
+        static auto make_unary_mc = op_constructor<VarPtr, Var*, NanoString>("unary");
+        return wrap_like_input(x, make_unary_mc(v, ns_relu));
+    }
+    // Precompiled CUDA SiLU (FP32 opmath for f32/f16/bf16, zero JIT, CUDA-Graph safe).
+    if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+            && !amp_reg && (no_grad || v->is_stop_grad())
+            && var_on_cuda_or_ambient(v) && is_fast_norm_dtype(v->dtype())
+            && has_op("fast_silu")) {
+        uint64_t cur = kernel_registry_epoch();
+        if (silu_empty_epoch != cur) {
+            silu_empty_epoch = cur;
+            silu_has_no_cuda_override = kernel_cuda_has_no_candidates("nn.silu");
+        }
+        if (silu_has_no_cuda_override) {
+            return wrap_like_input(x, make_fast_silu(v));
+        }
+    }
+    if (kernel_op_registered("nn.silu")) return nullptr;
     static auto make_unary_mc = op_constructor<VarPtr, Var*, NanoString>("unary");
-    if (relu) return wrap_like_input(x, make_unary_mc(v, ns_relu));
     // Preserve the functional owner's FP32 intermediates on warmed calls.
     if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) return nullptr;
     // `x.sigmoid()` is the native unary unless a kernel is registered for it.
@@ -1117,15 +1180,42 @@ PyObject* rms_norm_inference(PyObject* module, PyObject* dict, PyObject* x) {
         return nullptr;
     double epsilon = PyFloat_AsDouble(eps);
     if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
-    if (GET_RAW_PTR(VarHolder, x)->var->dtype() !=
-            GET_RAW_PTR(VarHolder, weight)->var->dtype()) return nullptr;
+    Var* a = GET_RAW_PTR(VarHolder, x)->var;
+    Var* gamma = GET_RAW_PTR(VarHolder, weight)->var;
+    if (a->dtype() != gamma->dtype()) return nullptr;
+    // Zero-JIT precompiled CUDA FastRmsNormOp when the default CUDA RMSNorm
+    // inference kernel is sole candidate and training declines under no_grad.
+    if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
+            && no_grad && !amp_reg && is_fast_norm_dtype(a->dtype())
+            && var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(gamma)
+            && (!rms_selector_state || rms_selector_unchanged())
+            && std::isfinite(epsilon) && epsilon > 0.0
+            && has_op("fast_rms_norm")) {
+        int rank = (int)a->shape.size();
+        bool dims_ok = rank >= 1;
+        for (int i = 0; i < rank && dims_ok; ++i)
+            if (a->shape[i] <= 0) dims_ok = false;
+        if (dims_ok && a->shape[rank - 1] <= 16384
+                && gamma->shape.size() == 1 && gamma->shape[0] == a->shape[rank - 1]) {
+            uint64_t cur = kernel_registry_epoch();
+            if (rms_train_epoch != cur) {
+                rms_train_epoch = cur;
+                rms_train_declines_no_grad =
+                    kernel_cuda_declines_no_grad_rms_training("nn.rms_norm.training");
+            }
+            if (rms_train_declines_no_grad
+                    && rms_inf_sole_cache.check("nn.rms_norm.inference", rms_inference_impl)) {
+                PyTensorFrontendScope scope(x, nullptr, 0, false);
+                return to_py_object<VarHolder*>(
+                    new VarHolder(make_fast_rms_norm(a, gamma, epsilon)));
+            }
+        }
+    }
     PyObjHolder call_args(PyTuple_Pack(3, x, weight, eps));
     PyObjHolder training(kernel_select(rms_training_name, call_args.obj, nullptr));
     if (!training.obj || training.obj != Py_None) return nullptr;
     PyObjHolder inference(kernel_select(rms_inference_name, call_args.obj, nullptr));
     if (!inference.obj || inference.obj != rms_inference_impl) return nullptr;
-    Var* a = GET_RAW_PTR(VarHolder, x)->var;
-    Var* gamma = GET_RAW_PTR(VarHolder, weight)->var;
     int64 hidden = a->shape[a->shape.size() - 1];
     int64 threads = 32;
     while (threads < std::min<int64>(hidden, 1024)) threads *= 2;
@@ -1146,12 +1236,10 @@ PyObject* rms_norm_inference(PyObject* module, PyObject* dict, PyObject* x) {
     return to_py_object<VarHolder*>(out.release());
 }
 
-// `nn.LayerNorm` with a weight and a bias on an inference call: the operator
-// `_layer_norm_no_grad_cuda` builds, when the dispatcher picks it -- asked with
-// the arguments `layer_norm` asks with, which its native rule answers without
-// a Python predicate. Anything else -- a shape `layer_norm` rejects, a call that
-// needs a gradient, autocast -- goes the Python way. 7.6 us of host time a call
-// in Python, 25 a BERT-base forward and 48 an SD1.5 UNet step.
+// `nn.LayerNorm` on an inference call: supports affine (weight + bias),
+// weight-only (`bias=None`, e.g. Bark's `LayerNorm(bias=False)`), and
+// non-affine (`elementwise_affine=False`) for float32/float16/bfloat16 via
+// precompiled `FastLayerNormOp` on CUDA (zero JIT, CUDA-Graph safe).
 PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
     if (!layer_norm_impl || !layer_norm_source_fn || amp_reg || !runtime_flag_use_cuda()
             || !dict || !is_var(x))
@@ -1161,25 +1249,54 @@ PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
     PyObject* affine = PyDict_GetItemString(dict, "elementwise_affine");
     PyObject* weight = PyDict_GetItem(dict, name_weight());
     PyObject* bias = PyDict_GetItem(dict, name_bias());
-    if (!shape || !PyTuple_Check(shape) || PyTuple_GET_SIZE(shape) != 1 || affine != Py_True
-            || !eps || !PyFloat_Check(eps) || !weight || !is_var(weight)
-            || !bias || !is_var(bias))
+    if (!shape || !PyTuple_Check(shape) || PyTuple_GET_SIZE(shape) != 1
+            || !eps || !(PyFloat_Check(eps) || PyLong_Check(eps)))
         return nullptr;
+    bool w_is_var = weight && is_var(weight);
+    bool b_is_var = bias && is_var(bias);
+    bool w_is_none = !weight || weight == Py_None;
+    bool b_is_none = !bias || bias == Py_None;
+    if (affine == Py_True) {
+        if (!w_is_var || (!b_is_var && !b_is_none)) return nullptr;
+    } else if (affine == Py_False) {
+        if (!w_is_none || !b_is_none) return nullptr;
+    } else {
+        return nullptr;
+    }
     PyObject* size = PyTuple_GET_ITEM(shape, 0);
     if (!PyLong_CheckExact(size)) return nullptr;
     int64 hidden = PyLong_AsLongLong(size);
-    double epsilon = PyFloat_AS_DOUBLE(eps);
+    double epsilon = PyFloat_AsDouble(eps);
     if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
     Var* a = GET_RAW_PTR(VarHolder, x)->var;
-    Var* gamma = GET_RAW_PTR(VarHolder, weight)->var;
-    Var* beta = GET_RAW_PTR(VarHolder, bias)->var;
+    Var* gamma = w_is_var ? GET_RAW_PTR(VarHolder, weight)->var : nullptr;
+    Var* beta = b_is_var ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
     int rank = a->shape.size();
-    if (!rank || a->shape[rank - 1] != hidden || a->num < 0) return nullptr;
-    if (gamma->shape.size() != 1 || gamma->shape[0] != hidden
-            || beta->shape.size() != 1 || beta->shape[0] != hidden)
+    if (!rank || hidden <= 0 || a->shape[rank - 1] != hidden || a->num < 0) return nullptr;
+    if (gamma && (gamma->shape.size() != 1 || gamma->shape[0] != hidden)) return nullptr;
+    if (beta && (beta->shape.size() != 1 || beta->shape[0] != hidden)) return nullptr;
+    if (!no_grad && (!a->is_stop_grad()
+            || (gamma && !gamma->is_stop_grad())
+            || (beta && !beta->is_stop_grad())))
         return nullptr;
-    if (!no_grad && (!a->is_stop_grad() || !gamma->is_stop_grad() || !beta->is_stop_grad()))
-        return nullptr;
+    // Zero-JIT precompiled CUDA FastLayerNormOp when dtypes match and CUDA is active.
+    if (accelerator_backend_id() == BackendId::Cuda
+            && is_fast_norm_dtype(a->dtype())
+            && (!gamma || gamma->dtype() == a->dtype())
+            && (!beta || beta->dtype() == a->dtype())
+            && var_on_cuda_or_ambient(a)
+            && (!gamma || var_on_cuda_or_ambient(gamma))
+            && (!beta || var_on_cuda_or_ambient(beta))
+            && has_op("fast_layer_norm")
+            && ln_inf_sole_cache.check("nn.layer_norm.inference", layer_norm_impl)) {
+        PyTensorFrontendScope scope(x, nullptr, 0, false);
+        VarPtr res;
+        if (gamma && beta)      res = make_fast_layer_norm_2(a, gamma, beta, epsilon);
+        else if (gamma)         res = make_fast_layer_norm_1(a, gamma, epsilon);
+        else                    res = make_fast_layer_norm_0(a, epsilon);
+        return to_py_object<VarHolder*>(new VarHolder(move(res)));
+    }
+    if (!gamma || !beta) return nullptr;
     PyObjHolder call_args(PyTuple_Pack(5, x, shape, weight, bias, eps));
     PyObjHolder chosen(kernel_select(layer_norm_name, call_args.obj, nullptr));
     if (!chosen.obj || chosen.obj != layer_norm_impl) {
