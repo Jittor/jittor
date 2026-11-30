@@ -43,6 +43,8 @@ BUILD_PROVIDED = frozenset((
     "JT_BLAS_INT", "JT_BLAS_SET_THREADS", "JT_BLAS_GET_THREADS",
     # node_pool.h derives these from the compiler sanitizer and debug mode.
     "JT_NODE_POOL_ASAN", "JT_NODE_POOL_ENABLED",
+    # py_var_tracer.cc derives this from the Python ABI, not the environment.
+    "JT_HAVE_CPYTHON_311_FRAME",
 ))
 
 
