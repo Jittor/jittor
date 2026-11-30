@@ -155,19 +155,29 @@ def _all_reduce_mean_many(variables):
     return [_all_reduce_mean(value) for value in variables]
 
 
-def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_bucket_bytes=None):
-    """Overlap ordered FP32 CUDA buckets, then publish only joined results."""
+def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False,
+                              first_bucket_bytes=None, inplace_inputs=False):
+    """Overlap ordered CUDA buckets, then publish only joined results."""
     from jittor._runtime.dispatch import select_kernel
 
     variables = list(variables)
     if not variables or _world_size() <= 1:
         return variables
     ops = _nccl_ops()
+    real_nccl = ops is not None and ops is getattr(jt.compile_extern, 'nccl_ops', None)
+    nccl_mod = getattr(jt.compile_extern, 'nccl', None) if real_nccl else None
+    wait_buckets = getattr(nccl_mod, 'nccl_wait_buckets', None) if nccl_mod is not None else None
+    many_op = getattr(ops, 'nccl_all_reduce_many', None)
+    first_dtype = str(variables[0].dtype).rsplit('.', 1)[-1]
+    use_many = (not grouped) and callable(many_op) and (
+        real_nccl or first_dtype in ('bfloat16', 'float16'))
+    split_on_overflow = grouped or use_many
     buckets, bucket, size = [], [], 0
     limit = first_bucket_bytes or bucket_bytes
     for value in variables:
         value_bytes = value.nbytes
-        if grouped and bucket and size + value_bytes > limit:
+        if (split_on_overflow and bucket and size + value_bytes > limit
+                and (limit == bucket_bytes or size * 2 >= limit)):
             buckets.append(bucket)
             bucket, size = [], 0
             limit = min(bucket_bytes, 4 * limit)
@@ -187,23 +197,31 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_b
     if bucket:
         buckets.append(bucket)
     if grouped:
-        return jt.compile_extern.nccl.nccl_all_reduce_buckets(
+        nccl = jt.compile_extern.nccl
+        if inplace_inputs:
+            return nccl.nccl_all_reduce_buckets(
+                variables, [len(bucket) for bucket in buckets], True)
+        return nccl.nccl_all_reduce_buckets(
             variables, [len(bucket) for bucket in buckets])
 
-    # For low-precision (BF16/FP16) models with large parameter tensors, avoid
-    # copying gigabytes into flat pack buffers: issue zero-copy grouped
-    # deferred NCCL all-reduces per bucket and join once at the end.
-    first_dtype = str(variables[0].dtype).rsplit('.', 1)[-1]
-    many_op = getattr(ops, 'nccl_all_reduce_many', None)
-    if first_dtype in ('bfloat16', 'float16') and callable(many_op):
+    # Zero-copy grouped deferred NCCL all-reduces avoid packing copy kernels
+    # and scratch buffers, reduce private gradients in place, and attach
+    # per-bucket completion waits so early optimizer updates overlap with tail
+    # communication (including inside CUDA Graph capture).
+    if use_many:
         futures = []
         for bucket in buckets:
             with jt.flag_scope(node_order=1):
-                pieces = [v.contiguous() for v in bucket]
-                vals = list(many_op(pieces, 0, True, True))
+                pieces = [v if v._storage_is_contiguous() else v.contiguous() for v in bucket]
+                if real_nccl:
+                    vals = list(many_op(pieces, 0, True, True, inplace_inputs))
+                else:
+                    vals = list(many_op(pieces, 0, True, True))
                 if futures and vals:
                     vals[0]._add_dependency([futures[-1]])
                 futures.extend(vals)
+        if callable(wait_buckets) and len(buckets) > 1:
+            return list(wait_buckets(futures))
         with jt.flag_scope(node_order=2):
             return list(ops.nccl_wait_many(futures))
 
@@ -215,22 +233,39 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_b
         layout = sorted(range(len(bucket)), key=lambda index: bucket[index].numel() % vec_elems != 0)
         layouts.append(layout)
         with jt.flag_scope(node_order=1):
-            pieces = [bucket[index].reshape((-1,)) for index in layout]
-            if len(pieces) == 1:
-                flat = pieces[0]
+            if len(bucket) == 1:
+                if real_nccl:
+                    v0 = bucket[0]
+                    flat = v0 if v0._storage_is_contiguous() else v0.contiguous()
+                    future = ops.nccl_all_reduce_deferred(
+                        flat, 0, True, inplace_inputs, True)
+                else:
+                    flat = bucket[0].reshape((-1,))
+                    future = ops.nccl_all_reduce_deferred(flat, mean=True)
             else:
+                pieces = [bucket[index].reshape((-1,)) for index in layout]
                 pack = select_kernel("collective.pack_flat", pieces)
                 flat = pack(pieces) if pack is not None else jt.concat(pieces)
-            future = ops.nccl_all_reduce_deferred(flat, mean=True)
+                if real_nccl:
+                    future = ops.nccl_all_reduce_deferred(flat, 0, True, True, False)
+                else:
+                    future = ops.nccl_all_reduce_deferred(flat, mean=True)
             if futures:
                 future._add_dependency([futures[-1]])
             futures.append(future)
-    # Every published gradient depends on every collective. Clipping or
-    # reading only one gradient must still issue the full rank-stable sequence.
-    with jt.flag_scope(node_order=2):
-        reduced = ops.nccl_wait_many(futures)
+    # Every published gradient depends on every collective launch. Per-bucket
+    # waits preserve rank-stable launch order while letting consumers of early
+    # buckets overlap with tail reductions on the communication stream.
+    if callable(wait_buckets) and len(futures) > 1:
+        reduced = wait_buckets(futures)
+    else:
+        with jt.flag_scope(node_order=2):
+            reduced = ops.nccl_wait_many(futures)
     results = []
     for bucket, layout, flat in zip(buckets, layouts, reduced):
+        if len(bucket) == 1 and real_nccl:
+            results.append(flat)
+            continue
         views = [None] * len(bucket)
         offset = 0
         for index in layout:

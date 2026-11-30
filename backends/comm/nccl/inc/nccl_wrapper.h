@@ -115,6 +115,8 @@ void nccl_bucket_begin(bool defer_join=true);
 struct NcclBucketCompletion;
 void nccl_bucket_begin_deferred(NcclBucketCompletion* completion = nullptr);
 void nccl_wait_bucket(NcclBucketCompletion& completion);
+void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
+                              NcclBucketCompletion* completion = nullptr);
 // @pyjt(nccl_bucket_end)
 void nccl_bucket_end();
 
@@ -131,7 +133,12 @@ bool nccl_comm_wait();
 // bucket so that consumers can run before the later reductions finish.
 // @pyjt(nccl_all_reduce_buckets)
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
-                                         const vector<int>& bucket_sizes);
+                                         const vector<int>& bucket_sizes,
+                                         bool inplace=false);
+// Attach per-bucket completion events to deferred all-reduce outputs and
+// return ordered wait nodes (one per bucket), keeping rank-stable launch order.
+// @pyjt(nccl_wait_buckets)
+vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures);
 // Return rank-stable completion order for independent updates, or an empty
 // vector if a gradient has other producers or the writes may overlap.
 // @pyjt(nccl_gradient_ready_order)

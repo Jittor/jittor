@@ -160,8 +160,11 @@ def _ddp_all_reduce_grouped(pending):
                 first_bucket = getattr(state, 'eager_first_bucket_bytes', None)
             else:
                 first_bucket = getattr(state, 'first_bucket_bytes', None)
+                if first_bucket is not None and sum(g.nbytes for g in gradients) >= (1 << 30):
+                    cap = max(cap, 64 << 20)
             reduced = owner._collectives._all_reduce_mean_bucketed(
-                gradients, cap, grouped=eager_buckets, first_bucket_bytes=first_bucket)
+                gradients, cap, grouped=eager_buckets,
+                first_bucket_bytes=first_bucket, inplace_inputs=True)
             for grad, value in zip(gradients, reduced):
                 grad.assign(value)
             return

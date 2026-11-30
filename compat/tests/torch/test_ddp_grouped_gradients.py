@@ -104,3 +104,23 @@ def test_deferred_grouped_means_join_once_in_gradient_order(monkeypatch):
     assert calls == [([2, 1, 1], [3, 4, 12, 5])]
     for original, value in zip(gradients, reduced):
         np.testing.assert_array_equal(value.numpy(), original.numpy() + 4)
+
+
+def test_deferred_grouped_means_forwards_inplace_inputs(monkeypatch):
+    gradients = [torch.full((size,), float(index))
+                 for index, size in enumerate((3, 4, 12, 5))]
+    calls = []
+
+    def reduce_buckets(values, sizes, inplace=False):
+        calls.append((sizes, inplace))
+        return [value + 4 for value in values]
+
+    monkeypatch.setattr(collectives, '_world_size', lambda: 2)
+    nccl = SimpleNamespace(nccl_all_reduce_buckets=reduce_buckets)
+    monkeypatch.setattr(collectives, 'jt',
+                        SimpleNamespace(compile_extern=SimpleNamespace(nccl=nccl)))
+    reduced = collectives._all_reduce_mean_bucketed(
+        gradients, 48, grouped=True, inplace_inputs=True)
+    assert calls == [([2, 1, 1], True)]
+    for original, value in zip(gradients, reduced):
+        np.testing.assert_array_equal(value.numpy(), original.numpy() + 4)

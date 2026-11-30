@@ -9,6 +9,7 @@
 // ***************************************************************
 #include "runtime/device.h"
 #include "nccl_wrapper.h"
+#include "nccl_all_reduce_deferred_op.h"
 #include "nccl_all_reduce_many_op.h"
 #include "nccl_wait_many_op.h"
 #include "runtime/executor_entry.h"
@@ -99,6 +100,7 @@ struct NcclBucketCompletion {
     cudaEvent_t event = nullptr;
     cudaStream_t stream = nullptr;
     bool recorded = false;
+    bool recorded_in_capture = false;
     vector<Allocation> held;
 
     ~NcclBucketCompletion() {
@@ -106,10 +108,13 @@ struct NcclBucketCompletion {
         // A discarded gradient can take its completion node with it. Keep
         // the reduction buffers reserved until NCCL has finished with them.
         if (!held.empty()) {
-            DeviceWaitScope wait;
-            auto status = recorded ? cudaEventSynchronize(event) : cudaStreamSynchronize(stream);
-            if (status != cudaSuccess)
-                LOGe << "NCCL bucket completion failed:" << cudaGetErrorString(status);
+            if (!recorded_in_capture) {
+                DeviceWaitScope wait;
+                auto status = recorded ? cudaEventSynchronize(event) : cudaStreamSynchronize(stream);
+                if (status != cudaSuccess)
+                    LOGe << "NCCL bucket completion failed:" << cudaGetErrorString(status);
+            }
+            held.clear();
         }
         cudaEventDestroy(event);
     }
@@ -118,8 +123,8 @@ struct NcclBucketCompletion {
 static NcclBucketCompletion* nccl_bucket_completion = nullptr;
 
 void nccl_wait_bucket(NcclBucketCompletion& completion) {
-    if (!completion.recorded || completion.held.empty()) return;
-    if (graph_capture_active()) {
+    if (!completion.recorded) return;
+    if (graph_capture_active() && !completion.recorded_in_capture) {
         // This event was recorded by an earlier eager backward. Finish that
         // live dependency before the captured graph uses the storage.
         DeviceWaitScope wait;
@@ -127,7 +132,73 @@ void nccl_wait_bucket(NcclBucketCompletion& completion) {
     } else {
         checkCudaErrors(cudaStreamWaitEvent(cudaStreamPerThread, completion.event, 0));
     }
+    completion.recorded = false;
+    completion.recorded_in_capture = false;
     completion.held.clear();
+}
+
+void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
+                              NcclBucketCompletion* completion) {
+    auto dtype = nccl_dtype(x->dtype());
+    if (!x->num) return;
+    int device = current_device();
+    const bool same_storage = (x->mem_ptr == y->mem_ptr
+        && x->allocation == y->allocation && x->allocator == y->allocator);
+    bool share = x->allocator && y->allocator
+        && x->allocator->can_share() && y->allocator->can_share();
+    if (completion) {
+        if (!completion->event)
+            checkCudaErrors(cudaEventCreateWithFlags(&completion->event, cudaEventDisableTiming));
+        if (share) {
+            bool held_ok = x->allocator->share_with(x->size, x->allocation, x->storage_offset_bytes);
+            if (held_ok) {
+                completion->held.emplace_back(x->mem_ptr, x->allocation, x->size, x->allocator);
+                if (!same_storage) {
+                    held_ok = y->allocator->share_with(y->size, y->allocation, y->storage_offset_bytes);
+                    if (held_ok)
+                        completion->held.emplace_back(y->mem_ptr, y->allocation, y->size, y->allocator);
+                }
+            }
+            share = held_ok;
+            if (!share) completion->held.clear();
+        }
+        auto stream = nccl_stream_begin();
+        completion->stream = stream;
+        checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
+            mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
+        if (share) {
+            checkCudaErrors(cudaEventRecord(completion->event, stream));
+            completion->recorded = true;
+            completion->recorded_in_capture = graph_capture_active();
+        } else {
+            cuda_default_stream_wait_side(CUDA_COMMUNICATION_STREAM, device, device);
+        }
+        return;
+    }
+    if (share) {
+        // A lazy graph may release either Var before the consumer-side join.
+        // Keep the allocation(s) reserved, including graph-pool scratch.
+        auto hold_one = [&](Var* value) -> bool {
+            if (!value->allocator->share_with(value->size, value->allocation, value->storage_offset_bytes))
+                return false;
+            return cuda_side_stream_hold_block(CUDA_COMMUNICATION_STREAM, device,
+                value->mem_ptr, value->allocation, value->size, value->allocator);
+        };
+        bool held_ok = hold_one(x);
+        if (held_ok && !same_storage) held_ok = hold_one(y);
+        share = held_ok;
+    }
+    auto stream = nccl_stream_begin();
+    checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
+        mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
+    if (share) {
+        // No host group is left open. Subsequent buckets use the same ordered
+        // stream and append their pins until nccl_wait_many joins all of them.
+        cuda_side_stream_defer_join(CUDA_COMMUNICATION_STREAM, device);
+    } else {
+        nccl_stream_end(x, same_storage ? nullptr : y);
+        nccl_comm_wait();
+    }
 }
 
 static bool nccl_hold(int device, Var* v) {
@@ -235,7 +306,7 @@ void nccl_bucket_begin(bool defer_join) {
 }
 
 void nccl_bucket_begin_deferred(NcclBucketCompletion* completion) {
-    if (completion)
+    if (completion && !completion->event)
         checkCudaErrors(cudaEventCreateWithFlags(&completion->event, cudaEventDisableTiming));
     begin_bucket(true, true, completion);
 }
@@ -261,6 +332,7 @@ void nccl_bucket_end() {
         if (defer) {
             checkCudaErrors(cudaEventRecord(completion->event, completion->stream));
             completion->recorded = true;
+            completion->recorded_in_capture = graph_capture_active();
         } else {
             cuda_default_stream_wait_side(
                 CUDA_COMMUNICATION_STREAM, nccl_bucket_device, nccl_bucket_device);
@@ -289,8 +361,8 @@ bool nccl_comm_wait() {
 }
 
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
-        const vector<int>& bucket_sizes) {
-    static auto reduce = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool, bool>(
+        const vector<int>& bucket_sizes, bool inplace) {
+    static auto reduce = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool, bool, bool>(
         "nccl_all_reduce_many");
     static auto join = op_constructor<vector<VarPtr>, vector<Var*>&&, bool>("nccl_wait_many");
     struct OrderScope {
@@ -316,7 +388,7 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
         inputs.reserve(size);
         for (int i = 0; i < size; ++i)
             inputs.push_back(gradients[futures.size() + i]->grad_input());
-        auto values = reduce(move(inputs), 0, true, true);
+        auto values = reduce(move(inputs), 0, true, true, inplace);
         if (!futures.empty()) {
             Op* producer = values.front()->input();
             producer->add_inputs(vector<Node*>{futures.back().ptr});
@@ -359,6 +431,69 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
     vector<VarHolder*> result;
     result.reserve(joined.size());
     for (auto& value : joined) result.push_back(new VarHolder(move(value)));
+    return result;
+}
+
+vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures) {
+    static auto join = op_constructor<vector<VarPtr>, vector<Var*>&&, bool>("nccl_wait_many");
+    if (futures.empty()) return {};
+    struct Bucket {
+        Op* producer;
+        vector<Var*> vars;
+    };
+    vector<Bucket> buckets;
+    bool supported = true;
+    for (auto* holder : futures) {
+        Var* v = holder->var;
+        Op* prod = v ? v->input() : nullptr;
+        auto* deferred = dynamic_cast<NcclAllReduceDeferredOp*>(prod);
+        auto* many = dynamic_cast<NcclAllReduceManyOp*>(prod);
+        if (!deferred && !(many && many->defer_join)) {
+            supported = false;
+            break;
+        }
+        if (buckets.empty() || buckets.back().producer != prod)
+            buckets.push_back({prod, {v}});
+        else
+            buckets.back().vars.push_back(v);
+    }
+    struct OrderScope {
+        uint8& order = construction_node_order();
+        uint8 previous = order;
+        ~OrderScope() { order = previous; }
+    } scope;
+    scope.order = 2;
+    if (!supported || buckets.size() <= 1) {
+        vector<Var*> pending;
+        pending.reserve(futures.size());
+        for (auto* holder : futures) pending.push_back(holder->var);
+        auto outputs = join(move(pending), false);
+        vector<VarHolder*> result;
+        result.reserve(outputs.size());
+        for (auto& value : outputs) result.push_back(new VarHolder(move(value)));
+        return result;
+    }
+    vector<VarHolder*> result;
+    result.reserve(futures.size());
+    Var* prev_wait = nullptr;
+    Var* last_launch = futures.back()->var;
+    for (size_t i = 0; i < buckets.size(); ++i) {
+        auto completion = std::make_shared<NcclBucketCompletion>();
+        if (auto* deferred = dynamic_cast<NcclAllReduceDeferredOp*>(buckets[i].producer))
+            deferred->completion = completion;
+        else if (auto* many = dynamic_cast<NcclAllReduceManyOp*>(buckets[i].producer))
+            many->completion = completion;
+        auto outputs = join(move(buckets[i].vars), false);
+        auto* wait_op = static_cast<NcclWaitManyOp*>(outputs.front()->input());
+        wait_op->completion = move(completion);
+        Var* dep = (i == 0) ? last_launch : prev_wait;
+        if (dep) {
+            wait_op->add_inputs(vector<Node*>{dep});
+            wait_op->_inputs.back().reverse().index = -1;
+        }
+        prev_wait = outputs.front().ptr;
+        for (auto& value : outputs) result.push_back(new VarHolder(move(value)));
+    }
     return result;
 }
 
