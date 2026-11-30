@@ -489,6 +489,8 @@ include docs/notes/runtime/pipelined-execution.en.md
 include docs/notes/runtime/pipelined-execution.md
 include docs/notes/runtime/runtime-introspection.en.md
 include docs/notes/runtime/runtime-introspection.md
+include docs/notes/static-fake-tensors.en.md
+include docs/notes/static-fake-tensors.md
 include docs/performance/benchmarking.en.md
 include docs/performance/benchmarking.md
 include docs/performance/comparison.en.md
