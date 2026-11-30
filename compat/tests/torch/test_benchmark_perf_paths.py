@@ -1396,8 +1396,8 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                     ).numpy()
 
                 h = bn2(c2(y1))
-                h += y1
-                y2 = torch.nn.functional.relu(h)
+                h_sum = h + y1
+                y2 = torch.nn.functional.relu(h_sum)
                 self.assertEqual(y2._inputs()[0]._producer_op(), "code")
                 y3 = torch.nn.functional.silu(c3(y2))
                 self.assertEqual(y3._inputs()[0]._producer_op(), "code")
