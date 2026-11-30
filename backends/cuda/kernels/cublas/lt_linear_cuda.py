@@ -957,7 +957,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     # parallelism while preserving the bias-before-rounding boundary.
     split_deep_dot = deep_dot and rows * cout <= (1 << 21)
     shortlist = 24 if (tune_large or tuned_half or fp32_tune) else _CANDIDATES
-    workspace = (32 << 20) if (tuned_half or split_deep_dot) else _WORKSPACE
+    workspace = (32 << 20) if (tuned_half or tune_large or split_deep_dot) else _WORKSPACE
     if fp32_nn:
         workspace = max(workspace, wt_bytes + (8 << 20))
     workspace_tiers = """

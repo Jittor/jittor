@@ -1633,6 +1633,32 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertIsNotNone(x_t.grad)
             self.assertIsNotNone(k_t.grad)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave38_half_depthwise_rows_and_block_filter_grad(self):
+        rng = np.random.RandomState(38)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # BF16/FP16 7x7 depthwise conv fwd + dx (4x2 row reuse) + dw (1D block reduction, no atomicAdd)
+            for dtype, tol in ((torch.bfloat16, 2e-2), (torch.float16, 1e-2)):
+                x_np = (rng.randn(4, 16, 28, 28) * 0.25).astype(np.float32)
+                k_np = (rng.randn(16, 1, 7, 7) * 0.1).astype(np.float32)
+                b_np = (rng.randn(16) * 0.1).astype(np.float32)
+                g_np = (rng.randn(4, 16, 28, 28) * 0.25).astype(np.float32)
+                x = torch.nn.Parameter(torch.tensor(x_np, device="cuda").to(dtype))
+                k = torch.nn.Parameter(torch.tensor(k_np, device="cuda").to(dtype))
+                b = torch.nn.Parameter(torch.tensor(b_np, device="cuda").to(dtype))
+                y = torch.nn.functional.conv2d(x, k, b, padding=3, groups=16)
+                (y * torch.tensor(g_np, device="cuda").to(dtype)).sum().backward()
+                # Compare against FP32 reference
+                xf = torch.nn.Parameter(torch.tensor(x_np, device="cuda"))
+                kf = torch.nn.Parameter(torch.tensor(k_np, device="cuda"))
+                bf = torch.nn.Parameter(torch.tensor(b_np, device="cuda"))
+                yf = torch.nn.functional.conv2d(xf, kf, bf, padding=3, groups=16)
+                (yf * torch.tensor(g_np, device="cuda")).sum().backward()
+                self.assertLess(float(np.abs(y.detach().float().cpu().numpy() - yf.detach().cpu().numpy()).max()), tol)
+                self.assertLess(float(np.abs(x.grad.float().cpu().numpy() - xf.grad.cpu().numpy()).max()), tol)
+                self.assertLess(float(np.abs(k.grad.float().cpu().numpy() - kf.grad.cpu().numpy()).max()), tol * 4)
+                self.assertLess(float(np.abs(b.grad.float().cpu().numpy() - bf.grad.cpu().numpy()).max()), tol * 4)
+
 
 if __name__ == "__main__":
     unittest.main()

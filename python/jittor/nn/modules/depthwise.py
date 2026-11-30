@@ -104,7 +104,8 @@ def _supports_depthwise_conv2d(x, weight, bias, stride, padding, dilation, group
 def _depthwise_conv2d(x, weight, bias, stride, padding, dilation, groups,
                       *, _depthwise_fast_path=True):
     operator = DepthwiseConv(stride, padding, dilation)
-    if (isinstance(bias, jt.Var) and not jt.flags.amp_reg and dtype_name(bias.dtype) == "float32"
+    if (isinstance(bias, jt.Var) and not jt.flags.amp_reg
+            and dtype_name(bias.dtype) == dtype_name(x.dtype)
             and x._storage_is_contiguous()
             and _supports_depthwise_rows(x, weight, operator._output_shape(x, weight),
                                          operator.stride, operator.dilation)):

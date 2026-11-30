@@ -854,13 +854,14 @@ __global__ void __launch_bounds__(THREADS) backward(
             const float4 vv = *reinterpret_cast<const float4*>(sv + d * KP + ax * 4);
             const float qr[2] = {qv.x, qv.y}, orr[2] = {ov.x, ov.y};
             const float kc[4] = {kv.x, kv.y, kv.z, kv.w}, vc[4] = {vv.x, vv.y, vv.z, vv.w};
+            const float qrs[2] = {__fmul_rn(qr[0], scale), __fmul_rn(qr[1], scale)};
             #pragma unroll
             for (int r = 0; r < 2; r++)
                 #pragma unroll
                 for (int c = 0; c < 4; c++) {
                     // Match forward's rounded Q scaling without changing the
                     // unscaled shared Q used by the key-gradient product.
-                    s[r][c] = fmaf(__fmul_rn(qr[r], scale), kc[c], s[r][c]);
+                    s[r][c] = fmaf(qrs[r], kc[c], s[r][c]);
                     dp[r][c] = fmaf(orr[r], vc[c], dp[r][c]);
                 }
         }
