@@ -252,7 +252,7 @@ class AffineTransform(Transform):
     @property
     def sign(self):
         if isinstance(self.scale, jt.Var):
-            return jt.sign(self.scale)
+            return get_install_context(jt).target_namespace.sign(self.scale)
         return 1 if self.scale >= 0 else -1
 
     def _call(self, x):
