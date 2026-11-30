@@ -13,12 +13,12 @@ from jittor_utils.misc import download_url_to_local
 from jittor_utils import cuda_wheel
 from jittor_utils import manifest
 from jittor_utils.env_config import build_env
-from typing import Any, Dict
+from typing import Dict, Optional, Tuple
 
 
-#: nvcc version string -> the resolved wheel stack, or None when the build
+#: (nvcc version, compiler path) -> resolved wheel stack, or None when the build
 #: falls back to the system CUDA. None is a cached answer, not a cache miss.
-_cuda_wheel_stacks: Dict[str, Any] = {}
+_cuda_wheel_stacks: Dict[Tuple[str, str], Optional[cuda_wheel.CudaWheelStack]] = {}
 
 
 def _truthy(value):
