@@ -502,85 +502,72 @@ def define(qualname, schema, *, lib=None, tags=()):
         target.define(name + schema, tags=tags)
 
 
-def custom_op(name=None, fn=None, *args, **kwargs):
-    """torch.library.custom_op -- a generic registration API.
+class CustomOpDef:
+    """Executable definition backed by the installation-owned operator registry.
 
-    It used to carry a hard-coded branch comparing ``name`` against one
-    specific downstream library's operator, throwing the caller's
-    implementation away and substituting the shim's own.  A model-specific
-    special case inside a general-purpose registration API silently
-    overrides any library that registers that exact name.
-    Integration-supplied replacements now come from
-    jittor.compat.integrations, keyed by name, and the substitution is
-    recorded on the operator as ``_overridden_by_integration``.
+    This is the Python registration surface, not a libtorch dispatcher or a
+    promise of FakeTensor/compile support. Unsupported attributes stay absent.
     """
-    def decorator(implementation):
-        namespace = op_name = None
-        if isinstance(name, str) and "::" in name:
-            namespace, op_name = name.split("::", 1)
-            override = _integration_custom_op_overrides().get(name)
-            op = _library_state()["dispatcher"].get_or_create(namespace, op_name)
-            if override is not None:
-                _set_attr(op, "_overridden_by_integration", name)
-            op.register_impl(
-                "CompositeExplicitAutograd", override or implementation,
-                allow_override=True
-            )
-        # torch 2.6+ returns a definition object whose methods register the
-        # fake/kernel/autograd parts (`@op.register_fake`). Callers still call
-        # the definition as the eager implementation.
-        return _CustomOpDef(implementation, namespace, op_name)
 
-    return decorator(fn) if fn is not None else decorator
+    def __init__(self, operator, implementation):
+        self._opoverload = operator
+        self._init_fn = implementation
+        self._namespace = operator.namespace
+        self._name = operator.name
 
-
-class _CustomOpDef:
-    """The object `torch.library.custom_op` returns from torch 2.6 on."""
-
-    def __init__(self, implementation, namespace=None, name=None):
-        object.__setattr__(self, "_implementation", implementation)
-        object.__setattr__(self, "_namespace", namespace)
-        object.__setattr__(self, "_name", name)
+    @property
+    def _qualname(self):
+        return self._namespace + "::" + self._name
 
     def __call__(self, *args, **kwargs):
-        return object.__getattribute__(self, "_implementation")(*args, **kwargs)
-
-    def __getattr__(self, attribute):
-        return getattr(object.__getattribute__(self, "_implementation"), attribute)
-
-    def _qualname(self):
-        namespace = object.__getattribute__(self, "_namespace")
-        name = object.__getattribute__(self, "_name")
-        return "%s::%s" % (namespace, name) if namespace and name else None
+        return self._opoverload(*args, **kwargs)
 
     def register_fake(self, fn):
-        qualname = self._qualname()
-        if qualname is not None:
-            register_fake(qualname, fn)
-        return fn
+        return register_fake(self._opoverload, fn)
 
-    def register_kernel(self, *args, **kwargs):
-        # register_kernel(dispatch_key) -> decorator, or (dispatch_key, fn).
-        fn = args[-1] if args and callable(args[-1]) else None
-        if fn is not None and len(args) >= 2:
-            qualname = self._qualname()
-            if qualname is not None:
-                impl(qualname, args[0], fn)
-            return fn
+    def register_kernel(self, device_types, fn=None):
+        keys = {None: "CompositeExplicitAutograd", "cpu": "CPU",
+                "cuda": "CUDA", "npu": "PrivateUse1"}
+        devices = (device_types,) if device_types is None or isinstance(device_types, str) else tuple(device_types)
+        if not devices or any(device not in keys for device in devices):
+            raise NotImplementedError("custom operator device registration is unsupported: " + repr(device_types))
 
-        def decorator(function):
-            qualname = self._qualname()
-            if qualname is not None:
-                impl(qualname, args[0], function)
+        def register(function):
+            if not callable(function):
+                raise TypeError("custom operator kernel must be callable")
+            for device in devices:
+                self._opoverload.register_impl(keys[device], function, allow_override=True)
             return function
 
-        return decorator
+        return register(fn) if fn is not None else register
 
-    def register_autograd(self, fn):
-        qualname = self._qualname()
-        if qualname is not None:
-            register_autograd(qualname, fn)
-        return fn
+    def register_autograd(self, backward, *, setup_context=None):
+        return register_autograd(self._opoverload, backward, setup_context=setup_context)
+
+
+def custom_op(name=None, fn=None, *args, **kwargs):
+    """Register an eager implementation and return its real definition object.
+
+    The underlying registry retains its documented approximation boundaries;
+    a custom definition calls that registry, including later kernel and
+    autograd registrations, rather than bypassing it with the original fn.
+    """
+    if not isinstance(name, str) or name.count("::") != 1 or not all(name.split("::")):
+        raise ValueError("operator name must have the form namespace::name")
+
+    def decorator(implementation):
+        if not callable(implementation):
+            raise TypeError("custom operator implementation must be callable")
+        namespace, op_name = name.split("::")
+        override = _integration_custom_op_overrides().get(name)
+        op = _library_state()["dispatcher"].get_or_create(namespace, op_name)
+        if override is not None:
+            _set_attr(op, "_overridden_by_integration", name)
+        definition = CustomOpDef(op, implementation)
+        definition.register_kernel(kwargs.get("device_types"), override or implementation)
+        return definition
+
+    return decorator(fn) if fn is not None else decorator
 
 
 def register_fake(op, func=None, *, lib=None, **kwargs):
@@ -723,6 +710,12 @@ def install_torch_library(torch_module, modules):
     torch_module.library = library_module
     torch_module._ops = ops_module
     torch_module.ops = state["dispatcher"]
+    # Publish the executable provider before permissive internal discovery.
+    internal_library = ctx.registry.ensure("torch._library", package=True)
+    custom_ops = ctx.registry.ensure("torch._library.custom_ops")
+    custom_ops.CustomOpDef = CustomOpDef
+    custom_ops.custom_op = custom_op
+    torch_module._library = internal_library
     install_collective_dispatcher(state["dispatcher"])
     torch_module.Tag = Tag
     torch_c = modules.get("torch._C")
