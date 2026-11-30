@@ -9,6 +9,10 @@ from ...permissive import install_permissive_package
 from ...transaction import active_transaction
 from ..fidelity import Fidelity, register_fidelity
 from ..library import infer_schema as _api_library_infer_schema
+from ..jit_helpers import (
+    reject_script_if_tracing_compilation,
+    script_if_tracing as _api_jit_script_if_tracing,
+)
 from ..library import install_torch_library
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
@@ -92,12 +96,16 @@ def compile(model=None, *args, **kwargs):
 
 
 def script(obj=None, **kwargs):
-    """TorchScript scripting remains an explicit eager pass-through."""
-    return obj if obj is not None else (lambda value: value)
+    """Keep the eager facade; conditional scripting requests are unsupported."""
+    if obj is None:
+        return lambda value: script(value, **kwargs)
+    reject_script_if_tracing_compilation(obj)
+    return obj
 
 
 def trace(func=None, example_inputs=None, *args, **kwargs):
     """Expose eager tracing behavior as a stable module-level object."""
+    reject_script_if_tracing_compilation(func)
     from ...stub_policy import degraded, unimplemented
     if kwargs.get("check_trace"):
         unimplemented(
@@ -440,10 +448,6 @@ def _api_compiler_reset(*a, **k):
 
 def _api_compiler_cudagraph_mark_step_begin(*a, **k):
     return None
-
-
-def _api_jit_script_if_tracing(f):
-    return f
 
 
 def _api_jit_ignore(f=None, **k):
