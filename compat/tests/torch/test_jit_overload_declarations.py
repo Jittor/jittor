@@ -16,7 +16,8 @@ class Declared(torch.nn.Module):
         return value[0] + 1 if isinstance(value, list) else value * 2
 
 
-def _declare_free_overloads():
+@pytest.fixture(scope="module")
+def free_overload():
     @torch.jit._overload
     def free_overload(value: int) -> int:
         pass
@@ -32,8 +33,6 @@ def _declare_free_overloads():
     return free_overload
 
 
-free_overload = _declare_free_overloads()
-
 def invalid_declaration(value: int) -> int:
     return value + 1
 
@@ -48,7 +47,7 @@ def test_method_declarations_keep_order_annotations_and_real_eager_execution():
     assert Declared()([value]).tolist() == [2.0, 3.0]
 
 
-def test_function_declarations_are_registered_without_replacing_eager_implementation():
+def test_function_declarations_are_registered_without_replacing_eager_implementation(free_overload):
     declarations = internal._get_fn_overloads(internal._qualified_name(free_overload))
     assert len(declarations) == 2
     assert [fn.__annotations__['value'] for fn in declarations] == [int, float]
@@ -85,7 +84,7 @@ def test_clear_function_declarations():
         internal._clear_fn_overloads(name)
 
 
-def test_compilation_does_not_claim_eager_identity_as_a_script_artifact():
+def test_compilation_does_not_claim_eager_identity_as_a_script_artifact(free_overload):
     if hasattr(torch, '_torch_compat_install_context'):
         with pytest.raises(NotImplementedError, match='overload declarations'):
             torch.jit.script(Declared())
