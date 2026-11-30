@@ -132,9 +132,10 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 
 }
 """
 
-_GELU_BIAS_BACKWARD = _GELU_EXACT_DERIVATIVE + r"""
-__global__ static void gelu_backward_with_bias(const float* dy, const float* x,
-        float* dx, float* partial, int64_t rows, int64_t columns) {
+_GELU_BIAS_BACKWARD_BODY = r"""
+__global__ static void gelu_backward_with_bias(const in0_type* __restrict__ dy,
+        const in1_type* __restrict__ x, out0_type* __restrict__ dx,
+        float* __restrict__ partial, int64_t rows, int64_t columns) {
     constexpr int tile_rows = 32;
     const int64_t column = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= columns) return;
@@ -143,8 +144,8 @@ __global__ static void gelu_backward_with_bias(const float* dy, const float* x,
     float sum = 0.0f;
     for (int64_t row = begin; row < end; ++row) {
         const int64_t index = row * columns + column;
-        const float grad = jt_gelu_exact_bwd(dy[index], x[index]);
-        dx[index] = grad;
+        const float grad = GELU_BWD_FN(static_cast<float>(dy[index]), static_cast<float>(x[index]));
+        dx[index] = out0_type(grad);
         sum += grad;
     }
     partial[(int64_t)blockIdx.y * columns + column] = sum;
@@ -154,32 +155,10 @@ gelu_backward_with_bias<<<dim3((columns + 255) / 256, out1->shape[0]), 256>>>(
     in0_p, in1_p, out0_p, out1_p, out0->num / columns, columns);
 """
 
+_GELU_BIAS_BACKWARD = (_GELU_EXACT_DERIVATIVE
+                       + _GELU_BIAS_BACKWARD_BODY.replace("GELU_BWD_FN", "jt_gelu_exact_bwd"))
 
-def _gelu_backward_bias_cuda(grad):
-    """Collect column sums while evaluating a pending FP32 exact GELU VJP."""
-    import jittor as jt
-
-    if (dtype_name(grad.dtype) != "float32"
-            or not jt.core._pending_cuda_code_is(grad, _GELU_EXACT_BWD, "")):
-        return None
-    columns = grad.shape[-1]
-    if not columns:
-        return None
-    tiles = (grad.numel() // columns + 31) // 32
-    if not 0 < tiles <= 65535:
-        return None
-    dx, partial = jt.code([grad.shape, (tiles, columns)], ["float32", "float32"],
-                          grad._inputs(), cuda_src=_GELU_BIAS_BACKWARD)
-    return dx, partial.sum(0)
-
-_GELU_TANH_FWD = r"""
-__device__ __forceinline__ float jt_gelu_fwd(float v) {
-    float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-    return 0.5f * v * (1.0f + tanhf(inner));
-}
-""" + _GELU_FWD
-
-_GELU_TANH_BWD = r"""
+_GELU_TANH_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_gelu_tanh_bwd(float dy, float v) {
     float v2 = v * v;
     float inner = 0.7978845608028654f * (v + 0.044715f * v2 * v);
@@ -188,6 +167,46 @@ __device__ __forceinline__ float jt_gelu_tanh_bwd(float dy, float v) {
     float d_inner = 0.7978845608028654f * (1.0f + 0.134145f * v2);
     return dy * (0.5f * (1.0f + t) + 0.5f * v * sech2 * d_inner);
 }
+"""
+
+_GELU_TANH_BIAS_BACKWARD = (_GELU_TANH_DERIVATIVE
+                            + _GELU_BIAS_BACKWARD_BODY.replace("GELU_BWD_FN", "jt_gelu_tanh_bwd"))
+
+
+def _gelu_backward_bias_cuda(grad):
+    """Collect column sums while evaluating a pending CUDA GELU (exact or tanh) VJP."""
+    import jittor as jt
+
+    dt = dtype_name(grad.dtype)
+    if dt not in ("float32", "float16", "bfloat16"):
+        return None
+    if jt.core._pending_cuda_code_is(grad, _GELU_EXACT_BWD, ""):
+        src = _GELU_BIAS_BACKWARD
+    elif jt.core._pending_cuda_code_is(grad, _GELU_TANH_BWD, ""):
+        src = _GELU_TANH_BIAS_BACKWARD
+    else:
+        return None
+    columns = grad.shape[-1]
+    if not columns:
+        return None
+    tiles = (grad.numel() // columns + 31) // 32
+    if not 0 < tiles <= 65535:
+        return None
+    dx, partial = jt.code([grad.shape, (tiles, columns)], [dt, "float32"],
+                          grad._inputs(), cuda_src=src)
+    db = partial.sum(0)
+    if dt != "float32":
+        db = db.cast(dt)
+    return dx, db
+
+_GELU_TANH_FWD = r"""
+__device__ __forceinline__ float jt_gelu_fwd(float v) {
+    float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    return 0.5f * v * (1.0f + tanhf(inner));
+}
+""" + _GELU_FWD
+
+_GELU_TANH_BWD = _GELU_TANH_DERIVATIVE + r"""
 __global__ static void gelu_tanh_backward_vec16(
         const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
         out0_type* __restrict__ grad_x, long long n) {

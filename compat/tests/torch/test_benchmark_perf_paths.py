@@ -1488,6 +1488,52 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertLess(float(np.abs(w.grad.float().cpu().numpy() - dw_ref).max()), tol)
                 self.assertLess(float(np.abs(b.grad.float().cpu().numpy() - db_ref).max()), tol)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave35_tiny_cin_vec4_and_small_mlp_f32(self):
+        rng = np.random.RandomState(35)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            for (rows, cin, cout), use_relu in [
+                ((4099, 3, 128), True),
+                ((2048, 6, 64), False),
+                ((4096, 96, 64), True),
+                ((2051, 64, 64), False),
+                ((1025, 20, 32), True),
+            ]:
+                x_np = rng.randn(rows, cin).astype(np.float32)
+                w_np = rng.randn(cout, cin).astype(np.float32) * 0.1
+                b_np = rng.randn(cout).astype(np.float32) * 0.1
+                ref = x_np @ w_np.T + b_np
+                if use_relu:
+                    ref = np.maximum(ref, 0.0)
+                x = torch.tensor(x_np, device="cuda")
+                w = torch.tensor(w_np, device="cuda")
+                b = torch.tensor(b_np, device="cuda")
+                y = torch.nn.functional.linear(x, w, b)
+                if use_relu:
+                    y = torch.nn.functional.relu(y)
+                self.assertLess(
+                    float(np.abs(y.cpu().numpy() - ref).max()), 1e-4,
+                    f"mismatch for ({rows}, {cin}, {cout}) relu={use_relu}",
+                )
+
+            # FP16 bias-free capture linear keeps tight FP32-accum split-K parity
+            x_np = rng.randn(128, 1280).astype(np.float16)
+            w_np = (rng.randn(2048, 1280) * 0.02).astype(np.float16)
+            ref = x_np.astype(np.float32) @ w_np.astype(np.float32).T
+            xh = torch.tensor(x_np, device="cuda", dtype=torch.float16)
+            wh = torch.tensor(w_np, device="cuda", dtype=torch.float16)
+
+            def lm_head(inp):
+                return torch.nn.functional.linear(inp, wh, None)
+
+            lm_head(xh).sync()
+            runner = torch.compile(lm_head, mode="reduce-overhead")
+            for _ in range(4):
+                o = runner(xh)
+                o.sync()
+            self.assertGreater(runner.stats["graph"], 0, runner.refused or runner.graph_refused)
+            self.assertLess(float(np.abs(o.float().cpu().numpy() - ref).max()), 2e-2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -245,6 +245,137 @@ __global__ static void jt_lt_tiny_k_f32(
     }
 }
 
+template <int CIN, int COUT4, bool RELU>
+__global__ static void jt_lt_tiny_k_vec4_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows) {
+    constexpr int COUT = COUT4 * 4;
+    __shared__ float sw_t[CIN * COUT];
+    __shared__ float sb[COUT];
+    const int wn = COUT * CIN;
+    for (int i = threadIdx.x; i < wn; i += blockDim.x) {
+        int c = i / CIN;
+        int k = i - c * CIN;
+        sw_t[k * COUT + c] = w[i];
+    }
+    for (int i = threadIdx.x; i < COUT; i += blockDim.x) sb[i] = bias[i];
+    __syncthreads();
+    const int64_t total4 = rows * COUT4;
+    float4* out4 = reinterpret_cast<float4*>(out);
+    const float4* sb4 = reinterpret_cast<const float4*>(sb);
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total4; idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t r = idx / COUT4;
+        const int c4 = (int)(idx - r * COUT4);
+        const float* xr = x + r * CIN;
+        float4 acc = sb4[c4];
+        #pragma unroll
+        for (int k = 0; k < CIN; ++k) {
+            const float xv = xr[k];
+            const float4 wk = reinterpret_cast<const float4*>(sw_t + k * COUT)[c4];
+            acc.x = __fmaf_rn(xv, wk.x, acc.x);
+            acc.y = __fmaf_rn(xv, wk.y, acc.y);
+            acc.z = __fmaf_rn(xv, wk.z, acc.z);
+            acc.w = __fmaf_rn(xv, wk.w, acc.w);
+        }
+        if (RELU) {
+            acc.x = acc.x > 0.0f ? acc.x : 0.0f;
+            acc.y = acc.y > 0.0f ? acc.y : 0.0f;
+            acc.z = acc.z > 0.0f ? acc.z : 0.0f;
+            acc.w = acc.w > 0.0f ? acc.w : 0.0f;
+        }
+        out4[idx] = acc;
+    }
+}
+
+template <int CIN, int COUT, bool RELU>
+__global__ static void jt_lt_small_f32(
+        const float* __restrict__ x, const float* __restrict__ w,
+        const float* __restrict__ bias, float* __restrict__ out,
+        int64_t rows) {
+    constexpr int NT = COUT / 4;
+    constexpr int W_TOTAL = COUT * CIN;
+    __shared__ float sw[CIN * COUT];
+    __shared__ float sb[COUT];
+    __shared__ float sx[32 * 20];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < W_TOTAL; i += blockDim.x) {
+        int c = i / CIN;
+        int k = i - c * CIN;
+        sw[k * COUT + c] = w[i];
+    }
+    for (int c = tid; c < COUT; c += blockDim.x) sb[c] = bias[c];
+    __syncthreads();
+    const int tn = tid % NT;
+    const int tm = tid / NT;
+    const float4 b4 = reinterpret_cast<const float4*>(sb)[tn];
+    for (int64_t row_base = (int64_t)blockIdx.x * 32;
+         row_base < rows; row_base += (int64_t)gridDim.x * 32) {
+        float acc00 = b4.x, acc01 = b4.y, acc02 = b4.z, acc03 = b4.w;
+        float acc10 = b4.x, acc11 = b4.y, acc12 = b4.z, acc13 = b4.w;
+        float acc20 = b4.x, acc21 = b4.y, acc22 = b4.z, acc23 = b4.w;
+        float acc30 = b4.x, acc31 = b4.y, acc32 = b4.z, acc33 = b4.w;
+        for (int k0 = 0; k0 < CIN; k0 += 16) {
+            const int k_len = (k0 + 16 <= CIN) ? 16 : (CIN - k0);
+            const int k_vec = k_len >> 2;
+            const int n_loads = 32 * k_vec;
+            for (int li = tid; li < n_loads; li += blockDim.x) {
+                const int lr = li / k_vec;
+                const int lk4 = li - lr * k_vec;
+                const int64_t gr = row_base + lr;
+                float4 xv = (gr < rows)
+                    ? reinterpret_cast<const float4*>(x + gr * CIN + k0)[lk4]
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float* dst = sx + lr * 20 + (lk4 << 2);
+                dst[0] = xv.x; dst[1] = xv.y; dst[2] = xv.z; dst[3] = xv.w;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                if (kk >= k_len) break;
+                const float4 w4 = reinterpret_cast<const float4*>(sw + (k0 + kk) * COUT)[tn];
+                const float a0 = sx[(tm * 4 + 0) * 20 + kk];
+                const float a1 = sx[(tm * 4 + 1) * 20 + kk];
+                const float a2 = sx[(tm * 4 + 2) * 20 + kk];
+                const float a3 = sx[(tm * 4 + 3) * 20 + kk];
+                acc00 = __fmaf_rn(a0, w4.x, acc00);
+                acc01 = __fmaf_rn(a0, w4.y, acc01);
+                acc02 = __fmaf_rn(a0, w4.z, acc02);
+                acc03 = __fmaf_rn(a0, w4.w, acc03);
+                acc10 = __fmaf_rn(a1, w4.x, acc10);
+                acc11 = __fmaf_rn(a1, w4.y, acc11);
+                acc12 = __fmaf_rn(a1, w4.z, acc12);
+                acc13 = __fmaf_rn(a1, w4.w, acc13);
+                acc20 = __fmaf_rn(a2, w4.x, acc20);
+                acc21 = __fmaf_rn(a2, w4.y, acc21);
+                acc22 = __fmaf_rn(a2, w4.z, acc22);
+                acc23 = __fmaf_rn(a2, w4.w, acc23);
+                acc30 = __fmaf_rn(a3, w4.x, acc30);
+                acc31 = __fmaf_rn(a3, w4.y, acc31);
+                acc32 = __fmaf_rn(a3, w4.z, acc32);
+                acc33 = __fmaf_rn(a3, w4.w, acc33);
+            }
+            __syncthreads();
+        }
+        float* o_base = out + (row_base + tm * 4) * COUT;
+        auto store_row = [&](int m, float v0, float v1, float v2, float v3) {
+            if (row_base + tm * 4 + m < rows) {
+                float4 o4;
+                o4.x = RELU ? (v0 > 0.0f ? v0 : 0.0f) : v0;
+                o4.y = RELU ? (v1 > 0.0f ? v1 : 0.0f) : v1;
+                o4.z = RELU ? (v2 > 0.0f ? v2 : 0.0f) : v2;
+                o4.w = RELU ? (v3 > 0.0f ? v3 : 0.0f) : v3;
+                reinterpret_cast<float4*>(o_base + (int64_t)m * COUT)[tn] = o4;
+            }
+        };
+        store_row(0, acc00, acc01, acc02, acc03);
+        store_row(1, acc10, acc11, acc12, acc13);
+        store_row(2, acc20, acc21, acc22, acc23);
+        store_row(3, acc30, acc31, acc32, acc33);
+    }
+}
+
 template <int COUT, bool RELU>
 __global__ static void jt_lt_thin_cout_f32(
         const float* __restrict__ x, const float* __restrict__ w,
@@ -729,6 +860,22 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
     if (dtype == "float32" and act in ("", "relu")
             and 1 <= cin <= 8 and 16 <= cout <= 512 and rows >= 1024):
         relu_flag = "true" if act == "relu" else "false"
+        if (cout % 4) == 0:
+            cout4 = cout // 4
+            return f"""
+    if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST
+        && ((reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0)) {{
+        int64_t total4 = (int64_t){rows} * {cout4};
+        int blocks = (int)std::min<int64_t>((total4 + 255) / 256, 65535);
+        jt_lt_tiny_k_vec4_f32<{cin}, {cout4}, {relu_flag}><<<blocks, 256, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
         return f"""
     if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST) {{
         int64_t total = (int64_t){rows} * {cout};
@@ -757,6 +904,26 @@ def _source(rows, cin, cout, dtype, capture=False, act=""):
             reinterpret_cast<const float*>(in2_p),
             reinterpret_cast<float*>(out0_p),
             {rows}, {cin4});
+        return;
+    }}
+    """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
+    if (dtype == "float32" and act in ("", "relu")
+            and 16 <= cin <= 128 and 16 <= cout <= 128
+            and (cin % 4) == 0 and (cout % 4) == 0 and cin * cout <= 8192
+            and rows >= 512 and rows * cin * cout <= (1 << 26)):
+        relu_flag = "true" if act == "relu" else "false"
+        threads = 8 * (cout // 4)
+        return f"""
+    if (jittor::float32_matmul_tier() == jittor::F32_HIGHEST
+        && ((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0)) {{
+        int blocks = (int)std::min<int64_t>(((int64_t){rows} + 31) / 32, 65535);
+        jt_lt_small_f32<{cin}, {cout}, {relu_flag}><<<blocks, {threads}, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const float*>(in0_p),
+            reinterpret_cast<const float*>(in1_p),
+            reinterpret_cast<const float*>(in2_p),
+            reinterpret_cast<float*>(out0_p),
+            {rows});
         return;
     }}
     """ + _source_cublaslt(rows, cin, cout, dtype, capture=capture, act=act)
@@ -1158,12 +1325,12 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     if fp32_nn:
         workspace = max(workspace, wt_bytes + (8 << 20))
     compare_blas = int(capture_tuning and not fold_bias and not forward_bias and not act)
-    bf16_safe = bool(bf16_inference or dtype == "bfloat16")
+    half_safe = bool(bf16_inference or dtype in ("bfloat16", "float16"))
     reduction_policy = """
         const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
         CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
                                                    &reduction, sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
-""" if bf16_safe else ""
+""" if half_safe else ""
     deep_dot_plans = """
         jt_lt_check_deep_dot_plans(lt, op, la, lb, lc, candidates, wsize, 8);
 """ if bf16_inference and cin >= 2 * max(rows, cout) else ""
@@ -1221,7 +1388,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
             if ({int(use_broadcast)} && broadcast_op_nn && bias_layout)
                 add_group(broadcast_op_nn, la_nn, bias_layout, nn_ws, true, true);
         }}""" if fp32_nn else ""
-    restore_scheme = "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE" if bf16_safe else "CUBLASLT_REDUCTION_SCHEME_MASK"
+    restore_scheme = "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE" if half_safe else "CUBLASLT_REDUCTION_SCHEME_MASK"
 
     return f"""
     const int rows = {rows}, cin = {cin}, cout = {cout};
