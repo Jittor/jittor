@@ -54,20 +54,17 @@ def _install_torchdata_stateful_dataloader(g, registry=None):
     setattr(torchdata, "stateful_dataloader", stateful)
 
 
-class _TorchDataset:
-    @classmethod
-    def __class_getitem__(cls, item):
-        # torch's Dataset takes a type parameter (`class VisionDataset(Dataset[T_co])`);
-        # the parameter is static typing only, so the answer is the class.
-        return cls
+_T_co_data = _typing_data.TypeVar("_T_co", covariant=True)
 
+
+class _TorchDataset(_typing_data.Generic[_T_co_data]):
     def __getitem__(self, i):
         raise NotImplementedError
     def __add__(self, other):
         return _ConcatDataset([self, other])
 
 
-class _IterableDataset(_TorchDataset):
+class _IterableDataset(_TorchDataset[_T_co_data], _typing_data.Iterable[_T_co_data]):
     def __iter__(self):
         raise NotImplementedError
 
@@ -124,7 +121,7 @@ def _tensor_dataset_batch(loader, batch_indices):
     return result
 
 
-class _ConcatDataset(_TorchDataset):
+class _ConcatDataset(_TorchDataset[_T_co_data]):
     def __init__(self, datasets):
         self.datasets = list(datasets)
         self.cumulative_sizes = []
@@ -141,7 +138,7 @@ class _ConcatDataset(_TorchDataset):
         return self.datasets[dataset_idx][idx - prev]
 
 
-class _Subset(_TorchDataset):
+class _Subset(_TorchDataset[_T_co_data]):
     def __init__(self, dataset, indices):
         self.dataset = dataset
         self.indices = list(indices)
