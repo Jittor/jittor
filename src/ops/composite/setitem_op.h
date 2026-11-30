@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <cstring>
 #include "core/op.h"
 #include "core/var_slices.h"
 
@@ -20,8 +21,19 @@ struct SetitemOp : Op {
     int first_oid_of_var, var_dim;
     int bmask;
     NanoString op;
+    bool has_const_val = false;
+    NanoString const_dtype;
+    int64 const_bits = 0;
 
     SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op=ns_void);
+    SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString const_dtype, NanoString op=ns_void);
+
+    template<class T>
+    inline T const_scalar() const {
+        T v{};
+        std::memcpy(&v, &const_bits, sizeof(T));
+        return v;
+    }
     
     const char* name() const override { return "setitem"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

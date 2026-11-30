@@ -324,8 +324,9 @@ def gen_jit_op_maker(op_headers, export=False, extra_flags="", backend=None):
                 # storage contract is validated by the operator itself.
                 if argument_name not in ("outputs", "out"):
                     placement_inputs.append(f"collect_placement_inputs({argument_name}, _placement_inputs);")
-                    storage_inputs.append(
-                        f"adapt_storage_input<{op_name}>({argument_name}, _storage_owners);")
+                    if "strided_inputs" not in attrs:
+                        storage_inputs.append(
+                            f"adapt_storage_input<{op_name}>({argument_name}, _storage_owners);")
         placement_setup = (f"if ({op_name}::accepts_cpu_scalar_operands) {{\n"
                            "PlacementInputs _placement_inputs;\n" + "\n".join(placement_inputs) +
                            "\nadapt_cpu_scalar_operands(_placement_inputs, _storage_owners);\n}")

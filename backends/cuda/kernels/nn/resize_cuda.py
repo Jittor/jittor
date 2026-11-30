@@ -1,0 +1,377 @@
+"""Fused CUDA kernel for 2-D bilinear resize / interpolate."""
+
+import jittor as jt
+from jittor._core.dtypes import dtype_name as _dtype_name
+from jittor._core.var import device_scope_like
+from jittor._runtime.dispatch import register_kernel
+
+
+_RESIZE_CUDA_HEADER = r"""
+#include <cmath>
+#include <type/fp16_compute.h>
+
+__device__ __forceinline__ float _jt_rs_floor(float x) { return ::floorf(x); }
+__device__ __forceinline__ double _jt_rs_floor(double x) { return ::floor(x); }
+
+template <typename AccT>
+__device__ __forceinline__ AccT _jt_rs_coord(
+    int64_t idx, int64_t in_size, int64_t out_size, int align_corners, int tf_mode
+) {
+    AccT c;
+    if (align_corners) {
+        int64_t denom = out_size > 1 ? (out_size - 1) : 1;
+        c = ((AccT)idx * (AccT)(in_size - 1)) / (AccT)denom;
+    } else if (tf_mode) {
+        c = ((AccT)idx * (AccT)in_size) / (AccT)out_size;
+        if (out_size > in_size) {
+            if (c < (AccT)0) c = (AccT)0;
+            if (c > (AccT)(in_size - 1)) c = (AccT)(in_size - 1);
+        }
+    } else {
+        c = (((AccT)idx + (AccT)0.5) * (AccT)in_size) / (AccT)out_size - (AccT)0.5;
+        if (out_size > in_size) {
+            if (c < (AccT)0) c = (AccT)0;
+            if (c > (AccT)(in_size - 1)) c = (AccT)(in_size - 1);
+        }
+    }
+    return c;
+}
+
+template <typename T, typename AccT>
+__global__ void _jt_resize_bilinear_fwd_k(
+    const T* __restrict__ xp,
+    T* __restrict__ yp,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t oH, int64_t oW,
+    int align_corners, int tf_mode
+) {
+    const int64_t oHW = oH * oW;
+    const int64_t HW = H * W;
+    const int64_t total = N * C * oHW;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nc = idx / oHW;
+        const int64_t rem = idx - nc * oHW;
+        const int64_t oh = rem / oW;
+        const int64_t ow = rem - oh * oW;
+
+        AccT x = _jt_rs_coord<AccT>(oh, H, oH, align_corners, tf_mode);
+        AccT y = _jt_rs_coord<AccT>(ow, W, oW, align_corners, tf_mode);
+
+        int64_t fx = (int64_t)_jt_rs_floor(x);
+        int64_t fy = (int64_t)_jt_rs_floor(y);
+        int64_t cx = fx + 1;
+        int64_t cy = fy + 1;
+        AccT dx = x - (AccT)fx;
+        AccT dy = y - (AccT)fy;
+        AccT dnx = (AccT)1 - dx;
+        AccT dny = (AccT)1 - dy;
+
+        if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+        if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+
+        const T* plane = xp + nc * HW;
+        AccT a = (AccT)plane[fx * W + fy];
+        AccT b = (AccT)plane[cx * W + fy];
+        AccT c = (AccT)plane[fx * W + cy];
+        AccT d = (AccT)plane[cx * W + cy];
+        AccT ab = dx * b + dnx * a;
+        AccT cd = dx * d + dnx * c;
+        yp[idx] = (T)(ab * dny + cd * dy);
+    }
+}
+
+template <typename T, typename AccT>
+__global__ void _jt_resize_bilinear_bwd_k(
+    const T* __restrict__ dop,
+    AccT* __restrict__ dxp,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t oH, int64_t oW,
+    int align_corners, int tf_mode
+) {
+    const int64_t oHW = oH * oW;
+    const int64_t HW = H * W;
+    const int64_t total = N * C * oHW;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nc = idx / oHW;
+        const int64_t rem = idx - nc * oHW;
+        const int64_t oh = rem / oW;
+        const int64_t ow = rem - oh * oW;
+
+        AccT x = _jt_rs_coord<AccT>(oh, H, oH, align_corners, tf_mode);
+        AccT y = _jt_rs_coord<AccT>(ow, W, oW, align_corners, tf_mode);
+
+        int64_t fx = (int64_t)_jt_rs_floor(x);
+        int64_t fy = (int64_t)_jt_rs_floor(y);
+        int64_t cx = fx + 1;
+        int64_t cy = fy + 1;
+        AccT dx = x - (AccT)fx;
+        AccT dy = y - (AccT)fy;
+        AccT dnx = (AccT)1 - dx;
+        AccT dny = (AccT)1 - dy;
+
+        if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+        if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+
+        AccT g = (AccT)dop[idx];
+        AccT* dxplane = dxp + nc * HW;
+        atomicAdd(&dxplane[fx * W + fy], g * dnx * dny);
+        atomicAdd(&dxplane[cx * W + fy], g * dx * dny);
+        atomicAdd(&dxplane[fx * W + cy], g * dnx * dy);
+        atomicAdd(&dxplane[cx * W + cy], g * dx * dy);
+    }
+}
+"""
+
+
+def _resize_bilinear_fwd_code(x, out_h, out_w, align_corners, tf_mode):
+    acc_t = "double" if _dtype_name(x.dtype) == "float64" else "float"
+    n, c, _, _ = x.shape
+    return jt.code(
+        [n, c, out_h, out_w],
+        x.dtype,
+        [x],
+        cuda_header=_RESIZE_CUDA_HEADER,
+        cuda_src=f"""
+        const int64_t N = (int64_t)in0->shape[0];
+        const int64_t C = (int64_t)in0->shape[1];
+        const int64_t H = (int64_t)in0->shape[2];
+        const int64_t W = (int64_t)in0->shape[3];
+        const int64_t oH = (int64_t)out0->shape[2];
+        const int64_t oW = (int64_t)out0->shape[3];
+        const int64_t total = N * C * oH * oW;
+        if (total > 0) {{
+            constexpr int threads = 256;
+            const int64_t raw_blocks = (total + threads - 1) / threads;
+            const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+            _jt_resize_bilinear_fwd_k<in0_type, {acc_t}><<<blocks, threads>>>(
+                in0_p, out0_p, N, C, H, W, oH, oW,
+                (int)data["align"], (int)data["tf_mode"]
+            );
+            CHECK(0 == cudaGetLastError());
+        }}
+        """,
+        data={
+            "align": float(1 if align_corners else 0),
+            "tf_mode": float(1 if tf_mode else 0),
+        },
+    )
+
+
+def _resize_bilinear_bwd_code(dout, in_shape, align_corners, tf_mode):
+    dname = _dtype_name(dout.dtype)
+    acc_t = "double" if dname == "float64" else "float"
+    acc_dtype = "float64" if dname == "float64" else "float32"
+    dx_acc = jt.code(
+        list(in_shape),
+        acc_dtype,
+        [dout],
+        cuda_header=_RESIZE_CUDA_HEADER,
+        cuda_src=f"""
+        const int64_t N = (int64_t)out0->shape[0];
+        const int64_t C = (int64_t)out0->shape[1];
+        const int64_t H = (int64_t)out0->shape[2];
+        const int64_t W = (int64_t)out0->shape[3];
+        const int64_t oH = (int64_t)in0->shape[2];
+        const int64_t oW = (int64_t)in0->shape[3];
+        cudaMemsetAsync(out0_p, 0, out0->size);
+        const int64_t total = N * C * oH * oW;
+        if (total > 0) {{
+            constexpr int threads = 256;
+            const int64_t raw_blocks = (total + threads - 1) / threads;
+            const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+            _jt_resize_bilinear_bwd_k<in0_type, {acc_t}><<<blocks, threads>>>(
+                in0_p, out0_p, N, C, H, W, oH, oW,
+                (int)data["align"], (int)data["tf_mode"]
+            );
+            CHECK(0 == cudaGetLastError());
+        }}
+        """,
+        data={
+            "align": float(1 if align_corners else 0),
+            "tf_mode": float(1 if tf_mode else 0),
+        },
+    )
+    return dx_acc.cast(dout.dtype) if acc_dtype != dname else dx_acc
+
+
+class _ResizeBilinear2dCuda(jt.Function):
+    def __init__(self, out_h, out_w, align_corners, tf_mode):
+        self.out_h = out_h
+        self.out_w = out_w
+        self.align_corners = align_corners
+        self.tf_mode = tf_mode
+
+    def execute(self, x):
+        self.in_shape = tuple(x.shape)
+        return _resize_bilinear_fwd_code(
+            x.contiguous(), self.out_h, self.out_w, self.align_corners, self.tf_mode
+        )
+
+    def grad(self, dout):
+        if dout is None:
+            return None
+        with device_scope_like(dout):
+            return _resize_bilinear_bwd_code(
+                dout.contiguous(), self.in_shape, self.align_corners, self.tf_mode
+            )
+
+
+def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mode=False):
+    if (mode == "bicubic" and img.ndim == 4 and _dtype_name(img.dtype) == "float32"
+            and _supports_bicubic(img, size, mode, align_corners, tf_mode)):
+        return _resize_bicubic_cuda(img, size, mode, align_corners, tf_mode)
+    if mode != "bilinear" or img.ndim != 4:
+        return None
+    dname = _dtype_name(img.dtype)
+    if dname not in ("float32", "float64", "float16", "bfloat16"):
+        return None
+    # Preserve existing channels-last optimization path when active
+    from jittor.nn.functional._layout import channels_last_source, records_no_grad
+    if records_no_grad(img) and channels_last_source(img) is not None:
+        return None
+    out_h, out_w = int(size[0]), int(size[1])
+    with device_scope_like(img):
+        if jt.flags.no_grad:
+            return _resize_bilinear_fwd_code(
+                img.contiguous(), out_h, out_w, bool(align_corners), bool(tf_mode)
+            )
+        return _ResizeBilinear2dCuda(out_h, out_w, bool(align_corners), bool(tf_mode))(img)
+
+
+register_kernel("nn.resize", "cuda", _resize_bilinear_cuda)
+
+
+import math
+from jittor._core.flags import _output_requires_grad, flags
+
+_BICUBIC_HEADER = r"""
+struct CubicTaps {
+    int indices[4];
+    float weights[4];
+};
+
+__device__ static inline float cubic_inner(float x) {
+    float square = x * x;
+    return 1.25f * (square * x) - 2.25f * square + 1.0f;
+}
+
+__device__ static inline float cubic_outer(float x) {
+    float square = x * x;
+    return -0.75f * (square * x) + 3.75f * square - 6.0f * x + 3.0f;
+}
+
+__device__ static inline CubicTaps cubic_taps(
+        int output_index, int input_size, int output_size, bool align_corners) {
+    const float pos = align_corners
+        ? float(output_index) * (input_size - 1) / max(1, output_size - 1)
+        : (float(output_index) + 0.5f) * input_size / output_size - 0.5f;
+    const int start = int(floorf(pos));
+    const float fraction = pos - start;
+    CubicTaps taps;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k)
+        taps.indices[k] = min(max(start + k - 1, 0), input_size - 1);
+    taps.weights[0] = cubic_outer(fraction + 1.0f);
+    taps.weights[1] = cubic_inner(fraction);
+    taps.weights[2] = cubic_inner(1.0f - fraction);
+    taps.weights[3] = cubic_outer(2.0f - fraction);
+    return taps;
+}
+
+__device__ static inline float cubic_sum(float a, float b, float c, float d,
+                                         const CubicTaps& taps) {
+    return a * taps.weights[0] + b * taps.weights[1] +
+        c * taps.weights[2] + d * taps.weights[3];
+}
+
+__global__ static void bicubic_resize_width(const float* input, float* workspace,
+                                            uint32_t count, uint32_t w, uint32_t W,
+                                            bool align_corners) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += blockDim.x * gridDim.x) {
+        const uint32_t row = i / W;
+        CubicTaps taps = cubic_taps(i - row * W, w, W, align_corners);
+        const float* src = input + row * w;
+        workspace[i] = cubic_sum(src[taps.indices[0]], src[taps.indices[1]],
+                                  src[taps.indices[2]], src[taps.indices[3]], taps);
+    }
+}
+
+template<class Pack>
+__global__ static void bicubic_resize_height(const Pack* workspace, Pack* output,
+                                             uint32_t count, uint32_t h, uint32_t H,
+                                             uint32_t width, bool align_corners) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += blockDim.x * gridDim.x) {
+        const uint32_t row = i / width;
+        const uint32_t plane = row / H;
+        CubicTaps taps = cubic_taps(row - plane * H, h, H, align_corners);
+        const Pack* src = workspace + plane * h * width + (i - row * width);
+        const Pack a = src[taps.indices[0] * width];
+        const Pack b = src[taps.indices[1] * width];
+        const Pack c = src[taps.indices[2] * width];
+        const Pack d = src[taps.indices[3] * width];
+        Pack result;
+        #pragma unroll
+        for (int lane = 0; lane < sizeof(Pack) / sizeof(float); ++lane) {
+            reinterpret_cast<float*>(&result)[lane] = cubic_sum(
+                reinterpret_cast<const float*>(&a)[lane], reinterpret_cast<const float*>(&b)[lane],
+                reinterpret_cast<const float*>(&c)[lane], reinterpret_cast<const float*>(&d)[lane],
+                taps);
+        }
+        output[i] = result;
+    }
+}
+"""
+
+_BICUBIC_SOURCE = r"""
+constexpr uint32_t threads = 256;
+constexpr uint32_t max_blocks = 4096;
+const uint32_t workspace_size = out1->num;
+const uint32_t output_size = out0->num;
+const uint32_t width = out0_shape3;
+const bool align_corners = data["align_corners"];
+const auto horizontal_blocks = std::min((workspace_size - 1) / threads + 1, max_blocks);
+bicubic_resize_width<<<horizontal_blocks, threads>>>(
+    in0_p, out1_p, workspace_size, in0_shape3, width, align_corners);
+if (width % 4 == 0 && (((size_t)out0_p | (size_t)out1_p) & 15) == 0) {
+    const auto blocks = std::min((output_size / 4 - 1) / threads + 1, max_blocks);
+    bicubic_resize_height<<<blocks, threads>>>(
+        reinterpret_cast<const float4*>(out1_p), reinterpret_cast<float4*>(out0_p),
+        output_size / 4, in0_shape2, out0_shape2, width / 4, align_corners);
+} else {
+    const auto blocks = std::min((output_size - 1) / threads + 1, max_blocks);
+    bicubic_resize_height<<<blocks, threads>>>(
+        out1_p, out0_p, output_size, in0_shape2, out0_shape2, width, align_corners);
+}
+"""
+
+
+def _supports_bicubic(img, size, mode, align_corners, tf_mode):
+    if (mode != "bicubic" or flags.amp_reg or _output_requires_grad(img)
+            or not img._storage_is_contiguous()):
+        return False
+    n, c, h, w = img.shape
+    H, W = size
+    # Keep the intermediate at most output-sized and the indices in 32 bits.
+    return (H >= h and 65536 <= n * c * H * W < (1 << 31)
+            and math.prod((n, c, h, w)) < (1 << 31))
+
+
+def _resize_bicubic_cuda(img, size, mode, align_corners, tf_mode):
+    import jittor as jt
+
+    n, c, h, _ = img.shape
+    H, W = size
+    result, _ = jt.code([[n, c, H, W], [n, c, h, W]], [img.dtype, img.dtype], [img],
+                        cuda_header=_BICUBIC_HEADER, cuda_src=_BICUBIC_SOURCE,
+                        data={"align_corners": float(align_corners)}, backend="cuda")
+    return result.stop_grad()

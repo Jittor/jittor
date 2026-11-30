@@ -25,7 +25,7 @@ from jittor.compat.torch.tensor_state import get_tensor_state
 #:
 #: These cases patch and read module-scope FSDP2 state and depend on running in
 #: file order, which is the property ``--dist loadfile`` was chosen to preserve
-#: (see https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/gate-tier-budget/SKILL.md §4). The smoke tier runs ``loadgroup``
+#: (see https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-env-and-gates/references/gate-tier-budget.md §4). The smoke tier runs ``loadgroup``
 #: instead, to stop one long file pinning a worker, and loadgroup distributes
 #: *ungrouped* tests one by one -- so this class was being split across four
 #: workers, each seeing a different subset in a different order.
@@ -1080,8 +1080,8 @@ class TestFSDP2Compat(unittest.TestCase):
         # unconditionally only says which machine the suite last ran on.
         self.assertEqual(
             is_backend_available("nccl"), _test_capability.check_accelerator("cuda", backend=jt).enabled)
-        self.assertFalse(is_backend_available("gloo"))
-        self.assertFalse(is_gloo_available())
+        self.assertTrue(is_backend_available("gloo"))
+        self.assertTrue(is_gloo_available())
         self.assertEqual(is_nccl_available(), is_backend_available("nccl"))
         self.assertEqual(is_mpi_available(), is_backend_available("mpi"))
         self.assertEqual(

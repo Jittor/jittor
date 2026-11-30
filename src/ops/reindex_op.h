@@ -18,6 +18,7 @@ struct ReindexOp : Op {
     vector<string> overflow_conditions;
     float64 overflow_value;
     vector<Var*> extras;
+    bool wrap_neg = false;
     /** 
     Reindex Operator is a one-to-many map operator.
     It performs equivalent Python-pseudo implementation below::

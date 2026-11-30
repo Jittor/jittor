@@ -102,7 +102,7 @@ def _all_gather_shards(local_shard):
         return local_shard
     if not jt.flags.use_cuda:
         from jittor import distributed
-        if distributed.get_backend() == "mpi":
+        if distributed.get_backend() in ("mpi", "gloo"):
             return distributed.all_gather(local_shard)
     ops = _nccl_ops()
     if ops is not None and callable(getattr(ops, "nccl_all_gather", None)):
@@ -148,35 +148,79 @@ def _all_reduce_mean_many(variables):
     ops = _nccl_ops()
     grouped = getattr(ops, 'nccl_all_reduce_many', None) if ops is not None else None
     if callable(grouped):
-        if all(str(value.dtype).rsplit('.', 1)[-1] == 'float32' for value in variables):
+        if all(str(value.dtype).rsplit('.', 1)[-1] in ('float32', 'bfloat16', 'float16') for value in variables):
             return grouped([value.contiguous() for value in variables], mean=True)
         reduced = grouped([value.contiguous() for value in variables])
         return [value / _world_size() for value in reduced]
     return [_all_reduce_mean(value) for value in variables]
 
 
-def _all_reduce_mean_bucketed(variables, bucket_bytes):
+def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False, first_bucket_bytes=None):
     """Overlap ordered FP32 CUDA buckets, then publish only joined results."""
+    from jittor._runtime.dispatch import select_kernel
+
     variables = list(variables)
     if not variables or _world_size() <= 1:
         return variables
     ops = _nccl_ops()
     buckets, bucket, size = [], [], 0
+    limit = first_bucket_bytes or bucket_bytes
     for value in variables:
-        bucket.append(value)
-        size += value.numel() * value.element_size()
-        if size >= bucket_bytes:
+        value_bytes = value.nbytes
+        if grouped and bucket and size + value_bytes > limit:
             buckets.append(bucket)
             bucket, size = [], 0
+            limit = min(bucket_bytes, 4 * limit)
+        if value_bytes >= bucket_bytes:
+            if bucket:
+                buckets.append(bucket)
+            buckets.append([value])
+            bucket, size = [], 0
+            limit = bucket_bytes
+            continue
+        bucket.append(value)
+        size += value_bytes
+        if size >= limit:
+            buckets.append(bucket)
+            bucket, size = [], 0
+            limit = min(bucket_bytes, 4 * limit)
     if bucket:
         buckets.append(bucket)
-    futures = []
+    if grouped:
+        return jt.compile_extern.nccl.nccl_all_reduce_buckets(
+            variables, [len(bucket) for bucket in buckets])
+
+    # For low-precision (BF16/FP16) models with large parameter tensors, avoid
+    # copying gigabytes into flat pack buffers: issue zero-copy grouped
+    # deferred NCCL all-reduces per bucket and join once at the end.
+    first_dtype = str(variables[0].dtype).rsplit('.', 1)[-1]
+    many_op = getattr(ops, 'nccl_all_reduce_many', None)
+    if first_dtype in ('bfloat16', 'float16') and callable(many_op):
+        futures = []
+        for bucket in buckets:
+            with jt.flag_scope(node_order=1):
+                pieces = [v.contiguous() for v in bucket]
+                vals = list(many_op(pieces, 0, True, True))
+                if futures and vals:
+                    vals[0]._add_dependency([futures[-1]])
+                futures.extend(vals)
+        with jt.flag_scope(node_order=2):
+            return list(ops.nccl_wait_many(futures))
+
+    futures, layouts = [], []
     for bucket in buckets:
         # A rank-agreed readiness order is supplied by DDP. Start each bucket as
         # soon as its local gradients are ready, in the same order per rank.
+        vec_elems = max(1, 16 // max(1, bucket[0].element_size()))
+        layout = sorted(range(len(bucket)), key=lambda index: bucket[index].numel() % vec_elems != 0)
+        layouts.append(layout)
         with jt.flag_scope(node_order=1):
-            flat = (bucket[0].reshape((-1,)) if len(bucket) == 1 else
-                    jt.concat([value.reshape((-1,)) for value in bucket]))
+            pieces = [bucket[index].reshape((-1,)) for index in layout]
+            if len(pieces) == 1:
+                flat = pieces[0]
+            else:
+                pack = select_kernel("collective.pack_flat", pieces)
+                flat = pack(pieces) if pack is not None else jt.concat(pieces)
             future = ops.nccl_all_reduce_deferred(flat, mean=True)
             if futures:
                 future._add_dependency([futures[-1]])
@@ -186,12 +230,15 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes):
     with jt.flag_scope(node_order=2):
         reduced = ops.nccl_wait_many(futures)
     results = []
-    for bucket, flat in zip(buckets, reduced):
+    for bucket, layout, flat in zip(buckets, layouts, reduced):
+        views = [None] * len(bucket)
         offset = 0
-        for value in bucket:
+        for index in layout:
+            value = bucket[index]
             count = value.numel()
-            results.append(flat[offset:offset+count].reshape(value.shape))
+            views[index] = flat[offset:offset+count].reshape(value.shape)
             offset += count
+        results.extend(views)
     return results
 
 

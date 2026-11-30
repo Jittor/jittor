@@ -301,6 +301,11 @@ def test_local_runner_matches_gate_execution_contract():
         else:
             os.environ["JT_BUILD_NVCC_PATH"] = previous
     assert cpu["JT_BUILD_NVCC_PATH"] == cpu["nvcc_path"] == ""
+    assert cpu["JT_USE_PARALLEL_OP_COMPILER"] == "16"
+    assert "use_parallel_op_compiler" not in cpu
+    if "gdb_path" not in os.environ:
+        assert cpu["JT_GDB_PATH"] == ""
+        assert "gdb_path" not in cpu
     # Both halves the docstring claims, and which one this checkout can be
     # asked depends on a declared dev tool. Without pytest-xdist the runner
     # must refuse rather than run serially and report a wall clock for a gate
@@ -397,7 +402,7 @@ def test_backend_workflow_caches_use_the_same_runner_temp_root_as_nox():
     expected_cache = "${{ runner.temp }}/jittor-lab/_state/nox/cache"
     jobs = {
         "cpu.yml": ("smoke", "cpu"),
-        "cuda.yml": ("cuda", "benchmark-cuda"),
+        "cuda.yml": ("cuda",),
     }
     for filename, job_names in jobs.items():
         workflow = yaml.safe_load(
@@ -420,6 +425,26 @@ def test_backend_workflow_caches_use_the_same_runner_temp_root_as_nox():
             assert cache_steps
             assert all(step["with"]["path"] == expected_cache for step in cache_steps)
             assert all(".." not in step["with"]["path"] for step in cache_steps)
+
+
+def test_cpu_test_jobs_install_git_and_ca_trust_before_checkout():
+    jobs = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "cpu.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    for name in ("smoke", "cpu"):
+        steps = jobs[name]["steps"]
+        install_index = next(
+            i
+            for i, step in enumerate(steps)
+            if step.get("name") == "Install native CPU toolchain"
+        )
+        checkout_index = next(
+            i for i, step in enumerate(steps) if step.get("name") == "Check out source"
+        )
+        packages = steps[install_index]["run"].split()
+        assert "git" in packages, name
+        assert "ca-certificates" in packages, name
+        assert install_index < checkout_index, name
 
 
 def test_skip_reason_buckets_are_stable_and_other_is_counted(monkeypatch):

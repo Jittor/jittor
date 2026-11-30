@@ -104,14 +104,13 @@ evidence are **not rewritten into present-day success**. The documentation check
 "active/archived" boundary.
 
 The main repository keeps root `AGENTS.md` for agent rules and navigation. Skills live in
-JittorEcosystem; repository tools remain in `tools/` and performance tools in `benchmarks/`. Choose a practical method from
-[skill catalogue](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/README.md).
-The community project list is in `docs/project/community/`; the ASV source configuration is
-`benchmarks/asv/asv.conf.json` -- nox derives absolute input and external output paths from
-that configuration and does not move benchmark run state into the working tree.
-All benchmarks belong under [`benchmarks/`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/README.md):
-`asv/` holds the performance regression suite, `torch_compat/` the real-model comparisons, and
-`acl/` the Ascend measurements, numerical cross-checks and CANN probes.
+[JittorEcosystem/jittor-dev-skills](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/README.md),
+and repository tools remain in `tools/`. The community project list is in
+`docs/project/community/`. All performance benchmarks and probes live in the dedicated
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark)
+repository (covering the ASV regression suite, `torch_compat/` real-model and OpInfo sweeps,
+`distributed/` collectives, Ascend ACL measurements, `profiling/` probes, and the SQLite history
+dashboard).
 
 ## Tool and package-resource ownership
 
@@ -160,7 +159,7 @@ preserved only in Git history; the layout itself is guarded by the structural ga
 │   ├── linalg/  distributions/  init/
 │   ├── distributed/  contrib/  tools/
 ├── compat/                   # 独立发行物（jittor-compat）：torch shim、fsdp2、triton；downstream integrations live in independent JittorEcosystem repositories
-├── tools/  tests/  docs/  examples/  benchmarks/
+├── tools/  tests/  docs/  examples/
 └── AGENTS.md                 # Rules and external skill navigation
 ```
 

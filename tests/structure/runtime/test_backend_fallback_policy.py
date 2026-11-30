@@ -132,7 +132,7 @@ def test_hardware_sessions_force_native_error_policy():
                 and ast.literal_eval(node.value) == "error")
 
     assert any(sets_error_policy(node) for node in assignments)
-    for session in ("cuda", "npu", "rocm", "nccl", "benchmark_cuda"):
+    for session in ("cuda", "npu", "rocm", "nccl"):
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == session)
         assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
@@ -215,7 +215,6 @@ def test_npu_fixture_does_not_bypass_policy_before_native_import(
 def test_standalone_runners_use_native_scope_instead_of_log_wording():
     paths = (
         "compat/tests/torch/_ecosystem_runner.py",
-        "benchmarks/torch_compat/benchmark_qwen3_ascend.py",
     )
     for path in paths:
         tree = ast.parse((ROOT / path).read_text())

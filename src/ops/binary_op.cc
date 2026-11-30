@@ -446,16 +446,84 @@ unordered_set<string> binary_ops = {
 // operand that already has the result shape constructs an op purely to throw
 // it away, and one operand is always in that position for the commonest
 // broadcasts there are: `x * 0.5`, `x + bias`, `x * mask`.
+static Var* unwrap_scalar_broadcast(Var* s) {
+    if (!s) return nullptr;
+    if (s->num == 1) return s;
+    Op* p = s->input();
+    if (p && p->type() == OpType::broadcast && p->_inputs.size() == 1
+            && p->input(0) && p->input(0)->num == 1) {
+        return p->input(0);
+    }
+    return nullptr;
+}
+
+static bool is_material_or_view(Var* u) {
+    if (!u) return false;
+    if (u->is_finished()) return true;
+    Op* p = u->input();
+    return p && p->is_storage_view();
+}
+
+// Push a small-factor broadcast (2x..4x) through a pending cheap elementwise
+// producer whose inputs are already materialized/views or scalar constants
+// (e.g. `(1.0 - wx) * feat` where `wx` is `(N, 1)` and `feat` is `(N, 2)`).
+// Without this, `BroadcastToOp` turns `(N, 1) -> (N, 2)` into a storage view
+// (`OpType::other`), which forces `1.0 - wx` to launch its own kernel instead
+// of fusing into the consumer kernel.
+static VarPtr push_small_broadcast(Var* v, Var* target) {
+    if (!v || !target || v->num <= 1 || target->num <= v->num) return VarPtr();
+    if (target->num > v->num * 4) return VarPtr();
+    if (v->is_finished() || v->flag(VarFlags::_stop_fuse) || v->autograd_alias)
+        return VarPtr();
+    if (!v->dtype().is_float()) return VarPtr();
+    if (v->shape.size() != target->shape.size()) return VarPtr();
+    for (size_t i = 0; i < v->shape.size(); ++i) {
+        if (v->shape[i] != target->shape[i] && v->shape[i] != 1) return VarPtr();
+    }
+    Op* prod = v->input();
+    if (!prod || prod->outputs().size() != 1) return VarPtr();
+    if (prod->is_op(op_ids::binary()) && prod->_inputs.size() == 2
+            && (prod->ns == ns_add || prod->ns == ns_subtract || prod->ns == ns_multiply)) {
+        Var* a = prod->input(0);
+        Var* b = prod->input(1);
+        if (!a || !b || a->num < 0 || b->num < 0) return VarPtr();
+        if (a->dtype() != v->dtype() || b->dtype() != v->dtype()) return VarPtr();
+        Var* sc_a = unwrap_scalar_broadcast(a);
+        Var* sc_b = unwrap_scalar_broadcast(b);
+        if (sc_a && is_material_or_view(b)) {
+            return make_binary(
+                make_broadcast_to(sc_a, target, {}),
+                make_broadcast_to(b, target, {}),
+                prod->ns);
+        }
+        if (sc_b && is_material_or_view(a)) {
+            return make_binary(
+                make_broadcast_to(a, target, {}),
+                make_broadcast_to(sc_b, target, {}),
+                prod->ns);
+        }
+    } else if (prod->is_op(op_ids::unary()) && prod->_inputs.size() == 1
+            && (prod->ns == ns_negative || prod->ns == ns_abs)) {
+        Var* u = prod->input(0);
+        if (u && u->num > 0 && u->dtype() == v->dtype() && is_material_or_view(u)) {
+            return make_unary(make_broadcast_to(u, target, {}), prod->ns);
+        }
+    }
+    return VarPtr();
+}
+
 static VarPtr broadcast_binary(Var* x, Var* y, NanoString op) {
     VarPtr xh, yh;
     Var* xp = x;
     Var* yp = y;
     if (y->num < 0 || BroadcastToOp::need_broadcast(x, y->shape)) {
-        xh = make_broadcast_to(x, y, {});
+        xh = push_small_broadcast(x, y);
+        if (!xh) xh = make_broadcast_to(x, y, {});
         xp = xh;
     }
     if (x->num < 0 || BroadcastToOp::need_broadcast(y, x->shape)) {
-        yh = make_broadcast_to(y, x, {});
+        yh = push_small_broadcast(y, x);
+        if (!yh) yh = make_broadcast_to(y, x, {});
         yp = yh;
     }
     return make_binary(xp, yp, op);
@@ -861,6 +929,6 @@ void BinaryOp::jit_prepare(JK& jk) {
     if (ys) jk << "«YSMASK=" << JK::hex(y->stride_pattern());
 }
 
-
+JT_DEFINE_NODE_POOL(BinaryOp)
 
 } // jittor

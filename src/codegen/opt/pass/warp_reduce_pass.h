@@ -10,7 +10,7 @@ namespace jittor {
 
 struct WarpReducePass : Pass {
     WarpReducePass() : Pass("warp_reduce") {
-        reads = {kir::code};
+        reads = {kir::code, kir::direct_store_tnum};
         writes = {kir::code};
     };
     void run() override;

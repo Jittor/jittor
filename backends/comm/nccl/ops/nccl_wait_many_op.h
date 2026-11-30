@@ -4,10 +4,15 @@
 #include "core/op.h"
 
 namespace jittor {
+struct NcclBucketCompletion;
 struct NcclWaitManyOp : Op {
     int tensor_count;
+    bool first_only;
+    std::shared_ptr<NcclBucketCompletion> completion;
     // @attrs(multiple_outputs)
     NcclWaitManyOp(vector<Var*>&& inputs);
+    // @attrs(multiple_outputs)
+    NcclWaitManyOp(vector<Var*>&& inputs, bool first_only);
     void infer_shape() override;
     const char* name() const override { return "nccl_wait_many"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

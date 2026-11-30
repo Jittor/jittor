@@ -32,7 +32,7 @@ export cache_name="${cache_name:-local-dev}"
 ```
 
 使用 CUDA 时，若 `nvcc` 不在 `PATH` 中，请设置 `nvcc_path`。各后端的 CI 要求见
-[隔离验证环境](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/isolated-validation/SKILL.md)。
+[隔离验证环境](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-env-and-gates/SKILL.md)。
 
 ## 仓库结构
 
@@ -45,7 +45,6 @@ export cache_name="${cache_name:-local-dev}"
 ├── compat/              # the optional `jittor-compat` distribution: torch shim, FSDP2, triton
 ├── tests/               # repository pytest suite; not shipped in wheels
 ├── examples/            # runnable examples and MyST notebook sources
-├── benchmarks/          # ASV regressions, Torch comparisons, and ACL measurements
 ├── tools/               # build, docs, lint, release and maintenance commands
 ├── docs/                # the single user- and contributor-facing documentation tree
 ├── pyproject.toml       # authoritative package, tool, and pytest configuration
@@ -117,7 +116,6 @@ python -m nox -s npu
 python -m nox -s rocm
 python -m nox -s mpi
 python -m nox -s ecosystem    # nightly: downstream libraries against real PyTorch
-python -m nox -s benchmark
 python -m nox -s docs
 python -m nox -s docs_links
 python -m nox -s tutorials

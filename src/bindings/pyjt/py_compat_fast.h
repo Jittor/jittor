@@ -90,6 +90,57 @@ void compat_fast_bind(PyObject* tracing, PyObject* concat_fallback=nullptr,
 // @pyjt(_fast_cat)
 PyObject* fast_cat(PyObject* tensors, int64 dim);
 
+// Recognize the two complementary storage slices in rotate-half while the
+// graph is locked. Return their source or None.
+// @pyjt(_rotate_half_source)
+PyObject* rotate_half_source(PyObject* negative, PyObject* positive, int64 dim);
+
+// Read the other factor of a pending multiplication by source, including
+// the paired transpose form used by strided rotary embedding inputs.
+// @pyjt(_neox_rope_cosine)
+PyObject* neox_rope_cosine(PyObject* product, PyObject* source);
+
+// Validate a fused NeoX rotation from live graph metadata. With a source
+// function, build the CodeOp in the same graph entry. A support query omits
+// that function and never creates new graph nodes.
+// @pyjt(_neox_rope)
+PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_fn=nullptr);
+
+// @pyjt(_bind_eager_neox_rope)
+void bind_eager_neox_rope(PyObject* provider, PyObject* supports, PyObject* source);
+
+// CUDA inference providers sometimes have a single same-shaped input and
+// no saved tensors. Build that CodeOp without the general Python overload.
+// @pyjt(_cuda_inference_unary_code)
+VarHolder* cuda_inference_unary_code(VarHolder* input, PyObject* source, PyObject* header,
+                                    bool plain_row_softmax=false, PyObject* scaled_source=nullptr);
+
+// @pyjt(_cuda_inference_gelu)
+PyObject* cuda_inference_gelu(PyObject* input, bool tanh);
+
+PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var* bias,
+                                    int64 width, double eps);
+VarPtr cuda_inference_row_linear(Var* input, Var* weight);
+VarPtr cuda_inference_row_linear_bias(Var* input, Var* weight, Var* bias);
+
+// Built-in inference providers can share interned source across calls with
+// different inputs or extents without copying the Python source strings.
+// @pyjt(_cuda_inference_code)
+VarHolder* cuda_inference_code(NanoVector shape, NanoString dtype,
+                              vector<VarHolder*>&& inputs, PyObject* source, PyObject* header);
+
+// Build a dense unmasked inference attention operator when its provider
+// supports the operand geometry.
+// @pyjt(_cuda_dense_attention_code)
+PyObject* cuda_dense_attention_code(PyObject* query, PyObject* key, PyObject* value,
+                                    PyObject* scale, bool grouped, PyObject* prepare);
+
+// @pyjt(_bind_masked_row_softmax)
+void bind_masked_row_softmax(const string& header, const string& source, const string& project);
+
+// Combine a pending masked row softmax with a compatible value product.
+VarPtr try_masked_attention_value(Var* probabilities, Var* value);
+
 // `tensor[index]` for a basic index -- ints, slices, None and Ellipsis,
 // alone or in a tuple -- on a frontend tensor that carries no CPU residency
 // hint and no `.data` ownership record. A registered provider is tried once
@@ -98,6 +149,11 @@ PyObject* fast_cat(PyObject* tensors, int64 dim);
 // its recorded owner. Unsupported spellings use the Python path.
 // @pyjt(_fast_getitem)
 PyObject* fast_getitem(PyObject* self, PyObject* index);
+
+// Build regular slices in one graph entry. None leaves specialized and
+// empty splits with the Python slicing dispatcher.
+// @pyjt(_fast_split_slices)
+PyObject* fast_split_slices(PyObject* self, PyObject* sizes, int64 dim, int gopt_disable);
 
 // The native operators the binary fast path calls: `natives` holds the
 // jittor Var's own `__add__`, `__radd__`, `__sub__`, `__rsub__`, `__mul__`,
@@ -109,6 +165,12 @@ PyObject* fast_getitem(PyObject* self, PyObject* index);
 // @pyjt(_compat_fast_bind_binary)
 void compat_fast_bind_binary(PyObject* natives, PyObject* mark_cpu_like,
                              bool widen_scalar_division=false);
+
+// Install native entry points for the plain eager CUDA case and retain the
+// frontend implementations for promotion, overrides and autograd.
+// @pyjt(_compat_eager_arithmetic)
+PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
+                                  PyObject* autocast_order, PyObject* cat);
 
 // `tensor <op> other` for the common case of `method_api._promoting_binary`
 // and `_true_division`: a Var of the same dtype (not unsigned; floating for a
@@ -127,6 +189,21 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code);
 // @pyjt(_fast_gelu)
 PyObject* fast_gelu(PyObject* x);
 
+// Build the CUDA half-precision SiLU fallback in one binding while keeping
+// its FP32 intermediate nodes available to the elementwise fuser.
+// @pyjt(_fast_silu)
+PyObject* fast_silu(PyObject* x);
+
+// Match a specified pending CodeOp before forwarding its inputs to a fusion.
+// @pyjt(_pending_cuda_code_is)
+bool pending_cuda_code_is(VarHolder* value, const string& source, const string& header);
+
+// Read the host-known numeric value of a pending 1-element ArrayOp (optionally
+// wrapped by clone/broadcast_to/cast) without syncing or recording a host read.
+// Returns None if the value is not a known host literal.
+// @pyjt(_pending_host_scalar)
+PyObject* pending_host_scalar(VarHolder* value);
+
 // `tensor.view(*shape)` / `reshape(*shape)` of a dense tensor, shape given as
 // ints or one tuple or list of them: the reshape op, recorded as a storage
 // view of `self`, as `jittor.view` does. None for anything else.
@@ -143,6 +220,9 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type);
 // and invalid axes return None for the Python API's validation.
 // @pyjt(_fast_storage_transpose)
 PyObject* fast_storage_transpose(PyObject* self, PyObject* dims);
+
+// @pyjt(_fast_storage_permute)
+PyObject* fast_storage_permute(PyObject* self, PyObject* axes);
 
 // `tensor.unsqueeze(dim)` of a dense tensor, as the reshape above.
 // @pyjt(_fast_unsqueeze)
@@ -204,5 +284,98 @@ PyObject* jt_concat(PyObject* tensors, int64 dim);
 // setitem kernel is registered and that `Var.setitem` is still jittor's own.
 // @pyjt(_jt_setitem)
 PyObject* jt_setitem(PyObject* self, PyObject* index, PyObject* value);
+
+// Direct eager precompiled CUDA float32 fast paths for already-materialized
+// contiguous CUDA tensors under no_grad / stop_grad outside graph capture.
+// Each returns None whenever any guard declines so the caller falls through
+// to the standard lazy/autograd/multi-dtype implementation.
+// @pyjt(_cuda_eager_unary)
+PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0=0.0, double p1=0.0, int flags=0);
+// @pyjt(_cuda_eager_binary)
+PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id);
+// @pyjt(_cuda_eager_var_std)
+PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepdim, bool take_sqrt);
+// @pyjt(_cuda_eager_prod)
+PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim);
+// @pyjt(_cuda_eager_minmax_dim)
+PyObject* cuda_eager_minmax_dim(PyObject* x, int dim, bool keepdim, bool is_min);
+// @pyjt(_cuda_eager_scan)
+PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod);
+// @pyjt(_cuda_eager_cross_entropy)
+PyObject* cuda_eager_cross_entropy(PyObject* x, PyObject* target, PyObject* weight,
+    bool has_ignore, int64 ignore_idx, int red_mode);
+// @pyjt(_cuda_eager_nll_loss)
+PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
+    int64 ignore_idx, int red_mode);
+// @pyjt(_cuda_eager_bce_with_logits)
+PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode);
+// @pyjt(_cuda_eager_adaptive_avg_pool2d)
+PyObject* cuda_eager_adaptive_avg_pool2d(PyObject* x, int64 oh, int64 ow);
+// @pyjt(_cuda_eager_avg_pool2d)
+PyObject* cuda_eager_avg_pool2d(PyObject* x, int64 kh, int64 kw, int64 sh, int64 sw,
+    int64 ph, int64 pw, bool ceil_mode, bool count_include_pad);
+// @pyjt(_cuda_eager_avg_pool3d)
+PyObject* cuda_eager_avg_pool3d(PyObject* x, int64 kd, int64 kh, int64 kw,
+    int64 sd, int64 sh, int64 sw, int64 pd, int64 ph, int64 pw,
+    bool ceil_mode, bool count_include_pad);
+// @pyjt(_cuda_eager_grid_sample_2d)
+PyObject* cuda_eager_grid_sample_2d(PyObject* x, PyObject* grid, int mode_id, int pad_id, bool align_corners);
+// @pyjt(_cuda_eager_resize_bilinear)
+PyObject* cuda_eager_resize_bilinear(PyObject* x, int64 oh, int64 ow, bool align_corners, bool tf_mode);
+// @pyjt(_cuda_eager_affine_grid_4d)
+PyObject* cuda_eager_affine_grid_4d(PyObject* theta, int64 n, int64 h, int64 w, bool align_corners);
+// @pyjt(_cuda_eager_triu_tril)
+PyObject* cuda_eager_triu_tril(PyObject* x, int64 diagonal, bool is_lower);
+// @pyjt(_cuda_eager_trace)
+PyObject* cuda_eager_trace(PyObject* x);
+// @pyjt(_cuda_eager_layer_norm)
+PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps);
+// @pyjt(_cuda_eager_silu)
+PyObject* cuda_eager_silu(PyObject* x);
+// @pyjt(_cuda_eager_cumminmax)
+PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
+// @pyjt(_cuda_eager_histc)
+PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
+// @pyjt(_cuda_eager_cross)
+PyObject* cuda_eager_cross(PyObject* a, PyObject* b, int dim);
+// @pyjt(_cuda_eager_dot)
+PyObject* cuda_eager_dot(PyObject* a, PyObject* b);
+// @pyjt(_cuda_eager_where)
+PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b);
+// @pyjt(_cuda_eager_stack)
+PyObject* cuda_eager_stack(PyObject* tensors, int dim);
+// @pyjt(_cuda_eager_avg_pool1d)
+PyObject* cuda_eager_avg_pool1d(PyObject* x, int64 k, int64 s, int64 p,
+    bool ceil_mode, bool count_include_pad);
+// @pyjt(_cuda_eager_rms_norm)
+PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool round_before_weight);
+// @pyjt(_cuda_eager_arange_i64)
+PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
+    PyObject* tensor_type, int dev_id);
+// @pyjt(_fast_sdpa_decode)
+PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn_mask,
+    double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,
+    PyObject* default_impl);
+
+// Check whether a pending no-grad tensor can be replaced in-place by an
+// equivalent multi-output kernel output without affecting any external readers,
+// views, or storage aliases. An optional unmaterialized consumer tensor whose
+// producer op is the sole pending reader of `x` may be ignored.
+// @pyjt(_can_replace_pending_var)
+bool can_replace_pending_var(PyObject* x, PyObject* ignore_consumer=nullptr);
+
+// Atomically re-verify `can_replace_pending_var` and swap `target` with
+// `replacement`, preserving storage version metadata.
+// @pyjt(_replace_pending_var)
+bool replace_pending_var(PyObject* target, PyObject* replacement, PyObject* ignore_consumer=nullptr);
+
+// Training-mode counterparts of _can_replace_pending_var / _replace_pending_var
+// for fusing a sole-handle pending residual add `x = a + b` into a following
+// differentiable multi-output kernel `(y, s) = fused_add_norm(a, b, ...)`.
+// @pyjt(_can_replace_pending_var_training)
+bool can_replace_pending_var_training(PyObject* x);
+
+// @pyjt(_replace_pending_var_training)
+bool replace_pending_var_training(PyObject* target, PyObject* replacement);
 
 } // namespace jittor

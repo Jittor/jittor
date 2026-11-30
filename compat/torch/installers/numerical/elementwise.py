@@ -1,8 +1,27 @@
 """Torch numerical elementwise operations."""
 
+_CE_UNARY = None
+_CE_BINARY = None
+_CE_PROBED = False
+
+
+def _probe_cuda_eager():
+    global _CE_UNARY, _CE_BINARY, _CE_PROBED
+    if not _CE_PROBED:
+        import jittor as jt
+        _CE_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+        _CE_BINARY = getattr(jt.core, "_cuda_eager_binary", None)
+        _CE_PROBED = True
+
 
 def exp(input):
     """Preserve Torch's floating output dtype outside explicit autocast."""
+    if not _CE_PROBED:
+        _probe_cuda_eager()
+    if _CE_UNARY is not None:
+        out = _CE_UNARY(input, 0)
+        if out is not None:
+            return out
     import jittor as jt
     from jittor._core.dtypes import dtype_name
     from ...amp import autocast_dtype
@@ -19,6 +38,12 @@ def exp(input):
 
 def pow(input, exponent):
     """Use the Tensor power's weak-scalar and result-type semantics."""
+    if not _CE_PROBED:
+        _probe_cuda_eager()
+    if _CE_BINARY is not None:
+        out = _CE_BINARY(input, exponent, 0)
+        if out is not None:
+            return out
     import jittor as jt
     from ...context import get_install_context
     from ...frontend import tensor_frontend
@@ -35,6 +60,12 @@ def pow(input, exponent):
 
 def log1p(x):
     """Compute ``log(1 + x)`` elementwise."""
+    if not _CE_PROBED:
+        _probe_cuda_eager()
+    if _CE_UNARY is not None:
+        out = _CE_UNARY(x, 2)
+        if out is not None:
+            return out
     from . import (
         jt,
     )
@@ -48,8 +79,68 @@ def log1p(x):
     return jt.ops.log1p(x)
 
 
+def logit(input, eps=None, *, out=None):
+    """Log odds with Torch's optional clipping and boundary gradients."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    name = dtype_name(input.dtype)
+    if name.startswith("complex"):
+        raise RuntimeError("logit is not implemented for complex tensors")
+    if name == "bool" or name.startswith(("int", "uint")):
+        torch = get_install_context(jt).target_namespace
+        name = _dtype_to_str(torch.get_default_dtype())
+    compute = "float32" if name in ("float16", "bfloat16") else name
+    value = input.cast(compute)
+    eps = -1.0 if eps is None else float(eps)
+
+    def forward(value):
+        if eps >= 0:
+            value = jt.where(value < eps, eps, jt.where(value > 1 - eps, 1 - eps, value))
+        return jt.log(value) - jt.ops.log1p(-value)
+
+    if value.requires_grad and not jt.flags.no_grad:
+        if out is not None:
+            raise RuntimeError("logit with out= does not support automatic differentiation")
+
+        class Logit(jt.Function):
+            def execute(self, value):
+                self.value = value
+                return forward(value)
+
+            def grad(self, upstream):
+                x = self.value
+                derivative = upstream / (x * (1 - x))
+                if eps < 0:
+                    return jt.where((x < 0) | (x > 1), float("nan"), derivative)
+                return jt.where((x < eps) | (x > 1 - eps), 0, derivative)
+
+        result = Logit()(value)
+    else:
+        result = forward(value)
+    result = result.cast(name)
+    if out is not None:
+        if out.shape != result.shape:
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
 def reciprocal(x):
     """Compute the elementwise multiplicative reciprocal."""
+    if not _CE_PROBED:
+        _probe_cuda_eager()
+    if _CE_UNARY is not None:
+        out = _CE_UNARY(x, 8)
+        if out is not None:
+            return out
+    from jittor._runtime.dispatch import try_dispatch
+    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+    fast = try_dispatch("math.reciprocal", x)
+    if fast is not None:
+        return fast
     return 1.0 / x
 
 

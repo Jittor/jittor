@@ -58,6 +58,16 @@ struct ExecutorEntryScope {
 // the executor lock. Equivalently: whether dropping the GIL right now is safe.
 bool inside_executor();
 
+// Take the execution lock for an inline launch only when no batch owns it.
+// The caller holds the GIL and must not enter Python or wait for the device.
+struct TryExecutorEntryScope {
+    bool owns;
+    TryExecutorEntryScope();
+    ~TryExecutorEntryScope();
+    TryExecutorEntryScope(const TryExecutorEntryScope&) = delete;
+    TryExecutorEntryScope& operator=(const TryExecutorEntryScope&) = delete;
+};
+
 // RAII for a segment that only waits on the device: a full-device
 // synchronization, or a blocking host/device copy. Releases the GIL so another
 // Python thread can run, and takes it back on the way out (including exception

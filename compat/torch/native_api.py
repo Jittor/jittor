@@ -4,11 +4,30 @@ Each exported operation is a stable module object. Its implementation remains
 the native backend's function, executed under the frontend's result-type and
 autograd policy. Native-only utilities are not exposed through missing reads.
 """
+from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend
 from .fidelity import Fidelity, register_fidelity
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
+
+_JITTOR_MOD: Any = None
+_CUDA_EAGER_UNARY: Any = None
+_CUDA_EAGER_BINARY: Any = None
+_CUDA_EAGER_PROBED: bool = False
+
+_EAGER_UNARY_OP_IDS = {
+    "exp": 0, "log": 1, "log1p": 2, "log2": 3, "exp2": 4, "expm1": 5,
+    "sqrt": 6, "rsqrt": 7, "reciprocal": 8, "abs": 9, "negative": 10,
+    "neg": 10, "sin": 11, "cos": 12, "tan": 13, "tanh": 14, "sigmoid": 15,
+    "relu": 16, "erf": 17, "floor": 18, "ceil": 19, "round": 20, "trunc": 21,
+    "sign": 22, "deg2rad": 23, "rad2deg": 24, "lgamma": 25, "digamma": 26,
+}
+
+_EAGER_BINARY_OP_IDS = {
+    "pow": 0, "atan2": 1, "arctan2": 1, "maximum": 6, "minimum": 7, "hypot": 8,
+    "logaddexp": 9,
+}
 
 
 _NATIVE_NAMES = (
@@ -43,8 +62,16 @@ _NATIVE_MODULE_NAMES = {
 class NativeOperation:
     """An installation-independent identity for one native mathematical API."""
 
+    _SPECIAL_OPS = frozenset((
+        "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
+        "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive",
+    ))
+
     def __init__(self, name):
         self._operation_key = name
+        self._is_plain = name not in self._SPECIAL_OPS
+        self._eager_unary_id = _EAGER_UNARY_OP_IDS.get(name, -1)
+        self._eager_binary_id = _EAGER_BINARY_OP_IDS.get(name, -1)
         self.__name__ = self.__qualname__ = name.replace(".", "_")
         self.__module__ = __name__
         self.__doc__ = "Native %s under the active Torch frontend policy." % name
@@ -57,9 +84,41 @@ class NativeOperation:
     _TORCH_DEFAULTS = {"linalg.svd": {"full_matrices": True}}
 
     def __call__(self, *args, **kwargs):
-        import jittor
-        context = get_install_context(jittor)
+        global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _CUDA_EAGER_PROBED
+        if not kwargs:
+            if not _CUDA_EAGER_PROBED:
+                jittor_mod = _JITTOR_MOD
+                if jittor_mod is None:
+                    import jittor as jittor_mod
+                    _JITTOR_MOD = jittor_mod
+                _CUDA_EAGER_UNARY = getattr(jittor_mod.core, "_cuda_eager_unary", None)
+                _CUDA_EAGER_BINARY = getattr(jittor_mod.core, "_cuda_eager_binary", None)
+                _CUDA_EAGER_PROBED = True
+            if self._eager_unary_id >= 0 and len(args) == 1 and _CUDA_EAGER_UNARY is not None:
+                res = _CUDA_EAGER_UNARY(args[0], self._eager_unary_id)
+                if res is not None:
+                    return res
+            elif self._eager_binary_id >= 0 and len(args) == 2 and _CUDA_EAGER_BINARY is not None:
+                res = _CUDA_EAGER_BINARY(args[0], args[1], self._eager_binary_id)
+                if res is not None:
+                    return res
+        jittor_mod = _JITTOR_MOD
+        if jittor_mod is None:
+            import jittor as jittor_mod
+            _JITTOR_MOD = jittor_mod
+        context = get_install_context(jittor_mod)
         implementation = context.state["native_torch_operations"][self._operation_key]
+        if self._is_plain and not kwargs:
+            if self._operation_key == "matmul" and len(args) == 2:
+                direct = getattr(implementation, "_frontend_batched_matmul", None)
+                if direct is not None:
+                    value = direct(*args, context.state["Var"])
+                    if value is not None:
+                        return value
+            with tensor_frontend(context.state["Var"]):
+                if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
+                    implementation = implementation()
+                return implementation(*args)
         if self._operation_key in ("pow", "rsqrt", "sqrt") and "input" in kwargs:
             if args or "x" in kwargs:
                 raise TypeError("%s received input more than once" % self._operation_key)
@@ -94,6 +153,10 @@ class NativeOperation:
             # functions name it differently, so pass it positionally.
             kwargs = dict(kwargs)
             args = (kwargs.pop("input"),)
+        if self._operation_key == "prod" and args and isinstance(args[0], context.state["Var"]):
+            from .installers.tensor.shape_api import _method_prod
+            with tensor_frontend(context.state["Var"]):
+                return _method_prod(args[0], *args[1:], **kwargs)
         defaults = self._TORCH_DEFAULTS.get(self._operation_key)
         if defaults:
             kwargs = dict(kwargs)
@@ -112,7 +175,7 @@ class NativeOperation:
                 if self._operation_key in ("pow", "rsqrt"):
                     args = tuple(_cuda_autocast_fp32_input(value) for value in args)
                     kwargs = {name: _cuda_autocast_fp32_input(value) for name, value in kwargs.items()}
-                with jittor.flag_scope(amp_reg=jittor.amp_flags.disabled):
+                with jittor_mod.flag_scope(amp_reg=jittor_mod.amp_flags.disabled):
                     return implementation(*args, **kwargs)
             if unique_operation:
                 if self._operation_key == "unique_consecutive" and args:
@@ -123,12 +186,12 @@ class NativeOperation:
                     first = args[0]
                     backend = int(first.placement_backend) if isinstance(first, context.state["Var"]) else -1
                     if backend >= 0:
-                        token = jittor.core._set_tensor_placement(
+                        token = jittor_mod.core._set_tensor_placement(
                             backend, max(int(first.device_id), 0))
                         try:
                             result = implementation(*args, **kwargs)
                         finally:
-                            jittor.core._reset_tensor_placement(token)
+                            jittor_mod.core._reset_tensor_placement(token)
                     else:
                         result = implementation(*args, **kwargs)
                 else:

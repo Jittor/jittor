@@ -413,12 +413,14 @@ Jittor 自己的日志、`JT_SYNC=1` 与 `sync_run=1` 见上文和[调试指南]
 
 ### 与 torch_npu 对照测速
 
-同一份模型代码在 Jittor 兼容层与 `torch + torch_npu` 上的端到端差距，用维护中的
+同一份模型代码在 Jittor 兼容层与 `torch + torch_npu` 上的端到端差距，在独立仓库
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) 中用维护中的
 对照套件跑（参考侧需要一个装了配套 `torch_npu` 的独立 Python 环境，两侧都先 `source`
 CANN 的 `set_env.sh`）：
 
 ```bash
 source "$CANN_SET_ENV"
+export JITTOR_ROOT=/path/to/jittor
 python benchmarks/torch_compat/run.py --device npu --gpu <分配到的设备> \
   --torch-python /path/to/torch-npu-env/bin/python
 ```
@@ -427,5 +429,5 @@ python benchmarks/torch_compat/run.py --device npu --gpu <分配到的设备> \
 的占用。默认禁止 CPU 回退，调查时才加 `--allow-fallback`。口径、读表方式与绕开 Jittor
 直接调 aclnn 的探针见
 [基准测试](../../performance/benchmarking.md)与
-[`benchmarks/acl/README.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/acl/README.md)。
+[`benchmarks/acl/README.md`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/README.md)。
 **测速要和单元测试用不同的编译缓存，也不要与别人共用同一块卡。**
