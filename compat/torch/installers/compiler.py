@@ -21,6 +21,14 @@ from ..fx import (
 from .factories import _install_empty_like
 
 
+class TracerWarning(UserWarning):
+    pass
+
+
+class TracingCheckError(Exception):
+    pass
+
+
 _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
 
 
@@ -964,10 +972,6 @@ def install(ctx):
     except ImportError:  # Python 3.7
         from typing_extensions import Final as _Final
     _jit.Final = _Final
-    class TracerWarning(UserWarning):
-        pass
-    class TracingCheckError(Exception):
-        pass
     _jit.TracerWarning = TracerWarning
     _jit.TracingCheckError = TracingCheckError
     _bind_missing(g, "jit", _jit)

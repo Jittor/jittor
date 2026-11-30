@@ -67,6 +67,37 @@ def fuse_conv_bn_eval(conv, bn, transpose=False):
     return fused
 
 
+class Upsample(nn.Module):
+    def __init__(self, size=None, scale_factor=None, mode="nearest",
+                 align_corners=None, recompute_scale_factor=None):
+        super().__init__()
+        self.size = size
+        self.scale_factor = scale_factor
+        self.mode = mode
+        self.align_corners = align_corners
+        self.recompute_scale_factor = recompute_scale_factor
+
+    def forward(self, input):
+        functional = type(self)._torch_upsample_functional
+        return functional.interpolate(
+            input,
+            size=self.size,
+            scale_factor=self.scale_factor,
+            mode=self.mode,
+            align_corners=self.align_corners,
+            recompute_scale_factor=self.recompute_scale_factor,
+        )
+
+
+def _bind_upsample(namespace, registry):
+    # The adapted type belongs to this installation, as does its live F module.
+    upsample = _adapt_extra(Upsample, registry)
+    # This frontend layer has no native constructor options to normalize.
+    upsample.__init__ = Upsample.__init__
+    upsample._torch_upsample_functional = namespace.functional
+    namespace.Upsample = upsample
+
+
 class _DataParallel(nn.Module):
     def __init__(self, module, *args, **kwargs):
         super().__init__()
