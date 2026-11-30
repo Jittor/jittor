@@ -169,13 +169,19 @@ def _cublas_matmul(a, b, trans_a=False, trans_b=False):
     return get_library_ops("cublas").cublas_matmul(a, b, trans_a, trans_b)
 
 
-def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0,
-                           *, sequence_major_output=False):
+def _cublas_batched_matmul(
+    a, b, trans_a=False, trans_b=False, alpha=1.0, *, sequence_major_output=False
+):
     if sequence_major_output:
         a, b = _broadcast_batch_dims(a, b)
         return get_library_ops("cublas").cublas_batched_matmul(a, b, trans_a, trans_b, alpha, True)
-    if (jt.flags.keep_graph == 2 and jt.flags.no_grad and not trans_a
-            and alpha == 1.0 and _jittor_dtype_name(a.dtype) == "float32"):
+    if (
+        jt.flags.keep_graph == 2
+        and jt.flags.no_grad
+        and not trans_a
+        and alpha == 1.0
+        and _jittor_dtype_name(a.dtype) == "float32"
+    ):
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
             narrow_batched_matmul,
             short_batched_matmul,
@@ -688,7 +694,7 @@ def _keep_operand_grads(a, b, aa, bb, product):
     ``a``/``b`` when an operand was replaced by its transpose base."""
     if product is None or (aa is a and bb is b) or jt.flags.no_grad:
         return product
-    if ((aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad())):
+    if (aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad()):
         return product
     return _ProductOfOperands(a, b, product)(a, b)
 
@@ -746,6 +752,7 @@ def _matmul_fallback(a, b):
         # The legacy real/imag pair has its own product. Native BLAS kernels
         # accept Vars and must not interpret the pair as a native complex Var.
         from jittor.nn.legacy_complex import ComplexNumber
+
         if isinstance(a, ComplexNumber) and isinstance(b, ComplexNumber):
             return a @ b
     with _contraction_scope(half_operands=_both_half(a, b)):
@@ -759,10 +766,12 @@ def _frontend_batched_matmul(a, b, tensor_type):
     # Let the normal dispatcher choose the capture-time CUDA schedule.
     if jt.flags.keep_graph == 2:
         return None
-    if (select_kernel is _BASE_SELECT_KERNEL
-            and _matrix_dispatch.select_kernel is _BASE_SELECT_KERNEL
-            and _matrix_dispatch.dispatch_context is _matrix_dispatch._NATIVE_DISPATCH_CONTEXT
-            and _matrix_dispatch._NATIVE_SELECT is jt.core._kernel_select):
+    if (
+        select_kernel is _BASE_SELECT_KERNEL
+        and _matrix_dispatch.select_kernel is _BASE_SELECT_KERNEL
+        and _matrix_dispatch.dispatch_context is _matrix_dispatch._NATIVE_DISPATCH_CONTEXT
+        and _matrix_dispatch._NATIVE_SELECT is jt.core._kernel_select
+    ):
         return jt.core._cublas_matmul_frontend(a, b, tensor_type, _cublas_batched_matmul)
     return None
 
@@ -796,9 +805,15 @@ def _matmul_impl(a, b):
     if len_a >= 3 and len_a == len_b:
         # bmm
         # a: [..., n, m], b: [..., m, k], c:[..., n, k]
-        if (len_a in (3, 4) and jt.flags.no_grad and a.placement_backend == 1
-                and _jittor_dtype_name(a.dtype) in ("float32", "float16", "bfloat16")):
-            from jittor.backends.cuda.kernels.nn.short_attention_cuda import try_fused_attention_matmul
+        if (
+            len_a in (3, 4)
+            and jt.flags.no_grad
+            and a.placement_backend == 1
+            and _jittor_dtype_name(a.dtype) in ("float32", "float16", "bfloat16")
+        ):
+            from jittor.backends.cuda.kernels.nn.short_attention_cuda import (
+                try_fused_attention_matmul,
+            )
 
             fused_attn = try_fused_attention_matmul(a, b)
             if fused_attn is not None:
@@ -810,8 +825,12 @@ def _matmul_impl(a, b):
         trans_a, trans_b = a_base is not None, b_base is not None
         fast = _matmul_kernel_dispatch("batched_matmul", aa, bb, trans_a, trans_b)
         if fast is not None:
-            if (len_a in (3, 4) and jt.flags.no_grad and fast.placement_backend == 1
-                    and _jittor_dtype_name(fast.dtype) in ("float32", "float16", "bfloat16")):
+            if (
+                len_a in (3, 4)
+                and jt.flags.no_grad
+                and fast.placement_backend == 1
+                and _jittor_dtype_name(fast.dtype) in ("float32", "float16", "bfloat16")
+            ):
                 from jittor.backends.cuda.kernels.nn.short_attention_cuda import record_matmul
 
                 record_matmul(fast, a, b)
@@ -899,7 +918,10 @@ register_kernel(
 # After oneDNN: float32 takes it where it is built, CBLAS otherwise.
 register_kernel("matmul", "cpu", _blas_matmul, dtypes=_BLAS_DTYPES, supports=_supports_blas)
 register_kernel(
-    "batched_matmul", "cpu", _blas_batched_matmul, dtypes=_BLAS_DTYPES,
+    "batched_matmul",
+    "cpu",
+    _blas_batched_matmul,
+    dtypes=_BLAS_DTYPES,
     supports=_supports_blas_batched,
 )
 del _backend, _complex, _dtypes, _supports

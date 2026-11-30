@@ -95,7 +95,9 @@ def _expand_sphinx_only(app, docname, source):
     """Reveal site navigation comments for Sphinx, leaving GitHub pages readable."""
     source[0] = re.sub(
         r"<!-- sphinx-only\n(.*?)\n-->",
-        lambda match: match.group(1), source[0], flags=re.DOTALL,
+        lambda match: match.group(1),
+        source[0],
+        flags=re.DOTALL,
     )
 
 
@@ -111,6 +113,7 @@ def setup(app):
     metadata = module.setup(app)
     app.connect("autodoc-process-docstring", _sanitize_autodoc_docstring)
     return metadata
+
 
 # Keep section links usable in both Markdown readers and the generated site.
 myst_heading_anchors = 4
