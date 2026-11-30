@@ -1062,13 +1062,26 @@ def _has_torch_function(*relevant_args):
 
 
 def _handle_torch_function(public_api, relevant_args, *args, **kwargs):
-    for item in (relevant_args or ()):
-        override = _torch_function_override(type(item))
-        if override is None:
+    overloaded = []
+    types_seen = set()
+    for item in relevant_args:
+        tp = type(item)
+        if tp in types_seen or _torch_function_override(tp) is None:
             continue
-        types_tuple = tuple(type(a) for a in relevant_args)
-        return override(public_api, types_tuple, args, kwargs)
-    return public_api(*args, **kwargs)
+        types_seen.add(tp)
+        position = len(overloaded)
+        for index, previous in enumerate(overloaded):
+            if issubclass(tp, type(previous)):
+                position = index
+                break
+        overloaded.insert(position, item)
+    types = tuple(type(item) for item in overloaded)
+    for item in overloaded:
+        result = type(item).__torch_function__(public_api, types, args, kwargs)
+        if result is not NotImplemented:
+            return result
+    raise TypeError("no implementation found for %r on types that implement __torch_function__: %r"
+                    % (public_api, list(types)))
 
 
 def _parse_to(*args, **kwargs):

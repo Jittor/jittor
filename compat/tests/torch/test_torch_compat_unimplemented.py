@@ -778,7 +778,8 @@ class TestOverridesAndDefaults(StubPolicyBase):
                 self.assertIsNone(entered)
                 self.assertFalse(overrides.has_torch_function(args))
                 with DisableTorchFunctionSubclass():
-                    self.assertEqual(overrides.handle_torch_function(plain, args, *args), "plain")
+                    with self.assertRaisesRegex(TypeError, "no implementation found"):
+                        overrides.handle_torch_function(plain, args, *args)
                 self.assertFalse(overrides.has_torch_function(args))
                 raise ValueError("probe")
         self.assertEqual(overrides.handle_torch_function(plain, args, *args), "intercepted")
