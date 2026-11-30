@@ -1622,13 +1622,13 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             pad_x = np.pad(x_np, ((0, 0), (0, 0), (2, 2), (2, 2)))
             for kh in range(5):
                 for kw in range(5):
-                    ref_y += k_np[:, :, kh, kw][None, :, None, None] * pad_x[:, :, kh:kh+64, kw:kw+64]
+                    ref_y += k_np[:, 0, kh, kw][None, :, None, None] * pad_x[:, :, kh:kh+64, kw:kw+64]
             self.assertLess(float(np.abs(y_f.detach().cpu().numpy() - ref_y).max()), 1e-4)
             ref_dx = np.zeros_like(x_np)
             pad_g = np.pad(g_np, ((0, 0), (0, 0), (2, 2), (2, 2)))
             for kh in range(5):
                 for kw in range(5):
-                    ref_dx += k_np[:, :, 4 - kh, 4 - kw][None, :, None, None] * pad_g[:, :, kh:kh+64, kw:kw+64]
+                    ref_dx += k_np[:, 0, 4 - kh, 4 - kw][None, :, None, None] * pad_g[:, :, kh:kh+64, kw:kw+64]
             self.assertLess(float(np.abs(x_f.grad.cpu().numpy() - ref_dx).max()), 1e-4)
             self.assertIsNotNone(x_t.grad)
             self.assertIsNotNone(k_t.grad)
