@@ -443,6 +443,10 @@ repository's
 - Baseline: `2d716db31`
 - Review trigger: when the test file behind any entry on this page goes red, or its
   assertion is loosened
+<!-- github-only -->
+<a id="rmsnorm-rounding-order-en"></a>
+<!-- /github-only -->
+
 (rmsnorm-rounding-order-en)=
 
 ## RMSNorm rounding order
