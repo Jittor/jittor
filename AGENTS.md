@@ -26,7 +26,7 @@
 | 技能仓 `JittorEcosystem/jittor-dev-skills` | 跨仓可复用的工程技能与检查工具；本地克隆至 `$JITTOR_LAB_ROOT/jittor-dev-skills` | 在技能仓建 `task/<slug>` 分支向 `main` 提 PR；修改后运行 `python3 tools/check_skills.py` | 目标项目 `AGENTS.md` 优先于共享技能；工具与参数以各自源码仓为准 |
 
 跨仓问题分流与闭环按
-[jittor-ecosystem-workflow](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-ecosystem-workflow/SKILL.md) 执行：
+[jittor-ecosystem-workflow](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-ecosystem-workflow/SKILL.md) 执行（新建 `JittorEcosystem/jittor-<slug>` 仓按 [jittor-downstream-bootstrap](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-downstream-bootstrap/SKILL.md) 执行）：
 
 1. **核心能力缺失或计算错误** → 在主仓核心与后端修复，补不依赖下游大模型的最小回归测试；
 2. **公共 Torch 签名、对象身份或共享语义不兼容** → 在主仓 `compat/` 修复，补公共 API 行为/结构测试；
