@@ -33,8 +33,7 @@ namespace jittor {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX) && CUDART_VERSION >= 11000
 static bool tune_bfloat16_product(int64 rows, int64 inner, int64 columns) {
     if (inner < 512 || columns < 512 || inner % 8 || columns % 8) return false;
-    return (rows >= 128 && rows <= 1024 && columns >= 1536)
-        || (rows == 1 && inner * columns >= (32ll << 20));
+    return rows >= 128 && rows <= 1024 && columns >= 1536;
 }
 
 static bool tune_wide_float32_projection(int64 rows, int64 inner, int64 columns) {
@@ -218,11 +217,38 @@ void CublasMatmulOp::run() {
     const int64 k = trans_b ? b_rows : b_cols;
     const auto dtype = a->dtype();
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
-    if (dtype == ns_float32 && !trans_a && trans_b && n == 1 && c->is_stop_grad()
-            && float32_matmul_tier() == F32_HIGHEST
-            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()
-            && cuda_fast_row_product_f32(a->ptr<float>(), b->ptr<float>(), c->ptr<float>(), m, k))
-        return;
+    if (!bias && !trans_a && trans_b && c->is_stop_grad()
+            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()) {
+        if (dtype == ns_float32 && c->dtype() == ns_float32
+                && float32_matmul_tier() == F32_HIGHEST) {
+            if (n == 1 && cuda_fast_row_product_f32(
+                    a->ptr<float>(), b->ptr<float>(), c->ptr<float>(), m, k))
+                return;
+            if (n >= 2 && n <= 4 && m >= 64 && (m & 3) == 0 && k >= 64
+                    && ((reinterpret_cast<uintptr_t>(a->mem_ptr) & 15u) == 0)
+                    && ((reinterpret_cast<uintptr_t>(b->mem_ptr) & 15u) == 0)) {
+                cuda_fast_gemv_f32(
+                    static_cast<const float*>(a->mem_ptr),
+                    static_cast<const float*>(b->mem_ptr),
+                    nullptr, static_cast<float*>(c->mem_ptr),
+                    n, k, m, nullptr);
+                return;
+            }
+        }
+        if ((dtype == ns_bfloat16 || dtype == ns_float16)
+                && (c->dtype() == dtype || c->dtype() == ns_float32)
+                && n >= 1 && n <= 4 && m >= 64 && (m & 7) == 0 && k >= 64
+                && ((reinterpret_cast<uintptr_t>(a->mem_ptr) & 15u) == 0)
+                && ((reinterpret_cast<uintptr_t>(b->mem_ptr) & 15u) == 0)) {
+            cuda_fast_gemv_16f(
+                a->mem_ptr, b->mem_ptr, c->mem_ptr,
+                n, k, m,
+                dtype == ns_bfloat16 ? 1 : 0,
+                c->dtype() == ns_float32 ? 1 : 0,
+                nullptr);
+            return;
+        }
+    }
 #endif
     auto handle = cublas_bind_stream();
     const auto mode = cublas_gemm_mode(dtype == ns_float16, dtype == ns_bfloat16, false);
@@ -241,27 +267,21 @@ void CublasMatmulOp::run() {
 void CublasMatmulOp::jit_prepare(JK& jk) {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
     // The cuBLAS ABI accepts opaque data pointers and runtime dtypes. Ordinary
-    // unbiased products can therefore use the precompiled relay without forming
-    // a JIT key. Mixed-output and short-batch cuBLASLt products still use
-    // jit_run(), as do the low-precision single-row kernels.
+    // unbiased products (and precompiled small-batch BF16/FP16/FP32 GEMVs) can
+    // therefore use the precompiled relay without forming a JIT key.
     const auto dtype = a->dtype();
-    if (!bias && c->dtype() == dtype) {
+    if (!bias && (c->dtype() == dtype || (dtype == ns_bfloat16 && c->dtype() == ns_float32))) {
         if (dtype == ns_float16 || dtype == ns_bfloat16) {
             const auto inner = a->shape[a->shape.size() - 1];
             const auto columns = b->shape[0];
             bool tune = false;
 #if CUDART_VERSION >= 11000
             // The warmup selects a cuBLASLt algorithm before capture.
-            tune = dtype == ns_bfloat16 && !trans_a && trans_b && c->is_stop_grad()
+            tune = dtype == ns_bfloat16 && c->dtype() == dtype
+                && !trans_a && trans_b && c->is_stop_grad()
                 && inner > 0 && tune_bfloat16_product(a->num / inner, inner, columns);
 #endif
-            // A dense single row does not need the cuBLAS handle or its
-            // GEMM parameter setup. Use the vectorized FP32 accumulator.
-            if (!tune && (trans_a || !trans_b || a->num != inner || !c->is_stop_grad()
-                    || inner < 64 || inner > 8192 || inner % 8
-                    || columns < 256 || columns > 32768
-                    || columns * inner > (16 << 20)))
-                return;
+            if (!tune) return;
         }
         if (dtype == ns_float32) {
             if (float32_matmul_tier() != F32_HIGHEST) return;

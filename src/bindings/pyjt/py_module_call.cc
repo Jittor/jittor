@@ -1035,6 +1035,16 @@ PyObject* linear_with_bias_inference(PyObject* dict, PyObject* x) {
                 && operand->placement.device.backend != BackendId::Cuda)
             return nullptr;
     NanoString dtype = a->dtype();
+    if ((dtype == ns_float16 || dtype == ns_bfloat16) && w->dtype() == dtype && b->dtype() == dtype
+            && a->is_contiguous() && w->is_contiguous() && b->is_contiguous()
+            && w->shape.size() == 2 && b->shape.size() == 1 && a->shape.size() >= 2) {
+        int64 cin = w->shape[1], cout = w->shape[0];
+        if (a->shape[a->shape.size() - 1] == cin && b->shape[0] == cout && a->num > 0 && cin > 0) {
+            PyTensorFrontendScope scope(x, nullptr, 0, false);
+            if (auto output = cuda_inference_row_linear_bias(a, w, b))
+                return to_py_object<VarHolder*>(new VarHolder(move(output)));
+        }
+    }
     if ((dtype != ns_float32 && dtype != ns_float16) || w->dtype() != dtype || b->dtype() != dtype)
         return nullptr;
     if (!a->is_contiguous() || !w->is_contiguous() || !b->is_contiguous()) return nullptr;

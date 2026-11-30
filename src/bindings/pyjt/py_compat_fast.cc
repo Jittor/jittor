@@ -920,6 +920,20 @@ void run_eager_row_product(Var* const* inputs, Var* out, const NativeCudaCode& k
     CHECK(cuda_fast_row_product_f32(inputs[0]->ptr<float>(), inputs[1]->ptr<float>(),
         out->ptr<float>(), kernel.first, kernel.second));
 }
+
+void run_eager_gemv_16f(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_gemv_16f(
+        inputs[0]->mem_ptr, inputs[1]->mem_ptr, out->mem_ptr,
+        kernel.first, kernel.second, inputs[1]->shape[1],
+        inputs[0]->dtype() == ns_bfloat16 ? 1 : 0, 0, nullptr);
+}
+
+void run_eager_gemv_16f_bias(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_gemv_16f_bias(
+        inputs[0]->mem_ptr, inputs[1]->mem_ptr, inputs[2]->mem_ptr, out->mem_ptr,
+        kernel.first, kernel.second, inputs[1]->shape[1],
+        inputs[0]->dtype() == ns_bfloat16 ? 1 : 0, 0, nullptr);
+}
 #endif
 
 struct ConcatAmpScope {
@@ -1861,24 +1875,77 @@ PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var
 
 VarPtr cuda_inference_row_linear(Var* input, Var* weight) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || amp_reg || keep_graph || input->dtype() != ns_float32
-            || float32_matmul_tier() != F32_HIGHEST
-            || !input->is_finished() || !weight->is_finished())
+    if (!no_grad || amp_reg || keep_graph
+            || !input->is_finished() || !weight->is_finished()
+            || !input->mem_ptr || !weight->mem_ptr)
+        return {};
+    const auto dtype = input->dtype();
+    const int64 width = weight->shape[1], columns = weight->shape[0];
+    if (dtype == ns_float32) {
+        if (float32_matmul_tier() != F32_HIGHEST
+                || input->num != width
+                || !cuda_fast_row_product_f32_supports(static_cast<const float*>(input->mem_ptr),
+                    static_cast<const float*>(weight->mem_ptr), width, columns))
+            return {};
+        const auto rank = input->shape.size();
+        NanoVector shape;
+        for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
+        shape.push_back_check_overflow(columns);
+        Var* inputs[] = {input, weight};
+        return try_eager_cuda_code(shape, ns_float32, inputs, 2,
+            {run_eager_row_product, width, columns}, "cuda_eager_linear");
+    }
+    if ((dtype == ns_bfloat16 || dtype == ns_float16) && weight->dtype() == dtype
+            && width >= 64 && (width & 7) == 0 && columns >= 64
+            && input->num > 0 && input->num % width == 0) {
+        const int64 rows = input->num / width;
+        if (rows >= 1 && rows <= 4
+                && ((reinterpret_cast<uintptr_t>(input->mem_ptr) & 15u) == 0)
+                && ((reinterpret_cast<uintptr_t>(weight->mem_ptr) & 15u) == 0)) {
+            const auto rank = input->shape.size();
+            NanoVector shape;
+            for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
+            shape.push_back_check_overflow(columns);
+            Var* inputs[] = {input, weight};
+            return try_eager_cuda_code(shape, dtype, inputs, 2,
+                {run_eager_gemv_16f, rows, columns}, "cuda_eager_gemv_16f");
+        }
+    }
+    return {};
+#else
+    (void)input; (void)weight;
+    return {};
+#endif
+}
+
+VarPtr cuda_inference_row_linear_bias(Var* input, Var* weight, Var* bias) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!no_grad || amp_reg || keep_graph
+            || !input->is_finished() || !weight->is_finished() || !bias->is_finished()
+            || !input->mem_ptr || !weight->mem_ptr || !bias->mem_ptr)
+        return {};
+    const auto dtype = input->dtype();
+    if ((dtype != ns_bfloat16 && dtype != ns_float16)
+            || weight->dtype() != dtype || bias->dtype() != dtype)
         return {};
     const int64 width = weight->shape[1], columns = weight->shape[0];
-    if (input->num != width || !input->mem_ptr || !weight->mem_ptr
-            || !cuda_fast_row_product_f32_supports(static_cast<const float*>(input->mem_ptr),
-                static_cast<const float*>(weight->mem_ptr), width, columns))
+    if (width < 64 || (width & 7) != 0 || columns < 64
+            || input->num <= 0 || input->num % width != 0)
+        return {};
+    const int64 rows = input->num / width;
+    if (rows < 1 || rows > 4
+            || ((reinterpret_cast<uintptr_t>(input->mem_ptr) & 15u) != 0)
+            || ((reinterpret_cast<uintptr_t>(weight->mem_ptr) & 15u) != 0))
         return {};
     const auto rank = input->shape.size();
     NanoVector shape;
     for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
     shape.push_back_check_overflow(columns);
-    Var* inputs[] = {input, weight};
-    return try_eager_cuda_code(shape, ns_float32, inputs, 2,
-        {run_eager_row_product, width, columns}, "cuda_eager_linear");
+    Var* inputs[] = {input, weight, bias};
+    return try_eager_cuda_code(shape, dtype, inputs, 3,
+        {run_eager_gemv_16f_bias, rows, columns}, "cuda_eager_gemv_16f_bias");
 #else
-    (void)input; (void)weight;
+    (void)input; (void)weight; (void)bias;
     return {};
 #endif
 }

@@ -121,6 +121,7 @@ PyObject* cuda_inference_gelu(PyObject* input, bool tanh);
 PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var* bias,
                                     int64 width, double eps);
 VarPtr cuda_inference_row_linear(Var* input, Var* weight);
+VarPtr cuda_inference_row_linear_bias(Var* input, Var* weight, Var* bias);
 
 // Built-in inference providers can share interned source across calls with
 // different inputs or extents without copying the Python source strings.

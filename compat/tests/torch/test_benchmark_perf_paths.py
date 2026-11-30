@@ -1799,6 +1799,67 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             self.assertLess(float(np.abs(y.float().cpu().numpy() - y_ref).max()), 2e-2)
             self.assertLess(float(np.abs(s.float().cpu().numpy() - s_ref.numpy()).max()), 2e-2)
 
+    def test_wave41_eager_16f_gemv_and_single_seg_arg_reduce(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA unavailable")
+        rng = np.random.RandomState(41)
+
+        # 1. Eager & pending BF16/FP16 GEMV (bias=False & bias=True, rows=1..4, large cout)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            for dt, tol in ((torch.bfloat16, 4e-2), (torch.float16, 1.5e-2)):
+                for bias in (False, True):
+                    class _LinBlock(torch.nn.Module):
+                        def __init__(self):
+                            super().__init__()
+                            self.fc = torch.nn.Linear(256, 512, bias=bias)
+
+                        def forward(self, x):
+                            return self.fc(x)
+
+                    mod = _LinBlock().to("cuda", dt).eval()
+                    # Warm once to publish module for native dispatch
+                    x1 = torch.tensor((rng.randn(1, 1, 256) * 0.25).astype(np.float32), device="cuda", dtype=dt)
+                    jt.sync([x1, mod.fc.weight] + ([mod.fc.bias] if bias else []))
+                    jt.sync([mod(x1)])
+
+                    for rows in (1, 3):
+                        x_np = (rng.randn(1, rows, 256) * 0.25).astype(np.float32)
+                        x = torch.tensor(x_np, device="cuda", dtype=dt)
+                        jt.sync([x])
+                        y_eager = mod(x)
+                        # Pending input (goes through CublasMatmulOp::run / lt_linear)
+                        y_pend = mod(x + x)
+                        w_cpu = mod.fc.weight.float().cpu().numpy()
+                        b_cpu = mod.fc.bias.float().cpu().numpy() if bias else 0.0
+                        x_cpu = x.float().cpu().numpy()
+                        ref_eager = x_cpu @ w_cpu.T + b_cpu
+                        ref_pend = (x_cpu * 2.0) @ w_cpu.T + b_cpu
+                        self.assertLess(float(np.abs(y_eager.float().cpu().numpy() - ref_eager).max()), tol)
+                        self.assertLess(float(np.abs(y_pend.float().cpu().numpy() - ref_pend).max()), tol * 2.0)
+
+            # Large vocab projection (cout > 32768) in BF16
+            w_big = torch.tensor((rng.randn(40960, 128) * 0.1).astype(np.float32), device="cuda", dtype=torch.bfloat16)
+            x_big = torch.tensor((rng.randn(1, 1, 128) * 0.25).astype(np.float32), device="cuda", dtype=torch.bfloat16)
+            jt.sync([w_big, x_big])
+            y_big = torch.nn.functional.linear(x_big, w_big)
+            ref_big = x_big.float().cpu().numpy() @ w_big.float().cpu().numpy().T
+            self.assertLess(float(np.abs(y_big.float().cpu().numpy() - ref_big).max()), 4e-2)
+
+        # 2. Single-segment & small-segment argmax/argmin (1-block <=8192, 2-stage >8192, warp 2..7)
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            for shape in ((1, 4096), (1, 151936), (3, 1024)):
+                arr = rng.randn(*shape).astype(np.float32)
+                # Inject exact tie on max and min to verify smallest-index tie-breaking
+                arr[..., 17] = 99.5
+                arr[..., shape[-1] - 13] = 99.5
+                arr[..., 23] = -99.5
+                arr[..., shape[-1] - 7] = -99.5
+                t = torch.tensor(arr, device="cuda")
+                self.assertEqual(torch.argmax(t, dim=-1).cpu().numpy().tolist(),
+                                 np.argmax(arr, axis=-1).tolist())
+                self.assertEqual(torch.argmin(t, dim=-1).cpu().numpy().tolist(),
+                                 np.argmin(arr, axis=-1).tolist())
+
 
 if __name__ == "__main__":
     unittest.main()
