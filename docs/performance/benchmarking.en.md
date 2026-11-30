@@ -73,44 +73,33 @@ compilation cache and generated ASV state outside the checkout. `ASV_RESULTS_DIR
 `ASV_HTML_DIR` can select persistent external locations for the raw JSON and the
 published report.
 
-## The canonical nox run
+## Running from the standalone benchmark repository
 
-Install the pinned development tools and record the maintained CPU selection:
+All benchmark suites (ASV regressions, Torch-compat and OpInfo sweeps, distributed
+collectives, Ascend ACL, graph/Roofline probes, and the SQLite commit-history dashboard)
+are maintained in [JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark).
+
+From that repository root, point `JITTOR_ROOT` at the Jittor source checkout under test:
 
 ```bash
-python -m pip install -r requirements/dev-tools.txt
-python -m nox -s benchmark -- \
+export JITTOR_ROOT=/path/to/jittor
+export BENCH_STATE_ROOT=/path/to/jittor-lab/_state/jittor-benchmark
+
+# 1. Run the ASV regression suite (CPU / CUDA)
+export ASV_PYTHONPATH="$JITTOR_ROOT/python"
+export JITTOR_HOME="$BENCH_STATE_ROOT/asv/cache" cache_name=asv-standalone
+asv machine --config benchmarks/asv/asv.conf.json --yes
+asv run --config benchmarks/asv/asv.conf.json --python=same \
   --bench '^(operators|optimizer_step|convolution)\.'
+
+# 2. Run the primary Torch-compat suite and the 134-preset CUDA dashboard runner
+python benchmarks/torch_compat/run.py --list
+python runners/run_all_and_update.py --suite all --dry-run
 ```
 
-On a tagged CUDA host with the pinned CUDA benchmark dependencies installed:
-
-```bash
-python -m nox -s benchmark_cuda -- \
-  --bench '^(operators|optimizer_step|convolution|reductions|transfer|tiny_llama)\.'
-```
-
-Both sessions run the full ASV workflow: `check`, register the machine, `run` and sample
-**the exact current commit**, `compare` against the nearest cached ancestor (or an
-explicit `ASV_COMPARE_BASE`), then `publish` the HTML report. `ASV_COMPARE_FACTOR`
-controls the regression factor and must be greater than 1. The first run bootstraps
-against itself as baseline.
-
-Accelerate's wrapping overhead uses a separate process and cache, and is run on demand:
-
-```bash
-# JITTOR_CI_PYTHON 指向已安装 ASV、NumPy 和 Accelerate 的解释器
-python -m nox -s benchmark_accelerate
-# 使用 CUDA 编译环境时，额外要求真实设备及 nvcc
-ASV_ACCELERATE_DEVICE=cuda python -m nox -s benchmark_accelerate
-```
-
-This entry point selects only `accelerate_training` by default, comparing direct training
-through the same Jittor Torch frontend against `Accelerator.prepare/backward` wrapping; it
-is not a speed comparison against real PyTorch and does not enter default CI. Missing
-dependencies, frontend activation failure, or actual computation failure report an error
-directly.
-**A run counts as successful only when both the result JSON and `index.html` exist.**
+See the [jittor-benchmark README](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/README.en.md)
+and [benchmark catalogue](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/README.md)
+for runner options, Slurm/local scheduling, and offline dashboard usage.
 
 ## Ecosystem comparison
 
@@ -155,8 +144,9 @@ executes -- **a run where every parameter is skipped is unacceptable.**
 
 The ASV suite does not cover Ascend. Speed and numerical comparisons between the ACL
 backend and same-machine `torch + torch_npu` live in
-[`benchmarks/acl/`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/acl/README.md): `bench_jittor.py` / `bench_torch.py` run the same set of networks
-(specifications in [`benchmarks/acl/models.md`](https://github.com/Jittor/jittor/blob/2.0-refactor/benchmarks/acl/models.md)), `benchmarks/acl/xval/` feeds Jittor weights and
+[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) under
+[`benchmarks/acl/`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/README.md): `bench_jittor.py` / `bench_torch.py` run the same set of networks
+(specifications in [`benchmarks/acl/models.md`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/models.md)), `benchmarks/acl/xval/` feeds Jittor weights and
 inputs into torch to compare loss and gradients step by step, and `benchmarks/acl/probes/`
 contains probes that call aclnn directly, bypassing Jittor. All of these need real devices
 and are **run manually**; they do not enter CI and must use a different compilation cache
@@ -180,50 +170,22 @@ export OMP_PLACES=cores
 Repeat the measurement, report the median and dispersion, and record affinity settings. `/proc/stat` shows achieved activity, not the available quota; inspect `/sys/fs/cgroup/cpu.max` when investigating a container limit.
 
 
-## Recording the selected revision
+## Recording selected revisions and history retention
 
-An existing environment cannot make ASV build arbitrary history. Run the suite only in a
-checkout that matches the result label, and record that exact commit:
+For cross-commit comparisons, use a dedicated clean Jittor worktree and an external state
+directory (`BENCH_STATE_ROOT` / `JITTOR_LAB_ROOT`), switch that worktree to each revision
+under review, and run the suite from `jittor-benchmark`:
 
 ```bash
-commit=$(git rev-parse HEAD)
+commit=$(git -C "$JITTOR_ROOT" rev-parse HEAD)
 asv --config benchmarks/asv/asv.conf.json run --python=same --set-commit-hash "$commit"
+asv --config benchmarks/asv/asv.conf.json compare <base> <candidate>
 ```
 
-To make a comparison, create **a dedicated benchmark worktree** and switch only that
-worktree to the two or three revisions under review, running the command above after each
-switch. Keep the same compiler, accelerator, dependency versions, cache warmup strategy,
-and ASV results directory. **Do not run `ALL` or an unbounded revision range.** Once both
-selected commits have results, run
-`asv --config benchmarks/asv/asv.conf.json compare <base> <candidate>`.
-
-These direct commands run from the repository root. The configuration is owned by
-`benchmarks/asv/`; its `repo: "../.."` resolves relative to the configuration file, and
-`benchmark_dir: "."` and the output directory also resolve relative to the config
-directory. The source configuration puts default output in the repository-adjacent
-`jittor-lab/_state/asv/`; with a custom `JITTOR_LAB_ROOT`, use the nox entry point, which
-generates the corresponding absolute state paths. The maintained `nox -s benchmark` entry
-generates a configuration using absolute repository, benchmark, and external state paths,
-so moving the source configuration does not redirect CI artifacts into the checkout.
-
-## CI retention and cadence
-
-The CPU workflow runs `nox -s benchmark` in the baseline CPU container: it restores prior
-result JSON when available, records the current commit, compares and publishes, then
-saves the updated result cache. The raw JSON and generated HTML are uploaded together as
-retained CI artifacts.
-
-PRs and ordinary pushes select `operators`, `optimizer_step`, and `convolution`; scheduled
-and manual runs also select `reductions`. Large-size reductions do not add per-PR wait
-time.
-
-**CUDA benchmarks are deliberately not a PR gate.** The CUDA workflow runs
-`nox -s benchmark_cuda` on a weekly schedule and on manual trigger, after its real-device
-test gate. It uses a tagged CUDA 12.2 RTX 4090 runner, a separate result cache, and
-uploads separate CUDA JSON/HTML artifacts. This cadence keeps accelerator regressions
-visible without occupying dedicated hardware for every source push.
-The CUDA schedule selection includes operators, convolution, optimizer, reductions,
-transfer, and Tiny Llama.
+Keep the same compiler, accelerator, dependency versions, cache warmup strategy, and
+results directory; **do not run `ALL` or an unbounded revision range**. Cross-commit CUDA
+preset history is retained by `jittor-benchmark`'s `runners/` and SQLite dashboard
+(`dashboard/` + `data/benchmark.db`).
 
 ## Current benchmark set
 

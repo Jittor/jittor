@@ -8,6 +8,9 @@
 #include "core/var.h"
 #include "ops/reindex_op.h"
 #include "ops/op_register.h"
+#ifndef JIT
+#include "ops/reindex_reduce_op.h"
+#endif
 
 namespace jittor {
 
@@ -66,13 +69,17 @@ ReindexOp::ReindexOp(Var* x, vector<Var*>&& indexes, float64 overflow_value, vec
 }
 
 VarPtr ReindexOp::duplicate() {
-    return make_reindex(x, shape, clone(indexes), overflow_value, clone(overflow_conditions), clone(extras));
+    VarPtr out = make_reindex(x, shape, clone(indexes), overflow_value, clone(overflow_conditions), clone(extras));
+    if (wrap_neg) static_cast<ReindexOp*>(out->input())->wrap_neg = true;
+    return out;
 }
 
 VarPtr ReindexOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
-    return make_reindex_reduce(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras));
+    VarPtr g = make_reindex_reduce(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras));
+    if (wrap_neg) static_cast<ReindexReduceOp*>(g->input())->wrap_neg = true;
+    return g;
 }
 
 void ReindexOp::infer_shape() {
@@ -101,6 +108,7 @@ void ReindexOp::jit_prepare(JK& jk) {
         jk << "«EDIM" << JK::dec(i) << '=' << JK::hex(extras[i]->shape.size());
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
+    if (wrap_neg) jk << "«WRAP_NEG=1";
 }
 
 #else // JIT
@@ -126,6 +134,7 @@ void ReindexOp::jit_run() {
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
         auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
         @for(d, 0, XDIM, index_t xid@d = @expand_macro(INDEX@d);)
+        @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid@d < 0) xid@d += xshape@d;))
         auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
         bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
         yp[yid] = check_overflow ? Tx(@OVERFLOW) : xp[xid];

@@ -41,7 +41,7 @@ export cache_name="${cache_name:-local-dev}"
 ```
 
 For CUDA, set `nvcc_path` when `nvcc` is not already on `PATH`. Backend-specific
-CI requirements are documented in [isolated validation](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/isolated-validation/SKILL.md).
+CI requirements are documented in [isolated validation](https://github.com/JittorEcosystem/jittor-dev-skills/blob/main/skills/jittor-env-and-gates/SKILL.md).
 
 ## Repository map
 
@@ -54,7 +54,6 @@ CI requirements are documented in [isolated validation](https://github.com/Jitto
 ├── compat/              # the optional `jittor-compat` distribution: torch shim, FSDP2, triton
 ├── tests/               # repository pytest suite; not shipped in wheels
 ├── examples/            # runnable examples and MyST notebook sources
-├── benchmarks/          # ASV regressions, Torch comparisons, and ACL measurements
 ├── tools/               # build, docs, lint, release and maintenance commands
 ├── docs/                # the single user- and contributor-facing documentation tree
 ├── pyproject.toml       # authoritative package, tool, and pytest configuration
@@ -133,7 +132,6 @@ python -m nox -s npu
 python -m nox -s rocm
 python -m nox -s mpi
 python -m nox -s ecosystem    # nightly: downstream libraries against real PyTorch
-python -m nox -s benchmark
 python -m nox -s docs
 python -m nox -s docs_links
 python -m nox -s tutorials

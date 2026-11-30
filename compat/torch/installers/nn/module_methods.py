@@ -13,7 +13,12 @@ from jittor import nn
 from jittor._core.hooks import _RemovableHandle
 from jittor.nn.backends import hooks as _backend_hooks
 from jittor.backends.cuda.kernels.nn.rms_norm_training_cuda import _rms_norm_training_cuda
-from jittor.backends.cuda.kernels.nn.rms_norm_cuda import _rms_norm_cuda, _rms_norm_source
+from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
+    _rms_norm_cuda,
+    _rms_norm_single_round_cuda,
+    _rms_norm_source,
+    _rms_norm_weightless_cuda,
+)
 from ...context import registry_for
 from ...fidelity import Fidelity, register_fidelity
 from ...nested import _torch_register_leaf
@@ -56,9 +61,9 @@ _ORIG_MODULE_GETATTR = nn.Module.__getattr__
 _ORIG_MODULE_REGISTER_BACKWARD_HOOK = nn.Module.register_backward_hook
 _ORIG_MODULE_REMOVE_BACKWARD_HOOK = nn.Module.remove_backward_hook
 
-_TORCH_HOOK_TABLES = {
+_TORCH_HOOK_TABLES = frozenset({
     "_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks",
-}
+})
 
 
 def _getattr(self, name):
@@ -170,12 +175,29 @@ def _acl_bfloat16_rms_norm(value, weight, epsilon):
 def _standard_rms_norm(self, args, kwargs):
     """A fused RMS norm for the standard single-argument shape, or None."""
     cls_name = type(self).__name__
+    is_diffusers_rms = (
+        cls_name == "RMSNorm"
+        and type(self).__module__ == "diffusers.models.normalization"
+        and "eps" in self.__dict__
+        and getattr(self, "bias", None) is None
+        and len(getattr(self, "dim", ())) == 1
+    )
+    is_t5_rms = (
+        cls_name.endswith("LayerNorm")
+        and "variance_epsilon" in self.__dict__
+        and "bias" not in self.__dict__
+        and "normalized_shape" not in self.__dict__
+    )
+    is_gemma4_rms = (
+        cls_name == "Gemma4RMSNorm"
+        and "eps" in self.__dict__
+    )
     if (
-        not cls_name.endswith("RMSNorm")
+        (not cls_name.endswith("RMSNorm") and not is_t5_rms)
         or cls_name.endswith("RMSNormGated")
         or len(args) != 1
         or kwargs
-        or "variance_epsilon" not in self.__dict__
+        or ("variance_epsilon" not in self.__dict__ and not is_diffusers_rms and not is_gemma4_rms)
         # Optional affine weights and partial variance are different public
         # forward contracts. Leave their computation with the module owner.
         or getattr(self, "has_weight", True) is False
@@ -187,13 +209,24 @@ def _standard_rms_norm(self, args, kwargs):
     ):
         return None
     value = args[0]
+    if not isinstance(value, jt.Var):
+        return None
+    epsilon = self.__dict__["eps"] if (is_diffusers_rms or is_gemma4_rms) else self.__dict__["variance_epsilon"]
+    if is_gemma4_rms:
+        if getattr(self, "with_scale", False) is False:
+            return _rms_norm_weightless_cuda(value, epsilon)
+        weight = getattr(self, "weight", None)
+        if not isinstance(weight, jt.Var):
+            return None
+        return _rms_norm_single_round_cuda(value, weight, epsilon)
+    if is_diffusers_rms and getattr(self, "elementwise_affine", False) is False:
+        return _rms_norm_weightless_cuda(value, epsilon)
     weight = getattr(self, "weight", None)
-    if not isinstance(value, jt.Var) or not isinstance(weight, jt.Var):
+    if not isinstance(weight, jt.Var):
         return None
     # Mixed input/weight dtypes have promotion semantics owned by forward.
     if _jittor_dtype_name(value.dtype) != _jittor_dtype_name(weight.dtype):
         return None
-    epsilon = self.__dict__["variance_epsilon"]
     pytorch_order = _acl_bfloat16_rms_norm(value, weight, epsilon)
     if pytorch_order is not None:
         return pytorch_order
@@ -322,7 +355,7 @@ def _call(self, *args, **kwargs):
     # `_fsdp_state` is set only by fsdp2, so a module carrying one is proof
     # that fsdp2 was imported and therefore registered -- see
     # jittor/compat/fsdp_hooks.py for why this file must not import it.
-    state = getattr(self, "_fsdp_state", None)
+    state = self.__dict__.get("_fsdp_state")
     if state is not None and getattr(state, "true_fsdp_initialized", False):
         _fsdp = _fsdp_hooks.provider()
         if _fsdp is not None:
@@ -538,6 +571,15 @@ def _state_dict_key_diff(root, state_dict):
     return missing, unexpected, mismatched
 
 
+def _checkpoint_local_loader(module):
+    loader = module._load_from_state_dict
+    # The inherited native hook delegates back to load_state_dict. Use the
+    # Torch per-module loader for native modules inside a Torch checkpoint.
+    if getattr(loader, "__func__", None) is _ORIG_MODULE_LOAD_FROM_STATE_DICT:
+        return _load_from_state_dict.__get__(module)
+    return loader
+
+
 def _load_state_dict(self, state_dict, strict=True, assign=False):
     """Torch's ``load_state_dict``: honours ``strict`` and returns the keys."""
     if assign:
@@ -545,7 +587,7 @@ def _load_state_dict(self, state_dict, strict=True, assign=False):
             self, state_dict, strict)
         if fsdp_result is not None:
             return fsdp_result
-    if any(getattr(module._load_from_state_dict, "__func__", None) is not _load_from_state_dict
+    if any(getattr(_checkpoint_local_loader(module), "__func__", None) is not _load_from_state_dict
            for _, module in _walk(self)):
         return _load_state_dict_with_overrides(self, state_dict, strict, assign)
     state_dict, hook_missing, hook_unexpected, hook_errors = (
@@ -661,7 +703,7 @@ def _load_state_dict_with_overrides(root, state_dict, strict, assign):
             local_metadata["assign_to_params_buffers"] = True
         # The module override can migrate its entire subtree before the next
         # child sees its portion of the state. Each child validates its own keys.
-        module._load_from_state_dict(
+        _checkpoint_local_loader(module)(
             stack[-1][1], prefix, local_metadata, True, missing, unexpected, errors)
     return _load_incompatible_keys(root, strict, missing, unexpected, errors)
 
@@ -1079,6 +1121,8 @@ def _module_to_conversion(ds, dev, copy, v):
     # A moved view must be rebound instead of assigning through its old storage.
     if _device_is_cpu(dev):
         out = _make_cpu_resident(out, inplace=out is v and v._base is None)
+        if getattr(out, "_jittor_torch_meta", False):
+            out._jittor_torch_meta = False
     elif _device_is_cuda(dev):
         inplace = out is v and v._base is None
         out = _make_cuda_resident(out, force=True, inplace=inplace)
@@ -1103,6 +1147,8 @@ def _module_to_conversion(ds, dev, copy, v):
                     out = v
                 else:
                     out = moved
+        if getattr(out, "_jittor_torch_meta", False):
+            out._jittor_torch_meta = False
     return out
 
 
@@ -1608,6 +1654,7 @@ def _install_module_methods(nn, registry=None):
     from jittor.nn.functional import normalization as _normalization
     from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as _lt_linear
     from jittor.backends.cuda.kernels.nn import layer_norm_cuda as _layer_norm_cuda
+    from jittor.backends.cuda.kernels.nn import rms_norm_cuda as _rms_backend
     from jittor.nn.modules.normalization import LayerNorm as _NativeLayerNorm
     from jittor.nn.modules.activation import _FunctionModule as _NativeFunctionModule
     from jittor.nn.functional import activation as _activation
@@ -1631,11 +1678,15 @@ def _install_module_methods(nn, registry=None):
         "prefer_forward": _prefer_forward,
         "standard_rms_norm": _standard_rms_norm,
         "rms_selector_state": _rms_selector_state,
+        "rms_getattr_state": (globals(), _getattr, _getattr.__code__,
+                              _ORIG_MODULE_GETATTR, _ORIG_MODULE_GETATTR.__code__,
+                              _TORCH_HOOK_TABLES),
         "linear_execute": _NativeLinear.execute,
         "linear_training_state": _linear_training_dispatch_state(nn, _kernel_dispatch),
         "matmul_kernel": _matrix._cublas_matmul,
         "rms_norm_inference": _rms_norm_cuda.__wrapped__,
         "rms_norm_source": _rms_norm_source,
+        "add_rms_norm_source": _rms_backend._add_rms_norm_source,
         "dropout_execute": _NativeDropout.execute,
         "function_module_execute": _NativeFunctionModule.execute,
         "nn_namespace": jt.nn,
@@ -1658,9 +1709,12 @@ def _install_module_methods(nn, registry=None):
         "bn_coefficients_key": _normalization._EVAL_COEFFICIENTS,
         "lt_linear_header": _lt_linear._HEADER,
         "lt_linear_source": _lt_linear._source,
+        "lt_linear_act_build": jt.core._lt_linear_act_build,
         "layer_norm_execute": _NativeLayerNorm.execute,
         "layer_norm_inference": _layer_norm_cuda._layer_norm_no_grad_cuda.__wrapped__,
         "layer_norm_source": _layer_norm_cuda._affine_source,
+        "layer_norm_weight_only_source": _layer_norm_cuda._weight_only_source,
+        "residual_layer_norm_source": _layer_norm_cuda._residual_layer_norm_source,
         "acl_possible": bool(getattr(jt.compiler, "has_acl", 0)),
     }
     jt.core._module_call_bind(M, _call, _dispatch_module_call, _published_ids,

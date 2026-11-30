@@ -34,9 +34,11 @@ struct Candidate {
 PyObject* candidates_fn = nullptr;
 PyObject* dtype_name_fn = nullptr;
 PyObject* registered_ops = nullptr;                       // frozenset of str
+std::unordered_map<string, bool> native_membership;
 std::unordered_map<string, vector<Candidate>> resolved;   // "op\0backend"
 std::unordered_map<string, PyObject*> dtype_names;        // raw -> canonical str
 std::unordered_map<PyObject*, NativeRule> native_rules;   // supports -> rule
+uint64_t registry_epoch = 1;
 
 PyObject* attr_or_null(PyObject* obj, const char* name) {
     PyObject* value = PyObject_GetAttrString(obj, name);
@@ -55,13 +57,17 @@ void release(vector<Candidate>& entries) {
     entries.clear();
 }
 
-const vector<Candidate>& lookup(const string& op, const string& backend) {
-    string key = op;
-    key.push_back('\0');
-    key += backend;
-    auto found = resolved.find(key);
+const vector<Candidate>& lookup(const char* op, const string& backend) {
+    // The key buffer is needed only through the lookup. Own it on a miss,
+    // before the Python loader can reenter this selector.
+    static thread_local string query;
+    query.assign(op);
+    query.push_back('\0');
+    query += backend;
+    auto found = resolved.find(query);
     if (found != resolved.end()) return found->second;
-    PyObjHolder entries(PyObject_CallFunction(candidates_fn, "ss", op.c_str(), backend.c_str()));
+    string key = query;
+    PyObjHolder entries(PyObject_CallFunction(candidates_fn, "ss", op, backend.c_str()));
     PyObjHolder seq(PySequence_Fast(entries.obj, "candidates must be a sequence"));
     vector<Candidate> list;
     Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
@@ -88,7 +94,7 @@ bool is_var(PyObject* value) {
 
 // The Vars among `values`, in argument order, through tuples, lists and
 // dicts, as `_collect_tensors` finds them.
-void collect(PyObject* value, vector<VarHolder*>& tensors, int depth) {
+void collect(PyObject* value, SmallVector<VarHolder*, 8>& tensors, int depth) {
     if (is_var(value)) {
         tensors.push_back(GET_RAW_PTR(VarHolder, value));
         return;
@@ -107,8 +113,8 @@ void collect(PyObject* value, vector<VarHolder*>& tensors, int depth) {
     }
 }
 
-PyObject* canonical_dtype(VarHolder* holder) {
-    const char* raw = holder->var->dtype().to_cstring();
+PyObject* canonical_dtype(NanoString dtype) {
+    const char* raw = dtype.to_cstring();
     auto found = dtype_names.find(raw);
     if (found != dtype_names.end()) return found->second;
     PyObjHolder text(PyUnicode_FromString(raw));
@@ -224,28 +230,39 @@ Verdict evaluate(const NativeRule& rule, PyObject* args, PyObject* kwargs) {
         return no_grad ? declines : unknown;
     if (rule.kind == NativeRule::ln_inference) {
         // `_supports_layer_norm_inference(x, normalized_shape, weight, bias, eps)`
-        // for a Var weight and bias; scalar ones read the environment, so
-        // Python answers those.
+        // for a Var weight (with Var bias, None, or scalar 0); scalar-only
+        // affine reads the environment, so Python answers that.
         if (n != 5 || !is_var(PyTuple_GET_ITEM(args, 0))) return unknown;
         PyObject* shape = PyTuple_GET_ITEM(args, 1);
         PyObject* weight = PyTuple_GET_ITEM(args, 2);
         PyObject* bias = PyTuple_GET_ITEM(args, 3);
         if (!PyTuple_Check(shape)) return unknown;
         Var* x = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(args, 0))->var;
-        bool affine = is_var(weight) && is_var(bias);
-        if (!affine) return is_var(weight) || is_var(bias) ? declines : unknown;
+        bool w_is_var = is_var(weight);
+        bool b_is_var = is_var(bias);
+        bool b_is_zero = (bias == Py_None)
+            || (PyFloat_CheckExact(bias) && PyFloat_AS_DOUBLE(bias) == 0.0)
+            || (PyLong_CheckExact(bias) && PyLong_AsLongLong(bias) == 0 && !PyErr_Occurred());
+        if (PyErr_Occurred()) { PyErr_Clear(); return unknown; }
+        if (!w_is_var) return b_is_var ? declines : unknown;
+        if (!b_is_var && !b_is_zero) return declines;
         Var* w = GET_RAW_PTR(VarHolder, weight)->var;
-        Var* b = GET_RAW_PTR(VarHolder, bias)->var;
+        Var* b = b_is_var ? GET_RAW_PTR(VarHolder, bias)->var : nullptr;
         // Grad mode is the Python side's to judge.
-        if (!no_grad && (requires_grad(x) || requires_grad(w) || requires_grad(b))) return unknown;
-        if (x->dtype() != ns_float16 && x->dtype() != ns_float32) return declines;
+        if (!no_grad && (requires_grad(x) || requires_grad(w) || (b && requires_grad(b))))
+            return unknown;
+        if (x->dtype() != ns_float16 && x->dtype() != ns_bfloat16 && x->dtype() != ns_float32)
+            return declines;
+        if (x->dtype() == ns_bfloat16
+                && (w->dtype() != ns_bfloat16 || (b && b->dtype() != ns_bfloat16)))
+            return declines;
         if (PyTuple_GET_SIZE(shape) != 1) return declines;
         PyObject* size = PyTuple_GET_ITEM(shape, 0);
         if (!PyLong_CheckExact(size) || !x->shape.size()) return unknown;
         int64 hidden = PyLong_AsLongLong(size);
         if (PyErr_Occurred()) { PyErr_Clear(); return unknown; }
         if (x->shape[x->shape.size() - 1] != hidden) return declines;
-        if (w->num != hidden || b->num != hidden) return declines;
+        if (w->num != hidden || (b && b->num != hidden)) return declines;
         return accepts;
     }
     if (rule.kind != NativeRule::rms_inference) return unknown;
@@ -268,7 +285,7 @@ Verdict evaluate(const NativeRule& rule, PyObject* args, PyObject* kwargs) {
     if (!rank) return declines;
     for (int i = 0; i < rank; i++) if (x->shape[i] <= 0) return declines;
     int64 hidden = x->shape[rank - 1];
-    if (hidden > 4096 || gamma->shape.size() != 1 || gamma->shape[0] != hidden) return declines;
+    if (hidden > 16384 || gamma->shape.size() != 1 || gamma->shape[0] != hidden) return declines;
     if (!is_floating(x->dtype()) || !is_floating(gamma->dtype())) return declines;
     if (!std::isfinite(epsilon) || epsilon <= 0) return declines;
     return accepts;
@@ -307,14 +324,77 @@ void kernel_select_native_rule(PyObject* fn, const string& rule) {
     // Resolved candidates carry their rule; take them again.
     for (auto& kv : resolved) release(kv.second);
     resolved.clear();
+    ++registry_epoch;
+}
+
+uint64_t kernel_registry_epoch() {
+    return registry_epoch;
+}
+
+bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl) {
+    if (!candidates_fn || !registered_ops || !expected_impl) return false;
+    if (!kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, "cuda");
+    if (entries.size() != 1 || entries[0].implementation != expected_impl) return false;
+    if (entries[0].runtime_modes) {
+        long mode = runtime_use_cuda() ? runtime_use_cuda() : 1;
+        PyObjHolder boxed(PyLong_FromLong(mode));
+        int in = PySet_Contains(entries[0].runtime_modes, boxed.obj);
+        if (in <= 0) { PyErr_Clear(); return false; }
+    }
+    return true;
+}
+
+bool kernel_cuda_has_no_candidates(const char* op) {
+    if (!candidates_fn || !registered_ops) return false;
+    if (!kernel_op_registered(op)) return true;
+    const auto& entries = lookup(op, "cuda");
+    return entries.empty();
+}
+
+bool kernel_cuda_declines_no_grad_rms_training(const char* op) {
+    if (!candidates_fn || !registered_ops) return false;
+    if (!kernel_op_registered(op)) return true;
+    const auto& entries = lookup(op, "cuda");
+    for (const auto& e : entries) {
+        if (e.rule.kind != NativeRule::rms_training) return false;
+    }
+    return true;
 }
 
 bool kernel_op_registered(const char* op) {
     // Not bound yet: nothing asked for a kernel, so say one may exist and
     // let the caller take the general path.
     if (!registered_ops) return true;
+    auto found = native_membership.find(op);
+    if (found != native_membership.end()) return found->second;
     PyObjHolder name(PyUnicode_FromString(op));
-    return PySet_Contains(registered_ops, name.obj) != 0;
+    if (!name.obj) throw std::runtime_error("cannot convert kernel operator name");
+    int present = PySet_Contains(registered_ops, name.obj);
+    if (present < 0) throw std::runtime_error("cannot test the registered operator set");
+    native_membership.emplace(op, present != 0);
+    return present != 0;
+}
+
+bool kernel_is_sole_cuda_provider(const char* op, PyObject* provider, PyObject* supports) {
+    if (!registered_ops || !kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, "cuda");
+    return entries.size() == 1 && entries.front().implementation == provider
+        && entries.front().supports == supports && !entries.front().runtime_modes
+        && !entries.front().dtypes;
+}
+
+bool kernel_selects_cublas(const char* op, PyObject* provider, NanoString dtype) {
+    if (!registered_ops || !kernel_op_registered(op)) return false;
+    const auto& entries = lookup(op, "cuda");
+    if (entries.size() != 1) return false;
+    const auto& entry = entries.front();
+    if (entry.implementation != provider || entry.runtime_modes
+            || entry.rule.kind != NativeRule::same_float_or_complex
+            || entry.rule.op != "cublas_matmul" || !has_op(entry.rule.op))
+        return false;
+    if (!entry.dtypes) return true;
+    return PySet_Contains(entry.dtypes, canonical_dtype(dtype)) == 1;
 }
 
 void kernel_select_bind(PyObject* candidates, PyObject* dtype_name) {
@@ -324,14 +404,17 @@ void kernel_select_bind(PyObject* candidates, PyObject* dtype_name) {
     Py_XDECREF(dtype_name_fn);
     candidates_fn = candidates;
     dtype_name_fn = dtype_name;
+    ++registry_epoch;
 }
 
 void kernel_select_invalidate(PyObject* op_names) {
     for (auto& kv : resolved) release(kv.second);
+    native_membership.clear();
     resolved.clear();
     Py_XINCREF(op_names);
     Py_XDECREF(registered_ops);
     registered_ops = op_names;
+    ++registry_epoch;
 }
 
 PyObject* kernel_select(PyObject* op, PyObject* args, PyObject* kwargs) {
@@ -340,14 +423,15 @@ PyObject* kernel_select(PyObject* op, PyObject* args, PyObject* kwargs) {
     int present = PySet_Contains(registered_ops, op);
     if (present < 0) throw std::runtime_error("cannot test the registered operator set");
     if (!present) { Py_INCREF(Py_None); return Py_None; }
-    vector<VarHolder*> tensors;
+    SmallVector<VarHolder*, 8> tensors;
     collect(args, tensors, 0);
     if (kwargs && kwargs != Py_None && PyDict_Check(kwargs)) collect(kwargs, tensors, 0);
-    vector<Var*> vars(tensors.size());
+    SmallVector<Var*, 8> vars;
     bool placed = false;
     for (size_t i = 0; i < tensors.size(); i++) {
-        vars[i] = tensors[i]->var;
-        placed = placed || vars[i]->placement.explicit_backend;
+        Var* var = tensors[i]->var;
+        vars.push_back(var);
+        placed = placed || var->placement.explicit_backend;
     }
     // With no placed input the answer is where the result is being built:
     // the frontend's request, which this binding (it takes no Var) does not
@@ -359,13 +443,13 @@ PyObject* kernel_select(PyObject* op, PyObject* args, PyObject* kwargs) {
         TensorPlacement wanted = frontend_placement_request();
         if (wanted.explicit_backend) requested.reset(new TensorPlacementScope(wanted));
     }
-    auto context = query_dispatch_context(vars);
+    auto context = query_dispatch_context(vars.begin(), vars.size());
     requested.reset();
     string backend = context.backend == "acl_legacy" ? "acl" : context.backend;
     const char* op_name = PyUnicode_AsUTF8(op);
     if (!op_name) throw std::runtime_error("kernel operator must be a str");
     const auto& entries = lookup(op_name, backend);
-    vector<PyObject*> names;
+    SmallVector<PyObject*, 8> names;
     for (auto& entry : entries) {
         if (entry.runtime_modes) {
             long mode = backend == "cpu" ? 0 : (runtime_use_cuda() ? runtime_use_cuda() : 1);
@@ -376,7 +460,7 @@ PyObject* kernel_select(PyObject* op, PyObject* args, PyObject* kwargs) {
         }
         if (entry.dtypes) {
             if (names.empty() && !tensors.empty())
-                for (auto* t : tensors) names.push_back(canonical_dtype(t));
+                for (auto* t : tensors) names.push_back(canonical_dtype(t->var->dtype()));
             bool all = true;
             for (auto* name : names) {
                 int in = PySet_Contains(entry.dtypes, name);

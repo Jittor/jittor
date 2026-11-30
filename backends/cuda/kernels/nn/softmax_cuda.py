@@ -1,19 +1,154 @@
 """CUDA softmax kernels owned by the neural-network backend domain."""
 
+import math
 import jittor as jt
 from jittor import nn
 from functools import lru_cache
 from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import optional_kernel, select_kernel
 
+
+_MASKED_ROW_SOFTMAX_HEADER = r"""
+__device__ __forceinline__ static float score_reduce(float value, bool maximum) {
+    __shared__ float groups[4];
+    __shared__ float result;
+    const int lane = threadIdx.x & 31;
+    const int group = threadIdx.x >> 5;
+    for (int offset = 16; offset; offset /= 2) {
+        const float other = __shfl_down_sync(0xffffffff, value, offset);
+        value = maximum ? fmaxf(value, other) : value + other;
+    }
+    if (lane == 0) groups[group] = value;
+    __syncthreads();
+    if (threadIdx.x == 0)
+        result = maximum
+            ? fmaxf(fmaxf(groups[0], groups[1]), fmaxf(groups[2], groups[3]))
+            : (groups[0] + groups[1]) + (groups[2] + groups[3]);
+    __syncthreads();
+    return result;
+}
+
+__device__ __forceinline__ static long long score_row_offset(
+        int batch, int head, int query, int4 dims) {
+    long long offset = dims.x == 1 ? 0 : batch;
+    offset = offset * dims.y + (dims.y == 1 ? 0 : head);
+    offset = offset * dims.z + (dims.z == 1 ? 0 : query);
+    return offset * dims.w;
+}
+
+template <bool Project>
+__global__ static void masked_row_softmax(
+        const float* scores, const bool* mask, const float* bias, float* probabilities,
+        int heads, int queries, int keys, longlong4 mask_strides, int4 bias_shape,
+        float scale, float fill, bool invert_mask, const float* values,
+        longlong4 value_strides, int columns) {
+    const int row = blockIdx.x;
+    const int batch = row / (heads * queries);
+    const int head = (row / queries) % heads;
+    const int query = row % queries;
+    const bool* mask_row = mask
+        + batch * mask_strides.x + head * mask_strides.y + query * mask_strides.z;
+    const float* bias_row = bias + score_row_offset(batch, head, query, bias_shape);
+    const long long base = (long long)row * keys;
+    extern __shared__ float weights[];
+    float maximum = -INFINITY;
+    for (int k = threadIdx.x; k < keys; k += blockDim.x) {
+        float score = (mask_row[k * mask_strides.w] != invert_mask)
+            ? fill : scores[base + k] * scale;
+        score += bias_row[bias_shape.w == 1 ? 0 : k];
+        weights[k] = score;
+        maximum = fmaxf(maximum, score);
+    }
+    maximum = score_reduce(maximum, true);
+    float sum = 0.f;
+    for (int k = threadIdx.x; k < keys; k += blockDim.x) {
+        const float weight = expf(weights[k] - maximum);
+        weights[k] = weight;
+        sum += weight;
+    }
+    sum = score_reduce(sum, false);
+    if (!Project) {
+        for (int k = threadIdx.x; k < keys; k += blockDim.x)
+            probabilities[base + k] = weights[k] / sum;
+        return;
+    }
+    for (int k = threadIdx.x; k < keys; k += blockDim.x)
+        weights[k] /= sum;
+    __syncthreads();
+
+    // Each warp reads adjacent value channels; the four warps divide the
+    // reduction over keys and combine their FP32 partial sums in shared memory.
+    const int lane = threadIdx.x & 31;
+    const int group = threadIdx.x >> 5;
+    const int col = blockIdx.y * 32 + lane;
+    const float* value = values + batch * value_strides.x + head * value_strides.y + col;
+    float product = 0.f;
+    if (col < columns)
+        for (int k = group; k < keys; k += 4)
+            product = fmaf(weights[k], value[k * value_strides.z], product);
+    __shared__ float partial[4][32];
+    partial[group][lane] = product;
+    __syncthreads();
+    if (group == 0 && col < columns)
+        probabilities[(long long)row * columns + col] =
+            (partial[0][lane] + partial[1][lane]) + (partial[2][lane] + partial[3][lane]);
+}
+"""
+
+_MASKED_ROW_SOFTMAX_LAUNCH = r"""
+const auto broadcast_shape = [](Var* input) {
+    int dims[4] = {1, 1, 1, 1};
+    const int rank = input->shape.size();
+    for (int i = 0; i < rank; ++i) dims[4 - rank + i] = input->shape[i];
+    return make_int4(dims[0], dims[1], dims[2], dims[3]);
+};
+long long mask_strides[4] = {};
+for (int i = 0; i < in1->shape.size(); ++i)
+    mask_strides[4 - in1->shape.size() + i] = in1->shape[i] == 1 ? 0 : in1->storage_stride(i);
+masked_row_softmax<@expand(Project)><<<@expand(Grid), 128, in0_shape3 * sizeof(float)>>>(
+    in0_p, in1_p, in2_p, out0_p, in0_shape1, in0_shape2, in0_shape3,
+    make_longlong4(mask_strides[0], mask_strides[1], mask_strides[2], mask_strides[3]),
+    broadcast_shape(in2), data.at("scale"), data.at("fill"), bool(data.at("invert_mask")),
+    @expand(Value), @expand(ValueStrides), @expand(Columns));
+CHECK(0 == cudaGetLastError());
+"""
+
+
+def _masked_row_source(project):
+    replacements = {
+        "Project": "true" if project else "false",
+        "Grid": ("dim3(in0->num / in0_shape3, (in3_shape3 + 31) / 32)"
+                 if project else "in0->num / in0_shape3"),
+        "Value": "in3_p" if project else "nullptr",
+        "ValueStrides": ("make_longlong4(in3->storage_stride(0), in3->storage_stride(1), "
+                         "in3->storage_stride(2), 1)" if project else "longlong4{}"),
+        "Columns": "in3_shape3" if project else "0",
+    }
+    code = _MASKED_ROW_SOFTMAX_LAUNCH
+    for name, replacement in replacements.items():
+        code = code.replace(f"@expand({name})", replacement)
+    return code
+
+
+if hasattr(jt.core, "_bind_masked_row_softmax"):
+    jt.core._bind_masked_row_softmax(
+        _MASKED_ROW_SOFTMAX_HEADER, _masked_row_source(False), _masked_row_source(True))
+
+
 def _supports_softmax(a, log=False, zero_all_neg_inf=False, dim=-1):
-    if not a.shape:
+    shape = a.shape
+    ndim = len(shape)
+    if ndim == 0:
         return False
-    if dim != -1 and dim != len(a.shape)-1:
+    norm_dim = dim + ndim if dim < 0 else dim
+    if norm_dim < 0 or norm_dim >= ndim:
         return False
-    if int(a.shape[-1]) <= 0:
+    axis_len = int(shape[norm_dim])
+    if axis_len <= 0:
         return False
-    return True
+    if norm_dim == ndim - 1:
+        return True
+    return axis_len <= 4096 and int(a.numel()) <= 2147483647
 
 
 def can_softmax_v1(a, dim):
@@ -71,6 +206,15 @@ CHECK(0 == cudaGetLastError());
 ''')
 
 
+@lru_cache(maxsize=8)
+def _softmax_header(cub_home):
+    return f'''
+#include <{cub_home}cub/cub.cuh>
+#include <type/fp16_compute.h>
+#include <type_traits>
+'''
+
+
 @lru_cache(maxsize=256)
 def _softmax_v1_cls(length, log=False, zero_all_neg_inf=False):
     # The generated Function class and CUDA source depend only on the reduced
@@ -95,8 +239,8 @@ def _softmax_v1_cls(length, log=False, zero_all_neg_inf=False):
         for_loop += f"if ((i*{tnum}+threadIdx.x)*{ILP} < len)\n"
 
     # Short rows need no communication between warps. Pack eight independent
-    # warp reductions into one block when there are enough
-    # FP32 rows to fill the GPU. Wider rows keep the block kernel: its extra
+    # warp reductions into one block when there are enough rows to fill
+    # the GPU. Wider rows keep the block kernel: its extra
     # memory parallelism is faster once a warp holds too many columns.
     warp_source = f"""
 __global__ void softmax_warp_rows(in0_type* x, out0_type* y, int len, int rows) {{
@@ -144,10 +288,12 @@ __global__ void softmax_warp_rows(in0_type* x, out0_type* y, int len, int rows) 
     }}
 }}
 """ if length <= 256 else ""
-    launch = f"kernel<<<bnum, {tnum}>>>(in0_p, out0_p, len);"
+    launch = f"kernel<<<bnum, {tnum}>>>(in0_p, out0_p, len, @Factor@);"
     if warp_source:
         launch = f"""
-if (std::is_same<in0_type, float>::value && bnum >= 4096) {{
+constexpr bool narrow_half_rows = sizeof(in0_type) == 2 && {length} <= 128;
+if (bnum >= (narrow_half_rows ? 1024 : 4096)
+        && (narrow_half_rows || std::is_same<in0_type, float>::value)) {{
     softmax_warp_rows<<<(static_cast<unsigned>(bnum) + 7) / 8, 256>>>(in0_p, out0_p, len, bnum);
 }} else {{
     {launch}
@@ -155,7 +301,8 @@ if (std::is_same<in0_type, float>::value && bnum >= 4096) {{
 """
 
     execute_source = warp_source + f'''
-__global__ void kernel(in0_type* x, out0_type* y, int len) {{
+__global__ void kernel(in0_type* x, out0_type* y, int len, float scale) {{
+    constexpr bool scale_input = @Scale@;
     typedef cub::BlockReduce<float, {tnum}> BlockReduce;
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
@@ -170,6 +317,7 @@ __global__ void kernel(in0_type* x, out0_type* y, int len) {{
     {for_loop}
         #pragma unroll
         for (int j=0; j<{ILP}; j++) {{
+            if (scale_input) v[i][j] = float(v[i][j]) * scale;
             v1 = ::max(v1, float(v[i][j]));
         }}
     __shared__ float vmax;
@@ -264,13 +412,26 @@ kernel<<<bnum, {tnum}>>>(in0_p, in1_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 """
 
+    ordinary_source = execute_source.replace("@Scale@", "false").replace("@Factor@", "1.f")
+    # Long rows amortize the load/normalize kernel. Read a pending scaled
+    # product in place so the full scaled logits matrix needs no allocation.
+    scaled_source = (execute_source.replace("@Scale@", "true").replace("@Factor@", 'data.at("scale")')
+                     if length > 256 and not log and not zero_all_neg_inf else None)
+
+    def forward(x, inference):
+        header = _softmax_header(library_resource("cub", "home"))
+        if inference:
+            return jt.core._cuda_inference_unary_code(
+                x, ordinary_source, header, not log and not zero_all_neg_inf, scaled_source)
+        return jt.code(x.shape, x.dtype, [x], cuda_header=header, cuda_src=ordinary_source)
+
     class CodeSoftmax(jt.Function):
+        @staticmethod
+        def inference(x):
+            return forward(x, True)
+
         def execute(self, x):
-            self.save_vars = jt.code(x.shape, x.dtype, [x], cuda_header=f'''
-#include <{library_resource('cub', 'home')}cub/cub.cuh>
-#include <type/fp16_compute.h>
-#include <type_traits>
-''', cuda_src=execute_source)
+            self.save_vars = forward(x, False)
             return self.save_vars
 
         def grad(self, grad_x):
@@ -550,15 +711,256 @@ def _softmax_fp32_with_row_floor(rows, floors):
     return _wide_tiled_softmax(rows, floors)
 
 
+def _softmax_strided_grad(y, grad_y, norm_dim, log=False):
+    return jt.code(
+        y.shape,
+        y.dtype,
+        [y, grad_y],
+        data={"dim": int(norm_dim)},
+        cuda_header='#include <type/fp16_compute.h>\n',
+        cuda_src=f'''
+__global__ void softmax_strided_bwd(
+    const in0_type* __restrict__ y, const in1_type* __restrict__ g,
+    out0_type* __restrict__ dx, long long outer, int K, long long inner
+) {{
+    constexpr int need_log = {int(log)};
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = outer * inner;
+    if (idx >= total) return;
+    long long o = idx / inner;
+    long long c = idx - o * inner;
+    long long base = o * (long long)K * inner + c;
+    float dot = 0.0f;
+    for (int k = 0; k < K; ++k) {{
+        long long off = base + (long long)k * inner;
+        dot += need_log ? float(g[off]) : float(y[off]) * float(g[off]);
+    }}
+    for (int k = 0; k < K; ++k) {{
+        long long off = base + (long long)k * inner;
+        float yv = float(y[off]);
+        float gv = float(g[off]);
+        dx[off] = need_log ? out0_type(gv - expf(yv) * dot) : out0_type(yv * (gv - dot));
+    }}
+}}
+int d = (int)data.at("dim");
+int nd = (int)in0->shape.size();
+long long outer = 1, inner = 1;
+for (int i = 0; i < d; ++i) outer *= in0->shape[i];
+for (int i = d + 1; i < nd; ++i) inner *= in0->shape[i];
+int K = (int)in0->shape[d];
+long long total = outer * inner;
+if (total > 0) {{
+    int blocks = (int)((total + 255) / 256);
+    softmax_strided_bwd<<<blocks, 256>>>(in0_p, in1_p, out0_p, outer, K, inner);
+    CHECK(0 == cudaGetLastError());
+}}
+''')
+
+
+@lru_cache(maxsize=128)
+def _softmax_strided_cls(reg_k, log=False, zero_all_neg_inf=False):
+    if reg_k > 0:
+        execute_source = f'''
+__global__ void softmax_strided_reg(
+    const in0_type* __restrict__ x, out0_type* __restrict__ y,
+    long long outer, long long inner, float mul_scale
+) {{
+    constexpr int K = {reg_k};
+    constexpr int need_log = {int(log)};
+    constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = outer * inner;
+    if (idx >= total) return;
+    long long o = idx / inner;
+    long long c = idx - o * inner;
+    long long base = o * (long long)K * inner + c;
+    float vals[K];
+    float vmax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {{
+        float v = float(x[base + (long long)k * inner]) * mul_scale;
+        vals[k] = v;
+        vmax = fmaxf(vmax, v);
+    }}
+    if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
+        #pragma unroll
+        for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
+        return;
+    }}
+    float vsum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {{
+        if (need_log) {{
+            vals[k] -= vmax;
+            vsum += expf(vals[k]);
+        }} else {{
+            float e = expf(vals[k] - vmax);
+            vals[k] = e;
+            vsum += e;
+        }}
+    }}
+    float scale = need_log ? logf(vsum) : (1.0f / vsum);
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {{
+        y[base + (long long)k * inner] = out0_type(need_log ? (vals[k] - scale) : (vals[k] * scale));
+    }}
+}}
+int d = (int)data.at("dim");
+float mul_scale = (float)data.at("scale");
+int nd = (int)in0->shape.size();
+long long outer = 1, inner = 1;
+for (int i = 0; i < d; ++i) outer *= in0->shape[i];
+for (int i = d + 1; i < nd; ++i) inner *= in0->shape[i];
+long long total = outer * inner;
+if (total > 0) {{
+    int blocks = (int)((total + 255) / 256);
+    softmax_strided_reg<<<blocks, 256>>>(in0_p, out0_p, outer, inner, mul_scale);
+    CHECK(0 == cudaGetLastError());
+}}
+'''
+    else:
+        execute_source = f'''
+__global__ void softmax_strided_stream(
+    const in0_type* __restrict__ x, out0_type* __restrict__ y,
+    long long outer, int K, long long inner, float mul_scale
+) {{
+    constexpr int need_log = {int(log)};
+    constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = outer * inner;
+    if (idx >= total) return;
+    long long o = idx / inner;
+    long long c = idx - o * inner;
+    long long base = o * (long long)K * inner + c;
+    float vmax = -INFINITY;
+    for (int k = 0; k < K; ++k) {{
+        vmax = fmaxf(vmax, float(x[base + (long long)k * inner]) * mul_scale);
+    }}
+    if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
+        for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
+        return;
+    }}
+    float vsum = 0.0f;
+    for (int k = 0; k < K; ++k) {{
+        vsum += expf(float(x[base + (long long)k * inner]) * mul_scale - vmax);
+    }}
+    float scale = need_log ? logf(vsum) : (1.0f / vsum);
+    for (int k = 0; k < K; ++k) {{
+        long long off = base + (long long)k * inner;
+        float shifted = float(x[off]) * mul_scale - vmax;
+        y[off] = out0_type(need_log ? (shifted - scale) : (expf(shifted) * scale));
+    }}
+}}
+int d = (int)data.at("dim");
+float mul_scale = (float)data.at("scale");
+int nd = (int)in0->shape.size();
+long long outer = 1, inner = 1;
+for (int i = 0; i < d; ++i) outer *= in0->shape[i];
+for (int i = d + 1; i < nd; ++i) inner *= in0->shape[i];
+int K = (int)in0->shape[d];
+long long total = outer * inner;
+if (total > 0) {{
+    int blocks = (int)((total + 255) / 256);
+    softmax_strided_stream<<<blocks, 256>>>(in0_p, out0_p, outer, K, inner, mul_scale);
+    CHECK(0 == cudaGetLastError());
+}}
+'''
+
+    class CodeSoftmaxStrided(jt.Function):
+        @staticmethod
+        def inference(x, norm_dim, mul_scale=1.0):
+            return jt.code(
+                x.shape, x.dtype, [x],
+                data={"dim": int(norm_dim), "scale": float(mul_scale)},
+                cuda_header='#include <type/fp16_compute.h>\n',
+                cuda_src=execute_source)
+
+        def execute(self, x, norm_dim):
+            self._dim = int(norm_dim)
+            self.save_vars = jt.code(
+                x.shape, x.dtype, [x],
+                data={"dim": self._dim, "scale": 1.0},
+                cuda_header='#include <type/fp16_compute.h>\n',
+                cuda_src=execute_source)
+            return self.save_vars
+
+        def grad(self, grad_x):
+            return _softmax_strided_grad(self.save_vars, grad_x, self._dim, bool(log))
+
+    return CodeSoftmaxStrided
+
+
+def _unwrap_pending_scalar_scale(a):
+    """Unwrap pending ``src * scalar`` or ``src / scalar`` for inference softmax."""
+    if not jt.flags.no_grad or a.is_finished:
+        return a, 1.0
+    op = a._producer_op()
+    if op not in ("binary.multiply", "binary.divide"):
+        return a, 1.0
+    ins = a._inputs()
+    if len(ins) != 2:
+        return a, 1.0
+    lhs, rhs = ins
+
+    reader = getattr(jt.core, "_pending_host_scalar", None)
+    if reader is None:
+        return a, 1.0
+    scalar = reader(rhs)
+    src = lhs
+    if scalar is None and op == "binary.multiply":
+        scalar = reader(lhs)
+        src = rhs
+    if scalar is None:
+        return a, 1.0
+    if op == "binary.divide":
+        if scalar == 0.0:
+            return a, 1.0
+        scale = 1.0 / scalar
+    else:
+        scale = scalar
+    if (tuple(src.shape) != tuple(a.shape) or src.dtype != a.dtype
+            or not src._storage_is_contiguous()):
+        return a, 1.0
+    return src, float(scale)
+
+
 @optional_kernel("nn.softmax", "cuda", dtypes=("float16", "bfloat16", "float32"),
                  supports=_supports_softmax)
 def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
+    ndim = len(a.shape)
+    norm_dim = dim + ndim if dim < 0 else dim
+    if norm_dim != ndim - 1:
+        inner = 1
+        for s in a.shape[norm_dim + 1:]:
+            inner *= int(s)
+        if inner > 1:
+            axis_len = int(a.shape[norm_dim])
+            cls = _softmax_strided_cls(
+                axis_len if axis_len <= 32 else 0,
+                bool(log),
+                bool(zero_all_neg_inf),
+            )
+            if jt.flags.no_grad:
+                src, mul_scale = _unwrap_pending_scalar_scale(a)
+                return cls.inference(src, norm_dim, mul_scale)
+            return cls()(a, norm_dim)
+        # Trailing singleton dimensions: reshape so the softmax axis is last.
+        flat = a.reshape(a.shape[:norm_dim + 1])
+        return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
     kind, threads = _softmax_schedule(length)
     cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
            if kind == "register" else
            _softmax_streaming_cls(threads, bool(log), bool(zero_all_neg_inf)))
-    return cls()(a)
+    no_grad = jt.flags.no_grad
+    result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
+    if (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
+            and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                 or length >= 128)):
+        from .short_attention_cuda import record_softmax
+
+        record_softmax(result, a)
+    return result
 
 
 def softmax_v1(a, log=False, zero_all_neg_inf=False):

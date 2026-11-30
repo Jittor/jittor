@@ -25,6 +25,17 @@ static thread_local int entry_depth = 0;
 
 bool inside_executor() { return entry_depth > 0; }
 
+TryExecutorEntryScope::TryExecutorEntryScope()
+    : owns(!entry_depth && entry_mutex.try_lock()) {
+    if (owns) ++entry_depth;
+}
+
+TryExecutorEntryScope::~TryExecutorEntryScope() {
+    if (!owns) return;
+    --entry_depth;
+    entry_mutex.unlock();
+}
+
 ExecutorEntryScope::ExecutorEntryScope() : owns(entry_depth == 0) {
     if (owns) {
         // Let go of the graph lock as well while blocking: the thread inside

@@ -4,7 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 
 import jittor as jt
-from jittor._runtime.dispatch import try_dispatch
+from jittor._runtime.dispatch import dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
 
 from ... import _arg_policy
@@ -102,6 +102,10 @@ def _fused_activation(x, act):
     return None
 
 
+_CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_CUDA_EAGER_SILU = getattr(jt.core, "_cuda_eager_silu", None)
+
+
 def relu(x, inplace=False):
     r''' Applies the element-wise function:
 
@@ -125,11 +129,15 @@ def relu(x, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
-    # A normalization that can apply the activation in its own last pass
-    # (the training batch norm) says so on its unexecuted output.
+    # A producer (linear, batch norm, etc.) that can fuse ReLU into its own pass
+    # advertises an activation offer on its unexecuted output.
     fused = _fused_activation(x, "relu")
     if fused is not None:
         return fused
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 16)
+        if eager is not None:
+            return eager
     fast = try_dispatch("nn.relu", x, inplace=inplace)
     if fast is not None:
         return fast
@@ -168,6 +176,10 @@ def leaky_relu(x, scale=0.01, negative_slope=None, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.leaky_relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 39, float(scale))
+        if eager is not None:
+            return eager
     fast = try_dispatch("nn.leaky_relu", x, scale=scale, inplace=inplace)
     if fast is not None:
         return fast
@@ -215,8 +227,16 @@ def elu(x: jt.Var, alpha: float = 1.0) -> jt.Var:
         >>> nn.elu(a)
         jt.Var([-0.31873488 -0.6782155   2.128115  ], dtype=float32)
     '''
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 31, float(alpha))
+        if eager is not None:
+            return eager
+    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+    fast = try_dispatch("nn.elu", x, alpha=alpha)
+    if fast is not None:
+        return fast
     negative_x = jt.ternary(x > 0, 0.0, x)
-    return jt.ternary(x > 0, x, alpha*_stable_expm1(negative_x))
+    return jt.ternary(x > 0, x, alpha * jt.expm1(negative_x))
 
 
 def _stable_expm1(x):
@@ -289,12 +309,16 @@ def gelu(x, approximate='none'):
         >>> nn.gelu(a)
         jt.Var([-0.134547   0.9882567  6.128115 ], dtype=float32)
     '''
-    # Training keeps the exact BF16 forward and backward in one CUDA kernel
-    # each. It has a separate dispatch name so its registration does not
-    # disable the native no-grad GELU route below for other dtypes.
     fast = try_dispatch("nn.gelu.training", x, approximate=approximate)
     if fast is not None:
         return fast
+    if approximate == 'tanh' and jt.flags.no_grad and not jt.flags.amp_reg:
+        fused = _fused_activation(x, "gelu_tanh")
+        if fused is not None:
+            return fused
+    fast = try_dispatch("nn.gelu.inference", x, approximate=approximate)
+    if fast is not None:
+        return _remember_gelu_operand(x, fast, approximate, materialized=True)
     if approximate == 'none' and _FAST_GELU is not None:
         # The body below, built natively when the frontend's binary operators
         # are bound and no "nn.gelu" kernel is registered; None otherwise.
@@ -304,9 +328,13 @@ def gelu(x, approximate='none'):
     fast = try_dispatch("nn.gelu", x, approximate=approximate)
     if fast is not None:
         return fast
+    input_dtype = _jittor_dtype_name(x.dtype)
+    low_precision = input_dtype in ('float16', 'bfloat16')
+    compute_x = x.float32() if low_precision else x
     if approximate == 'tanh':
-        _sqrt_2_over_pi = 0.7978845608028654
-        return 0.5*x*(1+jt.tanh(_sqrt_2_over_pi*(x+0.044715*(x*x*x))))
+        sqrt_2_over_pi = 0.7978845608028654
+        cubic = compute_x * compute_x * compute_x
+        result = 0.5 * compute_x * (1 + jt.tanh(sqrt_2_over_pi * (compute_x + 0.044715 * cubic)))
     elif approximate == 'none':
         # Keep the exact GELU kernel in the tensor's compute dtype. Dividing a
         # float32 Var by a Python float intentionally uses a float64 intermediate
@@ -319,21 +347,58 @@ def gelu(x, approximate='none'):
         # twice on the *string* its own first call returned. The three typed
         # constants were rebuilt per call too; they depend on nothing but the
         # compute dtype, so there are exactly two sets of them.
-        input_dtype = _jittor_dtype_name(x.dtype)
-        low_precision = input_dtype in ('float16', 'bfloat16')
-        compute_x = x.float32() if low_precision else x
         half, one, inv_sqrt2 = _GELU_CONSTANTS[input_dtype == 'float64']
         result = half * compute_x * (one + jt.erf(compute_x * inv_sqrt2))
-        return result.cast(input_dtype) if low_precision else result
     else:
         raise ValueError(f"approximate argument must be either 'none' or 'tanh', got {approximate}")
+    result = result.cast(input_dtype) if low_precision else result
+    return _remember_gelu_operand(x, result, approximate, materialized=False)
+
+
+def _remember_gelu_operand(x, output, approximate, *, materialized):
+    if (approximate != "tanh" or not jt.flags.no_grad or jt.flags.amp_reg
+            or _jittor_dtype_name(x.dtype) not in ("float16", "bfloat16")):
+        return output
+    placement = int(x.placement_backend)
+    if placement != 1 and (placement >= 0 or dispatch_context(x).backend != "cuda"):
+        return output
+    dense_gate = materialized
+    if not dense_gate and x._storage_is_contiguous() and x.numel() >= 4096:
+        from jittor.backends.cuda.kernels.nn.gelu_training_cuda import _has_gelu_input_boundary
+
+        # A GEMM already writes its output to memory. The gated kernel can
+        # consume it directly, leaving other pointwise producers to the fuser.
+        dense_gate = _has_gelu_input_boundary(x)
+    if dense_gate or not x._storage_is_contiguous() or x._is_pending_contiguous():
+        output._jt_gelu_operand = (
+            x, x._saved_storage_version(), output._saved_storage_version(), dense_gate,
+        )
+    return output
 
 
 def sigmoid(x):
     ''' Element-wise sigmoid. Exposed as a function (torch.nn.functional.sigmoid /
     nn.functional.sigmoid) -- jittor only had jt.sigmoid / Var.sigmoid before, so
     `F.sigmoid(x)` (used by qwen2_moe and others) raised AttributeError.'''
+    fast = _fused_activation(x, "sigmoid")
+    if fast is not None:
+        return fast
     return jt.sigmoid(x)
+
+
+def _remember_silu_operand(x, output):
+    if (jt.flags.no_grad and int(x.placement_backend) == 1
+            and not x._storage_is_contiguous()):
+        from jittor._runtime.step_capture import tracing
+        if tracing():
+            output._jt_silu_operand = (
+                x, x.var_ptr, x._saved_storage_version(),
+                output.var_ptr, output._saved_storage_version(),
+            )
+    return output
+
+
+_FAST_SILU = getattr(jt.core, "_fast_silu", None)
 
 
 def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignored
@@ -360,20 +425,65 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
     fused = _fused_activation(x, "silu")
     if fused is not None:
         return fused
+    dtype_name = _jittor_dtype_name(x.dtype)
+    cse_cap = None
+    cse_key = None
+    if not inplace and jt.flags.no_grad and not jt.flags.amp_reg and isinstance(x, jt.Var):
+        from jittor._runtime import step_capture
+        if step_capture.tracing():
+            cse_cap = step_capture._ACTIVE
+            if cse_cap is not None and x.numel() <= 65536:
+                cse_key = ("silu", x.var_ptr, tuple(x._saved_storage_version()), dtype_name)
+                entry = cse_cap.pure_unary.get(cse_key)
+                if entry is not None:
+                    _, cached, cached_ver = entry
+                    if tuple(cached._saved_storage_version()) == cached_ver:
+                        return cached
+                if len(cse_cap.pure_unary) >= 64:
+                    cse_key = None
+    if (not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
+            and _CUDA_EAGER_SILU is not None
+            and dtype_name in ("float32", "float16", "bfloat16")):
+        eager = _CUDA_EAGER_SILU(x)
+        if eager is not None:
+            if cse_key is not None:
+                cse_cap.pure_unary[cse_key] = (x, eager, tuple(eager._saved_storage_version()))
+            return eager
     # Register lazily, then retain the shared dispatch entry for every backend.
     from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda  # noqa: F401
     fast = try_dispatch("nn.silu", x, inplace=inplace)
     if fast is not None:
-        return fast
-    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        result = fast if inplace else _remember_silu_operand(x, fast)
+        if cse_key is not None:
+            cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
+        return result
+    if dtype_name in ("float16", "bfloat16"):
         # SiLU rounds once at its public boundary. A narrow sigmoid followed
         # by a narrow multiply adds a rounding step absent from the opmath
         # implementation. Keep native AD connected through the widening cast.
         dtype = x.dtype
-        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        if jt.flags.amp_reg:
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                wide = x.float32()
+                result = (wide * wide.sigmoid()).cast(dtype)
+        else:
             wide = x.float32()
-            return (wide * wide.sigmoid()).cast(dtype)
-    return x * x.sigmoid()
+            result = (wide * wide.sigmoid()).cast(dtype)
+        result = result if inplace else _remember_silu_operand(x, result)
+        if cse_key is not None:
+            cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
+        return result
+    if _FAST_SILU is not None:
+        fast = _FAST_SILU(x)
+        if fast is not None:
+            result = fast if inplace else _remember_silu_operand(x, fast)
+            if cse_key is not None:
+                cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
+            return result
+    result = x * x.sigmoid()
+    if cse_key is not None:
+        cse_cap.pure_unary[cse_key] = (x, result, tuple(result._saved_storage_version()))
+    return result
 
 
 def prelu(x, weight):
@@ -398,6 +508,16 @@ def prelu(x, weight):
     return jt.maximum(0, x) + w * jt.minimum(0, x)
 
 
+def _hard_activation_low_precision(x, swish):
+    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+        wide = x.float32()
+        # Scalar min/max keep the storage order and can fuse with neighbors.
+        # The right operand receives the gradient on ties, as in clamp.
+        clipped = jt.minimum(6, jt.maximum(0, wide + 3))
+        result = (wide * clipped if swish else clipped) * (1.0 / 6.0)
+        return result.cast(x.dtype)
+
+
 def hardswish(x):
     ''' Applies the element-wise Hardswish function:
 
@@ -408,6 +528,12 @@ def hardswish(x):
         x \\cdot (x + 3) / 6, & \\text{otherwise}
         \\end{cases}
     '''
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        return _hard_activation_low_precision(x, swish=True)
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 28)
+        if eager is not None:
+            return eager
     return x * jt.clamp(x + 3, min_v=0, max_v=6) / 6
 
 
@@ -421,6 +547,12 @@ def hardsigmoid(x):
         x / 6 + 1/2, & \\text{otherwise}
         \\end{cases}
     '''
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        return _hard_activation_low_precision(x, swish=False)
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 29)
+        if eager is not None:
+            return eager
     return jt.clamp(x / 6 + 0.5, min_v=0.0, max_v=1.0)
 
 
@@ -450,9 +582,14 @@ def get_init_var_rand(shape, dtype):
 
 
 def softplus(x, beta=1.0, threshold=20.0):
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 34, float(beta), float(threshold))
+        if eager is not None:
+            return eager
     dtype = _jittor_dtype_name(x.dtype)
     if dtype not in ("float16", "bfloat16", "float32", "float64"):
         raise TypeError("softplus requires a real floating input")
+    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.softplus", x, beta=beta, threshold=threshold)
     if fast is not None:
         return fast
@@ -477,4 +614,12 @@ def mish(x, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.mish", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(x, 35)
+        if eager is not None:
+            return eager
+    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+    fast = try_dispatch("nn.mish", x)
+    if fast is not None:
+        return fast
     return x * jt.tanh(jt.nn.softplus(x))

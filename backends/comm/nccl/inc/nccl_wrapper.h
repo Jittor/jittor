@@ -8,11 +8,10 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
-// JT_NCCL_NO_MPI: build NCCL ops WITHOUT MPI (env/file rendezvous only), for the
-// no-mpirun DDP path. mpi_wrapper.h hard-includes <mpi.h>, so in this mode we
-// declare the few MPI globals the wrapper references directly (mirrors the HCCL
-// no-mpi build) and never pull in libmpi.
-#ifdef JT_NCCL_NO_MPI
+// Collective rank/world globals are declared directly here without pulling in
+// mpi_wrapper.h or <mpi.h>, so MPI-free builds (JT_NCCL_NO_MPI) need no MPI
+// headers or stub mpi.h at all. In MPI builds, nccl_mpi_bcast() is supplied by
+// nccl_mpi_bootstrap.cc.
 #include "core/common.h"
 namespace jittor {
     EXTERN_LIB int mpi_world_size;
@@ -21,10 +20,10 @@ namespace jittor {
     EXTERN_LIB int mpi_local_rank;
     EXTERN_LIB bool inside_mpi;
     EXTERN_LIB bool use_device_mpi;
-}
-#else
-#include "mpi_wrapper.h"
+#ifndef JT_NCCL_NO_MPI
+    void nccl_mpi_bcast(void* buf, int count, int root);
 #endif
+}
 
 #include <cuda_runtime.h>
 #include <nccl.h>
@@ -35,6 +34,9 @@ namespace jittor {
 #include "type/nano_string.h"
 #include "runtime/device.h"
 #include "runtime/cuda_streams.h"
+#ifndef JIT
+#include "core/var_holder.h"
+#endif
 
 // helper_cuda.h guards this overload behind `#ifdef NCCL_H_`, so it only appears
 // when nccl.h was included BEFORE it. Its own include guard makes the include
@@ -53,6 +55,7 @@ EXTERN_LIB ncclUniqueId id;
 EXTERN_LIB int nccl_device_id;
 
 struct Var;
+struct VarHolder;
 
 /**
 Put the collective on this device's communication stream, ordered after the
@@ -63,7 +66,9 @@ first collective of the bucket: a group has to be open around the NCCL calls
 themselves, and the calls happen here, during graph execution, not while the
 Python-level scope object is being constructed.
 */
-cudaStream_t nccl_stream_begin();
+// Skip the wait only if the communication stream already depends on every
+// producer of the current collective on this device.
+cudaStream_t nccl_stream_begin(bool wait_for_compute = true);
 
 /**
 Close out one collective. Takes the operator's input and output because the
@@ -106,6 +111,10 @@ join is still outstanding, rather than quietly stacking held blocks.
 */
 // @pyjt(nccl_bucket_begin)
 void nccl_bucket_begin(bool defer_join=true);
+// Start another group on the same ordered stream before the graph's join.
+struct NcclBucketCompletion;
+void nccl_bucket_begin_deferred(NcclBucketCompletion* completion = nullptr);
+void nccl_wait_bucket(NcclBucketCompletion& completion);
 // @pyjt(nccl_bucket_end)
 void nccl_bucket_end();
 
@@ -117,6 +126,17 @@ window existed rather than assuming it.
 */
 // @pyjt(nccl_comm_wait)
 bool nccl_comm_wait();
+
+// Submit ordered reductions. Large eager plans publish a completion per
+// bucket so that consumers can run before the later reductions finish.
+// @pyjt(nccl_all_reduce_buckets)
+vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
+                                         const vector<int>& bucket_sizes);
+// Return rank-stable completion order for independent updates, or an empty
+// vector if a gradient has other producers or the writes may overlap.
+// @pyjt(nccl_gradient_ready_order)
+vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
+                                        const vector<VarHolder*>& written);
 
 /**
 Wait on the host until every point-to-point operation already issued on this

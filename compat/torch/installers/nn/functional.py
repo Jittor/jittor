@@ -1,3 +1,6 @@
+import math
+import operator
+
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import _checked_class_target, _legacy_reduction, smooth_l1_loss as _native_smooth_l1
 from ...fidelity import Fidelity, register_api_bindings
@@ -6,6 +9,9 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 from jittor import nn
 from ...types import _dtype_to_str
+
+_CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 
 def _pixel_shuffle(input, upscale_factor):
     r = upscale_factor
@@ -42,6 +48,19 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     name = _dtype_to_str(input.dtype)
     normalized = ((normalized_shape,) if isinstance(normalized_shape, int)
                   else tuple(normalized_shape))
+    if (_CUDA_EAGER_RMS_NORM is not None and not jt.flags.amp_reg
+            and name in ("float32", "float16", "bfloat16")
+            and len(normalized) == 1
+            and tuple(input.shape[-1:]) == normalized
+            and (weight is None or (
+                _dtype_to_str(weight.dtype) == name
+                and tuple(weight.shape) == normalized))):
+        eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
+        if eager is not None:
+            return eager
+    fast = _try_single_round_rms_norm(input, normalized, weight, eps)
+    if fast is not None:
+        return fast
     if (name == "float32" and weight is not None
             and _dtype_to_str(weight.dtype) == "float32"
             and len(normalized) == 1
@@ -59,16 +78,24 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     return out.cast(name)
 
 def _selu(input, inplace=False):
+    if not inplace and _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(input, 33)
+        if eager is not None:
+            return eager
     _check_activation_input(input, "selu")
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
     negative_input = jt.ternary(input > 0, 0.0, input)
-    negative = a * _stable_expm1(negative_input)
+    negative = a * jt.expm1(negative_input)
     output = jt.ternary(input > 0, s * input, s * negative)
     return _activation_result(input, output, inplace)
 
 
 def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
+    if not inplace and min_val <= max_val and _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(input, 30, float(min_val), float(max_val))
+        if eager is not None:
+            return eager
     _check_activation_input(input, "hardtanh")
     if min_val > max_val:
         raise ValueError("min_val cannot be greater than max_val")
@@ -114,6 +141,53 @@ def _stable_expm1(input):
     return jt.ternary(input < -1.0, tail, near)
 
 
+def _pool1d_scalar(value):
+    if isinstance(value, (tuple, list)):
+        if len(value) != 1:
+            raise ValueError("pool1d expects a 1-element tuple or int, got %r" % (value,))
+        return value[0]
+    return value
+
+
+def _max_pool1d(input, kernel_size, stride=None, padding=0, dilation=1,
+                ceil_mode=False, return_indices=False):
+    from jittor.nn.functional.pooling.pooling_1d import (
+        _max_pool1d as _native_max_pool1d,
+        _max_pool1d_parameters,
+    )
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    params = _max_pool1d_parameters(
+        _pool1d_scalar(kernel_size),
+        None if stride is None else _pool1d_scalar(stride),
+        _pool1d_scalar(padding),
+        _pool1d_scalar(dilation),
+        return_indices,
+        ceil_mode,
+    )
+    with tensor_frontend(compatibility_owner(jt).Var, device=input.device):
+        return _native_max_pool1d(input, **params)
+
+
+def _avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False,
+                count_include_pad=True):
+    from jittor.nn.functional.pooling.pooling_1d import (
+        _avg_pool1d as _native_avg_pool1d,
+        _avg_pool1d_parameters,
+    )
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    params = _avg_pool1d_parameters(
+        _pool1d_scalar(kernel_size),
+        None if stride is None else _pool1d_scalar(stride),
+        _pool1d_scalar(padding),
+        ceil_mode,
+        count_include_pad,
+    )
+    with tensor_frontend(compatibility_owner(jt).Var, device=input.device):
+        return _native_avg_pool1d(input, **params)
+
+
 def _threshold(input, threshold, value, inplace=False):
     m = (input > threshold).float32()
     return m * input + (1 - m) * value
@@ -140,7 +214,7 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 from ...context import get_install_context
 from types import MappingProxyType
 from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
-from .extra_api import _adapt_extra
+from .extra_api import _adapt_extra, _try_single_round_rms_norm
 
 def _softmax(input, dim=-1, _stacklevel=3, dtype=None):
     _context = get_install_context(jt)
@@ -161,6 +235,58 @@ def _log_softmax(input, dim=None, _stacklevel=3, dtype=None):
     return _jt_log_softmax(input, dim=dim)
 
 
+def _linear_interpolate_1d(input, size, scale_factor, align_corners, recompute_scale_factor):
+    if input.ndim != 3:
+        raise NotImplementedError("linear interpolation requires input shaped (N, C, L)")
+    if not input.is_floating_point():
+        raise RuntimeError("linear interpolation requires floating-point input")
+    if (size is None) == (scale_factor is None):
+        raise ValueError("specify exactly one of size and scale_factor")
+
+    length = int(input.shape[-1])
+    scale = None
+    if size is not None:
+        if recompute_scale_factor:
+            raise ValueError("recompute_scale_factor is only applicable to scale_factor")
+        if isinstance(size, (tuple, list)):
+            if len(size) != 1:
+                raise ValueError("size must specify one spatial dimension")
+            size = size[0]
+        output_length = operator.index(size)
+    else:
+        if isinstance(scale_factor, (tuple, list)):
+            if len(scale_factor) != 1:
+                raise ValueError("scale_factor must specify one spatial dimension")
+            scale_factor = scale_factor[0]
+        factor = float(scale_factor)
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError("scale_factor must be finite and positive")
+        output_length = math.floor(length * factor)
+        if not recompute_scale_factor:
+            scale = 1.0 / factor
+    if length <= 0 or output_length <= 0:
+        raise RuntimeError("input and output lengths must be positive")
+    if length == output_length:
+        return input.clone()
+
+    dtype = _dtype_to_str(input.dtype)
+    compute_dtype = "float64" if dtype == "float64" else "float32"
+    positions = jt.arange(output_length, dtype=compute_dtype)
+    if align_corners:
+        ratio = (length - 1) / (output_length - 1) if output_length > 1 else 0.0
+        positions = positions * ratio
+    else:
+        ratio = length / output_length if scale is None else scale
+        positions = (positions + 0.5) * ratio - 0.5
+    positions = positions.clamp(0.0, length - 1)
+    left = positions.cast("int64")
+    right = (left + 1).clamp(0, length - 1)
+    weight = positions - left.cast(compute_dtype)
+    first = jt.index_select(input, 2, left).cast(compute_dtype)
+    second = jt.index_select(input, 2, right).cast(compute_dtype)
+    return (first * (1 - weight) + second * weight).cast(dtype)
+
+
 def _interpolate(input=None, size=None, scale_factor=None,
                  mode="nearest", align_corners=None,
                  recompute_scale_factor=None, antialias=False,
@@ -175,6 +301,8 @@ def _interpolate(input=None, size=None, scale_factor=None,
     # Resize creates coordinate tensors internally. Allocate them on the
     # input device even when the process is currently using an accelerator.
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
+        if mode == "linear":
+            return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
         return _jt_interpolate(input, size=size,
                                scale_factor=scale_factor, mode=mode,
                                align_corners=ac)
@@ -303,6 +431,15 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
 def _api_F_logsigmoid(input):
     # The piecewise min/abs form has a zero subgradient at x=0. Preference
     # losses start at exactly zero log-ratio and require d/dx logsigmoid(0)=1/2.
+    if _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(input, 36)
+        if eager is not None:
+            return eager
+    from jittor._runtime.dispatch import try_dispatch
+    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+    fast = try_dispatch("nn.logsigmoid", input)
+    if fast is not None:
+        return fast
     return -jt.nn.softplus(-input)
 
 
@@ -316,11 +453,20 @@ def _api_F_tanhshrink(input):
 
 
 def _api_F_celu(input, alpha=1.0, inplace=False):
+    if not inplace and alpha != 0 and _CUDA_EAGER_UNARY is not None:
+        eager = _CUDA_EAGER_UNARY(input, 32, float(alpha))
+        if eager is not None:
+            return eager
     _check_activation_input(input, "celu")
     if alpha == 0:
         raise RuntimeError("ZeroDivisionError: alpha cannot be 0 for CELU")
+    from jittor._runtime.dispatch import try_dispatch
+    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+    fast = try_dispatch("nn.celu", input, alpha=alpha)
+    if fast is not None:
+        return _activation_result(input, fast, inplace)
     negative_input = jt.ternary(input > 0, 0.0, input)
-    negative = alpha * _stable_expm1(negative_input / alpha)
+    negative = alpha * jt.expm1(negative_input / alpha)
     output = jt.ternary(input > 0, input, negative)
     return _activation_result(input, output, inplace)
 
@@ -442,6 +588,10 @@ def _install_functional(ctx):
     F.hardtanh = _hardtanh
     if not hasattr(F, "threshold"):
         F.threshold = _threshold
+    if not hasattr(F, "max_pool1d"):
+        F.max_pool1d = _max_pool1d
+    if not hasattr(F, "avg_pool1d"):
+        F.avg_pool1d = _avg_pool1d
     if not hasattr(F, "triplet_margin_loss"):
         F.triplet_margin_loss = _triplet
     if not hasattr(F, "poisson_nll_loss"):
@@ -472,7 +622,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('celu', 'cross_entropy', 'ctc_loss', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'interpolate', 'layer_norm', 'linear', 'log_softmax', 'logsigmoid', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'selu', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('avg_pool1d', 'celu', 'cross_entropy', 'ctc_loss', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'interpolate', 'layer_norm', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'selu', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",

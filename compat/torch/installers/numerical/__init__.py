@@ -1118,7 +1118,7 @@ register_fidelity(
     "layout, and requires_grad semantics are not implemented",
 )
 
-from .signal import stft
+from .signal import istft, stft
 
 register_fidelity(
     "torch.stft",
@@ -1127,6 +1127,14 @@ register_fidelity(
     "native STFT on the input's device with waveform/window gradients and "
     "complex64 or real/imag output; CPU and CUDA verified; float16, bfloat16 "
     "and float64 inputs are transformed in float32 and return complex64",
+)
+register_fidelity(
+    "torch.istft",
+    istft,
+    Fidelity.APPROXIMATE,
+    "native ISTFT on the input's device with overlap-add window normalization; "
+    "CPU and CUDA verified; float16, bfloat16 and float64 inputs are "
+    "transformed in float32",
 )
 
 def _bind_missing(target, name, implementation):
@@ -1390,6 +1398,7 @@ def install(ctx):
     # how `torch.masked_fill` raised AttributeError while `jt.masked_fill` worked.
     g.masked_fill = masked_fill
     _bind_missing(g, "split_with_sizes", split_with_sizes)
+    _bind_missing(Var, "split_with_sizes", split_with_sizes)
     _bind_missing(g, "_shape_as_tensor", _shape_as_tensor)
     _bind_missing(g, "nan_to_num_", nan_to_num_)
     # torch.randint_like(input, low, high=None, *, dtype=...): jittor's native lacks
@@ -1478,14 +1487,32 @@ def install_parity(ctx):
     # matching precision; the native eig hands back legacy complex64 pairs.
     from .linalg import eig
     linalg.eig = eig
-    from .linalg import det, slogdet, eigh, eigvalsh, qr
+    from .linalg import (
+        det, slogdet, eigh, eigvalsh, qr, cross,
+        dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
+    )
     linalg.det = det
     linalg.slogdet = slogdet
     linalg.eigh = eigh
     linalg.eigvalsh = eigvalsh
     linalg.qr = qr
+    linalg.cross = cross
     register_fidelity("torch.linalg.qr", qr, Fidelity.APPROXIMATE,
                       "Native reduced, complete, and R-only QR with named factors.")
+    register_fidelity("torch.linalg.cross", cross, Fidelity.APPROXIMATE,
+                      "3-element vector cross product backed by native jt.cross.")
+    for _pub_name, _pub_fn in (
+        ("dot", dot),
+        ("inner", inner),
+        ("neg", neg),
+        ("bitwise_left_shift", bitwise_left_shift),
+        ("bitwise_right_shift", bitwise_right_shift),
+    ):
+        _bind_missing(g, _pub_name, _pub_fn)
+        register_fidelity(
+            "torch." + _pub_name, _pub_fn, Fidelity.APPROXIMATE,
+            "Native-backed Torch operator with frontend result types.",
+        )
     registry.publish("torch.linalg", linalg)
     g.linalg = linalg
 
@@ -1496,7 +1523,23 @@ def install_parity(ctx):
             setattr(special, name, value)
     special.expit = getattr(g, "sigmoid")
     special.entr = _special_entr
+    from .elementwise import logit
+    special.logit = logit
+    _bind_missing(g, "logit", logit)
     g.special = special
+
+def _special_logit(input, eps=None, *, out=None):
+    """torch.logit / torch.special.logit: log(x / (1 - x)), optional clamp [eps, 1-eps]."""
+    import jittor as jt
+    x = input
+    if eps is not None:
+        eps_f = float(eps)
+        x = jt.clamp(x, min_v=eps_f, max_v=1.0 - eps_f)
+    res = jt.log(x / (1.0 - x))
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 def _special_entr(input):
     """torch.special.entr: -x*log(x) for x > 0, 0 at 0, -inf for x < 0 (NaN stays NaN)."""
@@ -1522,3 +1565,5 @@ def install_signal(ctx):
         g.kaiser_window = kaiser_window
     if not hasattr(g, "stft"):
         g.stft = stft
+    if not hasattr(g, "istft"):
+        g.istft = istft

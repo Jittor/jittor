@@ -131,6 +131,7 @@ include backends/comm/hccl/ops/hccl_broadcast_op.cc
 include backends/comm/hccl/ops/hccl_broadcast_op.h
 include backends/comm/hccl/ops/hccl_reduce_op.cc
 include backends/comm/hccl/ops/hccl_reduce_op.h
+include backends/comm/hccl/src/hccl_mpi_bootstrap.cc
 include backends/comm/hccl/src/hccl_wrapper.cc
 include backends/comm/mpi/inc/mpi_wrapper.h
 include backends/comm/mpi/ops/mpi_all_reduce_op.cc
@@ -143,7 +144,6 @@ include backends/comm/mpi/ops/mpi_test_op.cc
 include backends/comm/mpi/ops/mpi_test_op.h
 include backends/comm/mpi/src/mpi_wrapper.cc
 include backends/comm/nccl/inc/nccl_wrapper.h
-include backends/comm/nccl/nompi_inc/mpi.h
 include backends/comm/nccl/ops/nccl_all_gather_op.cc
 include backends/comm/nccl/ops/nccl_all_gather_op.h
 include backends/comm/nccl/ops/nccl_all_reduce_deferred_op.cc
@@ -168,6 +168,7 @@ include backends/comm/nccl/ops/nccl_test_op.cc
 include backends/comm/nccl/ops/nccl_test_op.h
 include backends/comm/nccl/ops/nccl_wait_many_op.cc
 include backends/comm/nccl/ops/nccl_wait_many_op.h
+include backends/comm/nccl/src/nccl_mpi_bootstrap.cc
 include backends/comm/nccl/src/nccl_wrapper.cc
 include backends/corex/include/jittor_accelerator.h
 include backends/corex/runtime/corex_backend.cc
@@ -194,6 +195,7 @@ include backends/cpu/libraries/mkl/mkl_test_op.h
 include backends/cpu/libraries/mkl/onednn_runtime.cc
 include backends/cpu/libraries/mkl/onednn_runtime.h
 include backends/cuda/include/cache_device_scope.h
+include backends/cuda/include/cublas_row_product.h
 include backends/cuda/include/device_plan_cache.h
 include backends/cuda/include/fp16_dev.h
 include backends/cuda/include/fp16_emu.h
@@ -210,6 +212,7 @@ include backends/cuda/kernels/core/getitem_prefix.cc
 include backends/cuda/kernels/core/indexing_codegen.cc
 include backends/cuda/kernels/core/indexing_codegen.h
 include backends/cuda/kernels/core/indexing_schedule_codegen.cc
+include backends/cuda/kernels/core/packed_slice.cuh
 include backends/cuda/kernels/core/setitem_prefix.cc
 include backends/cuda/kernels/core/transpose_op.cc
 include backends/cuda/kernels/core/where_op.cc
@@ -278,10 +281,12 @@ include backends/cuda/kernels/cutt/cutt_transpose_op.cc
 include backends/cuda/kernels/cutt/cutt_transpose_op.h
 include backends/cuda/kernels/debug/nan_checker.cu
 include backends/cuda/kernels/math/src/gamma_grad.h
+include backends/cuda/kernels/nn/cudnn_conv_epilogue.cc
 include backends/cuda/kernels/nn/cudnn_sdpa.cc
 include backends/cuda/kernels/nn/efficient_attention.cu
 include backends/cuda/kernels/nn/efficient_attention.h
 include backends/cuda/kernels/nn/fused_attention_f32_vjp.cc
+include backends/cuda/kernels/nn/split_kv_attention.cuh
 include backends/cuda/libraries/cub/include/cub_test.h
 include backends/cuda/libraries/cublas/include/cublas_compute_type.h
 include backends/cuda/libraries/cublas/include/cublas_wrapper.h
@@ -300,6 +305,7 @@ include backends/cuda/libraries/cudnn/src/cudnn_wrapper.cc
 include backends/cuda/libraries/cudnn/src/helper_cudnn.cc
 include backends/cuda/libraries/cufft/include/cufft_utils.h
 include backends/cuda/libraries/cufft/include/cufft_wrapper.h
+include backends/cuda/libraries/cufft/src/cufft_scale.cu
 include backends/cuda/libraries/cufft/src/cufft_wrapper.cc
 include backends/cuda/libraries/cufft/src/helper_cufft.cc
 include backends/cuda/libraries/curand/include/curand_wrapper.h
@@ -317,8 +323,10 @@ include backends/cuda/libraries/cusparse/src/helper_cusparse.cc
 include backends/cuda/libraries/cutt/include/cutt_wrapper.h
 include backends/cuda/libraries/cutt/src/cutt_wrapper.cc
 include backends/cuda/runtime/driver.cc
+include backends/cuda/runtime/fast_ops_cuda.cu
 include backends/cuda/runtime/nan_checker.cc
 include backends/cuda/runtime/strided_copy.cu
+include backends/cuda/runtime/tier0_cuda.cu
 include backends/cuda/src/fp16_emu.cc
 include backends/cuda/src/helper_cuda.cc
 include backends/rocm/libraries/hipblas/gemm_layout.h
@@ -333,6 +341,12 @@ include backends/rocm/libraries/rocprim/scan.cu
 include backends/rocm/libraries/rocprim/scan.h
 include backends/rocm/runtime/driver.cc
 include docs/_myst_autodoc.py
+include docs/_static/architecture-layers-en.svg
+include docs/_static/architecture-layers-zh.svg
+include docs/_static/ecosystem-collab-en.svg
+include docs/_static/ecosystem-collab-zh.svg
+include docs/_static/execution-pipeline-en.svg
+include docs/_static/execution-pipeline-zh.svg
 include docs/_static/logo.png
 include docs/api/contrib.en.md
 include docs/api/contrib.md
@@ -369,6 +383,8 @@ include docs/compatibility/torch.en.md
 include docs/compatibility/torch.md
 include docs/conf.py
 include docs/content-manifest.json
+include docs/development/architecture-overview.en.md
+include docs/development/architecture-overview.md
 include docs/development/backends/acl-backend-contracts.en.md
 include docs/development/backends/acl-backend-contracts.md
 include docs/development/backends/backend-build.en.md
@@ -590,6 +606,8 @@ include src/codegen/jit_compiler.cc
 include src/codegen/jit_compiler.h
 include src/codegen/jit_key.cc
 include src/codegen/jit_key.h
+include src/codegen/nvrtc_compiler.cc
+include src/codegen/nvrtc_compiler.h
 include src/codegen/op_compiler.cc
 include src/codegen/op_compiler.h
 include src/codegen/opt/expr.cc
@@ -705,6 +723,7 @@ include src/core/memory_profiler.cc
 include src/core/memory_profiler.h
 include src/core/node.cc
 include src/core/node.h
+include src/core/node_pool.h
 include src/core/numpy_func.h
 include src/core/op.cc
 include src/core/op.h
@@ -773,12 +792,24 @@ include src/ops/composite/contiguous_op.cc
 include src/ops/composite/contiguous_op.h
 include src/ops/composite/copy_op.cc
 include src/ops/composite/copy_op.h
+include src/ops/composite/cuda_launch_op.cc
+include src/ops/composite/cuda_launch_op.h
 include src/ops/composite/device_copy_op.cc
 include src/ops/composite/device_copy_op.h
 include src/ops/composite/empty_op.cc
 include src/ops/composite/empty_op.h
 include src/ops/composite/external_kernel_op.cc
 include src/ops/composite/external_kernel_op.h
+include src/ops/composite/fast_cat2_op.cc
+include src/ops/composite/fast_cat2_op.h
+include src/ops/composite/fast_cat_n_op.cc
+include src/ops/composite/fast_cat_n_op.h
+include src/ops/composite/fast_layer_norm_op.cc
+include src/ops/composite/fast_layer_norm_op.h
+include src/ops/composite/fast_rms_norm_op.cc
+include src/ops/composite/fast_rms_norm_op.h
+include src/ops/composite/fast_silu_op.cc
+include src/ops/composite/fast_silu_op.h
 include src/ops/composite/fetch_op.cc
 include src/ops/composite/fetch_op.h
 include src/ops/composite/fuse_transpose_op.cc
@@ -817,6 +848,8 @@ include src/ops/composite/reshape_op.cc
 include src/ops/composite/reshape_op.h
 include src/ops/composite/safe_clip_op.cc
 include src/ops/composite/safe_clip_op.h
+include src/ops/composite/sdpa_decode_op.cc
+include src/ops/composite/sdpa_decode_op.h
 include src/ops/composite/setitem_op.cc
 include src/ops/composite/setitem_op.h
 include src/ops/composite/stack_scalars_op.cc
@@ -825,6 +858,8 @@ include src/ops/composite/tape_op.cc
 include src/ops/composite/tape_op.h
 include src/ops/composite/transpose_op.cc
 include src/ops/composite/transpose_op.h
+include src/ops/composite/tvm_ffi_launch_op.cc
+include src/ops/composite/tvm_ffi_launch_op.h
 include src/ops/composite/where_op.cc
 include src/ops/composite/where_op.h
 include src/ops/composite/write_back_op.cc
@@ -864,6 +899,7 @@ include src/runtime/backends/cuda_streams.h
 include src/runtime/collective_dtype.h
 include src/runtime/configuration.cc
 include src/runtime/configuration.h
+include src/runtime/cuda_fast_ops.h
 include src/runtime/cuda_streams.h
 include src/runtime/device.cc
 include src/runtime/device.h
@@ -918,6 +954,8 @@ include src/runtime/runtime.h
 include src/runtime/submission_pipeline.h
 include src/runtime/tensor_placement.cc
 include src/runtime/tensor_placement.h
+include src/runtime/tier0_ops.cc
+include src/runtime/tier0_ops.h
 include src/runtime/traversal_epoch.cc
 include src/runtime/traversal_epoch.h
 include src/runtime/traversal_state.h

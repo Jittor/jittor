@@ -10,8 +10,17 @@ def bernoulli(input, generator=None):
     return (input > jt.random(input.shape, input.dtype, generator=generator)).cast(input.dtype)
 
 
+_JT_MOD = None
+
+
 def arange(start=0, end=None, step=1,dtype=None):
-    import jittor as jt
+    global _JT_MOD
+    jt = _JT_MOD
+    if jt is None:
+        import jittor as jt
+        _JT_MOD = jt
+    if end is None and step == 1 and type(start) is int and start >= 0 and dtype == "int64":
+        return jt.index((start,), 0, dtype="int64")
     if isinstance(start, Var): start = start.item()
     if isinstance(end, Var): end = end.item()
     if isinstance(step, Var): step = step.item()
@@ -81,11 +90,13 @@ def linspace(start, end, steps):
     happened to round that point to exactly 0.
     """
     import jittor as jt
+    if isinstance(steps, Var):
+        steps = int(steps.item())
     if steps > 1:
-        res = jt.index((steps,))[0]
-        res = res*float((end-start)/(steps-1))+start
-        # Pin the endpoint instead of trusting the accumulated rounding.
-        res = jt.cat([res[:-1], jt.array([end], dtype=res.dtype)])
+        indices = jt.index((steps,), 0)
+        res = indices * float((end - start) / (steps - 1)) + start
+        # Pin the endpoint in the same elementwise graph.
+        res = jt.ternary(indices == steps - 1, jt.array(end, dtype=res.dtype), res)
     else:
         res = jt.array([start])
     return res
@@ -224,6 +235,10 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
         return indices
 
 
+_CUDA_EAGER_HISTC = None
+_HISTC_BOUND = False
+
+
 def histc(input, bins, min=0., max=0.):
     ''' Return the histogram of the input N-d array.
 
@@ -238,15 +253,34 @@ def histc(input, bins, min=0., max=0.):
         joup = jt.histc(x, bins=10)
 
     '''
-    import jittor as jt
+    global _JT_MOD, _CUDA_EAGER_HISTC, _HISTC_BOUND
+    if not _HISTC_BOUND:
+        if _JT_MOD is None:
+            import jittor as jt
+            _JT_MOD = jt
+        _CUDA_EAGER_HISTC = getattr(_JT_MOD.core, "_cuda_eager_histc", None)
+        _HISTC_BOUND = True
+    jt = _JT_MOD
+    if bins <= 0:
+        raise RuntimeError(f"bins must be > 0, but got {bins}")
+    if _CUDA_EAGER_HISTC is not None and not (min == 0 and max == 0):
+        min_f = float(min)
+        max_f = float(max)
+        if min_f >= max_f:
+            raise ValueError("histc: min must be less than max")
+        eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
+        if eager is not None:
+            return eager
     if min == 0 and max == 0:
         min, max = input.min(), input.max()
     if min >= max:
         raise ValueError("histc: min must be less than max")
-    if bins <= 0:
-        raise RuntimeError(f"bins must be > 0, but got {bins}")
     bin_length = (max - min) / bins
     histc = jt.floor((input[jt.logical_and(input >= min, input < max)] - min) / bin_length).int().reshape(-1)
-    hist = jt.ones_like(histc).float().reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
+    # Build the unit weights from ``histc`` itself so they always share
+    # ``input``'s backend and device (avoiding a CPU/CUDA mismatch under
+    # Torch frontend placement scopes).
+    ones = histc.float32() * 0.0 + 1.0
+    hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
     hist[-1] += input[input == max].shape[0]
     return hist

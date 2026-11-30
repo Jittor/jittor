@@ -15,8 +15,6 @@ fail() {
 required_paths=(
   python/jittor/selftest.py tests examples tools docs/conf.py docs/index.md
   tools/containers/Containerfile.cuda tools/containers/README.md
-  benchmarks/README.md benchmarks/asv/asv.conf.json
-  benchmarks/torch_compat/run.py benchmarks/acl/bench_jittor.py benchmarks/acl/probes
   backends/comm/__init__.py backends/acl/include/aclops
   backends/acl/include/aclnn backends/acl/kernels/native backends/comm/hccl
   backends/corex/__init__.py backends/cuda/include
@@ -33,7 +31,10 @@ for path in "${required_paths[@]}"; do
 done
 
 [[ ! -e "$REPO_ROOT/bench" ]] || \
-  fail 'benchmark suites must live under benchmarks/, not the retired bench/ directory.'
+  fail 'retired bench/ directory must not return; benchmark suites live in JittorEcosystem/jittor-benchmark.'
+
+[[ ! -e "$REPO_ROOT/benchmarks" ]] || \
+  fail 'benchmark suites live in JittorEcosystem/jittor-benchmark, not in the core repository benchmarks/ directory.'
 
 [[ ! -e "$REPO_ROOT/tests/__init__.py" ]] || \
   fail 'repository tests must not be an importable package: tests/__init__.py'

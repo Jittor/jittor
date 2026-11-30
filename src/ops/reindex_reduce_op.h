@@ -17,6 +17,7 @@ struct ReindexReduceOp : Op {
     vector<string> indexes;
     vector<string> overflow_conditions;
     vector<Var*> extras;
+    bool wrap_neg = false;
     /**
     Reindex Reduce Operator is a many-to-one map operator.
     It performs equivalent Python-pseudo implementation below::
