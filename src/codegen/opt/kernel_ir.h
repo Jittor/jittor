@@ -71,6 +71,11 @@ constexpr const char* has_bc = "has_bc";
 //   that can overwrite the output directly when tnumK == 1. Set by
 //   AtomicTunerPass, read by WarpReducePass.
 constexpr const char* direct_store_tnum = "direct_store_tnum";
+// inner thread-count variable name ("tnumK") for a last-axis ReduceOp additive
+//   flush where tnumK == 32 assigns exactly one warp to each output element,
+//   allowing a direct warp-shuffle store without atomics or zero-init. Set by
+//   AtomicTunerPass, read by WarpReducePass.
+constexpr const char* warp_direct_tnum = "warp_direct_tnum";
 } // kir
 
 // What kind of statement a node is. This used to be a string compared against
