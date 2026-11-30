@@ -78,7 +78,7 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
     return verdict
 
 
-def _exactly_causal_traced(mask, query_length, source_length, batch=1):
+def _exactly_causal_traced(mask, query_length, source_length, batch=1, *, pure_const=False):
     """Check whether `mask` is literally causal using a guarded StepCapture predicate."""
     if _jittor_dtype_name(mask.dtype) != "bool":
         return False
@@ -97,6 +97,11 @@ def _exactly_causal_traced(mask, query_length, source_length, batch=1):
             expr = (blocks_value.reshape((query_length, source_length)) == expected).all()
         else:
             expr = (blocks_value == expected.broadcast(blocks_value.shape)).all()
+    if pure_const:
+        res = expr._step_guarded_predicate(-1)
+        if res is None or len(res[1]) != 0:
+            return False
+        return bool(res[0])
     verdict = guarded_predicate(expr)
     return bool(verdict) if verdict is not None else False
 
@@ -106,8 +111,9 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
 
     The verdict costs one host read of a mask that a decoder rebuilds every
     step. Outside a capture that is cheap and buys a fused causal kernel.
-    Inside an active no-grad StepCapture, evaluate it only through a guarded
-    predicate over constants and pre-trace leaves so any dynamic mask input
+    Inside an active StepCapture, evaluate it only through a guarded
+    predicate over constants and pre-trace leaves (or strictly constant
+    expressions with zero leaves when training) so any dynamic mask input
     stays on the general path and any mutated pre-trace leaf invalidates the
     capture cleanly.
     """
@@ -122,14 +128,15 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         return False
     if step_capture.tracing():
         cap = step_capture._ACTIVE
-        if cap is None or cap.scalar_epoch is None:
+        if cap is None:
             return False
         q_len, k_len, batch = int(query.shape[-2]), int(key.shape[-2]), int(query.shape[0])
         cache_key = ("causal", attn_mask.var_ptr, q_len, k_len, batch)
         cached = cap.mask_terms.get(cache_key)
         if cached is not None:
             return cached
-        verdict = _exactly_causal_traced(attn_mask, q_len, k_len, batch)
+        verdict = _exactly_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=(cap.scalar_epoch is None))
         cap.mask_terms[cache_key] = verdict
         return verdict
     return _exactly_causal(attn_mask, int(query.shape[-2]), int(key.shape[-2]),

@@ -1,5 +1,6 @@
-"""Fast block-radix top-k for CUDA inference rows (1-pass small/medium and tiled wide)."""
+"""Fast CUDA top-k for inference and training (small-row register, 1-pass block, and tiled wide)."""
 
+from functools import lru_cache
 from math import prod
 
 # Promotion to FP32 is exact for both 16-bit formats. The low mantissa
@@ -9,7 +10,6 @@ _FIRST_RADIX_BIT = {"float32": 0, "float16": 13, "bfloat16": 16}
 
 def supports_wide_topk(x, k, dim=-1, largest=True, sorted=True):
     from jittor._core.dtypes import dtype_name
-    from jittor._core.flags import _output_requires_grad
 
     ndim = len(x.shape)
     if ndim < 1 or dim not in (-1, ndim - 1):
@@ -17,14 +17,12 @@ def supports_wide_topk(x, k, dim=-1, largest=True, sorted=True):
     if type(k) is not int or not (1 <= k <= 64):
         return False
     cols = int(x.shape[-1])
-    if not (max(32, k) <= cols <= 2147483647):
+    if not (k <= cols <= 2147483647):
         return False
     rows = prod(int(s) for s in x.shape[:-1]) if ndim > 1 else 1
     if not (0 < rows <= 2147483647):
         return False
     if dtype_name(x.dtype) not in _FIRST_RADIX_BIT:
-        return False
-    if _output_requires_grad(x):
         return False
     return True
 
@@ -193,8 +191,90 @@ gather_stable<<<out0_shape0,32>>>(@ARGS);
 """
 
 
-def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
-    """Block-radix top-k selection on CUDA: 1-pass for <=1024 cols, tiled for wider rows."""
+_SMALL_ROW_FWD = """
+__global__ static void small_row_topk(@ARGS_DEF) {
+    @PRECALC
+    long long row = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long rows = out0_shape0;
+    if (row >= rows) return;
+    const in0_type* row_in = in0_p + row * (long long)COLUMNS;
+    unsigned keys[COLUMNS];
+    #pragma unroll
+    for (int c = 0; c < COLUMNS; ++c) {
+        keys[c] = ORDER_KEY((float)(row_in[c]));
+    }
+    unsigned long long used = 0ULL;
+    #pragma unroll
+    for (int r = 0; r < SMALL_K; ++r) {
+        int best_id = -1;
+        unsigned best_key = 0u;
+        #pragma unroll
+        for (int c = 0; c < COLUMNS; ++c) {
+            if (used & (1ULL << c)) continue;
+            unsigned kc = keys[c];
+            if (best_id < 0 || (kc CMP_OP best_key)) {
+                best_id = c;
+                best_key = kc;
+            }
+        }
+        used |= (1ULL << best_id);
+        @out0(row, r) = row_in[best_id];
+        @out1(row, r) = (int64_t)best_id;
+    }
+}
+long long _rows = out0_shape0;
+unsigned _blocks = (unsigned)((_rows + 255LL) / 256LL);
+small_row_topk<<<_blocks, 256>>>(@ARGS);
+"""
+
+
+_SMALL_ROW_BWD = """
+__global__ static void small_row_topk_bwd(@ARGS_DEF) {
+    @PRECALC
+    long long row = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long rows = out0_shape0;
+    if (row >= rows) return;
+    out0_type* dx = out0_p + row * (long long)COLUMNS;
+    #pragma unroll
+    for (int c = 0; c < COLUMNS; ++c) {
+        dx[c] = out0_type(0.0f);
+    }
+    #pragma unroll
+    for (int r = 0; r < SMALL_K; ++r) {
+        int idx = (int)@in1(row, r);
+        if (idx >= 0 && idx < COLUMNS) {
+            dx[idx] = out0_type(@in0(row, r));
+        }
+    }
+}
+long long _rows = out0_shape0;
+unsigned _blocks = (unsigned)((_rows + 255LL) / 256LL);
+small_row_topk_bwd<<<_blocks, 256>>>(@ARGS);
+"""
+
+
+_SCATTER_BWD = """
+__global__ static void scatter_topk_bwd(@ARGS_DEF) {
+    @PRECALC
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)in0_shape0 * (long long)SMALL_K;
+    if (tid >= total) return;
+    long long row = tid / (long long)SMALL_K;
+    int r = (int)(tid - row * (long long)SMALL_K);
+    int idx = (int)@in1(row, r);
+    if (idx >= 0 && idx < out0_shape1) {
+        @out0(row, idx) = out0_type(@in0(row, r));
+    }
+}
+cudaMemsetAsync(out0_p, 0, out0->size);
+long long _total = (long long)in0_shape0 * (long long)SMALL_K;
+unsigned _blocks = (unsigned)((_total + 255LL) / 256LL);
+if (_blocks > 0) scatter_topk_bwd<<<_blocks, 256>>>(@ARGS);
+"""
+
+
+def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
+    """Run CUDA top-k forward returning (values, indices) without autograd wrapping."""
     import jittor as jt
     from jittor._core.dtypes import dtype_name
 
@@ -203,6 +283,28 @@ def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
     ndim = len(orig_shape)
     cols = orig_shape[-1]
     rows = prod(orig_shape[:-1]) if ndim > 1 else 1
+
+    # Register-resident 1-thread-per-row path for small rows (e.g. MoE routers).
+    if cols <= 64 and k <= 16:
+        x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
+        order_fn = "order_key_desc" if largest else "order_key_asc"
+        cmp_op = ">" if largest else "<"
+        source = (
+            _SMALL_ROW_FWD
+            .replace("COLUMNS", str(cols))
+            .replace("SMALL_K", str(k))
+            .replace("ORDER_KEY", order_fn)
+            .replace("CMP_OP", cmp_op)
+        )
+        vals, out_ids = jt.code(
+            [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
+            cuda_header=_HEADER, cuda_src=source,
+        )
+        if ndim != 2:
+            out_shape = orig_shape[:-1] + (k,)
+            vals = vals.reshape(out_shape)
+            out_ids = out_ids.reshape(out_shape)
+        return vals, out_ids
 
     # Preserve exact legacy wide-2D path for wide vocab top-k.
     if ndim == 2 and largest and sorted and k <= 32 and rows <= 65535 and cols >= 20000:
@@ -279,3 +381,61 @@ def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
         vals = vals.reshape(out_shape)
         out_ids = out_ids.reshape(out_shape)
     return vals, out_ids
+
+
+@lru_cache(maxsize=128)
+def _topk_training_cuda_cls(cols, k, largest, sorted_flag):
+    import jittor as jt
+
+    if cols <= 64:
+        bwd_src = (
+            _SMALL_ROW_BWD
+            .replace("COLUMNS", str(cols))
+            .replace("SMALL_K", str(k))
+        )
+    else:
+        bwd_src = _SCATTER_BWD.replace("SMALL_K", str(k))
+
+    class TopKTrainingCUDA(jt.Function):
+        def execute(self, x):
+            self.orig_shape = tuple(int(s) for s in x.shape)
+            self.x_dtype = x.dtype
+            vals, out_ids = _wide_topk_forward_cuda(x, k, largest=largest, sorted=sorted_flag)
+            out_ids = out_ids.stop_grad()
+            self.saved_ids = out_ids
+            return vals
+
+        def grad(self, grad_vals):
+            if grad_vals is None:
+                return None
+            orig_shape = self.orig_shape
+            ndim = len(orig_shape)
+            rows = prod(orig_shape[:-1]) if ndim > 1 else 1
+            gv = grad_vals
+            if gv.dtype != self.x_dtype:
+                gv = gv.cast(self.x_dtype)
+            gv2d = gv.contiguous().reshape(rows, k) if (ndim != 2 or not gv._storage_is_contiguous()) else gv
+            ids2d = (
+                self.saved_ids.contiguous().reshape(rows, k)
+                if (ndim != 2 or not self.saved_ids._storage_is_contiguous())
+                else self.saved_ids
+            )
+            dx2d = jt.code(
+                (rows, cols), self.x_dtype, [gv2d, ids2d],
+                cuda_src=bwd_src,
+            )
+            return dx2d.reshape(orig_shape) if ndim != 2 else dx2d
+
+    return TopKTrainingCUDA
+
+
+def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
+    """Fast CUDA top-k: register small-row, 1-pass block, or tiled wide; supports autograd."""
+    from jittor._core.flags import _output_requires_grad
+
+    if _output_requires_grad(x):
+        cols = int(x.shape[-1])
+        ctx = _topk_training_cuda_cls(cols, int(k), bool(largest), bool(sorted))()._new_call_context()
+        vals = ctx._run_call(x)
+        return vals, ctx.saved_ids
+    return _wide_topk_forward_cuda(x, k, largest=largest, sorted=sorted)
