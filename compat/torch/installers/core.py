@@ -850,6 +850,13 @@ def empty_strided(size, stride, *, dtype=None, layout=None, device=None,
     get an independent buffer and then `copy_`s into it, so the values are
     exact. A non-strided `layout` is refused rather than silently ignored.
     """
+    from ..python_dispatch import _get_current_dispatch_mode
+    from ..fake_tensor import FakeTensorMode
+    mode = _get_current_dispatch_mode()
+    if isinstance(mode, FakeTensorMode):
+        return mode.empty_strided(size, stride, dtype=dtype, layout=layout,
+                                  device=device, requires_grad=requires_grad,
+                                  pin_memory=pin_memory)
     if layout is not None and "strided" not in str(layout):
         raise NotImplementedError(
             "torch.empty_strided(layout=%r): only the strided layout exists"

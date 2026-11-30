@@ -852,6 +852,13 @@ def _dense_arithmetic_operand(other):
 
 
 def _add(input, other, *, alpha=1, out=None):
+    from ...python_dispatch import _get_current_dispatch_mode, _needs_python_dispatch, call_builtin
+    from ...fake_tensor import FakeTensorMode, UnsupportedFakeTensorException
+    if (isinstance(_get_current_dispatch_mode(), FakeTensorMode)
+            or _needs_python_dispatch((input, other)) and _get_current_dispatch_mode() is None):
+        if alpha != 1 or out is not None:
+            raise UnsupportedFakeTensorException("FakeTensor torch.add alpha/out are not implemented")
+        return call_builtin("aten::add.Tensor", _add, (input, other))
     other = _dense_arithmetic_operand(other)
     _check_meta_binary_devices(input, other)
     _context = get_install_context(_owner.jt)
@@ -2168,8 +2175,8 @@ _FAST_BINARY_OPERATORS = ('__add__', '__radd__', '__sub__', '__rsub__',
 
 def _tensor_add(self, other):
     _check_meta_binary_devices(self, other)
-    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
-    if _get_current_dispatch_mode() is not None:
+    from ...python_dispatch import _get_current_dispatch_mode, _needs_python_dispatch, call_builtin
+    if _needs_python_dispatch((self, other)):
         return call_builtin("aten::add.Tensor", _tensor_add, (self, other))
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
@@ -2191,8 +2198,8 @@ def _tensor_radd(self, other):
 
 def _tensor_sub(self, other):
     _check_meta_binary_devices(self, other)
-    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
-    if _get_current_dispatch_mode() is not None:
+    from ...python_dispatch import _get_current_dispatch_mode, _needs_python_dispatch, call_builtin
+    if _needs_python_dispatch((self, other)):
         return call_builtin("aten::sub.Tensor", _tensor_sub, (self, other))
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
@@ -2235,8 +2242,8 @@ def _cuda_scalar_multiply(self, other):
 
 def _tensor_mul(self, other):
     _check_meta_binary_devices(self, other)
-    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
-    if _get_current_dispatch_mode() is not None:
+    from ...python_dispatch import _get_current_dispatch_mode, _needs_python_dispatch, call_builtin
+    if _needs_python_dispatch((self, other)):
         return call_builtin("aten::mul.Tensor", _tensor_mul, (self, other))
     scalar = _cuda_scalar_multiply(self, other)
     if scalar is not None:
@@ -2306,8 +2313,8 @@ def _tensor_rpow(self, other):
 
 def _tensor_truediv(self, other):
     _check_meta_binary_devices(self, other)
-    from ...python_dispatch import _get_current_dispatch_mode, call_builtin
-    if _get_current_dispatch_mode() is not None:
+    from ...python_dispatch import _get_current_dispatch_mode, _needs_python_dispatch, call_builtin
+    if _needs_python_dispatch((self, other)):
         return call_builtin("aten::div.Tensor", _tensor_truediv, (self, other))
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:

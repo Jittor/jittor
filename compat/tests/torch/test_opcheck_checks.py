@@ -157,16 +157,18 @@ def test_invalid_check_name_is_an_error(make_op):
         torch.library.opcheck(op, (torch.ones(2, device="cpu"),), test_utils="invented")
 
 
-def test_unsupported_compile_checks_fail_explicitly(make_op):
+def test_unsupported_aot_does_not_inherit_fake_success(make_op):
     # This bounded-implementation contract is specific to the shim.
     if not hasattr(torch, "__jittor_compat__") and not hasattr(torch.Tensor, "_storage_address"):
         pytest.skip("native Torch implements FakeTensor/AOT checks")
     op = make_op("f(Tensor x) -> Tensor", lambda x: x + 1)
+    torch.library.register_fake(op, lambda x: torch.empty_like(x))
     results = torch.library.opcheck(op, (torch.ones(2, device="cpu"),),
                                   test_utils=("test_faketensor", "test_aot_dispatch_dynamic"),
                                   raise_exception=False)
-    assert all(isinstance(value, NotImplementedError) for value in results.values())
-    with pytest.raises(Exception, match="test_faketensor"):
+    assert results["test_faketensor"] == "SUCCESS"
+    assert isinstance(results["test_aot_dispatch_dynamic"], NotImplementedError)
+    with pytest.raises(Exception, match="test_aot_dispatch_dynamic"):
         torch.library.opcheck(op, (torch.ones(2, device="cpu"),))
 
 

@@ -271,10 +271,8 @@ class _RegisteredOp:
             "%s" % (self.namespace, self.name, residency, ", ".join(registered)))
 
     def __call__(self, *args, **kwargs):
-        from .python_dispatch import _get_current_dispatch_mode, dispatch_operator
-        if _get_current_dispatch_mode() is not None:
-            return dispatch_operator(self, self._call_impl, args, kwargs)
-        return self._call_impl(*args, **kwargs)
+        from .python_dispatch import dispatch_operator
+        return dispatch_operator(self, self._call_impl, args, kwargs)
 
     def _call_impl(self, *args, **kwargs):
         observer = _schema_audit_observer.get()
@@ -767,7 +765,7 @@ def install_torch_library(torch_module, modules):
     register_api_bindings(library_module, "torch.library", ("opcheck",),
                           Fidelity.APPROXIMATE,
                           "Executes bounded real storage/schema and autograd-registration checks; "
-                          "unsupported sample layouts and FakeTensor/AOT checks fail explicitly.")
+                          "static CPU fake dispatch compares metadata/aliasing; unsupported layouts, symbolic and AOT checks fail explicitly.")
     register_api_bindings(ops_module, "torch._ops", ("OpOverload", "OpOverloadPacket"),
                           Fidelity.APPROXIMATE, "One default overload backed by the native execution graph.")
     register_api_bindings(ops_module, "torch._ops", ("HigherOrderOperator",),

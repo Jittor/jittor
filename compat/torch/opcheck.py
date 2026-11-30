@@ -2,7 +2,7 @@
 
 Schema checking currently accepts dense, nonempty, nonoverlapping strided
 Tensors and scalar/optional schema arguments. Unsupported schemas and the
-FakeTensor/AOT checks fail explicitly. Storage observations use Tensor.data_ptr,
+Static CPU FakeTensor checks execute real metadata dispatch. AOT checks fail explicitly. Storage observations use Tensor.data_ptr,
 not the compatibility storage wrapper's Python object identity.
 """
 import ast
@@ -293,6 +293,65 @@ def _test_autograd_registration(op, args, kwargs, torch):
                              "register_autograd or CompositeImplicitAutograd is required")
 
 
+def _test_faketensor(op, args, kwargs, torch):
+    """Compare actual static fake dispatch with real CPU kernel execution.
+
+    Input copies preserve the caller. This check validates output metadata and
+    Native's three aggregate alias predicates; schema mutation checking is a
+    separate test. Symbolic shapes/AOT and accelerator fakes are not implied.
+    """
+    from .fake_tensor import FakeTensor, FakeTensorMode, _map, _leaves
+    if any(tag in op._tags for tag in (torch.Tag.dynamic_output_shape,
+            torch.Tag.data_dependent_output, torch.Tag.inplace_view)):
+        raise NotImplementedError("FakeTensor symbolic/data-dependent/inplace-view checks are not implemented")
+    real_args, real_kwargs = _copy_inputs(args, kwargs, torch)
+    mode = FakeTensorMode()
+    fake_args, fake_kwargs = _map((real_args, real_kwargs),
+        lambda value: mode.from_tensor(value) if isinstance(value, torch.Tensor) else value)
+    with mode:
+        fake_result = op(*fake_args, **fake_kwargs)
+    real_result = op(*real_args, **real_kwargs)
+    real_outputs = list(_leaves(real_result))
+    fake_outputs = list(_leaves(fake_result))
+    if len(real_outputs) != len(fake_outputs):
+        raise AssertionError("FakeTensor and real kernel output leaf counts differ")
+    for real, fake in zip(real_outputs, fake_outputs):
+        if isinstance(real, torch.Tensor) != isinstance(fake, torch.Tensor):
+            raise AssertionError("FakeTensor and real kernel return different Tensor leaf types")
+        if not isinstance(real, torch.Tensor):
+            continue
+        if not isinstance(fake, FakeTensor) or fake.fake_mode is not mode:
+            raise AssertionError("fake implementation did not return an owned FakeTensor")
+        metadata = ((tuple(real.shape), tuple(fake.shape), "shape"),
+                    (real.dtype, fake.dtype, "dtype"),
+                    (real.device, fake.device, "device"),
+                    (real.storage_offset(), fake.storage_offset(), "storage offset"),
+                    (real.requires_grad, fake.requires_grad, "requires_grad"))
+        for left, right, name in metadata:
+            if left != right:
+                raise AssertionError("FakeTensor mismatch in %s: %s != %s" % (name, left, right))
+        if real.numel() and any(size > 1 and left != right for size, left, right in
+                              zip(real.shape, real.stride(), fake.stride())):
+            raise AssertionError("FakeTensor mismatch in significant strides")
+
+    def aliases(outputs, inputs, is_fake):
+        outputs = [x for x in outputs if isinstance(x, torch.Tensor)]
+        inputs = [x for x in _leaves(inputs) if isinstance(x, torch.Tensor)]
+        def key(value):
+            return value.untyped_storage()._cdata if is_fake else _storage(value)[0]
+        output_keys = [key(x) for x in outputs]
+        input_keys = {key(x) for x in inputs}
+        return (any(x in input_keys for x in output_keys),
+                any(x is y for x in outputs for y in inputs),
+                len(set(output_keys)) != len(output_keys))
+    real_aliases = aliases(real_outputs, (real_args, real_kwargs), False)
+    fake_aliases = aliases(fake_outputs, (fake_args, fake_kwargs), True)
+    for name, left, right in zip(("outputs_alias_inputs", "outputs_are_inputs",
+                                 "outputs_alias_each_other"), real_aliases, fake_aliases):
+        if left != right:
+            raise AssertionError("FakeTensor mismatch in " + name)
+
+
 def opcheck(op, args, kwargs=None, *, test_utils=_DEFAULT_CHECKS,
             raise_exception=True, atol=None, rtol=None):
     """Run supported checks; report each unsupported requested check as failure."""
@@ -312,12 +371,13 @@ def opcheck(op, args, kwargs=None, *, test_utils=_DEFAULT_CHECKS,
         raise ValueError("opcheck: invalid test_utils " + repr(test_utils))
     kwargs = {} if kwargs is None else kwargs
     tests = {"test_schema": _test_schema,
-             "test_autograd_registration": _test_autograd_registration}
+             "test_autograd_registration": _test_autograd_registration,
+             "test_faketensor": _test_faketensor}
     results = {}
     for name in test_utils:
         try:
             if name not in tests:
-                raise NotImplementedError("opcheck: %s requires real FakeTensor/AOT support" % name)
+                raise NotImplementedError("opcheck: %s requires symbolic functionalization and dynamic AOT support" % name)
             tests[name](op, args, kwargs, torch)
         except Exception as exc:
             if raise_exception:

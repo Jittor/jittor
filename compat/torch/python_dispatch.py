@@ -106,7 +106,12 @@ def _tensor_types(args, kwargs):
 def dispatch_operator(operator, implementation, args, kwargs):
     stack = _stack()
     if not stack:
-        return implementation(*args, **kwargs)
+        from .fake_tensor import _fake_mode_for_arguments
+        owner = _fake_mode_for_arguments(args, kwargs)
+        if owner is None:
+            return implementation(*args, **kwargs)
+        with owner:
+            return dispatch_operator(operator, implementation, args, kwargs)
     with _pop_mode_temporarily() as mode:
         return mode.__torch_dispatch__(operator, _tensor_types(args, kwargs), args, kwargs)
 
@@ -138,3 +143,10 @@ def call_builtin(name, implementation, args, kwargs=None):
     if op._schema is None or not op._implementations:
         raise NotImplementedError("dispatch operator is not declared: " + name)
     return dispatch_operator(op, implementation, args, kwargs or {})
+
+
+def _needs_python_dispatch(args, kwargs=None):
+    if _get_current_dispatch_mode() is not None:
+        return True
+    from .fake_tensor import _fake_mode_for_arguments
+    return _fake_mode_for_arguments(args, kwargs or {}) is not None

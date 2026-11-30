@@ -48,3 +48,14 @@ runtime/external-kernels
 runtime/efficient-attention
 ```
 -->
+
+- [静态 CPU FakeTensor](static-fake-tensors.md)
+
+<!-- sphinx-only
+```{toctree}
+:maxdepth: 1
+:hidden:
+
+static-fake-tensors
+```
+-->

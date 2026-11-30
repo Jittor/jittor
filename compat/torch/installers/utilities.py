@@ -128,8 +128,9 @@ class _NodeDef:
         self.flatten_with_keys_fn = flatten_with_keys_fn
 
 
-class FakeTensor:
-    """Annotation placeholder; no fake execution semantics."""
+from ..fake_tensor import (FakeTensor, FakeTensorMode, make_fake_tensor_type,
+                           unset_fake_temporarily, UnsupportedFakeTensorException,
+                           DataDependentOutputException)
 
 
 class FunctionalTensor:
@@ -139,8 +140,6 @@ class FunctionalTensor:
 from ..python_dispatch import TorchDispatchMode
 
 
-class FakeTensorMode(_PlaceholderContext):
-    """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
 
 
 
@@ -685,10 +684,6 @@ def _api_pytree_register_constant(cls, name=None, namespace=None):
     return cls
 
 
-def _api_fake_tensor_unset_fake_temporarily():
-    return _ctxlib_utils.nullcontext()
-
-
 def _api_python_dispatch__get_current_dispatch_mode():
     from ..python_dispatch import _get_current_dispatch_mode
     return _get_current_dispatch_mode()
@@ -734,7 +729,7 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 _UTILITY_PLACEHOLDERS = frozenset((
     FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
     FlopCounterMode,
-    _api_fake_tensor_unset_fake_temporarily, _api_python_dispatch__get_current_dispatch_mode,
+    _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     _dlpack_not_implemented, load_url,
 ))
@@ -999,11 +994,20 @@ def install(ctx):
         _subclasses = _types2.ModuleType("torch._subclasses")
         _fake_tensor = _types2.ModuleType("torch._subclasses.fake_tensor")
         _functional_tensor = _types2.ModuleType("torch._subclasses.functional_tensor")
-        _fake_tensor.FakeTensor = FakeTensor
+        _fake_tensor.FakeTensor = make_fake_tensor_type(g.Tensor)
         _fake_tensor.FakeTensorMode = FakeTensorMode
+        _fake_tensor.UnsupportedFakeTensorException = UnsupportedFakeTensorException
+        _fake_tensor.DataDependentOutputException = DataDependentOutputException
         _fake_tensor.unset_fake_temporarily = (
-            _api_fake_tensor_unset_fake_temporarily
+            unset_fake_temporarily
         )
+        from ..fidelity import register_fidelity, Fidelity
+        for _name in ("FakeTensor", "FakeTensorMode", "unset_fake_temporarily"):
+            register_fidelity("torch._subclasses.fake_tensor." + _name,
+                              getattr(_fake_tensor, _name), Fidelity.APPROXIMATE,
+                              "Static CPU logical FakeTensor backed by genuine native meta storage. "
+                              "Per-mode storage/view identity and registered fake dispatch; "
+                              "symbolic shapes, accelerators and AOT are not implemented.")
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor
