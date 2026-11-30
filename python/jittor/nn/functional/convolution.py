@@ -6,7 +6,7 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor.backends.cuda.kernels.nn.pointwise_pixel_cuda import pointwise_pixel_cuda  # noqa: F401
 from jittor.misc import _pair, _triple
-from jittor._runtime.dispatch import optional_kernel, select_kernel
+from jittor._runtime.dispatch import dispatch_context, optional_kernel, select_kernel
 
 from ._amp import bias_for_compute_dtype
 
@@ -139,6 +139,24 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     # so validating inside the reindex branches only would leave CUDA silent.
     _check_conv2d_output_size(x, out_height, out_width, (Kh, Kw), stride,
                               padding, dilation)
+    if (groups == 1 and Kh == 1 and Kw == 1
+            and stride == (1, 1) and padding == (0, 0)
+            and x.shape[0] == 1 and out_height * out_width > 1
+            and jt.flags.no_grad and not jt.flags.amp_reg
+            and dtype_name(x.dtype) == "float32" and dtype_name(weight.dtype) == "float32"
+            and x._storage_is_contiguous() and weight._storage_is_contiguous()
+            and dispatch_context(x, weight).backend == "cuda"):
+        # For N=1 dense FP32 1x1 convolutions, W @ X computes the exact NCHW
+        # output in one cuBLAS SGEMM with zero transpose or workspace overhead,
+        # avoiding slow cuDNN heuristic implicit_convolve_sgemm/FFT selections.
+        y = jt.nn.matmul(
+            weight.reshape((out_channels, in_channels)),
+            x.reshape((in_channels, out_height * out_width)),
+        ).reshape((1, out_channels, out_height, out_width))
+        if bias is not None:
+            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])
+            y = y + b
+        return y
     kernel = select_kernel("conv2d", x, weight, bias, stride, padding, dilation, groups,
                            _depthwise_fast_path=_depthwise_fast_path)
     if kernel is not None:
@@ -312,8 +330,77 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     return y
 
 
+def _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups):
+    """Run large-kernel grouped 1-D convolution via im2col + batched GEMM on CUDA.
+
+    For non-depthwise grouped 1-D convolutions with large kernels and small
+    per-group output tiles (e.g. positional conv embeddings with groups=16,
+    kW=128), cuDNN launches one tiny implicit_convolve_sgemm kernel per group
+    that severely underutilizes SMs. Expressing the convolution as one im2col
+    reindex plus one cuBLAS batched GEMM runs all groups in parallel.
+    """
+    if (groups < 4 or jt.flags.amp_reg
+            or dispatch_context(input, weight).backend != "cuda"):
+        return None
+    dtype = dtype_name(input.dtype)
+    if dtype not in ("float32", "float16", "bfloat16") or dtype_name(weight.dtype) != dtype:
+        return None
+    n, c_in, l_in = (int(v) for v in input.shape)
+    c_out, cpg, kw = (int(v) for v in weight.shape)
+    if kw < 16 or cpg <= 1 or c_out % groups != 0 or c_in != cpg * groups:
+        return None
+    opg = c_out // groups
+    if opg <= 1:
+        return None
+    l_out = (l_in + 2 * padding - dilation * (kw - 1) - 1) // stride + 1
+    if l_out <= 0 or l_out * opg > 8192:
+        return None
+    elem_bytes = 4 if dtype == "float32" else 2
+    if n * groups * cpg * kw * l_out * elem_bytes > (64 << 20):
+        return None
+    # Split the reduction along input channels per group so small group counts
+    # expose enough batched GEMM tiles to saturate the GPU's SMs.
+    base_batches = n * groups
+    target_splits = max(1, (128 + base_batches - 1) // base_batches)
+    splits = 1
+    for cand in range(min(target_splits, cpg), 1, -1):
+        if cpg % cand == 0 and (cpg // cand) * kw >= 256:
+            splits = cand
+            break
+    if base_batches * splits < 64:
+        return None
+    cpg_s = cpg // splits
+    x_g = input.reshape((n, groups, cpg, l_in))
+    col = x_g.reindex(
+        [n, groups, cpg, kw, l_out],
+        ["i0", "i1", "i2", f"i4*{stride}-({padding})+i3*{dilation}"],
+        overflow_value=0.0,
+    ).reshape((n * groups * splits, cpg_s * kw, l_out))
+    if splits > 1:
+        w_g = (weight.reshape((groups, opg, splits, cpg_s * kw))
+               .transpose(0, 2, 1, 3)
+               .contiguous()
+               .reshape((groups * splits, opg, cpg_s * kw)))
+    else:
+        w_g = weight.reshape((groups, opg, cpg * kw))
+    if n > 1:
+        w_g = (w_g.reshape((1, groups * splits, opg, cpg_s * kw))
+               .broadcast((n, groups * splits, opg, cpg_s * kw))
+               .reshape((n * groups * splits, opg, cpg_s * kw)))
+    y = jt.nn.matmul(w_g, col)
+    if splits > 1:
+        y = y.reshape((n, groups, splits, opg, l_out)).sum(2)
+    y = y.reshape((n, c_out, l_out))
+    if bias is not None:
+        y = y + bias_for_compute_dtype(y, bias).reshape((1, c_out, 1))
+    return y
+
+
 @optional_kernel("conv1d_width", "cuda", dtypes={"float32"})
 def _conv1d_width(input, weight, bias, stride, padding, dilation, groups):
+    fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
+    if fast_grouped is not None:
+        return fast_grouped
     # Keep the same cuDNN geometry in eager and captured execution. Matching
     # the width axis used by Torch also avoids changes in accumulation order
     # from selecting a different implicit convolution for the height axis.
@@ -355,6 +442,9 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if isinstance(padding, str):
         input, (padding,) = _resolve_string_padding(
             input, padding, weight.shape[-1:], (stride,), (dilation,))
+    fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
+    if fast_grouped is not None:
+        return fast_grouped
     result = _conv1d_width(input, weight, bias, stride, padding, dilation, groups)
     if result is not None:
         return result

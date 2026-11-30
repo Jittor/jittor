@@ -541,28 +541,37 @@ def _scaled_dot_product_attention(
     # A fused kernel never writes the [..., Lq, Lk] scores to memory; see
     # backends/cuda/kernels/nn/cudnn_attention_cuda.py. It declines what it
     # cannot run, and everything below is the path for that.
+    fused_scale = scale
+    flags = getattr(jt, "flags", None)
+    if use_fused and flags is not None and flags.no_grad and not flags.amp_reg:
+        from ._layout import peel_attention_qkv_views
+        fused_q, fused_k, fused_v, fused_scale = peel_attention_qkv_views(
+            query, key, value, scale
+        )
+    else:
+        fused_q, fused_k, fused_v = query, key, value
     fused_kernel = select_kernel(
         "nn.fused_attention",
-        query,
-        key,
-        value,
+        fused_q,
+        fused_k,
+        fused_v,
         attn_mask=attn_mask,
         dropout_p=probability,
         is_causal=is_causal,
-        scale=scale,
+        scale=fused_scale,
         **precision_options,
     ) if use_fused else None
     fused = (
         None
         if fused_kernel is None
         else fused_kernel(
-            query,
-            key,
-            value,
+            fused_q,
+            fused_k,
+            fused_v,
             attn_mask=attn_mask,
             dropout_p=probability,
             is_causal=is_causal,
-            scale=scale,
+            scale=fused_scale,
             **precision_options,
         )
     )

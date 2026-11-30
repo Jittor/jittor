@@ -9,8 +9,11 @@ from jittor._runtime.dispatch import dispatch_context
 
 
 _PLANNER = ContextVar("jittor_parallel_linear_planner", default=None)
-_MAX_PACK_BYTES = 192 << 20
+_MAX_PACK_BYTES = 512 << 20
 _MAX_PROJECTION_BYTES = 2 << 20
+_MAX_HALF_PROJECTION_BYTES = 12 << 20
+_MAX_GROUP_CALLS = 12
+_MAX_PACKED_WIDTH = 16384
 
 
 @contextmanager
@@ -50,6 +53,14 @@ def observe_gated_projections(gate, value):
         planner.observe_gate(gate, value)
 
 
+def lookup_packed_slice(var):
+    """Return ``(result, start, stop)`` if ``var`` is a pending PackedLinears slice."""
+    planner = _PLANNER.get()
+    if isinstance(planner, PackedLinears):
+        return planner.slices.get(var.id)
+    return None
+
+
 def _version(tensor):
     return tensor.var_ptr, tensor._saved_storage_version()
 
@@ -83,7 +94,9 @@ class LinearDiscovery:
         if cin != shape[-1] or min(cin, cout) < min_width or value.numel() // cin < 32:
             return
         element_bytes = 4 if dtype == "float32" else 2
-        large = value.numel() // cin * cout * element_bytes > _MAX_PROJECTION_BYTES
+        proj_bytes = value.numel() // cin * cout * element_bytes
+        limit = _MAX_HALF_PROJECTION_BYTES if (dtype != "float32" and unpacked is not None) else _MAX_PROJECTION_BYTES
+        large = proj_bytes > limit
         if large and (unpacked is None or dtype == "float32"):
             return
         operands = (weight,) if bias is None else (weight, bias)
@@ -96,7 +109,7 @@ class LinearDiscovery:
         context = dispatch_context(value, *operands)
         if context.backend != "cuda":
             return
-        mark = (int(value.id), shape, dtype, bias is not None, context.device_id)
+        mark = (int(value.id), shape, dtype, context.device_id)
         call = (key, operands, tuple(_version(t) for t in operands))
         if large:
             output = unpacked(value, weight, bias)
@@ -121,10 +134,24 @@ class LinearDiscovery:
         used = set()
         for mark, calls in (*self.gated_pairs.values(), *self.projections.items()):
             keys = {key for key, _, _ in calls}
-            if (2 <= len(calls) <= 4 and not keys & used
+            if (2 <= len(calls) <= _MAX_GROUP_CALLS and not keys & used
                     and all(self.uses[key] == 1 for key in keys)):
-                groups.append((mark, calls))
-                used.update(keys)
+                _, shape, dtype, _ = mark
+                rows = 1
+                for dim in shape[:-1]:
+                    rows *= int(dim)
+                elem_bytes = 4 if dtype == "float32" else 2
+                max_proj = max(rows * int(operands[0].shape[0]) * elem_bytes
+                               for _, operands, _ in calls)
+                # Multi-MB half projections only pay off when 2-way KV or 3-way QKV
+                # can be peeled zero-copy into cuDNN SDPA; wider groups would pay
+                # tens of megabytes of contiguous slice copies.
+                if len(calls) > 3 and max_proj > _MAX_PROJECTION_BYTES:
+                    continue
+                total_cout = sum(int(operands[0].shape[0]) for _, operands, _ in calls)
+                if total_cout <= _MAX_PACKED_WIDTH:
+                    groups.append((mark, calls))
+                    used.update(keys)
         return groups
 
 
@@ -135,17 +162,27 @@ class PackedLinears:
         self.by_parameter = {}
         self.memo = {}
         self.used = {}
+        self.slices = {}
         budget = _MAX_PACK_BYTES if max_retained_bytes is None else min(
             _MAX_PACK_BYTES, max_retained_bytes)
-        for (_, shape, dtype, has_bias, device), calls in groups:
+        for (_, shape, dtype, device), calls in groups:
             live = tuple(t for _, operands, _ in calls for t in operands)
             checks = tuple(v for _, _, versions in calls for v in versions)
+            has_bias = any(len(operands) == 2 for _, operands, _ in calls)
             size = sum(t.numel() for t in live) * (4 if dtype == "float32" else 2)
             if (size > budget or tuple(_version(t) for t in live) != checks
                     or any(not t._step_guarded_storage_version() for t in live)):
                 continue
             weights = jt.concat(tuple(operands[0] for _, operands, _ in calls), 0)
-            bias = jt.concat(tuple(operands[1] for _, operands, _ in calls), 0) if has_bias else None
+            if has_bias:
+                bias_parts = tuple(
+                    operands[1] if len(operands) == 2
+                    else jt.zeros((operands[0].shape[0],), dtype=dtype)
+                    for _, operands, _ in calls
+                )
+                bias = jt.concat(bias_parts, 0)
+            else:
+                bias = None
             tensors = [weights] if bias is None else [weights, bias]
             jt.sync(tensors)
             pack = (weights, bias, shape, dtype, device, live, checks)
@@ -177,7 +214,9 @@ class PackedLinears:
 
             result = self.memo[key] = jt.nn.linear(value, weights, bias)
             self.used[weights.var_ptr] = (live, checks)
-        return result[..., start:stop].contiguous()
+        out = result[..., start:stop].contiguous()
+        self.slices[out.id] = (result, start, stop)
+        return out
 
     def guarded_leaves(self):
         return [(tensor, pointer, version)

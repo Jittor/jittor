@@ -589,6 +589,25 @@ def _install_nn_extras(nn, registry=None):
             _c.transposed = True
             if not hasattr(_c, "output_padding"):
                 _c.output_padding = (0, 0)
+    _ct2d = getattr(nn, "ConvTranspose2d", None)
+    if _ct2d is not None and not getattr(_ct2d, "_torch_nhwc_peel_patched", False):
+        _orig_ct2d_fn = _ct2d.execute
+
+        def _conv_transpose2d_execute(self, x):
+            if (jt.flags.no_grad and not jt.flags.amp_reg
+                    and self.groups == 1 and self.stride == self.kernel_size
+                    and self.padding == (0, 0) and self.output_padding == (0, 0)
+                    and self.dilation == (1, 1)
+                    and isinstance(x, jt.Var) and x._is_pending_contiguous()):
+                return jt.nn.conv_transpose(
+                    x, self.weight, self.bias,
+                    self.stride, self.padding, self.output_padding,
+                    self.groups, self.dilation,
+                )
+            return _orig_ct2d_fn(self, x)
+
+        _ct2d.execute = _conv_transpose2d_execute
+        _ct2d._torch_nhwc_peel_patched = True
 
     # torch's nn.Dropout/Dropout2d/Dropout3d take an `inplace` kwarg that jittor's
     # don't (DETR-family configs pass dropout=dict(..., inplace=...)). Make the
