@@ -275,11 +275,15 @@ def _packed_kv_view(key, value):
     return root.detach().reshape((b, s, 2, h, d))
 
 
-def _physical(t):
+def _physical(t, allow_pending=False):
     """(tensor, seq_major): the [b, s, h, d] source of a [b, h, s, d] transpose
     view, which the kernel reads in place, or `t` itself."""
     if not isinstance(t, jt.Var):
         return t, False
+    if allow_pending:
+        pending = _pending_sequence_input(t)
+        if pending is not None:
+            return pending, True
     if tuple(t._transpose_view_axes()) == (0, 2, 1, 3):
         source = t._transpose_view_source()
         if source is not None:
@@ -703,24 +707,30 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                 out._jt_attention_output_layout = (
                     operands, tuple(map(_version, operands)), _version(out), scale, layout)
                 return out
+    orig_query, orig_key, orig_value = query, key, value
     packed_qkv = (None if training or query_shape != key_shape
                   else _packed_qkv_view(query, key, value))
-    orig_key, orig_value = key, value
+    used_pending = False
     if packed_qkv is not None:
         query = key = value = packed_qkv
         q_seq = k_seq = v_seq = True
         layout = _PACKED_QKV
     else:
-        query, q_seq = _physical(query)
+        query, q_seq = _physical(query, allow_pending=not training)
         packed_kv = None if training else _packed_kv_view(key, value)
         if packed_kv is not None:
             key = value = packed_kv
             k_seq = v_seq = True
             layout = (_Q if q_seq else 0) | _PACKED_KV
+            used_pending = query is not orig_query and orig_query._is_pending_contiguous()
         else:
-            key, k_seq = _physical(key)
-            value, v_seq = _physical(value)
+            key, k_seq = _physical(key, allow_pending=not training)
+            value, v_seq = _physical(value, allow_pending=not training)
             layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+            used_pending = any(
+                cur is not orig and orig._is_pending_contiguous()
+                for cur, orig in ((query, orig_query), (key, orig_key), (value, orig_value))
+            )
 
     def logical(out):
         # The output is laid out as the query is; hand it back as the
@@ -738,7 +748,8 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                 return logical(_forward(query, key, value, scale, bool(is_causal), False,
                                         layout=tuned_layout)[0])
         if not _supported(query, key, scale, is_causal, training, layout=layout):
-            if layout & _PACKED_KV:
+            if layout & _PACKED_KV or used_pending:
+                query, q_seq = _physical(orig_query)
                 key, k_seq = _physical(orig_key)
                 value, v_seq = _physical(orig_value)
                 layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
@@ -756,8 +767,18 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     bias, live = _mask_terms(attn_mask, _logical(query, q_seq), _logical(key, k_seq),
                              query.dtype, bool(is_causal), check_absorbed=training,
                              replace_infinity=not io_bias)
-    if bias is None or not _supported(query, key, scale, is_causal, training, bias, layout):
+    if bias is None:
         return None
+    if not _supported(query, key, scale, is_causal, training, bias, layout):
+        if used_pending:
+            query, q_seq = _physical(orig_query)
+            key, k_seq = _physical(orig_key)
+            value, v_seq = _physical(orig_value)
+            layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+            if not _supported(query, key, scale, is_causal, training, bias, layout):
+                return None
+        else:
+            return None
     if io_bias:
         bias = _cast_io_bias(bias, query.dtype)
     if training:

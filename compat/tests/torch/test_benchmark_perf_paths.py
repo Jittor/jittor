@@ -1659,6 +1659,76 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertLess(float(np.abs(k.grad.float().cpu().numpy() - kf.grad.cpu().numpy()).max()), tol * 4)
                 self.assertLess(float(np.abs(b.grad.float().cpu().numpy() - bf.grad.cpu().numpy()).max()), tol * 4)
 
+    @unittest.skipUnless(jt.has_cuda, "CUDA required")
+    def test_wave39_cublaslt_post_act_sdpa_pending_and_half_scalar_fold(self):
+        rng = np.random.RandomState(39)
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
+            # 1. cuBLASLt fused vs post-act GELU/ReLU tuning (biased and biasless, BF16 & FP16)
+            for dt, tol in ((torch.bfloat16, 3e-2), (torch.float16, 1.5e-2)):
+                x_np = (rng.randn(256, 512) * 0.25).astype(np.float32)
+                w_np = (rng.randn(1024, 512) * 0.1).astype(np.float32)
+                b_np = (rng.randn(1024) * 0.1).astype(np.float32)
+                x = torch.tensor(x_np, device="cuda").to(dt)
+                w = torch.tensor(w_np, device="cuda").to(dt)
+                b = torch.tensor(b_np, device="cuda").to(dt)
+                lin_ref = x.float().cpu().numpy() @ w.float().cpu().numpy().T
+                for bias_t, bias_np in ((b, b.float().cpu().numpy()), (None, 0.0)):
+                    y_gelu = torch.nn.functional.gelu(
+                        torch.nn.functional.linear(x, w, bias_t), approximate="tanh"
+                    )
+                    y_relu = torch.nn.functional.relu(torch.nn.functional.linear(x, w, bias_t))
+                    z = lin_ref + bias_np
+                    c = np.sqrt(2.0 / np.pi) * (z + 0.044715 * z ** 3)
+                    ref_gelu = 0.5 * z * (1.0 + np.tanh(c))
+                    ref_relu = np.maximum(z, 0.0)
+                    self.assertLess(float(np.abs(y_gelu.float().cpu().numpy() - ref_gelu).max()), tol)
+                    self.assertLess(float(np.abs(y_relu.float().cpu().numpy() - ref_relu).max()), tol)
+
+            # 2. FP32 & FP16/BF16 SDPA unwrapping pending contiguous (0, 2, 1, 3) transpose inputs
+            B, S, H, D = 2, 64, 4, 64
+            for dt, tol in ((torch.float32, 1e-4), (torch.float16, 1e-2), (torch.bfloat16, 3e-2)):
+                q_src = torch.tensor((rng.randn(B, S, H, D) * 0.3).astype(np.float32), device="cuda").to(dt)
+                k_src = torch.tensor((rng.randn(B, S, H, D) * 0.3).astype(np.float32), device="cuda").to(dt)
+                v_src = torch.tensor((rng.randn(B, S, H, D) * 0.3).astype(np.float32), device="cuda").to(dt)
+                for is_causal in (False, True):
+                    q = q_src.transpose(1, 2).contiguous()
+                    k = k_src.transpose(1, 2).contiguous()
+                    v = v_src.transpose(1, 2).contiguous()
+                    out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                    # Sequence-major output means out.transpose(1, 2) is already contiguous (zero copy!)
+                    self.assertTrue(out.transpose(1, 2)._storage_is_contiguous())
+                    qf = q_src.transpose(1, 2).float().cpu().numpy()
+                    kf = k_src.transpose(1, 2).float().cpu().numpy()
+                    vf = v_src.transpose(1, 2).float().cpu().numpy()
+                    scores = np.matmul(qf, np.swapaxes(kf, -2, -1)) / np.sqrt(D)
+                    if is_causal:
+                        mask = np.triu(np.ones((S, S), dtype=bool), k=1)
+                        scores = np.where(mask, -1e9, scores)
+                    scores -= scores.max(axis=-1, keepdims=True)
+                    probs = np.exp(scores)
+                    probs /= probs.sum(axis=-1, keepdims=True)
+                    ref = np.matmul(probs, vf)
+                    self.assertLess(float(np.abs(out.float().cpu().numpy() - ref).max()), tol)
+
+            # 3. Host folding of Python float -> float16/bfloat16 scalar cast (zero standalone cast op)
+            for dt_pt, tol in ((torch.float16, 1e-2), (torch.bfloat16, 2e-2)):
+                x_np = (rng.randn(4, 16) * 2.0).astype(np.float32)
+                x = torch.tensor(x_np, device="cuda").to(dt_pt)
+                y = torch.clamp(x, min=-1.25, max=1.25)
+                # Walk inputs: no scalar unary.cast op should remain on the clamp bounds
+                stack = list(y._inputs())
+                seen = set()
+                while stack:
+                    node = stack.pop()
+                    if id(node) in seen or node is x:
+                        continue
+                    seen.add(id(node))
+                    if tuple(node.shape) == ():
+                        self.assertNotEqual(node._producer_op(), "unary.cast")
+                    stack.extend(node._inputs())
+                ref = np.clip(x_np, -1.25, 1.25)
+                self.assertLess(float(np.abs(y.float().cpu().numpy() - ref).max()), tol)
+
 
 if __name__ == "__main__":
     unittest.main()

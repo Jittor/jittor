@@ -1581,6 +1581,13 @@ def _physical(t, preserve_gradient_edge=False):
     view, which the kernels read in place, or `t` itself."""
     if not isinstance(t, jt.Var):
         return t, False
+    if not preserve_gradient_edge and t._is_pending_contiguous():
+        view = t._input(0)
+        while view._producer_name() == "clone":
+            view = view._input(0)
+        source, seq_major = _physical(view, False)
+        if seq_major and source is not None and source._storage_is_contiguous():
+            return source, True
     axes = getattr(t, "_transpose_view_axes", None)
     if axes is None:
         return t, False
@@ -1593,7 +1600,12 @@ def _physical(t, preserve_gradient_edge=False):
         # copying transpose instead stays in its own dense logical layout.
         restored = t._storage_permute((0, 2, 1, 3))
         return (restored, True) if restored._storage_is_contiguous() else (t, False)
-    return (t._transpose_view_source() if is_view else t._input(0)), True
+    if is_view:
+        source = t._transpose_view_source()
+        if source is not None:
+            return source, True
+    inputs = t._inputs()
+    return (inputs[0], True) if inputs else (t, False)
 
 
 def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
