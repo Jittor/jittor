@@ -1770,19 +1770,31 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
 
         # 2. Clamped residual LayerNorm passes host-known bounds via data (4 inputs, not 6)
         with jt.flag_scope(use_cuda=1, auto_graph_replay=0), torch.no_grad():
-            ln = torch.nn.LayerNorm(256).to("cuda", torch.float16).eval()
+            class _ClampedResidualLN(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.ln = torch.nn.LayerNorm(256)
+
+                def forward(self, x, y):
+                    s = torch.clamp(x + y, min=-1.5, max=1.5)
+                    return self.ln(s), s
+
+            block = _ClampedResidualLN().to("cuda", torch.float16).eval()
             a_np = (rng.randn(2, 64, 256) * 2.0).astype(np.float32)
             b_np = (rng.randn(2, 64, 256) * 2.0).astype(np.float32)
             a = torch.tensor(a_np, device="cuda").half()
             b = torch.tensor(b_np, device="cuda").half()
-            s = torch.clamp(a + b, min=-1.5, max=1.5)
-            y = ln(s)
+            # First call publishes the submodule for native dispatch; second hits residual_layer_norm
+            y0, s0 = block(a, b)
+            jt.sync([y0, s0])
+            y, s = block(a, b)
             self.assertEqual(y._producer_name(), "code")
+            self.assertEqual(s._producer_name(), "code")
             self.assertEqual(len(y._inputs()), 4)
             with jt.flag_scope(use_cuda=0):
                 s_ref = torch.clamp(a.float().cpu() + b.float().cpu(), min=-1.5, max=1.5)
                 y_ref = torch.nn.functional.layer_norm(
-                    s_ref, (256,), ln.weight.float().cpu(), ln.bias.float().cpu(), ln.eps
+                    s_ref, (256,), block.ln.weight.float().cpu(), block.ln.bias.float().cpu(), block.ln.eps
                 ).numpy()
             self.assertLess(float(np.abs(y.float().cpu().numpy() - y_ref).max()), 2e-2)
             self.assertLess(float(np.abs(s.float().cpu().numpy() - s_ref.numpy()).max()), 2e-2)
