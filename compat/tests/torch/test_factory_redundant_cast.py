@@ -303,3 +303,14 @@ def test_full_rejects_integral_gradients(runtime, fill, dtype_name):
     dtype = getattr(torch, dtype_name) if dtype_name else None
     with pytest.raises(RuntimeError, match="Only Tensors of floating point and complex dtype"):
         torch.full((2, 3), fill, dtype=dtype, device=device, requires_grad=True)
+
+
+@pytest.mark.parametrize("args,kwargs", [
+    (((2,),), {}),
+    (((2,), 7), {"fill_value": 8}),
+    (((2,), 7), {"unknown_option": 1}),
+])
+def test_full_integral_gradient_keeps_argument_binding_errors(runtime, args, kwargs):
+    _, torch, device = runtime
+    with pytest.raises(TypeError):
+        torch.full(*args, dtype=torch.int64, device=device, requires_grad=True, **kwargs)

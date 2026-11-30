@@ -191,12 +191,15 @@ def full(*args, **kwargs):
         if dtype is not None:
             kwargs = dict(kwargs)
             kwargs["dtype"] = dtype
+    result = _invoke_factory("full", args, kwargs)
+    # Let the constructor reject malformed calls before checking gradient
+    # eligibility, as Torch does. These fresh integral results cannot carry grad.
     if (kwargs.get("requires_grad") and kwargs.get("out") is None
-            and _dtype_to_str(kwargs.get("dtype")) in (
+            and _jittor_dtype_name(result.dtype) in (
                 "bool", "uint8", "uint16", "uint32", "uint64",
                 "int8", "int16", "int32", "int64")):
         raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
-    return _invoke_factory("full", args, kwargs)
+    return result
 
 
 def full_like(*args, **kwargs):
