@@ -33,6 +33,8 @@ import json
 import re
 import shlex
 import threading
+
+from jittor.compat.diagnostics import swallowed
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ...diagnostics import EXPECTED, swallowed
 
@@ -442,8 +444,8 @@ def _atomic_write_json(path, data):
         if os.path.exists(tmp):
             try:
                 os.unlink(tmp)
-            except OSError:
-                pass
+            except OSError as exc:
+                swallowed("shim/cpp_extension/__init__.py _atomic_write_json: os.unlink(tmp)", exc)
 
 
 def _write_stamp(output_path, payload):
@@ -535,8 +537,8 @@ def _compile_jobs(pending_count):
             try:
                 requested = int(str(raw).strip())
                 return max(1, min(pending_count, requested))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                swallowed("shim/cpp_extension/__init__.py _compile_jobs: int(env)", exc)
     cpu = os.cpu_count() or 1
     jobs = min(cpu, 8)
     mem_gib = _available_memory_gib()
@@ -765,8 +767,8 @@ def build(name, sources, build_dir, output_path=None,
             if os.path.exists(tmp_obj):
                 try:
                     os.unlink(tmp_obj)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    swallowed("shim/cpp_extension/__init__.py _compile_one: os.unlink(tmp_obj)", exc)
 
     jobs = _compile_jobs(len(pending))
     if jobs <= 1:
@@ -826,8 +828,8 @@ def build(name, sources, build_dir, output_path=None,
         if os.path.exists(tmp_out):
             try:
                 os.unlink(tmp_out)
-            except OSError:
-                pass
+            except OSError as exc:
+                swallowed("shim/cpp_extension/__init__.py build: os.unlink(tmp_out)", exc)
     if verbose:
         print(f"[cpp_extension.build] OK -> {output_path}")
     _write_stamp(output_path, stamp_payload)

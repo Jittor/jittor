@@ -81,6 +81,7 @@ def _ddp_world_size():
 from . import extra_api as _extra_api
 from .lazy import (
     UninitializedBuffer, UninitializedTensorMixin, is_lazy, make_lazy_linear,
+    make_non_dynamically_quantizable_linear,
     make_uninitialized_parameter,
 )
 from .extra_api import (
@@ -647,10 +648,21 @@ def _install_nn_extras(nn, registry=None):
         linear_cls._torch_dtype_patched = True
     if linear_cls is not None and not hasattr(nn, "LazyLinear"):
         nn.LazyLinear = make_lazy_linear(_torch_target, UninitializedParameter)
-        _mk_nn_submod(_modules, modules_pkg, "linear", Linear=linear_cls, LazyLinear=nn.LazyLinear)
+        non_dyn_linear = make_non_dynamically_quantizable_linear(_torch_target)
+        _mk_nn_submod(
+            _modules, modules_pkg, "linear",
+            Linear=linear_cls,
+            LazyLinear=nn.LazyLinear,
+            NonDynamicallyQuantizableLinear=non_dyn_linear,
+        )
         register_api_bindings(
             nn, "torch.nn", ("LazyLinear",), Fidelity.APPROXIMATE,
             "Lazy affine parameters materialize in place from input or a checkpoint",
+        )
+        register_api_bindings(
+            _modules["torch.nn.modules.linear"], "torch.nn.modules.linear",
+            ("NonDynamicallyQuantizableLinear",), Fidelity.APPROXIMATE,
+            "Linear subclass marker used by quantization passes such as TorchAO",
         )
 
     embedding_cls = getattr(nn, "Embedding", None)

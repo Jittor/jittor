@@ -126,3 +126,15 @@ def make_lazy_linear(torch, uninitialized_parameter):
     LazyLinear.__module__ = "torch.nn.modules.linear"
     LazyLinear.__qualname__ = "LazyLinear"
     return LazyLinear
+
+
+def make_non_dynamically_quantizable_linear(torch):
+    """Build ``torch.nn.modules.linear.NonDynamicallyQuantizableLinear``."""
+    linear = torch.nn.Linear
+
+    class NonDynamicallyQuantizableLinear(linear):
+        pass
+
+    NonDynamicallyQuantizableLinear.__module__ = "torch.nn.modules.linear"
+    NonDynamicallyQuantizableLinear.__qualname__ = "NonDynamicallyQuantizableLinear"
+    return NonDynamicallyQuantizableLinear
