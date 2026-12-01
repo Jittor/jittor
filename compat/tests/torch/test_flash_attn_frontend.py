@@ -103,3 +103,107 @@ def test_opaque_extension_replay_is_refused(monkeypatch, tmp_path):
         assert 'Python extension boundary' in runner.refused
     finally:
         runner.invalidate()
+
+
+def test_official_build_dir_ignores_checkout_move_and_dim_order(monkeypatch, tmp_path):
+    from jittor.compat.shim.backends import flash_attention
+
+    roots = []
+    for name in ("tree_a", "tree_b"):
+        root = tmp_path / name
+        src_dir = root / "csrc" / "flash_attn" / "src"
+        cutlass_dir = root / "csrc" / "cutlass" / "include" / "cutlass"
+        src_dir.mkdir(parents=True)
+        cutlass_dir.mkdir(parents=True)
+        (root / "csrc" / "flash_attn" / "flash_api.cpp").write_text("// api\n")
+        (src_dir / "flash.h").write_text("// header\n")
+        (cutlass_dir / "cutlass.h").write_text("// cutlass\n")
+        for dim in ("64", "128"):
+            (src_dir / f"flash_fwd_hdim{dim}_fp16_sm80.cu").write_text("// cu\n")
+        roots.append(root)
+
+    monkeypatch.setenv("JITTOR_TORCH_EXTENSIONS_DIR", str(tmp_path / "ext"))
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_HEAD_DIMS", "64,128")
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_DTYPES", "bf16,fp16")
+    dir_a = flash_attention._official_build_dir(roots[0])
+    obj_a = flash_attention._official_object_cache_dir(roots[0])
+    packed_a = flash_attention._official_packed_build_dir(roots[0])
+
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_HEAD_DIMS", "128,64")
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_DTYPES", "fp16,bf16")
+    dir_b = flash_attention._official_build_dir(roots[1])
+    obj_b = flash_attention._official_object_cache_dir(roots[1])
+    packed_b = flash_attention._official_packed_build_dir(roots[1])
+
+    assert dir_a == dir_b
+    assert obj_a == obj_b
+    assert packed_a == packed_b
+    assert flash_attention._official_head_dim_bucket(48) == "64"
+    assert flash_attention._official_head_dim_bucket(80) == "96"
+    assert flash_attention._official_head_dim_bucket(128) == "128"
+
+
+def test_direct_flash_attn_call_uses_load_backend_for_capability(monkeypatch):
+    from types import SimpleNamespace
+
+    path = Path(__file__).resolve().parents[2] / "shim/resources/stubs/flash_attn/__init__.py"
+    spec = importlib.util.spec_from_file_location("flash_lazy_capability_contract", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    seen = []
+    backend = SimpleNamespace(
+        flash_attn_func=lambda q, k, v, *args, **kwargs: jt.zeros(q.shape, dtype=q.dtype)
+    )
+    loader = SimpleNamespace(
+        load_backend_for=lambda head_dim, dtype: (seen.append((head_dim, dtype)) or (backend, None)),
+        load_backend=lambda: (_ for _ in ()).throw(AssertionError("should use load_backend_for")),
+        backend_name=lambda: "official",
+        required=lambda: False,
+        last_error=lambda: None,
+        _float32_cast_target=lambda: None,
+    )
+    monkeypatch.setattr(module, "_flashattn_jittor", loader)
+
+    q = torch.ones((1, 4, 2, 64), dtype=torch.bfloat16, device="cpu")
+    out = module.flash_attn_func(q, q, q)
+    assert tuple(out.shape) == (1, 4, 2, 64)
+    assert seen == [(64, "bfloat16")]
+
+
+def test_short_env_aliases_for_flash_attention(monkeypatch, tmp_path):
+    from jittor.compat.shim.backends import flash_attention
+
+    src_dir = tmp_path / "csrc" / "flash_attn" / "src"
+    src_dir.mkdir(parents=True)
+    (tmp_path / "csrc" / "flash_attn" / "flash_api.cpp").write_text("// api\n")
+    (src_dir / "flash.h").write_text("// header\n")
+
+    monkeypatch.delenv("JITTOR_FLASH_ATTN_JITTOR_REQUIRED", raising=False)
+    monkeypatch.delenv("JITTOR_FLASHATTN_JITTOR_REQUIRED", raising=False)
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_REQUIRED", "1")
+    assert flash_attention.required() is True
+
+    monkeypatch.delenv("JITTOR_FLASH_ATTN_JITTOR_SRC", raising=False)
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_SRC", str(tmp_path))
+    assert str(tmp_path) in flash_attention.explicit_source_roots()
+
+
+def test_official_backend_accepts_native_jittor_vars(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from jittor.compat.shim.backends import flash_attention
+
+    def forward(q, k, v, *args):
+        return (q + k + v).detach(), None, None, None
+
+    low = SimpleNamespace(
+        fwd=forward,
+        varlen_fwd=forward,
+        bwd=lambda g, *args: (g, g, g),
+        varlen_bwd=lambda g, *args: (g, g, g),
+    )
+    monkeypatch.setattr(flash_attention, "_native_supported_dtype", lambda value: True)
+    backend = flash_attention._make_official_backend(low, tmp_path)
+    q = jt.ones((1, 2, 1, 4))
+    out = backend.flash_attn_func(q, q, q)
+    assert tuple(out.shape) == (1, 2, 1, 4)
