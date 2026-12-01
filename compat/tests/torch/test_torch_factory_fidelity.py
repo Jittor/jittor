@@ -141,6 +141,29 @@ class TestTorchFactoryFidelity(unittest.TestCase):
                 self.assertEqual(value.device.type, "cuda")
                 value.sync()
 
+    def test_randint_accepts_tensor_shape_nanovector_on_cpu_and_cuda(self):
+        devices = [("cpu", 0)]
+        if jt.has_cuda:
+            devices.append(("cuda", 1))
+        for dev, use_cuda in devices:
+            with jt.flag_scope(use_cuda=use_cuda):
+                ref = torch.zeros((2, 4), dtype=torch.int64, device=dev)
+                self.assertIsInstance(ref.shape, jt.NanoVector)
+                gen = torch.Generator(device=dev).manual_seed(17)
+                draws = (
+                    torch.randint(32, ref.shape, device=dev),
+                    torch.randint(3, 32, ref.shape, device=dev),
+                    torch.randint(high=32, size=ref.shape, device=dev),
+                    torch.randint(32, ref.shape, device=dev, generator=gen),
+                    torch.randint(32, (torch.tensor(2, device=dev), 4), device=dev),
+                )
+                for value in draws:
+                    self.assertEqual(tuple(value.shape), (2, 4))
+                    self.assertEqual(value.dtype, torch.int64)
+                    self.assertEqual(value.device.type, dev)
+                    arr = value.numpy()
+                    self.assertTrue(np.all((arr >= 0) & (arr < 32)))
+
     def test_empty_like_implementation_is_family_owned_and_runs_on_cpu(self):
         factories = importlib.import_module(
             "jittor.compat.torch.installers.factories")

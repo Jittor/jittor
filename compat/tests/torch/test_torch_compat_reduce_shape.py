@@ -553,10 +553,13 @@ class TestReshapeKeywordShape(Base):
     def test_reshape_shape_keyword(self):
         x = self.x
         def body(dev):
+            target = t(np.zeros((6, 4), dtype="float32"))
             self.ac(t(x).reshape(shape=(6, 4)).numpy(), x.reshape(6, 4),
                     msg=f"reshape(shape=tuple) {dev}")
             self.ac(t(x).reshape(shape=[4, 6]).numpy(), x.reshape(4, 6),
                     msg=f"reshape(shape=list) {dev}")
+            self.ac(t(x).reshape(shape=target.shape).numpy(), x.reshape(6, 4),
+                    msg=f"reshape(shape=NanoVector) {dev}")
             self.ac(t(x).reshape(shape=(-1, 4, 3, 2)).numpy(), x.reshape(-1, 4, 3, 2),
                     msg=f"reshape(shape=with -1) {dev}")
         both_devices(body)
@@ -564,8 +567,11 @@ class TestReshapeKeywordShape(Base):
     def test_view_size_keyword(self):
         x = self.x
         def body(dev):
+            target = t(np.zeros((6, 4), dtype="float32"))
             self.ac(t(x).view(size=(6, 4)).numpy(), x.reshape(6, 4),
                     msg=f"view(size=tuple) {dev}")
+            self.ac(t(x).view(size=target.shape).numpy(), x.reshape(6, 4),
+                    msg=f"view(size=NanoVector) {dev}")
         both_devices(body)
 
     def test_positional_forms_still_work(self):

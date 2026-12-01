@@ -183,8 +183,9 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
         # an empty positional tuple and a "shape can't be empty" core error.
         _named = _kw.get("shape", _kw.get("size", None))
         if _named is not None:
-            shape = _named if isinstance(_named, (tuple, list)) else (_named,)
-            shape = (tuple(int(s) for s in shape),)
+            shape = (_named if isinstance(_named, (jt.NanoVector, tuple, list))
+                     else (_named,))
+            shape = (tuple(int(s.item()) if isinstance(s, jt.Var) else int(s) for s in shape),)
     if len(shape) == 1 and isinstance(shape[0], dtype):
         return _bitcast(self, shape[0])
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
