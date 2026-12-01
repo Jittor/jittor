@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: torchcodec
+Version: 0.10.0
+Summary: Jittor torch-shim audio codec compatibility layer
