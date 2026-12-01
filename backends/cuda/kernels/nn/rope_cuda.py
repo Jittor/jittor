@@ -625,6 +625,15 @@ def _interleaved_rope_source(shape, x_strides, x_offset, freq_strides, pair_coef
                 out0_type(__fsub_rn(ac, bs)), out0_type(__fadd_rn(as, bc)),
             };
         """
+        vec8_op = r"""
+                float c0 = static_cast<float>(cp.v[2 * k]), s1 = static_cast<float>(sp.v[2 * k + 1]);
+                float ac = static_cast<float>(in1_type(__fmul_rn(real, c0)));
+                float bs = static_cast<float>(in1_type(__fmul_rn(imag, s1)));
+                float as = static_cast<float>(in1_type(__fmul_rn(real, s1)));
+                float bc = static_cast<float>(in1_type(__fmul_rn(imag, c0)));
+                outp.v[2 * k] = out0_type(__fsub_rn(ac, bs));
+                outp.v[2 * k + 1] = out0_type(__fadd_rn(as, bc));
+        """
     else:
         operation = r"""
             RopePair<out0_type> out{
@@ -632,9 +641,16 @@ def _interleaved_rope_source(shape, x_strides, x_offset, freq_strides, pair_coef
                 out0_type(__fadd_rn(__fmul_rn(imag, c.second), __fmul_rn(real, s.second))),
             };
         """
+        vec8_op = r"""
+                outp.v[2 * k] = out0_type(__fadd_rn(__fmul_rn(real, cp.v[2 * k]), __fmul_rn(-imag, sp.v[2 * k])));
+                outp.v[2 * k + 1] = out0_type(__fadd_rn(__fmul_rn(imag, cp.v[2 * k + 1]), __fmul_rn(real, sp.v[2 * k + 1])));
+        """
     x_index = _interleaved_offset(shape, x_strides, x_offset) if x_strides else "i"
     cos_index, sin_index = (_interleaved_offset(shape, strides) for strides in freq_strides)
     paired = x_offset % 2 == 0 and all(stride % 2 == 0 for stride in x_strides[:-1])
+    vec8 = (shape[-1] % 8 == 0 and x_offset % 8 == 0
+            and all(stride % 8 == 0 for stride in x_strides[:-1]))
+    vec8_dim = max(1, shape[-1] // 8)
     header = r"""
     namespace jittor {
     template <typename T>
@@ -642,11 +658,49 @@ def _interleaved_rope_source(shape, x_strides, x_offset, freq_strides, pair_coef
         T first, second;
     };
 
+    template <typename T>
+    struct alignas(16) RopePack8 {
+        T v[8];
+    };
+
     template <bool aligned, typename T>
     __device__ __forceinline__ RopePair<T> rope_load(const T* ptr, index_t i) {
         if (aligned)
             return reinterpret_cast<const RopePair<T>*>(ptr)[i / 2];
         return {ptr[i], ptr[i + 1]};
+    }
+
+    __global__ static void interleaved_rope_vec8(
+            const in0_type* __restrict__ x, const in1_type* __restrict__ cos,
+            const in2_type* __restrict__ sin, out0_type* __restrict__ y, index_t total_vec) {
+        if (%(vec8)d) {
+            constexpr int kVecDim = %(vec8_dim)d;
+            index_t stride = (index_t)gridDim.x * blockDim.x;
+            const auto* x8 = reinterpret_cast<const RopePack8<in0_type>*>(x);
+            const auto* c8 = reinterpret_cast<const RopePack8<in1_type>*>(cos);
+            const auto* s8 = reinterpret_cast<const RopePack8<in2_type>*>(sin);
+            auto* y8 = reinterpret_cast<RopePack8<out0_type>*>(y);
+            for (index_t vec = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
+                 vec < total_vec; vec += stride) {
+                index_t row = vec / kVecDim;
+                index_t col = (vec %% kVecDim) * 8;
+                index_t i = vec * 8;
+                index_t xi = %(x_index)s;
+                index_t ci = %(cos_index)s;
+                index_t si = %(sin_index)s;
+                auto xp = x8[xi >> 3];
+                auto cp = c8[ci >> 3];
+                auto sp = s8[si >> 3];
+                RopePack8<out0_type> outp;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float real = static_cast<float>(xp.v[2 * k]);
+                    float imag = static_cast<float>(xp.v[2 * k + 1]);
+                    %(vec8_op)s
+                }
+                y8[vec] = outp;
+            }
+        }
     }
 
     template <bool aligned>
@@ -678,17 +732,24 @@ def _interleaved_rope_source(shape, x_strides, x_offset, freq_strides, pair_coef
     }
     }
     """ % {"dim": shape[-1], "x_index": x_index, "cos_index": cos_index, "sin_index": sin_index,
-           "operation": operation}
+           "operation": operation, "vec8": int(vec8), "vec8_dim": vec8_dim, "vec8_op": vec8_op}
     launch = r"""
-    index_t total = out0->num / 2;
-    int blocks = std::min((index_t)65535, (total + 255) / 256);
-    if (%(paired)d && ((((size_t)in0_p | (size_t)in1_p | (size_t)in2_p | (size_t)out0_p) & 7u) == 0)) {
-        interleaved_rope<true><<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total);
+    if (%(vec8)d && ((((size_t)in0_p | (size_t)in1_p | (size_t)in2_p | (size_t)out0_p) & 15u) == 0)) {
+        index_t total_vec = out0->num / 8;
+        int blocks = std::min((index_t)65535, (total_vec + 255) / 256);
+        if (total_vec > 0)
+            interleaved_rope_vec8<<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total_vec);
     } else {
-        interleaved_rope<false><<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total);
+        index_t total = out0->num / 2;
+        int blocks = std::min((index_t)65535, (total + 255) / 256);
+        if (%(paired)d && ((((size_t)in0_p | (size_t)in1_p | (size_t)in2_p | (size_t)out0_p) & 7u) == 0)) {
+            interleaved_rope<true><<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total);
+        } else {
+            interleaved_rope<false><<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total);
+        }
     }
     CHECK(0 == cudaGetLastError());
-    """ % {"paired": paired}
+    """ % {"paired": int(paired), "vec8": int(vec8)}
     return header, launch
 
 

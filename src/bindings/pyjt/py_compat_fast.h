@@ -352,6 +352,15 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
 // @pyjt(_cuda_eager_arange_i64)
 PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
     PyObject* tensor_type, int dev_id);
+// @pyjt(_cuda_fast_empty)
+PyObject* cuda_fast_empty(PyObject* shape_obj, const char* dtype_name,
+    PyObject* tensor_type, int dev_id);
+// @pyjt(_make_fast_empty)
+PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
+    PyObject* factories_dict, PyObject* orig_fresh_empty,
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state);
+// @pyjt(_cuda_fast_copy)
+bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj);
 // @pyjt(_fast_sdpa_decode)
 PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn_mask,
     double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,

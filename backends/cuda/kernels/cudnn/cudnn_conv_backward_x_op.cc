@@ -122,6 +122,9 @@ VarPtr CudnnConvBackwardXOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
+DECLARE_FLAG(int, keep_graph);
+EXTERN_LIB int cudnn_benchmark;
+
 
 void CudnnConvBackwardXOp::jit_run() {
     auto x = dx;
@@ -203,13 +206,21 @@ void CudnnConvBackwardXOp::jit_run() {
 #ifndef IS_ROCM
     {
         // Backend-API plan cache; falls through to the legacy path below when
-        // no plan can be built for this configuration.
-        ConvPlanRequest req = conv_plan_request(
-            CONV_PLAN_BWD_DATA,
-            getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
-            dimX, strideX, dimW,
-            filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
-            dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+        // no plan can be built for this configuration. During static-graph
+        // capture (keep_graph == 2), time candidate plans once per unique shape
+        // before CUDA-graph replay.
+        const ConvPlanRequest req = [&]() {
+            const int saved_benchmark = cudnn_benchmark;
+            if (keep_graph == 2 && cudnn_benchmark == 0) cudnn_benchmark = 1;
+            ConvPlanRequest built = conv_plan_request(
+                CONV_PLAN_BWD_DATA,
+                getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
+                dimX, strideX, dimW,
+                filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
+                dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+            cudnn_benchmark = saved_benchmark;
+            return built;
+        }();
         if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) {
             return;
         }

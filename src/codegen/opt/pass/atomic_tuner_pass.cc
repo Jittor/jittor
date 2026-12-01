@@ -7,6 +7,8 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <unordered_set>
 #include <omp.h>
@@ -16,6 +18,7 @@
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/atomic_tuner_pass.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 
@@ -89,6 +92,7 @@ struct DirectReduceFlush {
     string dst;
     string store_val;
     bool is_add;
+    bool warp_shuffleable;
 };
 
 struct DirectReduceInfo {
@@ -96,6 +100,277 @@ struct DirectReduceInfo {
     vector<DirectReduceFlush> flushes;
     std::unordered_set<string> output_ptrs;
 };
+
+static bool reduce_ident_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+static bool is_plain_ident(const string& s) {
+    if (s.empty() || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+    for (char c : s)
+        if (!reduce_ident_char(c)) return false;
+    return true;
+}
+
+static bool is_warp_shuffleable_dtype(NanoString dtype) {
+    return dtype == ns_float32 || dtype == ns_float64
+        || dtype == ns_float16 || dtype == ns_bfloat16
+        || dtype == ns_int32 || dtype == ns_int64
+        || dtype == ns_uint32 || dtype == ns_uint64
+        || dtype == ns_complex64 || dtype == ns_complex128;
+}
+
+static string reduce_substitute(const string& s, const unordered_map<string, string>& defs, int depth = 0) {
+    if (depth > 16) return s;
+    string out;
+    for (size_t i = 0; i < s.size();) {
+        if (reduce_ident_char(s[i]) && !isdigit((unsigned char)s[i])) {
+            size_t j = i;
+            while (j < s.size() && reduce_ident_char(s[j])) j++;
+            string id = s.substr(i, j - i);
+            auto it = defs.find(id);
+            if (it == defs.end()) {
+                out += id;
+            } else {
+                string sub = strip(reduce_substitute(it->second, defs, depth + 1));
+                if (!sub.empty() && sub[0] == '+') sub = "0 " + sub;
+                out += "(" + sub + ")";
+            }
+            i = j;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+static string replace_ident_exact(const string& s, const string& from, const string& to) {
+    string out;
+    for (size_t i = 0; i < s.size();) {
+        if (reduce_ident_char(s[i]) && !isdigit((unsigned char)s[i])) {
+            size_t j = i;
+            while (j < s.size() && reduce_ident_char(s[j])) j++;
+            string id = s.substr(i, j - i);
+            out += (id == from) ? to : id;
+            i = j;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+struct ReduceVecAccess { size_t begin, close; string name; };
+static vector<ReduceVecAccess> reduce_vec_accesses(const string& code,
+                                                   const unordered_map<string, string>& pointers) {
+    vector<ReduceVecAccess> found;
+    for (size_t i = 0; i < code.size(); i++) {
+        if (!reduce_ident_char(code[i]) || (i && reduce_ident_char(code[i - 1]))) continue;
+        size_t j = i;
+        while (j < code.size() && reduce_ident_char(code[j])) j++;
+        if (j < code.size() && code[j] == '[' && pointers.count(code.substr(i, j - i))) {
+            int depth = 0;
+            size_t k = j;
+            for (; k < code.size(); k++) {
+                if (code[k] == '[') depth++;
+                if (code[k] == ']' && --depth == 0) break;
+            }
+            if (k >= code.size()) return {};
+            found.push_back({i, k, code.substr(i, j - i)});
+        }
+        i = j - 1;
+    }
+    return found;
+}
+
+// Vectorize unit-stride contiguous input loads inside the hoisted inner
+// reduction loop of a CUDA kernel (e.g. 128-bit uint4 for 8x bf16/fp16 or
+// 4x fp32). Inserts a vectorized main loop right before the inner loop and
+// adjusts the original inner loop to handle only the tail (or the full range
+// when a row start is not aligned).
+static void vectorize_reduce_loop(Pass* pass, KernelIR* func, const vector<KernelIR*>& loops,
+                                  const DirectReduceInfo& dinfo) {
+    if (pass->op->execution_backend() != BackendId::Cuda) return;
+    if (loops.size() < 2) return;
+    KernelIR* inner_loop = loops.back();
+    if (inner_loop->type != KernelIRType::loop || !inner_loop->has_attr(kir::lvalue)
+            || !inner_loop->has_attr(kir::rvalue) || inner_loop->inner.size() != 3)
+        return;
+    const string lv = inner_loop->attrs[kir::lvalue];
+    const string range_expr = inner_loop->attrs[kir::rvalue];
+    if (inner_loop->inner[0]->type != KernelIRType::define
+            || !inner_loop->inner[0]->has_attr(kir::rvalue)
+            || !inner_loop->inner[0]->has_attr(kir::dtype))
+        return;
+    const string tid_var = strip(inner_loop->inner[0]->attrs[kir::rvalue]);
+    const string index_t = strip(inner_loop->inner[0]->attrs[kir::dtype]);
+    if (!is_plain_ident(tid_var)) return;
+    const string step_code = strip(inner_loop->inner[2]->attrs[kir::code]);
+    const string step_prefix = lv + "+=";
+    if (!startswith(step_code, step_prefix) || !endswith(step_code, ";")) return;
+    const string tnum_var = strip(step_code.substr(step_prefix.size(),
+                                                   step_code.size() - step_prefix.size() - 1));
+    if (!is_plain_ident(tnum_var)) return;
+
+    // Require straight-line inner loop body without nested control flow or atomics.
+    for (auto& c : inner_loop->children) {
+        if (c->type == KernelIRType::loop || c->type == KernelIRType::branch
+                || c->type == KernelIRType::func || c->has_attr(kir::has_bc))
+            return;
+        if (c->has_attr(kir::code) && c->attrs[kir::code].find("atomic") != string::npos)
+            return;
+    }
+
+    unordered_map<string, string> pointers;
+    for (auto& a : func->inner) {
+        if (a->type != KernelIRType::define) continue;
+        string dtype = a->get_attr(kir::dtype), name = a->get_attr(kir::lvalue);
+        if (name.size() < 2 || name.back() != 'p' || dtype.find('*') == string::npos) continue;
+        dtype = strip(dtype.substr(0, dtype.find('*')));
+        pointers[name] = dtype;
+    }
+    if (pointers.empty()) return;
+
+    unordered_map<string, string> defs;
+    std::unordered_set<string> inner_defs;
+    for (auto& c : func->children) {
+        if (c.get() == loops[0]) break;
+        if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+            defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+    }
+    for (size_t li = 0; li + 1 < loops.size(); li++) {
+        for (auto& c : loops[li]->before)
+            if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+                defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+        for (auto& c : loops[li]->children) {
+            if (c.get() == loops[li + 1]) break;
+            if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+                defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+        }
+    }
+    for (auto& c : inner_loop->children) {
+        if (c->type == KernelIRType::define && c->has_attr(kir::rvalue)) {
+            defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+            inner_defs.insert(c->attrs[kir::lvalue]);
+        }
+    }
+    for (auto& c : inner_loop->children) {
+        if (c->type != KernelIRType::none || !c->has_attr(kir::code)) continue;
+        auto& code = c->attrs[kir::code];
+        size_t j = 0;
+        while (j < code.size() && reduce_ident_char(code[j])) j++;
+        size_t k = j;
+        while (k < code.size() && code[k] == ' ') k++;
+        if (j && k < code.size() && (code[k] == '=' || (k + 1 < code.size() && code[k + 1] == '=' && strchr("+-*/%&|^", code[k]))))
+            defs.erase(code.substr(0, j));
+    }
+
+    unordered_map<string, string> ptr_base0;
+    std::unordered_set<string> rejected;
+    for (auto& c : inner_loop->children) {
+        for (const char* attr : {kir::code, kir::rvalue}) {
+            if (!c->has_attr(attr)) continue;
+            auto& code = c->attrs[attr];
+            for (auto& a : reduce_vec_accesses(code, pointers)) {
+                if (dinfo.output_ptrs.count(a.name)) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                if (attr == kir::code && a.begin == 0) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                size_t before = a.begin;
+                while (before && (code[before - 1] == ' ' || code[before - 1] == '(')) before--;
+                if (before && code[before - 1] == '&') {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                string index = code.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1);
+                string resolved = strip(reduce_substitute(index, defs));
+                if (!resolved.empty() && resolved[0] == '+') resolved = "0 " + resolved;
+                if (resolved.find_first_not_of(" +-*()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != string::npos) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                string base0_raw = replace_ident_exact(resolved, lv, "0");
+                auto base0_e = expr::make(base0_raw)->expand()->simplify();
+                string base0 = base0_e->to_string();
+                if (!expr::match(expr::make(resolved).get(),
+                                 expr::make("(" + base0 + ")+(" + lv + ")").get())) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                bool base_ok = true;
+                base0_e->dfs([&](expr::Expr* sym) {
+                    if (sym->is_sym() && (sym->str == lv || inner_defs.count(sym->str)))
+                        base_ok = false;
+                });
+                if (!base_ok) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                auto it = ptr_base0.find(a.name);
+                if (it == ptr_base0.end()) {
+                    ptr_base0[a.name] = base0;
+                } else if (it->second != base0) {
+                    rejected.insert(a.name);
+                }
+            }
+        }
+    }
+
+    int widest = 0;
+    vector<string> vec_ptrs;
+    unordered_map<string, int> ptr_dsize;
+    for (auto& kv : ptr_base0) {
+        if (rejected.count(kv.first)) continue;
+        uint op_id, opvar_id; Op* vop; Var* var;
+        string name = kv.first.substr(0, kv.first.size() - 1);
+        if (!pass->pm->oc->try_get_op_var_by_name(name, op_id, opvar_id, vop, var)) continue;
+        int ds = (int)var->dsize();
+        if (ds != 1 && ds != 2 && ds != 4) continue;
+        ptr_dsize[kv.first] = ds;
+        widest = std::max(widest, ds);
+        vec_ptrs.push_back(kv.first);
+    }
+    if (vec_ptrs.empty() || widest == 0 || widest > 4) return;
+    int lanes = 16 / widest;
+    if (lanes < 2) return;
+    std::sort(vec_ptrs.begin(), vec_ptrs.end());
+    const string V = S(lanes);
+
+    string body;
+    for (auto& c : inner_loop->children) {
+        string text = c->to_string();
+        auto acc = reduce_vec_accesses(text, pointers);
+        for (int i = (int)acc.size() - 1; i >= 0; i--) {
+            auto& a = acc[i];
+            if (std::find(vec_ptrs.begin(), vec_ptrs.end(), a.name) == vec_ptrs.end()) continue;
+            text = text.substr(0, a.begin) + "reinterpret_cast<const " + pointers[a.name]
+                + "*>(&_vr_raw_" + a.name + ")[_vr_k]" + text.substr(a.close + 1);
+        }
+        body += text + "\n";
+    }
+
+    string base_defs, aligned = "true", loads;
+    for (auto& p : vec_ptrs) {
+        int bytes = lanes * ptr_dsize[p];
+        if (bytes != 16 && bytes != 8 && bytes != 4 && bytes != 2) return;
+        string vtype = bytes == 16 ? "uint4" : bytes == 8 ? "uint2" : bytes == 4 ? "unsigned int" : "unsigned short";
+        base_defs += index_t + " _vr_base_" + p + " = " + ptr_base0[p] + ";\n";
+        aligned += " && ((size_t)(" + p + " + _vr_base_" + p + ") & " + S(bytes - 1) + "u) == 0";
+        loads += vtype + " _vr_raw_" + p + " = *reinterpret_cast<const " + vtype + "*>("
+            + p + " + (_vr_base_" + p + " + _vr_iv * " + V + "));\n";
+    }
+    string vec_code = base_defs
+        + index_t + " _vr_vecs = (" + aligned + ") ? (" + range_expr + ") / " + V + " : 0;\n"
+        + "for (" + index_t + " _vr_iv = " + tid_var + "; _vr_iv < _vr_vecs; _vr_iv += " + tnum_var + ") {\n"
+        + loads
+        + "#pragma unroll\nfor (int _vr_k = 0; _vr_k < " + V + "; _vr_k++) {\n"
+        + index_t + " " + lv + " = _vr_iv * " + V + " + _vr_k;\n"
+        + body + "}\n}\n";
+    inner_loop->push_back(vec_code, &inner_loop->before, true);
+    inner_loop->inner[0]->attrs[kir::rvalue] = "_vr_vecs * " + V + " + " + tid_var;
+}
 
 static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                         vector<vector<int>>& loop_orders, vector<string>& loop_func_names,
@@ -276,6 +551,7 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                         dst,
                         OpCompiler::precompile(smap, direct_val_tmpl),
                         is_add_op,
+                        is_warp_shuffleable_dtype(var->dtype()),
                     });
                 }
                 auto init_code = get_reduce_init_code(op, var, is_cuda);
@@ -343,6 +619,9 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))"))
                 continue;
             LOGf << "Atomic not match" << e;
+        }
+        if (is_cuda && dinfo.eligible) {
+            vectorize_reduce_loop(pass, func, loops, dinfo);
         }
     }
 }
@@ -481,7 +760,24 @@ void AtomicTunerPass::run() {
                                 && !range_product.empty()
                                 && op->get_loop_option("use_shared_reduce", 1) != 2
                                 && target_func && target_func->find_define(tnum_inner) != nullptr;
+                            const auto& policy = backend_ops(op->execution_backend()).execution;
+                            bool all_warp_shuffle_add = !dinfo.flushes.empty();
+                            for (const auto& fl : dinfo.flushes) {
+                                if (!fl.is_add || !fl.warp_shuffleable) {
+                                    all_warp_shuffle_add = false;
+                                    break;
+                                }
+                            }
+                            bool can_warp_direct = can_direct
+                                && all_warp_shuffle_add
+                                && target_tn == (int)loop_orders[fi].size() - 1
+                                && para_opt_level >= 2
+                                && !op->get_loop_option("no_warp_reduce")
+                                && !op->get_loop_option("fix_thread_num", 0)
+                                && policy.supports_generated_device_kernels
+                                && policy.warp_shuffle_width == 32;
                             string small_cond;
+                            string warp_direct_cond;
                             if (can_direct) {
                                 // For small/medium reductions with ample outer
                                 // parallelism, keep 1 thread per output
@@ -489,11 +785,27 @@ void AtomicTunerPass::run() {
                                 // directly without atomics and skip the zero-init kernel.
                                 small_cond = "(((" + range + ")<32 && (" + range_product + ")>=256)"
                                     " || ((" + range + ")<=128 && (" + range_product + ")>=65536))";
-                                rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
-                                         ", std::max<int64>(" + range + "/4,32)))";
+                                if (can_warp_direct) {
+                                    // For medium last-axis additive reductions with ample
+                                    // outer parallelism, pin tnum_inner = 32 (1 warp per
+                                    // output row): reduce via 5 warp shuffles and write
+                                    // directly from lane 0, skipping both atomics and the
+                                    // separate zero-init kernel.
+                                    warp_direct_cond = "((" + range + ")>=32 && (" + range + ")<=4096 && (" + range_product + ")>=256)";
+                                    rvalue = small_cond + " ? 0 : (" + warp_direct_cond
+                                        + " ? get_thread_range_log(thread_num_left, 32)"
+                                        + " : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                        ", std::max<int64>(" + range + "/4,32))))";
+                                } else {
+                                    rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                             ", std::max<int64>(" + range + "/4,32)))";
+                                }
                                 for (const auto& fl : dinfo.flushes) {
                                     if (fl.is_add) {
                                         fl.ir->attrs[kir::direct_store_tnum] = tnum_inner;
+                                        if (can_warp_direct) {
+                                            fl.ir->attrs[kir::warp_direct_tnum] = tnum_inner;
+                                        }
                                     } else {
                                         fl.ir->attrs[kir::code] = "if (" + tnum_inner + "==1) { "
                                             + fl.dst + "=" + fl.store_val + "; } else { "
@@ -519,7 +831,10 @@ void AtomicTunerPass::run() {
                                         }
                                     }
                                     if (init_call && init_func && is_pure_reduce_init_kernel(init_func, dinfo.output_ptrs)) {
-                                        auto cond_expr = expr::make(small_cond);
+                                        string skip_init_cond = can_warp_direct
+                                            ? ("(" + small_cond + " || " + warp_direct_cond + ")")
+                                            : small_cond;
+                                        auto cond_expr = expr::make(skip_init_cond);
                                         bool syms_ok = true;
                                         cond_expr->dfs([&](expr::Expr* sym) {
                                             if (!sym->is_sym()) return;
@@ -534,7 +849,7 @@ void AtomicTunerPass::run() {
                                             if (!found_def) syms_ok = false;
                                         });
                                         if (syms_ok) {
-                                            init_call->attrs[kir::code] = "if (!" + small_cond + ") " + init_call->attrs[kir::code];
+                                            init_call->attrs[kir::code] = "if (!" + skip_init_cond + ") " + init_call->attrs[kir::code];
                                         }
                                     }
                                 }

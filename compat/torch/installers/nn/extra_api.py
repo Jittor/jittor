@@ -630,22 +630,31 @@ class LocalResponseNorm(nn.Module):
 
 
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
-    """Fuse CUDA inference normalization over a half-precision row."""
+    """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
-    if not (
-        jt.flags.no_grad
-        and name in ("float16", "bfloat16")
-        and weight is not None
-        and _dtype_to_str(weight.dtype) == name
-        and len(normalized_shape) == 1
-        and tuple(x.shape[-1:]) == normalized_shape
-        and tuple(weight.shape) == normalized_shape
-        and weight._storage_is_contiguous()
+    if (
+        weight is None
+        or _dtype_to_str(weight.dtype) != name
+        or len(normalized_shape) != 1
+        or tuple(x.shape[-1:]) != normalized_shape
+        or tuple(weight.shape) != normalized_shape
+        or not weight._storage_is_contiguous()
     ):
         return None
-    if not x._storage_is_contiguous():
-        return _try_dispatch("nn.rms_norm.view.inference", x, weight, eps)
-    return _try_dispatch("nn.rms_norm.single_round.inference", x, weight, eps)
+    if jt.flags.no_grad or (x.is_stop_grad() and weight.is_stop_grad()):
+        if name not in ("float16", "bfloat16"):
+            return None
+        if not x._storage_is_contiguous():
+            return _try_dispatch("nn.rms_norm.view.inference", x, weight, eps)
+        return _try_dispatch("nn.rms_norm.single_round.inference", x, weight, eps)
+    if (
+        name in ("float32", "float16", "bfloat16")
+        and isinstance(eps, _Real)
+        and _math.isfinite(float(eps))
+        and eps > 0
+    ):
+        return _try_dispatch("nn.rms_norm.single_round.training", x, weight, float(eps))
+    return None
 
 
 class RMSNorm(nn.Module):

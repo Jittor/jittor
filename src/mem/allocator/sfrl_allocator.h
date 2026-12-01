@@ -33,6 +33,13 @@ struct CachingBlock {
     CachingBlockPool* blocks;
     CachingBlock* prev;
     CachingBlock* next;
+    // Intrusive red-black tree links for CachingBlockPool (zero heap alloc/free
+    // on insert/erase/pop_block and O(1) lookup on neighbor coalescing).
+    CachingBlock* rb_left = nullptr;
+    CachingBlock* rb_right = nullptr;
+    CachingBlock* rb_parent = nullptr;
+    bool rb_red = false;
+    bool in_pool = false;
     bool occupied;
     // The owning allocator's allocation count when this block last became
     // free: how long a free segment has sat unused (see trim_before_growing).
@@ -90,34 +97,145 @@ struct BlockIdSpace {
     void set_occupied(size_t id, CachingBlock* block);
     // return a block from the table, validating the id first.
     CachingBlock* get_occupied(size_t allocation);
+    // Validate id and remove from occupied table in one pass (avoids double lookup in free).
+    CachingBlock* erase_occupied_checked(size_t allocation, CachingBlock* block);
     // delete and return a block from the table and recycle its id.
     CachingBlock* erase_occupied(size_t allocation);
 };
 
+struct IntrusiveBlockTree {
+    CachingBlock* root = nullptr;
+    size_t count = 0;
+
+    static inline bool less(const CachingBlock* a, const CachingBlock* b) noexcept {
+        if (a->size != b->size) return a->size < b->size;
+        if (a->origin_size != b->origin_size) return a->origin_size < b->origin_size;
+        if (a->memory_ptr != b->memory_ptr)
+            return reinterpret_cast<uintptr_t>(a->memory_ptr) < reinterpret_cast<uintptr_t>(b->memory_ptr);
+        return a < b;
+    }
+
+    static inline CachingBlock* min_in(CachingBlock* n) noexcept {
+        while (n && n->rb_left) n = n->rb_left;
+        return n;
+    }
+    static inline CachingBlock* max_in(CachingBlock* n) noexcept {
+        while (n && n->rb_right) n = n->rb_right;
+        return n;
+    }
+    static inline CachingBlock* next_node(CachingBlock* n) noexcept {
+        if (!n) return nullptr;
+        if (n->rb_right) return min_in(n->rb_right);
+        CachingBlock* p = n->rb_parent;
+        while (p && n == p->rb_right) {
+            n = p;
+            p = p->rb_parent;
+        }
+        return p;
+    }
+    static inline CachingBlock* prev_node(CachingBlock* n) noexcept {
+        if (!n) return nullptr;
+        if (n->rb_left) return max_in(n->rb_left);
+        CachingBlock* p = n->rb_parent;
+        while (p && n == p->rb_left) {
+            n = p;
+            p = p->rb_parent;
+        }
+        return p;
+    }
+
+    inline bool empty() const noexcept { return count == 0; }
+    inline size_t size() const noexcept { return count; }
+    inline CachingBlock* first() const noexcept { return root ? min_in(root) : nullptr; }
+    inline CachingBlock* last() const noexcept { return root ? max_in(root) : nullptr; }
+
+    inline CachingBlock* lower_bound(size_t req_size) const noexcept {
+        CachingBlock* cur = root;
+        CachingBlock* best = nullptr;
+        while (cur) {
+            if (cur->size >= req_size) {
+                best = cur;
+                cur = cur->rb_left;
+            } else {
+                cur = cur->rb_right;
+            }
+        }
+        return best;
+    }
+
+    void rotate_left(CachingBlock* x) noexcept;
+    void rotate_right(CachingBlock* y) noexcept;
+    void insert(CachingBlock* z) noexcept;
+    void erase(CachingBlock* z) noexcept;
+
+    // Range-for and reverse-iterator compatibility (`first` = (size, origin_size, id),
+    // `second` = CachingBlock*) for external diagnostics (mem_info.cc, memory_history.cc, step_trace.cc).
+    struct Entry {
+        std::tuple<size_t, size_t, size_t> first{0, 0, 0};
+        CachingBlock* second = nullptr;
+        static inline Entry make(CachingBlock* p) noexcept {
+            if (!p) return Entry{};
+            return Entry{std::tuple<size_t, size_t, size_t>(p->size, p->origin_size, p->id), p};
+        }
+    };
+    struct Iterator {
+        CachingBlock* cur = nullptr;
+        Entry entry{};
+        Iterator() = default;
+        explicit Iterator(CachingBlock* p) noexcept : cur(p), entry(Entry::make(p)) {}
+        const Entry& operator*() const noexcept { return entry; }
+        const Entry* operator->() const noexcept { return &entry; }
+        Iterator& operator++() noexcept {
+            cur = cur ? next_node(cur) : nullptr;
+            entry = Entry::make(cur);
+            return *this;
+        }
+        bool operator!=(const Iterator& o) const noexcept { return cur != o.cur; }
+        bool operator==(const Iterator& o) const noexcept { return cur == o.cur; }
+    };
+    struct ReverseIterator {
+        CachingBlock* cur = nullptr;
+        Entry entry{};
+        ReverseIterator() = default;
+        explicit ReverseIterator(CachingBlock* p) noexcept : cur(p), entry(Entry::make(p)) {}
+        const Entry& operator*() const noexcept { return entry; }
+        const Entry* operator->() const noexcept { return &entry; }
+        ReverseIterator& operator++() noexcept {
+            cur = cur ? prev_node(cur) : nullptr;
+            entry = Entry::make(cur);
+            return *this;
+        }
+        bool operator!=(const ReverseIterator& o) const noexcept { return cur != o.cur; }
+        bool operator==(const ReverseIterator& o) const noexcept { return cur == o.cur; }
+    };
+    Iterator begin() const noexcept { return Iterator(first()); }
+    Iterator end() const noexcept { return Iterator(nullptr); }
+    ReverseIterator rbegin() const noexcept { return ReverseIterator(last()); }
+    ReverseIterator rend() const noexcept { return ReverseIterator(nullptr); }
+};
+
 struct CachingBlockPool {
-    // (size, origin_size, id): ordered by size first, so lower_bound on a
-    // size finds the smallest block that fits.
-    typedef std::tuple<size_t, size_t, size_t> Key;
-    std::map<Key, CachingBlock*> blocks;
+    // Intrusive red-black tree ordered by (size, origin_size, memory_ptr, block):
+    // lower_bound on a size finds the smallest block that fits with zero heap
+    // node alloc/free and O(1) lookup on erase.
+    IntrusiveBlockTree blocks;
     // The id space of the allocator that owns this pool. Both of an
     // allocator's pools (small and large) share one space, because `free`
     // only gets an id and has to find the block in either.
     BlockIdSpace* ids = nullptr;
     static const size_t ID_LIMIT = BlockIdSpace::ID_LIMIT;
 
-    Key get_key(CachingBlock* block);
-
     CachingBlockPool();
     ~CachingBlockPool();
     // return a block whose size >= input size and delete it from pool, return nullptr if no block is found.
     CachingBlock* pop_block(size_t size);
-    // insert a block, id of this block will be obtanined in this function.
+    // insert a free block into the pool.
     void insert(CachingBlock* block);
-    // delete a block from pool and recycle id.
+    // delete a free block from the pool.
     void erase(CachingBlock* block);
-    // insert a block, id of this block will be obtanined and returned in this function.
+    // insert an occupied block, id of this block will be obtained and returned in this function.
     size_t insert_occupied(CachingBlock* block);
-    // free all unsplit unoccupied blocks and recycle id.
+    // free all unsplit unoccupied blocks.
     // `device` names the device for the memory history's segment_free events.
     size_t free_all_cached_blocks(Allocator* underlying, long long free_size = -1, int device = -1);
 };
@@ -174,6 +292,9 @@ struct SFRLAllocator : Allocator {
     static constexpr size_t BLOCK_FREELIST_CAP = 4096;
     size_t cached_allocation_padding = 0;
     bool padding_cached = false;
+    uint64 cached_flags = 0;
+    int cached_device = -1;
+    bool underlying_cached = false;
     CachingBlock* new_block(size_t size, size_t origin_size, CachingBlockPool* blocks, void* memory_ptr);
     void recycle_block(CachingBlock* block);
     void trim_before_growing(size_t need);
@@ -201,8 +322,8 @@ struct SFRLAllocator : Allocator {
     void fence_capture(vector<Allocation>& held);
     void try_free_this_allocator();
     void setup(Allocator* underlying);
-    uint64 flags() const override { return underlying->flags(); }
-    int device() const override { return underlying->device(); }
+    uint64 flags() const override { return underlying_cached ? cached_flags : underlying->flags(); }
+    int device() const override { return underlying_cached ? cached_device : underlying->device(); }
     const char* name() const override;
     void* alloc(size_t size, size_t& allocation) override;
     void free(void* mem_ptr, size_t size, const size_t& allocation) override;

@@ -32,7 +32,7 @@ def _is_one_weight(weight):
 
 @native_rule("layer_norm_inference")
 def _supports_layer_norm_inference(
-        x, normalized_shape, weight, bias, eps, *, allow_bfloat16=True):
+        x, normalized_shape, weight, bias, eps, *, allow_bfloat16=True, ignore_consumer=None):
     if _output_requires_grad(x, weight, bias):
         return False
     input_dtype = _jittor_dtype_name(x.dtype)
@@ -638,17 +638,30 @@ def _block_rows_source(hidden, has_bias=True, offset_literal="0.0f", offset_valu
     vec2_n, vec2_t, vec2_w = _ln_vec_threads(hidden, 8)
     vec4_n, vec4_t, vec4_w = _ln_vec_threads(hidden, 4)
     bias_vec2_load = (
-        "bool b_vec = (sizeof(in2_type) == 2) && ((((size_t)bias) & 15u) == 0);"
-        " const uint4* b8 = b_vec ? reinterpret_cast<const uint4*>(bias) : nullptr;"
+        "bool b_vec2 = (sizeof(in2_type) == 2) && ((((size_t)bias) & 15u) == 0);"
+        " bool b_vec4 = (sizeof(in2_type) == 4) && ((((size_t)bias) & 15u) == 0);"
+        " const uint4* b8 = b_vec2 ? reinterpret_cast<const uint4*>(bias) : nullptr;"
+        " const float4* b4 = b_vec4 ? reinterpret_cast<const float4*>(bias) : nullptr;"
         if has_bias else ""
     )
     bias_vec2_val = (
-        "uint4 braw = b_vec ? b8[v] : make_uint4(0,0,0,0);"
-        " const in2_type* bp = reinterpret_cast<const in2_type*>(&braw);"
+        "float bvals[8];\n"
+        " if (b_vec2) {\n"
+        " uint4 braw = b8[v]; const in2_type* bp = reinterpret_cast<const in2_type*>(&braw);\n"
+        "#pragma unroll\n"
+        " for (int k = 0; k < 8; ++k) bvals[k] = static_cast<float>(bp[k]);\n"
+        " } else if (b_vec4) {\n"
+        " float4 b0 = b4[v * 2], b1 = b4[v * 2 + 1];\n"
+        " bvals[0] = b0.x; bvals[1] = b0.y; bvals[2] = b0.z; bvals[3] = b0.w;\n"
+        " bvals[4] = b1.x; bvals[5] = b1.y; bvals[6] = b1.z; bvals[7] = b1.w;\n"
+        " } else {\n"
+        "#pragma unroll\n"
+        " for (int k = 0; k < 8; ++k) bvals[k] = static_cast<float>(bias[v * 8 + k]);\n"
+        " }\n"
         if has_bias else ""
     )
     bias_vec2_k = (
-        "(b_vec ? static_cast<float>(bp[k]) : static_cast<float>(bias[v * 8 + k]))"
+        "bvals[k]"
         if has_bias else offset_literal
     )
     bias_vec4_load = (
@@ -787,8 +800,10 @@ def _block_rows_source(hidden, has_bias=True, offset_literal="0.0f", offset_valu
                             (static_cast<double>(x[row * {hidden}LL + j]) - dmean) * dinv * scale + offset);
                     }}
                 }} else {{
-                    bool w_vec = (sizeof(in1_type) == 2) && ((((size_t)weight) & 15u) == 0);
-                    const uint4* w8 = w_vec ? reinterpret_cast<const uint4*>(weight) : nullptr;
+                    bool w_vec2 = (sizeof(in1_type) == 2) && ((((size_t)weight) & 15u) == 0);
+                    bool w_vec4 = (sizeof(in1_type) == 4) && ((((size_t)weight) & 15u) == 0);
+                    const uint4* w8 = w_vec2 ? reinterpret_cast<const uint4*>(weight) : nullptr;
+                    const float4* w4 = w_vec4 ? reinterpret_cast<const float4*>(weight) : nullptr;
                     {bias_vec2_load}
                     if (kVecCache) {{
                         #pragma unroll
@@ -797,14 +812,26 @@ def _block_rows_source(hidden, has_bias=True, offset_literal="0.0f", offset_valu
                             if (v < kVecN) {{
                                 uint4 raw = cache[i];
                                 const in0_type* vp = reinterpret_cast<const in0_type*>(&raw);
-                                uint4 wraw = w_vec ? w8[v] : make_uint4(0,0,0,0);
-                                const in1_type* wp = reinterpret_cast<const in1_type*>(&wraw);
+                                float wvals[8];
+                                if (w_vec2) {{
+                                    uint4 wraw = w8[v];
+                                    const in1_type* wp = reinterpret_cast<const in1_type*>(&wraw);
+                                    #pragma unroll
+                                    for (int k = 0; k < 8; ++k) wvals[k] = static_cast<float>(wp[k]);
+                                }} else if (w_vec4) {{
+                                    float4 w0 = w4[v * 2], w1 = w4[v * 2 + 1];
+                                    wvals[0] = w0.x; wvals[1] = w0.y; wvals[2] = w0.z; wvals[3] = w0.w;
+                                    wvals[4] = w1.x; wvals[5] = w1.y; wvals[6] = w1.z; wvals[7] = w1.w;
+                                }} else {{
+                                    #pragma unroll
+                                    for (int k = 0; k < 8; ++k) wvals[k] = static_cast<float>(weight[v * 8 + k]);
+                                }}
                                 {bias_vec2_val}
                                 uint4 outraw;
                                 out0_type* op = reinterpret_cast<out0_type*>(&outraw);
                                 #pragma unroll
                                 for (int k = 0; k < 8; ++k) {{
-                                    float sc = w_vec ? static_cast<float>(wp[k]) : static_cast<float>(weight[v * 8 + k]);
+                                    float sc = wvals[k];
                                     float of = {bias_vec2_k};
                                     op[k] = out0_type((static_cast<float>(vp[k]) - mean) * inv_std * sc + of);
                                 }}
@@ -815,14 +842,26 @@ def _block_rows_source(hidden, has_bias=True, offset_literal="0.0f", offset_valu
                         for (int v = tid; v < kVecN; v += kThreads) {{
                             uint4 raw = x8[v];
                             const in0_type* vp = reinterpret_cast<const in0_type*>(&raw);
-                            uint4 wraw = w_vec ? w8[v] : make_uint4(0,0,0,0);
-                            const in1_type* wp = reinterpret_cast<const in1_type*>(&wraw);
+                            float wvals[8];
+                            if (w_vec2) {{
+                                uint4 wraw = w8[v];
+                                const in1_type* wp = reinterpret_cast<const in1_type*>(&wraw);
+                                #pragma unroll
+                                for (int k = 0; k < 8; ++k) wvals[k] = static_cast<float>(wp[k]);
+                            }} else if (w_vec4) {{
+                                float4 w0 = w4[v * 2], w1 = w4[v * 2 + 1];
+                                wvals[0] = w0.x; wvals[1] = w0.y; wvals[2] = w0.z; wvals[3] = w0.w;
+                                wvals[4] = w1.x; wvals[5] = w1.y; wvals[6] = w1.z; wvals[7] = w1.w;
+                            }} else {{
+                                #pragma unroll
+                                for (int k = 0; k < 8; ++k) wvals[k] = static_cast<float>(weight[v * 8 + k]);
+                            }}
                             {bias_vec2_val}
                             uint4 outraw;
                             out0_type* op = reinterpret_cast<out0_type*>(&outraw);
                             #pragma unroll
                             for (int k = 0; k < 8; ++k) {{
-                                float sc = w_vec ? static_cast<float>(wp[k]) : static_cast<float>(weight[v * 8 + k]);
+                                float sc = wvals[k];
                                 float of = {bias_vec2_k};
                                 op[k] = out0_type((static_cast<float>(vp[k]) - mean) * inv_std * sc + of);
                             }}
@@ -1225,21 +1264,94 @@ def _nchw_block_rows_source(hidden):
     """
 
 
+def _unwrap_fp32_cast(value):
+    if (isinstance(value, jt.Var) and not value.is_finished
+            and value._producer_unary() == "float32"):
+        ins = value._inputs()
+        if len(ins) == 1 and _jittor_dtype_name(ins[0].dtype) in ("float16", "bfloat16"):
+            return ins[0]
+    return value
+
+
+def _try_fused_residual_affine_ln(x, hidden, weight, bias, eps_value, ignore_consumer):
+    if (x.is_finished or x.ndim not in (2, 3) or not x._storage_is_contiguous()
+            or not weight._storage_is_contiguous() or not bias._storage_is_contiguous()
+            or weight.ndim != 1 or bias.ndim != 1):
+        return None
+    x_dtype = _jittor_dtype_name(x.dtype)
+    if x_dtype not in ("bfloat16", "float16"):
+        return None
+    if (_jittor_dtype_name(weight.dtype) not in ("bfloat16", "float16", "float32")
+            or _jittor_dtype_name(bias.dtype) not in ("bfloat16", "float16", "float32")):
+        return None
+    if dispatch_context(x, weight, bias).backend != "cuda":
+        return None
+    x_shape = tuple(int(s) for s in x.shape)
+    total_rows = int(x.numel()) // hidden
+    if total_rows <= 0:
+        return None
+    from jittor.backends.cuda.kernels.nn.modulated_layer_norm_cuda import (
+        _PACK_HEADER,
+        _match_modulated_ln_residual,
+        _modulated_ln_source,
+    )
+    res_match = _match_modulated_ln_residual(x, x_shape, x_dtype, total_rows, True, ignore_consumer)
+    if res_match is None:
+        return None
+    res_mode, base_a, res_inputs, res_data, g1_mode, g2_mode, gate_add = res_match
+    many_rows = total_rows >= 512
+    y, res_out = _stop_grad_outputs(jt.code(
+        [x.shape, x.shape],
+        [x_dtype, x_dtype],
+        [base_a, weight, bias, *res_inputs],
+        cuda_header=_PACK_HEADER,
+        cuda_src=_modulated_ln_source(
+            hidden, False, 0, many_rows, False, True,
+            res_mode=res_mode, gate1_mode=g1_mode, gate2_mode=g2_mode,
+            gate_additive=gate_add,
+        ),
+        data={
+            "eps": eps_value,
+            "rows_per_mod": float(total_rows),
+            "scale_pitch": float(hidden),
+            "shift_pitch": float(hidden),
+            "scale_offset": 0.0,
+            "shift_offset": 0.0,
+            **res_data,
+        },
+    ))
+    if jt.core._replace_pending_var(x, res_out, ignore_consumer):
+        return y
+    return None
+
+
 def _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps):
-    if not jt.flags.no_grad or jt.flags.amp_reg or x._producer_unary() != "float32":
+    if not jt.flags.no_grad or jt.flags.amp_reg:
         return y
-    inputs = x._inputs()
-    if len(inputs) != 1 or _jittor_dtype_name(inputs[0].dtype) not in ("float16", "bfloat16"):
+    narrow = None
+    widen = getattr(x, "_jt_widen_src", None)
+    if (widen is not None and isinstance(widen[0], jt.Var)
+            and (widen[0].var_ptr, widen[0]._saved_storage_version()) == widen[1]
+            and _jittor_dtype_name(widen[0].dtype) in ("float16", "bfloat16")
+            and tuple(widen[0].shape) == tuple(x.shape)):
+        narrow = widen[0]
+    elif x._producer_unary() == "float32":
+        inputs = x._inputs()
+        if len(inputs) == 1 and _jittor_dtype_name(inputs[0].dtype) in ("float16", "bfloat16"):
+            narrow = inputs[0]
+    if narrow is None:
         return y
-    narrow = inputs[0]
-    operands = tuple(value for value in (narrow, weight, bias) if isinstance(value, jt.Var))
+    w_src = _unwrap_fp32_cast(weight)
+    b_src = _unwrap_fp32_cast(bias)
+    operands = tuple(value for value in (narrow, w_src, b_src) if isinstance(value, jt.Var))
     versions = tuple(value._saved_storage_version() for value in operands)
 
     def rebuild(dtype):
         if (dtype != _jittor_dtype_name(narrow.dtype) or not jt.flags.no_grad or jt.flags.amp_reg
                 or tuple(value._saved_storage_version() for value in operands) != versions):
             return None
-        return _layer_norm_no_grad_cuda(narrow, normalized_shape, weight, bias, eps)
+        return _layer_norm_no_grad_cuda(
+            narrow, normalized_shape, w_src, b_src, eps, ignore_consumer=x)
 
     y._jt_narrow_layer_norm = (y._saved_storage_version(), rebuild)
     return y
@@ -1249,12 +1361,20 @@ def _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps):
                  dtypes=("float16", "bfloat16", "float32"),
                  supports=_supports_layer_norm_inference)
 def _layer_norm_no_grad_cuda(
-        x, normalized_shape, weight, bias, eps, *, allow_bfloat16=True):
+        x, normalized_shape, weight, bias, eps, *, allow_bfloat16=True, ignore_consumer=None):
     hidden = int(normalized_shape[0])
     w_is_var = isinstance(weight, jt.Var)
     b_is_var = isinstance(bias, jt.Var)
     scalar_affine = not w_is_var and not b_is_var
     eps_value = float(eps)
+    # Fuse pending residual / mixed-FP32 gated residual into narrow affine LayerNorm
+    # (e.g. Transformer norm2 right after a gated attention residual).
+    if (w_is_var and b_is_var and jt.code is _ORIGINAL_JT_CODE
+            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
+            and jt.has_cuda and not getattr(jt.flags, "amp_reg", 0)):
+        fused = _try_fused_residual_affine_ln(x, hidden, weight, bias, eps_value, ignore_consumer)
+        if fused is not None:
+            return fused
     # Precompiled zero-JIT CUDA LayerNorm (supports float32/float16/bfloat16,
     # affine, weight-only `bias=None/0`, and unit non-affine). Skip if a caller
     # monkeypatched `jt.code` to inspect fallback kernel sources.
@@ -1267,16 +1387,51 @@ def _layer_norm_no_grad_cuda(
         if xd in ("float32", "float16", "bfloat16") and w_ok and b_ok:
             w_arg = weight if w_is_var else None
             b_arg = bias if b_is_var else None
-            if _CUDA_EAGER_LN is not None:
+            plain_non_affine = scalar_affine and w_arg is None and b_arg is None
+            narrow_candidate = (
+                not scalar_affine and jt.flags.no_grad and not jt.flags.amp_reg
+                and not x.is_finished and x._producer_unary() == "float32"
+            )
+            # Do not eagerly execute plain non-affine LayerNorm (may fuse into
+            # modulated LayerNorm) or FP32-cast affine LayerNorm (may narrow via
+            # `.type_as(...)` and fuse its pending residual).
+            if _CUDA_EAGER_LN is not None and not plain_non_affine and not narrow_candidate:
                 eager = _CUDA_EAGER_LN(x, w_arg, b_arg, eps_value)
                 if eager is not None:
                     return eager
             if _FAST_LN_OP is not None and (w_arg is not None or b_arg is None):
+                # When an FP32 LayerNorm consumes a pending cast from BF16/FP16
+                # in lazy inference (e.g. FP32LayerNorm returning from an
+                # nn.Module into `* (1 + scale) + shift` or `.type_as(x)`), a
+                # module-boundary auto_flush would otherwise materialize this
+                # LayerNorm and its upstream residual right before downstream
+                # fusion replaces the whole chain. Wrapping with a bit-exact
+                # elementwise identity (`* 1.0f`) defers auto_flush past the
+                # module boundary (executor skips OpType::element roots); once
+                # modulation or narrowing replaces it, both ops are dropped
+                # with zero GPU work.
+                defer_flush = (
+                    xd == "float32" and jt.flags.no_grad and not jt.flags.amp_reg
+                    and not jt.flags.keep_graph
+                    and (jt.flags.async_flush_ops > 0 or jt.flags.auto_flush_ops > 0)
+                    and not x.is_finished and x._producer_unary() == "float32"
+                )
                 if w_arg is not None and b_arg is not None:
-                    return _FAST_LN_OP(x, w_arg, b_arg, eps_value)
+                    y = _FAST_LN_OP(x, w_arg, b_arg, eps_value)
+                    if defer_flush:
+                        y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                    return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
                 if w_arg is not None:
-                    return _FAST_LN_OP(x, w_arg, eps_value)
-                return _FAST_LN_OP(x, eps_value)
+                    y = _FAST_LN_OP(x, w_arg, eps_value)
+                    if defer_flush:
+                        y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                    return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                y = _FAST_LN_OP(x, eps_value)
+                if defer_flush:
+                    y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                    y = _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                y._jt_plain_ln = (x, eps_value)
+                return y
     if scalar_affine:
         scale_value = float(weight)
         offset_value = float(bias)

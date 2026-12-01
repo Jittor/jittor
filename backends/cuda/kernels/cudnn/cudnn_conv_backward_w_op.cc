@@ -125,6 +125,9 @@ VarPtr CudnnConvBackwardWOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
+DECLARE_FLAG(int, keep_graph);
+EXTERN_LIB int cudnn_benchmark;
+
 
 void CudnnConvBackwardWOp::jit_run() {
     auto w = dw;
@@ -203,12 +206,18 @@ void CudnnConvBackwardWOp::jit_run() {
     };
 
 #ifndef IS_ROCM
-    const ConvPlanRequest req = conv_plan_request(
-        CONV_PLAN_BWD_FILTER,
-        getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
-        dimX, strideX, dimW,
-        filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
-        dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+    const ConvPlanRequest req = [&]() {
+        const int saved_benchmark = cudnn_benchmark;
+        if (keep_graph == 2 && cudnn_benchmark == 0) cudnn_benchmark = 1;
+        ConvPlanRequest built = conv_plan_request(
+            CONV_PLAN_BWD_FILTER,
+            getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
+            dimX, strideX, dimW,
+            filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
+            dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+        cudnn_benchmark = saved_benchmark;
+        return built;
+    }();
     // cuDNN's first backend-API heuristic can accumulate these filter
     // gradients in a single long reduction. With enough channels and
     // spatial tiles, the Winograd transform and split reduction take less

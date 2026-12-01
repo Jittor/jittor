@@ -2406,6 +2406,219 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
                 self.assertLess((res["sum"] - (a + b)).abs().max().item(), 1e-5)
                 self.assertLess((res["diff"] - (a - b)).abs().max().item(), 1e-5)
 
+    def test_wave46_stateful_training_fast_cuda_replay_and_tapes_preserve(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # Build two identical small MLPs + AdamW optimizers: eager vs compiled
+            torch.manual_seed(42)
+            m_ref = torch.nn.Sequential(
+                torch.nn.Linear(64, 128), torch.nn.GELU(), torch.nn.Linear(128, 32)
+            ).cuda()
+            m_cmp = torch.nn.Sequential(
+                torch.nn.Linear(64, 128), torch.nn.GELU(), torch.nn.Linear(128, 32)
+            ).cuda()
+            with torch.no_grad():
+                for pr, pc in zip(m_ref.parameters(), m_cmp.parameters()):
+                    pc.copy_(pr)
+            opt_ref = torch.optim.AdamW(m_ref.parameters(), lr=1e-3)
+            opt_cmp = torch.optim.AdamW(m_cmp.parameters(), lr=1e-3)
+
+            def make_step(model, opt):
+                def step(x, y):
+                    out = model(x)
+                    loss = ((out - y) ** 2).mean()
+                    loss.backward()
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    return [loss]  # non-detached loss (exact benchmark pattern)
+                return step
+
+            ref_step = make_step(m_ref, opt_ref)
+            cmp_step = torch.compile(make_step(m_cmp, opt_cmp), mode="reduce-overhead")
+            batches = [
+                (torch.randn(16, 64, device="cuda"), torch.randn(16, 32, device="cuda"))
+                for _ in range(12)
+            ]
+            jt.sync_all(True)
+
+            ref_losses, cmp_losses = [], []
+            last_loss = None
+            for i, (bx, by) in enumerate(batches):
+                lr_val = ref_step(bx, by)[0]
+                lc_val = cmp_step(bx, by)[0]
+                last_loss = lc_val
+                if i < 5:
+                    jt.sync_all(True)
+                ref_losses.append(float(lr_val.item()))
+                cmp_losses.append(float(lc_val.item()))
+            jt.sync_all(True)
+
+            self.assertIsNone(cmp_step.refused)
+            self.assertGreater(cmp_step.stats["graph"], 0)
+            self.assertIsNotNone(cmp_step._fast_replay)
+            self.assertEqual(cmp_step.stats.get("preserved", 0), 0)
+            for r, c in zip(ref_losses, cmp_losses):
+                self.assertAlmostEqual(r, c, delta=2e-4)
+            for pr, pc in zip(m_ref.parameters(), m_cmp.parameters()):
+                self.assertLess((pr - pc).abs().max().item(), 2e-4)
+
+            # Backward through replayed non-detached loss must still raise
+            p0 = next(m_cmp.parameters())
+            with self.assertRaisesRegex(RuntimeError, "no autograd history"):
+                jt.grad(last_loss, p0)
+            # Differentiating an unrelated variable combined with last_loss works
+            unrelated = jt.array([2.0]).start_grad()
+            g_unrel = jt.grad(last_loss * unrelated.sum() + unrelated.sum(), unrelated)
+            self.assertAlmostEqual(float(g_unrel.item()), cmp_losses[-1] + 1.0, delta=1e-4)
+
+    def test_wave47_getitem_no_refcycle_and_cpu_fast_path(self):
+        import gc
+        import sys
+
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            # 1. Explicit CPU tensor hits _fast_getitem (no provider registered)
+            # and leaves zero reference cycles.
+            x = torch.tensor([1.5, 2.5, 3.5, 4.5], device="cpu", dtype=torch.float32)
+            base_rc = sys.getrefcount(x)
+            fast = jt.core._fast_getitem(x, 0)
+            self.assertIsNot(fast, NotImplemented)
+            self.assertEqual(fast.device.type, "cpu")
+            self.assertAlmostEqual(float(fast.item()), 1.5, places=6)
+            del fast
+            self.assertEqual(sys.getrefcount(x), base_rc)
+
+            # View write-through on explicit CPU fast_getitem
+            x[1].fill_(9.25)
+            self.assertAlmostEqual(float(x[1].item()), 9.25, places=6)
+
+            # 2. Fallback path (_torch_getitem when _fast_getitem declines, e.g.
+            # legacy force_cpu hint or list/bool mask index) must ALSO leave
+            # zero reference cycles (no nested closure capturing self).
+            y = torch.tensor([10.0, 20.0, 30.0, 40.0], device="cpu", dtype=torch.float32)
+            y._jittor_torch_force_cpu = True
+            self.assertIs(jt.core._fast_getitem(y, 0), NotImplemented)
+            base_y_rc = sys.getrefcount(y)
+            for _ in range(16):
+                elem = y[0]
+                self.assertAlmostEqual(float(elem.item()), 10.0, places=6)
+                del elem
+                masked = y[[True, False, True, False]]
+                np.testing.assert_allclose(masked.numpy(), [10.0, 30.0])
+                del masked
+            self.assertEqual(sys.getrefcount(y), base_y_rc)
+            del x, y
+            self.assertEqual(gc.collect(), 0)
+        finally:
+            if was_enabled:
+                gc.enable()
+
+    def test_wave47_h2d_d2h_transfer_and_alloc_churn_cuda(self):
+        if not jt.has_cuda:
+            self.skipTest("CUDA required")
+        import gc
+        import sys
+
+        with jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+            # 1. rt_h2d_d2h_transfer pattern: numerical parity + no refcycle leak
+            rng = np.random.default_rng(123)
+            host_arrays = [rng.standard_normal((n,), dtype=np.float32) for n in (1024, 32768, 131072)]
+            host_tensors = [torch.tensor(a, device="cpu") for a in host_arrays]
+            gc.collect()
+            was_enabled = gc.isenabled()
+            gc.disable()
+            try:
+                with torch.no_grad():
+                    for _ in range(4):
+                        last_dev = None
+                        total = 0.0
+                        for h, arr in zip(host_tensors, host_arrays):
+                            d = h.to("cuda")
+                            # CUDA tensor from .to("cuda") must still hit _fast_getitem
+                            sl = jt.core._fast_getitem(d, slice(None, 16))
+                            self.assertIsNot(sl, NotImplemented)
+                            del sl
+                            back = d.to("cpu")
+                            back_rc = sys.getrefcount(back)
+                            v0 = float(back[0].item())
+                            self.assertEqual(sys.getrefcount(back), back_rc)
+                            self.assertAlmostEqual(v0, float(arr[0]), places=6)
+                            total += v0
+                            last_dev = d
+                        out = last_dev + (total * 0.0)
+                        np.testing.assert_allclose(out.cpu().numpy(), host_arrays[-1], rtol=1e-6, atol=1e-6)
+                        del out, last_dev, d, back
+                self.assertEqual(gc.collect(), 0)
+            finally:
+                if was_enabled:
+                    gc.enable()
+
+            # 2. rt_alloc_churn pattern: fast empty + fast slice + fast D2D copy_
+            # (>64 KiB on Compute stream) + scalar eager binary arithmetic.
+            sizes = (1024, 32768, 131072, 524288)
+            src_np = rng.standard_normal((max(sizes),), dtype=np.float32)
+            src = torch.tensor(src_np, device="cuda")
+            jt.sync_all(True)
+
+            with torch.no_grad():
+                acc = torch.zeros((1,), device="cuda", dtype=torch.float32)
+                ref_acc = np.zeros((1,), dtype=np.float32)
+                for _ in range(3):
+                    live = []
+                    for n in sizes:
+                        buf = torch.empty((n,), device="cuda", dtype=torch.float32)
+                        self.assertTrue(getattr(buf, "_jittor_torch_ext_mutable", False))
+                        self.assertFalse(buf.requires_grad)
+                        self.assertTrue(buf.is_leaf)
+                        buf.copy_(src[:n])
+                        live.append(buf * 1.001 + 0.5)
+                    acc = acc + live[-1].mean()
+                    ref_acc = ref_acc + (src_np[:sizes[-1]] * np.float32(1.001) + np.float32(0.5)).mean()
+                    del live
+                np.testing.assert_allclose(acc.cpu().numpy(), ref_acc, rtol=1e-4, atol=1e-4)
+
+                # Verify buf is freshly allocated, _cuda_fast_copy hits on pending
+                # slice src[:n] (including non-zero offset src[32:1056]), and buf
+                # is independent from src (no aliasing).
+                buf2 = torch.empty((1024,), device="cuda", dtype=torch.float32)
+                self.assertTrue(buf2.is_finished)
+                self.assertTrue(jt.core._cuda_fast_copy(buf2, src[32:1056]))
+                np.testing.assert_allclose(buf2.cpu().numpy(), src_np[32:1056], rtol=1e-6, atol=1e-6)
+                buf2.copy_(src[:1024])
+                buf2.fill_(0.0)
+                np.testing.assert_allclose(src[:1024].cpu().numpy(), src_np[:1024], rtol=1e-6, atol=1e-6)
+
+                # Verify pending reader of dst is preserved when overwritten via copy_
+                dst_r = torch.empty((256,), device="cuda", dtype=torch.float32)
+                dst_r.fill_(3.0)
+                pending = dst_r * 2.0
+                dst_r.copy_(src[:256])
+                np.testing.assert_allclose(pending.cpu().numpy(), np.full((256,), 6.0, dtype=np.float32))
+                np.testing.assert_allclose(dst_r.cpu().numpy(), src_np[:256], rtol=1e-6, atol=1e-6)
+
+                # Verify scalar binary ops (add/sub/mul, reflected, and +1 tag)
+                x = torch.tensor([1.0, 2.0, -3.0, 4.0], device="cuda", dtype=torch.float32)
+                np.testing.assert_allclose((x * 1.001 + 0.5).cpu().numpy(),
+                                           np.array([1.0, 2.0, -3.0, 4.0], dtype=np.float32) * np.float32(1.001) + np.float32(0.5),
+                                           rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose((2.5 - 0.5 * x).cpu().numpy(),
+                                           np.float32(2.5) - np.float32(0.5) * np.array([1.0, 2.0, -3.0, 4.0], dtype=np.float32),
+                                           rtol=1e-6, atol=1e-6)
+                one_plus = x + 1.0
+                self.assertIs(getattr(one_plus, "_jt_one_plus_src", None), x)
+
+            # 3. Verify empty leaf can later enable requires_grad_(True) and copy_ in grad mode works
+            leaf = torch.empty((16,), device="cuda", dtype=torch.float32)
+            leaf.requires_grad_(True)
+            self.assertTrue(leaf.requires_grad)
+            dst_g = torch.empty((16,), device="cuda", dtype=torch.float32)
+            dst_g.copy_(leaf)
+            dst_g.sum().backward()
+            np.testing.assert_allclose(leaf.grad.cpu().numpy(), np.ones((16,), dtype=np.float32))
+
 
 if __name__ == "__main__":
     unittest.main()

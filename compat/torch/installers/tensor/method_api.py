@@ -16,6 +16,8 @@ from . import interleaved_rope
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
+from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
+_CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
 
 _DTYPE_BYTES = {
     "float64": 8, "float32": 4, "float16": 2, "bfloat16": 2,
@@ -537,6 +539,11 @@ _BATCH_WRITE_PROTOCOL = (
 
 
 def _copy_(self, other, non_blocking=False):
+    if (_CUDA_FAST_COPY is not None and _owner.jt.flags.no_grad
+            and isinstance(other, _NativeVar)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_COPY(self, other)):
+        return self
     # Preserve no-grad alias diagnostics before the generic leaf checks.
     # All checks still precede constructing or storing a result.
     self._check_inplace_autograd()
@@ -671,6 +678,14 @@ def _new_empty(self, *size, dtype=None, device=None, requires_grad=False, **kw):
         return _new_finish(_owner.jt.empty(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
 
 
+def _coerce_new_tensor_data(v):
+    if isinstance(v, _owner.jt.Var):
+        return v.item() if v.numel() == 1 else v.tolist()
+    if isinstance(v, (list, tuple)):
+        return [_coerce_new_tensor_data(e) for e in v]
+    return v
+
+
 def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
     dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
     # torch's new_tensor accepts a python list whose elements are 0-d tensors
@@ -680,13 +695,7 @@ def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
     # jt.array([int, Var, Var, ...]) raises "inhomogeneous shape". Coerce any
     # numel-1 Var element to a python number first so the list is homogeneous.
     if isinstance(data, (list, tuple)):
-        def _coerce(v):
-            if isinstance(v, _owner.jt.Var):
-                return v.item() if v.numel() == 1 else v.tolist()
-            if isinstance(v, (list, tuple)):
-                return [_coerce(e) for e in v]
-            return v
-        data = [_coerce(v) for v in data]
+        data = [_coerce_new_tensor_data(v) for v in data]
     with _new_scope(self, device):
         return _new_finish(_owner.jt.array(data).cast(dt), device, requires_grad)
 
@@ -980,6 +989,19 @@ def _align_advanced_index(data, index):
     return index
 
 
+def _normalize_getitem_index(data, index):
+    if isinstance(index, list) and index and all(isinstance(item, bool) for item in index):
+        torch = get_install_context(_owner.jt).target_namespace
+        return torch.tensor(index, dtype=torch.bool, device=data.device)
+    if isinstance(index, _owner.np.ndarray) and index.ndim:
+        if index.dtype.kind not in ("b", "i", "u"):
+            return index
+        return _owner.jt.array(index, dtype=str(index.dtype))
+    if isinstance(index, tuple):
+        return tuple(_normalize_getitem_index(data, item) for item in index)
+    return index
+
+
 def _torch_getitem(self, slices):
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
@@ -988,19 +1010,7 @@ def _torch_getitem(self, slices):
     original = slices
     slices = _normalize_index_sequence(slices)
     # Convert advanced masks before the native fast path or dispatcher.
-    def normalize(index):
-        if isinstance(index, list) and index and all(isinstance(item, bool) for item in index):
-            torch = get_install_context(_owner.jt).target_namespace
-            return torch.tensor(index, dtype=torch.bool, device=self.device)
-        if isinstance(index, _owner.np.ndarray) and index.ndim:
-            if index.dtype.kind not in ("b", "i", "u"):
-                return index
-            return _owner.jt.array(index, dtype=str(index.dtype))
-        if isinstance(index, tuple):
-            return tuple(normalize(item) for item in index)
-        return index
-
-    slices = normalize(slices)
+    slices = _normalize_getitem_index(self, slices)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0

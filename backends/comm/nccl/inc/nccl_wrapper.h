@@ -115,6 +115,8 @@ void nccl_bucket_begin(bool defer_join=true);
 struct NcclBucketCompletion;
 void nccl_bucket_begin_deferred(NcclBucketCompletion* completion = nullptr);
 void nccl_wait_bucket(NcclBucketCompletion& completion);
+void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
+                              NcclBucketCompletion* completion = nullptr);
 // @pyjt(nccl_bucket_end)
 void nccl_bucket_end();
 
@@ -131,12 +133,27 @@ bool nccl_comm_wait();
 // bucket so that consumers can run before the later reductions finish.
 // @pyjt(nccl_all_reduce_buckets)
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
-                                         const vector<int>& bucket_sizes);
+                                         const vector<int>& bucket_sizes,
+                                         bool inplace=false);
+// Attach per-bucket completion events to deferred all-reduce outputs and
+// return ordered wait nodes (one per bucket), keeping rank-stable launch order.
+// @pyjt(nccl_wait_buckets)
+vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures);
 // Return rank-stable completion order for independent updates, or an empty
 // vector if a gradient has other producers or the writes may overlap.
 // @pyjt(nccl_gradient_ready_order)
 vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
                                         const vector<VarHolder*>& written);
+// Inspect a pending gradient for a profitable sparse row scatter-add:
+//   g = setitem(base, [idx], val, add)  or  g = base + setitem(zeros, [idx], val, add).
+// Returns {} if ineligible, {idx, val} if base is zero (untied), or
+// {idx, val, base} if base is a private computed tensor (e.g. tied lm_head).
+// @pyjt(nccl_decompose_sparse_scatter)
+vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_size);
+// Build an additive row scatter setitem(base, [idx], val, add), aliasing
+// `base` in place whenever `base` is pending and has no other data readers.
+// @pyjt(nccl_scatter_add_inplace)
+VarHolder* nccl_scatter_add_inplace(VarHolder* base, VarHolder* idx, VarHolder* val);
 
 /**
 Wait on the host until every point-to-point operation already issued on this

@@ -180,8 +180,11 @@ def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0,
             narrow_batched_matmul,
             short_batched_matmul,
         )
+        from ._layout import peel_pending_contiguous_slice_view
 
-        specialized = short_batched_matmul(a, b, trans_b)
+        pa = peel_pending_contiguous_slice_view(a)
+        pb = peel_pending_contiguous_slice_view(b)
+        specialized = short_batched_matmul(pa, pb, trans_b)
         if specialized is None and not trans_b:
             specialized = narrow_batched_matmul(a, b)
         if specialized is not None:

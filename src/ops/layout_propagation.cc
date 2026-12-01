@@ -78,6 +78,21 @@ static bool same_axes(const NanoVector& a, const NanoVector& b) {
     return true;
 }
 
+// Channels-last storage views used by 2D/3D convolutions:
+// NHWC -> NCHW is (0, 3, 1, 2); NDHWC -> NCDHW is (0, 4, 1, 2, 3).
+static bool is_channels_last_axes(const NanoVector& axes) {
+    const uint n = axes.size();
+    if (n < 4) return false;
+    if (axes[0] != 0 || axes[1] != (int)(n - 1)) return false;
+    for (uint i = 2; i < n; i++)
+        if (axes[i] != (int)(i - 1)) return false;
+    return true;
+}
+
+static bool is_rank3_swap_last_axes(const NanoVector& axes) {
+    return axes.size() == 3 && axes[0] == 0 && axes[1] == 2 && axes[2] == 1;
+}
+
 static NanoVector inverse(const NanoVector& axes) {
     NanoVector result;
     result.reserve(axes.size(), axes.size());
@@ -146,6 +161,11 @@ bool storage_layout_operands(std::initializer_list<Var*> operands, NanoVector& a
         any = true;
     }
     if (!any) return false;
+    // A 3D (0, 2, 1) storage view (e.g. patch_embedding.flatten(2).transpose(1, 2)
+    // producing [B, S, C] from [B, C, S]) is not a channels-last conv layout.
+    // Propagating it through casts or residual elementwise ops keeps every
+    // downstream Transformer block strided along the hidden dimension.
+    if (is_rank3_swap_last_axes(axes)) return false;
     NanoVector back = inverse(axes);
     for (uint i=0; i<count; i++) {
         if (found[i]) continue;
@@ -158,7 +178,15 @@ bool storage_layout_operands(std::initializer_list<Var*> operands, NanoVector& a
             found[i] = storage_view_transpose(v, back);
             continue;
         }
-        if (!op->is_op(op_ids::broadcast_to())) return false;
+        if (!op->is_op(op_ids::broadcast_to())) {
+            // A pending dense residual can be read in the selected channels-last
+            // physical order (NHWC/NDHWC) so conv residual blocks do not convert
+            // back to NCHW. Never poison non-channels-last pending dense graphs.
+            if (!is_channels_last_axes(axes) || !v->is_contiguous()
+                    || storage_layout_records_grad(vector<Var*>(operands))) return false;
+            found[i] = storage_view_transpose(v, back);
+            continue;
+        }
         auto* broadcast = static_cast<BroadcastToOp*>(op);
         if (broadcast->x->num == 1) {
             // A constant: broadcast it to the source's shape directly, so it

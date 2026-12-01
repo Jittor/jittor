@@ -234,7 +234,14 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     const bool prefer_no_workspace = !r.benchmark && r.kind == CONV_PLAN_FWD
         && fp32 && !r.allow_tf32 && (singleton_axis(2) || singleton_axis(3))
         && r.wdim[2] * r.wdim[3] <= 32;
-    int max_candidates = r.benchmark ? 6 : 1;
+    cudaStream_t stream = cuda_compute_stream(current_device());
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
+        cudaGetLastError();
+        capture = cudaStreamCaptureStatusNone;
+    }
+    const bool can_time = r.benchmark && capture == cudaStreamCaptureStatusNone;
+    int max_candidates = can_time ? 16 : 1;
     for (auto mode : modes) {
         Desc heur(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
         heur.set(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph.d);
@@ -276,7 +283,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     if (candidates.empty()) return;
     int best = 0;
     if (candidates.size() > 1) {
-        // Measure like cudnnFind: warm once, time twice, keep the fastest.
+        // Measure on the active compute stream: warm once, time four runs, keep the fastest.
         cudaEvent_t start, stop;
         cudaEventCreate(&start); cudaEventCreate(&stop);
         float best_ms = 1e30f;
@@ -285,9 +292,12 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
             if (candidates[i].ws) ws = runtime_executor().temp_allocator->alloc(candidates[i].ws, allocation);
             float ms = 1e30f;
             if (execute(candidates[i].plan, x, w, y, ws)) {
-                cudaEventRecord(start);
-                bool ok = execute(candidates[i].plan, x, w, y, ws) && execute(candidates[i].plan, x, w, y, ws);
-                cudaEventRecord(stop); cudaEventSynchronize(stop);
+                cudaEventRecord(start, stream);
+                bool ok = execute(candidates[i].plan, x, w, y, ws)
+                    && execute(candidates[i].plan, x, w, y, ws)
+                    && execute(candidates[i].plan, x, w, y, ws)
+                    && execute(candidates[i].plan, x, w, y, ws);
+                cudaEventRecord(stop, stream); cudaEventSynchronize(stop);
                 if (ok) cudaEventElapsedTime(&ms, start, stop);
             }
             if (ws) runtime_executor().temp_allocator->free(ws, candidates[i].ws, allocation);
@@ -350,9 +360,14 @@ inline ConvPlanRequest conv_plan_request(
     // build picks.
     r.allow_tf32 = math_type == CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION;
     // The default (-1) and an explicit 1 both time candidates; an explicit
-    // 0 must select the heuristic path for every layout and dtype. Otherwise
-    // disabling benchmark does not make channels-last plan selection stable.
-    r.benchmark = cudnn_benchmark != 0;
+    // 0 selects the heuristic path outside inference static-graph capture.
+    // During inference static-graph capture (keep_graph == 2 && no_grad),
+    // forward half/bf16 convolutions time deterministic heuristic plans once
+    // per shape before CUDA-graph replay.
+    const bool half_capture_fwd = kind == CONV_PLAN_FWD
+        && (dtype_x == CUDNN_DATA_HALF || dtype_x == CUDNN_DATA_BFLOAT16)
+        && cudnn_capture_benchmark_enabled();
+    r.benchmark = (cudnn_benchmark != 0 || half_capture_fwd) ? 1 : 0;
     return r;
 }
 

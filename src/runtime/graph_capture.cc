@@ -573,7 +573,11 @@ bool graph_prepare_host_prefix(int64 graph, bool dynamic_only) {
     auto found = host_prefix_by_graph.find(graph);
     USER_CHECK(found != host_prefix_by_graph.end()) << "Graph has no host prefix";
     join_async_batch();
-    graph_wait();
+    // Only synchronize the device when CPU staging buffers are about to be
+    // overwritten by the host; pure-device dynamic prefixes execute in stream
+    // order on the compute stream after the preceding graph launch.
+    if (!found->second->cpu_vars.empty())
+        graph_wait();
     for (Var* value : found->second->dynamic_roots)
         if (value->is_finished()) return false;
     if (!prefix_still_cpu(*found->second)) return false;

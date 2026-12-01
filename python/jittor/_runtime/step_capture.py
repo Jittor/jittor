@@ -65,7 +65,8 @@ import numpy as np
 import jittor as jt
 import jittor_core as _core
 
-from .graph_replay import (_auto_inputs, _capture_barriers, _RERECORD_LIMIT, _Unreplayable, _WorkingSet, _dense, _empty_like,
+from .graph_replay import (_TRACING, _auto_inputs, _capture_barriers, _compile_rebuilder,
+                           _RERECORD_LIMIT, _Unreplayable, _WorkingSet, _dense, _empty_like,
                            _host_state, _module_vars, _native_dtype, _object_ids, _training,
                            _graph_has_nondeterministic_op,
                            _input_vars, _map_inputs, _no_auto, _output_template,
@@ -140,6 +141,12 @@ def _remember_pure_code(value):
     return value
 
 
+def _remember_folded_leaves(entries):
+    """Register original leaf tensors whose values were packed into a capture leaf."""
+    if _ACTIVE is not None and entries:
+        _ACTIVE.extra_folded_leaves.extend(entries)
+
+
 def _input_storage_version(value):
     if value.placement_backend == 1:
         return tuple(value._step_guarded_storage_version())
@@ -194,7 +201,6 @@ def tracing():
     checked on the host, as Transformers does to drop an all-ones attention
     mask -- and a capture refuses exactly that.
     """
-    from .graph_replay import _TRACING
     return _ACTIVE is not None or _TRACING[0] > 0
 
 
@@ -266,6 +272,15 @@ def keep_shape_dependency(indices):
     # optimizer hooks or graph launch, so a changed extent re-enters Python.
     if _ACTIVE is not None:
         _ACTIVE.shape_dependencies.append(indices)
+
+
+def _observe_dynamic_indices(values):
+    """Retain coordinate lookups whose shape Python can inspect."""
+    if _ACTIVE is not None:
+        if any(value.is_finished for value in values):
+            refuse("the step materialized dynamic indices outside the kept graph")
+            return
+        _ACTIVE.shape_dependencies.extend(values)
 
 
 def guard(read):
@@ -551,6 +566,9 @@ _ReplayedResult = None
 def _replayed_result(value, sources):
     """``value``, a replayed step's result, as an output of ``sources`` -- what
     the step read that asks for a gradient -- whose backward raises."""
+    tag = getattr(_core, "_tag_replayed_result", None)
+    if tag is not None:
+        return tag(value, sources)
     global _ReplayedResult
     if _ReplayedResult is None:
         class _ReplayedResult(jt.Function):
@@ -567,16 +585,18 @@ def _replayed_result(value, sources):
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
-                 "state_lists", "prologue", "guards", "signature", "refused", "random",
+                 "state_lists", "prologue", "guards", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
-                 "shape_dependencies", "pending_roots", "folded_leaves", "scalar_epoch", "scalar_guards",
+                 "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
+                 "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
                  "object_arguments", "pure_code", "constant_inputs")
 
     def __init__(self):
         self.prologue = []
         self.guards = []
+        self.leaf_ptr_guards = None
         self.refused = None
         self.random = None
         self.exact = False
@@ -587,6 +607,7 @@ class _Capture:
         self.dynamic_prefix = None
         self.shape_dependencies = []
         self.folded_leaves = None
+        self.extra_folded_leaves = []
         self.scalar_epoch = None
         self.scalar_guards = {}
         self.used_guarded_scalar = False
@@ -692,6 +713,9 @@ def _write_back_in_graph(state, roots):
     return state
 
 
+_DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS = getattr(_core, "_try_stage_cuda_step_inputs", None)
+
+
 class StepCapture:
     """A callable that replays `fn`'s captured step. See the module docstring."""
 
@@ -713,6 +737,7 @@ class StepCapture:
         self._input_versions = ()
         self._specialize_inputs = True
         self._linear_groups = ()
+        self._gated_mlp_pairs = ()
         self._recaptures = 0
         self._cap_replays = 0
         self._cuda_graph = 0
@@ -720,6 +745,7 @@ class StepCapture:
         self._graph_out = None
         self._fast_replay = None
         self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
@@ -809,6 +835,10 @@ class StepCapture:
 
         grouping = PackedLinears(self._linear_groups, self._max_retained_bytes) if self._linear_groups else None
         self._linear_groups = ()
+        if self._gated_mlp_pairs:
+            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
+            prepack_gated_mlp_weights(self._gated_mlp_pairs)
+            self._gated_mlp_pairs = ()
         scalar_epoch = _core._step_scalar_epoch() if jt.flags.no_grad else None
         objects = []
         if jt.flags.no_grad:
@@ -966,6 +996,9 @@ class StepCapture:
                 ]
 
         cap.pure_code.clear()
+        if cap.extra_folded_leaves:
+            packed_leaves = list(packed_leaves or ()) + cap.extra_folded_leaves
+            cap.extra_folded_leaves.clear()
         if packed_leaves:
             cap.folded_leaves = (cap.folded_leaves or []) + packed_leaves
         # Folding can finish a returned intermediate while evaluating one of
@@ -1051,35 +1084,35 @@ class StepCapture:
         return cap, self._results(cap, outputs, (args, kwargs))
 
     def _results(self, cap, sources, call_inputs):
-        if jt.flags.no_grad and self._cuda_graph and sources is self._graph_out:
+        if self._cuda_graph and sources is self._graph_out:
             outs = []
+            no_grad = bool(jt.flags.no_grad)
             for value, source in zip(cap.outputs, sources):
-                out = _core._try_snapshot_cuda_step_output(source)
+                req = (not no_grad) and bool(value.requires_grad)
+                out = _core._try_snapshot_cuda_step_output(source, req)
                 if out is None:
                     out = _empty_like(value)
-                    out._copy_into(source, False)
+                    with jt.no_grad():
+                        out._copy_into(source, False)
                 outs.append(out)
+            if not no_grad:
+                guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
+                if guarded:
+                    extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+                    differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
+                    if differentiable:
+                        for i in guarded:
+                            outs[i] = _replayed_result(outs[i], differentiable)
             return _rebuild(cap.template, outs)
 
         outs = [_empty_like(o) for o in cap.outputs]
         with jt.no_grad():
             for out, src in zip(outs, sources):
                 out._copy_into(src, False)
-        # The values are copies out of the recorded step, with no autograd
-        # edge to this call's inputs or to the step's parameters: a grad
-        # through them used to answer zero (`jt.grad(step(x), x)` was 4, 0,
-        # 0 for x = 2, 3, 4), and the step's part of a grad that also had
-        # another path was dropped without a word (`step(x) + x.sum()` gave
-        # 1, where 7 is right). Each result is given that edge back through
-        # `_ReplayedResult`, whose backward raises: a grad that would flow
-        # into the step fails, one that does not is untouched.
-        # Detached readouts already have no gradient path into the step.
-        # Building a Function for them tapes every parameter despite its
-        # output being nondifferentiable (hundreds of tapes per scalar loss).
         guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
         if not jt.flags.no_grad and guarded:
-            differentiable = _unique(cap.differentiable_leaves + [
-                v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)])
+            extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+            differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
             if differentiable:
                 for i in guarded:
                     outs[i] = _replayed_result(outs[i], differentiable)
@@ -1120,6 +1153,10 @@ class StepCapture:
                 start = index + 1
         if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
             return "a captured leaf was rebound or changed its gradient policy"
+        if cap.leaf_ptr_guards:
+            for holder, ptr in cap.leaf_ptr_guards:
+                if holder.var_ptr != ptr:
+                    return "a value the step baked in has changed"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
@@ -1240,14 +1277,25 @@ class StepCapture:
         if pending:
             jt.sync(pending, False, False)
         dynamic_prefix = cap.dynamic_prefix is not None
-        if dynamic_prefix:
+        skip_dynamic_preflight = (
+            dynamic_prefix
+            and not cap.prologue
+            and not cap.state_lists[1]
+            and bool(self._cuda_graph)
+            and self._graph_has_host_prefix
+            and not _core.graph_leaves_moved(self._cuda_graph)
+        )
+        if dynamic_prefix and not skip_dynamic_preflight:
             # Dynamic extents must be checked before prologue hooks advance
             # optimizer counters or the RNG. Prefix work is read-only; an
             # incompatible extent therefore still permits exactly one eager
             # step on the original inputs and current training state.
             with jt.no_grad(), jt.flag_scope(keep_graph=2):
-                for captured, given in zip(cap.inputs, given):
-                    captured._copy_into(given)
+                staged = (self._cuda_graph and not cap.host_inputs
+                          and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
+                if not staged:
+                    for captured, src in zip(cap.inputs, given):
+                        captured._copy_into(src)
             valid = (_core.graph_prepare_host_prefix(self._cuda_graph, True)
                      if self._cuda_graph else cap.dynamic_prefix.check())
             if not valid:
@@ -1286,10 +1334,13 @@ class StepCapture:
                     jt.flags.keep_graph = outer_keep
                 if preserved:
                     self.stats["preserved"] = self.stats.get("preserved", 0) + 1
-            if not dynamic_prefix:
-                # Dynamic replay has already staged the inputs for preflight.
+            if not dynamic_prefix or skip_dynamic_preflight:
+                # Dynamic replay without prologue hooks stages inputs here so
+                # graph_launch_host_prefix evaluates the dynamic prefix once.
                 with jt.no_grad():
-                    staged = (self._cuda_graph and not self._graph_has_host_prefix
+                    staged = (self._cuda_graph
+                              and (not self._graph_has_host_prefix or skip_dynamic_preflight)
+                              and not cap.host_inputs
                               and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
                     if not staged:
                         for target, source in zip(cap.inputs, given):
@@ -1301,11 +1352,15 @@ class StepCapture:
                     # false means a boundary moved and no device step ran.
                     recorded = _core.graph_launch_host_prefix(self._cuda_graph)
                     if not recorded and dynamic_prefix:
-                        # A user hook changed a previously admitted boundary.
-                        # Retrying Python now would advance its counters twice.
-                        self.invalidate()
-                        raise RuntimeError("a replay hook changed the dynamic prefix; "
-                                           "the training step was not launched")
+                        if skip_dynamic_preflight:
+                            if not _core.graph_leaves_moved(self._cuda_graph):
+                                raise _PrefixChanged
+                        else:
+                            # A user hook changed a previously admitted boundary.
+                            # Retrying Python now would advance its counters twice.
+                            self.invalidate()
+                            raise RuntimeError("a replay hook changed the dynamic prefix; "
+                                               "the training step was not launched")
                 else:
                     _core.graph_launch(self._cuda_graph)
                     recorded = True
@@ -1321,6 +1376,7 @@ class StepCapture:
                 self._graph_out = None
                 self._fast_replay = None
                 self._fast_replay_output_kind = -1
+                self._fast_rebuilder = None
                 self._graph_has_host_prefix = False
                 self._graph_has_dynamic_prefix = False
                 self._graph_host_prefix_bytes = 0
@@ -1351,15 +1407,26 @@ class StepCapture:
     def _build_fast_replay(self, cap, args, kwargs):
         self._fast_replay = None
         self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         if (not self._cuda_graph or self._graph_out is None
-                or self._graph_has_host_prefix or cap.state or cap.host_inputs
-                or cap.dynamic_prefix is not None or cap.prologue or cap.guards
-                or cap.object_arguments is not None or cap.scalar_guards
-                or not jt.flags.no_grad):
+                or self._graph_has_host_prefix or cap.host_inputs
+                or cap.dynamic_prefix is not None):
             return
         builder = getattr(_core, "_build_fast_cuda_step_replay", None)
         if builder is None:
             return
+        scalar_guards_arg = None
+        if cap.scalar_guards:
+            scalar_guards_arg = []
+            for source, version, snapshot in cap.scalar_guards.values():
+                if snapshot is not None:
+                    return
+                scalar_guards_arg.append((source, version))
+        obj_args_arg = None
+        if cap.object_arguments is not None:
+            objects, _, reads = cap.object_arguments
+            obj_args_arg = (objects, reads if reads else None)
+        leaf_ptr_guards_arg = cap.leaf_ptr_guards if cap.leaf_ptr_guards else None
         template = cap.template
         n_outs = len(self._graph_out)
         if template == ("var", 0) and n_outs == 1:
@@ -1372,26 +1439,39 @@ class StepCapture:
         else:
             output_kind = 3
         pool_handle = self._pool.handle if self._pool is not None else 0
+        holders, olds = cap.state_lists
+        out_reqs = [bool(o.requires_grad) for o in cap.outputs]
         cap_obj = builder(
             self._cuda_graph, pool_handle, bool(self._guard_external_backward),
-            args, kwargs if kwargs else None, cap.inputs, cap.pending_roots,
-            cap.folded_leaves, cap.gradient_leaves or None,
-            cap.constant_inputs or None, self._graph_out, output_kind)
+            bool(jt.flags.no_grad), args, kwargs if kwargs else None,
+            cap.inputs, cap.pending_roots, cap.folded_leaves,
+            cap.gradient_leaves or None, cap.constant_inputs or None,
+            holders if holders else None, olds if olds else None,
+            cap.guards if cap.guards else None,
+            cap.prologue if cap.prologue else None, out_reqs,
+            cap.differentiable_leaves if cap.differentiable_leaves else None,
+            self._graph_out, output_kind,
+            obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg)
         if cap_obj is not None:
             self._fast_replay = cap_obj
             self._fast_replay_output_kind = output_kind
+            self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
 
     def __call__(self, *args, **kwargs):
         fast = self._fast_replay
-        if fast is not None:
+        if (fast is not None
+                and _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS is not None
+                and _core._try_stage_cuda_step_inputs is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
             out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
             if out is not None:
                 self._cap_replays += 1
                 self.stats["replayed"] += 1
                 self.stats["graph"] += 1
-                if self._fast_replay_output_kind == 3:
-                    return _rebuild(self._capture.template, out)
+                rebuilder = self._fast_rebuilder
+                if rebuilder is not None:
+                    return rebuilder(out)
                 return out
+        fast = None
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
             return self._eager(args, kwargs)
@@ -1437,11 +1517,27 @@ class StepCapture:
                 self._seen = signature
                 if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
                     from jittor.nn.functional._parallel_linear import LinearDiscovery, parallel_linear_scope
+                    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _GATED_DISCOVERY
                     inputs = _input_vars((args, kwargs), [])
                     discovery = LinearDiscovery(inputs)
-                    with parallel_linear_scope(discovery):
-                        result = self._eager(args, kwargs)
+                    gated_pairs = []
+                    gated_token = _GATED_DISCOVERY.set(gated_pairs)
+                    try:
+                        with parallel_linear_scope(discovery):
+                            result = self._eager(args, kwargs)
+                    finally:
+                        _GATED_DISCOVERY.reset(gated_token)
                     self._linear_groups = discovery.groups() if self._refused is None else ()
+                    self._gated_mlp_pairs = tuple(gated_pairs) if self._refused is None else ()
+                    if self._gated_mlp_pairs and self._linear_groups:
+                        gated_weights = {
+                            id(w) for w_gate, w_up in self._gated_mlp_pairs
+                            for w in (w_gate, w_up)
+                        }
+                        self._linear_groups = tuple(
+                            group for group in self._linear_groups
+                            if not any(id(operands[0]) in gated_weights for _, operands, _ in group[1])
+                        )
                     if self._specialize_inputs and self._guard_external_backward and self._refused is None:
                         self._input_versions = tuple(map(_input_storage_version, inputs))
                     return result
@@ -1499,6 +1595,7 @@ class StepCapture:
         """
         self._fast_replay = None
         self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         if self._cuda_graph:
             _core.graph_release(self._cuda_graph)
             self._cuda_graph = 0
@@ -1508,6 +1605,7 @@ class StepCapture:
         self._graph_host_prefix_bytes = 0
         self._cap_replays = 0
         self._linear_groups = ()
+        self._gated_mlp_pairs = ()
         cap, self._capture = self._capture, None
         if cap is None:
             self._pool = None
@@ -1554,7 +1652,7 @@ class _PolicyStep(StepCapture):
             return None, result
         leaves = [v for v in _module_vars(module) if isinstance(v, jt.Var)]
         ref = self._module_ref
-        cap.guards.append((lambda: [v.var_ptr for v in leaves], [v.var_ptr for v in leaves]))
+        cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
         cap.guards.append((lambda: _training(ref()), _training(module)))
         return cap, result
 
