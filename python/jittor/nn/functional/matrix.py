@@ -166,6 +166,12 @@ def _supports_cublas_complex(a, b, trans_a=False, trans_b=False):
 
 
 def _cublas_matmul(a, b, trans_a=False, trans_b=False):
+    if not trans_a and _jittor_dtype_name(a.dtype) == "float32" and a.placement_backend == 1:
+        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import tiny_2d_matmul
+
+        specialized = tiny_2d_matmul(a, b, trans_a, trans_b)
+        if specialized is not None:
+            return specialized
     return get_library_ops("cublas").cublas_matmul(a, b, trans_a, trans_b)
 
 
@@ -174,19 +180,26 @@ def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0,
     if sequence_major_output:
         a, b = _broadcast_batch_dims(a, b)
         return get_library_ops("cublas").cublas_batched_matmul(a, b, trans_a, trans_b, alpha, True)
-    if (jt.flags.keep_graph == 2 and jt.flags.no_grad and not trans_a
-            and alpha == 1.0 and _jittor_dtype_name(a.dtype) == "float32"):
+    if _jittor_dtype_name(a.dtype) == "float32" and a.placement_backend == 1:
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
             narrow_batched_matmul,
             short_batched_matmul,
+            small_col_batched_matmul,
+            tiny_batched_matmul,
         )
-        from ._layout import peel_pending_contiguous_slice_view
 
-        pa = peel_pending_contiguous_slice_view(a)
-        pb = peel_pending_contiguous_slice_view(b)
-        specialized = short_batched_matmul(pa, pb, trans_b)
-        if specialized is None and not trans_b:
-            specialized = narrow_batched_matmul(a, b)
+        specialized = tiny_batched_matmul(a, b, trans_a, trans_b, alpha)
+        if specialized is None and trans_a and not trans_b:
+            specialized = small_col_batched_matmul(a, b, trans_a, trans_b, alpha)
+        if (specialized is None and jt.flags.keep_graph == 2 and jt.flags.no_grad
+                and not trans_a and alpha == 1.0):
+            from ._layout import peel_pending_contiguous_slice_view
+
+            pa = peel_pending_contiguous_slice_view(a)
+            pb = peel_pending_contiguous_slice_view(b)
+            specialized = short_batched_matmul(pa, pb, trans_b)
+            if specialized is None and not trans_b:
+                specialized = narrow_batched_matmul(a, b)
         if specialized is not None:
             return specialized
     if type(alpha) is float:

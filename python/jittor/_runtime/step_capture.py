@@ -1670,9 +1670,21 @@ def capture_step(fn, *, record=True):
     return StepCapture(fn, record=record)
 
 
-def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout):
+def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
     """Run pre-transposed FP32 NN cuBLASLt linear (zero runtime transpose)."""
-    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _HEADER, _gemm_source
+    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
+        _HEADER,
+        _gemm_source,
+        _source as _lt_bias_source,
+    )
+    from jittor.nn.functional.activation import offer_activation
+
+    if not value.is_finished and value._producer_op() == "binary.add":
+        from jittor.backends.cuda.kernels.nn.softmax_cuda import try_fused_bcast_sub_gather_add
+
+        fused_in = try_fused_bcast_sub_gather_add(value)
+        if fused_in is not None:
+            value = fused_in
 
     shape = [int(d) for d in value.shape]
     src = _gemm_source(
@@ -1683,6 +1695,18 @@ def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout):
                   cuda_header=_HEADER, cuda_src=src).stop_grad()
     if jt.flags.keep_graph == 2:
         out = _remember_pure_code(out)
+    if orig_weight is not None and jt.flags.no_grad and not jt.flags.amp_reg and rows >= 16:
+        def _build_act(act, _v=value, _w=orig_weight, _b=bias, _shape=shape,
+                       _rows=rows, _cin=cin, _cout=cout):
+            if act not in ("gelu_tanh", "relu"):
+                return None
+            act_src = _lt_bias_source(_rows, _cin, _cout, "float32", False, act)
+            act_out = jt.code(_shape[:-1] + [_cout], "float32", [_v, _w, _b],
+                              cuda_header=_HEADER, cuda_src=act_src).stop_grad()
+            if jt.flags.keep_graph == 2:
+                act_out = _remember_pure_code(act_out)
+            return act_out
+        offer_activation(out, _build_act)
     return out
 
 
@@ -1856,7 +1880,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
             if tuple(_version(t) for t in live) != checks:
                 return None
             self._fp32_nn_used[wt.var_ptr] = (live, checks)
-            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout)
+            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout, orig_weight=weight)
 
         def guarded_leaves(self):
             leaves = list(super().guarded_leaves())
