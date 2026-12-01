@@ -256,8 +256,14 @@ class Normalize(_nn.Module):
         t = tensor if isinstance(tensor, _jt.Var) else _jt.array(tensor)
         t = t.float32()
         c = t.shape[-3]
-        m = _jt.array(_np.asarray(self.mean, dtype=_np.float32)).reshape((c, 1, 1))
-        s = _jt.array(_np.asarray(self.std, dtype=_np.float32)).reshape((c, 1, 1))
+        mean_arr = _np.asarray(self.mean, dtype=_np.float32).reshape(-1)
+        std_arr = _np.asarray(self.std, dtype=_np.float32).reshape(-1)
+        if mean_arr.size == 1:
+            mean_arr = _np.repeat(mean_arr, c)
+        if std_arr.size == 1:
+            std_arr = _np.repeat(std_arr, c)
+        m = _jt.array(mean_arr).reshape((c, 1, 1))
+        s = _jt.array(std_arr).reshape((c, 1, 1))
         return _frontend_tensor((t - m) / s)
 
     forward = execute
@@ -490,6 +496,64 @@ class CenterCrop(_nn.Module):
 
     def __repr__(self):
         return f"CenterCrop(size={self.size})"
+
+
+class RandomCrop(_nn.Module):
+    """torchvision.transforms.RandomCrop for PIL images and tensors."""
+
+    def __init__(self, size, padding=None, pad_if_needed=False, fill=0, padding_mode="constant"):
+        super().__init__()
+        if isinstance(size, (list, tuple)) and len(size) == 1:
+            size = int(size[0])
+        self.size = (size, size) if isinstance(size, int) else (int(size[0]), int(size[1]))
+        self.padding = padding
+        self.pad_if_needed = bool(pad_if_needed)
+        self.fill = fill
+        self.padding_mode = padding_mode
+
+    @staticmethod
+    def get_params(img, output_size):
+        import random
+        from PIL import Image as _Im
+        if isinstance(img, _Im.Image):
+            w, h = img.width, img.height
+        else:
+            h, w = int(img.shape[-2]), int(img.shape[-1])
+        th, tw = output_size
+        if h < th or w < tw:
+            raise ValueError(f"Required crop size {(th, tw)} is larger than input image size {(h, w)}")
+        i = 0 if h == th else random.randint(0, h - th)
+        j = 0 if w == tw else random.randint(0, w - tw)
+        return i, j, th, tw
+
+    def execute(self, img):
+        from PIL import Image as _Im, ImageOps as _ImageOps
+        th, tw = self.size
+        if isinstance(img, _Im.Image):
+            if self.padding is not None:
+                img = _ImageOps.expand(img, border=self.padding, fill=self.fill)
+            if self.pad_if_needed:
+                pad_w = max(0, tw - img.width)
+                pad_h = max(0, th - img.height)
+                if pad_w or pad_h:
+                    img = _ImageOps.expand(img, border=(pad_w, pad_h, pad_w, pad_h), fill=self.fill)
+            i, j, ch, cw = self.get_params(img, self.size)
+            return img.crop((j, i, j + cw, i + ch))
+        x = img if isinstance(img, _jt.Var) else _jt.array(img)
+        if self.padding is not None:
+            x = _pad(x, self.padding, fill=self.fill, padding_mode=self.padding_mode)
+        if self.pad_if_needed:
+            pad_h = max(0, th - int(x.shape[-2]))
+            pad_w = max(0, tw - int(x.shape[-1]))
+            if pad_w or pad_h:
+                x = _pad(x, [pad_w, pad_h, pad_w, pad_h], fill=self.fill, padding_mode=self.padding_mode)
+        i, j, ch, cw = self.get_params(x, self.size)
+        return _frontend_tensor(x[..., i:i + ch, j:j + cw])
+
+    forward = execute
+
+    def __repr__(self):
+        return f"RandomCrop(size={self.size}, padding={self.padding})"
 
 
 class ColorJitter:
@@ -775,7 +839,7 @@ _CONCRETE = {"InterpolationMode": InterpolationMode, "ImageReadMode": ImageReadM
              # real class-based transforms (torchvision.transforms.*)
              "Compose": Compose, "Normalize": Normalize, "ToTensor": ToTensor,
              "Resize": Resize, "ToPILImage": ToPILImage, "Lambda": Lambda,
-             "CenterCrop": CenterCrop, "ColorJitter": ColorJitter,
+             "CenterCrop": CenterCrop, "RandomCrop": RandomCrop, "ColorJitter": ColorJitter,
              "RandomResizedCrop": RandomResizedCrop,
              "ConvertImageDtype": ConvertImageDtype,
              "RandomHorizontalFlip": RandomHorizontalFlip}

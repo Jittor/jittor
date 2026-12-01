@@ -334,3 +334,47 @@ def test_autocast_preserves_registered_buffer_dtype(native_device):
     result.float().sum().backward()
     assert module.buffer_dtypes == ["torch.float32", "torch.float32"]
     assert module.offset.dtype == torch.float32
+
+
+def test_checkpoint_replays_parameter_dict_and_parameter_list(native_device):
+    class ContainerAdapter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.adapters = torch.nn.ParameterDict({
+                "default": torch.nn.Parameter(torch.tensor([[0.5, -0.25], [0.75, 0.5]], device=native_device)),
+            })
+            self.scales = torch.nn.ParameterList([
+                torch.nn.Parameter(torch.tensor([1.5, -0.5], device=native_device)),
+            ])
+            self.calls = 0
+
+        def forward(self, value):
+            self.calls += 1
+            return (value @ self.adapters["default"]) * self.scales[0]
+
+    plain, checked = ContainerAdapter(), ContainerAdapter()
+    x = torch.tensor([[0.2, 0.8], [-0.4, 0.6]], device=native_device, requires_grad=True)
+    y = x.detach().clone().requires_grad_(True)
+    plain(x).square().sum().backward()
+    orig_dict_param = checked.adapters["default"]
+    orig_list_param = checked.scales[0]
+
+    actual = checkpoint(checked, y)
+    assert checked.calls == 1
+    actual.square().sum().backward()
+    assert checked.calls == 2
+    assert checked.adapters["default"] is orig_dict_param
+    assert checked.scales[0] is orig_list_param
+    np.testing.assert_allclose(snapshot(y.grad), snapshot(x.grad), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(
+        snapshot(checked.adapters["default"].grad),
+        snapshot(plain.adapters["default"].grad),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        snapshot(checked.scales[0].grad),
+        snapshot(plain.scales[0].grad),
+        rtol=1e-5,
+        atol=1e-6,
+    )
