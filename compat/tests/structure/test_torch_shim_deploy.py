@@ -66,6 +66,16 @@ class TestTorchShimDeploy(unittest.TestCase):
             "torchvision\n", encoding="utf-8"
         )
 
+    def _write_torchcodec_metadata(self, source):
+        metadata_root = source / "torchcodec_dist_info"
+        metadata_root.mkdir()
+        (metadata_root / "METADATA").write_text(
+            "Name: torchcodec\nVersion: 0.10.0\n", encoding="utf-8"
+        )
+        (metadata_root / "top_level.txt").write_text(
+            "torchcodec\n", encoding="utf-8"
+        )
+
     def test_resource_root_is_resolved_per_call(self):
         source = Path(deploy_module.__file__).resolve().parent / "resources"
         with tempfile.TemporaryDirectory() as target, mock.patch.object(
@@ -161,6 +171,7 @@ class TestTorchShimDeploy(unittest.TestCase):
         self._write_torch_metadata(source)
         self._write_flash_attn_metadata(source)
         self._write_torchvision_metadata(source)
+        self._write_torchcodec_metadata(source)
         for relative in (
             "example/__init__.py",
             "example/helpers.py",
@@ -297,6 +308,10 @@ class TestTorchShimDeploy(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "torchvision metadata"):
             deploy_module._plan(source / "target", resource_root=source)
 
+        self._write_torchvision_metadata(source)
+        with self.assertRaisesRegex(RuntimeError, "torchcodec metadata"):
+            deploy_module._plan(source / "target", resource_root=source)
+
     def test_plan_rejects_any_first_level_stub_directory_without_initializer(self):
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
@@ -329,6 +344,7 @@ class TestTorchShimDeploy(unittest.TestCase):
         self._write_torch_metadata(source)
         self._write_flash_attn_metadata(source)
         self._write_torchvision_metadata(source)
+        self._write_torchcodec_metadata(source)
 
         planned = deploy_module._plan(source / "target", resource_root=source)
 
@@ -349,6 +365,7 @@ class TestTorchShimDeploy(unittest.TestCase):
         self._write_torch_metadata(source)
         self._write_flash_attn_metadata(source)
         self._write_torchvision_metadata(source)
+        self._write_torchcodec_metadata(source)
 
         _checked_target, problems = deploy_module.check_details(
             source / "stubs", resource_root=source
