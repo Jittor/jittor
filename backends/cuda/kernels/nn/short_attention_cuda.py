@@ -607,3 +607,982 @@ def try_fused_attention_matmul(probs, value):
     if out4 is None:
         return None
     return out4.reshape((int(probs.shape[0]), lq, d)) if probs.ndim == 3 else out4
+
+
+# ---------------------------------------------------------------------------
+# High-throughput inference FlashAttention kernels (D=64):
+# 1. FP32 register-tiled FlashAttention (BM=64, BN=32, 16x8 subwarp, shuffle PV)
+#    + FP32 Split-KV for low-query / long-key cross-attention (Lq<=32, Lk>=256).
+# 2. FP16 TensorCore mma.sync.aligned.m16n8k16 FlashAttention-2 (BM=64, BN=64,
+#    overflow-guarded mma.f16 with per-tile exact mma.f32 fallback).
+# Both consume zero-copy strided QKV views (e.g. PackedLinears [B,S,3,H,D]).
+# ---------------------------------------------------------------------------
+
+def _dense_storage_layout_4d(tensor):
+    """Return ``(dense_root, strides_4d, offset)`` if ``tensor`` is a 4D view
+    with contiguous last dim over a dense CUDA buffer, else None."""
+    if not isinstance(tensor, jt.Var) or tensor.ndim != 4:
+        return None
+    strides = tuple(int(s) for s in tensor._storage_strides())
+    if any(int(n) <= 0 for n in tensor.shape) or strides[-1] != 1 or any(s < 0 for s in strides):
+        return None
+    root = tensor
+    seen = set()
+    while not root._storage_is_contiguous():
+        if id(root) in seen:
+            return None
+        seen.add(id(root))
+        parent = root._view_base_object()
+        if not isinstance(parent, jt.Var):
+            return None
+        root = parent
+    if (dtype_name(root.dtype) != dtype_name(tensor.dtype)
+            or int(root.placement_backend) != int(tensor.placement_backend)):
+        return None
+    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
+        return None
+    offset = int(tensor._storage_offset()) - int(root._storage_offset())
+    end = offset + sum((int(n) - 1) * s for n, s in zip(tensor.shape, strides))
+    if offset < 0 or end >= int(root.numel()):
+        return None
+    return root.detach(), strides, offset
+
+
+def _cuda_min_arch():
+    archs = tuple(int(a) for a in getattr(jt.flags, "cuda_archs", ()) or ())
+    return min(archs) if archs else 0
+
+
+@lru_cache(maxsize=64)
+def _fp32_tiled_header(mask_kind, is_causal, seq_major_out, aligned_qkv=True):
+    # mask_kind: 0 = none, 1 = bool, 2 = float32 additive
+    mask_param = ""
+    if mask_kind == 1:
+        mask_param = ", const bool* __restrict__ mask, int msb, int msh, int msq, int msk"
+    elif mask_kind == 2:
+        mask_param = ", const float* __restrict__ mask, int msb, int msh, int msq, int msk"
+    mask_apply = ""
+    if mask_kind == 1:
+        mask_apply = """
+            if (qr < Lq) {
+                const int mbase = b * msb + h * msh + qr * msq;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    int kc = k0 + tx * 4 + c;
+                    if (kc < Lk && !mask[mbase + kc * msk]) s[r][c] = -INFINITY;
+                }
+            }"""
+    elif mask_kind == 2:
+        mask_apply = """
+            if (qr < Lq) {
+                const int mbase = b * msb + h * msh + qr * msq;
+                const int kc0 = k0 + tx * 4;
+                if (msk == 1 && kc0 + 4 <= Lk && ((reinterpret_cast<uintptr_t>(mask + mbase + kc0) & 15u) == 0)) {
+                    float4 mv = *reinterpret_cast<const float4*>(mask + mbase + kc0);
+                    s[r][0] += mv.x * LOG2E;
+                    s[r][1] += mv.y * LOG2E;
+                    s[r][2] += mv.z * LOG2E;
+                    s[r][3] += mv.w * LOG2E;
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int kc = kc0 + c;
+                        if (kc < Lk) s[r][c] += mask[mbase + kc * msk] * LOG2E;
+                    }
+                }
+            }"""
+    causal_k_end = "min(Lk, q_block + 64)" if is_causal else "Lk"
+    causal_cond = "kc >= Lk || kc > qr" if is_causal else "kc >= Lk"
+    out_offset = (
+        "((long long)b * Lq + qr) * (long long)H * 64LL + (long long)h * 64LL"
+        if seq_major_out else
+        "((long long)bh * Lq + qr) * 64LL"
+    )
+    ld4_body = (
+        "return *reinterpret_cast<const float4*>(ptr);"
+        if aligned_qkv else
+        "if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0) return *reinterpret_cast<const float4*>(ptr);\n"
+        "    return make_float4(ptr[0], ptr[1], ptr[2], ptr[3]);"
+    )
+    return f"""
+namespace jittor {{
+__device__ __forceinline__ float jt_fa_exp2f(float x) {{
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}}
+__device__ __forceinline__ float4 jt_fa_ld4_f32(const float* ptr) {{
+    {ld4_body}
+}}
+
+__global__ __launch_bounds__(128)
+static void jt_fp32_tiled_attn_d64(
+        const float* __restrict__ Q, int qsb, int qsh, int qss,
+        const float* __restrict__ K, int ksb, int ksh, int kss,
+        const float* __restrict__ V, int vsb, int vsh, int vss,
+        float* __restrict__ O,
+        int H, int Lq, int Lk, float scale_log2e{mask_param}) {{
+    const int q_block = blockIdx.x * 64;
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int tid = threadIdx.x;
+    const int ty = tid >> 3;
+    const int tx = tid & 7;
+    const unsigned submask = 0xffu << (tid & 24);
+    const float LOG2E = 1.4426950408889634f;
+
+    const float* qb = Q + b * qsb + h * qsh;
+    const float* kb = K + b * ksb + h * ksh;
+    const float* vb = V + b * vsb + h * vsh;
+
+    __shared__ float sQ[64][68];
+    __shared__ float sK[64][36];
+    __shared__ float sV[32][68];
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {{
+        int idx = tid + i * 128;
+        int r = idx >> 4;
+        int c4 = (idx & 15) * 4;
+        int qr = q_block + r;
+        float4 v = (qr < Lq) ? jt_fa_ld4_f32(qb + qr * qss + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        sQ[r][c4 + 0] = v.x * scale_log2e;
+        sQ[r][c4 + 1] = v.y * scale_log2e;
+        sQ[r][c4 + 2] = v.z * scale_log2e;
+        sQ[r][c4 + 3] = v.w * scale_log2e;
+    }}
+
+    float o[4][8];
+    float m_max[4], l_sum[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {{
+        m_max[r] = -INFINITY;
+        l_sum[r] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) o[r][c] = 0.0f;
+    }}
+
+    const int k_end = {causal_k_end};
+    for (int k0 = 0; k0 < k_end; k0 += 32) {{
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {{
+            int idx = tid + i * 128;
+            int kl = idx >> 4;
+            int c4 = (idx & 15) * 4;
+            int kr = k0 + kl;
+            float4 kv = (kr < Lk) ? jt_fa_ld4_f32(kb + kr * kss + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 vv = (kr < Lk) ? jt_fa_ld4_f32(vb + kr * vss + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            sK[c4 + 0][kl] = kv.x; sK[c4 + 1][kl] = kv.y;
+            sK[c4 + 2][kl] = kv.z; sK[c4 + 3][kl] = kv.w;
+            sV[kl][c4 + 0] = vv.x; sV[kl][c4 + 1] = vv.y;
+            sV[kl][c4 + 2] = vv.z; sV[kl][c4 + 3] = vv.w;
+        }}
+        __syncthreads();
+
+        float s[4][4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r)
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) s[r][c] = 0.0f;
+
+        #pragma unroll
+        for (int d = 0; d < 64; ++d) {{
+            float q0 = sQ[ty * 4 + 0][d];
+            float q1 = sQ[ty * 4 + 1][d];
+            float q2 = sQ[ty * 4 + 2][d];
+            float q3 = sQ[ty * 4 + 3][d];
+            float4 kv = *reinterpret_cast<const float4*>(&sK[d][tx * 4]);
+            s[0][0] = fmaf(q0, kv.x, s[0][0]); s[0][1] = fmaf(q0, kv.y, s[0][1]);
+            s[0][2] = fmaf(q0, kv.z, s[0][2]); s[0][3] = fmaf(q0, kv.w, s[0][3]);
+            s[1][0] = fmaf(q1, kv.x, s[1][0]); s[1][1] = fmaf(q1, kv.y, s[1][1]);
+            s[1][2] = fmaf(q1, kv.z, s[1][2]); s[1][3] = fmaf(q1, kv.w, s[1][3]);
+            s[2][0] = fmaf(q2, kv.x, s[2][0]); s[2][1] = fmaf(q2, kv.y, s[2][1]);
+            s[2][2] = fmaf(q2, kv.z, s[2][2]); s[2][3] = fmaf(q2, kv.w, s[2][3]);
+            s[3][0] = fmaf(q3, kv.x, s[3][0]); s[3][1] = fmaf(q3, kv.y, s[3][1]);
+            s[3][2] = fmaf(q3, kv.z, s[3][2]); s[3][3] = fmaf(q3, kv.w, s[3][3]);
+        }}
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {{
+            int qr = q_block + ty * 4 + r;
+            {mask_apply}
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+                int kc = k0 + tx * 4 + c;
+                if ({causal_cond}) s[r][c] = -INFINITY;
+            }}
+        }}
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {{
+            float rmax = fmaxf(fmaxf(s[r][0], s[r][1]), fmaxf(s[r][2], s[r][3]));
+            rmax = fmaxf(rmax, __shfl_xor_sync(submask, rmax, 4, 8));
+            rmax = fmaxf(rmax, __shfl_xor_sync(submask, rmax, 2, 8));
+            rmax = fmaxf(rmax, __shfl_xor_sync(submask, rmax, 1, 8));
+            float new_max = fmaxf(m_max[r], rmax);
+            if (new_max > -INFINITY) {{
+                float alpha = (m_max[r] > -INFINITY) ? jt_fa_exp2f(m_max[r] - new_max) : 0.0f;
+                m_max[r] = new_max;
+                l_sum[r] *= alpha;
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) o[r][c] *= alpha;
+                float psum = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {{
+                    float p = jt_fa_exp2f(s[r][c] - new_max);
+                    s[r][c] = p;
+                    psum += p;
+                }}
+                psum += __shfl_xor_sync(submask, psum, 4, 8);
+                psum += __shfl_xor_sync(submask, psum, 2, 8);
+                psum += __shfl_xor_sync(submask, psum, 1, 8);
+                l_sum[r] += psum;
+            }} else {{
+                s[r][0] = s[r][1] = s[r][2] = s[r][3] = 0.0f;
+            }}
+        }}
+
+        #pragma unroll
+        for (int src = 0; src < 8; ++src) {{
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {{
+                int kl = src * 4 + c;
+                float4 v0 = *reinterpret_cast<const float4*>(&sV[kl][tx * 4]);
+                float4 v1 = *reinterpret_cast<const float4*>(&sV[kl][32 + tx * 4]);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {{
+                    float p = __shfl_sync(submask, s[r][c], src, 8);
+                    o[r][0] = fmaf(p, v0.x, o[r][0]);
+                    o[r][1] = fmaf(p, v0.y, o[r][1]);
+                    o[r][2] = fmaf(p, v0.z, o[r][2]);
+                    o[r][3] = fmaf(p, v0.w, o[r][3]);
+                    o[r][4] = fmaf(p, v1.x, o[r][4]);
+                    o[r][5] = fmaf(p, v1.y, o[r][5]);
+                    o[r][6] = fmaf(p, v1.z, o[r][6]);
+                    o[r][7] = fmaf(p, v1.w, o[r][7]);
+                }}
+            }}
+        }}
+        __syncthreads();
+    }}
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {{
+        int qr = q_block + ty * 4 + r;
+        if (qr < Lq) {{
+            float inv = (l_sum[r] > 0.0f) ? (1.0f / l_sum[r]) : 0.0f;
+            long long off = {out_offset};
+            *reinterpret_cast<float4*>(O + off + tx * 4) = make_float4(o[r][0]*inv, o[r][1]*inv, o[r][2]*inv, o[r][3]*inv);
+            *reinterpret_cast<float4*>(O + off + 32 + tx * 4) = make_float4(o[r][4]*inv, o[r][5]*inv, o[r][6]*inv, o[r][7]*inv);
+        }}
+    }}
+}}
+}} // namespace jittor
+"""
+
+
+@lru_cache(maxsize=16)
+def _fp32_splitkv_header(warps, seq_major_out):
+    q_cap = warps * 4
+    threads = warps * 32
+    out_offset = (
+        "((long long)b * Lq + qr) * (long long)H * 64LL + (long long)h * 64LL"
+        if seq_major_out else
+        "((long long)bh * Lq + qr) * 64LL"
+    )
+    return f"""
+namespace jittor {{
+__device__ __forceinline__ float jt_skv_exp2f(float x) {{
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}}
+__device__ __forceinline__ float4 jt_skv_ld4_f32(const float* ptr) {{
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0)
+        return *reinterpret_cast<const float4*>(ptr);
+    return make_float4(ptr[0], ptr[1], ptr[2], ptr[3]);
+}}
+
+__global__ __launch_bounds__({threads})
+static void jt_fp32_splitkv_partial_d64(
+        const float* __restrict__ Q, long long qsb, long long qsh, long long qss,
+        const float* __restrict__ K, long long ksb, long long ksh, long long kss,
+        const float* __restrict__ V, long long vsb, long long vsh, long long vss,
+        float* __restrict__ O_part, float* __restrict__ M_part, float* __restrict__ L_part,
+        int H, int Lq, int Lk, int n_splits, float scale_log2e) {{
+    const int split = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int chunk = (Lk + n_splits - 1) / n_splits;
+    const int k_start = split * chunk;
+    const int k_end = min(Lk, k_start + chunk);
+
+    const float* qb = Q + (long long)b * qsb + (long long)h * qsh;
+    const float* kb = K + (long long)b * ksb + (long long)h * ksh;
+    const float* vb = V + (long long)b * vsb + (long long)h * vsh;
+
+    __shared__ float sQ[{q_cap}][68];
+    __shared__ float sK[64][36];
+    __shared__ float sV[32][68];
+
+    for (int idx = tid; idx < {q_cap} * 16; idx += {threads}) {{
+        int r = idx >> 4;
+        int c4 = (idx & 15) * 4;
+        float4 v = (r < Lq) ? jt_skv_ld4_f32(qb + (long long)r * qss + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        sQ[r][c4 + 0] = v.x * scale_log2e;
+        sQ[r][c4 + 1] = v.y * scale_log2e;
+        sQ[r][c4 + 2] = v.z * scale_log2e;
+        sQ[r][c4 + 3] = v.w * scale_log2e;
+    }}
+
+    float o[4][2];
+    float m_max[4], l_sum[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {{
+        m_max[r] = -INFINITY; l_sum[r] = 0.0f;
+        o[r][0] = 0.0f; o[r][1] = 0.0f;
+    }}
+
+    for (int k0 = k_start; k0 < k_end; k0 += 32) {{
+        for (int idx = tid; idx < 32 * 16; idx += {threads}) {{
+            int kl = idx >> 4;
+            int c4 = (idx & 15) * 4;
+            int kr = k0 + kl;
+            float4 kv = (kr < k_end) ? jt_skv_ld4_f32(kb + (long long)kr * kss + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 vv = (kr < k_end) ? jt_skv_ld4_f32(vb + (long long)kr * vss + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            sK[c4 + 0][kl] = kv.x; sK[c4 + 1][kl] = kv.y;
+            sK[c4 + 2][kl] = kv.z; sK[c4 + 3][kl] = kv.w;
+            sV[kl][c4 + 0] = vv.x; sV[kl][c4 + 1] = vv.y;
+            sV[kl][c4 + 2] = vv.z; sV[kl][c4 + 3] = vv.w;
+        }}
+        __syncthreads();
+
+        float s[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        #pragma unroll
+        for (int d = 0; d < 64; ++d) {{
+            float kv = sK[d][lane];
+            s[0] = fmaf(sQ[warp * 4 + 0][d], kv, s[0]);
+            s[1] = fmaf(sQ[warp * 4 + 1][d], kv, s[1]);
+            s[2] = fmaf(sQ[warp * 4 + 2][d], kv, s[2]);
+            s[3] = fmaf(sQ[warp * 4 + 3][d], kv, s[3]);
+        }}
+        if (k0 + lane >= k_end) s[0] = s[1] = s[2] = s[3] = -INFINITY;
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {{
+            float rmax = s[r];
+            for (int off = 16; off > 0; off >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, off));
+            float nm = fmaxf(m_max[r], rmax);
+            if (nm > -INFINITY) {{
+                float alpha = (m_max[r] > -INFINITY) ? jt_skv_exp2f(m_max[r] - nm) : 0.0f;
+                m_max[r] = nm;
+                l_sum[r] *= alpha;
+                o[r][0] *= alpha; o[r][1] *= alpha;
+                float p = jt_skv_exp2f(s[r] - nm);
+                s[r] = p;
+                float psum = p;
+                for (int off = 16; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, off);
+                l_sum[r] += psum;
+            }} else {{
+                s[r] = 0.0f;
+            }}
+        }}
+
+        #pragma unroll
+        for (int kl = 0; kl < 32; ++kl) {{
+            float v0 = sV[kl][lane];
+            float v1 = sV[kl][lane + 32];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {{
+                float p = __shfl_sync(0xffffffffu, s[r], kl);
+                o[r][0] = fmaf(p, v0, o[r][0]);
+                o[r][1] = fmaf(p, v1, o[r][1]);
+            }}
+        }}
+        __syncthreads();
+    }}
+
+    const long long p_idx = ((long long)bh * n_splits + split) * Lq;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {{
+        int qr = warp * 4 + r;
+        if (qr < Lq) {{
+            O_part[(p_idx + qr) * 64LL + lane] = o[r][0];
+            O_part[(p_idx + qr) * 64LL + lane + 32] = o[r][1];
+            if (lane == 0) {{
+                M_part[p_idx + qr] = m_max[r];
+                L_part[p_idx + qr] = l_sum[r];
+            }}
+        }}
+    }}
+}}
+
+__global__ __launch_bounds__(64)
+static void jt_fp32_splitkv_combine_d64(
+        const float* __restrict__ O_part, const float* __restrict__ M_part, const float* __restrict__ L_part,
+        float* __restrict__ O, int H, int Lq, int n_splits) {{
+    const int qr = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int d = threadIdx.x;
+    float m_max = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {{
+        float m = M_part[((long long)bh * n_splits + s) * Lq + qr];
+        m_max = fmaxf(m_max, m);
+    }}
+    float acc = 0.0f, l_tot = 0.0f;
+    if (m_max > -INFINITY) {{
+        for (int s = 0; s < n_splits; ++s) {{
+            long long idx = ((long long)bh * n_splits + s) * Lq + qr;
+            float ms = M_part[idx];
+            if (ms > -INFINITY) {{
+                float w = jt_skv_exp2f(ms - m_max);
+                acc += O_part[idx * 64LL + d] * w;
+                l_tot += L_part[idx] * w;
+            }}
+        }}
+    }}
+    O[{out_offset} + d] = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
+}}
+}} // namespace jittor
+"""
+
+
+@lru_cache(maxsize=16)
+def _fp16_mma_fa2_header(is_causal, seq_major_out, aligned_qkv=True):
+    bm = 128
+    threads = 256
+    q_iters = (bm * 8) // threads
+    kv_iters = (64 * 8) // threads
+    causal_k_tiles = f"((min(Lk, q_block + {bm}) + 63) >> 6)" if is_causal else "((Lk + 63) >> 6)"
+    causal_flag = "true" if is_causal else "false"
+    stype = "int" if aligned_qkv else "long long"
+    out_offset = (
+        "((long long)b * Lq + r0) * (long long)H * 64LL + (long long)h * 64LL"
+        if seq_major_out else
+        "((long long)bh * Lq + r0) * 64LL"
+    )
+    out_offset1 = (
+        "((long long)b * Lq + r1) * (long long)H * 64LL + (long long)h * 64LL"
+        if seq_major_out else
+        "((long long)bh * Lq + r1) * 64LL"
+    )
+    load_q_body = (
+        "jt_fa2_cp16(dst, qb + qr * qss + c * 8);"
+        if aligned_qkv else
+        "const __half* gp = qb + (long long)qr * qss + c * 8; "
+        "if (q_aligned) jt_fa2_cp16(dst, gp); "
+        "else *reinterpret_cast<uint4*>(dst) = jt_fa2_ld8(gp);"
+    )
+    load_kv_body = (
+        "jt_fa2_cp16(dp, src + kr * ss + c * 8);"
+        if aligned_qkv else
+        "const __half* gp = src + (long long)kr * ss + c * 8; "
+        "if (aligned) jt_fa2_cp16(dp, gp); "
+        "else *reinterpret_cast<uint4*>(dp) = jt_fa2_ld8(gp);"
+    )
+    align_decls = "" if aligned_qkv else """
+    const bool q_aligned = ((reinterpret_cast<uintptr_t>(qb) & 15u) == 0) && ((qss & 7LL) == 0);
+    const bool k_aligned = ((reinterpret_cast<uintptr_t>(kb) & 15u) == 0) && ((kss & 7LL) == 0);
+    const bool v_aligned = ((reinterpret_cast<uintptr_t>(vb) & 15u) == 0) && ((vss & 7LL) == 0);"""
+    ld8_helper = "" if aligned_qkv else """
+__device__ __forceinline__ uint4 jt_fa2_ld8(const __half* ptr) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0)
+        return *reinterpret_cast<const uint4*>(ptr);
+    uint4 out;
+    __half* dst = reinterpret_cast<__half*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = ptr[i];
+    return out;
+}"""
+    load_tile_sig = (
+        "auto load_tile = [&](int k0, const __half* src, int ss, __half* dst)"
+        if aligned_qkv else
+        "auto load_tile = [&](int k0, const __half* src, long long ss, bool aligned, __half* dst)"
+    )
+    call_k0 = "load_tile(0, kb, kss, sK);" if aligned_qkv else "load_tile(0, kb, kss, k_aligned, sK);"
+    call_v = "load_tile(k0, vb, vss, sV);" if aligned_qkv else "load_tile(k0, vb, vss, v_aligned, sV);"
+    call_kn = "load_tile((t + 1) * 64, kb, kss, sK);" if aligned_qkv else "load_tile((t + 1) * 64, kb, kss, k_aligned, sK);"
+    return f"""
+#include <cuda_fp16.h>
+namespace jittor {{
+__device__ __forceinline__ float jt_fa2_exp2f(float x) {{
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}}
+__device__ __forceinline__ void jt_fa2_cp16(void* smem_ptr, const void* gmem_ptr) {{
+    uint32_t smem_addr = __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}}
+__device__ __forceinline__ void jt_fa2_mma_f16(
+        uint32_t& d0, uint32_t& d1,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {{
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{{%0, %1}}, {{%2, %3, %4, %5}}, {{%6, %7}}, {{%0, %1}};\\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}}
+__device__ __forceinline__ void jt_fa2_ldm4(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {{
+    uint32_t addr = __cvta_generic_to_shared(ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%0, %1, %2, %3}}, [%4];\\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}}
+__device__ __forceinline__ void jt_fa2_ldm4_t(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {{
+    uint32_t addr = __cvta_generic_to_shared(ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%0, %1, %2, %3}}, [%4];\\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}}
+__device__ __forceinline__ int jt_fa2_swz(int row, int col_chunk) {{
+    return (col_chunk ^ (row & 7)) * 8;
+}}
+{ld8_helper}
+
+__global__ __launch_bounds__({threads})
+static void jt_fp16_mma_fa2_d64(
+        const __half* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,
+        const __half* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,
+        const __half* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,
+        __half* __restrict__ O,
+        int H, int Lq, int Lk, float scale_log2e) {{
+    const int q_block = blockIdx.x * {bm};
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __half* qb = Q + ({stype})b * qsb + ({stype})h * qsh;
+    const __half* kb = K + ({stype})b * ksb + ({stype})h * ksh;
+    const __half* vb = V + ({stype})b * vsb + ({stype})h * vsh;
+    {align_decls}
+
+    __shared__ __align__(16) __half smem[8192];
+    __half* sK = smem;
+    __half* sV = smem + 4096;
+
+    #pragma unroll
+    for (int i = 0; i < {q_iters}; ++i) {{
+        int idx = tid + i * {threads};
+        int r = idx >> 3;
+        int c = idx & 7;
+        int qr = q_block + r;
+        __half* dst = smem + r * 64 + jt_fa2_swz(r, c);
+        if (qr < Lq) {{
+            {load_q_body}
+        }} else {{
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }}
+    }}
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;\\n");
+    __syncthreads();
+
+    uint32_t q_reg[4][4];
+    #pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {{
+        int r = warp * 16 + (lane & 15);
+        int c = kt * 2 + ((lane >> 4) & 1);
+        jt_fa2_ldm4(q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3],
+                    smem + r * 64 + jt_fa2_swz(r, c));
+    }}
+    __syncthreads();
+
+    {load_tile_sig} {{
+        #pragma unroll
+        for (int i = 0; i < {kv_iters}; ++i) {{
+            int idx = tid + i * {threads};
+            int r = idx >> 3;
+            int c = idx & 7;
+            int kr = k0 + r;
+            __half* dp = dst + r * 64 + jt_fa2_swz(r, c);
+            if (kr < Lk) {{
+                {load_kv_body}
+            }} else {{
+                *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
+            }}
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+    }};
+
+    float o_reg[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) o_reg[j][0] = o_reg[j][1] = o_reg[j][2] = o_reg[j][3] = 0.0f;
+    float m_scaled[2] = {{-INFINITY, -INFINITY}};
+    float l_sum[2] = {{0.0f, 0.0f}};
+
+    const int n_tiles = {causal_k_tiles};
+    const int r0 = q_block + warp * 16 + (lane >> 2);
+    const int r1 = r0 + 8;
+    const int col_in_tile = (lane & 3) * 2;
+
+    if (n_tiles > 0) {{ {call_k0} }}
+
+    for (int t = 0; t < n_tiles; ++t) {{
+        const int k0 = t * 64;
+        {call_v}
+        asm volatile("cp.async.wait_group 1;\\n");
+        __syncthreads();
+
+        uint32_t sh[8][2];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sh[j][0] = sh[j][1] = 0u;
+        uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {{
+            int c = kt * 2 + ((lane >> 4) & 1);
+            int row0 = (lane & 15);
+            jt_fa2_ldm4(b0, b2, b1, b3, sK + row0 * 64 + jt_fa2_swz(row0, c));
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {{
+                if (nt + 1 < 4) {{
+                    int rn = (nt + 1) * 16 + (lane & 15);
+                    jt_fa2_ldm4(nb0, nb2, nb1, nb3, sK + rn * 64 + jt_fa2_swz(rn, c));
+                }}
+                jt_fa2_mma_f16(sh[nt*2+0][0], sh[nt*2+0][1],
+                               q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b0, b1);
+                jt_fa2_mma_f16(sh[nt*2+1][0], sh[nt*2+1][1],
+                               q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b2, b3);
+                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+            }}
+        }}
+        __syncthreads();
+        if (t + 1 < n_tiles) {{ {call_kn} }}
+
+        const bool partial_k = (k0 + 64 > Lk) || ({causal_flag} && k0 + 64 > q_block + warp * 16);
+        float rmax[2];
+        if (!partial_k) {{
+            __half2 m0 = *reinterpret_cast<__half2*>(&sh[0][0]);
+            __half2 m1 = *reinterpret_cast<__half2*>(&sh[0][1]);
+            #pragma unroll
+            for (int j = 1; j < 8; ++j) {{
+                m0 = __hmax2(m0, *reinterpret_cast<__half2*>(&sh[j][0]));
+                m1 = __hmax2(m1, *reinterpret_cast<__half2*>(&sh[j][1]));
+            }}
+            float2 f0 = __half22float2(m0);
+            float2 f1 = __half22float2(m1);
+            rmax[0] = fmaxf(f0.x, f0.y) * scale_log2e;
+            rmax[1] = fmaxf(f1.x, f1.y) * scale_log2e;
+        }} else {{
+            rmax[0] = -INFINITY;
+            rmax[1] = -INFINITY;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {{
+                float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&sh[j][0]));
+                float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&sh[j][1]));
+                int c0 = k0 + j * 8 + col_in_tile;
+                if (c0 < Lk && (!{causal_flag} || c0 <= r0))         rmax[0] = fmaxf(rmax[0], f0.x * scale_log2e);
+                if (c0 + 1 < Lk && (!{causal_flag} || c0 + 1 <= r0)) rmax[0] = fmaxf(rmax[0], f0.y * scale_log2e);
+                if (c0 < Lk && (!{causal_flag} || c0 <= r1))         rmax[1] = fmaxf(rmax[1], f1.x * scale_log2e);
+                if (c0 + 1 < Lk && (!{causal_flag} || c0 + 1 <= r1)) rmax[1] = fmaxf(rmax[1], f1.y * scale_log2e);
+            }}
+        }}
+
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
+            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
+            if (rmax[r] > m_scaled[r]) {{
+                float a = (m_scaled[r] > -INFINITY) ? jt_fa2_exp2f(m_scaled[r] - rmax[r]) : 0.0f;
+                m_scaled[r] = rmax[r];
+                l_sum[r] *= a;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {{
+                    o_reg[j][r * 2 + 0] *= a;
+                    o_reg[j][r * 2 + 1] *= a;
+                }}
+            }}
+        }}
+
+        const float neg_m0 = -m_scaled[0];
+        const float neg_m1 = -m_scaled[1];
+        uint32_t p_reg[4][4];
+        float psum[2] = {{0.0f, 0.0f}};
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {{
+            float2 a0 = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+0][0]));
+            float2 a1 = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+0][1]));
+            float2 b0f = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+1][0]));
+            float2 b1f = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+1][1]));
+            float p00, p01, p10, p11, p02, p03, p12, p13;
+            if (!partial_k) {{
+                p00 = jt_fa2_exp2f(fmaf(a0.x, scale_log2e, neg_m0));
+                p01 = jt_fa2_exp2f(fmaf(a0.y, scale_log2e, neg_m0));
+                p10 = jt_fa2_exp2f(fmaf(a1.x, scale_log2e, neg_m1));
+                p11 = jt_fa2_exp2f(fmaf(a1.y, scale_log2e, neg_m1));
+                p02 = jt_fa2_exp2f(fmaf(b0f.x, scale_log2e, neg_m0));
+                p03 = jt_fa2_exp2f(fmaf(b0f.y, scale_log2e, neg_m0));
+                p12 = jt_fa2_exp2f(fmaf(b1f.x, scale_log2e, neg_m1));
+                p13 = jt_fa2_exp2f(fmaf(b1f.y, scale_log2e, neg_m1));
+            }} else {{
+                int ca = k0 + (kt * 2) * 8 + col_in_tile;
+                int cb = ca + 8;
+                p00 = (ca < Lk && (!{causal_flag} || ca <= r0))         ? jt_fa2_exp2f(fmaf(a0.x, scale_log2e, neg_m0)) : 0.0f;
+                p01 = (ca + 1 < Lk && (!{causal_flag} || ca + 1 <= r0)) ? jt_fa2_exp2f(fmaf(a0.y, scale_log2e, neg_m0)) : 0.0f;
+                p10 = (ca < Lk && (!{causal_flag} || ca <= r1))         ? jt_fa2_exp2f(fmaf(a1.x, scale_log2e, neg_m1)) : 0.0f;
+                p11 = (ca + 1 < Lk && (!{causal_flag} || ca + 1 <= r1)) ? jt_fa2_exp2f(fmaf(a1.y, scale_log2e, neg_m1)) : 0.0f;
+                p02 = (cb < Lk && (!{causal_flag} || cb <= r0))         ? jt_fa2_exp2f(fmaf(b0f.x, scale_log2e, neg_m0)) : 0.0f;
+                p03 = (cb + 1 < Lk && (!{causal_flag} || cb + 1 <= r0)) ? jt_fa2_exp2f(fmaf(b0f.y, scale_log2e, neg_m0)) : 0.0f;
+                p12 = (cb < Lk && (!{causal_flag} || cb <= r1))         ? jt_fa2_exp2f(fmaf(b1f.x, scale_log2e, neg_m1)) : 0.0f;
+                p13 = (cb + 1 < Lk && (!{causal_flag} || cb + 1 <= r1)) ? jt_fa2_exp2f(fmaf(b1f.y, scale_log2e, neg_m1)) : 0.0f;
+            }}
+            psum[0] += (p00 + p01) + (p02 + p03);
+            psum[1] += (p10 + p11) + (p12 + p13);
+            __half2 h0 = __floats2half2_rn(p00, p01);
+            __half2 h1 = __floats2half2_rn(p10, p11);
+            __half2 h2 = __floats2half2_rn(p02, p03);
+            __half2 h3 = __floats2half2_rn(p12, p13);
+            p_reg[kt][0] = *reinterpret_cast<uint32_t*>(&h0);
+            p_reg[kt][1] = *reinterpret_cast<uint32_t*>(&h1);
+            p_reg[kt][2] = *reinterpret_cast<uint32_t*>(&h2);
+            p_reg[kt][3] = *reinterpret_cast<uint32_t*>(&h3);
+        }}
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
+            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
+            l_sum[r] += psum[r];
+        }}
+
+        if (t + 1 < n_tiles) asm volatile("cp.async.wait_group 1;\\n");
+        else                 asm volatile("cp.async.wait_group 0;\\n");
+        __syncthreads();
+
+        uint32_t oh[8][2];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) oh[j][0] = oh[j][1] = 0u;
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {{
+            int r = kt * 16 + (lane & 15);
+            int c0 = ((lane >> 4) & 1);
+            jt_fa2_ldm4_t(b0, b1, b2, b3, sV + r * 64 + jt_fa2_swz(r, c0));
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {{
+                if (nt + 1 < 4) {{
+                    int cn = (nt + 1) * 2 + ((lane >> 4) & 1);
+                    jt_fa2_ldm4_t(nb0, nb1, nb2, nb3, sV + r * 64 + jt_fa2_swz(r, cn));
+                }}
+                jt_fa2_mma_f16(oh[nt*2+0][0], oh[nt*2+0][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b0, b1);
+                jt_fa2_mma_f16(oh[nt*2+1][0], oh[nt*2+1][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b2, b3);
+                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+            }}
+        }}
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {{
+            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&oh[j][0]));
+            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&oh[j][1]));
+            o_reg[j][0] += f0.x; o_reg[j][1] += f0.y;
+            o_reg[j][2] += f1.x; o_reg[j][3] += f1.y;
+        }}
+        __syncthreads();
+    }}
+
+    const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
+    const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {{
+        if (r0 < Lq) {{
+            __half2 h2 = __floats2half2_rn(o_reg[j][0] * inv0, o_reg[j][1] * inv0);
+            *reinterpret_cast<__half2*>(O + {out_offset} + j * 8 + col_in_tile) = h2;
+        }}
+        if (r1 < Lq) {{
+            __half2 h2 = __floats2half2_rn(o_reg[j][2] * inv1, o_reg[j][3] * inv1);
+            *reinterpret_cast<__half2*>(O + {out_offset1} + j * 8 + col_in_tile) = h2;
+        }}
+    }}
+}}
+}} // namespace jittor
+"""
+
+
+def _prepare_mask_4d(attn_mask, b, h, lq, lk):
+    """Return ``(mask_kind, mask_var, strides_4d)`` or ``None`` if unsupported."""
+    if attn_mask is None:
+        return 0, None, (0, 0, 0, 0)
+    if not isinstance(attn_mask, jt.Var) or attn_mask.ndim > 4 or attn_mask.ndim == 0:
+        return None
+    md = dtype_name(attn_mask.dtype)
+    if md == "bool":
+        kind = 1
+    elif md == "float32":
+        kind = 2
+    else:
+        return None
+    m = attn_mask.contiguous().stop_grad()
+    shape = (1,) * (4 - m.ndim) + tuple(int(s) for s in m.shape)
+    target = (b, h, lq, lk)
+    if any(s not in (1, t) for s, t in zip(shape, target)):
+        return None
+    sb = shape[1] * shape[2] * shape[3]
+    sh = shape[2] * shape[3]
+    sq = shape[3]
+    sk = 1
+    strides = (
+        0 if shape[0] == 1 else sb,
+        0 if shape[1] == 1 else sh,
+        0 if shape[2] == 1 else sq,
+        0 if shape[3] == 1 else sk,
+    )
+    return kind, m, strides
+
+
+def _fast_encoder_attention_supports(
+        query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
+        scale=None, enable_gqa=False, **kwargs):
+    del kwargs
+    if float(dropout_p or 0.0) != 0.0 or enable_gqa:
+        return False
+    if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
+        return False
+    from jittor._core.flags import _output_requires_grad
+    if _output_requires_grad(query, key, value):
+        return False
+    qd = dtype_name(query.dtype)
+    if qd not in ("float32", "float16") or dtype_name(key.dtype) != qd or dtype_name(value.dtype) != qd:
+        return False
+    b, h, lq, d = (int(s) for s in query.shape)
+    kb, kh, lk, kd = (int(s) for s in key.shape)
+    vb, vh, lv, vd = (int(s) for s in value.shape)
+    if d != 64 or kd != 64 or vd != 64 or kb != b or vb != b or kh != h or vh != h or lv != lk:
+        return False
+    if b <= 0 or h <= 0 or lq <= 0 or lk <= 0:
+        return False
+    if _cuda_min_arch() < 80:
+        return False
+    if qd == "float16":
+        if attn_mask is not None or lq < 256 or lk < 256:
+            return False
+        if b * h * ((lq + 63) // 64) < 32:
+            return False
+        return True
+    # float32:
+    # 1) Split-KV for low-query / long-key cross-attention (e.g. Whisper decoder Lq=16, Lk=1500)
+    if attn_mask is None and not is_causal and lq <= 32 and lk >= 256 and b * h < 32:
+        return True
+    # 2) Register-tiled FlashAttention for medium/long encoder attention (e.g. RoBERTa S=512,
+    #    Whisper encoder S=1500). Keep short S<=96 on forward_short_tile / mea_fwd.
+    if lq * lk >= 16384:
+        if attn_mask is not None:
+            if not isinstance(attn_mask, jt.Var) or attn_mask.ndim == 0 or attn_mask.ndim > 4:
+                return False
+            if dtype_name(attn_mask.dtype) not in ("bool", "float32"):
+                return False
+        return True
+    return False
+
+
+def _fast_encoder_attention_cuda(
+        query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
+        scale=None, enable_gqa=False, **kwargs):
+    if not _fast_encoder_attention_supports(
+            query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+            is_causal=is_causal, scale=scale, enable_gqa=enable_gqa, **kwargs):
+        return None
+    b, h, lq, d = (int(s) for s in query.shape)
+    lk = int(key.shape[2])
+    qd = dtype_name(query.dtype)
+    scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
+    scale_log2e = scale_val * 1.4426950408889634
+
+    # Resolve zero-copy dense backing storage for Q, K, V (handles PackedLinears & BSHD views!)
+    layouts = []
+    for t in (query, key, value):
+        lay = _dense_storage_layout_4d(t)
+        if lay is None:
+            tc = t.contiguous().stop_grad()
+            lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
+        layouts.append(lay)
+    (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = layouts
+    seq_major_out = (h > 1 and lq > 1 and qs[1] == d and qs[2] >= h * d)
+    out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
+
+    if qd == "float16":
+        aligned_qkv = (
+            max(int(qr.numel()), int(kr.numel()), int(vr.numel())) < (1 << 30)
+            and all(
+                (int(root._storage_offset()) % 8 == 0
+                 and off % 8 == 0 and st[0] % 8 == 0 and st[1] % 8 == 0 and st[2] % 8 == 0)
+                for root, st, off in layouts
+            )
+        )
+        suffix = "" if aligned_qkv else "LL"
+        header = _fp16_mma_fa2_header(bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv)
+        src = (
+            f"jittor::jt_fp16_mma_fa2_d64<<<dim3({(lq + 127) // 128}, {b * h}), 256>>>("
+            f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
+            f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
+            f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
+            f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+            f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+        )
+        out = jt.code(out_shape, "float16", [qr, kr, vr], cuda_header=header, cuda_src=src).stop_grad()
+        return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+
+    # float32 Split-KV path
+    if attn_mask is None and not is_causal and lq <= 32 and lk >= 256 and b * h < 32:
+        warps = max(1, (lq + 3) // 4)
+        n_splits = min(24, max(4, (lk + 63) // 64))
+        header = _fp32_splitkv_header(warps, seq_major_out)
+        src = (
+            f"jittor::jt_fp32_splitkv_partial_d64<<<dim3({n_splits}, {b * h}), {warps * 32}>>>("
+            f"in0_p + {qo}, {qs[0]}LL, {qs[1]}LL, {qs[2]}LL, "
+            f"in1_p + {ko}, {ks[0]}LL, {ks[1]}LL, {ks[2]}LL, "
+            f"in2_p + {vo}, {vs[0]}LL, {vs[1]}LL, {vs[2]}LL, "
+            f"out1_p, out2_p, out3_p, {h}, {lq}, {lk}, {n_splits}, {scale_log2e!r}f);\n"
+            f"jittor::jt_fp32_splitkv_combine_d64<<<dim3({lq}, {b * h}), 64>>>("
+            f"out1_p, out2_p, out3_p, out0_p, {h}, {lq}, {n_splits});\n"
+            f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+        )
+        out, _, _, _ = jt.code(
+            [out_shape, (b * h, n_splits, lq, d), (b * h, n_splits, lq), (b * h, n_splits, lq)],
+            ["float32", "float32", "float32", "float32"],
+            [qr, kr, vr],
+            cuda_header=header,
+            cuda_src=src,
+        )
+        out = out.stop_grad()
+        return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+
+    # float32 Register-Tiled FlashAttention path
+    if max(int(qr.numel()), int(kr.numel()), int(vr.numel())) >= (1 << 30):
+        return None
+    mask_info = _prepare_mask_4d(attn_mask, b, h, lq, lk)
+    if mask_info is None:
+        return None
+    mask_kind, mask_var, mstrides = mask_info
+    if mask_var is not None and int(mask_var.numel()) >= (1 << 30):
+        return None
+    aligned_qkv = all(
+        (int(root._storage_offset()) % 4 == 0
+         and off % 4 == 0 and st[0] % 4 == 0 and st[1] % 4 == 0 and st[2] % 4 == 0)
+        for root, st, off in layouts
+    )
+    header = _fp32_tiled_header(mask_kind, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv)
+    inputs = [qr, kr, vr] if mask_var is None else [qr, kr, vr, mask_var]
+    mask_launch = "" if mask_var is None else (
+        f", in3_p, {mstrides[0]}, {mstrides[1]}, {mstrides[2]}, {mstrides[3]}"
+    )
+    src = (
+        f"jittor::jt_fp32_tiled_attn_d64<<<dim3({(lq + 63) // 64}, {b * h}), 128>>>("
+        f"in0_p + {qo}, {qs[0]}, {qs[1]}, {qs[2]}, "
+        f"in1_p + {ko}, {ks[0]}, {ks[1]}, {ks[2]}, "
+        f"in2_p + {vo}, {vs[0]}, {vs[1]}, {vs[2]}, "
+        f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f{mask_launch});\n"
+        f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+    )
+    out = jt.code(out_shape, "float32", inputs, cuda_header=header, cuda_src=src).stop_grad()
+    return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+
+
+
+

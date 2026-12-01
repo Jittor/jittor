@@ -385,6 +385,8 @@ struct TypeInfo {
     unsigned int rms_lookup_version = 0;
     // Cached structural gated-MLP classification (0=unknown, 1=no, 2=yes).
     uint8_t gated_mlp_kind = 0;
+    // Cached tanh-GELU activation module classification (0=unknown, 1=no, 2=tanh GELU).
+    uint8_t gelu_module_kind = 0;
 };
 // Dropped when the type is collected.
 std::unordered_map<PyTypeObject*, TypeInfo> type_info;
@@ -436,6 +438,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
     info.fast_act = FastActKind::None;
     info.act_name = nullptr;
     info.gated_mlp_kind = 0;
+    info.gelu_module_kind = 0;
     if (execute) {
         if (execute == linear_execute) info.fast_execute = FastExecuteKind::Linear;
         else if (execute == conv_execute) info.fast_execute = FastExecuteKind::Conv;
@@ -1095,7 +1098,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
         Py_XDECREF(current);
         if (current != gelu_function_cached) { PyErr_Clear(); return nullptr; }
         if (PyDict_GET_SIZE(residual_offers)) return nullptr;
-        if (!no_grad || amp_reg || keep_graph || !runtime_flag_use_cuda()
+        if (!no_grad || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
                 || accelerator_backend_id() != BackendId::Cuda)
             return nullptr;
         Var* v = GET_RAW_PTR(VarHolder, x)->var;
@@ -1119,6 +1122,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
                 }
             }
         }
+        if (keep_graph) return nullptr;
         uint64_t cur = kernel_registry_epoch();
         if (gelu_check_epoch != cur) {
             gelu_check_epoch = cur;
@@ -2439,6 +2443,61 @@ void maybe_record_gated_mlp_discovery(PyObject* module, PyObject* x) {
     else Py_DECREF(rec);
 }
 
+PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
+    if (!no_grad || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda || !is_var(x)
+            || !residual_offers || PyDict_GET_SIZE(residual_offers))
+        return nullptr;
+    if (info.gelu_module_kind == 1) return nullptr;
+    if (info.gelu_module_kind == 0) {
+        PyTypeObject* type = Py_TYPE(module);
+        const char* tname = type->tp_name;
+        uint8_t kind = 1;
+        if (tname) {
+            const char* dot = std::strrchr(tname, '.');
+            const char* sname = dot ? dot + 1 : tname;
+            PyObject* mod_name = PyObject_GetAttrString((PyObject*)type, "__module__");
+            bool is_hf_act = mod_name && PyUnicode_Check(mod_name)
+                && std::strstr(PyUnicode_AsUTF8(mod_name), "transformers.activations") != nullptr;
+            Py_XDECREF(mod_name);
+            PyErr_Clear();
+            if (is_hf_act
+                    && (std::strcmp(sname, "NewGELUActivation") == 0
+                        || std::strcmp(sname, "PytorchGELUTanh") == 0
+                        || std::strcmp(sname, "FastGELUActivation") == 0)) {
+                kind = 2;
+            }
+        }
+        info.gelu_module_kind = kind;
+        if (kind == 1) return nullptr;
+    }
+    if (!dict || dict_has_hooks_or_fsdp(dict) || PyDict_GetItem(dict, name_forward()))
+        return nullptr;
+    Var* v = GET_RAW_PTR(VarHolder, x)->var;
+    // Explicit tanh-GELU modules: fuse into upstream cuBLASLt linear via _fuse_activation.
+    if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
+    PyObject** xdict = _PyObject_GetDictPtr(x);
+    PyObject* entry = xdict && *xdict ? PyDict_GetItem(*xdict, fuse_activation_key) : nullptr;
+    if (!entry) return nullptr;
+    if (!PyTuple_Check(entry) || PyTuple_GET_SIZE(entry) != 2
+            || !PyLong_Check(PyTuple_GET_ITEM(entry, 0)))
+        return nullptr;
+    long long id = PyLong_AsLongLong(PyTuple_GET_ITEM(entry, 0));
+    if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
+    if (id != (long long)v->id || v->is_finished()) return nullptr;
+    static PyObject* k_gelu_tanh_str = nullptr;
+    PyObjHolder build(PyTuple_GET_ITEM(entry, 1));
+    Py_INCREF(build.obj);
+    PyObject* fused = nullptr;
+    {
+        GraphLockSuspend python_call;
+        fused = PyObject_CallOneArg(build.obj, interned(k_gelu_tanh_str, "gelu_tanh"));
+    }
+    if (!fused || fused != Py_None) return fused;
+    Py_DECREF(fused);
+    return nullptr;
+}
+
 // `_dispatch_module_call`, for a call `shortcut` cleared: an instance-level
 // forward, a standard RMS norm, the class's forward, or `execute`.
 PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyObject* kwargs) {
@@ -2475,7 +2534,10 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
     }
     if (info.prefer_forward) {
         if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
-            PyObject* mlp_out = gated_mlp_inference(module, info, dict, PyTuple_GET_ITEM(args, 0));
+            PyObject* x0 = PyTuple_GET_ITEM(args, 0);
+            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
+            if (gelu_out || PyErr_Occurred()) return gelu_out;
+            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
             if (mlp_out || PyErr_Occurred()) return mlp_out;
         }
         PyObject* forward = info.cached_forward;

@@ -1756,15 +1756,23 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bo
             residual_layer_norm_warp<<<(rows + 7) / 8, 256>>>({warp_arguments});
         else
         """
-    elif narrow and 128 < vectors <= 256:
-        # Two vectors per thread allow more resident blocks when many rows
-        # are ready. A short grid benefits from the wider block.
+    exact_threads = vectors if (128 < vectors <= 256 and (vectors % 32) == 0) else 0
+    if exact_threads:
+        # Exact 1-vector-per-thread block when `vectors` is a warp multiple (e.g.
+        # H=1280 FP16/BF16 -> 160 threads = 5 warps, H=768 FP32 -> 192 threads = 6 warps):
+        # 100% uniform thread work with zero idle lanes or 2nd-vector imbalance.
         source += f"""
+        residual_layer_norm<{exact_threads}><<<rows, {exact_threads}>>>({arguments});
+        CHECK(cudaGetLastError() == cudaSuccess);
+    """
+    else:
+        if hidden > 1024 and narrow and 128 < vectors <= 256:
+            source += f"""
         if (rows >= 1024)
             residual_layer_norm<128><<<rows, 128>>>({arguments});
         else
         """
-    source += f"""
+        source += f"""
         residual_layer_norm<{threads}><<<rows, {threads}>>>({arguments});
         CHECK(cudaGetLastError() == cudaSuccess);
     """

@@ -737,6 +737,7 @@ class StepCapture:
         self._input_versions = ()
         self._specialize_inputs = True
         self._linear_groups = ()
+        self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
         self._recaptures = 0
         self._cap_replays = 0
@@ -831,10 +832,15 @@ class StepCapture:
         # Everything that exists now becomes a leaf of the graph: a replay
         # re-runs whatever is still pending, including a leaf's own producer.
         jt.sync_all()
-        from jittor.nn.functional._parallel_linear import PackedLinears, parallel_linear_scope
+        from jittor.nn.functional._parallel_linear import parallel_linear_scope
 
-        grouping = PackedLinears(self._linear_groups, self._max_retained_bytes) if self._linear_groups else None
+        grouping = (
+            _make_capture_packed_linears(
+                self._linear_groups, self._fp32_nn_candidates, self._max_retained_bytes)
+            if (self._linear_groups or self._fp32_nn_candidates) else None
+        )
         self._linear_groups = ()
+        self._fp32_nn_candidates = ()
         if self._gated_mlp_pairs:
             from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
             prepack_gated_mlp_weights(self._gated_mlp_pairs)
@@ -1516,10 +1522,10 @@ class StepCapture:
                 # be executed -- before a capture can treat it as a leaf.
                 self._seen = signature
                 if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
-                    from jittor.nn.functional._parallel_linear import LinearDiscovery, parallel_linear_scope
+                    from jittor.nn.functional._parallel_linear import parallel_linear_scope
                     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _GATED_DISCOVERY
                     inputs = _input_vars((args, kwargs), [])
-                    discovery = LinearDiscovery(inputs)
+                    discovery = _make_capture_linear_discovery(inputs)
                     gated_pairs = []
                     gated_token = _GATED_DISCOVERY.set(gated_pairs)
                     try:
@@ -1528,6 +1534,7 @@ class StepCapture:
                     finally:
                         _GATED_DISCOVERY.reset(gated_token)
                     self._linear_groups = discovery.groups() if self._refused is None else ()
+                    self._fp32_nn_candidates = discovery.fp32_nn_candidates() if self._refused is None else ()
                     self._gated_mlp_pairs = tuple(gated_pairs) if self._refused is None else ()
                     if self._gated_mlp_pairs and self._linear_groups:
                         gated_weights = {
@@ -1605,6 +1612,7 @@ class StepCapture:
         self._graph_host_prefix_bytes = 0
         self._cap_replays = 0
         self._linear_groups = ()
+        self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
         cap, self._capture = self._capture, None
         if cap is None:
@@ -1660,3 +1668,201 @@ class _PolicyStep(StepCapture):
 def capture_step(fn, *, record=True):
     """Replay `fn`'s step instead of rebuilding it. See the module docstring."""
     return StepCapture(fn, record=record)
+
+
+def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout):
+    """Run pre-transposed FP32 NN cuBLASLt linear (zero runtime transpose)."""
+    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _HEADER, _gemm_source
+
+    shape = [int(d) for d in value.shape]
+    src = _gemm_source(
+        "fwd", rows, cin, cout, "float32",
+        capture_tuning=True, transposed_weight=True, forward_bias=True,
+    )
+    out = jt.code(shape[:-1] + [cout], "float32", [value, w_t, bias],
+                  cuda_header=_HEADER, cuda_src=src).stop_grad()
+    if jt.flags.keep_graph == 2:
+        out = _remember_pure_code(out)
+    return out
+
+
+def _make_capture_linear_discovery(inputs):
+    from jittor._core.dtypes import dtype_name
+    from jittor._runtime.dispatch import dispatch_context
+    from jittor.nn.functional._parallel_linear import LinearDiscovery, _signature, _version
+
+    class _CaptureLinearDiscovery(LinearDiscovery):
+        def __init__(self, in_vars):
+            super().__init__(in_vars)
+            self._small_half = {}
+            self._wide_half = {}
+            self._fp32_nn = {}
+            self._fp32_uses = {}
+
+        def __call__(self, value, weight, bias, unpacked=None):
+            out = super().__call__(value, weight, bias, unpacked)
+            if value.ndim < 2 or weight.ndim != 2 or not value.numel():
+                return out
+            shape = tuple(int(s) for s in value.shape)
+            cout, cin = int(weight.shape[0]), int(weight.shape[1])
+            dtype = dtype_name(value.dtype)
+            if dtype not in ("float32", "float16", "bfloat16") or weight.dtype != value.dtype:
+                return out
+            if cin != shape[-1] or not value._storage_is_contiguous():
+                return out
+            operands = (weight,) if bias is None else (weight, bias)
+            if any(t.var_ptr in self.inputs or not t._storage_is_contiguous() for t in operands):
+                return out
+            if bias is not None and (tuple(bias.shape) != (cout,) or bias.dtype != weight.dtype):
+                return out
+            context = dispatch_context(value, *operands)
+            if context.backend != "cuda":
+                return out
+            rows = int(value.numel()) // cin
+            key = _signature(weight, bias)
+            mark = (int(value.id), shape, dtype, context.device_id)
+            call = (key, operands, tuple(_version(t) for t in operands))
+
+            if dtype in ("float16", "bfloat16") and 16 <= rows < 32 and min(cin, cout) >= 256:
+                self._small_half.setdefault(mark, []).append(call)
+            if dtype in ("float16", "bfloat16") and rows >= 32 and min(cin, cout) >= 256:
+                proj_bytes = rows * cout * 2
+                if (2 << 20) < proj_bytes <= (8 << 20):
+                    self._wide_half.setdefault(mark, []).append(call)
+            if (dtype == "float32" and bias is not None and rows >= 48
+                    and min(cin, cout) >= 128
+                    and rows * cin * cout >= (1 << 20)
+                    and cin * cout * 4 <= (32 << 20)):
+                self._fp32_uses[key] = self._fp32_uses.get(key, 0) + 1
+                if key not in self._fp32_nn:
+                    self._fp32_nn[key] = (
+                        weight, bias, tuple(_version(t) for t in operands), context.device_id)
+            return out
+
+        def groups(self):
+            groups = list(super().groups())
+            used = {key for _, calls in groups for key, _, _ in calls}
+            for mark, calls in self._small_half.items():
+                keys = {key for key, _, _ in calls}
+                if (2 <= len(calls) <= 3 and not keys & used
+                        and all(self.uses[k] == 1 for k in keys)):
+                    total_cout = sum(int(op[0].shape[0]) for _, op, _ in calls)
+                    if total_cout <= 16384:
+                        groups.append((mark, calls))
+                        used.update(keys)
+            for mark, calls in self._wide_half.items():
+                keys = {key for key, _, _ in calls}
+                if (4 <= len(calls) <= 8 and not keys & used
+                        and all(self.uses[k] == 1 for k in keys)):
+                    total_cout = sum(int(op[0].shape[0]) for _, op, _ in calls)
+                    if total_cout <= 16384:
+                        groups.append((mark, calls))
+                        used.update(keys)
+            return groups
+
+        def fp32_nn_candidates(self):
+            return tuple(
+                (key, entry) for key, entry in self._fp32_nn.items()
+                if self._fp32_uses.get(key, 0) >= 1
+            )
+
+    return _CaptureLinearDiscovery(inputs)
+
+
+def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes):
+    from jittor._core.dtypes import dtype_name
+    from jittor._runtime.dispatch import dispatch_context
+    from jittor.nn.functional._parallel_linear import PackedLinears, _signature, _version
+
+    class _CapturePackedLinears(PackedLinears):
+        def __init__(self, grp, nn_cands, max_bytes):
+            super().__init__(grp, max_bytes)
+            self._fp32_nn_map = {}
+            self._fp32_nn_used = {}
+            self._packed_fp32_wt = {}
+
+            budget = (512 << 20) if max_bytes is None else min(512 << 20, max_bytes // 2)
+            seen_packs = set()
+            for _, (pack, _, _) in self.by_parameter.items():
+                weights, bias, shape, dtype, device, live, checks = pack
+                if id(pack) in seen_packs or dtype != "float32" or bias is None:
+                    continue
+                seen_packs.add(id(pack))
+                cin = int(weights.shape[1])
+                cout = int(weights.shape[0])
+                rows = 1
+                for d in shape[:-1]:
+                    rows *= int(d)
+                nbytes = cin * cout * 4
+                if rows >= 48 and min(cin, cout) >= 128 and nbytes <= budget:
+                    wt = weights.transpose((1, 0)).contiguous().stop_grad()
+                    jt.sync([wt])
+                    self._packed_fp32_wt[weights.var_ptr] = (wt, rows, cin, cout)
+                    budget -= nbytes
+
+            for key, (weight, bias, checks, device) in nn_cands:
+                if key in self.by_parameter:
+                    continue
+                live = (weight, bias)
+                nbytes = int(weight.numel()) * 4
+                if (nbytes > budget or tuple(_version(t) for t in live) != checks
+                        or any(not t._step_guarded_storage_version() for t in live)):
+                    continue
+                wt = weight.transpose((1, 0)).contiguous().stop_grad()
+                jt.sync([wt])
+                self._fp32_nn_map[key] = (
+                    wt, bias, int(weight.shape[1]), int(weight.shape[0]), device, live, checks)
+                budget -= nbytes
+
+        def __call__(self, value, weight, bias, unpacked=None):
+            key = _signature(weight, bias)
+            match = self.by_parameter.get(key)
+            if match is not None:
+                pack, start, stop = match
+                weights, pbias, shape, dtype, device, live, checks = pack
+                wt_info = self._packed_fp32_wt.get(weights.var_ptr)
+                if (wt_info is not None
+                        and tuple(int(s) for s in value.shape) == tuple(int(s) for s in shape)
+                        and dtype_name(value.dtype) == "float32"
+                        and value._storage_is_contiguous()):
+                    ctx = dispatch_context(value, weights)
+                    if (ctx.backend == "cuda" and ctx.device_id == device
+                            and tuple(_version(t) for t in live) == checks):
+                        mkey = (weights.var_ptr, value.var_ptr, tuple(value._saved_storage_version()))
+                        result = self.memo.get(mkey)
+                        if result is None:
+                            wt, rows, cin, cout = wt_info
+                            result = self.memo[mkey] = _lt_fp32_nn_linear(
+                                value, wt, pbias, rows, cin, cout)
+                            self.used[weights.var_ptr] = (live, checks)
+                        out = result[..., start:stop].contiguous()
+                        self.slices[out.id] = (result, start, stop)
+                        return out
+                return super().__call__(value, weight, bias, unpacked)
+
+            nn_entry = self._fp32_nn_map.get(key)
+            if nn_entry is None:
+                return None
+            wt, _, cin, cout, device, live, checks = nn_entry
+            if (dtype_name(value.dtype) != "float32" or not value._storage_is_contiguous()
+                    or value.ndim < 2 or int(value.shape[-1]) != cin):
+                return None
+            rows = int(value.numel()) // cin
+            if rows < 48:
+                return None
+            ctx = dispatch_context(value, wt, bias)
+            if ctx.backend != "cuda" or ctx.device_id != device:
+                return None
+            if tuple(_version(t) for t in live) != checks:
+                return None
+            self._fp32_nn_used[wt.var_ptr] = (live, checks)
+            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout)
+
+        def guarded_leaves(self):
+            leaves = list(super().guarded_leaves())
+            for tensors, stamps in self._fp32_nn_used.values():
+                for tensor, (pointer, version) in zip(tensors, stamps):
+                    leaves.append((tensor, pointer, version))
+            return leaves
+
+    return _CapturePackedLinears(groups, fp32_nn_candidates, max_retained_bytes)
