@@ -25,11 +25,17 @@ def _import_deployed_shim_pkg(pkg_name):
 class TestTorchCodecCompat(unittest.TestCase):
     def setUp(self):
         self.torchcodec = _import_deployed_shim_pkg("torchcodec")
-        from torchcodec.decoders import AudioDecoder
+        from torchcodec.decoders import AudioDecoder, VideoDecoder
         from torchcodec.encoders import AudioEncoder
 
         self.AudioDecoder = AudioDecoder
+        self.VideoDecoder = VideoDecoder
         self.AudioEncoder = AudioEncoder
+
+    def test_video_decoder_exported_and_explicit(self):
+        self.assertTrue(isinstance(self.VideoDecoder, type))
+        with self.assertRaises(NotImplementedError):
+            self.VideoDecoder(b"")
 
     def test_audio_encode_decode_wav_roundtrip_and_range(self):
         sr = 16000

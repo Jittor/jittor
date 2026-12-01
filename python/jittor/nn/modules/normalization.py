@@ -202,10 +202,11 @@ class LayerNorm(Module):
         )
 
     def reset_parameters(self):
-        if isinstance(self.weight, jt.Var):
-            self.weight.update(jt.ones_like(self.weight))
-        if isinstance(self.bias, jt.Var):
-            self.bias.update(jt.zeros_like(self.bias))
+        with jt.no_grad():
+            if isinstance(self.weight, jt.Var):
+                self.weight.update(jt.ones_like(self.weight))
+            if isinstance(self.bias, jt.Var):
+                self.bias.update(jt.zeros_like(self.bias))
 
 
 LayerNorm1d = LayerNorm
