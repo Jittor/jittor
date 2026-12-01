@@ -685,3 +685,102 @@ def test_acl_integer_axis_assignment_broadcast_gradients(case):
     np.testing.assert_array_equal(unchanged_value, values)
     np.testing.assert_allclose(dx, expected_base_grad, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(dv, expected_value_grad, rtol=1e-6, atol=1e-6)
+
+def test_accumulate_sibling_slice_gradients_on_device():
+    if not _test_capability.check_accelerator('acl', backend=jt).enabled:
+        pytest.skip('ACL backend is unavailable')
+    # Mixed full-tensor and overlapping slice contributions require addition
+    # both into a non-zero base and twice at the same slice.
+    shape = (3, 2, 4, 5, 2)
+    data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) / 32
+    weights = np.linspace(-2, 3, data[0].size, dtype=np.float32).reshape(data.shape[1:])
+    with jt.runtime.scope(use_cuda=1):
+        x, w = jt.array(data), jt.array(weights)
+        loss = (x * 0.5).sum() + (x[0] * w).sum() + (x[-1] * w).sum() + (x[0] * x[0]).sum()
+        gradient = jt.grad(loss, x)
+        gradient.sync()
+        assert gradient.location() == 'device'
+        expected = np.full(shape, 0.5, dtype=np.float32)
+        expected[0] += weights + 2 * data[0]
+        expected[-1] += weights
+        np.testing.assert_allclose(gradient.numpy(), expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("order", [(2, 0, -2), (2, 0, -1), (1,)])
+def test_leading_slice_partition_and_overlap_gradients(order):
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    data = np.linspace(-2, 3, 60, dtype=np.float32).reshape(3, 4, 5)
+    weights = np.arange(1, 61, dtype=np.float32).reshape(data.shape) / 32
+    coefficients = np.zeros((3, 1, 1), dtype=np.float32)
+    with jt.runtime.scope(use_cuda=1), jt.enable_grad(), forbid_backend_fallbacks():
+        x = jt.array(data)
+        terms = []
+        for coefficient, index in enumerate(order, 1):
+            slab = x[index]
+            terms.append((slab * slab * coefficient).sum())
+            coefficients[index] += coefficient
+        grad = jt.grad(sum(terms), x, retain_graph=True)
+        grad2 = jt.grad((grad * jt.array(weights)).sum(), x)
+        jt.sync([grad, grad2])
+        assert grad.location() == grad2.location() == "device"
+        np.testing.assert_allclose(grad.numpy(), 2 * data * coefficients, atol=1e-5)
+        np.testing.assert_allclose(grad2.numpy(), 2 * weights * coefficients, atol=1e-5)
+
+
+@pytest.mark.parametrize("retain", ["neither", "producer", "view", "consumer"])
+def test_assign_matmul_reshape_to_slab_preserves_storage_owners(retain):
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    left = np.arange(24, dtype=np.float32).reshape(4, 6) / 8
+    right = np.arange(18, dtype=np.float32).reshape(6, 3) / 4 - 1
+    product = left @ right
+    initial = np.arange(36, dtype=np.float32).reshape(3, 2, 6)
+    expected = initial + 1
+    expected[1] = product.reshape(2, 6)
+    with jt.runtime.scope(use_cuda=1), jt.enable_grad(), forbid_backend_fallbacks():
+        matrix = jt.core.ops.mapped_matmul(jt.array(left), jt.array(right), False, False, False)
+        view = matrix.reshape((2, 6))
+        retained = {"producer": matrix, "view": view}.get(retain)
+        if retain == "consumer":
+            retained = matrix + 7
+        result = jt.setitem(jt.array(initial) + 1, 1, view)
+        del matrix, view
+        result.sync()
+        assert result.location() == "device"
+        np.testing.assert_array_equal(result.numpy(), expected)
+        if retained is not None:
+            replacement = jt.full(result.shape, -37, dtype=result.dtype)
+            with jt.no_grad():
+                result._copy_into(replacement)
+            jt.sync_all(True)
+            reference = product + 7 if retain == "consumer" else product
+            np.testing.assert_array_equal(retained.numpy(), reference.reshape(retained.shape))
+
+
+def test_packed_qkv_gradient_from_fused_attention():
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from _helpers.sdpa_reference import reference
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+    from jittor.backends.acl.kernels._soc import kernel_available
+    from jittor.backends.acl.kernels.ops.flashattention_op import scaled_dot_product_attention_acl
+
+    rng = np.random.RandomState(431)
+    qkv = rng.normal(0, .5, (3, 1, 4, 32, 32)).astype(np.float32)
+    dout = rng.normal(size=qkv.shape[1:]).astype(np.float32)
+    _, dq, dk, dv = reference(*qkv, mask=None, causal=False, dout=dout)
+    with jt.flag_scope(use_cuda=1, acl_allow_hf32=1, gopt_disable=0), jt.enable_grad(), forbid_backend_fallbacks():
+        if not kernel_available("FlashAttention"):
+            pytest.skip("requires fused training attention")
+        packed = jt.array(qkv)
+        output = jt.nn.scaled_dot_product_attention(packed[0], packed[1], packed[2])
+        grad = jt.grad((output * jt.array(dout)).sum(), packed)
+        grad.sync()
+        assert scaled_dot_product_attention_acl.backend_name == "acl_flash_attention_score_v2"
+        assert grad.location() == "device"
+        np.testing.assert_allclose(grad.numpy(), np.stack((dq, dk, dv)), rtol=2e-4, atol=2e-5)

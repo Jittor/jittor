@@ -224,6 +224,44 @@ static int64 constant_element_offset(GetitemOp* op, Var* var) {
     return offset;
 }
 
+struct GradOpSnapshot {
+    Op* op;
+    int input_index;
+    vector<pair<Var*, int>> outputs;
+    vector<int> input_grad_ids;
+};
+
+#ifdef IS_ACL
+// A complete partition has no overlapping contributions and no unwritten
+// entries. Ordinary slice assignments let the planner share one destination
+// and, when the producer permits, compute each gradient into its own slab.
+static bool covers_leading_slices(Var* var, const vector<GradOpSnapshot>& outgoing,
+                                  const vector<VarPtr>& grads) {
+    if (outgoing.size() < 2 || var->shape.size() < 2 || var->num <= 0
+            || var->shape[0] != (int64)outgoing.size() || var->num <= var->shape[0]
+            || var->recorded_gradient_shape
+            || var->dtype() != ns_float32 || construction_target_backend(var) != BackendId::Acl)
+        return false;
+    vector<char> seen(outgoing.size(), 0);
+    for (const auto& s : outgoing) {
+        if (s.input_index != 0 || !s.op->is_op(op_ids::getitem())
+                || s.op->flag(OpFlags::_grads) || s.outputs.size() != 1)
+            return false;
+        const auto& vs = static_cast<GetitemOp*>(s.op)->vs;
+        const int id = s.outputs[0].second;
+        const Var* value = id < 0 ? nullptr : grads[id].ptr;
+        if (vs.n != 1 || !vs.slices[0].is_int() || !value
+                || value->dtype() != var->dtype() || value->shape != s.outputs[0].first->shape)
+            return false;
+        int64 k = vs.slices[0].i;
+        if (k < 0) k += var->shape[0];
+        if (k < 0 || k >= var->shape[0] || seen[k]) return false;
+        seen[k] = 1;
+    }
+    return true;
+}
+#endif
+
 static VarPtr normalize_recorded_gradient(Var* target, VarPtr value) {
     if (!value || !target->recorded_gradient_shape) return value;
     const auto& expected = *target->recorded_gradient_shape;
@@ -522,13 +560,6 @@ vector<VarPtr> grad(
     NodeIndex consumed_grouped_ops;
     consumed_grouped_ops.reset(sorted.size());
 
-    struct GradOpSnapshot {
-        Op* op;
-        int input_index;
-        vector<pair<Var*, int>> outputs;
-        vector<int> input_grad_ids;
-    };
-
     struct SingleSliceGradInfo {
         bool valid = false;
         SingleAxisSlice sl;
@@ -576,6 +607,25 @@ vector<VarPtr> grad(
         // one gate at a time): their gradients are stacked into one vector and
         // added in a single scatter, rather than one setitem each.
         vector<char> batched(outgoing.size(), 0);
+#ifdef IS_ACL
+        if (!grad && covers_leading_slices(var, outgoing, grads)) {
+            grad = make_empty(var->shape, var->dtype());
+            for (size_t k = 0; k < outgoing.size(); ++k) {
+                auto* op = static_cast<GetitemOp*>(outgoing[k].op);
+                TraceGradGuard trace_guard(op);
+                AmpGradGuard agg(op);
+                Float32PrecisionScope precision_scope(op->float32_precision);
+                LaunchOriginScope origin_scope(op->launch_origin);
+                BackwardStorageReadScope storage_reads(op);
+                auto value = grads[outgoing[k].outputs[0].second].ptr;
+                grad = make_setitem(grad, VarSlices(op->vs, true), value, ns_void);
+                check_backward_storage_read(grad.ptr);
+                if (var->loop_options) grad->loop_options = var->loop_options;
+                assign_attrs(grad.ptr, var);
+                batched[k] = 1;
+            }
+        }
+#endif
         if (batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
                 && !var->recorded_gradient_shape
                 && var->dtype() != ns_bool) {
