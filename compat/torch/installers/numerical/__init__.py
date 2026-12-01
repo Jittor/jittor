@@ -791,6 +791,17 @@ register_fidelity(
     _PDIST_FIDELITY_DETAIL,
 )
 
+from .distance import _dist_impl
+
+from .distance import dist
+
+register_fidelity(
+    "torch.dist",
+    dist,
+    Fidelity.APPROXIMATE,
+    "computes the scalar p-norm of (input - other) over Jittor ops with broadcasting",
+)
+
 _LOGCUMSUMEXP_FIDELITY_DETAIL = (
     "matches Torch cumulative log-sum-exp values for supported real tensors "
     "but omits device, layout, and out keyword semantics"
@@ -1395,6 +1406,7 @@ def install(ctx):
     _bind_missing(g, "logcumsumexp", logcumsumexp); Var.logcumsumexp = _logcumsumexp_impl
     g.tensordot = tensordot
     _bind_missing(g, "pdist", pdist); Var.pdist = _pdist_impl
+    _bind_missing(g, "dist", dist); Var.dist = _dist_impl
     # shape ops: unflatten / swapaxes / swapdims / ravel + numpy-style stacking helpers.
     _bind_missing(g, "unflatten", unflatten); Var.unflatten = _unflatten_impl
     _bind_missing(g, "swapaxes", swapaxes); _bind_missing(g, "swapdims", swapdims)

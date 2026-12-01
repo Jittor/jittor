@@ -224,6 +224,43 @@ class TestLinalg(Base):
                     np.linalg.norm(x[0], ord=1), rtol=1e-4, msg=f"1-norm {dev}")
         both_devices(body)
 
+    def test_dist(self):
+        rng = np.random.RandomState(41)
+        x = rng.randn(3, 4).astype("float32")
+        y = rng.randn(1, 4).astype("float32")
+        diff = x - y
+        devices = [("cpu", 0)] + (
+            [("cuda", 1)] if _test_capability.any_accelerator_enabled(backend=jt) else []
+        )
+        for dev, use_cuda in devices:
+            with jt.flag_scope(use_cuda=use_cuda):
+                tx = torch.tensor(x, requires_grad=True)
+                ty = torch.tensor(y, requires_grad=True)
+                d2 = torch.dist(tx, ty)
+                self.assertEqual(tuple(d2.shape), ())
+                self.ac(float(d2.item()), np.linalg.norm(diff.ravel(), 2), rtol=1e-4, msg=f"dist p=2 {dev}")
+                self.ac(float(tx.dist(ty, p=1).item()), np.linalg.norm(diff.ravel(), 1), rtol=1e-4, msg=f"Tensor.dist p=1 {dev}")
+                self.ac(float(torch.dist(tx, ty, p=0).item()), float(np.count_nonzero(diff)), rtol=1e-4, msg=f"dist p=0 {dev}")
+                self.ac(float(torch.dist(tx, ty, p=float("inf")).item()), float(np.max(np.abs(diff))), rtol=1e-4, msg=f"dist p=inf {dev}")
+                self.ac(float(torch.dist(tx, ty, p=float("-inf")).item()), float(np.min(np.abs(diff))), rtol=1e-4, msg=f"dist p=-inf {dev}")
+                self.ac(float(torch.dist(tx, ty, p=3).item()), np.linalg.norm(diff.ravel(), 3), rtol=1e-4, msg=f"dist p=3 {dev}")
+                d2.backward()
+                ref_gx = diff / np.linalg.norm(diff.ravel(), 2)
+                self.ac(tx.grad.numpy(), ref_gx, atol=1e-4, rtol=1e-4, msg=f"dist grad {dev}")
+
+                # Coincident tensors keep a finite zero gradient for p=2.
+                same = torch.tensor(x, requires_grad=True)
+                d_zero = torch.dist(same, same.detach())
+                self.assertEqual(float(d_zero.item()), 0.0)
+                d_zero.backward()
+                self.assertTrue(np.all(same.grad.numpy() == 0))
+
+                # Empty tensors return scalar 0.0 for p=2.
+                empty = torch.zeros((0, 4), dtype=torch.float32)
+                d_empty = torch.dist(empty, empty)
+                self.assertEqual(tuple(d_empty.shape), ())
+                self.assertEqual(float(d_empty.item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
