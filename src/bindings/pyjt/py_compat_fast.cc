@@ -1616,6 +1616,23 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     if (dim < 0 || dim >= ndim) return not_implemented();
     NanoString dtype = first->dtype();
     if (dtype.is_unsigned()) return not_implemented();
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    // Defer 4-D dim=1 inference concat on CUDA when any input is a channels-last
+    // (NHWC) view to `jittor.concat` -> `try_concat_nhwc_channels_cuda` so it
+    // stays in NHWC instead of transposing every NHWC input to NCHW.
+    if (ndim == 4 && dim == 1 && no_grad && runtime_use_cuda()
+            && accelerator_backend_id() == BackendId::Cuda
+            && (dtype == ns_float16 || dtype == ns_bfloat16 || dtype == ns_float32)) {
+        for (auto* v : vars) {
+            if (!v->is_contiguous()
+                    && v->storage_offset_bytes == 0
+                    && v->storage_strides.size() == 4
+                    && v->storage_strides[1] == 1) {
+                return not_implemented();
+            }
+        }
+    }
+#endif
     NanoVector shape = first->shape;
     int64 total = 0;
     for (auto* v : vars) {
@@ -3194,6 +3211,9 @@ namespace {
 // ends in one (`/ self.output_scale_factor`), 45 a DDPM UNet forward.
 PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
     PyTensorFrontendScope scope(self, nullptr, 0, false);
+    Var* x = GET_RAW_PTR(VarHolder, self)->var;
+    TensorPlacementScope placement_scope(
+        x->placement.explicit_backend ? x->placement : current_tensor_placement());
     PyObject* out;
     if (own == ns_float64) {
         out = binary_slots[B_TRUEDIV](self, other);
@@ -3207,7 +3227,6 @@ PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
         const bool widen = own != ns_float32;
         double value = PyFloat_AS_DOUBLE(other);
         float narrow = (float)value;
-        Var* x = GET_RAW_PTR(VarHolder, self)->var;
         PyObjHolder a;
         PyObject* left = self;
         if (widen) {

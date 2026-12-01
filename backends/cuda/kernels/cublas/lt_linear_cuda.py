@@ -1103,7 +1103,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     # split-K variants and omit faster unsplit kernels. Check lower limits for
     # large BF16/FP32 products and captured FP16 products where the search amortizes.
     tuned_half = (capture and dtype == "float16" and rows >= 16
-                  and min(cin, cout) >= 128 and rows * cin * cout >= (1 << 25))
+                  and min(cin, cout) >= 128 and rows * cin * cout >= (1 << 23))
     tune_large = (dtype == "bfloat16" and rows >= 16 and min(cin, cout) >= 128
                   and rows * cin * cout >= (1 << 27))
     fp32_tune = (dtype == "float32" and rows >= 128 and min(cin, cout) >= 8

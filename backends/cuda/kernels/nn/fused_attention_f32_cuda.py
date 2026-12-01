@@ -2830,7 +2830,8 @@ register_kernel("nn.memory_efficient_attention", "cuda", _fused_attention_f32,
 
 
 def _fused_attention_f32_gqa(query, key, value, **kwargs):
-    return _fused_attention_f32(query, key, value, enable_gqa=True, **kwargs)
+    kwargs["enable_gqa"] = True
+    return _fused_attention_f32(query, key, value, **kwargs)
 
 
 register_kernel("nn.fused_attention_gqa", "cuda", _fused_attention_f32_gqa, supports=_supports)

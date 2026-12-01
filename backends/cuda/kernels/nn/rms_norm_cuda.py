@@ -865,14 +865,18 @@ def _resolve_dense_view_layout(tensor, *, allow_packed=True):
     root = tensor
     seen = set()
     while not root._storage_is_contiguous():
-        if id(root) in seen:
+        rvp = int(root.var_ptr)
+        if rvp in seen:
             return None
-        seen.add(id(root))
+        seen.add(rvp)
         parent = root._view_base_object()
         if not isinstance(parent, jt.Var):
             if root.is_finished or not root._producer_is_view():
                 return None
-            parent = root._input(0)
+            ins = root._inputs()
+            if not ins:
+                return None
+            parent = ins[0]
         if not isinstance(parent, jt.Var) or parent.var_ptr == root.var_ptr:
             return None
         root = parent
@@ -890,13 +894,16 @@ def _resolve_dense_view_layout(tensor, *, allow_packed=True):
         packed_root = root
         packed_info = lookup_packed_slice(packed_root)
         pseen = set()
-        while packed_info is None and id(packed_root) not in pseen:
-            pseen.add(id(packed_root))
+        while packed_info is None and int(packed_root.var_ptr) not in pseen:
+            pseen.add(int(packed_root.var_ptr))
             parent = packed_root._view_base_object()
             if not isinstance(parent, jt.Var):
                 if packed_root.is_finished or not packed_root._producer_is_view():
                     break
-                parent = packed_root._input(0)
+                ins = packed_root._inputs()
+                if not ins:
+                    break
+                parent = ins[0]
             if (not isinstance(parent, jt.Var) or parent.var_ptr == packed_root.var_ptr
                     or not parent._storage_is_contiguous()
                     or int(parent._storage_offset()) != int(packed_root._storage_offset())):
