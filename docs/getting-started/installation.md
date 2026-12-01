@@ -17,6 +17,14 @@ python3 -m venv "$STATE/venv"
 
 macOS 需要 clang 和 OpenMP（可通过 `brew install libomp` 安装）；其它平台的验证范围见[平台支持](../guides/hardware/platform-support.md)。上面的 Linux 命令不能直接用于 Windows。
 
+若在 Linux（`x86_64`）容器、集群或无 `sudo` 权限的机器上缺少系统 `g++` / `libgomp1`（或系统 GCC 版本过新导致 `nvcc` 拒绝编译），可直接安装 Jittor 提供的可重定位 GCC 12 wheel，无需 root 权限：
+
+```bash
+python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与其自带的 `libgomp.so.1`（也可与下面的 `jittor[cu128]`、`jittor-nvcc-cu128` 合并为一条安装命令）。如需强制指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
+
 ## 选择安装来源
 
 只使用已发布版本：

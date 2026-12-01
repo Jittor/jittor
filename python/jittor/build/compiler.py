@@ -1755,15 +1755,32 @@ def build_core(force=False):
 
 
 if platform.system() == 'Linux':
+    from jittor_utils import cuda_wheel as _cuda_wheel
+    if cc_type == "g++" and _cuda_wheel.is_jittor_gcc_path(cc_path):
+        # Ensure bundled libstdc++.so.6 is loaded before numpy/jittor_core even
+        # when Python was started with -S (disabling jittor_gcc.pth).
+        try:
+            import jittor_gcc._preload  # noqa: F401
+        except ImportError:
+            _stdcxx = _cuda_wheel.find_jittor_gcc_libstdcxx(cc_path=cc_path)
+            if _stdcxx:
+                ctypes.CDLL(_stdcxx, os.RTLD_NOW | os.RTLD_GLOBAL)
     libname = {"clang":"omp", "icc":"iomp5", "g++":"gomp"}[cc_type]
     openmp_name = libname
-    libname = ctypes.util.find_library(libname)
+    libname = None
+    if cc_type == "g++" and _cuda_wheel.is_jittor_gcc_path(cc_path):
+        libname = _cuda_wheel.find_jittor_gcc_openmp(cc_path=cc_path)
+    if libname is None:
+        libname = ctypes.util.find_library(openmp_name)
+    if libname is None and cc_type == "g++":
+        libname = _cuda_wheel.find_jittor_gcc_openmp(cc_path=cc_path)
     if libname is None:
         raise RuntimeError(
             f"the OpenMP runtime lib{openmp_name} was not found, and every "
             f"CPU kernel Jittor compiles links against it. Install it "
-            f"(libgomp for g++, libomp for clang) or set cc_path to a "
-            f"compiler whose runtime is installed.")
+            f"(libgomp for g++, libomp for clang), install `jittor-gcc` "
+            f"(`pip install jittor-gcc --extra-index-url {_cuda_wheel.JITTOR_WHL_INDEX_URL}`), "
+            f"or set cc_path to a compiler whose runtime is installed.")
     ctypes.CDLL(libname, os.RTLD_NOW | os.RTLD_GLOBAL)
 
 # NOTE: sw_64 used to disable TLS certificate verification for the whole

@@ -121,6 +121,12 @@ JITTOR_NVCC_MINORS: Tuple[Tuple[int, int], ...] = (
     (12, 9), (12, 8), (12, 6), (12, 4), (12, 2),
 )
 
+# Jittor-provided relocatable Linux host C++ compiler wheel (built by
+# tools/release/build_gcc_wheel.py).
+JITTOR_GCC_DISTRIBUTION = "jittor-gcc"
+JITTOR_GCC_RELATIVE_PATH = os.path.join("jittor_gcc", "bin", "g++")
+JITTOR_WHL_INDEX_URL = "https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/"
+
 
 #: The versioned split libraries a cuDNN wheel is made of, by major version.
 #: cuDNN 9 renamed every one of them: the six ``<domain>_<infer|train>``
@@ -1048,3 +1054,69 @@ def is_jittor_nvcc_path(path):
 def is_wheel_nvcc_path(path):
     """Whether ``path`` comes from an NVIDIA or Jittor pip nvcc wheel."""
     return is_nvidia_wheel_path(path) or is_jittor_nvcc_path(path)
+
+
+def is_jittor_gcc_path(path):
+    """Whether ``path`` belongs to a ``jittor-gcc`` wheel installation."""
+    if not path:
+        return False
+    normalized = os.path.abspath(os.path.expanduser(path)).replace("\\", "/")
+    return "/jittor_gcc/" in normalized + "/"
+
+
+def discover_jittor_gcc(distribution=None):
+    """Return the path to ``jittor_gcc/bin/g++`` if ``jittor-gcc`` is installed."""
+    if os.name != "posix":
+        return None
+    distribution = distribution or importlib_metadata.distribution
+    try:
+        dist = distribution(JITTOR_GCC_DISTRIBUTION)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+    path = os.path.abspath(os.fspath(dist.locate_file(JITTOR_GCC_RELATIVE_PATH)))
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return None
+    return path
+
+
+def jittor_gcc_lib_dir(cc_path=None, distribution=None):
+    """Return ``jittor_gcc/lib`` for ``cc_path`` or an installed ``jittor-gcc``."""
+    if os.name != "posix":
+        return None
+    root_cc = cc_path if is_jittor_gcc_path(cc_path) else discover_jittor_gcc(distribution)
+    if not root_cc:
+        return None
+    lib_dir = os.path.abspath(os.path.join(os.path.dirname(root_cc), "..", "lib"))
+    if os.path.isdir(lib_dir):
+        return lib_dir
+    return None
+
+
+def find_jittor_gcc_openmp(cc_path=None, distribution=None):
+    """Return ``jittor_gcc/lib/libgomp.so.1`` when bundled by ``jittor-gcc``."""
+    lib_dir = jittor_gcc_lib_dir(cc_path=cc_path, distribution=distribution)
+    if not lib_dir:
+        return None
+    candidate = os.path.join(lib_dir, "libgomp.so.1")
+    if os.path.isfile(candidate):
+        return candidate
+    return None
+
+
+def find_jittor_gcc_libstdcxx(cc_path=None, distribution=None):
+    """Return ``jittor_gcc/<triplet>/lib/libstdc++.so.6`` when bundled."""
+    if os.name != "posix":
+        return None
+    root_cc = cc_path if is_jittor_gcc_path(cc_path) else discover_jittor_gcc(distribution)
+    if not root_cc:
+        return None
+    pkg_root = os.path.abspath(os.path.join(os.path.dirname(root_cc), ".."))
+    for pattern in (
+        os.path.join(pkg_root, "*-conda-linux-gnu", "lib", "libstdc++.so.6"),
+        os.path.join(pkg_root, "lib", "libstdc++.so.6"),
+    ):
+        matches = sorted(glob.glob(pattern))
+        for candidate in matches:
+            if os.path.isfile(candidate):
+                return candidate
+    return None

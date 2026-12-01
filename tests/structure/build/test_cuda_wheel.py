@@ -823,6 +823,134 @@ class TestMultiVersionCudaWheelStacks(unittest.TestCase):
             self.assertIn("cu12.8/bin/nvcc", tnames)
             self.assertIn("cu12.8/include/crt/host_config.h", tnames)
 
+    def test_discover_jittor_gcc_and_openmp_and_preflight(self):
+        from unittest import mock
+        from jittor_utils import cuda_wheel as ju_cuda_wheel
+        from jittor_utils import preflight
+
+        site = Path(self.directory.name) / "jtgcc" / "site-packages"
+        gxx = site / "jittor_gcc/bin/g++"
+        gomp = site / "jittor_gcc/lib/libgomp.so.1"
+        gxx.parent.mkdir(parents=True, exist_ok=True)
+        gomp.parent.mkdir(parents=True, exist_ok=True)
+        gxx.write_text("#!/bin/sh\n", encoding="utf-8")
+        gxx.chmod(0o755)
+        gomp.write_bytes(b"elf")
+
+        registry = _DistributionRegistry({
+            "jittor-gcc": _FakeDistribution("12.4.0", site),
+        })
+        self.assertEqual(cuda_wheel.discover_jittor_gcc(registry), str(gxx))
+        self.assertTrue(cuda_wheel.is_jittor_gcc_path(str(gxx)))
+        self.assertFalse(cuda_wheel.is_jittor_gcc_path("/usr/bin/g++"))
+        self.assertEqual(cuda_wheel.jittor_gcc_lib_dir(str(gxx)), str(gomp.parent))
+        self.assertEqual(cuda_wheel.find_jittor_gcc_openmp(str(gxx)), str(gomp))
+        self.assertIsNone(cuda_wheel.discover_jittor_gcc(_DistributionRegistry({})))
+
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("ctypes.util.find_library", return_value=None), \
+             mock.patch.object(preflight, "build_env", return_value=""), \
+             mock.patch.object(ju_cuda_wheel, "discover_jittor_gcc", return_value=str(gxx)):
+            cc_res = preflight.check_compiler()
+            self.assertEqual(cc_res.status, "ok")
+            self.assertEqual(cc_res.detail, str(gxx))
+
+            omp_res = preflight.check_openmp()
+            self.assertEqual(omp_res.status, "ok")
+            self.assertEqual(omp_res.detail, str(gomp))
+
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("ctypes.util.find_library", return_value=None), \
+             mock.patch.object(preflight, "build_env", return_value=""), \
+             mock.patch.object(ju_cuda_wheel, "discover_jittor_gcc", return_value=None):
+            cc_fail = preflight.check_compiler()
+            self.assertEqual(cc_fail.status, "fail")
+            self.assertIn("pip install jittor-gcc", cc_fail.remedy)
+
+            omp_fail = preflight.check_openmp()
+            self.assertEqual(omp_fail.status, "fail")
+            self.assertIn("pip install jittor-gcc", omp_fail.remedy)
+
+    def test_build_gcc_wheel_creates_relocatable_symlink_free_wheel(self):
+        import stat
+        import zipfile
+
+        builder_path = Path(__file__).resolve().parents[3] / "tools/release/build_gcc_wheel.py"
+        spec = importlib.util.spec_from_file_location("jittor_build_gcc_wheel_test", builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+
+        triplet = "x86_64-conda-linux-gnu"
+        ver = "12.4.0"
+        fake_gcc = Path(self.directory.name) / "fake-gcc12"
+        files = {
+            f"bin/{triplet}-g++": b"g++",
+            f"bin/{triplet}-gcc": b"gcc",
+            f"bin/{triplet}-cpp": b"cpp",
+            f"bin/{triplet}-ld.bfd": b"ld",
+            f"bin/{triplet}-as": b"as",
+            f"libexec/gcc/{triplet}/{ver}/cc1": b"cc1",
+            f"libexec/gcc/{triplet}/{ver}/cc1plus": b"cc1plus",
+            f"libexec/gcc/{triplet}/{ver}/collect2": b"collect2",
+            f"libexec/gcc/{triplet}/{ver}/liblto_plugin.so": b"lto",
+            f"libexec/gcc/{triplet}/{ver}/lto1": b"huge-lto1-should-skip",
+            "lib/libgomp.so.1": b"gomp",
+            "lib/libgcc_s.so.1": b"gcc_s",
+            "lib/libzstd.so.1": b"zstd",
+            f"{triplet}/lib/libstdc++.so.6": b"stdcxx12",
+            f"{triplet}/lib/libgomp.spec": b"*link_gomp: -lgomp\n",
+            f"{triplet}/lib/libgcc_s.so": b"GROUP ( libgcc_s.so.1 -lgcc )\n",
+            f"lib/gcc/{triplet}/{ver}/crtbeginS.o": b"crt",
+            f"lib/gcc/{triplet}/{ver}/libgcc.a": b"libgcc",
+            f"lib/gcc/{triplet}/{ver}/libstdc++.a": b"skip-static-stdcxx",
+            f"lib/gcc/{triplet}/{ver}/specs": (
+                b"*link:\n+ %{!static:-rpath /abs/build/prefix/lib}\n"
+            ),
+            f"{triplet}/include/c++/{ver}/vector": b"// vector\n",
+            f"{triplet}/sysroot/usr/include/stdio.h": b"// stdio\n",
+            f"{triplet}/sysroot/lib64/libc.so.6": b"libc",
+            f"{triplet}/sysroot/usr/lib64/crti.o": b"crti",
+            f"{triplet}/sysroot/usr/lib64/libc.so": b"GROUP ( /lib64/libc.so.6 )\n",
+            f"{triplet}/sysroot/usr/lib64/libpthread.so": b"placeholder",
+        }
+        for rel, content in files.items():
+            p = fake_gcc / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+
+        out_dir = Path(self.directory.name) / "gcc-dist"
+        whl = builder.build_gcc_wheel(
+            fake_gcc, out_dir, arch="x86_64", version_override=ver
+        )
+        self.assertEqual(whl.name, "jittor_gcc-12.4.0-py3-none-manylinux_2_17_x86_64.whl")
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("jittor_gcc/bin/g++", names)
+            self.assertIn("jittor_gcc/_preload.py", names)
+            self.assertIn("jittor_gcc.pth", names)
+            self.assertIn("jittor_gcc/lib/libgomp.so.1", names)
+            self.assertIn("jittor_gcc/lib/libgomp.spec", names)
+            self.assertIn(f"jittor_gcc/lib/gcc/{triplet}/{ver}/libgomp.spec", names)
+            self.assertIn(f"jittor_gcc/{triplet}/lib/libstdc++.so.6", names)
+            self.assertIn(f"jittor_gcc/{triplet}/lib/libzstd.so.1", names)
+            self.assertIn(f"jittor_gcc/{triplet}/bin/ld", names)
+            self.assertNotIn(f"jittor_gcc/libexec/gcc/{triplet}/{ver}/lto1", names)
+            self.assertNotIn(f"jittor_gcc/lib/gcc/{triplet}/{ver}/libstdc++.a", names)
+
+            specs = zf.read(f"jittor_gcc/lib/gcc/{triplet}/{ver}/specs").decode("utf-8")
+            self.assertNotIn("/abs/build/prefix", specs)
+
+            wrapper = zf.read("jittor_gcc/bin/g++").decode("utf-8")
+            self.assertIn("--sysroot=\"$SYSROOT\"", wrapper)
+            self.assertIn("-B\"$SYSROOT/usr/lib64\"", wrapper)
+
+            # Verify zero symlinks in the wheel.
+            for info in zf.infolist():
+                file_type = stat.S_IFMT(info.external_attr >> 16)
+                self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
