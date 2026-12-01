@@ -51,6 +51,14 @@ def _maybe_cast_float32_tensor(x, target: Optional[str]):
     return x
 
 
+def _ensure_contiguous(x):
+    check = getattr(x, "is_contiguous", None)
+    if callable(check):
+        return x if check() else x.contiguous()
+    contig = getattr(x, "contiguous", None)
+    return contig() if callable(contig) else x
+
+
 def _mark_readonly_borrow(*tensors):
     import importlib as _importlib
     _facade = _importlib.import_module(__package__)
@@ -217,7 +225,7 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
         def grad(self, grad_out, *unused):
             q, k, v, out, softmax_lse, rng_state = self.saved
             dropout, scale, causal, wl, wr, deterministic, _ = self.config
-            grad_out = grad_out.contiguous()
+            grad_out = _ensure_contiguous(grad_out)
             saved = _facade._mark_readonly_borrow(
                 grad_out, q, k, v, out, softmax_lse, rng_state)
             try:
@@ -264,7 +272,7 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             q, k, v, out, softmax_lse, rng_state = self.saved
             cu_q, cu_k = self.cu_seqlens
             max_q, max_k, dropout, scale, causal, wl, wr, deterministic, _ = self.config
-            grad_out = grad_out.contiguous()
+            grad_out = _ensure_contiguous(grad_out)
             saved = _facade._mark_readonly_borrow(
                 grad_out, q, k, v, out, softmax_lse, rng_state, cu_q, cu_k)
             try:
@@ -302,7 +310,7 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
         # A Function rebinds saved tapes to its original inputs after forward.
         # Normalize before taping: the extension bridge exposes dense strides,
         # while clone() may preserve a Torch input's noncontiguous layout.
-        q, k, v = (x.contiguous() if not x.is_contiguous() else x for x in (q, k, v))
+        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
         needs_grad = _grad_enabled(q, k, v)
         dropout = float(dropout_p or 0.0)
         _check_dropout_backward(q, dropout, needs_grad)
@@ -411,9 +419,9 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             softmax_scale = q.shape[-1] ** -0.5
         seqused_k = kwargs.get("seqused_k", None)
         leftpad_k = kwargs.get("leftpad_k", None)
-        q, k, v = (x.contiguous() if not x.is_contiguous() else x for x in (q, k, v))
-        cu_seqlens_q = cu_seqlens_q.contiguous()
-        cu_seqlens_k = cu_seqlens_k.contiguous()
+        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
+        cu_seqlens_q = _ensure_contiguous(cu_seqlens_q)
+        cu_seqlens_k = _ensure_contiguous(cu_seqlens_k)
         needs_grad = _grad_enabled(q, k, v)
         dropout = float(dropout_p or 0.0)
         _check_dropout_backward(q, dropout, needs_grad)
@@ -471,8 +479,7 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
                 qkv = F.pad(qkv, (0, padding))
             # The pointer bridge requires physical packed storage, even when
             # an already aligned head did not need padding.
-            if not qkv.is_contiguous():
-                qkv = qkv.contiguous()
+            qkv = _ensure_contiguous(qkv)
             out = packed_low_level.varlen_qkvpacked_fwd(
                 qkv, cu_seqlens, int(max_seqlen), scale, bool(causal), wl, wr)
             return out[..., :head_dim] if padding else out
@@ -485,7 +492,7 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             import torch.nn.functional as F
             scale = head_dim ** -0.5 if softmax_scale is None else float(softmax_scale)
             padded = F.pad(qkv, (0, padding))
-            q, k, v = (padded[:, i].contiguous() for i in range(3))
+            q, k, v = (_ensure_contiguous(padded[:, i]) for i in range(3))
             result = flash_attn_varlen_func(
                 q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
                 dropout_p, scale, causal, window_size, softcap, alibi_slopes,

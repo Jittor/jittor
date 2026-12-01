@@ -504,3 +504,124 @@ class TestCoreHeadersAreOnTheIncludePath(unittest.TestCase):
             os.path.isfile(os.path.join(src_inc, "core", "common.h")),
             "src_inc=%r has no core/common.h, so every extension built "
             "through the shim will fail to compile" % (src_inc,))
+
+
+class TestParallelAndSharedObjectBuild(unittest.TestCase):
+    def test_compile_jobs_honors_env_overrides(self):
+        from jittor.compat.shim import cpp_extension
+
+        with mock.patch.dict(os.environ, {"MAX_JOBS": "4"}, clear=False):
+            os.environ.pop("JITTOR_CPP_EXTENSION_JOBS", None)
+            self.assertEqual(cpp_extension._compile_jobs(10), 4)
+            self.assertEqual(cpp_extension._compile_jobs(2), 2)
+        with mock.patch.dict(
+            os.environ,
+            {"MAX_JOBS": "4", "JITTOR_CPP_EXTENSION_JOBS": "6"},
+            clear=False,
+        ):
+            self.assertEqual(cpp_extension._compile_jobs(10), 6)
+
+    def test_parallel_build_and_path_independent_object_cache(self):
+        import threading
+        from jittor.compat.shim import cpp_extension
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = os.path.join(tmp, "checkout_a")
+            root_b = os.path.join(tmp, "checkout_b")
+            obj_cache = os.path.join(tmp, "obj_cache")
+            build_dir = os.path.join(tmp, "build_dir")
+            os.makedirs(root_a)
+            os.makedirs(root_b)
+            srcs_a = []
+            srcs_b = []
+            for idx in range(4):
+                rel = f"unit_{idx}.cpp"
+                for root, out_list in ((root_a, srcs_a), (root_b, srcs_b)):
+                    path = os.path.join(root, rel)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(f"int f_{idx}() {{ return {idx}; }}\n")
+                    out_list.append(path)
+
+            fake_cfg = {
+                "cc_path": "/usr/bin/g++",
+                "nvcc_path": "/usr/bin/nvcc",
+                "ext_suffix": ".so",
+                "pybind_inc": "/pybind/include",
+                "src_inc": "/src",
+                "extern_inc": "/extern",
+                "extern_cuda_inc": "/extern/cuda",
+                "py_inc": "/py",
+                "cuda_includes": ("/cuda/include",),
+                "cuda_libs": ("/cuda/lib64",),
+                "cudart_lib": None,
+                "cuda_wheel_fingerprint": None,
+                "cores": {},
+                "core_dirs": (),
+                "arch_flags": ["-arch=compute_89", "-code=sm_89"],
+            }
+
+            active = 0
+            max_active = 0
+            compile_calls = []
+            link_calls = []
+            lock = threading.Lock()
+            barrier = threading.Barrier(2)
+
+            def fake_run(cmd, capture_output=True, text=True):
+                nonlocal active, max_active
+                if "-shared" in cmd:
+                    out_idx = cmd.index("-o") + 1
+                    with open(cmd[out_idx], "wb") as handle:
+                        handle.write(b"SO")
+                    link_calls.append(cmd)
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                    compile_calls.append(cmd[2])
+                try:
+                    try:
+                        barrier.wait(timeout=2.0)
+                    except threading.BrokenBarrierError:
+                        pass
+                    out_idx = cmd.index("-o") + 1
+                    with open(cmd[out_idx], "wb") as handle:
+                        handle.write(b"OBJ")
+                finally:
+                    with lock:
+                        active -= 1
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"JITTOR_CPP_EXTENSION_JOBS": "4"}, clear=False), \
+                    mock.patch.object(cpp_extension, "cfg", return_value=fake_cfg), \
+                    mock.patch.object(cpp_extension, "SHIM_SOURCES", []), \
+                    mock.patch.object(cpp_extension, "_metadata_root", return_value=os.path.join(tmp, "meta")), \
+                    mock.patch.object(cpp_extension, "toolchain_signature", return_value={"v": 1}), \
+                    mock.patch.object(cpp_extension.subprocess, "run", side_effect=fake_run):
+                out1 = cpp_extension.build(
+                    name="demo_ext",
+                    sources=srcs_a,
+                    build_dir=build_dir,
+                    include_dirs=[root_a],
+                    verbose=False,
+                    object_cache_dir=obj_cache,
+                    cache_path_aliases=((root_a, "<SRC>"),),
+                )
+                self.assertEqual(len(compile_calls), 4)
+                self.assertEqual(len(link_calls), 1)
+                self.assertGreaterEqual(max_active, 2)
+
+                # Moving the identical checkout from root_a to root_b must reuse
+                # all cached .o files AND the linked .so without recompiling.
+                out2 = cpp_extension.build(
+                    name="demo_ext",
+                    sources=srcs_b,
+                    build_dir=build_dir,
+                    include_dirs=[root_b],
+                    verbose=False,
+                    object_cache_dir=obj_cache,
+                    cache_path_aliases=((root_b, "<SRC>"),),
+                )
+                self.assertEqual(out1, out2)
+                self.assertEqual(len(compile_calls), 4)
+                self.assertEqual(len(link_calls), 1)

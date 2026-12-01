@@ -246,7 +246,8 @@ class LayerInitializer:
                 # explicit float32 spelling, ignoring Torch's default dtype
                 # and even a public dtype= argument. Checkpoint loaders infer
                 # their destination dtype from these freshly built tensors.
-                if self.native.__name__ not in ("Linear", "Embedding"):
+                if (self.native.__name__ not in ("Linear", "Embedding")
+                        and not getattr(self.native, "_torch_typed_initializer", False)):
                     target_dtype = (_default_tensor_dtype(owner.backend)
                                     if requested_dtype is None else dtype_name(requested_dtype))
                     _cast_owned_constructor_tensors(owner, module, external, target_dtype)

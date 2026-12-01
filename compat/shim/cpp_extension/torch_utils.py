@@ -185,7 +185,8 @@ def _extension_import_name(name, import_identity=None):
 def load(name, sources, extra_include_paths=None, extra_cflags=None,
          extra_cuda_cflags=None, extra_ldflags=None, build_directory=None,
          verbose=False, define_macros=None, force=False,
-         import_identity=None, **kw):
+         import_identity=None, object_cache_dir=None,
+         cache_path_aliases=None, **kw):
     """Compile sources against Jittor's libtorch ABI shim and import the module.
 
     ``import_identity`` isolates Python's extension-module cache.  It does not
@@ -199,7 +200,7 @@ def load(name, sources, extra_include_paths=None, extra_cflags=None,
     os.makedirs(build_directory, exist_ok=True)
     suffix = _b.cfg()["ext_suffix"]
     out_path = os.path.join(build_directory, name + suffix)
-    _b.build(
+    build_kwargs = dict(
         name=name,
         sources=[os.path.abspath(s) for s in sources],
         build_dir=build_directory,
@@ -212,6 +213,11 @@ def load(name, sources, extra_include_paths=None, extra_cflags=None,
         verbose=verbose,
         force=force,
     )
+    if object_cache_dir is not None:
+        build_kwargs["object_cache_dir"] = object_cache_dir
+    if cache_path_aliases is not None:
+        build_kwargs["cache_path_aliases"] = cache_path_aliases
+    _b.build(**build_kwargs)
     loaded = sys.modules.get(import_name)
     if (not force) and loaded is not None and \
        os.path.abspath(getattr(loaded, "__file__", "") or "") == os.path.abspath(out_path):

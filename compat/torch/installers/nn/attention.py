@@ -552,6 +552,12 @@ class ScalingType(_IntEnum):
     BlockWise2D = 5
     DYNAMIC = 6
 
+
+class SwizzleType(_IntEnum):
+    NO_SWIZZLE = 0
+    SWIZZLE_32_4_4 = 1
+    SWIZZLE_128B = 2
+
 def _scaled_grouped_mm(*args, **kwargs):
     raise NotImplementedError(
         "torch.nn.functional.scaled_grouped_mm: grouped scaled matmul "
@@ -566,6 +572,8 @@ def install_attention(ctx):
     g.scaled_dot_product_attention = scaled_dot_product_attention
     if not hasattr(nn.functional, "ScalingType"):
         nn.functional.ScalingType = ScalingType
+    if not hasattr(nn.functional, "SwizzleType"):
+        nn.functional.SwizzleType = SwizzleType
     if not hasattr(nn.functional, "scaled_grouped_mm"):
         nn.functional.scaled_grouped_mm = _scaled_grouped_mm
     g._torch_sdpa_flash_backend_cache = ctx.state["sdpa_backend_cache"]

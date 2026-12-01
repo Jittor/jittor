@@ -93,6 +93,7 @@ struct DirectReduceFlush {
     string store_val;
     bool is_add;
     bool warp_shuffleable;
+    bool needs_ordered_float_atomic;
 };
 
 struct DirectReduceInfo {
@@ -545,6 +546,11 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                         || direct_val_tmpl.empty()) {
                     dinfo.eligible = false;
                 } else {
+                    bool ordered_float_minmax = is_cuda
+                        && backend_ops(op->execution_backend()).execution.ordered_float_atomics
+                        && (var->dtype() == ns_float32 || var->dtype() == ns_float64)
+                        && (startswith(cuda_flush, "cuda_atomic_max(")
+                            || startswith(cuda_flush, "cuda_atomic_min("));
                     dinfo.output_ptrs.insert(ptr);
                     dinfo.flushes.push_back({
                         target->after.back().get(),
@@ -552,6 +558,7 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                         OpCompiler::precompile(smap, direct_val_tmpl),
                         is_add_op,
                         is_warp_shuffleable_dtype(var->dtype()),
+                        ordered_float_minmax,
                     });
                 }
                 auto init_code = get_reduce_init_code(op, var, is_cuda);
@@ -756,7 +763,20 @@ void AtomicTunerPass::run() {
                                 }
                             }
                             string tnum_inner = "tnum" + S(target_tn);
+                            // FloatAtomicFixPass rewrites top-level cuda_atomic_max/min
+                            // statements on float32/float64 buffers to ordered-int
+                            // representation and appends fix_float(). Wrapping them
+                            // inside an `if (tnum == 1)` branch hides them from that
+                            // pass and corrupts negative reductions.
+                            bool any_ordered_float_atomic = false;
+                            for (const auto& fl : dinfo.flushes) {
+                                if (fl.needs_ordered_float_atomic) {
+                                    any_ordered_float_atomic = true;
+                                    break;
+                                }
+                            }
                             bool can_direct = is_cuda && dinfo.eligible && !dinfo.flushes.empty()
+                                && !any_ordered_float_atomic
                                 && !range_product.empty()
                                 && op->get_loop_option("use_shared_reduce", 1) != 2
                                 && target_func && target_func->find_define(tnum_inner) != nullptr;

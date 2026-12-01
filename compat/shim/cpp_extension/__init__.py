@@ -32,6 +32,10 @@ import hashlib
 import json
 import re
 import shlex
+import threading
+
+from jittor.compat.diagnostics import swallowed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from ...diagnostics import EXPECTED, swallowed
 
 # --- in-jittor shim locations (was jtorch/include + jtorch/src in the adapter) ---
@@ -429,11 +433,25 @@ def write_toolchain_stamp(output_path, payload=None):
     _write_stamp(output_path, payload or {})
 
 
+def _atomic_write_json(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError as exc:
+                swallowed("shim/cpp_extension/__init__.py _atomic_write_json: os.unlink(tmp)", exc)
+
+
 def _write_stamp(output_path, payload):
     data = dict(payload)
     data["toolchain"] = toolchain_signature()
-    with open(stamp_path(output_path), "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, sort_keys=True)
+    _atomic_write_json(stamp_path(output_path), data)
 
 
 def _file_state(path):
@@ -465,32 +483,114 @@ def _object_stamp_path(obj):
     return _metadata_stamp_path("obj", obj)
 
 
-def _object_matches_command(src, obj, cmd):
+def _normalize_cache_aliases(cache_path_aliases):
+    if not cache_path_aliases:
+        return ()
+    items = (
+        cache_path_aliases.items()
+        if isinstance(cache_path_aliases, dict)
+        else cache_path_aliases
+    )
+    normalized = []
+    for raw_prefix, token in items:
+        if not raw_prefix or not token:
+            continue
+        prefix = os.path.abspath(os.fspath(raw_prefix)).rstrip(os.sep)
+        if prefix:
+            normalized.append((prefix, str(token)))
+    normalized.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return tuple(normalized)
+
+
+def _normalize_cache_text(text, aliases):
+    value = str(text)
+    for prefix, token in aliases:
+        if prefix in value:
+            value = value.replace(prefix, token)
+    return value
+
+
+def _normalize_cache_list(values, aliases):
+    if not aliases:
+        return [str(v) for v in values]
+    return [_normalize_cache_text(v, aliases) for v in values]
+
+
+def _available_memory_gib():
     try:
-        if (not os.path.exists(obj)) or os.path.getmtime(obj) < os.path.getmtime(src):
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    return kb / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _compile_jobs(pending_count):
+    if pending_count <= 1:
+        return 1
+    for env_name in ("JITTOR_CPP_EXTENSION_JOBS", "MAX_JOBS"):
+        raw = os.environ.get(env_name)
+        if raw is not None and str(raw).strip():
+            try:
+                requested = int(str(raw).strip())
+                return max(1, min(pending_count, requested))
+            except ValueError as exc:
+                swallowed("shim/cpp_extension/__init__.py _compile_jobs: int(env)", exc)
+    cpu = os.cpu_count() or 1
+    jobs = min(cpu, 8)
+    mem_gib = _available_memory_gib()
+    if mem_gib is not None:
+        # CUTLASS/CUDA translation units can take ~2-2.5 GiB RSS each under nvcc.
+        mem_cap = max(1, int(mem_gib // 2.5))
+        jobs = min(jobs, mem_cap)
+    return max(1, min(pending_count, jobs))
+
+
+def _object_matches_command(src, obj, cmd, *, use_content_hash=False, aliases=()):
+    try:
+        if not os.path.exists(obj):
+            return False
+        if (not use_content_hash) and os.path.getmtime(obj) < os.path.getmtime(src):
             return False
         with open(_object_stamp_path(obj), "r", encoding="utf-8") as f:
             data = json.load(f)
-        st = os.stat(src)
+        if use_content_hash:
+            expected = {
+                "source": _normalize_cache_text(os.path.abspath(src), aliases),
+                "source_sha256": _file_sha256(src),
+                "cmd": _normalize_cache_list(cmd, aliases),
+            }
+        else:
+            st = os.stat(src)
+            expected = {
+                "source": os.path.abspath(src),
+                "source_mtime_ns": int(st.st_mtime_ns),
+                "cmd": list(cmd),
+            }
     except OSError:
         return False
-    return data == {
-        "source": os.path.abspath(src),
-        "source_mtime_ns": int(st.st_mtime_ns),
-        "cmd": list(cmd),
-    }
+    return data == expected
 
 
-def _write_object_stamp(src, obj, cmd):
+def _write_object_stamp(src, obj, cmd, *, use_content_hash=False, aliases=()):
     try:
-        st = os.stat(src)
-        data = {
-            "source": os.path.abspath(src),
-            "source_mtime_ns": int(st.st_mtime_ns),
-            "cmd": list(cmd),
-        }
-        with open(_object_stamp_path(obj), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
+        if use_content_hash:
+            data = {
+                "source": _normalize_cache_text(os.path.abspath(src), aliases),
+                "source_sha256": _file_sha256(src),
+                "cmd": _normalize_cache_list(cmd, aliases),
+            }
+        else:
+            st = os.stat(src)
+            data = {
+                "source": os.path.abspath(src),
+                "source_mtime_ns": int(st.st_mtime_ns),
+                "cmd": list(cmd),
+            }
+        _atomic_write_json(_object_stamp_path(obj), data)
     except OSError as exc:
         swallowed("shim/cpp_extension/__init__.py _write_object_stamp: st = os.stat(src)", exc)
 
@@ -503,17 +603,19 @@ def _file_sha256(path):
     return h.hexdigest()
 
 
-def _shared_object_path(src, cmd_without_output):
+def _shared_object_path(src, cmd_without_output, *, cache_dir=None, aliases=()):
     key = {
-        "source": os.path.abspath(src),
+        "source": _normalize_cache_text(os.path.abspath(src), aliases),
         "source_sha256": _file_sha256(src),
-        "cmd": list(cmd_without_output),
+        "cmd": _normalize_cache_list(cmd_without_output, aliases),
     }
     digest = hashlib.sha256(
         json.dumps(key, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
     base = os.path.splitext(os.path.basename(src))[0]
-    return os.path.join(_shared_object_root(), f"{base}_{digest}.o")
+    root = os.path.abspath(cache_dir) if cache_dir is not None else _shared_object_root()
+    os.makedirs(root, exist_ok=True)
+    return os.path.join(root, f"{base}_{digest}.o")
 
 
 def _shim_abi_digest():
@@ -547,19 +649,23 @@ def build(name, sources, build_dir, output_path=None,
           include_dirs=None, define_macros=None,
           extra_cflags=None, extra_cuda_cflags=None,
           extra_ldflags=None,
-          std="c++17", abi=None, verbose=True, force=False):
+          std="c++17", abi=None, verbose=True, force=False,
+          object_cache_dir=None, cache_path_aliases=None):
     """Compile `sources` into a python extension `.so`.
 
     name          : final module name passed as -DTORCH_EXTENSION_NAME (e.g. "_C").
     sources       : list of .cu/.cpp/.cc absolute paths.
-    build_dir     : where .o objects go.
+    build_dir     : where .o objects go (unless `object_cache_dir` is supplied).
     output_path   : final .so path (default: build_dir/<name><ext_suffix>).
     """
     c = cfg()
     if abi is None:
         abi = "1" if CXX11_ABI else "0"
     shim_abi = _shim_abi_digest()
+    aliases = _normalize_cache_aliases(cache_path_aliases)
     os.makedirs(build_dir, exist_ok=True)
+    if object_cache_dir is not None:
+        os.makedirs(object_cache_dir, exist_ok=True)
     if output_path is None:
         output_path = os.path.join(build_dir, name + c["ext_suffix"])
     sources = list(sources) + [s for s in SHIM_SOURCES if s not in sources]
@@ -582,6 +688,7 @@ def build(name, sources, build_dir, output_path=None,
         src = os.path.abspath(src)
         is_cu = src.endswith(".cu")
         is_shim = _is_shim_source(src)
+        use_shared_cache = is_shim or (object_cache_dir is not None)
         incs = _common_includes(c, None if is_shim else include_dirs)
         macros = shim_macros if is_shim else extension_macros
         if is_cu:
@@ -595,6 +702,11 @@ def build(name, sources, build_dir, output_path=None,
             cmd_without_output += incs + macros
             if is_shim:
                 obj = _shared_object_path(src, cmd_without_output)
+            elif object_cache_dir is not None:
+                obj = _shared_object_path(
+                    src, cmd_without_output,
+                    cache_dir=object_cache_dir, aliases=aliases,
+                )
             else:
                 oh = hashlib.md5(src.encode()).hexdigest()[:8]
                 obj = os.path.join(build_dir, os.path.splitext(os.path.basename(src))[0] + "_" + oh + ".o")
@@ -607,30 +719,75 @@ def build(name, sources, build_dir, output_path=None,
             cmd_without_output += incs + macros
             if is_shim:
                 obj = _shared_object_path(src, cmd_without_output)
+            elif object_cache_dir is not None:
+                obj = _shared_object_path(
+                    src, cmd_without_output,
+                    cache_dir=object_cache_dir, aliases=aliases,
+                )
             else:
                 oh = hashlib.md5(src.encode()).hexdigest()[:8]
                 obj = os.path.join(build_dir, os.path.splitext(os.path.basename(src))[0] + "_" + oh + ".o")
             cmd = [c["cc_path"], "-c", src, "-o", obj] + cmd_without_output[3:]
         objs.append(obj)
-        cmds.append((src, obj, cmd))
+        cmds.append((src, obj, cmd, use_shared_cache, () if is_shim else aliases))
 
-    # compile (skip if up-to-date unless force)
-    for src, obj, cmd in cmds:
-        if (not force) and _object_matches_command(src, obj, cmd):
+    # compile (skip if up-to-date unless force; compile stale units in parallel)
+    pending = []
+    for item in cmds:
+        src, obj, cmd, use_shared_cache, item_aliases = item
+        if (not force) and _object_matches_command(
+            src, obj, cmd, use_content_hash=use_shared_cache, aliases=item_aliases
+        ):
             if verbose:
                 print(f"[cpp_extension.build] up-to-date {os.path.basename(obj)}")
             continue
+        pending.append(item)
+
+    def _compile_one(item):
+        src, obj, cmd, use_shared_cache, item_aliases = item
         if verbose:
             print(f"[cpp_extension.build] CC {os.path.basename(src)}")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            print("CMD:", " ".join(cmd))
-            print(r.stdout[-4000:])
-            print(r.stderr[-8000:])
-            raise RuntimeError(f"compile failed: {src}")
-        elif verbose and r.stderr.strip():
-            print(r.stderr[-2000:])
-        _write_object_stamp(src, obj, cmd)
+        tmp_obj = f"{obj}.tmp.{os.getpid()}.{threading.get_ident()}.o"
+        run_cmd = list(cmd)
+        run_cmd[4] = tmp_obj
+        try:
+            r = subprocess.run(run_cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                print("CMD:", " ".join(cmd))
+                print(r.stdout[-4000:])
+                print(r.stderr[-8000:])
+                raise RuntimeError(f"compile failed: {src}")
+            if verbose and r.stderr.strip():
+                print(r.stderr[-2000:])
+            os.replace(tmp_obj, obj)
+            _write_object_stamp(
+                src, obj, cmd, use_content_hash=use_shared_cache, aliases=item_aliases
+            )
+        finally:
+            if os.path.exists(tmp_obj):
+                try:
+                    os.unlink(tmp_obj)
+                except OSError as exc:
+                    swallowed("shim/cpp_extension/__init__.py _compile_one: os.unlink(tmp_obj)", exc)
+
+    jobs = _compile_jobs(len(pending))
+    if jobs <= 1:
+        for item in pending:
+            _compile_one(item)
+    else:
+        if verbose:
+            print(f"[cpp_extension.build] compiling {len(pending)} units with {jobs} parallel jobs")
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(_compile_one, item) for item in pending]
+            first_error = None
+            for future in as_completed(futures):
+                exc = future.exception()
+                if exc is not None and first_error is None:
+                    first_error = exc
+                    for remaining in futures:
+                        remaining.cancel()
+            if first_error is not None:
+                raise first_error
 
     # link with nvcc (handles cuda device link + -l: cores)
     link = [c["nvcc_path"], "-shared", "-o", output_path] + objs
@@ -640,15 +797,15 @@ def build(name, sources, build_dir, output_path=None,
     link += list(extra_ldflags or [])
     stamp_payload = {
         "name": name,
-        "sources": [os.path.abspath(s) for s in sources],
+        "sources": _normalize_cache_list([os.path.abspath(s) for s in sources], aliases),
         "objects": [_file_state(o) for o in objs],
         "shim_abi": shim_abi,
-        "include_dirs": list(include_dirs or []),
+        "include_dirs": _normalize_cache_list(list(include_dirs or []), aliases),
         "define_macros": [str(m) for m in (define_macros or [])],
         "extra_cflags": list(extra_cflags or []),
         "extra_cuda_cflags": list(extra_cuda_cflags or []),
         "extra_ldflags": list(extra_ldflags or []),
-        "link": list(link),
+        "link": _normalize_cache_list(list(link), aliases),
     }
     if not force and _output_matches_build(output_path, stamp_payload):
         if verbose:
@@ -656,12 +813,23 @@ def build(name, sources, build_dir, output_path=None,
         return output_path
     if verbose:
         print(f"[cpp_extension.build] LINK {os.path.basename(output_path)}")
-    r = subprocess.run(link, capture_output=True, text=True)
-    if r.returncode != 0:
-        print("LINK CMD:", " ".join(link))
-        print(r.stdout[-4000:])
-        print(r.stderr[-8000:])
-        raise RuntimeError("link failed")
+    tmp_out = f"{output_path}.tmp.{os.getpid()}.{threading.get_ident()}.so"
+    run_link = list(link)
+    run_link[3] = tmp_out
+    try:
+        r = subprocess.run(run_link, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("LINK CMD:", " ".join(link))
+            print(r.stdout[-4000:])
+            print(r.stderr[-8000:])
+            raise RuntimeError("link failed")
+        os.replace(tmp_out, output_path)
+    finally:
+        if os.path.exists(tmp_out):
+            try:
+                os.unlink(tmp_out)
+            except OSError as exc:
+                swallowed("shim/cpp_extension/__init__.py build: os.unlink(tmp_out)", exc)
     if verbose:
         print(f"[cpp_extension.build] OK -> {output_path}")
     _write_stamp(output_path, stamp_payload)
