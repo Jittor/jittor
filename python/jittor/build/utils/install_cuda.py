@@ -39,7 +39,7 @@ def get_cuda_wheel_stack(nvcc_version=None, refresh=False, nvcc_path=None):
         return _cuda_wheel_stacks[key]
     report = cuda_wheel.inspect_cuda_wheel_stack(nvcc_version, nvcc_path=nvcc_path)
     stack = report.stack
-    if stack is None and nvcc_path and cuda_wheel.is_nvidia_wheel_path(nvcc_path):
+    if stack is None and nvcc_path and cuda_wheel.is_wheel_nvcc_path(nvcc_path):
         if report.requirers:
             advice = (
                 "Reinstalling the jittor CUDA extra would move that wheel back and "
@@ -273,8 +273,68 @@ def install_cuda():
     return nvcc_path
 
 
+def install_nvcc(cuda_version=None):
+    """Download and extract a slim nvcc-only compiler archive into ``~/.cache/jittor/jtnvcc/``.
+
+    Pairs with ``jittor[cu124]``/``cu126``/``cu128``/``cu129`` when the host has
+    no local ``nvcc`` and needs a matching CUDA 12 compiler rather than the
+    CUDA 13 fallback wheel. Override the mirror base URL with
+    ``JITTOR_NVCC_BASE_URL``.
+    """
+    if build_env("nvcc_path", None) == "":
+        return None
+    if cuda_version:
+        target = [int(x) for x in str(cuda_version).split(".")[:2]]
+    else:
+        target = get_cuda_driver()
+        if not target:
+            LOG.w("No NVIDIA driver detected; pass --cuda <major.minor> explicitly.")
+            return None
+    asset = manifest.jtnvcc_asset(target)
+    if asset is None:
+        LOG.w(f"No slim jtnvcc archive is declared for CUDA {target}")
+        return None
+    jtnvcc_root = os.path.join(jit_utils.home(), ".cache", "jittor", "jtnvcc")
+    tag_dir = f"cu{target[0]}.{target[1]}"
+    nvcc_path = os.path.join(jtnvcc_root, tag_dir, "bin", "nvcc")
+    if os.path.isfile(nvcc_path):
+        return nvcc_path
+    if not _download_is_allowed(asset):
+        return None
+    os.makedirs(jtnvcc_root, exist_ok=True)
+    digest = manifest.digest_of(asset)[1] or None
+    LOG.i(f"Downloading slim nvcc {asset.filename} from {asset.url} into {jtnvcc_root}")
+    download_url_to_local(asset.url, asset.filename, jtnvcc_root, digest)
+    archive_path = os.path.join(jtnvcc_root, asset.filename)
+    import tarfile
+    from jittor_utils.misc import safe_tar_extractall
+    with tarfile.open(archive_path, "r:*") as tar:
+        safe_tar_extractall(tar, jtnvcc_root)
+    if not os.path.isfile(nvcc_path):
+        raise RuntimeError(f"Expected nvcc at {nvcc_path} after extracting {archive_path}")
+    return nvcc_path
+
+
 if __name__ == "__main__":
     # Running the module *is* the request; the import path never is.
     _install_cuda_requested = True
-    nvcc_path = install_cuda()
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Install a CUDA toolkit or slim nvcc-only compiler for Jittor."
+    )
+    parser.add_argument(
+        "--nvcc-only", action="store_true",
+        help="Install only the slim nvcc compiler (~60 MB) for pairing with PyPI CUDA wheels.",
+    )
+    parser.add_argument(
+        "--cuda", default=None,
+        help="Target CUDA major.minor version (e.g. 12.8, 12.6, 12.4).",
+    )
+    args = parser.parse_args()
+    if args.nvcc_only:
+        nvcc_path = install_nvcc(args.cuda)
+    else:
+        if args.cuda:
+            os.environ["JTCUDA_VERSION"] = args.cuda
+        nvcc_path = install_cuda()
     LOG.i("nvcc is installed at ", nvcc_path)

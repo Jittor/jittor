@@ -274,7 +274,7 @@ def check_cuda(nvcc_path=None):
     if not resolved:
         try:
             from jittor_utils import cuda_wheel
-            resolved = cuda_wheel.discover_wheel_nvcc()
+            resolved = cuda_wheel.discover_jittor_nvcc() or cuda_wheel.discover_wheel_nvcc()
         except Exception:
             resolved = None
     has_driver = os.path.exists("/proc/driver/nvidia/version")

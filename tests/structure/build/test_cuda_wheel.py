@@ -736,6 +736,93 @@ class TestMultiVersionCudaWheelStacks(unittest.TestCase):
         self.assertIn("nvidia-cudnn-cu13>=9,<10", "\n".join(extras["cu13"]))
         self.assertIn("nvidia-nccl-cu13>=2.27,<3", "\n".join(extras["cu13"]))
 
+    def test_discover_jittor_nvcc_prefers_matching_minor_and_supports_slim_cache(self):
+        site = Path(self.directory.name) / "jtnvcc" / "site-packages"
+        nvcc124 = site / "jittor_nvcc/cu124/bin/nvcc"
+        nvcc128 = site / "jittor_nvcc/cu128/bin/nvcc"
+        for p in (nvcc124, nvcc128):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+            p.chmod(0o755)
+        dists = {
+            "jittor-nvcc-cu124": _FakeDistribution("12.4.131", site),
+            "jittor-nvcc-cu128": _FakeDistribution("12.8.93", site),
+        }
+        registry = _DistributionRegistry(dists)
+        self.assertEqual(
+            cuda_wheel.discover_jittor_nvcc("12.8", registry, cache_home=self.directory.name),
+            str(nvcc128),
+        )
+        self.assertEqual(
+            cuda_wheel.discover_jittor_nvcc("12.4", registry, cache_home=self.directory.name),
+            str(nvcc124),
+        )
+        self.assertTrue(cuda_wheel.is_jittor_nvcc_path(str(nvcc128)))
+        self.assertTrue(cuda_wheel.is_wheel_nvcc_path(str(nvcc128)))
+
+        # Version mismatch in jittor-nvcc-cu128 raises cleanly.
+        dists["jittor-nvcc-cu128"].version = "12.6.85"
+        with self.assertRaisesRegex(cuda_wheel.CudaWheelError, r"jittor-nvcc-cu128 requires nvcc 12\.8\.x"):
+            cuda_wheel.discover_jittor_nvcc("12.8", registry, cache_home=self.directory.name)
+
+        # Slim jtnvcc cache fallback when no jittor-nvcc wheel is installed.
+        cache_home = Path(self.directory.name) / "cache-home"
+        cached_nvcc = cache_home / ".cache/jittor/jtnvcc/cu12.8/bin/nvcc"
+        cached_nvcc.parent.mkdir(parents=True, exist_ok=True)
+        cached_nvcc.touch()
+        cached_nvcc.chmod(0o755)
+        self.assertEqual(
+            cuda_wheel.discover_jittor_nvcc("12.8", _DistributionRegistry({}), cache_home=str(cache_home)),
+            str(cached_nvcc),
+        )
+
+    def test_build_nvcc_wheel_creates_valid_relocatable_wheel_and_tarball(self):
+        import zipfile
+        import tarfile
+
+        builder_path = Path(__file__).resolve().parents[3] / "tools/release/build_nvcc_wheel.py"
+        spec = importlib.util.spec_from_file_location("jittor_build_nvcc_wheel_test", builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+
+        fake_cuda = Path(self.directory.name) / "fake-cuda128"
+        for rel in (
+            "bin/nvcc", "bin/cudafe++", "bin/fatbinary", "bin/nvlink", "bin/ptxas", "bin/bin2c",
+            "bin/crt/link.stub", "bin/crt/prelink.stub",
+            "nvvm/bin/cicc", "nvvm/libdevice/libdevice.10.bc",
+            "targets/x86_64-linux/include/crt/host_config.h",
+            "targets/x86_64-linux/include/fatbinary_section.h",
+            "targets/x86_64-linux/lib/libcudadevrt.a",
+        ):
+            p = fake_cuda / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"stub")
+        (fake_cuda / "bin/nvcc").chmod(0o755)
+
+        out_dir = Path(self.directory.name) / "dist"
+        whl, tgz = builder.build_nvcc_wheel(
+            fake_cuda, out_dir, arch="x86_64", version_override="12.8.93", also_tarball=True
+        )
+        self.assertEqual(whl.name, "jittor_nvcc_cu128-12.8.93-py3-none-manylinux_2_17_x86_64.whl")
+        self.assertEqual(tgz.name, "jtnvcc_12.8.93_linux_x86_64.tar.xz")
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("jittor_nvcc/cu128/bin/nvcc", names)
+            self.assertIn("jittor_nvcc/cu128/bin/nvcc.profile", names)
+            self.assertIn("jittor_nvcc/cu128/include/crt/host_config.h", names)
+            self.assertIn("jittor_nvcc/cu128/include/fatbinary_section.h", names)
+            self.assertIn("jittor_nvcc/cu128/lib/libcudadevrt.a", names)
+            self.assertIn("jittor_nvcc_cu128-12.8.93.dist-info/METADATA", names)
+            self.assertIn("jittor_nvcc_cu128-12.8.93.dist-info/RECORD", names)
+            profile_text = zf.read("jittor_nvcc/cu128/bin/nvcc.profile").decode("utf-8")
+            self.assertIn("TOP              = $(_HERE_)/..", profile_text)
+            nvcc_mode = (zf.getinfo("jittor_nvcc/cu128/bin/nvcc").external_attr >> 16) & 0o777
+            self.assertEqual(nvcc_mode, 0o755)
+        with tarfile.open(tgz, "r:xz") as tf:
+            tnames = set(tf.getnames())
+            self.assertIn("cu12.8/bin/nvcc", tnames)
+            self.assertIn("cu12.8/include/crt/host_config.h", tnames)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

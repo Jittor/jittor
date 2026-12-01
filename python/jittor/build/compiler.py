@@ -722,7 +722,7 @@ __global__ void _jt_nvcc_host_check_kernel(int *x) { *x = 1; }
 """
 
 
-def _nvcc_host_check(nvcc):
+def _nvcc_host_check(nvcc, extra_includes=()):
     """Compile a minimal kernel with `nvcc` and `cc_path`; return '' or an error.
 
     Some local nvcc installations fail immediately against a newer host
@@ -730,6 +730,8 @@ def _nvcc_host_check(nvcc):
     with glibc 2.41 math headers). Probing once (cached by compiler identity)
     lets discovery skip a broken local toolkit and fall back to the pip nvcc.
     """
+    include_tuple = tuple(extra_includes or ())
+
     def _run_probe():
         import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -738,24 +740,27 @@ def _nvcc_host_check(nvcc):
             with open(src, "w", encoding="utf-8") as handle:
                 handle.write(_NVCC_HOST_CHECK_SOURCE)
             cmd = [nvcc, "-c", src, "-o", obj, f"-ccbin={cc_path}"]
+            for inc in include_tuple:
+                cmd.append(f"-I{inc}")
             proc = sp.run(cmd, stdout=sp.PIPE,
                           stderr=sp.STDOUT, universal_newlines=True)
             if proc.returncode == 0:
                 return ""
             lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
             return lines[-1] if lines else f"exit code {proc.returncode}"
+    cache_extra = "|".join((cc_path,) + include_tuple)
     try:
         return jit_utils.probe.cached(
-            "nvcc_host_check", [nvcc, cc_path], _run_probe, extra=cc_path)
+            "nvcc_host_check", [nvcc, cc_path], _run_probe, extra=cache_extra)
     except Exception:
         return _run_probe()
 
 
-def _local_nvcc_version(nvcc):
-    """Version of a local nvcc after checking it works with `cc_path`."""
+def _local_nvcc_version(nvcc, extra_includes=()):
+    """Version of a local or jittor-nvcc compiler after checking it works with `cc_path`."""
     version = jit_utils.get_version(nvcc)[1:-1]
     if install_cuda.cuda_wheel.nvcc_fits_stack(version):
-        failure = _nvcc_host_check(nvcc)
+        failure = _nvcc_host_check(nvcc, extra_includes=extra_includes)
         if failure:
             raise RuntimeError("cannot compile with %s: %s" % (cc_path, failure))
     return version
@@ -808,14 +813,28 @@ def _discover_cuda_compiler(requested_backend):
                 if nvcc:
                     return build_env("nvcc_path", nvcc)
 
-        # 2. A CUDA 12 wheel stack supplies all runtime libraries; prefer a
-        # local nvcc 12.2-13.x that compiles with cc_path (preserving support
-        # for pre-Turing GPUs when a local CUDA 12 toolkit is present), and
-        # fall back to the venv's pip CUDA 13 nvcc when no local nvcc fits.
+        # 2. A CUDA 12 wheel stack supplies all runtime libraries:
+        #    (a) Prefer a matching Jittor-provided per-minor nvcc wheel
+        #        (`jittor-nvcc-cu128`, etc.) or slim `jtnvcc` cache entry;
+        #    (b) Otherwise prefer a local nvcc 12.2-13.x that compiles with
+        #        cc_path (preserving support for pre-Turing GPUs);
+        #    (c) Finally fall back to the venv's pip CUDA 13 nvcc wheel.
         stack = cuda_wheel.inspect_cuda_wheel_stack().stack
         if stack is not None and stack.cuda_major == 12:
+            rt_includes = tuple(stack.include_dirs("cuda_runtime"))
+            jt_nvcc = cuda_wheel.discover_jittor_nvcc(stack.cuda_version)
+            if jt_nvcc:
+                try:
+                    _local_nvcc_version(jt_nvcc, extra_includes=rt_includes)
+                except (RuntimeError, OSError, ValueError) as error:
+                    LOG.w("Not using jittor-nvcc ", jt_nvcc, ": ", error)
+                else:
+                    LOG.i("Using jittor-nvcc at ", jt_nvcc,
+                          "; CUDA libraries come from the pip wheels")
+                    return build_env("nvcc_path", jt_nvcc)
             local_nvcc, skipped = cuda_wheel.select_local_nvcc(
-                _local_nvcc_candidates(), _local_nvcc_version,
+                _local_nvcc_candidates(),
+                lambda p: _local_nvcc_version(p, extra_includes=rt_includes),
                 stack.nvcc_max_major)
             for path, reason in skipped:
                 LOG.i("Not using local nvcc ", path, ": ", reason)
@@ -825,6 +844,17 @@ def _discover_cuda_compiler(requested_backend):
                 return build_env("nvcc_path", local_nvcc)
             pip_nvcc = cuda_wheel.find_pip_nvcc()
             if pip_nvcc:
+                driver = install_cuda.get_cuda_driver()
+                if driver and tuple(driver[:2]) < (13, 0):
+                    tag = "cu" + stack.cuda_version.replace(".", "")
+                    LOG.w(
+                        f"Selected fallback pip nvcc 13 ({pip_nvcc}) on a driver "
+                        f"supporting CUDA {driver[0]}.{driver[1]}; kernels built "
+                        f"by nvcc 13 may be rejected by older drivers. Install "
+                        f"`jittor-nvcc-{tag}` or run "
+                        f"`python -m jittor_utils.install_cuda --nvcc-only --cuda {stack.cuda_version}` "
+                        f"to use a matching CUDA {stack.cuda_version} nvcc."
+                    )
                 LOG.i("No local nvcc fits the CUDA 12 pip wheels; using ", pip_nvcc)
                 return build_env("nvcc_path", pip_nvcc)
             low_major, low_minor = cuda_wheel.STACK_NVCC_MIN
@@ -845,7 +875,7 @@ def _discover_cuda_compiler(requested_backend):
         # its wheel stack did not resolve above, select it so
         # get_cuda_wheel_stack reports the missing/conflicting package cleanly
         # instead of silently picking an unrelated system CUDA.
-        wheel_nvcc = cuda_wheel.discover_wheel_nvcc()
+        wheel_nvcc = cuda_wheel.discover_jittor_nvcc() or cuda_wheel.discover_wheel_nvcc()
         if wheel_nvcc:
             nvcc = try_find_exe(wheel_nvcc)
             if nvcc:

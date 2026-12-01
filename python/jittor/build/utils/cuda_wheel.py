@@ -115,6 +115,12 @@ CUDA_CCCL_DISTRIBUTION = "nvidia-cuda-cccl"
 CUDA_CCCL_SPECIFIER = ">=13.0.85,<14"
 CUDA_CCCL_RELATIVE_PATH = os.path.join("nvidia", "cu13", "include", "cccl")
 
+# Jittor-provided per-minor CUDA 12 nvcc wheels (built by
+# tools/release/build_nvcc_wheel.py) and slim jtnvcc cache entries.
+JITTOR_NVCC_MINORS: Tuple[Tuple[int, int], ...] = (
+    (12, 9), (12, 8), (12, 6), (12, 4), (12, 2),
+)
+
 
 #: The versioned split libraries a cuDNN wheel is made of, by major version.
 #: cuDNN 9 renamed every one of them: the six ``<domain>_<infer|train>``
@@ -479,7 +485,8 @@ def select_local_nvcc(candidates, version_of, max_major=STACK_NVCC_MAX_MAJOR):
         if real in seen:
             continue
         seen.add(real)
-        if is_nvidia_wheel_path(path) or is_nvidia_wheel_path(real):
+        if (is_nvidia_wheel_path(path) or is_nvidia_wheel_path(real)
+                or is_jittor_nvcc_path(path) or is_jittor_nvcc_path(real)):
             continue
         if not os.path.isfile(real) or not os.access(real, os.X_OK):
             continue
@@ -531,6 +538,63 @@ def discover_wheel_nvcc(distribution=None, require_cccl=False):
                 "%s==%s does not contain %s" % (
                     CUDA_CCCL_DISTRIBUTION, cccl.version, CUDA_CCCL_RELATIVE_PATH))
     return path
+
+
+def discover_jittor_nvcc(cuda_version=None, distribution=None, cache_home=None):
+    """Find a Jittor-provided per-version ``jittor-nvcc-cu<MM>`` wheel or slim
+    ``jtnvcc`` cache entry matching ``cuda_version`` (e.g. ``"12.8"``).
+
+    When ``cuda_version`` is provided, the exact minor package
+    (``jittor-nvcc-cu128``) is preferred over other installed CUDA 12 minors.
+    """
+    if os.name not in ("posix", "nt"):
+        return None
+    distribution = distribution or importlib_metadata.distribution
+    exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+
+    requested: Optional[Tuple[int, int]] = None
+    if cuda_version:
+        parsed = _version_tuple(cuda_version)
+        if len(parsed) >= 2:
+            requested = (parsed[0], parsed[1])
+
+    candidate_minors: List[Tuple[int, int]] = []
+    if requested is not None and requested[0] == 12:
+        candidate_minors.append(requested)
+    for pair in JITTOR_NVCC_MINORS:
+        if pair not in candidate_minors:
+            candidate_minors.append(pair)
+
+    for major, minor in candidate_minors:
+        tag = "cu%d%d" % (major, minor)
+        dist_name = "jittor-nvcc-" + tag
+        try:
+            dist = distribution(dist_name)
+        except importlib_metadata.PackageNotFoundError:
+            continue
+        actual_ver = _version_tuple(str(dist.version))
+        if len(actual_ver) < 2 or actual_ver[:2] != (major, minor):
+            raise CudaWheelError(
+                "%s requires nvcc %d.%d.x, found %s" % (
+                    dist_name, major, minor, dist.version))
+        rel = os.path.join("jittor_nvcc", tag, "bin", exe)
+        path = os.path.abspath(os.fspath(dist.locate_file(rel)))
+        if not os.path.isfile(path) or (os.name == "posix" and not os.access(path, os.X_OK)):
+            raise CudaWheelError(
+                "%s does not contain an executable %s" % (dist_name, rel))
+        return path
+
+    # Fallback: slim jtnvcc cache (~/.cache/jittor/jtnvcc/cu12.8/bin/nvcc)
+    base_home = cache_home
+    if base_home is None:
+        base_home = os.environ.get("JITTOR_HOME") or os.path.expanduser("~")
+    jtnvcc_root = os.path.join(base_home, ".cache", "jittor", "jtnvcc")
+    if os.path.isdir(jtnvcc_root):
+        for major, minor in candidate_minors:
+            cand = os.path.join(jtnvcc_root, "cu%d.%d" % (major, minor), "bin", exe)
+            if os.path.isfile(cand) and (os.name != "posix" or os.access(cand, os.X_OK)):
+                return os.path.abspath(cand)
+    return None
 
 
 def find_pip_nvcc(distribution=None):
@@ -971,3 +1035,16 @@ def is_nvidia_wheel_path(path):
         return False
     normalized = os.path.abspath(os.path.expanduser(path)).replace("\\", "/")
     return "/site-packages/nvidia/" in normalized + "/"
+
+
+def is_jittor_nvcc_path(path):
+    """Whether a path belongs to a ``jittor-nvcc-cu*`` wheel installation."""
+    if not path:
+        return False
+    normalized = os.path.abspath(os.path.expanduser(path)).replace("\\", "/")
+    return "/site-packages/jittor_nvcc/" in normalized + "/"
+
+
+def is_wheel_nvcc_path(path):
+    """Whether ``path`` comes from an NVIDIA or Jittor pip nvcc wheel."""
+    return is_nvidia_wheel_path(path) or is_jittor_nvcc_path(path)

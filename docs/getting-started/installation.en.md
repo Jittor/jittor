@@ -62,7 +62,7 @@ Verify CUDA execution:
 JT_USE_CUDA=1 python -m jittor.selftest
 ```
 
-Set `CUDA_HOME` or `JT_BUILD_NVCC_PATH` to force an explicit system CUDA toolkit, or `JITTOR_CUDA_WHEEL_DISABLE=1` to ignore pip-installed NVIDIA wheels.
+If the host driver only supports CUDA 12.x (or you need a matching `nvcc 12.x`, e.g. for SM < 7.5 GPUs), install the matching `jittor-nvcc-cu128` wheel or run `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8` (~45 MB compiler-only archive paired with the PyPI runtime wheels). Set `CUDA_HOME` or `JT_BUILD_NVCC_PATH` to force an explicit system CUDA toolkit, or `JITTOR_CUDA_WHEEL_DISABLE=1` to ignore pip-installed NVIDIA wheels.
 
 ## Add Torch compatibility when needed
 

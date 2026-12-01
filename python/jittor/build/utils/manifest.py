@@ -99,6 +99,17 @@ JTCUDA_WINDOWS = (
                    "7dd9963833a91371299a2ba58779dd71", plat="windows")),
 )
 
+#: Slim compiler-only nvcc archives built by ``tools/release/build_nvcc_wheel.py --also-tarball``.
+#: Each archive is ~60 MB (compiler binaries, cicc, libdevice, CRT headers,
+#: libcudadevrt.a) and pairs with the PyPI ``jittor[cu12*]`` runtime wheels.
+JTNVC_LINUX_VERSIONS = (
+    ((12, 9), "12.9.86"),
+    ((12, 8), "12.8.93"),
+    ((12, 6), "12.6.85"),
+    ((12, 4), "12.4.131"),
+    ((12, 2), "12.2.140"),
+)
+
 #: MNIST, fetched by the dataset rather than the build, but part of what an
 #: offline package has to carry.
 MNIST_BASE = "https://storage.googleapis.com/cvdf-datasets/mnist/"
@@ -137,6 +148,29 @@ def jtcuda_asset(driver_version, windows=False):
         if list(driver_version) >= list(minimum):
             return asset
     return None
+
+
+def jtnvcc_asset(cuda_version, arch=None, base_url=None):
+    """Slim nvcc-only archive for a CUDA 12.x version, or None if unsupported."""
+    arch = arch or platform.machine()
+    if arch not in ("x86_64", "aarch64"):
+        return None
+    base = (base_url or os.environ.get("JITTOR_NVCC_BASE_URL") or (ASSET_BASE + "nvcc/")).rstrip("/") + "/"
+    ver_pair = tuple(int(x) for x in list(cuda_version)[:2])
+    chosen_full = None
+    for minimum, full_version in JTNVC_LINUX_VERSIONS:
+        if ver_pair == minimum:
+            chosen_full = full_version
+            break
+    if chosen_full is None:
+        for minimum, full_version in JTNVC_LINUX_VERSIONS:
+            if ver_pair >= minimum:
+                chosen_full = full_version
+                break
+    if chosen_full is None:
+        return None
+    filename = f"jtnvcc_{chosen_full}_linux_{arch}.tar.xz"
+    return Asset("jtnvcc", filename, base + filename, "", "", f"linux-{arch}")
 
 
 def digest_of(asset):

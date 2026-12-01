@@ -73,14 +73,39 @@ class TestZeroEnvAutodiscovery(unittest.TestCase):
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "discover_wheel_nvcc", return_value=str(wheel_nvcc)):
                 self.assertEqual(compiler._discover_cuda_compiler(None), str(wheel_nvcc))
 
-            # With a CUDA 12 wheel stack and only an incompatible local nvcc
-            # (11.8 on PATH), discovery skips the decoy and picks the pip nvcc.
-            fake_cu12_stack = mock.MagicMock(cuda_major=12, nvcc_max_major=13, components={"cuda_cccl": "/cccl"})
+            # With a CUDA 12 wheel stack and a matching jittor-nvcc-cu128 wheel
+            # installed in the same venv, jittor-nvcc wins over both local nvcc
+            # and the CUDA 13 fallback wheel.
+            jt_nvcc = Path(tmp) / "site-packages" / "jittor_nvcc" / "cu128" / "bin" / (
+                "nvcc.exe" if os.name == "nt" else "nvcc"
+            )
+            jt_nvcc.parent.mkdir(parents=True)
+            jt_nvcc.write_text(
+                "#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.93'\n",
+                encoding="utf-8",
+            )
+            jt_nvcc.chmod(0o755)
+            fake_cu12_stack = mock.MagicMock(
+                cuda_major=12, cuda_version="12.8", nvcc_max_major=13,
+                components={"cuda_cccl": "/cccl"},
+            )
             fake_report = cuda_wheel.CudaWheelReport(fake_cu12_stack, None, 11, False)
             with mock.patch.dict(os.environ, {"PATH": str(decoy_bin)}, clear=True), \
                  mock.patch.object(compiler.install_cuda, "has_installation", return_value=False), \
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "has_full_cuda13_stack", return_value=False), \
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "inspect_cuda_wheel_stack", return_value=fake_report), \
+                 mock.patch.object(compiler.install_cuda.cuda_wheel, "discover_jittor_nvcc", return_value=str(jt_nvcc)), \
+                 mock.patch.object(compiler, "_nvcc_host_check", return_value=""), \
+                 mock.patch.object(compiler.install_cuda.cuda_wheel, "find_pip_nvcc", return_value=str(wheel_nvcc)):
+                self.assertEqual(compiler._discover_cuda_compiler(None), str(jt_nvcc))
+
+            # With a CUDA 12 wheel stack and only an incompatible local nvcc
+            # (11.8 on PATH), discovery skips the decoy and picks the pip nvcc.
+            with mock.patch.dict(os.environ, {"PATH": str(decoy_bin)}, clear=True), \
+                 mock.patch.object(compiler.install_cuda, "has_installation", return_value=False), \
+                 mock.patch.object(compiler.install_cuda.cuda_wheel, "has_full_cuda13_stack", return_value=False), \
+                 mock.patch.object(compiler.install_cuda.cuda_wheel, "inspect_cuda_wheel_stack", return_value=fake_report), \
+                 mock.patch.object(compiler.install_cuda.cuda_wheel, "discover_jittor_nvcc", return_value=None), \
                  mock.patch.object(compiler, "_local_nvcc_candidates", return_value=[str(decoy_nvcc)]), \
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "find_pip_nvcc", return_value=str(wheel_nvcc)):
                 self.assertEqual(compiler._discover_cuda_compiler(None), str(wheel_nvcc))
@@ -98,6 +123,7 @@ class TestZeroEnvAutodiscovery(unittest.TestCase):
                  mock.patch.object(compiler.install_cuda, "has_installation", return_value=False), \
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "has_full_cuda13_stack", return_value=False), \
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "inspect_cuda_wheel_stack", return_value=fake_report), \
+                 mock.patch.object(compiler.install_cuda.cuda_wheel, "discover_jittor_nvcc", return_value=None), \
                  mock.patch.object(compiler, "_local_nvcc_candidates", return_value=[str(decoy_nvcc), str(good_local)]), \
                  mock.patch.object(compiler, "_nvcc_host_check", return_value=""), \
                  mock.patch.object(compiler.install_cuda.cuda_wheel, "find_pip_nvcc", return_value=str(wheel_nvcc)):
@@ -110,6 +136,7 @@ class TestZeroEnvAutodiscovery(unittest.TestCase):
                 clear=True,
             ), mock.patch.object(compiler.install_cuda, "has_installation", return_value=False), \
                mock.patch.object(compiler.install_cuda.cuda_wheel, "has_full_cuda13_stack", return_value=True), \
+               mock.patch.object(compiler.install_cuda.cuda_wheel, "discover_jittor_nvcc", return_value=str(jt_nvcc)), \
                mock.patch.object(compiler.install_cuda.cuda_wheel, "discover_wheel_nvcc", return_value=str(wheel_nvcc)):
                 self.assertEqual(compiler._discover_cuda_compiler(None), str(good_local))
 
