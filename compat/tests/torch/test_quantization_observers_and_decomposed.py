@@ -32,6 +32,21 @@ class TestQuantizationCompat(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (2, 3))
         self.assertIsNotNone(quantized_decomposed_lib)
 
+    def test_torchao_import_surfaces(self):
+        from torch._subclasses.fake_tensor import is_fake
+        from torch.distributed.tensor.experimental import local_map, register_sharding
+
+        self.assertEqual(int(torch.nn.functional.SwizzleType.NO_SWIZZLE), 0)
+        self.assertEqual(int(torch.nn.functional.SwizzleType.SWIZZLE_32_4_4), 1)
+        self.assertEqual(int(torch.nn.functional.SwizzleType.SWIZZLE_128B), 2)
+        self.assertFalse(is_fake(torch.zeros(2)))
+        fn = lambda x: x + 1
+        self.assertIs(torch._dynamo.nonstrict_trace(fn), fn)
+        self.assertIs(torch._dynamo.nonstrict_trace()(fn), fn)
+        self.assertIs(register_sharding("op")(fn), fn)
+        self.assertIs(local_map(fn), fn)
+        self.assertIs(local_map(out_placements=None)(fn), fn)
+
     def _verify_observers_and_ops(self, device):
         torch.manual_seed(42)
         w16 = torch.randn(8, 16, device=device).to(torch.float16)
