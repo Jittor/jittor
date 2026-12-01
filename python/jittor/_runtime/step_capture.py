@@ -954,6 +954,18 @@ class StepCapture:
             # took a step twice wherever an update writes storage the capture
             # cannot see: the fused SGD writes its velocities into its own inputs.
             packed_leaves = grouping.guarded_leaves() if grouping is not None else []
+            if grouping is not None:
+                # Clear transient 4-D reshape view caches attached to packed
+                # projection outputs (`base.__dict__["_jt_packed_4d_views"]`).
+                # Those cached views hold a C++ base reference back to `base`,
+                # forming a cycle that Python GC cannot break; any peeled view
+                # not consumed by `roots` would survive as an unkept pending
+                # sink and cause a later `jt.sync_all()` to re-run the kept
+                # graph under `keep_graph=0`.
+                for packed_out in grouping.memo.values():
+                    packed_out.__dict__.pop("_jt_packed_4d_views", None)
+                grouping.memo.clear()
+                grouping.slices.clear()
             if packed_leaves:
                 written = {old.var_ptr for _, old, _ in records}
                 if any(ptr in written or tensor.var_ptr != ptr or tensor._saved_storage_version() != version

@@ -199,7 +199,10 @@ def _dense_storage_layout_4d_bf16(tensor):
         return None
     while (isinstance(tensor, jt.Var) and not tensor.is_finished
            and tensor._is_pending_contiguous()):
-        src = tensor._input(0)
+        ins = tensor._inputs()
+        if not ins:
+            break
+        src = ins[0]
         if (isinstance(src, jt.Var) and src.ndim == 4
                 and tuple(int(n) for n in src.shape) == tuple(int(n) for n in tensor.shape)
                 and _jittor_dtype_name(src.dtype) == _jittor_dtype_name(tensor.dtype)
@@ -214,14 +217,18 @@ def _dense_storage_layout_4d_bf16(tensor):
     root = tensor
     seen = set()
     while not root._storage_is_contiguous():
-        if id(root) in seen:
+        rvp = int(root.var_ptr)
+        if rvp in seen:
             return None
-        seen.add(id(root))
+        seen.add(rvp)
         parent = root._view_base_object()
         if not isinstance(parent, jt.Var):
             if root.is_finished or not root._producer_is_view():
                 return None
-            parent = root._input(0)
+            ins = root._inputs()
+            if not ins:
+                return None
+            parent = ins[0]
         if not isinstance(parent, jt.Var) or parent.var_ptr == root.var_ptr:
             return None
         root = parent
@@ -238,13 +245,16 @@ def _dense_storage_layout_4d_bf16(tensor):
     packed_root = root
     packed_info = lookup_packed_slice(packed_root)
     pseen = set()
-    while packed_info is None and id(packed_root) not in pseen:
-        pseen.add(id(packed_root))
+    while packed_info is None and int(packed_root.var_ptr) not in pseen:
+        pseen.add(int(packed_root.var_ptr))
         parent = packed_root._view_base_object()
         if not isinstance(parent, jt.Var):
             if packed_root.is_finished or not packed_root._producer_is_view():
                 break
-            parent = packed_root._input(0)
+            ins = packed_root._inputs()
+            if not ins:
+                break
+            parent = ins[0]
         if (not isinstance(parent, jt.Var) or parent.var_ptr == packed_root.var_ptr
                 or not parent._storage_is_contiguous()
                 or int(parent._storage_offset()) != int(packed_root._storage_offset())):
@@ -1093,6 +1103,8 @@ def _bf16_mma_fa2_d64_cuda(
             lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
         layouts.append(lay)
     (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = layouts
+    for r in (qr, kr, vr):
+        r.__dict__.pop("_jt_packed_4d_views", None)
 
     aligned_qkv = _layouts_aligned(layouts)
     suffix = "" if aligned_qkv else "LL"
