@@ -9,6 +9,7 @@ from tqdm import tqdm as _tqdm_hub
 
 from ..context import get_install_context, registry_for
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
+from .. import benchmark as _torch_benchmark
 from .. import profiler as _torch_profiler
 from .._placeholder_context import _PlaceholderContext
 
@@ -1010,6 +1011,38 @@ def install(ctx):
         _flop_counter.FlopCounterMode = FlopCounterMode
         _modules["torch.utils.flop_counter"] = _flop_counter
     g.utils.flop_counter = _modules["torch.utils.flop_counter"]
+    if "torch.utils.benchmark" not in _modules:
+        _bench = _types2.ModuleType("torch.utils.benchmark")
+        _bench.__path__ = []
+        _bench_utils = _types2.ModuleType("torch.utils.benchmark.utils")
+        _bench_utils.__path__ = []
+        _bench_common = _types2.ModuleType("torch.utils.benchmark.utils.common")
+        _bench_timer = _types2.ModuleType("torch.utils.benchmark.utils.timer")
+        _bench_compare = _types2.ModuleType("torch.utils.benchmark.utils.compare")
+        _bench.Timer = _torch_benchmark.Timer
+        _bench.Measurement = _torch_benchmark.Measurement
+        _bench.TaskSpec = _torch_benchmark.TaskSpec
+        _bench.Compare = _torch_benchmark.Compare
+        _bench_common.Measurement = _torch_benchmark.Measurement
+        _bench_common.TaskSpec = _torch_benchmark.TaskSpec
+        _bench_timer.Timer = _torch_benchmark.Timer
+        _bench_compare.Compare = _torch_benchmark.Compare
+        _bench_utils.common = _bench_common
+        _bench_utils.timer = _bench_timer
+        _bench_utils.compare = _bench_compare
+        _bench.utils = _bench_utils
+        _modules["torch.utils.benchmark"] = _bench
+        _modules["torch.utils.benchmark.utils"] = _bench_utils
+        _modules["torch.utils.benchmark.utils.common"] = _bench_common
+        _modules["torch.utils.benchmark.utils.timer"] = _bench_timer
+        _modules["torch.utils.benchmark.utils.compare"] = _bench_compare
+        register_api_bindings(
+            _bench, "torch.utils.benchmark",
+            ("Timer", "Measurement", "TaskSpec", "Compare"),
+            Fidelity.APPROXIMATE,
+            "Python timeit-backed timing with Jittor CUDA synchronization; C++ timer language and callgrind are not implemented.",
+        )
+    g.utils.benchmark = _modules["torch.utils.benchmark"]
     from jittor.compat.shim import cpp_extension as _cpp_extension
     from jittor.compat.shim.cpp_extension.torch_utils import install_cpp_extension
 

@@ -1,8 +1,8 @@
 """Distribution installation binds stable implementation owners and module paths."""
 import types as _types_dist
 from ..distribution_api import (
-    CONSTRAINTS, _Constraint, AffineTransform, ComposeTransform, Gumbel,
-    NegativeBinomial, RelaxedBernoulli, RelaxedOneHotCategorical, StudentT,
+    CONSTRAINTS, _Constraint, AffineTransform, Binomial, ComposeTransform, Gumbel,
+    LKJCholesky, NegativeBinomial, RelaxedBernoulli, RelaxedOneHotCategorical, StudentT,
     Transform, TransformedDistribution, unsupported_register_kl,
 )
 from ..fidelity import Fidelity, register_api_bindings
@@ -84,6 +84,11 @@ def _install_distribution_surface(ctx):
     _dist.RelaxedOneHotCategorical = getattr(_dist, "RelaxedOneHotCategorical", RelaxedOneHotCategorical)
     _dist.StudentT = getattr(_dist, "StudentT", StudentT)
     _dist.NegativeBinomial = getattr(_dist, "NegativeBinomial", NegativeBinomial)
+    _adapter_state = getattr(_dist, "_distribution_adapter_state", None)
+    _binomial_cls = _adapter_state.adapt(Binomial) if _adapter_state is not None else Binomial
+    _lkj_cls = _adapter_state.adapt(LKJCholesky) if _adapter_state is not None else LKJCholesky
+    _dist.Binomial = getattr(_dist, "Binomial", _binomial_cls)
+    _dist.LKJCholesky = getattr(_dist, "LKJCholesky", _lkj_cls)
     _dist.Transform = getattr(_dist, "Transform", Transform)
     _dist.AffineTransform = getattr(_dist, "AffineTransform", AffineTransform)
     _dist.ComposeTransform = getattr(_dist, "ComposeTransform", ComposeTransform)
@@ -91,6 +96,8 @@ def _install_distribution_surface(ctx):
     for _cls_name, _mod_suffix in (
         ("StudentT", "studentT"),
         ("NegativeBinomial", "negative_binomial"),
+        ("Binomial", "binomial"),
+        ("LKJCholesky", "lkj_cholesky"),
     ):
         _sub = ctx.registry.ensure("torch.distributions." + _mod_suffix)
         setattr(_sub, _cls_name, getattr(_dist, _cls_name))
@@ -117,7 +124,7 @@ def _install_distribution_surface(ctx):
         setattr(_dist, _mod_suffix, _sub)
     register_api_bindings(_dist, "torch.distributions",
         tuple(name for name in ("Gumbel", "RelaxedBernoulli", "RelaxedOneHotCategorical",
-                                "StudentT", "NegativeBinomial",
+                                "StudentT", "NegativeBinomial", "Binomial", "LKJCholesky",
                                 "Transform", "AffineTransform", "ComposeTransform",
                                 "TransformedDistribution",
                                 "Normal", "Uniform", "Distribution", "Bernoulli", "Beta",
@@ -135,9 +142,10 @@ def _install_distribution_surface(ctx):
     register_api_bindings(_dist.constraints, "torch.distributions.constraints", ("Constraint",),
         Fidelity.APPROXIMATE, "Legacy permissive constraint objects do not validate mathematical support")
     for class_name in (
-        "Distribution", "Normal", "Uniform", "Bernoulli", "Beta", "Categorical",
-        "Dirichlet", "Exponential", "Gamma", "Geometric", "Independent", "LogNormal",
-        "LogisticNormal", "MultivariateNormal", "OneHotCategorical", "Poisson", "Wishart",
+        "Distribution", "Normal", "Uniform", "Bernoulli", "Beta", "Binomial", "Categorical",
+        "Dirichlet", "Exponential", "Gamma", "Geometric", "Independent", "LKJCholesky",
+        "LogNormal", "LogisticNormal", "MultivariateNormal",
+        "OneHotCategorical", "Poisson", "Wishart",
         "Gumbel", "RelaxedBernoulli", "RelaxedOneHotCategorical",
     ):
         distribution_type = getattr(_dist, class_name, None)
