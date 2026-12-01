@@ -2,6 +2,7 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import math
+import weakref
 from functools import lru_cache
 
 import jittor as jt
@@ -759,9 +760,30 @@ def _rms_norm_supported(x, gamma, epsilon=1e-6):
 def _rms_norm_cuda(x, gamma, epsilon=1e-6):
     """Inference-only fused CUDA RMSNorm, or ``None`` when unsupported."""
     if not _autocast_enabled():
+        hidden = int(x.shape[-1]) if x.ndim >= 1 else 0
+        dtype = _jittor_dtype_name(x.dtype)
+        if (0 < hidden <= 256 and hidden % 8 == 0
+                and dtype in ("bfloat16", "float16")
+                and isinstance(gamma, jt.Var) and gamma._storage_is_contiguous()
+                and _rms_norm_contract(x, gamma, epsilon) is not None
+                and dispatch_context(x, gamma).backend == "cuda"):
+            layout = _resolve_dense_view_layout(x, allow_packed=True)
+            if layout is not None and layout[3]:
+                base, strides, offset, _ = layout
+                return _emit_packed_rms_norm_view(
+                    x, base, strides, offset, gamma, epsilon,
+                    round_before_weight=True)
         if x._storage_is_contiguous():
             result = jt.core._try_rms_norm_cuda(x, gamma, epsilon, _rms_norm_source)
             if result is not None:
+                if (0 < hidden <= 256 and hidden % 8 == 0
+                        and dtype in ("bfloat16", "float16")
+                        and isinstance(gamma, jt.Var) and gamma._storage_is_contiguous()):
+                    layout = _resolve_dense_view_layout(x, allow_packed=False)
+                    if layout is not None:
+                        _tag_rms_norm_src(
+                            result, layout[0], layout[1], layout[2],
+                            gamma, epsilon, round_before_weight=True)
                 return result
         elif dispatch_context(x, gamma).backend == "cuda":
             layout = _physical_row_order(x)
@@ -832,18 +854,234 @@ def _is_wide_bfloat16_row(x):
     return x.ndim == 2 and x.shape[1] == 4096 and _jittor_dtype_name(x.dtype) == "bfloat16"
 
 
-@lru_cache(maxsize=128)
-def _rms_norm_view_source(shape, strides, offset):
-    hidden = shape[-1]
+def _resolve_dense_view_layout(tensor, *, allow_packed=True):
+    """Resolve a (possibly pending) strided view or PackedLinears slice to dense storage."""
+    if not isinstance(tensor, jt.Var) or tensor.ndim < 1:
+        return None
+    shape = tuple(int(n) for n in tensor.shape)
+    strides = tuple(int(s) for s in tensor._storage_strides())
+    if any(n <= 0 for n in shape) or strides[-1] != 1 or any(s < 0 for s in strides):
+        return None
+    root = tensor
+    seen = set()
+    while not root._storage_is_contiguous():
+        if id(root) in seen:
+            return None
+        seen.add(id(root))
+        parent = root._view_base_object()
+        if not isinstance(parent, jt.Var):
+            if root.is_finished or not root._producer_is_view():
+                return None
+            parent = root._input(0)
+        if not isinstance(parent, jt.Var) or parent.var_ptr == root.var_ptr:
+            return None
+        root = parent
+    if (_jittor_dtype_name(root.dtype) != _jittor_dtype_name(tensor.dtype)
+            or int(root.placement_backend) != int(tensor.placement_backend)):
+        return None
+    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
+        return None
+    offset = int(tensor._storage_offset()) - int(root._storage_offset())
+    end = offset + sum((n - 1) * s for n, s in zip(shape, strides))
+    if offset < 0 or end >= int(root.numel()):
+        return None
+    if allow_packed:
+        from jittor.nn.functional._parallel_linear import lookup_packed_slice
+        packed_root = root
+        packed_info = lookup_packed_slice(packed_root)
+        pseen = set()
+        while packed_info is None and id(packed_root) not in pseen:
+            pseen.add(id(packed_root))
+            parent = packed_root._view_base_object()
+            if not isinstance(parent, jt.Var):
+                if packed_root.is_finished or not packed_root._producer_is_view():
+                    break
+                parent = packed_root._input(0)
+            if (not isinstance(parent, jt.Var) or parent.var_ptr == packed_root.var_ptr
+                    or not parent._storage_is_contiguous()
+                    or int(parent._storage_offset()) != int(packed_root._storage_offset())):
+                break
+            packed_root = parent
+            packed_info = lookup_packed_slice(packed_root)
+        if packed_info is not None:
+            packed, start, stop = packed_info
+            slice_cout = int(stop) - int(start)
+            if (isinstance(packed, jt.Var) and packed._storage_is_contiguous()
+                    and _jittor_dtype_name(packed.dtype) == _jittor_dtype_name(packed_root.dtype)
+                    and int(packed.placement_backend) == int(packed_root.placement_backend)
+                    and (packed.device_id < 0 or packed_root.device_id < 0 or packed.device_id == packed_root.device_id)
+                    and packed.ndim == packed_root.ndim and packed.ndim >= 2
+                    and tuple(int(d) for d in packed_root.shape[:-1]) == tuple(int(d) for d in packed.shape[:-1])
+                    and int(packed_root.shape[-1]) == slice_cout and slice_cout > 0
+                    and int(start) >= 0 and int(stop) <= int(packed.shape[-1])):
+                total_cout = int(packed.shape[-1])
+                in_row_span = offset % slice_cout
+                ok = True
+                new_strides = []
+                for n, s in zip(shape, strides):
+                    if n <= 1:
+                        new_strides.append(s)
+                    elif s < slice_cout:
+                        in_row_span += (n - 1) * s
+                        new_strides.append(s)
+                    elif s % slice_cout == 0:
+                        new_strides.append((s // slice_cout) * total_cout)
+                    else:
+                        ok = False
+                        break
+                if ok and in_row_span < slice_cout:
+                    new_offset = (offset // slice_cout) * total_cout + (offset % slice_cout) + int(start)
+                    new_end = new_offset + sum((n - 1) * s for n, s in zip(shape, new_strides))
+                    if new_offset >= 0 and new_end < int(packed.numel()):
+                        return (packed.detach() if packed.requires_grad else packed), tuple(new_strides), new_offset, True
+    return (root.detach() if root.requires_grad else root), strides, offset, False
+
+
+_RMS_NORM_SRC = {}
+
+
+def _evict_rms_norm_src(var_ptr, entry):
+    if _RMS_NORM_SRC.get(var_ptr) is entry:
+        _RMS_NORM_SRC.pop(var_ptr, None)
+
+
+def _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon,
+                      round_before_weight=False):
+    ptr = int(out.var_ptr)
+    entry = (
+        (ptr, out._saved_storage_version()),
+        weakref.ref(base),
+        tuple(int(s) for s in strides),
+        int(offset),
+        weakref.ref(gamma),
+        (int(gamma.var_ptr), gamma._saved_storage_version()),
+        float(epsilon),
+        (int(base.var_ptr), base._saved_storage_version()),
+        bool(round_before_weight),
+    )
+    if len(_RMS_NORM_SRC) >= 256:
+        _RMS_NORM_SRC.pop(next(iter(_RMS_NORM_SRC)), None)
+    _RMS_NORM_SRC[ptr] = entry
+    weakref.finalize(out, _evict_rms_norm_src, ptr, entry)
+    out._jt_rms_norm_src = entry
+    return out
+
+
+def _resolve_rms_entry(entry, stamp):
+    if entry is None or entry[0] != stamp:
+        return None
+    base = entry[1]()
+    gamma = entry[4]()
+    if base is None or gamma is None:
+        return None
+    return (
+        entry[0], base, entry[2], entry[3],
+        gamma, entry[5], entry[6], entry[7], entry[8],
+    )
+
+
+def _lookup_rms_norm_src(x):
+    if not isinstance(x, jt.Var) or x.is_finished:
+        return None
+    ptr = int(x.var_ptr)
+    stamp = (ptr, x._saved_storage_version())
+    entry = getattr(x, "_jt_rms_norm_src", None)
+    resolved = _resolve_rms_entry(entry, stamp)
+    if resolved is not None:
+        return resolved
+    resolved = _resolve_rms_entry(_RMS_NORM_SRC.get(ptr), stamp)
+    if resolved is not None:
+        return resolved
+    # Unwrap an optional pending contiguous/clone + zero-copy transpose/permute
+    # that leaves the normalized last axis intact (e.g. norm_q -> transpose(1, 2) -> RoPE).
+    cur = x
+    if not cur.is_finished and cur._producer_name() in ("contiguous", "clone"):
+        parent = cur._input(0)
+        if isinstance(parent, jt.Var) and not parent.is_finished:
+            cur = parent
+    axes = tuple(int(a) for a in cur._producer_transpose_axes())
+    src = None
+    if axes and axes[-1] == len(axes) - 1:
+        src = cur._input(0)
+    else:
+        cand = cur._view_base_object()
+        if not isinstance(cand, jt.Var) and not cur.is_finished and cur._producer_is_view():
+            cand = cur._input(0)
+        if (isinstance(cand, jt.Var) and not cand.is_finished
+                and cand.ndim == cur.ndim and cand._storage_is_contiguous()
+                and int(cand._storage_offset()) == int(cur._storage_offset())):
+            cur_st = tuple(int(s) for s in cur._storage_strides())
+            cand_st = tuple(int(s) for s in cand._storage_strides())
+            if cur_st[-1] == 1 and cand_st[-1] == 1:
+                used = set()
+                inferred = []
+                ok = True
+                for d_c, s_c in zip(cur.shape[:-1], cur_st[:-1]):
+                    match = None
+                    for idx, (d_s, s_s) in enumerate(zip(cand.shape[:-1], cand_st[:-1])):
+                        if idx not in used and int(d_s) == int(d_c) and (int(d_c) == 1 or s_s == s_c):
+                            match = idx
+                            break
+                    if match is None:
+                        ok = False
+                        break
+                    used.add(match)
+                    inferred.append(match)
+                if ok:
+                    axes = tuple(inferred) + (cur.ndim - 1,)
+                    src = cand
+    if axes and axes[-1] == len(axes) - 1 and isinstance(src, jt.Var) and not src.is_finished:
+        sptr = int(src.var_ptr)
+        sstamp = (sptr, src._saved_storage_version())
+        sentry = _resolve_rms_entry(_RMS_NORM_SRC.get(sptr), sstamp)
+        if sentry is not None and len(sentry[2]) == len(axes):
+            perm_strides = tuple(sentry[2][a] for a in axes)
+            return (
+                stamp, sentry[1], perm_strides, sentry[3],
+                sentry[4], sentry[5], sentry[6], sentry[7], sentry[8],
+            )
+    return None
+
+
+def _rms_norm_row_offset_expr(shape, strides, offset, use_int32=False):
     row_size = 1
-    indices = [f"{offset}LL"]
+    lit = "" if use_int32 else "LL"
+    row_expr = "((int)row)" if use_int32 else "row"
+    indices = [f"{offset}{lit}"] if offset else []
     for dim, stride in reversed(tuple(zip(shape[:-1], strides[:-1]))):
         if dim > 1 and stride:
-            indices.append(f"(row / {row_size}LL % {dim}LL) * {stride}LL")
+            if row_size == 1:
+                indices.append(f"({row_expr} % {dim}{lit}) * {stride}{lit}")
+            else:
+                indices.append(f"({row_expr} / {row_size}{lit} % {dim}{lit}) * {stride}{lit}")
         row_size *= dim
-    row_offset = " + ".join(indices)
-    load = f"""
-                const in0_type* src = x + {row_offset} + lane * 8;
+    return " + ".join(indices) if indices else f"0{lit}"
+
+
+def _rms_norm_view_is_aligned_and_int32(shape, strides, offset):
+    rows = 1
+    for d in shape[:-1]:
+        rows *= d
+    max_elem = offset + sum((d - 1) * s for d, s in zip(shape, strides))
+    use_int32 = (rows < (1 << 30)) and (max_elem < (1 << 30))
+    aligned8 = (offset % 8 == 0) and all(
+        (d <= 1 or s % 8 == 0) for d, s in zip(shape[:-1], strides[:-1])
+    )
+    return use_int32, aligned8
+
+
+@lru_cache(maxsize=128)
+def _rms_norm_view_source(shape, strides, offset, round_before_weight=False):
+    hidden = shape[-1]
+    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset)
+    row_offset = _rms_norm_row_offset_expr(shape, strides, offset, use_int32=use_int32)
+    if aligned8:
+        load = f"""
+                const in0_type* src = x + ({row_offset}) + lane * 8;
+                raw = *reinterpret_cast<const uint4*>(src);"""
+    else:
+        load = f"""
+                const in0_type* src = x + ({row_offset}) + lane * 8;
                 if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {{
                     raw = *reinterpret_cast<const uint4*>(src);
                 }} else {{
@@ -859,28 +1097,350 @@ def _rms_norm_view_source(shape, strides, offset):
     CHECK(0 == cudaGetLastError());
     """
     return _format_rms_norm_source(
-        _RMS_NORM_SUBWARP_2B + launch, hidden, 32, 1, False, load)
+        _RMS_NORM_SUBWARP_2B + launch, hidden, 32, 1, bool(round_before_weight), load)
+
+
+@lru_cache(maxsize=128)
+def _rms_norm_dual_view_source(shape, strides, offset0, offset1, round_before_weight=False):
+    hidden = shape[-1]
+    vec2_n, _, vec2_group, _, _ = _vec_launch_params(hidden, 8)
+    use_int32_0, aligned8_0 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset0)
+    use_int32_1, aligned8_1 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset1)
+    use_int32 = use_int32_0 and use_int32_1
+    aligned8 = aligned8_0 and aligned8_1
+    base_row_off = _rms_norm_row_offset_expr(shape, strides, 0, use_int32=use_int32)
+    lit = "" if use_int32 else "LL"
+    rbw = 1 if round_before_weight else 0
+    if aligned8:
+        load_stmt = "raw = *reinterpret_cast<const uint4*>(src);"
+    else:
+        load_stmt = """if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+                raw = *reinterpret_cast<const uint4*>(src);
+            } else {
+                in0_type* elements = reinterpret_cast<in0_type*>(&raw);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) elements[i] = src[i];
+            }"""
+    return f"""
+    __global__ __launch_bounds__(128) static void rms_norm_dual_subwarp_2b(
+            const in0_type* __restrict__ x,
+            const in1_type* __restrict__ gamma0,
+            const in2_type* __restrict__ gamma1,
+            out0_type* __restrict__ y0,
+            out1_type* __restrict__ y1,
+            long long rows,
+            float eps) {{
+        constexpr int kGroup = {vec2_group};
+        constexpr int kVecN = {vec2_n};
+        constexpr int kRowsPerBlock = 128 / kGroup;
+        long long row = (long long)blockIdx.x * kRowsPerBlock + (threadIdx.x / kGroup);
+        int lane = threadIdx.x & (kGroup - 1);
+        bool active = (row < rows) && (lane < kVecN);
+        bool second = (blockIdx.y != 0);
+        float sum = 0.0f;
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        if (active) {{
+            const in0_type* src = x + (second ? {offset1}{lit} : {offset0}{lit}) + ({base_row_off}) + lane * 8;
+            {load_stmt}
+            const in0_type* vp = reinterpret_cast<const in0_type*>(&raw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {{
+                float val = static_cast<float>(vp[k]);
+                sum += val * val;
+            }}
+        }}
+        #pragma unroll
+        for (int offset = kGroup >> 1; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        if (active) {{
+            float inv = rsqrtf(sum / {hidden}.0f + eps);
+            const in0_type* vp = reinterpret_cast<const in0_type*>(&raw);
+            const in1_type* gamma = second ? reinterpret_cast<const in1_type*>(gamma1) : gamma0;
+            out0_type* y = second ? reinterpret_cast<out0_type*>(y1) : y0;
+            uint4 outraw;
+            out0_type* op = reinterpret_cast<out0_type*>(&outraw);
+            bool g_vec = (sizeof(in1_type) == 2) && ((((size_t)gamma) & 15u) == 0);
+            if (g_vec) {{
+                uint4 graw = reinterpret_cast<const uint4*>(gamma)[lane];
+                const in1_type* gp = reinterpret_cast<const in1_type*>(&graw);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {{
+                    float normalized = static_cast<float>(vp[k]) * inv;
+                    if ({rbw})
+                        normalized = static_cast<float>(out0_type(normalized));
+                    op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                }}
+            }} else {{
+                int d = lane * 8;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {{
+                    float normalized = static_cast<float>(vp[k]) * inv;
+                    if ({rbw})
+                        normalized = static_cast<float>(out0_type(normalized));
+                    op[k] = out0_type(normalized * static_cast<float>(gamma[d + k]));
+                }}
+            }}
+            uint4* y8 = reinterpret_cast<uint4*>(y + row * {hidden}LL);
+            y8[lane] = outraw;
+        }}
+    }}
+    const long long rows = out0->num / {hidden};
+    constexpr int kRowsPerBlock = 128 / {vec2_group};
+    rms_norm_dual_subwarp_2b<<<dim3((unsigned)((rows + kRowsPerBlock - 1) / kRowsPerBlock), 2), 128>>>(
+        in0_p, in1_p, in2_p, out0_p, out1_p, rows, static_cast<float>(data["eps"]));
+    CHECK(0 == cudaGetLastError());
+    """
+
+
+_LAST_PACKED_RMS = {}
+
+
+def _evict_last_packed_rms(base_ptr, entry):
+    if _LAST_PACKED_RMS.get(base_ptr) is entry:
+        _LAST_PACKED_RMS.pop(base_ptr, None)
+
+
+def _emit_packed_rms_norm_view(x, base, strides, offset, gamma, epsilon, *,
+                               round_before_weight):
+    shape = tuple(int(s) for s in x.shape)
+    dtype = _jittor_dtype_name(x.dtype)
+    base_ptr = int(base.var_ptr)
+    base_stamp = (base_ptr, base._saved_storage_version())
+    gamma_stamp = (int(gamma.var_ptr), gamma._saved_storage_version())
+    eps_val = float(epsilon)
+    rbw = bool(round_before_weight)
+    prev = _LAST_PACKED_RMS.get(base_ptr)
+    if prev is not None:
+        (prev_ref, prev_base_stamp, prev_shape, prev_strides, prev_offset,
+         prev_gamma_ref, prev_gamma_stamp, prev_dtype, prev_eps, prev_rbw) = prev
+        prev_out = prev_ref()
+        prev_gamma = prev_gamma_ref()
+        if (prev_out is not None
+                and prev_gamma is not None
+                and prev_base_stamp == base_stamp
+                and prev_shape == shape
+                and prev_strides == strides
+                and prev_offset != offset
+                and prev_dtype == dtype
+                and prev_eps == eps_val
+                and prev_rbw == rbw
+                and _jittor_dtype_name(prev_gamma.dtype) == _jittor_dtype_name(gamma.dtype)
+                and (int(prev_gamma.var_ptr), prev_gamma._saved_storage_version()) == prev_gamma_stamp
+                and jt.core._can_replace_pending_var(prev_out)):
+            dual_src = _rms_norm_dual_view_source(
+                shape, strides, prev_offset, offset, round_before_weight=rbw)
+            y0_new, y1_new = _stop_grad_outputs(jt.code(
+                [shape, shape], [x.dtype, x.dtype], [base, prev_gamma, gamma],
+                cuda_src=dual_src,
+                data={"eps": eps_val, "_jt_rms_norm_rbw": 1.0 if rbw else 0.0}))
+            if jt.core._replace_pending_var(prev_out, y0_new):
+                _LAST_PACKED_RMS.pop(base_ptr, None)
+                _tag_rms_norm_src(
+                    prev_out, base, strides, prev_offset, prev_gamma, eps_val,
+                    round_before_weight=rbw)
+                return _tag_rms_norm_src(
+                    y1_new, base, strides, offset, gamma, eps_val,
+                    round_before_weight=rbw)
+    source = _rms_norm_view_source(
+        shape, strides, offset, round_before_weight=rbw)
+    out = _stop_grad_outputs(jt.code(
+        shape, x.dtype, [base, gamma], cuda_src=source,
+        data={"eps": eps_val, "_jt_rms_norm_rbw": 1.0 if rbw else 0.0}))
+    if len(_LAST_PACKED_RMS) >= 128:
+        _LAST_PACKED_RMS.pop(next(iter(_LAST_PACKED_RMS)), None)
+    entry = (
+        weakref.ref(out), base_stamp, shape, strides, offset,
+        weakref.ref(gamma), gamma_stamp, dtype, eps_val, rbw,
+    )
+    _LAST_PACKED_RMS[base_ptr] = entry
+    weakref.finalize(out, _evict_last_packed_rms, base_ptr, entry)
+    return _tag_rms_norm_src(
+        out, base, strides, offset, gamma, eps_val, round_before_weight=rbw)
+
+
+def _rms_norm_interleaved_rope_row_offset(shape, strides, offset, use_int32=False):
+    return _rms_norm_row_offset_expr(shape, strides, offset, use_int32=use_int32)
+
+
+@lru_cache(maxsize=128)
+def _rms_norm_interleaved_rope_source(shape, x_strides, x_offset, cos_strides, sin_strides,
+                                      round_before_weight=False):
+    hidden = shape[-1]
+    vec2_n, _, vec2_group, _, _ = _vec_launch_params(hidden, 8)
+    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, x_strides, x_offset)
+    x_row_off = _rms_norm_interleaved_rope_row_offset(shape, x_strides, x_offset, use_int32=use_int32)
+    cos_row_off = _rms_norm_interleaved_rope_row_offset(shape, cos_strides, 0, use_int32=use_int32)
+    sin_row_off = _rms_norm_interleaved_rope_row_offset(shape, sin_strides, 0, use_int32=use_int32)
+    rbw = 1 if round_before_weight else 0
+    if aligned8:
+        load_stmt = "raw = *reinterpret_cast<const uint4*>(src);"
+    else:
+        load_stmt = """if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+                raw = *reinterpret_cast<const uint4*>(src);
+            } else {
+                in0_type* elements = reinterpret_cast<in0_type*>(&raw);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) elements[i] = src[i];
+            }"""
+    return f"""
+    __global__ __launch_bounds__(128) static void rms_norm_interleaved_rope_subwarp_2b(
+            const in0_type* __restrict__ x,
+            const in1_type* __restrict__ gamma,
+            const in2_type* __restrict__ cos_p,
+            const in3_type* __restrict__ sin_p,
+            out0_type* __restrict__ y,
+            long long rows,
+            float eps) {{
+        constexpr int kGroup = {vec2_group};
+        constexpr int kVecN = {vec2_n};
+        constexpr int kRowsPerBlock = 128 / kGroup;
+        long long row = (long long)blockIdx.x * kRowsPerBlock + (threadIdx.x / kGroup);
+        int lane = threadIdx.x & (kGroup - 1);
+        bool active = (row < rows) && (lane < kVecN);
+        float sum = 0.0f;
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        if (active) {{
+            const in0_type* src = x + ({x_row_off}) + lane * 8;
+            {load_stmt}
+            const in0_type* vp = reinterpret_cast<const in0_type*>(&raw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {{
+                float val = static_cast<float>(vp[k]);
+                sum += val * val;
+            }}
+        }}
+        #pragma unroll
+        for (int offset = kGroup >> 1; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        if (active) {{
+            float inv = rsqrtf(sum / {hidden}.0f + eps);
+            const in0_type* vp = reinterpret_cast<const in0_type*>(&raw);
+            float yv[8];
+            bool g_vec = (sizeof(in1_type) == 2) && ((((size_t)gamma) & 15u) == 0);
+            if (g_vec) {{
+                uint4 graw = reinterpret_cast<const uint4*>(gamma)[lane];
+                const in1_type* gp = reinterpret_cast<const in1_type*>(&graw);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {{
+                    float normalized = static_cast<float>(vp[k]) * inv;
+                    if ({rbw})
+                        normalized = static_cast<float>(out0_type(normalized));
+                    yv[k] = static_cast<float>(out0_type(normalized * static_cast<float>(gp[k])));
+                }}
+            }} else {{
+                int d = lane * 8;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {{
+                    float normalized = static_cast<float>(vp[k]) * inv;
+                    if ({rbw})
+                        normalized = static_cast<float>(out0_type(normalized));
+                    yv[k] = static_cast<float>(out0_type(normalized * static_cast<float>(gamma[d + k])));
+                }}
+            }}
+            const float* cp = reinterpret_cast<const float*>(cos_p) + ({cos_row_off}) + lane * 8;
+            const float* sp = reinterpret_cast<const float*>(sin_p) + ({sin_row_off}) + lane * 8;
+            float4 c0 = *reinterpret_cast<const float4*>(cp);
+            float4 c1 = *reinterpret_cast<const float4*>(cp + 4);
+            float4 s0 = *reinterpret_cast<const float4*>(sp);
+            float4 s1 = *reinterpret_cast<const float4*>(sp + 4);
+            float cv[8] = {{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w}};
+            float sv[8] = {{s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w}};
+            uint4 outraw;
+            out0_type* op = reinterpret_cast<out0_type*>(&outraw);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {{
+                float real = yv[2 * p];
+                float imag = yv[2 * p + 1];
+                op[2 * p]     = out0_type(__fadd_rn(__fmul_rn(real, cv[2 * p]), __fmul_rn(-imag, sv[2 * p])));
+                op[2 * p + 1] = out0_type(__fadd_rn(__fmul_rn(imag, cv[2 * p + 1]), __fmul_rn(real, sv[2 * p + 1])));
+            }}
+            uint4* y8 = reinterpret_cast<uint4*>(y + row * {hidden}LL);
+            y8[lane] = outraw;
+        }}
+    }}
+    const long long rows = out0->num / {hidden};
+    constexpr int kRowsPerBlock = 128 / {vec2_group};
+    rms_norm_interleaved_rope_subwarp_2b<<<(unsigned)((rows + kRowsPerBlock - 1) / kRowsPerBlock), 128>>>(
+        in0_p, in1_p, in2_p, in3_p, out0_p, rows, static_cast<float>(data["eps"]));
+    CHECK(0 == cudaGetLastError());
+    """
+
+
+@optional_kernel("nn.rms_norm_interleaved_rope.inference", "cuda")
+def _rms_norm_interleaved_rope_cuda(x, cos, sin):
+    """Fused subwarp RMSNorm + interleaved RoPE for half/bf16."""
+    rms_tag = _lookup_rms_norm_src(x)
+    if rms_tag is None:
+        return None
+    if (_autocast_enabled() or not isinstance(cos, jt.Var) or not isinstance(sin, jt.Var)):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("bfloat16", "float16"):
+        return None
+    if _jittor_dtype_name(cos.dtype) != "float32" or _jittor_dtype_name(sin.dtype) != "float32":
+        return None
+    if not cos._storage_is_contiguous() or not sin._storage_is_contiguous():
+        return None
+    shape = tuple(int(s) for s in x.shape)
+    if len(shape) < 2 or any(s <= 0 for s in shape):
+        return None
+    hidden = shape[-1]
+    if hidden > 256 or hidden % 8 != 0:
+        return None
+    y_stamp, base, x_strides, x_offset, gamma, gamma_stamp, eps_value, base_stamp, rbw = rms_tag
+    if ((int(x.var_ptr), x._saved_storage_version()) != y_stamp
+            or (int(gamma.var_ptr), gamma._saved_storage_version()) != gamma_stamp
+            or (int(base.var_ptr), base._saved_storage_version()) != base_stamp):
+        return None
+    if _output_requires_grad(base, gamma, cos, sin):
+        return None
+    if (not gamma._storage_is_contiguous() or tuple(int(s) for s in gamma.shape) != (hidden,)
+            or _jittor_dtype_name(gamma.dtype) not in ("bfloat16", "float16", "float32")
+            or _jittor_dtype_name(base.dtype) != dtype):
+        return None
+    if dispatch_context(base, gamma, cos, sin).backend != "cuda":
+        return None
+    freq_strides = []
+    for freqs in (cos, sin):
+        if freqs.ndim > len(shape):
+            return None
+        dims = (1,) * (len(shape) - freqs.ndim) + tuple(int(s) for s in freqs.shape)
+        if dims[-1] != hidden or any(a not in (1, b) for a, b in zip(dims, shape)):
+            return None
+        stride = 1
+        fstrides = []
+        for dim in reversed(dims):
+            fstrides.append(stride if dim != 1 else 0)
+            stride *= dim
+        freq_strides.append(tuple(reversed(fstrides)))
+    source = _rms_norm_interleaved_rope_source(
+        shape, x_strides, x_offset, freq_strides[0], freq_strides[1],
+        round_before_weight=rbw)
+    return _stop_grad_outputs(
+        jt.code(shape, x.dtype, [base, gamma, cos, sin], cuda_src=source,
+                data={"eps": eps_value, "_jt_rms_norm_rbw": 1.0 if rbw else 0.0}))
 
 
 @optional_kernel("nn.rms_norm.view.inference", "cuda", supports=_rms_norm_supported)
 def _rms_norm_view_cuda(x, gamma, epsilon):
     """Single-round RMSNorm over short half-precision rows in a strided view."""
-    from .fused_attention_f32_cuda import _dense_storage_layout
-
     hidden = int(x.shape[-1])
     dtype = _jittor_dtype_name(x.dtype)
     if (hidden > 256 or hidden % 8 or dtype not in ("bfloat16", "float16")
             or not gamma._storage_is_contiguous()):
         return None
+    layout = _resolve_dense_view_layout(x, allow_packed=True)
+    if layout is not None:
+        base, strides, offset, is_packed = layout
+        # Prefer the strided view kernel when reading directly from a PackedLinears
+        # buffer or a non-dense-permutation view so the upstream slice copy drops out.
+        if is_packed or _physical_row_order(x) is None:
+            return _emit_packed_rms_norm_view(
+                x, base, strides, offset, gamma, epsilon,
+                round_before_weight=False)
     if _physical_row_order(x) is not None:
         return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
-    layout = _dense_storage_layout(x)
-    if layout is None:
-        return None
-    base, strides, offset = layout
-    source = _rms_norm_view_source(tuple(x.shape), strides, offset)
-    return _stop_grad_outputs(jt.code(x.shape, x.dtype, [base, gamma], cuda_src=source,
-                                      data={"eps": float(epsilon)}))
+    return None
 
 
 @optional_kernel("nn.rms_norm.single_round.inference", "cuda", supports=_rms_norm_supported)
@@ -890,6 +1450,22 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
         return _stop_grad_outputs(
             jt.code(x.shape, x.dtype, [x, gamma], cuda_src=source,
                     data={"eps": float(epsilon)}, backend="cuda"))
+    hidden = int(x.shape[-1])
+    dtype = _jittor_dtype_name(x.dtype)
+    if (hidden <= 256 and hidden % 8 == 0 and dtype in ("bfloat16", "float16")
+            and gamma._storage_is_contiguous()
+            and dispatch_context(x, gamma).backend == "cuda"):
+        layout = _resolve_dense_view_layout(x, allow_packed=True)
+        if layout is not None:
+            base, strides, offset, is_packed = layout
+            if is_packed:
+                return _emit_packed_rms_norm_view(
+                    x, base, strides, offset, gamma, epsilon,
+                    round_before_weight=False)
+            out = _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
+            if out is not None:
+                return _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon)
+            return None
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
 
 
