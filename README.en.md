@@ -55,18 +55,27 @@ python -m jittor.selftest
 
 ### Use CUDA
 
-Install the NVIDIA driver and a complete CUDA toolkit suitable for your device. In an
-environment with Jittor installed:
+On Linux (`x86_64` and `aarch64`), with a matching NVIDIA driver installed, you can install the full CUDA wheel stack (compiler, runtime, cuBLAS, cuDNN 9, NCCL, and cuDNN frontend) directly from PyPI without a separate system CUDA toolkit:
 
 ```bash
-export JT_BUILD_NVCC_PATH="$(command -v nvcc)"
+# CUDA 12.x (version ranges; co-installable with PyTorch 2.5+)
+python -m pip install "jittor[cuda12]"
+
+# Or pick a specific CUDA release (cu124 / cu126 / cu128 / cu129 / cu13 / cu130)
+python -m pip install "jittor[cu128]"
+python -m pip install "jittor[cu13]"
+
+# From a source checkout:
+python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
+```
+
+Verify CUDA execution:
+
+```bash
 JT_USE_CUDA=1 python -m jittor.selftest
 ```
 
-Set `jt.flags.use_cuda = 1` in model code. The toolkit must include the math libraries your
-model uses; a driver or runtime components alone do not provide the JIT build environment.
-Install the CUDA toolkit explicitly: importing Jittor **does not download one**.
-`JT_BUILD_NVCC_PATH` selects the compiler; its legacy name `nvcc_path` is still recognized.
+To target an existing system CUDA toolkit explicitly, set `CUDA_HOME` or `JT_BUILD_NVCC_PATH` (the legacy name `nvcc_path` is still recognized). Set `jt.flags.use_cuda = 1` in model code; install a CUDA extra or toolkit explicitly because importing Jittor **does not download one**.
 For Ascend, see the [910B guide](docs/guides/hardware/ascend-910b.en.md) and
 [310P guide](docs/guides/hardware/ascend-310p.en.md).
 

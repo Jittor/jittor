@@ -46,6 +46,24 @@ PYCPU
 
 结果应为 `[2. 4. 6.]`。首次运行可能需要编译；若失败，先检查错误中提到的编译器、头文件或依赖。更多安装检查可运行 `python -m jittor.selftest`。
 
+## 安装 CUDA 环境（PyPI 一键 wheel）
+
+在 Linux（`x86_64` / `aarch64`）上，只要宿主机具备对应版本的 NVIDIA 驱动与 C++ 编译器，可直接通过 optional dependencies 从 PyPI 一键安装所需 CUDA 运行库、数学库（cuBLAS / cuDNN 9 / NCCL / cuFFT / cuRAND / cuSPARSE）与兜底 `nvcc` 编译器，无需额外安装系统 CUDA Toolkit：
+
+| Extra | 适用场景 | 示例命令（源码安装把 `jittor` 换为 `-e .`） |
+| --- | --- | --- |
+| `cuda12` | CUDA 12.x 范围依赖，支持与 PyTorch 2.5+ 同环境共存 | `python -m pip install "jittor[cuda12]"` |
+| `cu124` / `cu126` / `cu128` / `cu129` | 按需锁定 CUDA 12.4 / 12.6 / 12.8 / 12.9 工具链家族 | `python -m pip install "jittor[cu128]"` |
+| `cu13` / `cu130` | 完整 CUDA 13.0 工具链与数学库（需要支持 CUDA 13.0 的驱动） | `python -m pip install "jittor[cu13]"` |
+
+验证 CUDA 计算：
+
+```bash
+JT_USE_CUDA=1 python -m jittor.selftest
+```
+
+若需要显式指定本机已安装的系统 CUDA，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`；设置 `JITTOR_CUDA_WHEEL_DISABLE=1` 可忽略环境内的 NVIDIA pip wheels。
+
 ## 需要 Torch 兼容接口时
 
 `jittor-compat` 是独立发行物。使用本仓源码时，在新建的专用环境中从仓库根目录同时安装两部分：

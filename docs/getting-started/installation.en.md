@@ -46,6 +46,24 @@ PYCPU
 
 The result should be `[2. 4. 6.]`. The first run may compile code. If it fails, check the compiler, headers or dependencies named in the error. For further installation checks, run `python -m jittor.selftest`.
 
+## Install CUDA from PyPI wheels
+
+On Linux (`x86_64` and `aarch64`), as long as the host has a compatible NVIDIA driver and C++ compiler, you can install the CUDA runtime, math libraries (cuBLAS, cuDNN 9, NCCL, cuFFT, cuRAND, cuSPARSE), and fallback `nvcc` directly from PyPI without a separate system CUDA toolkit:
+
+| Extra | Intended use | Example command (replace `jittor` with `-e .` for a source checkout) |
+| --- | --- | --- |
+| `cuda12` | CUDA 12.x ranges; co-installable with PyTorch 2.5+ | `python -m pip install "jittor[cuda12]"` |
+| `cu124` / `cu126` / `cu128` / `cu129` | Select CUDA 12.4 / 12.6 / 12.8 / 12.9 toolkit stacks | `python -m pip install "jittor[cu128]"` |
+| `cu13` / `cu130` | Full CUDA 13.0 toolchain and math stack (requires a CUDA 13.0 driver) | `python -m pip install "jittor[cu13]"` |
+
+Verify CUDA execution:
+
+```bash
+JT_USE_CUDA=1 python -m jittor.selftest
+```
+
+Set `CUDA_HOME` or `JT_BUILD_NVCC_PATH` to force an explicit system CUDA toolkit, or `JITTOR_CUDA_WHEEL_DISABLE=1` to ignore pip-installed NVIDIA wheels.
+
 ## Add Torch compatibility when needed
 
 `jittor-compat` is a separate distribution. For this checkout, install both projects from the repository root in a new dedicated environment:

@@ -42,6 +42,7 @@ def setUpModule():
 
 _REQUIRED_HEADERS = {
     "cuda_runtime": "cuda_runtime.h",
+    "cuda_cccl": os.path.join("cub", "cub.cuh"),
     "cublas": "cublas.h",
     "cudnn": "cudnn.h",
     "cufft": "cufft.h",
@@ -68,9 +69,11 @@ _LIBRARY_ABIS = {
 
 
 class _FakeDistribution:
-    def __init__(self, version, site_packages):
+    def __init__(self, version, site_packages, name="", requires=None):
         self.version = version
         self.site_packages = Path(site_packages)
+        self.metadata = {"Name": name}
+        self.requires = list(requires or ())
 
     def locate_file(self, relative_path):
         return self.site_packages / relative_path
@@ -118,7 +121,9 @@ class _WheelStackFixture:
             self.distributions[dist_name] = _FakeDistribution(version, site_packages)
 
         for component, header in _REQUIRED_HEADERS.items():
-            (self.components[component] / "include" / header).touch()
+            header_path = self.components[component] / "include" / header
+            header_path.parent.mkdir(parents=True, exist_ok=True)
+            header_path.touch()
 
         self.cudnn_major = int(self.versions["cudnn"].split(".")[0])
         abis = dict(_LIBRARY_ABIS)
@@ -204,7 +209,7 @@ class TestCudaWheel(unittest.TestCase):
         self.assertIsNone(self.fixture.discover(strict=False))
         with self.assertRaisesRegex(
                 cuda_wheel.CudaWheelError,
-                r"nvidia-cuda-runtime-cu12==12\.2\.140 is required, "
+                r"nvidia-cuda-runtime-cu12>=12\.2\.140,<13 is required, "
                 r"found 12\.2\.139"):
             self.fixture.discover(strict=True)
 
@@ -286,13 +291,13 @@ class TestCudaWheel(unittest.TestCase):
             self.fail("distribution metadata should not be read for incompatible nvcc")
 
         self.assertIsNone(cuda_wheel.discover_cuda_wheel_stack(
-            nvcc_version="12.6.85",
+            nvcc_version="14.0.0",
             distribution=unexpected_distribution,
             strict=False,
         ))
         with self.assertRaisesRegex(
                 cuda_wheel.CudaWheelError,
-                r"require nvcc 12\.2 or 13\.0, found 11\.8\.89"):
+                r"require nvcc 12\.2 through 13\.x, found 11\.8\.89"):
             cuda_wheel.discover_cuda_wheel_stack(
                 nvcc_version="11.8.89",
                 distribution=unexpected_distribution,
@@ -481,7 +486,9 @@ class TestCuda13Toolchain(unittest.TestCase):
 
     def test_newer_unbounded_transitive_dependency_is_rejected(self):
         self.distributions["nvidia-nvvm"].version = "13.4.92"
-        with self.assertRaisesRegex(cuda_wheel.CudaWheelError, r"nvidia-nvvm==13.0.88 is required, found 13.4.92"):
+        with self.assertRaisesRegex(
+                cuda_wheel.CudaWheelError,
+                r"CUDA 13 toolchain minor mismatch: nvidia-nvvm is 13\.4\.92, expected 13\.0\.x"):
             self.resolve()
 
     def test_components_in_different_environments_cannot_be_combined(self):
@@ -509,6 +516,225 @@ class TestCuda13Toolchain(unittest.TestCase):
             raise OSError("unreadable metadata")
         with self.assertRaisesRegex(OSError, "unreadable metadata"):
             cuda_wheel.inspect_cuda_wheel_stack("13.0.88", broken)
+
+    def test_coherent_newer_cuda13_minor_stack_resolves(self):
+        for name in ("nvidia-cuda-nvcc", "nvidia-cuda-runtime", "nvidia-cuda-crt", "nvidia-nvvm"):
+            self.distributions[name].version = "13.4.92"
+        self.distributions["nvidia-cuda-cccl"].version = "13.3.4.3.1"
+        stack = cuda_wheel.discover_cuda_wheel_stack("13.4.92", self.registry)
+        self.assertIsNotNone(stack)
+        self.assertEqual(stack.cuda_version, "13.4")
+        self.assertTrue(stack.fingerprint.startswith("pipcu134_"))
+
+
+@unittest.skipUnless(os.name == "posix" and os.uname().sysname == "Linux",
+                     "CUDA component wheels use Linux shared-library names")
+class TestMultiVersionCudaWheelStacks(unittest.TestCase):
+    def setUp(self):
+        _TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(dir=str(_TEMP_ROOT))
+        self.addCleanup(self.directory.cleanup)
+        disable = mock.patch.dict(
+            os.environ, {"JITTOR_CUDA_WHEEL_DISABLE": ""}, clear=False
+        )
+        disable.start()
+        self.addCleanup(disable.stop)
+
+    def test_cuda12_minor_stacks_resolve_with_distinct_fingerprints(self):
+        # Mirrors torch 2.8 / jittor[cu128] versions plus CUDA 12.9 nvtx3interop.
+        fixture = _WheelStackFixture(self.directory.name, cudnn_version="9.10.2.21")
+        overrides = {
+            "nvidia-cuda-runtime-cu12": "12.8.90",
+            "nvidia-cublas-cu12": "12.8.4.1",
+            "nvidia-cuda-nvrtc-cu12": "12.8.93",
+            "nvidia-cufft-cu12": "11.3.3.83",
+            "nvidia-curand-cu12": "10.3.9.90",
+            "nvidia-cusparse-cu12": "12.5.8.93",
+            "nvidia-nvjitlink-cu12": "12.8.93",
+            "nvidia-nvtx-cu12": "12.8.90",
+            "nvidia-nccl-cu12": "2.27.3",
+        }
+        for dist_name, version in overrides.items():
+            fixture.distributions[dist_name].version = version
+
+        stack128 = fixture.discover(nvcc_version="12.8.93")
+        self.assertEqual(stack128.cuda_version, "12.8")
+        self.assertEqual(stack128.cuda_major, 12)
+        self.assertTrue(stack128.fingerprint.startswith("pipcu128_"))
+
+        # CUDA 12.9 ships libnvtx3interop.so.1 instead of libnvToolsExt.so.1.
+        fixture.distributions["nvidia-cuda-runtime-cu12"].version = "12.9.79"
+        fixture.distributions["nvidia-nvtx-cu12"].version = "12.9.79"
+        fixture.library_paths["nvToolsExt"].unlink()
+        nvtx3 = fixture.components["nvtx"] / "lib" / "libnvtx3interop.so.1"
+        nvtx3.touch()
+        stack129 = fixture.discover(nvcc_version="12.9.86")
+        self.assertEqual(stack129.cuda_version, "12.9")
+        self.assertTrue(stack129.fingerprint.startswith("pipcu129_"))
+        self.assertNotEqual(stack128.fingerprint, stack129.fingerprint)
+        self.assertEqual(stack129.find_library("nvtx3interop"), str(nvtx3))
+
+    def test_cuda12_with_pip_nvcc13_fallback_selects_cuda12_stack(self):
+        # Installing jittor[cuda12] / jittor[cu128] brings CUDA 12 runtime wheels,
+        # CCCL 2.8, and the pip CUDA 13 nvcc fallback toolchain (without CUDA 13
+        # math libraries). Inspection with nvcc 13 must select the CUDA 12 stack.
+        fixture = _WheelStackFixture(self.directory.name, cudnn_version="9.10.2.21")
+        fixture.distributions["nvidia-cuda-runtime-cu12"].version = "12.8.90"
+        site = Path(self.directory.name) / "pip-nvcc13" / "site-packages"
+        cu13 = site / "nvidia" / "cu13"
+        for rel in ("bin/nvcc", "include/cuda_runtime.h", "include/crt/host_config.h",
+                    "nvvm/bin/cicc", "nvvm/libdevice/libdevice.10.bc",
+                    "lib/libcudadevrt.a", "lib/libcudart.so.13",
+                    "include/cccl/cub/cub.cuh", "include/cccl/thrust/version.h",
+                    "include/cccl/cuda/std/version"):
+            p = cu13 / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        (cu13 / "bin/nvcc").chmod(0o755)
+        for _, dist_name, spec, _ in cuda_wheel.CUDA13_CORE_COMPONENTS:
+            fixture.distributions[dist_name] = _FakeDistribution(
+                cuda_wheel.reference_version(spec), site)
+
+        self.assertFalse(cuda_wheel.has_full_cuda13_stack(fixture.registry))
+        self.assertEqual(
+            cuda_wheel.find_pip_nvcc(fixture.registry), str(cu13 / "bin/nvcc"))
+        stack = cuda_wheel.discover_cuda_wheel_stack(
+            "13.0.88", fixture.registry, nvcc_path=str(cu13 / "bin/nvcc"))
+        self.assertEqual(stack.cuda_major, 12)
+        self.assertEqual(stack.cuda_version, "12.8")
+
+    def test_cuda12_without_cccl_accepts_nvcc12_and_declines_nvcc13(self):
+        fixture = _WheelStackFixture(self.directory.name, cudnn_version="9.5.1.17")
+        del fixture.distributions["nvidia-cuda-cccl-cu12"]
+
+        stack12 = fixture.discover(nvcc_version="12.6.85")
+        self.assertEqual(stack12.nvcc_max_major, 12)
+
+        report13 = cuda_wheel.inspect_cuda_wheel_stack(
+            "13.0.88", distribution=fixture.registry)
+        self.assertIsNone(report13.stack)
+        self.assertIn("nvidia-cuda-cccl-cu12==12.9.27", report13.reason)
+
+    def test_out_of_range_component_reports_requirers(self):
+        fixture = _WheelStackFixture(self.directory.name, cudnn_version="9.1.0.70")
+        fixture.distributions["nvidia-cuda-runtime-cu12"].version = "12.1.105"
+        installed = [
+            _FakeDistribution("2.4.1", self.directory.name, name="torch",
+                              requires=["nvidia-cuda-runtime-cu12==12.1.105"]),
+            _FakeDistribution("2.0.2", self.directory.name, name="jittor",
+                              requires=["nvidia-cuda-runtime-cu12>=12.2.140,<13; extra == 'cuda12'"]),
+            _FakeDistribution("2.8.0", self.directory.name, name="other-pkg",
+                              requires=["nvidia-cuda-runtime-cu12==12.8.90"]),
+        ]
+        report = cuda_wheel.inspect_cuda_wheel_stack(
+            "12.4.131", distribution=fixture.registry,
+            distributions=lambda: installed)
+        self.assertIsNone(report.stack)
+        self.assertEqual(
+            report.requirers,
+            ("torch 2.4.1 requires nvidia-cuda-runtime-cu12==12.1.105",))
+        self.assertIn("torch 2.4.1 requires nvidia-cuda-runtime-cu12==12.1.105",
+                      report.reason)
+
+    def test_select_local_nvcc_skips_wheel_old_and_broken_compilers(self):
+        base = Path(self.directory.name)
+        wheel_nvcc = base / "site-packages/nvidia/cu13/bin/nvcc"
+        old_nvcc = base / "cuda11/bin/nvcc"
+        broken_nvcc = base / "cuda124/bin/nvcc"
+        good_nvcc = base / "cuda128/bin/nvcc"
+        for path in (wheel_nvcc, old_nvcc, broken_nvcc, good_nvcc):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            path.chmod(0o755)
+
+        def version_of(path):
+            if path == str(old_nvcc):
+                return "11.8.89"
+            if path == str(broken_nvcc):
+                raise RuntimeError("cannot compile with g++: unsupported GNU version")
+            if path == str(good_nvcc):
+                return "12.8.93"
+            raise AssertionError("unexpected path: " + path)
+
+        chosen, skipped = cuda_wheel.select_local_nvcc(
+            [str(wheel_nvcc), str(old_nvcc), str(broken_nvcc), str(good_nvcc)],
+            version_of)
+        self.assertEqual(chosen, str(good_nvcc))
+        self.assertEqual(len(skipped), 2)
+        self.assertIn("11.8.89", skipped[0][1])
+        self.assertIn("unsupported GNU version", skipped[1][1])
+
+    def test_full_cuda13_stack_resolves_and_preloads_math_and_comm_libs(self):
+        site = Path(self.directory.name) / "cu13-full" / "site-packages"
+        cu13 = site / "nvidia/cu13"
+        cudnn = site / "nvidia/cudnn"
+        nccl = site / "nvidia/nccl"
+        for rel in ("bin/nvcc", "include/cuda_runtime.h", "include/crt/host_config.h",
+                    "include/cublas.h", "include/cufft.h", "include/curand.h",
+                    "include/cusparse.h",
+                    "nvvm/bin/cicc", "nvvm/libdevice/libdevice.10.bc",
+                    "lib/libcudadevrt.a", "lib/libcudart.so.13",
+                    "lib/libcublas.so.13", "lib/libcublasLt.so.13",
+                    "lib/libnvrtc.so.13", "lib/libnvrtc-builtins.so.13.0",
+                    "lib/libcufft.so.12", "lib/libcurand.so.10",
+                    "lib/libcusparse.so.12", "lib/libnvJitLink.so.13",
+                    "lib/libnvtx3interop.so.1",
+                    "include/cccl/cub/cub.cuh", "include/cccl/thrust/version.h",
+                    "include/cccl/cuda/std/version"):
+            p = cu13 / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        (cu13 / "bin/nvcc").chmod(0o755)
+        (cudnn / "include").mkdir(parents=True)
+        (cudnn / "include/cudnn.h").touch()
+        (cudnn / "lib").mkdir()
+        for name in ("cudnn",) + cuda_wheel.CUDNN_SPLIT_LIBRARIES[9]:
+            (cudnn / "lib" / ("lib%s.so.9" % name)).touch()
+        (nccl / "include").mkdir(parents=True)
+        (nccl / "include/nccl.h").touch()
+        (nccl / "lib").mkdir()
+        (nccl / "lib/libnccl.so.2").touch()
+
+        dists = {
+            dist_name: _FakeDistribution(cuda_wheel.reference_version(spec), site)
+            for _, dist_name, spec, _ in cuda_wheel.CUDA13_ALL_COMPONENTS
+        }
+        registry = _DistributionRegistry(dists)
+        self.assertTrue(cuda_wheel.has_full_cuda13_stack(registry))
+        stack = cuda_wheel.discover_cuda_wheel_stack(
+            "13.0.88", registry, nvcc_path=str(cu13 / "bin/nvcc"))
+        self.assertEqual(stack.cuda_version, "13.0")
+        self.assertEqual(stack.cudnn_major, 9)
+        self.assertEqual(stack.component_dir("cublas"), str(cu13))
+        self.assertEqual(stack.component_dir("cudnn"), str(cudnn))
+        self.assertEqual(stack.component_dir("nccl"), str(nccl))
+        self.assertEqual(stack.preload_order("cudnn"), cuda_wheel.cudnn_preload_order(9))
+        self.assertEqual(len(stack.preload_paths("cudnn")), len(cuda_wheel.cudnn_preload_order(9)))
+        self.assertEqual(stack.preload_order("cublas"), ("cublasLt", "cublas"))
+        self.assertEqual(stack.preload_order("nccl"), ("cudart", "nccl"))
+        self.assertTrue(stack.find_library("nvtx3interop").endswith("libnvtx3interop.so.1"))
+
+    def test_pyproject_declares_multi_version_cuda_extras_for_x86_64_and_aarch64(self):
+        pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
+        text = pyproject_path.read_text(encoding="utf-8")
+        try:
+            import tomllib
+            data = tomllib.loads(text)
+        except ImportError:
+            self.skipTest("tomllib requires Python 3.11+")
+        extras = data["project"]["optional-dependencies"]
+        for name in ("cuda12", "cu124", "cu126", "cu128", "cu129", "cu13", "cu130"):
+            self.assertIn(name, extras)
+            reqs = extras[name]
+            joined = "\n".join(reqs)
+            self.assertIn("nvidia-cuda-nvcc==", joined, name)
+            self.assertIn("nvidia-cudnn-frontend>=1.30,<2", joined, name)
+            self.assertIn("platform_machine == 'aarch64'", joined, name)
+            self.assertIn("platform_machine == 'x86_64'", joined, name)
+        self.assertNotIn("cuda13", extras)
+        self.assertIn("nvidia-cuda-cccl-cu12==12.9.27", "\n".join(extras["cuda12"]))
+        self.assertIn("nvidia-cudnn-cu13>=9,<10", "\n".join(extras["cu13"]))
+        self.assertIn("nvidia-nccl-cu13>=2.27,<3", "\n".join(extras["cu13"]))
 
 
 if __name__ == "__main__":

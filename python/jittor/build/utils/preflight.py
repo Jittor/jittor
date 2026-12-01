@@ -271,29 +271,36 @@ def check_cuda(nvcc_path=None):
     if nvcc_path == "":
         return _ok("cuda", "nvcc_path is empty, this is a CPU-only build")
     resolved = nvcc_path or shutil.which("nvcc")
+    if not resolved:
+        try:
+            from jittor_utils import cuda_wheel
+            resolved = cuda_wheel.discover_wheel_nvcc()
+        except Exception:
+            resolved = None
     has_driver = os.path.exists("/proc/driver/nvidia/version")
     if not resolved:
         if not has_driver:
             return _ok("cuda", "no GPU driver and no nvcc, CPU-only build")
         return _warn(
             "cuda", "this machine has an NVIDIA driver but no nvcc on PATH",
-            "install a CUDA toolkit and put nvcc on PATH, or set "
-            "nvcc_path=\"\" to make the CPU-only build explicit. Jittor no "
-            "longer downloads a toolkit by itself",
+            'install a CUDA wheel stack (`pip install "jittor[cuda12]"` or '
+            '`pip install "jittor[cu13]"`), install a system CUDA toolkit '
+            'and put nvcc on PATH, or set nvcc_path="" to make the CPU-only '
+            "build explicit",
             fixable=False)
     results = [_ok("cuda", resolved)]
     try:
         from jittor_utils import cuda_wheel
         from jittor_utils import get_version
         version = get_version(resolved)[1:-1]
-        report = cuda_wheel.inspect_cuda_wheel_stack(version)
+        report = cuda_wheel.inspect_cuda_wheel_stack(version, nvcc_path=resolved)
         if report.stack is None and report.present:
             status = _fail if report.broken else _warn
             results.append(status(
                 "cuda pip wheels", report.reason,
-                "the build falls back to the CUDA on this system; if that one "
-                "ships cuDNN 9, the failure you would get later comes from "
-                "here. `pip install jittor[cuda12]` reinstalls the pinned set",
+                "the build falls back to the CUDA on this system; reinstall "
+                'with `pip install "jittor[cuda12]"` or '
+                '`pip install "jittor[cu13]"` if you want the pip CUDA stack',
                 fixable=True))
     except Exception as error:
         results.append(_warn("cuda pip wheels",

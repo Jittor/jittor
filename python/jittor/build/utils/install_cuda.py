@@ -13,12 +13,12 @@ from jittor_utils.misc import download_url_to_local
 from jittor_utils import cuda_wheel
 from jittor_utils import manifest
 from jittor_utils.env_config import build_env
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 
-#: nvcc version string -> the resolved wheel stack, or None when the build
-#: falls back to the system CUDA. None is a cached answer, not a cache miss.
-_cuda_wheel_stacks: Dict[str, Any] = {}
+#: (nvcc_version, nvcc_path) -> the resolved wheel stack, or None when the
+#: build falls back to the system CUDA. None is a cached answer, not a miss.
+_cuda_wheel_stacks: Dict[Tuple[str, str], Any] = {}
 
 
 def _truthy(value):
@@ -39,26 +39,36 @@ def get_cuda_wheel_stack(nvcc_version=None, refresh=False, nvcc_path=None):
         return _cuda_wheel_stacks[key]
     report = cuda_wheel.inspect_cuda_wheel_stack(nvcc_version, nvcc_path=nvcc_path)
     stack = report.stack
+    if stack is None and nvcc_path and cuda_wheel.is_nvidia_wheel_path(nvcc_path):
+        if report.requirers:
+            advice = (
+                "Reinstalling the jittor CUDA extra would move that wheel back and "
+                "break what requires it; upgrade that package to a compatible CUDA "
+                "release, or keep it in a separate environment.")
+        else:
+            advice = 'Reinstall with `pip install "jittor[cuda12]"` or `pip install "jittor[cu13]"`.'
+        raise cuda_wheel.CudaWheelError(
+            "%s is a pip NVIDIA nvcc wheel, so CUDA libraries are taken only "
+            "from the pip CUDA wheel stack, and those do not resolve: %s. %s"
+            % (nvcc_path, report.reason or "the CUDA wheel stack is unavailable",
+               advice))
     if stack is None and report.reason:
         # A failure here is not fatal -- the build falls back to the system
         # CUDA, which is a supported way to run. What was fatal was doing it
         # in silence: the user who installed jittor[cuda12] and got the
-        # system CUDA anyway learned about it several minutes later through a
-        # cuDNN 9 error with no visible connection to the cause.
+        # system CUDA anyway learned about it several minutes later through an
+        # unrelated error with no visible connection to the cause.
         #
         # JITTOR_CUDA_WHEEL_STRICT=1 turns any such failure into an error;
-        # without it, a stack that resolved completely at its pinned versions
-        # and then failed validation still raises, because nothing but a
-        # broken jittor[cuda12] can produce that.
+        # without it, a broken wheel stack still raises.
         if _truthy(os.environ.get("JITTOR_CUDA_WHEEL_STRICT")) or report.broken:
             raise cuda_wheel.CudaWheelError(report.reason)
         message = (
             "not using the NVIDIA CUDA pip wheels: %s. Falling back to the "
-            "CUDA found on this system. If that CUDA ships cuDNN 9, the "
-            "failure you get later comes from here." % report.reason)
+            "CUDA found on this system." % report.reason)
         if report.present:
             # Some of the stack is installed, so this is plausibly a
-            # jittor[cuda12] that drifted rather than a machine that never
+            # pip CUDA install that drifted rather than a machine that never
             # had one.
             LOG.w(message)
         else:
