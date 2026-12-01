@@ -1003,9 +1003,11 @@ def _randint_adapter(original, *args, generator=None, **kwargs):
         low = 0
 
     def _scalar(value):
-        return value.item() if isinstance(value, jt.Var) else int(value)
+        return int(value.item()) if isinstance(value, jt.Var) else int(value)
 
-    shape = tuple(int(dim) for dim in size) if isinstance(size, (tuple, list)) else (int(size),)
+    shape = (tuple(_scalar(dim) for dim in size)
+             if isinstance(size, (jt.NanoVector, tuple, list))
+             else (_scalar(size),))
     return _random_adapter(original, _scalar(low), _scalar(high), shape,
                            generator=generator, _name="randint", **kwargs)
 
