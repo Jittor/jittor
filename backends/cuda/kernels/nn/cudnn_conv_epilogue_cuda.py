@@ -31,6 +31,7 @@ _FLAG_HAS_SCALE = 4
 _FLAG_HAS_BIAS = 8
 _FLAG_HAS_RESIDUAL = 16
 _FLAG_PARAM_FP32 = 32
+_FLAG_BENCHMARK = 64
 
 _lock = threading.Lock()
 _state = {}
@@ -238,6 +239,12 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     if not _supported(dtype_id, act_id, flags, n, cin, h, w, cout, kh, kw,
                       sh, sw, ph, pw, dh, dw):
         return None
+
+    from jittor._runtime.backend_libraries import get_library_ops
+    cudnn_ops = get_library_ops("cudnn")
+    bench_flag = cudnn_ops.get_benchmark() if cudnn_ops is not None and hasattr(cudnn_ops, "get_benchmark") else 0
+    if jt.flags.keep_graph == 2 or bench_flag != 0:
+        flags |= _FLAG_BENCHMARK
 
     if _HEADER_TEXT[0] is None:
         _HEADER_TEXT[0] = _HEADER_TMPL.format(descriptor=_DESCRIPTOR)
