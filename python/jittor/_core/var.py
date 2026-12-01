@@ -59,6 +59,21 @@ Var.is_floating_point = _is_floating_point
 Var.is_complex = _is_complex
 Var.is_signed = _is_signed
 
+def _wrap_unsigned_nep50_ints(obj):
+    if isinstance(obj, (ori_bool, np.bool_)):
+        return ori_int(obj)
+    if isinstance(obj, (ori_int, np.integer)):
+        iv = ori_int(obj)
+        if iv < -(1 << 63) or iv >= (1 << 64):
+            raise OverflowError(f"Python integer {iv} out of bounds for uint64")
+        return iv & 0xFFFFFFFFFFFFFFFF
+    if isinstance(obj, list):
+        return [_wrap_unsigned_nep50_ints(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_wrap_unsigned_nep50_ints(item) for item in obj)
+    return obj
+
+
 def array(data, dtype=None):
     ''' Constructs a jittor Var from a number, List, numpy array or another jittor Var.
 
@@ -109,7 +124,10 @@ def array(data, dtype=None):
                         arr = np.array(data, np.int64).astype(target)
                     except OverflowError:
                         if target.kind == "u":
-                            arr = np.array(data, np.uint64).astype(target)
+                            try:
+                                arr = np.array(data, np.uint64).astype(target)
+                            except OverflowError:
+                                arr = np.array(_wrap_unsigned_nep50_ints(data), np.uint64).astype(target)
                         else:
                             raise
                 ret = ops.array(arr)

@@ -553,14 +553,29 @@ def _array_keep_dtype(data):
     # buffer tensors) -> coerce to a base ndarray (same data, no copy).
     if isinstance(data, _np.ndarray) and type(data) is not _np.ndarray:
         data = _np.asarray(data)
-    if isinstance(data, _np.ndarray):
+    if isinstance(data, (_np.ndarray, _np.generic)):
         dn = data.dtype.name
         # jt.array(numpy_int64) silently downcasts to int32, OVERFLOWING values
         # that don't fit in 32 bits (e.g. byte counts ~1e10) BEFORE any later
         # .int64() cast can recover them. Build the wide-dtype Var directly.
-        if dn in ("int64", "uint64", "float64"):
+        if dn in ("int64", "uint64", "float64", "complex128"):
             return jt.array(data, dtype=dn)
     return jt.array(data)
+
+
+def _wrap_unsigned_nep50_ints(_np, obj):
+    if isinstance(obj, (bool, _np.bool_)):
+        return int(obj)
+    if isinstance(obj, (int, _np.integer)):
+        iv = int(obj)
+        if iv < -(1 << 63) or iv >= (1 << 64):
+            raise OverflowError(f"Python integer {iv} out of bounds for uint64")
+        return iv & 0xFFFFFFFFFFFFFFFF
+    if isinstance(obj, list):
+        return [_wrap_unsigned_nep50_ints(_np, item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_wrap_unsigned_nep50_ints(_np, item) for item in obj)
+    return obj
 
 
 def _asarray_compat(_np, data, dtype):
@@ -579,7 +594,10 @@ def _asarray_compat(_np, data, dtype):
             return _np.asarray(data, dtype=_np.int64).astype(target)
         except OverflowError:
             if target.kind == "u":
-                return _np.asarray(data, dtype=_np.uint64).astype(target)
+                try:
+                    return _np.asarray(data, dtype=_np.uint64).astype(target)
+                except OverflowError:
+                    return _np.asarray(_wrap_unsigned_nep50_ints(_np, data), dtype=_np.uint64).astype(target)
             raise
 
 

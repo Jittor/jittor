@@ -60,6 +60,8 @@ VarHolder* reuse_np_array(PyObject* obj) {
         shape.push_back(1);
     dtype = get_type_str(arr);
     USER_CHECK(is_c_style(arr));
+    USER_CHECK(arr->flags & NPY_ARRAY_WRITEABLE)
+        << "reuse_np_array requires a writeable numpy array";
 
     VarPtr vp(shape, dtype);
     vp->finish_pending_liveness();
@@ -87,6 +89,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
     args.ptr = nullptr;
     allocation.ptr = nullptr;
     void* ori_ptr = nullptr;
+    bool can_reuse = false;
     // ArrayOp copies out of args before this function returns, so the staging
     // union can live on this frame -- it must not be shared with any other
     // conversion that might run in between.
@@ -144,6 +147,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
         PyList_CheckExact(obj) || PyTuple_CheckExact(obj) ||
         PyObject_TypeCheck(obj, PyNumberArrType_Type)
     ) {
+        const bool from_py_sequence = PyList_CheckExact(obj) || PyTuple_CheckExact(obj);
         if (!PyObject_TypeCheck(obj, PyArray_Type)) {
             holder.assign(PyArray_FROM_O(obj));
             obj = holder.obj;
@@ -157,11 +161,12 @@ ArrayOp::ArrayOp(PyObject* obj) {
         if (is_c_style(arr)) {
             args.ptr = arr->data;
             ori_ptr = arr->data;
+            can_reuse = (arr->flags & NPY_ARRAY_WRITEABLE) != 0;
         }
 
         // use 32-bit by default. complex64 is also dsize 8 but must NOT be narrowed
         // to 32-bit (it's a float32 real/imag pair, not a 64-bit scalar) -> exclude it.
-        if ((auto_convert_64_to_32 || holder.obj)
+        if ((auto_convert_64_to_32 || from_py_sequence)
             && args.dtype.dsize() == 8 && args.ptr && !args.dtype.is_complex()) {
             auto size = PyArray_Size(arr);
             args.buffer.reset(new char[size]);
@@ -240,7 +245,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
 
     if (args.ptr) {
         // if has ptr, copy from ptr
-        if (reuse_array && !runtime_flag_use_cuda() && args.ptr == ori_ptr) {
+        if (reuse_array && can_reuse && !runtime_flag_use_cuda() && args.ptr == ori_ptr) {
             allocation.~Allocation();
             make_foreign_allocation(allocation, 
                 ori_ptr, output->size, 

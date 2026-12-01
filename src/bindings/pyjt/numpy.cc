@@ -19,7 +19,7 @@ NanoString npy2ns[] = {
     ns_int64, ns_uint64,
     #endif
     ns_int64, ns_uint64,
-    ns_float32, ns_float64, ns_float64,
+    ns_float32, ns_float64, ns_void, // 11=float32(NPY_FLOAT), 12=float64(NPY_DOUBLE), 13=LONGDOUBLE unsupported
     ns_complex64, ns_complex128, ns_void, // 14=complex64(NPY_CFLOAT), 15=complex128(NPY_CDOUBLE), 16=CLONGDOUBLE unsupported
     ns_void, // 17
     ns_void, ns_void, ns_void, ns_void, ns_void, // 22
