@@ -579,7 +579,8 @@ void CublasMatmulOp::jit_run() {
     tune_fp32 = tune_fp32 || ('@Trans_b' == 'T' && !bias && c->is_stop_grad()
         && tune_wide_float32_projection(n, m, k));
 #endif
-    if (tune_fp32 && '@Trans_a' == 'N' && mode.tier == F32_HIGHEST
+    if (tune_fp32 && !backend_deterministic_algorithms_enabled()
+            && '@Trans_a' == 'N' && mode.tier == F32_HIGHEST
             && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
             && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)
                  | reinterpret_cast<uintptr_t>(c->mem_ptr)
@@ -588,7 +589,8 @@ void CublasMatmulOp::jit_run() {
                           CUDA_R_32F, '@Trans_b' == 'T', bias ? bias->ptr<float>() : nullptr))
         return;
 #if !defined(IS_COREX)
-    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && !bias && c->is_stop_grad()
+    if (!backend_deterministic_algorithms_enabled()
+            && '@Trans_a' == 'N' && '@Trans_b' == 'T' && !bias && c->is_stop_grad()
             && a->dtype() == ns_bfloat16 && b->dtype() == ns_bfloat16 && c->dtype() == ns_bfloat16
             && tune_bfloat16_product(n, m, k)
             && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)

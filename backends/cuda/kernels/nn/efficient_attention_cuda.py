@@ -117,6 +117,8 @@ def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         return False
     if not 0 <= float(dropout_p) < 1:
         return False
+    if _output_requires_grad(query, key, value) and jt.core.backend_deterministic_algorithms_enabled():
+        return False
     architectures = tuple(int(arch) for arch in jt.flags.cuda_archs)
     if not architectures or min(architectures) < 80:
         return False

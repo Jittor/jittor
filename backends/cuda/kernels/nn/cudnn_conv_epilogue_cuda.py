@@ -159,6 +159,8 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     """
     if not jt.flags.use_cuda or not jt.flags.no_grad or jt.flags.amp_reg:
         return None
+    if jt.core.backend_deterministic_algorithms_enabled():
+        return None
     if w_oihw:
         return None
     dtype_name = _jittor_dtype_name(x.dtype)

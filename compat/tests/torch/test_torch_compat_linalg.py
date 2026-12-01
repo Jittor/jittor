@@ -101,6 +101,64 @@ class TestLinalg(Base):
             self.ac(grad.numpy(), ref, atol=1e-3, msg=f"right solve grad {dev}")
         both_devices(body)
 
+    def test_solve_triangular(self):
+        rng = np.random.RandomState(31)
+        devices = [("cpu", 0)] + (
+            [("cuda", 1)] if _test_capability.any_accelerator_enabled(backend=jt) else []
+        )
+        for dev, use_cuda in devices:
+            with jt.flag_scope(use_cuda=use_cuda):
+                # PEFT HRA compact-WY pattern: T @ X = Y^T with lower triangular T
+                # plus gradients through Y.
+                y_np = rng.randn(16, 4).astype("float32")
+                t_np = np.tril(rng.randn(4, 4).astype("float32")) + 3.0 * np.eye(4, dtype="float32")
+                t_noisy = t_np.copy()
+                t_noisy[np.triu_indices(4, 1)] = np.nan
+                y_t = torch.tensor(y_np, requires_grad=True)
+                t_t = torch.tensor(t_noisy, requires_grad=True)
+                x = torch.linalg.solve_triangular(t_t, y_t.t(), upper=False)
+                ref = np.linalg.solve(t_np, y_np.T)
+                self.ac(x.detach().numpy(), ref, atol=1e-4, msg=f"hra solve_triangular {dev}")
+                out = torch.empty_like(x)
+                self.assertIs(
+                    torch.linalg.solve_triangular(t_t.detach(), y_t.detach().t(), upper=False, out=out),
+                    out,
+                )
+                self.ac(out.numpy(), ref, atol=1e-4, msg=f"solve_triangular out {dev}")
+                (x * x).sum().backward()
+                self.assertTrue(np.all(np.isfinite(y_t.grad.numpy())))
+                self.assertTrue(np.all(np.isfinite(t_t.grad.numpy())))
+                self.assertTrue(np.all(t_t.grad.numpy()[np.triu_indices(4, 1)] == 0))
+
+                # Right solve + unitriangular + broadcast batch.
+                a_np = np.triu(rng.randn(2, 1, 4, 4).astype("float32"), 1) + np.eye(4, dtype="float32")
+                a_bad_diag = a_np.copy()
+                a_bad_diag[..., np.arange(4), np.arange(4)] = np.nan
+                b_np = rng.randn(1, 3, 2, 4).astype("float32")
+                got = torch.linalg.solve_triangular(
+                    torch.tensor(a_bad_diag), torch.tensor(b_np),
+                    upper=True, left=False, unitriangular=True,
+                )
+                ref_r = np.linalg.solve(
+                    np.broadcast_to(a_np, (2, 3, 4, 4)).transpose(0, 1, 3, 2),
+                    np.broadcast_to(b_np, (2, 3, 2, 4)).transpose(0, 1, 3, 2),
+                ).transpose(0, 1, 3, 2)
+                self.ac(got.numpy(), ref_r, atol=1e-4, msg=f"solve_triangular right unit {dev}")
+
+                # Input validation errors.
+                with self.assertRaises(RuntimeError):
+                    torch.linalg.solve_triangular(torch.ones((4,)), torch.ones((4, 2)), upper=True)
+                with self.assertRaises(RuntimeError):
+                    torch.linalg.solve_triangular(torch.ones((4, 3)), torch.ones((4, 2)), upper=True)
+                with self.assertRaises(RuntimeError):
+                    torch.linalg.solve_triangular(torch.ones((4, 4)), torch.ones((3, 2)), upper=True)
+                with self.assertRaises(RuntimeError):
+                    torch.linalg.solve_triangular(
+                        torch.ones((3, 3), dtype=torch.int32),
+                        torch.ones((3, 2), dtype=torch.int32),
+                        upper=True,
+                    )
+
     def test_cholesky(self):
         A = self.spd(4, 4)
         def body(dev):

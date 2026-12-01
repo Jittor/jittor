@@ -39,8 +39,9 @@ struct ConvPlanRequest {
     int64 dtype_x, dtype_w, dtype_y;
     int64 xdim[4], xstride[4], wdim[4], wstride[4], ydim[4], ystride[4];
     int64 pad[2], stride[2], dilation[2];
-    int64 allow_tf32;   // tensor-op numerics for fp32 operands
-    int64 benchmark;    // time the candidate plans instead of trusting heuristic order
+    int64 allow_tf32;     // tensor-op numerics for fp32 operands
+    int64 benchmark;      // time the candidate plans instead of trusting heuristic order
+    int64 deterministic;  // require deterministic engines only
 };
 
 struct ConvPlanRequestHash {
@@ -135,7 +136,8 @@ inline bool tensor(Desc& t, int64 uid, int64 dtype, const int64* dims, const int
 // Engines that need runtime compilation are never used; for fp32 operands
 // without tensor-op permission, engines that use tensor cores or down-convert
 // inputs are skipped so the numerics match the legacy FMA path.
-inline bool engine_allowed(cudnnBackendDescriptor_t cfg, bool fp32, bool allow_tf32) {
+inline bool engine_allowed(cudnnBackendDescriptor_t cfg, bool fp32, bool allow_tf32,
+                           bool deterministic) {
     Desc eng(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
     int64_t n = 0;
     if (!eng.ok || cudnnBackendGetAttribute(cfg, CUDNN_ATTR_ENGINECFG_ENGINE,
@@ -146,13 +148,22 @@ inline bool engine_allowed(cudnnBackendDescriptor_t cfg, bool fp32, bool allow_t
             CUDNN_BEHAVIOR_NOTE_TYPE_COUNT, &n, behavior) == CUDNN_STATUS_SUCCESS)
         for (int64_t i = 0; i < n; i++)
             if (behavior[i] == CUDNN_BEHAVIOR_NOTE_RUNTIME_COMPILATION) return false;
-    if (fp32 && !allow_tf32) {
+    if ((fp32 && !allow_tf32) || deterministic) {
         cudnnBackendNumericalNote_t numerical[CUDNN_NUMERICAL_NOTE_TYPE_COUNT];
-        if (cudnnBackendGetAttribute(eng.d, CUDNN_ATTR_ENGINE_NUMERICAL_NOTE, CUDNN_TYPE_NUMERICAL_NOTE,
-                CUDNN_NUMERICAL_NOTE_TYPE_COUNT, &n, numerical) == CUDNN_STATUS_SUCCESS)
-            for (int64_t i = 0; i < n; i++)
-                if (numerical[i] == CUDNN_NUMERICAL_NOTE_TENSOR_CORE
-                    || numerical[i] == CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS) return false;
+        auto status = cudnnBackendGetAttribute(eng.d, CUDNN_ATTR_ENGINE_NUMERICAL_NOTE,
+                CUDNN_TYPE_NUMERICAL_NOTE, CUDNN_NUMERICAL_NOTE_TYPE_COUNT, &n, numerical);
+        if (status != CUDNN_STATUS_SUCCESS) {
+            if (deterministic) return false;
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                if (fp32 && !allow_tf32
+                        && (numerical[i] == CUDNN_NUMERICAL_NOTE_TENSOR_CORE
+                            || numerical[i] == CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS))
+                    return false;
+                if (deterministic && numerical[i] == CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC)
+                    return false;
+            }
+        }
     }
     return true;
 }
@@ -265,7 +276,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         cudnnBackendGetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR,
             count, &got, cfgs.data());
         for (int64_t i = 0; i < got && (int)candidates.size() < mode_cap; i++) {
-            if (!engine_allowed(cfgs[i], fp32, r.allow_tf32)) continue;
+            if (!engine_allowed(cfgs[i], fp32, r.allow_tf32, r.deterministic != 0)) continue;
             Desc plan(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
             plan.set(CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &cudnn_handle);
             plan.set(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &cfgs[i]);
@@ -373,10 +384,12 @@ inline ConvPlanRequest conv_plan_request(
     // During inference static-graph capture (keep_graph == 2 && no_grad),
     // forward half/bf16 convolutions time deterministic heuristic plans once
     // per shape before CUDA-graph replay.
+    const bool deterministic = backend_deterministic_algorithms_enabled();
+    r.deterministic = deterministic ? 1 : 0;
     const bool half_capture_fwd = kind == CONV_PLAN_FWD
         && (dtype_x == CUDNN_DATA_HALF || dtype_x == CUDNN_DATA_BFLOAT16)
         && cudnn_capture_benchmark_enabled();
-    r.benchmark = (cudnn_benchmark != 0 || half_capture_fwd) ? 1 : 0;
+    r.benchmark = (!deterministic && (cudnn_benchmark != 0 || half_capture_fwd)) ? 1 : 0;
     return r;
 }
 
