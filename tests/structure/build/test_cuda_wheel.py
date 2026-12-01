@@ -951,6 +951,55 @@ class TestMultiVersionCudaWheelStacks(unittest.TestCase):
                 file_type = stat.S_IFMT(info.external_attr >> 16)
                 self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
 
+    def test_build_flash_attn_wheel_packaging_and_shims(self):
+        import stat
+        import zipfile
+
+        builder_path = Path(__file__).resolve().parents[3] / "tools/release/build_flash_attn_wheel.py"
+        spec = importlib.util.spec_from_file_location("jittor_build_flash_attn_wheel_test", builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+
+        self.assertEqual(builder.parse_head_dims("all"), builder.ALL_HEAD_DIMS)
+        self.assertEqual(builder.parse_head_dims("64,128"), (64, 128))
+        self.assertEqual(builder.parse_archs("80,90"), [80, 90])
+
+        shim_dir = Path(self.directory.name) / "fa-shims"
+        builder.write_shim_headers(shim_dir)
+        self.assertTrue((shim_dir / "ATen/cuda/CUDAGeneratorImpl.h").is_file())
+        self.assertTrue((shim_dir / "ATen/cuda/detail/UnpackRaw.cuh").is_file())
+        self.assertTrue((shim_dir / "c10/cuda/CUDAException.h").is_file())
+
+        self.assertIsNone(builder._make_stubs_source(builder.ALL_HEAD_DIMS))
+        partial_stubs = builder._make_stubs_source((128,))
+        self.assertIn("run_mha_fwd_<cutlass::half_t, 64, false>", partial_stubs)
+        self.assertNotIn("run_mha_fwd_<cutlass::half_t, 128,", partial_stubs)
+
+        fake_so = Path(self.directory.name) / "libjittor_flash_attn2.so"
+        fake_so.write_bytes(b"\x7fELFfake-fa2")
+        out_dir = Path(self.directory.name) / "fa-dist"
+        whl = builder.package_flash_attn_wheel(
+            fake_so, out_dir, fa_version="2.8.3.post2", cuda_major=12,
+            head_dims=builder.ALL_HEAD_DIMS, arch="x86_64",
+        )
+        self.assertEqual(
+            whl.name,
+            "jittor_flash_attn_cu12-2.8.3.post2-py3-none-manylinux_2_17_x86_64.whl",
+        )
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("flash_attn_jittor/__init__.py", names)
+            self.assertIn("flash_attn_jittor/_lib.py", names)
+            self.assertIn("flash_attn_jittor/_ops.py", names)
+            self.assertIn("flash_attn_jittor/lib/libjittor_flash_attn2.so", names)
+            init_text = zf.read("flash_attn_jittor/__init__.py").decode("utf-8")
+            self.assertIn("_flashattn_jittor_official = True", init_text)
+            self.assertIn("_flashattn_jittor_prebuilt = True", init_text)
+            self.assertIn("'160'", init_text)
+            for info in zf.infolist():
+                file_type = stat.S_IFMT(info.external_attr >> 16)
+                self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

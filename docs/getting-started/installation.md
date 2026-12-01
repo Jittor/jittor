@@ -78,6 +78,18 @@ python -m pip install "jittor[cu128]" jittor-nvcc-cu128 --extra-index-url https:
 
 也可单独运行轻量编译器安装命令 `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8`（约 45 MB，仅包含编译器，与 PyPI 运行库配合使用）。若需要显式指定本机已安装的系统 CUDA，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`；设置 `JITTOR_CUDA_WHEEL_DISABLE=1` 可忽略环境内的 NVIDIA pip wheels。
 
+若需要零编译的 **FlashAttention 2**（覆盖 `sm_80` / `sm_90` 及 PTX，支持全部 `head_dim <= 256`、`fp16`/`bf16`、GQA、sliding window、softcap、ALiBi 与 `varlen` 训练/推理，自动接管 `import flash_attn` 与 `jt.nn.scaled_dot_product_attention`），可直接安装预编译纯 C-ABI wheel（跨 Python 3.9+ 与 Jittor 2.x 通用）：
+
+```bash
+python -m pip install jittor-flash-attn-cu12 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+若需要零编译的 **FlashAttention 2**（覆盖 `sm_80` / `sm_90` 及 PTX，支持全部 `head_dim <= 256`、`fp16`/`bf16`、GQA、sliding window、softcap、ALiBi 与 `varlen` 训练/推理，自动接管 `import flash_attn` 与 `jt.nn.scaled_dot_product_attention`），可直接安装预编译纯 C-ABI wheel（跨 Python 3.9+ 与 Jittor 2.x 通用）：
+
+```bash
+python -m pip install jittor-flash-attn-cu12 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
 ## 需要 Torch 兼容接口时
 
 `jittor-compat` 是独立发行物。使用本仓源码时，在新建的专用环境中从仓库根目录同时安装两部分：

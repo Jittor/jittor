@@ -1134,6 +1134,7 @@ include tools/release/baselines/torch-shim-resources-stage7.txt
 include tools/release/baselines/wheel-additions-final.txt
 include tools/release/baselines/wheel-content-changes-final.txt
 include tools/release/baselines/wheel-contents-final.txt
+include tools/release/build_flash_attn_wheel.py
 include tools/release/build_gcc_wheel.py
 include tools/release/build_nvcc_wheel.py
 include tools/release/check_sdist_contents.py

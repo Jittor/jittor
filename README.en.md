@@ -78,6 +78,10 @@ python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
 # and relocatable GCC 12 in one command on a bare Linux container (no system g++ or CUDA toolkit):
 python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
   --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+
+# Optional: zero-compilation prebuilt FlashAttention 2 (CUDA 12, Python 3.9+)
+python -m pip install jittor-flash-attn-cu12 \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 ```
 
 Verify CUDA execution:

@@ -78,6 +78,18 @@ python -m pip install "jittor[cu128]" jittor-nvcc-cu128 --extra-index-url https:
 
 Alternatively, run `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8` (~45 MB compiler-only archive paired with the PyPI runtime wheels). Set `CUDA_HOME` or `JT_BUILD_NVCC_PATH` to force an explicit system CUDA toolkit, or `JITTOR_CUDA_WHEEL_DISABLE=1` to ignore pip-installed NVIDIA wheels.
 
+For zero-compilation **FlashAttention 2** (multi-arch `sm_80` / `sm_90` + PTX fatbin supporting all `head_dim <= 256`, `fp16`/`bf16`, GQA, sliding window, softcap, ALiBi, and `varlen` forward/backward; automatically picked up by both `import flash_attn` and `jt.nn.scaled_dot_product_attention`), install the prebuilt pure C-ABI wheel (works across Python 3.9+ and Jittor 2.x):
+
+```bash
+python -m pip install jittor-flash-attn-cu12 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+For zero-compilation **FlashAttention 2** (multi-arch `sm_80` / `sm_90` + PTX fatbin supporting all `head_dim <= 256`, `fp16`/`bf16`, GQA, sliding window, softcap, ALiBi, and `varlen` forward/backward; automatically picked up by both `import flash_attn` and `jt.nn.scaled_dot_product_attention`), install the prebuilt pure C-ABI wheel (works across Python 3.9+ and Jittor 2.x):
+
+```bash
+python -m pip install jittor-flash-attn-cu12 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
 ## Add Torch compatibility when needed
 
 `jittor-compat` is a separate distribution. For this checkout, install both projects from the repository root in a new dedicated environment:

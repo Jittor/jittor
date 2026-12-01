@@ -77,6 +77,10 @@ python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
 # 或在无系统 g++ / libgomp1 的精简 Linux 容器中一步装齐全部编译工具链：
 python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
   --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+
+# 可选：零编译安装预编译版 FlashAttention 2（CUDA 12，跨 Python 3.9+ 通用）
+python -m pip install jittor-flash-attn-cu12 \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 ```
 
 安装完成后运行自检验证 GPU 计算：
