@@ -114,8 +114,10 @@ ArrayOp::ArrayOp(PyObject* obj) {
             args = {&scalar, {}, ns_int64};
         }
     } else
-    if (PyBool_Check(obj)) {
-        scalar.i8 = obj == Py_True;
+    if (PyBool_Check(obj) || PyObject_TypeCheck(obj, PyBoolArrType_Type)) {
+        int is_true = PyBool_Check(obj) ? (obj == Py_True) : PyObject_IsTrue(obj);
+        CHECK(is_true >= 0);
+        scalar.i8 = (int8)is_true;
         args = {&scalar, {}, ns_bool};
     } else
     // Not CheckExact: numpy's complex128 scalar is a subclass of python
@@ -138,11 +140,11 @@ ArrayOp::ArrayOp(PyObject* obj) {
         auto ptr = GET_RAW_PTR(VarHolder, obj);
         args = move(fetch_sync({ptr}).at(0));
     } else
-    if (Py_TYPE(obj) == PyArray_Type ||
+    if (PyObject_TypeCheck(obj, PyArray_Type) ||
         PyList_CheckExact(obj) || PyTuple_CheckExact(obj) ||
         PyObject_TypeCheck(obj, PyNumberArrType_Type)
     ) {
-        if (Py_TYPE(obj) != PyArray_Type) {
+        if (!PyObject_TypeCheck(obj, PyArray_Type)) {
             holder.assign(PyArray_FROM_O(obj));
             obj = holder.obj;
         }
@@ -250,18 +252,19 @@ ArrayOp::ArrayOp(PyObject* obj) {
             backend_copy(host_ptr, {}, args.ptr, {}, size);
         }
     } else {
-        // this is non-continue numpy array
+        // this is non-contiguous or non-native-endian numpy array
+        const int nd = args.shape.size();
 #if defined(__linux__) || defined(_WIN32)
-        STACK_ALLOC(int64_t, dims, args.shape.size());
+        STACK_ALLOC(int64_t, dims, nd ? nd : 1);
 #elif defined(__APPLE__)
-        long dims[args.shape.size()];
+        long dims[nd ? nd : 1];
 #endif
-        for (int i=0; i<args.shape.size(); i++)
+        for (int i=0; i<nd; i++)
             dims[i] = args.shape[i];
         holder.assign(PyArray_New(
             PyArray_Type, // subtype
-            args.shape.size(), // nd
-            dims, // dims
+            nd, // nd
+            nd ? dims : NULL, // dims
             get_typenum(args.dtype), // type_num
             NULL, // strides
             (void*)host_ptr, // data

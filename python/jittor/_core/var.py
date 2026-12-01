@@ -99,7 +99,20 @@ def array(data, dtype=None):
             if dtype == "bfloat16":
                 ret = ops.array(np.array(data, "float32")).cast(dtype)
             else:
-                ret = ops.array(np.array(data, dtype))
+                try:
+                    arr = np.array(data, dtype)
+                except OverflowError:
+                    target = np.dtype(dtype)
+                    if target.kind not in ("i", "u"):
+                        raise
+                    try:
+                        arr = np.array(data, np.int64).astype(target)
+                    except OverflowError:
+                        if target.kind == "u":
+                            arr = np.array(data, np.uint64).astype(target)
+                        else:
+                            raise
+                ret = ops.array(arr)
     else:
         ret = ops.array(data)
     # TODO: move those code to core
@@ -1871,9 +1884,13 @@ def is_var(v):
     return isinstance(v, Var)
 
 def _var__array__(self, dtype=None, copy=None):
+    if copy is False:
+        raise ValueError("Unable to avoid copy while creating an array as requested.")
     a = self.numpy()
     if dtype is not None:
-        a = a.astype(_jittor_dtype_name(dtype))
+        if not (isinstance(dtype, np.dtype) or (isinstance(dtype, type) and issubclass(dtype, (np.generic, np.dtype)))):
+            dtype = _jittor_dtype_name(dtype)
+        a = a.astype(dtype, copy=False)
     return a
 
 Var.__array__ = _var__array__
