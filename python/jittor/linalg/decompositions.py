@@ -21,7 +21,7 @@ from ._helpers import (
 )
 from .results import SVD
 from jittor._runtime.dispatch import select_kernel
-from .solving import _solve_triangular
+from .solving import _solve_triangular, _try_cuda_eager_f32
 
 
 def _frobenius(x):
@@ -141,6 +141,10 @@ class _SVD(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", xt, materialize=True)
+        if eager is not None:
+            self.u, self.s, self.v = eager
+            return self.u, self.s, self.v
         m, n = xt.shape[-2:]
         k = min(m, n)
         batch = list(xt.shape[:-2])
@@ -204,6 +208,10 @@ def _svd_reduced(x):
     live recursive call (see `inv`/`_Inv` in solving.py). Returns the raw
     ``(u, s, v)`` tuple.
     '''
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", x)
+    if eager is not None:
+        return eager
     u, s, v = _SVD(x)(x)
     return u, s, v
 
@@ -509,6 +517,10 @@ def cholesky(x):
     :param x (...,M,M):
     :return: L (...,M,M).
     """
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_cholesky_f32", x)
+    if eager is not None:
+        return eager
     return _Cholesky(x)(x)
 
 
@@ -534,6 +546,10 @@ class _Cholesky(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_cholesky_f32", xt, materialize=True)
+        if eager is not None:
+            self.L = eager
+            return self.L
         self.L = jt.numpy_code([xt.shape], [xt.dtype], [xt], _cholesky_forward)[0]
         return self.L
 
@@ -572,6 +588,14 @@ def qr(x, mode="reduced"):
     # execute(); convert back to a tuple to preserve qr()'s established
     # (q, r) return contract (e.g. `isinstance(..., tuple)` checks and
     # code doing `q, r = qr(x)` both keep working identically).
+    import jittor as jt
+    mid = 0 if mode == "reduced" else (1 if mode == "complete" else 2)
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", x, mid)
+    if eager is not None:
+        q, r = eager
+        if q is None:
+            q = r.reshape((-1,))[:0]
+        return q, r
     q, r = _QR(x, mode)(x)
     return q, r
 
@@ -654,6 +678,13 @@ class _QR(Function):
 
     def execute(self, xt):
         import jittor as jt
+        mid = 0 if self.mode == "reduced" else (1 if self.mode == "complete" else 2)
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", xt, mid, materialize=True)
+        if eager is not None:
+            q, r = eager
+            self.r = r
+            self.q = r.reshape((-1,))[:0] if q is None else q
+            return self.q, self.r
         m, n = xt.shape[-2:]
         batch = list(xt.shape[:-2])
         k = min(m, n)

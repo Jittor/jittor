@@ -2602,6 +2602,16 @@ def _physical(t, preserve_gradient_edge=False):
         return t, False
     is_view = tuple(axes()) == (0, 2, 1, 3)
     if not is_view and tuple(t._producer_transpose_axes()) != (0, 2, 1, 3):
+        if (not preserve_gradient_edge and len(t.shape) == 4
+                and not t._storage_is_contiguous() and not t._storage_offset()):
+            b, h, s, d = (int(size) for size in t.shape)
+            if min(b, h, s, d) > 0:
+                expected = (s * h * d, d, h * d, 1)
+                if not any(size > 1 and stride != exp
+                           for size, stride, exp in zip(t.shape, t._storage_strides(), expected)):
+                    restored = t._storage_permute((0, 2, 1, 3))
+                    if restored._storage_is_contiguous():
+                        return restored, True
         return t, False
     if preserve_gradient_edge:
         # Reading the old source bypasses the logical input as an AD target.

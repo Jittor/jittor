@@ -207,6 +207,24 @@ Var::Var(NanoVector shape, NanoString dtype)
     numel();
     notify_node_created(this);
 }
+
+Var::Var(NanoVector shape, NanoString dtype, Device dev, bool is_scalar)
+    : shape(shape) {
+    check_tensor_rank(shape);
+    flags.set(NodeFlags::_var, 1);
+    flags.set(NodeFlags::_stop_grad, 1);
+    flags.set(NodeFlags::_finished, 1);
+    device_id = (dev.backend == BackendId::Cpu) ? -1 : dev.index;
+    placement = TensorPlacement(dev);
+    set_flag(VarFlags::_stop_fuse, 1);
+    set_flag(VarFlags::_placement_published, 1);
+    if (is_scalar) set_flag(VarFlags::_is_scalar, 1);
+    ns = dtype;
+    ASSERT(ns.is_dtype());
+    number_of_lived_vars.fetch_add(1, std::memory_order_relaxed);
+    numel();
+    notify_node_created(this);
+}
     
 string Var::to_string() {
     string s = dtype().to_cstring();

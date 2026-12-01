@@ -245,6 +245,21 @@ inline void record_block_free(
     if (merged_split_size >= 0) st.add_inactive_split_pos(pool, merged_split_size);
 }
 
+inline void record_inactive_split_merge(
+    int device, int pool,
+    int64 self_split_size, int64 prev_split_size, int64 next_split_size,
+    int64 merged_split_size
+) {
+    int s = slot(device);
+    if (s < 0) return;
+    SlotGuard guard(telemetry[s]);
+    auto& st = telemetry[s];
+    if (self_split_size >= 0) st.add_inactive_split_neg(pool, self_split_size);
+    if (prev_split_size >= 0) st.add_inactive_split_neg(pool, prev_split_size);
+    if (next_split_size >= 0) st.add_inactive_split_neg(pool, next_split_size);
+    if (merged_split_size >= 0) st.add_inactive_split_pos(pool, merged_split_size);
+}
+
 inline void record_fence_carve(
     int device, int pool, int64 blk_size,
     int64 old_split_size, int64 left_split_size, int64 right_split_size
@@ -296,7 +311,16 @@ void sfrl_reset_device_accumulated(int device) {
     for (auto& c : st.counters) c = 0;
 }
 
+static void flush_all_sfrl_fast_bins(int device) {
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
+        if (device >= 0 && a->device() != device) continue;
+        std::unique_lock<std::recursive_mutex> lk(a->mutex, std::try_to_lock);
+        if (lk.owns_lock()) a->flush_fast_bin();
+    }
+}
+
 vector<int64> sfrl_device_memory_stats(int device) {
+    flush_all_sfrl_fast_bins(device);
     vector<int64> out;
     int s = slot(device);
     if (s < 0) return out;
@@ -724,6 +748,7 @@ CachingBlock* SFRLAllocator::new_block(size_t size, size_t origin_size, CachingB
         b->rb_red = false;
         b->in_pool = false;
         b->occupied = false;
+        b->in_fast_bin = false;
         b->freed_at = 0;
         return b;
     }
@@ -741,6 +766,7 @@ void SFRLAllocator::recycle_block(CachingBlock* block) {
 list<SFRLAllocator*> SFRLAllocator::sfrl_allocators;
 //SFRLAllocator
 SFRLAllocator::~SFRLAllocator() {
+    flush_fast_bin();
     sfrl_allocators.erase(iter);
     for (auto it = occupied_blocks.begin(); it != occupied_blocks.end(); ++it) {
         delete it->second;
@@ -834,6 +860,41 @@ size_t CachingBlockPool::free_all_cached_blocks(Allocator* underlying, long long
     return freed_memory;
 }
 
+void SFRLAllocator::remove_from_fast_bin(CachingBlock* block) {
+    if (!block->in_fast_bin) return;
+    for (int i = 0; i < fast_bin_n; ++i) {
+        if (fast_bin[i] == block) {
+            for (int j = i + 1; j < fast_bin_n; ++j) fast_bin[j - 1] = fast_bin[j];
+            fast_bin[--fast_bin_n] = nullptr;
+            break;
+        }
+    }
+    block->in_fast_bin = false;
+}
+
+void SFRLAllocator::evict_fast_block(CachingBlock* block) {
+    remove_from_fast_bin(block);
+    const int dev = device();
+    const int blk_pool = pool_of(block);
+    const int64 self_split_size = inactive_split(block) ? (int64)block->size : -1;
+    const int64 prev_split_size = inactive_split(block->prev) ? (int64)block->prev->size : -1;
+    const int64 next_split_size = inactive_split(block->next) ? (int64)block->next->size : -1;
+    try_merge_two_blocks(block, block->prev);
+    try_merge_two_blocks(block, block->next);
+    const int64 merged_split_size = inactive_split(block) ? (int64)block->size : -1;
+    if (prev_split_size >= 0 || next_split_size >= 0 || self_split_size != merged_split_size) {
+        record_inactive_split_merge(dev, blk_pool, self_split_size, prev_split_size, next_split_size, merged_split_size);
+    }
+    block->blocks = get_blocks(block->size);
+    block->blocks->insert(block);
+}
+
+void SFRLAllocator::flush_fast_bin() {
+    while (fast_bin_n > 0) {
+        evict_fast_block(fast_bin[fast_bin_n - 1]);
+    }
+}
+
 void SFRLAllocator::try_merge_two_blocks(CachingBlock* dst, CachingBlock* src) {
     if (!src || src->occupied) {
         return;
@@ -853,7 +914,11 @@ void SFRLAllocator::try_merge_two_blocks(CachingBlock* dst, CachingBlock* src) {
         }
     }
     dst->size += src->size;
-    src->blocks->erase(src);
+    if (src->in_fast_bin) {
+        remove_from_fast_bin(src);
+    } else {
+        src->blocks->erase(src);
+    }
     recycle_block(src);
 }
 
@@ -877,6 +942,7 @@ void SFRLAllocator::try_free_this_allocator() {
 }
 
 void SFRLAllocator::trim_before_growing(size_t need) {
+    flush_fast_bin();
     // A cache miss gives the pool a new segment while it may hold others that
     // are entirely free, only not in the size asked for: a step's
     // activations come in a few sizes, and the first steps leave a segment
@@ -945,6 +1011,7 @@ size_t SFRLAllocator::release_cached(CachingBlockPool& pool, long long free_size
     // A segment a recording touched may be free in the pool by now, and the
     // recording still holds its addresses; see `fence_capture`.
     if (retain_free_segments || capture_held_frees != nullptr) return 0;
+    flush_fast_bin();
     size_t freed = pool.free_all_cached_blocks(underlying, free_size, device());
     unused_memory -= freed;
     if (freed) {
@@ -969,9 +1036,36 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
     const size_t requested = size;
     size = align_size(size + padding);
     ++alloc_count;
+    // Fast-bin LIFO exact-size hit: bypasses std::map and preserves hot L2 lines.
+    for (int i = fast_bin_n - 1; i >= 0; --i) {
+        CachingBlock* fb = fast_bin[i];
+        if (fb->size == size) {
+            for (int j = i + 1; j < fast_bin_n; ++j) fast_bin[j - 1] = fast_bin[j];
+            fast_bin[--fast_bin_n] = nullptr;
+            fb->in_fast_bin = false;
+            unused_memory -= fb->size;
+            const int64 popped_split = inactive_split(fb) ? (int64)fb->size : -1;
+            fb->occupied = true;
+            fb->requested = requested;
+            allocation = fb->blocks->insert_occupied(fb);
+            used_memory += fb->size;
+            record_block_alloc(dev, pool_of(fb), (int64)fb->size, (int64)requested,
+                               popped_split, -1);
+            step_trace_mem(stm_pool, is_cuda() ? dev : -1, fb->size, this, allocation);
+            if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
+                memory_history_block(mha_alloc, dev, fb->memory_ptr, requested, fb->size);
+            if (PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr))
+                note_capture_touch(fb);
+            return fb->memory_ptr;
+        }
+    }
     CachingBlockPool* blocks = get_blocks(size);
     //search cached block
     CachingBlock* block = blocks->pop_block(size);
+    if (block == nullptr && fast_bin_n > 0) {
+        flush_fast_bin();
+        block = blocks->pop_block(size);
+    }
     int64 popped_split_size = -1;
     //alloc from GPU
     if (block == nullptr) {
@@ -1064,6 +1158,24 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
         void* const orig_mem_ptr = block->memory_ptr;
         used_memory -= block->size;
         unused_memory += block->size;
+        if (!PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr)
+                && !retain_free_segments
+                && !memory_history_mode.load(std::memory_order_relaxed)) {
+            // Keep block->occupied == true during eviction so evict_fast_block
+            // cannot coalesce with `block` before it enters fast_bin.
+            if (fast_bin_n == FAST_BIN_CAP) {
+                evict_fast_block(fast_bin[0]);
+            }
+            block->occupied = false;
+            const int64 self_split = inactive_split(block) ? blk_size : -1;
+            record_block_free(dev, blk_pool, blk_size, blk_requested, -1, -1, self_split);
+            step_trace_mem(stm_pool, is_cuda() ? dev : -1, -blk_size, this, allocation);
+            block->freed_at = alloc_count;
+            block->blocks = get_blocks(block->size);
+            block->in_fast_bin = true;
+            fast_bin[fast_bin_n++] = block;
+            return;
+        }
         block->occupied = false;
         // The free neighbours it absorbs stop being separate inactive splits;
         // what remains is one, unless it is now the whole segment.
@@ -1137,6 +1249,7 @@ CachingBlock* SFRLAllocator::carve_free(CachingBlock* block, char* begin, char* 
 
 void SFRLAllocator::fence_capture(vector<Allocation>& held) {
     std::unique_lock<std::recursive_mutex> lock(mutex);
+    flush_fast_bin();
     if (capture_touched.empty()) return;
     auto& spans = capture_touched;
     std::sort(spans.begin(), spans.end());

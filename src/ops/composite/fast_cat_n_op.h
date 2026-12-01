@@ -8,12 +8,11 @@
 
 namespace jittor {
 
-// Precompiled single-kernel N-way (2..8) contiguous CUDA concatenation for
+// Precompiled single-kernel N-way (2..32) contiguous CUDA concatenation for
 // no_grad inference. Replaces empty + N*setitem (e.g. multi-scale deformable
-// attention torch.stack(sampling_value_list, dim=-2)) with one vectorized
-// kernel launch that captures cleanly in CUDA Graphs.
+// attention torch.stack(sampling_value_list, dim=-2) or 16-term SH stacking)
+// with one vectorized kernel launch that captures cleanly in CUDA Graphs.
 bool fast_cat_n_row_stride_bytes(const Var* v, int dim, int64_t& row_stride_bytes);
-
 struct FastCatNOp : Op {
     vector<Var*> tensors;
     Var* out;

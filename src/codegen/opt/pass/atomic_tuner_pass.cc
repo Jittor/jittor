@@ -19,6 +19,7 @@
 #include "codegen/opt/pass/atomic_tuner_pass.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
 #include "runtime/backend.h"
+#include "utils/str_utils.h"
 
 namespace jittor {
 
@@ -541,9 +542,21 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 Var* var;
                 // ptr is "op{i}_{name}p"; drop the trailing 'p' to get the var
                 pass->pm->oc->get_op_var_by_name(ptr.substr(0, ptr.length() - 1), op_id, opvar_id, op, var);
+                // Ordered-int float atomicMax/atomicMin relies on FloatAtomicFixPass
+                // (which runs after AtomicTunerPass) matching a bare cuda_atomic_max/min
+                // statement, encoding the init kernel, and appending fix_float().
+                // Wrapping it in `if (tnum==1) ... else cuda_atomic_min(...)` hides it
+                // from FloatAtomicFixPass and leaves negative floats in ordered-int form.
+                const bool needs_ordered_float_atomic =
+                    is_cuda
+                    && backend_ops(pass->op->execution_backend()).execution.ordered_float_atomics
+                    && (var->dtype() == ns_float32 || var->dtype() == ns_float64)
+                    && (startswith(cuda_pat, "cuda_atomic_max(")
+                        || startswith(cuda_pat, "cuda_atomic_min("));
                 if (!is_cuda || !op->is_op(op_ids::reduce())
                         || last_rely_pos != (int)loops.size() - 2
-                        || direct_val_tmpl.empty()) {
+                        || direct_val_tmpl.empty()
+                        || needs_ordered_float_atomic) {
                     dinfo.eligible = false;
                 } else {
                     bool ordered_float_minmax = is_cuda

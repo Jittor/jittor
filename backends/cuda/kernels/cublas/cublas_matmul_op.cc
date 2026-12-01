@@ -557,6 +557,18 @@ void CublasMatmulOp::jit_run() {
             return;
         }
     }
+    if (a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
+        && n >= 256 && m >= 1 && m <= 8 && k >= 1 && k <= 8) {
+        cudaStream_t stream;
+        checkCudaErrors(cublasGetStream(handle_, &stream));
+        cuda_fast_tiny_matmul_f32(
+            static_cast<const float*>(a->mem_ptr),
+            static_cast<const float*>(b->mem_ptr),
+            static_cast<float*>(c->mem_ptr),
+            n, m, k, '@Trans_a' == 'T' ? 1 : 0, '@Trans_b' == 'T' ? 1 : 0,
+            static_cast<void*>(stream));
+        return;
+    }
 #endif
     // a: [n,m], b: [m,k], c: [n,k]
     CublasGemmMode mode = cublas_gemm_mode(has_fp16, has_bf16, has_fp64, c->dtype().is_complex());

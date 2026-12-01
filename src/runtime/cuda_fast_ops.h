@@ -255,6 +255,64 @@ EXTERN_LIB void cuda_fast_where(
 EXTERN_LIB void cuda_fast_arange_i64(
     int64_t* out, int64_t start, int64_t step, int64_t n);
 
+// dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64, 5=bool
+EXTERN_LIB void cuda_fast_slice_fill(
+    void* dst, const int64_t* dst_strides, const int64_t* starts,
+    const int64_t* lens, const int64_t* steps, int rank,
+    double fill_val, int dtype_id);
+
+// Fused SwiGLU: out[i] = silu(x[i]) * y[i] with FP32 opmath (dtype_id: 0=f32, 1=f16, 2=bf16)
+EXTERN_LIB void cuda_fast_silu_mul(
+    const void* x, const void* y, void* out, int64_t n, int dtype_id);
+
+// Precompiled FP32 tiny-dim matmul/bmm fast paths (avoids cuBLAS launch/tile overhead on K<=4 / N<=4 / 3x3)
+EXTERN_LIB void cuda_fast_tiny_matmul_f32(
+    const float* a, const float* b, float* c,
+    int64_t n, int64_t m, int64_t k, int trans_a, int trans_b, void* stream);
+
+EXTERN_LIB void cuda_fast_tiny_bmm_f32(
+    const float* a, const float* b, float* c,
+    int64_t batch, int64_t n, int64_t m, int64_t k, int trans_a, int trans_b, void* stream);
+
+// Compare: op 0=eq, 1=ne, 2=lt, 3=le, 4=gt, 5=ge; dtype_id: 0=f32,1=f16,2=bf16,3=i32,4=i64,5=bool
+EXTERN_LIB void cuda_fast_compare(
+    const void* a, const void* b, uint8_t* out, int64_t n, int op, int dtype_id);
+
+EXTERN_LIB void cuda_fast_compare_scalar(
+    const void* x, double scalar, uint8_t* out, int64_t n, int op, int dtype_id);
+
+// Register optional library path for lazy dlopen (kind: 0=cublas, 1=cudnn, 2=cusolver)
+EXTERN_LIB void cuda_fast_set_lib_path(int kind, const char* path);
+
+// Native CUDA batched FP32 linalg (shared-memory fast path + lazy cuSOLVER fallback,
+// zero CuPy dependency). Return 1 on success, -1 on singular/non-SPD, 0 if unsupported.
+EXTERN_LIB int cuda_fast_solve_batched_f32(
+    int dev_id, const float* A, const float* B, float* X,
+    int64_t batch, int64_t N, int64_t K);
+
+EXTERN_LIB int cuda_fast_inv_batched_f32(
+    int dev_id, const float* A, float* out, int64_t batch, int64_t N);
+
+EXTERN_LIB int cuda_fast_det_slogdet_batched_f32(
+    int dev_id, const float* A, float* out_det, float* out_sign, float* out_logabs,
+    int64_t batch, int64_t N);
+
+EXTERN_LIB int cuda_fast_cholesky_batched_f32(
+    int dev_id, const float* A, float* out, int64_t batch, int64_t N);
+
+// mode_id: 0 = reduced, 1 = complete, 2 = r-only (Q may be nullptr)
+EXTERN_LIB int cuda_fast_qr_batched_f32(
+    int dev_id, const float* A, float* Q, float* R,
+    int64_t batch, int64_t M, int64_t N, int mode_id);
+
+// Reduced SVD: U[batch, M, K], S[batch, K], Vh[batch, K, N] with K = min(M, N)
+EXTERN_LIB int cuda_fast_svd_batched_f32(
+    int dev_id, const float* A, float* U, float* S, float* Vh,
+    int64_t batch, int64_t M, int64_t N);
+
+// Async device-to-device memcpy on cudaStreamPerThread
+EXTERN_LIB void cuda_fast_memcpy_d2d(void* dst, const void* src, size_t bytes);
+
 #endif
 
 } // namespace jittor

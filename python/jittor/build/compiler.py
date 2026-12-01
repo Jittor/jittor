@@ -99,7 +99,7 @@ def compile_backend_sources(config, common_flags):
             # here only because a user-supplied `cc_flags`/`nvcc_flags` can
             # still carry it in.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " -O2 "
-        elif "tier0_cuda" in path or "fast_ops_cuda" in path:
+        elif "tier0_cuda" in path or "fast_ops" in path:
             # Precompiled Tier-0 and eager fast CUDA kernels keep strict IEEE
             # div/sqrt accuracy without --use_fast_math.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " --prec-div=true --prec-sqrt=true "
@@ -1144,7 +1144,15 @@ build_config = BuildConfig(
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/tier0_cuda.cu"),
                     language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops_cuda.cu"),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/runtime_state.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_f32.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/gemm_sdpa.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/cat_norm_indexing.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/linalg.cu"),
                     language="cuda", flags=cuda_sdk_flags),
     ) if has_cuda else (),
     backend_link_flags=cuda_link_flags,

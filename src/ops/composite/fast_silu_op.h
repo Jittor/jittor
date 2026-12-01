@@ -8,12 +8,15 @@
 
 namespace jittor {
 
-// Precompiled zero-JIT CUDA SiLU with FP32 opmath for float32/float16/bfloat16.
+// Precompiled zero-JIT CUDA SiLU (and optional fused silu(x) * y SwiGLU)
+// with FP32 opmath for float32/float16/bfloat16.
 struct FastSiluOp : Op {
     Var* x;
+    Var* y;
     Var* out;
 
     FastSiluOp(Var* x);
+    FastSiluOp(Var* x, Var* y);
 
     const char* name() const override { return "fast_silu"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

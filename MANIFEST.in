@@ -323,7 +323,12 @@ include backends/cuda/libraries/cusparse/src/helper_cusparse.cc
 include backends/cuda/libraries/cutt/include/cutt_wrapper.h
 include backends/cuda/libraries/cutt/src/cutt_wrapper.cc
 include backends/cuda/runtime/driver.cc
-include backends/cuda/runtime/fast_ops_cuda.cu
+include backends/cuda/runtime/fast_ops/cat_norm_indexing.cu
+include backends/cuda/runtime/fast_ops/common.cuh
+include backends/cuda/runtime/fast_ops/elementwise_f32.cu
+include backends/cuda/runtime/fast_ops/gemm_sdpa.cu
+include backends/cuda/runtime/fast_ops/linalg.cu
+include backends/cuda/runtime/fast_ops/runtime_state.cu
 include backends/cuda/runtime/nan_checker.cc
 include backends/cuda/runtime/strided_copy.cu
 include backends/cuda/runtime/tier0_cuda.cu
@@ -582,6 +587,8 @@ include src/bindings/pyjt/py_caller.h
 include src/bindings/pyjt/py_compat_fast.cc
 include src/bindings/pyjt/py_compat_fast.h
 include src/bindings/pyjt/py_converter.h
+include src/bindings/pyjt/py_cuda_linalg.cc
+include src/bindings/pyjt/py_cuda_linalg.h
 include src/bindings/pyjt/py_dispatch_context.h
 include src/bindings/pyjt/py_dtype.cc
 include src/bindings/pyjt/py_dtype.h
@@ -810,6 +817,8 @@ include src/ops/composite/fast_rms_norm_op.cc
 include src/ops/composite/fast_rms_norm_op.h
 include src/ops/composite/fast_silu_op.cc
 include src/ops/composite/fast_silu_op.h
+include src/ops/composite/fast_slice_fill_op.cc
+include src/ops/composite/fast_slice_fill_op.h
 include src/ops/composite/fetch_op.cc
 include src/ops/composite/fetch_op.h
 include src/ops/composite/fuse_transpose_op.cc

@@ -542,6 +542,9 @@ struct VarHolder {
     // @pyjt(_try_indexed_storage_write)
     bool try_indexed_storage_write(VarHolder* values, vector<VarHolder*>&& indices,
                                    NanoVector axes);
+    // @pyjt(_try_slice_fill_write)
+    bool try_slice_fill_write(NanoVector starts, NanoVector lens, NanoVector steps,
+                              float64 fill_val);
 private:
     // One logical user copy may update several retained physical view buffers.
     // The ledger is local to that transaction, never shared by reentrant calls.

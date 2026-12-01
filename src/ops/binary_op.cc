@@ -5,12 +5,24 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <cstring>
 #include "core/var.h"
 #include "ops/binary_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
+#if defined(IS_CUDA) && !defined(IS_COREX)
+#include "mem/allocator.h"
+#include "runtime/async_exec.h"
+#include "runtime/backend.h"
+#include "runtime/backend_streams.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/device.h"
+#include "runtime/executor_entry.h"
+#include "runtime/graph_capture.h"
+#include "runtime/tensor_placement.h"
+#endif
 
 namespace jittor {
 
@@ -568,7 +580,129 @@ static VarPtr widen_python_float_operand(Var* value, Var* other, NanoString op) 
     return rebuilt;
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+DECLARE_FLAG(int, amp_reg);
+
+namespace {
+inline int cmp_op_id(NanoString op) {
+    if (op == ns_equal) return 0;
+    if (op == ns_not_equal) return 1;
+    if (op == ns_less) return 2;
+    if (op == ns_less_equal) return 3;
+    if (op == ns_greater) return 4;
+    if (op == ns_greater_equal) return 5;
+    return -1;
+}
+
+inline int cmp_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    if (dt == ns_int32) return 3;
+    if (dt == ns_int64) return 4;
+    return -1;
+}
+
+inline VarPtr alloc_eager_bool_var(const NanoVector& shape, int dev_id, bool is_scalar) {
+    Var* v = new Var(shape, ns_bool);
+    v->liveness.forward.own();
+    v->liveness.backward.own();
+    v->liveness.pending.own();
+    VarPtr vp;
+    vp.ptr = v;
+    if (is_scalar) vp->set_flag(VarFlags::_is_scalar, 1);
+    Device dev{BackendId::Cuda, dev_id};
+    Allocator* alloc = get_allocator(dev, false);
+    Allocation buf(alloc, vp->size);
+    vp->mem_ptr = buf.ptr;
+    vp->allocator = buf.allocator;
+    vp->allocation = buf.allocation;
+    buf.ptr = nullptr;
+    buf.allocator = nullptr;
+    buf.allocation = 0;
+    vp->placement = TensorPlacement(dev);
+    vp->device_id = dev_id;
+    vp->set_flag(VarFlags::_stop_fuse, 1);
+    vp->set_flag(VarFlags::_placement_published);
+    vp->set_stop_grad();
+    vp->flags.set(NodeFlags::_finished);
+    return vp;
+}
+
+inline bool extract_host_array_scalar(Var* v, double& out_val, bool& is_int) {
+    if (v->is_finished() || v->num != 1 || v->shape.size() != 0) return false;
+    Op* in_op = v->input();
+    if (!in_op || !in_op->is_op(op_ids::array())) return false;
+    auto* arr = static_cast<ArrayOp*>(in_op);
+    if (!arr->host_value_known()) return false;
+    NanoString dt = v->dtype();
+    is_int = dt.is_int() || dt.is_bool();
+    if (dt == ns_float32) out_val = static_cast<double>(*arr->ptr<float32>());
+    else if (dt == ns_float64) out_val = static_cast<double>(*arr->ptr<float64>());
+    else if (dt == ns_int32) out_val = static_cast<double>(*arr->ptr<int32>());
+    else if (dt == ns_int64) {
+        int64 iv = *arr->ptr<int64>();
+        if (iv < -9007199254740992LL || iv > 9007199254740992LL) return false;
+        out_val = static_cast<double>(iv);
+    } else if (dt == ns_bool) out_val = *arr->ptr<bool>() ? 1.0 : 0.0;
+    else return false;
+    return std::isfinite(out_val);
+}
+
+inline VarPtr try_eager_cuda_compare(Var* x, Var* y, NanoString op) {
+    int op_id = cmp_op_id(op);
+    if (op_id < 0) return VarPtr();
+    if (graph_capture_active() || state_capture_active() || amp_reg != 0
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Cuda)
+        return VarPtr();
+    if (!x->mem_ptr || !x->is_finished() || !x->allocator || !x->allocator->is_cuda()
+            || !x->is_contiguous() || x->flag(VarFlags::_kept)
+            || x->storage_offset_bytes != 0 || x->device_id < 0 || x->num <= 0)
+        return VarPtr();
+    int dt_id = cmp_dtype_id(x->dtype());
+    if (dt_id < 0) return VarPtr();
+    int dev_id = x->device_id;
+
+    // Fast path 1: tensor <op> host scalar (e.g. `x > 0`, `x != 0`)
+    double sval = 0.0;
+    bool s_is_int = false;
+    if (extract_host_array_scalar(y, sval, s_is_int)) {
+        if (dt_id >= 3 && !s_is_int) return VarPtr();
+        ExecutorEntryScope entry;
+        if (dev_id != current_device()) set_current_device(dev_id);
+        backend_compute_stream_acquire();
+        VarPtr out = alloc_eager_bool_var(x->shape, dev_id, x->shape.size() == 0);
+        cuda_fast_compare_scalar(x->mem_ptr, sval, static_cast<uint8_t*>(out->mem_ptr),
+                                 x->num, op_id, dt_id);
+        if (dev_id < 64) backend_compute_stream_release(1ull << dev_id);
+        return out;
+    }
+
+    // Fast path 2: same-shape same-dtype contiguous CUDA tensor <op> tensor
+    if (y->mem_ptr && y->is_finished() && y->allocator && y->allocator->is_cuda()
+            && y->is_contiguous() && !y->flag(VarFlags::_kept)
+            && y->storage_offset_bytes == 0 && y->device_id == dev_id
+            && y->dtype() == x->dtype() && y->shape == x->shape) {
+        ExecutorEntryScope entry;
+        if (dev_id != current_device()) set_current_device(dev_id);
+        backend_compute_stream_acquire();
+        VarPtr out = alloc_eager_bool_var(x->shape, dev_id, x->shape.size() == 0);
+        cuda_fast_compare(x->mem_ptr, y->mem_ptr, static_cast<uint8_t*>(out->mem_ptr),
+                          x->num, op_id, dt_id);
+        if (dev_id < 64) backend_compute_stream_release(1ull << dev_id);
+        return out;
+    }
+    return VarPtr();
+}
+} // namespace
+#endif
+
 VarPtr BinaryOp::forward_before_construct(Var* x, Var* y, NanoString op) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (VarPtr eager = try_eager_cuda_compare(x, y, op))
+        return eager;
+#endif
     if (VarPtr wide = widen_python_float_operand(x, y, op))
         return make_binary(wide, y, op);
     if (VarPtr wide = widen_python_float_operand(y, x, op))

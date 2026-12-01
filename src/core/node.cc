@@ -521,13 +521,27 @@ void Node::release_both_liveness() {
     CHECK_EXIST;
     std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
     if (liveness_queue.empty() && free_buffer().empty()
-            && !flags.get(NodeFlags::_queued_for_free)
-            && liveness.forward.count() > 1 && liveness.backward.count() > 1
-            && liveness.pending.count() > 1) {
-        liveness.forward.release();
-        liveness.backward.release();
-        liveness.pending.release();
-        return;
+            && !flags.get(NodeFlags::_queued_for_free)) {
+        if (liveness.forward.count() > 1 && liveness.backward.count() > 1
+                && liveness.pending.count() > 1) {
+            liveness.forward.release();
+            liveness.backward.release();
+            liveness.pending.release();
+            return;
+        }
+        if (free_buffer_depth == 0 && is_var() && is_finished()
+                && _inputs.empty() && _outputs.empty()
+                && liveness.forward.count() == 1 && liveness.backward.count() == 1
+                && liveness.pending.count() == 1
+                && !((Var*)this)->flag(VarFlags::_kept)) {
+            liveness.forward.release();
+            liveness.backward.release();
+            liveness.pending.release();
+            flags.set(NodeFlags::_queued_for_free);
+            free_var((Var*)this);
+            delete this;
+            return;
+        }
     }
     SetupFreeBuffer setup_free_buffer;
     enqueue_liveness(this, LivenessStep::release_forward);
