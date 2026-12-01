@@ -141,6 +141,12 @@ def _remember_pure_code(value):
     return value
 
 
+def _remember_folded_leaves(entries):
+    """Register original leaf tensors whose values were packed into a capture leaf."""
+    if _ACTIVE is not None and entries:
+        _ACTIVE.extra_folded_leaves.extend(entries)
+
+
 def _input_storage_version(value):
     if value.placement_backend == 1:
         return tuple(value._step_guarded_storage_version())
@@ -582,7 +588,8 @@ class _Capture:
                  "state_lists", "prologue", "guards", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "published_gradients",
                  "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
-                 "shape_dependencies", "pending_roots", "folded_leaves", "scalar_epoch", "scalar_guards",
+                 "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
+                 "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
                  "object_arguments", "pure_code", "constant_inputs")
 
@@ -600,6 +607,7 @@ class _Capture:
         self.dynamic_prefix = None
         self.shape_dependencies = []
         self.folded_leaves = None
+        self.extra_folded_leaves = []
         self.scalar_epoch = None
         self.scalar_guards = {}
         self.used_guarded_scalar = False
@@ -729,6 +737,7 @@ class StepCapture:
         self._input_versions = ()
         self._specialize_inputs = True
         self._linear_groups = ()
+        self._gated_mlp_pairs = ()
         self._recaptures = 0
         self._cap_replays = 0
         self._cuda_graph = 0
@@ -826,6 +835,10 @@ class StepCapture:
 
         grouping = PackedLinears(self._linear_groups, self._max_retained_bytes) if self._linear_groups else None
         self._linear_groups = ()
+        if self._gated_mlp_pairs:
+            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
+            prepack_gated_mlp_weights(self._gated_mlp_pairs)
+            self._gated_mlp_pairs = ()
         scalar_epoch = _core._step_scalar_epoch() if jt.flags.no_grad else None
         objects = []
         if jt.flags.no_grad:
@@ -983,6 +996,9 @@ class StepCapture:
                 ]
 
         cap.pure_code.clear()
+        if cap.extra_folded_leaves:
+            packed_leaves = list(packed_leaves or ()) + cap.extra_folded_leaves
+            cap.extra_folded_leaves.clear()
         if packed_leaves:
             cap.folded_leaves = (cap.folded_leaves or []) + packed_leaves
         # Folding can finish a returned intermediate while evaluating one of
@@ -1261,14 +1277,25 @@ class StepCapture:
         if pending:
             jt.sync(pending, False, False)
         dynamic_prefix = cap.dynamic_prefix is not None
-        if dynamic_prefix:
+        skip_dynamic_preflight = (
+            dynamic_prefix
+            and not cap.prologue
+            and not cap.state_lists[1]
+            and bool(self._cuda_graph)
+            and self._graph_has_host_prefix
+            and not _core.graph_leaves_moved(self._cuda_graph)
+        )
+        if dynamic_prefix and not skip_dynamic_preflight:
             # Dynamic extents must be checked before prologue hooks advance
             # optimizer counters or the RNG. Prefix work is read-only; an
             # incompatible extent therefore still permits exactly one eager
             # step on the original inputs and current training state.
             with jt.no_grad(), jt.flag_scope(keep_graph=2):
-                for captured, given in zip(cap.inputs, given):
-                    captured._copy_into(given)
+                staged = (self._cuda_graph and not cap.host_inputs
+                          and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
+                if not staged:
+                    for captured, src in zip(cap.inputs, given):
+                        captured._copy_into(src)
             valid = (_core.graph_prepare_host_prefix(self._cuda_graph, True)
                      if self._cuda_graph else cap.dynamic_prefix.check())
             if not valid:
@@ -1307,10 +1334,13 @@ class StepCapture:
                     jt.flags.keep_graph = outer_keep
                 if preserved:
                     self.stats["preserved"] = self.stats.get("preserved", 0) + 1
-            if not dynamic_prefix:
-                # Dynamic replay has already staged the inputs for preflight.
+            if not dynamic_prefix or skip_dynamic_preflight:
+                # Dynamic replay without prologue hooks stages inputs here so
+                # graph_launch_host_prefix evaluates the dynamic prefix once.
                 with jt.no_grad():
-                    staged = (self._cuda_graph and not self._graph_has_host_prefix
+                    staged = (self._cuda_graph
+                              and (not self._graph_has_host_prefix or skip_dynamic_preflight)
+                              and not cap.host_inputs
                               and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
                     if not staged:
                         for target, source in zip(cap.inputs, given):
@@ -1322,11 +1352,15 @@ class StepCapture:
                     # false means a boundary moved and no device step ran.
                     recorded = _core.graph_launch_host_prefix(self._cuda_graph)
                     if not recorded and dynamic_prefix:
-                        # A user hook changed a previously admitted boundary.
-                        # Retrying Python now would advance its counters twice.
-                        self.invalidate()
-                        raise RuntimeError("a replay hook changed the dynamic prefix; "
-                                           "the training step was not launched")
+                        if skip_dynamic_preflight:
+                            if not _core.graph_leaves_moved(self._cuda_graph):
+                                raise _PrefixChanged
+                        else:
+                            # A user hook changed a previously admitted boundary.
+                            # Retrying Python now would advance its counters twice.
+                            self.invalidate()
+                            raise RuntimeError("a replay hook changed the dynamic prefix; "
+                                               "the training step was not launched")
                 else:
                     _core.graph_launch(self._cuda_graph)
                     recorded = True
@@ -1483,11 +1517,27 @@ class StepCapture:
                 self._seen = signature
                 if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
                     from jittor.nn.functional._parallel_linear import LinearDiscovery, parallel_linear_scope
+                    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _GATED_DISCOVERY
                     inputs = _input_vars((args, kwargs), [])
                     discovery = LinearDiscovery(inputs)
-                    with parallel_linear_scope(discovery):
-                        result = self._eager(args, kwargs)
+                    gated_pairs = []
+                    gated_token = _GATED_DISCOVERY.set(gated_pairs)
+                    try:
+                        with parallel_linear_scope(discovery):
+                            result = self._eager(args, kwargs)
+                    finally:
+                        _GATED_DISCOVERY.reset(gated_token)
                     self._linear_groups = discovery.groups() if self._refused is None else ()
+                    self._gated_mlp_pairs = tuple(gated_pairs) if self._refused is None else ()
+                    if self._gated_mlp_pairs and self._linear_groups:
+                        gated_weights = {
+                            id(w) for w_gate, w_up in self._gated_mlp_pairs
+                            for w in (w_gate, w_up)
+                        }
+                        self._linear_groups = tuple(
+                            group for group in self._linear_groups
+                            if not any(id(operands[0]) in gated_weights for _, operands, _ in group[1])
+                        )
                     if self._specialize_inputs and self._guard_external_backward and self._refused is None:
                         self._input_versions = tuple(map(_input_storage_version, inputs))
                     return result
@@ -1555,6 +1605,7 @@ class StepCapture:
         self._graph_host_prefix_bytes = 0
         self._cap_replays = 0
         self._linear_groups = ()
+        self._gated_mlp_pairs = ()
         cap, self._capture = self._capture, None
         if cap is None:
             self._pool = None

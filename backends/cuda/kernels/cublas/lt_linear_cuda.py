@@ -680,11 +680,13 @@ static size_t jt_lt_tune(size_t count, Launch launch) {
 }
 
 static bool jt_lt_is_fast_stage(uint32_t st) {
+    // Keep only >=4-stage software-pipelined schedules so DRAM-cold multi-layer
+    // LLMs do not pick shallow 3-stage kernels (e.g. 64x3) that look fast only
+    // while L2-resident during autotuning.
     switch (st) {
         case CUBLASLT_MATMUL_STAGES_32x4:
         case CUBLASLT_MATMUL_STAGES_32x5:
         case CUBLASLT_MATMUL_STAGES_32x6:
-        case CUBLASLT_MATMUL_STAGES_64x3:
         case CUBLASLT_MATMUL_STAGES_64x4:
         case CUBLASLT_MATMUL_STAGES_64x5:
             return true;
@@ -2044,6 +2046,258 @@ def lt_linear_cuda(x, weight, bias):
     return result
 
 
+_GEMV_M1_HEADER = r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+
+template <bool IS_BF16>
+__device__ __forceinline__ void jt_gemv_unpack2(uint32_t pair, float& a, float& b) {
+    if constexpr (IS_BF16) {
+        __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&pair);
+        float2 f = __bfloat1622float2(v);
+        a = f.x;
+        b = f.y;
+    } else {
+        __half2 v = *reinterpret_cast<const __half2*>(&pair);
+        float2 f = __half22float2(v);
+        a = f.x;
+        b = f.y;
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint16_t jt_gemv_pack1(float v) {
+    if constexpr (IS_BF16) {
+        __nv_bfloat16 b = __float2bfloat16_rn(v);
+        return *reinterpret_cast<const uint16_t*>(&b);
+    } else {
+        __half h = __float2half_rn(v);
+        return *reinterpret_cast<const uint16_t*>(&h);
+    }
+}
+
+template <bool IS_BF16, int K8>
+__global__ __launch_bounds__(128) static void jt_lt_gemv_m1_16f(
+        const uint4* __restrict__ x,
+        const uint4* __restrict__ w,
+        uint16_t* __restrict__ out,
+        int64_t cout) {
+    constexpr int kIters = (K8 + 31) / 32;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    // Cache this lane's slice of the input vector once in registers (or L1 for very wide K).
+    constexpr bool kRegX = (kIters <= 8);
+    uint4 x_reg[kRegX ? kIters : 1];
+    if constexpr (kRegX) {
+        #pragma unroll
+        for (int it = 0; it < kIters; ++it) {
+            const int idx = lane + it * 32;
+            if (idx < K8) x_reg[it] = __ldg(x + idx);
+        }
+    }
+    const int64_t total_groups = (int64_t)gridDim.x * 4;
+    for (int64_t g = (int64_t)blockIdx.x * 4 + warp_id; ; g += total_groups) {
+        const int64_t row0 = g * 4;
+        if (row0 >= cout) break;
+        if (row0 + 3 < cout) {
+            const uint4* __restrict__ w0 = w + (row0 + 0) * (int64_t)K8;
+            const uint4* __restrict__ w1 = w + (row0 + 1) * (int64_t)K8;
+            const uint4* __restrict__ w2 = w + (row0 + 2) * (int64_t)K8;
+            const uint4* __restrict__ w3 = w + (row0 + 3) * (int64_t)K8;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            #pragma unroll 4
+            for (int it = 0; it < kIters; ++it) {
+                const int idx = lane + it * 32;
+                if (idx >= K8) break;
+                uint4 av = kRegX ? x_reg[it] : __ldg(x + idx);
+                // Streaming loads bypass L1 / evict-first in L2 so large LM-head weights
+                // never evict hot activations or the input vector.
+                uint4 b0 = __ldcs(w0 + idx);
+                uint4 b1 = __ldcs(w1 + idx);
+                uint4 b2 = __ldcs(w2 + idx);
+                uint4 b3 = __ldcs(w3 + idx);
+                float a0, a1, a2, a3, a4, a5, a6, a7;
+                jt_gemv_unpack2<IS_BF16>(av.x, a0, a1);
+                jt_gemv_unpack2<IS_BF16>(av.y, a2, a3);
+                jt_gemv_unpack2<IS_BF16>(av.z, a4, a5);
+                jt_gemv_unpack2<IS_BF16>(av.w, a6, a7);
+                auto mac4 = [&](const uint4& bv, float& acc) {
+                    float t0, t1, t2, t3, t4, t5, t6, t7;
+                    jt_gemv_unpack2<IS_BF16>(bv.x, t0, t1);
+                    jt_gemv_unpack2<IS_BF16>(bv.y, t2, t3);
+                    jt_gemv_unpack2<IS_BF16>(bv.z, t4, t5);
+                    jt_gemv_unpack2<IS_BF16>(bv.w, t6, t7);
+                    acc = fmaf(a0, t0, acc); acc = fmaf(a1, t1, acc);
+                    acc = fmaf(a2, t2, acc); acc = fmaf(a3, t3, acc);
+                    acc = fmaf(a4, t4, acc); acc = fmaf(a5, t5, acc);
+                    acc = fmaf(a6, t6, acc); acc = fmaf(a7, t7, acc);
+                };
+                mac4(b0, acc0);
+                mac4(b1, acc1);
+                mac4(b2, acc2);
+                mac4(b3, acc3);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc0 += __shfl_down_sync(0xffffffffu, acc0, off);
+                acc1 += __shfl_down_sync(0xffffffffu, acc1, off);
+                acc2 += __shfl_down_sync(0xffffffffu, acc2, off);
+                acc3 += __shfl_down_sync(0xffffffffu, acc3, off);
+            }
+            if (lane == 0) {
+                uint16_t p0 = jt_gemv_pack1<IS_BF16>(acc0);
+                uint16_t p1 = jt_gemv_pack1<IS_BF16>(acc1);
+                uint16_t p2 = jt_gemv_pack1<IS_BF16>(acc2);
+                uint16_t p3 = jt_gemv_pack1<IS_BF16>(acc3);
+                uint2 packed = make_uint2(
+                    (uint32_t)p0 | ((uint32_t)p1 << 16),
+                    (uint32_t)p2 | ((uint32_t)p3 << 16));
+                reinterpret_cast<uint2*>(out)[g] = packed;
+            }
+        } else {
+            for (int64_t r = row0; r < cout; ++r) {
+                const uint4* __restrict__ wr = w + r * (int64_t)K8;
+                float acc = 0.0f;
+                for (int it = 0; it < kIters; ++it) {
+                    const int idx = lane + it * 32;
+                    if (idx >= K8) break;
+                    uint4 av = kRegX ? x_reg[it] : __ldg(x + idx);
+                    uint4 bv = __ldcs(wr + idx);
+                    float a0, a1, a2, a3, a4, a5, a6, a7;
+                    float t0, t1, t2, t3, t4, t5, t6, t7;
+                    jt_gemv_unpack2<IS_BF16>(av.x, a0, a1);
+                    jt_gemv_unpack2<IS_BF16>(av.y, a2, a3);
+                    jt_gemv_unpack2<IS_BF16>(av.z, a4, a5);
+                    jt_gemv_unpack2<IS_BF16>(av.w, a6, a7);
+                    jt_gemv_unpack2<IS_BF16>(bv.x, t0, t1);
+                    jt_gemv_unpack2<IS_BF16>(bv.y, t2, t3);
+                    jt_gemv_unpack2<IS_BF16>(bv.z, t4, t5);
+                    jt_gemv_unpack2<IS_BF16>(bv.w, t6, t7);
+                    acc = fmaf(a0, t0, acc); acc = fmaf(a1, t1, acc);
+                    acc = fmaf(a2, t2, acc); acc = fmaf(a3, t3, acc);
+                    acc = fmaf(a4, t4, acc); acc = fmaf(a5, t5, acc);
+                    acc = fmaf(a6, t6, acc); acc = fmaf(a7, t7, acc);
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    acc += __shfl_down_sync(0xffffffffu, acc, off);
+                if (lane == 0) out[r] = jt_gemv_pack1<IS_BF16>(acc);
+            }
+        }
+    }
+}
+"""
+
+
+@functools.lru_cache(maxsize=64)
+def _gemv_m1_source(cin, cout, dtype):
+    is_bf16 = "true" if dtype == "bfloat16" else "false"
+    k8 = cin // 8
+    blocks = min((cout + 15) // 16, 2048)
+    return f"""
+    if ((((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)) & 15u) == 0)
+            && ((reinterpret_cast<uintptr_t>(out0_p) & 7u) == 0)) {{
+        jt_lt_gemv_m1_16f<{is_bf16}, {k8}><<<{blocks}, 128, 0, cudaStreamPerThread>>>(
+            reinterpret_cast<const uint4*>(in0_p),
+            reinterpret_cast<const uint4*>(in1_p),
+            reinterpret_cast<uint16_t*>(out0_p),
+            (int64_t){cout});
+        return;
+    }}
+    jittor::cuda_fast_gemv_16f(
+        in0_p, in1_p, out0_p, 1, {cout}, {cin}, {1 if dtype == "bfloat16" else 0},
+        0, (void*)cudaStreamPerThread);
+"""
+
+
+@functools.lru_cache(maxsize=64)
+def _strided_row_mul_source(shape, strides):
+    cols = int(shape[-1])
+    vec_n = cols // 8
+    row_size = 1
+    indices = ["offset"]
+    for dim, stride in reversed(tuple(zip(shape[:-1], strides[:-1]))):
+        if dim > 1 and stride:
+            indices.append(f"(row / {row_size}LL % {int(dim)}LL) * {int(stride)}LL")
+        row_size *= int(dim)
+    row_offset_expr = " + ".join(indices)
+    return f"""
+    __global__ static void jt_mul_strided_row_vec16(
+            const in0_type* __restrict__ dense,
+            const in1_type* __restrict__ base,
+            out0_type* __restrict__ out,
+            long long total_vec,
+            long long offset) {{
+        constexpr int kVecN = {vec_n};
+        const uint4* __restrict__ dv = reinterpret_cast<const uint4*>(dense);
+        uint4* __restrict__ ov = reinterpret_cast<uint4*>(out);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < total_vec; idx += (long long)gridDim.x * blockDim.x) {{
+            const long long row = idx / kVecN;
+            const int col = (int)(idx - row * kVecN);
+            const in1_type* __restrict__ sp = base + ({row_offset_expr}) + (long long)col * 8LL;
+            uint4 a_raw = dv[idx];
+            uint4 b_raw = *reinterpret_cast<const uint4*>(sp);
+            uint4 o_raw;
+            const in0_type* ap = reinterpret_cast<const in0_type*>(&a_raw);
+            const in1_type* bp = reinterpret_cast<const in1_type*>(&b_raw);
+            out0_type* op = reinterpret_cast<out0_type*>(&o_raw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {{
+                op[k] = out0_type(static_cast<float>(ap[k]) * static_cast<float>(bp[k]));
+            }}
+            ov[idx] = o_raw;
+        }}
+    }}
+    long long total_vec = out0->num / 8;
+    long long offset = static_cast<long long>(data["offset"]);
+    if (total_vec > 0) {{
+        int blocks = (int)std::min<long long>((total_vec + 255) / 256, 65535LL);
+        jt_mul_strided_row_vec16<<<blocks, 256, 0, cudaStreamPerThread>>>(
+            in0_p, in1_p, out0_p, total_vec, offset);
+    }}
+    CHECK(0 == cudaGetLastError());
+"""
+
+
+def _attach_strided_row_mul(act_out, shape, dtype):
+    cols = int(shape[-1])
+    if dtype not in ("bfloat16", "float16") or (cols % 8) != 0:
+        return act_out
+    shape_t = tuple(int(d) for d in shape)
+
+    def _mul_strided(other, _act=act_out, _shape=shape_t):
+        if (jt.flags.keep_graph != 2 or not jt.flags.no_grad or jt.flags.amp_reg
+                or not isinstance(other, jt.Var) or other.dtype != _act.dtype
+                or tuple(int(d) for d in other.shape) != _shape
+                or other._storage_is_contiguous()):
+            return None
+        from jittor.backends.cuda.kernels.nn.fused_attention_f32_cuda import _dense_storage_layout
+        layout = _dense_storage_layout(other)
+        if layout is None:
+            return None
+        base, strides, offset = layout
+        if not _on_the_device(_act, base) or not _act._storage_is_contiguous():
+            return None
+        if (_act._storage_offset() % 8) != 0 or (base._storage_offset() % 8) != 0:
+            return None
+        if strides[-1] != 1 or (offset % 8) != 0:
+            return None
+        for dim, stride in zip(_shape[:-1], strides[:-1]):
+            if dim > 1 and (stride % 8) != 0:
+                return None
+        from jittor._runtime.step_capture import _remember_pure_code
+        src = _strided_row_mul_source(_shape, strides)
+        return _remember_pure_code(
+            jt.code(list(_shape), _act.dtype, [_act, base], cuda_src=src,
+                    data={"offset": int(offset)}).stop_grad()
+        )
+
+    act_out._jt_pointwise_sigmoid_mul = (act_out._saved_storage_version(), _mul_strided)
+    return act_out
+
+
 def lt_linear_capture_cuda(x, weight):
     """Tune bias-free BF16/FP16 projections during CUDA graph capture and offer fused act."""
     if (jt.flags.keep_graph != 2 or not jt.flags.no_grad or jt.flags.amp_reg
@@ -2057,6 +2311,17 @@ def lt_linear_capture_cuda(x, weight):
         return None
     rows = _rows_of(x)
     cout, cin = map(int, weight.shape)
+    if rows == 1 and cout >= 16384 and 512 <= cin <= 4096 and (cin % 8) == 0:
+        if not _on_the_device(x, weight) or any(
+                not value._storage_is_contiguous() or value._storage_offset() % 8
+                for value in (x, weight)):
+            return None
+        from jittor._runtime.step_capture import _remember_pure_code
+        shape = list(x.shape[:-1]) + [cout]
+        source = _gemv_m1_source(cin, cout, dtype)
+        return _remember_pure_code(
+            jt.code(shape, x.dtype, [x, weight],
+                    cuda_header=_HEADER + _GEMV_M1_HEADER, cuda_src=source))
     product = rows * cin * cout
     if rows < 16 or min(cin, cout) < 128 or product < (1 << 25):
         return None
@@ -2082,12 +2347,502 @@ def lt_linear_capture_cuda(x, weight):
             return None
         act_src = _gemm_source("fwd", _rows, _cin, _cout, _dtype, capture_tuning=True,
                                bf16_inference=True, act=act)
-        return _remember_pure_code(
+        out = _remember_pure_code(
             jt.code(_shape, _x.dtype, [_x, _w], cuda_header=_BIASLESS_HEADER, cuda_src=act_src))
+        return _attach_strided_row_mul(out, _shape, _dtype)
 
     offer_activation(result, _build_act)
     return result
 
 
+_GATED_ACT_PACKED_SRC = r"""
+__device__ __forceinline__ float jt_gated_act_fn(float v) {
+    if (%(is_silu)d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        return v / (1.0f + __expf(-v));
+#else
+        return v / (1.0f + expf(-v));
+#endif
+    }
+    const float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float t;
+    asm("tanh.approx.f32 %%0, %%1;" : "=f"(t) : "f"(c));
+    return 0.5f * v * (1.0f + t);
+#else
+    return 0.5f * v * (1.0f + tanhf(c));
+#endif
+}
+__global__ static void jt_gated_act_packed_vec16(
+        const in0_type* __restrict__ gate_up,
+        out0_type* __restrict__ out,
+        long long rows) {
+    constexpr int kHidden = %(hidden)d;
+    constexpr int kVecN = kHidden / 8;
+    constexpr int kStrideVec = (2 * kHidden) / 8;
+    const long long total_vec = rows * (long long)kVecN;
+    const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(gate_up);
+    uint4* __restrict__ dst_v = reinterpret_cast<uint4*>(out);
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total_vec; idx += (long long)gridDim.x * blockDim.x) {
+        const long long row = idx / kVecN;
+        const int col = (int)(idx - row * kVecN);
+        const long long base = row * (long long)kStrideVec + col;
+        uint4 g_raw = src_v[base];
+        uint4 u_raw = src_v[base + kVecN];
+        uint4 o_raw;
+        const in0_type* gp = reinterpret_cast<const in0_type*>(&g_raw);
+        const in0_type* up = reinterpret_cast<const in0_type*>(&u_raw);
+        out0_type* op = reinterpret_cast<out0_type*>(&o_raw);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            out0_type act_g = out0_type(jt_gated_act_fn(static_cast<float>(gp[k])));
+            op[k] = out0_type(static_cast<float>(act_g) * static_cast<float>(up[k]));
+        }
+        dst_v[idx] = o_raw;
+    }
+}
+__global__ static void jt_gated_act_packed_scalar(
+        const in0_type* __restrict__ gate_up,
+        out0_type* __restrict__ out,
+        long long rows) {
+    constexpr int kHidden = %(hidden)d;
+    const long long total = rows * (long long)kHidden;
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total; idx += (long long)gridDim.x * blockDim.x) {
+        const long long row = idx / kHidden;
+        const int col = (int)(idx - row * kHidden);
+        const long long base = row * (long long)(2 * kHidden) + col;
+        out0_type act_g = out0_type(jt_gated_act_fn(static_cast<float>(gate_up[base])));
+        out[idx] = out0_type(static_cast<float>(act_g) * static_cast<float>(gate_up[base + kHidden]));
+    }
+}
+long long rows = out0->num / %(hidden)d;
+if (rows > 0) {
+    if (sizeof(in0_type) == 2 && sizeof(out0_type) == 2 && (%(hidden)d %% 8 == 0)
+            && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
+        long long total_vec = rows * (%(hidden)dLL / 8);
+        int blocks = (int)std::min<long long>((total_vec + 255) / 256, 65535LL);
+        jt_gated_act_packed_vec16<<<blocks, 256, 0, cudaStreamPerThread>>>(in0_p, out0_p, rows);
+    } else {
+        long long total = out0->num;
+        int blocks = (int)std::min<long long>((total + 255) / 256, 65535LL);
+        jt_gated_act_packed_scalar<<<blocks, 256, 0, cudaStreamPerThread>>>(in0_p, out0_p, rows);
+    }
+}
+CHECK(0 == cudaGetLastError());
+"""
+
+_GATED_ACT_PAIR_SRC = r"""
+__device__ __forceinline__ float jt_gated_pair_act_fn(float v) {
+    if (%(is_silu)d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        return v / (1.0f + __expf(-v));
+#else
+        return v / (1.0f + expf(-v));
+#endif
+    }
+    const float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float t;
+    asm("tanh.approx.f32 %%0, %%1;" : "=f"(t) : "f"(c));
+    return 0.5f * v * (1.0f + t);
+#else
+    return 0.5f * v * (1.0f + tanhf(c));
+#endif
+}
+__global__ static void jt_gated_act_pair_vec16(
+        const in0_type* __restrict__ gate,
+        const in1_type* __restrict__ up,
+        out0_type* __restrict__ out,
+        long long n) {
+    constexpr int VEC = 16 / (int)sizeof(in0_type);
+    const long long nvec = n / VEC;
+    const uint4* __restrict__ gv = reinterpret_cast<const uint4*>(gate);
+    const uint4* __restrict__ uv = reinterpret_cast<const uint4*>(up);
+    uint4* __restrict__ ov = reinterpret_cast<uint4*>(out);
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < nvec; idx += (long long)gridDim.x * blockDim.x) {
+        uint4 g_raw = gv[idx];
+        uint4 u_raw = uv[idx];
+        uint4 o_raw;
+        const in0_type* gp = reinterpret_cast<const in0_type*>(&g_raw);
+        const in1_type* up_e = reinterpret_cast<const in1_type*>(&u_raw);
+        out0_type* op = reinterpret_cast<out0_type*>(&o_raw);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            out0_type act_g = out0_type(jt_gated_pair_act_fn(static_cast<float>(gp[k])));
+            op[k] = out0_type(static_cast<float>(act_g) * static_cast<float>(up_e[k]));
+        }
+        ov[idx] = o_raw;
+    }
+    const long long tail = nvec * VEC;
+    for (long long i = tail + (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += (long long)gridDim.x * blockDim.x) {
+        out0_type act_g = out0_type(jt_gated_pair_act_fn(static_cast<float>(gate[i])));
+        out[i] = out0_type(static_cast<float>(act_g) * static_cast<float>(up[i]));
+    }
+}
+__global__ static void jt_gated_act_pair_scalar(
+        const in0_type* __restrict__ gate,
+        const in1_type* __restrict__ up,
+        out0_type* __restrict__ out,
+        long long n) {
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n; i += (long long)gridDim.x * blockDim.x) {
+        out0_type act_g = out0_type(jt_gated_pair_act_fn(static_cast<float>(gate[i])));
+        out[i] = out0_type(static_cast<float>(act_g) * static_cast<float>(up[i]));
+    }
+}
+long long n = out0->num;
+if (n > 0) {
+    constexpr int VEC = 16 / (int)sizeof(in0_type);
+    if (VEC > 1 && n >= VEC
+            && ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 15u) == 0)) {
+        int blocks = (int)std::min<long long>(((n / VEC) + 255) / 256, 65535LL);
+        jt_gated_act_pair_vec16<<<blocks, 256, 0, cudaStreamPerThread>>>(in0_p, in1_p, out0_p, n);
+    } else {
+        int blocks = (int)std::min<long long>((n + 255) / 256, 65535LL);
+        jt_gated_act_pair_scalar<<<blocks, 256, 0, cudaStreamPerThread>>>(in0_p, in1_p, out0_p, n);
+    }
+}
+CHECK(0 == cudaGetLastError());
+"""
+
+
+@functools.lru_cache(maxsize=64)
+def _gated_act_packed_source(hidden, is_silu):
+    return _GATED_ACT_PACKED_SRC % {"hidden": int(hidden), "is_silu": int(bool(is_silu))}
+
+
+@functools.lru_cache(maxsize=8)
+def _gated_act_pair_source(is_silu):
+    return _GATED_ACT_PAIR_SRC % {"is_silu": int(bool(is_silu))}
+
+
+# Weak-keyed cache of horizontally packed [W_gate; W_up] weights for no-grad
+# CUDA graph capture. Entries are invalidated automatically when either weight
+# tensor is garbage-collected, replaced, or mutated (checked via var_ptr and
+# _saved_storage_version + StepCapture folded_leaves guards).
+import weakref as _weakref
+from contextvars import ContextVar as _ContextVar
+_GATED_WEIGHT_CACHE = {}
+_GATED_PACKED_BYTES = 0
+_GATED_MAX_PACK_BYTES = 3 << 30
+_GATED_MIN_FREE_BYTES = 2 << 30
+_GATED_DISCOVERY = _ContextVar("jittor_gated_mlp_discovery", default=None)
+
+
+def _cuda_free_bytes():
+    driver_free = 0
+    try:
+        import ctypes as _ct
+        free_b = _ct.c_size_t(0)
+        total_b = _ct.c_size_t(0)
+        for name in (None, "libcudart.so.12", "libcudart.so", "libcudart.so.11.0"):
+            try:
+                lib = _ct.CDLL(name)
+                fn = lib.cudaMemGetInfo
+            except (OSError, AttributeError):
+                continue
+            fn.argtypes = [_ct.POINTER(_ct.c_size_t), _ct.POINTER(_ct.c_size_t)]
+            fn.restype = _ct.c_int
+            if fn(_ct.byref(free_b), _ct.byref(total_b)) == 0 and free_b.value > 0:
+                driver_free = int(free_b.value)
+                break
+    except Exception:
+        pass
+    pool_unused = 0
+    try:
+        dev = int(jt.core.current_device())
+        reserved = int(jt.core.device_memory_reserved(dev))
+        used = int(jt.core.device_memory_used(dev))
+        if reserved > used:
+            pool_unused = reserved - used
+    except Exception:
+        pass
+    return driver_free + pool_unused
+
+
+def _evict_gated_pack(cache_key, size_bytes):
+    global _GATED_PACKED_BYTES
+    entry = _GATED_WEIGHT_CACHE.pop(cache_key, None)
+    if entry is not None:
+        _GATED_PACKED_BYTES = max(0, _GATED_PACKED_BYTES - size_bytes)
+
+
+def _lookup_packed_gate_up(w_gate, w_up):
+    """Pure lookup during capture (NEVER syncs or mutates the pending graph)."""
+    g_ver = w_gate._step_guarded_storage_version()
+    u_ver = w_up._step_guarded_storage_version()
+    if not (g_ver and u_ver):
+        return None
+    g_ptr, u_ptr = w_gate.var_ptr, w_up.var_ptr
+    cache_key = (id(w_gate), id(w_up))
+    cached = _GATED_WEIGHT_CACHE.get(cache_key)
+    if cached is not None:
+        packed, cg_ptr, cg_ver, cu_ptr, cu_ver, c_bytes = cached
+        if cg_ptr == g_ptr and cg_ver == g_ver and cu_ptr == u_ptr and cu_ver == u_ver:
+            return packed
+        _evict_gated_pack(cache_key, c_bytes)
+    return None
+
+
+def record_gated_mlp_discovery(x, w_gate, w_up, w_down):
+    """Record a standard gated MLP's ``(w_gate, w_up)`` pair during warmup discovery.
+
+    Called from C++ module dispatch when an unpublished gated MLP executes its
+    very first eager warmup call inside ``parallel_linear_scope`` (before
+    ``shortcut()`` activates ``gated_mlp_inference``).
+    """
+    discovery = _GATED_DISCOVERY.get()
+    if discovery is None or jt.flags.keep_graph == 2:
+        return
+    if not (isinstance(x, jt.Var) and isinstance(w_gate, jt.Var)
+            and isinstance(w_up, jt.Var) and isinstance(w_down, jt.Var)):
+        return
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("bfloat16", "float16"):
+        return
+    if any(_jittor_dtype_name(w.dtype) != dtype for w in (w_gate, w_up, w_down)):
+        return
+    if x.ndim < 2 or w_gate.ndim != 2 or w_up.ndim != 2 or w_down.ndim != 2:
+        return
+    inter, hidden = int(w_gate.shape[0]), int(w_gate.shape[1])
+    if (int(x.shape[-1]) != hidden or int(w_up.shape[0]) != inter or int(w_up.shape[1]) != hidden
+            or int(w_down.shape[0]) != hidden or int(w_down.shape[1]) != inter):
+        return
+    if inter <= 0 or hidden <= 0 or (inter % 8) != 0 or (hidden % 8) != 0:
+        return
+    if _rows_of(x) < 16:
+        return
+    if not _on_the_device(x, w_gate, w_up, w_down):
+        return
+    if any(not v._storage_is_contiguous() or (v._storage_offset() % 8) != 0
+           for v in (x, w_gate, w_up, w_down)):
+        return
+    discovery.append((w_gate, w_up))
+
+
+def prepack_gated_mlp_weights(pairs):
+    """Horizontally pack discovered ``(w_gate, w_up)`` weight pairs BEFORE capture.
+
+    Must only be called outside ``keep_graph == 2`` (e.g. right after warmup
+    discovery and ``jt.sync_all()``) so ``jt.sync`` never flushes a live
+    capture graph.
+    """
+    global _GATED_PACKED_BYTES
+    if not pairs or jt.flags.keep_graph == 2 or not jt.flags.use_cuda or not _CUDA_BUILD:
+        return
+    to_sync = []
+    pending = []
+    seen = set()
+    free_bytes = _cuda_free_bytes()
+    reserved = 0
+    for w_gate, w_up in pairs:
+        if not (isinstance(w_gate, jt.Var) and isinstance(w_up, jt.Var)):
+            continue
+        cache_key = (id(w_gate), id(w_up))
+        if cache_key in seen:
+            continue
+        seen.add(cache_key)
+        g_ver = w_gate._step_guarded_storage_version()
+        u_ver = w_up._step_guarded_storage_version()
+        if not (g_ver and u_ver):
+            continue
+        g_ptr, u_ptr = w_gate.var_ptr, w_up.var_ptr
+        cached = _GATED_WEIGHT_CACHE.get(cache_key)
+        if cached is not None:
+            packed, cg_ptr, cg_ver, cu_ptr, cu_ver, c_bytes = cached
+            if cg_ptr == g_ptr and cg_ver == g_ver and cu_ptr == u_ptr and cu_ver == u_ver:
+                continue
+            _evict_gated_pack(cache_key, c_bytes)
+        need_bytes = (int(w_gate.numel()) + int(w_up.numel())) * (
+            2 if _jittor_dtype_name(w_gate.dtype) in ("bfloat16", "float16") else 4
+        )
+        if _GATED_PACKED_BYTES + reserved + need_bytes > _GATED_MAX_PACK_BYTES:
+            continue
+        if free_bytes < reserved + need_bytes * 2 + _GATED_MIN_FREE_BYTES:
+            continue
+        with jt.no_grad():
+            packed = jt.concat([w_gate, w_up], dim=0).stop_grad()
+        to_sync.append(packed)
+        pending.append((cache_key, w_gate, w_up, packed, g_ptr, g_ver, u_ptr, u_ver, need_bytes))
+        reserved += need_bytes
+    if not to_sync:
+        return
+    jt.sync(to_sync)
+    for cache_key, w_gate, w_up, packed, g_ptr, g_ver, u_ptr, u_ver, need_bytes in pending:
+        _GATED_PACKED_BYTES += need_bytes
+        _GATED_WEIGHT_CACHE[cache_key] = (packed, g_ptr, g_ver, u_ptr, u_ver, need_bytes)
+        try:
+            _weakref.finalize(w_gate, _evict_gated_pack, cache_key, need_bytes)
+            _weakref.finalize(w_up, _evict_gated_pack, cache_key, need_bytes)
+        except TypeError:
+            pass
+
+
+def _dense_matmul_inference(x, weight, *, capture_tune):
+    if capture_tune:
+        fast = lt_linear_capture_cuda(x, weight)
+        if fast is not None:
+            return fast
+    cublas = get_library_ops("cublas")
+    if cublas is None:
+        return None
+    return cublas.cublas_matmul(x, weight, False, True, False)
+
+
+def lt_gated_mlp_cuda(x, w_gate, w_up, w_down, act):
+    """Fused no-grad gated MLP: ``down_proj(act(gate_proj(x)) * up_proj(x))``.
+
+    During CUDA graph capture (``keep_graph == 2``), horizontally packs
+    ``[w_gate; w_up]`` when VRAM headroom permits so gate and up execute as a
+    single cuBLASLt GEMM followed by a 128-bit vectorized GeGLU/SwiGLU kernel.
+    Outside capture or when VRAM is tight, falls back to two biasless GEMMs plus
+    the vectorized pair GeGLU/SwiGLU kernel (zero extra weight memory).
+    """
+    if (not jt.flags.no_grad or jt.flags.amp_reg or not jt.flags.use_cuda or not _CUDA_BUILD
+            or act not in ("gelu_tanh", "silu")):
+        return None
+    if not all(isinstance(v, jt.Var) for v in (x, w_gate, w_up, w_down)):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("bfloat16", "float16"):
+        return None
+    if any(_jittor_dtype_name(w.dtype) != dtype for w in (w_gate, w_up, w_down)):
+        return None
+    if x.ndim < 2 or w_gate.ndim != 2 or w_up.ndim != 2 or w_down.ndim != 2:
+        return None
+    inter, hidden = int(w_gate.shape[0]), int(w_gate.shape[1])
+    if (int(x.shape[-1]) != hidden or int(w_up.shape[0]) != inter or int(w_up.shape[1]) != hidden
+            or int(w_down.shape[0]) != hidden or int(w_down.shape[1]) != inter):
+        return None
+    if inter <= 0 or hidden <= 0 or (inter % 8) != 0 or (hidden % 8) != 0:
+        return None
+    rows = _rows_of(x)
+    if rows <= 0:
+        return None
+    if not _on_the_device(x, w_gate, w_up, w_down):
+        return None
+    if any(not v._storage_is_contiguous() or (v._storage_offset() % 8) != 0
+           for v in (x, w_gate, w_up, w_down)):
+        return None
+    if get_library_ops("cublas") is None:
+        return None
+
+    in_capture = jt.flags.keep_graph == 2
+    is_silu = act == "silu"
+    mid_shape = list(x.shape[:-1]) + [inter]
+
+    if not in_capture and rows >= 16:
+        discovery = _GATED_DISCOVERY.get()
+        if discovery is not None:
+            discovery.append((w_gate, w_up))
+
+    if in_capture and rows >= 16:
+        w_gate_up = _lookup_packed_gate_up(w_gate, w_up)
+        if w_gate_up is not None:
+            from jittor._runtime.step_capture import _remember_folded_leaves, _remember_pure_code
+            _remember_folded_leaves([
+                (w_gate, w_gate.var_ptr, w_gate._step_guarded_storage_version()),
+                (w_up, w_up.var_ptr, w_up._step_guarded_storage_version()),
+            ])
+            gate_up = _dense_matmul_inference(x, w_gate_up, capture_tune=True)
+            if gate_up is not None:
+                gated = _remember_pure_code(
+                    jt.code(mid_shape, x.dtype, [gate_up],
+                            cuda_src=_gated_act_packed_source(inter, is_silu)).stop_grad()
+                )
+                return _dense_matmul_inference(gated, w_down, capture_tune=True)
+
+    gate = _dense_matmul_inference(x, w_gate, capture_tune=in_capture)
+    up = _dense_matmul_inference(x, w_up, capture_tune=in_capture)
+    if gate is None or up is None:
+        return None
+    gated = jt.code(mid_shape, x.dtype, [gate, up],
+                    cuda_src=_gated_act_pair_source(is_silu)).stop_grad()
+    if in_capture:
+        from jittor._runtime.step_capture import _remember_pure_code
+        gated = _remember_pure_code(gated)
+    return _dense_matmul_inference(gated, w_down, capture_tune=in_capture)
+
+
+_GATED_MLP_CLASS_CACHE = {}
+
+
+def is_standard_gated_mlp_class(cls):
+    """Return True iff ``cls.forward`` is structurally equivalent to
+    ``self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))``."""
+    cached = _GATED_MLP_CLASS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    result = False
+    try:
+        import ast
+        import inspect
+        import textwrap
+        fn = cls.__dict__.get("forward") or getattr(cls, "forward", None)
+        if fn is None or not inspect.isfunction(fn):
+            _GATED_MLP_CLASS_CACHE[cls] = False
+            return False
+        src = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(src)
+        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+            _GATED_MLP_CLASS_CACHE[cls] = False
+            return False
+        fdef = tree.body[0]
+        args = fdef.args
+        if (args.vararg or args.kwarg or args.kwonlyargs or args.defaults
+                or len(args.posonlyargs) + len(args.args) != 2):
+            _GATED_MLP_CLASS_CACHE[cls] = False
+            return False
+        all_args = args.posonlyargs + args.args
+        self_name, x_name = all_args[0].arg, all_args[1].arg
+        body = fdef.body
+        # Strip optional docstring
+        if (body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            body = body[1:]
+        expr = None
+        if len(body) == 1 and isinstance(body[0], ast.Return):
+            expr = body[0].value
+        elif (len(body) == 2 and isinstance(body[0], ast.Assign)
+              and len(body[0].targets) == 1
+              and isinstance(body[0].targets[0], ast.Name)
+              and isinstance(body[1], ast.Return)
+              and isinstance(body[1].value, ast.Name)
+              and body[1].value.id == body[0].targets[0].id):
+            expr = body[0].value
+
+        def _is_self_attr_call(node, attr):
+            return (isinstance(node, ast.Call) and not node.keywords
+                    and len(node.args) == 1
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == attr
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == self_name)
+
+        def _is_x(node):
+            return isinstance(node, ast.Name) and node.id == x_name
+
+        if expr is not None and _is_self_attr_call(expr, "down_proj"):
+            inner = expr.args[0]
+            if isinstance(inner, ast.BinOp) and isinstance(inner.op, ast.Mult):
+                for a, b in ((inner.left, inner.right), (inner.right, inner.left)):
+                    if (_is_self_attr_call(a, "act_fn")
+                            and _is_self_attr_call(a.args[0], "gate_proj")
+                            and _is_x(a.args[0].args[0])
+                            and _is_self_attr_call(b, "up_proj")
+                            and _is_x(b.args[0])):
+                        result = True
+                        break
+    except Exception:
+        result = False
+    _GATED_MLP_CLASS_CACHE[cls] = result
+    return result
+
+
 __all__ = ["lt_linear_cuda", "lt_linear_train_cuda", "lt_linear_wgrad_cuda", "lt_addmm_train_cuda",
-           "compute_dtype_name"]
+           "lt_gated_mlp_cuda", "is_standard_gated_mlp_class", "compute_dtype_name"]

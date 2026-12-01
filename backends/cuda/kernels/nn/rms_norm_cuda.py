@@ -698,9 +698,7 @@ def _vec_launch_params(hidden_size, elem_per_vec):
     if vec_n <= 32:
         group = 8 if vec_n <= 8 else (16 if vec_n <= 16 else 32)
         return vec_n, 1, group, 32, 1
-    vec_threads = 32
-    while vec_threads < min(vec_n, 256):
-        vec_threads *= 2
+    vec_threads = ((min(vec_n, 256) + 31) // 32) * 32
     return vec_n, 0, 32, vec_threads, vec_threads // 32
 
 
@@ -760,10 +758,18 @@ def _rms_norm_supported(x, gamma, epsilon=1e-6):
                  supports=_rms_norm_supported)
 def _rms_norm_cuda(x, gamma, epsilon=1e-6):
     """Inference-only fused CUDA RMSNorm, or ``None`` when unsupported."""
-    if x._storage_is_contiguous() and not _autocast_enabled():
-        result = jt.core._try_rms_norm_cuda(x, gamma, epsilon, _rms_norm_source)
-        if result is not None:
-            return result
+    if not _autocast_enabled():
+        if x._storage_is_contiguous():
+            result = jt.core._try_rms_norm_cuda(x, gamma, epsilon, _rms_norm_source)
+            if result is not None:
+                return result
+        elif dispatch_context(x, gamma).backend == "cuda":
+            layout = _physical_row_order(x)
+            if layout is not None:
+                result = jt.core._try_rms_norm_cuda(
+                    layout[0], gamma, epsilon, _rms_norm_source)
+                if result is not None:
+                    return result._storage_permute(layout[1])
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=True)
 
 
@@ -915,7 +921,7 @@ def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
     matrix = x if layout is None else layout[0]
     normalized = _stop_grad_outputs(
         jt.code(matrix.shape, matrix.dtype, [matrix, gamma], cuda_src=cuda_src,
-                data={"eps": epsilon_value}))
+                data={"eps": epsilon_value, "_jt_rms_norm_rbw": 1.0 if round_before_weight else 0.0}))
     return normalized if layout is None else normalized._storage_permute(layout[1])
 
 
@@ -1268,20 +1274,21 @@ def _fused_add_rms_norm_cuda_code(x, residual, gamma, epsilon, *,
 
 
 def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True,
-                         fp32_residual=False, weight_offset=0.0):
-    if not fp32_residual and x_dtype in ("float16", "bfloat16") and hidden_size % 8 == 0:
-        vec_n = hidden_size // 8
-        launch_threads = 32
-        while launch_threads < min(vec_n, 256):
-            launch_threads *= 2
+                         fp32_residual=False, weight_offset=0.0, has_residual_scale=False):
+    vec2_n = (hidden_size // 8) if (not fp32_residual and x_dtype in ("float16", "bfloat16") and hidden_size % 8 == 0) else 0
+    if vec2_n > 0:
+        launch_threads = ((min(vec2_n, 256) + 31) // 32) * 32
     elif x_dtype == "float32" and hidden_size % 4 == 0:
         vec_n = hidden_size // 4
-        launch_threads = 32
-        while launch_threads < min(vec_n, 256):
-            launch_threads *= 2
+        launch_threads = ((min(vec_n, 256) + 31) // 32) * 32
     else:
         launch_threads = min(threads, 256 if (fp32_residual or hidden_size <= 1024) else 512)
     launch_warps = launch_threads // 32
+    scale_param = ", const in3_type* __restrict__ res_scale" if has_residual_scale else ""
+    scale_arg = ", in3_p" if has_residual_scale else ""
+    scale_load = "float rscale = static_cast<float>(res_scale[0]);" if has_residual_scale else ""
+    scale_apply_2b = "tv = out1_type(static_cast<float>(tv) * rscale);" if has_residual_scale else ""
+    scale_apply_scalar = "value = static_cast<float>(out1_type(value * rscale));" if has_residual_scale else ""
     return cached_source(r"""
     __device__ __forceinline__ float warp_sum(float value) {
         for (int offset = 16; offset > 0; offset >>= 1)
@@ -1305,7 +1312,8 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
     __global__ __launch_bounds__(%(launch_threads)d) static void fused_add_rms_norm(
             const in0_type* __restrict__ x, const in1_type* __restrict__ residual,
             const in2_type* __restrict__ gamma, out0_type* __restrict__ y,
-            out1_type* __restrict__ residual_out, float eps) {
+            out1_type* __restrict__ residual_out, float eps%(scale_param)s) {
+        %(scale_load)s
         long long row = blockIdx.x;
         long long row_offset = row * %(hidden_size)dLL;
         int tid = threadIdx.x;
@@ -1313,7 +1321,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
         int warp = tid >> 5;
         __shared__ float warp_buf[%(launch_warps)d];
         __shared__ float inverse_rms;
-        if (sizeof(in0_type) == 4 && sizeof(in1_type) == 4
+        if (!%(has_residual_scale)d && sizeof(in0_type) == 4 && sizeof(in1_type) == 4
                 && sizeof(out0_type) == 4 && sizeof(out1_type) == 4
                 && (%(hidden_size)d %% 4 == 0)
                 && ((((size_t)x | (size_t)residual | (size_t)y | (size_t)residual_out) & 15u) == 0)) {
@@ -1449,6 +1457,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                         #pragma unroll
                         for (int k = 0; k < 8; ++k) {
                             out1_type tv = out1_type(static_cast<float>(xp[k]) + static_cast<float>(rp[k]));
+                            %(scale_apply_2b)s
                             tp[k] = tv;
                             float val = static_cast<float>(tv);
                             sum += val * val;
@@ -1468,6 +1477,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                     #pragma unroll
                     for (int k = 0; k < 8; ++k) {
                         out1_type tv = out1_type(static_cast<float>(xp[k]) + static_cast<float>(rp[k]));
+                        %(scale_apply_2b)s
                         tp[k] = tv;
                         float val = static_cast<float>(tv);
                         sum += val * val;
@@ -1557,6 +1567,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                     long long index = row_offset + dim;
                     float value = static_cast<float>(x[index]) + static_cast<float>(residual[index]);
                     if (!%(fp32_residual)d) value = static_cast<float>(out1_type(value));
+                    %(scale_apply_scalar)s
                     residual_out[index] = out1_type(value);
                     cache[i] = value;
                     sum += value * value;
@@ -1567,6 +1578,7 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
                 long long index = row_offset + dim;
                 float value = static_cast<float>(x[index]) + static_cast<float>(residual[index]);
                 if (!%(fp32_residual)d) value = static_cast<float>(out1_type(value));
+                %(scale_apply_scalar)s
                 residual_out[index] = out1_type(value);
                 sum += value * value;
             }
@@ -1613,16 +1625,438 @@ def _add_rms_norm_source(hidden_size, threads, x_dtype, round_before_weight=True
     float eps = static_cast<float>(data["eps"]);
     long long rows = in0->num / %(hidden_size)d;
     fused_add_rms_norm<<<(unsigned)rows, %(launch_threads)d>>>(
-        in0_p, in1_p, in2_p, out0_p, out1_p, eps);
+        in0_p, in1_p, in2_p, out0_p, out1_p, eps%(scale_arg)s);
     CHECK(0 == cudaGetLastError());
     """, {
         "hidden_size": hidden_size,
         "launch_threads": launch_threads,
         "launch_warps": launch_warps,
+        "vec2_n": vec2_n,
         "round_before_weight": int(round_before_weight),
         "fp32_residual": int(fp32_residual),
         "has_weight_offset": int(bool(weight_offset)),
         "weight_offset": repr(float(weight_offset)),
+        "has_residual_scale": int(bool(has_residual_scale)),
+        "scale_param": scale_param,
+        "scale_arg": scale_arg,
+        "scale_load": scale_load,
+        "scale_apply_2b": scale_apply_2b,
+        "scale_apply_scalar": scale_apply_scalar,
+    })
+
+
+def _sandwich_rms_norm_source(hidden_size, x_dtype, post_round_before_weight=False,
+                              pre_round_before_weight=False, has_residual_scale=False):
+    """Single-pass fused sandwich RMSNorm:
+        updated_residual = (residual + rms_norm(raw_x, w_post, eps_post)) [* res_scale]
+        pre_normed       = rms_norm(updated_residual, w_pre, eps_pre)
+    """
+    vec2_n = (hidden_size // 8) if (x_dtype in ("float16", "bfloat16") and hidden_size % 8 == 0) else 0
+    launch_threads = ((min(vec2_n, 256) + 31) // 32) * 32 if vec2_n > 0 else 256
+    launch_warps = launch_threads // 32
+    scale_param = ", const in4_type* __restrict__ res_scale" if has_residual_scale else ""
+    scale_arg = ", in4_p" if has_residual_scale else ""
+    scale_load = "float rscale = static_cast<float>(res_scale[0]);" if has_residual_scale else ""
+    scale_apply_2b = "tv = out1_type(static_cast<float>(tv) * rscale);" if has_residual_scale else ""
+    scale_apply_scalar = "value = static_cast<float>(out1_type(value * rscale));" if has_residual_scale else ""
+    return cached_source(r"""
+    __device__ __forceinline__ float warp_sum(float value) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            value += __shfl_down_sync(0xffffffff, value, offset);
+        return value;
+    }
+    __device__ __forceinline__ uint4 jt_sand_ldcs_u4(const uint4* p) {
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(p);
+    #else
+        return *p;
+    #endif
+    }
+    __global__ __launch_bounds__(%(launch_threads)d) static void fused_sandwich_rms_norm(
+            const in0_type* __restrict__ raw_x, const in1_type* __restrict__ w_post,
+            const in2_type* __restrict__ residual, const in3_type* __restrict__ w_pre,
+            out0_type* __restrict__ y, out1_type* __restrict__ residual_out,
+            float eps_post, float eps_pre%(scale_param)s) {
+        %(scale_load)s
+        long long row = blockIdx.x;
+        long long row_offset = row * %(hidden_size)dLL;
+        int tid = threadIdx.x;
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        __shared__ float warp_buf[%(launch_warps)d];
+        __shared__ float inv_shared;
+        if (sizeof(in0_type) == 2 && sizeof(in1_type) == 2 && sizeof(in2_type) == 2
+                && sizeof(in3_type) == 2 && sizeof(out0_type) == 2 && sizeof(out1_type) == 2
+                && (%(hidden_size)d %% 8 == 0)
+                && ((((size_t)raw_x | (size_t)w_post | (size_t)residual | (size_t)w_pre
+                      | (size_t)y | (size_t)residual_out) & 15u) == 0)) {
+            constexpr int kVecN = %(hidden_size)d / 8;
+            constexpr int kVecPer = (kVecN + %(launch_threads)d - 1) / %(launch_threads)d;
+            constexpr bool kVecCache = kVecPer > 0 && kVecPer <= 2;
+            const uint4* x8 = reinterpret_cast<const uint4*>(raw_x + row_offset);
+            const uint4* wp8 = reinterpret_cast<const uint4*>(w_post);
+            const uint4* r8 = reinterpret_cast<const uint4*>(residual + row_offset);
+            const uint4* g8 = reinterpret_cast<const uint4*>(w_pre);
+            uint4* y8 = reinterpret_cast<uint4*>(y + row_offset);
+            uint4* t8 = reinterpret_cast<uint4*>(residual_out + row_offset);
+            uint4 cache[kVecCache ? kVecPer : 1];
+            float sum1 = 0.0f;
+            if (kVecCache) {
+                #pragma unroll
+                for (int i = 0; i < kVecPer; ++i) {
+                    int v = tid + i * %(launch_threads)d;
+                    if (v < kVecN) {
+                        uint4 xraw = jt_sand_ldcs_u4(x8 + v);
+                        cache[i] = xraw;
+                        const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            float val = static_cast<float>(xp[k]);
+                            sum1 += val * val;
+                        }
+                    }
+                }
+            } else {
+                for (int v = tid; v < kVecN; v += %(launch_threads)d) {
+                    uint4 xraw = jt_sand_ldcs_u4(x8 + v);
+                    const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float val = static_cast<float>(xp[k]);
+                        sum1 += val * val;
+                    }
+                }
+            }
+            sum1 = warp_sum(sum1);
+            if (lane == 0) warp_buf[warp] = sum1;
+            __syncthreads();
+            if (warp == 0) {
+                float total = lane < %(launch_warps)d ? warp_buf[lane] : 0.0f;
+                total = warp_sum(total);
+                if (lane == 0) inv_shared = rsqrtf(total / %(hidden_size)d.0f + eps_post);
+            }
+            __syncthreads();
+            float inv1 = inv_shared;
+            float sum2 = 0.0f;
+            if (kVecCache) {
+                #pragma unroll
+                for (int i = 0; i < kVecPer; ++i) {
+                    int v = tid + i * %(launch_threads)d;
+                    if (v < kVecN) {
+                        uint4 xraw = cache[i];
+                        uint4 wpraw = wp8[v];
+                        uint4 rraw = jt_sand_ldcs_u4(r8 + v);
+                        uint4 traw;
+                        const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                        const in1_type* wpp = reinterpret_cast<const in1_type*>(&wpraw);
+                        const in2_type* rp = reinterpret_cast<const in2_type*>(&rraw);
+                        out1_type* tp = reinterpret_cast<out1_type*>(&traw);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            float pn = static_cast<float>(xp[k]) * inv1;
+                            if (%(post_rbw)d) pn = static_cast<float>(out1_type(pn));
+                            out1_type pv = out1_type(pn * static_cast<float>(wpp[k]));
+                            out1_type tv = out1_type(static_cast<float>(rp[k]) + static_cast<float>(pv));
+                            %(scale_apply_2b)s
+                            tp[k] = tv;
+                            float val = static_cast<float>(tv);
+                            sum2 += val * val;
+                        }
+                        t8[v] = traw;
+                        cache[i] = traw;
+                    }
+                }
+            } else {
+                for (int v = tid; v < kVecN; v += %(launch_threads)d) {
+                    uint4 xraw = x8[v];
+                    uint4 wpraw = wp8[v];
+                    uint4 rraw = jt_sand_ldcs_u4(r8 + v);
+                    uint4 traw;
+                    const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                    const in1_type* wpp = reinterpret_cast<const in1_type*>(&wpraw);
+                    const in2_type* rp = reinterpret_cast<const in2_type*>(&rraw);
+                    out1_type* tp = reinterpret_cast<out1_type*>(&traw);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float pn = static_cast<float>(xp[k]) * inv1;
+                        if (%(post_rbw)d) pn = static_cast<float>(out1_type(pn));
+                        out1_type pv = out1_type(pn * static_cast<float>(wpp[k]));
+                        out1_type tv = out1_type(static_cast<float>(rp[k]) + static_cast<float>(pv));
+                        %(scale_apply_2b)s
+                        tp[k] = tv;
+                        float val = static_cast<float>(tv);
+                        sum2 += val * val;
+                    }
+                    t8[v] = traw;
+                }
+            }
+            sum2 = warp_sum(sum2);
+            if (lane == 0) warp_buf[warp] = sum2;
+            __syncthreads();
+            if (warp == 0) {
+                float total = lane < %(launch_warps)d ? warp_buf[lane] : 0.0f;
+                total = warp_sum(total);
+                if (lane == 0) inv_shared = rsqrtf(total / %(hidden_size)d.0f + eps_pre);
+            }
+            __syncthreads();
+            float inv2 = inv_shared;
+            if (kVecCache) {
+                #pragma unroll
+                for (int i = 0; i < kVecPer; ++i) {
+                    int v = tid + i * %(launch_threads)d;
+                    if (v < kVecN) {
+                        uint4 traw = cache[i];
+                        uint4 graw = g8[v];
+                        uint4 outraw;
+                        const out1_type* tp = reinterpret_cast<const out1_type*>(&traw);
+                        const in3_type* gp = reinterpret_cast<const in3_type*>(&graw);
+                        out0_type* op = reinterpret_cast<out0_type*>(&outraw);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            float normalized = static_cast<float>(tp[k]) * inv2;
+                            if (%(pre_rbw)d) normalized = static_cast<float>(out0_type(normalized));
+                            op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                        }
+                        y8[v] = outraw;
+                    }
+                }
+            } else {
+                for (int v = tid; v < kVecN; v += %(launch_threads)d) {
+                    uint4 traw = t8[v];
+                    uint4 graw = g8[v];
+                    uint4 outraw;
+                    const out1_type* tp = reinterpret_cast<const out1_type*>(&traw);
+                    const in3_type* gp = reinterpret_cast<const in3_type*>(&graw);
+                    out0_type* op = reinterpret_cast<out0_type*>(&outraw);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float normalized = static_cast<float>(tp[k]) * inv2;
+                        if (%(pre_rbw)d) normalized = static_cast<float>(out0_type(normalized));
+                        op[k] = out0_type(normalized * static_cast<float>(gp[k]));
+                    }
+                    y8[v] = outraw;
+                }
+            }
+            return;
+        }
+        float sum1 = 0.0f;
+        for (int dim = tid; dim < %(hidden_size)d; dim += %(launch_threads)d) {
+            float val = static_cast<float>(raw_x[row_offset + dim]);
+            sum1 += val * val;
+        }
+        sum1 = warp_sum(sum1);
+        if (lane == 0) warp_buf[warp] = sum1;
+        __syncthreads();
+        if (warp == 0) {
+            float total = lane < %(launch_warps)d ? warp_buf[lane] : 0.0f;
+            total = warp_sum(total);
+            if (lane == 0) inv_shared = rsqrtf(total / %(hidden_size)d.0f + eps_post);
+        }
+        __syncthreads();
+        float inv1 = inv_shared;
+        float sum2 = 0.0f;
+        for (int dim = tid; dim < %(hidden_size)d; dim += %(launch_threads)d) {
+            long long idx = row_offset + dim;
+            float pn = static_cast<float>(raw_x[idx]) * inv1;
+            if (%(post_rbw)d) pn = static_cast<float>(out1_type(pn));
+            out1_type pv = out1_type(pn * static_cast<float>(w_post[dim]));
+            float value = static_cast<float>(out1_type(static_cast<float>(residual[idx]) + static_cast<float>(pv)));
+            %(scale_apply_scalar)s
+            residual_out[idx] = out1_type(value);
+            sum2 += value * value;
+        }
+        sum2 = warp_sum(sum2);
+        if (lane == 0) warp_buf[warp] = sum2;
+        __syncthreads();
+        if (warp == 0) {
+            float total = lane < %(launch_warps)d ? warp_buf[lane] : 0.0f;
+            total = warp_sum(total);
+            if (lane == 0) inv_shared = rsqrtf(total / %(hidden_size)d.0f + eps_pre);
+        }
+        __syncthreads();
+        float inv2 = inv_shared;
+        for (int dim = tid; dim < %(hidden_size)d; dim += %(launch_threads)d) {
+            long long idx = row_offset + dim;
+            float normalized = static_cast<float>(residual_out[idx]) * inv2;
+            if (%(pre_rbw)d) normalized = static_cast<float>(out0_type(normalized));
+            y[idx] = out0_type(normalized * static_cast<float>(w_pre[dim]));
+        }
+    }
+    float eps_post = static_cast<float>(data["eps_post"]);
+    float eps_pre = static_cast<float>(data["eps_pre"]);
+    long long rows = in0->num / %(hidden_size)d;
+    fused_sandwich_rms_norm<<<(unsigned)rows, %(launch_threads)d>>>(
+        in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, eps_post, eps_pre%(scale_arg)s);
+    CHECK(0 == cudaGetLastError());
+    """, {
+        "hidden_size": hidden_size,
+        "launch_threads": launch_threads,
+        "launch_warps": launch_warps,
+        "post_rbw": int(post_round_before_weight),
+        "pre_rbw": int(pre_round_before_weight),
+        "scale_param": scale_param,
+        "scale_arg": scale_arg,
+        "scale_load": scale_load,
+        "scale_apply_2b": scale_apply_2b,
+        "scale_apply_scalar": scale_apply_scalar,
+    })
+
+
+def _rms_norm_add_source(hidden_size, x_dtype, round_before_weight=False):
+    """Single-pass fused post-norm residual add:
+        out = residual + rms_norm(raw_x, w_post, eps)
+    """
+    vec2_n = (hidden_size // 8) if (x_dtype in ("float16", "bfloat16") and hidden_size % 8 == 0) else 0
+    launch_threads = ((min(vec2_n, 256) + 31) // 32) * 32 if vec2_n > 0 else 256
+    launch_warps = launch_threads // 32
+    return cached_source(r"""
+    __device__ __forceinline__ float warp_sum(float value) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            value += __shfl_down_sync(0xffffffff, value, offset);
+        return value;
+    }
+    __device__ __forceinline__ uint4 jt_rna_ldcs_u4(const uint4* p) {
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        return __ldcs(p);
+    #else
+        return *p;
+    #endif
+    }
+    __global__ __launch_bounds__(%(launch_threads)d) static void fused_rms_norm_add(
+            const in0_type* __restrict__ raw_x, const in1_type* __restrict__ w_post,
+            const in2_type* __restrict__ residual, out0_type* __restrict__ out, float eps) {
+        long long row = blockIdx.x;
+        long long row_offset = row * %(hidden_size)dLL;
+        int tid = threadIdx.x;
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        __shared__ float warp_buf[%(launch_warps)d];
+        __shared__ float inv_shared;
+        if (sizeof(in0_type) == 2 && sizeof(in1_type) == 2 && sizeof(in2_type) == 2
+                && sizeof(out0_type) == 2 && (%(hidden_size)d %% 8 == 0)
+                && ((((size_t)raw_x | (size_t)w_post | (size_t)residual | (size_t)out) & 15u) == 0)) {
+            constexpr int kVecN = %(hidden_size)d / 8;
+            constexpr int kVecPer = (kVecN + %(launch_threads)d - 1) / %(launch_threads)d;
+            constexpr bool kVecCache = kVecPer > 0 && kVecPer <= 4;
+            const uint4* x8 = reinterpret_cast<const uint4*>(raw_x + row_offset);
+            const uint4* wp8 = reinterpret_cast<const uint4*>(w_post);
+            const uint4* r8 = reinterpret_cast<const uint4*>(residual + row_offset);
+            uint4* o8 = reinterpret_cast<uint4*>(out + row_offset);
+            uint4 cache[kVecCache ? kVecPer : 1];
+            float sum = 0.0f;
+            if (kVecCache) {
+                #pragma unroll
+                for (int i = 0; i < kVecPer; ++i) {
+                    int v = tid + i * %(launch_threads)d;
+                    if (v < kVecN) {
+                        uint4 xraw = jt_rna_ldcs_u4(x8 + v);
+                        cache[i] = xraw;
+                        const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            float val = static_cast<float>(xp[k]);
+                            sum += val * val;
+                        }
+                    }
+                }
+            } else {
+                for (int v = tid; v < kVecN; v += %(launch_threads)d) {
+                    uint4 xraw = jt_rna_ldcs_u4(x8 + v);
+                    const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float val = static_cast<float>(xp[k]);
+                        sum += val * val;
+                    }
+                }
+            }
+            sum = warp_sum(sum);
+            if (lane == 0) warp_buf[warp] = sum;
+            __syncthreads();
+            if (warp == 0) {
+                float total = lane < %(launch_warps)d ? warp_buf[lane] : 0.0f;
+                total = warp_sum(total);
+                if (lane == 0) inv_shared = rsqrtf(total / %(hidden_size)d.0f + eps);
+            }
+            __syncthreads();
+            float inv = inv_shared;
+            if (kVecCache) {
+                #pragma unroll
+                for (int i = 0; i < kVecPer; ++i) {
+                    int v = tid + i * %(launch_threads)d;
+                    if (v < kVecN) {
+                        uint4 xraw = cache[i];
+                        uint4 wpraw = wp8[v];
+                        uint4 rraw = jt_rna_ldcs_u4(r8 + v);
+                        uint4 oraw;
+                        const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                        const in1_type* wpp = reinterpret_cast<const in1_type*>(&wpraw);
+                        const in2_type* rp = reinterpret_cast<const in2_type*>(&rraw);
+                        out0_type* op = reinterpret_cast<out0_type*>(&oraw);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            float pn = static_cast<float>(xp[k]) * inv;
+                            if (%(rbw)d) pn = static_cast<float>(out0_type(pn));
+                            out0_type pv = out0_type(pn * static_cast<float>(wpp[k]));
+                            op[k] = out0_type(static_cast<float>(rp[k]) + static_cast<float>(pv));
+                        }
+                        o8[v] = oraw;
+                    }
+                }
+            } else {
+                for (int v = tid; v < kVecN; v += %(launch_threads)d) {
+                    uint4 xraw = x8[v];
+                    uint4 wpraw = wp8[v];
+                    uint4 rraw = jt_rna_ldcs_u4(r8 + v);
+                    uint4 oraw;
+                    const in0_type* xp = reinterpret_cast<const in0_type*>(&xraw);
+                    const in1_type* wpp = reinterpret_cast<const in1_type*>(&wpraw);
+                    const in2_type* rp = reinterpret_cast<const in2_type*>(&rraw);
+                    out0_type* op = reinterpret_cast<out0_type*>(&oraw);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float pn = static_cast<float>(xp[k]) * inv;
+                        if (%(rbw)d) pn = static_cast<float>(out0_type(pn));
+                        out0_type pv = out0_type(pn * static_cast<float>(wpp[k]));
+                        op[k] = out0_type(static_cast<float>(rp[k]) + static_cast<float>(pv));
+                    }
+                    o8[v] = oraw;
+                }
+            }
+            return;
+        }
+        float sum = 0.0f;
+        for (int dim = tid; dim < %(hidden_size)d; dim += %(launch_threads)d) {
+            float val = static_cast<float>(raw_x[row_offset + dim]);
+            sum += val * val;
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) warp_buf[warp] = sum;
+        __syncthreads();
+        if (warp == 0) {
+            float total = lane < %(launch_warps)d ? warp_buf[lane] : 0.0f;
+            total = warp_sum(total);
+            if (lane == 0) inv_shared = rsqrtf(total / %(hidden_size)d.0f + eps);
+        }
+        __syncthreads();
+        float inv = inv_shared;
+        for (int dim = tid; dim < %(hidden_size)d; dim += %(launch_threads)d) {
+            long long idx = row_offset + dim;
+            float pn = static_cast<float>(raw_x[idx]) * inv;
+            if (%(rbw)d) pn = static_cast<float>(out0_type(pn));
+            out0_type pv = out0_type(pn * static_cast<float>(w_post[dim]));
+            out[idx] = out0_type(static_cast<float>(residual[idx]) + static_cast<float>(pv));
+        }
+    }
+    float eps = static_cast<float>(data["eps"]);
+    long long rows = in0->num / %(hidden_size)d;
+    fused_rms_norm_add<<<(unsigned)rows, %(launch_threads)d>>>(in0_p, in1_p, in2_p, out0_p, eps);
+    CHECK(0 == cudaGetLastError());
+    """, {
+        "hidden_size": hidden_size,
+        "launch_threads": launch_threads,
+        "launch_warps": launch_warps,
+        "rbw": int(round_before_weight),
     })
 
 
