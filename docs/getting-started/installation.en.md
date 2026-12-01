@@ -78,16 +78,100 @@ python -m pip install "jittor[cu128]" jittor-nvcc-cu128 --extra-index-url https:
 
 Alternatively, run `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8` (~45 MB compiler-only archive paired with the PyPI runtime wheels). Set `CUDA_HOME` or `JT_BUILD_NVCC_PATH` to force an explicit system CUDA toolkit, or `JITTOR_CUDA_WHEEL_DISABLE=1` to ignore pip-installed NVIDIA wheels.
 
-For zero-compilation **FlashAttention 2** (multi-arch `sm_80` / `sm_90` + PTX fatbin supporting all `head_dim <= 256`, `fp16`/`bf16`, GQA, sliding window, softcap, ALiBi, and `varlen` forward/backward; automatically picked up by both `import flash_attn` and `jt.nn.scaled_dot_product_attention`), install the prebuilt pure C-ABI wheel (works across Python 3.9+ and Jittor 2.x):
+## Precompiled CUDA extensions and building from source
+
+For heavy CUDA extensions, Jittor publishes zero-compilation, PyTorch-free pure C-ABI multi-arch wheels (`py3-none-manylinux_2_17_x86_64`, compatible across Python 3.9+ and Jittor 2.x) on the static wheel index:
+
+| Prebuilt wheel | Upstream kernels & Python module | Highlights |
+| --- | --- | --- |
+| `jittor-flash-attn-cu12` | FlashAttention 2 (`flash_attn_jittor`) | `sm_80`/`sm_90` + PTX, all `head_dim <= 256`, `fp16`/`bf16`, GQA, sliding window, softcap, ALiBi, and `varlen`; auto-discovered by `import flash_attn` and `jt.nn.scaled_dot_product_attention` |
+| `jittor-tcnn-cu12` | `NVlabs/tiny-cuda-nn v2.0` (`tcnn_jittor`) | `sm_80`/`86`/`89`/`90` + PTX, `Encoding` (`HashGrid` / `Frequency` / `SphericalHarmonics`), `Network` (`FullyFusedMLP` / `CutlassMLP`), and `NetworkWithInputEncoding` |
+| `jittor-gsplat-cu12` | `nerfstudio-project/gsplat v1.5.3` (`gsplat_jittor`) | `sm_80`/`86`/`89`/`90` + PTX, `rasterization` (RGB / RGB+D / ED / SH / antialiased / `absgrad` / arbitrary channels), `fully_fused_projection`, `isect_tiles`, `rasterize_to_pixels`, `spherical_harmonics`, `quat_scale_to_covar_preci` |
+
+Install whichever packages you need in one command:
 
 ```bash
-python -m pip install jittor-flash-attn-cu12 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12 \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 ```
 
-For zero-compilation **FlashAttention 2** (multi-arch `sm_80` / `sm_90` + PTX fatbin supporting all `head_dim <= 256`, `fp16`/`bf16`, GQA, sliding window, softcap, ALiBi, and `varlen` forward/backward; automatically picked up by both `import flash_attn` and `jt.nn.scaled_dot_product_attention`), install the prebuilt pure C-ABI wheel (works across Python 3.9+ and Jittor 2.x):
+### Build FlashAttention 2 from source
+
+To target a specific GPU architecture (for example single-GPU `sm_89` or `sm_100`), compile a smaller `head_dim` subset, or build on `aarch64`, use [`tools/release/build_flash_attn_wheel.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/release/build_flash_attn_wheel.py):
+
+1. Clone upstream FlashAttention with `--recursive` (required for the CUTLASS submodule):
 
 ```bash
-python -m pip install jittor-flash-attn-cu12 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+git clone --depth 1 --branch v2.8.3 --recursive \
+  https://github.com/Dao-AILab/flash-attention.git /path/to/flash-attention
+```
+
+2. Build the wheel using either a system CUDA toolkit or pip-installed `jittor[cu128]` + `jittor-nvcc-cu128`:
+
+```bash
+# Option A: system CUDA toolkit (CUDA_HOME=/usr/local/cuda)
+python tools/release/build_flash_attn_wheel.py \
+  --fa-root /path/to/flash-attention \
+  --output-dir dist/flash-attn \
+  --nvcc-path "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+  --cuda-include "${CUDA_HOME:-/usr/local/cuda}/include" \
+  --cuda-lib "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+  --archs 80,90 \
+  --head-dims all \
+  --jobs 16
+
+# Option B: reuse pip-installed jittor[cu128] + jittor-nvcc-cu128 (no system CUDA needed)
+SITE=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+python tools/release/build_flash_attn_wheel.py \
+  --fa-root /path/to/flash-attention \
+  --output-dir dist/flash-attn \
+  --nvcc-path "$SITE/jittor_nvcc/cu128/bin/nvcc" \
+  --cuda-include "$SITE/nvidia/cuda_runtime/include" \
+  --cuda-include "$SITE/nvidia/cuda_cccl/include" \
+  --cuda-lib "$SITE/nvidia/cuda_runtime/lib" \
+  --archs 80,90 \
+  --head-dims all \
+  --jobs 16
+```
+
+Useful build flags:
+- `--archs`: pass a single SM for fast local builds (e.g. `--archs 89` for RTX 4090); `--archs 80,90` produces a portable fatbin and appends PTX for the highest SM to cover newer GPUs.
+- `--head-dims`: defaults to `all` (`32,64,96,128,192,256`); pass e.g. `--head-dims 64,128` to cut compile time substantially when only common transformer dims are needed.
+- `--build-dir`: keep `.o` files across runs for incremental rebuilds; `--ccbin` selects an explicit host `g++` when the system default GCC is too new for `nvcc`.
+
+3. Install and verify:
+
+```bash
+python -m pip install dist/flash-attn/jittor_flash_attn_cu12-*.whl
+JT_USE_CUDA=1 python -c "import flash_attn_jittor as fa; print(fa.info())"
+```
+
+### Build `tiny-cuda-nn` and `gsplat` from source
+
+Both packages ship matching pure C-ABI wheel builders with the same `--archs`, `--build-dir`, `--ccbin`, and `--jobs` flags:
+
+```bash
+# tiny-cuda-nn (v2.0)
+git clone --depth 1 --branch v2.0 --recursive \
+  https://github.com/NVlabs/tiny-cuda-nn.git /path/to/tiny-cuda-nn
+python tools/release/build_tcnn_wheel.py \
+  --tcnn-root /path/to/tiny-cuda-nn \
+  --output-dir dist/tcnn \
+  --nvcc-path "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+  --cuda-include "${CUDA_HOME:-/usr/local/cuda}/include" \
+  --cuda-lib "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+  --archs 80,86,89,90 --jobs 16
+
+# gsplat (v1.5.3)
+git clone --depth 1 --branch v1.5.3 --recursive \
+  https://github.com/nerfstudio-project/gsplat.git /path/to/gsplat
+python tools/release/build_gsplat_wheel.py \
+  --gsplat-root /path/to/gsplat \
+  --output-dir dist/gsplat \
+  --nvcc-path "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+  --cuda-include "${CUDA_HOME:-/usr/local/cuda}/include" \
+  --cuda-lib "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+  --archs 80,86,89,90 --jobs 16
 ```
 
 ## Add Torch compatibility when needed

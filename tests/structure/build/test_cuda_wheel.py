@@ -1000,6 +1000,107 @@ class TestMultiVersionCudaWheelStacks(unittest.TestCase):
                 file_type = stat.S_IFMT(info.external_attr >> 16)
                 self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
 
+    def test_build_tcnn_wheel_packaging_and_version_detection(self):
+        import stat
+        import zipfile
+
+        builder_path = Path(__file__).resolve().parents[3] / "tools/release/build_tcnn_wheel.py"
+        spec = importlib.util.spec_from_file_location("jittor_build_tcnn_wheel_test", builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+
+        self.assertEqual(builder.parse_archs("89,80,90"), (80, 89, 90))
+
+        fake_root = Path(self.directory.name) / "fake-tcnn"
+        fake_root.mkdir(parents=True, exist_ok=True)
+        (fake_root / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.18)\nproject(tiny-cuda-nn VERSION 2.0 LANGUAGES CXX CUDA)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(builder.detect_tcnn_version(fake_root), "2.0.0")
+
+        fake_so = Path(self.directory.name) / "libjittor_tcnn.so"
+        fake_so.write_bytes(b"\x7fELFfake-tcnn")
+        out_dir = Path(self.directory.name) / "tcnn-dist"
+        whl = builder.package_tcnn_wheel(
+            fake_so, out_dir, tcnn_version="2.0.0", cuda_major=12,
+            archs=(80, 86, 89, 90), arch="x86_64",
+        )
+        self.assertEqual(whl.name, "jittor_tcnn_cu12-2.0.0-py3-none-manylinux_2_17_x86_64.whl")
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("tcnn_jittor/__init__.py", names)
+            self.assertIn("tcnn_jittor/_lib.py", names)
+            self.assertIn("tcnn_jittor/_ops.py", names)
+            self.assertIn("tcnn_jittor/modules.py", names)
+            self.assertIn("tcnn_jittor/lib/libjittor_tcnn.so", names)
+            lib_py = zf.read("tcnn_jittor/_lib.py").decode("utf-8")
+            self.assertNotIn("ctypes.RTLD_NOW", lib_py)
+            self.assertIn('getattr(os, "RTLD_NOW", 0)', lib_py)
+            for info in zf.infolist():
+                file_type = stat.S_IFMT(info.external_attr >> 16)
+                self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
+
+    def test_build_gsplat_wheel_packaging_and_kernel_extraction(self):
+        import stat
+        import zipfile
+
+        builder_path = Path(__file__).resolve().parents[3] / "tools/release/build_gsplat_wheel.py"
+        spec = importlib.util.spec_from_file_location("jittor_build_gsplat_wheel_test", builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+
+        self.assertEqual(builder.parse_archs("90,80"), (80, 90))
+        self.assertEqual(builder.parse_cdims("all"), builder.DEFAULT_CDIMS)
+        self.assertEqual(builder.parse_cdims("3,4,16"), (3, 4, 16))
+
+        sample_cu = Path(self.directory.name) / "SampleKernel.cu"
+        sample_cu.write_text(
+            '#include <ATen/core/Tensor.h>\n'
+            '#include <c10/cuda/CUDAStream.h>\n'
+            '#include "Common.h"\n'
+            'namespace gsplat {\n'
+            '__global__ void my_kernel(float* x) { gpuAtomicAdd(x, 1.0f); }\n'
+            'void launch_my_kernel(const at::Tensor x) {\n'
+            '    my_kernel<<<1, 1>>>(x.data_ptr<float>());\n'
+            '}\n'
+            '#define __INS__(C) \\\n'
+            '    template void launch_my_kernel<C>();\n'
+            '__INS__(3)\n'
+            '#undef __INS__\n'
+            '} // namespace gsplat\n',
+            encoding="utf-8",
+        )
+        extracted = builder.extract_pure_cuda_kernels(sample_cu)
+        self.assertNotIn("<ATen/", extracted)
+        self.assertNotIn("<c10/", extracted)
+        self.assertNotIn("launch_my_kernel", extracted)
+        self.assertNotIn("__INS__", extracted)
+        self.assertIn("__global__ void my_kernel", extracted)
+        self.assertIn("atomicAdd(address, val)", extracted)
+
+        fake_so = Path(self.directory.name) / "libjittor_gsplat.so"
+        fake_so.write_bytes(b"\x7fELFfake-gsplat")
+        out_dir = Path(self.directory.name) / "gsplat-dist"
+        whl = builder.package_gsplat_wheel(
+            fake_so, out_dir, gsplat_version="1.5.3", cuda_major=12,
+            archs=(80, 86, 89, 90), cdims=builder.DEFAULT_CDIMS, arch="x86_64",
+        )
+        self.assertEqual(whl.name, "jittor_gsplat_cu12-1.5.3-py3-none-manylinux_2_17_x86_64.whl")
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("gsplat_jittor/__init__.py", names)
+            self.assertIn("gsplat_jittor/_lib.py", names)
+            self.assertIn("gsplat_jittor/_ops.py", names)
+            self.assertIn("gsplat_jittor/rendering.py", names)
+            self.assertIn("gsplat_jittor/lib/libjittor_gsplat.so", names)
+            lib_py = zf.read("gsplat_jittor/_lib.py").decode("utf-8")
+            self.assertNotIn("ctypes.RTLD_NOW", lib_py)
+            self.assertIn('getattr(os, "RTLD_NOW", 0)', lib_py)
+            for info in zf.infolist():
+                file_type = stat.S_IFMT(info.external_attr >> 16)
+                self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

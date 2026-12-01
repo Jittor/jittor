@@ -78,8 +78,11 @@ python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
 python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
   --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 
-# 可选：零编译安装预编译版 FlashAttention 2（CUDA 12，跨 Python 3.9+ 通用）
-python -m pip install jittor-flash-attn-cu12 \
+# 可选：零编译安装预编译纯 C-ABI CUDA 扩展（CUDA 12，跨 Python 3.9+ 通用）
+# - FlashAttention 2: jittor-flash-attn-cu12
+# - tiny-cuda-nn (HashGrid / FullyFusedMLP): jittor-tcnn-cu12
+# - gsplat (3D Gaussian Splatting): jittor-gsplat-cu12
+python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12 \
   --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 ```
 
