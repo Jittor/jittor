@@ -717,13 +717,18 @@ class _ProductOfOperands(jt.Function):
         self.a = jt.ops.reshape(a, a.shape)
         self.b = jt.ops.reshape(b, b.shape)
         self.product = product
+        self.product_dtype = product.dtype
 
     def execute(self, a, b):
-        return self.product
+        # Backward needs only the dtype. Release the private producer after
+        # the tape takes ownership so its output can be planned into a slice.
+        product = self.product
+        del self.product
+        return product
 
     def grad(self, g):
         a, b = self.a, self.b
-        g = g.cast(self.product.dtype)
+        g = g.cast(self.product_dtype)
         da = _sum_to_shape(matmul(g, _conj_last2(b)), a.shape).cast(a.dtype)
         db = _sum_to_shape(matmul(_conj_last2(a), g), b.shape).cast(b.dtype)
         return da, db

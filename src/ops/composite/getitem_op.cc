@@ -317,6 +317,20 @@ VarPtr GetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 VarPtr GetitemOp::grad_into(Var* acc, Var* dout) {
     VarPtr value = dout;
     if (value->dtype() != acc->dtype()) value = make_unary(value, acc->dtype());
+#ifdef IS_ACL
+    // A leading integer selects one contiguous slab of a dense accumulator.
+    // Native ACL can read and write that slab, but setitem(add) otherwise
+    // migrates the entire accumulator to the host for each sibling gradient.
+    if (vs.n == 1 && vs.slices[0].is_int() && acc->dtype() == ns_float32
+            && acc->is_contiguous()
+            && construction_target_backend(acc) == BackendId::Acl) {
+        static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
+        static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+        auto slab = make_getitem(acc, VarSlices(vs, true));
+        auto updated = make_binary(slab, value, ns_add);
+        return make_setitem(acc, VarSlices(vs, true), updated, ns_void);
+    }
+#endif
     return make_setitem(acc, VarSlices(vs, true), value, ns_add);
 }
 
