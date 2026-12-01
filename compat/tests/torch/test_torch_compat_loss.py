@@ -173,6 +173,41 @@ class TestCrossEntropy(Base):
                     atol=1e-5, msg=f"ce 4d none {dev}")
         both_devices(body)
 
+    def test_sequence_3d_and_volumetric_5d(self):
+        # DETR / sequence models pass (N, C, L) logits with (N, L) targets;
+        # 3D segmentation passes (N, C, D, H, W) with (N, D, H, W) targets.
+        rng = np.random.RandomState(104)
+        w = np.array([1.0, 0.5, 2.0, 0.1], dtype="float32")
+        for tag, shape in (("3d", (2, 4, 5)), ("5d", (2, 4, 2, 2, 2))):
+            logits = rng.randn(*shape).astype("float32")
+            tgt_shape = (shape[0],) + shape[2:]
+            tgt = rng.randint(0, 4, size=tgt_shape).astype("int64")
+            lp = np_logsoftmax(logits, 1)
+            per = -np.take_along_axis(lp, tgt[:, None], axis=1)[:, 0]
+            wt = w[tgt]
+            ref_w_mean = (per * wt).sum() / wt.sum()
+            # Gradient wrt logits for weighted mean reduction
+            probs = np.exp(lp)
+            onehot = np.zeros_like(probs)
+            it = np.nditer(tgt, flags=["multi_index"])
+            while not it.finished:
+                idx = it.multi_index
+                onehot[(idx[0], int(it[0])) + idx[1:]] = 1.0
+                it.iternext()
+            ref_grad = ((probs - onehot) * wt[:, None]) / wt.sum()
+
+            def body(dev):
+                x = t(logits).detach().requires_grad_(True)
+                loss = F.cross_entropy(x, t(tgt), weight=t(w))
+                self.scalar(loss.numpy(), ref_w_mean, msg=f"ce {tag} weighted mean {dev}")
+                loss.backward()
+                self.ac(x.grad.numpy(), ref_grad, atol=1e-5, msg=f"ce {tag} grad {dev}")
+                self.ac(F.cross_entropy(t(logits), t(tgt), reduction="none").numpy(),
+                        per, atol=1e-5, msg=f"ce {tag} none {dev}")
+                self.scalar(F.cross_entropy(t(logits), t(tgt), reduction="sum").numpy(),
+                            per.sum(), places=3, msg=f"ce {tag} sum {dev}")
+            both_devices(body)
+
     def test_soft_target(self):
         # torch: a float target with the same shape as input is a class-distribution
         # target (mixup / distillation). mean-reduction divides by N here, not by Σw.
