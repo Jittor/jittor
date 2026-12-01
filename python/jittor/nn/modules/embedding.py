@@ -57,10 +57,11 @@ class Embedding(jt.Module):
         )
 
     def reset_parameters(self):
-        weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
-        if self.padding_idx is not None:
-            weight[self.padding_idx] = 0
-        self.weight.update(weight)
+        with jt.no_grad():
+            weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
+            if self.padding_idx is not None:
+                weight[self.padding_idx] = 0
+            self.weight.update(weight)
 
 
 class EmbeddingBag(jt.Module):

@@ -223,8 +223,64 @@ class AudioDecoder:
         )
 
 
+@dataclass
+class VideoStreamMetadata:
+    """Metadata describing a video stream, matching torchcodec fields."""
+
+    duration_seconds_from_header: Optional[float] = None
+    duration_seconds: Optional[float] = None
+    begin_stream_seconds_from_header: float = 0.0
+    begin_stream_seconds: float = 0.0
+    bit_rate: Optional[int] = None
+    codec: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    num_frames_from_header: Optional[int] = None
+    num_frames: Optional[int] = None
+    average_fps_from_header: Optional[float] = None
+    average_fps: Optional[float] = None
+    stream_index: int = 0
+    path: Optional[str] = None
+
+
+@dataclass
+class FrameBatch:
+    """Decoded video frames container matching torchcodec's FrameBatch."""
+
+    data: object
+    pts_seconds: object
+    duration_seconds: object
+
+
+class VideoDecoder:
+    """Video decoder surface exported by ``torchcodec.decoders``.
+
+    Hugging Face ``datasets`` imports both ``AudioDecoder`` and
+    ``VideoDecoder`` from ``torchcodec.decoders`` for type checks during
+    feature serialization. Video stream decoding itself is not implemented in
+    this audio-backed Jittor shim and fails explicitly if invoked.
+    """
+
+    def __init__(
+        self,
+        source: Union[str, Path, bytes, bytearray, object],
+        *,
+        stream_index: Optional[int] = None,
+        dimension_order: str = "NCHW",
+        num_ffmpeg_threads: int = 1,
+        device: Optional[object] = "cpu",
+        seek_mode: str = "exact",
+    ):
+        raise NotImplementedError(
+            "VideoDecoder is not implemented by the Jittor torchcodec audio shim"
+        )
+
+
 __all__ = [
     "AudioDecoder",
     "AudioSamples",
     "AudioStreamMetadata",
+    "FrameBatch",
+    "VideoDecoder",
+    "VideoStreamMetadata",
 ]
