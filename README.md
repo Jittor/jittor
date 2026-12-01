@@ -36,6 +36,12 @@ Jittor 在本机编译内核，需要 **Python、C++ 编译器与 OpenMP**。
 建议使用独立虚拟环境；Linux、macOS 与兼容包的准备步骤见
 [安装指南](docs/getting-started/installation.md)。
 
+> **Linux 无系统 `g++` / 无 `sudo` 权限（如精简容器、集群节点，或系统 GCC 过新被 `nvcc` 拒绝）**：可直接通过 pip 安装 Jittor 提供的可重定位 GCC 12 wheel（内置 `g++`、`libgomp` 与 sysroot，无需 root）：
+> ```bash
+> python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+> ```
+> 安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与 OpenMP 运行库；如需指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
+
 ### 安装当前开发分支
 
 ```bash
@@ -66,6 +72,11 @@ python -m pip install "jittor[cu13]"
 
 # 从本仓库源码安装时：
 python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
+
+# 若需要匹配小版本的 nvcc 12.x（支持 cu122/cu124/cu126/cu128/cu129，例如老卡或仅装 CUDA 12 驱动），
+# 或在无系统 g++ / libgomp1 的精简 Linux 容器中一步装齐全部编译工具链：
+python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 ```
 
 安装完成后运行自检验证 GPU 计算：

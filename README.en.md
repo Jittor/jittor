@@ -37,6 +37,12 @@ Package requirements are declared in [`pyproject.toml`](pyproject.toml); reposit
 uses Python 3.11. Use a dedicated virtual environment. See the
 [installation guide](docs/getting-started/installation.en.md) for Linux, macOS, and compat setup.
 
+> **Linux without system `g++` or `sudo` (slim containers, HPC nodes, or host GCC rejected by `nvcc`)**: install Jittor's relocatable GCC 12 wheel (includes `g++`, `libgomp`, and sysroot; no root required):
+> ```bash
+> python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+> ```
+> Jittor automatically discovers `jittor-gcc` and its bundled OpenMP runtime in the active environment; set `JT_BUILD_CC_PATH` to override with a specific host compiler.
+
 ### Install this development branch
 
 ```bash
@@ -67,6 +73,11 @@ python -m pip install "jittor[cu13]"
 
 # From a source checkout:
 python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
+
+# With matching nvcc 12.x (cu122/cu124/cu126/cu128/cu129, e.g. CUDA 12 drivers or SM < 7.5)
+# and relocatable GCC 12 in one command on a bare Linux container (no system g++ or CUDA toolkit):
+python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
 ```
 
 Verify CUDA execution:
