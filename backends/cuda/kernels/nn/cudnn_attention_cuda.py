@@ -708,7 +708,9 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                     operands, tuple(map(_version, operands)), _version(out), scale, layout)
                 return out
     orig_query, orig_key, orig_value = query, key, value
-    packed_qkv = (None if training or query_shape != key_shape
+    q_phys, q_seq = _physical(query, allow_pending=not training)
+    q_own_contig = q_seq and q_phys._storage_is_contiguous() and int(q_phys.numel()) == int(query.numel())
+    packed_qkv = (None if training or query_shape != key_shape or q_own_contig
                   else _packed_qkv_view(query, key, value))
     used_pending = False
     if packed_qkv is not None:
@@ -716,15 +718,17 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         q_seq = k_seq = v_seq = True
         layout = _PACKED_QKV
     else:
-        query, q_seq = _physical(query, allow_pending=not training)
-        packed_kv = None if training else _packed_kv_view(key, value)
+        query = q_phys
+        k_phys, k_seq = _physical(key, allow_pending=not training)
+        k_own_contig = k_seq and k_phys._storage_is_contiguous() and int(k_phys.numel()) == int(key.numel())
+        packed_kv = None if training or k_own_contig else _packed_kv_view(key, value)
         if packed_kv is not None:
             key = value = packed_kv
             k_seq = v_seq = True
             layout = (_Q if q_seq else 0) | _PACKED_KV
             used_pending = query is not orig_query and orig_query._is_pending_contiguous()
         else:
-            key, k_seq = _physical(key, allow_pending=not training)
+            key = k_phys
             value, v_seq = _physical(value, allow_pending=not training)
             layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
             used_pending = any(
