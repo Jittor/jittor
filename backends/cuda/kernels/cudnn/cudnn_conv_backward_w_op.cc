@@ -218,11 +218,11 @@ void CudnnConvBackwardWOp::jit_run() {
         cudnn_benchmark = saved_benchmark;
         return built;
     }();
-    // cuDNN's first backend-API heuristic can accumulate these filter
-    // gradients in a single long reduction. With enough channels and
-    // spatial tiles, the Winograd transform and split reduction take less
-    // time. Query support and scratch size without timing any candidates.
-    const bool prefer_winograd = !req.benchmark && fp32_conv && !req.allow_tf32
+    // cuDNN's backend heuristics for strict-FP32 3x3 NCHW filter gradients can
+    // omit legacy Winograd Nonfused even when it is 20-25% faster. Without
+    // benchmarking, take Winograd directly; with benchmarking, time Winograd
+    // against the best backend plan once and cache the winner.
+    const bool winograd_eligible = fp32_conv && !req.allow_tf32
         && groups == 1 && filterFormat_@WFORMAT == CUDNN_TENSOR_NCHW
         && strideX[3] == 1 && strideY[3] == 1
         && strideX[2] == dimX[3] && strideY[2] == dimY[3]
@@ -232,8 +232,18 @@ void CudnnConvBackwardWOp::jit_run() {
         && strideh == 1 && stridew == 1 && dilationh == 1 && dilationw == 1
         && dimX[1] >= 64 && dimY[1] >= 64
         && dimX[2] >= 8 && dimX[3] >= 8 && dimY[2] >= 8 && dimY[3] >= 8;
-    if (!prefer_winograd && cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>()))
-        return;
+    const bool prefer_winograd = !req.benchmark && winograd_eligible;
+    ConvPlanEntry* bench_entry = nullptr;
+    if (!winograd_eligible) {
+        if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>()))
+            return;
+    } else if (req.benchmark) {
+        bench_entry = cudnn_conv_backend_entry(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+        if (bench_entry && bench_entry->prefer_legacy_winograd == 0) {
+            cudnn_conv_backend_execute_entry(*bench_entry, req.kind, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+            return;
+        }
+    }
 #endif
 
     // ---- legacy cuDNN API fallback: from here on descriptors are needed ----
@@ -265,19 +275,62 @@ void CudnnConvBackwardWOp::jit_run() {
             &beta, cudnnFdesc, w->ptr<Tw>());
     };
 #ifndef IS_ROCM
-    if (prefer_winograd) {
+    if (prefer_winograd || (winograd_eligible && req.benchmark)) {
         constexpr auto winograd = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED;
         size_t bytes = 0;
         auto status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
             handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, winograd, &bytes);
-        if (status == CUDNN_STATUS_SUCCESS && bytes <= mem_info.total_cuda_ram * max_workspace_ratio) {
-            status = run(winograd, bytes);
-            if (status == CUDNN_STATUS_SUCCESS) return;
+        const bool wino_fits = (status == CUDNN_STATUS_SUCCESS
+            && bytes <= mem_info.total_cuda_ram * max_workspace_ratio);
+        if (prefer_winograd || (bench_entry && bench_entry->prefer_legacy_winograd == 1)) {
+            if (wino_fits) {
+                status = run(winograd, bytes);
+                if (status == CUDNN_STATUS_SUCCESS) return;
+            }
+            if (status != CUDNN_STATUS_SUCCESS && status != CUDNN_STATUS_NOT_SUPPORTED
+                    && status != CUDNN_STATUS_ARCH_MISMATCH)
+                checkCudaErrors(status);
+            if (bench_entry) {
+                bench_entry->prefer_legacy_winograd = 0;
+                cudnn_conv_backend_execute_entry(*bench_entry, req.kind, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+                return;
+            }
+            if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) return;
+        } else if (bench_entry && bench_entry->prefer_legacy_winograd == -1) {
+            cudaStream_t stream = cuda_compute_stream(current_device());
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
+                cudaGetLastError();
+                capture = cudaStreamCaptureStatusNone;
+            }
+            if (wino_fits && capture == cudaStreamCaptureStatusNone && bench_entry->best_ms < 1e30f) {
+                float wino_ms = 1e30f;
+                CudnnWorkspace ws(bytes);
+                CudnnScalingType<Ty> alpha = 1, beta = 0;
+                auto exec_wino = [&]() {
+                    return cudnnConvolutionBackwardFilter(
+                        handle_, &alpha, cudnnIdesc, x->ptr<Tx>(), cudnnOdesc, y->ptr<Ty>(),
+                        cudnnConvDesc, winograd, ws.ptr, ws.size,
+                        &beta, cudnnFdesc, w->ptr<Tw>()) == CUDNN_STATUS_SUCCESS;
+                };
+                if (exec_wino()) {
+                    cudaEvent_t ev_start, ev_stop;
+                    cudaEventCreate(&ev_start); cudaEventCreate(&ev_stop);
+                    cudaEventRecord(ev_start, stream);
+                    bool ok = exec_wino() && exec_wino() && exec_wino() && exec_wino();
+                    cudaEventRecord(ev_stop, stream); cudaEventSynchronize(ev_stop);
+                    if (ok) cudaEventElapsedTime(&wino_ms, ev_start, ev_stop);
+                    cudaEventDestroy(ev_start); cudaEventDestroy(ev_stop);
+                }
+                if (wino_ms < bench_entry->best_ms) {
+                    bench_entry->prefer_legacy_winograd = 1;
+                    return;
+                }
+            }
+            bench_entry->prefer_legacy_winograd = 0;
+            cudnn_conv_backend_execute_entry(*bench_entry, req.kind, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+            return;
         }
-        if (status != CUDNN_STATUS_SUCCESS && status != CUDNN_STATUS_NOT_SUPPORTED
-                && status != CUDNN_STATUS_ARCH_MISMATCH)
-            checkCudaErrors(status);
-        if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) return;
     }
 #endif
     cudnnConvolutionBwdFilterAlgo_t algos[] = {

@@ -30,7 +30,50 @@ from .batch_norm_training_cuda import (
 
 
 def _header():
-    return f"#include <{library_resource('cub', 'home')}cub/cub.cuh>\n" + _WELFORD + _PAIR
+    return f"#include <{library_resource('cub', 'home')}cub/cub.cuh>\n" + _WELFORD + _PAIR + """
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+__device__ __forceinline__ float2 jt_gn_u32_to_f2_fp16(unsigned int u) {
+    return __half22float2(__halves2half2(
+        __ushort_as_half((unsigned short)(u & 0xffffu)),
+        __ushort_as_half((unsigned short)(u >> 16))));
+}
+__device__ __forceinline__ unsigned int jt_gn_f2_to_u32_fp16(float a, float b) {
+    __half2 h = __floats2half2_rn(a, b);
+    return (unsigned int)__half_as_ushort(__low2half(h))
+        | ((unsigned int)__half_as_ushort(__high2half(h)) << 16);
+}
+__device__ __forceinline__ float2 jt_gn_u32_to_f2_bf16(unsigned int u) {
+    return __bfloat1622float2(__halves2bfloat162(
+        __ushort_as_bfloat16((unsigned short)(u & 0xffffu)),
+        __ushort_as_bfloat16((unsigned short)(u >> 16))));
+}
+__device__ __forceinline__ unsigned int jt_gn_f2_to_u32_bf16(float a, float b) {
+    __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return (unsigned int)__bfloat16_as_ushort(__low2bfloat16(h))
+        | ((unsigned int)__bfloat16_as_ushort(__high2bfloat16(h)) << 16);
+}
+template <typename T>
+__device__ __forceinline__ float2 jt_gn_u32_to_f2(const T*, unsigned int) {
+    return make_float2(0.0f, 0.0f);
+}
+__device__ __forceinline__ float2 jt_gn_u32_to_f2(const jittor::float16*, unsigned int u) {
+    return jt_gn_u32_to_f2_fp16(u);
+}
+__device__ __forceinline__ float2 jt_gn_u32_to_f2(const jittor::bfloat16*, unsigned int u) {
+    return jt_gn_u32_to_f2_bf16(u);
+}
+template <typename T>
+__device__ __forceinline__ unsigned int jt_gn_f2_to_u32(const T*, float, float) {
+    return 0u;
+}
+__device__ __forceinline__ unsigned int jt_gn_f2_to_u32(const jittor::float16*, float a, float b) {
+    return jt_gn_f2_to_u32_fp16(a, b);
+}
+__device__ __forceinline__ unsigned int jt_gn_f2_to_u32(const jittor::bfloat16*, float a, float b) {
+    return jt_gn_f2_to_u32_bf16(a, b);
+}
+"""
 
 
 #: What `_group_norm_cuda_cls` can apply to its output in the same pass, as
@@ -43,7 +86,7 @@ _ACTIVATIONS = {
 
 
 @lru_cache(maxsize=128)
-def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act=""):
+def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act="", dtype="float32"):
     batch, channels, height, width = shape
     spatial = height * width
     channels_per_group = channels // num_groups
@@ -51,6 +94,10 @@ def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act=""):
     rows = batch * num_groups
     total = rows * group_size
     row_segments, per_row_segment = _segments(rows, group_size)
+    # Align segment boundary to `vector` elements for vectorized statistics loads.
+    if vector > 1 and per_row_segment % vector != 0:
+        per_row_segment += vector - (per_row_segment % vector)
+        row_segments = max(1, -(-group_size // per_row_segment))
     row_parts = row_segments * rows
     # The backward reads x and the gradient once for its sums, a plane -- one
     # channel of one sample -- or a chunk of one a block: every sum it needs
@@ -60,36 +107,64 @@ def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act=""):
     per_chunk = 4096
     chunks = max(1, -(-spatial // per_chunk))
     plane_parts = chunks * planes
-    plane_vector = 4 if spatial % 4 == 0 and vector == 4 else 1
+    plane_vector = 4 if spatial % 4 == 0 and dtype == "float32" else 1
     forward_act, grad_act = _ACTIVATIONS[act]
     # The activation, and its gradient from the normalized value, which the
     # backward recomputes from x rather than store: xhat * w + b.
     header = _header() + f"""
     __device__ __forceinline__ float jt_gn_act(float z) {{ {forward_act} }}
     __device__ __forceinline__ float jt_gn_act_grad(float gs, float z) {{ {grad_act} }}
+    __device__ unsigned int jt_gn_nchw_done[{rows}];
     """
     # For an item i of the tensor: its (sample, group) row and its channel.
-    locate = f"""
-        long long row = i * WIDTH / {group_size};
-        int channel = (int)((i * WIDTH / {spatial}) % {channels});
-    """
+    # `_elementwise` already computes `int c` (the channel), and `plane = spatial / WIDTH`.
+    # Using 32-bit math when total // WIDTH fits in int avoids 64-bit integer division.
+    def _locate(width):
+        items = total // width
+        idx_t = "int" if items < (1 << 31) else "long long"
+        plane = spatial // width
+        gplane = group_size // width
+        return f"""
+        {idx_t} row = i / {gplane};
+        int channel = c;
+        """
 
     def body(width, text):
-        return locate.replace("WIDTH", str(width)) + text
+        return _locate(width) + text
 
     apply_scalar = body(1, """
         float k = static_cast<float>(rstd[row]) * static_cast<float>(weight[channel]);
         float b = static_cast<float>(bias[channel]) - static_cast<float>(mean[row]) * k;
         y[i] = out0_type(jt_gn_act(static_cast<float>(x[i]) * k + b));
     """)
-    apply_v4 = body(4, """
+    if vector == 8:
+        vec_t = "uint4"
+        vec_bytes = 16
+        u2f = "jt_gn_u32_to_f2_fp16" if dtype == "float16" else "jt_gn_u32_to_f2_bf16"
+        f2u = "jt_gn_f2_to_u32_fp16" if dtype == "float16" else "jt_gn_f2_to_u32_bf16"
+        apply_vec = body(8, f"""
+        float k = rstd[row] * static_cast<float>(weight[channel]);
+        float b = static_cast<float>(bias[channel]) - mean[row] * k;
+        uint4 raw = reinterpret_cast<const uint4*>(x)[i];
+        float2 p0 = {u2f}(raw.x), p1 = {u2f}(raw.y), p2 = {u2f}(raw.z), p3 = {u2f}(raw.w);
+        uint4 out_raw;
+        out_raw.x = {f2u}(jt_gn_act(p0.x * k + b), jt_gn_act(p0.y * k + b));
+        out_raw.y = {f2u}(jt_gn_act(p1.x * k + b), jt_gn_act(p1.y * k + b));
+        out_raw.z = {f2u}(jt_gn_act(p2.x * k + b), jt_gn_act(p2.y * k + b));
+        out_raw.w = {f2u}(jt_gn_act(p3.x * k + b), jt_gn_act(p3.y * k + b));
+        reinterpret_cast<uint4*>(y)[i] = out_raw;
+        """)
+    else:
+        vec_t = "float4"
+        vec_bytes = 16
+        apply_vec = body(4, """
         float k = rstd[row] * static_cast<float>(weight[channel]);
         float b = static_cast<float>(bias[channel]) - mean[row] * k;
         float4 v = reinterpret_cast<const float4*>(x)[i];
         reinterpret_cast<float4*>(y)[i] = make_float4(
             jt_gn_act(v.x * k + b), jt_gn_act(v.y * k + b),
             jt_gn_act(v.z * k + b), jt_gn_act(v.w * k + b));
-    """)
+        """)
     grad_scalar = body(1, """
         float r = rstd[row], w = static_cast<float>(weight[channel]);
         float xhat = (static_cast<float>(x[i]) - mean[row]) * r;
@@ -113,69 +188,185 @@ def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act=""):
         reinterpret_cast<float4*>(grad_x)[i] = out;
     """ % rows)
 
-    def row_loop(text):
+    def _finish_row_block(is_single_seg):
+        if is_single_seg:
+            return f"""
+                    if (threadIdx.x == 0) {{
+                        mean[row] = total.mean;
+                        rstd[row] = rsqrtf(total.m2 / total.n + {eps:.9g}f);
+                    }}
+            """
         return f"""
-        int row = blockIdx.x;
-        long long begin = (long long)blockIdx.y * {per_row_segment};
-        long long end = begin + {per_row_segment};
-        if (end > {group_size}) end = {group_size};
-        const long long base = (long long)row * {group_size};
-        for (long long j = begin + threadIdx.x; j < end; j += {_THREADS}) {{
-            int channel = (row % {num_groups}) * {channels_per_group} + (int)(j / {spatial});
-            {text}
-        }}
-        """
-
-    # Formatted once per class, not on every call: 4.4 of the 18.9 us an
-    # apply took (a DDPM UNet calls one 65 times a step).
-    forward_src = f"""
-                __global__ static void group_norm_statistics(
-                        const in0_type* x, float* partial) {{
-                    typedef cub::BlockReduce<JtBnWelford, {_THREADS}> BlockReduce;
-                    __shared__ typename BlockReduce::TempStorage storage;
-                    // Welford per element. Shifted sums and squares lost a
-                    // factor of twenty against the two-pass variance over the
-                    // 800 K elements of an early ResNet-50 channel.
-                    JtBnWelford local{{0.0f, 0.0f, 0.0f}};
-                    {row_loop('''
-                        float value = static_cast<float>(x[base + j]);
-                        local.n += 1.0f;
-                        float delta = value - local.mean;
-                        local.mean += delta * __frcp_rn(local.n);
-                        local.m2 += delta * (value - local.mean);
-                    ''')}
-                    JtBnWelford total = BlockReduce(storage).Reduce(local, JtBnWelfordSum());
+                    __shared__ bool last;
                     if (threadIdx.x == 0) {{
                         int slot = blockIdx.y * {rows} + row;
                         partial[slot] = total.n;
                         partial[{row_parts} + slot] = total.mean;
                         partial[{2 * row_parts} + slot] = total.m2;
+                        __threadfence();
+                        last = atomicAdd(&jt_gn_nchw_done[row], 1u) == {row_segments - 1}u;
                     }}
-                }}
-                __global__ static void group_norm_finish(
-                        const float* partial, float* mean, float* rstd) {{
-                    int row = blockIdx.x * blockDim.x + threadIdx.x;
-                    if (row >= {rows}) return;
-                    JtBnWelford total{{0.0f, 0.0f, 0.0f}};
-                    for (int s = 0; s < {row_segments}; s++) {{
+                    __syncthreads();
+                    if (!last || threadIdx.x >= 32) return;
+                    __threadfence();
+                    JtBnWelford agg{{0.0f, 0.0f, 0.0f}};
+                    for (int s = threadIdx.x; s < {row_segments}; s += 32) {{
                         int slot = s * {rows} + row;
-                        JtBnWelford part{{partial[slot], partial[{row_parts} + slot],
-                                          partial[{2 * row_parts} + slot]}};
-                        total = JtBnWelfordSum()(total, part);
+                        JtBnWelford part{{__ldcg(partial + slot), __ldcg(partial + {row_parts} + slot),
+                                          __ldcg(partial + {2 * row_parts} + slot)}};
+                        agg = JtBnWelfordSum()(agg, part);
                     }}
-                    mean[row] = total.mean;
-                    rstd[row] = rsqrtf(total.m2 / total.n + {eps:.9g}f);
+                    for (int offset = 16; offset > 0; offset >>= 1) {{
+                        JtBnWelford other{{__shfl_down_sync(0xffffffffu, agg.n, offset),
+                                           __shfl_down_sync(0xffffffffu, agg.mean, offset),
+                                           __shfl_down_sync(0xffffffffu, agg.m2, offset)}};
+                        agg = JtBnWelfordSum()(agg, other);
+                    }}
+                    if (threadIdx.x == 0) {{
+                        mean[row] = agg.mean;
+                        rstd[row] = rsqrtf(agg.m2 / agg.n + {eps:.9g}f);
+                        jt_gn_nchw_done[row] = 0u;
+                    }}
+        """
+
+    stats_finish = _finish_row_block(row_segments == 1)
+    if vector > 1:
+        if vector == 8:
+            u2f = "jt_gn_u32_to_f2_fp16" if dtype == "float16" else "jt_gn_u32_to_f2_bf16"
+            vec_stats_step = f"""
+                        uint4 raw = xv[j];
+                        float2 p0 = {u2f}(raw.x), p1 = {u2f}(raw.y), p2 = {u2f}(raw.z), p3 = {u2f}(raw.w);
+                        if (cnt == 0) ref = p0.x;
+                        float d0 = p0.x - ref, d1 = p0.y - ref, d2 = p1.x - ref, d3 = p1.y - ref;
+                        float d4 = p2.x - ref, d5 = p2.y - ref, d6 = p3.x - ref, d7 = p3.y - ref;
+                        s1 += (d0 + d1) + (d2 + d3) + (d4 + d5) + (d6 + d7);
+                        s2 += (d0*d0 + d1*d1) + (d2*d2 + d3*d3) + (d4*d4 + d5*d5) + (d6*d6 + d7*d7);
+            """
+        else:
+            vec_stats_step = """
+                        float4 v = xv[j];
+                        if (cnt == 0) ref = v.x;
+                        float d0 = v.x - ref, d1 = v.y - ref, d2 = v.z - ref, d3 = v.w - ref;
+                        s1 += (d0 + d1) + (d2 + d3);
+                        s2 += (d0*d0 + d1*d1) + (d2*d2 + d3*d3);
+            """
+        vec_stats_loop = f"""
+                    const {vec_t}* xv = reinterpret_cast<const {vec_t}*>(x + base);
+                    long long vb = begin / {vector}, ve = end / {vector};
+                    float ref = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                    int cnt = 0;
+                    for (long long j = vb + threadIdx.x; j < ve; j += {_THREADS}) {{
+                        {vec_stats_step}
+                        cnt += {vector};
+                    }}
+                    if (cnt > 0) {{
+                        float inv = 1.0f / (float)cnt;
+                        local = {{(float)cnt, ref + s1 * inv, fmaxf(0.0f, s2 - s1 * s1 * inv)}};
+                    }}
+        """
+        stats_body = f"""
+                    if ((((size_t)(x + base)) & {vec_bytes - 1}) == 0 && (begin % {vector} == 0) && (end % {vector} == 0)) {{
+                        {vec_stats_loop}
+                    }} else {{
+                        float ref = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                        int cnt = 0;
+                        for (long long j = begin + threadIdx.x; j < end; j += {_THREADS}) {{
+                            float value = static_cast<float>(x[base + j]);
+                            if (cnt == 0) ref = value;
+                            float d = value - ref;
+                            s1 += d;
+                            s2 += d * d;
+                            cnt += 1;
+                        }}
+                        if (cnt > 0) {{
+                            float inv = 1.0f / (float)cnt;
+                            local = {{(float)cnt, ref + s1 * inv, fmaxf(0.0f, s2 - s1 * s1 * inv)}};
+                        }}
+                    }}
+        """
+    else:
+        stats_body = f"""
+                    float ref = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                    int cnt = 0;
+                    for (long long j = begin + threadIdx.x; j < end; j += {_THREADS}) {{
+                        float value = static_cast<float>(x[base + j]);
+                        if (cnt == 0) ref = value;
+                        float d = value - ref;
+                        s1 += d;
+                        s2 += d * d;
+                        cnt += 1;
+                    }}
+                    if (cnt > 0) {{
+                        float inv = 1.0f / (float)cnt;
+                        local = {{(float)cnt, ref + s1 * inv, fmaxf(0.0f, s2 - s1 * s1 * inv)}};
+                    }}
+        """
+
+    def _nchw_apply_kernels():
+        items_s = total
+        idx_s = "int" if items_s < (1 << 31) else "long long"
+        k_scalar = f"""
+        __global__ static void group_norm_apply(
+                const in0_type* x, const in1_type* weight, const in2_type* bias,
+                const float* mean, const float* rstd, out0_type* y) {{
+            {idx_s} stride = ({idx_s})gridDim.x * blockDim.x;
+            for ({idx_s} i = ({idx_s})blockIdx.x * blockDim.x + threadIdx.x;
+                    i < ({idx_s}){items_s}; i += stride) {{
+                int c = (int)((i / {spatial}) % {channels});
+                {apply_scalar}
+            }}
+        }}
+        """
+        if vector == 1:
+            return k_scalar, f"group_norm_apply<<<{max(1, min(-(-total // _THREADS), 65535 * 8))}, {_THREADS}>>>(in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);"
+        items_v = total // vector
+        idx_v = "int" if items_v < (1 << 31) else "long long"
+        plane_v = spatial // vector
+        k_vec = f"""
+        __global__ static void group_norm_apply_vec(
+                const in0_type* x, const in1_type* weight, const in2_type* bias,
+                const float* mean, const float* rstd, out0_type* y) {{
+            {idx_v} stride = ({idx_v})gridDim.x * blockDim.x;
+            for ({idx_v} i = ({idx_v})blockIdx.x * blockDim.x + threadIdx.x;
+                    i < ({idx_v}){items_v}; i += stride) {{
+                int c = (int)((i / {plane_v}) % {channels});
+                {apply_vec}
+            }}
+        }}
+        """
+        b_v = max(1, min(-(-items_v // _THREADS), 65535 * 8))
+        b_s = max(1, min(-(-total // _THREADS), 65535 * 8))
+        launch_str = (
+            f"if ((((size_t)in0_p | (size_t)out0_p) & {vec_bytes - 1}) == 0) "
+            f"group_norm_apply_vec<<<{b_v}, {_THREADS}>>>(in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);\n"
+            f"else group_norm_apply<<<{b_s}, {_THREADS}>>>(in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);"
+        )
+        return k_scalar + k_vec, launch_str
+
+    apply_kernels_src, apply_launch_src = _nchw_apply_kernels()
+    bwd_vector = 4 if spatial % 4 == 0 and dtype == "float32" else 1
+
+    # Formatted once per class, not on every call: 4.4 of the 18.9 us an
+    # apply took (a DDPM UNet calls one 65 times a step).
+    forward_src = f"""
+                __global__ static void group_norm_statistics(
+                        const in0_type* x, float* partial, float* mean, float* rstd) {{
+                    typedef cub::BlockReduce<JtBnWelford, {_THREADS}> BlockReduce;
+                    __shared__ typename BlockReduce::TempStorage storage;
+                    int row = blockIdx.x;
+                    long long begin = (long long)blockIdx.y * {per_row_segment};
+                    long long end = begin + {per_row_segment};
+                    if (end > {group_size}) end = {group_size};
+                    const long long base = (long long)row * {group_size};
+                    JtBnWelford local{{0.0f, 0.0f, 0.0f}};
+                    {stats_body}
+                    JtBnWelford total = BlockReduce(storage).Reduce(local, JtBnWelfordSum());
+                    {stats_finish}
                 }}
-                {_elementwise("group_norm_apply",
-                              "const in0_type* x, const in1_type* weight, "
-                              "const in2_type* bias, const float* mean, "
-                              "const float* rstd, out0_type* y",
-                              apply_scalar, apply_v4, total, spatial, channels, vector)}
+                {apply_kernels_src}
                 group_norm_statistics<<<dim3({rows}, {row_segments}), {_THREADS}>>>(
-                    in0_p, out3_p);
-                group_norm_finish<<<{_per_channel(rows)}>>>(out3_p, out1_p, out2_p);
-                {_launch("group_norm_apply", "in0_p, in1_p, in2_p, out1_p, out2_p, out0_p",
-                         ("in0_p", "out0_p"), total, vector)}
+                    in0_p, out3_p, out1_p, out2_p);
+                {apply_launch_src}
                 CHECK(0 == cudaGetLastError());
                 """
     backward_src = f"""
@@ -266,14 +457,14 @@ def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act=""):
                               "const float* mean, const float* rstd, "
                               "const in4_type* weight, const in5_type* bias, "
                               "const float* coef, out0_type* grad_x",
-                              grad_scalar, grad_v4, total, spatial, channels, vector)}
+                              grad_scalar, grad_v4, total, spatial, channels, bwd_vector)}
                 group_norm_backward_plane_sums<<<{-(-plane_parts // (_THREADS // 32))}, {_THREADS}>>>(
                     in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out3_p);
                 group_norm_backward_finish<<<{_per_channel(max(rows, channels))}>>>(
                     out3_p, in4_p, out1_p, out2_p, out4_p);
                 {_launch("group_norm_backward_apply",
                          "in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out4_p, out0_p",
-                         ("in0_p", "in1_p", "out0_p"), total, vector)}
+                         ("in0_p", "in1_p", "out0_p"), total, bwd_vector)}
                 CHECK(0 == cudaGetLastError());
                 """
 
@@ -311,6 +502,372 @@ def _group_norm_cuda_cls(shape, num_groups, eps, vector=1, act=""):
     return GroupNormCUDA
 
 
+def _nhwc_vec_plan(batch, spatial, channels, num_groups, elem_bytes):
+    """Choose coalesced 128-bit vector plan for NHWC GroupNorm, or None."""
+    cpg = channels // num_groups
+    if elem_bytes not in (2, 4):
+        return None
+    candidates = (8, 4) if elem_bytes == 2 else (4,)
+    for vec in candidates:
+        if channels % vec != 0:
+            continue
+        lanes = channels // vec
+        if not all(((tx * vec + vec - 1) // cpg) - ((tx * vec) // cpg) <= 1 for tx in range(lanes)):
+            continue
+        # Pick divisor `gpt` of `num_groups` so `tile_c = gpt * cpg` is divisible by `vec`
+        # and `tile_lanes = tile_c // vec` fits well in a 256-thread block.
+        best_gpt = None
+        for gpt in range(num_groups, 0, -1):
+            if num_groups % gpt != 0:
+                continue
+            tile_c = gpt * cpg
+            if tile_c % vec != 0:
+                continue
+            tl = tile_c // vec
+            if 1 <= tl <= 32:
+                best_gpt = gpt
+                break
+        if best_gpt is None:
+            for gpt in range(1, num_groups + 1):
+                if num_groups % gpt != 0:
+                    continue
+                tile_c = gpt * cpg
+                if tile_c % vec != 0:
+                    continue
+                tl = tile_c // vec
+                if tl <= 64:
+                    best_gpt = gpt
+                    break
+        if best_gpt is None:
+            continue
+        tile_c = best_gpt * cpg
+        tile_lanes = tile_c // vec
+        ty_dim = max(1, _THREADS // tile_lanes)
+        block_threads = tile_lanes * ty_dim
+        if block_threads < best_gpt:
+            continue
+        tiles = num_groups // best_gpt
+        wanted = -(-512 // max(1, batch * tiles))
+        most = max(1, spatial // max(1, ty_dim * 4))
+        segments = max(1, min(wanted, most, 256))
+        per_segment = -(-spatial // segments)
+        segments = max(1, -(-spatial // per_segment))
+        vec_bytes = vec * elem_bytes
+        vec_t = "uint4" if vec_bytes == 16 else "uint2"
+        return (vec, vec_bytes, vec_t, best_gpt, tile_c, tile_lanes, ty_dim,
+                block_threads, tiles, segments, per_segment)
+    return None
+
+
+def _emit_nhwc_vec_kernels(suffix, elem_bytes, plan, batch, spatial, channels,
+                           num_groups, channels_per_group, group_size, rows,
+                           row_parts, eps):
+    """Emit vectorized NHWC statistics + apply kernels for 2-byte or 4-byte types."""
+    (vec, vec_bytes, vec_t, gpt, tile_c, tile_lanes, ty_dim,
+     block_threads, tiles, segments, per_segment) = plan
+    same_group = (channels_per_group % vec == 0)
+    inv_group_size = 1.0 / float(group_size)
+
+    if elem_bytes == 2 and vec == 8:
+        unpack_stats = f"""
+            uint4 raw = *reinterpret_cast<const uint4*>(x + sample_base + (long long)p * {channels});
+            float2 p0 = jt_gn_u32_to_f2(x, raw.x), p1 = jt_gn_u32_to_f2(x, raw.y);
+            float2 p2 = jt_gn_u32_to_f2(x, raw.z), p3 = jt_gn_u32_to_f2(x, raw.w);
+            float v0 = p0.x, v1 = p0.y, v2 = p1.x, v3 = p1.y;
+            float v4 = p2.x, v5 = p2.y, v6 = p3.x, v7 = p3.y;
+        """
+        apply_step = f"""
+            uint4 in_raw = *reinterpret_cast<const uint4*>(x + off);
+            float2 p0 = jt_gn_u32_to_f2(x, in_raw.x), p1 = jt_gn_u32_to_f2(x, in_raw.y);
+            float2 p2 = jt_gn_u32_to_f2(x, in_raw.z), p3 = jt_gn_u32_to_f2(x, in_raw.w);
+            uint4 out_raw;
+            out_raw.x = jt_gn_f2_to_u32(y, jt_gn_act(p0.x * K0 + B0), jt_gn_act(p0.y * K1 + B1));
+            out_raw.y = jt_gn_f2_to_u32(y, jt_gn_act(p1.x * K2 + B2), jt_gn_act(p1.y * K3 + B3));
+            out_raw.z = jt_gn_f2_to_u32(y, jt_gn_act(p2.x * K4 + B4), jt_gn_act(p2.y * K5 + B5));
+            out_raw.w = jt_gn_f2_to_u32(y, jt_gn_act(p3.x * K6 + B6), jt_gn_act(p3.y * K7 + B7));
+            *reinterpret_cast<uint4*>(y + off) = out_raw;
+        """
+        kb_init = "\n".join(
+            f"        float K{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
+            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * K{k};"
+            for k in range(8)
+        )
+    elif elem_bytes == 2 and vec == 4:
+        unpack_stats = f"""
+            uint2 raw = *reinterpret_cast<const uint2*>(x + sample_base + (long long)p * {channels});
+            float2 p0 = jt_gn_u32_to_f2(x, raw.x), p1 = jt_gn_u32_to_f2(x, raw.y);
+            float v0 = p0.x, v1 = p0.y, v2 = p1.x, v3 = p1.y;
+        """
+        apply_step = f"""
+            uint2 in_raw = *reinterpret_cast<const uint2*>(x + off);
+            float2 p0 = jt_gn_u32_to_f2(x, in_raw.x), p1 = jt_gn_u32_to_f2(x, in_raw.y);
+            uint2 out_raw;
+            out_raw.x = jt_gn_f2_to_u32(y, jt_gn_act(p0.x * K0 + B0), jt_gn_act(p0.y * K1 + B1));
+            out_raw.y = jt_gn_f2_to_u32(y, jt_gn_act(p1.x * K2 + B2), jt_gn_act(p1.y * K3 + B3));
+            *reinterpret_cast<uint2*>(y + off) = out_raw;
+        """
+        kb_init = "\n".join(
+            f"        float K{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
+            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * K{k};"
+            for k in range(4)
+        )
+    else:
+        unpack_stats = f"""
+            float4 raw = *reinterpret_cast<const float4*>(x + sample_base + (long long)p * {channels});
+            float v0 = raw.x, v1 = raw.y, v2 = raw.z, v3 = raw.w;
+        """
+        apply_step = """
+            float4 in_raw = *reinterpret_cast<const float4*>(x + off);
+            *reinterpret_cast<float4*>(y + off) = make_float4(
+                jt_gn_act(in_raw.x * K0 + B0), jt_gn_act(in_raw.y * K1 + B1),
+                jt_gn_act(in_raw.z * K2 + B2), jt_gn_act(in_raw.w * K3 + B3));
+        """
+        kb_init = "\n".join(
+            f"        float K{k} = rstd[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
+            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - mean[sample * {num_groups} + (c0 + {k}) / {channels_per_group}] * K{k};"
+            for k in range(4)
+        )
+
+    if same_group:
+        lanes_per_group = channels_per_group // vec
+        if vec == 8:
+            accum_inner = """
+            float d0 = v0 - ref0, d1 = v1 - ref0, d2 = v2 - ref0, d3 = v3 - ref0;
+            float d4 = v4 - ref0, d5 = v5 - ref0, d6 = v6 - ref0, d7 = v7 - ref0;
+            s1_0 += (d0 + d1) + (d2 + d3) + (d4 + d5) + (d6 + d7);
+            s2_0 += (d0*d0 + d1*d1) + (d2*d2 + d3*d3) + (d4*d4 + d5*d5) + (d6*d6 + d7*d7);
+            """
+        else:
+            accum_inner = """
+            float d0 = v0 - ref0, d1 = v1 - ref0, d2 = v2 - ref0, d3 = v3 - ref0;
+            s1_0 += (d0 + d1) + (d2 + d3);
+            s2_0 += (d0*d0 + d1*d1) + (d2*d2 + d3*d3);
+            """
+        smem_decl = f"""
+        __shared__ float s_ref[{gpt}];
+        __shared__ float s_t1[{block_threads}];
+        __shared__ float s_t2[{block_threads}];"""
+        accum_body = f"""
+        const int g_lo = (tx * {vec}) / {channels_per_group};
+        const float ref0 = s_ref[g_lo];
+        float s1_0 = 0.0f, s2_0 = 0.0f;
+        for (int p = p_begin + ty; p < p_end; p += {ty_dim}) {{
+            {unpack_stats}
+            {accum_inner}
+        }}
+        s_t1[tid] = s1_0;
+        s_t2[tid] = s2_0;
+        """
+        reduce_group = f"""
+            float g1 = 0.0f, g2 = 0.0f;
+            for (int y_i = 0; y_i < {ty_dim}; ++y_i) {{
+                const int row_base = y_i * {tile_lanes} + lg * {lanes_per_group};
+                #pragma unroll
+                for (int x_i = 0; x_i < {lanes_per_group}; ++x_i) {{
+                    g1 += s_t1[row_base + x_i];
+                    g2 += s_t2[row_base + x_i];
+                }}
+            }}"""
+    else:
+        vs = ", ".join(f"v{k}" for k in range(vec))
+        smem_decl = f"""
+        __shared__ float s_ref[{gpt}];
+        __shared__ float s_t1_0[{block_threads}];
+        __shared__ float s_t2_0[{block_threads}];
+        __shared__ float s_t1_1[{block_threads}];
+        __shared__ float s_t2_1[{block_threads}];"""
+        accum_body = f"""
+        const int g_lo = (tx * {vec}) / {channels_per_group};
+        const int raw_split = (g_lo + 1) * {channels_per_group} - tx * {vec};
+        const int split = raw_split < {vec} ? raw_split : {vec};
+        const int g_hi = (split < {vec}) ? (g_lo + 1) : g_lo;
+        const float ref0 = s_ref[g_lo];
+        const float ref1 = s_ref[g_hi];
+        float s1_0 = 0.0f, s2_0 = 0.0f;
+        float s1_1 = 0.0f, s2_1 = 0.0f;
+        for (int p = p_begin + ty; p < p_end; p += {ty_dim}) {{
+            {unpack_stats}
+            float vv[{vec}] = {{{vs}}};
+            #pragma unroll
+            for (int k = 0; k < {vec}; k++) {{
+                if (k < split) {{
+                    float d = vv[k] - ref0;
+                    s1_0 += d;
+                    s2_0 += d * d;
+                }} else {{
+                    float d = vv[k] - ref1;
+                    s1_1 += d;
+                    s2_1 += d * d;
+                }}
+            }}
+        }}
+        s_t1_0[tid] = s1_0;
+        s_t2_0[tid] = s2_0;
+        s_t1_1[tid] = s1_1;
+        s_t2_1[tid] = s2_1;
+        """
+        reduce_group = f"""
+            const int tx_lo = (lg * {channels_per_group}) / {vec};
+            const int tx_hi = ((lg + 1) * {channels_per_group} - 1) / {vec};
+            float g1 = 0.0f, g2 = 0.0f;
+            for (int y_i = 0; y_i < {ty_dim}; ++y_i) {{
+                const int row_base = y_i * {tile_lanes};
+                for (int x_i = tx_lo; x_i <= tx_hi; ++x_i) {{
+                    if ((x_i * {vec}) / {channels_per_group} == lg) {{
+                        g1 += s_t1_0[row_base + x_i];
+                        g2 += s_t2_0[row_base + x_i];
+                    }} else {{
+                        g1 += s_t1_1[row_base + x_i];
+                        g2 += s_t2_1[row_base + x_i];
+                    }}
+                }}
+            }}"""
+
+    if segments == 1:
+        finish_group = f"""
+            {reduce_group}
+            float md = g1 * {inv_group_size:.9g}f;
+            float var = fmaxf(0.0f, g2 * {inv_group_size:.9g}f - md * md);
+            mean[row] = s_ref[lg] + md;
+            rstd[row] = rsqrtf(var + {eps:.9g}f);
+        """
+    else:
+        finish_group = f"""
+            {reduce_group}
+            int pslot = seg * {rows} + row;
+            partial[pslot] = g1;
+            partial[{row_parts} + pslot] = g2;
+            __threadfence();
+            if (atomicAdd(&jt_gn_nhwc_done[row], 1u) == {segments - 1}u) {{
+                __threadfence();
+                float tot1 = 0.0f, tot2 = 0.0f;
+                for (int s = 0; s < {segments}; s++) {{
+                    int sslot = s * {rows} + row;
+                    tot1 += __ldcg(partial + sslot);
+                    tot2 += __ldcg(partial + {row_parts} + sslot);
+                }}
+                float md = tot1 * {inv_group_size:.9g}f;
+                float var = fmaxf(0.0f, tot2 * {inv_group_size:.9g}f - md * md);
+                mean[row] = s_ref[lg] + md;
+                rstd[row] = rsqrtf(var + {eps:.9g}f);
+                jt_gn_nhwc_done[row] = 0u;
+            }}
+        """
+
+    apply_blocks_y = max(1, min(-(-spatial // ty_dim), max(1, 2048 // max(1, batch * tiles))))
+    if segments == 1:
+        kb_fused = "\n".join(
+            f"        float K{k} = s_rstd[(tx * {vec} + {k}) / {channels_per_group}] * static_cast<float>(weight[c0 + {k}]);\n"
+            f"        float B{k} = static_cast<float>(bias[c0 + {k}]) - s_mean[(tx * {vec} + {k}) / {channels_per_group}] * K{k};"
+            for k in range(vec)
+        )
+        kernels = f"""
+    __global__ static void group_norm_nhwc_fused_{suffix}(
+            const in0_type* __restrict__ x, const in1_type* __restrict__ weight,
+            const in2_type* __restrict__ bias, float* __restrict__ mean,
+            float* __restrict__ rstd, out0_type* __restrict__ y) {{{smem_decl}
+        __shared__ float s_mean[{gpt}];
+        __shared__ float s_rstd[{gpt}];
+        const int tid = threadIdx.x;
+        const int tile = blockIdx.x;
+        const int sample = blockIdx.z;
+        if (tid < {gpt}) {{
+            s_ref[tid] = static_cast<float>(x[(long long)sample * {spatial} * {channels}
+                + (long long)tile * {tile_c} + tid * {channels_per_group}]);
+        }}
+        __syncthreads();
+        const int tx = tid % {tile_lanes};
+        const int ty = tid / {tile_lanes};
+        const int p_begin = 0;
+        const int p_end = {spatial};
+        const long long sample_base = (long long)sample * {spatial} * {channels}
+            + (long long)tile * {tile_c} + tx * {vec};
+        {accum_body}
+        __syncthreads();
+        if (tid < {gpt}) {{
+            const int lg = tid;
+            const int row = sample * {num_groups} + tile * {gpt} + lg;
+            {reduce_group}
+            float md = g1 * {inv_group_size:.9g}f;
+            float var = fmaxf(0.0f, g2 * {inv_group_size:.9g}f - md * md);
+            float m_val = s_ref[lg] + md;
+            float r_val = rsqrtf(var + {eps:.9g}f);
+            s_mean[lg] = m_val;
+            s_rstd[lg] = r_val;
+            mean[row] = m_val;
+            rstd[row] = r_val;
+        }}
+        __syncthreads();
+        const int c0 = tile * {tile_c} + tx * {vec};
+{kb_fused}
+        for (int p = ty; p < {spatial}; p += {ty_dim}) {{
+            const long long off = sample_base + (long long)p * {channels};
+            {apply_step}
+        }}
+    }}
+    """
+        launch = f"""
+        group_norm_nhwc_fused_{suffix}<<<dim3({tiles}, 1, {batch}), {block_threads}>>>(
+            in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);
+    """
+        return kernels, launch, vec_bytes
+
+    kernels = f"""
+    __global__ static void group_norm_nhwc_statistics_{suffix}(
+            const in0_type* __restrict__ x, float* __restrict__ partial,
+            float* __restrict__ mean, float* __restrict__ rstd) {{{smem_decl}
+        const int tid = threadIdx.x;
+        const int tile = blockIdx.x;
+        const int seg = blockIdx.y;
+        const int sample = blockIdx.z;
+        if (tid < {gpt}) {{
+            s_ref[tid] = static_cast<float>(x[(long long)sample * {spatial} * {channels}
+                + (long long)tile * {tile_c} + tid * {channels_per_group}]);
+        }}
+        __syncthreads();
+        const int tx = tid % {tile_lanes};
+        const int ty = tid / {tile_lanes};
+        const int p_begin = seg * {per_segment};
+        int p_end = p_begin + {per_segment};
+        if (p_end > {spatial}) p_end = {spatial};
+        const long long sample_base = (long long)sample * {spatial} * {channels}
+            + (long long)tile * {tile_c} + tx * {vec};
+        {accum_body}
+        __syncthreads();
+        if (tid < {gpt}) {{
+            const int lg = tid;
+            const int row = sample * {num_groups} + tile * {gpt} + lg;
+            {finish_group}
+        }}
+    }}
+    __global__ static void group_norm_nhwc_apply_{suffix}(
+            const in0_type* __restrict__ x, const in1_type* __restrict__ weight,
+            const in2_type* __restrict__ bias, const float* __restrict__ mean,
+            const float* __restrict__ rstd, out0_type* __restrict__ y) {{
+        const int tid = threadIdx.x;
+        const int tx = tid % {tile_lanes};
+        const int ty = tid / {tile_lanes};
+        const int tile = blockIdx.x;
+        const int sample = blockIdx.z;
+        const int c0 = tile * {tile_c} + tx * {vec};
+{kb_init}
+        const long long base = (long long)sample * {spatial} * {channels} + c0;
+        const int stride = gridDim.y * {ty_dim};
+        for (int p = blockIdx.y * {ty_dim} + ty; p < {spatial}; p += stride) {{
+            const long long off = base + (long long)p * {channels};
+            {apply_step}
+        }}
+    }}
+    """
+    launch = f"""
+        group_norm_nhwc_statistics_{suffix}<<<dim3({tiles}, {segments}, {batch}), {block_threads}>>>(
+            in0_p, out3_p, out1_p, out2_p);
+        group_norm_nhwc_apply_{suffix}<<<dim3({tiles}, {apply_blocks_y}, {batch}), {block_threads}>>>(
+            in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);
+    """
+    return kernels, launch, vec_bytes
+
+
 @lru_cache(maxsize=128)
 def _group_norm_nhwc_source(shape, num_groups, eps, act=""):
     """Forward-only group norm over dense NHWC memory.
@@ -321,6 +878,11 @@ def _group_norm_nhwc_source(shape, num_groups, eps, act=""):
     every spatial position rather than one contiguous run, and the output is
     written in the same order so the layout carries on to the next
     convolution.
+
+    Note: C++ fast module dispatch (`py_module_call.cc`) invokes this function
+    with 4 arguments `(shape, num_groups, eps, act)` independent of dtype, so
+    vectorized half/bf16 vs float32 dispatch MUST be resolved via C++ type
+    overloads (`sizeof(in0_type)`) inside the generated CUDA source.
     """
     batch, height, width, channels = shape
     spatial = height * width
@@ -329,7 +891,14 @@ def _group_norm_nhwc_source(shape, num_groups, eps, act=""):
     rows = batch * num_groups
     total = rows * group_size
     row_segments, per_row_segment = _segments(rows, group_size)
-    row_parts = row_segments * rows
+    plan2 = _nhwc_vec_plan(batch, spatial, channels, num_groups, 2)
+    plan4 = _nhwc_vec_plan(batch, spatial, channels, num_groups, 4)
+    max_segments = max(
+        row_segments,
+        plan2[9] if plan2 is not None else 1,
+        plan4[9] if plan4 is not None else 1,
+    )
+    row_parts = max_segments * rows
     header = _header() + f"""
     __device__ __forceinline__ float jt_gn_act(float z) {{ {_ACTIVATIONS[act][0]} }}
     // Per row, how many of its segments have stored their partial. The last
@@ -338,7 +907,7 @@ def _group_norm_nhwc_source(shape, num_groups, eps, act=""):
     // shape, and one stream: no two calls of this kernel overlap.
     __device__ unsigned int jt_gn_nhwc_done[{rows}];
     """
-    source = f"""
+    scalar_kernels = f"""
     __global__ static void group_norm_nhwc_statistics(
             const in0_type* x, float* partial, float* mean, float* rstd) {{
         typedef cub::BlockReduce<JtBnWelford, {_THREADS}> BlockReduce;
@@ -409,12 +978,35 @@ def _group_norm_nhwc_source(shape, num_groups, eps, act=""):
             y[i] = out0_type(jt_gn_act(static_cast<float>(x[i]) * k + b));
         }}
     }}
-    group_norm_nhwc_statistics<<<dim3({rows}, {row_segments}), {_THREADS}>>>(
-        in0_p, out3_p, out1_p, out2_p);
-    group_norm_nhwc_apply<<<{max(1, min(-(-total // _THREADS), 65535 * 8))}, {_THREADS}>>>(
-        in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);
-    CHECK(0 == cudaGetLastError());
     """
+    extra_kernels = ""
+    branches = []
+    if plan2 is not None:
+        k2, l2, vb2 = _emit_nhwc_vec_kernels(
+            "vec2", 2, plan2, batch, spatial, channels, num_groups,
+            channels_per_group, group_size, rows, row_parts, eps)
+        extra_kernels += k2
+        branches.append(
+            f"if (sizeof(in0_type) == 2 && sizeof(out0_type) == 2 && "
+            f"((((size_t)in0_p | (size_t)out0_p) & {vb2 - 1}) == 0)) {{{l2}}}"
+        )
+    if plan4 is not None:
+        k4, l4, vb4 = _emit_nhwc_vec_kernels(
+            "vec4", 4, plan4, batch, spatial, channels, num_groups,
+            channels_per_group, group_size, rows, row_parts, eps)
+        extra_kernels += k4
+        branches.append(
+            f"if (sizeof(in0_type) == 4 && sizeof(out0_type) == 4 && "
+            f"((((size_t)in0_p | (size_t)out0_p) & {vb4 - 1}) == 0)) {{{l4}}}"
+        )
+    scalar_launch = f"""{{
+        group_norm_nhwc_statistics<<<dim3({rows}, {row_segments}), {_THREADS}>>>(
+            in0_p, out3_p, out1_p, out2_p);
+        group_norm_nhwc_apply<<<{max(1, min(-(-total // _THREADS), 65535 * 8))}, {_THREADS}>>>(
+            in0_p, in1_p, in2_p, out1_p, out2_p, out0_p);
+    }}"""
+    dispatch = (" else ".join(branches) + " else " + scalar_launch) if branches else scalar_launch
+    source = scalar_kernels + extra_kernels + dispatch + "\n    CHECK(0 == cudaGetLastError());\n"
     return header, source, rows, 3 * row_parts
 
 
@@ -683,8 +1275,14 @@ def _group_norm_cuda(x, num_groups, weight, bias, eps):
     shape = tuple(int(size) for size in x.shape)
     num_groups = int(num_groups)
     spatial = shape[2] * shape[3]
-    vector = 4 if spatial % 4 == 0 and _dtype_name(x.dtype) == "float32" else 1
-    cls = _group_norm_cuda_cls(shape, num_groups, float(eps), vector)
+    dtype = _dtype_name(x.dtype)
+    if dtype in ("float16", "bfloat16") and spatial % 8 == 0:
+        vector = 8
+    elif dtype == "float32" and spatial % 4 == 0:
+        vector = 4
+    else:
+        vector = 1
+    cls = _group_norm_cuda_cls(shape, num_groups, float(eps), vector, "", dtype)
     y = cls.apply(x, weight, bias)
 
     def fuse_activation(act):
@@ -694,7 +1292,7 @@ def _group_norm_cuda(x, num_groups, weight, bias, eps):
         # runs unless something else reads it.
         if act not in _ACTIVATIONS:
             return None
-        fused = _group_norm_cuda_cls(shape, num_groups, float(eps), vector, act)
+        fused = _group_norm_cuda_cls(shape, num_groups, float(eps), vector, act, dtype)
         return fused.apply(x, weight, bias)
     offer_activation(y, fuse_activation)
     return y

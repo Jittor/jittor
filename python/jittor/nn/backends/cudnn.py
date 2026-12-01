@@ -157,20 +157,14 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
         x_in = x if source is None else source
         x_nchw = source is None
         w_oihw = (layout == "oihw")
-        y = cudnn.cudnn_conv(
-            x_in, filter_, sh, sw, ph, pw, dh, dw, groups,
-            "abcd" if x_nchw else "acdb", layout, "acdb")
-        if bias is not None:
-            y_out = y + bias_for_compute_dtype(y, bias)
-        else:
-            y_out = y
-        view = channels_last_view(y_out)
-        if (jt.flags.no_grad and not jt.flags.amp_reg and groups == 1
-                and _jittor_dtype_name(x.dtype) in _HALF
-                and x_in._storage_is_contiguous() and filter_._storage_is_contiguous()):
+        can_epilogue = (jt.flags.no_grad and not jt.flags.amp_reg and groups == 1
+                        and _jittor_dtype_name(x.dtype) in _HALF
+                        and x_in._storage_is_contiguous() and filter_._storage_is_contiguous())
+        b_var = bias_for_compute_dtype(x_in, bias) if (can_epilogue and bias is not None) else None
+        fused_bias = None
+        if can_epilogue:
             x_ver = x_in._saved_storage_version()
             w_ver = filter_._saved_storage_version()
-            b_var = bias_for_compute_dtype(y, bias) if bias is not None else None
             b_ver = b_var._saved_storage_version() if isinstance(b_var, jt.Var) else None
 
             def _build_epilogue(scale=None, shift=None, residual=None, act=""):
@@ -203,6 +197,22 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
                     scale=scale, bias=eff_bias, residual=residual, act=act,
                 )
 
+            if not w_oihw and b_var is not None:
+                fused_bias = _build_epilogue()
+
+        if fused_bias is not None:
+            view, y_out = fused_bias
+        else:
+            y = cudnn.cudnn_conv(
+                x_in, filter_, sh, sw, ph, pw, dh, dw, groups,
+                "abcd" if x_nchw else "acdb", layout, "acdb")
+            if bias is not None:
+                y_out = y + bias_for_compute_dtype(y, bias)
+            else:
+                y_out = y
+            view = channels_last_view(y_out)
+
+        if can_epilogue:
             from jittor.nn.functional.activation import offer_activation
 
             def _activate(kind):

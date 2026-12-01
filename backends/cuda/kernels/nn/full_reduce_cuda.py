@@ -21,7 +21,7 @@ opaque CUB boundary. The fast path is installed over ``Var.sum`` and
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-from functools import lru_cache
+from functools import lru_cache, wraps
 
 import jittor as jt
 from jittor._runtime.backend_libraries import library_resource
@@ -224,6 +224,34 @@ def _spatial_reduction(args, kwargs):
     return keep if type(keep) is bool else None
 
 
+def _single_axis_reduction(ndim, args, kwargs):
+    """Return ``(norm_dim, keepdim)`` for a single-axis reduction, else ``None``."""
+    if ndim < 2 or len(args) > 2 or set(kwargs) - {"dim", "dims", "axis", "keepdim", "keepdims"}:
+        return None
+    dimensions = [kwargs[key] for key in ("dim", "dims", "axis") if key in kwargs]
+    if len(dimensions) > 1 or (args and dimensions):
+        return None
+    raw_dim = args[0] if args else dimensions[0] if dimensions else None
+    if isinstance(raw_dim, (list, tuple)):
+        if len(raw_dim) != 1 or type(raw_dim[0]) is not int:
+            return None
+        d = raw_dim[0]
+    elif type(raw_dim) is int:
+        d = raw_dim
+    else:
+        return None
+    norm_dim = d + ndim if d < 0 else d
+    if norm_dim < 0 or norm_dim >= ndim:
+        return None
+    keeps = [kwargs[key] for key in ("keepdim", "keepdims") if key in kwargs]
+    if len(keeps) > 1 or (len(args) > 1 and keeps):
+        return None
+    keep = args[1] if len(args) > 1 else keeps[0] if keeps else False
+    if type(keep) is not bool:
+        return None
+    return norm_dim, keep
+
+
 def _route(native, mean):
     """Route admitted whole-Var reductions and frozen spatial means.
 
@@ -240,6 +268,15 @@ def _route(native, mean):
                 fast = _spatial_mean_cuda(x, keepdim=keep)
                 if fast is not None:
                     return fast
+        if (not mean and jt.flags.no_grad and isinstance(x, jt.Var)
+                and x.placement_backend == 1 and not x.is_finished
+                and x._producer_op() == "binary.multiply"):
+            axis_spec = _single_axis_reduction(x.ndim, args, kwargs)
+            if axis_spec is not None:
+                from .softmax_cuda import try_fused_strided_softmax_sum
+                fused = try_fused_strided_softmax_sum(x, axis_spec[0], axis_spec[1])
+                if fused is not None:
+                    return fused
         if _is_full_reduction(args, kwargs):
             divisor = int(x.numel()) if mean and isinstance(x, jt.Var) else None
             if mean and divisor is None:
@@ -253,6 +290,23 @@ def _route(native, mean):
     reduce_entry.__name__ = getattr(native, "__name__", "reduce_entry")
     reduce_entry._full_reduce_native = native
     return reduce_entry
+
+
+def _wrap_index_select(native):
+    @wraps(native)
+    def index_select_entry(input, dim, indices):
+        out = native(input, dim, indices)
+        if (jt.flags.no_grad and isinstance(out, jt.Var)
+                and isinstance(input, jt.Var) and isinstance(indices, jt.Var)
+                and (dim == 0 or dim == -input.ndim)
+                and input.ndim == 2 and indices.ndim == 1
+                and input.placement_backend == 1 and indices.placement_backend == 1):
+            from .softmax_cuda import record_pending_row_gather
+            record_pending_row_gather(out, input, indices)
+        return out
+
+    index_select_entry._native_index_select = native
+    return index_select_entry
 
 
 def install_full_reduce_fast_path():
@@ -287,6 +341,10 @@ def install_full_reduce_fast_path():
         if native is None:
             continue
         setattr(jt, name, _route(native, mean=is_mean))
+    if hasattr(jt.Var, "index_select"):
+        jt.Var.index_select = _wrap_index_select(jt.Var.index_select)
+    if hasattr(jt, "index_select"):
+        jt.index_select = _wrap_index_select(jt.index_select)
     jt.Var._full_reduce_fast_path = True
 
 

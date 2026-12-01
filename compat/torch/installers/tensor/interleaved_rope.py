@@ -1,5 +1,7 @@
 """Recognize the adjacent-pair RoPE expression built from stock Tensor ops."""
 
+import sys
+
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad
@@ -118,7 +120,12 @@ def try_pair_assignment(dst, index, value):
         return None, None
     from jittor._runtime import step_capture
 
-    if not step_capture.active() or dst._is_view():
+    in_capture = step_capture.active()
+    if dst._is_view():
+        return None, None
+    if not in_capture and (jt.flags.keep_graph != 0 or dst._mem_ptr_now
+                           or step_capture.tracing()
+                           or getattr(dst, "_torch_data_owner", None) is not None):
         return None, None
     if dst._producer_name() == "empty":
         operands = _pair_rotation(value, lane)
@@ -132,12 +139,33 @@ def try_pair_assignment(dst, index, value):
     if (operands is None or tuple(tuple(v._saved_storage_version()) for v in operands) != saved[2]
             or tuple(operands[0].shape) != shape or operands[0].dtype != dst.dtype):
         return None, None
-    return try_dispatch("nn.interleaved_rope.inference", *operands, pair_coefficients=True), None
+    fused = try_dispatch("nn.interleaved_rope.inference", *operands, pair_coefficients=True)
+    if fused is None:
+        return None, None
+    if not in_capture:
+        # Outside step capture, Write #1 already proved via
+        # _try_defer_unaliased_inplace that dst started unallocated, unviewed,
+        # unaliased, and unread. Confirm no in-place mutation (version check
+        # above), materialization, or new Python reference (view / .data / alias)
+        # appeared since Write #1, then rebind dst directly to fused so the dead
+        # first-half setitem graph is dropped and _copy_into is a pointer-equal
+        # no-op.
+        if (dst._producer_name() != "setitem"
+                or len(saved) < 4 or sys.getrefcount(dst) >= saved[3]):
+            return None, None
+        dst._jt_pair_assignment = None
+        dst.assign(fused)
+    return fused, None
 
 
 def remember_pair_assignment(dst, tag):
     if tag is not None:
-        dst._jt_pair_assignment = (tuple(dst._saved_storage_version()), *tag)
+        if dst.is_finished or dst._mem_ptr_now:
+            dst._jt_pair_assignment = None
+            return
+        dst._jt_pair_assignment = (
+            tuple(dst._saved_storage_version()), *tag, sys.getrefcount(dst),
+        )
 
 
 def tag_stack(values, dim, out):

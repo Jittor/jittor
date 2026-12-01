@@ -386,11 +386,37 @@ def sigmoid(x):
     return jt.sigmoid(x)
 
 
+class _SwiGLUTrainingFunction(jt.Function):
+    """Differentiable vectorized CUDA SwiGLU ``silu(gate) * up``."""
+
+    def execute(self, gate, up):
+        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_forward_cuda
+
+        self.saved = (gate, up)
+        return _swiglu_forward_cuda(gate, up)
+
+    def grad(self, grad_out):
+        if grad_out is None:
+            return None, None
+        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_backward_cuda
+
+        gate, up = self.saved
+        return _swiglu_backward_cuda(grad_out, gate, up)
+
+
 def _remember_silu_operand(x, output):
-    if (jt.flags.no_grad and int(x.placement_backend) == 1
-            and not x._storage_is_contiguous()):
-        from jittor._runtime.step_capture import tracing
-        if tracing():
+    if int(x.placement_backend) == 1:
+        if jt.flags.no_grad:
+            if not x._storage_is_contiguous():
+                from jittor._runtime.step_capture import tracing
+                if tracing():
+                    output._jt_silu_operand = (
+                        x, x.var_ptr, x._saved_storage_version(),
+                        output.var_ptr, output._saved_storage_version(),
+                    )
+        elif (not jt.flags.amp_reg
+              and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+              and int(x.numel()) >= 65536):
             output._jt_silu_operand = (
                 x, x.var_ptr, x._saved_storage_version(),
                 output.var_ptr, output._saved_storage_version(),

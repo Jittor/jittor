@@ -43,6 +43,116 @@ __device__ static inline unsigned order_key_asc(float x) {
     unsigned bits = (x == 0.0f) ? 0u : __float_as_uint(x);
     return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
 }
+
+template<bool Largest>
+__device__ __forceinline__ bool topk_better(unsigned ka, int ia, unsigned kb, int ib) {
+    if constexpr (Largest) {
+        return (ka > kb) || (ka == kb && ia < ib);
+    } else {
+        return (ka < kb) || (ka == kb && ia < ib);
+    }
+}
+
+template<bool Largest>
+__device__ __forceinline__ void warp_bitonic_sort32(unsigned& k, int& id, int lane) {
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = (lane & size) != 0;
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned ok = __shfl_xor_sync(0xffffffffu, k, stride);
+            const int oid = __shfl_xor_sync(0xffffffffu, id, stride);
+            const bool want_better = ((lane & stride) == 0) ? !dir : dir;
+            if (topk_better<Largest>(ok, oid, k, id) == want_better) {
+                k = ok;
+                id = oid;
+            }
+        }
+    }
+}
+
+template<bool Largest>
+__device__ __forceinline__ void warp_bitonic_merge_top32(
+        unsigned& wk, int& wid, unsigned ck, int cid, int lane) {
+    warp_bitonic_sort32<Largest>(ck, cid, lane);
+    const unsigned rk = __shfl_sync(0xffffffffu, ck, 31 - lane);
+    const int rid = __shfl_sync(0xffffffffu, cid, 31 - lane);
+    if (topk_better<Largest>(rk, rid, wk, wid)) {
+        wk = rk;
+        wid = rid;
+    }
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const unsigned ok = __shfl_xor_sync(0xffffffffu, wk, stride);
+        const int oid = __shfl_xor_sync(0xffffffffu, wid, stride);
+        const bool want_better = (lane & stride) == 0;
+        if (topk_better<Largest>(ok, oid, wk, wid) == want_better) {
+            wk = ok;
+            wid = oid;
+        }
+    }
+}
+"""
+
+_WARP_SELECT_FWD = """
+__global__ static void warp_select_topk(@ARGS_DEF) {
+    @PRECALC
+    constexpr bool LARGEST = IS_LARGEST;
+    constexpr int K = SMALL_K;
+    constexpr unsigned PAD = LARGEST ? 0u : 0xffffffffu;
+    constexpr int INF_ID = 0x7fffffff;
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const long long row = (long long)blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    const long long rows = out0_shape0;
+    if (row >= rows) return;
+
+    const in0_type* row_in = in0_p + row * (long long)COLUMNS;
+    unsigned wk = (lane < COLUMNS) ? ORDER_KEY((float)(row_in[lane])) : PAD;
+    int wid = (lane < COLUMNS) ? lane : INF_ID;
+    warp_bitonic_sort32<LARGEST>(wk, wid, lane);
+
+    unsigned thresh_k = __shfl_sync(0xffffffffu, wk, K - 1);
+    int thresh_id = __shfl_sync(0xffffffffu, wid, K - 1);
+
+    unsigned bk = PAD;
+    int bid = INF_ID;
+
+    for (int base = 32; base < COLUMNS; base += 32) {
+        const int col = base + lane;
+        unsigned ck = PAD;
+        int cid = INF_ID;
+        bool pass = false;
+        if (col < COLUMNS) {
+            ck = ORDER_KEY((float)(row_in[col]));
+            cid = col;
+            pass = topk_better<LARGEST>(ck, cid, thresh_k, thresh_id);
+        }
+        if (__any_sync(0xffffffffu, pass)) {
+            if (__any_sync(0xffffffffu, pass && bid != INF_ID)) {
+                warp_bitonic_merge_top32<LARGEST>(wk, wid, bk, bid, lane);
+                thresh_k = __shfl_sync(0xffffffffu, wk, K - 1);
+                thresh_id = __shfl_sync(0xffffffffu, wid, K - 1);
+                bk = PAD;
+                bid = INF_ID;
+            }
+            if (pass) {
+                bk = ck;
+                bid = cid;
+            }
+        }
+    }
+    if (__any_sync(0xffffffffu, bid != INF_ID)) {
+        warp_bitonic_merge_top32<LARGEST>(wk, wid, bk, bid, lane);
+    }
+    if (lane < K) {
+        @out0(row, lane) = row_in[wid];
+        @out1(row, lane) = (int64_t)wid;
+    }
+}
+const long long _rows = out0_shape0;
+const unsigned _blocks = (unsigned)((_rows + 3LL) / 4LL);
+if (_blocks > 0) warp_select_topk<<<_blocks, 128>>>(@ARGS);
 """
 
 _TILE = """
@@ -331,6 +441,26 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
     sort_method = "SortDescending" if largest else "Sort"
     order_fn = "order_key_desc" if largest else "order_key_asc"
     pad_key = "0u" if largest else "0xffff0000u"
+
+    # Coalesced warp-per-row threshold-filtered bitonic selection for medium rows.
+    # Avoids full 32-bit CUB BlockRadixSort across all elements when k <= 32.
+    if 64 < cols <= 4096 and k <= 32 and rows >= 32:
+        source = (
+            _WARP_SELECT_FWD
+            .replace("IS_LARGEST", "true" if largest else "false")
+            .replace("COLUMNS", str(cols))
+            .replace("SMALL_K", str(k))
+            .replace("ORDER_KEY", order_fn)
+        )
+        vals, out_ids = jt.code(
+            [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
+            cuda_header=_HEADER, cuda_src=source,
+        )
+        if ndim != 2:
+            out_shape = orig_shape[:-1] + (k,)
+            vals = vals.reshape(out_shape)
+            out_ids = out_ids.reshape(out_shape)
+        return vals, out_ids
 
     ids = None
     cur_cols = cols

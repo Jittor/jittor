@@ -858,20 +858,21 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short(
     VecRow<D, DPT>::store(obase[row], lane, o_al, acc, inv);
 }
 
-// High-throughput FP32 forward for D == 64: 64x64 tiles, 128 threads (8x16),
-// 8x4 register tile (2.67 FMAs/float, outer-product FMA order for zero RAW
-// stalls, hoisted swiz64 base pointers), row-major XOR-swizzled 48 KB SMEM
-// (zero bank conflicts, 2 blocks/SM = 256 threads/SM = 2 warps/scheduler on
-// sm_89 with 100% SMEM carveout), 100% float4 loads and stores.
+// High-throughput FP32 forward for 32 <= D <= 64 (D % 4 == 0): 64x64 tiles,
+// 128 threads (8x16), 8x4 register tile (2.67 FMAs/float, outer-product FMA
+// order for zero RAW stalls, hoisted swiz64 base pointers), row-major
+// XOR-swizzled 48 KB SMEM (zero bank conflicts, 2 blocks/SM = 256 threads/SM =
+// 2 warps/scheduler on sm_89 with 100% SMEM carveout), 100% float4 loads/stores.
 constexpr int FWD64_THREADS = 128;
 
-template <bool CAUSAL, int MASK, bool DROPOUT, int KEY_WIDTH = 0>
+template <int D, bool CAUSAL, int MASK, bool DROPOUT, int KEY_WIDTH = 0>
 __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, float* __restrict__ o, float* __restrict__ normalizer,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
         mea::Rows vl, mea::Dropout dropout, mea::Rows ol) {
     constexpr int BQ = 64, BK = 64;
+    constexpr int D4 = D / 4;
     extern __shared__ float smem[];
     float* sq = smem;               // Q*scale [64][64], swizzled
     float* skv = sq + 4096;         // K [64][64] then V [64][64], swizzled
@@ -887,8 +888,8 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
     const bool v_al = ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
     const bool o_al = ((reinterpret_cast<size_t>(obase.p) & 15u) == 0) && ((obase.stride & 3) == 0);
 
-    for (int i = tid; i < 64 * 16; i += FWD64_THREADS) {
-        const int r = i >> 4, c4 = i & 15;
+    for (int i = tid; i < 64 * D4; i += FWD64_THREADS) {
+        const int r = i / D4, c4 = i - r * D4;
         float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
         if (q0 + r < lq) {
             const float* src = qb[q0 + r] + c4 * 4;
@@ -981,8 +982,8 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
                 if (shown >= 0) continue;
             }
             __syncthreads();
-            for (int i = tid; i < 64 * 16; i += FWD64_THREADS) {
-                const int r = i >> 4, c4 = i & 15;
+            for (int i = tid; i < 64 * D4; i += FWD64_THREADS) {
+                const int r = i / D4, c4 = i - r * D4;
                 float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
                 if (k0 + r < lk) {
                     const float* src = kb[k0 + r] + c4 * 4;
@@ -1000,7 +1001,7 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
                 const int krow0 = tx << 8;
                 const int ty2 = ty << 1;
                 #pragma unroll 4
-                for (int d4 = 0; d4 < 16; d4++) {
+                for (int d4 = 0; d4 < D4; d4++) {
                     const float* qb0 = sq + qrow0 + ((d4 ^ ty2) << 2);
                     const float* qb1 = sq + qrow0 + 256 + ((d4 ^ (ty2 + 1)) << 2);
                     const float* kb0 = skv + krow0 + ((d4 ^ tx) << 2);
@@ -1105,8 +1106,8 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
             }
             __syncthreads();
             const int v_rows = k_j4 * 4;
-            for (int i = tid; i < v_rows * 16; i += FWD64_THREADS) {
-                const int r = i >> 4, c4 = i & 15;
+            for (int i = tid; i < v_rows * D4; i += FWD64_THREADS) {
+                const int r = i / D4, c4 = i - r * D4;
                 float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
                 if (k0 + r < lk) {
                     const float* src = vb[k0 + r] + c4 * 4;
@@ -1116,7 +1117,7 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
                 *reinterpret_cast<float4*>(skv + mea::swiz64(r, c4)) = v4;
             }
             __syncthreads();
-            if (warp_has_q) {
+            if (warp_has_q && tx < D4) {
                 const int prow0 = ty << 9;
                 const int ty2 = ty << 1;
                 #pragma unroll 4
@@ -1182,13 +1183,15 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
         const int row = q0 + ty * 8 + r;
         if (row >= lq) continue;
         const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
-        float* ob = obase[row] + tx * 4;
-        if (o_al) {
-            *reinterpret_cast<float4*>(ob) = make_float4(
-                acc[r][0] * inv, acc[r][1] * inv, acc[r][2] * inv, acc[r][3] * inv);
-        } else {
-            ob[0] = acc[r][0] * inv; ob[1] = acc[r][1] * inv;
-            ob[2] = acc[r][2] * inv; ob[3] = acc[r][3] * inv;
+        if (tx < D4) {
+            float* ob = obase[row] + tx * 4;
+            if (o_al) {
+                *reinterpret_cast<float4*>(ob) = make_float4(
+                    acc[r][0] * inv, acc[r][1] * inv, acc[r][2] * inv, acc[r][3] * inv);
+            } else {
+                ob[0] = acc[r][0] * inv; ob[1] = acc[r][1] * inv;
+                ob[2] = acc[r][2] * inv; ob[3] = acc[r][3] * inv;
+            }
         }
         if (tx == 0 && normalizer) {
             const size_t index = ((size_t)bh * lq + row) * 2;
@@ -1520,7 +1523,7 @@ __device__ __forceinline__ int tile_visibility_64(const mea::Mask& mask, long lo
     return __syncthreads_and(all_zero) ? 2 : 1;
 }
 
-template <bool CAUSAL, int MASK, bool DROPOUT, typename DeltaT = float>
+template <int D, bool CAUSAL, int MASK, bool DROPOUT, typename DeltaT = float>
 __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ dout,
@@ -1528,6 +1531,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         float* __restrict__ dq, float* __restrict__ dk, float* __restrict__ dv,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
         mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Dropout dropout) {
+    constexpr int D4 = D / 4;
     extern __shared__ float smem[];
     float* sk = smem;                // K  [64][64], swizzled
     float* sv = sk + 4096;           // V  [64][64], swizzled
@@ -1551,9 +1555,11 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     const bool dk_al = ((reinterpret_cast<size_t>(dkb.p) & 15u) == 0) && ((dkb.stride & 3) == 0);
     const bool dv_al = ((reinterpret_cast<size_t>(dvb.p) & 15u) == 0) && ((dvb.stride & 3) == 0);
     const bool single_k_block = (gridDim.x == 1);
+    const int split_z = gridDim.z;
+    const int z_idx = blockIdx.z;
 
-    for (int i = tid; i < 64 * 16; i += BWD64_THREADS) {
-        const int r = i >> 4, c4 = i & 15;
+    for (int i = tid; i < 64 * D4; i += BWD64_THREADS) {
+        const int r = i / D4, c4 = i - r * D4;
         float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
         float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
         if (k0 + r < lk) {
@@ -1582,9 +1588,13 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
 
     const int q_start_tile = CAUSAL ? (k0 / BWD64_BQ) : 0;
     const int q_end_tile = (lq + BWD64_BQ - 1) / BWD64_BQ;
-    const int n_qtiles = q_end_tile - q_start_tile;
-    for (int qt = 0; qt < n_qtiles; ++qt) {
-        const int tile_idx = q_start_tile + ((qt + (int)blockIdx.x) % n_qtiles);
+    const int total_qtiles = q_end_tile - q_start_tile;
+    const int tiles_per_z = (total_qtiles + split_z - 1) / split_z;
+    const int z_begin = z_idx * tiles_per_z;
+    const int z_end = min(total_qtiles, z_begin + tiles_per_z);
+    const int my_qtiles = max(0, z_end - z_begin);
+    for (int qt = 0; qt < my_qtiles; ++qt) {
+        const int tile_idx = q_start_tile + z_begin + ((qt + (int)blockIdx.x) % my_qtiles);
         const int q0 = tile_idx * BWD64_BQ;
         const int q_lim = min(BWD64_BQ, lq - q0);
         const int q_i4 = (q_lim + 3) >> 2;
@@ -1602,8 +1612,8 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         }
         __syncthreads();
         const int q_pad4 = q_i4 * 4;
-        for (int i = tid; i < q_pad4 * 16; i += BWD64_THREADS) {
-            const int r = i >> 4, c4 = i & 15;
+        for (int i = tid; i < q_pad4 * D4; i += BWD64_THREADS) {
+            const int r = i / D4, c4 = i - r * D4;
             float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
             float4 o4 = make_float4(0.f, 0.f, 0.f, 0.f);
             if (q0 + r < lq) {
@@ -1635,7 +1645,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
                 dp[r][0] = dp[r][1] = dp[r][2] = dp[r][3] = 0.f;
             }
             #pragma unroll 4
-            for (int d4 = 0; d4 < 16; d4++) {
+            for (int d4 = 0; d4 < D4; d4++) {
                 const float* qb0 = sq + qrow0 + ((d4 ^ ty) << 2);
                 const float* kb0 = sk + krow0 + ((d4 ^ tx) << 2);
                 float4 qv[4], kv[4];
@@ -1678,7 +1688,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
             }
             // Phase A2: dP = dO @ V^T (4x4, outer-product FMA order, hoisted swiz64).
             #pragma unroll 4
-            for (int d4 = 0; d4 < 16; d4++) {
+            for (int d4 = 0; d4 < D4; d4++) {
                 const float* ob0 = sdo + qrow0 + ((d4 ^ ty) << 2);
                 const float* vb0 = sv + krow0 + ((d4 ^ tx) << 2);
                 float4 ov[4], vv[4];
@@ -1773,7 +1783,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         __syncthreads();
 
         // Phase B: dV += P^T @ dO and dK += dS^T @ (Q*scale) (4 keys x 4 dims, hoisted swiz64).
-        if (warp_has_k) {
+        if (warp_has_k && tx < D4) {
             #pragma unroll 4
             for (int i4 = 0; i4 < q_i4; i4++) {
                 const int sw_p0 = (i4 << 8) + ((ty ^ i4) << 2);
@@ -1806,7 +1816,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         }
 
         // Phase C: dQ += (dS * scale) @ K (4x4, outer-product FMA order, hoisted swiz64).
-        if (warp_has_q) {
+        if (warp_has_q && tx < D4) {
             float gq[4][4];
             #pragma unroll
             for (int r = 0; r < 4; r++) gq[r][0] = gq[r][1] = gq[r][2] = gq[r][3] = 0.f;
@@ -1874,25 +1884,34 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
             }
         }
     }
-    #pragma unroll
-    for (int r = 0; r < 4; r++) {
-        const int key = k0 + ty * 4 + r;
-        if (key >= lk) continue;
-        float* krow = dkb[key] + tx * 4;
-        float* vrow = dvb[key] + tx * 4;
-        if (dk_al) {
-            *reinterpret_cast<float4*>(krow) = make_float4(
-                gk[r][0], gk[r][1], gk[r][2], gk[r][3]);
-        } else {
-            krow[0] = gk[r][0]; krow[1] = gk[r][1];
-            krow[2] = gk[r][2]; krow[3] = gk[r][3];
-        }
-        if (dv_al) {
-            *reinterpret_cast<float4*>(vrow) = make_float4(
-                gv[r][0], gv[r][1], gv[r][2], gv[r][3]);
-        } else {
-            vrow[0] = gv[r][0]; vrow[1] = gv[r][1];
-            vrow[2] = gv[r][2]; vrow[3] = gv[r][3];
+    if (tx < D4 && (split_z == 1 || my_qtiles > 0)) {
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int key = k0 + ty * 4 + r;
+            if (key >= lk) continue;
+            float* krow = dkb[key] + tx * 4;
+            float* vrow = dvb[key] + tx * 4;
+            if (split_z == 1) {
+                if (dk_al) {
+                    *reinterpret_cast<float4*>(krow) = make_float4(
+                        gk[r][0], gk[r][1], gk[r][2], gk[r][3]);
+                } else {
+                    krow[0] = gk[r][0]; krow[1] = gk[r][1];
+                    krow[2] = gk[r][2]; krow[3] = gk[r][3];
+                }
+                if (dv_al) {
+                    *reinterpret_cast<float4*>(vrow) = make_float4(
+                        gv[r][0], gv[r][1], gv[r][2], gv[r][3]);
+                } else {
+                    vrow[0] = gv[r][0]; vrow[1] = gv[r][1];
+                    vrow[2] = gv[r][2]; vrow[3] = gv[r][3];
+                }
+            } else {
+                atomicAdd(krow + 0, gk[r][0]); atomicAdd(krow + 1, gk[r][1]);
+                atomicAdd(krow + 2, gk[r][2]); atomicAdd(krow + 3, gk[r][3]);
+                atomicAdd(vrow + 0, gv[r][0]); atomicAdd(vrow + 1, gv[r][1]);
+                atomicAdd(vrow + 2, gv[r][2]); atomicAdd(vrow + 3, gv[r][3]);
+            }
         }
     }
 }
@@ -2048,15 +2067,29 @@ def _backward_launch(d, call, delta_type="double"):
         f"mea_bwd::backward<{d}, {call.template()}, {delta_type}>",
         f"({lk_expr} + 31) / 32, {heads}",
         smem32, args, threads="mea_bwd::THREADS")
-    if d != 64:
+    if not (32 <= d <= 64 and d % 4 == 0):
         return "cudaMemsetAsync(out0_p, 0, out0->size, 0);\n" + fallback
     return f"""
     if ({lk_expr} > 64 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
         cudaMemsetAsync(out0_p, 0, out0->size, 0);
     {{
-        auto fn64 = mea_bwd::backward_d64<{call.template()}, {delta_type}>;
+        auto fn64 = mea_bwd::backward_d64<{d}, {call.template()}, {delta_type}>;
         if (cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM) == cudaSuccess) {{
-            fn64<<<dim3(({lk_expr} + 63) / 64, {heads}), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
+            const int k_blocks = ({lk_expr} + 63) / 64;
+            const int n_heads = {heads};
+            const int q_tiles = ({lq_expr} + 63) / 64;
+            int split_z = 1;
+            if (k_blocks * n_heads < 64 && q_tiles >= 8) {{
+                split_z = 128 / (k_blocks * n_heads);
+                if (split_z > q_tiles / 4) split_z = q_tiles / 4;
+                if (split_z > 8) split_z = 8;
+                if (split_z < 1) split_z = 1;
+            }}
+            if (split_z > 1) {{
+                cudaMemsetAsync(out1_p, 0, out1->size, 0);
+                cudaMemsetAsync(out2_p, 0, out2->size, 0);
+            }}
+            fn64<<<dim3(k_blocks, n_heads, split_z), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
         }} else {{
             cudaGetLastError();
             if ({lk_expr} <= 64 && {call.mask[0]} == 0 && !{str(bool(call.causal)).lower()})
@@ -2073,10 +2106,10 @@ def _forward_launch(d, rpt, call, out_normalizer="out1_p"):
     args = (f"in0_p, in1_p, in2_p, out0_p, {out_normalizer}, {lq_expr}, {lk_expr}, "
             f"{float(call.scale)!r}f, {call.args(3)}, "
             f"{_rows_args('out0', call.seq[0], call.heads_expr(), 1)}")
-    if d == 64 and rpt == 4:
+    if 32 <= d <= 64 and d % 4 == 0 and rpt == 4:
         return f"""
         {{
-            auto fn = mea_fwd::forward_d64<{call.forward_template()}>;
+            auto fn = mea_fwd::forward_d64<{d}, {call.forward_template()}>;
             cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 64 * 64 * 4);
             if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
                 cudaGetLastError();
@@ -2588,9 +2621,9 @@ def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
               scale=None, allow_reduced_precision=False):
     if not all(_jittor_dtype_name(t.dtype) == "float32" for t in (query, key, value)):
         return False
-    # Specialized 64x64 FP32 FlashAttention-2 forward/backward for D == 64
+    # Specialized 64x64 FP32 FlashAttention-2 forward/backward for 32 <= D <= 64 (D % 4 == 0)
     # outperforms materialized batched scores even during CUDA-graph capture.
-    if len(query.shape) == 4 and int(query.shape[3]) == 64:
+    if len(query.shape) == 4 and 32 <= int(query.shape[3]) <= 64 and int(query.shape[3]) % 4 == 0:
         return True
     from jittor.nn.functional.attention import _capture_prefers_batched_fp32
 

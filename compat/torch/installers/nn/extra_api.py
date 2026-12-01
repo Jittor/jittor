@@ -12,6 +12,7 @@ import types as _types_nn_private
 import warnings
 from ...context import get_install_context
 from ...types import _dtype_to_str
+from jittor._core.flags import _output_requires_grad as _output_requires_grad_fn
 from jittor._runtime.dispatch import try_dispatch as _try_dispatch
 from ...tensor_state import latest_optimizer
 from ...grad import _clip_grad_norm_device
@@ -641,7 +642,7 @@ def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
         or not weight._storage_is_contiguous()
     ):
         return None
-    if jt.flags.no_grad or (x.is_stop_grad() and weight.is_stop_grad()):
+    if not _output_requires_grad_fn(x, weight):
         if name not in ("float16", "bfloat16"):
             return None
         if not x._storage_is_contiguous():

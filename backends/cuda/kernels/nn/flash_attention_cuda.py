@@ -157,3 +157,20 @@ _flash_scaled_dot_product_attention.torch_frontend_loads_directly = True
 register_kernel("nn.scaled_dot_product_attention", "cuda",
                 _flash_scaled_dot_product_attention,
                 dtypes=("float16", "bfloat16"))
+
+def _lazy_fast_encoder_attention_supports(*args, **kwargs):
+    from .short_attention_cuda import _fast_encoder_attention_supports
+    return _fast_encoder_attention_supports(*args, **kwargs)
+
+
+def _lazy_fast_encoder_attention_cuda(*args, **kwargs):
+    from .short_attention_cuda import _fast_encoder_attention_cuda
+    return _fast_encoder_attention_cuda(*args, **kwargs)
+
+
+# Priority 10 sits below explicit CUTLASS efficient_attention (priority 20)
+# and above default cuDNN / fused_attention_f32 (priority 0).
+register_kernel("nn.fused_attention", "cuda",
+                _lazy_fast_encoder_attention_cuda,
+                supports=_lazy_fast_encoder_attention_supports,
+                priority=10)

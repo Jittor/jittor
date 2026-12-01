@@ -1,9 +1,11 @@
 """CUDA softmax kernels owned by the neural-network backend domain."""
 
 import math
+import weakref
 import jittor as jt
 from jittor import nn
 from functools import lru_cache
+from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import optional_kernel, select_kernel
 
@@ -942,7 +944,11 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
             )
             if jt.flags.no_grad:
                 src, mul_scale = _unwrap_pending_scalar_scale(a)
-                return cls.inference(src, norm_dim, mul_scale)
+                res = cls.inference(src, norm_dim, mul_scale)
+                if (not log and not zero_all_neg_inf and axis_len <= 32
+                        and src.placement_backend == 1 and src._storage_is_contiguous()):
+                    _record_strided_softmax(res, src, norm_dim, mul_scale)
+                return res
             return cls()(a, norm_dim)
         # Trailing singleton dimensions: reshape so the softmax axis is last.
         flat = a.reshape(a.shape[:norm_dim + 1])
@@ -1028,3 +1034,508 @@ int len = in0->shape[1];
 kernel<<<rows, {threads}>>>(in0_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 ''')
+
+
+# ---------------------------------------------------------------------------
+# Fused strided softmax + weighted-sum reduction:
+#   sum_k softmax(logits * mul_scale, dim=d)[..., k, ...] * val[..., k, ...]
+# Supports val = dense, val = a + b, val = index_select(table, 0, idx),
+# and val = index_select(table, 0, idx) + delta (e.g. local vector attention).
+# ---------------------------------------------------------------------------
+
+_STRIDED_SOFTMAX_PENDING = {}
+_PENDING_ROW_GATHER = {}
+
+
+def _record_strided_softmax(out, src, norm_dim, mul_scale):
+    oid = out.id
+    _STRIDED_SOFTMAX_PENDING[oid] = (
+        src._saved_storage_version(),
+        int(norm_dim),
+        float(mul_scale),
+        tuple(int(s) for s in out.shape),
+    )
+    weakref.finalize(out, _STRIDED_SOFTMAX_PENDING.pop, oid, None)
+
+
+def record_pending_row_gather(out, table, indices):
+    oid = out.id
+    _PENDING_ROW_GATHER[oid] = (
+        table._saved_storage_version(),
+        indices._saved_storage_version(),
+    )
+    weakref.finalize(out, _PENDING_ROW_GATHER.pop, oid, None)
+
+
+def _unwrap_pending_row_gather(v, expected_rows, expected_inner, expected_dtype, device_id):
+    if not _PENDING_ROW_GATHER:
+        return None
+    cur = v
+    for _ in range(4):
+        if cur.id in _PENDING_ROW_GATHER:
+            break
+        if not cur.is_finished and cur._producer_op() in ("reshape", "clone"):
+            ins = cur._inputs()
+            if len(ins) == 1:
+                cur = ins[0]
+                continue
+        break
+    entry = _PENDING_ROW_GATHER.get(cur.id)
+    if entry is None or cur.is_finished:
+        return None
+    cur_ins = cur._inputs()
+    if len(cur_ins) != 2:
+        return None
+    tbl, idx = cur_ins
+    tbl_ver, idx_ver = entry
+    if (tbl._saved_storage_version() != tbl_ver
+            or idx._saved_storage_version() != idx_ver):
+        return None
+    if (tbl.ndim != 2 or int(tbl.shape[1]) != expected_inner
+            or tbl.dtype != expected_dtype
+            or not tbl._storage_is_contiguous()
+            or tbl.placement_backend != 1 or tbl.device_id != device_id):
+        return None
+    if (idx.ndim != 1 or int(idx.shape[0]) != expected_rows
+            or _dtype_name(idx.dtype) not in ("int64", "int32")
+            or not idx._storage_is_contiguous()
+            or idx.placement_backend != 1 or idx.device_id != device_id):
+        return None
+    return tbl, idx
+
+
+_STRIDED_SOFTMAX_SUM_HEADER = r"""
+#include <type/fp16_compute.h>
+
+template<int K, bool HasAdd, typename T>
+__global__ static void softmax_strided_wsum_dense(
+        const T* __restrict__ logits,
+        const T* __restrict__ val0,
+        const T* __restrict__ val1,
+        T* __restrict__ out,
+        int64_t outer,
+        int64_t inner,
+        float mul_scale) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = outer * inner;
+    if (idx >= total) return;
+    const int64_t o = idx / inner;
+    const int64_t c = idx - o * inner;
+    const int64_t base = o * (int64_t)K * inner + c;
+    float w[K];
+    float vmax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const float v = float(logits[base + (int64_t)k * inner]) * mul_scale;
+        w[k] = v;
+        vmax = fmaxf(vmax, v);
+    }
+    float vsum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const float e = expf(w[k] - vmax);
+        w[k] = e;
+        vsum += e;
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int64_t off = base + (int64_t)k * inner;
+        float vv = float(val0[off]);
+        if constexpr (HasAdd) {
+            vv += float(val1[off]);
+        }
+        acc = __fmaf_rn(w[k], vv, acc);
+    }
+    out[idx] = T(acc / vsum);
+}
+
+template<int K, bool HasDelta, typename T, typename IdxT>
+__global__ static void softmax_strided_wsum_gather(
+        const T* __restrict__ logits,
+        const T* __restrict__ table,
+        const IdxT* __restrict__ indices,
+        const T* __restrict__ delta,
+        T* __restrict__ out,
+        int64_t outer,
+        int64_t inner,
+        int64_t num_rows,
+        int blocks_per_outer,
+        float mul_scale) {
+    __shared__ int64_t s_idx[K];
+    const int64_t o = (int64_t)blockIdx.x / blocks_per_outer;
+    if (o >= outer) return;
+    if (threadIdx.x < K) {
+        int64_t r = (int64_t)indices[o * K + threadIdx.x];
+        if (r < 0) r += num_rows;
+        s_idx[threadIdx.x] = (r >= 0 && r < num_rows) ? r : -1;
+    }
+    __syncthreads();
+    const int64_t tile = (int64_t)blockIdx.x - o * blocks_per_outer;
+    const int64_t c = tile * blockDim.x + threadIdx.x;
+    if (c >= inner) return;
+    const int64_t base = o * (int64_t)K * inner + c;
+    float w[K];
+    float vmax = -INFINITY;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const float v = float(logits[base + (int64_t)k * inner]) * mul_scale;
+        w[k] = v;
+        vmax = fmaxf(vmax, v);
+    }
+    float vsum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const float e = expf(w[k] - vmax);
+        w[k] = e;
+        vsum += e;
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int64_t r = s_idx[k];
+        float vv = (r >= 0) ? float(table[r * inner + c]) : 0.0f;
+        if constexpr (HasDelta) {
+            vv += float(delta[base + (int64_t)k * inner]);
+        }
+        acc = __fmaf_rn(w[k], vv, acc);
+    }
+    out[o * inner + c] = T(acc / vsum);
+}
+"""
+
+
+@lru_cache(maxsize=128)
+def _strided_softmax_sum_src(k_len, mode):
+    if mode == "dense":
+        return f"""
+        const int64_t outer = (int64_t)data.at("outer");
+        const int64_t inner = (int64_t)data.at("inner");
+        const float mul_scale = (float)data.at("scale");
+        const int64_t total = outer * inner;
+        if (total > 0) {{
+            const int blocks = (int)((total + 255) / 256);
+            softmax_strided_wsum_dense<{k_len}, false, in0_type><<<blocks, 256>>>(
+                in0_p, in1_p, static_cast<const in0_type*>(nullptr), out0_p, outer, inner, mul_scale);
+            CHECK(0 == cudaGetLastError());
+        }}
+        """
+    if mode == "add":
+        return f"""
+        const int64_t outer = (int64_t)data.at("outer");
+        const int64_t inner = (int64_t)data.at("inner");
+        const float mul_scale = (float)data.at("scale");
+        const int64_t total = outer * inner;
+        if (total > 0) {{
+            const int blocks = (int)((total + 255) / 256);
+            softmax_strided_wsum_dense<{k_len}, true, in0_type><<<blocks, 256>>>(
+                in0_p, in1_p, in2_p, out0_p, outer, inner, mul_scale);
+            CHECK(0 == cudaGetLastError());
+        }}
+        """
+    has_delta = "true" if mode == "gather_add" else "false"
+    delta_arg = "in3_p" if mode == "gather_add" else "static_cast<const in0_type*>(nullptr)"
+    return f"""
+    const int64_t outer = (int64_t)data.at("outer");
+    const int64_t inner = (int64_t)data.at("inner");
+    const int64_t num_rows = (int64_t)in1->shape[0];
+    const float mul_scale = (float)data.at("scale");
+    if (outer > 0 && inner > 0) {{
+        const int threads = (inner <= 128) ? 128 : 256;
+        const int blocks_per_outer = (int)((inner + threads - 1) / threads);
+        const int blocks = (int)(outer * blocks_per_outer);
+        softmax_strided_wsum_gather<{k_len}, {has_delta}, in0_type, in2_type><<<blocks, threads>>>(
+            in0_p, in1_p, in2_p, {delta_arg}, out0_p,
+            outer, inner, num_rows, blocks_per_outer, mul_scale);
+        CHECK(0 == cudaGetLastError());
+    }}
+    """
+
+
+def try_fused_strided_softmax_sum(prod_var, norm_dim, keepdim=False):
+    """Fuse ``(softmax(logits * scale, dim=d) * val).sum(dim=d)`` on CUDA inference."""
+    if (not _STRIDED_SOFTMAX_PENDING or not jt.flags.no_grad
+            or prod_var.is_finished or prod_var._producer_op() != "binary.multiply"):
+        return None
+    ins = prod_var._inputs()
+    if len(ins) != 2:
+        return None
+    lhs, rhs = ins
+    w = lhs
+    val = rhs
+    entry = _STRIDED_SOFTMAX_PENDING.get(lhs.id)
+    if entry is None:
+        w = rhs
+        val = lhs
+        entry = _STRIDED_SOFTMAX_PENDING.get(rhs.id)
+    if entry is None or w.is_finished:
+        return None
+    w_ins = w._inputs()
+    if len(w_ins) != 1:
+        return None
+    src = w_ins[0]
+    src_ver, sm_dim, mul_scale, sm_shape = entry
+    if sm_dim != norm_dim or tuple(int(s) for s in prod_var.shape) != sm_shape:
+        return None
+    if tuple(int(s) for s in val.shape) != sm_shape or val.dtype != prod_var.dtype:
+        return None
+    if (src._saved_storage_version() != src_ver
+            or src.dtype != prod_var.dtype or not src._storage_is_contiguous()
+            or src.placement_backend != 1 or val.placement_backend != 1
+            or src.device_id != val.device_id):
+        return None
+    dname = _dtype_name(src.dtype)
+    if dname not in ("float32", "float16", "bfloat16"):
+        return None
+    if dname != "float32" and (jt.flags.amp_reg & jt.amp_flags.reduce16_no_fp32_acc):
+        return None
+
+    k_len = sm_shape[norm_dim]
+    outer = 1
+    for s in sm_shape[:norm_dim]:
+        outer *= s
+    inner = 1
+    for s in sm_shape[norm_dim + 1:]:
+        inner *= s
+    if not (1 <= k_len <= 32) or inner <= 1 or outer <= 0 or outer * k_len * inner > 2147483647:
+        return None
+
+    out_shape = sm_shape[:norm_dim] + ((1,) if keepdim else ()) + sm_shape[norm_dim + 1:]
+    data = {"outer": int(outer), "inner": int(inner), "scale": float(mul_scale)}
+    device_id = src.device_id
+
+    if not val.is_finished and val._producer_op() == "binary.add":
+        add_ins = val._inputs()
+        if (len(add_ins) == 2
+                and tuple(int(s) for s in add_ins[0].shape) == sm_shape
+                and tuple(int(s) for s in add_ins[1].shape) == sm_shape
+                and add_ins[0].dtype == src.dtype and add_ins[1].dtype == src.dtype
+                and add_ins[0].placement_backend == 1 and add_ins[1].placement_backend == 1
+                and add_ins[0].device_id == device_id and add_ins[1].device_id == device_id):
+            a0, a1 = add_ins
+            g0 = _unwrap_pending_row_gather(a0, outer * k_len, inner, src.dtype, device_id)
+            if g0 is not None and a1._storage_is_contiguous():
+                tbl, idx = g0
+                return jt.code(
+                    out_shape, src.dtype, [src, tbl, idx, a1],
+                    data=data, cuda_header=_STRIDED_SOFTMAX_SUM_HEADER,
+                    cuda_src=_strided_softmax_sum_src(k_len, "gather_add"),
+                    backend="cuda",
+                ).stop_grad()
+            g1 = _unwrap_pending_row_gather(a1, outer * k_len, inner, src.dtype, device_id)
+            if g1 is not None and a0._storage_is_contiguous():
+                tbl, idx = g1
+                return jt.code(
+                    out_shape, src.dtype, [src, tbl, idx, a0],
+                    data=data, cuda_header=_STRIDED_SOFTMAX_SUM_HEADER,
+                    cuda_src=_strided_softmax_sum_src(k_len, "gather_add"),
+                    backend="cuda",
+                ).stop_grad()
+            if a0._storage_is_contiguous() and a1._storage_is_contiguous():
+                return jt.code(
+                    out_shape, src.dtype, [src, a0, a1],
+                    data=data, cuda_header=_STRIDED_SOFTMAX_SUM_HEADER,
+                    cuda_src=_strided_softmax_sum_src(k_len, "add"),
+                    backend="cuda",
+                ).stop_grad()
+
+    g = _unwrap_pending_row_gather(val, outer * k_len, inner, src.dtype, device_id)
+    if g is not None:
+        tbl, idx = g
+        return jt.code(
+            out_shape, src.dtype, [src, tbl, idx],
+            data=data, cuda_header=_STRIDED_SOFTMAX_SUM_HEADER,
+            cuda_src=_strided_softmax_sum_src(k_len, "gather"),
+            backend="cuda",
+        ).stop_grad()
+
+    if val._storage_is_contiguous():
+        return jt.code(
+            out_shape, src.dtype, [src, val],
+            data=data, cuda_header=_STRIDED_SOFTMAX_SUM_HEADER,
+            cuda_src=_strided_softmax_sum_src(k_len, "dense"),
+            backend="cuda",
+        ).stop_grad()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Fused vectorized broadcast-subtract + row-gather + add:
+#   out[o, k, c] = (q[o, 0, c] - k_table[idx[o, k], c]) + delta[o, k, c]
+# Avoids 32-bit integer divisions and scalar gather loops in local attention.
+# ---------------------------------------------------------------------------
+
+_BCAST_SUB_GATHER_ADD_HEADER = r"""
+template<int K, typename IdxT>
+__global__ static void bcast_sub_gather_add_f32_vec4(
+        const float* __restrict__ q,
+        const float* __restrict__ k_table,
+        const IdxT* __restrict__ indices,
+        const float* __restrict__ delta,
+        float* __restrict__ out,
+        int64_t outer,
+        int64_t inner4,
+        int64_t num_rows,
+        int warps_per_outer) {
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_id = ((int64_t)blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int64_t o = warp_id / warps_per_outer;
+    if (o >= outer) return;
+    const int64_t w_tile = warp_id - o * warps_per_outer;
+    const int64_t c4 = w_tile * 32 + lane;
+
+    int64_t my_idx = -1;
+    if (lane < K) {
+        int64_t r = (int64_t)indices[o * K + lane];
+        if (r < 0) r += num_rows;
+        my_idx = (r >= 0 && r < num_rows) ? r : -1;
+    }
+
+    const float4* q4 = reinterpret_cast<const float4*>(q);
+    const float4* k4 = reinterpret_cast<const float4*>(k_table);
+    const float4* d4 = reinterpret_cast<const float4*>(delta);
+    float4* o4 = reinterpret_cast<float4*>(out);
+
+    const bool valid = c4 < inner4;
+    const float4 qv = valid ? __ldg(q4 + o * inner4 + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int64_t base = o * (int64_t)K * inner4 + c4;
+
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        const int64_t r = __shfl_sync(0xffffffffu, my_idx, k);
+        if (valid) {
+            const float4 kv = (r >= 0) ? __ldg(k4 + r * inner4 + c4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 dv = d4[base + (int64_t)k * inner4];
+            o4[base + (int64_t)k * inner4] = make_float4(
+                (qv.x - kv.x) + dv.x,
+                (qv.y - kv.y) + dv.y,
+                (qv.z - kv.z) + dv.z,
+                (qv.w - kv.w) + dv.w);
+        }
+    }
+}
+
+template<int K, typename IdxT>
+__global__ static void bcast_sub_gather_add_f32_scalar(
+        const float* __restrict__ q,
+        const float* __restrict__ k_table,
+        const IdxT* __restrict__ indices,
+        const float* __restrict__ delta,
+        float* __restrict__ out,
+        int64_t outer,
+        int64_t inner,
+        int64_t num_rows) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = outer * inner;
+    if (idx >= total) return;
+    const int64_t o = idx / inner;
+    const int64_t c = idx - o * inner;
+    const float qv = q[idx];
+    const int64_t base = o * (int64_t)K * inner + c;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        int64_t r = (int64_t)indices[o * K + k];
+        if (r < 0) r += num_rows;
+        const float kv = (r >= 0 && r < num_rows) ? k_table[r * inner + c] : 0.0f;
+        out[base + (int64_t)k * inner] = (qv - kv) + delta[base + (int64_t)k * inner];
+    }
+}
+"""
+
+
+@lru_cache(maxsize=32)
+def _bcast_sub_gather_add_src(k_len):
+    return f"""
+    const int64_t outer = (int64_t)data.at("outer");
+    const int64_t inner = (int64_t)data.at("inner");
+    const int64_t num_rows = (int64_t)in1->shape[0];
+    if (outer > 0 && inner > 0) {{
+        const uintptr_t align = (uintptr_t)in0_p | (uintptr_t)in1_p | (uintptr_t)in3_p | (uintptr_t)out0_p;
+        if ((inner & 3) == 0 && (align & 15) == 0) {{
+            const int64_t inner4 = inner >> 2;
+            const int warps_per_outer = (int)((inner4 + 31) / 32);
+            const int64_t total_warps = outer * warps_per_outer;
+            const int blocks = (int)((total_warps + 3) / 4);
+            bcast_sub_gather_add_f32_vec4<{k_len}, in2_type><<<blocks, 128>>>(
+                in0_p, in1_p, in2_p, in3_p, out0_p,
+                outer, inner4, num_rows, warps_per_outer);
+        }} else {{
+            const int blocks = (int)((outer * inner + 255) / 256);
+            bcast_sub_gather_add_f32_scalar<{k_len}, in2_type><<<blocks, 256>>>(
+                in0_p, in1_p, in2_p, in3_p, out0_p,
+                outer, inner, num_rows);
+        }}
+        CHECK(0 == cudaGetLastError());
+    }}
+    """
+
+
+def _unwrap_bcast_axis_m2(v, out_shape, expected_dtype, device_id):
+    """Unwrap ``broadcast_to`` / ``reshape`` / ``clone`` of ``(outer..., 1, C)``."""
+    cur = v
+    outer_shape = out_shape[:-2]
+    inner = out_shape[-1]
+    for _ in range(5):
+        s = tuple(int(d) for d in cur.shape)
+        if (cur.dtype == expected_dtype and cur.placement_backend == 1
+                and cur.device_id == device_id and cur._storage_is_contiguous()):
+            if s == outer_shape + (1, inner) or s == outer_shape + (inner,):
+                return cur
+        if not cur.is_finished and cur._producer_op() in ("broadcast_to", "reshape", "clone"):
+            ins = cur._inputs()
+            if len(ins) == 1:
+                cur = ins[0]
+                continue
+        break
+    return None
+
+
+def try_fused_bcast_sub_gather_add(value):
+    """Fuse ``(q - gather(k_table, idx)) + delta`` into one vec4 warp kernel on FP32 CUDA."""
+    if (not _PENDING_ROW_GATHER or not jt.flags.no_grad
+            or value.is_finished or value._producer_op() != "binary.add"
+            or value.ndim < 3 or _dtype_name(value.dtype) != "float32"
+            or value.placement_backend != 1):
+        return None
+    out_shape = tuple(int(d) for d in value.shape)
+    k_len = out_shape[-2]
+    inner = out_shape[-1]
+    if not (1 <= k_len <= 32) or inner < 16 or (inner & 3) != 0:
+        return None
+    outer = 1
+    for d in out_shape[:-2]:
+        outer *= d
+    if outer <= 0 or outer * k_len * inner > 2147483647:
+        return None
+    add_ins = value._inputs()
+    if len(add_ins) != 2:
+        return None
+    sub_var, delta = add_ins
+    if sub_var.is_finished or sub_var._producer_op() != "binary.subtract":
+        sub_var, delta = delta, sub_var
+        if sub_var.is_finished or sub_var._producer_op() != "binary.subtract":
+            return None
+    device_id = value.device_id
+    if (tuple(int(d) for d in delta.shape) != out_shape
+            or delta.dtype != value.dtype
+            or delta.placement_backend != 1 or delta.device_id != device_id
+            or not delta._storage_is_contiguous()):
+        return None
+    sub_ins = sub_var._inputs()
+    if len(sub_ins) != 2:
+        return None
+    q_cand, k_cand = sub_ins
+    q_base = _unwrap_bcast_axis_m2(q_cand, out_shape, value.dtype, device_id)
+    if q_base is None:
+        return None
+    g = _unwrap_pending_row_gather(k_cand, outer * k_len, inner, value.dtype, device_id)
+    if g is None:
+        return None
+    k_tbl, flat_idx = g
+    return jt.code(
+        out_shape, value.dtype, [q_base, k_tbl, flat_idx, delta],
+        data={"outer": int(outer), "inner": int(inner)},
+        cuda_header=_BCAST_SUB_GATHER_ADD_HEADER,
+        cuda_src=_bcast_sub_gather_add_src(k_len),
+        backend="cuda",
+    ).stop_grad()

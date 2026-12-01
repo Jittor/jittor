@@ -63,6 +63,8 @@ struct ConvPlanEntry {
     uint64* destroy_counter = nullptr;
     cudnnBackendDescriptor_t plan = nullptr;
     int64 workspace = 0;
+    float best_ms = 1e30f;
+    int8_t prefer_legacy_winograd = -1;
     // Descriptors the plan was built from, kept alive with it.
     std::vector<cudnnBackendDescriptor_t> owned;
     bool valid = false;
@@ -71,7 +73,9 @@ struct ConvPlanEntry {
     ConvPlanEntry& operator=(const ConvPlanEntry&) = delete;
     ConvPlanEntry(ConvPlanEntry&& other) noexcept
         : device(other.device), stream(other.stream), destroy_counter(other.destroy_counter), plan(other.plan),
-          workspace(other.workspace), owned(std::move(other.owned)), valid(other.valid) {
+          workspace(other.workspace), best_ms(other.best_ms),
+          prefer_legacy_winograd(other.prefer_legacy_winograd),
+          owned(std::move(other.owned)), valid(other.valid) {
         other.plan = nullptr;
         other.owned.clear();
     }
@@ -241,8 +245,12 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         capture = cudaStreamCaptureStatusNone;
     }
     const bool can_time = r.benchmark && capture == cudaStreamCaptureStatusNone;
-    int max_candidates = can_time ? 16 : 1;
+    int max_candidates = can_time ? 20 : 1;
     for (auto mode : modes) {
+        if (mode == CUDNN_HEUR_MODE_FALLBACK && !candidates.empty()) break;
+        const int mode_cap = can_time
+            ? (mode == CUDNN_HEUR_MODE_B ? 12 : max_candidates)
+            : 1;
         Desc heur(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
         heur.set(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph.d);
         heur.set(CUDNN_ATTR_ENGINEHEUR_MODE, CUDNN_TYPE_HEUR_MODE, 1, &mode);
@@ -256,7 +264,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         int64_t got = 0;
         cudnnBackendGetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR,
             count, &got, cfgs.data());
-        for (int64_t i = 0; i < got && (int)candidates.size() < max_candidates; i++) {
+        for (int64_t i = 0; i < got && (int)candidates.size() < mode_cap; i++) {
             if (!engine_allowed(cfgs[i], fp32, r.allow_tf32)) continue;
             Desc plan(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
             plan.set(CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &cudnn_handle);
@@ -274,7 +282,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
             candidates.push_back({plan.release(), ws});
         }
         for (auto c : cfgs) if (c) cudnnBackendDestroyDescriptor(c);
-        if (candidates.size()) break;
+        if (!can_time && !candidates.empty()) break;
     }
     if (first_with_workspace.plan) {
         if (candidates.empty()) candidates.push_back(first_with_workspace);
@@ -282,11 +290,11 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     }
     if (candidates.empty()) return;
     int best = 0;
-    if (candidates.size() > 1) {
+    float best_ms = 1e30f;
+    if (candidates.size() > 1 || (can_time && candidates.size() == 1)) {
         // Measure on the active compute stream: warm once, time four runs, keep the fastest.
         cudaEvent_t start, stop;
         cudaEventCreate(&start); cudaEventCreate(&stop);
-        float best_ms = 1e30f;
         for (size_t i = 0; i < candidates.size(); i++) {
             size_t allocation; void* ws = nullptr;
             if (candidates[i].ws) ws = runtime_executor().temp_allocator->alloc(candidates[i].ws, allocation);
@@ -313,6 +321,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         if ((int)i != best) cudnnBackendDestroyDescriptor(candidates[i].plan);
     e.plan = candidates[best].plan;
     e.workspace = candidates[best].ws;
+    e.best_ms = best_ms;
     e.owned.reserve(6);
     e.owned.push_back(X.release()); e.owned.push_back(W.release()); e.owned.push_back(Y.release());
     e.owned.push_back(conv.release()); e.owned.push_back(op.release()); e.owned.push_back(graph.release());
@@ -371,16 +380,13 @@ inline ConvPlanRequest conv_plan_request(
     return r;
 }
 
-// Runs the convolution through a cached backend plan. Returns false when the
-// backend declined the request (also cached), and the caller must then use
-// its legacy path.
-inline bool cudnn_conv_backend_run(const ConvPlanRequest& r, void* x, void* w, void* y) {
+inline ConvPlanEntry* cudnn_conv_backend_entry(const ConvPlanRequest& r, void* x, void* w, void* y) {
     if (r.dtype_x == CUDNN_DATA_DOUBLE || (((uintptr_t)x | (uintptr_t)w | (uintptr_t)y) & 15))
-        return false;
+        return nullptr;
     auto& cache = conv_plan_cache();
     auto it = cache.find(r);
     if (it == cache.end()) {
-        if (cache.size() >= 4096) return false;
+        if (cache.size() >= 4096) return nullptr;
         it = cache.emplace(r, ConvPlanEntry()).first;
         initialize_conv_plan_owner(it->second);
         try {
@@ -391,12 +397,25 @@ inline bool cudnn_conv_backend_run(const ConvPlanRequest& r, void* x, void* w, v
         }
     }
     auto& e = it->second;
-    if (!e.valid) return false;
+    if (!e.valid) return nullptr;
+    return &e;
+}
+
+inline void cudnn_conv_backend_execute_entry(const ConvPlanEntry& e, int64 kind, void* x, void* w, void* y) {
     size_t allocation; void* ws = nullptr;
     if (e.workspace) ws = runtime_executor().temp_allocator->alloc(e.workspace, allocation);
     bool ok = conv_plan_detail::execute(e.plan, x, w, y, ws);
     if (ws) runtime_executor().temp_allocator->free(ws, e.workspace, allocation);
-    ASSERT(ok) << "cuDNN backend convolution execution failed for kind" << r.kind;
+    ASSERT(ok) << "cuDNN backend convolution execution failed for kind" << kind;
+}
+
+// Runs the convolution through a cached backend plan. Returns false when the
+// backend declined the request (also cached), and the caller must then use
+// its legacy path.
+inline bool cudnn_conv_backend_run(const ConvPlanRequest& r, void* x, void* w, void* y) {
+    ConvPlanEntry* e = cudnn_conv_backend_entry(r, x, w, y);
+    if (!e) return false;
+    cudnn_conv_backend_execute_entry(*e, r.kind, x, w, y);
     return true;
 }
 
