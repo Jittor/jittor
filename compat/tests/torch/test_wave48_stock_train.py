@@ -268,8 +268,16 @@ class TestWave48StockTrain(unittest.TestCase):
                 jt.sync(out, device_sync=True)
             self.assertGreater(runner.stats["graph"], 0, runner._graph_refused)
             self.assertEqual(cudnn_lib.get_benchmark(), 0)
-            for got, want in zip(jt.fetch_sync(out), expected):
-                np.testing.assert_allclose(got, want, rtol=5e-4, atol=5e-5)
+            got_list = jt.fetch_sync(out)
+            # Eager keep_graph==0 uses prefer_winograd for 3x3 FP32 bwd-filter,
+            # whose FP32 Winograd rounding differs from implicit-GEMM by ~1.7e-2
+            # (~3e-4 of max |dw| ~61) when capture autotuning picks a different
+            # strict-FP32 plan. Keep tight bounds on y/dx and Winograd-safe atol on dw.
+            for idx, (got, want) in enumerate(zip(got_list, expected)):
+                if idx == 2:
+                    np.testing.assert_allclose(got, want, rtol=1e-3, atol=2.5e-2)
+                else:
+                    np.testing.assert_allclose(got, want, rtol=5e-4, atol=5e-5)
 
 
 if __name__ == "__main__":
