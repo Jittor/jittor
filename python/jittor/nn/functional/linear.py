@@ -17,6 +17,9 @@ from .matrix import _bfloat16_matmul_accumulator, _check_matmul_shapes
 
 def linear(x, weight, bias=None):
     """Return ``x * weight.T`` with an optional bias."""
+    dispatch = getattr(weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
+    if dispatch is not None:
+        return dispatch("linear", x, weight, bias)
     packed = try_parallel_linear(x, weight, bias, _unpacked_linear)
     if packed is not None:
         return packed

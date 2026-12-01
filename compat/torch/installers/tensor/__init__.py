@@ -904,18 +904,17 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
             )
         for _t in _seq:
-            _tf = getattr(type(_t), "__torch_function__", None)
-            if _tf is not None and not isinstance(_t, jt.Var):
-                # torch.overrides' rules: no dispatch inside
-                # torch._C._disabled_torch_function_impl, and none for a type
-                # whose hook is that function.
-                from ..cuda.api import _torch_function_override
-                if _torch_function_override(type(_t)) is None:
-                    continue
+            _tp = type(_t)
+            if _tp is jt.Var or _tp is g.Var:
+                continue
+            from ..cuda.api import _torch_function_override
+            _tf = _torch_function_override(_tp)
+            if _tf is not None:
                 _kw = {}
                 if dim != 0: _kw["dim"] = dim
                 if out is not None: _kw["out"] = out
-                return _tf(g.cat, (type(_t),), (_seq,), _kw)
+                _types = tuple(dict.fromkeys(type(_x) for _x in _seq))
+                return _tf(g.cat, _types, (_seq,), _kw)
     tensors = [t for t in tensors if t is not None]
     nonempty = [t for t in tensors if t.numel() > 0]
     if len(nonempty) == 0:
@@ -989,6 +988,23 @@ def stack(tensors, dim=0, *, axis=None, out=None):
 
     values = list(tensors)
     n = len(values)
+    if n > 0:
+        g = compatibility_owner(jt)
+        tensor_type = g.Var
+        for _t in values:
+            _tp = type(_t)
+            if _tp is tensor_type or _tp is jt.Var:
+                continue
+            from ..cuda.api import _torch_function_override
+            _tf = _torch_function_override(_tp)
+            if _tf is not None:
+                _kw = {}
+                if dim != 0:
+                    _kw["dim"] = dim
+                if out is not None:
+                    _kw["out"] = out
+                _types = tuple(dict.fromkeys(type(_x) for _x in values))
+                return _tf(g.stack, _types, (values,), _kw)
     if 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
         eager = _CUDA_EAGER_STACK(values, dim)
         if eager is not None:
@@ -1227,6 +1243,14 @@ def install(ctx):
     g.tensor = tensor
 
     g._foreach_zero_ = foreach_zero_
+    from ...foreach import FOREACH_OPS
+    for _fe_name, _fe_fn in FOREACH_OPS.items():
+        setattr(g, _fe_name, _fe_fn)
+    register_api_bindings(
+        g, "torch", tuple(FOREACH_OPS.keys()), Fidelity.APPROXIMATE,
+        "Batched Python loop over tensor list matching Torch _foreach_* semantics; "
+        "fused multi-tensor launch kernels are not provided.",
+    )
 
     g.as_tensor = as_tensor
 

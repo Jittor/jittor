@@ -146,6 +146,22 @@ class FakeTensorMode(_PlaceholderContext):
 
 
 
+def _set_obj_state(obj, state):
+    """Restore pickled object state (dict or (dict, slots) tuple), matching torch._utils."""
+    if isinstance(state, tuple):
+        if len(state) != 2:
+            raise RuntimeError("Invalid state tuple length %d" % len(state))
+        obj_state, slot_state = state
+    else:
+        obj_state, slot_state = state, None
+    if obj_state:
+        obj.__dict__.update(obj_state)
+    if slot_state:
+        for k, v in slot_state.items():
+            setattr(obj, k, v)
+    return obj
+
+
 def _flatten_dense_tensors(tensors):
     tensors = list(tensors)
     if len(tensors) == 1:
@@ -854,6 +870,7 @@ def install(ctx):
     _tutils._rebuild_tensor_v2 = _api_tutils__rebuild_tensor_v2
     _tutils._rebuild_parameter = _api_tutils__rebuild_parameter
     _tutils._rebuild_parameter_with_state = _api_tutils__rebuild_parameter_with_state
+    _tutils._set_obj_state = _set_obj_state
     _modules["torch._utils"] = _tutils
     _tutils.is_compiling = _is_compiling
     g._utils = _tutils

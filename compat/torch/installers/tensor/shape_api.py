@@ -59,6 +59,9 @@ def _torch_permute(input, *dims, **kwargs):
 
 
 def _torch_transpose(input, *dims, **kwargs):
+    if getattr(input, "_torch_wrapper_meta", None) is not None and len(dims) == 2 and not kwargs:
+        from ...wrapper_subclass import _w_transpose
+        return _w_transpose(input, dims[0], dims[1])
     if not kwargs and _FAST_STORAGE_TRANSPOSE is not None:
         result = _FAST_STORAGE_TRANSPOSE(input, dims)
         if result is not None:
@@ -94,6 +97,9 @@ def _torch_transpose(input, *dims, **kwargs):
 
 
 def _torch_t(input):
+    if getattr(input, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_t
+        return _w_t(input)
     if input.ndim > 2:
         raise RuntimeError('t() expects a tensor with <= 2 dimensions')
     axes = (1, 0) if input.ndim == 2 else tuple(range(input.ndim))
@@ -154,10 +160,16 @@ _FAST_STORAGE_PERMUTE = None
 
 
 def _torch_reshape(self, *shape, **_kw):
+    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
+        from ...wrapper_subclass import _w_reshape
+        return _w_reshape(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=True)
 
 
 def _torch_view(self, *shape, **_kw):
+    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
+        from ...wrapper_subclass import _w_view
+        return _w_view(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=False)
 
 

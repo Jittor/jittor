@@ -379,10 +379,10 @@ def install(torch, strict=True, parent_transaction=None):
         tensor_state_before = snapshot_tensor_state(tensor_state)
         for step, installer in _REQUIRED_STEPS:
             context.run_required(step, installer)
-        for step, installer in _OPTIONAL_STEPS:
-            context.run_optional(step, installer)
         from .native_api import install as install_native_delegates
         install_native_delegates(context)
+        for step, installer in _OPTIONAL_STEPS:
+            context.run_optional(step, installer)
         from .api_manifest import register_public_apis
         register_public_apis(context)
         context.mark_complete()

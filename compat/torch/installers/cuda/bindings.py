@@ -28,6 +28,8 @@ from .api import (
     _api_c_mod__cuda_setAllocatorSettings,
     _api_c_mod__disabled_torch_function_impl,
     _api_c_mod__get_tracing_state,
+    _api_c_mod__cpu_is_amx_tile_supported,
+    _api_c_mod__cpu_is_vnni_supported,
     _api_c_mod__log_api_usage_once,
     _api_cpu_get_cpu_capability,
     _api_cuda__is_in_bad_fork,
@@ -382,6 +384,10 @@ def _install_cuda(g, registry=None):
         nn_c = _types.ModuleType("torch._C._nn")
         nn_c._parse_to = _parse_to
         c_mod._nn = nn_c
+        cpu_c = _types.ModuleType("torch._C._cpu")
+        cpu_c._is_amx_tile_supported = _api_c_mod__cpu_is_amx_tile_supported
+        cpu_c._is_vnni_supported = _api_c_mod__cpu_is_vnni_supported
+        c_mod._cpu = cpu_c
         c_mod._functorch = functorch_c
         # Allocator tuning arrives as a settings string that the caching
         # allocator parses. Jittor manages its own pool, so there is nothing to
@@ -392,6 +398,7 @@ def _install_cuda(g, registry=None):
             c_mod, "_cuda_setAllocatorSettings", _api_c_mod__cuda_setAllocatorSettings)
         _modules["torch._C"] = c_mod
         _modules["torch._C._nn"] = nn_c
+        _modules["torch._C._cpu"] = cpu_c
         _modules["torch._C._functorch"] = functorch_c
     g._C = _modules["torch._C"]
     if not hasattr(g._C, "_autograd"):

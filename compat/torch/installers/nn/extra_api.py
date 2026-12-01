@@ -949,6 +949,22 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
 @_fx_wrap
 def _linear(input, weight, bias=None):
     _context = get_install_context(jt)
+    target = _context.target_namespace
+    tensor_type = _context.state["Var"]
+    param_type = _context.state.get("Parameter")
+    if (type(weight) not in (jt.Var, tensor_type, param_type)
+            or type(input) not in (jt.Var, tensor_type, param_type)
+            or (bias is not None and type(bias) not in (jt.Var, tensor_type, param_type))):
+        from ...wrapper_subclass import dispatch_subclass_op
+        lin_args = (input, weight) if bias is None else (input, weight, bias)
+        handled, res = dispatch_subclass_op(
+            target.nn.functional.linear,
+            target.ops.aten.linear.default,
+            lin_args,
+            {},
+        )
+        if handled:
+            return res
     _jt_linear = _context.state["nn_extra_native"]['_jt_linear']
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)

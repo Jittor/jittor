@@ -86,6 +86,18 @@ class DistributionMethod:
             reference = instance.scale_tril
         elif isinstance(instance, state.relaxed_types):
             reference = instance.logits
+        elif isinstance(instance, (native.Categorical, native.OneHotCategorical)):
+            reference = instance.probs
+        if reference is None and instance is not None and hasattr(instance, "__dict__"):
+            inst_dict = instance.__dict__
+            for attr in (
+                "loc", "mu", "probs", "logits", "rate", "scale",
+                "low", "concentration", "concentration1", "cov_diag", "df", "alpha",
+            ):
+                cand = inst_dict.get(attr)
+                if isinstance(cand, state.tensor_type):
+                    reference = cand
+                    break
         with tensor_frontend(state.tensor_type, like=reference):
             result = _adapter.implementation(*args, **kwargs)
             if (_adapter.implementation.__name__ == "rsample"
@@ -122,6 +134,12 @@ class DistributionConstructor(DistributionMethod):
         if original is state.native.Wishart.__init__:
             matrices = (bound.arguments.get(name) for name in WISHART_MATRIX_PARAMETERS)
             reference = next((arg for arg in matrices if isinstance(arg, state.tensor_type)), None)
+        if reference is None:
+            reference = next(
+                (arg for name, arg in bound.arguments.items()
+                 if name in TENSOR_PARAMETERS and isinstance(arg, state.tensor_type)),
+                None,
+            )
         with tensor_frontend(state.tensor_type, like=reference):
             if original is state.native.Uniform.__init__:
                 low, high = bound.arguments.get("low"), bound.arguments.get("high")

@@ -313,6 +313,7 @@ class _TensorMeta(type):
 def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
     from .tensor_object_state import tensor_object_properties
+    from .wrapper_subclass import tensor_make_wrapper_subclass
     return _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
         "__slots__": ("__weakref__",),
@@ -321,6 +322,7 @@ def make_tensor_type(backend):
         "_frontend_view_base_ownership": True,
         "_frontend_precision_policy": classmethod(_frontend_precision_policy),
         "_make_subclass": staticmethod(tensor_make_subclass),
+        "_make_wrapper_subclass": staticmethod(tensor_make_wrapper_subclass),
         "clone": clone,
         **tensor_object_properties(),
     })
@@ -328,6 +330,9 @@ def make_tensor_type(backend):
 
 def clone(input, *, memory_format=None):
     """Copy Tensor storage through the native copy op, preserving gradients."""
+    if getattr(input, "_torch_wrapper_meta", None) is not None:
+        from .wrapper_subclass import _w_clone
+        return _w_clone(input, memory_format=memory_format)
     import jittor as backend
     from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
     from .tensor_state import compatibility_owner
@@ -366,8 +371,35 @@ def tensor_make_subclass(cls, data, requires_grad=False):
     return value
 
 
+class _ParameterMeta(_TensorMeta):
+    """Metaclass matching PyTorch's Parameter isinstance check for tensor subclasses."""
+
+    def __instancecheck__(cls, instance):
+        if cls.__dict__.get("_torch_is_base_parameter", False):
+            tensor_type = cls.__dict__.get("_frontend_result_type")
+            if (tensor_type is not None and isinstance(instance, tensor_type)
+                    and getattr(instance, "_is_param", False)):
+                return True
+        return super().__instancecheck__(instance)
+
+
 def parameter_new(cls, data=None, requires_grad=True):
     backend = cls._parameter_backend
+    tensor_type = cls._frontend_result_type
+    if (data is not None and isinstance(data, tensor_type)
+            and type(data) not in (backend.Var, tensor_type, cls)):
+        # Custom Tensor subclass (e.g. TorchAO Int8Tensor): preserve subclass
+        # identity through detach().requires_grad_() and mark _is_param = True.
+        t = data.detach()
+        t.requires_grad_(bool(requires_grad))
+        if type(t) is not type(data):
+            raise RuntimeError(
+                "Creating a Parameter from an instance of type %s requires that "
+                "detach() returns an instance of the same type, got %s"
+                % (type(data).__name__, type(t).__name__)
+            )
+        object.__setattr__(t, "_is_param", True)
+        return t
     with tensor_frontend(cls, like=data):
         if data is None:
             value = backend.empty((0,), dtype=_default_tensor_dtype(backend))
@@ -388,10 +420,10 @@ def parameter_init(self, *args, **kwargs):
 
 def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
-    return type("Parameter", (tensor_type,), {
+    return _ParameterMeta("Parameter", (tensor_type,), {
         "__module__": "torch.nn.parameter", "__slots__": (),
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
-        "_torch_compat_type": True,
+        "_torch_compat_type": True, "_torch_is_base_parameter": True,
         "__new__": parameter_new, "__init__": parameter_init,
     })
 
