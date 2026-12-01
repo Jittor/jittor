@@ -62,7 +62,13 @@ PYCPU
 JT_USE_CUDA=1 python -m jittor.selftest
 ```
 
-若宿主机仅支持 CUDA 12.x 驱动（或需使用对应小版本的 `nvcc 12.x`，例如老卡 SM < 7.5），可安装对应的 `jittor-nvcc-cu128` wheel 或运行轻量编译器安装命令 `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8`（约 45 MB，仅包含编译器，与 PyPI 运行库配合使用）。若需要显式指定本机已安装的系统 CUDA，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`；设置 `JITTOR_CUDA_WHEEL_DISABLE=1` 可忽略环境内的 NVIDIA pip wheels。
+若宿主机仅支持 CUDA 12.x 驱动（或需使用对应小版本的 `nvcc 12.x`，例如老卡 SM < 7.5），可直接在安装命令中附加清华静态 wheel 源一步装齐对应 `nvcc 12.x`（支持 `cu122`/`cu124`/`cu126`/`cu128`/`cu129`）：
+
+```bash
+python -m pip install "jittor[cu128]" jittor-nvcc-cu128 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+也可单独运行轻量编译器安装命令 `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8`（约 45 MB，仅包含编译器，与 PyPI 运行库配合使用）。若需要显式指定本机已安装的系统 CUDA，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`；设置 `JITTOR_CUDA_WHEEL_DISABLE=1` 可忽略环境内的 NVIDIA pip wheels。
 
 ## 需要 Torch 兼容接口时
 
