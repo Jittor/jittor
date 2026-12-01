@@ -355,3 +355,94 @@ def test_bf16_mma_fa2_d64_peels_packed_qkv_and_replays_step_capture():
             got.sync()
         np.testing.assert_allclose(got.float().cpu().numpy(), ref_out, atol=2e-2, rtol=2e-2)
         assert compiled.stats.get("replayed", 0) >= 1 or compiled.stats.get("graph", 0) >= 1
+
+
+@pytest.mark.parametrize(
+    "b,h,l0,l1,is_causal",
+    [
+        (1, 24, 1024, 77, False),   # SD3.5 joint attention (SK=2, tile-aligned L0)
+        (1, 8, 96, 80, False),      # L0 not multiple of 64 (straddling tile)
+        (2, 4, 128, 64, True),      # Causal two-stream concat
+    ],
+)
+def test_bf16_mma_fa2_d64_two_stream_concat_fusion(b, h, l0, l1, is_causal):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    archs = tuple(int(a) for a in getattr(jt.flags, "cuda_archs", ()) or ())
+    if not archs or min(archs) < 80:
+        pytest.skip("SM80+ required for BF16 MMA FlashAttention-2")
+
+    rng = np.random.default_rng(5030 + l0 + l1 + int(is_causal))
+    d = 64
+    q0_np = rng.normal(scale=0.5, size=(b, h, l0, d)).astype(np.float32)
+    q1_np = rng.normal(scale=0.5, size=(b, h, l1, d)).astype(np.float32)
+    k0_np = rng.normal(scale=0.5, size=(b, h, l0, d)).astype(np.float32)
+    k1_np = rng.normal(scale=0.5, size=(b, h, l1, d)).astype(np.float32)
+    v0_np = rng.normal(scale=0.5, size=(b, h, l0, d)).astype(np.float32)
+    v1_np = rng.normal(scale=0.5, size=(b, h, l1, d)).astype(np.float32)
+
+    with torch.no_grad(), forbid_backend_fallbacks():
+        q0 = torch.tensor(q0_np, dtype=torch.bfloat16, device="cuda")
+        q1 = torch.tensor(q1_np, dtype=torch.bfloat16, device="cuda")
+        k0 = torch.tensor(k0_np, dtype=torch.bfloat16, device="cuda")
+        k1 = torch.tensor(k1_np, dtype=torch.bfloat16, device="cuda")
+        v0 = torch.tensor(v0_np, dtype=torch.bfloat16, device="cuda")
+        v1 = torch.tensor(v1_np, dtype=torch.bfloat16, device="cuda")
+        jt.sync_all(True)
+
+        with jt.flag_scope(keep_graph=2):
+            q = torch.cat([q0, q1], dim=2)
+            k = torch.cat([k0, k1], dim=2)
+            v = torch.cat([v0, v1], dim=2)
+            assert not q.is_finished and not k.is_finished and not v.is_finished
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+            got = out[:, :2].float().cpu().numpy()
+
+        q_ref = np.concatenate([q0[:, :2].float().cpu().numpy(), q1[:, :2].float().cpu().numpy()], axis=2)
+        k_ref = np.concatenate([k0[:, :2].float().cpu().numpy(), k1[:, :2].float().cpu().numpy()], axis=2)
+        v_ref = np.concatenate([v0[:, :2].float().cpu().numpy(), v1[:, :2].float().cpu().numpy()], axis=2)
+        ref = _ref_sdpa_np(q_ref, k_ref, v_ref, is_causal=is_causal)
+
+    np.testing.assert_allclose(got, ref, atol=2.5e-2, rtol=2.5e-2)
+
+
+def test_bf16_mma_fa2_d64_two_stream_packed_v_step_capture():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    archs = tuple(int(a) for a in getattr(jt.flags, "cuda_archs", ()) or ())
+    if not archs or min(archs) < 80:
+        pytest.skip("SM80+ required for BF16 MMA FlashAttention-2")
+
+    rng = np.random.default_rng(5040)
+    B, L0, L1, H, D = 1, 256, 77, 8, 64
+    dim = H * D
+    with torch.no_grad(), forbid_backend_fallbacks():
+        to_q = nn.Linear(dim, dim, bias=True).to("cuda", dtype=torch.bfloat16)
+        to_k = nn.Linear(dim, dim, bias=True).to("cuda", dtype=torch.bfloat16)
+        to_v = nn.Linear(dim, dim, bias=True).to("cuda", dtype=torch.bfloat16)
+        add_q = nn.Linear(dim, dim, bias=True).to("cuda", dtype=torch.bfloat16)
+        add_k = nn.Linear(dim, dim, bias=True).to("cuda", dtype=torch.bfloat16)
+        add_v = nn.Linear(dim, dim, bias=True).to("cuda", dtype=torch.bfloat16)
+        x0 = torch.tensor(rng.normal(scale=0.5, size=(B, L0, dim)), dtype=torch.bfloat16, device="cuda")
+        x1 = torch.tensor(rng.normal(scale=0.5, size=(B, L1, dim)), dtype=torch.bfloat16, device="cuda")
+        jt.sync_all(True)
+
+        def forward(a, b_):
+            q0 = to_q(a).reshape(B, L0, H, D).transpose(1, 2)
+            k0 = to_k(a).reshape(B, L0, H, D).transpose(1, 2)
+            v0 = to_v(a).reshape(B, L0, H, D).transpose(1, 2)
+            q1 = add_q(b_).reshape(B, L1, H, D).transpose(1, 2)
+            k1 = add_k(b_).reshape(B, L1, H, D).transpose(1, 2)
+            v1 = add_v(b_).reshape(B, L1, H, D).transpose(1, 2)
+            q = torch.cat([q0, q1], dim=2)
+            k = torch.cat([k0, k1], dim=2)
+            v = torch.cat([v0, v1], dim=2)
+            return F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, L0 + L1, dim)
+
+        compiled = torch.compile(forward, mode="reduce-overhead", dynamic=False)
+        ref_out = forward(x0, x1).float().cpu().numpy()
+        for _ in range(6):
+            got = compiled(x0, x1)
+            got.sync()
+        np.testing.assert_allclose(got.float().cpu().numpy(), ref_out, atol=2.5e-2, rtol=2.5e-2)
+        assert compiled.stats.get("replayed", 0) >= 1 or compiled.stats.get("graph", 0) >= 1

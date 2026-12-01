@@ -195,6 +195,16 @@ def _dense_storage_layout_4d_bf16(tensor):
     """Resolve a (possibly pending) 4D view or PackedLinears slice to dense storage."""
     if not isinstance(tensor, jt.Var) or tensor.ndim != 4:
         return None
+    while (isinstance(tensor, jt.Var) and not tensor.is_finished
+           and tensor._is_pending_contiguous()):
+        src = tensor._input(0)
+        if (isinstance(src, jt.Var) and src.ndim == 4
+                and tuple(int(n) for n in src.shape) == tuple(int(n) for n in tensor.shape)
+                and _jittor_dtype_name(src.dtype) == _jittor_dtype_name(tensor.dtype)
+                and int(src.placement_backend) == int(tensor.placement_backend)):
+            tensor = src
+        else:
+            break
     shape = tuple(int(n) for n in tensor.shape)
     strides = tuple(int(s) for s in tensor._storage_strides())
     if any(n <= 0 for n in shape) or strides[-1] != 1 or any(s < 0 for s in strides):
@@ -275,8 +285,40 @@ def _dense_storage_layout_4d_bf16(tensor):
     return (root.detach() if root.requires_grad else root), strides, offset
 
 
-@lru_cache(maxsize=32)
-def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True):
+def _peel_concat_dim2_bf16(tensor):
+    """If ``tensor`` is a pending 2-input concat along axis 2 of 4D bf16 tensors
+    whose inputs both resolve to dense 4D strided views, return
+    ``(l0, lay0, lay1)`` where each ``lay`` is ``(root, strides, offset)``."""
+    if not isinstance(tensor, jt.Var) or tensor.is_finished:
+        return None
+    if tensor._producer_name() not in ("mapped_concat", "concat"):
+        return None
+    ins = tensor._inputs()
+    if len(ins) != 2:
+        return None
+    a, b = ins[0], ins[1]
+    if (not isinstance(a, jt.Var) or not isinstance(b, jt.Var)
+            or a.ndim != 4 or b.ndim != 4
+            or _jittor_dtype_name(a.dtype) != "bfloat16"
+            or _jittor_dtype_name(b.dtype) != "bfloat16"):
+        return None
+    ta = tuple(int(s) for s in a.shape)
+    tb = tuple(int(s) for s in b.shape)
+    tt = tuple(int(s) for s in tensor.shape)
+    if (ta[0] != tt[0] or tb[0] != tt[0]
+            or ta[1] != tt[1] or tb[1] != tt[1]
+            or ta[3] != tt[3] or tb[3] != tt[3]
+            or ta[2] <= 0 or tb[2] <= 0 or ta[2] + tb[2] != tt[2]):
+        return None
+    lay0 = _dense_storage_layout_4d_bf16(a)
+    lay1 = _dense_storage_layout_4d_bf16(b)
+    if lay0 is None or lay1 is None:
+        return None
+    return ta[2], lay0, lay1
+
+
+@lru_cache(maxsize=64)
+def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True, two_stream=False):
     bm = 64
     nt_half = bn // 16
     n_sreg = bn // 8
@@ -298,12 +340,108 @@ def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True)
         if seq_major_out else
         "((long long)bh * Lq + r) * 64LL"
     )
-    if aligned_qkv:
+    if two_stream:
+        assert aligned_qkv
         ld8_helper = ""
         align_decls = ""
+        qkv_params = (
+            "const __nv_bfloat16* __restrict__ Q0, int q0sb, int q0sh, int q0ss,\n"
+            "        const __nv_bfloat16* __restrict__ Q1, int q1sb, int q1sh, int q1ss, int Lq0,\n"
+            "        const __nv_bfloat16* __restrict__ K0, int k0sb, int k0sh, int k0ss,\n"
+            "        const __nv_bfloat16* __restrict__ K1, int k1sb, int k1sh, int k1ss, int Lk0,\n"
+            "        const __nv_bfloat16* __restrict__ V0, int v0sb, int v0sh, int v0ss,\n"
+            "        const __nv_bfloat16* __restrict__ V1, int v1sb, int v1sh, int v1ss, int Lv0,"
+        )
+        base_ptr_decls = (
+            "const __nv_bfloat16* q0b = Q0 + b * q0sb + h * q0sh;\n"
+            "    const __nv_bfloat16* q1b = Q1 + b * q1sb + h * q1sh;"
+        )
+        load_q_body = (
+            "const __nv_bfloat16* gp = (qr < Lq0) ? (q0b + qr * q0ss + c * 8) : (q1b + (qr - Lq0) * q1ss + c * 8);\n"
+            "            jt_bf16_fa2_cp16(dst, gp);"
+        )
+        load_tile_def = f"""    auto load_tile = [&](int k0,
+                         const __nv_bfloat16* S0, int s0sb, int s0sh, int s0ss,
+                         const __nv_bfloat16* S1, int s1sb, int s1sh, int s1ss,
+                         int L0, __nv_bfloat16* dst) {{
+        const __nv_bfloat16* s0 = S0 + b * s0sb + h * s0sh;
+        const __nv_bfloat16* s1 = S1 + b * s1sb + h * s1sh;
+        if (k0 + BN <= L0) {{
+            #pragma unroll
+            for (int i = 0; i < {kv_iters}; ++i) {{
+                int idx = tid + i * 128;
+                int r = idx >> 3;
+                int c = idx & 7;
+                jt_bf16_fa2_cp16(dst + r * 64 + jt_bf16_fa2_swz(r, c),
+                                 s0 + (k0 + r) * s0ss + c * 8);
+            }}
+        }} else if (k0 >= L0) {{
+            int base = k0 - L0;
+            #pragma unroll
+            for (int i = 0; i < {kv_iters}; ++i) {{
+                int idx = tid + i * 128;
+                int r = idx >> 3;
+                int c = idx & 7;
+                int kr = k0 + r;
+                __nv_bfloat16* dp = dst + r * 64 + jt_bf16_fa2_swz(r, c);
+                if (kr < Lk) {{
+                    jt_bf16_fa2_cp16(dp, s1 + (base + r) * s1ss + c * 8);
+                }} else {{
+                    *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
+                }}
+            }}
+        }} else {{
+            #pragma unroll
+            for (int i = 0; i < {kv_iters}; ++i) {{
+                int idx = tid + i * 128;
+                int r = idx >> 3;
+                int c = idx & 7;
+                int kr = k0 + r;
+                __nv_bfloat16* dp = dst + r * 64 + jt_bf16_fa2_swz(r, c);
+                if (kr < L0) {{
+                    jt_bf16_fa2_cp16(dp, s0 + kr * s0ss + c * 8);
+                }} else if (kr < Lk) {{
+                    jt_bf16_fa2_cp16(dp, s1 + (kr - L0) * s1ss + c * 8);
+                }} else {{
+                    *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
+                }}
+            }}
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+    }};"""
+        call_k_init = "load_tile(t_start * BN, K0, k0sb, k0sh, k0ss, K1, k1sb, k1sh, k1ss, Lk0, smem);"
+        call_v = "load_tile(k0, V0, v0sb, v0sh, v0ss, V1, v1sb, v1sh, v1ss, Lv0, sV);"
+        call_k_next = "load_tile((t + 1) * BN, K0, k0sb, k0sh, k0ss, K1, k1sb, k1sh, k1ss, Lk0, sk_nxt);"
+    elif aligned_qkv:
+        ld8_helper = ""
+        align_decls = ""
+        qkv_params = (
+            f"const __nv_bfloat16* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,\n"
+            f"        const __nv_bfloat16* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,\n"
+            f"        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,"
+        )
+        base_ptr_decls = (
+            f"const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;\n"
+            f"    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h * ksh;\n"
+            f"    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h * vsh;"
+        )
         load_q_body = "jt_bf16_fa2_cp16(dst, qb + qr * qss + c * 8);"
-        load_kv_body = "jt_bf16_fa2_cp16(dp, src + kr * ss + c * 8);"
-        load_tile_sig = "auto load_tile = [&](int k0, const __nv_bfloat16* src, int ss, __nv_bfloat16* dst)"
+        load_tile_def = f"""    auto load_tile = [&](int k0, const __nv_bfloat16* src, int ss, __nv_bfloat16* dst) {{
+        #pragma unroll
+        for (int i = 0; i < {kv_iters}; ++i) {{
+            int idx = tid + i * 128;
+            int r = idx >> 3;
+            int c = idx & 7;
+            int kr = k0 + r;
+            __nv_bfloat16* dp = dst + r * 64 + jt_bf16_fa2_swz(r, c);
+            if (kr < Lk) {{
+                jt_bf16_fa2_cp16(dp, src + kr * ss + c * 8);
+            }} else {{
+                *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
+            }}
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+    }};"""
         call_k_init = "load_tile(t_start * BN, kb, kss, smem);"
         call_v = "load_tile(k0, vb, vss, sV);"
         call_k_next = "load_tile((t + 1) * BN, kb, kss, sk_nxt);"
@@ -320,17 +458,39 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
     const bool q_aligned = ((reinterpret_cast<uintptr_t>(qb) & 15u) == 0) && ((qss & 7LL) == 0);
     const bool k_aligned = ((reinterpret_cast<uintptr_t>(kb) & 15u) == 0) && ((kss & 7LL) == 0);
     const bool v_aligned = ((reinterpret_cast<uintptr_t>(vb) & 15u) == 0) && ((vss & 7LL) == 0);"""
+        qkv_params = (
+            f"const __nv_bfloat16* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,\n"
+            f"        const __nv_bfloat16* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,\n"
+            f"        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,"
+        )
+        base_ptr_decls = (
+            f"const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;\n"
+            f"    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h * ksh;\n"
+            f"    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h * vsh;"
+        )
         load_q_body = (
             "const __nv_bfloat16* gp = qb + (long long)qr * qss + c * 8; "
             "if (q_aligned) jt_bf16_fa2_cp16(dst, gp); "
             "else *reinterpret_cast<uint4*>(dst) = jt_bf16_fa2_ld8(gp);"
         )
-        load_kv_body = (
-            "const __nv_bfloat16* gp = src + (long long)kr * ss + c * 8; "
-            "if (aligned) jt_bf16_fa2_cp16(dp, gp); "
-            "else *reinterpret_cast<uint4*>(dp) = jt_bf16_fa2_ld8(gp);"
-        )
-        load_tile_sig = "auto load_tile = [&](int k0, const __nv_bfloat16* src, long long ss, bool aligned, __nv_bfloat16* dst)"
+        load_tile_def = f"""    auto load_tile = [&](int k0, const __nv_bfloat16* src, long long ss, bool aligned, __nv_bfloat16* dst) {{
+        #pragma unroll
+        for (int i = 0; i < {kv_iters}; ++i) {{
+            int idx = tid + i * 128;
+            int r = idx >> 3;
+            int c = idx & 7;
+            int kr = k0 + r;
+            __nv_bfloat16* dp = dst + r * 64 + jt_bf16_fa2_swz(r, c);
+            if (kr < Lk) {{
+                const __nv_bfloat16* gp = src + (long long)kr * ss + c * 8;
+                if (aligned) jt_bf16_fa2_cp16(dp, gp);
+                else *reinterpret_cast<uint4*>(dp) = jt_bf16_fa2_ld8(gp);
+            }} else {{
+                *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
+            }}
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+    }};"""
         call_k_init = "load_tile(t_start * BN, kb, kss, k_aligned, smem);"
         call_v = "load_tile(k0, vb, vss, v_aligned, sV);"
         call_k_next = "load_tile((t + 1) * BN, kb, kss, k_aligned, sk_nxt);"
@@ -499,9 +659,7 @@ __device__ __forceinline__ int jt_bf16_fa2_swz(int row, int col_chunk) {{
 
 __global__ __launch_bounds__(128, 4)
 static void jt_bf16_mma_fa2_d64(
-        const __nv_bfloat16* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,
-        const __nv_bfloat16* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,
-        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,
+        {qkv_params}
         __nv_bfloat16* __restrict__ O{extra_params},
         int H, int Lq, int Lk, float scale_log2e) {{
     constexpr int BN = {bn};
@@ -515,9 +673,7 @@ static void jt_bf16_mma_fa2_d64(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;
-    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h * ksh;
-    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h * vsh;
+    {base_ptr_decls}
     {align_decls}
 
     __shared__ __align__(16) __nv_bfloat16 smem[{smem_elems}];
@@ -549,22 +705,7 @@ static void jt_bf16_mma_fa2_d64(
     }}
     __syncthreads();
 
-    {load_tile_sig} {{
-        #pragma unroll
-        for (int i = 0; i < {kv_iters}; ++i) {{
-            int idx = tid + i * 128;
-            int r = idx >> 3;
-            int c = idx & 7;
-            int kr = k0 + r;
-            __nv_bfloat16* dp = dst + r * 64 + jt_bf16_fa2_swz(r, c);
-            if (kr < Lk) {{
-                {load_kv_body}
-            }} else {{
-                *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
-            }}
-        }}
-        asm volatile("cp.async.commit_group;\\n");
-    }};
+{load_tile_def}
 
     float o_reg[8][4];
     #pragma unroll
@@ -861,30 +1002,11 @@ def _bf16_mma_fa2_d64_cuda(
     scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
     scale_log2e = scale_val * 1.4426950408889634
 
-    layouts = []
-    for t in (query, key, value):
-        lay = _dense_storage_layout_4d_bf16(t)
-        if lay is None:
-            tc = t.contiguous().stop_grad()
-            lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
-        layouts.append(lay)
-    (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = layouts
-
     # Always emit sequence-major (B, Lq, H, D) when H > 1 and Lq > 1 so the
     # standard downstream `.transpose(1, 2).reshape(B, Lq, H * D)` cancels to
     # a zero-copy identity without materializing a 4D contiguous transpose.
     seq_major_out = (h > 1 and lq > 1)
     out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
-
-    aligned_qkv = (
-        max(int(qr.numel()), int(kr.numel()), int(vr.numel())) < (1 << 30)
-        and all(
-            (int(root._storage_offset()) % 8 == 0
-             and off % 8 == 0 and st[0] % 8 == 0 and st[1] % 8 == 0 and st[2] % 8 == 0)
-            for root, st, off in layouts
-        )
-    )
-    suffix = "" if aligned_qkv else "LL"
 
     q_blocks = (lq + 63) // 64
     total_blocks = b * h * q_blocks
@@ -900,6 +1022,78 @@ def _bf16_mma_fa2_d64_cuda(
             sk = 1
     else:
         sk = 1
+
+    def _layouts_aligned(items):
+        return (
+            max(int(root.numel()) for root, _, _ in items) < (1 << 30)
+            and all(
+                (int(root._storage_offset()) % 8 == 0
+                 and off % 8 == 0 and st[0] % 8 == 0 and st[1] % 8 == 0 and st[2] % 8 == 0)
+                for root, st, off in items
+            )
+        )
+
+    q_cat = _peel_concat_dim2_bf16(query)
+    k_cat = _peel_concat_dim2_bf16(key)
+    v_cat = _peel_concat_dim2_bf16(value)
+    if q_cat is not None and k_cat is not None and v_cat is not None:
+        lq0, ql0, ql1 = q_cat
+        lk0, kl0, kl1 = k_cat
+        lv0, vl0, vl1 = v_cat
+        all_six = (ql0, ql1, kl0, kl1, vl0, vl1)
+        if _layouts_aligned(all_six):
+            (qr0, qs0, qo0), (qr1, qs1, qo1) = ql0, ql1
+            (kr0, ks0, ko0), (kr1, ks1, ko1) = kl0, kl1
+            (vr0, vs0, vo0), (vr1, vs1, vo1) = vl0, vl1
+            header = _bf16_mma_fa2_d64_header(
+                bn, sk, bool(is_causal), seq_major_out, aligned_qkv=True, two_stream=True)
+            args_str = (
+                f"in0_p + {qo0}, {qs0[0]}, {qs0[1]}, {qs0[2]}, "
+                f"in1_p + {qo1}, {qs1[0]}, {qs1[1]}, {qs1[2]}, {lq0}, "
+                f"in2_p + {ko0}, {ks0[0]}, {ks0[1]}, {ks0[2]}, "
+                f"in3_p + {ko1}, {ks1[0]}, {ks1[1]}, {ks1[2]}, {lk0}, "
+                f"in4_p + {vo0}, {vs0[0]}, {vs0[1]}, {vs0[2]}, "
+                f"in5_p + {vo1}, {vs1[0]}, {vs1[1]}, {vs1[2]}, {lv0}, "
+            )
+            inputs_six = [qr0, qr1, kr0, kr1, vr0, vr1]
+            if sk == 1:
+                src = (
+                    f"jittor::jt_bf16_mma_fa2_d64<<<dim3({q_blocks}, {b * h}), 128>>>("
+                    f"{args_str}out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                    f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+                )
+                out = jt.code(out_shape, "bfloat16", inputs_six, cuda_header=header, cuda_src=src).stop_grad()
+            else:
+                bh = b * h
+                comb_blocks = (bh * lq + 3) // 4
+                src = (
+                    f"jittor::jt_bf16_mma_fa2_d64<<<dim3({q_blocks}, {bh * sk}), 128>>>("
+                    f"{args_str}out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                    f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}, 128>>>("
+                    f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
+                    f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+                )
+                out, _, _ = jt.code(
+                    [out_shape, (bh, sk, lq, d), (bh, sk, lq)],
+                    ["bfloat16", "float32", "float32"],
+                    inputs_six,
+                    cuda_header=header,
+                    cuda_src=src,
+                )
+                out = out.stop_grad()
+            return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+
+    layouts = []
+    for t in (query, key, value):
+        lay = _dense_storage_layout_4d_bf16(t)
+        if lay is None:
+            tc = t.contiguous().stop_grad()
+            lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
+        layouts.append(lay)
+    (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = layouts
+
+    aligned_qkv = _layouts_aligned(layouts)
+    suffix = "" if aligned_qkv else "LL"
 
     header = _bf16_mma_fa2_d64_header(bn, sk, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv)
     if sk == 1:
