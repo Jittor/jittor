@@ -269,6 +269,10 @@ def tag_sum(out, operands):
 
 
 def fuse(operands):
+    if not operands[0].is_finished:
+        fused = try_dispatch("nn.rms_norm_interleaved_rope.inference", *operands)
+        if fused is not None:
+            return fused
     return try_dispatch("nn.interleaved_rope.inference", *operands)
 
 

@@ -503,9 +503,14 @@ class ModuleDict(nn.Module):
         for k, v in items:
             self[k] = v
     def __setitem__(self, key, module):
-        setattr(self, key, module)
-        if key not in self._keys:
-            self._keys.append(key)
+        self.add_module(key, module)
+    def add_module(self, name, module):
+        super().add_module(name, module)
+        if name not in self._keys:
+            self._keys.append(name)
+    def clear(self):
+        for key in list(self._keys):
+            del self[key]
     def __getitem__(self, key):
         try:
             return getattr(self, key)

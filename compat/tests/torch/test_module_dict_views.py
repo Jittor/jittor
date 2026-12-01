@@ -48,6 +48,22 @@ class TestModuleDictViews(unittest.TestCase):
                 output = modules["second"](torch.ones((1, 2), device=device))
                 self.assertEqual(output.device.type, device)
 
+    def test_add_module_updates_mapping_views(self):
+        class Block(torch.nn.ModuleDict):
+            def __init__(self):
+                super().__init__()
+                self.add_module("layer1", torch.nn.Linear(4, 4))
+                self.add_module("layer2", torch.nn.Linear(4, 2))
+
+        block = Block()
+        self.assertEqual(list(block.keys()), ["layer1", "layer2"])
+        self.assertEqual(len(block), 2)
+        self.assertIn("layer1", block)
+        self.assertEqual([name for name, _ in block.items()], ["layer1", "layer2"])
+        block.clear()
+        self.assertEqual(len(block), 0)
+        self.assertEqual(list(block.items()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
