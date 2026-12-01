@@ -66,7 +66,7 @@ HEADER = ROOT / "backends/cuda/libraries/cudnn/include/cudnn_conv_algo_key.h"
 
 #: How many configurations ``matrix()`` builds.  Asserted, so that a matrix that
 #: silently shrank could not report zero collisions out of nothing.
-CONFIG_COUNT = 40
+CONFIG_COUNT = 41
 
 #: Configurations that differ in exactly one field, written once in C++ and
 #: shared by all three cases, so the real key, the text key it replaced and the
@@ -94,6 +94,7 @@ struct Config {
     int compute_type, math_type;
     int filter_format, groups;
     float workspace_ratio;
+    int deterministic;
     int dim_x[5], stride_x[5];
     int dim_w[5];
     int dim_y[5], stride_y[5];
@@ -189,6 +190,7 @@ static std::vector<Config> matrix() {
     c = base_2d(); c.label = "filter=nhwc";  c.filter_format = 1;      v.push_back(c);
     c = base_2d(); c.label = "groups=2";     c.groups = 2;             v.push_back(c);
     c = base_2d(); c.label = "workspace=.5"; c.workspace_ratio = 0.5f; v.push_back(c);
+    c = base_2d(); c.label = "deterministic=1"; c.deterministic = 1; v.push_back(c);
 
     // One extent at a time, on each of the three tensors.
     c = base_2d(); c.label = "x-n=5"; c.dim_x[0] = 5; c.dim_y[0] = 5;
@@ -243,7 +245,7 @@ static ConvAlgoKey key_of(const Config& c) {
         c.compute_type, c.math_type,
         c.filter_format, c.groups, c.workspace_ratio,
         c.dim_x, c.stride_x, c.dim_w, c.dim_y, c.stride_y,
-        c.pad, c.conv_stride, c.dilation);
+        c.pad, c.conv_stride, c.dilation, c.deterministic);
 }
 """
 

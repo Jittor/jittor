@@ -27,6 +27,20 @@ int accelerator_count() {
     return count;
 }
 
+static std::atomic<bool> cuda_deterministic_algorithms{false};
+
+void set_deterministic_algorithms(bool enabled) {
+    if (!runtime_device_state().use_cuda || accelerator_count() <= 0)
+        throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    cuda_deterministic_algorithms.store(enabled, std::memory_order_release);
+}
+
+bool get_deterministic_algorithms() {
+    if (!runtime_device_state().use_cuda || accelerator_count() <= 0)
+        throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    return cuda_deterministic_algorithms.load(std::memory_order_acquire);
+}
+
 // The device the calling thread is actually bound to, or -1 when unknown.
 //
 // CUDA's current device is per-host-thread and starts at 0 on every new thread;
@@ -774,6 +788,8 @@ BackendOps make_cuda_backend() {
     ops.memory_allocate = raw_allocate;
     ops.memory_free = raw_free;
     ops.memory_info = memory_info;
+    ops.set_deterministic_algorithms = set_deterministic_algorithms;
+    ops.get_deterministic_algorithms = get_deterministic_algorithms;
     ops.check_error = check_error;
     ops.compute_stream = compute_stream;
     ops.graph_capture_begin = graph_capture_begin;

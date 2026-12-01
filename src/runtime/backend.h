@@ -180,6 +180,10 @@ EXTERN_LIB BackendEvent backend_event(Device device, bool timing = false);
 void backend_set_deterministic_algorithms(bool enabled);
 // @pyjt(backend_get_deterministic_algorithms)
 bool backend_get_deterministic_algorithms();
+// Non-throwing query for kernels: returns true only when an accelerator is
+// active (`use_cuda`), exposes a deterministic policy, and has it enabled.
+// @pyjt(backend_deterministic_algorithms_enabled)
+bool backend_deterministic_algorithms_enabled();
 
 // Graph capture on the accelerator's compute stream. `backend_graph_supported`
 // answers before anything is recorded; the rest return false/nullptr when the

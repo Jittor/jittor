@@ -1527,8 +1527,14 @@ def install_parity(ctx):
     from ...namespace import native_module_facade
     linalg = native_module_facade(linalg, "torch.linalg")
     # torch's solve takes `left=`/`out=`; the native one is the left solve.
-    from .linalg import solve
+    from .linalg import solve, solve_triangular
     linalg.solve = solve
+    linalg.solve_triangular = solve_triangular
+    register_fidelity(
+        "torch.linalg.solve_triangular", solve_triangular, Fidelity.APPROXIMATE,
+        "Native triangular solve via jt.linalg.solve_triangular supporting upper, "
+        "left, unitriangular, broadcast batches, and out.",
+    )
     # torch.linalg.eig answers a real input with native complex tensors of the
     # matching precision; the native eig hands back legacy complex64 pairs.
     from .linalg import eig

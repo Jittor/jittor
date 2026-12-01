@@ -1674,6 +1674,8 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         if not reduced_precision:
             return None
     training = _output_requires_grad(query, key, value)
+    if training and jt.core.backend_deterministic_algorithms_enabled():
+        return None
     if attn_mask is not None:
         if _output_requires_grad(attn_mask):
             return None

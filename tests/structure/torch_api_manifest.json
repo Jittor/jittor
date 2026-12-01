@@ -912,6 +912,7 @@
   "qr",
   "slogdet",
   "solve",
+  "solve_triangular",
   "svd",
   "svdvals",
   "vector_norm"
