@@ -504,3 +504,98 @@ class _SolveTriangular(Function):
         x = _reconnect(self.x, _solve_triangular(a, b, upper))
         dA = -jt.matmul(db, _T(x))
         return dA, db
+
+
+def _validate_solve_triangular_dtype(dtype):
+    name = str(dtype)
+    if name not in ("float32", "float64", "complex64", "complex128"):
+        raise RuntimeError(
+            "linalg.solve_triangular: expected float32, float64, complex64 or "
+            f"complex128 tensors, got {name}"
+        )
+
+
+def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
+    r"""Solve a triangular linear system ``A @ X = B`` (``left=True``) or
+    ``X @ A = B`` (``left=False``).
+
+    Only the active triangle of ``a`` (upper when ``upper=True``, lower when
+    ``upper=False``) is read; entries in the other triangle -- and on the
+    diagonal when ``unitriangular=True`` -- are ignored in both forward and
+    backward passes.
+    """
+    import jittor as jt
+    from jittor._core.var import placement_scope_like
+
+    upper = bool(upper)
+    left = bool(left)
+    unitriangular = bool(unitriangular)
+
+    if a.ndim < 2:
+        raise RuntimeError(
+            f"linalg.solve_triangular: A must be at least 2-D, got {a.ndim}-D"
+        )
+    if b.ndim < 2:
+        raise RuntimeError(
+            f"linalg.solve_triangular: B must be at least 2-D, got {b.ndim}-D"
+        )
+    n = int(a.shape[-1])
+    if int(a.shape[-2]) != n:
+        raise RuntimeError(
+            f"linalg.solve_triangular: A must be batches of square matrices, got shape {tuple(a.shape)}"
+        )
+    if left:
+        if int(b.shape[-2]) != n:
+            raise RuntimeError(
+                f"linalg.solve_triangular: A has shape {tuple(a.shape)} and B has incompatible shape {tuple(b.shape)} for left=True"
+            )
+    else:
+        if int(b.shape[-1]) != n:
+            raise RuntimeError(
+                f"linalg.solve_triangular: A has shape {tuple(a.shape)} and B has incompatible shape {tuple(b.shape)} for left=False"
+            )
+
+    common_dtype = jt.binary_dtype_infer("add", a.dtype, b.dtype)
+    _validate_solve_triangular_dtype(common_dtype)
+    if str(a.dtype) != str(common_dtype):
+        a = a.cast(common_dtype)
+    if str(b.dtype) != str(common_dtype):
+        b = b.cast(common_dtype)
+
+    batch = list(np.broadcast_shapes(tuple(a.shape[:-2]), tuple(b.shape[:-2])))
+    a_full = batch + list(a.shape[-2:])
+    b_full = batch + list(b.shape[-2:])
+    if 0 in b_full:
+        with placement_scope_like(b):
+            return jt.zeros(b_full, dtype=common_dtype)
+
+    if list(a.shape) != a_full:
+        a = a.broadcast(a_full)
+    if list(b.shape) != b_full:
+        b = b.broadcast(b_full)
+
+    if not left:
+        # X @ A = B  <=>  A^T @ X^T = B^T (plain transpose, not conjugate).
+        a = a.transpose(-2, -1)
+        b = b.transpose(-2, -1)
+        upper = not upper
+
+    # Mask the unused triangle (and the diagonal for unitriangular=True) via
+    # triu/tril reindex rather than multiplication so NaNs outside the active
+    # triangle never poison forward or backward values and gradients vanish
+    # outside the active triangle automatically.
+    if unitriangular:
+        strict = jt.triu(a, 1) if upper else jt.tril(a, -1)
+        with placement_scope_like(a):
+            real_dtype = "float64" if str(common_dtype) in ("float64", "complex128") else "float32"
+            eye = jt.init.eye((n, n), dtype=real_dtype)
+            if str(common_dtype) != real_dtype:
+                eye = eye.cast(common_dtype)
+        a_eff = strict + eye
+    else:
+        a_eff = jt.triu(a, 0) if upper else jt.tril(a, 0)
+
+    x = _solve_triangular(a_eff, b, upper)
+    if not left:
+        x = x.transpose(-2, -1)
+    return x

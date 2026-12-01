@@ -2789,6 +2789,8 @@ def _fused_attention_f32(query, key, value, attn_mask=None, dropout_p=0.0,
     b, h, lq, _ = (int(size) for size in query.shape)
     lk = int(key.shape[2])
     training = _output_requires_grad(query, key, value)
+    if training and jt.core.backend_deterministic_algorithms_enabled():
+        return None
     shape = (b, h, lq, lk)
     mask = None
     if not training and not dropout_p and not _use_short_forward(lq, lk, query.shape[-1], b * h):

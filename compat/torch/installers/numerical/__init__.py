@@ -791,6 +791,17 @@ register_fidelity(
     _PDIST_FIDELITY_DETAIL,
 )
 
+from .distance import _dist_impl
+
+from .distance import dist
+
+register_fidelity(
+    "torch.dist",
+    dist,
+    Fidelity.APPROXIMATE,
+    "computes the scalar p-norm of (input - other) over Jittor ops with broadcasting",
+)
+
 _LOGCUMSUMEXP_FIDELITY_DETAIL = (
     "matches Torch cumulative log-sum-exp values for supported real tensors "
     "but omits device, layout, and out keyword semantics"
@@ -1395,6 +1406,7 @@ def install(ctx):
     _bind_missing(g, "logcumsumexp", logcumsumexp); Var.logcumsumexp = _logcumsumexp_impl
     g.tensordot = tensordot
     _bind_missing(g, "pdist", pdist); Var.pdist = _pdist_impl
+    _bind_missing(g, "dist", dist); Var.dist = _dist_impl
     # shape ops: unflatten / swapaxes / swapdims / ravel + numpy-style stacking helpers.
     _bind_missing(g, "unflatten", unflatten); Var.unflatten = _unflatten_impl
     _bind_missing(g, "swapaxes", swapaxes); _bind_missing(g, "swapdims", swapdims)
@@ -1527,8 +1539,14 @@ def install_parity(ctx):
     from ...namespace import native_module_facade
     linalg = native_module_facade(linalg, "torch.linalg")
     # torch's solve takes `left=`/`out=`; the native one is the left solve.
-    from .linalg import solve
+    from .linalg import solve, solve_triangular
     linalg.solve = solve
+    linalg.solve_triangular = solve_triangular
+    register_fidelity(
+        "torch.linalg.solve_triangular", solve_triangular, Fidelity.APPROXIMATE,
+        "Native triangular solve via jt.linalg.solve_triangular supporting upper, "
+        "left, unitriangular, broadcast batches, and out.",
+    )
     # torch.linalg.eig answers a real input with native complex tensors of the
     # matching precision; the native eig hands back legacy complex64 pairs.
     from .linalg import eig

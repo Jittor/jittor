@@ -953,6 +953,8 @@ def _supports(x, weight, bias, *args, **kwargs):
     # portable path is the only correct one.
     if not jt.flags.use_cuda or not _CUDA_BUILD:
         return False
+    if jt.core.backend_deterministic_algorithms_enabled():
+        return False
     # Forward only: this op has no backward source, so anything that needs a
     # gradient has to go the portable way. Silently losing the gradient would
     # be the worst possible outcome of a speedup.
@@ -1980,6 +1982,8 @@ class _LtLinearProduct(jt.Function):
 
 def _supports_training(x, weight, bias, *, transposed_weight=False):
     if not jt.flags.use_cuda or jt.flags.no_grad or not _CUDA_BUILD:
+        return False
+    if jt.core.backend_deterministic_algorithms_enabled():
         return False
     if not (isinstance(x, jt.Var) and isinstance(weight, jt.Var)):
         return False

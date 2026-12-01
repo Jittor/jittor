@@ -26,6 +26,7 @@ from .solving import (
     det,
     slogdet,
     solve,
+    solve_triangular,
 )
 from .norms import (
     _try_vector_norm,
@@ -87,6 +88,7 @@ __all__ = [
     'slogdet',
     'cholesky',
     'solve',
+    'solve_triangular',
     'qr',
     'einsum',
     'matrix_exp',

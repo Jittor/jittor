@@ -68,6 +68,8 @@ def _flash_scaled_dot_product_attention(query, key, value, attn_mask=None,
     # changes nothing.
     if attn_mask is not None or float(dropout_p or 0.0) != 0.0:
         return None
+    if _output_requires_grad(query, key, value) and jt.core.backend_deterministic_algorithms_enabled():
+        return None
     q_shape, k_shape, v_shape = (tuple(query.shape), tuple(key.shape),
                                  tuple(value.shape))
     if len(q_shape) != 4 or len(k_shape) != 4 or len(v_shape) != 4:

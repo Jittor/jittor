@@ -1,5 +1,6 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
+#include "runtime/device_state.h"
 #include "runtime/runtime.h"
 #include "runtime/executor_entry.h"
 #include "runtime/launch_diagnostics.h"
@@ -131,6 +132,14 @@ bool backend_get_deterministic_algorithms() {
     const auto& backend = backend_ops(accelerator_backend_id());
     if (!backend.get_deterministic_algorithms)
         throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    return backend.get_deterministic_algorithms();
+}
+
+bool backend_deterministic_algorithms_enabled() {
+    if (!runtime_device_state().use_cuda) return false;
+    const auto& backend = backend_ops(accelerator_backend_id());
+    if (!backend.get_deterministic_algorithms) return false;
+    if (backend.device_count && backend.device_count() <= 0) return false;
     return backend.get_deterministic_algorithms();
 }
 
