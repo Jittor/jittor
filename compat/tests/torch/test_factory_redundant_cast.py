@@ -314,3 +314,93 @@ def test_full_integral_gradient_keeps_argument_binding_errors(runtime, args, kwa
     _, torch, device = runtime
     with pytest.raises(TypeError):
         torch.full(*args, dtype=torch.int64, device=device, requires_grad=True, **kwargs)
+
+
+@pytest.mark.parametrize("default_name", ["float32", "float64"])
+@pytest.mark.parametrize("fill,complex_result", [
+    (np.bool_(True), False), (np.complex64(1 + 2j), False),
+    (1 + 2j, True), (np.complex128(1 + 2j), True),
+])
+def test_full_numpy_and_complex_scalars_match_native_parser(runtime, default_name, fill, complex_result):
+    _, torch, device = runtime
+    torch.set_default_dtype(getattr(torch, default_name))
+    if isinstance(fill, np.complex64):
+        with pytest.warns(np.ComplexWarning):
+            result = torch.full((2, 3), fill, device=device)
+        expected_value = 1.
+    else:
+        result = torch.full((2, 3), fill, device=device)
+        expected_value = complex(fill) if complex_result else float(fill)
+    expected_dtype = ("complex128" if default_name == "float64" else "complex64") if complex_result else default_name
+    assert result.dtype is getattr(torch, expected_dtype)
+    assert result.device.type == device
+    assert result.is_leaf and not result.requires_grad
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), expected_value, dtype=expected_dtype))
+
+
+@pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (2, 3)])
+def test_full_explicit_complex_storage(runtime, dtype_name, shape):
+    _, torch, device = runtime
+    first = torch.full(shape, 1.25 - .5j, dtype=getattr(torch, dtype_name), device=device, requires_grad=True)
+    second = torch.full(shape, 1.25 - .5j, dtype=getattr(torch, dtype_name), device=device)
+    assert first.dtype is getattr(torch, dtype_name) and first.device.type == device
+    assert first.is_leaf and first.requires_grad
+    expected = np.full(shape, 1.25 - .5j, dtype=dtype_name)
+    np.testing.assert_array_equal(first.detach().numpy(), expected)
+    np.testing.assert_array_equal(second.numpy(), expected)
+    if first.numel():
+        assert first.data_ptr() != second.data_ptr()
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "bool", "float32", "complex64"])
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_full_out_preserves_holder_alias_and_old_reader(runtime, dtype_name, noncontiguous):
+    _, torch, device = runtime
+    dtype = getattr(torch, dtype_name)
+    out = torch.full((3, 2) if noncontiguous else (2, 3), 0, dtype=dtype, device=device)
+    if noncontiguous:
+        out = out.t()
+    alias = out.detach()
+    before = out.numpy().copy()
+    old_reader = out + 1
+    pointer = out.data_ptr()
+    result = torch.full((2, 3), 7, out=out)
+    assert result is out and result.dtype is dtype and result.device.type == device
+    assert out.data_ptr() == pointer and alias.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 7, dtype=dtype_name))
+    np.testing.assert_array_equal(alias.numpy(), out.numpy())
+    np.testing.assert_array_equal(old_reader.numpy(), before + 1)
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "bool"])
+def test_full_out_integral_gradient_rejection_matches_native_write_order(runtime, dtype_name):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 0, dtype=getattr(torch, dtype_name), device=device)
+    alias = out.detach()
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="Only Tensors of floating point and complex dtype"):
+        torch.full((2, 3), 7, out=out, requires_grad=True)
+    assert out.data_ptr() == alias.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 7, dtype=dtype_name))
+    np.testing.assert_array_equal(alias.numpy(), out.numpy())
+
+
+def test_full_out_rejects_dtype_conflict_without_writing(runtime):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 11, dtype=torch.int64, device=device)
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="dtype"):
+        torch.full((2, 3), 7, out=out, dtype=torch.float32)
+    assert out.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 11, dtype="int64"))
+
+
+def test_full_out_trainable_leaf_is_rejected_without_writing(runtime):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 11., device=device, requires_grad=True)
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="automatic differentiation"):
+        torch.full((2, 3), 7., out=out)
+    assert out.data_ptr() == pointer and out.requires_grad
+    np.testing.assert_array_equal(out.detach().numpy(), np.full((2, 3), 11., dtype="float32"))
