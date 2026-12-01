@@ -72,6 +72,20 @@ def offload_wrapper(module, *args, **kwargs):
     return module
 
 
+def _passthrough_decorator(function):
+    return function
+
+
+def register_sharding(*args, **kwargs):
+    return _passthrough_decorator
+
+
+def local_map(func=None, *args, **kwargs):
+    if callable(func):
+        return func
+    return _passthrough_decorator
+
+
 class CheckpointImpl(enum.Enum):
     NO_REENTRANT = "no_reentrant"
     REENTRANT = "reentrant"
@@ -144,5 +158,9 @@ def register_helper_fidelity():
          Fidelity.APPROXIMATE, "Delegates to existing shard gather in distributed mode, otherwise returns input"),
         ("torch.distributed.fsdp._fully_shard._fsdp_collectives.reduce_scatter", reduce_scatter,
          Fidelity.APPROXIMATE, "Delegates to existing padded reduce-scatter in distributed mode, otherwise returns input"),
+        ("torch.distributed.tensor.experimental.register_sharding", register_sharding,
+         Fidelity.UNIMPLEMENTED, "Import-time no-op sharding registration decorator"),
+        ("torch.distributed.tensor.experimental.local_map", local_map,
+         Fidelity.UNIMPLEMENTED, "Import-time no-op local_map decorator"),
     ):
         register_fidelity(name, function, level, detail)

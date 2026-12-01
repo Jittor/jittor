@@ -522,6 +522,10 @@ def _api_dynamo_allow_in_graph(f=None, **k):
     return f if f is not None else _identity
 
 
+def _api_dynamo_nonstrict_trace(f=None, **k):
+    return f if f is not None else _identity
+
+
 def _api_dynamo_disallow_in_graph(f=None, **k):
     return f if f is not None else _identity
 
@@ -1111,6 +1115,7 @@ def install(ctx):
     _dynamo.__path__ = []
     _dynamo.disable = _api_dynamo_disable
     _dynamo.allow_in_graph = _api_dynamo_allow_in_graph
+    _dynamo.nonstrict_trace = _api_dynamo_nonstrict_trace
     _dynamo.disallow_in_graph = _api_dynamo_disallow_in_graph
     _dynamo.assume_constant_result = _api_dynamo_assume_constant_result
     _dynamo.is_compiling = _api_dynamo_is_compiling

@@ -691,6 +691,10 @@ def _api_fake_tensor_unset_fake_temporarily():
     return _ctxlib_utils.nullcontext()
 
 
+def _api_fake_tensor_is_fake(tensor=None):
+    return False
+
+
 def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
     return None
 
@@ -735,7 +739,8 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 _UTILITY_PLACEHOLDERS = frozenset((
     FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
     FlopCounterMode,
-    _api_fake_tensor_unset_fake_temporarily, _api_python_dispatch__get_current_dispatch_mode,
+    _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
+    _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     _dlpack_not_implemented, load_url,
 ))
@@ -994,6 +999,7 @@ def install(ctx):
         _fake_tensor.unset_fake_temporarily = (
             _api_fake_tensor_unset_fake_temporarily
         )
+        _fake_tensor.is_fake = _api_fake_tensor_is_fake
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor
