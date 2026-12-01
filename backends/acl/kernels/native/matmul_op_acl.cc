@@ -28,6 +28,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "matmul_op_acl.h"
+#include <aclnnop/aclnn_addmm.h>
 
 namespace jittor
 {
@@ -64,6 +65,18 @@ namespace jittor
     void MatMulOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "MatMul");
+        // Linear supplies the optional bias in its original [out_features] shape.
+        if (inputTensors.size() == 3) {
+            static float one = 1.0f;
+            static const std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> unit(
+                aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+            CHECK(unit != nullptr);
+            ret = aclnnAddmmGetWorkspaceSize(inputTensors[2], inputTensors[0],
+                inputTensors[1], unit.get(), unit.get(), outputTensors[0],
+                cube_math_type, &workspaceSize, &executor);
+            launch(ret, aclnnAddmm, true);
+            return;
+        }
         ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], cube_math_type, &workspaceSize, &executor);
         launch(ret, aclnnMatmul, true);
     }

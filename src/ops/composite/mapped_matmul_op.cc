@@ -14,7 +14,7 @@ namespace jittor {
 static auto make_mapped_matmul =
     op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("mapped_matmul");
 
-MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision) : a(a), b(b), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
+MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision) : a(a), b(b), bias(nullptr), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -36,12 +36,23 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
     c = create_output(nullptr, a->dtype());
 }
 
+MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, Var* bias, bool allow_reduced_precision)
+    : MappedMatmulOp(a, b, false, true, allow_reduced_precision) {
+    USER_CHECK(bias->dtype() == ns_float32 && a->dtype() == bias->dtype())
+        << "biased mapped_matmul requires two float32 matrices and a matching bias vector";
+    this->bias = bias;
+}
+
 VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // c = A @ B with A = op(a) and B = op(b); dA = dout @ B^T and
     // dB = A^T @ dout, and a transposed operand receives the transpose of its
     // own gradient. Written back in the pre-transpose layout, so no transpose
     // node is introduced, and with the reduced-precision setting of the
     // forward rather than of whenever the backward is built.
+    if (v_index == 2) {
+        static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, uint, uint>("reduce");
+        return make_reduce(dout, ns_add, 1u, 0u);
+    }
     if (v_index == 0) {
         if (trans_a)
             return make_mapped_matmul(b, dout, trans_b, 1, allow_reduced_precision);
@@ -53,6 +64,9 @@ VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 }
 
 void MappedMatmulOp::infer_shape() {
+    if (bias)
+        USER_CHECK(a->shape.size() == 2 && b->shape.size() == 2 && bias->shape.size() == 1
+                && bias->shape[0] == b->shape[0]) << "mapped_matmul bias shape mismatch";
     auto adim = a->shape.size();
     auto bdim = b->shape.size();
     USER_CHECKop(adim,>=,2) << "mapped_matmul operands are matrices; a is" << a->shape;
@@ -93,6 +107,7 @@ void MappedMatmulOp::jit_prepare(JK& jk) {
     // path. Measured back to back against the keyless variant on Ascend950PR,
     // the difference was inside the noise of a shared device (12.8 vs 13.0
     // us/launch for a 32x32 product), so the launch census is free.
+    if (bias) jk << "«B:1";
     jk << "«T:" << a->dtype() << "«R:" << a->shape.size()
        << "«Ta:" << (trans_a ? 'T' : 'N') << "«Tb:" << (trans_b ? 'T' : 'N');
 }

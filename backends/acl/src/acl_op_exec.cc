@@ -825,6 +825,7 @@ namespace jittor
                  runner.cube_math_type = cube_math_type;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
+                 if (_op->bias) runner.add(_op->bias, true);
                  runner.add(_op->c, false);
                  runner.run();
              }
