@@ -12,22 +12,103 @@ def _looks_like_official_flash_attention(root: pathlib.Path) -> bool:
     )
 
 
+def _official_head_dim_bucket(head_dim: int) -> Optional[str]:
+    """Map a head dimension to the official FlashAttention v2 kernel bucket."""
+    dim = int(head_dim)
+    if dim <= 0 or dim > 256:
+        return None
+    for bucket in (32, 64, 96, 128, 160, 192, 256):
+        if dim <= bucket:
+            return str(bucket)
+    return None
+
+
+def _official_source_identity(root: pathlib.Path) -> str:
+    """Return a path-independent content/revision identity for an official tree.
+
+    Moving or remounting an identical checkout must reuse previously compiled
+    objects and shared libraries instead of triggering a full CUDA rebuild.
+    """
+    import importlib as _importlib
+    _facade = _importlib.import_module(__package__)
+    resolved = root.resolve()
+    if (resolved / ".git").exists():
+        try:
+            head_proc = _facade.subprocess.run(
+                ["git", "-C", _facade.os.fspath(resolved), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+            head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+            if head:
+                dirty_proc = _facade.subprocess.run(
+                    [
+                        "git", "-C", _facade.os.fspath(resolved),
+                        "status", "--porcelain", "--untracked-files=no",
+                        "--", "csrc/flash_attn",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                dirty = dirty_proc.stdout.strip() if dirty_proc.returncode == 0 else "dirty"
+                cutlass_head = ""
+                cutlass_dir = resolved / "csrc" / "cutlass"
+                if (cutlass_dir / ".git").exists():
+                    c_proc = _facade.subprocess.run(
+                        ["git", "-C", _facade.os.fspath(cutlass_dir), "rev-parse", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if c_proc.returncode == 0:
+                        cutlass_head = c_proc.stdout.strip()
+                if not cutlass_head:
+                    cutlass_h = cutlass_dir / "include" / "cutlass" / "cutlass.h"
+                    if cutlass_h.is_file():
+                        cutlass_head = _facade.hashlib.sha256(
+                            cutlass_h.read_bytes()).hexdigest()[:16]
+                if not dirty:
+                    return "git:%s|cutlass:%s" % (head, cutlass_head)
+        except OSError as exc:
+            _facade.swallowed(
+                "shim/backends/flash_attention.py _official_source_identity: git rev-parse",
+                exc,
+            )
+
+    hasher = _facade.hashlib.sha256()
+    for rel in (
+        "csrc/flash_attn/flash_api.cpp",
+        "csrc/flash_attn/src/flash.h",
+        "csrc/cutlass/include/cutlass/cutlass.h",
+    ):
+        candidate = resolved / rel
+        hasher.update(rel.encode("utf-8"))
+        if candidate.is_file():
+            hasher.update(candidate.read_bytes())
+    src_dir = resolved / "csrc" / "flash_attn" / "src"
+    if src_dir.is_dir():
+        for entry in sorted(src_dir.iterdir()):
+            if entry.is_file() and entry.suffix in (".h", ".cuh", ".cu"):
+                hasher.update(entry.name.encode("utf-8"))
+                hasher.update(str(entry.stat().st_size).encode("utf-8"))
+    return "tree:" + hasher.hexdigest()[:24]
+
+
+def _official_object_cache_dir(root: pathlib.Path) -> str:
+    import importlib as _importlib
+    _facade = _importlib.import_module(__package__)
+    source_id = _facade._official_source_identity(root)
+    digest = _facade.hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:16]
+    return _facade._default_build_root("flashattn_jittor", "official_objects", digest)
+
+
 def _official_build_dir(root: pathlib.Path) -> str:
     import importlib as _importlib
     _facade = _importlib.import_module(__package__)
-    digest_key = _facade.os.fspath(root.resolve())
-    try:
-        head = _facade.subprocess.check_output(
-            ["git", "-C", _facade.os.fspath(root), "rev-parse", "HEAD"],
-            text=True,
-            stderr=_facade.subprocess.DEVNULL,
-        ).strip()
-        if head:
-            digest_key += "|" + head
-    except _facade.EXPECTED as exc:
-        _facade.swallowed("shim/backends/flash_attention.py _official_build_dir: head = subprocess.check_output(", exc)
-    digest_key += "|head_dims=" + ",".join(_facade._official_head_dims(root))
-    digest_key += "|dtypes=" + ",".join(_facade._official_dtypes())
+    digest_key = _facade._official_source_identity(root)
+    dims = sorted(set(_facade._official_head_dims(root)), key=int)
+    dtypes = sorted(set(_facade._official_dtypes()))
+    digest_key += "|head_dims=" + ",".join(dims)
+    digest_key += "|dtypes=" + ",".join(dtypes)
     digest_key += "|native_forward_backward_dropout=1"
     digest = _facade.hashlib.sha256(digest_key.encode("utf-8")).hexdigest()[:16]
     return _facade._default_build_root("flashattn_jittor", "official_flash_attn", digest)
@@ -36,19 +117,11 @@ def _official_build_dir(root: pathlib.Path) -> str:
 def _official_packed_build_dir(root: pathlib.Path) -> str:
     import importlib as _importlib
     _facade = _importlib.import_module(__package__)
-    digest_key = _facade.os.fspath(root.resolve())
-    try:
-        head = _facade.subprocess.check_output(
-            ["git", "-C", _facade.os.fspath(root), "rev-parse", "HEAD"],
-            text=True,
-            stderr=_facade.subprocess.DEVNULL,
-        ).strip()
-        if head:
-            digest_key += "|" + head
-    except _facade.EXPECTED as exc:
-        _facade.swallowed("shim/backends/flash_attention.py _official_packed_build_dir: head = subprocess.check_output(", exc)
-    digest_key += "|head_dims=" + ",".join(_facade._official_head_dims(root))
-    digest_key += "|dtypes=" + ",".join(_facade._official_dtypes())
+    digest_key = _facade._official_source_identity(root)
+    dims = sorted(set(_facade._official_head_dims(root)), key=int)
+    dtypes = sorted(set(_facade._official_dtypes()))
+    digest_key += "|head_dims=" + ",".join(dims)
+    digest_key += "|dtypes=" + ",".join(dtypes)
     digest_key += "|direct_packed_forward=7"
     digest = _facade.hashlib.sha256(digest_key.encode("utf-8")).hexdigest()[:16]
     return _facade._default_build_root("flashattn_jittor", "official_flash_attn_packed", digest)
@@ -126,7 +199,7 @@ def _official_head_dims(root: pathlib.Path) -> List[str]:
             continue
         if (src_dir / ("flash_fwd_hdim%s_fp16_sm80.cu" % dim)).is_file():
             out.append(dim)
-    return out or ["128"]
+    return sorted(dict.fromkeys(out), key=int) or ["128"]
 
 
 def _official_dtypes() -> List[str]:
@@ -141,7 +214,7 @@ def _official_dtypes() -> List[str]:
     else:
         dtypes = list(_facade._OFFICIAL_FLASH_ATTN_DTYPES)
     out = [dt for dt in dtypes if dt in ("fp16", "bf16")]
-    return out or ["fp16", "bf16"]
+    return sorted(dict.fromkeys(out)) or ["bf16", "fp16"]
 
 
 def _official_sources(root: pathlib.Path) -> List[str]:
@@ -248,6 +321,8 @@ def _load_official_packed_flash_attention(root: pathlib.Path, low_level: ModuleT
             import_identity=_facade._official_import_identity(
                 "official-packed", build_dir, module_name),
             verbose=_facade._verbose(),
+            object_cache_dir=_facade._official_object_cache_dir(root),
+            cache_path_aliases=((_facade.os.fspath(root.resolve()), "<FLASH_ATTN_SRC>"),),
         )
     except _facade.EXPECTED as exc:
         _facade.swallowed("shim/backends/flash_attention.py _load_official_packed_flash_attention: from jittor.compat.shim.cpp_extension.torch_utils impor...", exc)
@@ -287,6 +362,8 @@ def _load_official_flash_attention(root: pathlib.Path) -> Optional[ModuleType]:
                 "official-training", build_dir, module_name),
             verbose=_facade._verbose(),
             force=_facade._truthy(_facade.os.environ.get("JITTOR_FLASH_ATTN_FORCE_BUILD")),
+            object_cache_dir=_facade._official_object_cache_dir(root),
+            cache_path_aliases=((_facade.os.fspath(root.resolve()), "<FLASH_ATTN_SRC>"),),
         )
     except _facade.EXPECTED as exc:
         _facade.swallowed("shim/backends/flash_attention.py _load_official_flash_attention: from jittor.compat.shim.cpp_extension.torch_utils impor...", exc)

@@ -112,12 +112,85 @@ def _native_required():
         for name in (
             "JITTOR_FLASH_ATTN_JITTOR_REQUIRED",
             "JITTOR_FLASHATTN_JITTOR_REQUIRED",
+            "JITTOR_FLASH_ATTN_REQUIRED",
         )
     )
 
 
+_DEFAULT_NATIVE_FUNCTION = _native_function
+
+
+def _infer_native_capability(args):
+    if not args:
+        return None, None
+    first = args[0]
+    shape = getattr(first, "shape", None)
+    if not shape:
+        return None, None
+    try:
+        head_dim = int(shape[-1])
+    except (TypeError, ValueError):
+        return None, None
+    if head_dim <= 0 or head_dim > 256:
+        return None, None
+    raw_dtype = getattr(first, "dtype", None)
+    if raw_dtype is None:
+        return None, None
+    dtype_text = str(raw_dtype).lower()
+    if "bfloat16" in dtype_text or dtype_text == "bf16":
+        return head_dim, "bfloat16"
+    if "float16" in dtype_text or dtype_text in ("fp16", "half"):
+        return head_dim, "float16"
+    if "float32" in dtype_text or dtype_text in ("fp32", "float"):
+        cast_helper = getattr(_flashattn_jittor, "_float32_cast_target", None)
+        if callable(cast_helper):
+            target = cast_helper()
+            if target in ("float16", "bfloat16"):
+                return head_dim, target
+    return None, None
+
+
+def _native_function_for(name, head_dim, dtype):
+    global _jittor_flash_attn_backend
+    if _flashattn_jittor is None:
+        return _native_function(name)
+    loader = getattr(_flashattn_jittor, "load_backend_for", None)
+    if head_dim is None or dtype is None or not callable(loader):
+        return _native_function(name)
+    backend, miss = loader(head_dim, dtype)
+    if backend is None:
+        _jittor_flash_attn_backend = _flashattn_jittor.backend_name()
+        if _flashattn_jittor.required():
+            raise RuntimeError(
+                "JITTOR_FLASH_ATTN_JITTOR_REQUIRED is set, but native "
+                "flashattn_jittor is unavailable: %s"
+                % (_flashattn_jittor.last_error() or "unknown error")
+            )
+        return None
+    _jittor_flash_attn_backend = _flashattn_jittor.backend_name()
+    if miss in ("backend_head_dim", "backend_dtype") and _flashattn_jittor.required():
+        raise RuntimeError(
+            "native flashattn_jittor backend %s does not include capability "
+            "(head_dim=%s, dtype=%s): %s"
+            % (_jittor_flash_attn_backend, head_dim, dtype, miss)
+        )
+    fn = getattr(backend, name, None)
+    if callable(fn):
+        return fn
+    if _flashattn_jittor.required():
+        raise RuntimeError(
+            "native flashattn_jittor backend %s does not provide %s"
+            % (_jittor_flash_attn_backend, name)
+        )
+    return None
+
+
 def _call_native(name, *args, **kwargs):
-    fn = _native_function(name)
+    if _native_function is _DEFAULT_NATIVE_FUNCTION:
+        head_dim, dtype = _infer_native_capability(args)
+        fn = _native_function_for(name, head_dim, dtype)
+    else:
+        fn = _native_function(name)
     if fn is None:
         return None
     if args and isinstance(args[0], torch.Tensor):
