@@ -3952,7 +3952,8 @@ static void maybe_install_eager_mean() {
 namespace {
 
 PyObject* eager_getitem_call(PyObject* self, PyObject* index) {
-    if (eager_core_dict
+    if (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && eager_core_dict
             && PyDict_GetItem(eager_core_dict, fast_getitem_key) == eager_orig_fast_getitem) {
         try {
             GraphEntryScope entry{true};

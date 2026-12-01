@@ -539,6 +539,9 @@ _BATCH_WRITE_PROTOCOL = (
 
 
 def _copy_(self, other, non_blocking=False):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_copy_
+        return _w_copy_(self, other, non_blocking=non_blocking)
     if (_CUDA_FAST_COPY is not None and _owner.jt.flags.no_grad
             and isinstance(other, _NativeVar)
             and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
@@ -1003,6 +1006,9 @@ def _normalize_getitem_index(data, index):
 
 
 def _torch_getitem(self, slices):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_getitem
+        return _w_getitem(self, slices)
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
     if fast is not NotImplemented:
@@ -1147,6 +1153,9 @@ def _to_channels_last_3d(source, result, copy):
 
 
 def _to(self, *args, **kwargs):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_to
+        return _w_to(self, *args, **kwargs)
     # A dtype-only no-op is common between model layers. Explicit placement
     # already names this tensor's device, so there is no target to resolve.
     # A device tensor parked on the host must still take the migration path.
@@ -1319,6 +1328,9 @@ def _type_as(self, other):
     return _to(self, other)
 
 def _var_detach(self):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_detach
+        return _w_detach(self)
     _context = get_install_context(_owner.jt)
     Var = _context.state["Var"]
     _native = _context.state["tensor_native_api"]
@@ -1552,6 +1564,9 @@ _PINNED_ATTRIBUTE = "_jittor_torch_pinned"
 
 
 def _is_pinned(self, device=None):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_is_pinned
+        return _w_is_pinned(self, device=device)
     """torch.Tensor.is_pinned -- did ``pin_memory()`` produce this tensor?
 
     It used to be ``return False`` unconditionally, next to a ``pin_memory()``
@@ -1566,6 +1581,9 @@ def _is_pinned(self, device=None):
 
 
 def _pin_memory(self, device=None):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_pin_memory
+        return _w_pin_memory(self, device=device)
     """torch.Tensor.pin_memory -- a host copy, not a page-locked one.
 
     Two things used to be wrong rather than merely approximate:
@@ -3049,6 +3067,9 @@ _NATIVE_CONTIGUOUS = None
 
 
 def _api_contiguous(self, memory_format="contiguous_format"):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_contiguous
+        return _w_contiguous(self, memory_format=memory_format)
     """Torch's ``contiguous``: the same tensor when already contiguous, else a copy.
 
     A Jittor Var can carry storage smaller than its logical shape -- ``broadcast``

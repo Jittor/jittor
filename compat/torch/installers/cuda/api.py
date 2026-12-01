@@ -1782,6 +1782,14 @@ def _api_c_mod__get_tracing_state():
     return None
 
 
+def _api_c_mod__cpu_is_amx_tile_supported():
+    return False
+
+
+def _api_c_mod__cpu_is_vnni_supported():
+    return False
+
+
 def _api_c_mod__log_api_usage_once(*a, **k):
     return None
 

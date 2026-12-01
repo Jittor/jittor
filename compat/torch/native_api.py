@@ -107,6 +107,20 @@ class NativeOperation:
             import jittor as jittor_mod
             _JITTOR_MOD = jittor_mod
         context = get_install_context(jittor_mod)
+        tensor_type = context.state["Var"]
+        param_type = context.state.get("Parameter")
+        plain_types = (tensor_type, param_type, jittor_mod.Var, int, float, bool, str, type(None))
+        if (any(type(a) not in plain_types for a in args)
+                or (kwargs and any(type(v) not in plain_types for v in kwargs.values()))):
+            from .wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+            handled, res = dispatch_torch_function(self, args, kwargs)
+            if handled:
+                return res
+            if "." not in self._operation_key:
+                aten_op = getattr(context.target_namespace.ops.aten, self._operation_key).default
+                handled, res = dispatch_torch_dispatch(aten_op, args, kwargs)
+                if handled:
+                    return res
         implementation = context.state["native_torch_operations"][self._operation_key]
         if self._is_plain and not kwargs:
             if self._operation_key == "matmul" and len(args) == 2:
@@ -157,6 +171,11 @@ class NativeOperation:
             from .installers.tensor.shape_api import _method_prod
             with tensor_frontend(context.state["Var"]):
                 return _method_prod(args[0], *args[1:], **kwargs)
+        out_target = None
+        if self._operation_key == "gather" and kwargs:
+            kwargs = dict(kwargs)
+            out_target = kwargs.pop("out", None)
+            kwargs.pop("sparse_grad", None)
         defaults = self._TORCH_DEFAULTS.get(self._operation_key)
         if defaults:
             kwargs = dict(kwargs)
@@ -200,7 +219,11 @@ class NativeOperation:
                 if isinstance(result, tuple):
                     result = (result[0],) + tuple(value.int64() for value in result[1:])
                 return result
-            return implementation(*args, **kwargs)
+            result = implementation(*args, **kwargs)
+            if out_target is not None:
+                out_target.copy_(result)
+                return out_target
+            return result
 
     def __reduce__(self):
         return operation, (self._operation_key,)
