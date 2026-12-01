@@ -870,158 +870,163 @@ class StepCapture:
         flush_before = jt.flags.auto_flush_ops
         async_flush_before = jt.flags.async_flush_ops
         rank_before = jt.flags.auto_compile_shapes_rank
-        _ACTIVE = cap
-        _core._state_capture_begin()
-        jt.flags.keep_graph = 2
         jt.flags.auto_flush_ops = 0
         jt.flags.async_flush_ops = 0
-        if rank_before > 4:
-            jt.flags.auto_compile_shapes_rank = 4
-        records = []
-        outputs = []
-        template = None
-        readbacks = _core._host_readback_count()
         try:
-            with _capture_barriers() as barriers, _no_auto(), parallel_linear_scope(grouping):
-                result = self._fn(*private_args, **private_kwargs)
-                try:
-                    template = _output_template(result, outputs, {}, _object_ids((args, kwargs)))
-                except _Unreplayable as exc:
-                    cap.refused = cap.refused or str(exc)
-                if barriers:
-                    cap.refused = cap.refused or (
-                        "the step contains an opaque operation: " + barriers[0])
-        finally:
+            _ACTIVE = cap
+            _core._state_capture_begin()
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            records = []
+            outputs = []
+            template = None
+            readbacks = _core._host_readback_count()
             try:
-                records = _core._state_capture_end()
+                with _capture_barriers() as barriers, _no_auto(), parallel_linear_scope(grouping):
+                    result = self._fn(*private_args, **private_kwargs)
+                    try:
+                        template = _output_template(result, outputs, {}, _object_ids((args, kwargs)))
+                    except _Unreplayable as exc:
+                        cap.refused = cap.refused or str(exc)
+                    if barriers:
+                        cap.refused = cap.refused or (
+                            "the step contains an opaque operation: " + barriers[0])
+            finally:
+                try:
+                    records = _core._state_capture_end()
+                finally:
+                    jt.flags.auto_compile_shapes_rank = rank_before
+                    jt.flags.keep_graph = before
+                    _ACTIVE = None
+                    cap.short_attention.clear()
+                    cap.mask_terms.clear()
+                    cap.pure_unary.clear()
+            if _core._host_readback_count() != readbacks:
+                if (self._module_regions and jt.flags.no_grad and jt.flags.use_cuda
+                        and _core.graph_capture_supported()):
+                    from .module_replay import ModuleRegions
+                    self._regions = ModuleRegions(self.stats)
+                cap.refused = cap.refused or (
+                    "the step read a value back to the host, so its path depends on "
+                    "tensor values and cannot be replayed")
+            object_tensors = []
+            if objects and (host_state is None or _host_state(objects, object_tensors) != host_state):
+                cap.refused = cap.refused or "the step changed or could not inspect Python argument state"
+
+            # Dense inside the graph, since every replay copies these as raw bytes
+            # (see `_dense`). Keep auto-flush disabled until `_materialize_step_readouts`
+            # finishes; otherwise `jt.contiguous` on a non-contiguous output (such as
+            # a channels-last conv2d view) triggers `Executor::auto_flush` with
+            # `keep_graph=0` and truncates the captured graph mid-model.
+            outputs[:] = [_dense(o) for o in outputs]
+            # An indexed write can legitimately share a strided persistent cache.
+            # Densifying it would turn that in-place write into a whole-cache copy
+            # on each replay.
+            records = [(holder, old, new if new._same_step_storage(old) else _dense(new))
+                       for holder, old, new in records]
+            published = {}
+            for parameter in cap.published_gradients:
+                gradient = getattr(parameter, "_torch_grad", None)
+                if isinstance(gradient, jt.Var):
+                    published[id(gradient)] = gradient
+            gradient_sources = [(holder, _core._snapshot_step_gradient(holder))
+                                for holder in published.values()]
+            roots = _unique([source for _, source in gradient_sources]
+                            + outputs + [new for _, _, new in records] + cap.shape_dependencies)
+            # Everything that can refuse is decided before the graph runs: a
+            # refused step then runs exactly once, as written. Deciding after --
+            # running it kept, then putting the state back and running it again --
+            # took a step twice wherever an update writes storage the capture
+            # cannot see: the fused SGD writes its velocities into its own inputs.
+            packed_leaves = grouping.guarded_leaves() if grouping is not None else []
+            if packed_leaves:
+                written = {old.var_ptr for _, old, _ in records}
+                if any(ptr in written or tensor.var_ptr != ptr or tensor._saved_storage_version() != version
+                       for tensor, ptr, version in packed_leaves):
+                    cap.refused = cap.refused or "the step writes a packed projection parameter"
+            if cap.refused is None and not roots:
+                cap.refused = "the step computes nothing"
+            # A host-generator draw left in the graph re-runs, and so draws again,
+            # on every executor replay; only a device recording would freeze it.
+            cap.frozen_random = _graph_has_nondeterministic_op()
+            if cap.frozen_random and cap.exact and cap.refused is None:
+                cap.refused = ("the call draws random numbers, which a replay would draw "
+                               "again on every run")
+            if cap.used_guarded_scalar and cap.refused is None:
+                if (records or gradient_sources or cap.prologue or cap.frozen_random
+                        or not _scalar_guards_unchanged(cap)):
+                    cap.refused = "the step baked a scalar while updating captured state"
+            if cap.refused is None:
+                prefix = _core._step_shape_prefix_create(roots)
+                if prefix < 0:
+                    cap.refused = ("dynamic output shapes require an admissible "
+                                   "read-only device prefix")
+                elif prefix:
+                    cap.dynamic_prefix = _ShapePrefix(prefix)
+            if cap.refused is not None:
+                self._refused = cap.refused
+                cap.pure_code.clear()
+                _finish_normally(roots)
+                _commit_captured_state(records)
+                return None, result
+
+            # Fold pure input-independent constant subgraphs (e.g. static position
+            # biases, shifted-window masks, cuDNN attention mask checks) for
+            # stateless inference captures before materializing the kept graph.
+            private_inputs = _input_vars((private_args, private_kwargs), [])
+            if (bool(jt.flags.no_grad) and not records and not gradient_sources
+                    and not cap.prologue and not cap.frozen_random
+                    and cap.dynamic_prefix is None):
+                private_ptrs = {v.var_ptr for v in private_inputs}
+                guarded_leaves = [v for v in _core._step_leaf_holders(roots)
+                                  if v.var_ptr not in private_ptrs and v._step_guarded_storage_version()]
+                # A stable, versioned argument can feed the same constant
+                # subgraphs as closure parameters. Use its private copy as the
+                # leaf, and validate the caller's version before every replay.
+                stable = {}
+                if self._input_versions:
+                    original_inputs = _input_vars((args, kwargs), [])
+                    for i, (source, version) in enumerate(zip(original_inputs, self._input_versions)):
+                        if version and version == _input_storage_version(source):
+                            stable[i] = (private_inputs[i], version)
+                changing_inputs = [v for i, v in enumerate(private_inputs) if i not in stable]
+                constant_copies = [v for v, _ in stable.values()]
+                folded_ids = set(_core._fold_graph_constants(
+                    roots, changing_inputs, guarded_leaves + constant_copies, pure_code=cap.pure_code))
+                cap.constant_inputs = tuple((i, version) for i, (v, version) in stable.items()
+                                            if int(v.id) in folded_ids)
+                self._input_versions = ()
+                if folded_ids:
+                    cap.folded_leaves = [
+                        (v, v.var_ptr, v._saved_storage_version())
+                        for v in guarded_leaves if int(v.id) in folded_ids
+                    ]
+
+            cap.pure_code.clear()
+            if cap.extra_folded_leaves:
+                packed_leaves = list(packed_leaves or ()) + cap.extra_folded_leaves
+                cap.extra_folded_leaves.clear()
+            if packed_leaves:
+                cap.folded_leaves = (cap.folded_leaves or []) + packed_leaves
+            # Folding can finish a returned intermediate while evaluating one of
+            # its consumers. Treat it as a leaf of the kept batch below.
+            ready_roots = {id(root) for root in roots if root.is_finished}
+            # Finish pending outputs without repeating already executed updates.
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            try:
+                # A fresh detach/clone or post-update readout can still be pending
+                # even when the optimizer already ran. Resolve only new work,
+                # using successfully executed kept values as temporary boundaries.
+                _core._materialize_step_readouts(roots, bool(gradient_sources))
             finally:
                 jt.flags.auto_compile_shapes_rank = rank_before
-                jt.flags.async_flush_ops = async_flush_before
-                jt.flags.auto_flush_ops = flush_before
                 jt.flags.keep_graph = before
-                _ACTIVE = None
-                cap.short_attention.clear()
-                cap.mask_terms.clear()
-                cap.pure_unary.clear()
-        if _core._host_readback_count() != readbacks:
-            if (self._module_regions and jt.flags.no_grad and jt.flags.use_cuda
-                    and _core.graph_capture_supported()):
-                from .module_replay import ModuleRegions
-                self._regions = ModuleRegions(self.stats)
-            cap.refused = cap.refused or (
-                "the step read a value back to the host, so its path depends on "
-                "tensor values and cannot be replayed")
-        object_tensors = []
-        if objects and (host_state is None or _host_state(objects, object_tensors) != host_state):
-            cap.refused = cap.refused or "the step changed or could not inspect Python argument state"
-
-        # Dense inside the graph, since every replay copies these as raw bytes
-        # (see `_dense`).
-        outputs[:] = [_dense(o) for o in outputs]
-        # An indexed write can legitimately share a strided persistent cache.
-        # Densifying it would turn that in-place write into a whole-cache copy
-        # on each replay.
-        records = [(holder, old, new if new._same_step_storage(old) else _dense(new))
-                   for holder, old, new in records]
-        published = {}
-        for parameter in cap.published_gradients:
-            gradient = getattr(parameter, "_torch_grad", None)
-            if isinstance(gradient, jt.Var):
-                published[id(gradient)] = gradient
-        gradient_sources = [(holder, _core._snapshot_step_gradient(holder))
-                            for holder in published.values()]
-        roots = _unique([source for _, source in gradient_sources]
-                        + outputs + [new for _, _, new in records] + cap.shape_dependencies)
-        # Everything that can refuse is decided before the graph runs: a
-        # refused step then runs exactly once, as written. Deciding after --
-        # running it kept, then putting the state back and running it again --
-        # took a step twice wherever an update writes storage the capture
-        # cannot see: the fused SGD writes its velocities into its own inputs.
-        packed_leaves = grouping.guarded_leaves() if grouping is not None else []
-        if packed_leaves:
-            written = {old.var_ptr for _, old, _ in records}
-            if any(ptr in written or tensor.var_ptr != ptr or tensor._saved_storage_version() != version
-                   for tensor, ptr, version in packed_leaves):
-                cap.refused = cap.refused or "the step writes a packed projection parameter"
-        if cap.refused is None and not roots:
-            cap.refused = "the step computes nothing"
-        # A host-generator draw left in the graph re-runs, and so draws again,
-        # on every executor replay; only a device recording would freeze it.
-        cap.frozen_random = _graph_has_nondeterministic_op()
-        if cap.frozen_random and cap.exact and cap.refused is None:
-            cap.refused = ("the call draws random numbers, which a replay would draw "
-                           "again on every run")
-        if cap.used_guarded_scalar and cap.refused is None:
-            if (records or gradient_sources or cap.prologue or cap.frozen_random
-                    or not _scalar_guards_unchanged(cap)):
-                cap.refused = "the step baked a scalar while updating captured state"
-        if cap.refused is None:
-            prefix = _core._step_shape_prefix_create(roots)
-            if prefix < 0:
-                cap.refused = ("dynamic output shapes require an admissible "
-                               "read-only device prefix")
-            elif prefix:
-                cap.dynamic_prefix = _ShapePrefix(prefix)
-        if cap.refused is not None:
-            self._refused = cap.refused
-            cap.pure_code.clear()
-            _finish_normally(roots)
-            _commit_captured_state(records)
-            return None, result
-
-        # Fold pure input-independent constant subgraphs (e.g. static position
-        # biases, shifted-window masks, cuDNN attention mask checks) for
-        # stateless inference captures before materializing the kept graph.
-        private_inputs = _input_vars((private_args, private_kwargs), [])
-        if (bool(jt.flags.no_grad) and not records and not gradient_sources
-                and not cap.prologue and not cap.frozen_random
-                and cap.dynamic_prefix is None):
-            private_ptrs = {v.var_ptr for v in private_inputs}
-            guarded_leaves = [v for v in _core._step_leaf_holders(roots)
-                              if v.var_ptr not in private_ptrs and v._step_guarded_storage_version()]
-            # A stable, versioned argument can feed the same constant
-            # subgraphs as closure parameters. Use its private copy as the
-            # leaf, and validate the caller's version before every replay.
-            stable = {}
-            if self._input_versions:
-                original_inputs = _input_vars((args, kwargs), [])
-                for i, (source, version) in enumerate(zip(original_inputs, self._input_versions)):
-                    if version and version == _input_storage_version(source):
-                        stable[i] = (private_inputs[i], version)
-            changing_inputs = [v for i, v in enumerate(private_inputs) if i not in stable]
-            constant_copies = [v for v, _ in stable.values()]
-            folded_ids = set(_core._fold_graph_constants(
-                roots, changing_inputs, guarded_leaves + constant_copies, pure_code=cap.pure_code))
-            cap.constant_inputs = tuple((i, version) for i, (v, version) in stable.items()
-                                        if int(v.id) in folded_ids)
-            self._input_versions = ()
-            if folded_ids:
-                cap.folded_leaves = [
-                    (v, v.var_ptr, v._saved_storage_version())
-                    for v in guarded_leaves if int(v.id) in folded_ids
-                ]
-
-        cap.pure_code.clear()
-        if cap.extra_folded_leaves:
-            packed_leaves = list(packed_leaves or ()) + cap.extra_folded_leaves
-            cap.extra_folded_leaves.clear()
-        if packed_leaves:
-            cap.folded_leaves = (cap.folded_leaves or []) + packed_leaves
-        # Folding can finish a returned intermediate while evaluating one of
-        # its consumers. Treat it as a leaf of the kept batch below.
-        ready_roots = {id(root) for root in roots if root.is_finished}
-        # Finish pending outputs without repeating already executed updates.
-        jt.flags.keep_graph = 2
-        if rank_before > 4:
-            jt.flags.auto_compile_shapes_rank = 4
-        try:
-            # A fresh detach/clone or post-update readout can still be pending
-            # even when the optimizer already ran. Resolve only new work,
-            # using successfully executed kept values as temporary boundaries.
-            _core._materialize_step_readouts(roots, bool(gradient_sources))
         finally:
-            jt.flags.auto_compile_shapes_rank = rank_before
-            jt.flags.keep_graph = before
+            jt.flags.async_flush_ops = async_flush_before
+            jt.flags.auto_flush_ops = flush_before
 
         # Point every rebound holder back at its old Var, which the graph
         # reads, and give it the new value. The step has run once, so this is

@@ -255,9 +255,6 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     else:
         y_storage = jt.code((n, oh, ow, cout), x.dtype, inputs,
                             cuda_header=_HEADER_TEXT[0], cuda_src=src)
-    if jt.flags.keep_graph == 2:
-        from jittor._runtime.step_capture import _remember_pure_code
-        y_storage = _remember_pure_code(y_storage)
     from jittor.nn.functional._layout import channels_last_view
     return channels_last_view(y_storage), y_storage
 

@@ -284,6 +284,48 @@ class TestWave49DiffusionUNet(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(kg_dw - ref_dw))), 5e-3)
         self.assertLess(float(np.max(np.abs(kg_db - ref_db))), 5e-4)
 
+    def test_conv2d_epilogue_not_truncated_by_auto_flush_in_zero_arg_closure(self):
+        torch.manual_seed(4907)
+        # Build >150 ops (> default auto_flush_ops=128) with residual blocks ending
+        # in a channels-last conv2d+bias view so StepCapture's `_dense(output)`
+        # creates a ContiguousOp.
+        class DeepConvNet(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cin = torch.nn.Conv2d(4, 32, 3, padding=1, bias=True)
+                self.blocks = torch.nn.ModuleList(
+                    [torch.nn.Conv2d(32, 32, 3, padding=1, bias=True) for _ in range(36)]
+                )
+                self.cout = torch.nn.Conv2d(32, 4, 3, padding=1, bias=True)
+
+            def forward(self, x):
+                h = self.cin(x)
+                for conv in self.blocks:
+                    h = h + 0.05 * conv(F.silu(h))
+                return self.cout(h)
+
+        net = DeepConvNet().cuda().half().eval()
+        x = torch.randn(1, 4, 16, 16, device="cuda", dtype=torch.float16)
+        x2 = torch.randn(1, 4, 16, 16, device="cuda", dtype=torch.float16)
+
+        with torch.no_grad():
+            ref1 = net(x).clone()
+            ref2 = net(x2).clone()
+            self.assertGreater(float((ref1 - ref2).abs().max().item()), 1e-1)
+
+            compiled = torch.compile(lambda: net(x), mode="reduce-overhead")
+            for _ in range(6):
+                out1 = compiled()
+            torch.cuda.synchronize()
+            out1_snap = out1.clone()
+            self.assertLess(float((out1_snap - ref1).abs().max().item()), 5e-2)
+
+            x.copy_(x2)
+            out2 = compiled()
+            torch.cuda.synchronize()
+            self.assertGreater(float((out1_snap - out2).abs().max().item()), 1e-1)
+            self.assertLess(float((out2 - ref2).abs().max().item()), 5e-2)
+
 
 if __name__ == "__main__":
     unittest.main()
