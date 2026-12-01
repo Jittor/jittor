@@ -3194,6 +3194,9 @@ namespace {
 // ends in one (`/ self.output_scale_factor`), 45 a DDPM UNet forward.
 PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
     PyTensorFrontendScope scope(self, nullptr, 0, false);
+    Var* x = GET_RAW_PTR(VarHolder, self)->var;
+    TensorPlacementScope placement_scope(
+        x->placement.explicit_backend ? x->placement : current_tensor_placement());
     PyObject* out;
     if (own == ns_float64) {
         out = binary_slots[B_TRUEDIV](self, other);
@@ -3207,7 +3210,6 @@ PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
         const bool widen = own != ns_float32;
         double value = PyFloat_AS_DOUBLE(other);
         float narrow = (float)value;
-        Var* x = GET_RAW_PTR(VarHolder, self)->var;
         PyObjHolder a;
         PyObject* left = self;
         if (widen) {
