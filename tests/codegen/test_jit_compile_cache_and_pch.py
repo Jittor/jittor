@@ -599,7 +599,13 @@ with jt.flag_scope(use_cuda=0, rewrite_op=rewrite, use_parallel_op_compiler=0):
                 jit_dir = Path(res1["cache_path"]) / "jit"
                 edited = False
                 for cc_file in jit_dir.glob("*.cc"):
-                    text = cc_file.read_text(encoding="utf-8", errors="ignore")
+                    # Other workers may unlink their own generated sources
+                    # after glob() lists them. The tagged source is still
+                    # required below; missing it must fail the edit check.
+                    try:
+                        text = cc_file.read_text(encoding="utf-8", errors="ignore")
+                    except FileNotFoundError:
+                        continue
                     if tag in text:
                         self.assertIn(f"int k_{tag} = 10;", text)
                         cc_file.write_text(text.replace(f"int k_{tag} = 10;", f"int k_{tag} = 77;"), encoding="utf-8")
