@@ -100,7 +100,7 @@ JTCUDA_WINDOWS = (
 )
 
 #: Slim compiler-only nvcc archives built by ``tools/release/build_nvcc_wheel.py --also-tarball``.
-#: Each archive is ~60 MB (compiler binaries, cicc, libdevice, CRT headers,
+#: Each archive is ~30-46 MB (compiler binaries, cicc, libdevice, CRT headers,
 #: libcudadevrt.a) and pairs with the PyPI ``jittor[cu12*]`` runtime wheels.
 JTNVC_LINUX_VERSIONS = (
     ((12, 9), "12.9.86"),
@@ -109,6 +109,15 @@ JTNVC_LINUX_VERSIONS = (
     ((12, 4), "12.4.131"),
     ((12, 2), "12.2.140"),
 )
+
+#: Verified SHA-256 digests for published slim jtnvcc archives, keyed by filename.
+JTNVC_SHA256 = {
+    "jtnvcc_12.9.86_linux_x86_64.tar.xz": "81833e80d75e46fe39ad77ecdc2e8d76ecb043b8024d5b7e4b602e2323d6dc8c",
+    "jtnvcc_12.8.93_linux_x86_64.tar.xz": "9af92a912d62164fa8447da87e7f3c08ec67ea8b3004eadcf01edf18fb8778fe",
+    "jtnvcc_12.6.85_linux_x86_64.tar.xz": "c48f46dc9c7981495119285e11485787c12d619735dad398928e4f6ce461e4e9",
+    "jtnvcc_12.4.131_linux_x86_64.tar.xz": "fda863f02c85e3ec21ceace43def53482fcdf889bcbf20bb6c80a0ccf690ae4d",
+    "jtnvcc_12.2.140_linux_x86_64.tar.xz": "8e5e80f42d3fb0d405d7cfa9065a3a7f8564e311d72cfaca612b3f6022ddb8d0",
+}
 
 #: MNIST, fetched by the dataset rather than the build, but part of what an
 #: offline package has to carry.
@@ -170,7 +179,8 @@ def jtnvcc_asset(cuda_version, arch=None, base_url=None):
     if chosen_full is None:
         return None
     filename = f"jtnvcc_{chosen_full}_linux_{arch}.tar.xz"
-    return Asset("jtnvcc", filename, base + filename, "", "", f"linux-{arch}")
+    sha256 = JTNVC_SHA256.get(filename, "")
+    return Asset("jtnvcc", filename, base + filename, sha256, "", f"linux-{arch}")
 
 
 def digest_of(asset):
