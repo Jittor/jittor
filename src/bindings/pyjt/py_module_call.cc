@@ -321,7 +321,8 @@ PyObject* layer_norm_weight_only_source_fn = nullptr;
 PyObject* residual_layer_norm_source_fn = nullptr;
 PyObject* layer_norm_name = nullptr;
 std::map<std::tuple<int64, bool, bool>, const string*> layer_norm_sources;
-std::map<std::tuple<int64, bool, bool, bool, bool>, const string*> residual_layer_norm_sources;
+// Map of (hidden, clipped, narrow, has_bias, const_bounds, has_rscale) -> compiled source token.
+std::map<std::tuple<int64, bool, bool, bool, bool, bool>, const string*> residual_layer_norm_sources;
 
 // Keep fixed dictionary keys, never the values: hooks and module attributes
 // may change between calls and must be read from the live dictionary.
@@ -387,6 +388,8 @@ struct TypeInfo {
     uint8_t gated_mlp_kind = 0;
     // Cached tanh-GELU activation module classification (0=unknown, 1=no, 2=tanh GELU).
     uint8_t gelu_module_kind = 0;
+    // Cached GlobalResponseNorm module classification (0=unknown, 1=no, 2=GRN).
+    uint8_t grn_module_kind = 0;
 };
 // Dropped when the type is collected.
 std::unordered_map<PyTypeObject*, TypeInfo> type_info;
@@ -439,6 +442,7 @@ void refresh_frontend_dispatch(PyTypeObject* type, TypeInfo& info) {
     info.act_name = nullptr;
     info.gated_mlp_kind = 0;
     info.gelu_module_kind = 0;
+    info.grn_module_kind = 0;
     if (execute) {
         if (execute == linear_execute) info.fast_execute = FastExecuteKind::Linear;
         else if (execute == conv_execute) info.fast_execute = FastExecuteKind::Conv;
@@ -2048,6 +2052,52 @@ bool host_float_bound(Var* var, float& out) {
     return false;
 }
 
+Var* channel_scale_1d(Var* v, int64 hidden, NanoString dtype) {
+    if (!v || v->dtype() != dtype) return nullptr;
+    for (int depth = 0; depth < 4 && !v->is_finished(); ++depth) {
+        Op* op = v->input();
+        if (op && op->is_op(op_ids::broadcast_to()) && op->_inputs.size() == 1) {
+            v = op->input(0);
+            continue;
+        }
+        break;
+    }
+    if (v->is_contiguous() && v->num == hidden
+            && v->shape.size() > 0 && v->shape[v->shape.size() - 1] == hidden) {
+        return v;
+    }
+    if (v->shape.size() > 0 && v->shape[v->shape.size() - 1] == hidden
+            && v->storage_strides.size() == v->shape.size()
+            && v->storage_strides[v->storage_strides.size() - 1] == 1
+            && v->storage_offset_bytes == 0) {
+        bool all_zero_outer = true;
+        for (uint i = 0; i + 1 < v->shape.size(); ++i) {
+            if (v->shape[i] > 1 && v->storage_strides[i] != 0) {
+                all_zero_outer = false;
+                break;
+            }
+        }
+        if (all_zero_outer) {
+            if (v->share_src && v->share_offset == 0
+                    && v->share_src->dtype() == dtype
+                    && v->share_src->is_contiguous()
+                    && v->share_src->num == hidden) {
+                return v->share_src;
+            }
+            if (v->mem_ptr && v->share_next) {
+                Var* cur = v->share_next;
+                for (int hops = 0; cur && cur != v && hops < 8; ++hops, cur = cur->share_next) {
+                    if (cur->mem_ptr == v->mem_ptr && cur->dtype() == dtype
+                            && cur->is_contiguous() && cur->num == hidden) {
+                        return cur;
+                    }
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
 PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, double eps) {
     if (!residual_layer_norm_source_fn || !no_grad || keep_graph == 1
             || accelerator_backend_id() != BackendId::Cuda || hidden < 128
@@ -2088,7 +2138,40 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
         return nullptr;
     Var* left = addition->input(0);
     Var* right = addition->input(1);
-    for (Var* value : {left, right, gamma, beta})
+    Var* rscale = nullptr;
+    if (!lower) {
+        auto try_extract_rscale = [&](Var*& scaled_branch, Var* other_branch) -> bool {
+            if (!other_branch || other_branch->dtype() != dtype
+                    || !other_branch->is_contiguous() || other_branch->shape != residual->shape)
+                return false;
+            Op* mul = pending_binary(scaled_branch, ns_multiply);
+            if (!mul || scaled_branch->dtype() != dtype || scaled_branch->shape != residual->shape)
+                return false;
+            Var* m0 = mul->input(0);
+            Var* m1 = mul->input(1);
+            if (Var* s = channel_scale_1d(m1, hidden, dtype)) {
+                if (m0->dtype() == dtype && m0->is_contiguous() && m0->shape == residual->shape) {
+                    scaled_branch = m0;
+                    rscale = s;
+                    return true;
+                }
+            }
+            if (Var* s = channel_scale_1d(m0, hidden, dtype)) {
+                if (m1->dtype() == dtype && m1->is_contiguous() && m1->shape == residual->shape) {
+                    scaled_branch = m1;
+                    rscale = s;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (try_extract_rscale(right, left)) {
+            // left + right * rscale
+        } else if (try_extract_rscale(left, right)) {
+            std::swap(left, right);
+        }
+    }
+    for (Var* value : {left, right, gamma, beta, rscale})
         if (value && (value->dtype() != dtype || !value->is_contiguous())) return nullptr;
     if (left->shape != residual->shape || right->shape != residual->shape)
         return nullptr;
@@ -2097,13 +2180,14 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
     float lower_val = 0.0f, upper_val = 0.0f;
     bool const_bounds = lower && upper
         && host_float_bound(lower, lower_val) && host_float_bound(upper, upper_val);
-    auto key = std::make_tuple(hidden, lower != nullptr, narrow, beta != nullptr, const_bounds);
+    auto key = std::make_tuple(
+        hidden, lower != nullptr, narrow, beta != nullptr, const_bounds, rscale != nullptr);
     auto found = residual_layer_norm_sources.find(key);
     if (found == residual_layer_norm_sources.end()) {
-        PyObjHolder source(PyObject_CallFunction(residual_layer_norm_source_fn, "LOOOO",
+        PyObjHolder source(PyObject_CallFunction(residual_layer_norm_source_fn, "LOOOOO",
             static_cast<long long>(hidden), lower ? Py_True : Py_False,
             narrow ? Py_True : Py_False, beta ? Py_True : Py_False,
-            const_bounds ? Py_True : Py_False));
+            const_bounds ? Py_True : Py_False, rscale ? Py_True : Py_False));
         if (!source.obj || !PyTuple_Check(source.obj) || PyTuple_GET_SIZE(source.obj) != 2)
             return nullptr;
         const char* header = PyUnicode_AsUTF8(PyTuple_GET_ITEM(source.obj, 0));
@@ -2117,6 +2201,7 @@ PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, 
         vector<NanoString>&&, vector<Var*>&&, const string*, DataMap&&, string&&>("code");
     vector<Var*> inputs{left, right, gamma};
     if (beta) inputs.push_back(beta);
+    if (rscale) inputs.push_back(rscale);
     DataMap data{{"eps", eps}};
     if (lower) {
         if (const_bounds) {
@@ -2498,6 +2583,80 @@ PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject
     return nullptr;
 }
 
+PyObject* grn_module_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
+    if (!no_grad || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda || !is_var(x))
+        return nullptr;
+    if (info.grn_module_kind == 1) return nullptr;
+    if (info.grn_module_kind == 0) {
+        PyTypeObject* type = Py_TYPE(module);
+        const char* tname = type->tp_name;
+        uint8_t kind = 1;
+        if (tname) {
+            const char* dot = std::strrchr(tname, '.');
+            const char* sname = dot ? dot + 1 : tname;
+            if (std::strcmp(sname, "GlobalResponseNorm") == 0) {
+                PyObject* mod_name = PyObject_GetAttrString((PyObject*)type, "__module__");
+                bool is_timm_grn = mod_name && PyUnicode_Check(mod_name)
+                    && std::strstr(PyUnicode_AsUTF8(mod_name), "timm.layers.grn") != nullptr;
+                Py_XDECREF(mod_name);
+                PyErr_Clear();
+                if (is_timm_grn) kind = 2;
+            }
+        }
+        info.grn_module_kind = kind;
+        if (kind == 1) return nullptr;
+    }
+    if (!dict || dict_has_hooks_or_fsdp(dict) || PyDict_GetItem(dict, name_forward()))
+        return nullptr;
+    PyObject* weight = PyDict_GetItem(dict, name_weight());
+    PyObject* bias = PyDict_GetItem(dict, name_bias());
+    PyObject* eps_obj = PyDict_GetItemString(dict, "eps");
+    PyObject* sdim = PyDict_GetItemString(dict, "spatial_dim");
+    PyObject* cdim = PyDict_GetItemString(dict, "channel_dim");
+    if (!weight || !bias || !is_var(weight) || !is_var(bias) || !eps_obj
+            || !(PyFloat_Check(eps_obj) || PyLong_Check(eps_obj)))
+        return nullptr;
+    if (!sdim || !PyTuple_Check(sdim) || PyTuple_GET_SIZE(sdim) != 2
+            || !PyLong_Check(PyTuple_GET_ITEM(sdim, 0)) || !PyLong_Check(PyTuple_GET_ITEM(sdim, 1))
+            || PyLong_AsLong(PyTuple_GET_ITEM(sdim, 0)) != 1
+            || PyLong_AsLong(PyTuple_GET_ITEM(sdim, 1)) != 2)
+        return nullptr;
+    if (!cdim || !PyLong_Check(cdim)) return nullptr;
+    long cdim_val = PyLong_AsLong(cdim);
+    if (PyErr_Occurred()) { PyErr_Clear(); return nullptr; }
+    if (cdim_val != -1 && cdim_val != 3) return nullptr;
+
+    Var* xv = GET_RAW_PTR(VarHolder, x)->var;
+    if (xv->shape.size() != 4 || !xv->is_contiguous()) return nullptr;
+    NanoString dt = xv->dtype();
+    if (dt != ns_float16 && dt != ns_bfloat16 && dt != ns_float32) return nullptr;
+
+    static PyObject* grn_nhwc_fn = nullptr;
+    static bool grn_import_tried = false;
+    if (!grn_import_tried) {
+        grn_import_tried = true;
+        GraphLockSuspend python_call;
+        PyObjHolder mod(PyImport_ImportModule("jittor.backends.cuda.kernels.math.vector_norm_cuda"));
+        if (mod.obj) {
+            grn_nhwc_fn = PyObject_GetAttrString(mod.obj, "grn_nhwc_cuda");
+        }
+        if (!grn_nhwc_fn) PyErr_Clear();
+    }
+    if (!grn_nhwc_fn) return nullptr;
+
+    PyTensorFrontendScope scope(x, nullptr, 0, false);
+    PyObject* out = nullptr;
+    {
+        GraphLockSuspend python_call;
+        PyObject* call_vals[4] = {x, weight, bias, eps_obj};
+        out = PyObject_Vectorcall(grn_nhwc_fn, call_vals, 4, nullptr);
+    }
+    if (!out || out != Py_None) return out;
+    Py_DECREF(out);
+    return nullptr;
+}
+
 // `_dispatch_module_call`, for a call `shortcut` cleared: an instance-level
 // forward, a standard RMS norm, the class's forward, or `execute`.
 PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyObject* kwargs) {
@@ -2537,6 +2696,8 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
             PyObject* x0 = PyTuple_GET_ITEM(args, 0);
             PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
             if (gelu_out || PyErr_Occurred()) return gelu_out;
+            PyObject* grn_out = grn_module_inference(module, info, dict, x0);
+            if (grn_out || PyErr_Occurred()) return grn_out;
             PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
             if (mlp_out || PyErr_Occurred()) return mlp_out;
         }
