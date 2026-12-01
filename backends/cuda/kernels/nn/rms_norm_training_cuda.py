@@ -330,7 +330,7 @@ def _warp_kernels(hidden, backward, wpb=8, single_round=False, need_gamma_grad=T
         """
         return allsum + xonly_src
     backward_src = f"""
-    __global__ static void rms_norm_backward_fused(
+    __global__ __launch_bounds__({threads}) static void rms_norm_backward_fused(
             const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
             const in2_type* __restrict__ rstd, const in3_type* __restrict__ gamma,
             out0_type* __restrict__ grad_x, float* __restrict__ partial, long long rows) {{
@@ -403,6 +403,16 @@ def _warp_kernels(hidden, backward, wpb=8, single_round=False, need_gamma_grad=T
                 #pragma unroll
                 for (int k = 0; k < 8; k++) acc[i][k] = 0.0f;
             }}
+            bool g_vec = (sizeof(in3_type) == 2) && ((((size_t)gamma) & 15u) == 0);
+            const uint4* g8 = g_vec ? reinterpret_cast<const uint4*>(gamma) : nullptr;
+            uint4 graw[{vec8_per}];
+            if (g_vec) {{
+                #pragma unroll
+                for (int i = 0; i < {vec8_per}; i++) {{
+                    int v = lane + i * 32;
+                    if (v < {vec8_n}) graw[i] = g8[v];
+                }}
+            }}
             const float4* sw4 = reinterpret_cast<const float4*>(sw);
             for (long long row = (long long)blockIdx.x * {wpb} + warp; row < rows;
                  row += (long long)gridDim.x * {wpb}) {{
@@ -422,15 +432,26 @@ def _warp_kernels(hidden, backward, wpb=8, single_round=False, need_gamma_grad=T
                         xraw[i] = xr_v;
                         const in0_type* dp = reinterpret_cast<const in0_type*>(&dr_v);
                         const in1_type* xp = reinterpret_cast<const in1_type*>(&xr_v);
-                        float4 w0 = sw4[v * 2];
-                        float4 w1 = sw4[v * 2 + 1];
-                        float wv[8] = {{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w}};
-                        #pragma unroll
-                        for (int k = 0; k < 8; k++) {{
-                            float dy = static_cast<float>(dp[k]);
-                            float xh = static_cast<float>(xp[k]) * r;
-                            sum_gx += (dy * wv[k]) * xh;
-                            acc[i][k] += dy * xh;
+                        if (g_vec) {{
+                            const in3_type* wp = reinterpret_cast<const in3_type*>(&graw[i]);
+                            #pragma unroll
+                            for (int k = 0; k < 8; k++) {{
+                                float dy = static_cast<float>(dp[k]);
+                                float xh = static_cast<float>(xp[k]) * r;
+                                sum_gx += (dy * static_cast<float>(wp[k])) * xh;
+                                acc[i][k] += dy * xh;
+                            }}
+                        }} else {{
+                            float4 w0 = sw4[v * 2];
+                            float4 w1 = sw4[v * 2 + 1];
+                            float wv[8] = {{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w}};
+                            #pragma unroll
+                            for (int k = 0; k < 8; k++) {{
+                                float dy = static_cast<float>(dp[k]);
+                                float xh = static_cast<float>(xp[k]) * r;
+                                sum_gx += (dy * wv[k]) * xh;
+                                acc[i][k] += dy * xh;
+                            }}
                         }}
                     }}
                 }}
@@ -441,17 +462,28 @@ def _warp_kernels(hidden, backward, wpb=8, single_round=False, need_gamma_grad=T
                     if (v < {vec8_n}) {{
                         const in0_type* dp = reinterpret_cast<const in0_type*>(&draw[i]);
                         const in1_type* xp = reinterpret_cast<const in1_type*>(&xraw[i]);
-                        float4 w0 = sw4[v * 2];
-                        float4 w1 = sw4[v * 2 + 1];
-                        float wv[8] = {{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w}};
                         uint4 outraw;
                         out0_type* op = reinterpret_cast<out0_type*>(&outraw);
-                        #pragma unroll
-                        for (int k = 0; k < 8; k++) {{
-                            float dy = static_cast<float>(dp[k]);
-                            float xh = static_cast<float>(xp[k]) * r;
-                            float g = dy * wv[k];
-                            op[k] = out0_type(r * (g - xh * mean_gx));
+                        if (g_vec) {{
+                            const in3_type* wp = reinterpret_cast<const in3_type*>(&graw[i]);
+                            #pragma unroll
+                            for (int k = 0; k < 8; k++) {{
+                                float dy = static_cast<float>(dp[k]);
+                                float xh = static_cast<float>(xp[k]) * r;
+                                float g = dy * static_cast<float>(wp[k]);
+                                op[k] = out0_type(r * (g - xh * mean_gx));
+                            }}
+                        }} else {{
+                            float4 w0 = sw4[v * 2];
+                            float4 w1 = sw4[v * 2 + 1];
+                            float wv[8] = {{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w}};
+                            #pragma unroll
+                            for (int k = 0; k < 8; k++) {{
+                                float dy = static_cast<float>(dp[k]);
+                                float xh = static_cast<float>(xp[k]) * r;
+                                float g = dy * wv[k];
+                                op[k] = out0_type(r * (g - xh * mean_gx));
+                            }}
                         }}
                         dr8[v] = outraw;
                     }}
@@ -1094,7 +1126,8 @@ def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad
                         """)
                     return grad_x, None, None
                 wpb = _warp_warps_per_block(rows, hidden_size, True)
-                blocks = min(_FUSED_BLOCKS, -(-rows // wpb))
+                max_blocks = 128 if (hidden_size >= 512 and rows >= wpb * 4) else _FUSED_BLOCKS
+                blocks = min(max_blocks, -(-rows // wpb))
                 grad_x, grad_gamma, _ = jt.code(
                     [x.shape, gamma.shape, (blocks * hidden_size,)],
                     [x.dtype, gamma.dtype, "float32"],
