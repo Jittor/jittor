@@ -648,6 +648,31 @@ def _dense_storage_layout_4d(tensor):
     return root.detach(), strides, offset
 
 
+def _unwrap_dense_storage_layout_4d(tensor):
+    """Like ``_dense_storage_layout_4d`` but also unwraps a pending contiguous
+    copy over a 4D transpose/strided view (e.g. HuggingFace ``.transpose(1, 2).contiguous()``)
+    so inference attention reads the dense backing projection directly without
+    launching an intermediate copy kernel."""
+    if isinstance(tensor, jt.Var) and tensor.ndim == 4 and tensor._is_pending_contiguous():
+        view = tensor._input(0)
+        while isinstance(view, jt.Var) and view._producer_name() == "clone":
+            view = view._input(0)
+        if isinstance(view, jt.Var) and view.ndim == 4:
+            lay = _dense_storage_layout_4d(view)
+            if lay is not None:
+                return lay
+            if tuple(view._producer_transpose_axes()) == (0, 2, 1, 3):
+                src = view._input(0)
+                if (isinstance(src, jt.Var) and src.ndim == 4
+                        and src._storage_is_contiguous()
+                        and dtype_name(src.dtype) == dtype_name(tensor.dtype)
+                        and int(src.placement_backend) == int(tensor.placement_backend)):
+                    st = tuple(int(s) for s in src._storage_strides())
+                    if st[-1] == 1 and all(s >= 0 for s in st):
+                        return src.detach(), (st[0], st[2], st[1], st[3]), 0
+    return _dense_storage_layout_4d(tensor)
+
+
 def _cuda_min_arch():
     archs = tuple(int(a) for a in getattr(jt.flags, "cuda_archs", ()) or ())
     return min(archs) if archs else 0
@@ -1055,13 +1080,13 @@ static void jt_fp32_splitkv_combine_d64(
 """
 
 
-@lru_cache(maxsize=16)
-def _fp16_mma_fa2_header(is_causal, seq_major_out, aligned_qkv=True):
+@lru_cache(maxsize=32)
+def _fp16_mma_fa2_header(is_causal, seq_major_out, aligned_qkv=True, prescale_q=True):
     bm = 128
     threads = 256
     q_iters = (bm * 8) // threads
-    kv_iters = (64 * 8) // threads
     causal_k_tiles = f"((min(Lk, q_block + {bm}) + 63) >> 6)" if is_causal else "((Lk + 63) >> 6)"
+    full_k_tiles = "min(Lk >> 6, q_block >> 6)" if is_causal else "(Lk >> 6)"
     causal_flag = "true" if is_causal else "false"
     stype = "int" if aligned_qkv else "long long"
     out_offset = (
@@ -1081,12 +1106,29 @@ def _fp16_mma_fa2_header(is_causal, seq_major_out, aligned_qkv=True):
         "if (q_aligned) jt_fa2_cp16(dst, gp); "
         "else *reinterpret_cast<uint4*>(dst) = jt_fa2_ld8(gp);"
     )
-    load_kv_body = (
-        "jt_fa2_cp16(dp, src + kr * ss + c * 8);"
+    load_kv_full_body = (
+        "jt_fa2_cp16(dst + off_ld0, src + (k0 + r_ld0) * ss + c_ld0 * 8);\n"
+        "        jt_fa2_cp16(dst + off_ld1, src + (k0 + r_ld1) * ss + c_ld1 * 8);"
         if aligned_qkv else
-        "const __half* gp = src + (long long)kr * ss + c * 8; "
-        "if (aligned) jt_fa2_cp16(dp, gp); "
-        "else *reinterpret_cast<uint4*>(dp) = jt_fa2_ld8(gp);"
+        "const __half* gp0 = src + (long long)(k0 + r_ld0) * ss + c_ld0 * 8;\n"
+        "        const __half* gp1 = src + (long long)(k0 + r_ld1) * ss + c_ld1 * 8;\n"
+        "        if (aligned) { jt_fa2_cp16(dst + off_ld0, gp0); jt_fa2_cp16(dst + off_ld1, gp1); }\n"
+        "        else { *reinterpret_cast<uint4*>(dst + off_ld0) = jt_fa2_ld8(gp0); *reinterpret_cast<uint4*>(dst + off_ld1) = jt_fa2_ld8(gp1); }"
+    )
+    load_kv_safe_body = (
+        "if (k0 + r_ld0 < Lk) jt_fa2_cp16(dst + off_ld0, src + (k0 + r_ld0) * ss + c_ld0 * 8);\n"
+        "        else *reinterpret_cast<uint4*>(dst + off_ld0) = make_uint4(0, 0, 0, 0);\n"
+        "        if (k0 + r_ld1 < Lk) jt_fa2_cp16(dst + off_ld1, src + (k0 + r_ld1) * ss + c_ld1 * 8);\n"
+        "        else *reinterpret_cast<uint4*>(dst + off_ld1) = make_uint4(0, 0, 0, 0);"
+        if aligned_qkv else
+        "if (k0 + r_ld0 < Lk) {\n"
+        "            const __half* gp0 = src + (long long)(k0 + r_ld0) * ss + c_ld0 * 8;\n"
+        "            if (aligned) jt_fa2_cp16(dst + off_ld0, gp0); else *reinterpret_cast<uint4*>(dst + off_ld0) = jt_fa2_ld8(gp0);\n"
+        "        } else *reinterpret_cast<uint4*>(dst + off_ld0) = make_uint4(0, 0, 0, 0);\n"
+        "        if (k0 + r_ld1 < Lk) {\n"
+        "            const __half* gp1 = src + (long long)(k0 + r_ld1) * ss + c_ld1 * 8;\n"
+        "            if (aligned) jt_fa2_cp16(dst + off_ld1, gp1); else *reinterpret_cast<uint4*>(dst + off_ld1) = jt_fa2_ld8(gp1);\n"
+        "        } else *reinterpret_cast<uint4*>(dst + off_ld1) = make_uint4(0, 0, 0, 0);"
     )
     align_decls = "" if aligned_qkv else """
     const bool q_aligned = ((reinterpret_cast<uintptr_t>(qb) & 15u) == 0) && ((qss & 7LL) == 0);
@@ -1102,14 +1144,30 @@ __device__ __forceinline__ uint4 jt_fa2_ld8(const __half* ptr) {
     for (int i = 0; i < 8; ++i) dst[i] = ptr[i];
     return out;
 }"""
-    load_tile_sig = (
-        "auto load_tile = [&](int k0, const __half* src, int ss, __half* dst)"
+    load_sig = (
+        "(int k0, const __half* src, int ss, __half* dst)"
         if aligned_qkv else
-        "auto load_tile = [&](int k0, const __half* src, long long ss, bool aligned, __half* dst)"
+        "(int k0, const __half* src, long long ss, bool aligned, __half* dst)"
     )
-    call_k0 = "load_tile(0, kb, kss, sK);" if aligned_qkv else "load_tile(0, kb, kss, k_aligned, sK);"
-    call_v = "load_tile(k0, vb, vss, sV);" if aligned_qkv else "load_tile(k0, vb, vss, v_aligned, sV);"
-    call_kn = "load_tile((t + 1) * 64, kb, kss, sK);" if aligned_qkv else "load_tile((t + 1) * 64, kb, kss, k_aligned, sK);"
+    call_k_full = lambda kexpr, dst: f"load_full({kexpr}, kb, kss, {dst});" if aligned_qkv else f"load_full({kexpr}, kb, kss, k_aligned, {dst});"
+    call_k_safe = lambda kexpr, dst: f"load_safe({kexpr}, kb, kss, {dst});" if aligned_qkv else f"load_safe({kexpr}, kb, kss, k_aligned, {dst});"
+    call_v_full = lambda kexpr, dst: f"load_full({kexpr}, vb, vss, {dst});" if aligned_qkv else f"load_full({kexpr}, vb, vss, v_aligned, {dst});"
+    call_v_safe = lambda kexpr, dst: f"load_safe({kexpr}, vb, vss, {dst});" if aligned_qkv else f"load_safe({kexpr}, vb, vss, v_aligned, {dst});"
+
+    prescale_q_code = """
+    {
+        __half2 hs = __float2half2_rn(scale_log2e);
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                __half2 v = __hmul2(*reinterpret_cast<__half2*>(&q_reg[kt][j]), hs);
+                q_reg[kt][j] = *reinterpret_cast<uint32_t*>(&v);
+            }
+    }""" if prescale_q else ""
+    sc_mul = "" if prescale_q else " * scale_log2e"
+    sc_arg = (lambda x, nm: f"{x} + {nm}") if prescale_q else (lambda x, nm: f"fmaf({x}, scale_log2e, {nm})")
+
     return f"""
 #include <cuda_fp16.h>
 namespace jittor {{
@@ -1148,7 +1206,7 @@ __device__ __forceinline__ int jt_fa2_swz(int row, int col_chunk) {{
 }}
 {ld8_helper}
 
-__global__ __launch_bounds__({threads})
+__global__ __launch_bounds__({threads}, 2)
 static void jt_fp16_mma_fa2_d64(
         const __half* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,
         const __half* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,
@@ -1168,9 +1226,11 @@ static void jt_fp16_mma_fa2_d64(
     const __half* vb = V + ({stype})b * vsb + ({stype})h * vsh;
     {align_decls}
 
-    __shared__ __align__(16) __half smem[8192];
-    __half* sK = smem;
-    __half* sV = smem + 4096;
+    extern __shared__ __align__(16) __half smem[];
+    __half* sK0 = smem;
+    __half* sK1 = smem + 4096;
+    __half* sV0 = smem + 8192;
+    __half* sV1 = smem + 12288;
 
     #pragma unroll
     for (int i = 0; i < {q_iters}; ++i) {{
@@ -1196,116 +1256,128 @@ static void jt_fp16_mma_fa2_d64(
         jt_fa2_ldm4(q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3],
                     smem + r * 64 + jt_fa2_swz(r, c));
     }}
+    {prescale_q_code}
     __syncthreads();
 
-    {load_tile_sig} {{
-        #pragma unroll
-        for (int i = 0; i < {kv_iters}; ++i) {{
-            int idx = tid + i * {threads};
-            int r = idx >> 3;
-            int c = idx & 7;
-            int kr = k0 + r;
-            __half* dp = dst + r * 64 + jt_fa2_swz(r, c);
-            if (kr < Lk) {{
-                {load_kv_body}
-            }} else {{
-                *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
-            }}
-        }}
+    const int r_ld0 = tid >> 3, c_ld0 = tid & 7;
+    const int r_ld1 = (tid + 256) >> 3, c_ld1 = (tid + 256) & 7;
+    const int off_ld0 = r_ld0 * 64 + jt_fa2_swz(r_ld0, c_ld0);
+    const int off_ld1 = r_ld1 * 64 + jt_fa2_swz(r_ld1, c_ld1);
+
+    auto load_full = [&]{load_sig} {{
+        {load_kv_full_body}
+        asm volatile("cp.async.commit_group;\\n");
+    }};
+    auto load_safe = [&]{load_sig} {{
+        {load_kv_safe_body}
         asm volatile("cp.async.commit_group;\\n");
     }};
 
-    float o_reg[8][4];
+    uint32_t oh[8][2];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) o_reg[j][0] = o_reg[j][1] = o_reg[j][2] = o_reg[j][3] = 0.0f;
+    for (int j = 0; j < 8; ++j) oh[j][0] = oh[j][1] = 0u;
     float m_scaled[2] = {{-INFINITY, -INFINITY}};
     float l_sum[2] = {{0.0f, 0.0f}};
 
     const int n_tiles = {causal_k_tiles};
+    const int full_tiles = {full_k_tiles};
     const int r0 = q_block + warp * 16 + (lane >> 2);
     const int r1 = r0 + 8;
     const int col_in_tile = (lane & 3) * 2;
+    const int ldm_r = lane & 15;
+    const int ldm_c_hi = (lane >> 4) & 1;
 
-    if (n_tiles > 0) {{ {call_k0} }}
-
-    for (int t = 0; t < n_tiles; ++t) {{
-        const int k0 = t * 64;
-        {call_v}
-        asm volatile("cp.async.wait_group 1;\\n");
-        __syncthreads();
-
-        uint32_t sh[8][2];
+    auto run_qk = [&](const __half* curK, uint32_t sh[8][2]) {{
         #pragma unroll
         for (int j = 0; j < 8; ++j) sh[j][0] = sh[j][1] = 0u;
         uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
+        jt_fa2_ldm4(b0, b2, b1, b3, curK + ldm_r * 64 + jt_fa2_swz(ldm_r, ldm_c_hi));
         #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {{
-            int c = kt * 2 + ((lane >> 4) & 1);
-            int row0 = (lane & 15);
-            jt_fa2_ldm4(b0, b2, b1, b3, sK + row0 * 64 + jt_fa2_swz(row0, c));
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {{
-                if (nt + 1 < 4) {{
-                    int rn = (nt + 1) * 16 + (lane & 15);
-                    jt_fa2_ldm4(nb0, nb2, nb1, nb3, sK + rn * 64 + jt_fa2_swz(rn, c));
-                }}
-                jt_fa2_mma_f16(sh[nt*2+0][0], sh[nt*2+0][1],
-                               q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b0, b1);
-                jt_fa2_mma_f16(sh[nt*2+1][0], sh[nt*2+1][1],
-                               q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b2, b3);
-                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+        for (int step = 0; step < 16; ++step) {{
+            int kt = step >> 2, nt = step & 3;
+            if (step + 1 < 16) {{
+                int nkt = (step + 1) >> 2, nnt = (step + 1) & 3;
+                int nr = nnt * 16 + ldm_r;
+                int nc = nkt * 2 + ldm_c_hi;
+                jt_fa2_ldm4(nb0, nb2, nb1, nb3, curK + nr * 64 + jt_fa2_swz(nr, nc));
             }}
+            jt_fa2_mma_f16(sh[nt*2+0][0], sh[nt*2+0][1], q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b0, b1);
+            jt_fa2_mma_f16(sh[nt*2+1][0], sh[nt*2+1][1], q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b2, b3);
+            b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
         }}
+    }};
+
+    auto run_pv = [&](const __half* curV, const uint32_t p_reg[4][4]) {{
+        uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
+        jt_fa2_ldm4_t(b0, b1, b2, b3, curV + ldm_r * 64 + jt_fa2_swz(ldm_r, ldm_c_hi));
+        #pragma unroll
+        for (int step = 0; step < 16; ++step) {{
+            int kt = step >> 2, nt = step & 3;
+            if (step + 1 < 16) {{
+                int nkt = (step + 1) >> 2, nnt = (step + 1) & 3;
+                int nr = nkt * 16 + ldm_r;
+                int nc = nnt * 2 + ldm_c_hi;
+                jt_fa2_ldm4_t(nb0, nb1, nb2, nb3, curV + nr * 64 + jt_fa2_swz(nr, nc));
+            }}
+            jt_fa2_mma_f16(oh[nt*2+0][0], oh[nt*2+0][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b0, b1);
+            jt_fa2_mma_f16(oh[nt*2+1][0], oh[nt*2+1][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b2, b3);
+            b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+        }}
+    }};
+
+    if (n_tiles > 0) {{
+        if (full_tiles > 0) {{ {call_k_full("0", "sK0")} }}
+        else                {{ {call_k_safe("0", "sK0")} }}
+    }}
+
+    for (int t = 0; t < full_tiles; ++t) {{
+        const int k0 = t * 64;
+        __half* curK = (t & 1) ? sK1 : sK0;
+        __half* curV = (t & 1) ? sV1 : sV0;
+        __half* nxtK = (t & 1) ? sK0 : sK1;
+        {call_v_full("k0", "curV")}
+        if (t + 1 < full_tiles)   {{ {call_k_full("k0 + 64", "nxtK")} }}
+        else if (t + 1 < n_tiles) {{ {call_k_safe("k0 + 64", "nxtK")} }}
+        if (t + 1 < n_tiles) asm volatile("cp.async.wait_group 2;\\n");
+        else                 asm volatile("cp.async.wait_group 1;\\n");
         __syncthreads();
-        if (t + 1 < n_tiles) {{ {call_kn} }}
 
-        const bool partial_k = (k0 + 64 > Lk) || ({causal_flag} && k0 + 64 > q_block + warp * 16);
-        float rmax[2];
-        if (!partial_k) {{
-            __half2 m0 = *reinterpret_cast<__half2*>(&sh[0][0]);
-            __half2 m1 = *reinterpret_cast<__half2*>(&sh[0][1]);
-            #pragma unroll
-            for (int j = 1; j < 8; ++j) {{
-                m0 = __hmax2(m0, *reinterpret_cast<__half2*>(&sh[j][0]));
-                m1 = __hmax2(m1, *reinterpret_cast<__half2*>(&sh[j][1]));
-            }}
-            float2 f0 = __half22float2(m0);
-            float2 f1 = __half22float2(m1);
-            rmax[0] = fmaxf(f0.x, f0.y) * scale_log2e;
-            rmax[1] = fmaxf(f1.x, f1.y) * scale_log2e;
-        }} else {{
-            rmax[0] = -INFINITY;
-            rmax[1] = -INFINITY;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {{
-                float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&sh[j][0]));
-                float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&sh[j][1]));
-                int c0 = k0 + j * 8 + col_in_tile;
-                if (c0 < Lk && (!{causal_flag} || c0 <= r0))         rmax[0] = fmaxf(rmax[0], f0.x * scale_log2e);
-                if (c0 + 1 < Lk && (!{causal_flag} || c0 + 1 <= r0)) rmax[0] = fmaxf(rmax[0], f0.y * scale_log2e);
-                if (c0 < Lk && (!{causal_flag} || c0 <= r1))         rmax[1] = fmaxf(rmax[1], f1.x * scale_log2e);
-                if (c0 + 1 < Lk && (!{causal_flag} || c0 + 1 <= r1)) rmax[1] = fmaxf(rmax[1], f1.y * scale_log2e);
-            }}
+        uint32_t sh[8][2];
+        run_qk(curK, sh);
+
+        __half2 m0 = *reinterpret_cast<__half2*>(&sh[0][0]);
+        __half2 m1 = *reinterpret_cast<__half2*>(&sh[0][1]);
+        #pragma unroll
+        for (int j = 1; j < 8; ++j) {{
+            m0 = __hmax2(m0, *reinterpret_cast<__half2*>(&sh[j][0]));
+            m1 = __hmax2(m1, *reinterpret_cast<__half2*>(&sh[j][1]));
         }}
-
+        float2 mf0 = __half22float2(m0), mf1 = __half22float2(m1);
+        float rmax[2] = {{fmaxf(mf0.x, mf0.y){sc_mul}, fmaxf(mf1.x, mf1.y){sc_mul}}};
         #pragma unroll
         for (int r = 0; r < 2; ++r) {{
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
-            if (rmax[r] > m_scaled[r]) {{
-                float a = (m_scaled[r] > -INFINITY) ? jt_fa2_exp2f(m_scaled[r] - rmax[r]) : 0.0f;
-                m_scaled[r] = rmax[r];
+            float target_m = rmax[r];
+            bool do_rescale = (target_m > m_scaled[r]);
+            if (!do_rescale && l_sum[r] >= 32.0f) {{
+                target_m = m_scaled[r] + 3.0f;
+                do_rescale = true;
+            }}
+            if (do_rescale) {{
+                float a = (m_scaled[r] > -INFINITY) ? jt_fa2_exp2f(m_scaled[r] - target_m) : 0.0f;
+                m_scaled[r] = target_m;
                 l_sum[r] *= a;
+                __half2 ha = __float2half2_rn(a);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {{
-                    o_reg[j][r * 2 + 0] *= a;
-                    o_reg[j][r * 2 + 1] *= a;
+                    __half2 v0 = __hmul2(*reinterpret_cast<__half2*>(&oh[j][r]), ha);
+                    oh[j][r] = *reinterpret_cast<uint32_t*>(&v0);
                 }}
             }}
         }}
 
-        const float neg_m0 = -m_scaled[0];
-        const float neg_m1 = -m_scaled[1];
+        const float neg_m0 = -m_scaled[0], neg_m1 = -m_scaled[1];
         uint32_t p_reg[4][4];
         float psum[2] = {{0.0f, 0.0f}};
         #pragma unroll
@@ -1314,34 +1386,18 @@ static void jt_fp16_mma_fa2_d64(
             float2 a1 = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+0][1]));
             float2 b0f = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+1][0]));
             float2 b1f = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+1][1]));
-            float p00, p01, p10, p11, p02, p03, p12, p13;
-            if (!partial_k) {{
-                p00 = jt_fa2_exp2f(fmaf(a0.x, scale_log2e, neg_m0));
-                p01 = jt_fa2_exp2f(fmaf(a0.y, scale_log2e, neg_m0));
-                p10 = jt_fa2_exp2f(fmaf(a1.x, scale_log2e, neg_m1));
-                p11 = jt_fa2_exp2f(fmaf(a1.y, scale_log2e, neg_m1));
-                p02 = jt_fa2_exp2f(fmaf(b0f.x, scale_log2e, neg_m0));
-                p03 = jt_fa2_exp2f(fmaf(b0f.y, scale_log2e, neg_m0));
-                p12 = jt_fa2_exp2f(fmaf(b1f.x, scale_log2e, neg_m1));
-                p13 = jt_fa2_exp2f(fmaf(b1f.y, scale_log2e, neg_m1));
-            }} else {{
-                int ca = k0 + (kt * 2) * 8 + col_in_tile;
-                int cb = ca + 8;
-                p00 = (ca < Lk && (!{causal_flag} || ca <= r0))         ? jt_fa2_exp2f(fmaf(a0.x, scale_log2e, neg_m0)) : 0.0f;
-                p01 = (ca + 1 < Lk && (!{causal_flag} || ca + 1 <= r0)) ? jt_fa2_exp2f(fmaf(a0.y, scale_log2e, neg_m0)) : 0.0f;
-                p10 = (ca < Lk && (!{causal_flag} || ca <= r1))         ? jt_fa2_exp2f(fmaf(a1.x, scale_log2e, neg_m1)) : 0.0f;
-                p11 = (ca + 1 < Lk && (!{causal_flag} || ca + 1 <= r1)) ? jt_fa2_exp2f(fmaf(a1.y, scale_log2e, neg_m1)) : 0.0f;
-                p02 = (cb < Lk && (!{causal_flag} || cb <= r0))         ? jt_fa2_exp2f(fmaf(b0f.x, scale_log2e, neg_m0)) : 0.0f;
-                p03 = (cb + 1 < Lk && (!{causal_flag} || cb + 1 <= r0)) ? jt_fa2_exp2f(fmaf(b0f.y, scale_log2e, neg_m0)) : 0.0f;
-                p12 = (cb < Lk && (!{causal_flag} || cb <= r1))         ? jt_fa2_exp2f(fmaf(b1f.x, scale_log2e, neg_m1)) : 0.0f;
-                p13 = (cb + 1 < Lk && (!{causal_flag} || cb + 1 <= r1)) ? jt_fa2_exp2f(fmaf(b1f.y, scale_log2e, neg_m1)) : 0.0f;
-            }}
+            float p00 = jt_fa2_exp2f({sc_arg("a0.x", "neg_m0")});
+            float p01 = jt_fa2_exp2f({sc_arg("a0.y", "neg_m0")});
+            float p10 = jt_fa2_exp2f({sc_arg("a1.x", "neg_m1")});
+            float p11 = jt_fa2_exp2f({sc_arg("a1.y", "neg_m1")});
+            float p02 = jt_fa2_exp2f({sc_arg("b0f.x", "neg_m0")});
+            float p03 = jt_fa2_exp2f({sc_arg("b0f.y", "neg_m0")});
+            float p12 = jt_fa2_exp2f({sc_arg("b1f.x", "neg_m1")});
+            float p13 = jt_fa2_exp2f({sc_arg("b1f.y", "neg_m1")});
             psum[0] += (p00 + p01) + (p02 + p03);
             psum[1] += (p10 + p11) + (p12 + p13);
-            __half2 h0 = __floats2half2_rn(p00, p01);
-            __half2 h1 = __floats2half2_rn(p10, p11);
-            __half2 h2 = __floats2half2_rn(p02, p03);
-            __half2 h3 = __floats2half2_rn(p12, p13);
+            __half2 h0 = __floats2half2_rn(p00, p01), h1 = __floats2half2_rn(p10, p11);
+            __half2 h2 = __floats2half2_rn(p02, p03), h3 = __floats2half2_rn(p12, p13);
             p_reg[kt][0] = *reinterpret_cast<uint32_t*>(&h0);
             p_reg[kt][1] = *reinterpret_cast<uint32_t*>(&h1);
             p_reg[kt][2] = *reinterpret_cast<uint32_t*>(&h2);
@@ -1357,34 +1413,96 @@ static void jt_fp16_mma_fa2_d64(
         if (t + 1 < n_tiles) asm volatile("cp.async.wait_group 1;\\n");
         else                 asm volatile("cp.async.wait_group 0;\\n");
         __syncthreads();
+        run_pv(curV, p_reg);
+    }}
 
-        uint32_t oh[8][2];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) oh[j][0] = oh[j][1] = 0u;
-        #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {{
-            int r = kt * 16 + (lane & 15);
-            int c0 = ((lane >> 4) & 1);
-            jt_fa2_ldm4_t(b0, b1, b2, b3, sV + r * 64 + jt_fa2_swz(r, c0));
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {{
-                if (nt + 1 < 4) {{
-                    int cn = (nt + 1) * 2 + ((lane >> 4) & 1);
-                    jt_fa2_ldm4_t(nb0, nb1, nb2, nb3, sV + r * 64 + jt_fa2_swz(r, cn));
-                }}
-                jt_fa2_mma_f16(oh[nt*2+0][0], oh[nt*2+0][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b0, b1);
-                jt_fa2_mma_f16(oh[nt*2+1][0], oh[nt*2+1][1], p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b2, b3);
-                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
-            }}
-        }}
+    for (int t = full_tiles; t < n_tiles; ++t) {{
+        const int k0 = t * 64;
+        __half* curK = (t & 1) ? sK1 : sK0;
+        __half* curV = (t & 1) ? sV1 : sV0;
+        __half* nxtK = (t & 1) ? sK0 : sK1;
+        {call_v_safe("k0", "curV")}
+        if (t + 1 < n_tiles) {{ {call_k_safe("k0 + 64", "nxtK")} }}
+        if (t + 1 < n_tiles) asm volatile("cp.async.wait_group 2;\\n");
+        else                 asm volatile("cp.async.wait_group 1;\\n");
+        __syncthreads();
+
+        uint32_t sh[8][2];
+        run_qk(curK, sh);
+
+        float rmax[2] = {{-INFINITY, -INFINITY}};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {{
-            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&oh[j][0]));
-            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&oh[j][1]));
-            o_reg[j][0] += f0.x; o_reg[j][1] += f0.y;
-            o_reg[j][2] += f1.x; o_reg[j][3] += f1.y;
+            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&sh[j][0]));
+            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&sh[j][1]));
+            int c0 = k0 + j * 8 + col_in_tile;
+            if (c0 < Lk && (!{causal_flag} || c0 <= r0))         rmax[0] = fmaxf(rmax[0], f0.x{sc_mul});
+            if (c0 + 1 < Lk && (!{causal_flag} || c0 + 1 <= r0)) rmax[0] = fmaxf(rmax[0], f0.y{sc_mul});
+            if (c0 < Lk && (!{causal_flag} || c0 <= r1))         rmax[1] = fmaxf(rmax[1], f1.x{sc_mul});
+            if (c0 + 1 < Lk && (!{causal_flag} || c0 + 1 <= r1)) rmax[1] = fmaxf(rmax[1], f1.y{sc_mul});
         }}
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
+            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
+            float target_m = rmax[r];
+            bool do_rescale = (target_m > m_scaled[r]);
+            if (!do_rescale && l_sum[r] >= 32.0f) {{
+                target_m = m_scaled[r] + 3.0f;
+                do_rescale = true;
+            }}
+            if (do_rescale) {{
+                float a = (m_scaled[r] > -INFINITY) ? jt_fa2_exp2f(m_scaled[r] - target_m) : 0.0f;
+                m_scaled[r] = target_m;
+                l_sum[r] *= a;
+                __half2 ha = __float2half2_rn(a);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {{
+                    __half2 v0 = __hmul2(*reinterpret_cast<__half2*>(&oh[j][r]), ha);
+                    oh[j][r] = *reinterpret_cast<uint32_t*>(&v0);
+                }}
+            }}
+        }}
+
+        const float neg_m0 = -m_scaled[0], neg_m1 = -m_scaled[1];
+        uint32_t p_reg[4][4];
+        float psum[2] = {{0.0f, 0.0f}};
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {{
+            float2 a0 = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+0][0]));
+            float2 a1 = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+0][1]));
+            float2 b0f = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+1][0]));
+            float2 b1f = __half22float2(*reinterpret_cast<__half2*>(&sh[kt*2+1][1]));
+            int ca = k0 + (kt * 2) * 8 + col_in_tile;
+            int cb = ca + 8;
+            float p00 = (ca < Lk && (!{causal_flag} || ca <= r0))         ? jt_fa2_exp2f({sc_arg("a0.x", "neg_m0")}) : 0.0f;
+            float p01 = (ca + 1 < Lk && (!{causal_flag} || ca + 1 <= r0)) ? jt_fa2_exp2f({sc_arg("a0.y", "neg_m0")}) : 0.0f;
+            float p10 = (ca < Lk && (!{causal_flag} || ca <= r1))         ? jt_fa2_exp2f({sc_arg("a1.x", "neg_m1")}) : 0.0f;
+            float p11 = (ca + 1 < Lk && (!{causal_flag} || ca + 1 <= r1)) ? jt_fa2_exp2f({sc_arg("a1.y", "neg_m1")}) : 0.0f;
+            float p02 = (cb < Lk && (!{causal_flag} || cb <= r0))         ? jt_fa2_exp2f({sc_arg("b0f.x", "neg_m0")}) : 0.0f;
+            float p03 = (cb + 1 < Lk && (!{causal_flag} || cb + 1 <= r0)) ? jt_fa2_exp2f({sc_arg("b0f.y", "neg_m0")}) : 0.0f;
+            float p12 = (cb < Lk && (!{causal_flag} || cb <= r1))         ? jt_fa2_exp2f({sc_arg("b1f.x", "neg_m1")}) : 0.0f;
+            float p13 = (cb + 1 < Lk && (!{causal_flag} || cb + 1 <= r1)) ? jt_fa2_exp2f({sc_arg("b1f.y", "neg_m1")}) : 0.0f;
+            psum[0] += (p00 + p01) + (p02 + p03);
+            psum[1] += (p10 + p11) + (p12 + p13);
+            __half2 h0 = __floats2half2_rn(p00, p01), h1 = __floats2half2_rn(p10, p11);
+            __half2 h2 = __floats2half2_rn(p02, p03), h3 = __floats2half2_rn(p12, p13);
+            p_reg[kt][0] = *reinterpret_cast<uint32_t*>(&h0);
+            p_reg[kt][1] = *reinterpret_cast<uint32_t*>(&h1);
+            p_reg[kt][2] = *reinterpret_cast<uint32_t*>(&h2);
+            p_reg[kt][3] = *reinterpret_cast<uint32_t*>(&h3);
+        }}
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
+            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
+            l_sum[r] += psum[r];
+        }}
+
+        if (t + 1 < n_tiles) asm volatile("cp.async.wait_group 1;\\n");
+        else                 asm volatile("cp.async.wait_group 0;\\n");
         __syncthreads();
+        run_pv(curV, p_reg);
     }}
 
     const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
@@ -1392,12 +1510,12 @@ static void jt_fp16_mma_fa2_d64(
     #pragma unroll
     for (int j = 0; j < 8; ++j) {{
         if (r0 < Lq) {{
-            __half2 h2 = __floats2half2_rn(o_reg[j][0] * inv0, o_reg[j][1] * inv0);
-            *reinterpret_cast<__half2*>(O + {out_offset} + j * 8 + col_in_tile) = h2;
+            float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&oh[j][0]));
+            *reinterpret_cast<__half2*>(O + {out_offset} + j * 8 + col_in_tile) = __floats2half2_rn(f0.x * inv0, f0.y * inv0);
         }}
         if (r1 < Lq) {{
-            __half2 h2 = __floats2half2_rn(o_reg[j][2] * inv1, o_reg[j][3] * inv1);
-            *reinterpret_cast<__half2*>(O + {out_offset1} + j * 8 + col_in_tile) = h2;
+            float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&oh[j][1]));
+            *reinterpret_cast<__half2*>(O + {out_offset1} + j * 8 + col_in_tile) = __floats2half2_rn(f1.x * inv1, f1.y * inv1);
         }}
     }}
 }}
@@ -1405,7 +1523,112 @@ static void jt_fp16_mma_fa2_d64(
 """
 
 
-def _prepare_mask_4d(attn_mask, b, h, lq, lk):
+@lru_cache(maxsize=64)
+def _fp16_short_d64_header(is_causal, seq_major_out, mask_kind=0):
+    causal_flag = "true" if is_causal else "false"
+    out_offset = (
+        "((long long)b * Lq + row) * (long long)H * 64LL + (long long)h * 64LL"
+        if seq_major_out else
+        "((long long)bh * Lq + row) * 64LL"
+    )
+    if mask_kind == 1:
+        mask_param = ", const bool* __restrict__ mask, long long msb, long long msh, long long msq, long long msk"
+        mask_base = "const long long mbase = (long long)b * msb + (long long)h * msh + (long long)row * msq;"
+        mask_apply = "if (!mask[mbase + (long long)(k0 + c) * msk]) dot = -INFINITY;"
+    elif mask_kind == 2:
+        mask_param = ", const float* __restrict__ mask, long long msb, long long msh, long long msq, long long msk"
+        mask_base = "const long long mbase = (long long)b * msb + (long long)h * msh + (long long)row * msq;"
+        mask_apply = "float mv = mask[mbase + (long long)(k0 + c) * msk]; dot = (mv == -INFINITY) ? -INFINITY : (dot + mv * 1.4426950408889634f);"
+    elif mask_kind == 3:
+        mask_param = ", const __half* __restrict__ mask, long long msb, long long msh, long long msq, long long msk"
+        mask_base = "const long long mbase = (long long)b * msb + (long long)h * msh + (long long)row * msq;"
+        mask_apply = "float mv = __half2float(mask[mbase + (long long)(k0 + c) * msk]); dot = (mv == -INFINITY) ? -INFINITY : (dot + mv * 1.4426950408889634f);"
+    else:
+        mask_param = ""
+        mask_base = ""
+        mask_apply = ""
+    return f"""
+#include <cuda_fp16.h>
+namespace jittor {{
+__device__ __forceinline__ float jt_fs16_exp2f(float x) {{
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}}
+__device__ __forceinline__ float2 jt_fs16_ld2(const __half* ptr) {{
+    if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0)
+        return __half22float2(*reinterpret_cast<const __half2*>(ptr));
+    return make_float2(__half2float(ptr[0]), __half2float(ptr[1]));
+}}
+__global__ __launch_bounds__(128)
+static void jt_fp16_short_d64(
+        const __half* __restrict__ Q, long long qsb, long long qsh, long long qss,
+        const __half* __restrict__ K, long long ksb, long long ksh, long long kss,
+        const __half* __restrict__ V, long long vsb, long long vsh, long long vss,
+        __half* __restrict__ O, int H, int Lq, int Lk, float scale_log2e{mask_param}) {{
+    const int bh = blockIdx.y;
+    const int b = bh / H, h = bh - b * H;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= Lq) return;
+
+    const __half* qb = Q + (long long)b * qsb + (long long)h * qsh + lane * 2;
+    const __half* kb = K + (long long)b * ksb + (long long)h * ksh + lane * 2;
+    const __half* vb = V + (long long)b * vsb + (long long)h * vsh + lane * 2;
+    {mask_base}
+
+    float2 qv = jt_fs16_ld2(qb + (long long)row * qss);
+    qv.x *= scale_log2e; qv.y *= scale_log2e;
+
+    const int kend = {causal_flag} ? min(Lk, row + 1) : Lk;
+    float m = -INFINITY, l = 0.0f;
+    float2 acc = make_float2(0.0f, 0.0f);
+
+    for (int k0 = 0; k0 < kend; k0 += 4) {{
+        float s[4] = {{-INFINITY, -INFINITY, -INFINITY, -INFINITY}};
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {{
+            if (k0 + c < kend) {{
+                float2 kv = jt_fs16_ld2(kb + (long long)(k0 + c) * kss);
+                float dot = fmaf(qv.x, kv.x, qv.y * kv.y);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                {mask_apply}
+                s[c] = dot;
+            }}
+        }}
+        float tmax = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
+        if (tmax == -INFINITY) continue;
+        float nm = fmaxf(m, tmax);
+        float keep = (m > -INFINITY) ? jt_fs16_exp2f(m - nm) : 0.0f;
+        m = nm;
+        acc.x *= keep; acc.y *= keep;
+        float psum = 0.0f;
+        float p[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {{
+            p[c] = (s[c] > -INFINITY) ? jt_fs16_exp2f(s[c] - nm) : 0.0f;
+            psum += p[c];
+        }}
+        l = l * keep + psum;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {{
+            if (k0 + c < kend) {{
+                float2 vv = jt_fs16_ld2(vb + (long long)(k0 + c) * vss);
+                acc.x = fmaf(p[c], vv.x, acc.x);
+                acc.y = fmaf(p[c], vv.y, acc.y);
+            }}
+        }}
+    }}
+    float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    *reinterpret_cast<__half2*>(O + {out_offset} + lane * 2) = __floats2half2_rn(acc.x * inv, acc.y * inv);
+}}
+}} // namespace jittor
+"""
+
+
+def _prepare_mask_4d(attn_mask, b, h, lq, lk, allow_fp16=False):
     """Return ``(mask_kind, mask_var, strides_4d)`` or ``None`` if unsupported."""
     if attn_mask is None:
         return 0, None, (0, 0, 0, 0)
@@ -1416,6 +1639,8 @@ def _prepare_mask_4d(attn_mask, b, h, lq, lk):
         kind = 1
     elif md == "float32":
         kind = 2
+    elif allow_fp16 and md == "float16":
+        kind = 3
     else:
         return None
     m = attn_mask.contiguous().stop_grad()
@@ -1460,7 +1685,16 @@ def _fast_encoder_attention_supports(
     if _cuda_min_arch() < 80:
         return False
     if qd == "float16":
-        if attn_mask is not None or lq < 256 or lk < 256:
+        if lq <= 32 and lk <= 32 and b * h >= 8:
+            if attn_mask is not None:
+                if not isinstance(attn_mask, jt.Var) or attn_mask.ndim == 0 or attn_mask.ndim > 4:
+                    return False
+                if dtype_name(attn_mask.dtype) not in ("bool", "float32", "float16"):
+                    return False
+            return True
+        if attn_mask is not None:
+            return False
+        if lq < 256 or lk < 256:
             return False
         if b * h * ((lq + 63) // 64) < 32:
             return False
@@ -1494,19 +1728,44 @@ def _fast_encoder_attention_cuda(
     scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
     scale_log2e = scale_val * 1.4426950408889634
 
-    # Resolve zero-copy dense backing storage for Q, K, V (handles PackedLinears & BSHD views!)
+    # Resolve zero-copy dense backing storage for Q, K, V (handles PackedLinears,
+    # BSHD views, and pending `.transpose(1, 2).contiguous()` copies!)
     layouts = []
     for t in (query, key, value):
-        lay = _dense_storage_layout_4d(t)
+        lay = _unwrap_dense_storage_layout_4d(t)
         if lay is None:
             tc = t.contiguous().stop_grad()
             lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
         layouts.append(lay)
     (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = layouts
-    seq_major_out = (h > 1 and lq > 1 and qs[1] == d and qs[2] >= h * d)
+    seq_major_out = (
+        h > 1 and lq > 1
+        and ((qs[1] == d and qs[2] >= h * d)
+             or (lq == lk and vs[1] == d and vs[2] >= h * d))
+    )
     out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
 
     if qd == "float16":
+        if lq <= 32 and lk <= 32:
+            mask_info = _prepare_mask_4d(attn_mask, b, h, lq, lk, allow_fp16=True)
+            if mask_info is None:
+                return None
+            mask_kind, mask_var, mstrides = mask_info
+            header = _fp16_short_d64_header(bool(is_causal), seq_major_out, mask_kind=mask_kind)
+            inputs = [qr, kr, vr] if mask_var is None else [qr, kr, vr, mask_var]
+            mask_launch = "" if mask_var is None else (
+                f", in3_p, {mstrides[0]}LL, {mstrides[1]}LL, {mstrides[2]}LL, {mstrides[3]}LL"
+            )
+            src = (
+                f"jittor::jt_fp16_short_d64<<<dim3({(lq + 3) // 4}, {b * h}), 128>>>("
+                f"in0_p + {qo}, {qs[0]}LL, {qs[1]}LL, {qs[2]}LL, "
+                f"in1_p + {ko}, {ks[0]}LL, {ks[1]}LL, {ks[2]}LL, "
+                f"in2_p + {vo}, {vs[0]}LL, {vs[1]}LL, {vs[2]}LL, "
+                f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f{mask_launch});\n"
+                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+            )
+            out = jt.code(out_shape, "float16", inputs, cuda_header=header, cuda_src=src).stop_grad()
+            return out._storage_permute((0, 2, 1, 3)) if seq_major_out else out
         aligned_qkv = (
             max(int(qr.numel()), int(kr.numel()), int(vr.numel())) < (1 << 30)
             and all(
@@ -1515,10 +1774,14 @@ def _fast_encoder_attention_cuda(
                 for root, st, off in layouts
             )
         )
+        prescale_q = (0.05 <= abs(scale_log2e) <= 2.0)
         suffix = "" if aligned_qkv else "LL"
-        header = _fp16_mma_fa2_header(bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv)
+        header = _fp16_mma_fa2_header(
+            bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv, prescale_q=prescale_q)
         src = (
-            f"jittor::jt_fp16_mma_fa2_d64<<<dim3({(lq + 127) // 128}, {b * h}), 256>>>("
+            f"cudaFuncSetAttribute(jittor::jt_fp16_mma_fa2_d64, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+            f"cudaFuncSetAttribute(jittor::jt_fp16_mma_fa2_d64, cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);\n"
+            f"jittor::jt_fp16_mma_fa2_d64<<<dim3({(lq + 127) // 128}, {b * h}), 256, 32768>>>("
             f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
             f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
             f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
@@ -1526,7 +1789,7 @@ def _fast_encoder_attention_cuda(
             f"CHECK(cudaGetLastError() == cudaSuccess);\n"
         )
         out = jt.code(out_shape, "float16", [qr, kr, vr], cuda_header=header, cuda_src=src).stop_grad()
-        return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+        return out._storage_permute((0, 2, 1, 3)) if seq_major_out else out
 
     # float32 Split-KV path
     if attn_mask is None and not is_causal and lq <= 32 and lk >= 256 and b * h < 32:
