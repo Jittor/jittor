@@ -499,7 +499,7 @@ vector<VarPtr> grad(
             }
             if ((int)members.size() >= batch_slice_grads) {
                 Op* first = outgoing[members[0]].op;
-                trace_grad_op = first;
+                TraceGradGuard trace_guard(first);
                 AmpGradGuard agg(first);
                 Float32PrecisionScope precision_scope(first->float32_precision);
                 LaunchOriginScope origin_scope(first->launch_origin);
