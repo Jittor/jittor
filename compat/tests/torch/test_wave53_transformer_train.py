@@ -91,11 +91,13 @@ def _np_adamw_step(p, m, v, g, step, lr, beta1=0.9, beta2=0.999, wd=0.01, eps=1e
 @unittest.skipUnless(jt.has_cuda, "CUDA required for Wave 53A transformer training tests")
 class TestWave53TransformerTrain(unittest.TestCase):
     def setUp(self):
+        self._prev_use_cuda = jt.flags.use_cuda
         jt.flags.use_cuda = 1
 
     def tearDown(self):
         jt.sync_all(True)
         jt.gc()
+        jt.flags.use_cuda = self._prev_use_cuda
 
     def test_row_delta_half_warp_odd_lengths_and_causal_sinks(self):
         rng = np.random.default_rng(5301)
