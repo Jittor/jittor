@@ -75,9 +75,7 @@ def _broadcast_batch_dims(a, b):
     bshape = []
     for an, bn in zip(a_batch, b_batch):
         if an != bn:
-            assert an == 1 or bn == 1, (
-                f"dimension not match, a.shape:{a.shape}, b.shape:{b.shape}"
-            )
+            assert an == 1 or bn == 1, f"dimension not match, a.shape:{a.shape}, b.shape:{b.shape}"
         bshape.append(max(an, bn))
     if a_batch != bshape:
         a = a.expand(bshape + list(a_shape[-2:]))
@@ -188,11 +186,7 @@ def _supports_cublas_complex(a, b, trans_a=False, trans_b=False):
 
 
 def _cublas_matmul(a, b, trans_a=False, trans_b=False):
-    if (
-        not trans_a
-        and _jittor_dtype_name(a.dtype) == "float32"
-        and a.placement_backend == 1
-    ):
+    if not trans_a and _jittor_dtype_name(a.dtype) == "float32" and a.placement_backend == 1:
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import tiny_2d_matmul
 
         specialized = tiny_2d_matmul(a, b, trans_a, trans_b)
@@ -362,9 +356,7 @@ def _operand(name, x):
     return "%s:%s%s" % (name, x.dtype, list(x.shape))
 
 
-def _check_matmul_shapes(
-    a, b, trans_a=False, trans_b=False, op="matmul", names=("a", "b")
-):
+def _check_matmul_shapes(a, b, trans_a=False, trans_b=False, op="matmul", names=("a", "b")):
     """Reject a product the two shapes cannot form, and say which dims disagree.
 
     This is the operand boundary of every matrix product in the frontend, so it
@@ -507,9 +499,7 @@ class _BFloat16MatmulAccumulator(jt.Function):
         # Reuse exactly the same contraction and retain this boundary at every
         # derivative order, as the native GEMM providers do.
         da = _BFloat16MatmulAccumulator.apply(g, self.b.transpose()).cast(self.a.dtype)
-        db = _BFloat16MatmulAccumulator.apply(g.transpose(), self.a.transpose()).cast(
-            self.b.dtype
-        )
+        db = _BFloat16MatmulAccumulator.apply(g.transpose(), self.a.transpose()).cast(self.b.dtype)
         return da, db
 
 
@@ -566,8 +556,7 @@ def bmm(a, b):
     if len(a.shape) <= 2 or len(b.shape) <= 2:
         raise jt.JittorShapeError(
             "bmm: both operands must have more than 2 dims (a batch dim and a "
-            "matrix), but got a:%s%s and b:%s%s"
-            % (a.dtype, list(a.shape), b.dtype, list(b.shape))
+            "matrix), but got a:%s%s and b:%s%s" % (a.dtype, list(a.shape), b.dtype, list(b.shape))
         )
     return jt.nn.matmul(a, b)
 
@@ -702,11 +691,7 @@ def _sum_to_shape(x, shape):
     lead = x.ndim - len(shape)
     if lead > 0:
         x = x.sum(list(range(lead)))
-    axes = [
-        i
-        for i, (have, want) in enumerate(zip(x.shape, shape))
-        if want == 1 and have != 1
-    ]
+    axes = [i for i, (have, want) in enumerate(zip(x.shape, shape)) if want == 1 and have != 1]
     if axes:
         x = x.sum(axes, keepdims=True)
     return x
@@ -829,22 +814,16 @@ def _frontend_batched_matmul(a, b, tensor_type):
         and int(a.shape[0]) >= 64
         and int(a.shape[1]) >= 128
         and int(b.shape[1]) >= 128
-        and (
-            getattr(b, "_jt_batched_slice", None) is not None
-            or b._producer_op() == "getitem"
-        )
+        and (getattr(b, "_jt_batched_slice", None) is not None or b._producer_op() == "getitem")
     ):
         return None
     if (
         select_kernel is _BASE_SELECT_KERNEL
         and _matrix_dispatch.select_kernel is _BASE_SELECT_KERNEL
-        and _matrix_dispatch.dispatch_context
-        is _matrix_dispatch._NATIVE_DISPATCH_CONTEXT
+        and _matrix_dispatch.dispatch_context is _matrix_dispatch._NATIVE_DISPATCH_CONTEXT
         and _matrix_dispatch._NATIVE_SELECT is jt.core._kernel_select
     ):
-        return jt.core._cublas_matmul_frontend(
-            a, b, tensor_type, _cublas_batched_matmul
-        )
+        return jt.core._cublas_matmul_frontend(a, b, tensor_type, _cublas_batched_matmul)
     return None
 
 
@@ -1190,12 +1169,8 @@ class _BatchedSwiGLUFFNOutput(jt.Function):
             )
             dflat = None
             if self.wants_dflat:
-                df_g = _packed_dh_bf16_cuda(
-                    dg_packed, self.w_gate, active_count, E, M, D, H_dim
-                )
-                df_u = _packed_dh_bf16_cuda(
-                    du_packed, self.w_up, active_count, E, M, D, H_dim
-                )
+                df_g = _packed_dh_bf16_cuda(dg_packed, self.w_gate, active_count, E, M, D, H_dim)
+                df_u = _packed_dh_bf16_cuda(du_packed, self.w_up, active_count, E, M, D, H_dim)
                 dflat = _scatter_add_active_pair_bf16_cuda(
                     df_g, df_u, active_rows, active_count, E, M, D
                 )
@@ -1406,18 +1381,12 @@ def _extract_axis0_slice(v):
     if len(inputs) != 1:
         return None
     parent = inputs[0]
-    if (
-        parent.ndim != 3
-        or not parent._storage_is_contiguous()
-        or parent.dtype != v.dtype
-    ):
+    if parent.ndim != 3 or not parent._storage_is_contiguous() or parent.dtype != v.dtype:
         return None
     E = int(parent.shape[0])
     if not (2 <= E <= 64):
         return None
-    if int(parent.shape[1]) != int(v.shape[0]) or int(parent.shape[2]) != int(
-        v.shape[1]
-    ):
+    if int(parent.shape[1]) != int(v.shape[0]) or int(parent.shape[2]) != int(v.shape[1]):
         return None
     slice_elems = int(v.shape[0]) * int(v.shape[1])
     if slice_elems <= 0:
@@ -1709,9 +1678,7 @@ def _matmul_impl(a, b):
         an = a.shape[ai] if ai >= 0 else 1
         bn = b.shape[bi] if bi >= 0 else 1
         if an != 1 and bn != 1:
-            assert an == bn, (
-                f"dimension not match, a.shape:{a.shape}, b.shape:{b.shape}"
-            )
+            assert an == bn, f"dimension not match, a.shape:{a.shape}, b.shape:{b.shape}"
         cn = max(an, bn)
         shape.append(cn)
     shape.extend([n, m, k])
@@ -1746,9 +1713,7 @@ for _backend in ("cuda", "rocm_legacy", "corex_legacy"):
     _complex = _backend == "cuda"
     _dtypes = _FLOAT_DTYPES | _COMPLEX_DTYPES if _complex else _FLOAT_DTYPES
     _supports = _supports_cublas_complex if _complex else _supports_cublas
-    register_kernel(
-        "matmul", _backend, _cublas_matmul, dtypes=_dtypes, supports=_supports
-    )
+    register_kernel("matmul", _backend, _cublas_matmul, dtypes=_dtypes, supports=_supports)
     register_kernel(
         "batched_matmul",
         _backend,
@@ -1756,9 +1721,7 @@ for _backend in ("cuda", "rocm_legacy", "corex_legacy"):
         dtypes=_dtypes,
         supports=_supports,
     )
-register_kernel(
-    "matmul", "cpu", _mkl_matmul, dtypes={"float32"}, supports=_supports_mkl
-)
+register_kernel("matmul", "cpu", _mkl_matmul, dtypes={"float32"}, supports=_supports_mkl)
 register_kernel(
     "batched_matmul",
     "cpu",
@@ -1767,9 +1730,7 @@ register_kernel(
     supports=_supports_mkl_batched,
 )
 # After oneDNN: float32 takes it where it is built, CBLAS otherwise.
-register_kernel(
-    "matmul", "cpu", _blas_matmul, dtypes=_BLAS_DTYPES, supports=_supports_blas
-)
+register_kernel("matmul", "cpu", _blas_matmul, dtypes=_BLAS_DTYPES, supports=_supports_blas)
 register_kernel(
     "batched_matmul",
     "cpu",
