@@ -363,8 +363,14 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
             if W > w:
                 y = y.clamp(0, w - 1)
     if source is not None:
-        return channels_last_view(_interpolate(_ChannelsLast(source), x, y, (nid, cid), mode))
-    return _interpolate(img, x, y, (nid, cid), mode)
+        res = _interpolate(_ChannelsLast(source), x, y, (nid, cid), mode)
+        if mode in ("bilinear", "bicubic") and dtype_name(res.dtype) != dtype_name(img.dtype):
+            res = res.cast(img.dtype)
+        return channels_last_view(res)
+    res = _interpolate(img, x, y, (nid, cid), mode)
+    if mode in ("bilinear", "bicubic") and dtype_name(res.dtype) != dtype_name(img.dtype):
+        res = res.cast(img.dtype)
+    return res
 
 
 def _integer_scaled_size(x, scale_factor, mode):

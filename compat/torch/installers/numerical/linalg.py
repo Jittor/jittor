@@ -272,6 +272,19 @@ def solve(A, B, *, left=True, out=None):
     return result
 
 
+def solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=None):
+    """Solve a triangular linear system ``A @ X = B`` or ``X @ A = B``."""
+    from . import jt
+    result = _run_in_frontend(
+        jt.linalg.solve_triangular,
+        A, B, upper=upper, left=left, unitriangular=unitriangular,
+    )
+    if out is not None:
+        out.assign(result)
+        return out
+    return result
+
+
 def _trace_impl(input):
     from . import (
         jt,

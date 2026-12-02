@@ -129,6 +129,77 @@ class _Paths:
         with self.assertRaises(np.linalg.LinAlgError):
             _solve_triangular(jt.array(singular), jt.ones((3, 1)), True).sync()
 
+    def test_public_solve_triangular_variants_nan_masking_and_grad(self):
+        for dtype, tol in _TOL.items():
+            for upper in (True, False):
+                for left in (True, False):
+                    for unitriangular in (False, True):
+                        with self.subTest(dtype=dtype, upper=upper, left=left,
+                                          unitriangular=unitriangular):
+                            raw = _sample(self.rng, (5, 5), dtype)
+                            active = (np.triu(raw, 1) if upper else np.tril(raw, -1)) if unitriangular else (
+                                np.triu(raw) if upper else np.tril(raw)
+                            )
+                            if unitriangular:
+                                a_ref = active + np.eye(5, dtype=dtype)
+                            else:
+                                a_ref = active + 4 * np.eye(5, dtype=dtype)
+                            # Contaminate the ignored triangle (and diagonal when
+                            # unitriangular=True) with NaNs to verify neither
+                            # forward nor backward reads them.
+                            a_noisy = a_ref.copy()
+                            ignored = np.tril(np.ones((5, 5), dtype=bool), -1) if upper else np.triu(np.ones((5, 5), dtype=bool), 1)
+                            if unitriangular:
+                                ignored = ignored | np.eye(5, dtype=bool)
+                            nan_val = np.nan + 1j * np.nan if dtype.startswith("complex") else np.nan
+                            a_noisy[ignored] = nan_val
+                            b = _sample(self.rng, (5, 3) if left else (3, 5), dtype)
+
+                            pa = jt.array(a_noisy, dtype=dtype)
+                            pb = jt.array(b, dtype=dtype)
+                            x = jt.linalg.solve_triangular(
+                                pa, pb, upper=upper, left=left, unitriangular=unitriangular
+                            )
+                            loss = (x * x.conj()).real.sum()
+                            ga, gb = jt.grad(loss, [pa, pb])
+                            got_x, got_ga, got_gb = x.numpy(), ga.numpy(), gb.numpy()
+
+                            expected = (
+                                np.linalg.solve(a_ref, b)
+                                if left
+                                else np.linalg.solve(a_ref.T, b.T).T
+                            )
+                            np.testing.assert_allclose(got_x, expected, rtol=10 * tol, atol=10 * tol)
+                            self.assertTrue(np.all(np.isfinite(got_ga)))
+                            self.assertTrue(np.all(np.isfinite(got_gb)))
+                            self.assertTrue(np.all(got_ga[ignored] == 0))
+
+                            # Compare gradients against general solve on clean a_ref.
+                            ra = jt.array(a_ref, dtype=dtype)
+                            rb = jt.array(b, dtype=dtype)
+                            rx = jt.linalg.solve(ra, rb) if left else jt.linalg.solve(ra.transpose(-2, -1), rb.transpose(-2, -1)).transpose(-2, -1)
+                            rga, rgb = jt.grad((rx * rx.conj()).real.sum(), [ra, rb])
+                            ref_ga = rga.numpy()
+                            ref_ga[ignored] = 0
+                            np.testing.assert_allclose(got_ga, ref_ga, rtol=10 * tol, atol=10 * tol)
+                            np.testing.assert_allclose(got_gb, rgb.numpy(), rtol=10 * tol, atol=10 * tol)
+
+        # Broadcast batch dimensions and empty shapes.
+        a_b = np.tril(_sample(self.rng, (2, 1, 4, 4), "float32")) + 4 * np.eye(4, dtype="float32")
+        b_b = _sample(self.rng, (1, 3, 4, 2), "float32")
+        got_b = jt.linalg.solve_triangular(jt.array(a_b), jt.array(b_b), upper=False)
+        ref_b = np.linalg.solve(np.broadcast_to(a_b, (2, 3, 4, 4)), np.broadcast_to(b_b, (2, 3, 4, 2)))
+        np.testing.assert_allclose(got_b.numpy(), ref_b, rtol=1e-4, atol=1e-4)
+
+        empty_batch = jt.linalg.solve_triangular(
+            jt.zeros((0, 4, 4), "float32"), jt.zeros((0, 4, 2), "float32"), upper=True
+        )
+        self.assertEqual(tuple(empty_batch.shape), (0, 4, 2))
+        empty_rhs = jt.linalg.solve_triangular(
+            jt.array(np.eye(4, dtype="float32")), jt.zeros((4, 0), "float32"), upper=False
+        )
+        self.assertEqual(tuple(empty_rhs.shape), (4, 0))
+
 
 class TestLapackPathsCPU(_Paths, unittest.TestCase):
 
@@ -184,6 +255,7 @@ class TestLapackPathsCUDA(_Paths, unittest.TestCase):
             jt.linalg.inv(a).sync()
             q, r = jt.linalg.qr(x)
             jt.grad((q.real.sum() + r.real.sum()), x).sync()
+            jt.linalg.solve_triangular(a, b.transpose(-2, -1), upper=True, left=False, unitriangular=True).sync()
         names = " ".join(row[0] for row in report[1:])
         for op in ("cusolver_solve", "cusolver_inv", "cusolver_qr", "cublas_trsm"):
             self.assertIn(op, names)

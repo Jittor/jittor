@@ -373,6 +373,10 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
                 auto op_entry = OpCompiler::do_compile(op);
                 context->entry = op_entry;
                 string new_jit_key = op->get_jit_key(jkl);
+                const bool new_compiled_shapes = fused_op.get_loop_option("compile_shapes") != 0;
+                const bool prev_had_shapes = task.previous_jit_key.find("«shapes:") != string::npos;
+                CHECK(!new_compiled_shapes || prev_had_shapes)
+                    << "Shape-specialized fused kernel cannot be cached under a shape-agnostic key";
 
                 // compile relay operators
                 for (auto& vrg : context->vrm.relay_groups) {

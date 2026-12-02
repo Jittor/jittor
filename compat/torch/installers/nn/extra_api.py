@@ -503,9 +503,14 @@ class ModuleDict(nn.Module):
         for k, v in items:
             self[k] = v
     def __setitem__(self, key, module):
-        setattr(self, key, module)
-        if key not in self._keys:
-            self._keys.append(key)
+        self.add_module(key, module)
+    def add_module(self, name, module):
+        super().add_module(name, module)
+        if name not in self._keys:
+            self._keys.append(name)
+    def clear(self):
+        for key in list(self._keys):
+            del self[key]
     def __getitem__(self, key):
         try:
             return getattr(self, key)
@@ -949,6 +954,22 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
 @_fx_wrap
 def _linear(input, weight, bias=None):
     _context = get_install_context(jt)
+    target = _context.target_namespace
+    tensor_type = _context.state["Var"]
+    param_type = _context.state.get("Parameter")
+    if (type(weight) not in (jt.Var, tensor_type, param_type)
+            or type(input) not in (jt.Var, tensor_type, param_type)
+            or (bias is not None and type(bias) not in (jt.Var, tensor_type, param_type))):
+        from ...wrapper_subclass import dispatch_subclass_op
+        lin_args = (input, weight) if bias is None else (input, weight, bias)
+        handled, res = dispatch_subclass_op(
+            target.nn.functional.linear,
+            target.ops.aten.linear.default,
+            lin_args,
+            {},
+        )
+        if handled:
+            return res
     _jt_linear = _context.state["nn_extra_native"]['_jt_linear']
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)

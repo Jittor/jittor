@@ -5,6 +5,8 @@ from ..distribution_api import (
     LKJCholesky, NegativeBinomial, RelaxedBernoulli, RelaxedOneHotCategorical, StudentT,
     Transform, TransformedDistribution, unsupported_register_kl,
 )
+from ..distribution_extra import EXTRA_DISTRIBUTIONS
+from ..distribution_extra_mv import EXTRA_DISTRIBUTIONS_MV
 from ..fidelity import Fidelity, register_api_bindings
 
 
@@ -89,6 +91,16 @@ def _install_distribution_surface(ctx):
     _lkj_cls = _adapter_state.adapt(LKJCholesky) if _adapter_state is not None else LKJCholesky
     _dist.Binomial = getattr(_dist, "Binomial", _binomial_cls)
     _dist.LKJCholesky = getattr(_dist, "LKJCholesky", _lkj_cls)
+    _extra_dist_names = []
+    for _cls_name, _mod_suffix, _cls in EXTRA_DISTRIBUTIONS + EXTRA_DISTRIBUTIONS_MV:
+        _adapted = _adapter_state.adapt(_cls) if _adapter_state is not None else _cls
+        if not hasattr(_dist, _cls_name):
+            setattr(_dist, _cls_name, _adapted)
+        _sub = ctx.registry.ensure("torch.distributions." + _mod_suffix)
+        setattr(_sub, _cls_name, getattr(_dist, _cls_name))
+        _modules[_sub.__name__] = _sub
+        setattr(_dist, _mod_suffix, _sub)
+        _extra_dist_names.append(_cls_name)
     _dist.Transform = getattr(_dist, "Transform", Transform)
     _dist.AffineTransform = getattr(_dist, "AffineTransform", AffineTransform)
     _dist.ComposeTransform = getattr(_dist, "ComposeTransform", ComposeTransform)
@@ -130,7 +142,8 @@ def _install_distribution_surface(ctx):
                                 "Normal", "Uniform", "Distribution", "Bernoulli", "Beta",
                                 "Categorical", "Dirichlet", "Exponential", "Gamma", "Geometric",
                                 "Independent", "LogNormal", "LogisticNormal", "MultivariateNormal",
-                                "OneHotCategorical", "Poisson", "Wishart") if hasattr(_dist, name)),
+                                "OneHotCategorical", "Poisson", "Wishart") + tuple(_extra_dist_names)
+              if hasattr(_dist, name)),
         Fidelity.APPROXIMATE,
         "Native distributions retain their backend limits; sampling fallbacks clamp random values and have limited validation")
     register_api_bindings(_dist.transforms, "torch.distributions.transforms",
@@ -147,7 +160,7 @@ def _install_distribution_surface(ctx):
         "LogNormal", "LogisticNormal", "MultivariateNormal",
         "OneHotCategorical", "Poisson", "Wishart",
         "Gumbel", "RelaxedBernoulli", "RelaxedOneHotCategorical",
-    ):
+    ) + tuple(_extra_dist_names):
         distribution_type = getattr(_dist, class_name, None)
         if distribution_type is not None:
             register_api_bindings(distribution_type, "torch.distributions." + class_name,

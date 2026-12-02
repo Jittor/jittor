@@ -3,6 +3,9 @@ from ...context import get_install_context
 from . import jt, np, dtype, _jittor_dtype_name, _dtype_to_str, _diff, _trapz, nn
 from .method_api import _ip, _tensor_pow
 from ...amp import _autocast_fp32_call
+from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
+    try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
+)
 
 
 def _torch_view_base(self):
@@ -59,6 +62,9 @@ def _torch_permute(input, *dims, **kwargs):
 
 
 def _torch_transpose(input, *dims, **kwargs):
+    if getattr(input, "_torch_wrapper_meta", None) is not None and len(dims) == 2 and not kwargs:
+        from ...wrapper_subclass import _w_transpose
+        return _w_transpose(input, dims[0], dims[1])
     if not kwargs and _FAST_STORAGE_TRANSPOSE is not None:
         result = _FAST_STORAGE_TRANSPOSE(input, dims)
         if result is not None:
@@ -94,6 +100,9 @@ def _torch_transpose(input, *dims, **kwargs):
 
 
 def _torch_t(input):
+    if getattr(input, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_t
+        return _w_t(input)
     if input.ndim > 2:
         raise RuntimeError('t() expects a tensor with <= 2 dimensions')
     axes = (1, 0) if input.ndim == 2 else tuple(range(input.ndim))
@@ -154,10 +163,16 @@ _FAST_STORAGE_PERMUTE = None
 
 
 def _torch_reshape(self, *shape, **_kw):
+    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
+        from ...wrapper_subclass import _w_reshape
+        return _w_reshape(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=True)
 
 
 def _torch_view(self, *shape, **_kw):
+    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
+        from ...wrapper_subclass import _w_view
+        return _w_view(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=False)
 
 
@@ -331,12 +346,14 @@ def _torch_mean(input, *a, **k):
 
 
 def _index_add_inplace(self, dim, index, source, *, alpha=1):
+    if jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1:
+        fast = _try_index_add_inplace_cuda(self, dim, index, source, alpha=alpha)
+        if fast is not None:
+            return fast
     # Through the Tensor in-place owner, not the native `index_add_`: that one
     # assigns without the requires-grad bookkeeping, so the written sources
     # dropped out of the graph whenever the target did not already require grad.
-    if alpha != 1:
-        source = source * alpha
-    return _ip(self, self.index_add(dim, index, source))
+    return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
 
 
@@ -381,6 +398,17 @@ def _method_mean(self, *a, **k):
     reduce_dtype = k.pop('dtype', None)
     if reduce_dtype is not None:
         self = self.cast(_reduction_dtype('mean', reduce_dtype))
+    if (self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
+            and not jt.flags.amp_reg and not self._storage_is_contiguous()):
+        dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
+        keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
+        if keepdim and isinstance(dim, int) and dim in (1, -3) and len(a) <= 2:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_mean_cuda,
+            )
+            fast = try_nhwc_channel_mean_cuda(self)
+            if fast is not None:
+                return fast
     return _plain_reduce('mean', self, *a, **k)
 
 

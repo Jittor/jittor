@@ -159,6 +159,8 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     """
     if not jt.flags.use_cuda or not jt.flags.no_grad or jt.flags.amp_reg:
         return None
+    if jt.core.backend_deterministic_algorithms_enabled():
+        return None
     if w_oihw:
         return None
     dtype_name = _jittor_dtype_name(x.dtype)
@@ -185,6 +187,24 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     oh = (h + 2 * ph - kh * dh + dh - 1) // sh + 1
     ow = (w + 2 * pw - kw * dw + dw - 1) // sw + 1
     if oh <= 0 or ow <= 0:
+        return None
+    if (not x_nchw and kh == 3 and kw == 3 and sh == 1 and sw == 1
+            and dh == 1 and dw == 1 and oh >= 32 and ow >= 32
+            and cin >= 256 and cout >= 256 and (cin & 7) == 0 and (cout & 7) == 0):
+        from .winograd_conv2d_cuda import try_winograd_f43_conv2d
+        wino = try_winograd_f43_conv2d(
+            x, filter_,
+            x_nchw=False, w_oihw=False,
+            stride=(sh, sw), padding=(ph, pw), dilation=(dh, dw),
+            scale=scale, bias=bias, residual=residual, act=act,
+        )
+        if wino is not None:
+            return wino
+    # Small spatial output with a deep reduction (e.g. 16x16x2816 -> 512 3x3)
+    # needs Split-K across the reduction axis to saturate GPU SMs; cuDNN
+    # Frontend's fused pointwise epilogue disables Split-K engines, costing
+    # 2.5-3x more than unfused cuDNN conv + tiny pointwise epilogue.
+    if kh * kw > 1 and n * oh * ow <= 1024 and cin * kh * kw >= 4096:
         return None
 
     has_epilogue = (scale is not None or bias is not None or residual is not None or act != "")
@@ -248,7 +268,8 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     from jittor._runtime.backend_libraries import get_library_ops
     cudnn_ops = get_library_ops("cudnn")
     bench_flag = cudnn_ops.get_benchmark() if cudnn_ops is not None and hasattr(cudnn_ops, "get_benchmark") else 0
-    if jt.flags.keep_graph == 2 or bench_flag != 0:
+    macs = n * oh * ow * cout * cin * kh * kw
+    if bench_flag != 0 or macs >= 50_000_000_000 or (jt.flags.keep_graph == 2 and macs >= 1_000_000_000):
         flags |= _FLAG_BENCHMARK
 
     if _HEADER_TEXT[0] is None:
@@ -260,9 +281,6 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     else:
         y_storage = jt.code((n, oh, ow, cout), x.dtype, inputs,
                             cuda_header=_HEADER_TEXT[0], cuda_src=src)
-    if jt.flags.keep_graph == 2:
-        from jittor._runtime.step_capture import _remember_pure_code
-        y_storage = _remember_pure_code(y_storage)
     from jittor.nn.functional._layout import channels_last_view
     return channels_last_view(y_storage), y_storage
 

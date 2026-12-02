@@ -16,6 +16,45 @@ _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 _FAST_UNARY_EXT = getattr(jt.core.ops, "fast_unary_ext", None)
 
+def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
+                      norm_type=2.0, scale_grad_by_freq=False, sparse=False):
+    from ...context import get_install_context
+    ctx = get_install_context(jt)
+    target = ctx.target_namespace
+    tensor_type = ctx.state["Var"]
+    param_type = ctx.state.get("Parameter")
+    if (type(weight) not in (jt.Var, tensor_type, param_type)
+            or type(input) not in (jt.Var, tensor_type, param_type)):
+        from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+        kw = {}
+        if padding_idx is not None:
+            kw["padding_idx"] = padding_idx
+        if max_norm is not None:
+            kw["max_norm"] = max_norm
+        if norm_type != 2.0:
+            kw["norm_type"] = norm_type
+        if scale_grad_by_freq:
+            kw["scale_grad_by_freq"] = scale_grad_by_freq
+        if sparse:
+            kw["sparse"] = sparse
+        handled, res = dispatch_torch_function(
+            target.nn.functional.embedding, (input, weight), kw
+        )
+        if handled:
+            return res
+        aten_pad = -1 if padding_idx is None else int(padding_idx)
+        handled, res = dispatch_torch_dispatch(
+            target.ops.aten.embedding.default,
+            (weight, input, aten_pad, bool(scale_grad_by_freq), bool(sparse)),
+            {},
+        )
+        if handled:
+            return res
+    return nn.embedding(input, weight, padding_idx=padding_idx, max_norm=max_norm,
+                        norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                        sparse=sparse)
+
+
 def _pixel_shuffle(input, upscale_factor):
     r = upscale_factor
     N, Cr2, H, W = input.shape
@@ -602,7 +641,7 @@ def _install_functional(ctx):
         _CNEG = -1e30
         F.ctc_loss = _ctc_loss
     if hasattr(nn, "layer_norm"): F.layer_norm = nn.layer_norm
-    if hasattr(nn, "embedding"): F.embedding = nn.embedding
+    if hasattr(nn, "embedding"): F.embedding = _embedding_compat
     nn.functional = F
     g.nn.functional = nn.functional
     if not hasattr(nn.functional, "cosine_similarity") and hasattr(nn, "cosine_similarity"):

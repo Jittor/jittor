@@ -25,6 +25,25 @@ static vector<uint64> cublas_stream_binds;
 
 // The stream each handle is bound to; see `cublas_bind_stream`.
 static vector<cudaStream_t> cublas_bound_streams;
+#ifndef IS_ROCM
+// Per-device cached atomics mode (-1 unset, 0 allowed, 1 not allowed).
+static vector<int8_t> cublas_atomics_deterministic;
+
+static void cublas_apply_atomics_mode(int device) {
+    if ((int)cublas_atomics_deterministic.size() <= device)
+        cublas_atomics_deterministic.resize(device + 1, -1);
+    const int8_t want = backend_deterministic_algorithms_enabled() ? 1 : 0;
+    if (cublas_atomics_deterministic[device] == want) return;
+    const cublasAtomicsMode_t mode =
+        want ? CUBLAS_ATOMICS_NOT_ALLOWED : CUBLAS_ATOMICS_ALLOWED;
+    checkCudaErrors(cublasSetAtomicsMode(cublas_handles[device], mode));
+    cublasAtomicsMode_t actual = mode;
+    checkCudaErrors(cublasGetAtomicsMode(cublas_handles[device], &actual));
+    CHECK(actual == mode)
+        << "cuBLAS atomics mode readback mismatch on device" << device;
+    cublas_atomics_deterministic[device] = want;
+}
+#endif
 
 // A workspace of the handle's own, once a device graph is recorded. Left on
 // its default pool, cuBLAS took a new block for it while the stream was being
@@ -74,6 +93,9 @@ static void cublas_switch_device(int device) {
         checkCudaErrors(cublasSetStream(cublas_handles[device], cudaStreamPerThread));
         if ((int)cublas_bound_streams.size() <= device) cublas_bound_streams.resize(device + 1, nullptr);
         cublas_bound_streams[device] = cudaStreamPerThread;
+#ifndef IS_ROCM
+        cublas_apply_atomics_mode(device);
+#endif
         LOGv << "cublasCreate finished for device" << device << (void*)cublas_handles[device];
     }
     cublas_handle = cublas_handles[device];
@@ -92,6 +114,9 @@ cublasHandle_t cublas_bind_stream() {
         checkCudaErrors(cublasSetStream(cublas_handle, stream));
         cublas_bound_streams[device] = stream;
     }
+#ifndef IS_ROCM
+    cublas_apply_atomics_mode(device);
+#endif
     bool owned = device < (int)cublas_workspaces.size() && cublas_workspaces[device].ptr;
     if (owned) {
         if (rebound) cublas_set_workspace(device);
@@ -132,6 +157,9 @@ void cublas_shutdown() {
         if (ws.ptr) peekCudaErrorsAlways(cudaFree(ws.ptr));
     cublas_workspaces.clear();
     cublas_bound_streams.clear();
+#ifndef IS_ROCM
+    cublas_atomics_deterministic.clear();
+#endif
     cublas_handle = nullptr;
     LOGv << "cublasDestroy finished";
 }

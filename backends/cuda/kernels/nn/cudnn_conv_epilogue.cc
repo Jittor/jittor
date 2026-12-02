@@ -335,7 +335,12 @@ int jt_cudnn_conv_epilogue_forward(
                     && capture == cudaStreamCaptureStatusNone) {
                 plan->benchmarked = true;
                 const int64_t total_plans = plan->graph->get_execution_plan_count();
-                const int64_t limit = std::min<int64_t>(total_plans, 16);
+                const int64_t oh = (h + 2 * ph - kh * dh + dh - 1) / sh + 1;
+                const int64_t ow = (w + 2 * pw - kw * dw + dw - 1) / sw + 1;
+                const double macs = (double)n * (double)oh * (double)ow
+                    * (double)cout * (double)cin * (double)kh * (double)kw;
+                const int64_t max_cands = (macs >= 2e10) ? 16 : 8;
+                const int64_t limit = std::min<int64_t>(total_plans, max_cands);
                 if (limit > 1) {
                     struct Cand { int64_t idx; int64_t ws; };
                     std::vector<Cand> cands;
@@ -374,7 +379,6 @@ int jt_cudnn_conv_epilogue_forward(
                                 continue;
                             cudaEventRecord(ev_start, stream);
                             bool ok = plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_good()
-                                && plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_good()
                                 && plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_good();
                             cudaEventRecord(ev_stop, stream);
                             cudaEventSynchronize(ev_stop);

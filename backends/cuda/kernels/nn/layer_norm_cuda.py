@@ -1321,7 +1321,9 @@ def _try_fused_residual_affine_ln(x, hidden, weight, bias, eps_value, ignore_con
         },
     ))
     if jt.core._replace_pending_var(x, res_out, ignore_consumer):
-        return y
+        from jittor._runtime.step_capture import _remember_pure_code
+        _remember_pure_code(x)
+        return _remember_pure_code(y)
     return None
 
 
@@ -1503,10 +1505,27 @@ def _weight_only_source(hidden, warp, offset_value=0.0):
 
 
 @functools.lru_cache(maxsize=128)
-def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bounds=False):
+def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bounds=False, has_rscale=False):
     pack = 8 if narrow else 4
     vectors, threads, _ = _ln_vec_threads(hidden, pack)
-    lower_index = 4 if has_bias else 3
+    next_index = 4 if has_bias else 3
+    if has_rscale:
+        rscale_index = next_index
+        next_index += 1
+        rscale_parameter = f", const in{rscale_index}_type* rscale"
+        rscale_argument = f", in{rscale_index}_p"
+        rscale_load = """
+            const uint4 rsc = residual_ln_load(rscale, v,
+                (reinterpret_cast<uintptr_t>(rscale) & 15) == 0);
+            const auto* rsv = reinterpret_cast<const in0_type*>(&rsc);
+        """
+        residual_add_expr = "float value = float(in0_type(float(av[k]) + float(in0_type(float(bv[k]) * float(rsv[k])))));"
+    else:
+        rscale_parameter = ""
+        rscale_argument = ""
+        rscale_load = ""
+        residual_add_expr = "float value = float(in0_type(float(av[k]) + float(bv[k])));"
+    lower_index = next_index
     upper_index = lower_index + 1
     if clipped and const_bounds:
         clipping = ""
@@ -1570,7 +1589,7 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bo
 
     template<int threads>
     __global__ __launch_bounds__(threads) static void residual_layer_norm(
-            const in0_type* left, const in1_type* right, const in2_type* weight{bias_parameter},
+            const in0_type* left, const in1_type* right, const in2_type* weight{bias_parameter}{rscale_parameter},
             out0_type* output, out1_type* residual,
             double eps{bound_parameters}) {{
         constexpr int vecs = {vectors}, pack = {pack}, warps = threads / 32;
@@ -1593,11 +1612,12 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bo
                 (reinterpret_cast<uintptr_t>(right) & 15) == 0);
             const auto* av = reinterpret_cast<const in0_type*>(&a);
             const auto* bv = reinterpret_cast<const in1_type*>(&b);
+            {rscale_load}
             uint4 result;
             auto* values = reinterpret_cast<out1_type*>(&result);
             #pragma unroll
             for (int k = 0; k < pack; ++k) {{
-                float value = float(in0_type(float(av[k]) + float(bv[k])));
+                {residual_add_expr}
                 {clamp_value}
                 values[k] = out1_type(value);
                 cached[i][k] = value;
@@ -1657,7 +1677,7 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bo
     }}
     """ + (f"""
     __global__ __launch_bounds__(256) static void residual_layer_norm_warp(
-            const in0_type* left, const in1_type* right, const in2_type* weight{bias_parameter},
+            const in0_type* left, const in1_type* right, const in2_type* weight{bias_parameter}{rscale_parameter},
             out0_type* output, out1_type* residual,
             long long rows, double eps{bound_parameters}) {{
         constexpr int vecs = {vectors}, pack = {pack};
@@ -1681,11 +1701,12 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bo
                 (reinterpret_cast<uintptr_t>(right) & 15) == 0);
             const auto* av = reinterpret_cast<const in0_type*>(&a);
             const auto* bv = reinterpret_cast<const in1_type*>(&b);
+            {rscale_load}
             uint4 result;
             auto* values = reinterpret_cast<out1_type*>(&result);
             #pragma unroll
             for (int k = 0; k < pack; ++k) {{
-                float value = float(in0_type(float(av[k]) + float(bv[k])));
+                {residual_add_expr}
                 {clamp_value}
                 values[k] = out1_type(value);
                 cached[i][k] = value;
@@ -1747,8 +1768,8 @@ def _residual_layer_norm_source(hidden, clipped, narrow, has_bias=True, const_bo
     """ if hidden <= 1024 else "") + """
     } // namespace jittor
     """
-    arguments = f'in0_p, in1_p, in2_p{bias_argument}, out0_p, out1_p, data["eps"]{bounds}'
-    warp_arguments = f'in0_p, in1_p, in2_p{bias_argument}, out0_p, out1_p, (long long)rows, data["eps"]{bounds}'
+    arguments = f'in0_p, in1_p, in2_p{bias_argument}{rscale_argument}, out0_p, out1_p, data["eps"]{bounds}'
+    warp_arguments = f'in0_p, in1_p, in2_p{bias_argument}{rscale_argument}, out0_p, out1_p, (long long)rows, data["eps"]{bounds}'
     source = f"const auto rows = in0->num / {hidden};\n"
     if hidden <= 1024:
         source += f"""
@@ -1799,3 +1820,47 @@ def _affine_source(hidden, warp, _legacy_warp=None):
     if _legacy_warp is not None:
         warp = _legacy_warp
     return _affine_source_cached(int(hidden), bool(warp))
+
+
+def _modulated_layer_norm_pure_supports(x, scale, shift, eps, one_plus=True, ignore_consumer=None):
+    from jittor.backends.cuda.kernels.nn.modulated_layer_norm_cuda import (
+        _supports_modulated_layer_norm,
+    )
+    return _supports_modulated_layer_norm(x, scale, shift, eps, one_plus, ignore_consumer)
+
+
+@optional_kernel("nn.layer_norm.modulated", "cuda",
+                 dtypes=("bfloat16", "float16", "float32"),
+                 supports=_modulated_layer_norm_pure_supports, priority=1)
+def _modulated_layer_norm_pure_cuda(x, scale, shift, eps, one_plus=True, ignore_consumer=None):
+    """Preserve StepCapture constant-folding purity matching FastLayerNormOp."""
+    from jittor.backends.cuda.kernels.nn.modulated_layer_norm_cuda import (
+        _modulated_layer_norm_no_grad_cuda,
+    )
+    before_ptr = x.var_ptr if isinstance(x, jt.Var) else None
+    impl = getattr(_modulated_layer_norm_no_grad_cuda, "__wrapped__", _modulated_layer_norm_no_grad_cuda)
+    out = impl(x, scale, shift, eps, one_plus, ignore_consumer=ignore_consumer)
+    if out is not None:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+        if before_ptr is not None and x.var_ptr != before_ptr:
+            _remember_pure_code(x)
+    return out
+
+
+@optional_kernel("nn.layer_norm.modulated.mixed", "cuda", priority=1)
+def _mixed_modulated_layer_norm_pure_cuda(x, scale, shift, eps, one_plus=True, *,
+                                          output_dtype, ignore_consumer=None):
+    from jittor.backends.cuda.kernels.nn.modulated_layer_norm_cuda import (
+        _mixed_modulated_layer_norm,
+    )
+    before_ptr = x.var_ptr if isinstance(x, jt.Var) else None
+    impl = getattr(_mixed_modulated_layer_norm, "__wrapped__", _mixed_modulated_layer_norm)
+    out = impl(x, scale, shift, eps, one_plus, output_dtype=output_dtype,
+               ignore_consumer=ignore_consumer)
+    if out is not None:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+        if before_ptr is not None and x.var_ptr != before_ptr:
+            _remember_pure_code(x)
+    return out

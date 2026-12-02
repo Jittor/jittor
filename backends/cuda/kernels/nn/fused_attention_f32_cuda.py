@@ -1923,17 +1923,23 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
 # Keep the base source for other sizes so their compiled kernels can be reused.
 _TILED_SHORT_KERNELS = _KERNELS + r"""
 namespace mea_fwd {
+__device__ __forceinline__ float short_exp2f(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 template <bool CAUSAL, int MASK>
-__global__ void __launch_bounds__(256) forward_short_tile(
+__global__ void __launch_bounds__(256, 2) forward_short_tile(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, float* __restrict__ o,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
         mea::Rows vl, mea::Rows ol) {
     constexpr int D = 64, KeyPad = 64;
     constexpr int Rows = 8;
-    constexpr int DPT = (D + 31) / 32;
+    constexpr float LOG2E = 1.4426950408889634f;
     const int bh = blockIdx.y;
-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row = blockIdx.x * Rows + warp;
     const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh);
     const mea::RowPtr<float> ob(o, ol, bh);
@@ -1944,13 +1950,16 @@ __global__ void __launch_bounds__(256) forward_short_tile(
     __shared__ __align__(16) float values[KeyPad][D];
     __shared__ float probabilities[Rows][KeyPad];
 
-    for (int i = lane; i < D; i += 32)
-        query[warp][i] = row < lq ? qb[row][i] * scale : 0.f;
+    const float scale_log2e = scale * LOG2E;
+    if (row < lq) {
+        query[warp][lane] = qb[row][lane] * scale_log2e;
+        query[warp][lane + 32] = qb[row][lane + 32] * scale_log2e;
+    }
     const bool vector = ((reinterpret_cast<uintptr_t>(kb.p) | reinterpret_cast<uintptr_t>(vb.p)) & 15u) == 0
         && ((kb.stride | vb.stride) & 3) == 0;
     if (vector) {
         for (int i = tid * 4; i < lk * D; i += Rows * 128) {
-            const int key = i / D, dim = i % D;
+            const int key = i >> 6, dim = i & 63;
             float4 raw_k = *reinterpret_cast<const float4*>(kb[key] + dim);
             keys[dim][key] = raw_k.x; keys[dim + 1][key] = raw_k.y;
             keys[dim + 2][key] = raw_k.z; keys[dim + 3][key] = raw_k.w;
@@ -1959,7 +1968,7 @@ __global__ void __launch_bounds__(256) forward_short_tile(
         }
     } else {
         for (int i = tid; i < lk * D; i += Rows * 32) {
-            const int key = i / D, dim = i % D;
+            const int key = i >> 6, dim = i & 63;
             keys[dim][key] = kb[key][dim];
             values[key][dim] = vb[key][dim];
         }
@@ -1967,52 +1976,154 @@ __global__ void __launch_bounds__(256) forward_short_tile(
     __syncthreads();
     if (row >= lq) return;
 
-    // One lane owns two keys during QK, then two channels during PV.
-    float logits[2] = {-INFINITY, -INFINITY};
+    // Fused 2-column QK loop: read query[warp][dim] once for both lane and lane + 32.
+    const int c0 = lane, c1 = lane + 32;
+    const bool ok0 = c0 < lk && (!CAUSAL || c0 <= row);
+    const bool ok1 = c1 < lk && (!CAUSAL || c1 <= row);
     const long long mask_row = MASK ? mask.base(bh) + (long long)row * mask.row_stride : 0;
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int col = lane + i * 32;
-        if (col >= lk || (CAUSAL && col > row)) continue;
-        const long long offset = MASK ? mask_row + col * mask.col_stride : 0;
-        if (MASK == 1 && !static_cast<const bool*>(mask.data)[offset]) continue;
-        const float bias = MASK == 2 ? static_cast<const float*>(mask.data)[offset] : 0.f;
-        if (bias == -INFINITY) continue;
-        float score = 0.f;
-        #pragma unroll 8
-        for (int dim = 0; dim < D; ++dim)
-            score = fmaf(query[warp][dim], keys[dim][col], score);
-        logits[i] = score + bias;
-    }
-    float top = fmaxf(logits[0], logits[1]);
-    #pragma unroll
-    for (int i = 16; i > 0; i >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, i));
-    float denom = 0.f;
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float p = top == -INFINITY ? 0.f : __expf(logits[i] - top);
-        probabilities[warp][lane + i * 32] = p;
-        denom += p;
-    }
-    denom = warp_sum(denom);
-    const float inv = denom > 0.f ? 1.f / denom : 0.f;
-    __syncwarp();
-    float out[DPT] = {};
-    for (int key = 0; key < lk; ++key) {
-        const float p = probabilities[warp][key];
-        if (p > 0.f) {
-            #pragma unroll
-            for (int i = 0; i < DPT; ++i) {
-                const int dim = i * 32 + lane;
-                if (dim < D) out[i] = fmaf(p, values[key][dim], out[i]);
-            }
+    float bias0 = 0.f, bias1 = 0.f;
+    bool en0 = ok0, en1 = ok1;
+    if (MASK == 1) {
+        if (en0) en0 = static_cast<const bool*>(mask.data)[mask_row + c0 * mask.col_stride];
+        if (en1) en1 = static_cast<const bool*>(mask.data)[mask_row + c1 * mask.col_stride];
+    } else if (MASK == 2) {
+        if (en0) {
+            bias0 = static_cast<const float*>(mask.data)[mask_row + c0 * mask.col_stride];
+            en0 = (bias0 != -INFINITY);
+        }
+        if (en1) {
+            bias1 = static_cast<const float*>(mask.data)[mask_row + c1 * mask.col_stride];
+            en1 = (bias1 != -INFINITY);
         }
     }
-    #pragma unroll
-    for (int i = 0; i < DPT; ++i) {
-        const int dim = i * 32 + lane;
-        if (dim < D) ob[row][dim] = out[i] * inv;
+    float s0 = 0.f, s1 = 0.f;
+    #pragma unroll 8
+    for (int dim = 0; dim < D; ++dim) {
+        const float qv = query[warp][dim];
+        s0 = fmaf(qv, keys[dim][c0], s0);
+        s1 = fmaf(qv, keys[dim][c1], s1);
     }
+    const float l0 = en0 ? (MASK == 2 ? s0 + bias0 * LOG2E : s0) : -INFINITY;
+    const float l1 = en1 ? (MASK == 2 ? s1 + bias1 * LOG2E : s1) : -INFINITY;
+
+    float top = fmaxf(l0, l1);
+    #pragma unroll
+    for (int i = 16; i > 0; i >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, i));
+    const float p0 = (top != -INFINITY && l0 != -INFINITY) ? short_exp2f(l0 - top) : 0.f;
+    const float p1 = (top != -INFINITY && l1 != -INFINITY) ? short_exp2f(l1 - top) : 0.f;
+    probabilities[warp][c0] = p0;
+    probabilities[warp][c1] = p1;
+    float denom = warp_sum(p0 + p1);
+    const float inv = denom > 0.f ? 1.f / denom : 0.f;
+    __syncwarp();
+
+    float out0 = 0.f, out1 = 0.f;
+    int key = 0;
+    for (; key + 3 < lk; key += 4) {
+        const float w0 = probabilities[warp][key + 0], w1 = probabilities[warp][key + 1];
+        const float w2 = probabilities[warp][key + 2], w3 = probabilities[warp][key + 3];
+        out0 = fmaf(w0, values[key + 0][lane], out0);
+        out1 = fmaf(w0, values[key + 0][lane + 32], out1);
+        out0 = fmaf(w1, values[key + 1][lane], out0);
+        out1 = fmaf(w1, values[key + 1][lane + 32], out1);
+        out0 = fmaf(w2, values[key + 2][lane], out0);
+        out1 = fmaf(w2, values[key + 2][lane + 32], out1);
+        out0 = fmaf(w3, values[key + 3][lane], out0);
+        out1 = fmaf(w3, values[key + 3][lane + 32], out1);
+    }
+    for (; key < lk; ++key) {
+        const float w = probabilities[warp][key];
+        out0 = fmaf(w, values[key][lane], out0);
+        out1 = fmaf(w, values[key][lane + 32], out1);
+    }
+    ob[row][lane] = out0 * inv;
+    ob[row][lane + 32] = out1 * inv;
+}
+
+// Specialized zero-barrier, full-ILP kernel for D=64 and tiny key lengths (1 <= lk <= 4):
+// issues all K and V loads concurrently before warp reductions and uses fast ex2.approx.
+template <bool CAUSAL, int MASK>
+__global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, float* __restrict__ o,
+        int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
+        mea::Rows vl, mea::Rows ol) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    const int bh = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= lq) return;
+
+    const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh);
+    const mea::RowPtr<float> obase(o, ol, bh);
+    const bool q_al = ((reinterpret_cast<size_t>(qb.p) & 7u) == 0) && ((qb.stride & 1) == 0);
+    const bool k_al = ((reinterpret_cast<size_t>(kb.p) & 7u) == 0) && ((kb.stride & 1) == 0);
+    const bool v_al = ((reinterpret_cast<size_t>(vb.p) & 7u) == 0) && ((vb.stride & 1) == 0);
+    const bool o_al = ((reinterpret_cast<size_t>(obase.p) & 7u) == 0) && ((obase.stride & 1) == 0);
+
+    float qv[2];
+    VecRow<64, 2>::load(qb[row], lane, q_al, qv);
+    const float scale_log2e = scale * LOG2E;
+    qv[0] *= scale_log2e;
+    qv[1] *= scale_log2e;
+
+    const int kend = CAUSAL ? min(lk, row + 1) : lk;
+    float kv0[2] = {0.f, 0.f}, kv1[2] = {0.f, 0.f}, kv2[2] = {0.f, 0.f}, kv3[2] = {0.f, 0.f};
+    if (0 < kend) VecRow<64, 2>::load(kb[0], lane, k_al, kv0);
+    if (1 < kend) VecRow<64, 2>::load(kb[1], lane, k_al, kv1);
+    if (2 < kend) VecRow<64, 2>::load(kb[2], lane, k_al, kv2);
+    if (3 < kend) VecRow<64, 2>::load(kb[3], lane, k_al, kv3);
+
+    float d0 = fmaf(qv[0], kv0[0], qv[1] * kv0[1]);
+    float d1 = fmaf(qv[0], kv1[0], qv[1] * kv1[1]);
+    float d2 = fmaf(qv[0], kv2[0], qv[1] * kv2[1]);
+    float d3 = fmaf(qv[0], kv3[0], qv[1] * kv3[1]);
+
+    float vv0[2] = {0.f, 0.f}, vv1[2] = {0.f, 0.f}, vv2[2] = {0.f, 0.f}, vv3[2] = {0.f, 0.f};
+    if (0 < kend) VecRow<64, 2>::load(vb[0], lane, v_al, vv0);
+    if (1 < kend) VecRow<64, 2>::load(vb[1], lane, v_al, vv1);
+    if (2 < kend) VecRow<64, 2>::load(vb[2], lane, v_al, vv2);
+    if (3 < kend) VecRow<64, 2>::load(vb[3], lane, v_al, vv3);
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, off);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, off);
+    }
+
+    const long long mask_row = MASK ? (mask.base(bh) + (long long)row * mask.row_stride) : 0;
+    float s[4] = {d0, d1, d2, d3};
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c >= kend) {
+            s[c] = -INFINITY;
+        } else if (MASK == 1) {
+            if (!static_cast<const bool*>(mask.data)[mask_row + c * mask.col_stride]) s[c] = -INFINITY;
+        } else if (MASK == 2) {
+            const float mv = static_cast<const float*>(mask.data)[mask_row + c * mask.col_stride];
+            s[c] = (mv == -INFINITY) ? -INFINITY : (s[c] + mv * LOG2E);
+        }
+    }
+
+    const float rmax = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
+    float acc[2] = {0.f, 0.f};
+    float inv = 0.f;
+    if (rmax > -INFINITY) {
+        const float p0 = (s[0] == -INFINITY) ? 0.f : short_exp2f(s[0] - rmax);
+        const float p1 = (s[1] == -INFINITY) ? 0.f : short_exp2f(s[1] - rmax);
+        const float p2 = (s[2] == -INFINITY) ? 0.f : short_exp2f(s[2] - rmax);
+        const float p3 = (s[3] == -INFINITY) ? 0.f : short_exp2f(s[3] - rmax);
+        const float psum = (p0 + p1) + (p2 + p3);
+        if (psum > 0.f) {
+            inv = 1.f / psum;
+            acc[0] = fmaf(p0, vv0[0], fmaf(p1, vv1[0], fmaf(p2, vv2[0], p3 * vv3[0])));
+            acc[1] = fmaf(p0, vv0[1], fmaf(p1, vv1[1], fmaf(p2, vv2[1], p3 * vv3[1])));
+        }
+    }
+    VecRow<64, 2>::store(obase[row], lane, o_al, acc, inv);
 }
 } // namespace mea_fwd
 """
@@ -2347,8 +2458,10 @@ def _use_short_forward(lq, lk, depth, batch_heads):
 
 def _short_forward_kernel(d, lq, lk, causal, mask_kind):
     # Short, nontrivial key sequences can share K and V across query rows.
-    # For very few keys the original register-only kernel avoids setup.
+    # Tiny key counts (1..4) issue all K and V loads concurrently with zero barriers.
     flags = f"{str(bool(causal)).lower()}, {mask_kind}"
+    if d == 64 and 1 <= lk <= 4:
+        return f"mea_fwd::forward_short_ilp4<{flags}>", _TILED_SHORT_KERNELS, 4
     if d == 64 and 16 <= lq <= 64 and 24 <= lk <= 64:
         return f"mea_fwd::forward_short_tile<{flags}>", _TILED_SHORT_KERNELS, 8
     return f"mea_fwd::forward_short<{d}, {flags}>", _KERNELS, 4
@@ -2397,10 +2510,16 @@ def _forward_view(query, key, value, scale, causal, mask):
         return None
     b, h, lq, d = (int(size) for size in query.shape)
     lk = int(key.shape[2])
-    # When the query packs heads within each token, write the result the
-    # same way. Unpacking the head axis then needs only a storage view.
+    # When the query (or self-attention value, e.g. after RoPE materializes Q/K)
+    # packs heads within each token, write the result the same way so unpacking
+    # the head axis back to [b, lq, h * d] needs only a zero-copy storage view.
     _, query_strides, _ = layouts[0]
-    sequence_major = h > 1 and lq > 1 and query_strides[1] == d and query_strides[2] >= h * d
+    _, value_strides, _ = layouts[2]
+    sequence_major = (
+        h > 1 and lq > 1
+        and ((query_strides[1] == d and query_strides[2] >= h * d)
+             or (lq == lk and value_strides[1] == d and value_strides[2] >= h * d))
+    )
     output_shape = (b, lq, h, d) if sequence_major else query.shape
     output_rows = _rows_args('out0', sequence_major, str(h), 1)
     call = _Call(scale, causal, mask, (False, False, False), 0.)
@@ -2410,7 +2529,12 @@ def _forward_view(query, key, value, scale, causal, mask):
         rows.append(f"mea::Rows{{{h}, {strides[0]}LL, {strides[1]}LL, {strides[2]}LL, 1}}")
     if _use_short_forward(lq, lk, d, b * h):
         kernel, header, rows_per_block = _short_forward_kernel(d, lq, lk, causal, mask[0])
+        carveout = (
+            f"cudaFuncSetAttribute({kernel}, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+            if "forward_short_tile" in kernel else ""
+        )
         src = (
+            carveout +
             kernel +
             f"<<<dim3({-(-lq // rows_per_block)}, {b * h}), {rows_per_block * 32}>>>("
             f"{', '.join(pointers)}, out0_p, {lq}, {lk}, {scale!r}f, "
@@ -2497,7 +2621,12 @@ def _forward(query, key, value, call, native_vjp=False, need_normalizer=True):
             rows = [_rows_args(f"in{i}", seq, heads, 1 if i == 0 else call.group)
                     for i, seq in enumerate(call.seq)]
             lq_expr, lk_expr = call.lengths()
+            carveout = (
+                f"cudaFuncSetAttribute({kernel}, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+                if "forward_short_tile" in kernel else ""
+            )
             src = _SHORT_FORWARD_SOURCES[key_] = (
+                carveout +
                 kernel +
                 f"<<<dim3(({lq_expr} + {rows_per_block - 1}) / {rows_per_block}, "
                 f"in0->shape[0] * {heads}), {rows_per_block * 32}>>>("
@@ -2670,6 +2799,8 @@ def _fused_attention_f32(query, key, value, attn_mask=None, dropout_p=0.0,
     b, h, lq, _ = (int(size) for size in query.shape)
     lk = int(key.shape[2])
     training = _output_requires_grad(query, key, value)
+    if training and jt.core.backend_deterministic_algorithms_enabled():
+        return None
     shape = (b, h, lq, lk)
     mask = None
     if not training and not dropout_p and not _use_short_forward(lq, lk, query.shape[-1], b * h):
@@ -2709,7 +2840,8 @@ register_kernel("nn.memory_efficient_attention", "cuda", _fused_attention_f32,
 
 
 def _fused_attention_f32_gqa(query, key, value, **kwargs):
-    return _fused_attention_f32(query, key, value, enable_gqa=True, **kwargs)
+    kwargs["enable_gqa"] = True
+    return _fused_attention_f32(query, key, value, **kwargs)
 
 
 register_kernel("nn.fused_attention_gqa", "cuda", _fused_attention_f32_gqa, supports=_supports)

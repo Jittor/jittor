@@ -263,6 +263,21 @@ def concat(arr, dim=0):
     # the destination below is created under it and may take another
     # dtype than the inputs', where the native one keeps theirs; with none set,
     # the bit the scope below adds only concerns reductions, and there are none.
+    # Fast-fail NHWC channel concatenation (dim=1): keep dense NHWC storage
+    # across `torch.cat(..., dim=1)` instead of reading NHWC with strided NCHW
+    # gathers and breaking channels-last layout for downstream cuDNN convs.
+    if (type(dim) is int and (dim == 1 or dim == -3)
+            and (type(arr) is list or type(arr) is tuple) and len(arr) >= 2
+            and jt.flags.no_grad and not jt.flags.amp_reg):
+        first = arr[0]
+        if (isinstance(first, jt.Var) and first.ndim == 4
+                and any(isinstance(v, jt.Var) and not v._storage_is_contiguous() for v in arr)):
+            from jittor.backends.cuda.kernels.misc.concat_cuda import (
+                try_concat_nhwc_channels_cuda,
+            )
+            nhwc_out = try_concat_nhwc_channels_cuda(arr)
+            if nhwc_out is not None:
+                return nhwc_out
     native = getattr(select_kernel, "_native_concat", None)
     if native is not None and type(dim) is int and (type(arr) is list or type(arr) is tuple) \
             and 2 <= len(arr) <= _MAX_DIRECT_INPUTS and not jt.flags.amp_reg:

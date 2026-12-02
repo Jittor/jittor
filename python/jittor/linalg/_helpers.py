@@ -481,7 +481,7 @@ def _cuda_qr(a):
 
 
 def _cuda_solve_triangular(a, b, upper):
-    return _cublas_ops().cublas_trsm(a, b, upper)
+    return _cublas_ops().cublas_trsm(_dense(a), _dense(b), upper)
 
 
 register_kernel("linalg_solve", "cuda", _cuda_solve, dtypes=_LAPACK_DTYPES,

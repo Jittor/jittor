@@ -222,7 +222,7 @@ void CudnnConvBackwardWOp::jit_run() {
     // omit legacy Winograd Nonfused even when it is 20-25% faster. Without
     // benchmarking, take Winograd directly; with benchmarking, time Winograd
     // against the best backend plan once and cache the winner.
-    const bool winograd_eligible = fp32_conv && !req.allow_tf32
+    const bool winograd_eligible = !req.deterministic && fp32_conv && !req.allow_tf32
         && groups == 1 && filterFormat_@WFORMAT == CUDNN_TENSOR_NCHW
         && strideX[3] == 1 && strideY[3] == 1
         && strideX[2] == dimX[3] && strideY[2] == dimY[3]
@@ -345,7 +345,12 @@ void CudnnConvBackwardWOp::jit_run() {
     int perf_count;
     STACK_ALLOC(cudnnConvolutionBwdFilterAlgoPerf_t,perf_results,num_algos);
     cudnnConvolutionBwdFilterAlgo_t algo;
-    bool benchmark=true;
+#ifndef IS_ROCM
+    const bool deterministic = backend_deterministic_algorithms_enabled();
+#else
+    const bool deterministic = false;
+#endif
+    bool benchmark = !deterministic;
 
     // The key is a POD struct hashed as its bytes; see cudnn_conv_algo_key.h,
     // and tests/backends/cuda/test_cudnn_conv_algo_key.py for what keeps two
@@ -367,7 +372,7 @@ void CudnnConvBackwardWOp::jit_run() {
         conv_compute_type, conv_math_key,
         filterFormat_@WFORMAT, groups, max_workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
-        padA, convstrideA, dilationA);
+        padA, convstrideA, dilationA, deterministic ? 1 : 0);
     auto iter = bwdw_algo_cache.find(algo_key);
     
     if (iter!=bwdw_algo_cache.end()) algo = iter->second;
@@ -407,7 +412,11 @@ void CudnnConvBackwardWOp::jit_run() {
         }
         int best_algo_idx=-1;
         for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS){
+            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#ifndef IS_ROCM
+                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+            ){
                 best_algo_idx=i;
                 break;
             }

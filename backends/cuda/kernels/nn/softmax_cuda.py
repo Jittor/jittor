@@ -954,6 +954,14 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
+    if (not log and not zero_all_neg_inf and jt.flags.no_grad and not jt.flags.amp_reg
+            and a.ndim == 4 and 16 <= length <= 2048
+            and a.placement_backend == 1 and _dtype_name(a.dtype) == "float32"
+            and not a.is_finished and a._producer_op() == "ternary"):
+        from jittor.backends.cuda.kernels.indexing.gather_cuda import try_fused_masked_gather_softmax
+        fused_masked = try_fused_masked_gather_softmax(a)
+        if fused_masked is not None:
+            return fused_masked
     fast_softmax = getattr(jt.core.ops, "fast_softmax", None)
     if (fast_softmax is not None and not zero_all_neg_inf and length > 0
             and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)):

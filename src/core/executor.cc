@@ -233,8 +233,11 @@ void Executor::submit_pending(Var* target, bool force) {
         auto_flush();
 #endif
 
+    // Under `keep_graph`, flushing leaves every captured op unfinished and
+    // cannot reduce `number_of_lived_ops`; forcing a sync on every subsequent
+    // holder creation would re-execute the growing kept graph O(N^2) times.
     if (target->is_finished()
-            || (lazy_execution && Op::number_of_lived_ops < 100000)) return;
+            || (lazy_execution && (keep_graph || Op::number_of_lived_ops < 100000))) return;
     auto eager_target = target;
     for (int i=0; i<5; i++) {
         auto op = eager_target->input();

@@ -791,6 +791,17 @@ register_fidelity(
     _PDIST_FIDELITY_DETAIL,
 )
 
+from .distance import _dist_impl
+
+from .distance import dist
+
+register_fidelity(
+    "torch.dist",
+    dist,
+    Fidelity.APPROXIMATE,
+    "computes the scalar p-norm of (input - other) over Jittor ops with broadcasting",
+)
+
 _LOGCUMSUMEXP_FIDELITY_DETAIL = (
     "matches Torch cumulative log-sum-exp values for supported real tensors "
     "but omits device, layout, and out keyword semantics"
@@ -1163,6 +1174,14 @@ def _vinv(self):
 
 
 def _has_compatible_shallow_copy_type(a, b):
+    from ...wrapper_subclass import dispatch_torch_function
+    from ...tensor_state import compatibility_owner
+    target = compatibility_owner(jt)
+    handled, res = dispatch_torch_function(
+        target._has_compatible_shallow_copy_type, (a, b), {}
+    )
+    if handled:
+        return res
     try:
         return (a.dtype == b.dtype
                 and a.device == b.device
@@ -1171,10 +1190,42 @@ def _has_compatible_shallow_copy_type(a, b):
         swallowed("torch._has_compatible_shallow_copy_type: compare tensor metadata", exc)
         return False
 
-def _out_dtype(dtype, op, *args, **kwargs):
+
+def _int_mm(mat1, mat2):
+    """Exact 2-D integer matrix multiplication (int8/uint8 -> int32)."""
+    if mat1.ndim != 2 or mat2.ndim != 2:
+        raise RuntimeError("_int_mm expects 2D matrices, got %dD and %dD" % (mat1.ndim, mat2.ndim))
+    if int(mat1.shape[1]) != int(mat2.shape[0]):
+        raise RuntimeError(
+            "_int_mm shape mismatch: %s vs %s" % (tuple(mat1.shape), tuple(mat2.shape))
+        )
+    # float64 has 53 bits of exact integer significand, guaranteeing bit-exact
+    # int32 sums for int8/uint8 inner dimensions up to ~5e11 on both CPU and CUDA.
+    out = jt.matmul(mat1.cast("float64"), mat2.cast("float64"))
+    return out.cast("int32")
+
+
+def _out_dtype(first, second, *args, **kwargs):
+    """Execute ``out_dtype(op, output_dtype, *args)`` (also accepting legacy ``(dtype, op, *args)``)."""
+    if callable(first) and not callable(second):
+        op, out_dt = first, second
+    else:
+        out_dt, op = first, second
+    op_name = getattr(op, "_name", getattr(op, "__name__", ""))
+    dt_str = _dtype_to_str(out_dt)
+    if (op_name in ("mm", "mm.default", "matmul", "matmul.default")
+            and dt_str in ("int32", "int64")
+            and len(args) >= 2
+            and isinstance(args[0], jt.Var) and isinstance(args[1], jt.Var)):
+        a, b = args[0], args[1]
+        if a.ndim == 2 and b.ndim == 2:
+            a_dt = _jittor_dtype_name(a.dtype)
+            b_dt = _jittor_dtype_name(b.dtype)
+            if a_dt in ("int8", "uint8", "int16", "int32") and b_dt in ("int8", "uint8", "int16", "int32"):
+                return jt.matmul(a.cast("float64"), b.cast("float64")).cast(dt_str)
     result = op(*args, **kwargs)
     try:
-        return result.to(dtype)
+        return result.to(out_dt)
     except AttributeError:
         return result
 
@@ -1355,6 +1406,7 @@ def install(ctx):
     _bind_missing(g, "logcumsumexp", logcumsumexp); Var.logcumsumexp = _logcumsumexp_impl
     g.tensordot = tensordot
     _bind_missing(g, "pdist", pdist); Var.pdist = _pdist_impl
+    _bind_missing(g, "dist", dist); Var.dist = _dist_impl
     # shape ops: unflatten / swapaxes / swapdims / ravel + numpy-style stacking helpers.
     _bind_missing(g, "unflatten", unflatten); Var.unflatten = _unflatten_impl
     _bind_missing(g, "swapaxes", swapaxes); _bind_missing(g, "swapdims", swapdims)
@@ -1411,6 +1463,12 @@ def install(ctx):
     # code asks whether two tensors can be copied without changing meaning.
     _bind_missing(g, "_has_compatible_shallow_copy_type",
                   _has_compatible_shallow_copy_type)
+    _bind_missing(g, "_int_mm", _int_mm)
+    register_fidelity(
+        "torch._int_mm", _int_mm, Fidelity.APPROXIMATE,
+        "Exact int32 2-D integer matrix multiplication via float64 GEMM on CPU and CUDA; "
+        "does not invoke hardware INT8 tensor cores directly.",
+    )
 
     # torch._higher_order_ops.out_dtype(dtype, op, *args): eager semantics are
     # "run the op, deliver the result in dtype". torchao names it at module
@@ -1481,8 +1539,14 @@ def install_parity(ctx):
     from ...namespace import native_module_facade
     linalg = native_module_facade(linalg, "torch.linalg")
     # torch's solve takes `left=`/`out=`; the native one is the left solve.
-    from .linalg import solve
+    from .linalg import solve, solve_triangular
     linalg.solve = solve
+    linalg.solve_triangular = solve_triangular
+    register_fidelity(
+        "torch.linalg.solve_triangular", solve_triangular, Fidelity.APPROXIMATE,
+        "Native triangular solve via jt.linalg.solve_triangular supporting upper, "
+        "left, unitriangular, broadcast batches, and out.",
+    )
     # torch.linalg.eig answers a real input with native complex tensors of the
     # matching precision; the native eig hands back legacy complex64 pairs.
     from .linalg import eig

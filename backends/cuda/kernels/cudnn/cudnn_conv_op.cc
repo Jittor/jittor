@@ -274,7 +274,12 @@ void CudnnConvOp::jit_run() {
     // cache below keeps it -- and stops once the cache is full, which bounds
     // the cost for a workload whose shapes never repeat. Explicit
     // benchmark=0 still forces the heuristic.
-    bool benchmark = cudnn_benchmark != 0;
+#ifndef IS_ROCM
+    const bool deterministic = backend_deterministic_algorithms_enabled();
+#else
+    const bool deterministic = false;
+#endif
+    bool benchmark = !deterministic && cudnn_benchmark != 0;
 
     // The key is a POD struct hashed as its bytes; see cudnn_conv_algo_key.h,
     // and tests/backends/cuda/test_cudnn_conv_algo_key.py for what keeps two
@@ -290,7 +295,7 @@ void CudnnConvOp::jit_run() {
         conv_compute_type, conv_math_key,
         filterFormat_@WFORMAT, groups, max_workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
-        padA, convstrideA, dilationA);
+        padA, convstrideA, dilationA, deterministic ? 1 : 0);
     auto iter = fwd_algo_cache.find(algo_key);
     
     if (iter!=fwd_algo_cache.end()) algo = iter->second;
@@ -333,7 +338,11 @@ void CudnnConvOp::jit_run() {
         }
         int best_algo_idx=-1;
         for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS){
+            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#ifndef IS_ROCM
+                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+            ){
                 best_algo_idx=i;
                 break;
             }

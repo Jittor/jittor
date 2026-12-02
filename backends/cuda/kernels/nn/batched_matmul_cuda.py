@@ -725,3 +725,1170 @@ def tiny_2d_matmul(a, b, trans_a=False, trans_b=False):
             backend="cuda",
         ).stop_grad()
     return _Tiny2DMatmulFn(trans_b, out_shape, cols, inner)(a, b)
+
+
+# --------------------------------------------------------------------------
+# Strided-batched GEMM for slice-grouped 2D matmuls (e.g. stacked weights)
+# --------------------------------------------------------------------------
+
+_STRIDED_BATCHED_LT_TYPES = {
+    "float32": ("CUDA_R_32F", "float"),
+    "float16": ("CUDA_R_16F", "half"),
+    "bfloat16": ("CUDA_R_16BF", "__nv_bfloat16"),
+}
+
+_STACK_AXIS0_HEADER = r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+
+template <typename T, int N>
+struct JtStackSlicePtrs {
+    const T* p[N];
+};
+
+template <typename T, int N>
+__global__ __launch_bounds__(256) static void jt_stack_axis0_vec16(
+        JtStackSlicePtrs<T, N> sp, T* __restrict__ out, long long slice_nvec) {
+    const int e = (int)blockIdx.y;
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(out) + (long long)e * slice_nvec;
+    const T* src_raw = sp.p[e];
+    if (!src_raw) {
+        const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+        for (long long i = idx; i < slice_nvec; i += stride) dst[i] = zero;
+        return;
+    }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(src_raw);
+    for (long long i = idx; i < slice_nvec; i += stride) dst[i] = src[i];
+}
+
+template <typename T, int N>
+__global__ __launch_bounds__(256) static void jt_stack_axis0_scalar(
+        JtStackSlicePtrs<T, N> sp, T* __restrict__ out, long long slice_n) {
+    const int e = (int)blockIdx.y;
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    T* __restrict__ dst = out + (long long)e * slice_n;
+    const T* src = sp.p[e];
+    if (!src) {
+        for (long long i = idx; i < slice_n; i += stride) dst[i] = T(0);
+        return;
+    }
+    for (long long i = idx; i < slice_n; i += stride) dst[i] = src[i];
+}
+
+template <typename T, int N>
+__global__ __launch_bounds__(256) static void jt_rowscale_stack_axis0_vec16(
+        const T* __restrict__ base, JtStackSlicePtrs<T, N> scales,
+        T* __restrict__ out, int rows, int cols_vec) {
+    constexpr int VEC = 16 / sizeof(T);
+    const int e = (int)blockIdx.y;
+    const int r = (int)blockIdx.x;
+    const float s = static_cast<float>(scales.p[e][r]);
+    const long long row_off = (long long)r * cols_vec;
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(out) + ((long long)e * rows + r) * cols_vec;
+    if (s == 0.0f) {
+        const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+        for (int c = threadIdx.x; c < cols_vec; c += blockDim.x) {
+            dst[c] = zero;
+        }
+        return;
+    }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(base) + row_off;
+    for (int c = threadIdx.x; c < cols_vec; c += blockDim.x) {
+        uint4 v = src[c];
+        T* ve = reinterpret_cast<T*>(&v);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            ve[k] = static_cast<T>(static_cast<float>(ve[k]) * s);
+        }
+        dst[c] = v;
+    }
+}
+
+template <typename T, int N>
+__global__ __launch_bounds__(256) static void jt_rowscale_stack_axis0_scalar(
+        const T* __restrict__ base, JtStackSlicePtrs<T, N> scales,
+        T* __restrict__ out, int rows, int cols) {
+    const int e = (int)blockIdx.y;
+    const long long total = (long long)rows * cols;
+    const long long idx0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    T* __restrict__ dst = out + (long long)e * total;
+    const T* __restrict__ sc = scales.p[e];
+    for (long long idx = idx0; idx < total; idx += stride) {
+        const int r = (int)(idx / cols);
+        dst[idx] = static_cast<T>(static_cast<float>(base[idx]) * static_cast<float>(sc[r]));
+    }
+}
+"""
+
+
+@lru_cache(maxsize=256)
+def _strided_batched_gemm_source(batch, m, n, k, trans_a, trans_b,
+                                 stride_a, stride_b, stride_c, dtype,
+                                 capture_tuning, alpha_val=1.0,
+                                 device_alpha=False):
+    ct, _ = _STRIDED_BATCHED_LT_TYPES[dtype]
+    m_col, n_col, k_col = n, m, k
+    ta = "CUBLAS_OP_T" if trans_b else "CUBLAS_OP_N"
+    tb = "CUBLAS_OP_T" if trans_a else "CUBLAS_OP_N"
+    a_rows = k if trans_b else n
+    a_cols = n if trans_b else k
+    b_rows = m if trans_a else k
+    b_cols = k if trans_a else m
+    lda, ldb, ldc = a_rows, b_rows, m_col
+    half_safe = dtype in ("bfloat16", "float16")
+    workspace = (32 << 20) if capture_tuning else (4 << 20)
+    candidates = 32 if capture_tuning else 8
+    reduction_policy = ("""
+        const uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+        CHECK(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                                                   &reduction, sizeof(reduction)) == CUBLAS_STATUS_SUCCESS);
+    """ if half_safe else "")
+    align_hint = ("""
+        if (((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)
+              | reinterpret_cast<uintptr_t>(out0_p)) & 15u) == 0) {
+            const uint32_t min_align = 16;
+            for (auto attr : {CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                              CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                              CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                              CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES}) {
+                cublasLtMatmulPreferenceSetAttribute(pref, attr, &min_align, sizeof(min_align));
+            }
+        }
+    """ if (half_safe and (k % 8) == 0 and (n % 8) == 0 and (m % 8) == 0) else "")
+    algo_plans = (f"""
+        const size_t small_ws = 1 << 20;
+        if (small_ws < wsize) {{
+            cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &small_ws, sizeof(small_ws));
+            int nf2 = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
+                                               {candidates}, tmp, &nf2) == CUBLAS_STATUS_SUCCESS) {{
+                for (int i = 0; i < nf2; ++i)
+                    jt_lt_add_candidate(candidates, tmp[i], false, small_ws);
+            }}
+            cublasLtMatmulPreferenceSetAttribute(
+                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsize, sizeof(wsize));
+        }}
+        {{
+            const uint32_t red_none = CUBLASLT_REDUCTION_SCHEME_NONE;
+            if (cublasLtMatmulPreferenceSetAttribute(pref,
+                    CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_none, sizeof(red_none))
+                    == CUBLAS_STATUS_SUCCESS) {{
+                int nf3 = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
+                                                   {candidates}, tmp, &nf3) == CUBLAS_STATUS_SUCCESS) {{
+                    for (int i = 0; i < nf3; ++i)
+                        jt_lt_add_candidate(candidates, tmp[i], false, wsize);
+                }}
+                const uint32_t red_ct = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                cublasLtMatmulPreferenceSetAttribute(pref,
+                    CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_ct, sizeof(red_ct));
+            }}
+        }}
+        jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {4 if k_col >= max(m_col, n_col) else 2}, true);
+    """ if (half_safe and capture_tuning) else "")
+    pm_setup = (
+        "cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;\n"
+        "        cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm));"
+        if device_alpha else ""
+    )
+    alpha_arg = "in2_p" if device_alpha else "&alpha"
+    beta_arg = "in3_p" if device_alpha else "&beta"
+    ex_enter = "cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);" if device_alpha else ""
+    ex_exit = "cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);" if device_alpha else ""
+    return f"""
+    const int batch = {batch}, m_col = {m_col}, n_col = {n_col}, k_col = {k_col};
+    const int64_t stride_a = {stride_b}LL, stride_b = {stride_a}LL, stride_c = {stride_c}LL;
+    const float alpha = {repr(float(alpha_val))}f, beta = 0.0f;
+    cublasLtHandle_t lt = jt_lt_handle();
+    int tier = {"jittor::float32_matmul_tier()" if dtype == "float32" else "0"};
+    cublasComputeType_t compute = tier == jittor::F32_HIGH ? CUBLAS_COMPUTE_32F_FAST_TF32
+        : tier == jittor::F32_MEDIUM ? CUBLAS_COMPUTE_32F_FAST_16BF : CUBLAS_COMPUTE_32F;
+    int slot = tier < 0 || tier > 2 ? 0 : tier;
+    static cublasLtMatmulDesc_t ops[3] = {{}};
+    if (!ops[slot]) {{
+        cublasLtMatmulDescCreate(&ops[slot], compute, CUDA_R_32F);
+        cublasOperation_t ta_v = {ta}, tb_v = {tb};
+        cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_v, sizeof(ta_v));
+        cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_v, sizeof(tb_v));
+        {pm_setup}
+    }}
+    cublasLtMatmulDesc_t op = ops[slot];
+    static cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    if (!la) {{
+        cublasLtMatrixLayoutCreate(&la, {ct}, {a_rows}, {a_cols}, {lda});
+        cublasLtMatrixLayoutCreate(&lb, {ct}, {b_rows}, {b_cols}, {ldb});
+        cublasLtMatrixLayoutCreate(&lc, {ct}, m_col, n_col, {ldc});
+        cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+        cublasLtMatrixLayoutSetAttribute(la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_a, sizeof(stride_a));
+        cublasLtMatrixLayoutSetAttribute(lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+        cublasLtMatrixLayoutSetAttribute(lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_b, sizeof(stride_b));
+        cublasLtMatrixLayoutSetAttribute(lc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
+        cublasLtMatrixLayoutSetAttribute(lc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_c, sizeof(stride_c));
+    }}
+    static JtLtChoice choices[3];
+    JtLtChoice& choice = choices[slot];
+    if (!choice.ready && jt_lt_can_tune()) {{
+        JtLtWorkspace probe({workspace});
+        void* ws = probe.ptr;
+        size_t wsize = ws ? (size_t){workspace} : 0;
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsize, sizeof(wsize));
+        {reduction_policy}
+        {align_hint}
+        std::vector<JtLtCandidate> candidates;
+        cublasLtMatmulHeuristicResult_t tmp[{candidates}];
+        int nfound = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref,
+                                           {candidates}, tmp, &nfound) == CUBLAS_STATUS_SUCCESS) {{
+            for (int i = 0; i < nfound; ++i)
+                jt_lt_add_candidate(candidates, tmp[i], false, wsize);
+        }}
+        {algo_plans}
+        cublasHandle_t h = jittor::cublas_bind_stream();
+        size_t selected = jt_lt_tune(candidates.size() + 1, [&](size_t index) {{
+            if (index == candidates.size()) {{
+                {ex_enter}
+                cublasStatus_t st = cublasGemmStridedBatchedEx(
+                    h, {ta}, {tb}, m_col, n_col, k_col, {alpha_arg},
+                    in1_p, {ct}, {lda}, stride_a,
+                    in0_p, {ct}, {ldb}, stride_b,
+                    {beta_arg}, out0_p, {ct}, {ldc}, stride_c,
+                    batch, compute, CUBLAS_GEMM_DEFAULT);
+                {ex_exit}
+                return st;
+            }}
+            const auto& cand = candidates[index];
+            return cublasLtMatmul(lt, op, {alpha_arg}, in1_p, la, in0_p, lb,
+                                  {beta_arg}, out0_p, lc, out0_p, lc,
+                                  &cand.result.algo, ws, cand.result.workspaceSize,
+                                  cudaStreamPerThread);
+        }});
+        if (selected < candidates.size()) {{
+            choice.algo = candidates[selected].result.algo;
+            choice.workspace = candidates[selected].result.workspaceSize;
+            choice.usable = true;
+        }}
+        choice.ready = true;
+        cublasLtMatmulPreferenceDestroy(pref);
+    }}
+    if (choice.usable) {{
+        JtLtWorkspace workspace(choice.workspace);
+        CHECK(cublasLtMatmul(lt, op, {alpha_arg}, in1_p, la, in0_p, lb,
+                             {beta_arg}, out0_p, lc, out0_p, lc,
+                             &choice.algo, workspace.ptr,
+                             workspace.ptr ? choice.workspace : 0,
+                             cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+    }} else {{
+        cublasHandle_t h = jittor::cublas_bind_stream();
+        {ex_enter}
+        cublasStatus_t st = cublasGemmStridedBatchedEx(
+            h, {ta}, {tb}, m_col, n_col, k_col, {alpha_arg},
+            in1_p, {ct}, {lda}, stride_a,
+            in0_p, {ct}, {ldb}, stride_b,
+            {beta_arg}, out0_p, {ct}, {ldc}, stride_c,
+            batch, compute, CUBLAS_GEMM_DEFAULT);
+        {ex_exit}
+        CHECK(st == CUBLAS_STATUS_SUCCESS);
+    }}
+    """
+
+
+_BMM_ZERO_CACHE = {}
+
+
+def _get_bmm_zero_f32(ref_var):
+    dev = ref_var.device_id
+    if dev < 0:
+        dev = 0
+    z = _BMM_ZERO_CACHE.get(dev)
+    if z is None:
+        import numpy as _np
+        from jittor._core.var import device_scope_like
+        with device_scope_like(ref_var, prefer_reference=True):
+            z = jt.ops.array(_np.zeros((1,), dtype=_np.float32)).stop_grad()
+        if z.placement_backend != 1 or z.device_id != dev:
+            z = z.to_device(dev).stop_grad()
+        z.sync()
+        _BMM_ZERO_CACHE[dev] = z
+    return z
+
+
+def _strided_batched_gemm_cuda(a, b, batch, m, n, k, trans_a, trans_b,
+                               stride_a, stride_b, stride_c, out_shape,
+                               alpha=1.0, alpha_var=None):
+    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
+        _BIASLESS_HEADER,
+        _capture_tuning,
+    )
+    dtype = _dtype_name(a.dtype)
+    cap_tune = bool(_capture_tuning(dtype)) or (dtype == "float32" and jt.flags.keep_graph == 2)
+    dev_alpha = alpha_var is not None
+    src = _strided_batched_gemm_source(
+        batch, m, n, k, trans_a, trans_b,
+        stride_a, stride_b, stride_c, dtype,
+        capture_tuning=cap_tune,
+        alpha_val=float(alpha),
+        device_alpha=dev_alpha,
+    )
+    inputs = [a, b, alpha_var, _get_bmm_zero_f32(a)] if dev_alpha else [a, b]
+    out = jt.code(out_shape, dtype, inputs,
+                  cuda_header=_BIASLESS_HEADER, cuda_src=src, backend="cuda")
+    if jt.flags.keep_graph == 2:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+    return out
+
+
+def try_scaled_or_tuned_bmm_cuda(a, b):
+    """Fold scalar div/mul on 3D FP32 CUDA bmm operands into GEMM alpha and tune during capture."""
+    if (not jt.flags.no_grad or (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
+            or not jt.flags.use_cuda
+            or a.ndim != 3 or b.ndim != 3
+            or a.placement_backend != 1 or b.placement_backend != 1
+            or a.device_id != b.device_id
+            or _dtype_name(a.dtype) != "float32" or _dtype_name(b.dtype) != "float32"):
+        return None
+    from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+        _try_eval_const_scalar,
+        _unwrap_device_f32_scalar,
+    )
+    dev = a.device_id
+
+    def _unwrap_scaled(t):
+        if t.is_finished:
+            return t, 1.0, None, False
+        op = t._producer_op()
+        if op not in ("binary.divide", "binary.multiply"):
+            return t, 1.0, None, False
+        ins = t._inputs()
+        if len(ins) != 2:
+            return t, 1.0, None, False
+        s_r = _try_eval_const_scalar(ins[1])
+        if s_r is not None:
+            if op == "binary.divide":
+                if s_r == 0.0:
+                    return t, 1.0, None, False
+                return ins[0], 1.0 / s_r, None, True
+            return ins[0], s_r, None, True
+        if op == "binary.multiply":
+            s_l = _try_eval_const_scalar(ins[0])
+            if s_l is not None:
+                return ins[1], s_l, None, True
+        dv_r = _unwrap_device_f32_scalar(ins[1], dev)
+        if dv_r is not None:
+            return ins[0], 1.0, (dv_r, op == "binary.divide"), True
+        if op == "binary.multiply":
+            dv_l = _unwrap_device_f32_scalar(ins[0], dev)
+            if dv_l is not None:
+                return ins[1], 1.0, (dv_l, False), True
+        return t, 1.0, None, False
+
+    a_raw, alpha_a, dev_a, scaled_a = _unwrap_scaled(a)
+    b_raw, alpha_b, dev_b, scaled_b = _unwrap_scaled(b)
+    has_scale = scaled_a or scaled_b
+    in_capture = jt.flags.keep_graph == 2
+    if not has_scale and not in_capture:
+        return None
+
+    def _untrans(t):
+        from jittor.backends.cuda.kernels.indexing.gather_cuda import _unwrap_single_op
+        cur = _unwrap_single_op(t, ("clone",))
+        fn = getattr(cur, "_is_last2_transpose_view", None)
+        if fn is not None and fn():
+            base = cur._transpose_view_base()
+            if base is not None and base._storage_is_contiguous():
+                return base, True
+        if not cur.is_finished and cur._producer_op() == "transpose":
+            ins = cur._inputs()
+            if len(ins) == 1 and ins[0].ndim == 3 and ins[0]._storage_is_contiguous():
+                s_in = tuple(int(d) for d in ins[0].shape)
+                s_out = tuple(int(d) for d in cur.shape)
+                # Verify unambiguous (0, 2, 1) swap when last two dims are distinct.
+                if s_in[0] == s_out[0] and s_in[1] == s_out[2] and s_in[2] == s_out[1] and s_in[1] != s_in[2]:
+                    return ins[0], True
+        if cur._storage_is_contiguous():
+            return cur, False
+        return None, False
+
+    aa, ta = _untrans(a_raw)
+    bb, tb = _untrans(b_raw)
+    if aa is None or bb is None:
+        return None
+    batch = int(a.shape[0])
+    if int(b.shape[0]) != batch or batch <= 0:
+        return None
+    m, k = int(a.shape[1]), int(a.shape[2])
+    k2, n = int(b.shape[1]), int(b.shape[2])
+    if k != k2 or m <= 0 or n <= 0 or k <= 0:
+        return None
+    if not has_scale and (batch * m * n * k) < (1 << 20):
+        return None
+    alpha_var = None
+    alpha_host = alpha_a * alpha_b
+    if dev_a is not None or dev_b is not None:
+        from jittor._core.var import device_scope_like
+        with device_scope_like(a, prefer_reference=True):
+            acc = None
+            if dev_a is not None:
+                va, is_div = dev_a
+                acc = va.reciprocal() if is_div else va
+            if dev_b is not None:
+                vb, is_div = dev_b
+                tb_var = vb.reciprocal() if is_div else vb
+                acc = tb_var if acc is None else (acc * tb_var)
+            if alpha_host != 1.0:
+                acc = acc * float(alpha_host)
+            alpha_var = acc.reshape(1).stop_grad()
+            alpha_host = 1.0
+    return _strided_batched_gemm_cuda(
+        aa, bb, batch, m, n, k, ta, tb,
+        m * k, k * n, m * n, (batch, m, n),
+        alpha=alpha_host,
+        alpha_var=alpha_var,
+    ).stop_grad()
+
+
+@lru_cache(maxsize=64)
+def _stack_axis0_src(num_slices, present_mask):
+    present_indices = [i for i in range(num_slices) if (present_mask >> i) & 1]
+    ptr_inits = []
+    in_slot = 0
+    for i in range(num_slices):
+        if (present_mask >> i) & 1:
+            ptr_inits.append(f"sp.p[{i}] = in{in_slot}_p;")
+            in_slot += 1
+        else:
+            ptr_inits.append(f"sp.p[{i}] = nullptr;")
+    ptr_setup = "\n        ".join(ptr_inits)
+    align_expr = " | ".join(
+        ["(size_t)out0_p"] + [f"(size_t)in{k}_p" for k in range(len(present_indices))]
+    )
+    return f"""
+    const long long total_n = out0->num;
+    const long long slice_n = total_n / {num_slices};
+    if (slice_n > 0) {{
+        JtStackSlicePtrs<out0_type, {num_slices}> sp;
+        {ptr_setup}
+        constexpr int VEC = 16 / sizeof(out0_type);
+        if (VEC > 1 && (slice_n % VEC) == 0 && (({align_expr}) & 15u) == 0) {{
+            long long slice_nvec = slice_n / VEC;
+            int bx = (int)std::min((slice_nvec + 255LL) / 256LL, 65535LL);
+            jt_stack_axis0_vec16<out0_type, {num_slices}><<<dim3(bx, {num_slices}), 256>>>(sp, out0_p, slice_nvec);
+        }} else {{
+            int bx = (int)std::min((slice_n + 255LL) / 256LL, 65535LL);
+            jt_stack_axis0_scalar<out0_type, {num_slices}><<<dim3(bx, {num_slices}), 256>>>(sp, out0_p, slice_n);
+        }}
+        CHECK(0 == cudaGetLastError());
+    }}
+    """
+
+
+@lru_cache(maxsize=64)
+def _rowscale_stack_axis0_src(num_slices, rows, cols):
+    ptr_inits = "\n        ".join(f"sp.p[{i}] = in{i + 1}_p;" for i in range(num_slices))
+    return f"""
+    JtStackSlicePtrs<out0_type, {num_slices}> sp;
+    {ptr_inits}
+    const int rows = {rows}, cols = {cols};
+    constexpr int VEC = 16 / sizeof(out0_type);
+    if (VEC > 1 && (cols % VEC) == 0 && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {{
+        const int cols_vec = cols / VEC;
+        int threads = (cols_vec <= 128) ? 128 : 256;
+        jt_rowscale_stack_axis0_vec16<out0_type, {num_slices}><<<dim3(rows, {num_slices}), threads>>>(
+            in0_p, sp, out0_p, rows, cols_vec);
+    }} else {{
+        const long long total = (long long)rows * cols;
+        int bx = (int)std::min((total + 255LL) / 256LL, 65535LL);
+        jt_rowscale_stack_axis0_scalar<out0_type, {num_slices}><<<dim3(bx, {num_slices}), 256>>>(
+            in0_p, sp, out0_p, rows, cols);
+    }}
+    CHECK(0 == cudaGetLastError());
+    """
+
+
+def _extract_row_scale_operand(v, rows, dtype):
+    """Unwrap broadcast_to / reshape of a contiguous [rows] or [rows, 1] scale tensor."""
+    cur = v
+    for _ in range(3):
+        op = cur._producer_op()
+        if op in ("broadcast_to", "reshape"):
+            inps = cur._inputs()
+            if len(inps) == 1:
+                cur = inps[0]
+                continue
+        break
+    if (cur._storage_is_contiguous() and _dtype_name(cur.dtype) == dtype
+            and int(cur.numel()) == rows
+            and (tuple(int(d) for d in cur.shape) in ((rows,), (rows, 1)))):
+        return cur
+    return None
+
+
+def _sm80_bf16_mma_supported():
+    if getattr(jt, "has_rocm", False) or getattr(jt, "has_acl", False):
+        return False
+    archs = tuple(int(a) for a in (getattr(jt.flags, "cuda_archs", ()) or ()))
+    return bool(archs) and min(archs) >= 80
+
+
+_ROW_SPARSE_MMA_HEADER = _STACK_AXIS0_HEADER + r"""
+__device__ __forceinline__ void jt_mma_m16n8k16_bf16(
+        float& d0, float& d1, float& d2, float& d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ void jt_ldmatrix_x4(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#endif
+}
+
+__device__ __forceinline__ void jt_ldmatrix_x4_trans(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+#endif
+}
+
+__device__ __forceinline__ void jt_ldmatrix_x2(
+        uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1) : "r"(addr));
+#endif
+}
+
+__device__ __forceinline__ void jt_ldmatrix_x2_trans(
+        uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1) : "r"(addr));
+#endif
+}
+
+__device__ __forceinline__ void jt_cp_async_16(void* dst_smem, const void* src_gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src_gmem));
+#endif
+}
+
+__device__ __forceinline__ void jt_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void jt_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+// Deterministic sorted scan of nonzero row scales per slice e in 0..E-1.
+template <typename T, int NumSlices>
+__global__ __launch_bounds__(256) static void jt_scan_active_rows_kernel(
+        JtStackSlicePtrs<T, NumSlices> scales,
+        int* __restrict__ active_rows,
+        int* __restrict__ active_count,
+        int rows) {
+    const int e = (int)blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ int warp_counts[8];
+    __shared__ int base_offset;
+    if (tid == 0) base_offset = 0;
+    __syncthreads();
+
+    const T* __restrict__ sc = scales.p[e];
+    int* __restrict__ dst = active_rows + (long long)e * rows;
+    for (int chunk = 0; chunk < rows; chunk += 256) {
+        const int r = chunk + tid;
+        const bool nz = (r < rows) && (static_cast<float>(sc[r]) != 0.0f);
+        const unsigned mask = __ballot_sync(0xffffffffu, nz);
+        const int warp_total = __popc(mask);
+        const int lane_rank = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) warp_counts[warp] = warp_total;
+        __syncthreads();
+        int warp_off = 0;
+        if (lane < 8) {
+            int c = warp_counts[lane];
+            #pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                int v = __shfl_up_sync(0xffu, c, d);
+                if (lane >= d) c += v;
+            }
+            warp_counts[lane] = c;
+        }
+        __syncthreads();
+        if (warp > 0) warp_off = warp_counts[warp - 1];
+        if (nz) {
+            dst[base_offset + warp_off + lane_rank] = r;
+        }
+        __syncthreads();
+        if (tid == 0) base_offset += warp_counts[7];
+        __syncthreads();
+    }
+    if (tid == 0) active_count[e] = base_offset;
+}
+
+template <typename T, int NumSlices>
+__global__ __launch_bounds__(256) static void jt_pack_rowscale_vec16_kernel(
+        const T* __restrict__ base,
+        JtStackSlicePtrs<T, NumSlices> scales,
+        const int* __restrict__ active_rows,
+        const int* __restrict__ active_count,
+        T* __restrict__ packed_out,
+        int rows, int cols_vec) {
+    constexpr int VEC = 16 / sizeof(T);
+    const int e = (int)blockIdx.y;
+    const int i = (int)blockIdx.x;
+    if (i >= active_count[e]) return;
+    const int r = active_rows[(long long)e * rows + i];
+    const float s = static_cast<float>(scales.p[e][r]);
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(base) + (long long)r * cols_vec;
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(packed_out) + ((long long)e * rows + i) * cols_vec;
+    for (int c = threadIdx.x; c < cols_vec; c += blockDim.x) {
+        uint4 v = src[c];
+        T* ve = reinterpret_cast<T*>(&v);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            ve[k] = static_cast<T>(static_cast<float>(ve[k]) * s);
+        }
+        dst[c] = v;
+    }
+}
+
+template <bool SharedA>
+__global__ __launch_bounds__(128) static void jt_indexed_dw_bf16_kernel(
+        const __nv_bfloat16* __restrict__ A,
+        const __nv_bfloat16* __restrict__ B_packed,
+        const int* __restrict__ active_rows,
+        const int* __restrict__ active_count,
+        __nv_bfloat16* __restrict__ C,
+        int M_max, int K, int N) {
+    constexpr int BM = 64, BN = 64, BK = 32;
+    constexpr int STRIDE = 72;
+    const int e = (int)blockIdx.z;
+    const int k0 = (int)blockIdx.y * BM;
+    const int n0 = (int)blockIdx.x * BN;
+    const int cnt = active_count[e];
+
+    __nv_bfloat16* C_e = C + (long long)e * K * N;
+    if (cnt <= 0) {
+        for (int idx = threadIdx.x; idx < BM * (BN / 8); idx += 128) {
+            int r = idx >> 3;
+            int c8 = idx & 7;
+            reinterpret_cast<uint4*>(C_e + (long long)(k0 + r) * N + n0)[c8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+
+    __shared__ __align__(16) __nv_bfloat16 sA[2][BK][STRIDE];
+    __shared__ __align__(16) __nv_bfloat16 sB[2][BK][STRIDE];
+    __shared__ int sRows[2][BK];
+
+    const __nv_bfloat16* A_e = SharedA ? A : (A + (long long)e * M_max * K);
+    const __nv_bfloat16* B_e = B_packed + (long long)e * M_max * N;
+    const int* rows_e = active_rows + (long long)e * M_max;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = warp >> 1;
+    const int wx = warp & 1;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+
+    auto load_stage = [&](int stage, int t_base) {
+        if (tid < BK) {
+            int t = t_base + tid;
+            sRows[stage][tid] = (t < cnt) ? rows_e[t] : -1;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            int idx = tid + step * 128;
+            int tr = idx >> 3;
+            int col8 = idx & 7;
+            int src_r = sRows[stage][tr];
+            if (src_r >= 0) {
+                jt_cp_async_16(&sA[stage][tr][col8 * 8], A_e + (long long)src_r * K + k0 + col8 * 8);
+                jt_cp_async_16(&sB[stage][tr][col8 * 8], B_e + (long long)(t_base + tr) * N + n0 + col8 * 8);
+            } else {
+                *reinterpret_cast<uint4*>(&sA[stage][tr][col8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sB[stage][tr][col8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        jt_cp_async_commit();
+    };
+
+    load_stage(0, 0);
+    int stage = 0;
+    for (int t_base = 0; t_base < cnt; t_base += BK) {
+        int next_t = t_base + BK;
+        int next_stage = stage ^ 1;
+        if (next_t < cnt) {
+            load_stage(next_stage, next_t);
+            jt_cp_async_wait<1>();
+        } else {
+            jt_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kt = 0; kt < BK; kt += 16) {
+            uint32_t a_reg[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r_ld = kt + (lane & 15);
+                const int c_ld = wy * 32 + mi * 16 + ((lane >> 4) * 8);
+                jt_ldmatrix_x4_trans(a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                                     &sA[stage][r_ld][c_ld]);
+            }
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                uint32_t b0, b1;
+                const int r_ld = kt + (lane & 15);
+                const int c_ld = wx * 32 + nj * 8;
+                jt_ldmatrix_x2_trans(b0, b1, &sB[stage][r_ld][c_ld]);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    // ldmatrix.x4.trans places (k0..7, t8..15) in a1 and (k8..15, t0..7) in a2.
+                    jt_mma_m16n8k16_bf16(acc[mi][nj][0], acc[mi][nj][1], acc[mi][nj][2], acc[mi][nj][3],
+                                         a_reg[mi][0], a_reg[mi][2], a_reg[mi][1], a_reg[mi][3],
+                                         b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+        stage = next_stage;
+    }
+
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = k0 + wy * 32 + mi * 16 + group;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const int c0 = n0 + wx * 32 + nj * 8 + tid4 * 2;
+            *reinterpret_cast<__nv_bfloat162*>(C_e + (long long)r0 * N + c0) =
+                __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
+            *reinterpret_cast<__nv_bfloat162*>(C_e + (long long)r1 * N + c0) =
+                __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(128) static void jt_packed_dh_bf16_kernel(
+        const __nv_bfloat16* __restrict__ dO_packed,
+        const __nv_bfloat16* __restrict__ W,
+        const int* __restrict__ active_count,
+        __nv_bfloat16* __restrict__ dH_packed,
+        int M_max, int K, int N) {
+    constexpr int BM = 64, BN = 64, BK = 32;
+    constexpr int STRIDE = 40;
+    const int e = (int)blockIdx.z;
+    const int m0 = (int)blockIdx.y * BM;
+    const int k0 = (int)blockIdx.x * BN;
+    const int cnt = active_count[e];
+    if (m0 >= cnt) return;
+
+    __shared__ __align__(16) __nv_bfloat16 sA[2][BM][STRIDE];
+    __shared__ __align__(16) __nv_bfloat16 sB[2][BN][STRIDE];
+
+    const __nv_bfloat16* A_e = dO_packed + (long long)e * M_max * N;
+    const __nv_bfloat16* W_e = W + (long long)e * K * N;
+    __nv_bfloat16* C_e = dH_packed + (long long)e * M_max * K;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = warp >> 1;
+    const int wx = warp & 1;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+
+    auto load_stage = [&](int stage, int n_base) {
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            int idx = tid + step * 128;
+            int r = idx >> 2;
+            int c8 = idx & 3;
+            if (m0 + r < cnt) {
+                jt_cp_async_16(&sA[stage][r][c8 * 8], A_e + (long long)(m0 + r) * N + n_base + c8 * 8);
+            } else {
+                *reinterpret_cast<uint4*>(&sA[stage][r][c8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            jt_cp_async_16(&sB[stage][r][c8 * 8], W_e + (long long)(k0 + r) * N + n_base + c8 * 8);
+        }
+        jt_cp_async_commit();
+    };
+
+    load_stage(0, 0);
+    int stage = 0;
+    for (int n_base = 0; n_base < N; n_base += BK) {
+        int next_n = n_base + BK;
+        int next_stage = stage ^ 1;
+        if (next_n < N) {
+            load_stage(next_stage, next_n);
+            jt_cp_async_wait<1>();
+        } else {
+            jt_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kn = 0; kn < BK; kn += 16) {
+            uint32_t a_reg[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r_ld = wy * 32 + mi * 16 + (lane & 15);
+                const int c_ld = kn + ((lane >> 4) * 8);
+                jt_ldmatrix_x4(a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                               &sA[stage][r_ld][c_ld]);
+            }
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                uint32_t b0, b1;
+                const int r_ld = wx * 32 + nj * 8 + (lane & 7);
+                const int c_ld = kn + (((lane >> 3) & 1) * 8);
+                jt_ldmatrix_x2(b0, b1, &sB[stage][r_ld][c_ld]);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    jt_mma_m16n8k16_bf16(acc[mi][nj][0], acc[mi][nj][1], acc[mi][nj][2], acc[mi][nj][3],
+                                         a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3],
+                                         b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+        stage = next_stage;
+    }
+
+    const int group = lane >> 2;
+    const int tid4 = lane & 3;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = m0 + wy * 32 + mi * 16 + group;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const int c0 = k0 + wx * 32 + nj * 8 + tid4 * 2;
+            if (r0 < cnt)
+                *reinterpret_cast<__nv_bfloat162*>(C_e + (long long)r0 * K + c0) =
+                    __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
+            if (r1 < cnt)
+                *reinterpret_cast<__nv_bfloat162*>(C_e + (long long)r1 * K + c0) =
+                    __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) static void jt_packed_swiglu_bwd_bf16_kernel(
+        const __nv_bfloat16* __restrict__ dy_packed,
+        const __nv_bfloat16* __restrict__ gate,
+        const __nv_bfloat16* __restrict__ up,
+        const int* __restrict__ active_rows,
+        const int* __restrict__ active_count,
+        __nv_bfloat16* __restrict__ dgate_packed,
+        __nv_bfloat16* __restrict__ dup_packed,
+        int rows, int cols_vec) {
+    const int e = (int)blockIdx.y;
+    const int i = (int)blockIdx.x;
+    if (i >= active_count[e]) return;
+    const int r = active_rows[(long long)e * rows + i];
+    const long long p_off = ((long long)e * rows + i) * cols_vec;
+    const long long s_off = ((long long)e * rows + r) * cols_vec;
+    const uint4* __restrict__ dyv = reinterpret_cast<const uint4*>(dy_packed) + p_off;
+    const uint4* __restrict__ gv = reinterpret_cast<const uint4*>(gate) + s_off;
+    const uint4* __restrict__ uv = reinterpret_cast<const uint4*>(up) + s_off;
+    uint4* __restrict__ dgv = reinterpret_cast<uint4*>(dgate_packed) + p_off;
+    uint4* __restrict__ duv = reinterpret_cast<uint4*>(dup_packed) + p_off;
+    for (int c = threadIdx.x; c < cols_vec; c += blockDim.x) {
+        uint4 dy_raw = dyv[c];
+        uint4 g_raw = gv[c];
+        uint4 u_raw = uv[c];
+        uint4 dg_raw, du_raw;
+        const __nv_bfloat16* dye = reinterpret_cast<const __nv_bfloat16*>(&dy_raw);
+        const __nv_bfloat16* ge = reinterpret_cast<const __nv_bfloat16*>(&g_raw);
+        const __nv_bfloat16* ue = reinterpret_cast<const __nv_bfloat16*>(&u_raw);
+        __nv_bfloat16* dge = reinterpret_cast<__nv_bfloat16*>(&dg_raw);
+        __nv_bfloat16* due = reinterpret_cast<__nv_bfloat16*>(&du_raw);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float dy = __bfloat162float(dye[k]);
+            float g = __bfloat162float(ge[k]);
+            float u = __bfloat162float(ue[k]);
+            float sig = __fdividef(1.0f, 1.0f + __expf(-g));
+            float s = (g < -88.0f) ? 0.0f : __bfloat162float(__float2bfloat16(g * sig));
+            float dsilu = (g < -88.0f) ? 0.0f : (sig * (1.0f + g * (1.0f - sig)));
+            float ds = __bfloat162float(__float2bfloat16(dy * u));
+            dge[k] = __float2bfloat16(ds * dsilu);
+            due[k] = __float2bfloat16(dy * s);
+        }
+        dgv[c] = dg_raw;
+        duv[c] = du_raw;
+    }
+}
+
+__global__ __launch_bounds__(256) static void jt_scatter_add_active_pair_f32_kernel(
+        const __nv_bfloat16* __restrict__ a_packed,
+        const __nv_bfloat16* __restrict__ b_packed,
+        const int* __restrict__ active_rows,
+        const int* __restrict__ active_count,
+        float* __restrict__ out_f32,
+        int rows, int cols) {
+    const int e = (int)blockIdx.y;
+    const int i = (int)blockIdx.x;
+    if (i >= active_count[e]) return;
+    const int r = active_rows[(long long)e * rows + i];
+    const long long p_off = ((long long)e * rows + i) * cols;
+    const long long d_off = (long long)r * cols;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float val = __bfloat162float(a_packed[p_off + c]) + __bfloat162float(b_packed[p_off + c]);
+        atomicAdd(out_f32 + d_off + c, val);
+    }
+}
+"""
+
+
+@lru_cache(maxsize=64)
+def _compact_rowscale_src(num_slices, rows, cols):
+    ptr_inits = "\n        ".join(f"sp.p[{i}] = in{i + 1}_p;" for i in range(num_slices))
+    cols_vec = cols // 8
+    threads = 128 if cols_vec <= 128 else 256
+    return f"""
+    JtStackSlicePtrs<out0_type, {num_slices}> sp;
+    {ptr_inits}
+    jt_scan_active_rows_kernel<out0_type, {num_slices}><<<{num_slices}, 256>>>(
+        sp, out1_p, out2_p, {rows});
+    jt_pack_rowscale_vec16_kernel<out0_type, {num_slices}><<<dim3({rows}, {num_slices}), {threads}>>>(
+        in0_p, sp, out1_p, out2_p, out0_p, {rows}, {cols_vec});
+    CHECK(0 == cudaGetLastError());
+    """
+
+
+def _compact_rowscale_axis0_cuda(base, scales, full_shape):
+    E, M, N = full_shape
+    return jt.code(
+        [full_shape, (E, M), (E,)],
+        ["bfloat16", "int32", "int32"],
+        [base] + scales,
+        cuda_header=_ROW_SPARSE_MMA_HEADER,
+        cuda_src=_compact_rowscale_src(E, M, N),
+        backend="cuda",
+    )
+
+
+def _indexed_dw_bf16_cuda(a, b_packed, active_rows, active_count, shared_a, E, M, K, N):
+    sa = "true" if shared_a else "false"
+    src = f"""
+    dim3 grid({N // 64}, {K // 64}, {E});
+    jt_indexed_dw_bf16_kernel<{sa}><<<grid, 128>>>(
+        reinterpret_cast<const __nv_bfloat16*>(in0_p),
+        reinterpret_cast<const __nv_bfloat16*>(in1_p),
+        in2_p, in3_p,
+        reinterpret_cast<__nv_bfloat16*>(out0_p),
+        {M}, {K}, {N});
+    CHECK(0 == cudaGetLastError());
+    """
+    return jt.code(
+        (E, K, N), "bfloat16", [a, b_packed, active_rows, active_count],
+        cuda_header=_ROW_SPARSE_MMA_HEADER, cuda_src=src, backend="cuda",
+    )
+
+
+def _packed_dh_bf16_cuda(do_packed, w, active_count, E, M, K, N):
+    src = f"""
+    dim3 grid({K // 64}, {(M + 63) // 64}, {E});
+    jt_packed_dh_bf16_kernel<<<grid, 128>>>(
+        reinterpret_cast<const __nv_bfloat16*>(in0_p),
+        reinterpret_cast<const __nv_bfloat16*>(in1_p),
+        in2_p,
+        reinterpret_cast<__nv_bfloat16*>(out0_p),
+        {M}, {K}, {N});
+    CHECK(0 == cudaGetLastError());
+    """
+    return jt.code(
+        (E, M, K), "bfloat16", [do_packed, w, active_count],
+        cuda_header=_ROW_SPARSE_MMA_HEADER, cuda_src=src, backend="cuda",
+    )
+
+
+def _packed_swiglu_bwd_bf16_cuda(dh_packed, gate, up, active_rows, active_count, E, M, H_dim):
+    cols_vec = H_dim // 8
+    threads = 128 if cols_vec <= 128 else 256
+    src = f"""
+    jt_packed_swiglu_bwd_bf16_kernel<<<dim3({M}, {E}), {threads}>>>(
+        reinterpret_cast<const __nv_bfloat16*>(in0_p),
+        reinterpret_cast<const __nv_bfloat16*>(in1_p),
+        reinterpret_cast<const __nv_bfloat16*>(in2_p),
+        in3_p, in4_p,
+        reinterpret_cast<__nv_bfloat16*>(out0_p),
+        reinterpret_cast<__nv_bfloat16*>(out1_p),
+        {M}, {cols_vec});
+    CHECK(0 == cudaGetLastError());
+    """
+    return jt.code(
+        [(E, M, H_dim), (E, M, H_dim)],
+        ["bfloat16", "bfloat16"],
+        [dh_packed, gate, up, active_rows, active_count],
+        cuda_header=_ROW_SPARSE_MMA_HEADER, cuda_src=src, backend="cuda",
+    )
+
+
+def _scatter_add_active_pair_bf16_cuda(a_packed, b_packed, active_rows, active_count, E, M, D):
+    src = f"""
+    CHECK(cudaMemsetAsync(out0_p, 0, (size_t){M} * {D} * sizeof(float), cudaStreamPerThread) == cudaSuccess);
+    int threads = ({D} <= 256) ? {D} : 256;
+    jt_scatter_add_active_pair_f32_kernel<<<dim3({M}, {E}), threads>>>(
+        reinterpret_cast<const __nv_bfloat16*>(in0_p),
+        reinterpret_cast<const __nv_bfloat16*>(in1_p),
+        in2_p, in3_p, out0_p, {M}, {D});
+    CHECK(0 == cudaGetLastError());
+    """
+    acc_f32 = jt.code(
+        (M, D), "float32", [a_packed, b_packed, active_rows, active_count],
+        cuda_header=_ROW_SPARSE_MMA_HEADER, cuda_src=src, backend="cuda",
+    )
+    return acc_f32.cast("bfloat16")
+
+
+_ROW_SPARSE_PACKED = {}
+_ROW_SPARSE_PACKED_MAX = 64
+
+
+def _match_rowscale_grads(grads, full_shape, dtype):
+    num_slices = len(grads)
+    if num_slices < 2 or num_slices > 16 or len(full_shape) != 3:
+        return None
+    rows, cols = full_shape[1], full_shape[2]
+    base = None
+    scales = []
+    for g in grads:
+        if g is None or g.is_finished or g._producer_op() != "binary.multiply":
+            return None
+        if _dtype_name(g.dtype) != dtype:
+            return None
+        inps = g._inputs()
+        if len(inps) != 2:
+            return None
+        a, b = inps[0], inps[1]
+        cand_base, cand_scale = None, None
+        if (tuple(int(d) for d in a.shape) == (rows, cols)
+                and a._storage_is_contiguous() and _dtype_name(a.dtype) == dtype):
+            sc = _extract_row_scale_operand(b, rows, dtype)
+            if sc is not None:
+                cand_base, cand_scale = a, sc
+        if cand_base is None and (tuple(int(d) for d in b.shape) == (rows, cols)
+                and b._storage_is_contiguous() and _dtype_name(b.dtype) == dtype):
+            sc = _extract_row_scale_operand(a, rows, dtype)
+            if sc is not None:
+                cand_base, cand_scale = b, sc
+        if cand_base is None:
+            return None
+        if base is None:
+            base = cand_base
+        elif base.var_ptr != cand_base.var_ptr:
+            return None
+        scales.append(cand_scale)
+    return base, scales
+
+
+def _try_fused_rowscale_stack_axis0(grads, full_shape, dtype, allow_row_sparse=False):
+    matched = _match_rowscale_grads(grads, full_shape, dtype)
+    if matched is None:
+        return None
+    base, scales = matched
+    num_slices, rows, cols = full_shape
+    if (allow_row_sparse and dtype == "bfloat16"
+            and rows >= 64 and (cols % 64) == 0 and _sm80_bf16_mma_supported()):
+        packed, active_rows, active_count = _compact_rowscale_axis0_cuda(base, scales, full_shape)
+        if len(_ROW_SPARSE_PACKED) >= _ROW_SPARSE_PACKED_MAX:
+            _ROW_SPARSE_PACKED.pop(next(iter(_ROW_SPARSE_PACKED)))
+        _ROW_SPARSE_PACKED[(packed.var_ptr, tuple(packed._saved_storage_version()))] = (active_rows, active_count)
+        return packed
+    return jt.code(
+        full_shape, dtype, [base] + scales,
+        cuda_header=_STACK_AXIS0_HEADER,
+        cuda_src=_rowscale_stack_axis0_src(num_slices, rows, cols),
+        backend="cuda",
+    )
+
+
+def _stack_grads_axis0_cuda(grads, full_shape, dtype, allow_row_sparse=False):
+    fused = _try_fused_rowscale_stack_axis0(grads, full_shape, dtype, allow_row_sparse=allow_row_sparse)
+    if fused is not None:
+        return fused
+    num_slices = len(grads)
+    if num_slices <= 16:
+        present = []
+        mask = 0
+        for i, g in enumerate(grads):
+            if g is not None:
+                if _dtype_name(g.dtype) != dtype:
+                    g = g.cast(dtype)
+                if not g._storage_is_contiguous():
+                    g = g.contiguous()
+                present.append(g)
+                mask |= (1 << i)
+        if not present:
+            return None
+        return jt.code(
+            full_shape, dtype, present,
+            cuda_header=_STACK_AXIS0_HEADER,
+            cuda_src=_stack_axis0_src(num_slices, mask),
+            backend="cuda",
+        )
+    slice_shape = full_shape[1:]
+    filled = [
+        (g.cast(dtype) if _dtype_name(g.dtype) != dtype else g)
+        if g is not None else jt.zeros(slice_shape, dtype=dtype)
+        for g in grads
+    ]
+    return jt.stack(filled, dim=0)

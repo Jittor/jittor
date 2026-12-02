@@ -159,6 +159,12 @@ def _list_with_default(values, defaults):
     return result
 
 
+def _plain_layer_norm_execute(self, x):
+    return jt.nn.layer_norm(
+        x, self.normalized_shape, self.weight, self.bias, self.eps, self.elementwise_affine
+    )
+
+
 def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
     renamed_keys = []
     for key in state_dict:
@@ -664,6 +670,30 @@ def _install_nn_extras(nn, registry=None):
             ("NonDynamicallyQuantizableLinear",), Fidelity.APPROXIMATE,
             "Linear subclass marker used by quantization passes such as TorchAO",
         )
+
+    ln_cls = getattr(nn, "LayerNorm", None)
+    if ln_cls is not None and not getattr(ln_cls, "_torch_plain_ln_patched", False):
+        import functools as _functools_ln
+        _orig_ln_init = ln_cls.__init__
+
+        ln_cls._plain_layer_norm_execute = _plain_layer_norm_execute
+
+        @_functools_ln.wraps(_orig_ln_init)
+        def _layer_norm_init(self, *args, **kwargs):
+            _orig_ln_init(self, *args, **kwargs)
+            if not self.elementwise_affine and self.weight is None and self.bias is None:
+                # Route non-affine LayerNorm through `layer_norm_cuda` so
+                # `_jt_plain_ln` is attached for downstream AdaLN / modulated
+                # LayerNorm (+ gated residual) fusion while keeping affine
+                # LayerNorm on the C++ FastExecuteKind::LayerNorm path.
+                # Opt out of leaf auto_graph_replay so repeated top-level calls
+                # stay lazy and keep `_jt_plain_ln` intact for modulation fusion.
+                from jittor._runtime.graph_replay import release_auto_replay
+                self.execute = self._plain_layer_norm_execute
+                release_auto_replay(self)
+
+        ln_cls.__init__ = _layer_norm_init
+        ln_cls._torch_plain_ln_patched = True
 
     embedding_cls = getattr(nn, "Embedding", None)
     if (embedding_cls is not None and
