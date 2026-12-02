@@ -368,6 +368,20 @@ def test_jt_array_nep50_integer_wrapping():
         jt.array([2**63], dtype="int64")
     with pytest.raises(OverflowError):
         jt.array([2**64], dtype="uint64")
+    np.testing.assert_array_equal(
+        jt.array([range(-1, 0), [2**63]], dtype="uint64").numpy(),
+        np.array([[2**64 - 1], [2**63]], dtype=np.uint64),
+    )
+    np.testing.assert_array_equal(
+        jt.array((range(-2, 0), (2**63, 2**64 - 1)), dtype="uint64").numpy(),
+        np.array([[2**64 - 2, 2**64 - 1], [2**63, 2**64 - 1]], dtype=np.uint64),
+    )
+    np.testing.assert_array_equal(
+        jt.array([range(-1, 0), [256]], dtype="uint8").numpy(),
+        np.array([[255], [0]], dtype=np.uint8),
+    )
+    with pytest.raises(OverflowError):
+        jt.array([range(-1, 0), [2**64]], dtype="uint64")
 
 
 def test_numpy_complex128_scalar_preserves_precision_when_auto_convert_disabled():

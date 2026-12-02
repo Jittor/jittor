@@ -49,6 +49,7 @@ class Adan(Optimizer):
                 pg["v"].append(_state_buffer(p))
                 pg["d"].append(_state_buffer(p))
                 pg["pre_grad"].append(_state_buffer(p))
+            pg["param_steps"] = [0] * len(pg["params"])
 
 
     def add_param_group(self, group):
@@ -62,7 +63,19 @@ class Adan(Optimizer):
             group["v"].append(_state_buffer(p))
             group["d"].append(_state_buffer(p))
             group["pre_grad"].append(_state_buffer(p))
+        group["param_steps"] = [0] * len(group["params"])
         self.param_groups.append(group)
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        defaults = state.get("defaults") if isinstance(state, dict) else None
+        if not isinstance(defaults, dict):
+            return
+        saved_groups = defaults.get("param_groups") or []
+        for pg, saved in zip(self.param_groups, saved_groups):
+            if "param_steps" in saved and isinstance(pg.get("param_steps"), list):
+                continue
+            pg["param_steps"] = [int(saved.get("n_step", 0))] * len(pg.get("params", []))
 
     def _global_max_grad_norm(self):
         """The single gradient-norm bound to enforce this step.
@@ -86,36 +99,48 @@ class Adan(Optimizer):
         # visited first take their step on gradients that were not clipped yet.
         max_grad_norm = self._global_max_grad_norm()
         if max_grad_norm > 0: self.clip_grad_norm(max_grad_norm)
+        absent = getattr(self, "_absent_grads", ())
         for pg in self.param_groups:
+            param_steps = pg.get("param_steps")
+            if not isinstance(param_steps, list):
+                param_steps = [int(pg.get("n_step", 0))] * len(pg["params"])
+                pg["param_steps"] = param_steps
+            elif len(param_steps) < len(pg["params"]):
+                param_steps.extend(
+                    [int(pg.get("n_step", 0))] * (len(pg["params"]) - len(param_steps))
+                )
             # Per param group, not the optimizer-wide self.n_step: n_step counts
             # backward() calls, and the gradient-accumulation loop documented on
             # Optimizer.backward calls it once per micro-batch, so a correction
             # keyed on it runs ahead by the accumulation factor. Same root cause
             # as 6.P14 fixed in Adam/AdamW.
-            n = float(self._advance_step_count(pg))
-            first_step = n == 1
+            self._advance_step_count(pg)
             lr = pg.get("lr", self.lr)
             betas = pg.get("betas", self.betas)
             eps = pg.get("eps", self.eps)
             weight_decay = pg.get("weight_decay", self.weight_decay)
             beta1, beta2, beta3 = betas
 
-            bias_correction1 = 1 - beta1 ** n
-            bias_correction2 = 1 - beta2 ** n
-            bias_correction3_sqrt = jt.sqrt(1 - beta3 ** n)
+            for i, (p, g, m, v, d, pre_g) in enumerate(zip(
+                pg["params"],
+                pg["grads"],
+                pg["m"],
+                pg["v"],
+                pg["d"],
+                pg["pre_grad"],
+            )):
+                if not _param_requires_grad(p) or not _grad_matches_param(p, g) or id(p) in absent:
+                    continue
 
-
-            step_size_diff = lr * beta2 * bias_correction3_sqrt / bias_correction2
-            step_size = lr * bias_correction3_sqrt / bias_correction1
-            eps_bias_sqrt = eps * bias_correction3_sqrt
-
-            for p, g, m, v, d, pre_g in zip(pg["params"],
-                                            pg["grads"],
-                                            pg["m"],
-                                            pg["v"],
-                                            pg["d"],
-                                            pg["pre_grad"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
+                param_steps[i] += 1
+                n = float(param_steps[i])
+                first_step = param_steps[i] == 1
+                bias_correction1 = 1 - beta1 ** n
+                bias_correction2 = 1 - beta2 ** n
+                bias_correction3_sqrt = jt.sqrt(1 - beta3 ** n)
+                step_size_diff = lr * beta2 * bias_correction3_sqrt / bias_correction2
+                step_size = lr * bias_correction3_sqrt / bias_correction1
+                eps_bias_sqrt = eps * bias_correction3_sqrt
 
                 if first_step:
                     # Official Adan seeds pre_grad with the FIRST gradient, so

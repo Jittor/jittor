@@ -617,6 +617,44 @@ class TestDistributionCommonContract(unittest.TestCase):
         np.testing.assert_allclose(out.numpy(), [0.0], atol=1e-6)
 
 
+class TestDistributionsNumericEdgeCases(unittest.TestCase):
+    def test_categorical_and_siblings_preserve_extreme_logits_in_log_prob(self):
+        logits = jt.array([0.0, -100.0], dtype="float32")
+        cat = jd.Categorical(logits=logits)
+        lp = cat.log_prob(jt.array(1))
+        np.testing.assert_allclose(lp.numpy(), -100.0, rtol=1e-5)
+        grad, = jt.grad(lp, [logits])
+        np.testing.assert_allclose(grad.numpy(), [-1.0, 1.0], atol=1e-5)
+
+        oh = jd.OneHotCategorical(logits=logits)
+        np.testing.assert_allclose(
+            oh.log_prob(jt.array([0.0, 1.0], dtype="float32")).numpy(),
+            -100.0,
+            rtol=1e-5,
+        )
+
+        geo = jd.Geometric(logits=jt.array(-100.0, dtype="float32"))
+        np.testing.assert_allclose(
+            geo.log_prob(jt.array(0.0, dtype="float32")).numpy(),
+            -100.0,
+            rtol=1e-5,
+        )
+
+    def test_uniform_stddev_handles_scalar_and_tensor_bounds(self):
+        u_scalar = jd.Uniform(0.0, 1.0)
+        self.assertAlmostEqual(u_scalar.stddev, math.sqrt(1.0 / 12.0), places=12)
+
+        lo = jt.array([0.0, 1.0], dtype="float32")
+        hi = jt.array([1.0, 4.0], dtype="float32")
+        u_var = jd.Uniform(lo, hi)
+        sd = u_var.stddev
+        np.testing.assert_allclose(
+            sd.numpy(), [math.sqrt(1.0 / 12.0), math.sqrt(9.0 / 12.0)], rtol=1e-6
+        )
+        glo, ghi = jt.grad(sd.sum(), [lo, hi])
+        np.testing.assert_allclose(glo.numpy(), [-1.0 / math.sqrt(12.0)] * 2, rtol=1e-5)
+        np.testing.assert_allclose(ghi.numpy(), [1.0 / math.sqrt(12.0)] * 2, rtol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

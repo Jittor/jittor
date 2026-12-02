@@ -48,6 +48,19 @@ def test_torch_archive_does_not_require_preloaded_torch_utils(tmp_path, monkeypa
     np.testing.assert_array_equal(restored["weight"].numpy(), source["weight"].numpy())
 
 
+def test_torch_archive_scalar_and_zero_dim_roundtrip(tmp_path):
+    path = str(tmp_path / "scalar.pth")
+    source = {
+        "scalar": jt.array([3.0], dtype="float32").reshape(()),
+        "empty": jt.empty((2, 0, 3), dtype="float32"),
+    }
+    jt.save(source, path)
+    restored = jt.load(path)
+    assert tuple(restored["scalar"].shape) == ()
+    np.testing.assert_array_equal(restored["scalar"].numpy(), np.array(3.0, dtype=np.float32))
+    assert tuple(restored["empty"].shape) == (2, 0, 3)
+
+
 def test_torch_archive_pickle_globals_are_restored_on_error(monkeypatch):
     from jittor.serialization.save_pytorch import _pickle_targets
 

@@ -30,6 +30,31 @@ class TestAcceleratorMemoryInfo(unittest.TestCase):
         self.assertEqual(total, torch.cuda.get_device_properties(index).total_memory)
         self.assertEqual(torch.cuda.current_device(), index)
 
+    def test_current_accelerator_honors_check_available(self):
+        # D-12: check_available=True must return None when no accelerator is
+        # available, and check_available=False must never return device('cpu').
+        with mock.patch.object(torch.cuda, "is_available", return_value=False), \
+                mock.patch.object(jittor, "has_cuda", False), \
+                mock.patch.object(jittor, "has_npu", False, create=True), \
+                mock.patch.object(jittor, "has_acl", False, create=True):
+            self.assertFalse(torch.accelerator.is_available())
+            self.assertIsNone(torch.accelerator.current_accelerator(check_available=True))
+            self.assertIsNone(torch.accelerator.current_accelerator(check_available=False))
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=False), \
+                mock.patch.object(jittor, "has_cuda", True), \
+                mock.patch.object(jittor, "has_npu", False, create=True), \
+                mock.patch.object(jittor, "has_acl", False, create=True):
+            self.assertIsNone(torch.accelerator.current_accelerator(check_available=True))
+            self.assertEqual(torch.accelerator.current_accelerator(check_available=False),
+                             torch.device("cuda"))
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertEqual(torch.accelerator.current_accelerator(check_available=True),
+                             torch.device("cuda"))
+            self.assertEqual(torch.accelerator.current_accelerator(check_available=False),
+                             torch.device("cuda"))
+
 
 if __name__ == "__main__":
     unittest.main()

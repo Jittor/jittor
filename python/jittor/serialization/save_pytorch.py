@@ -83,16 +83,16 @@ class TensorWrapper:
         self.data = data
     def __reduce__(self):
         a = tuple(self.data.shape)
-        # calc stride
-        stride = [1]
-        for i in range(len(a)-1, 0, -1):
-            stride.append(stride[-1]*a[i])
-        stride = stride[::-1]
+        # Match torch / load_pytorch.expected_stride: () -> (), and zero-length
+        # dimensions keep non-zero neighbor strides via max(size, 1).
+        stride = [1] * len(a)
+        for i in range(len(a) - 2, -1, -1):
+            stride[i] = stride[i + 1] * max(a[i + 1], 1)
 
         return (_rebuild_tensor_v2, (
             TensorStorage(self.data),
             0,
-            tuple(self.data.shape),
+            a,
             tuple(stride),
             False,
             {}

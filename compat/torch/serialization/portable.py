@@ -95,7 +95,7 @@ def _from_portable(obj, source_devices):
             outer_stride = tuple(int(s) for s in obj["outer_stride"])
             if obj.get("has_flatten", False) and hasattr(cls, "__tensor_unflatten__"):
                 value = cls.__tensor_unflatten__(
-                    inner, ctx, outer_size=outer_size, outer_stride=outer_stride,
+                    inner, ctx, outer_size, outer_stride,
                 )
             else:
                 req_dtype = getattr(g, str(obj.get("dtype", "float32")), g.float32)
@@ -263,9 +263,12 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None):
                     "map_location='cpu'." % (map_location,))
             jt.flags.use_cuda = 1
         if name in ("cpu", "cuda", "npu", "meta"):
+            target_device = g.device(target)
+            if getattr(obj, "device", None) == target_device:
+                return obj
             is_param = bool(getattr(obj, "_is_param", False))
             req_grad = bool(obj.requires_grad)
-            moved = obj.to(device=g.device(target))
+            moved = obj.to(device=target_device)
             if is_param and not getattr(moved, "_is_param", False):
                 moved = g.nn.Parameter(moved, requires_grad=req_grad)
             return moved

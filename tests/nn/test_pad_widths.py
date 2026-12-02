@@ -93,6 +93,19 @@ class TestNativePadWidths(unittest.TestCase):
             with self.subTest(width=width), self.assertRaises(TypeError):
                 jt.nn.pad(source, (0, width))
 
+    @jt.flag_scope(use_cuda=0)
+    def test_constant_pad2d_handles_2d_3d_4d_and_rejects_1d(self):
+        # Regression for #590: ConstantPad2d raised UnboundLocalError('i') on 2D inputs.
+        pad2d = jt.nn.ConstantPad2d((1, 2, 1, 0), -1.0)
+        for shape in ((2, 3), (2, 2, 3), (1, 2, 2, 3)):
+            arr = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
+            got = pad2d(jt.array(arr)).numpy()
+            pad_widths = [(0, 0)] * (len(shape) - 2) + [(1, 0), (1, 2)]
+            expected = np.pad(arr, pad_widths, mode="constant", constant_values=-1.0)
+            np.testing.assert_array_equal(got, expected)
+        with self.assertRaises(ValueError):
+            pad2d(jt.ones((4,)))
+
 
 if __name__ == "__main__":
     unittest.main()

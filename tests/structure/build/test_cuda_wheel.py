@@ -1102,5 +1102,80 @@ class TestMultiVersionCudaWheelStacks(unittest.TestCase):
                 self.assertNotEqual(file_type, stat.S_IFLNK, info.filename)
 
 
+class TestCudnn9AndPy313ImportContract(unittest.TestCase):
+    """Regression contracts for GitHub issues #665 (PEP 667) and #666 (cuDNN 9)."""
+
+    def _load_compile_extern_helpers(self):
+        import ast
+        import re
+
+        src_path = Path(__file__).resolve().parents[3] / "python" / "jittor" / "build" / "compile_extern.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        wanted = {"CUDNN_SPLIT_LIBRARIES", "cudnn_major_version", "cudnn_split_libraries"}
+        nodes = []
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                nodes.append(node)
+            elif isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets):
+                    nodes.append(node)
+        ns = {"os": os, "re": re}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(src_path), "exec"), ns)
+        return ns
+
+    def test_cudnn_major_version_handles_nixos_symlinked_headers(self):
+        ns = self._load_compile_extern_helpers()
+        cudnn_major_version = ns["cudnn_major_version"]
+        cudnn_split_libraries = ns["cudnn_split_libraries"]
+        with tempfile.TemporaryDirectory(dir=str(_TEMP_ROOT)) as tmp:
+            root = Path(tmp)
+            real_inc = root / "real_cudnn" / "include"
+            wrap_inc = root / "wrapper" / "include"
+            wrap_lib = root / "wrapper" / "lib"
+            real_inc.mkdir(parents=True)
+            wrap_inc.mkdir(parents=True)
+            wrap_lib.mkdir(parents=True)
+
+            # Plain unversioned libcudnn.so (no .so.9 in realpath) + symlinked cudnn.h -> real/cudnn_v9.h
+            plain_so = wrap_lib / "libcudnn.so"
+            plain_so.write_bytes(b"")
+            real_h = real_inc / "cudnn_v9.h"
+            real_h.write_text('#include "cudnn_version_v9.h"\n', encoding="utf-8")
+            real_ver = real_inc / "cudnn_version_v9.h"
+            real_ver.write_text("#define CUDNN_MAJOR 9\n#define CUDNN_MINOR 13\n", encoding="utf-8")
+            link_h = wrap_inc / "cudnn.h"
+            os.symlink(real_h, link_h)
+
+            self.assertEqual(cudnn_major_version(str(plain_so), str(link_h)), 9)
+            self.assertIn("libcudnn_ops.so", cudnn_split_libraries(9))
+            self.assertNotIn("libcudnn_ops_infer.so", cudnn_split_libraries(9))
+
+            # Also verify symlinked cudnn.h -> cudnn_v8.h with version header in real dir.
+            real_inc8 = root / "real_cudnn8" / "include"
+            wrap_inc8 = root / "wrapper8" / "include"
+            real_inc8.mkdir(parents=True)
+            wrap_inc8.mkdir(parents=True)
+            real_h8 = real_inc8 / "cudnn_v8.h"
+            real_h8.write_text('#include "cudnn_version.h"\n', encoding="utf-8")
+            (real_inc8 / "cudnn_version.h").write_text("#define CUDNN_MAJOR 8\n", encoding="utf-8")
+            link_h8 = wrap_inc8 / "cudnn.h"
+            os.symlink(real_h8, link_h8)
+            self.assertEqual(cudnn_major_version(str(plain_so), str(link_h8)), 8)
+            self.assertIn("libcudnn_ops_infer.so", cudnn_split_libraries(8))
+
+    def test_custom_op_import_does_not_rely_on_exec_locals(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        for rel in (
+            "python/jittor/build/compilation.py",
+            "python/jittor/build/utils/__init__.py",
+        ):
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("locals()[gen_name]", text, rel)
+            self.assertNotIn("locals()[hash]", text, rel)
+            self.assertIn("__import__(", text, rel)
+        bin_helper = (repo_root / "tests/_helpers/operator_binary_cases.py").read_text(encoding="utf-8")
+        self.assertNotIn('exec(f"ja {op}= jb")', bin_helper)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

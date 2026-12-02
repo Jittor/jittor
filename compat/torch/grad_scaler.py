@@ -112,6 +112,10 @@ class GradScaler(_NativeGradScaler):
             raise ValueError("Attempting to unscale FP16 gradients.")
         super().unscale_(optimizer)
         self._synchronize_found_inf(optimizer)
+        native_state = self._per_optimizer_states.get(id(optimizer))
+        if native_state is not None:
+            native_state["found_inf"] = self._found_inf
+            native_state["found_inf_var"] = self._found_inf_var
         state.update(stage=OptState.UNSCALED,
                      checked=bool(grads) or self._allow_empty_gradients,
                      found_inf=self._found_inf, found_inf_var=self._found_inf_var)
