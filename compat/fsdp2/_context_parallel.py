@@ -111,10 +111,11 @@ class _ContextParallelState:
         self.local_len = self.seq_len // self.world_size
         self.start = self.rank * self.local_len
         self.seq_dim = int(seq_dim)
-        #: The mask is constant for the whole context; a decoder rebuilds it
+        #: The masks are constant for the whole context; a decoder rebuilds them
         #: once per layer otherwise, and each build adds graph nodes the JIT
         #: has to compile.
         self._causal_mask_cache = None
+        self._visible_causal_mask_cache = None
 
     def shard(self, buffer, seq_dim):
         """One rank's contiguous chunk of ``buffer`` along ``seq_dim``."""
@@ -161,6 +162,19 @@ class _ContextParallelState:
             self._causal_mask_cache = mask
         return mask
 
+    def visible_causal_mask(self):
+        """Bool ``[local query, visible key]`` bottom-right causal keep-mask."""
+        mask = getattr(self, "_visible_causal_mask_cache", None)
+        if mask is None:
+            visible_len = self.start + self.local_len
+            positions = jt.arange(visible_len, dtype="int64").reshape(
+                (1, visible_len))
+            queries = jt.arange(self.local_len, dtype="int64").reshape(
+                (self.local_len, 1)) + self.start
+            mask = positions <= queries
+            self._visible_causal_mask_cache = mask
+        return mask
+
     def scaled_dot_product_attention(self, original, query, key, value, attn_mask,
                                      dropout_p, is_causal, scale, enable_gqa,
                                      kwargs):
@@ -181,9 +195,37 @@ class _ContextParallelState:
                 "before the forward)")
         global_key = self._all_gather_sequence(key)
         global_value = self._all_gather_sequence(value)
-        mask = self.causal_mask() if bool(is_causal) else None
+        if not bool(is_causal):
+            return original(
+                query, global_key, global_value, attn_mask=None,
+                dropout_p=dropout_p, is_causal=False, scale=scale,
+                enable_gqa=enable_gqa, **kwargs)
+        # Keys past this rank's last query position are causally masked out.
+        # Trimming to the visible prefix leaves a bottom-right aligned causal
+        # triangle: rank 0 is square (plain is_causal=True) and later ranks
+        # match FlashAttention2's rectangular causal=True kernel directly.
+        global_len = self.local_len * self.world_size
+        visible_end = self.start + self.local_len
+        if visible_end < global_len:
+            visible_key = global_key[..., :visible_end, :]
+            visible_value = global_value[..., :visible_end, :]
+        else:
+            visible_key = global_key
+            visible_value = global_value
+        if visible_end == self.local_len:
+            return original(
+                query, visible_key, visible_value, attn_mask=None,
+                dropout_p=dropout_p, is_causal=True, scale=scale,
+                enable_gqa=enable_gqa, **kwargs)
+        if getattr(original, "_supports_causal_alignment", False):
+            return original(
+                query, visible_key, visible_value, attn_mask=None,
+                dropout_p=dropout_p, is_causal=True, scale=scale,
+                enable_gqa=enable_gqa, _causal_alignment="bottom_right",
+                **kwargs)
         return original(
-            query, global_key, global_value, attn_mask=mask,
+            query, visible_key, visible_value,
+            attn_mask=self.visible_causal_mask(),
             dropout_p=dropout_p, is_causal=False, scale=scale,
             enable_gqa=enable_gqa, **kwargs)
 

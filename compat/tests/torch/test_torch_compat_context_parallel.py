@@ -211,6 +211,64 @@ class TestOffsetCausalMask(unittest.TestCase):
                     full[:, :, start:start + local_len].numpy(),
                     rtol=0, atol=1e-6)
 
+    def test_bottom_right_causal_sdpa_matches_full_sequence_and_routes_cleanly(self):
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from jittor.compat.torch.installers.nn import attention as _attn_mod
+
+        torch.manual_seed(11)
+        sequence, heads, dim = 8, 2, 4
+        local_len = 2
+        q_full = torch.randn(1, heads, sequence, dim, requires_grad=True)
+        k_full = torch.randn(1, heads, sequence, dim, requires_grad=True)
+        v_full = torch.randn(1, heads, sequence, dim, requires_grad=True)
+        full = torch.nn.functional.scaled_dot_product_attention(
+            q_full, k_full, v_full, is_causal=True)
+
+        for rank in range(sequence // local_len):
+            start = rank * local_len
+            visible_end = start + local_len
+            state = self._state(local_len, start, sequence // local_len)
+            state._visible_causal_mask_cache = None
+            mask = state.visible_causal_mask()
+            self.assertEqual(tuple(mask.shape), (local_len, visible_end))
+
+            local = torch.nn.functional.scaled_dot_product_attention(
+                q_full[:, :, start:visible_end],
+                k_full[:, :, :visible_end],
+                v_full[:, :, :visible_end],
+                is_causal=True,
+                _causal_alignment="bottom_right",
+            )
+            with self.subTest(rank=rank):
+                np.testing.assert_allclose(
+                    local.detach().numpy(),
+                    full[:, :, start:visible_end].detach().numpy(),
+                    rtol=0, atol=1e-6)
+
+        # Under FLASH_ATTENTION-only policy, bottom-right alignment must try
+        # flash with causal_alignment="bottom_right" and must not fall back to math.
+        captured = []
+
+        def fake_flash(q, k, v, attn_mask, dropout_p, is_causal, sf,
+                       enable_gqa=False, *, allow_math_fallback=True,
+                       causal_alignment="top_left"):
+            captured.append((tuple(q.shape), tuple(k.shape), attn_mask,
+                             is_causal, allow_math_fallback, causal_alignment))
+            return None
+
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION), mock.patch.object(
+                _attn_mod, "_try_flash_scaled_dot_product_attention",
+                side_effect=fake_flash):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                torch.nn.functional.scaled_dot_product_attention(
+                    q_full[:, :, 2:4], k_full[:, :, :4], v_full[:, :, :4],
+                    is_causal=True, _causal_alignment="bottom_right")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][2], None)
+        self.assertEqual(captured[0][3], True)
+        self.assertEqual(captured[0][4], False)
+        self.assertEqual(captured[0][5], "bottom_right")
+
 
 if __name__ == "__main__":
     unittest.main()
