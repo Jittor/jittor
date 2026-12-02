@@ -670,7 +670,11 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
         if (!no_grad && !w->is_stop_grad()) {
             int64 min_product = int64(1) << (a->dtype() == ns_float32 ? 30 : 28);
             if (rows >= 1024 && rows * cout * cin >= min_product) return nullptr;
-            if (keep_graph == 2 && rows >= 64 && rows * cout * cin >= (int64(1) << 26))
+            if (keep_graph == 2 && rows >= 64
+                    && (rows * cout * cin >= (int64(1) << 26)
+                        || ((a->dtype() == ns_bfloat16 || a->dtype() == ns_float16)
+                            && std::min(cin, cout) >= 8
+                            && rows * cout * cin >= (int64(1) << 23))))
                 return nullptr;
         } else if (no_grad && keep_graph == 2
                 && (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
@@ -2529,9 +2533,8 @@ void maybe_record_gated_mlp_discovery(PyObject* module, PyObject* x) {
 }
 
 PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
-    if (!no_grad || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda || !is_var(x)
-            || !residual_offers || PyDict_GET_SIZE(residual_offers))
+    if (amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda || !is_var(x))
         return nullptr;
     if (info.gelu_module_kind == 1) return nullptr;
     if (info.gelu_module_kind == 0) {
@@ -2559,6 +2562,37 @@ PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject
     if (!dict || dict_has_hooks_or_fsdp(dict) || PyDict_GetItem(dict, name_forward()))
         return nullptr;
     Var* v = GET_RAW_PTR(VarHolder, x)->var;
+    if (!no_grad) {
+        // Training fast path: route tanh-GELU activation modules directly to
+        // jittor.nn.gelu(..., approximate="tanh") so they execute the vectorized
+        // CUDA GeluTanhTrainingCUDA forward/backward (and bias-grad folding)
+        // instead of scalar powf/tanh NVRTC graphs.
+        if (v->num <= 0 || !v->is_contiguous() || !var_on_cuda_or_ambient(v)) return nullptr;
+        NanoString dt = v->dtype();
+        if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return nullptr;
+        if (!gelu_function_cached) {
+            PyObject* modules = PyImport_GetModuleDict();
+            PyObject* act_mod = modules
+                ? PyDict_GetItemString(modules, "jittor.nn.functional.activation") : nullptr;
+            if (act_mod) {
+                PyObject* fn = PyObject_GetAttrString(act_mod, "gelu");
+                if (fn) gelu_function_cached = fn;
+                else PyErr_Clear();
+            }
+        }
+        if (!gelu_function_cached) return nullptr;
+        static PyObject* k_tanh_str = nullptr;
+        PyTensorFrontendScope scope(x, nullptr, 0, false);
+        PyObject* out = nullptr;
+        {
+            GraphLockSuspend python_call;
+            PyObject* call_vals[2] = {x, interned(k_tanh_str, "tanh")};
+            out = PyObject_Vectorcall(gelu_function_cached, call_vals, 2, nullptr);
+        }
+        return out;
+    }
+    if (!residual_offers || PyDict_GET_SIZE(residual_offers))
+        return nullptr;
     // Explicit tanh-GELU modules: fuse into upstream cuBLASLt linear via _fuse_activation.
     if (!fuse_activation_key) fuse_activation_key = PyUnicode_InternFromString("_fuse_activation");
     PyObject** xdict = _PyObject_GetDictPtr(x);
