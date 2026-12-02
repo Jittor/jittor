@@ -183,60 +183,78 @@ class _no_auto:
 
 
 class _Capture:
-    __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "training",
-                 "signature")
+    __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
+                 "training", "signature")
 
 
 class _Unreplayable(Exception):
     """A module result the capture cannot hand back; the message says why."""
 
 
-def _spec(value):
+def _spec(value, seen_vars=None):
     """What has to match for a captured graph to still answer for `value`."""
     if isinstance(value, jt.Var):
+        if seen_vars is not None:
+            key = id(value)
+            alias = seen_vars.get(key)
+            if alias is not None:
+                return ("var_alias", alias)
+            seen_vars[key] = len(seen_vars)
         return ("var", type(value), tuple(value.shape), str(value.dtype))
     if value is None or isinstance(value, (int, float, bool, str)):
         return ("scalar", type(value).__name__, value)
     if type(value) in (tuple, list):
-        return (type(value).__name__,) + tuple(_spec(v) for v in value)
+        return (type(value).__name__,) + tuple(_spec(v, seen_vars) for v in value)
     if type(value) is dict:
-        return ("dict",) + tuple((k, _spec(v)) for k, v in value.items())
+        return ("dict",) + tuple((k, _spec(v, seen_vars)) for k, v in value.items())
     return ("other", type(value).__name__, id(value))
 
 
 def _signature(args, kwargs=None):
+    seen_vars = {}
     if not kwargs:
-        return tuple(_spec(a) for a in args)
-    return (tuple(_spec(a) for a in args),
-            tuple((k, _spec(v)) for k, v in kwargs.items()))
+        return tuple(_spec(a, seen_vars) for a in args)
+    return (tuple(_spec(a, seen_vars) for a in args),
+            tuple((k, _spec(v, seen_vars)) for k, v in kwargs.items()))
 
 
-def _input_vars(value, out):
-    """Every Var in `value`, in the order `_map_inputs` visits them."""
+def _input_vars(value, out, _seen=None):
+    """Every unique Var in `value`, in the order `_map_inputs` first visits them."""
+    if _seen is None:
+        _seen = set()
     if isinstance(value, jt.Var):
-        out.append(value)
+        key = id(value)
+        if key not in _seen:
+            _seen.add(key)
+            out.append(value)
     elif type(value) in (tuple, list):
         for v in value:
-            _input_vars(v, out)
+            _input_vars(v, out, _seen)
     elif type(value) is dict:
         for v in value.values():
-            _input_vars(v, out)
+            _input_vars(v, out, _seen)
     return out
 
 
-def _map_inputs(value, fn):
-    """`value` with each Var replaced by `fn(var)`.
+def _map_inputs(value, fn, _memo=None):
+    """`value` with each unique Var replaced by `fn(var)` (preserving aliases).
 
     Only the plain containers are walked, the same ones `_spec` describes:
     anything else is matched by identity, so a Var hidden inside it is a
     constant of the capture, exactly as a closure variable would be.
     """
+    if _memo is None:
+        _memo = {}
     if isinstance(value, jt.Var):
-        return fn(value)
+        key = id(value)
+        mapped = _memo.get(key)
+        if mapped is None:
+            mapped = _memo[key] = fn(value)
+        return mapped
     if type(value) in (tuple, list):
-        return type(value)(_map_inputs(v, fn) for v in value)
+        return type(value)(_map_inputs(v, fn, _memo) for v in value)
     if type(value) is dict:
-        return {k: _map_inputs(v, fn) for k, v in value.items()}
+        return {k: _map_inputs(v, fn, _memo) for k, v in value.items()}
     return value
 
 
@@ -535,6 +553,175 @@ def _module_vars(module):
     return result
 
 
+class _ModuleBindings:
+    """Guard current module attribute/container bindings and training modes.
+
+    Guarding only the captured Var holders misses attribute rebinding such as
+    ``m.bias = jt.array(...)`` or ``m.weights[0] = fresh_var``, which leaves
+    the old holder intact while routing future eager calls to the new Var.
+    Uses weak references to modules so automatic weak replays never retain a
+    module tree.
+    """
+
+    __slots__ = ("entries", "containers", "custom")
+
+    def __init__(self, module):
+        from jittor._core.module import _walk
+        entries = []
+        containers = []
+        custom = []
+        default_is_training = jt.Module.is_training
+        default_var_attrs = jt.Module._var_attrs
+        if isinstance(module, jt.Module):
+            walk_iter = _walk(module)
+        else:
+            walk_iter = (("", module),)
+        for _, child in walk_iter:
+            child_ref = weakref.ref(child)
+            attrs = getattr(child, "__dict__", None)
+            if attrs is None:
+                entries.append((child_ref, False, _training(child), None, (), (), ()))
+                continue
+            fast_mode = type(child).is_training is default_is_training
+            mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
+            var_slots = []
+            mod_slots = []
+            none_slots = []
+            for key, value in attrs.items():
+                if isinstance(value, jt.Var):
+                    var_slots.append((key, value))
+                elif isinstance(value, jt.Module):
+                    mod_slots.append((key, weakref.ref(value)))
+                elif value is None:
+                    none_slots.append(key)
+            entries.append((
+                child_ref,
+                fast_mode,
+                mode,
+                frozenset(attrs.keys()),
+                tuple(var_slots),
+                tuple(mod_slots),
+                tuple(none_slots),
+            ))
+            layers = attrs.get("layers")
+            if isinstance(layers, dict):
+                containers.append((
+                    child_ref,
+                    "layers",
+                    tuple(layers.keys()),
+                    tuple(weakref.ref(v) if isinstance(v, jt.Module) else v
+                          for v in layers.values()),
+                ))
+            params = attrs.get("params")
+            if isinstance(params, dict):
+                containers.append((
+                    child_ref,
+                    "params",
+                    tuple(params.keys()),
+                    tuple(params.values()),
+                ))
+            values = attrs.get("_values")
+            if isinstance(values, dict):
+                containers.append((
+                    child_ref,
+                    "_values_dict",
+                    tuple(values.keys()),
+                    tuple(values.values()),
+                ))
+            elif isinstance(values, list):
+                containers.append((
+                    child_ref,
+                    "_values_list",
+                    None,
+                    tuple(values),
+                ))
+            var_attrs_fn = getattr(type(child), "_var_attrs", None)
+            if (var_attrs_fn is not None
+                    and var_attrs_fn is not default_var_attrs
+                    and not (isinstance(params, dict) and type(child).__name__ == "ParameterList")
+                    and not (isinstance(values, (list, dict)) and "_values" in attrs)):
+                custom.append((child_ref, tuple(child._var_attrs())))
+        self.entries = tuple(entries)
+        self.containers = tuple(containers)
+        self.custom = tuple(custom)
+
+    def valid(self):
+        for (child_ref, fast_mode, mode, expected_keys,
+             var_slots, mod_slots, none_slots) in self.entries:
+            child = child_ref()
+            if child is None:
+                return False
+            if expected_keys is None:
+                if _training(child) != mode:
+                    return False
+                continue
+            attrs = child.__dict__
+            cur_mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
+            if cur_mode != mode:
+                return False
+            for key, expected in var_slots:
+                if attrs.get(key) is not expected:
+                    return False
+            for key, mod_ref in mod_slots:
+                mod = mod_ref()
+                if mod is None or attrs.get(key) is not mod:
+                    return False
+            for key in none_slots:
+                if attrs.get(key, _MISSING) is not None:
+                    return False
+            if attrs.keys() != expected_keys:
+                for key, value in attrs.items():
+                    if key not in expected_keys and isinstance(value, (jt.Var, jt.Module)):
+                        return False
+        for child_ref, kind, keys, expected_vals in self.containers:
+            child = child_ref()
+            if child is None:
+                return False
+            attrs = child.__dict__
+            if kind == "layers":
+                cur = attrs.get("layers")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if isinstance(exp, weakref.ReferenceType):
+                        if val is not exp():
+                            return False
+                    elif val is not exp:
+                        return False
+            elif kind == "params":
+                cur = attrs.get("params")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if val is not exp:
+                        return False
+            elif kind == "_values_dict":
+                cur = attrs.get("_values")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if val is not exp:
+                        return False
+            else:
+                cur = attrs.get("_values")
+                if not isinstance(cur, list) or len(cur) != len(expected_vals):
+                    return False
+                for val, exp in zip(cur, expected_vals):
+                    if val is not exp:
+                        return False
+        for child_ref, expected_attrs in self.custom:
+            child = child_ref()
+            if child is None:
+                return False
+            cur_attrs = child._var_attrs()
+            if len(cur_attrs) != len(expected_attrs):
+                return False
+            for (k1, v1), (k2, v2) in zip(cur_attrs, expected_attrs):
+                if k1 != k2 or v1 is not v2:
+                    return False
+        return True
+
+
 def _sync_result(output):
     """Finish whatever a module returned, whatever its structure.
 
@@ -698,6 +885,8 @@ class GraphReplay:
             copy._copy_into(value)
             return copy
         private_args, private_kwargs = _map_inputs((args, kwargs), private_copy)
+        private_inputs = _input_vars((private_args, private_kwargs), [])
+        private_ptrs = [v.var_ptr for v in private_inputs]
 
         before = jt.flags.keep_graph
         # 2, not 1: the graph stays re-runnable, but an intermediate's memory
@@ -720,6 +909,11 @@ class GraphReplay:
         try:
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 output = self._module(*private_args, **private_kwargs)
+                if [v.var_ptr for v in private_inputs] != private_ptrs:
+                    self._refused = (
+                        "the traced call performed an in-place storage update on a tensor "
+                        "argument, which graph replay cannot reproduce")
+                    return None
                 if barriers:
                     self._refused = "the traced call contains an opaque operation: " + barriers[0]
                     return None
@@ -780,6 +974,7 @@ class GraphReplay:
         # mutation changes the holder's Var or storage version, which must
         # invalidate both the captured graph and any folded constant leaves.
         cap.params = [(p, p.var_ptr, p._saved_storage_version()) for p in params]
+        cap.bindings = _ModuleBindings(self._module)
         cap.training = _training(self._module)
         cap.signature = _signature(args, kwargs)
         return cap
@@ -799,6 +994,8 @@ class GraphReplay:
             return "the inputs changed shape or dtype"
         if _training(self._module) != cap.training:
             return "the module changed training mode"
+        if not cap.bindings.valid():
+            return "a parameter, buffer, or submodule binding changed since the graph was captured"
         for holder, ptr, ver in cap.params:
             if holder.var_ptr != ptr or holder._saved_storage_version() != ver:
                 return "a parameter or buffer was replaced since the graph was captured"
@@ -1109,6 +1306,8 @@ class GraphReplay:
             # buffer the module builds lazily, so the capture that follows has
             # nothing pending underneath it.
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
+            given_inputs = _input_vars((args, kwargs), [])
+            input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
             working = _WorkingSet()
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
@@ -1122,6 +1321,12 @@ class GraphReplay:
                 # Running Python again would apply their side effects twice,
                 # and a later graph replay would omit those effects entirely.
                 self._refused = "the warm-up modified Python argument state, which graph replay cannot reproduce"
+                self.stats["rebuilt"] += 1
+                return result
+            if [(v.var_ptr, v._saved_storage_version()) for v in given_inputs] != input_versions:
+                self._refused = (
+                    "the warm-up performed an in-place storage update on a tensor "
+                    "argument, which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
             # What a device recording of this graph would hold.
@@ -1644,10 +1849,11 @@ def auto_replay_for(module, args, kw):
     # parameter/buffer holders too. A live capture already owns this list, so
     # steady calls need no second traversal of the module tree.
     capture = state.replay._capture if state.replay is not None else None
-    holders = (p for p, _, _ in capture.params) if capture is not None else _module_vars(module)
+    bindings_valid = capture is not None and capture.bindings.valid()
+    holders = (p for p, _, _ in capture.params) if bindings_valid else _module_vars(module)
     signature = (_signature(args, kw),
                  tuple((id(p), p.var_ptr, p._saved_storage_version()) for p in holders))
-    if signature != state.signature:
+    if (capture is not None and not bindings_valid) or signature != state.signature:
         state.signature = signature
         state.seen = 1
         if state.replay is not None:
