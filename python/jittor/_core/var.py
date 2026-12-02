@@ -67,10 +67,12 @@ def _wrap_unsigned_nep50_ints(obj):
         if iv < -(1 << 63) or iv >= (1 << 64):
             raise OverflowError(f"Python integer {iv} out of bounds for uint64")
         return iv & 0xFFFFFFFFFFFFFFFF
-    if isinstance(obj, list):
+    if isinstance(obj, (list, range, core.NanoVector)):
         return [_wrap_unsigned_nep50_ints(item) for item in obj]
     if isinstance(obj, tuple):
         return tuple(_wrap_unsigned_nep50_ints(item) for item in obj)
+    if isinstance(obj, np.ndarray) and obj.dtype.kind == "i":
+        return obj.astype(np.uint64)
     return obj
 
 

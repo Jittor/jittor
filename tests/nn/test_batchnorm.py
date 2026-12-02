@@ -131,5 +131,28 @@ class TestBatchNorm(unittest.TestCase):
         model.eval()
         check_equal_with_istrain(arr, jnn.LayerNorm(224), model, False, False)
 
+
+class TestBatchNormTrackRunningStats(unittest.TestCase):
+    def test_track_running_stats_false_uses_batch_stats_and_preserves_buffers(self):
+        from _helpers.common import get_all_device_types, use_cuda_for
+
+        for dev in get_all_device_types():
+            with self.subTest(device=dev), jt.flag_scope(use_cuda=use_cuda_for(dev)):
+                bn = jnn.BatchNorm(1, affine=False, track_running_stats=False)
+                x = jt.array([[1.0], [3.0]], dtype="float32")
+                bn.eval()
+                out_eval = bn(x).numpy()
+                np.testing.assert_allclose(out_eval, [[-1.0], [1.0]], atol=1e-4)
+                np.testing.assert_array_equal(bn.running_mean.numpy(), [0.0])
+                np.testing.assert_array_equal(bn.running_var.numpy(), [1.0])
+                np.testing.assert_array_equal(bn.num_batches_tracked.numpy(), [0])
+
+                bn.train()
+                out_train = bn(x).numpy()
+                np.testing.assert_allclose(out_train, [[-1.0], [1.0]], atol=1e-4)
+                np.testing.assert_array_equal(bn.running_mean.numpy(), [0.0])
+                np.testing.assert_array_equal(bn.running_var.numpy(), [1.0])
+                np.testing.assert_array_equal(bn.num_batches_tracked.numpy(), [0])
+
 if __name__ == "__main__":
     unittest.main()
