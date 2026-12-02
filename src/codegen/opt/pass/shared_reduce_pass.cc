@@ -10,6 +10,7 @@
 #include <set>
 #include <fstream>
 #include <algorithm>
+#include <type_traits>
 #include "ops/reduce_op.h"
 #include "runtime/backend.h"
 
@@ -46,8 +47,24 @@ std::pair<string, int> find_atomic_kernel(unique_ptr<KernelIR>& call, vector<uni
     return std::make_pair("", -1);
 }
 
-// Index into op->ops of the first reduce op the kernel mentions, or -1.
+static bool mentions_ident(const string& text, const string& name) {
+    if (name.empty()) return false;
+    for (size_t i = text.find(name); i != string::npos; i = text.find(name, i + 1)) {
+        bool left = i > 0 && (isalnum(text[i - 1]) || text[i - 1] == '_');
+        size_t end = i + name.size();
+        bool right = end < text.size() && (isalnum(text[end]) || text[end] == '_');
+        if (!left && !right) return true;
+    }
+    return false;
+}
+
+// Index into op->ops of the reduce op when every reduce op in `kernel` shares
+// the same reduce_mask, or -1 otherwise.
 // Operand names inside a fused kernel are "op{i}_{name}".
+// If two fused reductions reduce different axes (e.g. a forward row reduction
+// fused with a backward column reduction), a single block layout cannot map one
+// block to one output for both; declining SharedReducePass lets WarpReducePass
+// handle both safely.
 int find_reduce_op_id(unique_ptr<KernelIR>& kernel, FusedOp* op) {
     std::set<int> reduce_ids;
     kernel->dfs([&](unique_ptr<KernelIR>& c) {
@@ -68,8 +85,57 @@ int find_reduce_op_id(unique_ptr<KernelIR>& kernel, FusedOp* op) {
     });
     if (reduce_ids.empty())
         return -1;
-    else
-        return *reduce_ids.begin();
+    int first_id = *reduce_ids.begin();
+    auto* first = dynamic_cast<ReduceOp*>(op->ops[first_id]);
+    if (!first) return -1;
+    for (int id : reduce_ids) {
+        auto* r = dynamic_cast<ReduceOp*>(op->ops[id]);
+        if (!r || r->reduce_mask != first->reduce_mask)
+            return -1;
+    }
+    return first_id;
+}
+
+static bool extract_atomic_info(const string& code, string& op, string& value,
+                                size_t& val_start, size_t& val_end) {
+    if (code.find("atomic") == 0) {
+        auto lp = code.find("(");
+        if (lp == string::npos || lp <= 6) return false;
+        op = code.substr(6, lp - 6);
+        if (op != "Add" && op != "And" && op != "Or" && op != "Xor") return false;
+        op[0] = op[0] - 'A' + 'a';
+    } else if (code.find("cuda_atomic_") == 0) {
+        auto lp = code.find("(");
+        if (lp == string::npos || lp <= 12) return false;
+        op = code.substr(12, lp - 12);
+        if (op != "min" && op != "max" && op != "mul") return false;
+    } else {
+        return false;
+    }
+    auto comma = code.rfind("),");
+    auto semi = code.rfind(");");
+    if (comma == string::npos || semi == string::npos || comma + 2 >= semi) return false;
+    val_start = comma + 2;
+    val_end = semi;
+    string raw = code.substr(val_start, val_end - val_start);
+    auto open = raw.find("(");
+    auto close = raw.rfind(")");
+    if (open != string::npos && close != string::npos && close > open) {
+        val_start += open + 1;
+        val_end = comma + 2 + close;
+        value = raw.substr(open + 1, close - (open + 1));
+    } else {
+        value = raw;
+    }
+    while (!value.empty() && isspace((unsigned char)value.front())) {
+        value.erase(value.begin());
+        val_start++;
+    }
+    while (!value.empty() && isspace((unsigned char)value.back())) {
+        value.pop_back();
+        val_end--;
+    }
+    return !value.empty();
 }
 
 // Replace every atomic in the kernel with a block-wide shared-memory reduction
@@ -77,48 +143,49 @@ int find_reduce_op_id(unique_ptr<KernelIR>& kernel, FusedOp* op) {
 //
 //     atomicAdd(&op0_xp[i], acc);
 //         -->
-//     acc = shared_reduce<T, shared_reduce_add>(acc);
-//     if (threadIdx.x == 0) atomicAdd(&op0_xp[i], acc);
+//     T _sr_val_0 = shared_reduce<T, shared_reduce_add>(acc);
+//     if (threadIdx.x == 0) atomicAdd(&op0_xp[i], _sr_val_0);
 //
+// Using a fresh local keeps `acc` intact for any later consumer and avoids
+// emitting `shared_reduce<auto, ...>` when `acc` was declared with `auto`.
 // Statements already guarded by an `if` are skipped, which is what stops the
 // loop from rewriting the guarded atomic it just produced.
 void rewrite_atomics_to_shared_reduce(unique_ptr<KernelIR>& kernel) {
+    int sr_counter = 0;
     while (true) {
         string op = "";
+        string value = "";
+        size_t val_start = 0, val_end = 0;
         unique_ptr<KernelIR>* target = nullptr;
         kernel->dfs([&](unique_ptr<KernelIR>& c) {
+            if (target != nullptr) return;
             string& code = c->attrs[kir::code];
             if (c->father && c->father->type == KernelIRType::branch) return;
-            if (code.find("atomic") == 0) {
-                // "atomicAdd(" -> "add"
-                op = code.substr(6, code.find("(") - 6);
-                ASSERT(op == "Add" || op == "And" || op == "Or" || op == "Xor") << op;
-                op[0] = op[0] - 'A' + 'a';
+            if (extract_atomic_info(code, op, value, val_start, val_end))
                 target = &c;
-            }
-            if (code.find("cuda_atomic_") == 0) {
-                // "cuda_atomic_max(" -> "max"
-                op = code.substr(12, code.find("(") - 12);
-                ASSERT(op == "min" || op == "max" || op == "mul") << op;
-                target = &c;
-            }
         });
         if (target == nullptr) break;
         auto& stmt = *target;
         string code = stmt->attrs[kir::code];
-        // second argument of the atomic: the per-thread accumulator
-        string value = code.substr(code.rfind("),") + 2, code.rfind(");") - (code.rfind("),") + 2));
-        if (value.find("(") != string::npos) {
-            value = value.substr(value.find("(") + 1, value.find(")") - (value.find("(") + 1));
-        }
         auto father = stmt->father;
-        string dtype = stmt->father->find_define(value)->get_attr(kir::dtype);
+        auto* flist = stmt->flist;
+        auto* def = father->find_define(value);
+        ASSERT(def != nullptr) << "shared_reduce could not find definition for" << value;
+        string dtype = def->get_attr(kir::dtype);
+        if (dtype.empty() || dtype == "auto")
+            dtype = "typename std::remove_reference<decltype(" + value + ")>::type";
+        string sr_var = "_sr_val_" + std::to_string(sr_counter++);
+        string guarded_code = code.substr(0, val_start) + sr_var + code.substr(val_end);
         uint pos = 0;
-        for (; pos < stmt->flist->size() && stmt->flist->at(pos) != stmt; pos++);
-        ASSERT(pos < stmt->flist->size());
+        for (; pos < flist->size() && flist->at(pos) != stmt; pos++);
+        ASSERT(pos < flist->size());
         stmt->attrs[kir::code] =
-            value + " = shared_reduce<" + dtype + ", shared_reduce_" + op + ">(" + value + ");";
-        father->push_back("if (threadIdx.x == 0) " + code, stmt->flist, true);
+            dtype + " " + sr_var + " = shared_reduce<" + dtype + ", shared_reduce_" + op + ">(" + value + ");";
+        size_t old_size = flist->size();
+        father->push_back("if (threadIdx.x == 0) " + guarded_code, flist, true);
+        if (pos + 1 < old_size && flist->size() > old_size) {
+            std::rotate(flist->begin() + pos + 1, flist->begin() + old_size, flist->end());
+        }
     }
 }
 
@@ -246,6 +313,53 @@ void apply_reduce_thread_order(unique_ptr<KernelIR>& call, unique_ptr<KernelIR>&
         "std::min(1 << (" + reduce_bits + "), " + S(block_width) + ")";
 }
 
+// Verify before mutating `call` or `kernel` that every unguarded atomic can
+// safely use a block-wide `shared_reduce` without diverging inside a reduced
+// loop (which would deadlock `__syncthreads()` when `range % tnum != 0`).
+static bool can_rewrite_kernel(unique_ptr<KernelIR>& call, unique_ptr<KernelIR>& kernel, ReduceOp* rop) {
+    auto plan = plan_reduce_thread_order(call, rop);
+    int last_reduce = std::get<0>(plan);
+    auto order = std::get<1>(plan);
+    if (last_reduce < 0) return false;
+    vector<string> reduced_tids, reduced_tnums;
+    for (int i = 0; i <= last_reduce; ++i) {
+        reduced_tids.push_back("tid" + std::to_string(order[i]));
+        reduced_tnums.push_back("tnum" + std::to_string(order[i]));
+    }
+    bool ok = true;
+    bool has_atomic = false;
+    kernel->dfs([&](unique_ptr<KernelIR>& c) {
+        if (!ok) return;
+        const string& code = c->get_attr(kir::code);
+        if (c->father && c->father->type == KernelIRType::branch) return;
+        if (code.find("atomic") != 0 && code.find("cuda_atomic_") != 0) return;
+        has_atomic = true;
+        string op_name, val_name;
+        size_t vs = 0, ve = 0;
+        if (!extract_atomic_info(code, op_name, val_name, vs, ve)) {
+            ok = false;
+            return;
+        }
+        if (!c->father || c->father->find_define(val_name) == nullptr) {
+            ok = false;
+            return;
+        }
+        for (KernelIR* cur = c.get(); cur && cur->father; cur = cur->father) {
+            KernelIR* p = cur->father;
+            if (p->type != KernelIRType::loop || cur->flist != &p->children) continue;
+            string hdr;
+            for (auto& in : p->inner) hdr += " " + in->to_string(0);
+            for (size_t k = 0; k < reduced_tids.size(); ++k) {
+                if (mentions_ident(hdr, reduced_tids[k]) || mentions_ident(hdr, reduced_tnums[k])) {
+                    ok = false;
+                    return;
+                }
+            }
+        }
+    });
+    return ok && has_atomic;
+}
+
 extern int para_opt_level;
 
 // The experimental level-4 CUDA path. apply_reduce_thread_order makes one block
@@ -281,8 +395,9 @@ void SharedReducePass::run() {
         auto& kernel = ir->before[found.second];
         int reduce_op_id = find_reduce_op_id(kernel, op);
         if (reduce_op_id < 0) continue;
-        apply_reduce_thread_order(call, kernel, dynamic_cast<ReduceOp*>(op->ops[reduce_op_id]),
-                                  cuda_block_width(op));
+        auto* rop = dynamic_cast<ReduceOp*>(op->ops[reduce_op_id]);
+        if (!rop || !can_rewrite_kernel(call, kernel, rop)) continue;
+        apply_reduce_thread_order(call, kernel, rop, cuda_block_width(op));
         rewrite_atomics_to_shared_reduce(kernel);
     }
 }
