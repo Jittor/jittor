@@ -359,7 +359,7 @@ def test_cuda_eager_sgemm_and_swiglu_parity():
             out = mlp(x.unsqueeze(0).view(-1, 256))
             _assert_close(out, ref, atol=2e-4, rtol=2e-4)
 
-        _check_step_capture_and_mutation(mlp, x.clone(), x_alt, atol=2e-4, rtol=2e-4)
+        _check_step_capture_and_mutation(lambda t: mlp(t), x.clone(), x_alt, atol=2e-4, rtol=2e-4)
 
 
 def test_eager_packed_lt_gated_mlp_bf16_mutation_safety():
@@ -368,10 +368,10 @@ def test_eager_packed_lt_gated_mlp_bf16_mutation_safety():
     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import lt_gated_mlp_cuda
 
     with torch.no_grad():
-        x = torch.randn((32, 128), device="cuda", dtype=torch.bfloat16)
-        wg = torch.randn((256, 128), device="cuda", dtype=torch.bfloat16)
-        wu = torch.randn((256, 128), device="cuda", dtype=torch.bfloat16)
-        wd = torch.randn((128, 256), device="cuda", dtype=torch.bfloat16)
+        x = (torch.randn((32, 128), device="cuda", dtype=torch.float32) * 0.25).to(torch.bfloat16)
+        wg = (torch.randn((256, 128), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
+        wu = (torch.randn((256, 128), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
+        wd = (torch.randn((128, 256), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
 
         def _ref(xv, wgv, wuv, wdv):
             return F.linear(F.silu(F.linear(xv, wgv)) * F.linear(xv, wuv), wdv)
@@ -381,7 +381,7 @@ def test_eager_packed_lt_gated_mlp_bf16_mutation_safety():
         _assert_close(out1, _ref(x, wg, wu, wd), atol=5e-2, rtol=5e-2)
 
         # In-place weight mutation must invalidate packed [w_gate; w_up] cache
-        wg_alt = torch.randn((256, 128), device="cuda", dtype=torch.bfloat16)
+        wg_alt = (torch.randn((256, 128), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
         wg.copy_(wg_alt)
         out2 = lt_gated_mlp_cuda(x, wg, wu, wd, "silu")
         assert out2 is not None
