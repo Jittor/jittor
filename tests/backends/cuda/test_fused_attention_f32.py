@@ -213,7 +213,49 @@ class TestFusedAttentionF32(unittest.TestCase):
             out = scaled_dot_product_attention(query, key, value)
             return [out, *jt.grad((out * cot).sum(), [query, key, value])]
 
+        selected_providers = []
+        original_select = attention.select_kernel
+
+        def record_selection(op, *args, **kwargs):
+            provider = original_select(op, *args, **kwargs)
+            if op == "nn.fused_attention":
+                selected_providers.append(provider)
+            return provider
+
         with jt.flag_scope(backend_fallback="error"), \
+                patch.object(attention, "select_kernel", side_effect=record_selection), \
+                patch.object(self.kernel, "_forward", wraps=self.kernel._forward) as forward:
+            captured = jt.capture_step(step)
+            inputs = [jt.array(t) for t in (q, k, v, cotangent)]
+            for _ in range(5):
+                result = captured(*inputs)
+                jt.sync(result, device_sync=True)
+            self.assertTrue(any(provider is self.kernel._fused_attention_f32
+                                for provider in selected_providers))
+            forward.assert_called()
+            self.assertGreater(captured.stats["graph"], 0)
+            self.assertTrue(all(t.location() == "device" for t in result))
+            for got, want in zip(jt.fetch_sync(result), expected):
+                np.testing.assert_allclose(got, want, atol=2e-5, rtol=1e-4)
+
+    def test_captured_composite_scores_match_forward_and_gradients(self):
+        from jittor.nn.functional import attention
+        from jittor._runtime.dispatch import override_kernel
+
+        rng = np.random.default_rng(43)
+        shape = (2, 8, 147, 48)
+        key_shape = (2, 8, 157, 48)
+        q, k, v, cotangent = [rng.standard_normal(s, dtype=np.float32)
+                              for s in (shape, key_shape, key_shape, shape)]
+        expected = _reference(q, k, v, False, cotangent)
+
+        def step(query, key, value, cot):
+            out = scaled_dot_product_attention(query, key, value)
+            return [out, *jt.grad((out * cot).sum(), [query, key, value])]
+
+        with override_kernel("nn.scaled_dot_product_attention", "cuda", None), \
+                override_kernel("nn.fused_attention", "cuda", None), \
+                jt.flag_scope(backend_fallback="error"), \
                 patch.object(attention, "_composite", wraps=attention._composite) as composite:
             captured = jt.capture_step(step)
             inputs = [jt.array(t) for t in (q, k, v, cotangent)]
