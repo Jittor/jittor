@@ -1054,6 +1054,11 @@ public:
     // @pyjt(_producer_op)
     string producer_op();
 
+    // Whether this unfinished tensor is produced by an untransposed, unit-alpha
+    // batched matmul (`A @ B`).
+    // @pyjt(_producer_is_plain_bmm)
+    bool producer_is_plain_bmm();
+
     inline bool is_view() { return view && view->base; }
 
     // A view stays a view after its weak writeback owner has died.

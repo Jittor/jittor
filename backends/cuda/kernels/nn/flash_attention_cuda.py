@@ -354,7 +354,11 @@ def _detect_sliding_window_causal(attn_mask, q_len, k_len, batch):
     def _build_valid_mask_2d(m2d):
         if m_dtype == "bool":
             return m2d, None
-        thresh = -1e30 if m_dtype in ("float32", "bfloat16") else -1e4
+        # Match only -inf or exact dtype finfo.min hard-mask sentinels used by
+        # HuggingFace sliding-window attention (finfo(bf16).min ~= -3.3895e38,
+        # finfo(fp32).min ~= -3.4028e38, finfo(fp16).min == -65504.0), so
+        # ordinary finite additive biases are never dropped as hard masks.
+        thresh = -3.3895313892515355e38 if m_dtype in ("float32", "bfloat16") else -65504.0
         is_zero = (m2d == 0.0)
         is_masked = (m2d <= thresh)
         return is_zero, is_masked
@@ -823,7 +827,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
 
     if sk == 1:
         extra_params = ""
-        bh_sk_decls = "const int bh = blockIdx.x;"
+        bh_sk_decls = "const int bh = bh_sk;"
         epilogue = f"""
     const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
     const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
@@ -841,7 +845,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
         combine_kernel = ""
     else:
         extra_params = ", float* __restrict__ O_part, float* __restrict__ LSE_part"
-        bh_sk_decls = f"const int bh = (int)(blockIdx.x / {sk}); const int sk = (int)(blockIdx.x - bh * {sk});"
+        bh_sk_decls = f"const int bh = (int)(bh_sk / {sk}); const int sk = (int)(bh_sk - bh * {sk});"
         epilogue = f"""
     const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
     const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
@@ -947,7 +951,11 @@ static void jt_bf16_mma_fa2_d64(
     constexpr int BN = {bn};
     constexpr int NT_HALF = {nt_half};
     constexpr int N_SREG = {n_sreg};
-    const int q_block = ({'gridDim.y - 1 - blockIdx.y' if (is_causal and sk == 1) else 'blockIdx.y'}) * {bm};
+    const int q_tiles = (Lq + {bm - 1}) / {bm};
+    const int bh_sk_count = (int)(gridDim.x / (unsigned)q_tiles);
+    const int q_tile_raw = (int)(blockIdx.x / (unsigned)bh_sk_count);
+    const int bh_sk = (int)(blockIdx.x - (unsigned)q_tile_raw * (unsigned)bh_sk_count);
+    const int q_block = ({'q_tiles - 1 - q_tile_raw' if (is_causal and sk == 1) else 'q_tile_raw'}) * {bm};
     {bh_sk_decls}
     const int b = bh / H;
     const int h = bh - b * H;
@@ -1046,13 +1054,21 @@ static void jt_bf16_mma_fa2_d64(
 
         if (t >= t_full_start && t < t_full_end) {{
             float rmax[2] = {{-INFINITY, -INFINITY}};
-            #pragma unroll
-            for (int j = 0; j < N_SREG; ++j) {{
-                rmax[0] = fmaxf(rmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
-                rmax[1] = fmaxf(rmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
+            if (scale_log2e >= 0.0f) {{
+                #pragma unroll
+                for (int j = 0; j < N_SREG; ++j) {{
+                    rmax[0] = fmaxf(rmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
+                    rmax[1] = fmaxf(rmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
+                }}
+                rmax[0] *= scale_log2e;
+                rmax[1] *= scale_log2e;
+            }} else {{
+                #pragma unroll
+                for (int j = 0; j < N_SREG; ++j) {{
+                    rmax[0] = fmaxf(rmax[0], fmaxf(s_reg[j][0] * scale_log2e, s_reg[j][1] * scale_log2e));
+                    rmax[1] = fmaxf(rmax[1], fmaxf(s_reg[j][2] * scale_log2e, s_reg[j][3] * scale_log2e));
+                }}
             }}
-            rmax[0] *= scale_log2e;
-            rmax[1] *= scale_log2e;
             #pragma unroll
             for (int r = 0; r < 2; ++r) {{
                 rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
@@ -1326,7 +1342,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
 
     if sk == 1:
         extra_params = ""
-        bh_sk_decls = "const int bh = blockIdx.x;"
+        bh_sk_decls = "const int bh = bh_sk;"
         split_bounds = """
     const int t_start = base_t_start;
     const int t_end = base_t_end;
@@ -1360,7 +1376,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
         combine_kernel = ""
     else:
         extra_params = ", float* __restrict__ O_part, float* __restrict__ LSE_part"
-        bh_sk_decls = f"const int bh = (int)(blockIdx.x / {sk}); const int sk_idx = (int)(blockIdx.x - bh * {sk});"
+        bh_sk_decls = f"const int bh = (int)(bh_sk / {sk}); const int sk_idx = (int)(bh_sk - bh * {sk});"
         split_bounds = f"""
     const int span_tiles = max(0, base_t_end - base_t_start);
     const int tiles_per_split = (span_tiles + {sk} - 1) / {sk};
@@ -1502,7 +1518,11 @@ static void jt_bf16_mma_fa2_d{head_dim}(
         int H, int Lq, int Lk, float scale_log2e) {{
     constexpr int D_CHUNKS = {d_chunks};
     constexpr int WD = {wd};
-    const int q_block = ({'gridDim.y - 1 - blockIdx.y' if is_causal else 'blockIdx.y'}) * 32;
+    const int q_tiles = (Lq + 31) / 32;
+    const int bh_sk_count = (int)(gridDim.x / (unsigned)q_tiles);
+    const int q_tile_raw = (int)(blockIdx.x / (unsigned)bh_sk_count);
+    const int bh_sk = (int)(blockIdx.x - (unsigned)q_tile_raw * (unsigned)bh_sk_count);
+    const int q_block = ({'q_tiles - 1 - q_tile_raw' if is_causal else 'q_tile_raw'}) * 32;
     {bh_sk_decls}
     const int b = bh / H;
     const int h = bh - b * H;
@@ -1621,13 +1641,21 @@ static void jt_bf16_mma_fa2_d{head_dim}(
 
         float wmax[2] = {{-INFINITY, -INFINITY}};
         if (t >= t_full_start && t < t_full_end) {{
-            #pragma unroll
-            for (int j = 0; j < {n_sreg}; ++j) {{
-                wmax[0] = fmaxf(wmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
-                wmax[1] = fmaxf(wmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
+            if (scale_log2e >= 0.0f) {{
+                #pragma unroll
+                for (int j = 0; j < {n_sreg}; ++j) {{
+                    wmax[0] = fmaxf(wmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
+                    wmax[1] = fmaxf(wmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
+                }}
+                wmax[0] *= scale_log2e;
+                wmax[1] *= scale_log2e;
+            }} else {{
+                #pragma unroll
+                for (int j = 0; j < {n_sreg}; ++j) {{
+                    wmax[0] = fmaxf(wmax[0], fmaxf(s_reg[j][0] * scale_log2e, s_reg[j][1] * scale_log2e));
+                    wmax[1] = fmaxf(wmax[1], fmaxf(s_reg[j][2] * scale_log2e, s_reg[j][3] * scale_log2e));
+                }}
             }}
-            wmax[0] *= scale_log2e;
-            wmax[1] *= scale_log2e;
         }} else {{
             #pragma unroll
             for (int j = 0; j < {n_sreg}; ++j) {{
@@ -1802,6 +1830,10 @@ def _bf16_mma_fa2_supports(
         return False
     if b <= 0 or h <= 0 or lq < 128 or lk < 128:
         return False
+    q_blocks = (lq + (63 if d == 64 else 31)) // (64 if d == 64 else 32)
+    max_sk = 3 if d == 64 else 2
+    if b * h * max_sk * q_blocks > 0x7fffffff or b * h * lq > 0x7fffffff:
+        return False
     if _bf16_cuda_min_arch() < 80:
         return False
     if attn_mask is not None:
@@ -1883,7 +1915,7 @@ def _bf16_mma_fa2_cuda(
         if sk_wide == 1:
             src = (
                 f"{smem_cfg}"
-                f"jittor::jt_bf16_mma_fa2_d{d}<<<dim3({bh}, {q_blocks}), {threads}, {smem_bytes}>>>("
+                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * q_blocks}u, {threads}, {smem_bytes}>>>("
                 f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
                 f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
                 f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
@@ -1894,12 +1926,12 @@ def _bf16_mma_fa2_cuda(
         else:
             src = (
                 f"{smem_cfg}"
-                f"jittor::jt_bf16_mma_fa2_d{d}<<<dim3({bh * sk_wide}, {q_blocks}), {threads}, {smem_bytes}>>>("
+                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * sk_wide * q_blocks}u, {threads}, {smem_bytes}>>>("
                 f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
                 f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
                 f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
                 f"out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                f"jittor::jt_bf16_fa2_combine_d{d}<<<{bh * lq}, 128>>>("
+                f"jittor::jt_bf16_fa2_combine_d{d}<<<{bh * lq}u, 128>>>("
                 f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
                 f"CHECK(cudaGetLastError() == cudaSuccess);\n"
             )
@@ -1955,7 +1987,7 @@ def _bf16_mma_fa2_cuda(
                 inputs_six = [qr0, qr1, kr0, kr1, vr0, vr1]
                 if sk == 1:
                     src = (
-                        f"jittor::jt_bf16_mma_fa2_d64<<<dim3({b * h}, {q_blocks}), 128>>>("
+                        f"jittor::jt_bf16_mma_fa2_d64<<<{b * h * q_blocks}u, 128>>>("
                         f"{args_str}out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
                         f"CHECK(cudaGetLastError() == cudaSuccess);\n"
                     )
@@ -1964,9 +1996,9 @@ def _bf16_mma_fa2_cuda(
                     bh = b * h
                     comb_blocks = (bh * lq + 3) // 4
                     src = (
-                        f"jittor::jt_bf16_mma_fa2_d64<<<dim3({bh * sk}, {q_blocks}), 128>>>("
+                        f"jittor::jt_bf16_mma_fa2_d64<<<{bh * sk * q_blocks}u, 128>>>("
                         f"{args_str}out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                        f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}, 128>>>("
+                        f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}u, 128>>>("
                         f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
                         f"CHECK(cudaGetLastError() == cudaSuccess);\n"
                     )
@@ -2004,7 +2036,7 @@ def _bf16_mma_fa2_cuda(
                     bn, 1, bool(is_causal), seq_major_out, aligned_qkv=True,
                     group_size=group_size, window_size=window_size, fuse_neox_rope=True)
                 src = (
-                    f"jittor::jt_bf16_mma_fa2_d64<<<dim3({b * h}, {q_blocks}), 128>>>("
+                    f"jittor::jt_bf16_mma_fa2_d64<<<{b * h * q_blocks}u, 128>>>("
                     f"in0_p + {qo}, {qs[0]}, {qs[1]}, {qs[2]}, "
                     f"in1_p + {ko}, {ks[0]}, {ks[1]}, {ks[2]}, "
                     f"in2_p + {vo}, {vs[0]}, {vs[1]}, {vs[2]}, "
@@ -2037,7 +2069,7 @@ def _bf16_mma_fa2_cuda(
         group_size=group_size, window_size=window_size)
     if sk == 1:
         src = (
-            f"jittor::jt_bf16_mma_fa2_d64<<<dim3({b * h}, {q_blocks}), 128>>>("
+            f"jittor::jt_bf16_mma_fa2_d64<<<{b * h * q_blocks}u, 128>>>("
             f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
             f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
             f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
@@ -2049,12 +2081,12 @@ def _bf16_mma_fa2_cuda(
         bh = b * h
         comb_blocks = (bh * lq + 3) // 4
         src = (
-            f"jittor::jt_bf16_mma_fa2_d64<<<dim3({bh * sk}, {q_blocks}), 128>>>("
+            f"jittor::jt_bf16_mma_fa2_d64<<<{bh * sk * q_blocks}u, 128>>>("
             f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
             f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
             f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
             f"out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-            f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}, 128>>>("
+            f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}u, 128>>>("
             f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
             f"CHECK(cudaGetLastError() == cudaSuccess);\n"
         )

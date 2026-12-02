@@ -81,7 +81,8 @@ __global__ void _jt_linear_scan_4d_k(
             if (active) {
                 const float a_v = static_cast<float>(a_p[a_ch_off + t * a_st]);
                 const float u_v = static_cast<float>(u_p[u_ch_off + t * u_st]);
-                h = a_v * h + u_v;
+                const float mul_v = static_cast<float>(static_cast<StateT>(a_v * h));
+                h = static_cast<float>(static_cast<StateT>(mul_v + u_v));
                 const float h_cast = static_cast<float>(static_cast<OutT>(h));
                 prod = h_cast * sC[dt_i * G + lane];
             }
@@ -100,7 +101,7 @@ __global__ void _jt_linear_scan_4d_k(
     }
 }
 
-template <typename OutT, typename DtT, typename BT, typename XT, typename CT, typename H0T, int G, int CHUNK, int A_IS_LOG>
+template <typename OutT, typename DtT, typename BT, typename XT, typename CT, typename H0T, int G, int CHUNK, int A_IS_LOG, int MUL_ORDER>
 __global__ void _jt_selective_scan_fused_k(
     const float* __restrict__ a_param_p,
     const DtT* __restrict__ dt_p,
@@ -164,8 +165,11 @@ __global__ void _jt_selective_scan_fused_k(
             if (active) {
                 const float dt_v = static_cast<float>(dt_p[dt_ch_off + t * dt_st]);
                 const float x_v = static_cast<float>(x_p[x_ch_off + t * x_st]);
+                const float b_v = sB[dt_i * G + lane];
                 const float dA = ::expf(a_reg * dt_v);
-                const float dBu = (dt_v * sB[dt_i * G + lane]) * x_v;
+                const float dBu = (MUL_ORDER == 0) ? ((dt_v * b_v) * x_v)
+                                : (MUL_ORDER == 1) ? ((dt_v * x_v) * b_v)
+                                                   : ((b_v * x_v) * dt_v);
                 h = dA * h + dBu;
                 const float h_cast = static_cast<float>(static_cast<OutT>(h));
                 prod = h_cast * sC[dt_i * G + lane];
@@ -346,22 +350,25 @@ def _try_match_discretized(a_root, u_root, B, D, L, N):
     dt_root, dt_base, dt_strides = dt_layout
 
     # 2. Match u_root = mul(mul(t1, t2), t3) where {t1, t2, t3} are {dt_bdl, B_bln, x_bdl}
+    # Preserve the exact multiply tree association (which factor is outer).
     if u_root._producer_op() != "binary.multiply":
         return None
     u_inps = u_root._inputs()
     if len(u_inps) != 2:
         return None
-    # Flatten 2-level multiply into 3 factors
-    factors = []
-    for node in u_inps:
+    inner_pair = None
+    outer_node = None
+    for idx_u, node in enumerate(u_inps):
         if not node.is_finished and node._producer_op() == "binary.multiply":
             sub = node._inputs()
             if len(sub) == 2:
-                factors.extend(sub)
-                continue
-        factors.append(node)
-    if len(factors) != 3:
+                if inner_pair is not None:
+                    return None
+                inner_pair = (sub[0], sub[1])
+                outer_node = u_inps[1 - idx_u]
+    if inner_pair is None or outer_node is None:
         return None
+    factors = [inner_pair[0], inner_pair[1], outer_node]
 
     parsed = [_peel_broadcast_4d(f, exp_shape) for f in factors]
     if any(p is None for p in parsed):
@@ -369,9 +376,11 @@ def _try_match_discretized(a_root, u_root, B, D, L, N):
 
     b_var = x_var = None
     matched_dt = False
+    roles = []
     for var, _, sh4 in parsed:
         if sh4 == (B, 1, L, N) and b_var is None:
             b_var = var
+            roles.append("B")
         elif sh4 == (B, D, L, 1):
             # Check if this is dt_var (same root/layout) or x_var
             if tuple(int(s) for s in var.shape) != (B, D, L):
@@ -381,14 +390,18 @@ def _try_match_discretized(a_root, u_root, B, D, L, N):
                 return None
             if not matched_dt and ly[0].id == dt_root.id and ly[1] == dt_base and ly[2] == dt_strides:
                 matched_dt = True
+                roles.append("dt")
             elif x_var is None:
                 x_var = var
+                roles.append("x")
             else:
                 return None
         else:
             return None
     if not matched_dt or b_var is None or x_var is None:
         return None
+    outer_role = roles[2]
+    mul_order = 0 if outer_role == "x" else (1 if outer_role == "B" else 2)
 
     if tuple(int(s) for s in b_var.shape) != (B, L, N):
         return None
@@ -404,6 +417,7 @@ def _try_match_discretized(a_root, u_root, B, D, L, N):
     return {
         "a_param": a_var,
         "a_is_log": a_is_log,
+        "mul_order": mul_order,
         "dt_root": dt_root,
         "dt_base": dt_base,
         "dt_strides": dt_strides,
@@ -440,8 +454,8 @@ def _scan_4d_launch(group_size):
     """
 
 
-@lru_cache(maxsize=16)
-def _scan_fused_launch(group_size, a_is_log):
+@lru_cache(maxsize=32)
+def _scan_fused_launch(group_size, a_is_log, mul_order):
     ch_per_blk = 128 // group_size
     log_flag = 1 if a_is_log else 0
     return f"""
@@ -451,7 +465,7 @@ def _scan_fused_launch(group_size, a_is_log):
     const int64_t N = (int64_t)data["N"];
     if (B > 0 && D > 0 && L > 0 && N > 0) {{
         dim3 grid((unsigned)((D + {ch_per_blk} - 1) / {ch_per_blk}), (unsigned)B);
-        _jt_selective_scan_fused_k<out0_type, in1_type, in2_type, in3_type, in4_type, in5_type, {group_size}, 64, {log_flag}><<<grid, 128>>>(
+        _jt_selective_scan_fused_k<out0_type, in1_type, in2_type, in3_type, in4_type, in5_type, {group_size}, 64, {log_flag}, {int(mul_order)}><<<grid, 128>>>(
             in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p,
             B, D, L, N,
             (int64_t)data["dt_base"], (int64_t)data["dt_sb"], (int64_t)data["dt_sd"], (int64_t)data["dt_st"],
@@ -493,7 +507,7 @@ def try_linear_scan_stack(values, dim):
 
     # Quick O(1) check on the last element before scanning all L entries
     mm_last = _peel_singleton_views(last)
-    if mm_last.is_finished or mm_last._producer_op() != "cublas_batched_matmul":
+    if mm_last.is_finished or not mm_last._producer_is_plain_bmm():
         return None
     # Check that ALL L entries are unfinished (true during StepCapture and
     # whenever auto_flush_ops has not split the loop)
@@ -512,7 +526,7 @@ def try_linear_scan_stack(values, dim):
                 or v.dtype != last.dtype or v.placement_backend not in (-1, 1)):
             return None
         mm = _peel_singleton_views(v)
-        if mm.is_finished or mm._producer_op() != "cublas_batched_matmul":
+        if mm.is_finished or not mm._producer_is_plain_bmm():
             return None
         mm_inps = mm._inputs()
         if len(mm_inps) != 2:
@@ -675,7 +689,7 @@ def try_linear_scan_stack(values, dim):
                     h0_root,
                 ],
                 cuda_header=_SSM_SCAN_HEADER,
-                cuda_src=_scan_fused_launch(group_size, fused["a_is_log"]),
+                cuda_src=_scan_fused_launch(group_size, fused["a_is_log"], fused["mul_order"]),
                 data={
                     "B": float(B), "D": float(D), "L": float(L), "N": float(N),
                     "dt_base": float(fused["dt_base"]),
