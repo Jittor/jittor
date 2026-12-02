@@ -2,6 +2,7 @@
 // .so). Compiled by nvcc. The public torch/extension.h stays jittor/CUDA-free so
 // it never drags float3/int3 into extension TUs.
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <algorithm>
 #include <cmath>
@@ -887,6 +888,16 @@ Tensor& Tensor::resize_(IntArrayRef shape) {
     return *this;
 }
 
+Tensor& Tensor::zero_() {
+    int64_t nbytes = numel() * detail::vh_dsize(_vh());
+    if (nbytes == 0)
+        return *this;
+    void* p = data_ptr_void();
+    if (detail::vh_allocator_is_cuda(_vh())) cudaMemset(p, 0, nbytes);
+    else std::memset(p, 0, nbytes);
+    return *this;
+}
+
 // --------- factories (device-aware: CUDA default, CPU honored) --------------
 Tensor empty(IntArrayRef size, TensorOptions opt) {
     ScalarType st = opt.has_dtype_ ? opt.dtype_ : ScalarType::Float;
@@ -1481,6 +1492,162 @@ Tensor Tensor::ne_scalar(double other) const {
         case ScalarType::UInt32: return _ne_scalar_typed<uint32_t>(*this, other);
         case ScalarType::UInt64: return _ne_scalar_typed<uint64_t>(*this, other);
         default: throw std::runtime_error("jtorch::ne_scalar unsupported dtype");
+    }
+}
+
+template <typename T, typename Acc>
+__device__ __forceinline__ Acc _sum_load(const T& v) { return static_cast<Acc>(v); }
+template <>
+__device__ __forceinline__ float _sum_load<__half, float>(const __half& v) { return __half2float(v); }
+template <>
+__device__ __forceinline__ float _sum_load<__nv_bfloat16, float>(const __nv_bfloat16& v) { return __bfloat162float(v); }
+
+template <typename T, typename Acc>
+__device__ __forceinline__ T _sum_store(Acc v) { return static_cast<T>(v); }
+template <>
+__device__ __forceinline__ __half _sum_store<__half, float>(float v) { return __float2half(v); }
+template <>
+__device__ __forceinline__ __nv_bfloat16 _sum_store<__nv_bfloat16, float>(float v) { return __float2bfloat16(v); }
+
+template <typename T, typename Acc>
+__global__ void _sum_contiguous_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                       int64_t out_numel, int64_t reduce_len, int64_t inner) {
+    int64_t stride = (int64_t)blockDim.x * (int64_t)gridDim.x;
+    for (int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+         idx < out_numel; idx += stride) {
+        int64_t o = idx / inner;
+        int64_t j = idx - o * inner;
+        const T* base = src + (o * reduce_len) * inner + j;
+        Acc acc = static_cast<Acc>(0);
+        for (int64_t r = 0; r < reduce_len; ++r)
+            acc += _sum_load<T, Acc>(base[r * inner]);
+        dst[idx] = _sum_store<T, Acc>(acc);
+    }
+}
+
+template <typename T, typename Acc>
+static inline Acc _sum_load_host(const T& v) { return static_cast<Acc>(v); }
+template <>
+inline float _sum_load_host<__half, float>(const __half& v) { return __half2float(v); }
+template <>
+inline float _sum_load_host<__nv_bfloat16, float>(const __nv_bfloat16& v) { return __bfloat162float(v); }
+
+template <typename T, typename Acc>
+static inline T _sum_store_host(Acc v) { return static_cast<T>(v); }
+template <>
+inline __half _sum_store_host<__half, float>(float v) { return __float2half(v); }
+template <>
+inline __nv_bfloat16 _sum_store_host<__nv_bfloat16, float>(float v) { return __float2bfloat16(v); }
+
+template <typename T, typename Acc>
+static void _sum_contiguous_run(Tensor& out, const Tensor& self,
+                                int64_t outer, int64_t reduce_len, int64_t inner, bool cuda) {
+    int64_t out_numel = outer * inner;
+    if (out_numel == 0) return;
+    if (reduce_len == 0) {
+        out.zero_();
+        return;
+    }
+    const T* src = self.data_ptr<T>();
+    T* dst = out.data_ptr<T>();
+    if (cuda) {
+        int threads = 256;
+        int64_t blocks64 = (out_numel + threads - 1) / threads;
+        int blocks = (int)(blocks64 > 65535 ? 65535 : blocks64);
+        _sum_contiguous_kernel<T, Acc><<<blocks, threads>>>(src, dst, out_numel, reduce_len, inner);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+            throw std::runtime_error(std::string("jtorch::sum_out kernel failed: ") + cudaGetErrorString(err));
+    } else {
+        for (int64_t o = 0; o < outer; ++o) {
+            for (int64_t j = 0; j < inner; ++j) {
+                const T* base = src + (o * reduce_len) * inner + j;
+                Acc acc = static_cast<Acc>(0);
+                for (int64_t r = 0; r < reduce_len; ++r)
+                    acc += _sum_load_host<T, Acc>(base[r * inner]);
+                dst[o * inner + j] = _sum_store_host<T, Acc>(acc);
+            }
+        }
+    }
+}
+
+static void _sum_out_contiguous_block(Tensor& out, const Tensor& self,
+                                      int64_t outer, int64_t reduce_len, int64_t inner) {
+    bool src_cuda = detail::vh_is_cuda(self._vh());
+    bool dst_cuda = detail::vh_is_cuda(out._vh());
+    if (src_cuda != dst_cuda)
+        throw std::runtime_error("jtorch::sum_out requires input and output on the same device");
+    if (self.scalar_type() != out.scalar_type())
+        throw std::runtime_error("jtorch::sum_out requires matching input and output dtypes");
+    switch (self.scalar_type()) {
+        case ScalarType::Half:     _sum_contiguous_run<__half, float>(out, self, outer, reduce_len, inner, src_cuda); return;
+        case ScalarType::BFloat16: _sum_contiguous_run<__nv_bfloat16, float>(out, self, outer, reduce_len, inner, src_cuda); return;
+        case ScalarType::Float:    _sum_contiguous_run<float, float>(out, self, outer, reduce_len, inner, src_cuda); return;
+        case ScalarType::Double:   _sum_contiguous_run<double, double>(out, self, outer, reduce_len, inner, src_cuda); return;
+        case ScalarType::Int:      _sum_contiguous_run<int32_t, int64_t>(out, self, outer, reduce_len, inner, src_cuda); return;
+        case ScalarType::Long:     _sum_contiguous_run<int64_t, int64_t>(out, self, outer, reduce_len, inner, src_cuda); return;
+        default: throw std::runtime_error("jtorch::sum_out unsupported dtype");
+    }
+}
+
+void sum_out(Tensor& out, const Tensor& self, IntArrayRef dim) {
+    std::vector<int64_t> cur_shape;
+    detail::vh_shape(self._vh(), cur_shape);
+    int64_t nd = (int64_t)cur_shape.size();
+    std::vector<bool> reduced(nd, false);
+    if (dim.v.empty()) {
+        std::fill(reduced.begin(), reduced.end(), true);
+    } else {
+        for (int64_t d : dim.v) {
+            if (d < 0) d += nd;
+            if (d < 0 || d >= nd)
+                throw std::runtime_error("jtorch::sum_out dim out of range");
+            reduced[d] = true;
+        }
+    }
+    int64_t expected_out_numel = 1;
+    for (int64_t i = 0; i < nd; ++i)
+        if (!reduced[i]) expected_out_numel *= cur_shape[i];
+    if (out.numel() != expected_out_numel)
+        throw std::runtime_error("jtorch::sum_out output numel does not match reduced shape");
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    for (int64_t i = 0; i < nd; ) {
+        if (!reduced[i]) { ++i; continue; }
+        int64_t j = i;
+        while (j + 1 < nd && reduced[j + 1]) ++j;
+        ranges.emplace_back(i, j);
+        i = j + 1;
+    }
+    if (ranges.empty()) {
+        int64_t nbytes = out.numel() * detail::vh_dsize(out._vh());
+        if (nbytes > 0) {
+            if (detail::vh_is_cuda(out._vh()))
+                cudaMemcpy(out.data_ptr_void(), self.data_ptr_void(), nbytes, cudaMemcpyDeviceToDevice);
+            else
+                std::memcpy(out.data_ptr_void(), self.data_ptr_void(), nbytes);
+        }
+        return;
+    }
+    // Reduce contiguous dimension blocks from right to left; the final block writes directly to out.
+    Tensor current = self;
+    for (int64_t idx = (int64_t)ranges.size() - 1; idx >= 0; --idx) {
+        int64_t start = ranges[idx].first;
+        int64_t end = ranges[idx].second;
+        int64_t outer = 1, reduce_len = 1, inner = 1;
+        for (int64_t i = 0; i < start; ++i) outer *= cur_shape[i];
+        for (int64_t i = start; i <= end; ++i) reduce_len *= cur_shape[i];
+        for (int64_t i = end + 1; i < (int64_t)cur_shape.size(); ++i) inner *= cur_shape[i];
+        if (idx == 0) {
+            _sum_out_contiguous_block(out, current, outer, reduce_len, inner);
+        } else {
+            std::vector<int64_t> next_shape;
+            for (int64_t i = 0; i < start; ++i) next_shape.push_back(cur_shape[i]);
+            for (int64_t i = end + 1; i < (int64_t)cur_shape.size(); ++i) next_shape.push_back(cur_shape[i]);
+            Tensor tmp = empty(IntArrayRef(next_shape), current.options());
+            _sum_out_contiguous_block(tmp, current, outer, reduce_len, inner);
+            current = std::move(tmp);
+            cur_shape = std::move(next_shape);
+        }
     }
 }
 
