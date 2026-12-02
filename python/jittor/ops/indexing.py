@@ -301,6 +301,9 @@ def _getitem_result(x, slices):
     """Apply Jittor indexing with the established Torch-compatible extensions."""
     jt = _jt if _jt is not None else _jittor()
 
+    if isinstance(slices, (bool, np.bool_)):
+        indices = jt.array([0], dtype="int64") if bool(slices) else jt.zeros((0,), dtype="int64")
+        return _native_var_getitem(x.unsqueeze(0), indices)
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "uint8":
         slices = slices != 0
     slices = _dispatch_slices(slices)
