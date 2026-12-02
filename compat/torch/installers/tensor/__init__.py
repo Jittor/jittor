@@ -1445,6 +1445,7 @@ def install_methods(ctx):
     # that is what `_torch_reshape` would delegate to.
     from . import shape_api as _shape_api
     from jittor._core import var as _native_var
+    _shape_api._SIZE_CLS = _Size
     _shape_api._FAST_VIEW = (getattr(jt.core, "_fast_view", None)
                              if _orig_reshape is _native_var.reshape else None)
     _shape_api._FAST_STORAGE_TRANSPOSE = getattr(jt.core, "_fast_storage_transpose", None)

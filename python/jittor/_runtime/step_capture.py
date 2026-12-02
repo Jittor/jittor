@@ -751,7 +751,7 @@ class StepCapture:
     """A callable that replays `fn`'s captured step. See the module docstring."""
 
     def __init__(self, fn, *, record=True, exact_random=False, max_retained_bytes=None,
-                 _guard_external_backward=False, _module_regions=False):
+                 _guard_external_backward=False, _module_regions=False, _record_delay=2):
         """`exact_random` refuses a step that draws random numbers rather than
         drawing them from a capture's own stream; `max_retained_bytes` bounds
         what a device recording may keep allocated (see `_record_cuda_graph`).
@@ -762,6 +762,7 @@ class StepCapture:
         self._regions = None
         self._exact_random = exact_random
         self._max_retained_bytes = max_retained_bytes
+        self._record_delay = int(_record_delay)
         self._capture = None
         self._refused = None
         self._seen = None
@@ -820,12 +821,18 @@ class StepCapture:
                 if (self._regions is not None and jt.flags.no_grad and jt.flags.use_cuda
                         and not _core._state_capture_active() and not _core.graph_capture_active()):
                     launches = self.stats["region_graph"]
-                    with self._regions.scope():
-                        result = self._fn(*args, **kwargs)
+                    self._regions.begin_step()
+                    try:
+                        with self._regions.scope():
+                            result = self._fn(*args, **kwargs)
+                    finally:
+                        self._regions.end_step()
                     # The outer call used CUDA graphs even when its host
                     # control flow required more than one region launch.
                     if self.stats["region_graph"] != launches:
                         self.stats["graph"] += 1
+                    elif self._regions.exhausted():
+                        self._regions = None
                     return result
                 return self._fn(*args, **kwargs)
             grad_enabled = not bool(jt.flags.no_grad)
@@ -1614,7 +1621,7 @@ class StepCapture:
                 self.stats["eager"] += 1
                 return result
             self._capture = cap
-            self._record_at = self.stats["replayed"] + 2
+            self._record_at = self.stats["replayed"] + self._record_delay
             return result
         if (not self._cuda_graph and self._graph_refused is None
                 and self.stats["replayed"] >= self._record_at):

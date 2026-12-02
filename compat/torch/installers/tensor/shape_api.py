@@ -108,9 +108,15 @@ def _torch_t(input):
     axes = (1, 0) if input.ndim == 2 else tuple(range(input.ndim))
     return _permutation_view(input, axes)
 
+_SIZE_CLS = None
+
+
 def _torch_size(self, dim=None):
     if dim is not None:
         return self.shape[dim]
+    size_cls = _SIZE_CLS
+    if size_cls is not None:
+        return size_cls(self.shape)
     _context = get_install_context(jt)
     _native = _context.state["tensor_shape_api"]
     _Size = _native['_Size']
@@ -163,16 +169,30 @@ _FAST_STORAGE_PERMUTE = None
 
 
 def _torch_reshape(self, *shape, **_kw):
-    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
-        from ...wrapper_subclass import _w_reshape
-        return _w_reshape(self, *shape)
+    if not _kw:
+        d = getattr(self, "__dict__", None)
+        if not d or "_torch_wrapper_meta" not in d:
+            if _FAST_VIEW is not None:
+                out = _FAST_VIEW(self, shape)
+                if out is not None:
+                    return out
+        elif d["_torch_wrapper_meta"] is not None:
+            from ...wrapper_subclass import _w_reshape
+            return _w_reshape(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=True)
 
 
 def _torch_view(self, *shape, **_kw):
-    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
-        from ...wrapper_subclass import _w_view
-        return _w_view(self, *shape)
+    if not _kw:
+        d = getattr(self, "__dict__", None)
+        if not d or "_torch_wrapper_meta" not in d:
+            if _FAST_VIEW is not None:
+                out = _FAST_VIEW(self, shape)
+                if out is not None:
+                    return out
+        elif d["_torch_wrapper_meta"] is not None:
+            from ...wrapper_subclass import _w_view
+            return _w_view(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=False)
 
 
