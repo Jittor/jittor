@@ -165,6 +165,13 @@ def _stack_no_grad_cuda_fast(xs, dim, cpu_source=None):
     if _output_requires_grad(xs):
         return None
     n = len(xs)
+    if n >= 4 and jt.flags.no_grad and not jt.flags.amp_reg:
+        last = xs[-1]
+        if isinstance(last, jt.Var) and not last.is_finished and last.ndim == 2:
+            from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
+            fused_scan = try_linear_scan_stack(xs, dim)
+            if fused_scan is not None:
+                return fused_scan
     if not 2 <= n <= 4:
         return None
     for x in xs:

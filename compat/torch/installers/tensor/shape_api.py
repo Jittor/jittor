@@ -393,6 +393,17 @@ def _method_mean(self, *a, **k):
     reduce_dtype = k.pop('dtype', None)
     if reduce_dtype is not None:
         self = self.cast(_reduction_dtype('mean', reduce_dtype))
+    if (self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
+            and not jt.flags.amp_reg and not self._storage_is_contiguous()):
+        dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
+        keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
+        if keepdim and isinstance(dim, int) and dim in (1, -3) and len(a) <= 2:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_mean_cuda,
+            )
+            fast = try_nhwc_channel_mean_cuda(self)
+            if fast is not None:
+                return fast
     return _plain_reduce('mean', self, *a, **k)
 
 

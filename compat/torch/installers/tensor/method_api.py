@@ -1159,13 +1159,23 @@ def _to(self, *args, **kwargs):
     # A dtype-only no-op is common between model layers. Explicit placement
     # already names this tensor's device, so there is no target to resolve.
     # A device tensor parked on the host must still take the migration path.
-    if len(args) == 1 and not kwargs and isinstance(args[0], _owner.dtype):
+    if (len(args) == 1 and not kwargs and isinstance(args[0], _owner.dtype)) or (
+            not args and len(kwargs) == 1 and isinstance(kwargs.get("dtype"), _owner.dtype)):
+        tgt_dtype = args[0] if args else kwargs["dtype"]
         tag = getattr(self, "_jt_interleaved_rope", None)
         if tag is not None:
-            fused = interleaved_rope.cast(self, args[0].name, tag)
+            fused = interleaved_rope.cast(self, tgt_dtype.name, tag)
             if fused is not None:
                 return _owner._mark_cpu_like(fused, self)
-        if _jittor_dtype_name(self.dtype) == args[0].name:
+        nhwc_norm = getattr(self, "__dict__", {}).get("_jt_nhwc_norm")
+        if nhwc_norm is not None:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_norm_cast_cuda,
+            )
+            fused = try_nhwc_channel_norm_cast_cuda(self, tgt_dtype.name)
+            if fused is not None:
+                return _owner._mark_cpu_like(fused, self)
+        if _jittor_dtype_name(self.dtype) == tgt_dtype.name:
             placement = self.placement_backend
             if placement == 0 or (placement > 0 and self.location() != "cpu"):
                 return self
@@ -2245,7 +2255,7 @@ def _modulated_ln_stamp(tensor):
 def _try_fused_mod_ln_add(mod_ln, shift):
     """Fuse ``layer_norm(x) * (1 + scale) + shift`` into one CUDA kernel."""
     jt_mod = _owner.jt
-    if not isinstance(shift, jt_mod.Var):
+    if not isinstance(shift, jt_mod.Var) or not isinstance(mod_ln, tuple) or len(mod_ln) < 3:
         return None
     if len(mod_ln) == 4:
         x, eps, scale_expr, plain_ln_var = mod_ln
@@ -2333,11 +2343,25 @@ def _tensor_add(self, other):
             return fused
     mod_ln = getattr(self, "_jt_mod_ln_mul", None)
     if mod_ln is not None:
+        if getattr(self, "__dict__", {}).get("_jt_nhwc_norm_mul") is not None:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_norm_affine_add_cuda,
+            )
+            fused = try_nhwc_channel_norm_affine_add_cuda(self, other)
+            if fused is not None:
+                return _owner._mark_cpu_like(fused, self)
         fused = _try_fused_mod_ln_add(mod_ln, other)
         if fused is not None:
             return fused
     mod_ln = getattr(other, "_jt_mod_ln_mul", None)
     if mod_ln is not None:
+        if getattr(other, "__dict__", {}).get("_jt_nhwc_norm_mul") is not None:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_norm_affine_add_cuda,
+            )
+            fused = try_nhwc_channel_norm_affine_add_cuda(other, self)
+            if fused is not None:
+                return _owner._mark_cpu_like(fused, other)
         fused = _try_fused_mod_ln_add(mod_ln, self)
         if fused is not None:
             return fused
@@ -2362,11 +2386,25 @@ def _tensor_radd(self, other):
             return fused
     mod_ln = getattr(self, "_jt_mod_ln_mul", None)
     if mod_ln is not None:
+        if getattr(self, "__dict__", {}).get("_jt_nhwc_norm_mul") is not None:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_norm_affine_add_cuda,
+            )
+            fused = try_nhwc_channel_norm_affine_add_cuda(self, other)
+            if fused is not None:
+                return _owner._mark_cpu_like(fused, self)
         fused = _try_fused_mod_ln_add(mod_ln, other)
         if fused is not None:
             return fused
     mod_ln = getattr(other, "_jt_mod_ln_mul", None)
     if mod_ln is not None:
+        if getattr(other, "__dict__", {}).get("_jt_nhwc_norm_mul") is not None:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_norm_affine_add_cuda,
+            )
+            fused = try_nhwc_channel_norm_affine_add_cuda(other, self)
+            if fused is not None:
+                return _owner._mark_cpu_like(fused, other)
         fused = _try_fused_mod_ln_add(mod_ln, self)
         if fused is not None:
             return fused
@@ -2426,11 +2464,12 @@ def _tag_rope_sin_mul(left, right, out):
         if rh_src is not None:
             out._jt_rope_sin = (rh_src, left)
     plain_ln = getattr(left, "_jt_plain_ln", None)
-    if plain_ln is not None and isinstance(right, _owner.jt.Var):
+    if (isinstance(plain_ln, tuple) and len(plain_ln) >= 2
+            and isinstance(right, _owner.jt.Var)):
         out._jt_mod_ln_mul = (plain_ln[0], plain_ln[1], right, left)
     elif isinstance(right, _owner.jt.Var):
         plain_ln = getattr(right, "_jt_plain_ln", None)
-        if plain_ln is not None:
+        if isinstance(plain_ln, tuple) and len(plain_ln) >= 2:
             out._jt_mod_ln_mul = (plain_ln[0], plain_ln[1], left, right)
     rotated = getattr(left, "_jt_interleaved_rope", None)
     if rotated is not None:
@@ -2438,6 +2477,12 @@ def _tag_rope_sin_mul(left, right, out):
     rotated = getattr(right, "_jt_interleaved_rope", None)
     if rotated is not None:
         return interleaved_rope.tag_product(right, left, out, rotated)
+    if (getattr(left, "__dict__", {}).get("_jt_nhwc_norm") is not None
+            or getattr(right, "__dict__", {}).get("_jt_nhwc_norm") is not None):
+        from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+            tag_nhwc_norm_mul,
+        )
+        return tag_nhwc_norm_mul(left, right, out)
     return out
 
 
@@ -2628,6 +2673,15 @@ def _tensor_rpow(self, other):
 
 
 def _tensor_truediv(self, other):
+    if (isinstance(other, _NativeVar) and other.ndim == 4
+            and other.shape[1] == 1 and not other.is_finished
+            and not _autocast_state.order):
+        from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+            try_nhwc_channel_norm_div_cuda,
+        )
+        fused = try_nhwc_channel_norm_div_cuda(self, other)
+        if fused is not None:
+            return _owner._mark_cpu_like(fused, self)
     fast = _FAST_BINARY
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 6)

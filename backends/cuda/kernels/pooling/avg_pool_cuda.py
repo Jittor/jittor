@@ -45,6 +45,59 @@ __global__ void _jt_aap2d_fwd_k(
     }
 }
 
+template <typename T, typename VecT, typename AccT, int VEC>
+__global__ void _jt_aap2d_nhwc_fwd_k(
+    const VecT* __restrict__ xp,
+    VecT* __restrict__ yp,
+    int64_t N, int64_t H, int64_t W,
+    int64_t oH, int64_t oW, int64_t Cvec
+) {
+    const int64_t oHW = oH * oW;
+    const int64_t total = N * oHW * Cvec;
+    const int64_t in_row_stride = W * Cvec;
+    const int64_t in_batch_stride = H * in_row_stride;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t pix = idx / Cvec;
+        const int64_t cv = idx - pix * Cvec;
+        const int64_t n = pix / oHW;
+        const int64_t rem = pix - n * oHW;
+        const int64_t oh = rem / oW;
+        const int64_t ow = rem - oh * oW;
+
+        const int64_t h0 = (oh * H) / oH;
+        const int64_t h1 = ((oh + 1) * H + oH - 1) / oH;
+        const int64_t w0 = (ow * W) / oW;
+        const int64_t w1 = ((ow + 1) * W + oW - 1) / oW;
+
+        AccT sum[VEC];
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) sum[k] = (AccT)0;
+
+        const VecT* base = xp + n * in_batch_stride + cv;
+        for (int64_t ih = h0; ih < h1; ++ih) {
+            const VecT* row = base + ih * in_row_stride;
+            for (int64_t iw = w0; iw < w1; ++iw) {
+                const VecT v = __ldg(&row[iw * Cvec]);
+                const T* pv = reinterpret_cast<const T*>(&v);
+                #pragma unroll
+                for (int k = 0; k < VEC; ++k) {
+                    sum[k] += (AccT)pv[k];
+                }
+            }
+        }
+        const AccT inv = (AccT)1 / (AccT)((h1 - h0) * (w1 - w0));
+        VecT vout;
+        T* po = reinterpret_cast<T*>(&vout);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            po[k] = (T)(sum[k] * inv);
+        }
+        yp[idx] = vout;
+    }
+}
+
 template <typename T, typename AccT>
 __global__ void _jt_aap2d_bwd_k(
     const T* __restrict__ gp,
@@ -376,6 +429,57 @@ class _AdaptiveAvgPool2dCuda(jt.Function):
             return _adaptive_avg_pool2d_bwd_code(dout.contiguous(), self.in_shape)
 
 
+def _adaptive_avg_pool2d_nhwc_fwd_code(source, out_h, out_w):
+    dname = _dtype_name(source.dtype)
+    acc_t = "double" if dname == "float64" else "float"
+    elem_bytes = 2 if dname in ("float16", "bfloat16") else (4 if dname == "float32" else 8)
+    vec16 = 16 // elem_bytes
+    vec8 = 8 // elem_bytes
+    n, _, _, c = (int(v) for v in source.shape)
+
+    def _branch(vec_t, vec_n, cast_ptr, cvec_expr):
+        in_arg = f"reinterpret_cast<const {vec_t}*>(in0_p)" if cast_ptr else "in0_p"
+        out_arg = f"reinterpret_cast<{vec_t}*>(out0_p)" if cast_ptr else "out0_p"
+        return f"""
+            const int64_t Cvec = {cvec_expr};
+            const int64_t total = N * oH * oW * Cvec;
+            if (total > 0) {{
+                constexpr int threads = 256;
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_aap2d_nhwc_fwd_k<in0_type, {vec_t}, {acc_t}, {vec_n}><<<blocks, threads>>>(
+                    {in_arg}, {out_arg}, N, H, W, oH, oW, Cvec
+                );
+                CHECK(0 == cudaGetLastError());
+            }}"""
+
+    vec8_branch = ""
+    if vec8 > 1:
+        vec8_branch = (
+            "\n        } else if ((row_bytes & 7u) == 0 && (ptr_bits & 7u) == 0) {"
+            + _branch("uint2", vec8, True, f"C / {vec8}")
+        )
+    return jt.code(
+        [n, out_h, out_w, c],
+        source.dtype,
+        [source],
+        cuda_header=_POOL_CUDA_HEADER,
+        cuda_src=f"""
+        const int64_t N = (int64_t)in0->shape[0];
+        const int64_t H = (int64_t)in0->shape[1];
+        const int64_t W = (int64_t)in0->shape[2];
+        const int64_t C = (int64_t)in0->shape[3];
+        const int64_t oH = (int64_t)out0->shape[1];
+        const int64_t oW = (int64_t)out0->shape[2];
+        const size_t row_bytes = (size_t)C * sizeof(in0_type);
+        const size_t ptr_bits = (size_t)in0_p | (size_t)out0_p;
+        if ((row_bytes & 15u) == 0 && (ptr_bits & 15u) == 0) {{{_branch("uint4", vec16, True, f"C / {vec16}")}{vec8_branch}
+        }} else {{{_branch("in0_type", 1, False, "C")}
+        }}
+        """,
+    )
+
+
 def _adaptive_avg_pool2d_cuda(input, output_size):
     dname = _dtype_name(input.dtype)
     if dname not in ("float32", "float64", "float16", "bfloat16"):
@@ -383,7 +487,16 @@ def _adaptive_avg_pool2d_cuda(input, output_size):
     out_h, out_w = int(output_size[0]), int(output_size[1])
     if out_h == 1 and out_w == 1:
         return None
+    from jittor.nn.functional._layout import (
+        channels_last_source, channels_last_view, records_no_grad,
+    )
     with device_scope_like(input):
+        if records_no_grad(input):
+            source = channels_last_source(input)
+            if source is not None:
+                return channels_last_view(
+                    _adaptive_avg_pool2d_nhwc_fwd_code(source, out_h, out_w)
+                ).stop_grad()
         if jt.flags.no_grad:
             return _adaptive_avg_pool2d_fwd_code(input.contiguous(), out_h, out_w)
         return _AdaptiveAvgPool2dCuda(out_h, out_w)(input)

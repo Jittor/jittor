@@ -94,7 +94,7 @@ def _source(n, c, h, w, kh, kw, sh, sw, ph, pw, dh, dw, elem_bytes, has_bias, ha
         align_mask = 7
         load_body = """
         if (aligned) {
-            uint2 raw = reinterpret_cast<const uint2*>(p)[i];
+            uint2 raw = __ldg(&reinterpret_cast<const uint2*>(p)[i]);
             const T* vp = reinterpret_cast<const T*>(&raw);
             return make_float4(static_cast<float>(vp[0]), static_cast<float>(vp[1]),
                                static_cast<float>(vp[2]), static_cast<float>(vp[3]));
@@ -169,6 +169,35 @@ def _source(n, c, h, w, kh, kw, sh, sw, ph, pw, dh, dw, elem_bytes, has_bias, ha
                     result[0].z = fmaf(v.z, k.z, result[0].z);
                     result[0].w = fmaf(v.w, k.w, result[0].w);
                 }}"""
+    elif elem_bytes == 2:
+        values_block = f"""
+            uint2 values[{span}];
+            #pragma unroll
+            for (int t = 0; t < {span}; ++t) {{
+                int ix = col * {sw} - {pw} + t;
+                if ((unsigned)ix < {w}) {{
+                    int vidx = ((batch * {h} + iy) * {w} + ix) * {cv} + ch;
+                    if (aligned) {{
+                        values[t] = __ldg(&reinterpret_cast<const uint2*>(x)[vidx]);
+                    }} else {{
+                        const T* xp = x + 4 * vidx;
+                        uint2 r; T* rp = reinterpret_cast<T*>(&r);
+                        rp[0] = xp[0]; rp[1] = xp[1]; rp[2] = xp[2]; rp[3] = xp[3];
+                        values[t] = r;
+                    }}
+                }} else {{
+                    values[t] = make_uint2(0u, 0u);
+                }}
+            }}"""
+        inner_mac = f"""
+                #pragma unroll
+                for (int t = 0; t < {tile}; ++t) {{
+                    const T* vp = reinterpret_cast<const T*>(&values[t * {sw} + kx * {dw}]);
+                    result[t].x = fmaf(static_cast<float>(vp[0]), k.x, result[t].x);
+                    result[t].y = fmaf(static_cast<float>(vp[1]), k.y, result[t].y);
+                    result[t].z = fmaf(static_cast<float>(vp[2]), k.z, result[t].z);
+                    result[t].w = fmaf(static_cast<float>(vp[3]), k.w, result[t].w);
+                }}"""
     else:
         values_block = f"""
             float4 values[{span}];
@@ -182,14 +211,11 @@ def _source(n, c, h, w, kh, kw, sh, sw, ph, pw, dh, dw, elem_bytes, has_bias, ha
         inner_mac = f"""
                 #pragma unroll
                 for (int t = 0; t < {tile}; ++t) {{
-                    int ix = (col + t) * {sw} - {pw} + kx * {dw};
-                    if ((unsigned)ix < {w}) {{
-                        float4 v = values[t * {sw} + kx * {dw}];
-                        result[t].x = fmaf(v.x, k.x, result[t].x);
-                        result[t].y = fmaf(v.y, k.y, result[t].y);
-                        result[t].z = fmaf(v.z, k.z, result[t].z);
-                        result[t].w = fmaf(v.w, k.w, result[t].w);
-                    }}
+                    float4 v = values[t * {sw} + kx * {dw}];
+                    result[t].x = fmaf(v.x, k.x, result[t].x);
+                    result[t].y = fmaf(v.y, k.y, result[t].y);
+                    result[t].z = fmaf(v.z, k.z, result[t].z);
+                    result[t].w = fmaf(v.w, k.w, result[t].w);
                 }}"""
     if weight_khwc:
         weight_setup = ""
