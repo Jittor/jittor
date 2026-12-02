@@ -306,8 +306,8 @@ class Module:
 
     def dfs(self, parents, k, callback, callback_leave=None, recurse=True):
         ''' An utility function to traverse the module. '''
-        # One pass over ``__dict__`` rather than two. The count handed to the
-        # callback and the set the recursion walks are the same children, and
+        # The count handed to the callback and the set the recursion walks
+        # come from the same registered children, and
         # this runs once per module on every parameters(), state_dict() and
         # named_modules() call -- the hottest Python in a training step, where a
         # module tree is walked more than once per iteration. ``ModuleList``
@@ -1339,11 +1339,7 @@ Returns a handle that removes both halves.
         return self._named_vars("buffers", recurse)
 
     def named_children(self,):
-        childs = []
-        for k,v in self.__dict__.items():
-            if isinstance(v,Module):
-                childs.append((k,v))
-        return childs
+        return _module_children(self)
 
     def _convert_float_vars(self, method):
         '''Convert every floating-point parameter and buffer in this module.'''
