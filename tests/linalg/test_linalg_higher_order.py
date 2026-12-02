@@ -247,3 +247,50 @@ def test_jvp_vjp_and_vmap_of_grad(device, name):
         x = _var(b)
         looped.append(jt.grad(f_jt(x).sum(), x).numpy())
     np.testing.assert_allclose(mapped, np.stack(looped), rtol=1e-12, atol=1e-12)
+
+
+def test_singular_det_backward_returns_cofactor_matrix(device):
+    cases = [
+        (
+            np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.float64),
+            np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.float64),
+        ),
+        (
+            np.array([[0.0, 0.0], [0.0, 0.0]], dtype=np.float64),
+            np.array([[0.0, 0.0], [0.0, 0.0]], dtype=np.float64),
+        ),
+        (
+            np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.float64),
+            np.array([[0.0, 0.0], [-1.0, 0.0]], dtype=np.float64),
+        ),
+        (
+            np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=np.float64),
+            np.array([[-3.0, 6.0, -3.0], [6.0, -12.0, 6.0], [-3.0, 6.0, -3.0]], dtype=np.float64),
+        ),
+        (
+            np.array([[0.0]], dtype=np.float64),
+            np.array([[1.0]], dtype=np.float64),
+        ),
+        (
+            np.array([[1.0 + 2.0j, 0.0], [0.0, 0.0]], dtype=np.complex128),
+            np.array([[0.0, 0.0], [0.0, 1.0 - 2.0j]], dtype=np.complex128),
+        ),
+    ]
+    for mat, expected in cases:
+        x = _var(mat)
+        loss = jt.linalg.det(x).real.sum() if np.iscomplexobj(mat) else jt.linalg.det(x).sum()
+        np.testing.assert_allclose(jt.grad(loss, x).numpy(), expected, rtol=1e-6, atol=1e-6)
+
+    # Batched mix of nonsingular and singular matrices.
+    batch = np.array([
+        [[2.0, 1.0], [3.0, 4.0]],
+        [[1.0, 0.0], [0.0, 0.0]],
+    ], dtype=np.float64)
+    expected_batch = np.array([
+        [[4.0, -3.0], [-1.0, 2.0]],
+        [[0.0, 0.0], [0.0, 1.0]],
+    ], dtype=np.float64)
+    xb = _var(batch)
+    np.testing.assert_allclose(
+        jt.grad(jt.linalg.det(xb).sum(), xb).numpy(), expected_batch, rtol=1e-6, atol=1e-6
+    )

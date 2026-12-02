@@ -49,6 +49,35 @@ class ParameterList(jt.Module):
         """
         return [(k, v) for k, v in self.params.items() if isinstance(v, jt.Var)]
 
+    def _resolve_param_key(self, name):
+        if name in self.params:
+            return name
+        if isinstance(name, str) and name.isdigit():
+            idx = int(name)
+            if idx in self.params:
+                return idx
+        return name
+
+    def _get_var_slot(self, name):
+        key = self._resolve_param_key(name)
+        if key in self.params:
+            return self.params[key]
+        return super()._get_var_slot(name)
+
+    def _set_var_slot(self, name, value):
+        key = self._resolve_param_key(name)
+        if key in self.params or name not in self.__dict__:
+            self.params[key] = value
+            return
+        super()._set_var_slot(name, value)
+
+    def _del_var_slot(self, name):
+        key = self._resolve_param_key(name)
+        if key in self.params:
+            del self.params[key]
+            return
+        super()._del_var_slot(name)
+
     def append(self, var):
         assert isinstance(var, jt.Var), f"argument <{type(var)}> is not jittor var"
         self.params[len(self.params)] = var
