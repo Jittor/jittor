@@ -3330,7 +3330,6 @@ PyObject* eager_rope_source = nullptr;
 PyObject* eager_autocast_order = nullptr;
 uint64 eager_binding_thread = 0;
 PyObject* eager_binary_fallback[6] = {};
-PyObject* eager_copy_fallback = nullptr;
 PyObject* eager_getitem_fallback = nullptr;
 PyObject* eager_mean_fallback = nullptr;
 bool eager_mean_checked = false;
@@ -3798,10 +3797,62 @@ bool graph_replay_stack_active() {
     return active;
 }
 
-PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+// The Tensor type owns the module; this index borrows its reference. Keeping
+// references in C-owned, GC-visible module state allows fallback -> type cycles
+// to be collected and prevents Python dictionary edits from injecting delegates.
+struct EagerCopyState {
+    PyObject* tensor_type;
+    PyObject* fallback;
+};
+std::unordered_map<PyTypeObject*, PyObject*> eager_copy_owners;
+
+int eager_copy_traverse(PyObject* owner, visitproc visit, void* arg) {
+    auto* state = static_cast<EagerCopyState*>(PyModule_GetState(owner));
+    if (state) {
+        Py_VISIT(state->tensor_type);
+        Py_VISIT(state->fallback);
+    }
+    return 0;
+}
+
+int eager_copy_clear(PyObject* owner) {
+    auto* state = static_cast<EagerCopyState*>(PyModule_GetState(owner));
+    if (state) {
+        auto found = eager_copy_owners.find(reinterpret_cast<PyTypeObject*>(state->tensor_type));
+        if (found != eager_copy_owners.end() && found->second == owner)
+            eager_copy_owners.erase(found);
+        Py_CLEAR(state->tensor_type);
+        Py_CLEAR(state->fallback);
+    }
+    return 0;
+}
+
+void eager_copy_free(void* owner) {
+    eager_copy_clear(static_cast<PyObject*>(owner));
+}
+
+static PyModuleDef eager_copy_owner_definition = {
+    PyModuleDef_HEAD_INIT, "_jittor_eager_copy_binding", nullptr,
+    sizeof(EagerCopyState), nullptr, nullptr,
+    eager_copy_traverse, eager_copy_clear, eager_copy_free,
+};
+
+PyObject* eager_copy_call(PyObject* self, PyTypeObject* defining_class,
+                          PyObject* const* args, size_t n, PyObject* keywords) {
+    auto found = eager_copy_owners.find(defining_class);
+    if (found == eager_copy_owners.end()) {
+        PyErr_SetString(PyExc_RuntimeError, "native copy binding state was cleared");
+        return nullptr;
+    }
+    Py_INCREF(found->second);
+    PyObjHolder owner(found->second);
+    auto* state = static_cast<EagerCopyState*>(PyModule_GetState(owner.obj));
+    // Pin this call's delegate before any callback or reentrant installation.
+    Py_INCREF(state->fallback);
+    PyObjHolder fallback(state->fallback);
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
     if (n == 1 && !keywords && no_grad
-            && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && Py_TYPE(self) == defining_class
             && !graph_replay_stack_active()) {
         try {
             GraphEntryScope entry{true};
@@ -3814,7 +3865,7 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
             return nullptr;
         }
     }
-    PyObjHolder method(PyMethod_New(eager_copy_fallback, self));
+    PyObjHolder method(PyMethod_New(fallback.obj, self));
     if (!method.obj) return nullptr;
     return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
 }
@@ -4088,7 +4139,7 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
     }
     static PyMethodDef copy_method = {
         "copy_", reinterpret_cast<PyCFunction>(eager_copy_call),
-        METH_FASTCALL | METH_KEYWORDS, nullptr};
+        METH_METHOD | METH_FASTCALL | METH_KEYWORDS, nullptr};
     static PyMethodDef getitem_method = {
         "__getitem__", reinterpret_cast<PyCFunction>(eager_getitem_call),
         METH_O, nullptr};
@@ -4105,9 +4156,50 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
             } else {
                 PyErr_Clear();
             }
-            replace_reference(eager_copy_fallback, existing_copy);
+            PyObjHolder owner(PyModule_Create(&eager_copy_owner_definition));
+            if (!owner.obj) return nullptr;
+            auto* state = static_cast<EagerCopyState*>(PyModule_GetState(owner.obj));
+            if (!state) return nullptr;
+            Py_INCREF(tensor_type);
+            state->tensor_type = tensor_type;
+            Py_INCREF(existing_copy);
+            state->fallback = existing_copy;
             PyObjHolder descr(PyDescr_NewMethod(ttype, &copy_method));
-            if (PyObject_SetAttrString(tensor_type, "copy_", descr.obj) < 0) return nullptr;
+            if (!descr.obj) return nullptr;
+            // Pin both old anchors while replacing them: a metaclass setter
+            // can reject publication or reenter a currently installed method.
+            PyObjHolder previous_owner;
+            previous_owner.obj = PyDict_GetItemString(ttype->tp_dict, "_jittor_eager_copy_owner");
+            Py_XINCREF(previous_owner.obj);
+            PyObjHolder previous_binding;
+            auto previous = eager_copy_owners.find(ttype);
+            if (previous != eager_copy_owners.end()) {
+                previous_binding.obj = previous->second;
+                Py_INCREF(previous_binding.obj);
+            }
+            // The native index never trusts this writable attribute to resolve
+            // a delegate. Restore our changes if either setter fails.
+            int published = PyObject_SetAttrString(tensor_type, "_jittor_eager_copy_owner", owner.obj);
+            if (published == 0) {
+                eager_copy_owners[ttype] = owner.obj;
+                published = PyObject_SetAttrString(tensor_type, "copy_", descr.obj);
+            }
+            if (published < 0) {
+                PyObject *error_type, *error_value, *error_traceback;
+                PyErr_Fetch(&error_type, &error_value, &error_traceback);
+                if (previous_binding.obj) eager_copy_owners[ttype] = previous_binding.obj;
+                else eager_copy_owners.erase(ttype);
+                // Restore the type dictionary directly so the failing setter
+                // cannot prevent rollback or replace the original exception.
+                if (previous_owner.obj)
+                    PyDict_SetItemString(ttype->tp_dict, "_jittor_eager_copy_owner", previous_owner.obj);
+                else
+                    PyDict_DelItemString(ttype->tp_dict, "_jittor_eager_copy_owner");
+                PyDict_SetItemString(ttype->tp_dict, "copy_", state->fallback);
+                PyType_Modified(ttype);
+                PyErr_Restore(error_type, error_value, error_traceback);
+                return nullptr;
+            }
         }
         PyObject* existing_getitem = PyDict_GetItemString(ttype->tp_dict, "__getitem__");
         if (existing_getitem && !(Py_TYPE(existing_getitem) == &PyMethodDescr_Type
