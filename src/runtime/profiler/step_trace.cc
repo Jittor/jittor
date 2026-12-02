@@ -738,6 +738,7 @@ vector<int64> device_pool_stats(int device) {
             if (a->is_cuda() == host) continue;
             if (!host && a->device() != device) continue;
             std::unique_lock<std::recursive_mutex> lock(a->mutex);
+            a->flush_fast_bin();
             used += a->used_memory;
             reserved += a->used_memory + a->unused_memory;
             for (auto* pool : {&a->small_blocks, &a->large_blocks})

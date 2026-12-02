@@ -135,7 +135,6 @@ void accelerator_sync(uint64 devices) {
         checkCudaErrors(cudaDeviceSynchronize());
         return;
     }
-    checkCudaErrors(cudaGetLastError());
     int previous = accelerator_current();
     try {
         for (int device = 0; device < 64; ++device) {

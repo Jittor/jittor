@@ -2913,17 +2913,21 @@ void sync_all(bool device_sync) {
                     | pending_outstanding_accelerator_devices();
                 if (runtime_use_cuda() || wait_devices) {
                     int entry_device = runtime_use_cuda() ? current_device() : -1;
-                    if (runtime_use_cuda() && wait_devices && entry_device >= 0 && entry_device < 64)
-                        wait_devices |= 1ull << entry_device;
+                    uint64 sync_mask = wait_devices;
+                    if (runtime_use_cuda() && entry_device >= 0 && entry_device < 64) {
+                        uint64 cur_bit = 1ull << entry_device;
+                        if (wait_devices == cur_bit) sync_mask = 0;
+                        else if (wait_devices) sync_mask = wait_devices | cur_bit;
+                    }
                     runtime_executor().last_is_cuda = false;
                     try {
                         DeviceWaitScope wait;
-                        sync_devices(wait_devices);
+                        sync_devices(sync_mask);
                     } catch (const std::exception&) {
                         if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
                         throw;
                     }
-                    uint64 synced = wait_devices;
+                    uint64 synced = sync_mask;
                     if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
                         synced = 1ull << entry_device;
                     clear_outstanding_accelerator_devices(synced);
@@ -3025,17 +3029,21 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                     uint64 wait_devices = fetch_devices | extra_devices;
                     if (runtime_use_cuda() || wait_devices) {
                         int entry_device = runtime_use_cuda() ? current_device() : -1;
-                        if (runtime_use_cuda() && wait_devices && entry_device >= 0 && entry_device < 64)
-                            wait_devices |= 1ull << entry_device;
+                        uint64 sync_mask = wait_devices;
+                        if (runtime_use_cuda() && entry_device >= 0 && entry_device < 64) {
+                            uint64 cur_bit = 1ull << entry_device;
+                            if (wait_devices == cur_bit) sync_mask = 0;
+                            else if (wait_devices) sync_mask = wait_devices | cur_bit;
+                        }
                         runtime_executor().last_is_cuda = false;
                         try {
                             DeviceWaitScope wait;
-                            sync_devices(wait_devices);
+                            sync_devices(sync_mask);
                         } catch (const std::exception&) {
                             if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
                             throw;
                         }
-                        uint64 synced = wait_devices;
+                        uint64 synced = sync_mask;
                         if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
                             synced = 1ull << entry_device;
                         clear_outstanding_accelerator_devices(synced);

@@ -240,6 +240,7 @@ vector<int64> memory_history_segments(int device) {
         if (!a->is_cuda() || a->device() != device) continue;
         // Read under the pool's own lock: alloc and free relink the chains.
         std::unique_lock<std::recursive_mutex> lock(a->mutex);
+        a->flush_fast_bin();
         vector<CachingBlock*> heads;
         auto add = [&](CachingBlock* b) { if (b && !b->prev) heads.push_back(b); };
         for (auto& kv : a->small_blocks.blocks) add(kv.second);
