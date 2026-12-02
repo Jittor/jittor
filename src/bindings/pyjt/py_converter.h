@@ -572,12 +572,12 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
         _fill_scalar_array_args(args, (int8)is_true, ns_bool);
         return args;
     }
-    // A complex scalar. jittor's complex support is complex64 throughout --
-    // binary_dtype_infer returns ns_complex64 for every complex combination --
-    // so narrow here the same way a python float becomes float32 above.
-    // This has to precede the numpy scalar path: numpy's complex128 is a
-    // subclass of python complex, and NPY_CDOUBLE has no NanoString.
-    if (PyComplex_Check(obj)) {
+    // A Python complex scalar narrows to complex64 here just as Python float
+    // narrows to float32. NumPy complex128 scalars are subclasses of Python
+    // complex and go through the NumPy array branch below so they keep
+    // ns_complex128, matching np.float64.
+    if (PyComplex_CheckExact(obj)
+            || (PyComplex_Check(obj) && !PyObject_TypeCheck(obj, PyNumberArrType_Type))) {
         T args;
         args.buffer.reset(new char[sizeof(float32) * 2]);
         auto* p = (float32*)args.buffer.get();
