@@ -146,6 +146,36 @@ def npu_swiglu(input, dim=-1):
     return (gate * jt.sigmoid(gate)) * value
 
 
+def memory_allocated(device=None):
+    """Live bytes in Jittor's allocator on the selected ACL device."""
+    return int(jt.core.device_memory_used(_index(device)))
+
+
+def memory_reserved(device=None):
+    """Live plus cached bytes in Jittor's selected ACL device pools."""
+    return int(jt.core.device_memory_reserved(_index(device)))
+
+
+def max_memory_allocated(device=None):
+    """Peak live bytes in Jittor's selected ACL device pools."""
+    return int(jt.core.device_memory_peak(_index(device)))
+
+
+def max_memory_reserved(device=None):
+    """Peak live plus cached bytes in Jittor's selected ACL device pools."""
+    return int(jt.core.device_memory_reserved_peak(_index(device)))
+
+
+def reset_peak_memory_stats(device=None):
+    """Restart the selected device's allocator peaks at its current usage."""
+    jt.core.reset_device_memory_peak(_index(device))
+
+
+def reset_max_memory_allocated(device=None):
+    """Legacy Torch alias, which resets all allocator peak statistics."""
+    return reset_peak_memory_stats(device)
+
+
 def _unsupported(*args, **kw):
     raise NotImplementedError(
         "This NPU API is outside the Jittor ACL device facade")
@@ -156,9 +186,8 @@ def _unsupported(*args, **kw):
 #: as a measurement, and a caller cannot tell it from one.
 _REFUSED = (
     "is_initialized", "get_device_name", "get_device_properties",
-    "reset_max_memory_allocated", "reset_peak_memory_stats", "memory_stats",
-    "memory_allocated", "max_memory_allocated", "memory_reserved",
-    "max_memory_reserved", "mem_get_info",
+    "memory_stats",
+    "mem_get_info",
     "current_stream", "default_stream", "set_stream", "Stream", "Event",
     "set_compile_mode", "ipc_collect",
 )
@@ -166,6 +195,8 @@ _REFUSED = (
 _SUPPORTED = ("is_available", "device_count", "current_device", "set_device",
               "device", "synchronize", "empty_cache", "is_bf16_supported",
               "manual_seed", "manual_seed_all",
+              'memory_allocated', 'memory_reserved', 'max_memory_allocated',
+              'max_memory_reserved', 'reset_peak_memory_stats', 'reset_max_memory_allocated',
               "npu_rms_norm", "npu_rotary_mul", "npu_swiglu")
 
 
@@ -191,6 +222,13 @@ def install(ctx):
         npu, "torch.npu", ("manual_seed", "manual_seed_all"),
         Fidelity.EXACT,
         "Seeds the ACL random generator used by Jittor device operations.")
+    register_api_bindings(
+        npu, "torch.npu",
+        (
+              'memory_allocated', 'memory_reserved', 'max_memory_allocated',
+              'max_memory_reserved', 'reset_peak_memory_stats', 'reset_max_memory_allocated',
+        ), Fidelity.EXACT,
+        'Real per-device Jittor allocator counters and peak reset.')
     register_api_bindings(
         npu, "torch.npu", ("synchronize", "empty_cache"), Fidelity.APPROXIMATE,
         "Submits Jittor's pending work and waits for every device it "
