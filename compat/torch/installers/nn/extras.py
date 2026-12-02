@@ -123,7 +123,7 @@ from .extra_api import (
     weight_norm,
 )
 from ...context import get_install_context
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 
 def _mk_nn_submod(_modules, modules_pkg, _name, **_attrs):
     import types as _types_nn_private
@@ -181,6 +181,55 @@ def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
                 renamed_metadata.append((key, key[len(prefix):]))
         for key, renamed in renamed_metadata:
             metadata[renamed] = metadata.pop(key)
+
+
+def _conv_transpose2d_execute(self, x):
+    if (jt.flags.no_grad and not jt.flags.amp_reg
+            and self.groups == 1 and self.stride == self.kernel_size
+            and self.padding == (0, 0) and self.output_padding == (0, 0)
+            and self.dilation == (1, 1)
+            and isinstance(x, jt.Var) and x._is_pending_contiguous()):
+        return jt.nn.conv_transpose(
+            x, self.weight, self.bias,
+            self.stride, self.padding, self.output_padding,
+            self.groups, self.dilation,
+        )
+    return type(self)._torch_native_ct2d_execute(self, x)
+
+
+def _bind_conv_transpose2d(nn):
+    cls = getattr(nn, "ConvTranspose2d", None)
+    if cls is not None and not getattr(cls, "_torch_nhwc_peel_patched", False):
+        cls._torch_native_ct2d_execute = staticmethod(cls.execute)
+        cls.execute = _conv_transpose2d_execute
+        cls._torch_nhwc_peel_patched = True
+
+
+class _LayerNormInitializer:
+    """Retain the native initializer belonging to this frontend's class."""
+    def __init__(self, original):
+        self.original = original
+        self.__wrapped__ = original
+        self.__name__ = "__init__"
+
+    def __get__(self, instance, owner=None):
+        return self if instance is None else MethodType(self, instance)
+
+    def __call__(self, module, *args, **kwargs):
+        self.original(module, *args, **kwargs)
+        if not module.elementwise_affine and module.weight is None and module.bias is None:
+            # Preserve the non-affine AdaLN/modulated-LayerNorm fusion path.
+            from jittor._runtime.graph_replay import release_auto_replay
+            module.execute = module._plain_layer_norm_execute
+            release_auto_replay(module)
+
+
+def _bind_plain_layer_norm(nn):
+    cls = getattr(nn, "LayerNorm", None)
+    if cls is not None and not getattr(cls, "_torch_plain_ln_patched", False):
+        cls._plain_layer_norm_execute = _plain_layer_norm_execute
+        cls.__init__ = _LayerNormInitializer(cls.__init__)
+        cls._torch_plain_ln_patched = True
 
 
 def _install_nn_extras(nn, registry=None):
@@ -596,25 +645,7 @@ def _install_nn_extras(nn, registry=None):
             _c.transposed = True
             if not hasattr(_c, "output_padding"):
                 _c.output_padding = (0, 0)
-    _ct2d = getattr(nn, "ConvTranspose2d", None)
-    if _ct2d is not None and not getattr(_ct2d, "_torch_nhwc_peel_patched", False):
-        _orig_ct2d_fn = _ct2d.execute
-
-        def _conv_transpose2d_execute(self, x):
-            if (jt.flags.no_grad and not jt.flags.amp_reg
-                    and self.groups == 1 and self.stride == self.kernel_size
-                    and self.padding == (0, 0) and self.output_padding == (0, 0)
-                    and self.dilation == (1, 1)
-                    and isinstance(x, jt.Var) and x._is_pending_contiguous()):
-                return jt.nn.conv_transpose(
-                    x, self.weight, self.bias,
-                    self.stride, self.padding, self.output_padding,
-                    self.groups, self.dilation,
-                )
-            return _orig_ct2d_fn(self, x)
-
-        _ct2d.execute = _conv_transpose2d_execute
-        _ct2d._torch_nhwc_peel_patched = True
+    _bind_conv_transpose2d(nn)
 
     # torch's nn.Dropout/Dropout2d/Dropout3d take an `inplace` kwarg that jittor's
     # don't (DETR-family configs pass dropout=dict(..., inplace=...)). Make the
@@ -671,29 +702,7 @@ def _install_nn_extras(nn, registry=None):
             "Linear subclass marker used by quantization passes such as TorchAO",
         )
 
-    ln_cls = getattr(nn, "LayerNorm", None)
-    if ln_cls is not None and not getattr(ln_cls, "_torch_plain_ln_patched", False):
-        import functools as _functools_ln
-        _orig_ln_init = ln_cls.__init__
-
-        ln_cls._plain_layer_norm_execute = _plain_layer_norm_execute
-
-        @_functools_ln.wraps(_orig_ln_init)
-        def _layer_norm_init(self, *args, **kwargs):
-            _orig_ln_init(self, *args, **kwargs)
-            if not self.elementwise_affine and self.weight is None and self.bias is None:
-                # Route non-affine LayerNorm through `layer_norm_cuda` so
-                # `_jt_plain_ln` is attached for downstream AdaLN / modulated
-                # LayerNorm (+ gated residual) fusion while keeping affine
-                # LayerNorm on the C++ FastExecuteKind::LayerNorm path.
-                # Opt out of leaf auto_graph_replay so repeated top-level calls
-                # stay lazy and keep `_jt_plain_ln` intact for modulation fusion.
-                from jittor._runtime.graph_replay import release_auto_replay
-                self.execute = self._plain_layer_norm_execute
-                release_auto_replay(self)
-
-        ln_cls.__init__ = _layer_norm_init
-        ln_cls._torch_plain_ln_patched = True
+    _bind_plain_layer_norm(nn)
 
     embedding_cls = getattr(nn, "Embedding", None)
     if (embedding_cls is not None and
