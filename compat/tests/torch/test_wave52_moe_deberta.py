@@ -30,7 +30,7 @@ def _check_step_capture_and_mutation(fn, x, x_alt, *, atol=1e-4, rtol=1e-4, expe
         ref_diff = float((ref1.float() - ref2.float()).abs().max().item())
         assert ref_diff > 1e-4, f"Test inputs must produce distinct outputs (diff={ref_diff})"
 
-        compiled = torch.compile(fn)
+        compiled = torch.compile(fn, mode="reduce-overhead")
         x.copy_(x_orig)
         for _ in range(5):
             out1 = compiled(x)
@@ -45,7 +45,7 @@ def _check_step_capture_and_mutation(fn, x, x_alt, *, atol=1e-4, rtol=1e-4, expe
         obs_diff = float((out1.float() - out2.float()).abs().max().item())
         assert obs_diff > 1e-4, f"In-place mutation did not propagate (diff={obs_diff})"
 
-        stats = jt.step_capture_stats(compiled)
+        stats = compiled.stats
         if expect_replay:
             assert stats.get("replayed", 0) >= 1, f"Expected StepCapture replay, got {stats}"
 
@@ -318,13 +318,13 @@ def test_host_cache_iter_binary_where_3d_and_nonzero():
 
         s1 = torch.zeros((16, 2), device="cuda", dtype=torch.int64)
         s2 = torch.ones((16, 2), device="cuda", dtype=torch.int64)
-        compiled = torch.compile(_dynamic_route)
+        compiled = torch.compile(_dynamic_route, mode="reduce-overhead")
         for _ in range(4):
             _ = compiled(s1)
         s1.copy_(s2)
         out_dyn = compiled(s1)
         _assert_close(out_dyn, torch.tensor([32.0], device="cuda"), atol=1e-5, rtol=1e-5)
-        assert jt.step_capture_stats(compiled).get("replayed", 0) == 0
+        assert compiled.stats.get("replayed", 0) == 0
 
 
 def test_cuda_eager_sgemm_and_swiglu_parity():

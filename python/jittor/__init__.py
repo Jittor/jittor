@@ -149,7 +149,6 @@ from ._core.flags import _core_flags
 _publish(globals(), _core_api, _core_api.__all__)
 import jittor.ops as ops
 from .backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_kernels
-from .backends.cuda.kernels import indexing as _cuda_indexing_kernels
 from .tools.benchmarking import BenchmarkResult, benchmark
 
 # The runtime installs its monkeypatches from here on, in a fixed order that

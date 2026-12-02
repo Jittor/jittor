@@ -5,6 +5,15 @@ from jittor_core import Var
 from .._core.dtypes import dtype_name as _jittor_dtype_name
 from .._runtime.dispatch import try_dispatch
 
+_CUDA_INDEXING_LOADED = False
+
+
+def _ensure_cuda_indexing():
+    global _CUDA_INDEXING_LOADED
+    if not _CUDA_INDEXING_LOADED:
+        _CUDA_INDEXING_LOADED = True
+        from jittor.backends.cuda.kernels import indexing as _cuda_indexing_kernels  # noqa: F401
+
 def index_add_(x, dim, index, tensor):
     """ Take out each index subscript vector of the dim dimension and add the corresponding tensor variable.
 
@@ -301,6 +310,7 @@ def index_add(x, dim, index, source, alpha=1):
     index, which is last-write-wins (does NOT accumulate dups), so route through
     scatter_add (the proper reduce='add' path) with the 1-D index broadcast to source. '''
     d = dim if dim >= 0 else dim + x.ndim
+    _ensure_cuda_indexing()
     result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
     if result is not None:
         return result
@@ -336,6 +346,7 @@ Example::
     '''
     dim = _indexing_dim("gather", x, dim)
     _indexing_index("gather", x, dim, index, bounded=True)
+    _ensure_cuda_indexing()
     result = try_dispatch("tensor.gather", x, dim, index)
     if result is not None:
         return result
