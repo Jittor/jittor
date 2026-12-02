@@ -522,7 +522,7 @@ def activate_bridge(real=None):
 
         def _bridge_run(self, *args, grid=None, warmup=False, **kwargs):
             if _args_have_jittor_var(args, kwargs):
-                return backend.run(self, args, kwargs, grid)
+                return backend.run(self, args, kwargs, grid, warmup=warmup)
             return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
 
         _bridge_run._jittor_orig = orig_run

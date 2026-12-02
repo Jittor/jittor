@@ -1237,6 +1237,132 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
             updated[1:] += 1
             np.testing.assert_array_equal(base.numpy(), updated)
 
+    def test_constexpr_cache_distinguishes_int_and_float(self):
+        self._prepare()
+
+        @triton.jit
+        def add_const(src, dst, C: tl.constexpr):
+            tl.store(dst, tl.load(src) + C)
+
+        src = jt.array([1 << 24], dtype="int32").cuda()
+        dst = jt.zeros((1,), dtype="int32").cuda()
+        add_const[(1,)](src, dst, 1)
+        self.assertEqual(int(dst.item()), 16_777_217)
+        add_const[(1,)](src, dst, 1.0)
+        self.assertEqual(int(dst.item()), 16_777_216)
+
+    def test_host_resident_tensor_writes_are_copied_back(self):
+        self._prepare()
+
+        @triton.jit
+        def write_val(dst):
+            tl.store(dst, 7)
+
+        @triton.jit
+        def inc_inplace(src, dst):
+            tl.store(dst, tl.load(src) + 5)
+
+        dst_cpu = jt.zeros((1,), dtype="int32").cpu()
+        write_val[(1,)](dst_cpu)
+        self.assertEqual(int(dst_cpu.item()), 7)
+
+        # Aliased host tensor passed as both input and output must share GPU buffer and write back.
+        alias_cpu = jt.array([10], dtype="int32").cpu()
+        inc_inplace[(1,)](alias_cpu, alias_cpu)
+        self.assertEqual(int(alias_cpu.item()), 15)
+
+        # View of a host tensor writes back into its base tensor.
+        base_cpu = jt.zeros((3,), dtype="int32").cpu()
+        view_cpu = base_cpu[1:2]
+        write_val[(1,)](view_cpu)
+        np.testing.assert_array_equal(base_cpu.numpy(), np.array([0, 7, 0], dtype=np.int32))
+
+    def test_warmup_compiles_without_executing_kernel(self):
+        self._prepare()
+
+        @triton.jit
+        def fill_const(dst):
+            tl.store(dst, 7)
+
+        dst = jt.zeros((1,), dtype="int32").cuda()
+        compiled = fill_const.run(dst, grid=(1,), warmup=True)
+        self.assertIsNotNone(compiled)
+        self.assertEqual(int(dst.item()), 0)
+
+        compiled2 = fill_const.warmup(dst, grid=(1,))
+        self.assertIsNotNone(compiled2)
+        self.assertEqual(int(dst.item()), 0)
+
+    def test_unsigned_64bit_runtime_scalar_across_launchers(self):
+        self._prepare()
+
+        @triton.jit
+        def is_positive_u64(dst, n):
+            tl.store(dst, (n > 0).to(tl.int32))
+
+        val = (1 << 63) + 1
+        for env in (
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "0"},
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "1"},
+            {"JITTOR_TRITON_GRAPH_NODE": "1"},
+        ):
+            with mock.patch.dict(os.environ, env), jt.no_grad():
+                dst = jt.zeros((1,), dtype="int32").cuda()
+                is_positive_u64[(1,)](dst, val)
+                self.assertEqual(int(dst.item()), 1, f"failed under env={env}")
+
+    def test_declared_num_warps_and_num_stages_params_eager_and_graph(self):
+        self._prepare()
+
+        @triton.jit
+        def write_meta_params(dst, num_warps: tl.constexpr = 4, num_stages: tl.constexpr = 2):
+            tl.store(dst, num_warps * 100 + num_stages)
+
+        for graph_mode in ("0", "1"):
+            with mock.patch.dict(os.environ, {"JITTOR_TRITON_GRAPH_NODE": graph_mode}), jt.no_grad():
+                dst = jt.zeros((1,), dtype="int32").cuda()
+                write_meta_params[(1,)](dst, num_warps=8, num_stages=5)
+                self.assertEqual(int(dst.item()), 805, f"failed under graph_node={graph_mode}")
+
+    def test_graph_fallback_evaluates_callable_grid_once(self):
+        self._prepare()
+
+        @triton.jit
+        def write_pid_one(dst):
+            tl.store(dst + tl.program_id(0), 1)
+
+        calls = []
+
+        def grid(meta):
+            calls.append(None)
+            return (len(calls),)
+
+        base = jt.zeros((3,), dtype="int32").cuda()
+        view = base[1:]
+        self.assertTrue(view._has_view_provenance())
+        with mock.patch.dict(os.environ, {"JITTOR_TRITON_GRAPH_NODE": "1"}), jt.no_grad():
+            write_pid_one[grid](view)
+        self.assertEqual(len(calls), 1)
+        np.testing.assert_array_equal(base.numpy(), np.array([0, 1, 0], dtype=np.int32))
+
+    def test_zero_sized_grid_is_noop_across_launchers(self):
+        self._prepare()
+
+        @triton.jit
+        def fill_seven(dst):
+            tl.store(dst, 7)
+
+        for env in (
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "0"},
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "1"},
+            {"JITTOR_TRITON_GRAPH_NODE": "1"},
+        ):
+            with mock.patch.dict(os.environ, env), jt.no_grad():
+                dst = jt.zeros((1,), dtype="int32").cuda()
+                for empty_grid in ((0,), (2, 0), (1, 1, 0)):
+                    fill_seven[empty_grid](dst)
+                    self.assertEqual(int(dst.item()), 0, f"failed for grid={empty_grid} env={env}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
