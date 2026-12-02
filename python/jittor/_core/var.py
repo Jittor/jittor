@@ -289,7 +289,7 @@ def to_device(self, device):
     # Testing `location() != "cpu"` also accepted "none", which is what an
     # unmaterialized Var reports -- so `x.cpu().cuda()` with no sync in between
     # matched the index, skipped the copy and silently stayed on the host.
-    if device == self.device_id and self.location() == "device":
+    if self.placement_backend > 0 and device == self.device_id and self.location() == "device":
         return self
     return _core_to_device(self, device)
 
@@ -320,8 +320,8 @@ def _logical_device_spelling(var):
 
     Explicit placement (``placement_backend >= 0``) is authoritative even when
     the executor temporarily parked the bytes in host memory (e.g., via
-    ``migrate_to_cpu()``) or before materialization. Unplaced Vars fall back to
-    pending host copies, materialized residency, or the ambient backend.
+    ``migrate_to_cpu()``) or before materialization. Unplaced native Vars follow
+    the ambient runtime backend rather than temporary host staging.
     '''
     pb = ori_int(var.placement_backend)
     if pb == 0:
@@ -335,19 +335,10 @@ def _logical_device_spelling(var):
         return "%s:%d" % (backend, index if index >= 0 else 0)
     if getattr(var, "_pending_host_copy", False):
         return "cpu"
-    where = var.location()
-    if where == "cpu":
-        return "cpu"
     import jittor as _jt
-    accel_kind = "npu" if getattr(_jt.compiler, "has_acl", False) else "cuda"
-    if where in ("device", "disk"):
-        index = ori_int(var.device_id)
-        if index < 0:
-            cur_fn = getattr(core, "current_device", None)
-            index = ori_int(cur_fn()) if cur_fn is not None else 0
-        return "%s:%d" % (accel_kind, index if index >= 0 else 0)
     if not _jt.flags.use_cuda:
         return "cpu"
+    accel_kind = "npu" if getattr(_jt.compiler, "has_acl", False) else "cuda"
     index = ori_int(var.device_id)
     if index < 0:
         cur_fn = getattr(core, "current_device", None)

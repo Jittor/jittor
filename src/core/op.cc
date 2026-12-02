@@ -347,18 +347,20 @@ static bool is_constant_scalar(Var* v) {
 }
 
 static inline BackendId effective_implicit_backend(Var* v) {
-    if (v->allocator)
-        return v->allocator->is_cuda() ? accelerator_backend_id() : BackendId::Cpu;
+    // Unplaced native Vars follow the runtime backend even when temporarily
+    // staged on the host via migrate_to_cpu().
     if (v->flag(VarFlags::_host_resident))
         return BackendId::Cpu;
     return runtime_use_cuda() ? accelerator_backend_id() : BackendId::Cpu;
 }
 
-// Move a pending scalar, and the pending subgraph that produces it, onto
-// `dev`. Refuses (returning false) if that subgraph reaches data that already
-// exists on another device or crosses an explicit device copy boundary -- then
-// it is not a scalar constant being placed, it is a genuine cross-device use.
-static bool retarget_pending(Var* v, int dev, TensorPlacement placement = {}) {
+// Validate whether a pending scalar and its producer subgraph can be moved
+// onto `dev`/`placement` without disturbing any existing consumer or crossing
+// a manual-device/published boundary. Populates `out_seen` on success without
+// mutating any Var so callers can validate all operands atomically first.
+static bool collect_retarget_pending(
+    Var* v, int dev, const Op* current_op, vector<Var*>& out_seen,
+    TensorPlacement placement = {}) {
     if (v->device_id == dev && (!placement.explicit_backend || v->placement == placement)) return true;
     if (v->is_finished()) return false;
     vector<Var*> seen;
@@ -410,10 +412,19 @@ static bool retarget_pending(Var* v, int dev, TensorPlacement placement = {}) {
             if (!dup) queue.push_back(e.node);
         }
     }
+    // Refuse mutating a shared pending constant that already has another
+    // consumer outside this subgraph (retarging it in place would invalidate
+    // the earlier consumer's device assignment).
     for (Var* var : seen) {
-        var->device_id = dev;
-        if (placement.explicit_backend) var->placement = placement;
+        for (auto& e : var->_outputs) {
+            Node* consumer = e.node;
+            if (consumer == static_cast<const Node*>(current_op)) continue;
+            bool in_subgraph = false;
+            for (auto* q : queue) if (q == consumer) { in_subgraph = true; break; }
+            if (!in_subgraph) return false;
+        }
     }
+    for (Var* var : seen) out_seen.push_back(var);
     return true;
 }
 
@@ -449,23 +460,30 @@ void Op::propagate_device() {
     }
     if (target.explicit_backend) {
         const int dev = target.device.backend == BackendId::Cpu ? -1 : target.device.index;
+        vector<Var*> to_retarget;
+        // Phase 1: validate every input atomically before mutating any node.
         for (Var* v : inputs()) {
             if (v->placement == target) continue;
             if (!v->placement.explicit_backend) {
                 BackendId v_backend = effective_implicit_backend(v);
                 if (v_backend != target.device.backend) {
-                    if (is_pending_scalar(v) && retarget_pending(v, dev, target)) continue;
+                    if (is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)) continue;
                     USER_ERROR << "Expected all tensor inputs on the same backend and device for" << name()
                         << "; use an explicit device copy before mixing CPU and accelerator tensors";
                 }
                 if (dev < 0 || v->device_id < 0 || v->device_id == dev) continue;
-                if (is_pending_scalar(v) && retarget_pending(v, dev, target)) continue;
+                if (is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)) continue;
                 USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
                     << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
                     << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
             }
-            if (!(is_pending_scalar(v) && retarget_pending(v, dev, target)))
+            if (!(is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)))
                 fail_mixed_placement(this, target, v->placement);
+        }
+        // Phase 2: commit retargeted pending scalars and stamp outputs.
+        for (Var* var : to_retarget) {
+            var->device_id = dev;
+            var->placement = target;
         }
         for (Var* v : outputs()) {
             v->placement = target;
@@ -492,12 +510,15 @@ void Op::propagate_device() {
         for (Var* v : inputs())
             if (v->device_id >= 0) { dev = v->device_id; break; }
     if (dev < 0) return;
+    vector<Var*> to_retarget;
     for (Var* v : inputs())
         if (v->device_id != dev && v->device_id >= 0
-                && !(is_pending_scalar(v) && retarget_pending(v, dev)))
+                && !(is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget)))
             USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
                 << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
                 << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+    for (Var* var : to_retarget)
+        var->device_id = dev;
     for (Var* v : outputs())
         v->device_id = dev;
 }

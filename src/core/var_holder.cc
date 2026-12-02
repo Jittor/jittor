@@ -14,6 +14,7 @@
 #include "ops/layout_propagation.h"
 #include "core/var.h"
 #include "core/executor.h"
+#include "core/exec_runner.h"
 #include "core/event_queue.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
@@ -1968,16 +1969,16 @@ string VarHolder::to_string() {
 }
 
 VarHolder* VarHolder::assign(VarHolder* v) {
-    return assign_impl(v, true);
+    return assign_impl(v, true, false);
 }
 
 VarHolder* VarHolder::rebind_detached(VarHolder* v) {
     drop_view();
     orphan_views();
-    return assign_impl(v, true);
+    return assign_impl(v, true, true);
 }
 
-VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy) {
+VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
     if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
@@ -1990,17 +1991,27 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy) {
         // disabled flag below still snapshots the frozen input edge.
         replacement.set_stop_grad(false);
     }
-    record_inplace_write();
-    // `assign` is the in-place primitive every `x.foo_()` funnels through, so
-    // this is the one place that has to know that an in-place write to a view
-    // is a write to the thing it is a view of.
-    // Rebinding the base already refreshes this holder from the updated base.
-    // Keep that graph: replacing it again by the bare RHS would drop the old
-    // base's zero-gradient edge for a slice copy (Torch's CopySlices rule).
-    if (write_through_view(replacement.ptr, preserve_grad_policy)) return this;
+    if (!detached) {
+        record_inplace_write();
+        // `assign` is the in-place primitive every `x.foo_()` funnels through, so
+        // this is the one place that has to know that an in-place write to a view
+        // is a write to the thing it is a view of.
+        // Rebinding the base already refreshes this holder from the updated base.
+        // Keep that graph: replacing it again by the bare RHS would drop the old
+        // base's zero-gradient edge for a slice copy (Torch's CopySlices rule).
+        if (write_through_view(replacement.ptr, preserve_grad_policy)) return this;
+    }
     note_rebind(this);
     drop_capture_record(this);
-    assign_var(replacement.ptr, var, preserve_grad_policy);
+    if (detached) {
+        // Detached rebinding (Module.to/cpu/cuda) replaces storage with an
+        // independent tensor: preserve hooks/name without bumping or aliasing
+        // the former view's shared storage_version_token.
+        if (var->grad_hook) replacement->grad_hook = var->grad_hook;
+        if (var->name.ptr && !replacement->name.ptr) replacement->name = var->name;
+    } else {
+        assign_var(replacement.ptr, var, preserve_grad_policy);
+    }
     release_holder();
     replacement->own_both_liveness();
     var->release_both_liveness();
@@ -2831,7 +2842,11 @@ void sync_all(bool device_sync) {
     graph_check();
     runtime_executor().run_sync(vars, device_sync); //need sync at last
     #ifdef HAS_ACCELERATOR
-    if (!device_sync) {
+    if (device_sync) {
+        // Also wait for any asynchronously submitted explicit accelerator work
+        // whose roots were already materialized or whose holders were released.
+        sync_outstanding_accelerator_devices();
+    } else {
         // A ready fetch callback must progress even when no pending graph
         // remains. run_sync drains callbacks after a device wait; an async
         // caller deliberately avoids that wait and may otherwise poll forever.

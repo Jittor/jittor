@@ -39,4 +39,9 @@ namespace jittor {
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                    vector<Var*>& vars, bool device_sync, int entry_device);
 
+// Wait for any accelerator devices with asynchronously submitted work that
+// has not yet been synchronized (e.g. explicit CUDA runs submitted while
+// use_cuda=0 before a global sync_all(true) barrier).
+void sync_outstanding_accelerator_devices();
+
 } // jittor

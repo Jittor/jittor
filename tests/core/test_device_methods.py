@@ -119,14 +119,10 @@ class TestNativeModuleCpuAndTo(unittest.TestCase):
             steps_ref = module.steps
             sliced_ref = module.sliced
 
-            self.assertIs(module.cpu(), module)
-            self.assertIs(module.weight, weight_ref)
-            self.assertIs(module.scale, scale_ref)
-            self.assertEqual(module.weight.placement_backend, 0)
-            self.assertEqual(module.scale.placement_backend, 0)
-
+            # Direct cast of a registered view (without prior module.cpu())
+            # must detach the buffer without writing rounded values into base.
             self.assertIs(module.to(dtype="float16"), module)
-            jt.sync([module.weight, module.scale, module.steps, module.sliced, base])
+            jt.sync([module.weight, module.scale, module.steps, module.sliced, module.phase, base])
             self.assertIs(module.weight, weight_ref)
             self.assertIs(module.scale, scale_ref)
             self.assertIs(module.steps, steps_ref)
@@ -134,15 +130,24 @@ class TestNativeModuleCpuAndTo(unittest.TestCase):
             self.assertEqual(str(module.weight.dtype), "float16")
             self.assertEqual(str(module.scale.dtype), "float16")
             self.assertEqual(str(module.steps.dtype), "int64")
-            # Registered view buffer detaches on conversion without writing
-            # rounded values back into its former base tensor.
             self.assertEqual(str(module.sliced.dtype), "float16")
+            self.assertEqual(str(module.phase.dtype), "float16")
             self.assertEqual(str(base.dtype), "float32")
             np.testing.assert_allclose(base.numpy(), np.array([1.0, 1.0001], dtype="float32"), rtol=0, atol=0)
 
-            # Complex buffers convert along with floating parameters.
-            module.to(dtype="complex128")
-            self.assertEqual(str(module.phase.dtype), "complex128")
+            self.assertIs(module.cpu(), module)
+            self.assertIs(module.weight, weight_ref)
+            self.assertEqual(module.weight.placement_backend, 0)
+            self.assertEqual(module.scale.placement_backend, 0)
+
+            # Complex <-> real conversions apply uniformly across floating and complex buffers.
+            complex_mod = jt.Module()
+            complex_mod.register_buffer("phase", jt.array(np.array([1.5 + 2.0j], dtype="complex64")))
+            complex_mod.to(dtype="complex128")
+            self.assertEqual(str(complex_mod.phase.dtype), "complex128")
+            complex_mod.to(dtype="float32")
+            self.assertEqual(str(complex_mod.phase.dtype), "float32")
+            np.testing.assert_allclose(complex_mod.phase.numpy(), np.array([1.5], dtype="float32"))
 
             # Integer/bool target dtypes are rejected on Module.to.
             with self.assertRaises(TypeError):

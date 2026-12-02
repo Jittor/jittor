@@ -1302,14 +1302,21 @@ def _to(self, *args, **kwargs):
     if unknown:
         raise TypeError("to() got an unexpected keyword argument %r"
                         % (sorted(unknown)[0],))
-    scanned = list(args)
-    if kwargs.get("dtype") is not None:
-        scanned.append(kwargs["dtype"])
-    for a in scanned:
+    if "dtype" in kwargs and kwargs["dtype"] is not None:
+        raw_dt = kwargs["dtype"]
+        if isinstance(raw_dt, _owner.dtype):
+            ds = raw_dt.name
+        elif type(raw_dt) is type and raw_dt in _PYTHON_SCALAR_DTYPES:
+            ds = _PYTHON_SCALAR_DTYPES[raw_dt]
+        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in _owner.dtype._registry:
+            ds = raw_dt.replace("torch.", "")
+        else:
+            raise TypeError("to() expected dtype to be a torch.dtype, got %r" % (raw_dt,))
+    for a in args:
         if isinstance(a, _owner.dtype):
             ds = a.name
         elif isinstance(a, _owner.device):
-            dev = a
+            dev = _normalize_device_arg(a, "torch.Tensor.to")
         elif isinstance(a, _NativeVar):
             # .to(other) copies other's dtype AND device.
             ds = _jittor_dtype_name(a.dtype)

@@ -115,24 +115,19 @@ def _realign_state_buffers(param_groups):
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
-            # Explicit placement fields alone identify the device; unplaced
-            # Vars must also match storage residency because a host-resident
-            # copy can share raw placement fields with a device buffer.
             p_backend = param.placement_backend
             p_device = param.device_id
-            p_loc = param.location() if p_backend < 0 else None
             target = None
             for buffers in state_lists:
                 buffer = buffers[i]
                 if not isinstance(buffer, var_type):
                     continue
-                if (buffer.placement_backend == p_backend
-                        and buffer.device_id == p_device
-                        and (p_backend >= 0 or buffer.location() == p_loc)):
+                if buffer.placement_backend == p_backend and buffer.device_id == p_device:
                     continue
                 if target is None:
                     target = _effective_device(param)
-                if _effective_device(buffer) == target:
+                if (_effective_device(buffer) == target
+                        and not (p_backend >= 0 and buffer.placement_backend != p_backend)):
                     continue
                 # `update` keeps the buffer's object identity, which a caller
                 # reading `optimizer.state[p][...]` and the algorithms' own
@@ -142,29 +137,19 @@ def _realign_state_buffers(param_groups):
 
 
 def _effective_device(var):
-    """Where ``var`` actually is: ``-1`` for the host, else the device index.
+    """Where ``var`` logically belongs: ``-1`` for the host, else the device index.
 
-    The raw fields cannot be compared directly. An explicitly placed Var says
-    so in ``placement_backend`` (0 is the host, and its ``device_id`` is -1);
-    an unplaced one follows the ambient ``use_cuda`` flag and its ``device_id``
-    only means something while that flag is on. Comparing the raw pair instead
-    read a host-resident `jt.array` (unplaced, ``device_id`` 0, under
-    ``use_cuda=0``) as being on a different device from its own zero buffer
-    (explicitly host-placed, ``device_id`` -1) and "moved" the buffer to
-    cuda:0 -- inside a CPU-only scope.
+    Explicit placement (``placement_backend >= 0``) is authoritative. Unplaced
+    Vars follow the dispatch table rather than temporary host staging
+    (``migrate_to_cpu()``), matching graph construction and execution.
     """
     backend = var.placement_backend
     if backend == 0:
         return -1
     if backend > 0:
         return int(var.device_id)
-    if getattr(var, "_pending_host_copy", False) or var.location() == "cpu":
+    if getattr(var, "_pending_host_copy", False):
         return -1
-    # Unplaced: ask the dispatch table where this Var's ops would run, not the
-    # `use_cuda` flag. The two answer the same question, but a backend-flag
-    # read inside an operator domain is what
-    # `tests/structure/runtime/test_backend_op_registry_contract` forbids:
-    # device selection goes through the registered table, not around it.
     if dispatch_context(var).backend == "cpu":
         return -1
     index = int(var.device_id)

@@ -55,7 +55,7 @@ kernel。一次运行结束时会等待它触及过的每一张卡，并恢复�
 面向用户的写法：
 
 ```python
-b = a.cuda(3)            # 复制到 3 号卡；已在 3 号卡则返回自身
+b = a.cuda(3)            # 复制到 3 号卡；已带显式放置且驻留于 3 号卡则返回自身
 b = a.cuda("cuda:3")     # 同上，也接受带 .type/.index 的设备对象
 b = a.to("cuda:3")       # 同上
 b = a.to(device="cuda:3")

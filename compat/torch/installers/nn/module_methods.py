@@ -1011,6 +1011,8 @@ _MODULE_CONVERTIBLE_DTYPES = _MODULE_FLOAT_DTYPES + ("complex64", "complex128")
 def _module_cast_var_if_needed(v, ds, copy=False):
     """Cast ``v`` to ``ds``, or return it as-is when that is already its dtype."""
     if copy or _jittor_dtype_name(v.dtype) != ds:
+        if ds in ("float16", "bfloat16") and _jittor_dtype_name(v.dtype) in ("complex64", "complex128"):
+            return v.cast("float32").cast(ds)
         return v.cast(ds)
     return v
 
@@ -1208,20 +1210,10 @@ def _module_to_conversion(ds, dev, copy, v):
         return v.to(**requested)
     out = v
     if ds is not None and ds in _MODULE_CONVERTIBLE_DTYPES:
-        is_target_complex = ds in ("complex64", "complex128")
         if hasattr(v, "is_floating_point") and hasattr(v, "is_complex"):
-            is_convertible = (
-                (v.is_floating_point() or v.is_complex())
-                if is_target_complex
-                else v.is_floating_point()
-            )
+            is_convertible = v.is_floating_point() or v.is_complex()
         else:
-            name = _jittor_dtype_name(v.dtype)
-            is_convertible = (
-                name in _MODULE_CONVERTIBLE_DTYPES
-                if is_target_complex
-                else name in _MODULE_FLOAT_DTYPES
-            )
+            is_convertible = _jittor_dtype_name(v.dtype) in _MODULE_CONVERTIBLE_DTYPES
         if is_convertible:
             out = _module_cast_var_if_needed(out, ds, copy=copy)
     # A moved view must be rebound instead of assigning through its old storage.
@@ -1261,15 +1253,22 @@ def _module_to(self, *args, **kwargs):
     dev = None
     if "device" in kwargs and kwargs["device"] is not None:
         dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to")
+    if "dtype" in kwargs and kwargs["dtype"] is not None:
+        raw_dt = kwargs["dtype"]
+        if isinstance(raw_dt, dtype):
+            ds = raw_dt.name
+        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in dtype._registry:
+            ds = raw_dt.replace("torch.", "")
+        else:
+            raise TypeError(
+                "nn.Module.to() expected dtype to be a torch.dtype, got %r"
+                % (raw_dt,))
     copy = bool(kwargs.get("copy", False))
-    scanned = list(args)
-    if kwargs.get("dtype") is not None:
-        scanned.append(kwargs["dtype"])
-    for a in scanned:
+    for a in args:
         if isinstance(a, dtype):
             ds = a.name
         elif isinstance(a, device):
-            dev = a
+            dev = _normalize_device_arg(a, "torch.nn.Module.to")
         elif isinstance(a, jt.Var):
             ds = _jittor_dtype_name(a.dtype)
             dev = a.device
@@ -1277,12 +1276,7 @@ def _module_to(self, *args, **kwargs):
             # torch's Module.to(non_blocking) flag; not a device.
             continue
         elif _is_index(a):
-            # `model.to(1)` is `model.to("cuda:1")` in torch. A bare int used
-            # to match none of these branches and be dropped, so the module
-            # stayed where it was and the caller was told nothing -- the
-            # Module-level twin of the `Tensor.to(1)` hole closed in section 31
-            # of docs/results/2026-09-14-vllm-omni-h3-enablement.md.
-            dev = device("cuda", int(a))
+            dev = _normalize_device_arg(a, "torch.nn.Module.to")
         elif isinstance(a, str):
             bare = a.replace("torch.", "")
             if bare in dtype._registry:
@@ -1294,11 +1288,9 @@ def _module_to(self, *args, **kwargs):
             "nn.Module.to only accepts floating point or complex dtypes, "
             "but got desired dtype=%s" % (ds,))
     dev_kind = _device_type_name(dev)
-    if dev_kind == "npu":
-        if not getattr(jt.compiler, "has_acl", False):
-            raise RuntimeError("NPU backend is unavailable")
-    elif dev_kind == "cuda":
-        jt.flags.use_cuda = 1
+    if dev_kind in ("cuda", "npu"):
+        from ...frontend import _placement_request
+        _placement_request(jt, dev)
     if dev is not None or ds is not None:
         # `_apply` rebinds every parameter and buffer with ``.data = ...``;
         # outside a write scope each of those resolves its destination's

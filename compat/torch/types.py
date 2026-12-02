@@ -475,27 +475,26 @@ def _device_is_cuda(dev):
 def _normalize_device_arg(raw_dev, api_name):
     """Validate and normalize a Torch ``device=`` argument (str, int, or device)."""
     if isinstance(raw_dev, device):
-        return raw_dev
-    if _is_index(raw_dev):
+        if raw_dev.type in ("cpu", "cuda", "npu", "meta"):
+            return raw_dev
+    elif _is_index(raw_dev):
         idx = int(raw_dev)
         if idx < 0:
             raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
         return device("cuda", idx)
-    if isinstance(raw_dev, str):
+    elif isinstance(raw_dev, str):
         bare = raw_dev.replace("torch.", "")
         head, sep, tail = bare.partition(":")
         if head in ("cpu", "cuda", "npu"):
-            if sep:
-                if head == "cpu":
-                    if tail not in ("", "0"):
-                        raise RuntimeError("CPU device does not accept index " + tail)
-                else:
-                    try:
-                        idx = int(tail)
-                    except ValueError:
-                        raise RuntimeError("Invalid device string: %r" % (raw_dev,)) from None
-                    if idx < 0:
-                        raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
+            if sep and head == "cpu" and tail not in ("", "0"):
+                raise RuntimeError("CPU device does not accept index " + tail)
+            if sep and head != "cpu":
+                try:
+                    idx = int(tail)
+                except ValueError:
+                    raise RuntimeError("Invalid device string: %r" % (raw_dev,)) from None
+                if idx < 0:
+                    raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
             return bare
         device(head)
     else:
@@ -503,7 +502,7 @@ def _normalize_device_arg(raw_dev, api_name):
         if not isinstance(dev_type, str):
             raise TypeError("%s() expected device to be a device, str, or int, got %r"
                             % (api_name, raw_dev))
-        if dev_type in ("cpu", "cuda", "npu"):
+        if dev_type in ("cpu", "cuda", "npu", "meta"):
             return raw_dev
         device(dev_type)
     _unimplemented(

@@ -16,8 +16,8 @@ bool pending_scalar(Var* value) {
 }
 
 static inline BackendId effective_implicit_backend(Var* value) {
-    if (value->allocator)
-        return value->allocator->is_cuda() ? accelerator_backend_id() : BackendId::Cpu;
+    // Unplaced native Vars follow the runtime backend even when temporarily
+    // staged on the host via migrate_to_cpu().
     if (value->flag(VarFlags::_host_resident))
         return BackendId::Cpu;
     return runtime_use_cuda() ? accelerator_backend_id() : BackendId::Cpu;
@@ -72,6 +72,16 @@ bool can_retarget_pending(Var* value, int device, TensorPlacement placement = {}
             for (auto* queued : queue)
                 if (queued == edge.node) { duplicate = true; break; }
             if (!duplicate) queue.push_back(edge.node);
+        }
+    }
+    // Mirror Op::propagate_device: a shared pending constant that already has
+    // another consumer outside this subgraph cannot be retargeted in place.
+    for (Var* var : pending) {
+        for (const auto& edge : var->_outputs) {
+            bool in_subgraph = false;
+            for (auto* queued : queue)
+                if (queued == edge.node) { in_subgraph = true; break; }
+            if (!in_subgraph) return false;
         }
     }
     return true;

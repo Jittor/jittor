@@ -197,7 +197,7 @@ struct VarHolder {
     // @pyjt(assign)
     // @attrs(return_self)
     VarHolder* assign(VarHolder* v);
-    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy);
+    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached = false);
     // Detach any view relationship and rebind this holder in place without
     // writing through to a former view's base (used by Module.to/cpu/cuda).
     // @pyjt(_rebind_detached)
@@ -709,15 +709,28 @@ public:
         #endif
     }
 
+    inline bool resident_on_target_accelerator() {
+        #ifdef HAS_ACCELERATOR
+        if (!var->allocator || !var->allocator->is_cuda()) return false;
+        if (var->placement.explicit_backend && var->placement.device.backend == BackendId::Cpu)
+            return false;
+        int expected = migration_device();
+        return expected < 0 || var->allocator->device() < 0
+            || var->allocator->device() == expected;
+        #else
+        return false;
+        #endif
+    }
+
     // @pyjt(__get__device_raw_ptr)
     inline uint64 device_raw_ptr() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (var->size > 0 && (!var->allocator || !var->allocator->is_cuda()))
+        if (var->size > 0 && !resident_on_target_accelerator())
             migrate_to_gpu(var, device_migration_allocator());
         if (var->size > 0)
-            USER_CHECK(var->allocator && var->allocator->is_cuda())
-                << "Tensor storage is not resident on an accelerator device";
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;
@@ -751,11 +764,11 @@ public:
     inline uint64 device_ptr_ready() {
         if (!var->mem_ptr) sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (var->size > 0 && (!var->allocator || !var->allocator->is_cuda()))
+        if (var->size > 0 && !resident_on_target_accelerator())
             migrate_to_gpu(var, device_migration_allocator());
         if (var->size > 0)
-            USER_CHECK(var->allocator && var->allocator->is_cuda())
-                << "Tensor storage is not resident on an accelerator device";
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;

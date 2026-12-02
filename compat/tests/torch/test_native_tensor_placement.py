@@ -576,18 +576,35 @@ def test_cuda_boolean_index_with_trailing_ellipsis_matches_mask_assignment():
 
 
 def test_torch_to_rejects_invalid_keyword_devices_and_unknown_kwargs():
+    import jittor as jt
     import torch
 
     tensor = torch.ones((2,))
     with pytest.raises((RuntimeError, TypeError, ValueError, NotImplementedError)):
         tensor.to(device="cdua:0")
+    with pytest.raises(NotImplementedError):
+        tensor.to(device=torch.device("mps"))
+    with pytest.raises(TypeError):
+        tensor.to(dtype="cpu")
+
     module = torch.nn.Linear(2, 2)
     with pytest.raises((RuntimeError, TypeError, ValueError, NotImplementedError)):
         module.to(device="cdua:0")
+    with pytest.raises(NotImplementedError):
+        module.to(device=torch.device("mps"))
+    with pytest.raises(TypeError):
+        module.to(dtype="cpu")
     with pytest.raises(TypeError):
         module.to(devcie="cpu")
     with pytest.raises(TypeError):
         module.to(dtype=torch.int32)
+
+    with jt.flag_scope(use_cuda=0):
+        with pytest.raises(RuntimeError):
+            torch.nn.Linear(2, 2).to(device="cuda:99")
+        with pytest.raises(RuntimeError):
+            torch.nn.Module().to(device="cuda:99")
+        assert jt.flags.use_cuda == 0
 
 
 def test_torch_module_npu_raises_when_unavailable_and_never_moves_to_cuda():
@@ -619,19 +636,27 @@ def test_torch_module_apply_handles_native_child_and_grandchild_override():
             return super()._apply(fn, recurse=recurse)
 
     class NativeChild(jt.Module):
-        def __init__(self):
+        def __init__(self, view_buf):
             self.weight = jt.ones((2,))
+            self.register_buffer("view_buf", view_buf)
             self.grandchild = GrandChild()
 
         def execute(self, x):
             return x + self.weight
 
+    base = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    loss = (base * base).sum()
     parent = torch.nn.Module()
-    parent.child = NativeChild()
+    parent.child = NativeChild(base[1:])
     parent.cpu()
     parent.to(dtype=torch.float16)
+    # Detached conversion of the registered view must not bump base's storage
+    # version or break autograd backward on the original base tensor.
+    loss.backward()
+    np.testing.assert_allclose(base.grad.numpy(), np.array([2.0, 4.0, 6.0], dtype="float32"))
     assert seen == ["grandchild", "grandchild"]
     assert str(parent.child.weight.dtype) == "float16"
+    assert parent.child.view_buf.dtype == torch.float16
     assert parent.child.weight.placement_backend == 0
     assert parent.child.grandchild.bias.dtype == torch.float16
 
@@ -641,9 +666,12 @@ def test_torch_module_complex_buffer_converts_and_cuda_ptr_under_use_cuda_zero()
     import torch
 
     module = torch.nn.Module()
-    module.register_buffer("phase", torch.tensor([1.0 + 2.0j], dtype=torch.complex64))
+    module.register_buffer("phase", torch.tensor([1.5 + 2.0j], dtype=torch.complex64))
     module.to(dtype=torch.complex128)
     assert module.phase.dtype == torch.complex128
+    module.to(dtype=torch.float32)
+    assert module.phase.dtype == torch.float32
+    np.testing.assert_allclose(module.phase.numpy(), np.array([1.5], dtype="float32"))
 
     with _cuda_runtime():
         x = torch.ones((4,), device="cuda")
@@ -651,7 +679,18 @@ def test_torch_module_complex_buffer_converts_and_cuda_ptr_under_use_cuda_zero()
         x.migrate_to_cpu()
         assert x.location() == "cpu"
         with jt.flag_scope(use_cuda=0):
+            # Test .to(x) BEFORE device_raw_ptr re-uploads x.
+            assert jt.ones((4,)).to(x).device == "cuda:0"
+            assert x.location() == "cpu"
             ptr = x.device_raw_ptr
             assert ptr != 0
             assert x.location() == "device"
-            assert jt.ones((4,)).to(x).device == "cuda:0"
+
+        # Torch CPU leaf with a gradient hook returning torch.ones_like(leaf)
+        # must accept the backward CPU gradient across .cuda().
+        leaf = torch.tensor([2.0, 3.0], device="cpu", requires_grad=True)
+        leaf.register_hook(lambda g: torch.ones_like(leaf))
+        (leaf.cuda() * 2.0).sum().backward()
+        leaf.grad.sync()
+        _cpu(leaf.grad)
+        np.testing.assert_array_equal(leaf.grad.numpy(), np.array([1.0, 1.0], dtype="float32"))

@@ -733,30 +733,19 @@ class Module:
         if device is None and dtype is None and not copy:
             return self
         if device is not None:
-            import jittor as jt
             kind, _ = _device_spec(device)
             if kind in ("cuda", "npu"):
-                _accelerator_index(None, device, expected_kind=kind)
-            if kind == "npu":
-                if not getattr(jt.compiler, "has_acl", False):
-                    raise RuntimeError("NPU backend is unavailable")
-            elif kind == "cuda":
-                if getattr(jt.compiler, "has_acl", False) or not getattr(jt, "has_cuda", False):
-                    raise RuntimeError("CUDA backend is unavailable")
+                self._validate_accelerator_target(kind, device)
 
         def _convert(value):
             target_dtype = dtype
-            if target_dtype is not None:
-                is_target_complex = target_dtype in ("complex64", "complex128")
-                convertible = (
-                    (value.is_floating_point() or value.is_complex())
-                    if is_target_complex
-                    else value.is_floating_point()
-                )
-                if not convertible:
-                    target_dtype = None
+            if target_dtype is not None and not (value.is_floating_point() or value.is_complex()):
+                target_dtype = None
             if device is None and target_dtype is None and not copy:
                 return value
+            if target_dtype in ("float16", "bfloat16") and value.is_complex():
+                casted = value.cast("float32").cast(target_dtype)
+                return casted if device is None else casted.to(device=device)
             return value.to(device=device, dtype=target_dtype, copy=copy)
 
         return self._apply_owned_vars(_convert)
@@ -775,17 +764,28 @@ class Module:
                 value._rebind_detached(moved)
         return self
 
-    def _move_to_accelerator(self, method, device):
+    @staticmethod
+    def _validate_accelerator_target(method, device):
         import jittor as jt
         from jittor.ops.tensor_protocol import _accelerator_index
-        if device is not None:
-            _accelerator_index(None, device, expected_kind=method)
+        idx = _accelerator_index(None, device, expected_kind=method) if device is not None else None
         if method == "npu":
             if not getattr(jt.compiler, "has_acl", False):
                 raise RuntimeError("NPU backend is unavailable")
         elif method == "cuda":
             if getattr(jt.compiler, "has_acl", False) or not getattr(jt, "has_cuda", False):
                 raise RuntimeError("CUDA backend is unavailable")
+        count_fn = getattr(jt.core, "get_device_count", None)
+        count = ori_int(count_fn()) if count_fn is not None else 0
+        if count <= 0:
+            raise RuntimeError("%s backend is unavailable" % method.upper())
+        if idx is not None and not (0 <= idx < count):
+            raise RuntimeError(
+                "Invalid %s device index %d; visible device count is %d"
+                % (method.upper(), idx, count))
+
+    def _move_to_accelerator(self, method, device):
+        self._validate_accelerator_target(method, device)
         return self._apply_owned_vars(lambda value: getattr(value, method)(device))
 
     def modules(self) -> List:

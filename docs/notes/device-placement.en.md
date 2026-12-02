@@ -68,7 +68,7 @@ data changes devices. It:
 User-facing spellings:
 
 ```python
-b = a.cuda(3)            # copy to card 3; return self if already resident on card 3
+b = a.cuda(3)            # copy to card 3; return self if already explicitly placed and resident on card 3
 b = a.cuda("cuda:3")     # same; also accepts device objects with .type/.index
 b = a.to("cuda:3")       # same
 b = a.to(device="cuda:3")

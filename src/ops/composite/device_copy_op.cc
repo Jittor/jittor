@@ -32,12 +32,7 @@ DeviceCopyOp::DeviceCopyOp(Var* x, int device) : x(x), device(device) {
     // Op::init must leave the placement alone.
     set_flag(OpFlags::_manual_device);
     int count = get_device_count();
-#ifdef HAS_ACCELERATOR
-    bool valid_device = device >= -1 && (device < 0 || count == 0 || device < count);
-#else
-    bool valid_device = device == -1;
-#endif
-    USER_CHECK(valid_device)
+    USER_CHECK(device >= -1 && (device < 0 || device < count))
         << "Invalid CUDA device index" << device >> ", visible device count is" << count;
     y = create_output(nullptr, x->dtype());
     y->set_flag(VarFlags::_is_scalar, x->flag(VarFlags::_is_scalar));
@@ -66,13 +61,21 @@ DeviceCopyOp::DeviceCopyOp(Var* x, int device) : x(x), device(device) {
 
 VarPtr DeviceCopyOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // The gradient of a move is a move back to the source's logical placement.
+    // Unplaced native Vars follow the runtime backend even if temporarily
+    // staged on the host via migrate_to_cpu().
     bool source_is_cpu = x->placement.explicit_backend
         ? x->placement.device.backend == BackendId::Cpu
-        : (x->allocator ? !x->allocator->is_cuda()
-                        : (x->flag(VarFlags::_host_resident) || !runtime_use_cuda()));
+        : (x->flag(VarFlags::_host_resident) || !runtime_use_cuda());
     int target_dev = source_is_cpu
         ? -1
         : (x->placement.explicit_backend ? x->placement.device.index : x->device_id);
+    if (source_is_cpu && x->placement.explicit_backend && x->device_id < 0) {
+        // Preserve explicit Torch CPU affinity (device_id == -1) on the
+        // backward copy so gradient hooks comparing logical/raw CPU placement
+        // do not see the forward accelerator's card index.
+        TensorPlacementScope cpu_scope(TensorPlacement({BackendId::Cpu, 0}));
+        return make_device_copy(dout, -1);
+    }
     return make_device_copy(dout, target_dev);
 }
 
@@ -155,6 +158,12 @@ VarPtr device_copy(Var* x, int device) {
 }
 
 void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& owners) {
+    auto is_cpu_zero_dim_scalar = [](Var* value) {
+        if (!value || value->shape.size() != 0) return false;
+        if (value->placement.explicit_backend)
+            return value->placement.device.backend == BackendId::Cpu;
+        return value->flag(VarFlags::_host_resident) || !runtime_use_cuda();
+    };
     TensorPlacement target;
     for (auto* slot : inputs) {
         auto* value = *slot;
@@ -162,7 +171,7 @@ void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& ow
         if (!value->flag(VarFlags::_placement_published) && !value->is_finished()
                 && (value->flag(VarFlags::_is_scalar)
                     || value->flag(VarFlags::_is_constant))) continue;
-        if (value->placement.device.backend == BackendId::Cpu && value->shape.size() == 0) continue;
+        if (is_cpu_zero_dim_scalar(value)) continue;
         USER_CHECK(!target.explicit_backend || target == value->placement)
             << "Expected all tensor inputs on the same backend and device"
             << ((target.device.backend == value->placement.device.backend
@@ -173,8 +182,7 @@ void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& ow
     if (!target.explicit_backend || target.device.backend == BackendId::Cpu) return;
     for (auto* slot : inputs) {
         auto* value = *slot;
-        if (!value || !value->placement.explicit_backend || value->shape.size() != 0
-                || value->placement.device.backend != BackendId::Cpu) continue;
+        if (!is_cpu_zero_dim_scalar(value)) continue;
         // Replace the constructor argument before typed members, broadcasting
         // subgraphs and Node edges are created. The source Var never moves.
         owners.emplace_back(device_copy(value, target.device.index));

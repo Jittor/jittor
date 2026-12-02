@@ -390,7 +390,20 @@ static void apply_tensor_hook(Var* var, VarPtr& gradient) {
         << "Tensor gradient hook changed the gradient shape";
     USER_CHECK(replacement->dtype() == gradient->dtype())
         << "Tensor gradient hook changed the gradient dtype";
-    USER_CHECK(replacement->device_id == gradient->device_id)
+    auto logical_device_matches = [](Var* a, Var* b) {
+        if (a->placement.explicit_backend && b->placement.explicit_backend)
+            return a->placement == b->placement;
+        if (a->placement.explicit_backend != b->placement.explicit_backend) {
+            Var* ex = a->placement.explicit_backend ? a : b;
+            Var* im = a->placement.explicit_backend ? b : a;
+            if (ex->placement.device.backend == BackendId::Cpu)
+                return im->flag(VarFlags::_host_resident) || !runtime_use_cuda();
+            return !im->flag(VarFlags::_host_resident) && runtime_use_cuda()
+                && (im->device_id < 0 || im->device_id == ex->placement.device.index);
+        }
+        return a->device_id == b->device_id;
+    };
+    USER_CHECK(logical_device_matches(replacement.ptr, gradient.ptr))
         << "Tensor gradient hook changed the gradient device";
     gradient = move(replacement);
 }
