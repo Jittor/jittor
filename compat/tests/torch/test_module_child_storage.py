@@ -11,6 +11,49 @@ from _helpers.device_types import instantiate_device_type_tests
 
 
 class TestModuleChildStorage:
+    def test_direct_attribute_bypass_is_not_child_registration(self, device):
+        root = torch.nn.Module()
+        hidden = torch.nn.Linear(2, 1).to(device)
+        root.__dict__["hidden"] = hidden
+        object.__setattr__(root, "other_hidden", hidden)
+        assert root.hidden is hidden and root.other_hidden is hidden
+        assert not root._modules and not list(root.children())
+        assert list(root.named_modules()) == [("", root)]
+        assert not list(root.parameters()) and not root.state_dict()
+        root.visible = hidden
+        assert list(root._modules) == ["visible"]
+        assert set(root.state_dict()) == {"visible.weight", "visible.bias"}
+        del root.visible
+        assert not list(root.parameters()) and root.hidden is hidden
+
+    def test_hidden_meta_child_is_not_moved_or_exported(self, device):
+        root = torch.nn.Module()
+        hidden = torch.nn.Linear(2, 1, device="meta")
+        root.__dict__["retired"] = hidden
+        root.live = torch.nn.Linear(2, 1).to(device)
+        root.to(device)
+        assert hidden.weight.is_meta
+        assert all(not p.is_meta for p in root.parameters())
+        assert set(root.state_dict()) == {"live.weight", "live.bias"}
+        for restored in (copy.deepcopy(root), pickle.loads(pickle.dumps(root))):
+            assert "retired" not in restored._modules
+            assert restored.retired.weight.is_meta
+            assert [n for n, _ in restored.named_modules()] == ["", "live"]
+
+    def test_plain_attribute_shadow_does_not_replace_registered_child(self, device):
+        root = torch.nn.Module()
+        original = torch.nn.Linear(2, 1).to(device)
+        replacement = torch.nn.Linear(2, 1).to(device)
+        root.child = original
+        root.__dict__["child"] = replacement
+        assert root.child is replacement
+        assert root._modules["child"] is original
+        assert list(root.children()) == [original]
+        assert list(root.parameters()) == list(original.parameters())
+        root.child = replacement
+        assert root._modules["child"] is replacement
+        assert list(root.parameters()) == list(replacement.parameters())
+
     def test_native_child_adoption_rebinds_an_existing_view(self, device):
         import jittor as jt
         from jittor.compat.torch.context import get_install_context

@@ -160,7 +160,7 @@ def _walk_by_dfs(module, prefix, recurse):
     return visited
 
 class _ModuleChildren(MutableMapping):
-    """Live child registration view; attributes remain the sole value owner."""
+    """Live view of registered children, separate from ordinary attributes."""
     def __init__(self, owner):
         self._owner = weakref.ref(owner)
 
@@ -171,25 +171,13 @@ class _ModuleChildren(MutableMapping):
         return owner
 
     def __iter__(self):
-        attributes = vars(self._module())
-        placeholders = attributes.get("_module_none_names", ())
-        return iter(tuple(name for name, value in attributes.items()
-                          if isinstance(value, Module)
-                          or (value is None and name in placeholders)))
+        return iter(tuple(vars(self._module()).get("_registered_modules", ())))
 
     def __len__(self):
-        return sum(1 for _ in self)
+        return len(vars(self._module()).get("_registered_modules", ()))
 
     def __getitem__(self, name):
-        owner = self._module()
-        attributes = vars(owner)
-        if name not in attributes:
-            raise KeyError(name)
-        value = attributes[name]
-        if isinstance(value, Module) or (value is None and name in
-                                        attributes.get("_module_none_names", ())):
-            return value
-        raise KeyError(name)
+        return vars(self._module()).get("_registered_modules", {})[name]
 
     def __setitem__(self, name, value):
         if not isinstance(name, str):
@@ -201,6 +189,7 @@ class _ModuleChildren(MutableMapping):
         owner = self._module()
         if value is None:
             vars(owner).setdefault("_module_none_names", set()).add(name)
+            vars(owner).setdefault("_registered_modules", {})[name] = None
         setattr(owner, name, value)
 
     def __delitem__(self, name):
@@ -229,6 +218,7 @@ class _ModuleChildren(MutableMapping):
 class Module:
     def __init__(self, *args, **kw):
         # Some consumers access __dict__ directly after super().__init__.
+        vars(self).setdefault("_registered_modules", {})
         self._modules
 
     def __getstate__(self):
@@ -238,6 +228,14 @@ class Module:
         return state
 
     def __setstate__(self, state):
+        # Old native checkpoints predate explicit child registration. Preserve
+        # their former child tree once, while new objects retain hidden attrs.
+        if "_registered_modules" not in state:
+            state = state.copy()
+            placeholders = state.get("_module_none_names", ())
+            state["_registered_modules"] = {
+                name: value for name, value in state.items()
+                if isinstance(value, Module) or (value is None and name in placeholders)}
         vars(self).update(state)
         if "_modules" in state:
             vars(self).pop("_modules", None)
@@ -1252,6 +1250,14 @@ Returns a handle that removes both halves.
 
     def __setattr__(self, key, value):
         attributes = self.__dict__
+        registered = attributes.get("_registered_modules")
+        if isinstance(value, Module):
+            attributes.setdefault("_registered_modules", {})[key] = value
+        elif registered is not None and key in registered:
+            if value is None:
+                registered[key] = None
+            else:
+                del registered[key]
         if value is None and isinstance(attributes.get(key), Module):
             attributes.setdefault("_module_none_names", set()).add(key)
         elif value is not None:
@@ -1273,6 +1279,11 @@ Returns a handle that removes both halves.
                     parameters.add(key)
                     non_parameters.discard(key)
         object.__setattr__(self, key, value)
+
+    def __delattr__(self, key):
+        object.__delattr__(self, key)
+        self.__dict__.get("_registered_modules", {}).pop(key, None)
+        self.__dict__.get("_module_none_names", set()).discard(key)
 
     def __getattr__(self, key):
         return object.__getattribute__(self, key)
@@ -1380,7 +1391,8 @@ Returns a handle that removes both halves.
 
 def _module_children(module):
     """The ``(key, submodule)`` pairs `Module.dfs` descends into."""
-    return [(key, value) for key, value in module.__dict__.items()
+    return [(key, value) for key, value in
+            module.__dict__.get("_registered_modules", {}).items()
             if isinstance(value, Module)]
 
 
