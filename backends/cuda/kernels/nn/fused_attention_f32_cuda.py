@@ -95,11 +95,15 @@ struct RowPtr {
 // query row from one Philox call keyed by the call's seed, so the backward
 // draws the same bits again rather than storing them. `keep` is 1 - p.
 struct Dropout {
-    const int* seed;
+    const float* seed;
     float keep;
-    __device__ __forceinline__ void mask(int bh, int row, int col4, float (&z)[4]) const {
+    __device__ __forceinline__ uint2 load_key() const {
+        return make_uint2(
+            (unsigned)(int)(seed[0] * 2147483647.0f),
+            (unsigned)(int)(seed[1] * 2147483647.0f));
+    }
+    __device__ __forceinline__ void mask_with_key(uint2 key, int bh, int row, int col4, float (&z)[4]) const {
         uint4 counter = make_uint4((unsigned)col4, (unsigned)row, (unsigned)bh, 0u);
-        uint2 key = make_uint2((unsigned)seed[0], (unsigned)seed[1]);
         uint4 bits = curand_Philox4x32_10(counter, key);
         const float threshold = keep * 4294967296.0f;
         const float scale = 1.f / keep;
@@ -107,6 +111,9 @@ struct Dropout {
         z[1] = (float)bits.y < threshold ? scale : 0.f;
         z[2] = (float)bits.z < threshold ? scale : 0.f;
         z[3] = (float)bits.w < threshold ? scale : 0.f;
+    }
+    __device__ __forceinline__ void mask(int bh, int row, int col4, float (&z)[4]) const {
+        mask_with_key(load_key(), bh, row, col4, z);
     }
 };
 
@@ -242,27 +249,107 @@ __global__ void row_delta(const float* q, const float* k, const float* v,
 // Fused row_delta: computes dO . O directly in registers for diffuse rows
 // (eliminating separate grad_out * out, .sum(-1), transpose, and float64 cast
 // kernels), falling back to exact double recomputation only on near-singular rows.
-constexpr int FUSED_DELTA_THREADS = 128;
+constexpr int FUSED_DELTA_THREADS = 256;
 constexpr int FUSED_DELTA_WARPS = FUSED_DELTA_THREADS / 32;
 
+template <int D, bool CAUSAL, int MASK, bool DROPOUT, int GROUP_LANES>
+__device__ __noinline__ float row_delta_recompute_singular(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, const float* __restrict__ dob_row,
+        int bh, int row, int lk, int lane, unsigned group_mask,
+        float scale, float top, float inv,
+        Mask mask, Rows ql, Rows kl, Rows vl, Dropout dropout) {
+    const RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh);
+    const long long mask_base = MASK ? mask.base(bh) : 0;
+    const float* qr = qb[row];
+    const bool vec_ok = ((D & 3) == 0)
+        && (((reinterpret_cast<size_t>(qr) | reinterpret_cast<size_t>(dob_row)
+              | reinterpret_cast<size_t>(kb.p) | reinterpret_cast<size_t>(vb.p)) & 15u) == 0)
+        && (((kb.stride | vb.stride) & 3) == 0);
+    double weighted = 0., total = 0.;
+    for (int col = lane; col < lk; col += GROUP_LANES) {
+        if (CAUSAL && col > row) continue;
+        float score = 0.f, dp = 0.f;
+        if constexpr ((D & 3) == 0) {
+            if (vec_ok) {
+                const float4* q4 = reinterpret_cast<const float4*>(qr);
+                const float4* do4 = reinterpret_cast<const float4*>(dob_row);
+                const float4* k4 = reinterpret_cast<const float4*>(kb[col]);
+                const float4* v4 = reinterpret_cast<const float4*>(vb[col]);
+                #pragma unroll 4
+                for (int d4 = 0; d4 < D / 4; d4++) {
+                    const float4 qv = q4[d4], kv = k4[d4], ov = do4[d4], vv = v4[d4];
+                    score = fmaf(__fmul_rn(qv.x, scale), kv.x, score);
+                    score = fmaf(__fmul_rn(qv.y, scale), kv.y, score);
+                    score = fmaf(__fmul_rn(qv.z, scale), kv.z, score);
+                    score = fmaf(__fmul_rn(qv.w, scale), kv.w, score);
+                    dp = fmaf(ov.x, vv.x, dp);
+                    dp = fmaf(ov.y, vv.y, dp);
+                    dp = fmaf(ov.z, vv.z, dp);
+                    dp = fmaf(ov.w, vv.w, dp);
+                }
+            } else {
+                #pragma unroll 4
+                for (int d = 0; d < D; d++) {
+                    score = fmaf(__fmul_rn(qr[d], scale), kb[col][d], score);
+                    dp = fmaf(dob_row[d], vb[col][d], dp);
+                }
+            }
+        } else {
+            #pragma unroll 4
+            for (int d = 0; d < D; d++) {
+                score = fmaf(__fmul_rn(qr[d], scale), kb[col][d], score);
+                dp = fmaf(dob_row[d], vb[col][d], dp);
+            }
+        }
+        if (MASK) score = masked<MASK>(score, mask, mask_base
+            + row * mask.row_stride + col * mask.col_stride);
+        const float p = score == -INFINITY ? 0.f : __expf(score - top) * inv;
+        if (DROPOUT) {
+            float z[4];
+            dropout.mask(bh, row, col >> 2, z);
+            dp *= z[col & 3];
+        }
+        weighted += (double)p * (double)dp;
+        total += (double)p;
+    }
+    #pragma unroll
+    for (int offset = GROUP_LANES >> 1; offset > 0; offset >>= 1) {
+        weighted += __shfl_down_sync(group_mask, weighted, offset, GROUP_LANES);
+        total += __shfl_down_sync(group_mask, total, offset, GROUP_LANES);
+    }
+    return (float)(total > 0. ? weighted / total : 0.);
+}
+
 template <int D, bool CAUSAL, int MASK, bool DROPOUT>
-__global__ void __launch_bounds__(FUSED_DELTA_THREADS) row_delta_fused(
+__global__ void __launch_bounds__(FUSED_DELTA_THREADS, 4) row_delta_fused(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ dout,
         const float* __restrict__ out, const float* __restrict__ normalizer,
-        float* __restrict__ delta, int lq, int lk, float scale, float recompute_inv,
+        float* __restrict__ delta, int lq, int lk, int bh_total, float scale, float recompute_inv,
         Mask mask, Rows ql, Rows kl, Rows vl, Rows ol, Rows dol, Dropout dropout) {
     constexpr bool HALF_WARP = (D <= 64) && ((D & 3) == 0);
     constexpr int GROUP_LANES = HALF_WARP ? 16 : 32;
     constexpr int ROWS_PER_BLOCK = FUSED_DELTA_THREADS / GROUP_LANES;
     const int group = HALF_WARP ? (threadIdx.x >> 4) : (threadIdx.x >> 5);
     const int lane = threadIdx.x & (GROUP_LANES - 1);
-    const int row = blockIdx.x * ROWS_PER_BLOCK + group;
-    if (row >= lq) return;
+    const int idx = blockIdx.x * ROWS_PER_BLOCK + group;
+    const int total_rows = bh_total * lq;
+    if (idx >= total_rows) return;
     const unsigned group_mask = HALF_WARP
         ? ((threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu)
         : 0xffffffffu;
-    const int bh = blockIdx.y;
+    int bh, row;
+    if (ol.head == D && dol.head == D && ol.heads > 1) {
+        const int h = idx % ol.heads;
+        const int bl = idx / ol.heads;
+        const int b = bl / lq;
+        row = bl - b * lq;
+        bh = b * ol.heads + h;
+    } else {
+        bh = idx / lq;
+        row = idx - bh * lq;
+    }
     const size_t index = ((size_t)bh * lq + row) * 2;
     const float top = normalizer[index], inv = normalizer[index + 1];
     if (inv <= 0.f) {
@@ -277,6 +364,7 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS) row_delta_fused(
         float acc = 0.f;
         if constexpr ((D & 3) == 0) {
             if (((reinterpret_cast<size_t>(dop) | reinterpret_cast<size_t>(op)) & 15u) == 0) {
+                #pragma unroll
                 for (int d4 = lane; d4 < D / 4; d4 += GROUP_LANES) {
                     const float4 a = reinterpret_cast<const float4*>(dop)[d4];
                     const float4 b = reinterpret_cast<const float4*>(op)[d4];
@@ -297,71 +385,18 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS) row_delta_fused(
         if (lane == 0) delta[(size_t)bh * lq + row] = acc;
         return;
     }
-    const RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh);
-    const long long mask_base = MASK ? mask.base(bh) : 0;
-    const float* qr = qb[row];
-    const float* dor = dob[row];
-    const bool vec_ok = ((D & 3) == 0)
-        && (((reinterpret_cast<size_t>(qr) | reinterpret_cast<size_t>(dor)
-              | reinterpret_cast<size_t>(kb.p) | reinterpret_cast<size_t>(vb.p)) & 15u) == 0)
-        && (((kb.stride | vb.stride) & 3) == 0);
-    double weighted = 0., total = 0.;
-    for (int col = lane; col < lk; col += GROUP_LANES) {
-        if (CAUSAL && col > row) continue;
-        float score = 0.f, dp = 0.f;
-        if constexpr ((D & 3) == 0) {
-            if (vec_ok) {
-                const float4* q4 = reinterpret_cast<const float4*>(qr);
-                const float4* do4 = reinterpret_cast<const float4*>(dor);
-                const float4* k4 = reinterpret_cast<const float4*>(kb[col]);
-                const float4* v4 = reinterpret_cast<const float4*>(vb[col]);
-                #pragma unroll 4
-                for (int d4 = 0; d4 < D / 4; d4++) {
-                    const float4 qv = q4[d4], kv = k4[d4], ov = do4[d4], vv = v4[d4];
-                    score = fmaf(__fmul_rn(qv.x, scale), kv.x, score);
-                    score = fmaf(__fmul_rn(qv.y, scale), kv.y, score);
-                    score = fmaf(__fmul_rn(qv.z, scale), kv.z, score);
-                    score = fmaf(__fmul_rn(qv.w, scale), kv.w, score);
-                    dp = fmaf(ov.x, vv.x, dp);
-                    dp = fmaf(ov.y, vv.y, dp);
-                    dp = fmaf(ov.z, vv.z, dp);
-                    dp = fmaf(ov.w, vv.w, dp);
-                }
-            } else {
-                #pragma unroll 4
-                for (int d = 0; d < D; d++) {
-                    score = fmaf(__fmul_rn(qr[d], scale), kb[col][d], score);
-                    dp = fmaf(dor[d], vb[col][d], dp);
-                }
-            }
-        } else {
-            #pragma unroll 4
-            for (int d = 0; d < D; d++) {
-                score = fmaf(__fmul_rn(qr[d], scale), kb[col][d], score);
-                dp = fmaf(dor[d], vb[col][d], dp);
-            }
-        }
-        if (MASK) score = masked<MASK>(score, mask, mask_base
-            + row * mask.row_stride + col * mask.col_stride);
-        const float p = score == -INFINITY ? 0.f : __expf(score - top) * inv;
-        if (DROPOUT) {
-            float z[4];
-            dropout.mask(bh, row, col >> 2, z);
-            dp *= z[col & 3];
-        }
-        weighted += (double)p * (double)dp;
-        total += (double)p;
-    }
-    #pragma unroll
-    for (int offset = GROUP_LANES >> 1; offset > 0; offset >>= 1) {
-        weighted += __shfl_down_sync(group_mask, weighted, offset, GROUP_LANES);
-        total += __shfl_down_sync(group_mask, total, offset, GROUP_LANES);
-    }
-    if (lane == 0) delta[(size_t)bh * lq + row] = (float)(total > 0. ? weighted / total : 0.);
+    const float res = row_delta_recompute_singular<D, CAUSAL, MASK, DROPOUT, GROUP_LANES>(
+        q, k, v, dob[row], bh, row, lk, lane, group_mask, scale, top, inv,
+        mask, ql, kl, vl, dropout);
+    if (lane == 0) delta[(size_t)bh * lq + row] = res;
 }
 
 __device__ __forceinline__ int swiz64(int row, int col4) {
     return (row << 6) + ((col4 ^ ((row >> 2) & 15)) << 2);
+}
+
+__device__ __forceinline__ int swiz32(int row, int col4) {
+    return (row << 5) + ((col4 ^ ((row >> 2) & 7)) << 2);
 }
 
 } // namespace mea
@@ -1298,6 +1333,359 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
     }
 }
 
+// High-occupancy 4x4 register-tiled FP32 forward for 32 <= D <= 64 (D % 4 == 0)
+// on short/medium sequence lengths: BQ=32, BK=64, 128 threads (8x16), 32 KB
+// dynamic SMEM (3 blocks/SM = 384 threads/SM on sm_89), balanced q_chunk across
+// non-multiple-of-32 lengths, and tail-tile QK skip when tx >= k_j4.
+constexpr int FWD32_SMEM = (32 * 64 + 64 * 64 + 32 * 64) * 4;
+
+template <int D, bool CAUSAL, int MASK, bool DROPOUT, int KEY_WIDTH = 0>
+__global__ void __launch_bounds__(FWD64_THREADS, 3) forward_d64_r32(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, float* __restrict__ o, float* __restrict__ normalizer,
+        int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
+        mea::Rows vl, mea::Dropout dropout, mea::Rows ol) {
+    constexpr int BQ = 32, BK = 64;
+    constexpr int D4 = D / 4;
+    extern __shared__ float smem[];
+    float* sq = smem;               // Q*scale [32][64], swizzled
+    float* skv = sq + 2048;         // K [64][64] then V [64][64], swizzled
+    float* sp = skv + 4096;         // P [32][64], swizzled
+    const int bh = blockIdx.y;
+    const int q_chunk = (!CAUSAL && gridDim.x > 1 && lq > BQ)
+        ? ((((lq + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3) : BQ;
+    const int q0 = blockIdx.x * q_chunk;
+    const int q_lim = min(q_chunk, max(0, lq - q0));
+    if (q_lim <= 0) return;
+    const int q_pad4 = ((q_lim + 3) >> 2) * 4;
+    const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh);
+    const mea::RowPtr<float> obase(o, ol, bh);
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4, tx = tid & 15;
+    const long long mask_base = MASK ? mask.base(bh) : 0;
+    const uint2 drop_key = DROPOUT ? dropout.load_key() : make_uint2(0u, 0u);
+    const bool q_al = ((reinterpret_cast<size_t>(qb.p) & 15u) == 0) && ((qb.stride & 3) == 0);
+    const bool k_al = ((reinterpret_cast<size_t>(kb.p) & 15u) == 0) && ((kb.stride & 3) == 0);
+    const bool v_al = ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
+    const bool o_al = ((reinterpret_cast<size_t>(obase.p) & 15u) == 0) && ((obase.stride & 3) == 0);
+
+    for (int i = tid; i < q_pad4 * D4; i += FWD64_THREADS) {
+        const int r = i / D4, c4 = i - r * D4;
+        float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (r < q_lim && q0 + r < lq) {
+            const float* src = qb[q0 + r] + c4 * 4;
+            if (q_al) q4 = *reinterpret_cast<const float4*>(src);
+            else q4 = make_float4(src[0], src[1], src[2], src[3]);
+            q4.x = __fmul_rn(q4.x, scale);
+            q4.y = __fmul_rn(q4.y, scale);
+            q4.z = __fmul_rn(q4.z, scale);
+            q4.w = __fmul_rn(q4.w, scale);
+        }
+        *reinterpret_cast<float4*>(sq + mea::swiz64(r, c4)) = q4;
+    }
+
+    float m[4], l[4], acc[4][4];
+    unsigned vis_bits = 0u;
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        m[r] = -INFINITY; l[r] = 0.f;
+        acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+    }
+    const bool warp_has_q = ((ty & ~1) * 4) < q_lim;
+    const int kend = CAUSAL ? min(lk, q0 + q_lim) : lk;
+    bool skipped_sentinel = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int k0 = 0; k0 < kend; k0 += BK) {
+            const int k_lim = min(BK, lk - k0);
+            const int k_j4 = (k_lim + 3) >> 2;
+            int shown = 2;
+            float b_shared[4] = {0.f, 0.f, 0.f, 0.f};
+            if constexpr (MASK >= 2) {
+                bool any_non_neginf = false, any_non_sentinel = false, all_zero = true;
+                if (MASK == 2 && mask.row_stride == 0) {
+                    mea::bias4(mask, mask_base, k0 + tx * 4, lk, b_shared);
+                    const int max_row = min(lq - 1, q0 + q_lim - 1);
+                    #pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        const int col = k0 + tx * 4 + c;
+                        if (col < lk && (!CAUSAL || col <= max_row)) {
+                            const float bv = b_shared[c];
+                            any_non_neginf |= (bv != -INFINITY);
+                            any_non_sentinel |= !(bv <= -1e38f);
+                            all_zero &= (bv == 0.f);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        const int r_loc = ty * 4 + r;
+                        const int row = q0 + r_loc;
+                        if (r_loc < q_lim && row < lq) {
+                            float br[4];
+                            if constexpr (MASK == 3)
+                                mea::factorized_bias4<KEY_WIDTH>(mask, mask_base + row,
+                                                                 k0 + tx * 4, lk, br);
+                            else
+                                mea::bias4(mask, mask_base + row * mask.row_stride,
+                                           k0 + tx * 4, lk, br);
+                            #pragma unroll
+                            for (int c = 0; c < 4; c++) {
+                                const int col = k0 + tx * 4 + c;
+                                if (col < lk && (!CAUSAL || col <= row)) {
+                                    const float bv = br[c];
+                                    any_non_neginf |= (bv != -INFINITY);
+                                    any_non_sentinel |= !(bv <= -1e38f);
+                                    all_zero &= (bv == 0.f);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!__syncthreads_or(any_non_neginf)) shown = 0;
+                else if (!__syncthreads_or(any_non_sentinel)) shown = -1;
+                else shown = __syncthreads_and(all_zero) ? 2 : 1;
+            } else if constexpr (MASK == 1) {
+                bool any_shown = false, all_shown = true;
+                for (int i = tid; i < q_lim * BK; i += FWD64_THREADS) {
+                    const int row = q0 + (i >> 6), col = k0 + (i & 63);
+                    if (row >= lq || col >= lk || (CAUSAL && col > row)) continue;
+                    const bool s_ok = static_cast<const bool*>(mask.data)[
+                        mask_base + row * mask.row_stride + col * mask.col_stride];
+                    any_shown |= s_ok;
+                    all_shown &= s_ok;
+                }
+                if (!__syncthreads_or(any_shown)) shown = 0;
+                else shown = __syncthreads_and(all_shown) ? 2 : 1;
+            }
+            if (pass == 0) {
+                if (shown == 0) continue;
+                if (shown < 0) { skipped_sentinel = true; continue; }
+            } else {
+                if (shown >= 0) continue;
+            }
+            __syncthreads();
+            const int k_rows = k_j4 * 4;
+            for (int i = tid; i < k_rows * D4; i += FWD64_THREADS) {
+                const int r = i / D4, c4 = i - r * D4;
+                float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (k0 + r < lk) {
+                    const float* src = kb[k0 + r] + c4 * 4;
+                    if (k_al) k4 = *reinterpret_cast<const float4*>(src);
+                    else k4 = make_float4(src[0], src[1], src[2], src[3]);
+                }
+                *reinterpret_cast<float4*>(skv + mea::swiz64(r, c4)) = k4;
+            }
+            __syncthreads();
+            if (warp_has_q) {
+                float s[4][4];
+                #pragma unroll
+                for (int r = 0; r < 4; r++) s[r][0] = s[r][1] = s[r][2] = s[r][3] = 0.f;
+                if (tx < k_j4) {
+                    const int qrow0 = ty << 8;
+                    const int krow0 = tx << 8;
+                    #pragma unroll 4
+                    for (int d4 = 0; d4 < D4; d4++) {
+                        const float* qb0 = sq + qrow0 + ((d4 ^ ty) << 2);
+                        const float* kb0 = skv + krow0 + ((d4 ^ tx) << 2);
+                        float4 qv[4], kv[4];
+                        qv[0] = *reinterpret_cast<const float4*>(qb0);
+                        qv[1] = *reinterpret_cast<const float4*>(qb0 + 64);
+                        qv[2] = *reinterpret_cast<const float4*>(qb0 + 128);
+                        qv[3] = *reinterpret_cast<const float4*>(qb0 + 192);
+                        kv[0] = *reinterpret_cast<const float4*>(kb0);
+                        kv[1] = *reinterpret_cast<const float4*>(kb0 + 64);
+                        kv[2] = *reinterpret_cast<const float4*>(kb0 + 128);
+                        kv[3] = *reinterpret_cast<const float4*>(kb0 + 192);
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            s[r][0] = fmaf(qv[r].x, kv[0].x, s[r][0]);
+                            s[r][1] = fmaf(qv[r].x, kv[1].x, s[r][1]);
+                            s[r][2] = fmaf(qv[r].x, kv[2].x, s[r][2]);
+                            s[r][3] = fmaf(qv[r].x, kv[3].x, s[r][3]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            s[r][0] = fmaf(qv[r].y, kv[0].y, s[r][0]);
+                            s[r][1] = fmaf(qv[r].y, kv[1].y, s[r][1]);
+                            s[r][2] = fmaf(qv[r].y, kv[2].y, s[r][2]);
+                            s[r][3] = fmaf(qv[r].y, kv[3].y, s[r][3]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            s[r][0] = fmaf(qv[r].z, kv[0].z, s[r][0]);
+                            s[r][1] = fmaf(qv[r].z, kv[1].z, s[r][1]);
+                            s[r][2] = fmaf(qv[r].z, kv[2].z, s[r][2]);
+                            s[r][3] = fmaf(qv[r].z, kv[3].z, s[r][3]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < 4; r++) {
+                            s[r][0] = fmaf(qv[r].w, kv[0].w, s[r][0]);
+                            s[r][1] = fmaf(qv[r].w, kv[1].w, s[r][1]);
+                            s[r][2] = fmaf(qv[r].w, kv[2].w, s[r][2]);
+                            s[r][3] = fmaf(qv[r].w, kv[3].w, s[r][3]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    const int r_loc = ty * 4 + r;
+                    const int row = q0 + r_loc;
+                    float br[4];
+                    if constexpr (MASK >= 2) {
+                        if (shown != 2 && r_loc < q_lim && row < lq) {
+                            if constexpr (MASK == 3)
+                                mea::factorized_bias4<KEY_WIDTH>(mask, mask_base + row,
+                                                                 k0 + tx * 4, lk, br);
+                            else if (mask.row_stride == 0) {
+                                br[0] = b_shared[0]; br[1] = b_shared[1];
+                                br[2] = b_shared[2]; br[3] = b_shared[3];
+                            } else {
+                                mea::bias4(mask, mask_base + row * mask.row_stride,
+                                           k0 + tx * 4, lk, br);
+                            }
+                        }
+                    }
+                    float top = -INFINITY;
+                    int c_vis = 0;
+                    #pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        const int col = k0 + tx * 4 + c;
+                        if (col >= lk || r_loc >= q_lim || (CAUSAL && col > row)) s[r][c] = -INFINITY;
+                        else if constexpr (MASK >= 2) {
+                            if (shown != 2) s[r][c] += br[c];
+                        } else if constexpr (MASK == 1) {
+                            if (shown == 1)
+                                s[r][c] = mea::masked<MASK>(s[r][c], mask, mask_base
+                                    + row * mask.row_stride + col * mask.col_stride);
+                        }
+                        if (normalizer) c_vis += (s[r][c] > -INFINITY);
+                        top = fmaxf(top, s[r][c]);
+                    }
+                    if (normalizer) {
+                        c_vis += __shfl_xor_sync(0xffffffff, c_vis, 8);
+                        c_vis += __shfl_xor_sync(0xffffffff, c_vis, 4);
+                        c_vis += __shfl_xor_sync(0xffffffff, c_vis, 2);
+                        c_vis += __shfl_xor_sync(0xffffffff, c_vis, 1);
+                        int cur_v = (int)((vis_bits >> (2 * r)) & 3u);
+                        int nxt_v = cur_v + c_vis;
+                        if (nxt_v > 2) nxt_v = 2;
+                        vis_bits = (vis_bits & ~(3u << (2 * r))) | ((unsigned)nxt_v << (2 * r));
+                    }
+                    const float next = fmaxf(m[r], lanes16_max(top));
+                    const float keep = next == -INFINITY ? 1.f : __expf(m[r] - next);
+                    float sum = 0.f;
+                    #pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        s[r][c] = next == -INFINITY ? 0.f : __expf(s[r][c] - next);
+                        sum += s[r][c];
+                    }
+                    l[r] = l[r] * keep + lanes16_sum(sum);
+                    m[r] = next;
+                    acc[r][0] *= keep; acc[r][1] *= keep; acc[r][2] *= keep; acc[r][3] *= keep;
+                    if constexpr (DROPOUT) {
+                        if (tx < k_j4) {
+                            float z[4];
+                            dropout.mask_with_key(drop_key, bh, row, (k0 >> 2) + tx, z);
+                            s[r][0] *= z[0]; s[r][1] *= z[1]; s[r][2] *= z[2]; s[r][3] *= z[3];
+                        }
+                    }
+                    *reinterpret_cast<float4*>(sp + mea::swiz64(r_loc, tx)) =
+                        make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+                }
+            }
+            __syncthreads();
+            const int v_rows = k_j4 * 4;
+            for (int i = tid; i < v_rows * D4; i += FWD64_THREADS) {
+                const int r = i / D4, c4 = i - r * D4;
+                float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (k0 + r < lk) {
+                    const float* src = vb[k0 + r] + c4 * 4;
+                    if (v_al) v4 = *reinterpret_cast<const float4*>(src);
+                    else v4 = make_float4(src[0], src[1], src[2], src[3]);
+                }
+                *reinterpret_cast<float4*>(skv + mea::swiz64(r, c4)) = v4;
+            }
+            __syncthreads();
+            if (warp_has_q && tx < D4) {
+                const int prow0 = ty << 8;
+                #pragma unroll 4
+                for (int j4 = 0; j4 < k_j4; j4++) {
+                    const float* pb0 = sp + prow0 + ((j4 ^ ty) << 2);
+                    const float* vb0 = skv + (j4 << 8) + ((tx ^ j4) << 2);
+                    float4 pv[4], vv[4];
+                    pv[0] = *reinterpret_cast<const float4*>(pb0);
+                    pv[1] = *reinterpret_cast<const float4*>(pb0 + 64);
+                    pv[2] = *reinterpret_cast<const float4*>(pb0 + 128);
+                    pv[3] = *reinterpret_cast<const float4*>(pb0 + 192);
+                    vv[0] = *reinterpret_cast<const float4*>(vb0);
+                    vv[1] = *reinterpret_cast<const float4*>(vb0 + 64);
+                    vv[2] = *reinterpret_cast<const float4*>(vb0 + 128);
+                    vv[3] = *reinterpret_cast<const float4*>(vb0 + 192);
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        acc[r][0] = fmaf(pv[r].x, vv[0].x, acc[r][0]);
+                        acc[r][1] = fmaf(pv[r].x, vv[0].y, acc[r][1]);
+                        acc[r][2] = fmaf(pv[r].x, vv[0].z, acc[r][2]);
+                        acc[r][3] = fmaf(pv[r].x, vv[0].w, acc[r][3]);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        acc[r][0] = fmaf(pv[r].y, vv[1].x, acc[r][0]);
+                        acc[r][1] = fmaf(pv[r].y, vv[1].y, acc[r][1]);
+                        acc[r][2] = fmaf(pv[r].y, vv[1].z, acc[r][2]);
+                        acc[r][3] = fmaf(pv[r].y, vv[1].w, acc[r][3]);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        acc[r][0] = fmaf(pv[r].z, vv[2].x, acc[r][0]);
+                        acc[r][1] = fmaf(pv[r].z, vv[2].y, acc[r][1]);
+                        acc[r][2] = fmaf(pv[r].z, vv[2].z, acc[r][2]);
+                        acc[r][3] = fmaf(pv[r].z, vv[2].w, acc[r][3]);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        acc[r][0] = fmaf(pv[r].w, vv[3].x, acc[r][0]);
+                        acc[r][1] = fmaf(pv[r].w, vv[3].y, acc[r][1]);
+                        acc[r][2] = fmaf(pv[r].w, vv[3].z, acc[r][2]);
+                        acc[r][3] = fmaf(pv[r].w, vv[3].w, acc[r][3]);
+                    }
+                }
+            }
+        }
+        if (pass == 0) {
+            if (!skipped_sentinel) break;
+            bool any_empty = false;
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                if (ty * 4 + r < q_lim && q0 + ty * 4 + r < lq && !(m[r] > -1e30f)) any_empty = true;
+            if (!__syncthreads_or(any_empty)) break;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        const int r_loc = ty * 4 + r;
+        const int row = q0 + r_loc;
+        if (r_loc >= q_lim || row >= lq) continue;
+        const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
+        if (tx < D4) {
+            float* ob = obase[row] + tx * 4;
+            if (o_al) {
+                *reinterpret_cast<float4*>(ob) = make_float4(
+                    acc[r][0] * inv, acc[r][1] * inv, acc[r][2] * inv, acc[r][3] * inv);
+            } else {
+                ob[0] = acc[r][0] * inv; ob[1] = acc[r][1] * inv;
+                ob[2] = acc[r][2] * inv; ob[3] = acc[r][3] * inv;
+            }
+        }
+        if (tx == 0 && normalizer) {
+            const size_t index = ((size_t)bh * lq + row) * 2;
+            const unsigned vis_r = (vis_bits >> (2 * r)) & 3u;
+            normalizer[index] = m[r];
+            normalizer[index + 1] = (vis_r == 1u && inv > 0.f) ? -inv : inv;
+        }
+    }
+}
+
 } // namespace mea_fwd
 
 // The backward, register-tiled. A block owns 32 keys and walks the queries 32
@@ -1654,7 +2042,12 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     float* sdo = sq + 4096;          // dO [64][64], swizzled
     float* sp = sdo + 4096;          // P  [64][64], swizzled
     float* sds = sp + 4096;          // dS [64][64], swizzled
-    const int bh = blockIdx.y, k0 = blockIdx.x * BWD64_BK;
+    const int bh = blockIdx.y;
+    // Balance key blocks evenly across non-multiple-of-64 lengths (e.g. L=68 -> 36+32
+    // instead of 64+4) rounded up to a multiple of 4 so k0%4==0 for dropout.mask & float4.
+    const int k_chunk = (!CAUSAL && gridDim.x > 1 && lk > BWD64_BK)
+        ? ((((lk + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3) : BWD64_BK;
+    const int k0 = blockIdx.x * k_chunk;
     const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
         dob(dout, dol, bh);
     const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
@@ -1673,16 +2066,18 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     const int split_z = gridDim.z;
     const int z_idx = blockIdx.z;
 
-    const int k_lim = min(BWD64_BK, lk - k0);
+    const int k_lim = min(k_chunk, max(0, lk - k0));
+    if (k_lim <= 0) return;
     const int k_j4 = (k_lim + 3) >> 2;
     const int k_pad4 = k_j4 * 4;
     const bool warp_has_k = ((ty & ~1) * 4) < k_lim;
+    const bool lane_has_k = (tx * 4) < k_lim;
 
     for (int i = tid; i < k_pad4 * D4; i += BWD64_THREADS) {
         const int r = i / D4, c4 = i - r * D4;
         float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
         float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (k0 + r < lk) {
+        if (k0 + r < lk && r < k_lim) {
             const float* ksrc = kb[k0 + r] + c4 * 4;
             const float* vsrc = vb[k0 + r] + c4 * 4;
             if (k_al) k4 = *reinterpret_cast<const float4*>(ksrc);
@@ -1705,22 +2100,25 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     const int q_start_tile = CAUSAL ? (k0 / BWD64_BQ) : 0;
     const int q_end_tile = (lq + BWD64_BQ - 1) / BWD64_BQ;
     const int total_qtiles = q_end_tile - q_start_tile;
+    const int q_chunk = (!CAUSAL && total_qtiles > 1 && lq > BWD64_BQ)
+        ? ((((lq + total_qtiles - 1) / total_qtiles) + 3) & ~3) : BWD64_BQ;
     const int tiles_per_z = (total_qtiles + split_z - 1) / split_z;
     const int z_begin = z_idx * tiles_per_z;
     const int z_end = min(total_qtiles, z_begin + tiles_per_z);
     const int my_qtiles = max(0, z_end - z_begin);
     for (int qt = 0; qt < my_qtiles; ++qt) {
         const int tile_idx = q_start_tile + z_begin + ((qt + (int)blockIdx.x) % my_qtiles);
-        const int q0 = tile_idx * BWD64_BQ;
-        const int q_lim = min(BWD64_BQ, lq - q0);
+        const int q0 = tile_idx * q_chunk;
+        const int q_lim = min(q_chunk, max(0, lq - q0));
+        if (q_lim <= 0) continue;
         const int q_i4 = (q_lim + 3) >> 2;
         const bool warp_has_q = ((ty & ~1) * 4) < q_lim;
         const int shown = MASK ? tile_visibility_64<MASK, CAUSAL>(
-            mask, mask_base, q0, k0, lq, lk) : 2;
+            mask, mask_base, q0, k0, min(lq, q0 + q_lim), min(lk, k0 + k_lim)) : 2;
         if (shown == 0) continue;
         if (MASK == 2 && shown < 0) {
             bool any_sentinel_row = false;
-            if (tid < BWD64_BQ && q0 + tid < lq) {
+            if (tid < q_lim && q0 + tid < lq) {
                 const size_t idx = ((size_t)bh * lq + (q0 + tid)) * 2;
                 if (!(normalizer[idx] > -1e30f)) any_sentinel_row = true;
             }
@@ -1732,7 +2130,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
             const int r = i / D4, c4 = i - r * D4;
             float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
             float4 o4 = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (q0 + r < lq) {
+            if (q0 + r < lq && r < q_lim) {
                 const float* qsrc = qb[q0 + r] + c4 * 4;
                 const float* osrc = dob[q0 + r] + c4 * 4;
                 q4 = q_al ? *reinterpret_cast<const float4*>(qsrc)
@@ -1752,7 +2150,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
 
         const int qrow0 = ty << 8;
         const int krow0 = tx << 8;
-        if (warp_has_q) {
+        if (warp_has_q && lane_has_k) {
             // Phase A1: S = (Q * scale) @ K^T (4x4, outer-product FMA order, hoisted swiz64).
             float s[4][4], dp[4][4];
             #pragma unroll
@@ -1875,10 +2273,12 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
                 if constexpr (DROPOUT) {
                     if (row < lq) dropout.mask(bh, row, (k0 >> 2) + tx, z);
                 }
+                const int q_bound = q0 + q_lim;
+                const int k_bound = k0 + k_lim;
                 #pragma unroll
                 for (int c = 0; c < 4; c++) {
                     const int col = k0 + tx * 4 + c;
-                    const bool dead = row >= lq || col >= lk || (CAUSAL && col > row)
+                    const bool dead = row >= q_bound || col >= k_bound || (CAUSAL && col > row)
                                       || row_inv_sum == 0.f;
                     float score = s[r][c];
                     if constexpr (MASK == 2) {
@@ -1983,7 +2383,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
             #pragma unroll
             for (int r = 0; r < 4; r++) {
                 const int row = q0 + ty * 4 + r;
-                if (row >= lq) continue;
+                if (ty * 4 + r >= q_lim) continue;
                 float* qrow = dqb[row] + tx * 4;
                 if (single_k_block) {
                     if (dq_al) {
@@ -2006,7 +2406,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         #pragma unroll
         for (int r = 0; r < 4; r++) {
             const int key = k0 + ty * 4 + r;
-            if (key >= lk) continue;
+            if (ty * 4 + r >= k_lim) continue;
             float* krow = dkb[key] + tx * 4;
             float* vrow = dvb[key] + tx * 4;
             if (split_z == 1) {
@@ -2029,6 +2429,458 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
                 atomicAdd(krow + 2, gk[r][2]); atomicAdd(krow + 3, gk[r][3]);
                 atomicAdd(vrow + 0, gv[r][0]); atomicAdd(vrow + 1, gv[r][1]);
                 atomicAdd(vrow + 2, gv[r][2]); atomicAdd(vrow + 3, gv[r][3]);
+            }
+        }
+    }
+}
+
+// High-occupancy 4x4 register-tiled FP32 backward for 32 <= D <= 64 (D % 4 == 0)
+// on short/medium sequences: BQ=32, BK=32, 128 threads, 40 KB dynamic SMEM
+// (2 blocks/SM = 256 threads/SM = 2 warps/scheduler on sm_89 vs backward_d64's
+// 96 KB 1 block/SM). Parallel warp-groups compute S=QK^T and dP=dOV^T concurrently
+// in 4x4 register tiles (halving peak register pressure), followed by coalesced
+// 2x4 softmax/dropout/dS and 4x4 outer-product tiles for dV, dK, and dQ.
+constexpr int BWD32_THREADS = 128;
+constexpr int BWD32_BQ = 32, BWD32_BK = 32;
+constexpr int BWD32_SMEM = (4 * 32 * 64 + 2 * 32 * 32) * 4;
+
+template <int MASK, bool CAUSAL>
+__device__ __forceinline__ int tile_visibility_32(const mea::Mask& mask, long long base,
+                                                  int r0, int c0, int lq, int lk) {
+    bool any_non_neginf = false, any_non_sentinel = false, all_zero = true;
+    if (MASK == 2 && mask.row_stride == 0 && mask.col_stride == 1) {
+        if (threadIdx.x < BWD32_BK) {
+            const int col = c0 + threadIdx.x;
+            if (col < lk && (!CAUSAL || col <= min(lq - 1, r0 + BWD32_BQ - 1))) {
+                const float v = static_cast<const float*>(mask.data)[base + col];
+                any_non_neginf = (v != -INFINITY);
+                any_non_sentinel = !(v <= -1e38f);
+                all_zero = (v == 0.f);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < BWD32_BQ * BWD32_BK; i += BWD32_THREADS) {
+            const int row = r0 + (i >> 5), col = c0 + (i & 31);
+            if (row >= lq || col >= lk || (CAUSAL && col > row)) continue;
+            const long long at = base + row * mask.row_stride + col * mask.col_stride;
+            if (MASK == 1) {
+                const bool shown = static_cast<const bool*>(mask.data)[at];
+                any_non_neginf |= shown;
+                any_non_sentinel |= shown;
+                all_zero &= shown;
+            } else {
+                const float v = static_cast<const float*>(mask.data)[at];
+                any_non_neginf |= (v != -INFINITY);
+                any_non_sentinel |= !(v <= -1e38f);
+                all_zero &= (v == 0.f);
+            }
+        }
+    }
+    if (!__syncthreads_or(any_non_neginf)) return 0;
+    if (MASK == 2 && !__syncthreads_or(any_non_sentinel)) return -1;
+    return __syncthreads_and(all_zero) ? 2 : 1;
+}
+
+template <int D, bool CAUSAL, int MASK, bool DROPOUT, typename DeltaT = float>
+__global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, const float* __restrict__ dout,
+        const float* __restrict__ normalizer, const DeltaT* __restrict__ delta,
+        float* dq, float* dk, float* dv,
+        int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
+        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
+    constexpr int D4 = D / 4;
+    extern __shared__ float smem[];
+    float* sk = smem;                // K  [32][64], swiz64
+    float* sv = sk + 2048;           // V  [32][64], swiz64
+    float* sq = sv + 2048;           // Q  [32][64], swiz64
+    float* sdo = sq + 2048;          // dO [32][64], swiz64
+    float* sp = sdo + 2048;          // S -> P  [32][32], swiz32
+    float* sds = sp + 1024;          // dP -> dS [32][32], swiz32
+    const int bh = blockIdx.y;
+    const int k_chunk = (!CAUSAL && gridDim.x > 1 && lk > BWD32_BK)
+        ? ((((lk + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3) : BWD32_BK;
+    const int k0 = blockIdx.x * k_chunk;
+    const int k_lim = min(k_chunk, max(0, lk - k0));
+    if (k_lim <= 0) return;
+    const int k_j4 = (k_lim + 3) >> 2;
+    const int k_pad4 = k_j4 * 4;
+
+    const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
+        dob(dout, dol, bh);
+    const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
+    const int tid = threadIdx.x;
+    const int ty = tid >> 4, tx = tid & 15;
+    const int wg = tid >> 6;
+    const int ltid = tid & 63;
+    const int ay = ltid >> 3, ax = ltid & 7;
+    const int erow_grp = tid >> 3, ecol4 = tid & 7;
+    const long long mask_base = MASK ? mask.base(bh) : 0;
+    const uint2 drop_key = DROPOUT ? dropout.load_key() : make_uint2(0u, 0u);
+
+    const bool q_al = ((reinterpret_cast<size_t>(qb.p) & 15u) == 0) && ((qb.stride & 3) == 0);
+    const bool k_al = ((reinterpret_cast<size_t>(kb.p) & 15u) == 0) && ((kb.stride & 3) == 0);
+    const bool v_al = ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
+    const bool do_al = ((reinterpret_cast<size_t>(dob.p) & 15u) == 0) && ((dob.stride & 3) == 0);
+    const bool dq_al = ((reinterpret_cast<size_t>(dqb.p) & 15u) == 0) && ((dqb.stride & 3) == 0);
+    const bool dk_al = ((reinterpret_cast<size_t>(dkb.p) & 15u) == 0) && ((dkb.stride & 3) == 0);
+    const bool dv_al = ((reinterpret_cast<size_t>(dvb.p) & 15u) == 0) && ((dvb.stride & 3) == 0);
+    const bool single_k_block = (gridDim.x == 1);
+    const bool warp_has_k = ((ty & ~1) * 4) < k_lim;
+
+    for (int i = tid; i < k_pad4 * D4; i += BWD32_THREADS) {
+        const int r = i / D4, c4 = i - r * D4;
+        float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (k0 + r < lk && r < k_lim) {
+            const float* ksrc = kb[k0 + r] + c4 * 4;
+            const float* vsrc = vb[k0 + r] + c4 * 4;
+            k4 = k_al ? *reinterpret_cast<const float4*>(ksrc)
+                      : make_float4(ksrc[0], ksrc[1], ksrc[2], ksrc[3]);
+            v4 = v_al ? *reinterpret_cast<const float4*>(vsrc)
+                      : make_float4(vsrc[0], vsrc[1], vsrc[2], vsrc[3]);
+        }
+        const int sw = mea::swiz64(r, c4);
+        *reinterpret_cast<float4*>(sk + sw) = k4;
+        *reinterpret_cast<float4*>(sv + sw) = v4;
+    }
+
+    float gk[4][4], gv[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        gk[r][0] = gk[r][1] = gk[r][2] = gk[r][3] = 0.f;
+        gv[r][0] = gv[r][1] = gv[r][2] = gv[r][3] = 0.f;
+    }
+
+    // Hoist row-independent additive mask (e.g. [B, 1, 1, L] padding mask) out of the qt loop.
+    const bool key_only_mask2 = (MASK == 2 && !CAUSAL && mask.row_stride == 0 && mask.col_stride == 1);
+    float b_key_shared[4] = {0.f, 0.f, 0.f, 0.f};
+    int key_only_shown = 2;
+    if constexpr (MASK == 2 && !CAUSAL) {
+        if (key_only_mask2) {
+            mea::bias4(mask, mask_base, k0 + ecol4 * 4, lk, b_key_shared);
+            bool any_non_neginf = false, any_non_sentinel = false, all_zero = true;
+            if (tid < k_lim && k0 + tid < lk) {
+                const float v = static_cast<const float*>(mask.data)[mask_base + k0 + tid];
+                any_non_neginf = (v != -INFINITY);
+                any_non_sentinel = !(v <= -1e38f);
+                all_zero = (v == 0.f);
+            }
+            if (!__syncthreads_or(any_non_neginf)) key_only_shown = 0;
+            else if (!__syncthreads_or(any_non_sentinel)) key_only_shown = -1;
+            else key_only_shown = __syncthreads_and(all_zero) ? 2 : 1;
+        }
+    }
+
+    const int q_start_tile = CAUSAL ? (k0 / BWD32_BQ) : 0;
+    const int q_end_tile = (lq + BWD32_BQ - 1) / BWD32_BQ;
+    const int total_qtiles = q_end_tile - q_start_tile;
+    const int q_chunk = (!CAUSAL && total_qtiles > 1 && lq > BWD32_BQ)
+        ? ((((lq + total_qtiles - 1) / total_qtiles) + 3) & ~3) : BWD32_BQ;
+    for (int qt = 0; qt < total_qtiles; ++qt) {
+        if (key_only_mask2 && key_only_shown == 0) break;
+        const int tile_idx = q_start_tile + ((qt + (int)blockIdx.x) % total_qtiles);
+        const int q0 = tile_idx * q_chunk;
+        const int q_lim = min(q_chunk, max(0, lq - q0));
+        if (q_lim <= 0) continue;
+        const int q_i4 = (q_lim + 3) >> 2;
+        const int q_pad4 = q_i4 * 4;
+        const bool warp_has_q = ((ty & ~1) * 4) < q_lim;
+        const int shown = key_only_mask2
+            ? key_only_shown
+            : (MASK ? tile_visibility_32<MASK, CAUSAL>(
+                mask, mask_base, q0, k0, min(lq, q0 + q_lim), min(lk, k0 + k_lim)) : 2);
+        if (shown == 0) continue;
+        if (MASK == 2 && shown < 0) {
+            bool any_sentinel_row = false;
+            if (tid < q_lim && q0 + tid < lq) {
+                const size_t idx = ((size_t)bh * lq + (q0 + tid)) * 2;
+                if (!(normalizer[idx] > -1e30f)) any_sentinel_row = true;
+            }
+            if (!__syncthreads_or(any_sentinel_row)) continue;
+        }
+        __syncthreads();
+        for (int i = tid; i < q_pad4 * D4; i += BWD32_THREADS) {
+            const int r = i / D4, c4 = i - r * D4;
+            float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
+            float4 o4 = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (q0 + r < lq && r < q_lim) {
+                const float* qsrc = qb[q0 + r] + c4 * 4;
+                const float* osrc = dob[q0 + r] + c4 * 4;
+                q4 = q_al ? *reinterpret_cast<const float4*>(qsrc)
+                          : make_float4(qsrc[0], qsrc[1], qsrc[2], qsrc[3]);
+                q4.x = __fmul_rn(q4.x, scale);
+                q4.y = __fmul_rn(q4.y, scale);
+                q4.z = __fmul_rn(q4.z, scale);
+                q4.w = __fmul_rn(q4.w, scale);
+                o4 = do_al ? *reinterpret_cast<const float4*>(osrc)
+                           : make_float4(osrc[0], osrc[1], osrc[2], osrc[3]);
+            }
+            const int sw = mea::swiz64(r, c4);
+            *reinterpret_cast<float4*>(sq + sw) = q4;
+            *reinterpret_cast<float4*>(sdo + sw) = o4;
+        }
+        __syncthreads();
+
+        // Phase A1+A2 in parallel: wg==0 computes S = (Q*scale) @ K^T -> sp;
+        // wg==1 computes dP = dO @ V^T -> sds, each with 4x4 outer-product tiles.
+        if ((ay * 4) < q_lim && (ax * 4) < k_lim) {
+            const float* sa = (wg == 0) ? sq : sdo;
+            const float* sb = (wg == 0) ? sk : sv;
+            float* sout = (wg == 0) ? sp : sds;
+            float acc_a[4][4];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) acc_a[r][0] = acc_a[r][1] = acc_a[r][2] = acc_a[r][3] = 0.f;
+            const int arow0 = ay << 8;
+            const int brow0 = ax << 8;
+            #pragma unroll 4
+            for (int d4 = 0; d4 < D4; d4++) {
+                const float* ab0 = sa + arow0 + ((d4 ^ ay) << 2);
+                const float* bb0 = sb + brow0 + ((d4 ^ ax) << 2);
+                float4 av[4], bv[4];
+                av[0] = *reinterpret_cast<const float4*>(ab0);
+                av[1] = *reinterpret_cast<const float4*>(ab0 + 64);
+                av[2] = *reinterpret_cast<const float4*>(ab0 + 128);
+                av[3] = *reinterpret_cast<const float4*>(ab0 + 192);
+                bv[0] = *reinterpret_cast<const float4*>(bb0);
+                bv[1] = *reinterpret_cast<const float4*>(bb0 + 64);
+                bv[2] = *reinterpret_cast<const float4*>(bb0 + 128);
+                bv[3] = *reinterpret_cast<const float4*>(bb0 + 192);
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    acc_a[r][0] = fmaf(av[r].x, bv[0].x, acc_a[r][0]);
+                    acc_a[r][1] = fmaf(av[r].x, bv[1].x, acc_a[r][1]);
+                    acc_a[r][2] = fmaf(av[r].x, bv[2].x, acc_a[r][2]);
+                    acc_a[r][3] = fmaf(av[r].x, bv[3].x, acc_a[r][3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    acc_a[r][0] = fmaf(av[r].y, bv[0].y, acc_a[r][0]);
+                    acc_a[r][1] = fmaf(av[r].y, bv[1].y, acc_a[r][1]);
+                    acc_a[r][2] = fmaf(av[r].y, bv[2].y, acc_a[r][2]);
+                    acc_a[r][3] = fmaf(av[r].y, bv[3].y, acc_a[r][3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    acc_a[r][0] = fmaf(av[r].z, bv[0].z, acc_a[r][0]);
+                    acc_a[r][1] = fmaf(av[r].z, bv[1].z, acc_a[r][1]);
+                    acc_a[r][2] = fmaf(av[r].z, bv[2].z, acc_a[r][2]);
+                    acc_a[r][3] = fmaf(av[r].z, bv[3].z, acc_a[r][3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    acc_a[r][0] = fmaf(av[r].w, bv[0].w, acc_a[r][0]);
+                    acc_a[r][1] = fmaf(av[r].w, bv[1].w, acc_a[r][1]);
+                    acc_a[r][2] = fmaf(av[r].w, bv[2].w, acc_a[r][2]);
+                    acc_a[r][3] = fmaf(av[r].w, bv[3].w, acc_a[r][3]);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                *reinterpret_cast<float4*>(sout + mea::swiz32(ay * 4 + r, ax)) =
+                    make_float4(acc_a[r][0], acc_a[r][1], acc_a[r][2], acc_a[r][3]);
+            }
+        }
+        __syncthreads();
+
+        // Phase A3: All 128 threads transform (S, dP) -> (P, dS) in place (2 rows x 4 keys/thread).
+        {
+            float b_shared[4];
+            if constexpr (MASK == 2) {
+                if (shown != 2 && mask.row_stride == 0) {
+                    if (key_only_mask2) {
+                        b_shared[0] = b_key_shared[0]; b_shared[1] = b_key_shared[1];
+                        b_shared[2] = b_key_shared[2]; b_shared[3] = b_key_shared[3];
+                    } else {
+                        mea::bias4(mask, mask_base, k0 + ecol4 * 4, lk, b_shared);
+                    }
+                }
+            }
+            const int q_bound = q0 + q_lim;
+            const int k_bound = k0 + k_lim;
+            #pragma unroll
+            for (int sub_r = 0; sub_r < 2; sub_r++) {
+                const int r_loc = erow_grp * 2 + sub_r;
+                const int sw = mea::swiz32(r_loc, ecol4);
+                const int row = q0 + r_loc;
+                if (r_loc >= q_lim || ecol4 * 4 >= k_lim) {
+                    *reinterpret_cast<float4*>(sp + sw) = make_float4(0.f, 0.f, 0.f, 0.f);
+                    *reinterpret_cast<float4*>(sds + sw) = make_float4(0.f, 0.f, 0.f, 0.f);
+                    continue;
+                }
+                const float4 sv4 = *reinterpret_cast<const float4*>(sp + sw);
+                const float4 dpv4 = *reinterpret_cast<const float4*>(sds + sw);
+                const float s_arr[4] = {sv4.x, sv4.y, sv4.z, sv4.w};
+                const float dp_arr[4] = {dpv4.x, dpv4.y, dpv4.z, dpv4.w};
+                float br[4];
+                if constexpr (MASK == 2) {
+                    if (shown != 2) {
+                        if (mask.row_stride == 0) {
+                            br[0] = b_shared[0]; br[1] = b_shared[1];
+                            br[2] = b_shared[2]; br[3] = b_shared[3];
+                        } else {
+                            mea::bias4(mask, mask_base + row * mask.row_stride,
+                                       k0 + ecol4 * 4, lk, br);
+                        }
+                    }
+                }
+                const size_t index = ((size_t)bh * lq + row) * 2;
+                const float row_max = normalizer[index];
+                const float raw_inv_sum = normalizer[index + 1];
+                const bool singleton = raw_inv_sum < 0.f;
+                const float row_inv_sum = singleton ? -raw_inv_sum : raw_inv_sum;
+                const float row_delta = static_cast<float>(delta[(size_t)bh * lq + row]);
+                float z[4] = {1.f, 1.f, 1.f, 1.f};
+                if constexpr (DROPOUT) {
+                    dropout.mask_with_key(drop_key, bh, row, (k0 >> 2) + ecol4, z);
+                }
+                float pr[4], dsr[4];
+                #pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    const int col = k0 + ecol4 * 4 + c;
+                    const bool dead = row >= q_bound || col >= k_bound || (CAUSAL && col > row)
+                                      || row_inv_sum == 0.f;
+                    float score = s_arr[c];
+                    if constexpr (MASK == 2) {
+                        if (shown != 2 && !dead) score += br[c];
+                    } else if constexpr (MASK == 1) {
+                        if (shown == 1 && !dead)
+                            score = mea::masked<MASK>(score, mask, mask_base
+                                + row * mask.row_stride + col * mask.col_stride);
+                    }
+                    const float p = dead || score == -INFINITY ? 0.f
+                        : __expf(score - row_max) * row_inv_sum;
+                    pr[c] = p * z[c];
+                    dsr[c] = singleton ? 0.f : p * (dp_arr[c] * z[c] - row_delta);
+                }
+                *reinterpret_cast<float4*>(sp + sw) = make_float4(pr[0], pr[1], pr[2], pr[3]);
+                *reinterpret_cast<float4*>(sds + sw) = make_float4(dsr[0], dsr[1], dsr[2], dsr[3]);
+            }
+        }
+        __syncthreads();
+
+        // Phase B: dV += P^T @ dO and dK += dS^T @ (Q*scale) (4 keys x 4 dims).
+        if (warp_has_k && tx < D4) {
+            #pragma unroll 4
+            for (int i4 = 0; i4 < q_i4; i4++) {
+                const int sw_p0 = (i4 << 7) + ((ty ^ i4) << 2);
+                const int sw_d0 = (i4 << 8) + ((tx ^ i4) << 2);
+                #pragma unroll
+                for (int sub = 0; sub < 4; sub++) {
+                    const float4 p4 = *reinterpret_cast<const float4*>(sp + sw_p0 + (sub << 5));
+                    const float4 ds4 = *reinterpret_cast<const float4*>(sds + sw_p0 + (sub << 5));
+                    const float4 ov = *reinterpret_cast<const float4*>(sdo + sw_d0 + (sub << 6));
+                    const float4 qv = *reinterpret_cast<const float4*>(sq + sw_d0 + (sub << 6));
+                    gv[0][0] = fmaf(p4.x, ov.x, gv[0][0]); gv[0][1] = fmaf(p4.x, ov.y, gv[0][1]);
+                    gv[0][2] = fmaf(p4.x, ov.z, gv[0][2]); gv[0][3] = fmaf(p4.x, ov.w, gv[0][3]);
+                    gv[1][0] = fmaf(p4.y, ov.x, gv[1][0]); gv[1][1] = fmaf(p4.y, ov.y, gv[1][1]);
+                    gv[1][2] = fmaf(p4.y, ov.z, gv[1][2]); gv[1][3] = fmaf(p4.y, ov.w, gv[1][3]);
+                    gv[2][0] = fmaf(p4.z, ov.x, gv[2][0]); gv[2][1] = fmaf(p4.z, ov.y, gv[2][1]);
+                    gv[2][2] = fmaf(p4.z, ov.z, gv[2][2]); gv[2][3] = fmaf(p4.z, ov.w, gv[2][3]);
+                    gv[3][0] = fmaf(p4.w, ov.x, gv[3][0]); gv[3][1] = fmaf(p4.w, ov.y, gv[3][1]);
+                    gv[3][2] = fmaf(p4.w, ov.z, gv[3][2]); gv[3][3] = fmaf(p4.w, ov.w, gv[3][3]);
+                    gk[0][0] = fmaf(ds4.x, qv.x, gk[0][0]); gk[0][1] = fmaf(ds4.x, qv.y, gk[0][1]);
+                    gk[0][2] = fmaf(ds4.x, qv.z, gk[0][2]); gk[0][3] = fmaf(ds4.x, qv.w, gk[0][3]);
+                    gk[1][0] = fmaf(ds4.y, qv.x, gk[1][0]); gk[1][1] = fmaf(ds4.y, qv.y, gk[1][1]);
+                    gk[1][2] = fmaf(ds4.y, qv.z, gk[1][2]); gk[1][3] = fmaf(ds4.y, qv.w, gk[1][3]);
+                    gk[2][0] = fmaf(ds4.z, qv.x, gk[2][0]); gk[2][1] = fmaf(ds4.z, qv.y, gk[2][1]);
+                    gk[2][2] = fmaf(ds4.z, qv.z, gk[2][2]); gk[2][3] = fmaf(ds4.z, qv.w, gk[2][3]);
+                    gk[3][0] = fmaf(ds4.w, qv.x, gk[3][0]); gk[3][1] = fmaf(ds4.w, qv.y, gk[3][1]);
+                    gk[3][2] = fmaf(ds4.w, qv.z, gk[3][2]); gk[3][3] = fmaf(ds4.w, qv.w, gk[3][3]);
+                }
+            }
+        }
+
+        // Phase C: dQ += (dS * scale) @ K (4 query rows x 4 dims).
+        if (warp_has_q && tx < D4) {
+            float gq[4][4];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) gq[r][0] = gq[r][1] = gq[r][2] = gq[r][3] = 0.f;
+            const int dsrow0 = ty << 7;
+            #pragma unroll 4
+            for (int j4 = 0; j4 < k_j4; j4++) {
+                const float* dsb0 = sds + dsrow0 + ((j4 ^ ty) << 2);
+                const float* kb0 = sk + (j4 << 8) + ((tx ^ j4) << 2);
+                float4 dsv[4], kv[4];
+                dsv[0] = *reinterpret_cast<const float4*>(dsb0);
+                dsv[1] = *reinterpret_cast<const float4*>(dsb0 + 32);
+                dsv[2] = *reinterpret_cast<const float4*>(dsb0 + 64);
+                dsv[3] = *reinterpret_cast<const float4*>(dsb0 + 96);
+                kv[0] = *reinterpret_cast<const float4*>(kb0);
+                kv[1] = *reinterpret_cast<const float4*>(kb0 + 64);
+                kv[2] = *reinterpret_cast<const float4*>(kb0 + 128);
+                kv[3] = *reinterpret_cast<const float4*>(kb0 + 192);
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    gq[r][0] = fmaf(dsv[r].x, kv[0].x, gq[r][0]);
+                    gq[r][1] = fmaf(dsv[r].x, kv[0].y, gq[r][1]);
+                    gq[r][2] = fmaf(dsv[r].x, kv[0].z, gq[r][2]);
+                    gq[r][3] = fmaf(dsv[r].x, kv[0].w, gq[r][3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    gq[r][0] = fmaf(dsv[r].y, kv[1].x, gq[r][0]);
+                    gq[r][1] = fmaf(dsv[r].y, kv[1].y, gq[r][1]);
+                    gq[r][2] = fmaf(dsv[r].y, kv[1].z, gq[r][2]);
+                    gq[r][3] = fmaf(dsv[r].y, kv[1].w, gq[r][3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    gq[r][0] = fmaf(dsv[r].z, kv[2].x, gq[r][0]);
+                    gq[r][1] = fmaf(dsv[r].z, kv[2].y, gq[r][1]);
+                    gq[r][2] = fmaf(dsv[r].z, kv[2].z, gq[r][2]);
+                    gq[r][3] = fmaf(dsv[r].z, kv[2].w, gq[r][3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    gq[r][0] = fmaf(dsv[r].w, kv[3].x, gq[r][0]);
+                    gq[r][1] = fmaf(dsv[r].w, kv[3].y, gq[r][1]);
+                    gq[r][2] = fmaf(dsv[r].w, kv[3].z, gq[r][2]);
+                    gq[r][3] = fmaf(dsv[r].w, kv[3].w, gq[r][3]);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const int row = q0 + ty * 4 + r;
+                if (ty * 4 + r >= q_lim) continue;
+                float* qrow = dqb[row] + tx * 4;
+                if (single_k_block) {
+                    if (dq_al) {
+                        *reinterpret_cast<float4*>(qrow) = make_float4(
+                            gq[r][0] * scale, gq[r][1] * scale, gq[r][2] * scale, gq[r][3] * scale);
+                    } else {
+                        qrow[0] = gq[r][0] * scale; qrow[1] = gq[r][1] * scale;
+                        qrow[2] = gq[r][2] * scale; qrow[3] = gq[r][3] * scale;
+                    }
+                } else {
+                    atomicAdd(qrow + 0, gq[r][0] * scale);
+                    atomicAdd(qrow + 1, gq[r][1] * scale);
+                    atomicAdd(qrow + 2, gq[r][2] * scale);
+                    atomicAdd(qrow + 3, gq[r][3] * scale);
+                }
+            }
+        }
+    }
+    if (tx < D4) {
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int key = k0 + ty * 4 + r;
+            if (ty * 4 + r >= k_lim) continue;
+            float* krow = dkb[key] + tx * 4;
+            float* vrow = dvb[key] + tx * 4;
+            if (dk_al) {
+                *reinterpret_cast<float4*>(krow) = make_float4(
+                    gk[r][0], gk[r][1], gk[r][2], gk[r][3]);
+            } else {
+                krow[0] = gk[r][0]; krow[1] = gk[r][1];
+                krow[2] = gk[r][2]; krow[3] = gk[r][3];
+            }
+            if (dv_al) {
+                *reinterpret_cast<float4*>(vrow) = make_float4(
+                    gv[r][0], gv[r][1], gv[r][2], gv[r][3]);
+            } else {
+                vrow[0] = gv[r][0]; vrow[1] = gv[r][1];
+                vrow[2] = gv[r][2]; vrow[3] = gv[r][3];
             }
         }
     }
@@ -2276,26 +3128,27 @@ def _row_delta_fused_launch(d, call, dout_seq=None):
     lq, lk = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
     kernel = f"mea::row_delta_fused<{d}, {call.template()}>"
-    rows_per_block = 8 if (d <= 64 and d % 4 == 0) else 4
+    rows_per_block = 16 if (d <= 64 and d % 4 == 0) else 8
     if call.packed_qkv:
         q_off = f"((long long)({call.heads_expr()}) * {d})"
         d_seq = call.seq[0] if dout_seq is None else dout_seq
         ol_arg = _rows_args("in2", True, call.heads_expr(), 1)
         dol_arg = _rows_args("in1", d_seq, call.heads_expr(), 1)
         args = (f"in0_p, in0_p + {q_off}, in0_p + 2 * {q_off}, in1_p, in2_p, in3_p, out0_p, "
-                f"{lq}, {lk}, {float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE_FUSED!r}f, "
+                f"{lq}, {lk}, (int)({heads}), {float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE_FUSED!r}f, "
                 f"{call.args(4, extra_rows=[ol_arg, dol_arg])}")
     else:
         d_seq = call.seq[0] if dout_seq is None else dout_seq
         ol_arg = _rows_args("in4", call.seq[0], call.heads_expr(), 1)
         dol_arg = _rows_args("in3", d_seq, call.heads_expr(), 1)
-        args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, {lq}, {lk}, "
+        args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, {lq}, {lk}, (int)({heads}), "
                 f"{float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE_FUSED!r}f, "
                 f"{call.args(6, extra_rows=[ol_arg, dol_arg])}")
     return f"""
     {{
-        int blocks = ({lq} + {rows_per_block - 1}) / {rows_per_block};
-        {kernel}<<<dim3(blocks, {heads}), mea::FUSED_DELTA_THREADS>>>({args});
+        const int total_rows = (int)({heads}) * ({lq});
+        const int blocks = (total_rows + {rows_per_block - 1}) / {rows_per_block};
+        {kernel}<<<blocks, mea::FUSED_DELTA_THREADS>>>({args});
     }}
     """
 
@@ -2318,25 +3171,36 @@ def _backward_launch(d, call, delta_type="double", dout_seq=None):
             smem32, args, threads="mea_bwd::THREADS")
         return f"""
     {{
-        auto fn64 = mea_bwd::backward_d64<{d}, {call.template()}, {delta_type}>;
-        if (cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM) == cudaSuccess) {{
-            const int k_blocks = ({lk_expr} + 63) / 64;
-            const int n_heads = {heads};
-            const int q_tiles = ({lq_expr} + 63) / 64;
-            int split_z = 1;
-            if (k_blocks * n_heads < 64 && q_tiles >= 8) {{
-                split_z = 128 / (k_blocks * n_heads);
-                if (split_z > q_tiles / 4) split_z = q_tiles / 4;
-                if (split_z > 8) split_z = 8;
-                if (split_z < 1) split_z = 1;
-            }}
-            if (split_z > 1 || {lk_expr} > 64 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
+        const int n_heads = {heads};
+        const int k_blocks64 = ({lk_expr} + 63) / 64;
+        if (({lq_expr}) <= 128 && ({lk_expr}) <= 128 && k_blocks64 * n_heads < 192) {{
+            auto fn32 = mea_bwd::backward_d64_r32<{d}, {call.template()}, {delta_type}>;
+            cudaFuncSetAttribute(fn32, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD32_SMEM);
+            if (cudaFuncSetAttribute(fn32, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
+                cudaGetLastError();
+            const int k_blocks32 = ({lk_expr} + 31) / 32;
+            if (k_blocks32 > 1 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
                 cudaMemsetAsync(out0_p, 0, out0->size, 0);
-            fn64<<<dim3(k_blocks, n_heads, split_z), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
+            fn32<<<dim3(k_blocks32, n_heads), mea_bwd::BWD32_THREADS, mea_bwd::BWD32_SMEM>>>({args});
         }} else {{
-            cudaGetLastError();
-            cudaMemsetAsync(out0_p, 0, out0->size, 0);
-            {fallback}
+            auto fn64 = mea_bwd::backward_d64<{d}, {call.template()}, {delta_type}>;
+            if (cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM) == cudaSuccess) {{
+                const int q_tiles = ({lq_expr} + 63) / 64;
+                int split_z = 1;
+                if (k_blocks64 * n_heads < 64 && q_tiles >= 8) {{
+                    split_z = 128 / (k_blocks64 * n_heads);
+                    if (split_z > q_tiles / 4) split_z = q_tiles / 4;
+                    if (split_z > 8) split_z = 8;
+                    if (split_z < 1) split_z = 1;
+                }}
+                if (split_z > 1 || {lk_expr} > 64 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
+                    cudaMemsetAsync(out0_p, 0, out0->size, 0);
+                fn64<<<dim3(k_blocks64, n_heads, split_z), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
+            }} else {{
+                cudaGetLastError();
+                cudaMemsetAsync(out0_p, 0, out0->size, 0);
+                {fallback}
+            }}
         }}
     }}
     """
@@ -2352,31 +3216,42 @@ def _backward_launch(d, call, delta_type="double", dout_seq=None):
     if not (32 <= d <= 64 and d % 4 == 0):
         return "cudaMemsetAsync(out0_p, 0, out0->size, 0);\n" + fallback
     return f"""
-    if ({lk_expr} > 64 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
-        cudaMemsetAsync(out0_p, 0, out0->size, 0);
     {{
-        auto fn64 = mea_bwd::backward_d64<{d}, {call.template()}, {delta_type}>;
-        if (cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM) == cudaSuccess) {{
-            const int k_blocks = ({lk_expr} + 63) / 64;
-            const int n_heads = {heads};
-            const int q_tiles = ({lq_expr} + 63) / 64;
-            int split_z = 1;
-            if (k_blocks * n_heads < 64 && q_tiles >= 8) {{
-                split_z = 128 / (k_blocks * n_heads);
-                if (split_z > q_tiles / 4) split_z = q_tiles / 4;
-                if (split_z > 8) split_z = 8;
-                if (split_z < 1) split_z = 1;
-            }}
-            if (split_z > 1) {{
-                cudaMemsetAsync(out1_p, 0, out1->size, 0);
-                cudaMemsetAsync(out2_p, 0, out2->size, 0);
-            }}
-            fn64<<<dim3(k_blocks, n_heads, split_z), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
-        }} else {{
-            cudaGetLastError();
-            if ({lk_expr} <= 64 && {call.mask[0]} == 0 && !{str(bool(call.causal)).lower()})
+        const int n_heads = {heads};
+        const int k_blocks64 = ({lk_expr} + 63) / 64;
+        if (({lq_expr}) <= 128 && ({lk_expr}) <= 128 && k_blocks64 * n_heads < 192) {{
+            auto fn32 = mea_bwd::backward_d64_r32<{d}, {call.template()}, {delta_type}>;
+            cudaFuncSetAttribute(fn32, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD32_SMEM);
+            if (cudaFuncSetAttribute(fn32, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
+                cudaGetLastError();
+            const int k_blocks32 = ({lk_expr} + 31) / 32;
+            if (k_blocks32 > 1 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
                 cudaMemsetAsync(out0_p, 0, out0->size, 0);
-            {fallback}
+            fn32<<<dim3(k_blocks32, n_heads), mea_bwd::BWD32_THREADS, mea_bwd::BWD32_SMEM>>>({args});
+        }} else {{
+            if ({lk_expr} > 64 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
+                cudaMemsetAsync(out0_p, 0, out0->size, 0);
+            auto fn64 = mea_bwd::backward_d64<{d}, {call.template()}, {delta_type}>;
+            if (cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM) == cudaSuccess) {{
+                const int q_tiles = ({lq_expr} + 63) / 64;
+                int split_z = 1;
+                if (k_blocks64 * n_heads < 64 && q_tiles >= 8) {{
+                    split_z = 128 / (k_blocks64 * n_heads);
+                    if (split_z > q_tiles / 4) split_z = q_tiles / 4;
+                    if (split_z > 8) split_z = 8;
+                    if (split_z < 1) split_z = 1;
+                }}
+                if (split_z > 1) {{
+                    cudaMemsetAsync(out1_p, 0, out1->size, 0);
+                    cudaMemsetAsync(out2_p, 0, out2->size, 0);
+                }}
+                fn64<<<dim3(k_blocks64, n_heads, split_z), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
+            }} else {{
+                cudaGetLastError();
+                if ({lk_expr} <= 64 && {call.mask[0]} == 0 && !{str(bool(call.causal)).lower()})
+                    cudaMemsetAsync(out0_p, 0, out0->size, 0);
+                {fallback}
+            }}
         }}
     }}
     """
@@ -2394,14 +3269,24 @@ def _forward_launch(d, rpt, call, out_normalizer="out1_p"):
         args = (f"in0_p, in1_p, in2_p, out0_p, {out_normalizer}, {lq_expr}, {lk_expr}, "
                 f"{float(call.scale)!r}f, {call.args(3)}, "
                 f"{_rows_args('out0', call.seq[0], call.heads_expr(), 1)}")
-    if 32 <= d <= 64 and d % 4 == 0 and (rpt == 4 or call.packed_qkv):
+    if 32 <= d <= 64 and d % 4 == 0:
         return f"""
         {{
-            auto fn = mea_fwd::forward_d64<{d}, {call.forward_template()}>;
-            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 64 * 64 * 4);
-            if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
-                cudaGetLastError();
-            fn<<<dim3(({lq_expr} + 63) / 64, {heads}), mea_fwd::FWD64_THREADS, 3 * 64 * 64 * 4>>>({args});
+            const int n_heads = {heads};
+            const int q_blocks64 = ({lq_expr} + 63) / 64;
+            if (({lq_expr}) <= 128 && q_blocks64 * n_heads < 192) {{
+                auto fn32 = mea_fwd::forward_d64_r32<{d}, {call.forward_template()}>;
+                cudaFuncSetAttribute(fn32, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_fwd::FWD32_SMEM);
+                if (cudaFuncSetAttribute(fn32, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
+                    cudaGetLastError();
+                fn32<<<dim3(({lq_expr} + 31) / 32, n_heads), mea_fwd::FWD64_THREADS, mea_fwd::FWD32_SMEM>>>({args});
+            }} else {{
+                auto fn = mea_fwd::forward_d64<{d}, {call.forward_template()}>;
+                cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * 64 * 64 * 4);
+                if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess)
+                    cudaGetLastError();
+                fn<<<dim3(q_blocks64, n_heads), mea_fwd::FWD64_THREADS, 3 * 64 * 64 * 4>>>({args});
+            }}
         }}
         """
     bq = 16 * rpt
@@ -2532,7 +3417,10 @@ def _smem_register_forward(d, rpt):
 
 
 def _choose_rpt(lq, b, h, d):
-    return 4 if -(-lq // 64) * b * h >= _SM_BLOCKS else 1
+    # Require enough effective 64-row work to saturate the GPU before picking
+    # 64-row tiles; short tail overhangs like L=68 at B*H=64 otherwise launch
+    # 64 full + 64 tiny 4-row blocks at 1 block/SM instead of 2+ blocks/SM.
+    return 4 if lq * b * h >= _SM_BLOCKS * 64 else 1
 
 
 def _smem_register_backward(d):
@@ -2558,9 +3446,9 @@ class _Call:
         self.packed_qkv_var = packed_qkv_var
         self.keep = 1.0 - dropout_p
         # Drawn by the runtime's generator, so a captured step draws anew on
-        # every replay; the backward reads the same two numbers.
-        self.seed = ((jt.random((2,)) * 2147483647.0).int32().stop_grad()
-                     if dropout_p > 0 else None)
+        # every replay; the backward reads the same two floats directly (no
+        # extra multiply+cast kernel per layer).
+        self.seed = jt.random((2,)).stop_grad() if dropout_p > 0 else None
 
     def extras(self):
         if self.mask[0] == 3:
@@ -2594,7 +3482,7 @@ class _Call:
         if extra_rows:
             rows = rows + list(extra_rows)
         if self.seed is not None:
-            dropout = f"mea::Dropout{{(const int*)in{index}_p, {self.keep!r}f}}"
+            dropout = f"mea::Dropout{{(const float*)in{index}_p, {self.keep!r}f}}"
         else:
             dropout = "mea::Dropout{nullptr, 1.f}"
         return f"{mask}, {', '.join(rows)}, {dropout}"
