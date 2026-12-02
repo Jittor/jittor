@@ -59,9 +59,10 @@ DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
 DECLARE_FLAG(bool, no_grad);
 
-DEFINE_FLAG(int, eager_other_op_dispatch, 1,
+DEFINE_FLAG(int, eager_other_op_dispatch, 0,
     "Directly dispatch ready native CUDA OpType::other ops at Op::init() tail "
-    "without building a full BFS/ExecPlan. 0=off, 1=training-safe mode "
+    "without building a full BFS/ExecPlan. 0=off (default, preserves full batch "
+    "coalescing for micro-op fwbw), 1=opt-in training-safe eager overlap "
     "(keeps Op attached to out->input() so autograd and saved_storage_versions "
     "stay 100% intact), 2=also dispatch safe non-fusion no_grad ops.");
 

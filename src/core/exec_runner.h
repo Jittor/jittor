@@ -46,11 +46,11 @@ bool try_run_single_cuda_op_fast(
     Executor& exe, Op* op, const vector<Var*>& vars,
     bool device_sync, bool weak_sync, int entry_device);
 
-// Ready-Input Direct Dispatch: execute a ready native CUDA OpType::other op
-// inline at the tail of Op::init() without queuing into BFS/ExecPlan.
-// In default mode (eager_other_op_dispatch=1), only dispatches trainable ops
-// whose Op stays attached to out->input() so autograd and saved_storage_versions
-// are 100% preserved while skipping planner overhead.
+// Opt-in Ready-Input Direct Dispatch: execute a ready native CUDA OpType::other
+// op inline at the tail of Op::init() without queuing into BFS/ExecPlan.
+// Default is 0 (preserves batch coalescing); mode 1 enables training-safe eager
+// overlap while keeping Op attached to out->input() so autograd and
+// saved_storage_versions remain 100% intact.
 bool try_eager_dispatch_cuda_other_op(Op* op);
 int64 eager_other_dispatch_count();
 
