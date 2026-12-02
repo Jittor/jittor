@@ -26,7 +26,13 @@ inline int slice_fill_dtype_id(NanoString dt) {
 
 FastSliceFillOp::FastSliceFillOp(
     Var* x, NanoVector starts, NanoVector lens, NanoVector steps, float64 fill_val
-) : x(x), out(nullptr), starts(starts), lens(lens), steps(steps), fill_val(fill_val) {
+) : FastSliceFillOp(x, starts, lens, steps, fill_val, false) {}
+
+FastSliceFillOp::FastSliceFillOp(
+    Var* x, NanoVector starts, NanoVector lens, NanoVector steps, float64 fill_val,
+    bool version_recorded
+) : x(x), out(nullptr), starts(starts), lens(lens), steps(steps), fill_val(fill_val),
+    version_recorded(version_recorded) {
     bool grad_free = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     USER_CHECK(grad_free) << "fast_slice_fill requires no_grad or non-differentiable target";
     USER_CHECK(construction_target_backend(x) == BackendId::Cuda)
@@ -85,7 +91,11 @@ void FastSliceFillOp::run() {
     }
     if (total <= 0) return;
     x->note_storage_mutation();
-    if (x->autograd_alias) ++*x->autograd_alias->version;
+    if (version_recorded) {
+        version_recorded = false;
+    } else if (x->autograd_alias) {
+        ++*x->autograd_alias->version;
+    }
     int dt_id = slice_fill_dtype_id(x->dtype());
     cuda_fast_slice_fill(out->mem_ptr, strides, st, ln, sp, rank, fill_val, dt_id);
 #else

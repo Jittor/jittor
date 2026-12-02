@@ -386,7 +386,7 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
         f"nll_loss ignore_index {ignore_index} is out of range for "
         f"{n_classes} classes")
     _check_reduction(reduction)
-    if output.ndim == 2 and output.shape[0] > 0:
+    if output.ndim == 2 and output.shape[0] > 0 and output.shape[1] > 0:
         if weight is None:
             res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
             if res is not None:

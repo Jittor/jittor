@@ -1060,7 +1060,10 @@ def stack(tensors, dim=0, *, axis=None, out=None):
             return tag_stack(values, dim, eager)
     if 2 <= n <= 32:
         first = values[0]
-        if isinstance(first, jt.Var):
+        if isinstance(first, jt.Var) and (
+            first.placement_backend == 1
+            or (first.placement_backend == 0 and jt.flags.use_cuda)
+        ):
             sh = tuple(first.shape)
             dt = first.dtype
             nd = len(sh)

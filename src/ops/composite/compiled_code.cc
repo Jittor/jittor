@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -24,7 +25,22 @@
 #include "runtime/runtime.h"
 
 namespace jittor {
+
+DECLARE_FLAG(int, try_use_32bit_index);
+
 namespace {
+
+struct PyRefGuard {
+    PyObject* obj = nullptr;
+    PyRefGuard() = default;
+    PyRefGuard(const PyRefGuard&) = delete;
+    PyRefGuard& operator=(const PyRefGuard&) = delete;
+    ~PyRefGuard() { Py_XDECREF(obj); }
+    void reset(PyObject* next = nullptr) {
+        Py_XDECREF(obj);
+        obj = next;
+    }
+};
 
 static auto make_code_prepared_single = op_constructor<
     VarPtr, NanoVector, NanoString, vector<Var*>&&,
@@ -126,27 +142,29 @@ static bool parse_scalars_seq(PyObject* obj, CodeScalars& out) {
     return true;
 }
 
-static bool parse_inputs_seq(PyObject* obj, vector<Var*>& out, SmallVector<PyObject*, 16>& raw_objs) {
+static bool parse_inputs_seq(
+    PyObject* obj, vector<Var*>& out, SmallVector<PyObject*, 16>& raw_objs, PyRefGuard& keep_alive
+) {
     if (!obj || obj == Py_None) return true;
     PyObject* fast = PySequence_Fast(obj, "inputs must be a sequence of Vars");
     if (!fast) return false;
+    keep_alive.reset(fast);
     Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
     PyObject** items = PySequence_Fast_ITEMS(fast);
     out.reserve(static_cast<size_t>(n));
     for (Py_ssize_t i = 0; i < n; ++i) {
         if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) {
-            Py_DECREF(fast);
+            keep_alive.reset();
             return false;
         }
         auto* vh = GET_RAW_PTR(VarHolder, items[i]);
         if (!vh || !vh->var) {
-            Py_DECREF(fast);
+            keep_alive.reset();
             return false;
         }
         out.push_back(vh->grad_input());
         raw_objs.push_back(items[i]);
     }
-    Py_DECREF(fast);
     return true;
 }
 
@@ -188,7 +206,7 @@ static bool parse_multi_shapes_dtypes(
 }
 
 static uint64 compute_code_sig_hash(
-    int backend_tag, int math_tag,
+    int backend_tag, int math_tag, int use_int64_tag,
     const vector<Var*>& inputs,
     const NanoVector* out_shapes, const NanoString* out_dtypes, size_t n_out
 ) {
@@ -199,6 +217,7 @@ static uint64 compute_code_sig_hash(
     };
     mix(static_cast<uint64>(backend_tag));
     mix(static_cast<uint64>(math_tag));
+    mix(static_cast<uint64>(use_int64_tag));
     mix(static_cast<uint64>(inputs.size()));
     mix(static_cast<uint64>(n_out));
     for (Var* v : inputs) {
@@ -212,21 +231,54 @@ static uint64 compute_code_sig_hash(
     return h;
 }
 
-static int current_math_policy_tag() {
-    const string& m = runtime_flag_cuda_kernel_math();
-    if (m == "strict") return 1;
-    if (m == "fast") return 2;
+static int infer_use_int64_tag(
+    const vector<Var*>& inputs, const NanoVector* out_shapes, size_t n_out
+) {
+    if (try_use_32bit_index) return 0;
+    constexpr int64 kI32Max = static_cast<int64>(std::numeric_limits<int32_t>::max());
+    for (Var* v : inputs) {
+        if (v->num >= kI32Max
+                || (v->storage_strides.size() && v->num
+                    && v->storage_span_bytes() / v->dsize() >= kI32Max))
+            return 1;
+    }
+    for (size_t i = 0; i < n_out; ++i) {
+        int64 prod = 1;
+        bool known = true;
+        for (size_t d = 0; d < out_shapes[i].size(); ++d) {
+            int64 dim = out_shapes[i][d];
+            if (dim <= 0) {
+                known = false;
+                break;
+            }
+            if (prod >= kI32Max / dim + 1) return 1;
+            prod *= dim;
+        }
+        if (known && prod >= kI32Max) return 1;
+    }
     return 0;
 }
 
-static int infer_target_backend_tag(const vector<Var*>& inputs) {
+static int infer_target_backend_tag(const vector<Var*>& inputs, bool has_cuda_src) {
+    BackendId requested = BackendId::Cpu;
+    bool found_input = false;
     for (Var* v : inputs) {
         if (v->placement.explicit_backend) {
-            return static_cast<int>(v->placement.device.backend);
+            requested = v->placement.device.backend;
+            found_input = true;
+            break;
         }
     }
-    return runtime_use_cuda() ? static_cast<int>(accelerator_backend_id())
-                              : static_cast<int>(BackendId::Cpu);
+    if (!found_input) {
+        auto placement = current_tensor_placement();
+        requested = placement.explicit_backend
+            ? placement.device.backend
+            : execution_target_backend();
+    }
+    if (requested != BackendId::Cpu && !has_cuda_src) {
+        return static_cast<int>(BackendId::Cpu);
+    }
+    return static_cast<int>(requested);
 }
 
 // ===========================================================================
@@ -267,7 +319,7 @@ struct CompiledCodeImpl {
 struct CompiledCodeObject {
     PyObject_HEAD
     CompiledCodeImpl* impl;
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     vectorcallfunc vectorcall;
 #endif
 };
@@ -336,7 +388,8 @@ static PyObject* compiled_code_call_impl(
 
     vector<Var*> inputs;
     SmallVector<PyObject*, 16> raw_input_objs;
-    if (!parse_inputs_seq(inputs_obj, inputs, raw_input_objs)) {
+    PyRefGuard inputs_keep_alive;
+    if (!parse_inputs_seq(inputs_obj, inputs, raw_input_objs, inputs_keep_alive)) {
         if (!PyErr_Occurred())
             PyErr_SetString(PyExc_TypeError, "CompiledCodeHandle inputs must be a sequence of jittor.Var");
         return nullptr;
@@ -369,14 +422,20 @@ static PyObject* compiled_code_call_impl(
             static_cast<int64>(raw_input_objs.size()),
             true);
 
-        const int btag = infer_target_backend_tag(inputs);
-        const int mtag = current_math_policy_tag();
+        const int btag = infer_target_backend_tag(inputs, impl->cuda_token != nullptr);
+        const int mtag = (btag != static_cast<int>(BackendId::Cpu))
+            ? current_code_math_policy_tag() : 0;
+        const bool can_use_slot = data.empty();
 
         if (is_single_shape_and_dtype(shape_obj, dtype_obj)) {
             NanoVector shape = from_py_object<NanoVector>(shape_obj);
             NanoString dtype = from_py_object<NanoString>(dtype_obj);
-            uint64 sig = compute_code_sig_hash(btag, mtag, inputs, &shape, &dtype, 1);
-            auto slot = impl->get_or_create_slot(sig);
+            std::shared_ptr<CodeEntrySlot> slot;
+            if (can_use_slot) {
+                const int i64tag = infer_use_int64_tag(inputs, &shape, 1);
+                uint64 sig = compute_code_sig_hash(btag, mtag, i64tag, inputs, &shape, &dtype, 1);
+                slot = impl->get_or_create_slot(sig);
+            }
             VarPtr out = make_code_prepared_single(
                 move(shape), dtype, move(inputs),
                 impl->cpu_token, impl->cuda_token,
@@ -394,8 +453,12 @@ static PyObject* compiled_code_call_impl(
                 "CompiledCodeHandle requires matching shape/dtype or list of shapes/dtypes");
             return nullptr;
         }
-        uint64 sig = compute_code_sig_hash(btag, mtag, inputs, shapes.data(), dtypes.data(), shapes.size());
-        auto slot = impl->get_or_create_slot(sig);
+        std::shared_ptr<CodeEntrySlot> slot;
+        if (can_use_slot) {
+            const int i64tag = infer_use_int64_tag(inputs, shapes.data(), shapes.size());
+            uint64 sig = compute_code_sig_hash(btag, mtag, i64tag, inputs, shapes.data(), dtypes.data(), shapes.size());
+            slot = impl->get_or_create_slot(sig);
+        }
         vector<VarPtr> outs = make_code_prepared_multi(
             move(shapes), move(dtypes), move(inputs),
             impl->cpu_token, impl->cuda_token,
@@ -410,13 +473,44 @@ static PyObject* compiled_code_call_impl(
     }
 }
 
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
 static PyObject* compiled_code_vectorcall(
     PyObject* self_obj, PyObject* const* args, size_t nargsf, PyObject* kwnames
 ) {
     auto* self = reinterpret_cast<CompiledCodeObject*>(self_obj);
     Py_ssize_t nargs_pos = PyVectorcall_NARGS(nargsf);
     return compiled_code_call_impl(self->impl, args, nargs_pos, kwnames);
+}
+#else
+static PyObject* compiled_code_tp_call(PyObject* self_obj, PyObject* args, PyObject* kwargs) {
+    auto* self = reinterpret_cast<CompiledCodeObject*>(self_obj);
+    Py_ssize_t nargs_pos = PyTuple_GET_SIZE(args);
+    Py_ssize_t nkw = (kwargs && PyDict_Check(kwargs)) ? PyDict_GET_SIZE(kwargs) : 0;
+    SmallVector<PyObject*, 16> flat_args;
+    flat_args.reserve(static_cast<size_t>(nargs_pos + nkw));
+    for (Py_ssize_t i = 0; i < nargs_pos; ++i) {
+        flat_args.push_back(PyTuple_GET_ITEM(args, i));
+    }
+    PyRefGuard kwnames_guard;
+    if (nkw > 0) {
+        PyObject* kwnames = PyTuple_New(nkw);
+        if (!kwnames) return nullptr;
+        kwnames_guard.reset(kwnames);
+        PyObject* key = nullptr;
+        PyObject* val = nullptr;
+        Py_ssize_t pos = 0;
+        Py_ssize_t idx = 0;
+        while (PyDict_Next(kwargs, &pos, &key, &val)) {
+            Py_INCREF(key);
+            PyTuple_SET_ITEM(kwnames, idx++, key);
+            flat_args.push_back(val);
+        }
+    }
+    return compiled_code_call_impl(
+        self->impl,
+        flat_args.empty() ? nullptr : &flat_args[0],
+        nargs_pos,
+        kwnames_guard.obj);
 }
 #endif
 
@@ -426,7 +520,7 @@ static PyTypeObject CompiledCodeType = {
     sizeof(CompiledCodeObject),
     0,
     compiled_code_dealloc,
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     offsetof(CompiledCodeObject, vectorcall),
 #else
     0,
@@ -434,13 +528,13 @@ static PyTypeObject CompiledCodeType = {
     nullptr, nullptr, nullptr,
     compiled_code_repr,
     nullptr, nullptr, nullptr, nullptr,
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     PyVectorcall_Call,
 #else
-    nullptr,
+    compiled_code_tp_call,
 #endif
     nullptr, nullptr, nullptr, nullptr,
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL,
 #else
     Py_TPFLAGS_DEFAULT,
@@ -509,7 +603,7 @@ static const string* lookup_or_intern_py_cuda_source(PyObject* src_obj, PyObject
 struct FastCodeWrapperObject {
     PyObject_HEAD
     PyObject* orig_code;
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     vectorcallfunc vectorcall;
 #endif
 };
@@ -543,7 +637,7 @@ static bool is_empty_seq_or_none(PyObject* obj) {
     return false;
 }
 
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
 static PyObject* fast_code_vectorcall(
     PyObject* self_obj, PyObject* const* args, size_t nargsf, PyObject* kwnames
 ) {
@@ -616,7 +710,8 @@ static PyObject* fast_code_vectorcall(
 
     vector<Var*> inputs;
     SmallVector<PyObject*, 16> raw_input_objs;
-    if (!parse_inputs_seq(inputs_obj, inputs, raw_input_objs)) {
+    PyRefGuard inputs_keep_alive;
+    if (!parse_inputs_seq(inputs_obj, inputs, raw_input_objs, inputs_keep_alive)) {
         PyErr_Clear();
         return fallback();
     }
@@ -658,6 +753,11 @@ static PyObject* fast_code_vectorcall(
         return nullptr;
     }
 }
+#else
+static PyObject* fast_code_tp_call(PyObject* self_obj, PyObject* args, PyObject* kwargs) {
+    auto* self = reinterpret_cast<FastCodeWrapperObject*>(self_obj);
+    return PyObject_Call(self->orig_code, args, kwargs);
+}
 #endif
 
 static PyTypeObject FastCodeWrapperType = {
@@ -666,22 +766,22 @@ static PyTypeObject FastCodeWrapperType = {
     sizeof(FastCodeWrapperObject),
     0,
     fast_code_dealloc,
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     offsetof(FastCodeWrapperObject, vectorcall),
 #else
     0,
 #endif
     nullptr, nullptr, nullptr,
     nullptr, nullptr, nullptr, nullptr, nullptr,
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     PyVectorcall_Call,
 #else
-    nullptr,
+    fast_code_tp_call,
 #endif
     nullptr,
     fast_code_getattro,
     nullptr, nullptr,
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL,
 #else
     Py_TPFLAGS_DEFAULT,
@@ -750,7 +850,7 @@ PyObject* make_compiled_code(
     auto* obj = PyObject_New(CompiledCodeObject, &CompiledCodeType);
     if (!obj) return nullptr;
     obj->impl = impl.release();
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     obj->vectorcall = compiled_code_vectorcall;
 #endif
     return reinterpret_cast<PyObject*>(obj);
@@ -758,15 +858,18 @@ PyObject* make_compiled_code(
 
 PyObject* wrap_fast_code(PyObject* orig_code) {
     USER_CHECK(orig_code != nullptr) << "wrap_fast_code requires a callable";
+#if PY_VERSION_HEX < 0x03090000
+    Py_INCREF(orig_code);
+    return orig_code;
+#else
     if (!ensure_types_ready()) return nullptr;
     auto* obj = PyObject_New(FastCodeWrapperObject, &FastCodeWrapperType);
     if (!obj) return nullptr;
     Py_INCREF(orig_code);
     obj->orig_code = orig_code;
-#if PY_VERSION_HEX >= 0x03080000
     obj->vectorcall = fast_code_vectorcall;
-#endif
     return reinterpret_cast<PyObject*>(obj);
+#endif
 }
 
 vector<int64> code_source_cache_stats() {

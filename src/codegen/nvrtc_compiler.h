@@ -140,9 +140,9 @@ vector<int64> py_nvrtc_compile_raw_kernel(
     vector<string>&& options = {},
     bool include_prelude = true);
 
-// Resolve an NVRTC raw kernel handle for the active CUDA context:
+// Resolve an NVRTC raw kernel handle for the target (or active) CUDA context:
 // returns [cu_function_u64, cu_context_u64, device_id].
 // @pyjt(_nvrtc_raw_kernel_func)
-vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id);
+vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id, int device_id = -1);
 
 } // namespace jittor

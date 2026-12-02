@@ -17,6 +17,9 @@
 #include "runtime/runtime.h"
 
 namespace jittor {
+
+DECLARE_FLAG(bool, no_grad);
+
 namespace {
 
 inline bool var_is_cuda_target(const Var* v) {
@@ -210,6 +213,8 @@ PyObject* cuda_dispatch_nll_loss(PyObject* const* args, Py_ssize_t nargs) {
     VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
     VarHolder* t = check_cuda_vh(args[1], kDtypeInt32_64);
     if (!x || !t || !same_cuda_device(x->var, t->var)) return nullptr;
+    if (x->var->shape.size() != 2 || x->var->shape[0] <= 0 || x->var->shape[1] <= 0)
+        return nullptr;
     // Overload 1: (x, target, ignore_idx=-100, red_mode=2)
     // Overload 2: (x, target, weight, ignore_idx=-100, red_mode=2)
     if (nargs >= 3 && PyObject_TypeCheck(args[2], &PyjtVarHolder.ht_type)) {
@@ -419,6 +424,7 @@ PyObject* cuda_dispatch_embedding(PyObject* const* args, Py_ssize_t nargs) {
     double max_norm = 0.0, norm_type = 2.0;
     if (nargs >= 3 && !parse_int64(args[2], padding_idx)) return nullptr;
     if (nargs >= 4 && !parse_bool(args[3], has_max_norm)) return nullptr;
+    if (has_max_norm) return nullptr;
     if (nargs >= 5 && !parse_double(args[4], max_norm)) return nullptr;
     if (nargs >= 6 && !parse_double(args[5], norm_type)) return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*, Var*, int64, bool, float, float>("fast_embedding");
@@ -431,6 +437,11 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
     VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
     VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
     if (!x || !idx || !dsize_1_2_4_8(x->var) || !same_cuda_device(x->var, idx->var))
+        return nullptr;
+    const bool need_grad = !no_grad
+        && !x->var->is_stop_grad()
+        && !x->var->flag(VarFlags::_requires_grad_disabled);
+    if (need_grad && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
         return nullptr;
     int dim = 0, mode = 0;
     if (!parse_int(args[2], dim) || !parse_int(args[3], mode)) return nullptr;

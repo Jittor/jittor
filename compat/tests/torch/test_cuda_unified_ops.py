@@ -431,6 +431,93 @@ class TestCudaUnifiedOps(unittest.TestCase):
             gs_out = F.grid_sample(im, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
             self.assertEqual(gs_out._producer_name(), "fast_grid_sample")
 
+    def test_embedding_max_norm_tracks_inplace_mutation_and_version(self):
+        with jt.flag_scope(use_cuda=1):
+            w = torch.tensor([[3.0, 4.0], [0.5, 0.0]], device="cuda", dtype=torch.float32)
+            idx = torch.tensor([0], device="cuda", dtype=torch.int64)
+            v_before = w._version
+            # Even if the returned embedding output is dropped before sync,
+            # the tracked in-place renorm must mutate weight and bump _version.
+            _ = F.embedding(idx, w, max_norm=1.0)
+            del _
+            self.assertGreater(w._version, v_before)
+            w_np = _to_f64(w)
+            np.testing.assert_allclose(np.linalg.norm(w_np[0]), 1.0, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(w_np[1], [0.5, 0.0], rtol=1e-5, atol=1e-5)
+
+    def test_gather_float64_autograd_fallback(self):
+        with jt.flag_scope(use_cuda=1):
+            x_np = np.arange(12, dtype=np.float64).reshape(3, 4)
+            x = torch.tensor(x_np, device="cuda", dtype=torch.float64, requires_grad=True)
+            idx_g = torch.tensor([[0, 2], [1, 3], [2, 0]], device="cuda", dtype=torch.int64)
+            out_g = torch.gather(x, 1, idx_g)
+            g_g = torch.autograd.grad(out_g.sum(), [x])[0]
+            self.assertEqual(g_g.dtype, torch.float64)
+            self.assertAlmostEqual(float(_to_f64(g_g).sum()), 6.0, places=5)
+
+            idx_sel = torch.tensor([0, 2, 0], device="cuda", dtype=torch.int64)
+            out_sel = torch.index_select(x, 0, idx_sel)
+            g_sel = torch.autograd.grad(out_sel.sum(), [x])[0]
+            np.testing.assert_allclose(_to_f64(g_sel).sum(axis=1), [8.0, 0.0, 4.0], rtol=1e-5, atol=1e-5)
+
+            idx_tk = torch.tensor([1, 5, 1], device="cuda", dtype=torch.int64)
+            out_tk = torch.take(x, idx_tk)
+            g_tk = torch.autograd.grad(out_tk.sum(), [x])[0]
+            expected_tk = np.zeros(12, dtype=np.float64)
+            expected_tk[1] = 2.0
+            expected_tk[5] = 1.0
+            np.testing.assert_allclose(_to_f64(g_tk).reshape(-1), expected_tk, rtol=1e-5, atol=1e-5)
+
+    def test_int32_scatter_add_and_index_add_exact_precision(self):
+        with jt.flag_scope(use_cuda=1):
+            big = 16777217  # 2^24 + 1, loses precision if rounded through float32
+            base = torch.zeros((4,), device="cuda", dtype=torch.int32)
+            idx = torch.tensor([1], device="cuda", dtype=torch.int64)
+            src = torch.tensor([big], device="cuda", dtype=torch.int32)
+
+            out_sa = base.scatter_add(0, idx, src)
+            np.testing.assert_array_equal(out_sa.cpu().numpy(), np.array([0, big, 0, 0], dtype=np.int32))
+
+            out_ia1 = base.index_add(0, idx, src, alpha=1)
+            np.testing.assert_array_equal(out_ia1.cpu().numpy(), np.array([0, big, 0, 0], dtype=np.int32))
+
+            out_ia2 = base.index_add(0, idx, src, alpha=2)
+            np.testing.assert_array_equal(out_ia2.cpu().numpy(), np.array([0, big * 2, 0, 0], dtype=np.int32))
+
+    def test_nll_loss_all_ignored_mean_grad_and_empty_classes(self):
+        with jt.flag_scope(use_cuda=1):
+            logits = torch.randn((4, 5), device="cuda", dtype=torch.float32, requires_grad=True)
+            all_ign = torch.full((4,), -100, device="cuda", dtype=torch.int64)
+            loss = F.nll_loss(logits, all_ign, ignore_index=-100, reduction="mean")
+            g = torch.autograd.grad(loss, [logits])[0]
+            g_np = _to_f64(g)
+            self.assertTrue(np.all(np.isfinite(g_np)), msg=f"non-finite grad on all-ignored nll_loss: {g_np}")
+            np.testing.assert_allclose(g_np, np.zeros((4, 5), dtype=np.float64), atol=1e-6)
+
+            # [N, 0] empty-class input with all-ignored targets must not read uninitialized memory.
+            empty_logits = torch.zeros((3, 0), device="cuda", dtype=torch.float32)
+            empty_tgt = torch.full((3,), -100, device="cuda", dtype=torch.int64)
+            out_sum = F.nll_loss(empty_logits, empty_tgt, ignore_index=-100, reduction="sum")
+            np.testing.assert_allclose(_to_f64(out_sum), 0.0, atol=1e-6)
+
+    def test_scalar_slice_fill_updates_version_immediately_without_double_bump(self):
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            x = torch.zeros((4, 4), device="cuda", dtype=torch.float32)
+            v0 = x._version
+            x[:] = 1.0
+            # Must bump immediately before sync/materialization.
+            self.assertEqual(x._version, v0 + 1)
+            np.testing.assert_allclose(_to_f64(x), np.ones((4, 4), dtype=np.float64), atol=1e-6)
+            # First run must not double-increment _version.
+            self.assertEqual(x._version, v0 + 1)
+
+            x[1:3, 0:2] = 5.0
+            self.assertEqual(x._version, v0 + 2)
+            expected = np.ones((4, 4), dtype=np.float64)
+            expected[1:3, 0:2] = 5.0
+            np.testing.assert_allclose(_to_f64(x), expected, atol=1e-6)
+            self.assertEqual(x._version, v0 + 2)
+
 
 if __name__ == "__main__":
     unittest.main()

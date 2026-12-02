@@ -70,8 +70,8 @@ FastNllLossOp::FastNllLossOp(Var* x, Var* target, Var* weight, int64 ignore_idx,
 
 void FastNllLossOp::infer_shape() {
     USER_CHECK(x->shape.size() == 2 && target->shape.size() == 1
-               && x->shape[0] == target->shape[0])
-        << "fast_nll_loss requires 2D input [N, C] and 1D target [N]";
+               && x->shape[0] == target->shape[0] && x->shape[1] > 0)
+        << "fast_nll_loss requires 2D input [N, C>0] and 1D target [N]";
     if (weight) {
         USER_CHECK(weight->shape.size() == 1 && weight->shape[0] == x->shape[1])
             << "fast_nll_loss weight shape mismatch";
@@ -161,16 +161,25 @@ VarPtr FastNllLossOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
 
     VarPtr g_row;
     if (red_mode == 0) {
-        g_row = make_unary(make_binary(df, row_w.ptr, ns_multiply).ptr, ns_negative);
+        VarPtr raw_g = make_unary(make_binary(df, row_w.ptr, ns_multiply).ptr, ns_negative);
+        g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
     } else if (red_mode == 1) {
         VarPtr db = make_broadcast(df, target->shape, NanoVector());
-        g_row = make_unary(make_binary(db.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
+        VarPtr raw_g = make_unary(make_binary(db.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
+        g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
     } else {
-        // mean: divide by sum(row_w)
+        // mean: divide by sum(row_w); guard total_w == 0 (e.g. all ignored)
+        // and explicitly mask ignored rows to 0 so 0/0 or inf*0 never produces NaN.
         VarPtr total_w = make_reduce(row_w.ptr, ns_add, NanoVector(0), false);
-        VarPtr ratio = make_binary(df, total_w.ptr, ns_divide);
+        VarPtr zero_s = make_number(0.0f, total_w.ptr);
+        VarPtr one_s = make_number(1.0f, total_w.ptr);
+        VarPtr has_w = make_binary(total_w.ptr, zero_s.ptr, ns_not_equal);
+        VarPtr safe_total_w = make_ternary(has_w.ptr, total_w.ptr, one_s.ptr);
+        VarPtr raw_ratio = make_binary(df, safe_total_w.ptr, ns_divide);
+        VarPtr ratio = make_ternary(has_w.ptr, raw_ratio.ptr, zero_s.ptr);
         VarPtr rb = make_broadcast(ratio.ptr, target->shape, NanoVector());
-        g_row = make_unary(make_binary(rb.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
+        VarPtr raw_g = make_unary(make_binary(rb.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
+        g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
     }
 
     // Scatter g_row[i0] into dx[i0, safe_tgt[i0]] (ignored rows have g_row == 0).

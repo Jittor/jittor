@@ -109,6 +109,7 @@ struct Op : Node {
     // `prepare_fragment` with `execution_backend()` already in hand.
     void prepare_fragment_on(JK& key, BackendId backend);
     void optimize_generated_source(string& source);
+    bool uses_int64_index();
     void prepare_codegen_key(JK& key);
     void prepare_execution(JK& key);
     void execute_prepared(JK& key);

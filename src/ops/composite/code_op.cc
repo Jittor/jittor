@@ -11,6 +11,7 @@
 #include "ops/composite/code_source.h"
 #include "ops/op_register.h"
 #include "runtime/device.h"
+#include "runtime/jit_policy.h"
 #include <mutex>
 #include <sstream>
 #include <cstring>
@@ -23,6 +24,31 @@
 namespace jittor {
 
 JT_DEFINE_NODE_POOL(CodeOp)
+
+int current_code_math_policy_tag() {
+    const string& m = runtime_flag_cuda_kernel_math();
+    if (m == "strict") return 1;
+    if (m == "fast") return 2;
+    return 0;
+}
+
+bool CodeOp::has_custom_loop_options() const {
+    for (Var* out : _outputs) {
+        if (out->loop_options) return true;
+    }
+    return false;
+}
+
+bool CodeOp::cached_entry_matches(BackendId actual_backend) {
+    if (!cached_jit_entry) return false;
+    if (cached_entry_backend != static_cast<int>(actual_backend)) return false;
+    if (cached_entry_use_int64 != (uses_int64_index() ? 1 : 0)) return false;
+    if (actual_backend != BackendId::Cpu
+            && cached_entry_math_tag != current_code_math_policy_tag())
+        return false;
+    if (has_custom_loop_options()) return false;
+    return true;
+}
 
 static auto make_code_prepared = op_constructor<
     VarPtr, NanoVector, NanoString, vector<Var*>&&,
@@ -95,8 +121,9 @@ CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
         set_flag(OpFlags::_cuda, 0);
     }
     if (entry_cache_slot) {
-        cached_jit_entry = entry_cache_slot->entry.load(std::memory_order_acquire);
-        nvrtc_code_kernel = entry_cache_slot->nvrtc_kernel.load(std::memory_order_acquire);
+        entry_cache_slot->try_load(
+            cached_jit_entry, nvrtc_code_kernel,
+            cached_entry_backend, cached_entry_use_int64, cached_entry_math_tag);
     }
     _outputs.push_back(create_output(shape, dtype));
     if (_outputs[0]->num < 0) {
@@ -164,8 +191,9 @@ CodeOp::CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes,
         set_flag(OpFlags::_cuda, 0);
     }
     if (entry_cache_slot) {
-        cached_jit_entry = entry_cache_slot->entry.load(std::memory_order_acquire);
-        nvrtc_code_kernel = entry_cache_slot->nvrtc_kernel.load(std::memory_order_acquire);
+        entry_cache_slot->try_load(
+            cached_jit_entry, nvrtc_code_kernel,
+            cached_entry_backend, cached_entry_use_int64, cached_entry_math_tag);
     }
     init_multi_outputs(shapes, dtypes);
     configure_grad();

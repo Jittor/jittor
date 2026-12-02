@@ -1855,6 +1855,9 @@ std::vector<int64> nvrtc_code_stats() {
 
 struct NvrtcRawKernel {
     std::string kernel_name;
+    std::string raw_source;
+    std::vector<std::string> raw_options;
+    bool raw_include_prelude = true;
     std::vector<char> image;
     bool is_cubin = true;
     int sm_arch = 0;
@@ -1958,7 +1961,11 @@ typedef int32_t int32;
 typedef uint32_t uint32;
 typedef int64_t int64;
 typedef uint64_t uint64;
+#ifdef JT_NVRTC_INDEX_I32
+typedef int index_t;
+#else
 typedef long long index_t;
+#endif
 typedef bool bool_;
 
 __device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
@@ -2022,6 +2029,7 @@ __device__ __forceinline__ bfloat16 operator-(bfloat16 a) { return bfloat16(-(fl
 std::mutex g_raw_kernel_mu;
 std::unordered_map<std::string, std::shared_ptr<NvrtcRawKernel>> g_raw_kernel_mem_cache;
 std::unordered_map<int64, std::shared_ptr<NvrtcRawKernel>> g_py_raw_kernels;
+std::unordered_map<const NvrtcRawKernel*, int64> g_py_raw_kernel_ids;
 int64 g_next_raw_kernel_id = 1;
 
 // Safe arithmetic expression AST for CodeOp launch grid/block/shared_mem config.
@@ -2451,6 +2459,7 @@ struct NvrtcCodeKernel {
     int smem_expr = -1;
     int n_in = 0;
     int n_out = 0;
+    bool use_int64 = false;
     std::vector<int> in_dims;
     std::vector<int> out_dims;
 };
@@ -2602,6 +2611,9 @@ std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
 
     auto kernel = std::make_shared<NvrtcRawKernel>();
     kernel->kernel_name = kernel_name;
+    kernel->raw_source = cuda_source;
+    kernel->raw_options = extra_options;
+    kernel->raw_include_prelude = include_prelude;
     kernel->sm_arch = sm_arch;
 
     if (!disk_path.empty() &&
@@ -2702,8 +2714,14 @@ vector<int64> py_nvrtc_compile_raw_kernel(
     int64 id = 0;
     {
         std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
-        id = g_next_raw_kernel_id++;
-        g_py_raw_kernels.emplace(id, kernel);
+        auto it_id = g_py_raw_kernel_ids.find(kernel.get());
+        if (it_id != g_py_raw_kernel_ids.end()) {
+            id = it_id->second;
+        } else {
+            id = g_next_raw_kernel_id++;
+            g_py_raw_kernels.emplace(id, kernel);
+            g_py_raw_kernel_ids.emplace(kernel.get(), id);
+        }
     }
     return {id, static_cast<int64>(kernel->sm_arch), kernel->is_cubin ? 1 : 0};
 #else
@@ -2713,7 +2731,7 @@ vector<int64> py_nvrtc_compile_raw_kernel(
 #endif
 }
 
-vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id) {
+vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id, int device_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     std::shared_ptr<NvrtcRawKernel> kernel;
     {
@@ -2722,18 +2740,50 @@ vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id) {
         USER_CHECK(it != g_py_raw_kernels.end()) << "Invalid NVRTC raw kernel handle: " << handle_id;
         kernel = it->second;
     }
+    const int prev_dev = current_device();
+    const int target_dev = (device_id >= 0) ? device_id : (prev_dev >= 0 ? prev_dev : 0);
+    struct DevGuard {
+        int prev;
+        bool active;
+        ~DevGuard() {
+            if (active && prev >= 0) set_current_device(prev);
+        }
+    } dev_guard{prev_dev, prev_dev != target_dev};
+    if (prev_dev != target_dev) {
+        set_current_device(target_dev);
+    }
+    (void)backend_stream({BackendId::Cuda, target_dev}, BackendStreamKind::Compute);
+    auto& api = nvrtc_api();
+    CUcontext cur_ctx = nullptr;
+    CUdevice cur_cu_dev = 0;
+    if (api.cuCtxGetCurrent(&cur_ctx) != CUDA_SUCCESS || !cur_ctx
+            || api.cuCtxGetDevice(&cur_cu_dev) != CUDA_SUCCESS
+            || static_cast<int>(cur_cu_dev) != target_dev) {
+        set_current_device(target_dev);
+        (void)backend_stream({BackendId::Cuda, target_dev}, BackendStreamKind::Compute);
+    }
+    const int target_sm = detect_sm_arch();
+    if (target_sm > 0 && target_sm != kernel->sm_arch && kernel->is_cubin
+            && !kernel->raw_source.empty()) {
+        std::string err_log;
+        auto arch_kernel = nvrtc_compile_raw_kernel(
+            kernel->raw_source, kernel->kernel_name, kernel->raw_options,
+            "", kernel->raw_include_prelude, &err_log);
+        USER_CHECK(arch_kernel != nullptr)
+            << "NVRTC compilation failed for target device " << target_dev
+            << " (sm_" << target_sm << "):\n" << err_log;
+        kernel = std::move(arch_kernel);
+    }
     CUcontext ctx = nullptr;
     CUfunction func = kernel->get_or_load_for_current_context(&ctx, true);
     USER_CHECK(func != nullptr) << "Failed to resolve NVRTC CUfunction for handle " << handle_id;
-    int dev = current_device();
-    if (dev < 0) dev = 0;
     return {
         reinterpret_cast<uint64>(func),
         reinterpret_cast<uint64>(ctx),
-        static_cast<uint64>(dev),
+        static_cast<uint64>(target_dev),
     };
 #else
-    (void)handle_id;
+    (void)handle_id; (void)device_id;
     USER_ERROR << "NVRTC raw kernel launch requires Linux CUDA build";
     return {};
 #endif
@@ -2779,7 +2829,8 @@ void nvrtc_code_op_entry(Op* op) {
 
     // Pack exact @ARGS signature: (in{i}_p, in{i}_shape{j}..., out{i}_p, out{i}_shape{j}..., int __tmp)
     void* ptr_buf[64];
-    int64_t shape_buf[128];
+    int32_t shape_buf32[128];
+    int64_t shape_buf64[128];
     void* params[200];
     int ptr_i = 0, shp_i = 0, pi = 0;
 
@@ -2788,8 +2839,13 @@ void nvrtc_code_op_entry(Op* op) {
         ptr_buf[ptr_i] = v->mem_ptr;
         params[pi++] = &ptr_buf[ptr_i++];
         for (int j = 0; j < ck->in_dims[i]; ++j) {
-            shape_buf[shp_i] = static_cast<int64_t>(v->shape[j]);
-            params[pi++] = &shape_buf[shp_i++];
+            if (ck->use_int64) {
+                shape_buf64[shp_i] = static_cast<int64_t>(v->shape[j]);
+                params[pi++] = &shape_buf64[shp_i++];
+            } else {
+                shape_buf32[shp_i] = static_cast<int32_t>(v->shape[j]);
+                params[pi++] = &shape_buf32[shp_i++];
+            }
         }
     }
     for (int i = 0; i < ck->n_out; ++i) {
@@ -2797,8 +2853,13 @@ void nvrtc_code_op_entry(Op* op) {
         ptr_buf[ptr_i] = v->mem_ptr;
         params[pi++] = &ptr_buf[ptr_i++];
         for (int j = 0; j < ck->out_dims[i]; ++j) {
-            shape_buf[shp_i] = static_cast<int64_t>(v->shape[j]);
-            params[pi++] = &shape_buf[shp_i++];
+            if (ck->use_int64) {
+                shape_buf64[shp_i] = static_cast<int64_t>(v->shape[j]);
+                params[pi++] = &shape_buf64[shp_i++];
+            } else {
+                shape_buf32[shp_i] = static_cast<int32_t>(v->shape[j]);
+                params[pi++] = &shape_buf32[shp_i++];
+            }
         }
     }
     int tmp_arg = 0;
@@ -3099,7 +3160,19 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         final_src << "typedef " << out_types[i] << " out" << i << "_type;\n";
     final_src << exp_device << "\n";
 
+    bool use_int64 = false;
+    for (const auto& kv : parse_jit_keys(jit_key)) {
+        if (kv.first == "index_t") {
+            use_int64 = (kv.second == "int64");
+            break;
+        }
+    }
+    ck->use_int64 = use_int64;
+
     std::vector<std::string> opts;
+    if (!use_int64) {
+        opts.push_back("-DJT_NVRTC_INDEX_I32");
+    }
     std::string math_policy = extract_math_policy(jit_key);
     if (math_policy == "strict") {
         opts.push_back("--fmad=false");

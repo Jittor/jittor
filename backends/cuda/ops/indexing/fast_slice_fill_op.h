@@ -20,9 +20,12 @@ struct FastSliceFillOp : Op {
     NanoVector steps;
     float64 fill_val;
     bool ordered = false;
+    bool version_recorded = false;
 
     FastSliceFillOp(Var* x, NanoVector starts, NanoVector lens,
                     NanoVector steps, float64 fill_val);
+    FastSliceFillOp(Var* x, NanoVector starts, NanoVector lens,
+                    NanoVector steps, float64 fill_val, bool version_recorded);
 
     const char* name() const override { return "fast_slice_fill"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

@@ -5,6 +5,7 @@
 - L3: Cached templates in channel_bias_cuda and topk_cuda
 """
 
+from contextlib import contextmanager
 import numpy as np
 import pytest
 
@@ -15,6 +16,17 @@ from _helpers import capability as _test_capability
 def _require_cuda():
     if not _test_capability.check_accelerator("cuda", backend=jt).enabled:
         pytest.skip("requires CUDA")
+
+
+@contextmanager
+def _placement_scope(backend_id, device_id=0):
+    token = jt.core._set_tensor_placement(backend_id, device_id)
+    prev = jt.core._set_construction_placement(backend_id, device_id)
+    try:
+        yield
+    finally:
+        jt.core._restore_construction_placement(prev)
+        jt.core._reset_tensor_placement(token)
 
 
 def test_l1_jt_code_source_identity_cache_and_error_parity():
@@ -331,3 +343,148 @@ def test_l3_channel_bias_varying_batch_and_topk_cached_templates():
             ref = np.sort(arr, axis=-1)[:, ::-1][:, :k]
             np.testing.assert_allclose(vals.numpy(), ref, rtol=1e-5, atol=1e-5)
             assert idx.shape == (shape[0], k)
+
+
+def test_compile_code_generator_inputs_lifetime():
+    """Generator yielding fresh temporary Vars must stay alive through CodeOp construction."""
+    handle = jt.compile_code(
+        cpu_src="""
+        for (int i = 0; i < in0_shape0; i++)
+            @out0(i) = @in0(i) + @in1(i);
+        """,
+        cuda_src="""
+        __global__ static void gen_add_k(@ARGS_DEF) {
+            @PRECALC
+            int i = threadIdx.x + blockIdx.x * blockDim.x;
+            if (i < in0_shape0) @out0(i) = @in0(i) + @in1(i);
+        }
+        gen_add_k<<<(in0_shape0 + 255) / 256, 256>>>(@ARGS);
+        """,
+    )
+    a_np = np.arange(64, dtype=np.float32)
+    b_np = np.arange(64, dtype=np.float32) * 2.0 + 1.0
+
+    with jt.flag_scope(use_cuda=0):
+        out_cpu = handle(
+            [64], "float32",
+            (jt.array(arr) * 1.0 for arr in (a_np, b_np)),
+        )
+        np.testing.assert_allclose(out_cpu.numpy(), a_np + b_np, rtol=1e-5, atol=1e-5)
+
+    if _test_capability.check_accelerator("cuda", backend=jt).enabled:
+        with jt.flag_scope(use_cuda=1):
+            out_cuda = handle(
+                [64], "float32",
+                (jt.array(arr) * 1.0 for arr in (a_np, b_np)),
+            )
+            np.testing.assert_allclose(out_cuda.numpy(), a_np + b_np, rtol=1e-5, atol=1e-5)
+
+
+def test_compile_code_zero_input_placement_and_data_isolation():
+    """Zero-input handle with both CPU and CUDA sources must never reuse a CPU entry on CUDA."""
+    _require_cuda()
+    handle = jt.compile_code(
+        cpu_src="""
+        for (int i = 0; i < out0_shape0; i++)
+            @out0(i) = (out0_type)(10.0f + data["bias"]);
+        """,
+        cuda_src="""
+        __global__ static void zero_in_fill_k(out0_type* __restrict__ out0_p, int64_t n, float bias) {
+            int64_t i = (int64_t)threadIdx.x + (int64_t)blockIdx.x * blockDim.x;
+            if (i < n) out0_p[i] = (out0_type)(20.0f + bias);
+        }
+        zero_in_fill_k<<<(out0_shape0 + 255) / 256, 256>>>(out0_p, (int64_t)out0_shape0, (float)data["bias"]);
+        """,
+    )
+    with jt.flag_scope(use_cuda=1):
+        with _placement_scope(0, 0):
+            y_cpu = handle([32], "float32", [], data={"bias": 1.0})
+        with _placement_scope(1, 0):
+            y_cuda = handle([32], "float32", [], data={"bias": 1.0})
+            y_cuda_b = handle([32], "float32", [], data={"bias": 5.0})
+        np.testing.assert_allclose(y_cpu.numpy(), np.full(32, 11.0, dtype=np.float32))
+        np.testing.assert_allclose(y_cuda.numpy(), np.full(32, 21.0, dtype=np.float32))
+        np.testing.assert_allclose(y_cuda_b.numpy(), np.full(32, 25.0, dtype=np.float32))
+
+    # Also test zero-input handle WITHOUT data (uses CodeEntrySlot) across CPU/CUDA placements.
+    slot_handle = jt.compile_code(
+        cpu_src="""
+        for (int i = 0; i < out0_shape0; i++)
+            @out0(i) = (out0_type)101.0f;
+        """,
+        cuda_src="""
+        __global__ static void zero_in_slot_k(@ARGS_DEF) {
+            @PRECALC
+            int i = threadIdx.x + blockIdx.x * blockDim.x;
+            if (i < out0_shape0) @out0(i) = (out0_type)202.0f;
+        }
+        zero_in_slot_k<<<(out0_shape0 + 255) / 256, 256>>>(@ARGS);
+        """,
+    )
+    with jt.flag_scope(use_cuda=1):
+        with _placement_scope(0, 0):
+            s_cpu = slot_handle([32], "float32", [])
+        np.testing.assert_allclose(s_cpu.numpy(), np.full(32, 101.0, dtype=np.float32))
+        with _placement_scope(1, 0):
+            s_cuda = slot_handle([32], "float32", [])
+        np.testing.assert_allclose(s_cuda.numpy(), np.full(32, 202.0, dtype=np.float32))
+
+
+def test_auto_nvrtc_index_t_matches_standard_jit():
+    """Auto-NVRTC must honor the JIT key's index_t width (int32 for small tensors)."""
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void sizeof_index_k(@ARGS_DEF) {
+        @PRECALC
+        int i = threadIdx.x + blockIdx.x * blockDim.x;
+        if (i < out0_shape0) @out0(i) = (out0_type)sizeof(index_t);
+    }
+    sizeof_index_k<<<1, 32>>>(@ARGS);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        before = jt.core._nvrtc_code_stats()
+        x = jt.ones([16], dtype="float32")
+        y_nvrtc = jt.code(x.shape, "int32", [x], cuda_src=src).numpy()
+        after = jt.core._nvrtc_code_stats()
+        assert after[2] >= before[2] + 1
+
+    with jt.flag_scope(use_cuda=1, use_nvrtc=0):
+        x2 = jt.ones([16], dtype="float32")
+        y_nvcc = jt.code(x2.shape, "int32", [x2], cuda_src=src).numpy()
+
+    np.testing.assert_array_equal(y_nvrtc, y_nvcc)
+    np.testing.assert_array_equal(y_nvrtc, np.full(16, 4, dtype=np.int32))
+
+
+def test_compile_cuda_kernel_handle_reuse_and_multigpu_context():
+    """Repeated compile_cuda_kernel reuses handle ID; multi-GPU launch binds target device context."""
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = r"""
+    extern "C" __global__ void add_const_nvrtc_reuse(
+        const float* __restrict__ x,
+        float* __restrict__ out,
+        int64_t n
+    ) {
+        int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < n) out[i] = x[i] + 3.0f;
+    }
+    """
+    k1 = jt.compile_cuda_kernel(source=src, name="add_const_nvrtc_reuse", scalar_types=("i64",))
+    k2 = jt.compile_cuda_kernel(source=src, name="add_const_nvrtc_reuse", scalar_types=("i64",))
+    assert k1._handle_id == k2._handle_id
+
+    if jt.get_device_count() >= 2:
+        with jt.flag_scope(use_cuda=1):
+            with jt.flag_scope(device_id=1):
+                x1 = jt.array(np.arange(64, dtype=np.float32))
+                x1.sync()
+            with jt.flag_scope(device_id=0):
+                y1 = k1(grid=(1,), block=(64,), inputs=[x1], outputs=(x1.shape, x1.dtype), scalars=(64,))
+            assert int(y1.device_id) == 1
+            np.testing.assert_allclose(y1.numpy(), np.arange(64, dtype=np.float32) + 3.0, rtol=1e-5, atol=1e-5)

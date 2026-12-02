@@ -1905,12 +1905,7 @@ bool try_run_single_cuda_op_fast(
             mode = FastMode::NativeOther;
         } else if (kernel.jit == execute_registered_jit && jit_tier_mode() != 0) {
             CodeOp* code_op = op->is_op(op_ids::code()) ? static_cast<CodeOp*>(op) : nullptr;
-            bool use_cached_code = (code_op && code_op->cached_jit_entry);
-            if (use_cached_code) {
-                for (Var* out : code_op->_outputs) {
-                    if (out->loop_options) { use_cached_code = false; break; }
-                }
-            }
+            bool use_cached_code = (code_op && code_op->cached_entry_matches(BackendId::Cuda));
             if (use_cached_code) {
                 jit_entry = code_op->cached_jit_entry;
                 mode = FastMode::CachedJitOther;
@@ -1937,10 +1932,13 @@ bool try_run_single_cuda_op_fast(
                         if (jit_entry == &nvrtc_code_op_entry && !code_op->nvrtc_code_kernel) {
                             code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jkl.to_cstring(), (size_t)jkl.size);
                         }
-                        if (code_op->entry_cache_slot) {
-                            if (code_op->nvrtc_code_kernel)
-                                code_op->entry_cache_slot->nvrtc_kernel.store(code_op->nvrtc_code_kernel, std::memory_order_release);
-                            code_op->entry_cache_slot->entry.store(jit_entry, std::memory_order_release);
+                        if (code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
+                            code_op->entry_cache_slot->try_publish(
+                                jit_entry,
+                                code_op->nvrtc_code_kernel,
+                                static_cast<int>(BackendId::Cuda),
+                                code_op->uses_int64_index() ? 1 : 0,
+                                current_code_math_policy_tag());
                         }
                     }
                     mode = FastMode::CachedJitOther;
@@ -1967,10 +1965,13 @@ bool try_run_single_cuda_op_fast(
     exe.temp_allocator = allocator;
 
     uint64 touched_devices = 0;
+    uint64 wait_only_devices = 0;
     thread_local vector<Var*> fast_outputs_bk;
     if (mode == FastMode::StorageView) {
         Var* view = op->output(0);
         CHECK(view->alloc(allocator)) << "Unable to allocate memory for" << view;
+        if (execution_device >= 0 && execution_device < 64)
+            wait_only_devices |= 1ull << execution_device;
         exe.last_is_cuda = true;
         finish_unfused(op, fast_outputs_bk);
     } else {
@@ -2019,7 +2020,7 @@ bool try_run_single_cuda_op_fast(
         fetcher_to_free.clear();
 
     if (device_sync) {
-        uint64 wait_devices = touched_devices;
+        uint64 wait_devices = touched_devices | wait_only_devices;
         uint64 fetch_devices = pending_fetch_device_mask();
         if (fetch_devices && !wait_devices && entry_device >= 0 && entry_device < 64)
             wait_devices |= 1ull << entry_device;

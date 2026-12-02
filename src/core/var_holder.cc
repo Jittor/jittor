@@ -2353,11 +2353,12 @@ bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
             if (!reader->saved_storage_versions.empty()) return false;
     }
     check_inplace_autograd();
+    record_inplace_write();
     if (!allocation->mem_ptr)
         allocation->set_flag(VarFlags::_stop_fuse, 1);
-    static auto make_fill = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, float64>(
+    static auto make_fill = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, float64, bool>(
         "fast_slice_fill");
-    auto updated = make_fill(target, starts, lens, steps, fill_val);
+    auto updated = make_fill(target, starts, lens, steps, fill_val, true);
     *this = move(updated);
     return true;
 }

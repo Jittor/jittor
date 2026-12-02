@@ -127,12 +127,12 @@ inline PyObject* dispatch_slot_fast(BackendOpSlot slot, PyObject* const* args, P
 struct BackendOpCallableObject {
     PyObject_HEAD
     BackendOpSlot slot;
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     vectorcallfunc vectorcall;
 #endif
 };
 
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
 static PyObject* backend_op_vectorcall(
     PyObject* self_obj, PyObject* const* args, size_t nargsf, PyObject* kwnames
 ) {
@@ -167,7 +167,7 @@ static PyTypeObject BackendOpCallableType = {
     sizeof(BackendOpCallableObject),      /* tp_basicsize */
     0,                                    /* tp_itemsize */
     nullptr,                              /* tp_dealloc */
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     offsetof(BackendOpCallableObject, vectorcall), /* tp_vectorcall_offset */
 #else
     0,                                    /* tp_print */
@@ -180,7 +180,7 @@ static PyTypeObject BackendOpCallableType = {
     nullptr,                              /* tp_as_sequence */
     nullptr,                              /* tp_as_mapping */
     nullptr,                              /* tp_hash */
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     PyVectorcall_Call,                    /* tp_call */
 #else
     backend_op_tp_call,                   /* tp_call */
@@ -189,7 +189,7 @@ static PyTypeObject BackendOpCallableType = {
     nullptr,                              /* tp_getattro */
     nullptr,                              /* tp_setattro */
     nullptr,                              /* tp_as_buffer */
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL, /* tp_flags */
 #else
     Py_TPFLAGS_DEFAULT,                   /* tp_flags */
@@ -284,7 +284,7 @@ PyObject* get_backend_op_callable(const string& slot_name) {
         auto* obj = PyObject_New(BackendOpCallableObject, &BackendOpCallableType);
         if (!obj) return nullptr;
         obj->slot = slot;
-#if PY_VERSION_HEX >= 0x03080000
+#if PY_VERSION_HEX >= 0x03090000
         obj->vectorcall = backend_op_vectorcall;
 #endif
         cache[idx] = reinterpret_cast<PyObject*>(obj);

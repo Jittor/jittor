@@ -263,10 +263,14 @@ __global__ void k_scatter_add_t(
         int64_t rem = pos - o * idx_di;
         int64_t inn = rem % inner;
         int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
-        float v = (DTYPE == 3)
-            ? static_cast<float>(static_cast<const int32_t*>(srcp)[pos])
-            : load_elem_f32<DTYPE>(srcp, pos);
-        atomic_add_elem<DTYPE>(out, o * x_di + ti * inner + inn, v);
+        const int64_t dst_idx = o * x_di + ti * inner + inn;
+        if constexpr (DTYPE == 3) {
+            int32_t v = static_cast<const int32_t*>(srcp)[pos];
+            atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
+        } else {
+            float v = load_elem_f32<DTYPE>(srcp, pos);
+            atomic_add_elem<DTYPE>(out, dst_idx, v);
+        }
     }
 }
 
@@ -287,10 +291,17 @@ __global__ void k_index_add_t(
         int64_t k = rem / inner;
         int64_t inn = rem - k * inner;
         int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[k]), x_dim, dim, fault);
-        float v = (DTYPE == 3)
-            ? static_cast<float>(static_cast<const int32_t*>(srcp)[pos]) * alpha
-            : load_elem_f32<DTYPE>(srcp, pos) * alpha;
-        atomic_add_elem<DTYPE>(out, o * x_di + ti * inner + inn, v);
+        const int64_t dst_idx = o * x_di + ti * inner + inn;
+        if constexpr (DTYPE == 3) {
+            int32_t sv = static_cast<const int32_t*>(srcp)[pos];
+            int32_t v = (alpha == 1.0f)
+                ? sv
+                : static_cast<int32_t>(static_cast<double>(sv) * static_cast<double>(alpha));
+            atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
+        } else {
+            float v = load_elem_f32<DTYPE>(srcp, pos) * alpha;
+            atomic_add_elem<DTYPE>(out, dst_idx, v);
+        }
     }
 }
 

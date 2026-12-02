@@ -41,17 +41,15 @@ def embedding(
     if result is not None:
         return result
     if (not scale_grad_by_freq and not sparse
+            and max_norm is None
             and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
-            and weight.ndim == 2
-            and (max_norm is None or weight.is_contiguous())):
+            and weight.ndim == 2):
         pad_i = -1
         if padding_idx is not None:
             pad_i = int(padding_idx)
             if pad_i < 0:
                 pad_i += int(weight.shape[0])
-        has_mn = max_norm is not None
-        mn = float(max_norm) if has_mn else 0.0
-        res = _BACKEND_EMBEDDING(weight, input, pad_i, has_mn, mn, float(norm_type))
+        res = _BACKEND_EMBEDDING(weight, input, pad_i, False, 0.0, float(norm_type))
         if res is not None:
             return res
     if max_norm is not None:

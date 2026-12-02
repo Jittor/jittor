@@ -159,9 +159,16 @@ class CompiledCudaKernel:
             in_vars.append(v if v._storage_is_contiguous() else v.contiguous())
 
         jt = _jt()
-        func_u64, ctx_u64, dev_u64 = jt.core._nvrtc_raw_kernel_func(self._handle_id)
-        if in_vars:
-            dev_u64 = int(in_vars[0].device_id) if int(in_vars[0].device_id) >= 0 else int(dev_u64)
+        target_dev = -1
+        for v in in_vars:
+            vid = int(v.device_id)
+            if vid >= 0:
+                if target_dev >= 0 and vid != target_dev:
+                    raise RuntimeError(
+                        f"CompiledCudaKernel inputs span multiple CUDA devices ({target_dev} vs {vid})"
+                    )
+                target_dev = vid
+        func_u64, ctx_u64, dev_u64 = jt.core._nvrtc_raw_kernel_func(self._handle_id, target_dev)
 
         param_kinds = []
         param_values = []

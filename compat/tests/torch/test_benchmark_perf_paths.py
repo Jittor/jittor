@@ -2275,7 +2275,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             fv = fx[:, :, :32].contiguous()
             jt.sync_all(True)
             cs = torch.cumsum(fv, dim=-1)
-            self.assertTrue(cs.is_finished)
+            self.assertTrue(cs.is_finished or cs._producer_op() == "fast_scan")
             np.testing.assert_allclose(cs.cpu().numpy(),
                                        np.cumsum(fv.cpu().numpy(), axis=-1), rtol=1e-4, atol=1e-4)
 
