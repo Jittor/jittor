@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 5097a19e0c287e2e888f9efd31d79fd5588fe4a02890906c3088c9d9e1acd84d
+# source-wheel-sha256: 9a70bd87c22aa740b4c68af589e31b24bf001e6cfee73f776664036566b290ab
 # entries: 1298
 # Regenerate only after reviewing every path and content change.
 b1b9e6397bfe6f9e1896bdefd9b68b59504cafa81efc481cd37a1acf73bf6eaa  jittor-2.0.2.dist-info/METADATA
-8f3f6102f31794498956d8d077b1dd766e8b3f3355a089892696d7c82604c33a  jittor-2.0.2.dist-info/RECORD
+29b69dedcc4c6524a4deacc1ceb3e6956d71239faee0eb9482995def7a4a8235  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -838,7 +838,7 @@ a9ace6a44dae3d4ebd30cef1d2144d1290c96fabd99bb9944d45ef49c4d421f5  jittor/src/bin
 94b430b526be35197a4b8630e2e4f598769a734f0f7d336a4ef51da5e4961c18  jittor/src/bindings/pyjt/py_array_op.cc
 88100b5247332602941e62d6df9d65533a1d39226669c8675e378605f33445aa  jittor/src/bindings/pyjt/py_caller.cc
 8f6c813ad8a5ae7c02132cd38591b4320f2eb344ec3decd69c3230d3c921a171  jittor/src/bindings/pyjt/py_caller.h
-2123d83a30ab120f46a2743eb2ec153a18b95c133d13085c95506a178c9e4a16  jittor/src/bindings/pyjt/py_compat_fast.cc
+171181d02a18369fde233e14b34d3c323da1b772661851aca2014071348d1862  jittor/src/bindings/pyjt/py_compat_fast.cc
 68147a6c62471606253f5d24b80d30e51ae4f96d915fe4954c6972640bad7ce3  jittor/src/bindings/pyjt/py_compat_fast.h
 99d6edae8185ee1912de6fc1cba6a9ed44d9cf0a960ace6e25633754bf1b302a  jittor/src/bindings/pyjt/py_converter.h
 7f8680576c85b62d1325f3ae3983ccbc11423850b5a26e57848ae2a6603387d4  jittor/src/bindings/pyjt/py_dispatch_context.h
