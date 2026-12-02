@@ -81,16 +81,18 @@ def _install_distribution_surface(ctx):
         _kl.register_kl = getattr(_dist, "register_kl", unsupported_register_kl)
         _modules["torch.distributions.kl"] = _kl
         _dist.kl = _kl
-    _dist.Gumbel = getattr(_dist, "Gumbel", Gumbel)
-    _dist.RelaxedBernoulli = getattr(_dist, "RelaxedBernoulli", RelaxedBernoulli)
-    _dist.RelaxedOneHotCategorical = getattr(_dist, "RelaxedOneHotCategorical", RelaxedOneHotCategorical)
-    _dist.StudentT = getattr(_dist, "StudentT", StudentT)
-    _dist.NegativeBinomial = getattr(_dist, "NegativeBinomial", NegativeBinomial)
     _adapter_state = getattr(_dist, "_distribution_adapter_state", None)
-    _binomial_cls = _adapter_state.adapt(Binomial) if _adapter_state is not None else Binomial
-    _lkj_cls = _adapter_state.adapt(LKJCholesky) if _adapter_state is not None else LKJCholesky
-    _dist.Binomial = getattr(_dist, "Binomial", _binomial_cls)
-    _dist.LKJCholesky = getattr(_dist, "LKJCholesky", _lkj_cls)
+    for _cls_name, _cls in (
+        ("Gumbel", Gumbel),
+        ("RelaxedBernoulli", RelaxedBernoulli),
+        ("RelaxedOneHotCategorical", RelaxedOneHotCategorical),
+        ("StudentT", StudentT),
+        ("NegativeBinomial", NegativeBinomial),
+        ("Binomial", Binomial),
+        ("LKJCholesky", LKJCholesky),
+    ):
+        _adapted = _adapter_state.adapt(_cls) if _adapter_state is not None else _cls
+        setattr(_dist, _cls_name, getattr(_dist, _cls_name, _adapted))
     _extra_dist_names = []
     for _cls_name, _mod_suffix, _cls in EXTRA_DISTRIBUTIONS + EXTRA_DISTRIBUTIONS_MV:
         _adapted = _adapter_state.adapt(_cls) if _adapter_state is not None else _cls

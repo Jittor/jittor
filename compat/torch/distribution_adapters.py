@@ -83,7 +83,12 @@ class DistributionMethod:
         elif isinstance(instance, native.Beta):
             reference = instance.concentration1
         elif isinstance(instance, native.Wishart):
-            reference = instance.scale_tril
+            inst_dict = getattr(instance, "__dict__", {})
+            reference = next(
+                (inst_dict.get(k) for k in ("scale_tril", "covariance_matrix", "precision_matrix")
+                 if inst_dict.get(k) is not None),
+                None,
+            )
         elif isinstance(instance, state.relaxed_types):
             reference = instance.logits
         elif isinstance(instance, (native.Categorical, native.OneHotCategorical)):

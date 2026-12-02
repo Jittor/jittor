@@ -76,12 +76,23 @@ CONSTRAINTS = MappingProxyType({name: _Constraint() for name in (
 )})
 
 
-class Gumbel:
+class Gumbel(jt.distributions.Distribution):
+    has_rsample = True
+
     def __init__(self, loc, scale, validate_args=None):
         self._frontend_type = _tensor_type()
         self.loc = loc
         self.scale = scale
-        self.batch_shape = self._batch_shape(loc, scale)
+        super().__init__(batch_shape=self._batch_shape(loc, scale), event_shape=(),
+                         validate_args=validate_args)
+
+    @property
+    def mode(self):
+        return self.loc
+
+    @property
+    def mean(self):
+        return self.loc + self.scale * 0.5772156649015329
     @staticmethod
     def _batch_shape(*params):
         shapes = []
@@ -126,7 +137,9 @@ class Gumbel:
         return self.rsample(sample_shape).stop_grad()
 
 
-class RelaxedBernoulli:
+class RelaxedBernoulli(jt.distributions.Distribution):
+    has_rsample = True
+
     def __init__(self, temperature, probs=None, logits=None, validate_args=None):
         self._frontend_type = _tensor_type()
         if probs is None and logits is None:
@@ -139,6 +152,8 @@ class RelaxedBernoulli:
         else:
             self.logits = cast(Any, logits if isinstance(logits, jt.Var) else jt.array(logits))
             self.probs = jt.sigmoid(self.logits)
+        super().__init__(batch_shape=tuple(self.logits.shape), event_shape=(),
+                         validate_args=validate_args)
     @_sampling_scope
     def rsample(self, sample_shape=None):
         shape = tuple(self.logits.shape)
@@ -158,7 +173,9 @@ class RelaxedBernoulli:
         return self.rsample(sample_shape).stop_grad()
 
 
-class RelaxedOneHotCategorical:
+class RelaxedOneHotCategorical(jt.distributions.Distribution):
+    has_rsample = True
+
     def __init__(self, temperature, probs=None, logits=None, validate_args=None):
         self._frontend_type = _tensor_type()
         if probs is None and logits is None:
@@ -171,6 +188,11 @@ class RelaxedOneHotCategorical:
         else:
             self.logits = logits if isinstance(logits, jt.Var) else jt.array(logits)
             self.probs = nn.softmax(self.logits, dim=-1)
+        super().__init__(
+            batch_shape=tuple(self.logits.shape[:-1]),
+            event_shape=(int(self.logits.shape[-1]),),
+            validate_args=validate_args,
+        )
     @_sampling_scope
     def rsample(self, sample_shape=None):
         shape = tuple(self.logits.shape)
@@ -354,16 +376,24 @@ class TransformedDistribution:
         return var
 
 
-class StudentT:
+class StudentT(jt.distributions.Distribution):
     """Student's t-distribution over native Jittor tensor arithmetic."""
+    has_rsample = True
 
     def __init__(self, df, loc=0.0, scale=1.0, validate_args=None):
         self._frontend_type = _tensor_type()
         self.df = df if isinstance(df, jt.Var) else jt.array(df).float32()
         self.loc = loc if isinstance(loc, jt.Var) else jt.array(loc).float32()
         self.scale = scale if isinstance(scale, jt.Var) else jt.array(scale).float32()
-        self.batch_shape = Gumbel._batch_shape(self.df, self.loc, self.scale)
-        self.event_shape = ()
+        super().__init__(
+            batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale),
+            event_shape=(),
+            validate_args=validate_args,
+        )
+
+    @property
+    def mode(self):
+        return self.loc
 
     @property
     def mean(self):
@@ -402,8 +432,9 @@ class StudentT:
         return self.rsample(sample_shape).stop_grad()
 
 
-class NegativeBinomial:
+class NegativeBinomial(jt.distributions.Distribution):
     """Negative binomial distribution over native Jittor tensor arithmetic."""
+    has_rsample = False
 
     def __init__(self, total_count, probs=None, logits=None, validate_args=None):
         self._frontend_type = _tensor_type()
@@ -416,8 +447,15 @@ class NegativeBinomial:
         else:
             self.logits = logits if isinstance(logits, jt.Var) else jt.array(logits).float32()
             self.probs = jt.sigmoid(self.logits)
-        self.batch_shape = Gumbel._batch_shape(self.total_count, self.logits)
-        self.event_shape = ()
+        super().__init__(
+            batch_shape=Gumbel._batch_shape(self.total_count, self.logits),
+            event_shape=(),
+            validate_args=validate_args,
+        )
+
+    @property
+    def mode(self):
+        return jt.floor(jt.clamp(self.total_count - 1.0, min_v=0.0) * jt.exp(self.logits))
 
     @property
     def mean(self):

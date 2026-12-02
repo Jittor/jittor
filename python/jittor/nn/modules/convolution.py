@@ -153,6 +153,27 @@ class Conv(jt.Module):
         else:
             self.bias = None
 
+    def reset_parameters(self):
+        from jittor._core.var import device_scope_like
+        with jt.no_grad(), device_scope_like(self.weight):
+            new_w = jt.nn.init.invariant_uniform(list(self.weight.shape), dtype=self.weight.dtype)
+            if hasattr(self.weight, "copy_"):
+                self.weight.copy_(new_w)
+            else:
+                self.weight.update(new_w)
+            if self.bias is not None:
+                fan = 1
+                for dim in self.weight.shape[1:]:
+                    fan *= int(dim)
+                bound = 1.0 / math.sqrt(fan)
+                new_b = jt.nn.init.uniform(
+                    list(self.bias.shape), dtype=self.bias.dtype, low=-bound, high=bound
+                )
+                if hasattr(self.bias, "copy_"):
+                    self.bias.copy_(new_b)
+                else:
+                    self.bias.update(new_b)
+
     def execute(self, x):
         return self._conv_forward(x, self.weight, self.bias)
 
