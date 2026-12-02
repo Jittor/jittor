@@ -97,6 +97,7 @@ int accelerator_current() {
 }
 
 int accelerator_caller_device() {
+    if (accelerator_count() <= 1) return -1;
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) {
         cudaGetLastError();

@@ -205,6 +205,21 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
 def _vector_norm_reduce(x, ord, dims, keepdim=False):
     import jittor as jt
     import math
+    from jittor._runtime.dispatch import backend_op
+    if ord == 2 and isinstance(x, jt.Var) and x.ndim >= 1:
+        single_dim = None
+        if isinstance(dims, int):
+            single_dim = dims
+        elif isinstance(dims, (list, tuple)) and len(dims) == 1:
+            single_dim = int(dims[0])
+        if single_dim is not None:
+            nd = single_dim + x.ndim if single_dim < 0 else single_dim
+            if nd == x.ndim - 1 and x.shape[nd] > 0:
+                rows = x.numel() // x.shape[nd]
+                if rows >= 16 or x.shape[nd] <= 65536:
+                    res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
+                    if res is not None:
+                        return res
     result = _try_vector_norm(x, ord, dims, keepdim)
     if result is not None:
         return result

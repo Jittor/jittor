@@ -61,7 +61,7 @@ struct Op : Node {
     // The outputs until the op maker takes them over. Inline: almost every op
     // has exactly one, and a heap vector here was an allocation per operator.
     SmallVector<VarPtr, 1> outputs_holder;
-    vector<SavedStorageVersion> saved_storage_versions;
+    SmallVector<SavedStorageVersion, 4> saved_storage_versions;
     // Atomic: the parallel compiler constructs and destroys ops on its
     // worker threads, and these are read from the main thread.
     static std::atomic<int64> number_of_lived_ops;

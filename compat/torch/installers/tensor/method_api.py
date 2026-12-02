@@ -234,8 +234,64 @@ def _strip_assignment_leading_axes(value, region_rank):
     return value
 
 
+def _try_scalar_slice_fill(self, slices, value):
+    if (not (_owner.jt.flags.no_grad or self.is_stop_grad())
+            or not _owner.jt.flags.use_cuda
+            or not _owner.jt.has_cuda
+            or isinstance(value, _NativeVar)
+            or not isinstance(value, (int, float, bool))):
+        return False
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > (1 << 53):
+        return False
+    if getattr(self, '_torch_data_owner', None) is not None:
+        return False
+    shape = self.shape
+    ndim = len(shape)
+    if ndim < 1 or ndim > 8:
+        return False
+    parts = slices if isinstance(slices, tuple) else (slices,)
+    if len(parts) > ndim:
+        return False
+    starts, lens, steps = [], [], []
+    for axis, part in enumerate(parts):
+        dim_size = int(shape[axis])
+        if isinstance(part, slice):
+            if (part.start is not None
+                    and not (isinstance(part.start, int) and not isinstance(part.start, bool))):
+                return False
+            if (part.stop is not None
+                    and not (isinstance(part.stop, int) and not isinstance(part.stop, bool))):
+                return False
+            step = 1 if part.step is None else part.step
+            if not isinstance(step, int) or isinstance(step, bool) or step < 1:
+                return False
+            start, stop, step = part.indices(dim_size)
+            length = (stop - start + step - 1) // step if stop > start else 0
+            starts.append(start)
+            lens.append(length)
+            steps.append(step)
+        elif isinstance(part, int) and not isinstance(part, bool):
+            idx = part + dim_size if part < 0 else part
+            if idx < 0 or idx >= dim_size:
+                return False
+            starts.append(idx)
+            lens.append(1)
+            steps.append(1)
+        else:
+            return False
+    for axis in range(len(parts), ndim):
+        starts.append(0)
+        lens.append(int(shape[axis]))
+        steps.append(1)
+    if self._mem_ptr_now and not _owner.jt.core._state_capture_active():
+        _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
+    return self._try_slice_fill_write(starts, lens, steps, float(value))
+
+
 def _torch_setitem(self, slices, value):
     if _try_captured_indexed_store(self, slices, value):
+        return self
+    if _try_scalar_slice_fill(self, slices, value):
         return self
     slices = _normalize_index_sequence(slices)
     _context = get_install_context(_owner.jt)

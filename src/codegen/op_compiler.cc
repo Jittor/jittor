@@ -12,6 +12,7 @@
 #include "core/op.h"
 #include "core/fused_op.h"
 #include "codegen/op_compiler.h"
+#include "codegen/nvrtc_compiler.h"
 #include "codegen/jit_compiler.h"
 #include "utils/cache_compile.h"
 #include "codegen/opt/tuner_manager.h"
@@ -1419,6 +1420,12 @@ jit_op_entry_t OpCompiler::compile(const string& jit_key, const string& src) {
 }
 
 jit_op_entry_t do_compile_inner(Op* op) {
+    if (op->is_op(op_ids::code())) {
+        string jit_key = op->get_jit_key(get_jk());
+        if (auto nvrtc_entry = nvrtc_try_compile_code_op(op, jit_key)) {
+            return nvrtc_entry;
+        }
+    }
     OpCompiler oc(op);
     string* src = &oc.src;
     for (auto op_type : get_op_types())

@@ -309,25 +309,6 @@ PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
     int64 ignore_idx, int red_mode);
 // @pyjt(_cuda_eager_bce_with_logits)
 PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode);
-// @pyjt(_cuda_eager_adaptive_avg_pool2d)
-PyObject* cuda_eager_adaptive_avg_pool2d(PyObject* x, int64 oh, int64 ow);
-// @pyjt(_cuda_eager_avg_pool2d)
-PyObject* cuda_eager_avg_pool2d(PyObject* x, int64 kh, int64 kw, int64 sh, int64 sw,
-    int64 ph, int64 pw, bool ceil_mode, bool count_include_pad);
-// @pyjt(_cuda_eager_avg_pool3d)
-PyObject* cuda_eager_avg_pool3d(PyObject* x, int64 kd, int64 kh, int64 kw,
-    int64 sd, int64 sh, int64 sw, int64 pd, int64 ph, int64 pw,
-    bool ceil_mode, bool count_include_pad);
-// @pyjt(_cuda_eager_grid_sample_2d)
-PyObject* cuda_eager_grid_sample_2d(PyObject* x, PyObject* grid, int mode_id, int pad_id, bool align_corners);
-// @pyjt(_cuda_eager_resize_bilinear)
-PyObject* cuda_eager_resize_bilinear(PyObject* x, int64 oh, int64 ow, bool align_corners, bool tf_mode);
-// @pyjt(_cuda_eager_affine_grid_4d)
-PyObject* cuda_eager_affine_grid_4d(PyObject* theta, int64 n, int64 h, int64 w, bool align_corners);
-// @pyjt(_cuda_eager_triu_tril)
-PyObject* cuda_eager_triu_tril(PyObject* x, int64 diagonal, bool is_lower);
-// @pyjt(_cuda_eager_trace)
-PyObject* cuda_eager_trace(PyObject* x);
 // @pyjt(_cuda_eager_layer_norm)
 PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps);
 // @pyjt(_cuda_eager_silu)
@@ -336,17 +317,12 @@ PyObject* cuda_eager_silu(PyObject* x);
 PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
 // @pyjt(_cuda_eager_histc)
 PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
-// @pyjt(_cuda_eager_cross)
-PyObject* cuda_eager_cross(PyObject* a, PyObject* b, int dim);
 // @pyjt(_cuda_eager_dot)
 PyObject* cuda_eager_dot(PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_where)
 PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_stack)
 PyObject* cuda_eager_stack(PyObject* tensors, int dim);
-// @pyjt(_cuda_eager_avg_pool1d)
-PyObject* cuda_eager_avg_pool1d(PyObject* x, int64 k, int64 s, int64 p,
-    bool ceil_mode, bool count_include_pad);
 // @pyjt(_cuda_eager_rms_norm)
 PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool round_before_weight);
 // @pyjt(_cuda_eager_arange_i64)

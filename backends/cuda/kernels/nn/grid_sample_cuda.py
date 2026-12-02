@@ -3,7 +3,10 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_GRID_SAMPLE = backend_op("grid_sample")
+_BACKEND_AFFINE_GRID = backend_op("affine_grid")
 
 
 _GRID_SAMPLE_CUDA_HEADER = r"""
@@ -897,10 +900,14 @@ def _supports_grid_sample_2d(input, grid, mode="bilinear", padding_mode="zeros",
 def _grid_sample_cuda(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
     mode_id = _MODE_MAP[mode]
     pad_id = _PAD_MAP[padding_mode]
+    dname = _dtype_name(input.dtype)
     with device_scope_like(input):
-        if (jt.flags.no_grad and _dtype_name(input.dtype) == "float32"
+        if (jt.flags.no_grad and dname == "float32"
                 and _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners)):
             return _grid_sample_capture_bilinear(input, grid, mode, padding_mode, align_corners)
+        res = _BACKEND_GRID_SAMPLE(input, grid, mode_id, pad_id, bool(align_corners))
+        if res is not None:
+            return res
         if jt.flags.no_grad:
             return _grid_sample_2d_fwd_code(
                 input.contiguous(), grid.contiguous(), mode_id, pad_id, bool(align_corners)
@@ -975,6 +982,10 @@ class _AffineGrid4dCuda(jt.Function):
 
 def _affine_grid_4d_cuda(theta, N, C, H, W, align_corners):
     dname = _dtype_name(theta.dtype)
+    if int(theta.shape[0]) == int(N):
+        res = _BACKEND_AFFINE_GRID(theta, int(H), int(W), bool(align_corners))
+        if res is not None:
+            return res
     if dname not in ("float32", "float64"):
         return None
     with device_scope_like(theta):
@@ -997,6 +1008,7 @@ def _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners):
             and type(align_corners) is bool
             and input.ndim == grid.ndim == 4
             and input.shape[0] == grid.shape[0] and grid.shape[-1] == 2
+            and 1 <= int(grid.shape[2]) <= 8
             and all(size > 0 for size in input.shape)
             and all(size > 0 for size in grid.shape)
             and not _output_requires_grad(input, grid))

@@ -1,0 +1,1467 @@
+#include "bindings/pyjt/fast/py_fast_internal.h"
+
+namespace jittor {
+using namespace compat_fast_detail;
+
+namespace {
+auto make_prepared_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    const string*, DataMap&&, string&&>("code");
+auto make_strided_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    const string*, DataMap&&, string&&, bool>("code");
+auto make_fast_cat2 = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
+} // namespace
+
+namespace {
+enum BinaryCode { B_ADD, B_RADD, B_SUB, B_RSUB, B_MUL, B_RMUL, B_TRUEDIV, B_RTRUEDIV, B_COUNT };
+binaryfunc binary_slots[B_COUNT] = {};
+bool binary_reflected[B_COUNT] = {};
+PyObject* mark_cpu_like_fn = nullptr;
+// Whether a scalar divisor widens the division, as `_true_division` does on
+// every backend but ACL (which has no float64 arithmetic).
+bool widen_division = false;
+auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
+auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose");
+
+
+// `_mark_cpu_like`: a result without an explicit placement may still have to
+// inherit a CPU residency hint from an operand, which the Python side keeps.
+PyObject* mark_like(PyObject* out, PyObject* a, PyObject* b) {
+    if (!is_var(out) || GET_RAW_PTR(VarHolder, out)->var->placement.explicit_backend)
+        return out;
+    PyObjHolder owned(out);
+    return PyObject_CallFunctionObjArgs(mark_cpu_like_fn, out, a, b, nullptr);
+}
+
+} // namespace
+
+void compat_fast_bind_binary(PyObject* natives, PyObject* mark_cpu_like, bool widen_scalar_division) {
+    widen_division = widen_scalar_division;
+    if (!PyTuple_Check(natives) || PyTuple_GET_SIZE(natives) != B_COUNT)
+        throw std::runtime_error("_compat_fast_bind_binary needs one native per operator");
+    for (int i = 0; i < B_COUNT; i++) {
+        PyObject* native = PyTuple_GET_ITEM(natives, i);
+        binary_slots[i] = nullptr;
+        if (!Py_IS_TYPE(native, &PyWrapperDescr_Type)) continue;
+        auto* descr = (PyWrapperDescrObject*)native;
+        const char* name = descr->d_base->name;
+        binary_slots[i] = (binaryfunc)descr->d_wrapped;
+        binary_reflected[i] = name[0] == '_' && name[1] == '_' && name[2] == 'r';
+    }
+    Py_XINCREF(mark_cpu_like);
+    Py_XDECREF(mark_cpu_like_fn);
+    mark_cpu_like_fn = mark_cpu_like;
+}
+
+namespace {
+// `_true_division` for a floating tensor over a Python float, op for op: the
+// quotient is taken in float32 for half precision and float64 for float32 --
+// the divisor a 0-d array of that dtype -- and cast back. In Python it built
+// those three operators through a `result_type`, two dtype promotions and
+// three install-context lookups, 21 us a call; every diffusers ResnetBlock2D
+// ends in one (`/ self.output_scale_factor`), 45 a DDPM UNet forward.
+PyObject* scalar_division(PyObject* self, PyObject* other, NanoString own) {
+    PyTensorFrontendScope scope(self, nullptr, 0, false);
+    Var* x = GET_RAW_PTR(VarHolder, self)->var;
+    TensorPlacementScope placement_scope(
+        x->placement.explicit_backend ? x->placement : current_tensor_placement());
+    PyObject* out;
+    if (own == ns_float64) {
+        out = binary_slots[B_TRUEDIV](self, other);
+    } else {
+        // float32 divides in float32: that is what torch does with a Python
+        // float, measured -- `x / 0.28209479177387814` over 20000 float32 `x`
+        // matches `x / float32(scale)` bit for bit, and differs from a float64
+        // route on 12615 of them. Only half precision widens, to its float32
+        // opmath. The float64 route this replaces was also the largest single
+        // excess of the elementwise class on a 1/64-rate double part.
+        const bool widen = own != ns_float32;
+        double value = PyFloat_AS_DOUBLE(other);
+        float narrow = (float)value;
+        PyObjHolder a;
+        PyObject* left = self;
+        if (widen) {
+            a.assign(wrap_like(self, new VarHolder(make_unary(x, ns_float32))));
+            left = a.obj;
+        }
+        PyObjHolder b(wrap_like(self, new VarHolder(make_array(
+            (const void*)&narrow, {}, ns_float32))));
+        // This is a Python literal, not a trainable tensor operand. Native
+        // floating ArrayOp defaults must not create a new autograd leaf.
+        GET_RAW_PTR(VarHolder, b.obj)->stop_grad();
+        out = binary_slots[B_TRUEDIV](left, b.obj);
+    }
+    if (!out || out == Py_NotImplemented || !is_var(out)) return out;
+    Var* result = GET_RAW_PTR(VarHolder, out)->var;
+    if (result->dtype() != own) {
+        PyObjHolder uncast(out);
+        out = wrap_like(self, new VarHolder(make_unary(result, own)));
+    }
+    return mark_like(out, self, other);
+}
+} // namespace
+
+PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
+    if (code < 0 || code >= B_COUNT || !binary_slots[code] || !mark_cpu_like_fn
+            || !is_var(self))
+        return none();
+    NanoString own = GET_RAW_PTR(VarHolder, self)->var->dtype();
+    bool division = code >= B_TRUEDIV;
+    bool scalar = false;
+    if (is_var(other)) {
+        Var* sv = GET_RAW_PTR(VarHolder, self)->var;
+        Var* ov = GET_RAW_PTR(VarHolder, other)->var;
+        if (ov->dtype() != own) return none();
+        if (division ? !(is_floating(own) || own.is_complex()) : is_uint(own)) return none();
+        // Algebraic identity: adding a length-1 IndexOp (always [0], e.g.
+        // `torch.arange(1, device=dev) + cumulative_length` in StaticCache)
+        // to an integer tensor of identical shape (1,) and backend is a no-op
+        // clone that avoids launching two scalar kernels per layer.
+        if ((code == B_ADD || code == B_RADD) && no_grad
+                && own.is_int() && own != ns_bool
+                && sv->shape.size() == 1 && sv->num == 1
+                && ov->shape.size() == 1 && ov->num == 1
+                && construction_target_backend(sv) == construction_target_backend(ov)) {
+            auto is_zero_index1 = [](Var* v) {
+                if (v->is_finished()) return false;
+                Op* p = v->input();
+                return p && p->is_op(op_ids::index());
+            };
+            Var* keep = nullptr;
+            if (is_zero_index1(sv)) keep = ov;
+            else if (is_zero_index1(ov)) keep = sv;
+            if (keep) {
+                static auto make_copy_op = op_constructor<VarPtr, Var*>("copy");
+                VarPtr copied = make_copy_op(keep);
+                copied->set_stop_grad();
+                PyObject* out = wrap_like(self, new VarHolder(copied.ptr));
+                return mark_like(out, self, other);
+            }
+        }
+    } else if (division) {
+        // A float divisor of a floating tensor, built as `_true_division`
+        // builds it; anything else -- an int, a reflected division -- stays
+        // there.
+        if (code != B_TRUEDIV || !widen_division || !PyFloat_CheckExact(other)
+                || !is_floating(own))
+            return none();
+        return scalar_division(self, other, own);
+    } else if (PyFloat_CheckExact(other)) {
+        if (!is_floating(own)) return none();
+        scalar = true;
+    } else if (PyLong_CheckExact(other)) {
+        if (!is_floating(own) && !(own.is_int() && !is_uint(own) && own != ns_bool)
+                && own != ns_uint8)
+            return none();
+        scalar = true;
+    } else {
+        return none();
+    }
+    PyObject* out = binary_reflected[code]
+        ? binary_slots[code](other, self) : binary_slots[code](self, other);
+    if (!out || out == Py_NotImplemented || !is_var(out)) return out;
+    if (scalar) {
+        // A scalar of these kinds leaves the tensor's dtype, as torch promotes.
+        Var* result = GET_RAW_PTR(VarHolder, out)->var;
+        if (result->dtype() != own) {
+            PyObjHolder uncast(out);
+            out = wrap_like(self, new VarHolder(make_unary(result, own)));
+        }
+    }
+    return mark_like(out, self, other);
+}
+
+namespace {
+
+PyObject* eager_rope_provider = nullptr;
+PyObject* eager_rope_supports = nullptr;
+PyObject* eager_rope_source = nullptr;
+
+#if PY_VERSION_HEX >= 0x03090000
+PyObject* eager_autocast_order = nullptr;
+uint64 eager_binding_thread = 0;
+PyObject* eager_binary_fallback[6] = {};
+PyObject* eager_copy_fallback = nullptr;
+PyObject* eager_getitem_fallback = nullptr;
+PyObject* eager_mean_fallback = nullptr;
+bool eager_mean_checked = false;
+PyObject* eager_graph_replay_state = nullptr;
+PyObject* eager_core_dict = nullptr;
+PyObject* eager_orig_fast_getitem = nullptr;
+PyObject* stack_attr_key = nullptr;
+PyObject* fast_getitem_key = nullptr;
+PyObject* ext_mutable_key = nullptr;
+PyObject* cat_dim_key = nullptr;
+PyObject* rotate_half_key = nullptr;
+PyObject* rope_sin_key = nullptr;
+PyObject* add_offers[2] = {};
+PyObject* mul_offers[5] = {};
+auto make_eager_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+
+inline void install_eager_mean_if_ready();
+
+void replace_reference(PyObject*& slot, PyObject* value) {
+    Py_INCREF(value);
+    Py_XDECREF(slot);
+    slot = value;
+}
+
+bool eager_cuda_arithmetic(PyObject* autocast_order, uint64 thread) {
+    return no_grad && !keep_graph && !amp_reg
+        && PyThreadState_GetID(PyThreadState_Get()) == thread
+        && !PyList_GET_SIZE(autocast_order)
+        && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda;
+}
+
+PyObject* arithmetic_offer(PyObject* tensor, PyObject* key) {
+    PyObject** dict = _PyObject_GetDictPtr(tensor);
+    return dict && *dict ? PyDict_GetItem(*dict, key) : nullptr;
+}
+
+inline bool has_any_offer(PyObject* tensor, PyObject* const* keys, size_t count) {
+    PyObject** dict = _PyObject_GetDictPtr(tensor);
+    if (!dict || !*dict) return false;
+    PyObject* d = *dict;
+    Py_ssize_t sz = PyDict_GET_SIZE(d);
+    if (sz == 0) return false;
+    if (sz == 1 && ext_mutable_key && PyDict_GetItem(d, ext_mutable_key) != nullptr)
+        return false;
+    for (size_t i = 0; i < count; ++i)
+        if (PyDict_GetItem(d, keys[i]) != nullptr) return true;
+    return false;
+}
+
+bool same_cuda_placement(const Var* a, const Var* b) {
+    return a->placement.explicit_backend && b->placement.explicit_backend
+        && a->placement.device.backend == BackendId::Cuda
+        && b->placement.device.backend == BackendId::Cuda
+        && a->device_id == b->device_id;
+}
+
+PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
+    if (!eager_rope_provider || !PyTuple_CheckExact(tag) || PyTuple_GET_SIZE(tag) != 2)
+        return none();
+    PyObject* source = PyTuple_GET_ITEM(tag, 0);
+    PyObject* sine = PyTuple_GET_ITEM(tag, 1);
+    if (!is_var(source) || !is_var(sine)
+            || !same_cuda_placement(like, GET_RAW_PTR(VarHolder, source)->var)
+            || !same_cuda_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
+        return none();
+    Py_INCREF(tag);
+    PyObjHolder hold(tag);
+    PyObject* cosine = neox_rope_cosine(product, source);
+    if (!cosine || cosine == Py_None) return cosine;
+    PyObjHolder factor(cosine);
+    if (!same_cuda_placement(like, GET_RAW_PTR(VarHolder, cosine)->var)
+            || !kernel_is_sole_cuda_provider("nn.neox_rope.inference",
+                                            eager_rope_provider, eager_rope_supports))
+        return none();
+    return neox_rope(source, cosine, sine, eager_rope_source);
+}
+
+PyObject* eager_rotate_half(PyObject* like, Var* source) {
+    const auto dtype = source->dtype();
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16)
+        return not_implemented();
+    if (source->num <= 0 || source->num > std::numeric_limits<int>::max()
+            || !can_read_original_storage(source) || !concat_selector_unchanged())
+        return not_implemented();
+    const auto ambient = frontend_placement_request();
+    if ((ambient.explicit_backend && ambient != source->placement)
+            || (source->device_id >= 0 && source->device_id != current_device()))
+        return not_implemented();
+    static const auto& code = code_source_token("", R"(
+    __global__ static void rotate_halves(const in0_type* input, out0_type* out,
+            long long count, int h, int s, int width, longlong3 strides) {
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+                i += (long long)gridDim.x * blockDim.x) {
+            const int d = i % width;
+            const long long row = i / width;
+            const long long start = row / (h * s) * strides.x
+                + row / s % h * strides.y + row % s * strides.z;
+            const int half = width / 2;
+            out[i] = d < half ? out0_type(-float(input[start + d + half]))
+                               : input[start + d - half];
+        }
+    }
+    const int blocks = std::min<int64_t>((out0->num + 255) / 256, 65535);
+    rotate_halves<<<blocks, 256>>>(in0_p, out0_p, out0->num, in0_shape1, in0_shape2,
+        in0_shape3, make_longlong3(in0->storage_stride(0), in0->storage_stride(1),
+                                   in0->storage_stride(2)));
+    CHECK(cudaGetLastError() == cudaSuccess);
+    )");
+    PyTensorFrontendScope scope(like);
+    PyObjHolder original(to_py_object<VarHolder*>(new VarHolder(source)));
+    PyObjHolder rotated(to_py_object<VarHolder*>(new VarHolder(
+        make_strided_code(source->shape, dtype, {source}, &code, {}, "cuda", true))));
+    if (PyObject_SetAttr(rotated.obj, rotate_half_key, original.obj) < 0) return nullptr;
+    return rotated.release();
+}
+
+template <int Code>
+PyObject* eager_binary_method(PyObject* self, PyObject* other) {
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+    if (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
+            && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)) {
+        if (Py_TYPE(other) == Py_TYPE(self)) {
+            try {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                if ((Code == B_ADD || Code == B_RADD || Code == B_SUB || Code == B_RSUB)
+                        && auto_flush_ops > 0
+                        && !graph_capture_active() && !state_capture_active()
+                        && async_exec_inflight.load(std::memory_order_acquire) == 0) {
+                    PyObject* to_flush = nullptr;
+                    {
+                        GraphEntryScope entry{true};
+                        Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                        Var* b = GET_RAW_PTR(VarHolder, other)->var;
+                        if (a->num == 1 && b->num == 1 && same_cuda_placement(a, b)) {
+                            auto is_pending_reduction = [](Var* v) {
+                                static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+                                static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+                                while (v && !v->is_finished()) {
+                                    Op* op = v->input();
+                                    if (!op || op->_inputs.empty()) return false;
+                                    if ((has_op("reshape") && op->is_op(reshape_id))
+                                            || (has_op("clone") && op->is_op(clone_id))) {
+                                        v = op->inputs().front();
+                                        continue;
+                                    }
+                                    if (op->is_op(op_ids::code()) || op->is_op(op_ids::reduce())) {
+                                        Var* in0 = op->inputs().front();
+                                        return in0 && in0->num >= (1 << 14);
+                                    }
+                                    return false;
+                                }
+                                return false;
+                            };
+                            if (is_pending_reduction(b)) to_flush = other;
+                            else if (is_pending_reduction(a)) to_flush = self;
+                        }
+                    }
+                    if (to_flush)
+                        GET_RAW_PTR(VarHolder, to_flush)->sync(false, false);
+                }
+#endif
+                GraphEntryScope entry{true};
+                Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                Var* b = GET_RAW_PTR(VarHolder, other)->var;
+                const auto dtype = a->dtype();
+                bool plain = dtype == b->dtype() && is_floating(dtype)
+                    && same_cuda_placement(a, b);
+                if (Code == B_ADD || Code == B_RADD) {
+                    PyObject* left = arithmetic_offer(self, rope_sin_key);
+                    PyObject* right = arithmetic_offer(other, rope_sin_key);
+                    if (plain && bool(left) != bool(right)) {
+                        PyObject* fused = left ? eager_rope_add(other, left, a)
+                                               : eager_rope_add(self, right, a);
+                        if (!fused || fused != Py_None) return fused;
+                        Py_DECREF(fused);
+                    }
+                    plain = plain && !has_any_offer(self, add_offers, 2)
+                        && !has_any_offer(other, add_offers, 2);
+                }
+                if (Code == B_MUL || Code == B_RMUL) {
+                    // The fallback can distribute multiplication over a pending
+                    // addition behind a rank-three FP32 slice.
+                    if (dtype == ns_float32 && ((a->shape.size() == 3 && !a->is_contiguous())
+                            || (b->shape.size() == 3 && !b->is_contiguous()))) plain = false;
+                    plain = plain && !has_any_offer(self, mul_offers, 5)
+                        && !has_any_offer(other, mul_offers, 5);
+                }
+                if (plain) {
+                    const NanoString op = Code < B_SUB ? ns_add
+                        : Code < B_MUL ? ns_subtract : ns_multiply;
+                    // The reflected methods select the other operand as the left
+                    // input while keeping the original frontend scope.
+                    if (Code % 2) std::swap(a, b);
+                    const bool no_outer_placement = !frontend_placement_request().explicit_backend;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                    const bool same_or_scalar1 = (a->shape == b->shape)
+                        || (a->num == 1 && b->num == 1);
+                    if (dtype == ns_float32 && a->num > 0 && same_or_scalar1
+                            && runtime_flag_cuda_kernel_math() == "strict") {
+                        const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
+                            : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
+                        const NanoVector& out_shape = (a->shape.size() >= b->shape.size())
+                            ? a->shape : b->shape;
+#if !defined(_WIN32)
+                        if ((Code == B_MUL || Code == B_RMUL) && a->shape == b->shape
+                                && (a->is_finished() != b->is_finished())
+                                && fast_mean_nvrtc_available()) {
+                            Var* pending_s = a->is_finished() ? b : a;
+                            Var* ready_u = a->is_finished() ? a : b;
+                            Op* sop = pending_s->input();
+                            static const auto fast_silu_id = get_op_id("fast_silu");
+                            if (sop && sop->is_op(fast_silu_id) && sop->_inputs.size() == 1) {
+                                Var* gate_v = sop->input(0);
+                                if (gate_v && gate_v->is_finished() && gate_v->dtype() == ns_float32
+                                        && gate_v->shape == ready_u->shape
+                                        && same_cuda_placement(gate_v, ready_u)) {
+                                    Var* sg_in[] = {gate_v, ready_u};
+                                    if (auto out = try_eager_cuda_code(out_shape, dtype, sg_in, 2,
+                                            {run_eager_swiglu_f32, 0, 0}, "cuda_eager_swiglu")) {
+                                        if (no_outer_placement)
+                                            return make_py_var_typed(Py_TYPE(self), move(out), false);
+                                        PyObject* operands[] = {self, other};
+                                        PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                                        return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                                    }
+                                }
+                            }
+                        }
+#endif
+                        // If both are 1-element scalars and one side is a pending
+                        // host constant (e.g. `torch.zeros((1,))`), materialize the
+                        // 4-byte constant eagerly on GPU so accumulator chains run
+                        // directly without compiling an N-step fused graph.
+                        VarPtr const_buf;
+                        if (a->num == 1 && b->num == 1 && (a->is_finished() != b->is_finished())
+                                && !save_mem && !profiler_enable
+                                && !graph_capture_active() && !state_capture_active()
+                                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                                && a->device_id >= 0 && a->device_id < 64
+                                && a->device_id == current_device()) {
+                            Var* pending_v = a->is_finished() ? b : a;
+                            float cval = 0.0f;
+                            if (extract_pending_host_f32(pending_v, cval)) {
+                                FastEagerCudaScope scope(a->device_id, true);
+                                const_buf = alloc_cuda_var(pending_v->shape, ns_float32,
+                                    a->device_id, pending_v->shape.size() == 0);
+                                uint32_t raw_u32 = 0;
+                                std::memcpy(&raw_u32, &cval, sizeof(raw_u32));
+                                cuda_tier0_fill_scalar(const_buf->mem_ptr, 4,
+                                    static_cast<uint64_t>(raw_u32), 1);
+                                if (pending_v == a) a = const_buf.ptr;
+                                else b = const_buf.ptr;
+                            }
+                        }
+                        Var* inputs[] = {a, b};
+                        if (auto out = try_eager_cuda_code(out_shape, dtype, inputs, 2,
+                                {run_eager_binary, static_cast<int>(eager_op)}, "cuda_eager_binary")) {
+                            if (no_outer_placement)
+                                return make_py_var_typed(Py_TYPE(self), move(out), false);
+                            PyObject* operands[] = {self, other};
+                            PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                            return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                        }
+                    }
+#endif
+                    PyObjHolder result;
+                    if (no_outer_placement) {
+                        TensorPlacementScope placement_scope(a->placement);
+                        result.assign(make_py_var_typed(
+                            Py_TYPE(self), make_eager_binary(a, b, op), true));
+                    } else {
+                        PyObject* operands[] = {self, other};
+                        PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                        result.assign(to_py_object<VarHolder*>(
+                            new VarHolder(make_eager_binary(a, b, op))));
+                    }
+                    if (!result.obj) return nullptr;
+                    if (Code == B_MUL || Code == B_RMUL) {
+                        PyObject* first = Code % 2 ? other : self;
+                        PyObject* second = Code % 2 ? self : other;
+                        PyObject* src = arithmetic_offer(first, rotate_half_key);
+                        if (!src) {
+                            src = arithmetic_offer(second, rotate_half_key);
+                            second = first;
+                        }
+                        if (src) {
+                            PyObjHolder offer(PyTuple_Pack(2, src, second));
+                            if (PyObject_SetAttr(result.obj, rope_sin_key, offer.obj) < 0) return nullptr;
+                        }
+                    }
+                    return result.release();
+                }
+            } catch (const std::exception& error) {
+                if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                return nullptr;
+            }
+        } else if (PyFloat_CheckExact(other) || PyLong_CheckExact(other)) {
+            double val = PyFloat_CheckExact(other)
+                ? PyFloat_AS_DOUBLE(other)
+                : PyLong_AsDouble(other);
+            if (val == -1.0 && PyErr_Occurred()) {
+                PyErr_Clear();
+            } else if (!((Code == B_ADD || Code == B_RADD) && val == 1.0)) {
+                try {
+                    GraphEntryScope entry{true};
+                    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                    const auto dtype = a->dtype();
+                    bool plain = (dtype == ns_float32 || dtype == ns_float64)
+                        && a->placement.explicit_backend
+                        && a->placement.device.backend == BackendId::Cuda;
+                    if (plain && (Code == B_ADD || Code == B_RADD)) {
+                        plain = !has_any_offer(self, add_offers, 2);
+                    }
+                    if (plain && (Code == B_MUL || Code == B_RMUL)) {
+                        plain = !has_any_offer(self, mul_offers, 5);
+                    }
+                    if (plain) {
+                        const NanoString op = Code < B_SUB ? ns_add
+                            : Code < B_MUL ? ns_subtract : ns_multiply;
+                        if (!frontend_placement_request().explicit_backend) {
+                            TensorPlacementScope placement_scope(a->placement);
+                            VarPtr scalar;
+                            if (dtype == ns_float32) {
+                                float fval = static_cast<float>(val);
+                                scalar = make_array(static_cast<const void*>(&fval), {}, ns_float32);
+                            } else {
+                                scalar = make_array(static_cast<const void*>(&val), {}, ns_float64);
+                            }
+                            scalar->set_stop_grad();
+                            Var* lhs = a;
+                            Var* rhs = scalar.ptr;
+                            if (Code % 2) std::swap(lhs, rhs);
+                            return make_py_var_typed(
+                                Py_TYPE(self), make_eager_binary(lhs, rhs, op), true);
+                        }
+                        PyTensorFrontendScope scope(self, nullptr, 0, false);
+                        VarPtr scalar;
+                        if (dtype == ns_float32) {
+                            float fval = static_cast<float>(val);
+                            scalar = make_array(static_cast<const void*>(&fval), {}, ns_float32);
+                        } else {
+                            scalar = make_array(static_cast<const void*>(&val), {}, ns_float64);
+                        }
+                        scalar->set_stop_grad();
+                        Var* lhs = a;
+                        Var* rhs = scalar.ptr;
+                        if (Code % 2) std::swap(lhs, rhs);
+                        return to_py_object<VarHolder*>(
+                            new VarHolder(make_eager_binary(lhs, rhs, op)));
+                    }
+                } catch (const std::exception& error) {
+                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                    return nullptr;
+                }
+            }
+        }
+    }
+    return PyObject_CallFunctionObjArgs(eager_binary_fallback[Code], self, other, nullptr);
+}
+
+template <int Code>
+PyObject* eager_binary_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (n == 1 && !keywords) return eager_binary_method<Code>(self, args[0]);
+    // The explicit methods also accept other=, as do the Python handlers.
+    try {
+        PyObjHolder method(PyMethod_New(eager_binary_fallback[Code], self));
+        return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+}
+
+PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    PyObject* fallback = PyTuple_GET_ITEM(state, 2);
+    PyObject* dim = nullptr;
+    if (!keywords && n == 2) dim = args[1];
+    if (n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1
+            && PyTuple_GET_ITEM(keywords, 0) == cat_dim_key) dim = args[1];
+    if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))
+            && eager_cuda_arithmetic(PyTuple_GET_ITEM(state, 1),
+                                     PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3)))) {
+        PyObject* tensors = args[0];
+        if (PyTuple_CheckExact(tensors) || PyList_CheckExact(tensors)) {
+            auto* type = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(state, 0));
+            int overflow = 0;
+            int64 axis = dim ? PyLong_AsLongLongAndOverflow(dim, &overflow) : 0;
+            if (!overflow) {
+                try {
+                    GraphEntryScope entry{true};
+                    const Py_ssize_t count = PySequence_Fast_GET_SIZE(tensors);
+                    auto** items = PySequence_Fast_ITEMS(tensors);
+                    bool plain = count >= 2 && count <= 64
+                        && !kernel_op_registered("tensor.concat");
+                    for (Py_ssize_t i = 0; plain && i < count; ++i) {
+                        if (Py_TYPE(items[i]) != type) {
+                            plain = false;
+                            break;
+                        }
+                        plain = same_cuda_placement(GET_RAW_PTR(VarHolder, items[0])->var,
+                                                   GET_RAW_PTR(VarHolder, items[i])->var);
+                    }
+                    if (plain) {
+                        Var* source = nullptr;
+                        if (count == 2 && (axis == -1 || axis == 3)) {
+                            Var* negative = GET_RAW_PTR(VarHolder, items[0])->var;
+                            Var* positive = GET_RAW_PTR(VarHolder, items[1])->var;
+                            if (can_read_original_storage(negative) && can_read_original_storage(positive))
+                                source = matching_rotate_half_source(negative, positive, 3);
+                            if (source && (source->dtype() != negative->dtype()
+                                    || source->dtype() != positive->dtype()
+                                    || !same_cuda_placement(source, positive)))
+                                source = nullptr;
+                        }
+                        PyObject* result = source ? eager_rotate_half(items[1], source)
+                                                  : fast_cat(tensors, axis);
+                        if (!result) return nullptr;
+                        PyObjHolder out(result);
+                        if (result != Py_NotImplemented) return out.release();
+                    }
+                } catch (const std::exception& error) {
+                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                    return nullptr;
+                }
+            }
+        }
+    }
+    return PyObject_Vectorcall(fallback, args, size_t(n), keywords);
+}
+
+bool graph_replay_stack_active() {
+    if (!eager_graph_replay_state) return false;
+    PyObject* stack = PyObject_GetAttr(eager_graph_replay_state, stack_attr_key);
+    if (!stack) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            // Cache empty tuple on this thread's local state to avoid repeated
+            // AttributeError allocations on subsequent calls.
+            PyObjHolder empty_tuple(PyTuple_New(0));
+            if (empty_tuple.obj) {
+                if (PyObject_SetAttr(eager_graph_replay_state, stack_attr_key, empty_tuple.obj) < 0)
+                    PyErr_Clear();
+            } else {
+                PyErr_Clear();
+            }
+            return false;
+        }
+        PyErr_Clear();
+        return true;
+    }
+    bool active = PyTuple_Check(stack) ? (PyTuple_GET_SIZE(stack) > 0) : (PyObject_IsTrue(stack) != 0);
+    Py_DECREF(stack);
+    return active;
+}
+
+PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+    if (n == 1 && !keywords && no_grad
+            && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && !graph_replay_stack_active()) {
+        try {
+            GraphEntryScope entry{true};
+            if (cuda_fast_copy_impl(self, args[0])) {
+                Py_INCREF(self);
+                return self;
+            }
+        } catch (const std::exception& error) {
+            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+            return nullptr;
+        }
+    }
+    PyObjHolder method(PyMethod_New(eager_copy_fallback, self));
+    if (!method.obj) return nullptr;
+    return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+// Match a pending 1-op or 2-op float32 scalar affine chain on a finished
+// contiguous CUDA tensor (e.g. `src * a + b`, `src * a`, `src + b`, `b - src * a`).
+bool match_pending_affine_f32(Var* y, Var*& out_src, float& out_a, float& out_b, int& out_mode, int dev_id) {
+    if (!y || y->is_finished() || y->dtype() != ns_float32) return false;
+    Op* op1 = y->input();
+    if (!op1 || !op1->is_op(op_ids::binary()) || op1->_inputs.size() != 2) return false;
+    NanoString ns1 = op1->ns;
+    if (ns1 != ns_add && ns1 != ns_subtract && ns1 != ns_multiply) return false;
+    Var* in0 = op1->input(0);
+    Var* in1 = op1->input(1);
+    if (!in0 || !in1) return false;
+
+    float s1 = 0.0f;
+    bool lhs_scalar = false;
+    Var* main1 = nullptr;
+    if (!in1->is_finished() && extract_pending_host_f32(in1, s1)) {
+        main1 = in0;
+        lhs_scalar = false;
+    } else if (!in0->is_finished() && extract_pending_host_f32(in0, s1)) {
+        main1 = in1;
+        lhs_scalar = true;
+    } else {
+        return false;
+    }
+
+    auto is_ready_src = [&](Var* v) {
+        return v && v->is_finished() && v->mem_ptr && v->allocator && v->allocator->is_cuda()
+            && v->is_contiguous() && v->dtype() == ns_float32 && v->shape == y->shape
+            && v->device_id == dev_id && !v->flag(VarFlags::_kept)
+            && !v->flag(VarFlags::_execution_failed);
+    };
+
+    if (is_ready_src(main1)) {
+        out_src = main1;
+        if (ns1 == ns_multiply) {
+            out_a = s1; out_b = 0.0f; out_mode = 3;
+        } else if (ns1 == ns_add) {
+            out_a = 1.0f; out_b = s1; out_mode = 4;
+        } else {
+            out_a = 1.0f; out_b = s1; out_mode = lhs_scalar ? 6 : 5;
+        }
+        return true;
+    }
+
+    // 2-op chain: (src * a) +/- b or b +/- (src * a)
+    if ((ns1 == ns_add || ns1 == ns_subtract) && !main1->is_finished()
+            && !main1->holder && !main1->share_src && !main1->share_next
+            && main1->_outputs.size() == 1
+            && main1->shape == y->shape && main1->dtype() == ns_float32) {
+        Op* op0 = main1->input();
+        if (op0 && op0->is_op(op_ids::binary()) && op0->ns == ns_multiply && op0->_inputs.size() == 2) {
+            Var* m0 = op0->input(0);
+            Var* m1 = op0->input(1);
+            float s0 = 0.0f;
+            Var* src_cand = nullptr;
+            if (m1 && !m1->is_finished() && extract_pending_host_f32(m1, s0)) {
+                src_cand = m0;
+            } else if (m0 && !m0->is_finished() && extract_pending_host_f32(m0, s0)) {
+                src_cand = m1;
+            }
+            if (is_ready_src(src_cand)) {
+                out_src = src_cand;
+                out_a = s0;
+                out_b = s1;
+                if (ns1 == ns_add) out_mode = 0;
+                else out_mode = lhs_scalar ? 2 : 1;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
+PyObject* eager_mean_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (n == 0 && !keywords
+            && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
+            && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
+            && !save_mem && !profiler_enable
+            && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && step_trace_mode.load(std::memory_order_relaxed) == 0
+            && runtime_flag_cuda_kernel_math() == "strict") {
+        try {
+            GraphEntryScope entry{true};
+            auto* holder = GET_RAW_PTR(VarHolder, self);
+            Var* v = holder->var;
+            const int cur_dev = current_device();
+            if (v->dtype() == ns_float32 && v->num > 0
+                    && v->placement.explicit_backend
+                    && v->placement.device.backend == BackendId::Cuda
+                    && v->device_id == cur_dev && cur_dev >= 0 && cur_dev < 64
+                    && !v->flag(VarFlags::_kept) && !v->flag(VarFlags::_execution_failed)
+                    && !frontend_placement_request().explicit_backend) {
+                bool force_cpu = false;
+                PyObject** dict_ptr = _PyObject_GetDictPtr(self);
+                if (dict_ptr && *dict_ptr && PyDict_GET_SIZE(*dict_ptr) > 0) {
+                    static PyObject* k_fc = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+                    PyObject* fc = PyDict_GetItem(*dict_ptr, k_fc);
+                    if (fc && fc != Py_False) force_cpu = true;
+                }
+                if (!force_cpu && v->is_finished() && v->mem_ptr && v->allocator
+                        && v->allocator->is_cuda() && v->is_contiguous()
+                        && (!holder->view || v->storage_offset_bytes == 0)) {
+                    FastEagerCudaScope scope(cur_dev, true);
+                    VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
+                    if (fast_mean_nvrtc_launch_mean(
+                            static_cast<const float*>(v->mem_ptr),
+                            static_cast<float*>(out_mean->mem_ptr),
+                            v->num, cur_dev)) {
+                        return make_py_var_typed(Py_TYPE(self), std::move(out_mean), false);
+                    }
+                } else if (!force_cpu && !v->is_finished() && !v->autograd_alias
+                        && can_replace_pending_var(self, nullptr)) {
+                    Var* src = nullptr;
+                    float a = 1.0f, b = 0.0f;
+                    int mode = 0;
+                    if (match_pending_affine_f32(v, src, a, b, mode, cur_dev)) {
+                        FastEagerCudaScope scope(cur_dev, true);
+                        VarPtr out_y = alloc_cuda_var(v->shape, ns_float32, cur_dev, false);
+                        VarPtr out_mean = alloc_cuda_var({}, ns_float32, cur_dev, true);
+                        if (fast_mean_nvrtc_launch_affine_mean(
+                                static_cast<const float*>(src->mem_ptr),
+                                static_cast<float*>(out_y->mem_ptr),
+                                static_cast<float*>(out_mean->mem_ptr),
+                                v->num, a, b, mode, cur_dev)) {
+                            auto ver = v->peek_storage_version();
+                            if (ver) out_y->set_storage_version(std::move(ver));
+                            VarHolder rep_holder(std::move(out_y));
+                            holder->swap(&rep_holder);
+                            return make_py_var_typed(Py_TYPE(self), std::move(out_mean), false);
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception& error) {
+            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+            return nullptr;
+        }
+    }
+#endif
+    PyObjHolder method(PyMethod_New(eager_mean_fallback, self));
+    if (!method.obj) return nullptr;
+    return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
+}
+
+inline void install_eager_mean_if_ready() {
+    if (!eager_tensor_type) return;
+    auto* ttype = reinterpret_cast<PyTypeObject*>(eager_tensor_type);
+    if (!ttype->tp_dict) return;
+    static PyMethodDef mean_method = {
+        "mean", reinterpret_cast<PyCFunction>(eager_mean_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    PyObject* existing = PyDict_GetItemString(ttype->tp_dict, "mean");
+    if (!existing) return;
+    if (Py_TYPE(existing) == &PyMethodDescr_Type
+            && reinterpret_cast<PyMethodDescrObject*>(existing)->d_method == &mean_method) {
+        eager_mean_checked = true;
+        return;
+    }
+    if (PyFunction_Check(existing)) {
+        PyObject* fname = PyObject_GetAttrString(existing, "__name__");
+        bool is_method_mean = fname && PyUnicode_CheckExact(fname)
+            && strcmp(PyUnicode_AsUTF8(fname), "_method_mean") == 0;
+        Py_XDECREF(fname);
+        if (is_method_mean) {
+            replace_reference(eager_mean_fallback, existing);
+            PyObjHolder descr(PyDescr_NewMethod(ttype, &mean_method));
+            if (descr.obj && PyObject_SetAttrString(eager_tensor_type, "mean", descr.obj) == 0) {
+                eager_mean_checked = true;
+            } else {
+                PyErr_Clear();
+            }
+        }
+    }
+}
+
+} // namespace
+
+namespace compat_fast_detail {
+void maybe_install_eager_mean() {
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+}
+} // namespace compat_fast_detail
+
+namespace {
+
+PyObject* eager_getitem_call(PyObject* self, PyObject* index) {
+    if (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && eager_core_dict
+            && PyDict_GetItem(eager_core_dict, fast_getitem_key) == eager_orig_fast_getitem) {
+        try {
+            GraphEntryScope entry{true};
+            PyObject* fast = fast_getitem(self, index);
+            if (fast != Py_NotImplemented) return fast;
+            Py_DECREF(fast);
+        } catch (const std::exception& error) {
+            if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+            return nullptr;
+        }
+    }
+    return PyObject_CallFunctionObjArgs(eager_getitem_fallback, self, index, nullptr);
+}
+#endif
+
+} // namespace
+
+void bind_eager_neox_rope(PyObject* provider, PyObject* supports, PyObject* source) {
+    Py_INCREF(provider);
+    Py_INCREF(supports);
+    Py_INCREF(source);
+    Py_XDECREF(eager_rope_provider);
+    Py_XDECREF(eager_rope_supports);
+    Py_XDECREF(eager_rope_source);
+    eager_rope_provider = provider;
+    eager_rope_supports = supports;
+    eager_rope_source = source;
+#if PY_VERSION_HEX >= 0x03090000
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+#endif
+}
+
+PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
+                                  PyObject* autocast_order, PyObject* cat) {
+#if PY_VERSION_HEX >= 0x03090000
+    USER_CHECK(PyType_Check(tensor_type) && PyTuple_CheckExact(operators)
+        && PyTuple_GET_SIZE(operators) == 6 && PyList_CheckExact(autocast_order))
+        << "invalid eager arithmetic binding";
+    static PyMethodDef methods[] = {
+        {"__add__", reinterpret_cast<PyCFunction>(eager_binary_call<B_ADD>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"__radd__", reinterpret_cast<PyCFunction>(eager_binary_call<B_RADD>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"__sub__", reinterpret_cast<PyCFunction>(eager_binary_call<B_SUB>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"__rsub__", reinterpret_cast<PyCFunction>(eager_binary_call<B_RSUB>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"__mul__", reinterpret_cast<PyCFunction>(eager_binary_call<B_MUL>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+        {"__rmul__", reinterpret_cast<PyCFunction>(eager_binary_call<B_RMUL>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+    };
+    const char* addition_keys[] = {"_jt_rope_sin", "_jt_mod_ln_mul"};
+    const char* multiply_keys[] = {"_jt_silu_operand", "_jt_gelu_operand",
+        "_jt_pointwise_sigmoid_mul", "_jt_plain_ln", "_jt_interleaved_rope"};
+    if (!cat_dim_key) {
+        cat_dim_key = PyUnicode_InternFromString("dim");
+        stack_attr_key = PyUnicode_InternFromString("stack");
+        fast_getitem_key = PyUnicode_InternFromString("_fast_getitem");
+        ext_mutable_key = PyUnicode_InternFromString("_jittor_torch_ext_mutable");
+        rope_sin_key = PyUnicode_InternFromString(addition_keys[0]);
+        rotate_half_key = PyUnicode_InternFromString("_jt_rotate_half_src");
+        for (size_t i = 0; i < 2; ++i) add_offers[i] = PyUnicode_InternFromString(addition_keys[i]);
+        for (size_t i = 0; i < 5; ++i) mul_offers[i] = PyUnicode_InternFromString(multiply_keys[i]);
+    }
+    eager_mean_checked = false;
+    replace_reference(eager_tensor_type, tensor_type);
+    replace_reference(eager_autocast_order, autocast_order);
+    eager_binding_thread = PyThreadState_GetID(PyThreadState_Get());
+    for (size_t i = 0; i < 6; ++i) {
+        replace_reference(eager_binary_fallback[i], PyTuple_GET_ITEM(operators, i));
+        PyObjHolder method(PyDescr_NewMethod(
+            reinterpret_cast<PyTypeObject*>(tensor_type), &methods[i]));
+        if (PyObject_SetAttrString(tensor_type, methods[i].ml_name, method.obj) < 0)
+            return nullptr;
+    }
+    static PyMethodDef copy_method = {
+        "copy_", reinterpret_cast<PyCFunction>(eager_copy_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    static PyMethodDef getitem_method = {
+        "__getitem__", reinterpret_cast<PyCFunction>(eager_getitem_call),
+        METH_O, nullptr};
+    auto* ttype = reinterpret_cast<PyTypeObject*>(tensor_type);
+    if (ttype->tp_dict) {
+        PyObject* existing_copy = PyDict_GetItemString(ttype->tp_dict, "copy_");
+        if (existing_copy && !(Py_TYPE(existing_copy) == &PyMethodDescr_Type
+                && reinterpret_cast<PyMethodDescrObject*>(existing_copy)->d_method == &copy_method)) {
+            PyObjHolder gr_mod(PyImport_ImportModule("jittor._runtime.graph_replay"));
+            if (gr_mod.obj) {
+                PyObjHolder st(PyObject_GetAttrString(gr_mod.obj, "_capture_state"));
+                if (st.obj) replace_reference(eager_graph_replay_state, st.obj);
+                else PyErr_Clear();
+            } else {
+                PyErr_Clear();
+            }
+            replace_reference(eager_copy_fallback, existing_copy);
+            PyObjHolder descr(PyDescr_NewMethod(ttype, &copy_method));
+            if (PyObject_SetAttrString(tensor_type, "copy_", descr.obj) < 0) return nullptr;
+        }
+        PyObject* existing_getitem = PyDict_GetItemString(ttype->tp_dict, "__getitem__");
+        if (existing_getitem && !(Py_TYPE(existing_getitem) == &PyMethodDescr_Type
+                && reinterpret_cast<PyMethodDescrObject*>(existing_getitem)->d_method == &getitem_method)) {
+            PyObjHolder core_mod(PyImport_ImportModule("jittor_core"));
+            if (core_mod.obj) {
+                PyObject* cdict = PyModule_GetDict(core_mod.obj);
+                PyObject* orig_fg = cdict ? PyDict_GetItem(cdict, fast_getitem_key) : nullptr;
+                if (cdict && orig_fg) {
+                    replace_reference(eager_core_dict, cdict);
+                    replace_reference(eager_orig_fast_getitem, orig_fg);
+                    replace_reference(eager_getitem_fallback, existing_getitem);
+                    PyObjHolder descr(PyDescr_NewMethod(ttype, &getitem_method));
+                    if (PyObject_SetAttrString(tensor_type, "__getitem__", descr.obj) < 0) return nullptr;
+                }
+            } else {
+                PyErr_Clear();
+            }
+        }
+    }
+    static PyMethodDef cat_method = {"cat", reinterpret_cast<PyCFunction>(eager_cat),
+        METH_FASTCALL | METH_KEYWORDS,
+        "cat($self, /, tensors, dim=0, out=None, axis=None)\n--\n\n"
+        "Concatenate tensors along a dimension."};
+    PyObjHolder thread(PyLong_FromUnsignedLongLong(eager_binding_thread));
+    PyObjHolder state(PyTuple_Pack(4, tensor_type, autocast_order, cat, thread.obj));
+    PyObjHolder owner(PyObject_GetAttrString(cat, "__module__"));
+    return PyCFunction_NewEx(&cat_method, state.obj, owner.obj);
+#else
+    Py_INCREF(cat);
+    return cat;
+#endif
+}
+
+namespace {
+
+// The body below as one kernel, in the same order and precision: float32
+// throughout, the input widened and the result narrowed as `.float32()` and
+// `.cast()` would. Taken for the output of a code operator -- a Linear's, in
+// a transformer's MLP -- where the elementwise chain has nothing on its input
+// side to fuse with, under no_grad on CUDA: one operator to build and launch
+// instead of five.
+const string& gelu_source() {
+    static const string source = R"(
+    __device__ __forceinline__ float jt_gelu_scalar(float v) {
+        return (0.5f * v) * (1.0f + erff(v * 0.7071067811865476f));
+    }
+    __global__ static void jt_gelu_vec16(const in0_type* __restrict__ x, out0_type* __restrict__ y,
+                                         long long n) {
+        constexpr int VEC = 16 / sizeof(in0_type);
+        long long nvec = n / VEC;
+        long long stride = (long long)gridDim.x * blockDim.x;
+        const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+        uint4* __restrict__ yv = reinterpret_cast<uint4*>(y);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < nvec; idx += stride) {
+            uint4 in_raw = xv[idx];
+            uint4 out_raw;
+            const in0_type* in_e = reinterpret_cast<const in0_type*>(&in_raw);
+            out0_type* out_e = reinterpret_cast<out0_type*>(&out_raw);
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                out_e[k] = static_cast<out0_type>(jt_gelu_scalar(static_cast<float>(in_e[k])));
+            }
+            yv[idx] = out_raw;
+        }
+        long long tail = nvec * VEC;
+        for (long long i = tail + (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+            y[i] = static_cast<out0_type>(jt_gelu_scalar(static_cast<float>(x[i])));
+        }
+    }
+    __global__ static void jt_gelu(const in0_type* __restrict__ x, out0_type* __restrict__ y,
+                                   long long n) {
+        long long stride = (long long)gridDim.x * blockDim.x;
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+            y[i] = static_cast<out0_type>(jt_gelu_scalar(static_cast<float>(x[i])));
+        }
+    }
+    long long n = in0->num;
+    constexpr int VEC = 16 / sizeof(in0_type);
+    if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)out0_p) & 15) == 0)) {
+        long long blocks = ((n / VEC) + 255) / 256;
+        if (blocks > 65536) blocks = 65536;
+        jt_gelu_vec16<<<(unsigned)blocks, 256>>>(in0_p, out0_p, n);
+    } else {
+        long long blocks = (n + 255) / 256;
+        if (blocks > 65536) blocks = 65536;
+        jt_gelu<<<(unsigned)blocks, 256>>>(in0_p, out0_p, n);
+    }
+    )";
+    return source;
+}
+} // namespace
+
+PyObject* fast_gelu(PyObject* x) {
+    if (!is_var(x) || !binary_slots[B_MUL] || !binary_slots[B_RMUL] || !binary_slots[B_RADD]
+            || !mark_cpu_like_fn || kernel_op_registered("nn.gelu"))
+        return none();
+    Var* var = GET_RAW_PTR(VarHolder, x)->var;
+    NanoString own = var->dtype();
+    if (!is_floating(own)) return none();
+    bool low = own == ns_float16 || own == ns_bfloat16;
+    Op* producer = var->input();
+    // A CUDA kernel source: only where the accelerator is CUDA (`use_cuda` is
+    // also set on ACL).
+    if (own != ns_float64 && !amp_reg && runtime_flag_use_cuda()
+            && accelerator_backend_id() == BackendId::Cuda && producer
+            && construction_target_backend(var) == BackendId::Cuda
+            && var->num > 0 && var->is_contiguous()
+            && (no_grad || var->is_stop_grad())) {
+        const bool code_output = producer->is_op(op_ids::code());
+        auto matmul = code_output ? nullptr : get_op_definition("cublas_matmul", false);
+        if (code_output || (matmul && producer->is_op(matmul->id))) {
+            PyTensorFrontendScope scope(x, nullptr, 0, false);
+            static const auto& source = code_source_token("", gelu_source());
+            unique_ptr<VarHolder> out(new VarHolder(make_prepared_code(var->shape, own, {var},
+                &source, {}, "")));
+            out->stop_grad();
+            return to_py_object<VarHolder*>(out.release());
+        }
+    }
+    static PyObject* half = PyFloat_FromDouble(0.5);
+    static PyObject* one = PyFloat_FromDouble(1.0);
+    static PyObject* inv_sqrt2 = PyFloat_FromDouble(0.7071067811865476);
+    // Owned references, any of which may be null (a step that declined).
+    struct Ref {
+        PyObject* obj = nullptr;
+        ~Ref() { Py_XDECREF(obj); }
+        // A declined step (None) becomes null; an error stays an error.
+        bool take(PyObject* out) {
+            obj = out;
+            if (out && out != Py_None && is_var(out)) return true;
+            Py_XDECREF(out);
+            obj = nullptr;
+            return false;
+        }
+    } compute, scaled, inner, erf, shifted, out;
+    auto bail = []() { return PyErr_Occurred() ? nullptr : none(); };
+    if (low) {
+        compute.obj = wrap_like(x, new VarHolder(
+            make_unary(GET_RAW_PTR(VarHolder, x)->var, ns_float32)));
+    } else {
+        Py_INCREF(x);
+        compute.obj = x;
+    }
+    if (!compute.obj) return nullptr;
+    if (!scaled.take(fast_binary(compute.obj, half, B_RMUL))) return bail();
+    if (!inner.take(fast_binary(compute.obj, inv_sqrt2, B_MUL))) return bail();
+    erf.obj = wrap_like(inner.obj, new VarHolder(
+        make_unary(GET_RAW_PTR(VarHolder, inner.obj)->var, ns_erf)));
+    if (!erf.obj) return nullptr;
+    if (!shifted.take(fast_binary(erf.obj, one, B_RADD))) return bail();
+    if (!out.take(fast_binary(scaled.obj, shifted.obj, B_MUL))) return bail();
+    if (!low) {
+        PyObject* result = out.obj;
+        out.obj = nullptr;
+        return result;
+    }
+    return wrap_like(out.obj, new VarHolder(
+        make_unary(GET_RAW_PTR(VarHolder, out.obj)->var, own)));
+}
+
+PyObject* fast_silu(PyObject* x) {
+    if (!no_grad || amp_reg || !is_var(x) || kernel_op_registered("tensor.sigmoid"))
+        return none();
+    auto* holder = GET_RAW_PTR(VarHolder, x);
+    Var* value = holder->var;
+    const NanoString dtype = value->dtype();
+    if ((dtype != ns_float16 && dtype != ns_bfloat16)
+            || construction_target_backend(value) != BackendId::Cuda)
+        return none();
+    static auto multiply = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+    PyTensorFrontendScope scope(x, nullptr, 0, false);
+    VarPtr wide = make_unary(holder->grad_input(), ns_float32);
+    VarPtr sigmoid = make_unary(wide, ns_sigmoid);
+    VarPtr product = multiply(wide, sigmoid, ns_multiply);
+    return to_py_object<VarHolder*>(new VarHolder(make_unary(product, dtype)));
+}
+
+namespace {
+
+PyObject* storage_view(PyObject* self, const NanoVector& shape) {
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    PyTensorFrontendScope scope(self, nullptr, 0, false);
+    unique_ptr<VarHolder> out(new VarHolder(make_reshape(holder->grad_input(), shape)));
+    out->set_storage_view_of(holder, false);
+    return to_py_object<VarHolder*>(out.release());
+}
+} // namespace
+
+PyObject* fast_view(PyObject* self, PyObject* shape) {
+    if (!is_var(self) || !PyTuple_Check(shape)) return none();
+    PyObject* items = shape;
+    if (PyTuple_GET_SIZE(shape) == 1) {
+        PyObject* first = PyTuple_GET_ITEM(shape, 0);
+        if (PyTuple_CheckExact(first) || PyList_CheckExact(first)) items = first;
+    }
+    PyObjHolder seq(PySequence_Fast(items, "shape"));
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+    if (n == 0 || n > 10) return none();
+    PyObject** values = PySequence_Fast_ITEMS(seq.obj);
+    NanoVector target;
+    int inferred = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        int64 size;
+        if (!exact_int(values[i], size)) { PyErr_Clear(); return none(); }
+        if (size < -1) return none();
+        if (size == -1 && inferred++) return none();
+        target.push_back(size);
+    }
+    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    if (!var->is_contiguous()) return none();
+    return storage_view(self, target);
+}
+
+bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
+    if (!no_grad || graph_capture_active() || !runtime_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda
+            || !is_var(self) || !is_var(value)) return false;
+    PyTensorFrontendScope frontend(self, nullptr, 0, false);
+    // Stay under the generated binding's graph lock, as assign does. This
+    // builds new dependencies; it neither enters nor drains the executor.
+    auto* target = GET_RAW_PTR(VarHolder, self);
+    Var* a = target->var;
+    Var* b = GET_RAW_PTR(VarHolder, value)->var;
+    NanoString dtype = a->dtype();
+    // WriteBack orders and copies storage without floating-point arithmetic.
+    // Integer updates need the same alias/version guards, not a global drain.
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16
+            && dtype != ns_int32 && dtype != ns_int64) return false;
+    if (a == b || !a->mem_ptr || !a->is_finished() || !a->allocator
+            || !a->allocator->is_cuda() || target->view || target->views
+            || a->share_src || a->liveness.forward.count() != 1
+            || a->capture_owners || a->flag(VarFlags::_kept) || b->flag(VarFlags::_kept)
+            || !a->is_stop_grad() || !b->is_stop_grad()
+            || !a->is_contiguous() || !b->is_contiguous()
+            || a->shape != b->shape || a->dtype() != b->dtype()
+            || a->placement != b->placement || a->device_id != b->device_id)
+        return false;
+    if (a->placement.explicit_backend && a->placement.device.backend != BackendId::Cuda)
+        return false;
+    // Foreign/DLPack allocations may still have consumers in another runtime.
+    // Admit only storage from this device's current ordinary allocator stack.
+    if (a->allocator != get_allocator(Device{BackendId::Cuda, a->device_id}, false))
+        return false;
+    Op* update = b->input();
+    if (!update) return false;
+    bool ok_update = update->is_op(op_ids::binary())
+        || (update->is_op(op_ids::setitem())
+            && !update->_inputs.empty() && update->inputs().front() == a);
+    if (!ok_update) return false;
+    bool consumes_target = false;
+    for (Var* input : update->inputs())
+        consumes_target = consumes_target || input == a;
+    if (!consumes_target) return false;
+    // An unexecuted native view has no physical share ring yet. Future reads
+    // through that alias would not depend on the replacement holder. Also
+    // decline if any live producer/consumer recorded a lazy saved storage version.
+    if (a->input() && !a->input()->saved_storage_versions.empty()) return false;
+    for (Op* reader : a->outputs()) {
+        if (!reader->saved_storage_versions.empty()) return false;
+        for (Var* output : reader->outputs())
+            if (output->share_src == a) return false;
+    }
+    auto version = a->peek_storage_version();
+    if (version && (version.use_count() != 2
+            || version->externally_visible.load(std::memory_order_relaxed))) return false;
+    if (a->autograd_alias && (a->autograd_alias.use_count() != 1
+            || a->autograd_alias->version.use_count() != 1)) return false;
+    {
+        // The async executor links allocated aliases under this mutex.
+        // Pending aliases were excluded above before their allocation.
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        if (a->share_next) return false;
+    }
+    static auto make_write_back = op_constructor<vector<VarPtr>, vector<Var*>&&, vector<Var*>&&>("write_back");
+    auto written = make_write_back(vector<Var*>{a}, vector<Var*>{b});
+    VarHolder result(move(written[0]));
+    // WriteBackOp orders earlier readers and shares the destination's storage
+    // and mutation token. assign advances that token exactly once.
+    target->assign(&result);
+    return true;
+}
+
+bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result) {
+    if (!no_grad || graph_capture_active() || !runtime_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda
+            || !is_var(self) || !is_var(value)) return false;
+    PyTensorFrontendScope frontend(self, nullptr, 0, false);
+    // The generated binding holds GraphEntryScope, as assign does. This
+    // only constructs/rebinds nodes; entering the executor here would release
+    // that graph lock and allow queued work to allocate the pending result.
+    auto* target = GET_RAW_PTR(VarHolder, self);
+    auto* replacement = GET_RAW_PTR(VarHolder, value);
+    Var* a = target->var;
+    Var* b = replacement->var;
+    NanoString dtype = a->dtype();
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16) return false;
+    if (a == b || a->mem_ptr || a->is_finished() || target->view || target->views
+            || a->share_src || a->share_next
+            || !a->is_stop_grad() || !b->is_stop_grad() || !a->is_contiguous()
+            || a->shape != b->shape || a->dtype() != b->dtype()
+            || a->placement != b->placement || a->device_id != b->device_id)
+        return false;
+    if (a->placement.explicit_backend && a->placement.device.backend != BackendId::Cuda)
+        return false;
+    // These providers allocate a fresh result, rather than a view or an
+    // output aliased with an input. Broader producers retain the store path.
+    Op* producer = a->input();
+    if (!producer || !producer->saved_storage_versions.empty()) return false;
+    bool fresh_non_alias = false;
+    if (fresh_result) {
+        static OpId copy_id = has_op("copy") ? get_op_id("copy") : OpId{};
+        static OpId fln_id = has_op("fast_layer_norm") ? get_op_id("fast_layer_norm") : OpId{};
+        static OpId frms_id = has_op("fast_rms_norm") ? get_op_id("fast_rms_norm") : OpId{};
+        static OpId fsilu_id = has_op("fast_silu") ? get_op_id("fast_silu") : OpId{};
+        static OpId fcat2_id = has_op("fast_cat2") ? get_op_id("fast_cat2") : OpId{};
+        static OpId fcatn_id = has_op("fast_cat_n") ? get_op_id("fast_cat_n") : OpId{};
+        fresh_non_alias = producer->is_op(op_ids::unary())
+            || producer->is_op(op_ids::binary())
+            || producer->is_op(op_ids::setitem())
+            || producer->is_op(op_ids::empty())
+            || producer->is_op(op_ids::broadcast_to())
+            || producer->is_op(op_ids::code())
+            || (has_op("copy") && producer->is_op(copy_id))
+            || (has_op("fast_layer_norm") && producer->is_op(fln_id))
+            || (has_op("fast_rms_norm") && producer->is_op(frms_id))
+            || (has_op("fast_silu") && producer->is_op(fsilu_id))
+            || (has_op("fast_cat2") && producer->is_op(fcat2_id))
+            || (has_op("fast_cat_n") && producer->is_op(fcatn_id));
+    }
+    if (!fresh_non_alias && !((has_op("cublas_matmul")
+                && producer->is_op(get_op_id("cublas_matmul")))
+            || (has_op("cublas_batched_matmul")
+                && producer->is_op(get_op_id("cublas_batched_matmul"))))) return false;
+    Op* update = b->input();
+    if (!update || !update->saved_storage_versions.empty()) return false;
+    const bool indexed = update->is_op(op_ids::setitem())
+        && !update->_inputs.empty() && update->inputs().front() == a;
+    if (!indexed && !update->is_op(op_ids::binary())) return false;
+    int update_readers = 0;
+    for (auto* consumer : a->outputs()) {
+        if (consumer == update) {
+            ++update_readers;
+            continue;
+        }
+        // For a fresh non-indexed binary replacement (e.g. `x /= x.sum(-1, keepdim=True)`),
+        // rebinding `target` to `b` leaves the unaliased pre-write Var `a` untouched for
+        // existing pure value-reading consumers (reduce/unary/binary).
+        if (!indexed && fresh_result && (consumer->is_op(op_ids::reduce())
+                || consumer->is_op(op_ids::unary())
+                || consumer->is_op(op_ids::binary()))) {
+            continue;
+        }
+        return false;
+    }
+    if (update_readers != 1) return false;
+    // A pending producer can contribute forward liveness even for a stopped
+    // tensor. The backward claims on this destination must be exactly the
+    // holder and its sole indexed reader. Aliases or queued batches add claims.
+    if (indexed && a->liveness.backward.count() != 2) return false;
+    auto version = a->peek_storage_version();
+    if (version && (version.use_count() != 2
+            || version->externally_visible.load(std::memory_order_relaxed))) return false;
+    if (a->autograd_alias && (a->autograd_alias.use_count() != 1
+            || a->autograd_alias->version.use_count() != 1)) return false;
+    if (!version) version = a->storage_version_token();
+    if (fresh_result) {
+        target->assign(replacement);
+    } else {
+        // copy_(rhs) must leave the destination independent of its live RHS.
+        static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+        VarHolder copied(make_copy(b));
+        target->assign(&copied);
+    }
+    target->var->set_storage_version(move(version));
+    return true;
+}
+
+PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type) {
+    if (!is_var(self) || !PyType_Check(tensor_type)) return none();
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    TensorPlacement placement = holder->var->placement;
+    if (!placement.explicit_backend || (placement.device.backend != BackendId::Cpu
+            && placement.device.backend != BackendId::Cuda)) return none();
+    // As tensor_frontend(..., like=self): the owner selects the result type
+    // and AD policy, while the input outranks any ambient construction device.
+    PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
+    TensorPlacementScope input_placement(placement);
+    return to_py_object<VarHolder*>(new VarHolder(contiguous_storage(holder->grad_input())));
+}
+
+PyObject* fast_unsqueeze(PyObject* self, int64 dim) {
+    if (!is_var(self)) return none();
+    Var* var = GET_RAW_PTR(VarHolder, self)->var;
+    int ndim = var->shape.size();
+    if (dim < 0) dim += ndim + 1;
+    if (dim < 0 || dim > ndim || ndim >= 10 || !var->is_contiguous()) return none();
+    NanoVector target;
+    for (int i = 0; i < ndim; i++) {
+        if (i == dim) target.push_back(1);
+        target.push_back(var->shape[i]);
+    }
+    if (dim == ndim) target.push_back(1);
+    return storage_view(self, target);
+}
+
+namespace {
+PyObject* storage_permute_by(PyObject* self, VarHolder* holder, const NanoVector& axes) {
+    PyTensorFrontendScope scope(self, nullptr, 0, false);
+    unique_ptr<VarHolder> out(holder->storage_permute(axes));
+    out->set_transpose_view_of(holder, axes);
+    return to_py_object<VarHolder*>(out.release());
+}
+
+bool read_permutation(PyObject* axes, int ndim, NanoVector& order) {
+    if (ndim <= 0 || ndim > 64 || PySequence_Fast_GET_SIZE(axes) != ndim) return false;
+    PyObject** items = PySequence_Fast_ITEMS(axes);
+    uint64 seen = 0;
+    for (int i = 0; i < ndim; i++) {
+        int64 axis;
+        if (!exact_int(items[i], axis)) { PyErr_Clear(); return false; }
+        if (axis < 0 || axis >= ndim || (seen >> axis & 1)) return false;
+        seen |= uint64(1) << axis;
+        order.push_back(axis);
+    }
+    return true;
+}
+} // namespace
+
+PyObject* fast_storage_transpose(PyObject* self, PyObject* dims) {
+    if (!is_var(self) || !PyTuple_Check(dims) || PyTuple_GET_SIZE(dims) != 2)
+        return none();
+    int64 first, second;
+    if (!exact_int(PyTuple_GET_ITEM(dims, 0), first)
+            || !exact_int(PyTuple_GET_ITEM(dims, 1), second)) {
+        PyErr_Clear();
+        return none();
+    }
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    int ndim = holder->var->shape.size();
+    if (!ndim || first < -ndim || first >= ndim || second < -ndim || second >= ndim)
+        return none();
+    if (first < 0) first += ndim;
+    if (second < 0) second += ndim;
+    NanoVector axes;
+    for (int i = 0; i < ndim; ++i)
+        axes.push_back(i == first ? second : i == second ? first : i);
+    return storage_permute_by(self, holder, axes);
+}
+
+PyObject* fast_storage_permute(PyObject* self, PyObject* axes) {
+    if (!is_var(self) || !(PyTuple_CheckExact(axes) || PyList_CheckExact(axes))) return none();
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    NanoVector order;
+    if (!read_permutation(axes, holder->var->shape.size(), order)) return none();
+    return storage_permute_by(self, holder, order);
+}
+
+namespace {
+// `jittor.transpose(self, axes)` for a valid permutation.
+PyObject* transpose_by(PyObject* self, VarHolder* holder, NanoVector axes) {
+    int ndim = holder->var->shape.size();
+    if (kernel_op_registered("tensor.transpose")) return none();
+    PyTensorFrontendScope scope(self, nullptr, 0, false);
+    // A transpose of a transpose is one transpose of the source, and none at
+    // all when the two cancel; see `jittor.transpose`. Not when the
+    // intermediate tracks a gradient: the result would no longer depend on
+    // it, and `jt.grad(loss, intermediate)` came back zero.
+    unique_ptr<VarHolder> source;
+    NanoVector prior;
+    if (no_grad || holder->var->is_stop_grad()) {
+        prior = holder->transpose_view_axes();
+        if (prior.size()) {
+            source.reset(holder->transpose_view_source());
+        } else {
+            prior = holder->producer_transpose_axes();
+            if (prior.size()) source.reset(new VarHolder(holder->var->input()->inputs().front()));
+        }
+    }
+    VarHolder* base = holder;
+    if (source && (int)prior.size() == ndim) {
+        NanoVector composed;
+        bool identity = true;
+        for (int i = 0; i < ndim; i++) {
+            composed.push_back(prior[axes[i]]);
+            identity = identity && composed[i] == i;
+        }
+        if (identity) return to_py_object<VarHolder*>(source.release());
+        base = source.get();
+        axes = composed;
+    }
+    unique_ptr<VarHolder> out(new VarHolder(make_transpose(base->var, axes)));
+    out->set_transpose_view_of(base, axes);
+    return to_py_object<VarHolder*>(out.release());
+}
+} // namespace
+
+PyObject* fast_transpose(PyObject* self, int64 dim0, int64 dim1) {
+    if (!is_var(self)) return none();
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    int ndim = holder->var->shape.size();
+    if (ndim == 0) return none();
+    if (dim0 < 0) dim0 += ndim;
+    if (dim1 < 0) dim1 += ndim;
+    if (dim0 < 0 || dim0 >= ndim || dim1 < 0 || dim1 >= ndim) return none();
+    NanoVector axes;
+    for (int i = 0; i < ndim; i++) axes.push_back(i == dim0 ? dim1 : i == dim1 ? dim0 : i);
+    return transpose_by(self, holder, axes);
+}
+
+PyObject* fast_permute(PyObject* self, PyObject* axes) {
+    if (!is_var(self) || !(PyTuple_Check(axes) || PyList_Check(axes))) return none();
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    NanoVector order;
+    if (!read_permutation(axes, holder->var->shape.size(), order)) return none();
+    return transpose_by(self, holder, order);
+}
+
+
+} // namespace jittor

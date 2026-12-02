@@ -18,6 +18,12 @@ def take_along_dim(input, indices, dim=None):
 def _masked_select_impl(input, mask, out=None):
     # Keep the compatibility boundary: ``out`` is accepted for API shape
     # compatibility but is not populated by this approximate fallback.
+    from . import jt
+    from jittor._runtime.dispatch import backend_op
+    if isinstance(input, jt.Var) and 0 <= input.numel() <= 2147483647:
+        res = backend_op("masked_select")(input, mask)
+        if res is not None:
+            return res
     return input[mask]
 
 
@@ -85,6 +91,13 @@ def tensor_split(input, indices_or_sections, dim=0):
 
 def take(input, index):
     """Select flattened elements using Torch's ``take`` semantics."""
+    from . import jt
+    from jittor._runtime.dispatch import backend_op
+    if (isinstance(input, jt.Var) and isinstance(index, jt.Var)
+            and input.numel() > 0 and index.numel() > 0):
+        res = backend_op("gather")(input, index, 0, 2)
+        if res is not None:
+            return res
     return input.reshape((-1,))[index]
 
 

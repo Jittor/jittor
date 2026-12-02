@@ -36,6 +36,8 @@
 #include "runtime/jit_policy.h"
 #include "runtime/submission_pipeline.h"
 #include "bindings/pyjt/py_converter.h"
+#include "ops/composite/fetch_op.h"
+#include "mem/mem_info.h"
 
 namespace jittor {
 
@@ -2281,6 +2283,85 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     return true;
 }
 
+bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
+        NanoVector steps, float64 fill_val) {
+    Var* target = var;
+    bool grad_free = no_grad
+        || target->is_stop_grad()
+        || target->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_free || graph_capture_active() || is_view() || views) return false;
+    if (!has_op("fast_slice_fill")) return false;
+    const bool capturing_step = state_capture_active();
+    const int rank = (int)target->shape.size();
+    const auto dtype = target->dtype();
+    if (rank < 1 || rank > 8 || (int)starts.size() != rank
+            || (int)lens.size() != rank || (int)steps.size() != rank
+            || !target->is_contiguous()
+            || construction_target_backend(target) != BackendId::Cuda)
+        return false;
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16
+            && dtype != ns_int32 && dtype != ns_int64 && dtype != ns_bool)
+        return false;
+    for (int d = 0; d < rank; ++d) {
+        if (steps[d] < 1 || lens[d] < 0) return false;
+        if (lens[d] > 0) {
+            int64 last = starts[d] + (lens[d] - 1) * steps[d];
+            if (starts[d] < 0 || last >= target->shape[d]) return false;
+        }
+    }
+    auto canonical = [](Var* value) {
+        while (value->share_src) value = value->share_src;
+        return value;
+    };
+    Var* allocation = canonical(target);
+    if (!allocation->mem_ptr) {
+        // Allow writing directly into a freshly created, unaliased tensor
+        // (including inside StepCapture, e.g. Swin img_mask = torch.zeros(...))
+        // and chaining subsequent fast_slice_fill writes on the same buffer.
+        if (target->share_next || target->liveness.forward.count() != 1
+                || target->flag(VarFlags::_kept) || !target->_outputs.empty())
+            return false;
+        static OpId fsf_id = get_op_id("fast_slice_fill");
+        static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+        Var* cur = target;
+        while (cur != allocation) {
+            Op* op = cur->input();
+            const bool is_chain_op = op && (op->is_op(fsf_id)
+                || (has_op("clone") && op->is_op(clone_id)));
+            if (!is_chain_op || op->_inputs.empty())
+                return false;
+            Var* prev = op->inputs().front();
+            if (cur->share_src != prev || prev->share_next
+                    || prev->flag(VarFlags::_kept)
+                    || prev->liveness.forward.count() != 0
+                    || prev->_outputs.size() != 1)
+                return false;
+            cur = prev;
+        }
+        Op* prod = allocation->input();
+        if (!prod || !prod->saved_storage_versions.empty()) return false;
+        const bool fresh_prod = prod->is_op(op_ids::broadcast_to())
+            || prod->is_op(op_ids::empty())
+            || prod->is_op(op_ids::array())
+            || (has_op("clone") && prod->is_op(clone_id));
+        if (!fresh_prod) return false;
+    } else if (!capturing_step) {
+        if (allocation->flag(VarFlags::_kept)) return false;
+        if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
+            return false;
+        for (Op* reader : allocation->outputs())
+            if (!reader->saved_storage_versions.empty()) return false;
+    }
+    check_inplace_autograd();
+    if (!allocation->mem_ptr)
+        allocation->set_flag(VarFlags::_stop_fuse, 1);
+    static auto make_fill = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, float64>(
+        "fast_slice_fill");
+    auto updated = make_fill(target, starts, lens, steps, fill_val);
+    *this = move(updated);
+    return true;
+}
+
 VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
     if (!logical_write) {
         ExecutorEntryScope entry;
@@ -2767,6 +2848,8 @@ ItemData VarHolder::read_item(bool migrate) {
 
 // from fetch_op.cc
 EXTERN_LIB list<VarPtr> fetcher;
+EXTERN_LIB list<VarPtr> fetcher_to_free;
+DECLARE_FLAG(int, keep_graph);
 
 void poll_fetches() {
     {
@@ -2794,8 +2877,47 @@ void poll_fetches() {
 }
 
 void sync_all(bool device_sync) {
-    vector<Var*> vars;
     auto& holder_state = runtime_holder_state();
+    // Fast path: no pending holders, no active fetchers, not keeping/capturing.
+    if (!check_graph && !keep_graph && !graph_capture_active()
+            && holder_state.pending_size() == 0
+            && fetcher.empty() && fetcher_to_free.empty()) {
+        async_exec_wait();
+        ExecutorEntryScope entry;
+        if (!keep_graph && !graph_capture_active()
+                && holder_state.pending_size() == 0
+                && fetcher.empty() && fetcher_to_free.empty()) {
+            if (device_sync) {
+                if (!runtime_use_cuda()) {
+                    backend_ops(BackendId::Cpu).synchronize(0);
+                } else {
+                    #ifdef HAS_ACCELERATOR
+                    uint64 wait_devices = pending_fetch_device_mask();
+                    if (wait_devices) {
+                        int entry_device = current_device();
+                        if (entry_device >= 0 && entry_device < 64)
+                            wait_devices |= 1ull << entry_device;
+                    }
+                    runtime_executor().last_is_cuda = false;
+                    try {
+                        DeviceWaitScope wait;
+                        sync_devices(wait_devices);
+                    } catch (const std::exception&) {
+                        if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
+                        throw;
+                    }
+                    event_queue.flush();
+                    #endif
+                }
+            } else {
+                #ifdef HAS_ACCELERATOR
+                event_queue.flush();
+                #endif
+            }
+            return;
+        }
+    }
+    vector<Var*> vars;
     vars.reserve(holder_state.pending_size() + fetcher.size());
     holder_state.for_each_pending([&](VarHolder* v) -> bool {
         Var* var = v->var;
@@ -2838,6 +2960,63 @@ void sync_all(bool device_sync) {
 }
 
 void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
+    auto& holder_state = runtime_holder_state();
+    if (!check_graph && !keep_graph && !graph_capture_active()
+            && fetcher.empty() && fetcher_to_free.empty()
+            && (!weak_sync || holder_state.pending_size() == 0)) {
+        auto all_ready = [&](uint64& extra_devices) -> bool {
+            extra_devices = 0;
+            for (auto* h : vh) {
+                Var* v = h->var;
+                if (!v->is_finished() || v->flag(VarFlags::_kept)
+                        || v->flag(VarFlags::_execution_failed) || v->num < 0
+                        || (!v->mem_ptr && v->size))
+                    return false;
+                #ifdef HAS_ACCELERATOR
+                if (v->allocator && v->allocator->is_cuda()
+                        && v->device_id >= 0 && v->device_id < 64)
+                    extra_devices |= 1ull << v->device_id;
+                #endif
+            }
+            return true;
+        };
+        uint64 extra_devices = 0;
+        async_exec_wait();
+        ExecutorEntryScope entry;
+        if (!keep_graph && !graph_capture_active()
+                && fetcher.empty() && fetcher_to_free.empty()
+                && (!weak_sync || holder_state.pending_size() == 0)
+                && all_ready(extra_devices)) {
+                if (device_sync) {
+                    if (!runtime_use_cuda()) {
+                        backend_ops(BackendId::Cpu).synchronize(0);
+                    } else {
+                        #ifdef HAS_ACCELERATOR
+                        uint64 fetch_devices = pending_fetch_device_mask();
+                        int entry_device = current_device();
+                        uint64 wait_devices = fetch_devices;
+                        if (entry_device >= 0 && entry_device < 64) {
+                            uint64 other = extra_devices & ~(1ull << entry_device);
+                            if (other) wait_devices |= extra_devices | (1ull << entry_device);
+                            else if (wait_devices) wait_devices |= 1ull << entry_device;
+                        } else if (extra_devices) {
+                            wait_devices |= extra_devices;
+                        }
+                        runtime_executor().last_is_cuda = false;
+                        try {
+                            DeviceWaitScope wait;
+                            sync_devices(wait_devices);
+                        } catch (const std::exception&) {
+                            if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
+                            throw;
+                        }
+                        event_queue.flush();
+                        #endif
+                    }
+                }
+                return;
+        }
+    }
     vector<Var*> vars;
     vars.reserve(vh.size());
     for (auto v : vh) vars.push_back(v->var);

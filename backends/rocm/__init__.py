@@ -34,6 +34,7 @@ def configure(context: BuildContext) -> BuildConfig:
         nvcc_flags=flags + " -x hip", kernel_compiler=hipcc, kernel_language="hip",
         kernel_compile_flags=" -I" + str(include) + " -I" + str(cuda_root / "include"),
         backend_sources=config.backend_sources + (BuildSource(str(runtime), language="hip", flags=flags),),
+        backend_op_roots=(),
         resources=dict(config.resources, rocm_home=home, rocm_runtime=runtime),
         environment=dict(config.environment, use_mkl="0"))
 

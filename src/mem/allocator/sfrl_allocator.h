@@ -41,6 +41,7 @@ struct CachingBlock {
     bool rb_red = false;
     bool in_pool = false;
     bool occupied;
+    bool in_fast_bin = false;
     // The owning allocator's allocation count when this block last became
     // free: how long a free segment has sat unused (see trim_before_growing).
     uint64 freed_at = 0;
@@ -290,6 +291,12 @@ struct SFRLAllocator : Allocator {
     // global heap alloc/free on the hot path.
     std::vector<CachingBlock*> block_freelist;
     static constexpr size_t BLOCK_FREELIST_CAP = 4096;
+    static constexpr int FAST_BIN_CAP = 4;
+    CachingBlock* fast_bin[FAST_BIN_CAP]{};
+    int fast_bin_n = 0;
+    void remove_from_fast_bin(CachingBlock* block);
+    void evict_fast_block(CachingBlock* block);
+    void flush_fast_bin();
     size_t cached_allocation_padding = 0;
     bool padding_cached = false;
     uint64 cached_flags = 0;

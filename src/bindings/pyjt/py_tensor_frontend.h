@@ -14,6 +14,10 @@ EXTERN_LIB PyObject* current_tensor_frontend_type();
 // ownership explicitly requested by its frontend type.
 EXTERN_LIB void bind_python_tensor_owner(PyObject* object);
 
+// Fast wrap type lookup for a plain frontend instance: returns an explicit
+// active frontend context type if set, otherwise Py_TYPE(self) (new ref).
+EXTERN_LIB PyObject* fast_wrap_plain_frontend_type(PyObject* self);
+
 // @pyjt(_set_tensor_frontend_type)
 PyObject* set_tensor_frontend_type(PyObject* type);
 

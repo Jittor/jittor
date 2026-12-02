@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include "core/var.h"
 #include "codegen/op_compiler.h"
+#include "codegen/nvrtc_compiler.h"
+#include "ops/composite/code_op.h"
 #include "runtime/profiler/profiler.h"
 #include "mem/allocator.h"
 #include "runtime/device.h"
@@ -19,6 +21,7 @@
 #include "runtime/tier0_ops.h"
 #include "runtime/launch_diagnostics.h"
 #include "bindings/pybind/py_var_tracer.h"
+#include "core/exec_runner.h"
 #include "core/executor.h"
 #include "core/var_holder.h"
 #include "core/fused_op.h"
@@ -545,6 +548,10 @@ void Op::init() {
             saved_storage_versions.push_back({move(token), ver, value->id});
         }
     }
+    if (first_init && type() == OpType::other && !is_storage_view()
+            && !_inputs.empty() && !_outputs.empty()) {
+        try_eager_dispatch_cuda_other_op(this);
+    }
 }
 
 vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
@@ -946,8 +953,29 @@ string Op::file_name_to_class_name(const string& s) {
 void Op::jit_run(JK& jk) {
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_op(this, jk))
         return;
+    CodeOp* code_op = is_op(op_ids::code()) ? static_cast<CodeOp*>(this) : nullptr;
+    if (code_op && code_op->cached_jit_entry && !profiler_enable) {
+        bool has_custom_opts = false;
+        for (Var* out : code_op->_outputs) {
+            if (out->loop_options) { has_custom_opts = true; break; }
+        }
+        if (!has_custom_opts) {
+            code_op->cached_jit_entry(this);
+            return;
+        }
+    }
     jit_op_entry_t entry = nullptr;
     if (jit_ops.find_copy(jk.to_cstring(), (size_t)jk.size, entry)) {
+        if (code_op) {
+            if (entry == &nvrtc_code_op_entry && !code_op->nvrtc_code_kernel) {
+                code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jk.to_cstring(), (size_t)jk.size);
+            }
+            if (code_op->entry_cache_slot) {
+                if (code_op->nvrtc_code_kernel)
+                    code_op->entry_cache_slot->nvrtc_kernel.store(code_op->nvrtc_code_kernel, std::memory_order_release);
+                code_op->entry_cache_slot->entry.store(entry, std::memory_order_release);
+            }
+        }
         if (PREDICT_BRANCH_NOT_TAKEN(profiler_enable)) {
             // Own the key before running: subsequent preparation can reuse `jk`.
             string jit_key = jk.to_string();
@@ -977,6 +1005,11 @@ void Op::jit_run(JK& jk) {
     CHECK(get_jit_key(jk) == jit_key) << "Non-fused compilation changed its JIT key";
     jit_ops.set(jit_key, op_entry);
     jit_key_mapper.set(jit_key, jit_key);
+    if (code_op && code_op->entry_cache_slot) {
+        if (code_op->nvrtc_code_kernel)
+            code_op->entry_cache_slot->nvrtc_kernel.store(code_op->nvrtc_code_kernel, std::memory_order_release);
+        code_op->entry_cache_slot->entry.store(op_entry, std::memory_order_release);
+    }
     LOGvv << "Get jit op entry:" << (void*)op_entry;
     Profiler::record_and_run(op_entry, this, jit_key.c_str());
 }
