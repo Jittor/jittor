@@ -397,6 +397,8 @@ class TestSetitem(unittest.TestCase):
         x = jt.concat(arr)
         y = jt.rand_like(x)
         grads = jt.grad(x * y, arr)
+        assert len(grads) == n
+        assert all(tuple(g.shape) == (m,) for g in grads)
         y_np = y.numpy()
         grads_np = jt.concat(grads).numpy()
         np.testing.assert_allclose(grads_np, y_np)
