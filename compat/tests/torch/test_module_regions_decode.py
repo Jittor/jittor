@@ -80,7 +80,7 @@ class _TinyCausalDecoder(nn.Module):
         return self.lm_head(self.ln_f(h)), past_key_values
 
 
-class TestWave54BarkDecode(unittest.TestCase):
+class TestModuleRegionsDecode(unittest.TestCase):
     def setUp(self):
         self._prev_use_cuda = jt.flags.use_cuda
         if not jt.has_cuda:
