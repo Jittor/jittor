@@ -792,6 +792,28 @@ size_t SFRLAllocator::align_size(size_t size) {
     return (size + ALIGN_SIZE - 1) / ALIGN_SIZE * ALIGN_SIZE;
 }
 
+void SFRLAllocator::setup_unregistered(Allocator* underlying) {
+    this->underlying = underlying;
+    if (underlying) {
+        cached_flags = underlying->flags();
+        cached_device = underlying->device();
+        underlying_cached = true;
+    } else {
+        cached_flags = 0;
+        cached_device = -1;
+        underlying_cached = false;
+    }
+}
+
+void SFRLAllocator::register_global() {
+    std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
+    if (underlying && !registered) {
+        sfrl_allocators.push_front(this);
+        iter = sfrl_allocators.begin();
+        registered = true;
+    }
+}
+
 void SFRLAllocator::setup(Allocator* underlying) {
     uint64 new_flags = 0;
     int new_device = -1;
@@ -991,7 +1013,8 @@ void SFRLAllocator::trim_before_growing(size_t need) {
     // 42 MB of 3.9 GB.
     constexpr uint64 kTrimIdle = 16;
     constexpr size_t kTrimFraction = 8;
-    if (retain_free_segments || !sfrl_trim_before_grow || !is_cuda() || capture_held_frees != nullptr) return;
+    if (retain_free_segments || !sfrl_trim_before_grow || !is_cuda()
+            || capture_hold_active.load(std::memory_order_acquire)) return;
     if (used_memory + unused_memory + (int64)need <= held_high) return;
     size_t freed = 0;
     auto& cached = large_blocks.blocks;
@@ -1035,7 +1058,7 @@ void SFRLAllocator::note_history_oom(size_t requested) {
 size_t SFRLAllocator::release_cached(CachingBlockPool& pool, long long free_size) {
     // A segment a recording touched may be free in the pool by now, and the
     // recording still holds its addresses; see `fence_capture`.
-    if (retain_free_segments || capture_held_frees != nullptr) return 0;
+    if (retain_free_segments || capture_hold_active.load(std::memory_order_acquire)) return 0;
     flush_fast_bin();
     size_t freed = pool.free_all_cached_blocks(underlying, free_size, device());
     unused_memory -= freed;

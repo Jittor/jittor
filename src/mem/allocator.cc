@@ -58,6 +58,17 @@ std::unordered_map<
 static std::mutex allocators_mutex;
 static std::mutex allocators_setup_mutex;
 
+static inline void setup_allocator_before_insert(Allocator* a, Allocator* underlying) {
+    a->setup(underlying);
+}
+static inline void setup_allocator_before_insert(SFRLAllocator* a, Allocator* underlying) {
+    a->setup_unregistered(underlying);
+}
+static inline void setup_allocator_after_insert(Allocator*) {}
+static inline void setup_allocator_after_insert(SFRLAllocator* a) {
+    a->register_global();
+}
+
 template <class T>
 Allocator* setup_allocator(Allocator* underlying) {
     pair<string, Allocator*> key{typeid(T).name(), underlying};
@@ -73,11 +84,17 @@ Allocator* setup_allocator(Allocator* underlying) {
         if (iter != allocators.end()) return iter->second.get();
     }
     auto a = std::make_unique<T>();
-    a->setup(underlying);
-    std::lock_guard<std::mutex> guard(allocators_mutex);
-    auto& slot = allocators[key];
-    auto* p = a.get();
-    slot = move(a);
+    setup_allocator_before_insert(a.get(), underlying);
+    T* p = a.get();
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        auto& slot = allocators[key];
+        slot = move(a);
+    }
+    // Publish SFRL pools to `sfrl_allocators` only after `allocators` owns
+    // them permanently, so an insertion exception can never destroy a pool
+    // already visible to concurrent readers.
+    setup_allocator_after_insert(p);
     return p;
 }
 
@@ -121,6 +138,7 @@ Allocator* get_array_host_allocator() {
 }
 
 vector<Allocation>* capture_held_frees = nullptr;
+std::atomic<bool> capture_hold_active{false};
 static std::mutex capture_held_mutex;
 
 bool hold_free_for_capture(Allocator* allocator, void* mem_ptr, size_t size,
@@ -155,8 +173,10 @@ bool reuse_held_for_capture(Allocator* allocator,
 
 void begin_capture_hold() {
     std::lock_guard<std::mutex> lock(capture_held_mutex);
-    ASSERT(!capture_held_frees) << "a device graph is already being recorded";
+    ASSERT(!capture_held_frees && !capture_hold_active.load(std::memory_order_acquire))
+        << "a device graph is already being recorded";
     capture_held_frees = new vector<Allocation>();
+    capture_hold_active.store(true, std::memory_order_release);
 }
 
 void sfrl_fence_capture(vector<Allocation>& held);
@@ -168,6 +188,11 @@ vector<Allocation> end_capture_hold() {
         held.reset(capture_held_frees);
         capture_held_frees = nullptr;
     }
+    struct ClearCaptureHoldActive {
+        ~ClearCaptureHoldActive() noexcept {
+            capture_hold_active.store(false, std::memory_order_release);
+        }
+    } clear_active;
     if (held) sfrl_fence_capture(*held);
     vector<Allocation> result;
     if (held) result = std::move(*held);

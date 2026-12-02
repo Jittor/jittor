@@ -43,6 +43,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
 // has not yet been synchronized (e.g. explicit CUDA runs submitted while
 // use_cuda=0 before a global sync_all(true) barrier).
 void sync_outstanding_accelerator_devices();
+uint64 pending_outstanding_accelerator_devices();
+void clear_outstanding_accelerator_devices(uint64 synced);
 
 // Fast unified execution path for a single ready CUDA op (both training and
 // inference, preserving all autograd edges, stream handoff, error reporting,

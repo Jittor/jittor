@@ -56,6 +56,40 @@ namespace jittor {
 EXTERN_LIB MemoryProfiler memory_profiler;
 #ifdef HAS_ACCELERATOR
 static std::atomic<uint64> outstanding_accelerator_devices{0};
+
+struct OutstandingDevicesPublishGuard {
+    uint64& touched;
+    bool published = false;
+    void publish() noexcept {
+        if (!published && touched) {
+            outstanding_accelerator_devices.fetch_or(touched, std::memory_order_acq_rel);
+            published = true;
+        }
+    }
+    ~OutstandingDevicesPublishGuard() noexcept { publish(); }
+};
+
+struct EntryDeviceRestoreGuard {
+    int entry_device;
+    bool restored = false;
+    void restore() {
+        restored = true;
+        if (entry_device >= 0 && entry_device != current_device())
+            set_current_device(entry_device);
+    }
+    ~EntryDeviceRestoreGuard() noexcept {
+        if (restored) return;
+        try {
+            restore();
+        } catch (const std::exception& e) {
+            LOGw << "Failed to restore entry device " << entry_device
+                 << " while unwinding execution error: " << e.what();
+        } catch (...) {
+            LOGw << "Failed to restore entry device " << entry_device
+                 << " while unwinding execution error";
+        }
+    }
+};
 #endif
 DECLARE_FLAG(int, profile_memory_enable);
 DECLARE_FLAG(int, use_threading);
@@ -855,27 +889,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     // the next one free to read what they are still writing.
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
-    struct EntryDeviceRestoreGuard {
-        int entry_device;
-        bool restored = false;
-        void restore() {
-            restored = true;
-            if (entry_device >= 0 && entry_device != current_device())
-                set_current_device(entry_device);
-        }
-        ~EntryDeviceRestoreGuard() noexcept {
-            if (restored) return;
-            try {
-                restore();
-            } catch (const std::exception& e) {
-                LOGw << "Failed to restore entry device " << entry_device
-                     << " while unwinding execution error: " << e.what();
-            } catch (...) {
-                LOGw << "Failed to restore entry device " << entry_device
-                     << " while unwinding execution error";
-            }
-        }
-    } entry_device_guard{entry_device};
+    OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
+    EntryDeviceRestoreGuard entry_device_guard{entry_device};
     #else
     (void)entry_device;
     #endif
@@ -1365,8 +1380,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     if (device_sync && !runtime_use_cuda())
         backend_ops(BackendId::Cpu).synchronize(0);
     #ifdef HAS_ACCELERATOR
-    if (touched_devices)
-        outstanding_accelerator_devices.fetch_or(touched_devices, std::memory_order_acq_rel);
+    outstanding_guard.publish();
     uint64 wait_devices = touched_devices;
     if (device_sync) {
         // Include devices of requested, already-materialized roots so a second
@@ -1419,6 +1433,23 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     }
     entry_device_guard.restore();
     LOGvv << "cudaDeviceSynchronize times:" << sync_times << "/" <<queue.size() << "device_sync:" << device_sync;
+    #endif
+}
+
+uint64 pending_outstanding_accelerator_devices() {
+    #ifdef HAS_ACCELERATOR
+    return outstanding_accelerator_devices.load(std::memory_order_acquire);
+    #else
+    return 0;
+    #endif
+}
+
+void clear_outstanding_accelerator_devices(uint64 synced) {
+    #ifdef HAS_ACCELERATOR
+    if (synced)
+        outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
+    #else
+    (void)synced;
     #endif
 }
 
@@ -2034,6 +2065,7 @@ bool try_run_single_cuda_op_fast(
     for (Var* out : op->outputs())
         op_hold.push_back(out);
 
+    EntryDeviceRestoreGuard entry_device_guard{entry_device};
     if (execution_device != current_device())
         set_current_device(execution_device);
     exe.allocator = allocator;
@@ -2041,6 +2073,7 @@ bool try_run_single_cuda_op_fast(
 
     uint64 touched_devices = 0;
     uint64 wait_only_devices = 0;
+    OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
     thread_local vector<Var*> fast_outputs_bk;
     if (mode == FastMode::StorageView) {
         Var* view = op->output(0);
@@ -2094,8 +2127,7 @@ bool try_run_single_cuda_op_fast(
     if (!fetcher_to_free.empty())
         fetcher_to_free.clear();
 
-    if (touched_devices)
-        outstanding_accelerator_devices.fetch_or(touched_devices, std::memory_order_acq_rel);
+    outstanding_guard.publish();
     if (device_sync) {
         uint64 wait_devices = touched_devices | wait_only_devices;
         for (Var* v : vars) {
@@ -2126,8 +2158,7 @@ bool try_run_single_cuda_op_fast(
             outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
         event_queue.flush();
     }
-    if (entry_device >= 0 && entry_device != current_device())
-        set_current_device(entry_device);
+    entry_device_guard.restore();
     return true;
 #endif
 }
@@ -2270,6 +2301,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         op_hold.push_back(out);
 
     uint64 touched_devices = 0;
+    OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
     thread_local vector<Var*> eager_outputs_bk;
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
@@ -2307,8 +2339,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     op_hold.clear();
     if (!fetcher_to_free.empty())
         fetcher_to_free.clear();
-    if (touched_devices)
-        outstanding_accelerator_devices.fetch_or(touched_devices, std::memory_order_acq_rel);
+    outstanding_guard.publish();
     g_eager_other_dispatch_count.fetch_add(1, std::memory_order_relaxed);
     return true;
 #endif

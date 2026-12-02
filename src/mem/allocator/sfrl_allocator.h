@@ -331,6 +331,8 @@ struct SFRLAllocator : Allocator {
     CachingBlock* carve_free(CachingBlock* block, char* begin, char* end);
     void fence_capture(vector<Allocation>& held);
     void try_free_this_allocator();
+    void setup_unregistered(Allocator* underlying);
+    void register_global();
     void setup(Allocator* underlying);
     uint64 flags() const override { return underlying_cached ? cached_flags : underlying->flags(); }
     int device() const override { return underlying_cached ? cached_device : underlying->device(); }

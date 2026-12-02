@@ -2906,16 +2906,15 @@ void sync_all(bool device_sync) {
                 && holder_state.pending_size() == 0
                 && fetcher.empty() && fetcher_to_free.empty()) {
             if (device_sync) {
-                if (!runtime_use_cuda()) {
+                if (!runtime_use_cuda())
                     backend_ops(BackendId::Cpu).synchronize(0);
-                } else {
-                    #ifdef HAS_ACCELERATOR
-                    uint64 wait_devices = pending_fetch_device_mask();
-                    if (wait_devices) {
-                        int entry_device = current_device();
-                        if (entry_device >= 0 && entry_device < 64)
-                            wait_devices |= 1ull << entry_device;
-                    }
+                #ifdef HAS_ACCELERATOR
+                uint64 wait_devices = pending_fetch_device_mask()
+                    | pending_outstanding_accelerator_devices();
+                if (runtime_use_cuda() || wait_devices) {
+                    int entry_device = runtime_use_cuda() ? current_device() : -1;
+                    if (runtime_use_cuda() && wait_devices && entry_device >= 0 && entry_device < 64)
+                        wait_devices |= 1ull << entry_device;
                     runtime_executor().last_is_cuda = false;
                     try {
                         DeviceWaitScope wait;
@@ -2924,9 +2923,13 @@ void sync_all(bool device_sync) {
                         if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
                         throw;
                     }
+                    uint64 synced = wait_devices;
+                    if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+                        synced = 1ull << entry_device;
+                    clear_outstanding_accelerator_devices(synced);
                     event_queue.flush();
-                    #endif
                 }
+                #endif
             } else {
                 #ifdef HAS_ACCELERATOR
                 event_queue.flush();
@@ -2995,9 +2998,14 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                         || (!v->mem_ptr && v->size))
                     return false;
                 #ifdef HAS_ACCELERATOR
-                if (v->allocator && v->allocator->is_cuda()
-                        && v->device_id >= 0 && v->device_id < 64)
-                    extra_devices |= 1ull << v->device_id;
+                if (v->allocator && v->allocator->is_cuda()) {
+                    int d = v->allocator->device();
+                    if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                } else if (v->placement.explicit_backend
+                        && v->placement.device.backend != BackendId::Cpu) {
+                    int d = v->placement.device.index;
+                    if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                }
                 #endif
             }
             return true;
@@ -3010,20 +3018,15 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                 && (!weak_sync || holder_state.pending_size() == 0)
                 && all_ready(extra_devices)) {
                 if (device_sync) {
-                    if (!runtime_use_cuda()) {
+                    if (!runtime_use_cuda())
                         backend_ops(BackendId::Cpu).synchronize(0);
-                    } else {
-                        #ifdef HAS_ACCELERATOR
-                        uint64 fetch_devices = pending_fetch_device_mask();
-                        int entry_device = current_device();
-                        uint64 wait_devices = fetch_devices;
-                        if (entry_device >= 0 && entry_device < 64) {
-                            uint64 other = extra_devices & ~(1ull << entry_device);
-                            if (other) wait_devices |= extra_devices | (1ull << entry_device);
-                            else if (wait_devices) wait_devices |= 1ull << entry_device;
-                        } else if (extra_devices) {
-                            wait_devices |= extra_devices;
-                        }
+                    #ifdef HAS_ACCELERATOR
+                    uint64 fetch_devices = pending_fetch_device_mask();
+                    uint64 wait_devices = fetch_devices | extra_devices;
+                    if (runtime_use_cuda() || wait_devices) {
+                        int entry_device = runtime_use_cuda() ? current_device() : -1;
+                        if (runtime_use_cuda() && wait_devices && entry_device >= 0 && entry_device < 64)
+                            wait_devices |= 1ull << entry_device;
                         runtime_executor().last_is_cuda = false;
                         try {
                             DeviceWaitScope wait;
@@ -3032,9 +3035,13 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                             if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
                             throw;
                         }
+                        uint64 synced = wait_devices;
+                        if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+                            synced = 1ull << entry_device;
+                        clear_outstanding_accelerator_devices(synced);
                         event_queue.flush();
-                        #endif
                     }
+                    #endif
                 }
                 return;
         }
