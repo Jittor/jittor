@@ -1,0 +1,288 @@
+#pragma once
+#include "bindings/pyjt/py_compat_fast.h"
+#include "bindings/pyjt/py_converter.h"
+#include "core/var_holder.h"
+#include "core/grad.h"
+#include "core/var_slices.h"
+#include "bindings/pyjt/py_kernel_select.h"
+#include "bindings/pyjt/py_tensor_frontend.h"
+#include "bindings/pyjt/py_type_lifetime.h"
+#include "ops/op_register.h"
+#include "core/op.h"
+#include "ops/composite/array_op.h"
+#include "ops/composite/code_op.h"
+#include "ops/composite/code_source.h"
+#include "ops/composite/transpose_op.h"
+#include "ops/composite/fuse_transpose_op.h"
+#include "mem/allocator.h"
+#include <array>
+#include <cmath>
+#include <cstring>
+#include "runtime/device.h"
+#include "runtime/backend.h"
+#include "runtime/backend_streams.h"
+#include "runtime/dispatch_context.h"
+#include "runtime/executor_entry.h"
+#include "runtime/graph_capture.h"
+#include "runtime/float32_precision.h"
+#include "runtime/async_exec.h"
+#include "runtime/launch_diagnostics.h"
+#include "runtime/profiler/step_trace.h"
+#include "runtime/profiler/profiler.h"
+#include "runtime/runtime.h"
+#include "runtime/tensor_placement.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/tier0_ops.h"
+#include "codegen/nvrtc_compiler.h"
+#include "mem/swap.h"
+#include "ops/composite/index_bounds.h"
+#include <algorithm>
+#include <mutex>
+#include <stdexcept>
+#include <descrobject.h>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace jittor {
+
+DECLARE_FLAG(int, auto_flush_ops);
+DECLARE_FLAG(bool, no_grad);
+DECLARE_FLAG(int, amp_reg);
+DECLARE_FLAG(int, keep_graph);
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+DECLARE_FLAG(string, nvcc_path);
+#endif
+
+namespace compat_fast_detail {
+
+// Shared state bound by compat_fast_bind / compat_eager_arithmetic
+extern PyObject* tracing_fn;
+extern PyObject* concat_fallback_fn;
+extern PyObject* concat_selector_state;
+extern PyObject* getitem_selector_state;
+#if PY_VERSION_HEX >= 0x03090000
+extern PyObject* eager_tensor_type;
+void maybe_install_eager_mean();
+#endif
+
+// Shared helpers across fast modules
+bool extract_pending_host_f32(Var* v, float& out_f32);
+bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
+bool concat_selector_unchanged();
+bool getitem_selector_unchanged();
+bool cached_retain_owner(PyTypeObject* type);
+PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pending);
+
+inline bool is_var(PyObject* value) {
+    return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);
+}
+
+inline bool is_floating(NanoString dtype) {
+    return dtype == ns_float16 || dtype == ns_bfloat16 || dtype == ns_float32
+        || dtype == ns_float64;
+}
+
+inline bool is_uint(NanoString dtype) {
+    return dtype == ns_uint8 || dtype == ns_uint16 || dtype == ns_uint32
+        || dtype == ns_uint64;
+}
+
+inline PyObject* none() {
+    Py_INCREF(Py_None);
+    return Py_None;
+}
+
+inline PyObject* not_implemented() {
+    Py_INCREF(Py_NotImplemented);
+    return Py_NotImplemented;
+}
+
+inline PyObject* wrap_like(PyObject* self, VarHolder* holder) {
+    unique_ptr<VarHolder> owned(holder);
+    PyTensorFrontendScope scope(self, nullptr, 0, false);
+    return to_py_object<VarHolder*>(owned.release());
+}
+
+inline bool basic_item(PyObject* item) {
+    return PyLong_CheckExact(item) || PySlice_Check(item) || item == Py_None
+        || item == Py_Ellipsis;
+}
+
+inline bool exact_int(PyObject* value, int64& out) {
+    if (!PyLong_CheckExact(value)) return false;
+    int overflow = 0;
+    out = PyLong_AsLongLongAndOverflow(value, &overflow);
+    return !overflow && !(out == -1 && PyErr_Occurred());
+}
+
+inline bool can_read_original_storage(Var* value) {
+    auto version = value->peek_storage_version();
+    return !version || (!version->value.load(std::memory_order_relaxed)
+        && !version->externally_visible.load(std::memory_order_relaxed));
+}
+
+Var* matching_rotate_half_source(Var* negative, Var* positive, int64 dim);
+
+inline int positive_basic_item(PyObject* item) {
+    if (PyLong_CheckExact(item) || item == Py_None || item == Py_Ellipsis) return 1;
+    if (!PySlice_Check(item)) return 0;
+    auto* slice = reinterpret_cast<PySliceObject*>(item);
+    for (PyObject* bound : {slice->start, slice->stop, slice->step})
+        if (bound != Py_None && !PyLong_CheckExact(bound)) return 0;
+    if (slice->step == Py_None) return 1;
+    int overflow = 0;
+    long long step = PyLong_AsLongLongAndOverflow(slice->step, &overflow);
+    if (PyErr_Occurred()) return -1;
+    return overflow > 0 || (overflow == 0 && step > 0);
+}
+
+struct ConcatAmpScope {
+    int saved = amp_reg;
+    ConcatAmpScope() { amp_reg |= amp_keep_reduce; }
+    ~ConcatAmpScope() { amp_reg = saved; }
+};
+
+inline bool is_plain_frontend_var(PyObject* obj) {
+#if PY_VERSION_HEX >= 0x03090000
+    if (eager_tensor_type && Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(eager_tensor_type))
+        return true;
+#endif
+    if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
+    PyTypeObject* t = Py_TYPE(obj);
+    static PyObject* fb_key = PyUnicode_InternFromString("_frontend_backend");
+    return t == &PyjtVarHolder.ht_type
+        || (t->tp_dict && PyDict_GetItem(t->tp_dict, fb_key) != nullptr);
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+
+inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_id, bool is_scalar = false) {
+    VarPtr vp(shape, dtype);
+    if (is_scalar) vp->set_flag(VarFlags::_is_scalar, 1);
+    Device dev{BackendId::Cuda, dev_id};
+    Allocator* alloc = get_allocator(dev, false);
+    Allocation buf(alloc, vp->size);
+    vp->mem_ptr = buf.ptr;
+    vp->allocator = buf.allocator;
+    vp->allocation = buf.allocation;
+    buf.ptr = nullptr;
+    buf.allocator = nullptr;
+    buf.allocation = 0;
+    vp->placement = TensorPlacement(dev);
+    vp->device_id = dev_id;
+    vp->set_flag(VarFlags::_stop_fuse, 1);
+    vp->set_stop_grad();
+    vp->finish_pending_liveness();
+    return vp;
+}
+
+inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
+    if (graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Cuda) return false;
+    if (!is_plain_frontend_var(obj)) return false;
+    auto* vh = GET_RAW_PTR(VarHolder, obj);
+    Var* v = vh->var;
+    if (vh->view) {
+        if (v->storage_offset_bytes != 0) return false;
+        v->refresh_alias_requires_grad();
+        if (!no_grad && v->autograd_alias && !v->autograd_alias->created_without_grad
+                && v->autograd_alias->source
+                && v->autograd_alias->creation_version != *v->autograd_alias->version)
+            return false;
+    }
+    if (check_grad && !no_grad && !v->is_stop_grad()
+            && !v->flag(VarFlags::_requires_grad_disabled)) return false;
+    if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda()) return false;
+    if (!v->is_contiguous() || v->device_id < 0 || v->num <= 0) return false;
+    out_var = v;
+    dev_id = v->device_id;
+    return true;
+}
+
+struct FastEagerCudaScope {
+    TryExecutorEntryScope try_entry;
+    std::unique_ptr<ExecutorEntryScope> slow_entry;
+    int dev_id;
+    int restore_dev = -1;
+    bool need_stream;
+
+    explicit FastEagerCudaScope(int d, bool stream = true) : dev_id(d), need_stream(stream) {
+        if (!PREDICT_BRANCH_NOT_TAKEN(!(try_entry.owns && d == current_device()
+                && (!stream || backend_compute_stream_owned_here())))) {
+            return;
+        }
+        if (try_entry.owns) {
+            int cur = current_device();
+            if (d != cur) {
+                restore_dev = cur;
+                set_current_device(d);
+            }
+            if (stream) backend_compute_stream_acquire();
+            return;
+        }
+        slow_entry.reset(new ExecutorEntryScope());
+        if (d != current_device()) set_current_device(d);
+        if (stream) backend_compute_stream_acquire();
+    }
+
+    ~FastEagerCudaScope() {
+        if (need_stream && dev_id >= 0 && dev_id < 64) {
+            try {
+                backend_compute_stream_release(1ull << dev_id);
+            } catch (const std::exception& error) {
+                LOGe << "Eager CUDA compute handoff failed:" << error.what();
+            }
+        }
+        if (restore_dev >= 0) {
+            try {
+                set_current_device(restore_dev);
+            } catch (...) {}
+        }
+    }
+    FastEagerCudaScope(const FastEagerCudaScope&) = delete;
+    FastEagerCudaScope& operator=(const FastEagerCudaScope&) = delete;
+};
+
+struct EagerCudaLaunchScope {
+    FastEagerCudaScope scope;
+    explicit EagerCudaLaunchScope(int device) : scope(device, true) {}
+};
+
+struct EagerCudaStreamScope {
+    FastEagerCudaScope scope;
+    explicit EagerCudaStreamScope(int d) : scope(d, true) {}
+};
+
+VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const* inputs,
+                           size_t count, NativeCudaCode kernel, const char* name);
+void run_cat_pair(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_layer_norm(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_row_product(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_gemv_16f(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_gemv_16f_bias(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+
+#if !defined(_WIN32)
+Var* unwrap_ready_cuda_view(Var* v);
+void run_eager_sgemm_nt(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_swiglu_f32(Var* const* inputs, Var* out, const NativeCudaCode&);
+void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel);
+bool fast_mean_nvrtc_available();
+bool fast_cublas_eager_available();
+bool fast_mean_nvrtc_launch_mean(const float* x, float* out_mean, int64_t n, int dev_id);
+bool fast_mean_nvrtc_launch_affine_mean(const float* src, float* dst, float* out_mean,
+                                        int64_t n, float a, float b, int mode, int dev_id);
+bool fast_mean_nvrtc_memset_zero_async(void* ptr, size_t nbytes, int dev_id);
+bool fast_mean_nvrtc_memcpy_htod_async(void* dst, const void* src, size_t nbytes, int dev_id);
+bool fast_mean_nvrtc_launch_index_add_dim0_f32(float* out, const void* idx, const float* val,
+                                               const float* scale, int64_t E, int64_t N, int64_t C,
+                                               float alpha, int has_scale, int has_alpha,
+                                               int idx_i32, int dev_id);
+#endif
+#endif
+
+} // namespace compat_fast_detail
+} // namespace jittor

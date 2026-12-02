@@ -123,15 +123,7 @@ CodeOp::CodeOp(
 {
     set_flag(OpFlags::_cpu, !!this->cpu_src.size());
     set_flag(OpFlags::_cuda, !!this->cuda_src.size());
-    USER_CHECKop(shapes.size(),==,dtypes.size()) << "Number of outputs' shapes and dtypes should be the same";
-    _outputs.resize(shapes.size());
-    USER_CHECKop(_outputs.size(),>,0);
-    for (int i=0; i<shapes.size(); i++) {
-        _outputs[i] = create_output(shapes[i], dtypes[i]);
-        if (_outputs[i]->num < 0) {
-            check_vary_shape(_outputs[i]->shape);
-        }
-    }
+    init_multi_outputs(shapes, dtypes);
     configure_grad();
 }
 
@@ -175,6 +167,11 @@ CodeOp::CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes,
         cached_jit_entry = entry_cache_slot->entry.load(std::memory_order_acquire);
         nvrtc_code_kernel = entry_cache_slot->nvrtc_kernel.load(std::memory_order_acquire);
     }
+    init_multi_outputs(shapes, dtypes);
+    configure_grad();
+}
+
+void CodeOp::init_multi_outputs(const vector<NanoVector>& shapes, const vector<NanoString>& dtypes) {
     USER_CHECKop(shapes.size(),==,dtypes.size()) << "Number of outputs' shapes and dtypes should be the same";
     _outputs.resize(shapes.size());
     USER_CHECKop(_outputs.size(),>,0);
@@ -184,7 +181,6 @@ CodeOp::CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes,
             check_vary_shape(_outputs[i]->shape);
         }
     }
-    configure_grad();
 }
 
 CodeOp::CodeOp(
@@ -242,8 +238,8 @@ void CodeOp::configure_grad() {
 // nothing says how to differentiate that again.
 static const char* code_backward_key = "code_backward";
 
-static void reject_second_derivative(bool is_bwd, const DataMap& data) {
-    USER_CHECK(!is_bwd && !data.count(code_backward_key))
+static void reject_second_derivative(const DataMap& data) {
+    USER_CHECK(!data.count(code_backward_key))
         << "jt.code: cannot differentiate a jt.code gradient again. Its "
            "backward is the cpu_grad_src/cuda_grad_src source, and no rule "
            "says how that source changes with its inputs, so a second "
@@ -254,7 +250,7 @@ static void reject_second_derivative(bool is_bwd, const DataMap& data) {
 }
 
 VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    reject_second_derivative(is_code_backward, data);
+    reject_second_derivative(data);
     // Do not have grad to extras input
     const string& cpu_gsrc = v_index < (int)cpu_grad_src.size() ? cpu_grad_src[v_index] : "";
     const string& cuda_gsrc = v_index < (int)cuda_grad_src.size() ? cuda_grad_src[v_index] : "";
@@ -295,7 +291,7 @@ VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 }
 
 void CodeOp::grads(Var** douts, VarPtr* dins) {
-    reject_second_derivative(is_code_backward, data);
+    reject_second_derivative(data);
     const string& cpu_gsrc = cpu_grad_src.size() ? cpu_grad_src[0] : "";
     const string& cuda_gsrc = cuda_grad_src.size() ? cuda_grad_src[0] : "";
     if (!cpu_gsrc.size() && !cuda_gsrc.size())
@@ -576,21 +572,16 @@ void CodeOp::jit_prepare(JK& jk) {
         jk << "«out" << JK::dec3(i) << "_type:"
             << _outputs[i]->dtype();
     }
-    if (executes_on_accelerator()) {
-        if (prepared_cuda_source) {
-            jk << "«HEADER:" << *prepared_cuda_source;
-            return;
-        }
-        USER_CHECK(cuda_src.size()) << "code requires source for the selected backend";
-        jk << "«HEADER:" << code_source_token(cuda_header, cuda_src);
+    const bool accel = executes_on_accelerator();
+    const string* prepared = accel ? prepared_cuda_source : prepared_cpu_source;
+    if (prepared) {
+        jk << "«HEADER:" << *prepared;
         return;
     }
-    if (prepared_cpu_source) {
-        jk << "«HEADER:" << *prepared_cpu_source;
-        return;
-    }
-    USER_CHECK(cpu_src.size()) << "code requires source for the selected backend";
-    jk << "«HEADER:" << code_source_token(cpu_header, cpu_src);
+    const string& header = accel ? cuda_header : cpu_header;
+    const string& src = accel ? cuda_src : cpu_src;
+    USER_CHECK(src.size()) << "code requires source for the selected backend";
+    jk << "«HEADER:" << code_source_token(header, src);
 }
 
 } // jittor

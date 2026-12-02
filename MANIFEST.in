@@ -672,6 +672,12 @@ include src/bindings/pybind/py_var_tracer_interface.h
 include src/bindings/pyjt/dlpack.cc
 include src/bindings/pyjt/dlpack.h
 include src/bindings/pyjt/dlpack_api.h
+include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
+include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
+include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
+include src/bindings/pyjt/fast/py_fast_indexing_rope.cc
+include src/bindings/pyjt/fast/py_fast_internal.h
+include src/bindings/pyjt/fast/py_fast_nvrtc_cublas.cc
 include src/bindings/pyjt/gil.h
 include src/bindings/pyjt/kernel_func.cc
 include src/bindings/pyjt/kernel_func.h
@@ -682,7 +688,6 @@ include src/bindings/pyjt/py_arg_printer.h
 include src/bindings/pyjt/py_array_op.cc
 include src/bindings/pyjt/py_caller.cc
 include src/bindings/pyjt/py_caller.h
-include src/bindings/pyjt/py_compat_fast.cc
 include src/bindings/pyjt/py_compat_fast.h
 include src/bindings/pyjt/py_converter.h
 include src/bindings/pyjt/py_cuda_linalg.cc

@@ -373,6 +373,7 @@ struct CodeOp : Op {
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void grads(Var** douts, VarPtr* dins) override;
     void configure_grad();
+    void init_multi_outputs(const vector<NanoVector>& shapes, const vector<NanoString>& dtypes);
     // @pybind(None)
     CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native);
     void run() override;
