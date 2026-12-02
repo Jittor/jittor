@@ -107,8 +107,7 @@ class BatchNorm(Module):
             world_size = dist.get_world_size() if sync else 1
             if self.running_mean is not None:
                 self.running_mean.update(
-                    self.running_mean
-                    + (xmean.reshape((-1,)) - self.running_mean) * self.momentum
+                    self.running_mean + (xmean.reshape((-1,)) - self.running_mean) * self.momentum
                 )
             if self.running_var is not None:
                 self.running_var.update(
