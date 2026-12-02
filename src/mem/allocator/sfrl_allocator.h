@@ -272,6 +272,7 @@ struct SFRLAllocator : Allocator {
     std::atomic<bool> retain_free_segments{false};
     static list<SFRLAllocator*> sfrl_allocators;
     static std::mutex sfrl_allocators_mu;
+    static vector<SFRLAllocator*> snapshot_allocators();
     list<SFRLAllocator*>::iterator iter;
     bool registered = false;
     CachingBlockPool* get_blocks(size_t size);

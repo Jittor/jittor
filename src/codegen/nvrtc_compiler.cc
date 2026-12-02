@@ -71,6 +71,7 @@ std::atomic<int64> g_nvrtc_code_compile_count{0};
 std::atomic<int64> g_nvrtc_code_disk_hit_count{0};
 std::atomic<int64> g_nvrtc_code_launch_count{0};
 std::atomic<int64> g_nvrtc_code_fallback_count{0};
+thread_local bool g_nvrtc_skip_code_compile = false;
 
 constexpr uint32_t kNvrtcCacheMagic = 0x4A544E56u;  // "JTNV"
 constexpr uint32_t kNvrtcCacheVersion = 1u;
@@ -2531,6 +2532,7 @@ struct NvrtcCodeKernel {
     std::string cache_key_hint;
     mutable std::mutex arch_mu;
     mutable std::unordered_map<int, std::shared_ptr<NvrtcRawKernel>> arch_kernels;
+    mutable std::unordered_set<int> failed_sms;
     mutable jit_op_entry_t nvcc_fallback = nullptr;
     LaunchExprPool pool;
     LaunchDim3Plan grid_plan;
@@ -2964,10 +2966,35 @@ void nvrtc_code_op_entry(Op* op) {
     std::shared_ptr<NvrtcRawKernel> raw_k = ck->raw;
     if (cur_sm > 0 && cur_sm != raw_k->sm_arch) {
         std::shared_ptr<NvrtcRawKernel> cached_sm;
+        bool sm_failed = false;
+        jit_op_entry_t nvcc_entry = nullptr;
         {
             std::lock_guard<std::mutex> lock(ck->arch_mu);
             auto it = ck->arch_kernels.find(cur_sm);
-            if (it != ck->arch_kernels.end()) cached_sm = it->second;
+            if (it != ck->arch_kernels.end()) {
+                cached_sm = it->second;
+            } else if (ck->failed_sms.count(cur_sm)) {
+                sm_failed = true;
+                nvcc_entry = ck->nvcc_fallback;
+            }
+        }
+        auto run_nvcc_fallback = [&]() {
+            if (!nvcc_entry) {
+                struct SkipNvrtcGuard {
+                    bool prev;
+                    SkipNvrtcGuard() : prev(g_nvrtc_skip_code_compile) { g_nvrtc_skip_code_compile = true; }
+                    ~SkipNvrtcGuard() { g_nvrtc_skip_code_compile = prev; }
+                } skip_guard;
+                jit_op_entry_t compiled = OpCompiler::do_compile(op);
+                std::lock_guard<std::mutex> lock(ck->arch_mu);
+                if (!ck->nvcc_fallback) ck->nvcc_fallback = compiled;
+                nvcc_entry = ck->nvcc_fallback;
+            }
+            nvcc_entry(op);
+        };
+        if (sm_failed) {
+            run_nvcc_fallback();
+            return;
         }
         if (!cached_sm) {
             std::string err_log;
@@ -2978,24 +3005,12 @@ void nvrtc_code_op_entry(Op* op) {
                 g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
                 LOGv << "CodeOp NVRTC compile failed for sm_" << cur_sm
                      << ", falling back to nvcc. Log:\n" << err_log;
-                jit_op_entry_t nvcc_entry = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(ck->arch_mu);
+                    ck->failed_sms.insert(cur_sm);
                     nvcc_entry = ck->nvcc_fallback;
                 }
-                if (!nvcc_entry) {
-                    int prev_use_nvrtc = use_nvrtc;
-                    use_nvrtc = 0;
-                    struct RestoreNvrtc {
-                        int prev;
-                        ~RestoreNvrtc() { use_nvrtc = prev; }
-                    } restore{prev_use_nvrtc};
-                    nvcc_entry = OpCompiler::do_compile(op);
-                    std::lock_guard<std::mutex> lock(ck->arch_mu);
-                    if (!ck->nvcc_fallback) ck->nvcc_fallback = nvcc_entry;
-                    else nvcc_entry = ck->nvcc_fallback;
-                }
-                nvcc_entry(op);
+                run_nvcc_fallback();
                 return;
             }
             std::lock_guard<std::mutex> lock(ck->arch_mu);
@@ -3025,7 +3040,7 @@ void nvrtc_code_op_entry(Op* op) {
 
 jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
+    if (g_nvrtc_skip_code_compile || !use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
         return nullptr;
     if (!op || !op->is_op(op_ids::code()) || op->execution_backend() != BackendId::Cuda)
         return nullptr;

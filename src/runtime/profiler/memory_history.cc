@@ -213,11 +213,8 @@ vector<int64> memory_history_trace(int device) {
 
 vector<int64> memory_history_devices() {
     std::set<int64> devices;
-    {
-        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
-        for (SFRLAllocator* a : SFRLAllocator::sfrl_allocators)
-            if (a->is_cuda() && a->device() >= 0) devices.insert(a->device());
-    }
+    for (SFRLAllocator* a : SFRLAllocator::snapshot_allocators())
+        if (a->is_cuda() && a->device() >= 0) devices.insert(a->device());
     auto& s = state();
     std::lock_guard<std::mutex> guard(s.mutex);
     for (auto& kv : s.traces) devices.insert(kv.first);
@@ -234,8 +231,7 @@ vector<int64> memory_history_segments(int device) {
     };
     vector<Segment> segments;
     auto& s = state();
-    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
-    for (SFRLAllocator* a : SFRLAllocator::sfrl_allocators) {
+    for (SFRLAllocator* a : SFRLAllocator::snapshot_allocators()) {
         if (!a->is_cuda() || a->device() != device) continue;
         // Read under the pool's own lock: alloc and free relink the chains.
         std::unique_lock<std::recursive_mutex> lock(a->mutex);

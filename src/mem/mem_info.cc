@@ -159,10 +159,8 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
             stat_allocator_total_free_call >> ")\n";
     }
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
-    {
-        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
-        for (auto& a : SFRLAllocator::sfrl_allocators) {
-            std::unique_lock<std::recursive_mutex> lock(a->mutex);
+    for (auto* a : SFRLAllocator::snapshot_allocators()) {
+        std::unique_lock<std::recursive_mutex> lock(a->mutex);
             auto total = a->used_memory + a->unused_memory;
             all_total += total;
             a->is_cuda() ? gpu_total += total : cpu_total += total;
@@ -199,7 +197,6 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
             };
 
             log << "total:" << FloatOutput{(double)total, " KMG", 1024, "B"} >> "\n";
-        }
     }
     if (use_temp_allocator && runtime_executor().temp_allocator) {
         for (auto& a : TempAllocator::temp_allocators) {
@@ -334,12 +331,9 @@ MemInfo::MemInfo() {
     // sigquit_callback.push_back(&meminfo_callback);
     
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
-    {
-        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
-        for (auto& a : SFRLAllocator::sfrl_allocators) {
-            auto total = a->used_memory + a->unused_memory;
-            a->is_cuda() ? gpu_total += total : cpu_total += total;
-        }
+    for (auto* a : SFRLAllocator::snapshot_allocators()) {
+        auto total = a->used_memory + a->unused_memory;
+        a->is_cuda() ? gpu_total += total : cpu_total += total;
     }
     total_cpu_used = cpu_total;
     total_cuda_used = gpu_total;
@@ -350,8 +344,7 @@ MemInfo mem_info;
 static void device_pool_bytes(int device, int64& used, int64& reserved) {
     used = reserved = 0;
     const bool host = device < 0;
-    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
-    for (auto& a : SFRLAllocator::sfrl_allocators) {
+    for (auto* a : SFRLAllocator::snapshot_allocators()) {
         if (a->is_cuda() == host) continue;
         // The host pools answer to device -1 whatever index they report.
         if (!host && a->device() != device) continue;

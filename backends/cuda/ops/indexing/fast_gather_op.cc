@@ -111,27 +111,25 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         x->dtype() == ns_float32 || x->dtype() == ns_float16
         || x->dtype() == ns_bfloat16 || x->dtype() == ns_int32);
     if (!scatter_supported) {
-        auto wrap_neg_idx = [](Var* raw_idx, int64 limit_val) -> VarPtr {
+        auto wrap_neg_idx = [&](Var* raw_idx, int64 limit_val) -> VarPtr {
             static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
             static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
             static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
             static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
             static auto make_number = op_constructor<VarPtr, float, Var*>("number");
-            VarPtr lim_s;
-            if (raw_idx->dtype() == ns_int64) {
-                int64 lv = limit_val;
-                lim_s = make_array(&lv, NanoVector(1), ns_int64);
-            } else {
-                int32 lv = static_cast<int32>(limit_val);
-                lim_s = make_array(&lv, NanoVector(1), ns_int32);
-            }
-            lim_s->device_id = raw_idx->device_id;
-            if (raw_idx->placement.explicit_backend) lim_s->placement = raw_idx->placement;
-            VarPtr lim_b = make_broadcast(lim_s.ptr, raw_idx->shape, NanoVector());
-            VarPtr zero_i = make_number(0.0f, raw_idx);
-            VarPtr is_neg = make_binary(raw_idx, zero_i.ptr, ns_less);
-            VarPtr shifted = make_binary(raw_idx, lim_b.ptr, ns_add);
-            return make_ternary(is_neg.ptr, shifted.ptr, raw_idx);
+            // Widen to int64 before wrapping so negative indices remain exact
+            // even when limit_val exceeds INT32_MAX (matching forward 64-bit wrap).
+            VarPtr idx64 = (raw_idx->dtype() == ns_int64)
+                ? VarPtr(raw_idx) : make_unary(raw_idx, ns_int64);
+            int64 lv = limit_val;
+            VarPtr lim_s = make_array(&lv, NanoVector(1), ns_int64);
+            lim_s->device_id = idx64->device_id;
+            if (idx64->placement.explicit_backend) lim_s->placement = idx64->placement;
+            VarPtr lim_b = make_broadcast(lim_s.ptr, idx64->shape, NanoVector());
+            VarPtr zero_i = make_number(0.0f, idx64.ptr);
+            VarPtr is_neg = make_binary(idx64.ptr, zero_i.ptr, ns_less);
+            VarPtr shifted = make_binary(idx64.ptr, lim_b.ptr, ns_add);
+            return make_ternary(is_neg.ptr, shifted.ptr, idx64.ptr);
         };
         if (mode == 2) {
             VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
