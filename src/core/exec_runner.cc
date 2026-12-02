@@ -23,8 +23,16 @@
 #include "ops/composite/tape_op.h"
 #include "core/exec_runner.h"
 #include "core/executor.h"
+#include "core/graph.h"
 #include "core/var.h"
 #include "core/op.h"
+#include "ops/unary_op.h"
+#include "ops/binary_op.h"
+#include "ops/ternary_op.h"
+#include "ops/reduce_op.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/submission_pipeline.h"
+#include "runtime/tier0_ops.h"
 #include "mem/allocator.h"
 #include "core/fused_op.h"
 #include "runtime/profiler/profiler_guard.h"
@@ -44,6 +52,9 @@ namespace jittor {
 
 EXTERN_LIB MemoryProfiler memory_profiler;
 DECLARE_FLAG(int, profile_memory_enable);
+DECLARE_FLAG(int, use_threading);
+DECLARE_FLAG(int, profiler_enable);
+DECLARE_FLAG(int, trace_py_var);
 
 // from fetch_op.cc
 EXTERN_LIB list<VarPtr> fetcher_to_free;
@@ -1342,6 +1353,658 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         set_current_device(entry_device);
     LOGvv << "cudaDeviceSynchronize times:" << sync_times << "/" <<queue.size() << "device_sync:" << device_sync;
     #endif
+}
+
+namespace {
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+static inline int fast_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    if (dt == ns_int32) return 3;
+    if (dt == ns_int64) return 4;
+    if (dt == ns_bool) return 5;
+    return -1;
+}
+
+static inline int fast_unary_op_id(NanoString ns) {
+    if (ns == ns_exp) return (int)FastUnaryOp::Exp;
+    if (ns == ns_log) return (int)FastUnaryOp::Log;
+    if (ns == ns_log1p) return (int)FastUnaryOp::Log1p;
+    if (ns == ns_sqrt) return (int)FastUnaryOp::Sqrt;
+    if (ns == ns_abs) return (int)FastUnaryOp::Abs;
+    if (ns == ns_negative) return (int)FastUnaryOp::Neg;
+    if (ns == ns_sin) return (int)FastUnaryOp::Sin;
+    if (ns == ns_cos) return (int)FastUnaryOp::Cos;
+    if (ns == ns_tan) return (int)FastUnaryOp::Tan;
+    if (ns == ns_tanh) return (int)FastUnaryOp::Tanh;
+    if (ns == ns_sigmoid) return (int)FastUnaryOp::Sigmoid;
+    if (ns == ns_relu) return (int)FastUnaryOp::Relu;
+    if (ns == ns_erf) return (int)FastUnaryOp::Erf;
+    if (ns == ns_floor) return (int)FastUnaryOp::Floor;
+    if (ns == ns_ceil) return (int)FastUnaryOp::Ceil;
+    if (ns == ns_round) return (int)FastUnaryOp::Round;
+    if (ns == ns_asin) return (int)FastUnaryOp::Asin;
+    if (ns == ns_acos) return (int)FastUnaryOp::Acos;
+    if (ns == ns_atan) return (int)FastUnaryOp::Atan;
+    if (ns == ns_sinh) return (int)FastUnaryOp::Sinh;
+    if (ns == ns_cosh) return (int)FastUnaryOp::Cosh;
+    if (ns == ns_asinh) return (int)FastUnaryOp::Asinh;
+    if (ns == ns_acosh) return (int)FastUnaryOp::Acosh;
+    if (ns == ns_atanh) return (int)FastUnaryOp::Atanh;
+    if (ns == ns_erfinv) return (int)FastUnaryOp::Erfinv;
+    return -1;
+}
+
+static inline int fast_binary_fp_op_id(NanoString ns) {
+    if (ns == ns_add) return (int)FastBinaryOp::Add;
+    if (ns == ns_subtract) return (int)FastBinaryOp::Sub;
+    if (ns == ns_multiply) return (int)FastBinaryOp::Mul;
+    if (ns == ns_divide) return (int)FastBinaryOp::Div;
+    if (ns == ns_pow) return (int)FastBinaryOp::Pow;
+    if (ns == ns_maximum) return (int)FastBinaryOp::Maximum;
+    if (ns == ns_minimum) return (int)FastBinaryOp::Minimum;
+    if (ns == ns_floor_divide) return (int)FastBinaryOp::FloorDiv;
+    if (ns == ns_fmod) return (int)FastBinaryOp::Fmod;
+    if (ns == ns_mod) return (int)FastBinaryOp::Remainder;
+    return -1;
+}
+
+static inline int fast_compare_op_id(NanoString ns) {
+    if (ns == ns_equal) return 0;
+    if (ns == ns_not_equal) return 1;
+    if (ns == ns_less) return 2;
+    if (ns == ns_less_equal) return 3;
+    if (ns == ns_greater) return 4;
+    if (ns == ns_greater_equal) return 5;
+    return -1;
+}
+
+static inline int fast_bitwise_binary_op_id(NanoString ns) {
+    if (ns == ns_bitwise_and) return 0;
+    if (ns == ns_bitwise_or) return 1;
+    if (ns == ns_bitwise_xor) return 2;
+    if (ns == ns_left_shift) return 3;
+    if (ns == ns_right_shift) return 4;
+    return -1;
+}
+
+static inline int fast_logical_binary_op_id(NanoString ns) {
+    if (ns == ns_logical_and) return 6;
+    if (ns == ns_logical_or) return 7;
+    if (ns == ns_logical_xor) return 8;
+    return -1;
+}
+
+enum class PrecompiledKind : uint8_t {
+    None = 0,
+    UnaryFp,
+    Predicate,
+    BitwiseUnary,
+    BinaryFp,
+    Compare,
+    BitwiseBinary,
+    Where,
+    ReduceLastdim,
+    ReduceProd,
+};
+
+struct PrecompiledDesc {
+    PrecompiledKind kind = PrecompiledKind::None;
+    int op_code = 0;
+    int dtype_id = 0;
+    int extra = 0; // out_i64 or elem_bytes
+    int64_t n = 0; // element count or rows
+    int64_t width = 0;
+    Var* a = nullptr;
+    Var* b = nullptr;
+    Var* c = nullptr;
+    Var* out = nullptr;
+};
+
+static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
+    static const OpId ternary_id = get_op_id("ternary");
+    const OpId tid = op->type_id();
+    if (tid == op_ids::unary()) {
+        auto* uop = static_cast<UnaryOp*>(op);
+        if (uop->layout_value) return false;
+        Var* x = uop->x;
+        Var* y = uop->y;
+        if (!x->is_contiguous() || y->num != x->num) return false;
+        int dt = fast_dtype_id(x->dtype());
+        if (dt < 0) return false;
+        if (x->dtype() == y->dtype() && dt <= 2) {
+            int fid = fast_unary_op_id(uop->ns);
+            if (fid >= 0) {
+                d.kind = PrecompiledKind::UnaryFp;
+                d.op_code = fid;
+                d.dtype_id = dt;
+                d.n = x->num;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+        }
+        if (y->dtype() == ns_bool && dt <= 2) {
+            int pred = (uop->ns == ns_isnan) ? 0
+                     : (uop->ns == ns_isinf) ? 1
+                     : (uop->ns == ns_isfinite) ? 2 : -1;
+            if (pred >= 0) {
+                d.kind = PrecompiledKind::Predicate;
+                d.op_code = pred;
+                d.dtype_id = dt;
+                d.n = x->num;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+        }
+        if (uop->ns == ns_bitwise_not && x->dtype() == y->dtype() && dt >= 3) {
+            d.kind = PrecompiledKind::BitwiseUnary;
+            d.op_code = 5;
+            d.dtype_id = dt;
+            d.n = x->num;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if (uop->ns == ns_logical_not && y->dtype() == ns_bool) {
+            d.kind = PrecompiledKind::BitwiseUnary;
+            d.op_code = 9;
+            d.dtype_id = dt;
+            d.n = x->num;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        return false;
+    }
+    if (tid == op_ids::binary()) {
+        auto* bop = static_cast<BinaryOp*>(op);
+        if (bop->layout_value) return false;
+        Var* x = bop->x;
+        Var* y = bop->y;
+        Var* z = bop->z;
+        if (!x->is_contiguous() || !y->is_contiguous()
+                || x->num != z->num || y->num != z->num
+                || x->dtype() != y->dtype())
+            return false;
+        int dt = fast_dtype_id(x->dtype());
+        if (dt < 0) return false;
+        if (z->dtype() == x->dtype() && dt <= 2) {
+            int fid = fast_binary_fp_op_id(bop->ns);
+            if (fid >= 0) {
+                d.kind = PrecompiledKind::BinaryFp;
+                d.op_code = fid;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+        }
+        if (z->dtype() == ns_bool) {
+            int cmp = fast_compare_op_id(bop->ns);
+            if (cmp >= 0) {
+                d.kind = PrecompiledKind::Compare;
+                d.op_code = cmp;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+            int log_op = fast_logical_binary_op_id(bop->ns);
+            if (log_op >= 0) {
+                d.kind = PrecompiledKind::BitwiseBinary;
+                d.op_code = log_op;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+        }
+        if (z->dtype() == x->dtype() && dt >= 3) {
+            int bit_op = fast_bitwise_binary_op_id(bop->ns);
+            if (bit_op >= 0 && (dt != 5 || bit_op <= 2)) {
+                d.kind = PrecompiledKind::BitwiseBinary;
+                d.op_code = bit_op;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (tid == ternary_id) {
+        auto* top = static_cast<TernaryOp*>(op);
+        Var* cond = top->cond;
+        Var* x = top->x;
+        Var* y = top->y;
+        Var* z = top->z;
+        if (cond->dtype() != ns_bool || x->dtype() != y->dtype() || y->dtype() != z->dtype())
+            return false;
+        if (!cond->is_contiguous() || !x->is_contiguous() || !y->is_contiguous())
+            return false;
+        if (cond->num != z->num || x->num != z->num || y->num != z->num)
+            return false;
+        int elem_bytes = z->dsize();
+        if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8)
+            return false;
+        d.kind = PrecompiledKind::Where;
+        d.extra = elem_bytes;
+        d.n = z->num;
+        d.a = cond;
+        d.b = x;
+        d.c = y;
+        d.out = z;
+        return true;
+    }
+    if (tid == op_ids::reduce()) {
+        auto* rop = static_cast<ReduceOp*>(op);
+        Var* x = rop->x;
+        Var* y = rop->y;
+        if (!x->is_contiguous() || x->num <= 0 || y->num <= 0) return false;
+        const int rank = (int)x->shape.size();
+        if (rank <= 0 || rank > 30) return false;
+        const uint32 mask = rop->reduce_mask;
+        if (mask == 0) return false;
+        // Check that all non-trivial reduced dims form a contiguous trailing suffix.
+        int64_t width = 1;
+        int dim = rank - 1;
+        while (dim >= 0 && ((mask >> dim) & 1u)) {
+            width *= x->shape[dim];
+            --dim;
+        }
+        if (width <= 0) return false;
+        for (int i = 0; i <= dim; ++i) {
+            if (((mask >> i) & 1u) && x->shape[i] != 1)
+                return false;
+        }
+        const int64_t rows = x->num / width;
+        if (rows != y->num || rows * width != x->num) return false;
+        const int dt = fast_dtype_id(x->dtype());
+        if (dt < 0) return false;
+        if (rop->ns == ns_add) {
+            if (dt <= 2 && y->dtype() == x->dtype() && (rows >= 16 || width <= 65536)) {
+                d.kind = PrecompiledKind::ReduceLastdim;
+                d.op_code = 0;
+                d.dtype_id = dt;
+                d.extra = 0;
+                d.n = rows;
+                d.width = width;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+            if ((dt == 3 || dt == 4) && (rows >= 16 || width <= 8192)) {
+                if ((dt == 3 && (y->dtype() == ns_int32 || y->dtype() == ns_int64))
+                        || (dt == 4 && y->dtype() == ns_int64)) {
+                    d.kind = PrecompiledKind::ReduceLastdim;
+                    d.op_code = 0;
+                    d.dtype_id = dt;
+                    d.extra = (y->dtype() == ns_int64) ? 1 : 0;
+                    d.n = rows;
+                    d.width = width;
+                    d.a = x;
+                    d.out = y;
+                    return true;
+                }
+            }
+            if (dt == 5 && y->dtype() == ns_int64 && (rows >= 16 || width <= 8192)) {
+                d.kind = PrecompiledKind::ReduceLastdim;
+                d.op_code = 7;
+                d.dtype_id = 5;
+                d.extra = 1;
+                d.n = rows;
+                d.width = width;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+            return false;
+        }
+        if (rop->ns == ns_mean && dt <= 2 && y->dtype() == x->dtype()
+                && (rows >= 16 || width <= 65536)) {
+            d.kind = PrecompiledKind::ReduceLastdim;
+            d.op_code = 1;
+            d.dtype_id = dt;
+            d.extra = 0;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if ((rop->ns == ns_maximum || rop->ns == ns_minimum)
+                && y->dtype() == x->dtype() && dt <= 4
+                && ((dt <= 2 && (rows >= 16 || width <= 65536))
+                    || (dt >= 3 && (rows >= 16 || width <= 8192)))) {
+            d.kind = PrecompiledKind::ReduceLastdim;
+            d.op_code = (rop->ns == ns_maximum) ? 2 : 3;
+            d.dtype_id = dt;
+            d.extra = 0;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if (rop->ns == ns_multiply && y->dtype() == x->dtype() && dt <= 4
+                && (rows >= 16 || width <= 8192)) {
+            d.kind = PrecompiledKind::ReduceProd;
+            d.dtype_id = dt;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if ((rop->ns == ns_logical_or || rop->ns == ns_logical_and)
+                && y->dtype() == ns_bool && (rows >= 16 || width <= 8192)) {
+            d.kind = PrecompiledKind::ReduceLastdim;
+            d.op_code = (rop->ns == ns_logical_or) ? 5 : 6;
+            d.dtype_id = dt;
+            d.extra = 0;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
+    if (d.n <= 0) return;
+    switch (d.kind) {
+        case PrecompiledKind::UnaryFp:
+            if (d.dtype_id == 0)
+                cuda_fast_unary_f32((FastUnaryOp)d.op_code,
+                    static_cast<const float*>(d.a->mem_ptr),
+                    static_cast<float*>(d.out->mem_ptr), d.n, 0.0f, 0.0f, 0);
+            else
+                cuda_fast_unary_16f((FastUnaryOp)d.op_code,
+                    d.a->mem_ptr, d.out->mem_ptr, d.n, 0.0f, 0.0f, 0, d.dtype_id == 2 ? 1 : 0);
+            return;
+        case PrecompiledKind::Predicate:
+            cuda_fast_predicate(d.a->mem_ptr, static_cast<uint8_t*>(d.out->mem_ptr),
+                d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::BitwiseUnary:
+            cuda_fast_bitwise(d.a->mem_ptr, nullptr, d.out->mem_ptr, d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::BinaryFp:
+            if (d.dtype_id == 0)
+                cuda_fast_binary_f32((FastBinaryOp)d.op_code,
+                    static_cast<const float*>(d.a->mem_ptr),
+                    static_cast<const float*>(d.b->mem_ptr),
+                    static_cast<float*>(d.out->mem_ptr), d.n);
+            else
+                cuda_fast_binary_16f((FastBinaryOp)d.op_code,
+                    d.a->mem_ptr, d.b->mem_ptr, d.out->mem_ptr, d.n, d.dtype_id == 2 ? 1 : 0);
+            return;
+        case PrecompiledKind::Compare:
+            cuda_fast_compare(d.a->mem_ptr, d.b->mem_ptr,
+                static_cast<uint8_t*>(d.out->mem_ptr), d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::BitwiseBinary:
+            cuda_fast_bitwise(d.a->mem_ptr, d.b->mem_ptr, d.out->mem_ptr, d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::Where:
+            cuda_fast_where(static_cast<const uint8_t*>(d.a->mem_ptr),
+                d.b->mem_ptr, d.c->mem_ptr, d.out->mem_ptr, d.n, d.extra);
+            return;
+        case PrecompiledKind::ReduceLastdim:
+            cuda_fast_reduce_lastdim(d.a->mem_ptr, d.out->mem_ptr,
+                d.n, d.width, d.op_code, d.dtype_id, d.extra);
+            return;
+        case PrecompiledKind::ReduceProd:
+            if (d.dtype_id == 0)
+                cuda_fast_prod_lastdim_f32(static_cast<const float*>(d.a->mem_ptr),
+                    static_cast<float*>(d.out->mem_ptr), d.n, d.width);
+            else if (d.dtype_id <= 2)
+                cuda_fast_prod_lastdim_16f(d.a->mem_ptr, d.out->mem_ptr,
+                    d.n, d.width, d.dtype_id == 2 ? 1 : 0);
+            else
+                cuda_fast_prod_lastdim_int(d.a->mem_ptr, d.out->mem_ptr,
+                    d.n, d.width, d.dtype_id == 4 ? 1 : 0);
+            return;
+        default:
+            return;
+    }
+}
+#endif
+
+} // namespace
+
+bool try_run_single_cuda_op_fast(
+    Executor& exe, Op* op, const vector<Var*>& vars,
+    bool device_sync, bool weak_sync, int entry_device
+) {
+#if !defined(IS_CUDA) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
+    (void)exe; (void)op; (void)vars; (void)device_sync; (void)weak_sync; (void)entry_device;
+    return false;
+#else
+    if (!op || check_graph || keep_graph || save_mem || use_threading
+            || graph_capture_active() || profiler_enable || profile_memory_enable
+            || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
+            || V_ON(1) || !runtime_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda)
+        return false;
+    if (op->is_finished()
+            || op->flag(OpFlags::_has_gopt)
+            || op->flag(OpFlags::_must_stay_pending)
+            || op->flag(OpFlags::_no_input_storage)
+            || op->flag(OpFlags::_manual_device))
+        return false;
+
+    int64 max_root_id = 0;
+    for (Var* v : vars) {
+        if (!v->is_finished())
+            max_root_id = std::max(max_root_id, v->id);
+    }
+    for (Var* out : op->outputs()) {
+        if (out->is_finished() || out->flag(VarFlags::_kept)
+                || out->flag(VarFlags::_execution_failed)
+                || out->flag(VarFlags::_is_swapped)
+                || out->flag(VarFlags::_host_resident)
+                || (out->num < 0 && op->type() != OpType::other)
+                || out->flags.get(NodeFlags::_fetch)
+                || graph_capture_host_leaf(out) || step_readout_ready(out))
+            return false;
+        for (auto& edge : out->_outputs) {
+            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
+                    && !step_readout_ready(edge.node)
+                    && (out->num < 0
+                        || edge.node->flags.get(NodeFlags::_fetch)
+                        || (weak_sync && edge.node->liveness.pending.active()
+                            && edge.node->id <= max_root_id)))
+                return false;
+        }
+    }
+
+    const auto placement = op->graph_placement();
+    const auto requested_backend = placement.explicit_backend
+        ? placement.device.backend : execution_target_backend();
+    if (requested_backend != BackendId::Cuda)
+        return false;
+    const auto execution_backend = op->execution_backend_for(requested_backend);
+    if (execution_backend != BackendId::Cuda)
+        return false;
+    const int execution_device = op_target_device(op);
+    if (execution_device < 0 || execution_device >= 64)
+        return false;
+
+    for (auto& edge : op->_inputs) {
+        if (edge.reverse().index < 0) {
+            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
+                    && !step_readout_ready(edge.node))
+                return false;
+            continue;
+        }
+        Var* in = edge.node->var();
+        if (!in->is_finished() || in->flag(VarFlags::_kept)
+                || in->flag(VarFlags::_is_swapped) || in->num < 0
+                || in->flags.get(NodeFlags::_fetch))
+            return false;
+        if (in->size > 0) {
+            if (!in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
+                return false;
+            if (in->allocator->device() != execution_device)
+                return false;
+            if (in->device_id >= 0 && in->device_id != execution_device)
+                return false;
+        }
+    }
+
+    Allocator* allocator = get_allocator({BackendId::Cuda, execution_device}, false);
+
+    enum class FastMode : uint8_t { StorageView, Precompiled, NativeOther, CachedJitOther };
+    FastMode mode = FastMode::StorageView;
+    PrecompiledDesc precompiled;
+    using native_fn_t = decltype(op->implementation_on(BackendId::Cuda).kernel.native);
+    native_fn_t native_fn = nullptr;
+    jit_op_entry_t jit_entry = nullptr;
+
+    if (op->is_storage_view()) {
+        if (op->_inputs.size() != 1 || op->_outputs.size() != 1)
+            return false;
+        Var* source = op->input(0);
+        Var* view = op->output(0);
+        if (view->share_src != source
+                || (source->size > 0 && (!source->mem_ptr || source->allocator != allocator)))
+            return false;
+        mode = FastMode::StorageView;
+    } else if (match_precompiled_single_cuda_op(op, precompiled)) {
+        mode = FastMode::Precompiled;
+    } else if (op->type() == OpType::other) {
+        const auto& kernel = op->implementation_on(BackendId::Cuda).kernel;
+        if (!kernel.jit && kernel.native) {
+            native_fn = kernel.native;
+            mode = FastMode::NativeOther;
+        } else if (kernel.jit == execute_registered_jit && jit_tier_mode() != 0) {
+            ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+            TensorPlacementScope placement_scope(placement);
+            Float32PrecisionScope precision_scope(op->float32_precision);
+            JK& jkl = get_jk();
+            try {
+                op->prepare_execution_on(jkl, BackendId::Cuda);
+            } catch (const std::exception& e) {
+                for (Var* v : op->outputs())
+                    v->set_flag(VarFlags::_execution_failed);
+                check_op_async_error(op, false, e, "");
+            }
+            if (jkl.empty()) {
+                if (!kernel.native) return false;
+                native_fn = kernel.native;
+                mode = FastMode::NativeOther;
+            } else {
+                if (!jit_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, jit_entry))
+                    return false;
+                mode = FastMode::CachedJitOther;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // Hold inputs and outputs across launch + finish_unfused so releasing
+    // pending liveness cannot destroy a Var while it is still referenced.
+    SmallVector<VarPtr, 8> op_hold;
+    for (auto& edge : op->_inputs)
+        if (edge.reverse().index >= 0) op_hold.push_back(edge.node->var());
+    for (Var* out : op->outputs())
+        op_hold.push_back(out);
+
+    if (execution_device != current_device())
+        set_current_device(execution_device);
+    exe.allocator = allocator;
+    exe.temp_allocator = allocator;
+
+    uint64 touched_devices = 0;
+    thread_local vector<Var*> fast_outputs_bk;
+    if (mode == FastMode::StorageView) {
+        Var* view = op->output(0);
+        CHECK(view->alloc(allocator)) << "Unable to allocate memory for" << view;
+        exe.last_is_cuda = true;
+        finish_unfused(op, fast_outputs_bk);
+    } else {
+        backend_compute_stream_acquire();
+        ComputeHandoffScope compute_handoff{touched_devices};
+        ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+        TensorPlacementScope placement_scope(placement);
+        Float32PrecisionScope precision_scope(op->float32_precision);
+        LaunchOriginScope origin_scope(op->launch_origin);
+        LaunchRecord launch(LaunchRecord::uninitialized);
+        launch.origin = op->launch_origin;
+        launch.op_id = op->type_id();
+        launch.fused_count = 0;
+        const char* oname = op->name();
+        size_t nlen = 0;
+        while (nlen < sizeof(launch.name) - 1 && oname[nlen]) ++nlen;
+        std::memcpy(launch.name, oname, nlen);
+        launch.name[nlen] = '\0';
+        LaunchOperationScope launch_scope(&launch);
+        try {
+            for (Var* out : op->outputs()) {
+                CHECK(out->alloc(allocator))
+                    << "Unable to allocate memory for" << out;
+            }
+            touched_devices |= 1ull << execution_device;
+            exe.last_is_cuda = true;
+            record_active_launch(
+                backend_stream({BackendId::Cuda, execution_device}, BackendStreamKind::Compute));
+            if (mode == FastMode::Precompiled) {
+                launch_precompiled_single_cuda_op(precompiled);
+            } else if (mode == FastMode::NativeOther) {
+                native_fn(op);
+            } else {
+                jit_entry(op);
+            }
+            finish_unfused(op, fast_outputs_bk);
+        } catch (const std::exception& e) {
+            for (Var* v : op->outputs())
+                v->set_flag(VarFlags::_execution_failed);
+            check_op_async_error(op, false, e, "");
+        }
+    }
+
+    op_hold.clear();
+    if (!fetcher_to_free.empty())
+        fetcher_to_free.clear();
+
+    if (device_sync) {
+        uint64 wait_devices = touched_devices;
+        uint64 fetch_devices = pending_fetch_device_mask();
+        if (fetch_devices && !wait_devices && entry_device >= 0 && entry_device < 64)
+            wait_devices |= 1ull << entry_device;
+        wait_devices |= fetch_devices;
+        exe.last_is_cuda = false;
+        try {
+            DeviceWaitScope wait;
+            sync_devices(wait_devices);
+        } catch (const std::exception&) {
+            throw;
+        }
+        event_queue.flush();
+    }
+    if (entry_device >= 0 && entry_device != current_device())
+        set_current_device(entry_device);
+    return true;
+#endif
 }
 
 } // jittor

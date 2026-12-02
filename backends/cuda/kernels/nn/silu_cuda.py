@@ -7,8 +7,12 @@ from jittor._runtime.dispatch import optional_kernel
 
 
 def _supports_silu_no_grad(x, inplace=False):
-    return (not jt.flags.amp_reg and not _output_requires_grad(x)
-            and int(x.numel()) > 0 and x._storage_is_contiguous())
+    if jt.flags.amp_reg or int(x.numel()) <= 0 or not x._storage_is_contiguous():
+        return False
+    fast_silu = getattr(jt.core.ops, "fast_silu", None)
+    if fast_silu is not None and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False):
+        return True
+    return not _output_requires_grad(x)
 
 
 _SILU_CUDA_SRC = r'''

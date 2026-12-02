@@ -467,21 +467,25 @@ def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mod
             and _supports_bicubic(img, size, mode, align_corners, tf_mode)):
         return _resize_bicubic_cuda(img, size, mode, align_corners, tf_mode)
     dname = _dtype_name(img.dtype)
-    if (mode == "nearest" and img.ndim == 4 and not align_corners
-            and dname in ("float32", "float16", "bfloat16")):
+    if (img.ndim == 4 and mode in ("bilinear", "nearest", "nearest-exact")
+            and not (mode == "nearest" and align_corners)
+            and dname in ("float32", "float16", "bfloat16")
+            and not getattr(jt.core, "has_rocm", False)
+            and not getattr(jt.core, "has_acl", False)):
+        from jittor.nn.functional._layout import (
+            channels_last_source, channels_last_view, records_no_grad,
+        )
         out_h, out_w = int(size[0]), int(size[1])
         in_h, in_w = int(img.shape[2]), int(img.shape[3])
-        if in_h > 0 and in_w > 0 and out_h == in_h * 2 and out_w == in_w * 2:
-            from jittor.nn.functional._layout import (
-                channels_last_source, channels_last_view, records_no_grad,
-            )
-            with device_scope_like(img):
-                if records_no_grad(img):
-                    source = channels_last_source(img)
-                    if source is not None:
-                        return channels_last_view(_nearest2x_nhwc_fwd_code(source))
-                    return _nearest2x_nchw_fwd_code(img.contiguous())
-                return _ResizeBilinear2dCuda(out_h, out_w, False, False, mode="nearest")(img)
+        if records_no_grad(img) and channels_last_source(img) is not None:
+            if mode == "nearest" and in_h > 0 and in_w > 0 and out_h == in_h * 2 and out_w == in_w * 2:
+                with device_scope_like(img):
+                    return channels_last_view(_nearest2x_nhwc_fwd_code(channels_last_source(img)))
+            return None
+        fast_rs = getattr(jt.core.ops, "fast_resize", None)
+        if fast_rs is not None:
+            _rm = 0 if mode == "bilinear" else (1 if mode == "nearest" else 2)
+            return fast_rs(img, out_h, out_w, _rm, bool(align_corners), bool(tf_mode))
     if mode != "bilinear" or img.ndim != 4:
         return None
     if dname not in ("float32", "float64", "float16", "bfloat16"):

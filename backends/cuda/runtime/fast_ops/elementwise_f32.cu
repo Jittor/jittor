@@ -4,149 +4,39 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 // Precompiled CUDA elementwise, reduction, loss, vision, and comparison kernels.
-#include "common.cuh"
+#include "elementwise_math.cuh"
 
 namespace jittor {
 using namespace fast_ops_detail;
 namespace {
 
-__device__ __forceinline__ float f_signed_powf(float x, float y) {
-    if (x < 0.0f && ::floorf(y) == y)
-        return ::powf(-x, y) * (::fmodf(y, 2.0f) != 0.0f ? -1.0f : 1.0f);
-    return ::powf(x, y);
-}
-
-__device__ __forceinline__ float f_digamma_f32(float x) {
-    constexpr float PSI_10 = 2.25175258906672110764f;
-    if (x == 0.0f) return ::copysignf(CUDART_INF_F, -x);
-    bool x_is_int = (x == ::truncf(x));
-    if (x < 0.0f) {
-        if (x_is_int) return ::nanf("");
-        float q = 0.0f;
-        float r = ::modff(x, &q);
-        float pi_over_tan = 3.14159265358979323846f / ::tanf(3.14159265358979323846f * r);
-        return f_digamma_f32(1.0f - x) - pi_over_tan;
-    }
-    float result = 0.0f;
-    while (x < 10.0f) {
-        result -= 1.0f / x;
-        x += 1.0f;
-    }
-    if (x == 10.0f) return result + PSI_10;
-    static constexpr float A[7] = {
-         8.33333333333333333333e-2f,
-        -2.10927960927960927961e-2f,
-         7.57575757575757575758e-3f,
-        -4.16666666666666666667e-3f,
-         3.96825396825396825397e-3f,
-        -8.33333333333333333333e-3f,
-         8.33333333333333333333e-2f,
-    };
-    float y = 0.0f;
-    if (x < 1.0e17f) {
-        float z = 1.0f / (x * x);
-        float p = A[0];
-        #pragma unroll
-        for (int i = 1; i <= 6; ++i) p = p * z + A[i];
-        y = z * p;
-    }
-    return result + ::logf(x) - (0.5f / x) - y;
-}
-
 template <int OP>
-__device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, int flags) {
-    switch (OP) {
-        case (int)FastUnaryOp::Exp:         return ::expf(x);
-        case (int)FastUnaryOp::Log:         return ::logf(x);
-        case (int)FastUnaryOp::Log1p:       return ::log1pf(x);
-        case (int)FastUnaryOp::Log2:        return ::log2f(x);
-        case (int)FastUnaryOp::Exp2:        return ::exp2f(x);
-        case (int)FastUnaryOp::Expm1:       return ::expm1f(x);
-        case (int)FastUnaryOp::Sqrt:        return ::sqrtf(x);
-        case (int)FastUnaryOp::Rsqrt:       return ::rsqrtf(x);
-        case (int)FastUnaryOp::Reciprocal:  return 1.0f / x;
-        case (int)FastUnaryOp::Abs:         return ::fabsf(x);
-        case (int)FastUnaryOp::Neg:         return -x;
-        case (int)FastUnaryOp::Sin:         return ::sinf(x);
-        case (int)FastUnaryOp::Cos:         return ::cosf(x);
-        case (int)FastUnaryOp::Tan:         return ::tanf(x);
-        case (int)FastUnaryOp::Tanh:        return ::tanhf(x);
-        case (int)FastUnaryOp::Sigmoid:     return 1.0f / (1.0f + ::expf(-x));
-        case (int)FastUnaryOp::Relu:        return x > 0.0f ? x : 0.0f;
-        case (int)FastUnaryOp::Erf:         return ::erff(x);
-        case (int)FastUnaryOp::Floor:       return ::floorf(x);
-        case (int)FastUnaryOp::Ceil:        return ::ceilf(x);
-        case (int)FastUnaryOp::Round:       return ::rintf(x);
-        case (int)FastUnaryOp::Trunc:       return ::truncf(x);
-        case (int)FastUnaryOp::Sign:        return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
-        case (int)FastUnaryOp::Deg2Rad:     return x * 0.017453292519943295f;
-        case (int)FastUnaryOp::Rad2Deg:     return x * 57.29577951308232f;
-        case (int)FastUnaryOp::Lgamma:      return ::lgammaf(x);
-        case (int)FastUnaryOp::Digamma:     return f_digamma_f32(x);
-        case (int)FastUnaryOp::Clamp: {
-            if (::isnan(x)) return x;
-            float v = x;
-            if ((flags & 1) && v < p0) v = p0;
-            if ((flags & 2) && v > p1) v = p1;
-            return v;
-        }
-        case (int)FastUnaryOp::Hardswish: {
-            if (::isnan(x)) return x;
-            if (x <= -3.0f) return 0.0f;
-            if (x >= 3.0f) return x;
-            return x * (x + 3.0f) * (1.0f / 6.0f);
-        }
-        case (int)FastUnaryOp::Hardsigmoid: {
-            if (::isnan(x)) return x;
-            if (x <= -3.0f) return 0.0f;
-            if (x >= 3.0f) return 1.0f;
-            return (x + 3.0f) * (1.0f / 6.0f);
-        }
-        case (int)FastUnaryOp::Hardtanh: {
-            if (::isnan(x)) return x;
-            return x < p0 ? p0 : (x > p1 ? p1 : x);
-        }
-        case (int)FastUnaryOp::Elu:         return x > 0.0f ? x : p0 * ::expm1f(x);
-        case (int)FastUnaryOp::Celu:        return x > 0.0f ? x : p0 * ::expm1f(x / p0);
-        case (int)FastUnaryOp::Selu: {
-            const float a = 1.6732632423543772848170429916717f;
-            const float s = 1.0507009873554804934193349852946f;
-            return x > 0.0f ? (s * x) : (s * a * ::expm1f(x));
-        }
-        case (int)FastUnaryOp::Softplus: {
-            float bx = p0 * x;
-            return bx > p1 ? x : (::log1pf(::expf(bx)) / p0);
-        }
-        case (int)FastUnaryOp::Mish: {
-            float sp = x > 20.0f ? x : ::log1pf(::expf(x));
-            return x * ::tanhf(sp);
-        }
-        case (int)FastUnaryOp::Logsigmoid: {
-            float m = x < 0.0f ? x : 0.0f;
-            return m - ::log1pf(::expf(-::fabsf(x)));
-        }
-        case (int)FastUnaryOp::Gelu:        return 0.5f * x * (1.0f + ::erff(x * 0.7071067811865476f));
-        case (int)FastUnaryOp::GeluTanh: {
-            const float cubic = x * x * x;
-            const float inner = 0.7978845608028654f * __fadd_rn(x, __fmul_rn(0.044715f, cubic));
-            return (0.5f * x) * (1.0f + ::tanhf(inner));
-        }
-        case (int)FastUnaryOp::Silu:        return x / (1.0f + ::expf(-x));
-        case (int)FastUnaryOp::LeakyRelu:   return x >= 0.0f ? x : p0 * x;
-        default:                            return x;
-    }
-}
-
-template <int OP>
-__global__ void k_fast_unary_f32_vec4(
+__global__ __launch_bounds__(256) void k_fast_unary_f32_vec4(
     const float* __restrict__ x, float* __restrict__ y,
     int64_t n4, int64_t n, float p0, float p1, int flags
 ) {
     const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
     float4* __restrict__ y4 = reinterpret_cast<float4*>(y);
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         i < n4;
-         i += (int64_t)gridDim.x * blockDim.x) {
+    int64_t idx0 = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    int64_t step2 = step << 1;
+    int64_t i = idx0;
+    for (; i + step < n4; i += step2) {
+        float4 v0 = x4[i];
+        float4 v1 = x4[i + step];
+        float4 r0, r1;
+        r0.x = apply_unary_f32<OP>(v0.x, p0, p1, flags);
+        r0.y = apply_unary_f32<OP>(v0.y, p0, p1, flags);
+        r0.z = apply_unary_f32<OP>(v0.z, p0, p1, flags);
+        r0.w = apply_unary_f32<OP>(v0.w, p0, p1, flags);
+        r1.x = apply_unary_f32<OP>(v1.x, p0, p1, flags);
+        r1.y = apply_unary_f32<OP>(v1.y, p0, p1, flags);
+        r1.z = apply_unary_f32<OP>(v1.z, p0, p1, flags);
+        r1.w = apply_unary_f32<OP>(v1.w, p0, p1, flags);
+        y4[i] = r0;
+        y4[i + step] = r1;
+    }
+    if (i < n4) {
         float4 v = x4[i];
         float4 r;
         r.x = apply_unary_f32<OP>(v.x, p0, p1, flags);
@@ -156,7 +46,7 @@ __global__ void k_fast_unary_f32_vec4(
         y4[i] = r;
     }
     int64_t tail_base = n4 * 4;
-    if (blockIdx.x == 0 && threadIdx.x < 4) {
+    if (tail_base < n && blockIdx.x == 0 && threadIdx.x < 4) {
         int64_t idx = tail_base + threadIdx.x;
         if (idx < n) y[idx] = apply_unary_f32<OP>(x[idx], p0, p1, flags);
     }
@@ -178,7 +68,9 @@ template <int OP>
 static void launch_unary(const float* x, float* y, int64_t n, float p0, float p1, int flags) {
     if (n >= 4 && is_aligned16(x) && is_aligned16(y)) {
         int64_t n4 = n >> 2;
-        k_fast_unary_f32_vec4<OP><<<grid_blocks(n4), 256, 0, cudaStreamPerThread>>>(
+        constexpr bool heavy = (OP == (int)FastUnaryOp::Lgamma || OP == (int)FastUnaryOp::Digamma || OP == (int)FastUnaryOp::Erfinv);
+        int64_t eff = (!heavy && n4 >= 65536) ? ((n4 + 1) >> 1) : n4;
+        k_fast_unary_f32_vec4<OP><<<grid_blocks(eff), 256, 0, cudaStreamPerThread>>>(
             x, y, n4, n, p0, p1, flags);
     } else {
         k_fast_unary_f32_scalar<OP><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(
@@ -187,38 +79,33 @@ static void launch_unary(const float* x, float* y, int64_t n, float p0, float p1
 }
 
 template <int OP>
-__device__ __forceinline__ float apply_binary_f32(float a, float b) {
-    switch (OP) {
-        case (int)FastBinaryOp::Pow:       return f_signed_powf(a, b);
-        case (int)FastBinaryOp::Atan2:     return ::atan2f(a, b);
-        case (int)FastBinaryOp::Add:       return a + b;
-        case (int)FastBinaryOp::Sub:       return a - b;
-        case (int)FastBinaryOp::Mul:       return a * b;
-        case (int)FastBinaryOp::Div:       return a / b;
-        case (int)FastBinaryOp::Maximum:   return (::isnan(a) || ::isnan(b)) ? ::nanf("") : (a > b ? a : b);
-        case (int)FastBinaryOp::Minimum:   return (::isnan(a) || ::isnan(b)) ? ::nanf("") : (a < b ? a : b);
-        case (int)FastBinaryOp::Hypot:     return ::hypotf(a, b);
-        case (int)FastBinaryOp::LogAddExp: {
-            if (a == b && ::isinf(a)) return a;
-            float m = a > b ? a : b;
-            float d = ::fabsf(a - b);
-            return m + ::log1pf(::expf(-d));
-        }
-        default: return a;
-    }
-}
-
-template <int OP>
-__global__ void k_fast_binary_f32_vec4(
+__global__ __launch_bounds__(256) void k_fast_binary_f32_vec4(
     const float* __restrict__ x, const float* __restrict__ y,
     float* __restrict__ z, int64_t n4, int64_t n
 ) {
     const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
     const float4* __restrict__ y4 = reinterpret_cast<const float4*>(y);
     float4* __restrict__ z4 = reinterpret_cast<float4*>(z);
-    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         i < n4;
-         i += (int64_t)gridDim.x * blockDim.x) {
+    int64_t idx0 = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t step = (int64_t)gridDim.x * blockDim.x;
+    int64_t step2 = step << 1;
+    int64_t i = idx0;
+    for (; i + step < n4; i += step2) {
+        float4 a0 = x4[i], b0 = y4[i];
+        float4 a1 = x4[i + step], b1 = y4[i + step];
+        float4 r0, r1;
+        r0.x = apply_binary_f32<OP>(a0.x, b0.x);
+        r0.y = apply_binary_f32<OP>(a0.y, b0.y);
+        r0.z = apply_binary_f32<OP>(a0.z, b0.z);
+        r0.w = apply_binary_f32<OP>(a0.w, b0.w);
+        r1.x = apply_binary_f32<OP>(a1.x, b1.x);
+        r1.y = apply_binary_f32<OP>(a1.y, b1.y);
+        r1.z = apply_binary_f32<OP>(a1.z, b1.z);
+        r1.w = apply_binary_f32<OP>(a1.w, b1.w);
+        z4[i] = r0;
+        z4[i + step] = r1;
+    }
+    if (i < n4) {
         float4 a = x4[i];
         float4 b = y4[i];
         float4 r;
@@ -229,7 +116,7 @@ __global__ void k_fast_binary_f32_vec4(
         z4[i] = r;
     }
     int64_t tail_base = n4 * 4;
-    if (blockIdx.x == 0 && threadIdx.x < 4) {
+    if (tail_base < n && blockIdx.x == 0 && threadIdx.x < 4) {
         int64_t idx = tail_base + threadIdx.x;
         if (idx < n) z[idx] = apply_binary_f32<OP>(x[idx], y[idx]);
     }
@@ -251,7 +138,8 @@ template <int OP>
 static void launch_binary(const float* x, const float* y, float* z, int64_t n) {
     if (n >= 4 && is_aligned16(x) && is_aligned16(y) && is_aligned16(z)) {
         int64_t n4 = n >> 2;
-        k_fast_binary_f32_vec4<OP><<<grid_blocks(n4), 256, 0, cudaStreamPerThread>>>(x, y, z, n4, n);
+        int64_t eff = (n4 >= 65536) ? ((n4 + 1) >> 1) : n4;
+        k_fast_binary_f32_vec4<OP><<<grid_blocks(eff), 256, 0, cudaStreamPerThread>>>(x, y, z, n4, n);
     } else {
         k_fast_binary_f32_scalar<OP><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, y, z, n);
     }
@@ -1357,6 +1245,19 @@ void cuda_fast_unary_f32(
         case FastUnaryOp::GeluTanh:    launch_unary<(int)FastUnaryOp::GeluTanh>(x, y, n, p0, p1, flags); break;
         case FastUnaryOp::Silu:        launch_unary<(int)FastUnaryOp::Silu>(x, y, n, p0, p1, flags); break;
         case FastUnaryOp::LeakyRelu:   launch_unary<(int)FastUnaryOp::LeakyRelu>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Asin:        launch_unary<(int)FastUnaryOp::Asin>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Acos:        launch_unary<(int)FastUnaryOp::Acos>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Atan:        launch_unary<(int)FastUnaryOp::Atan>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Sinh:        launch_unary<(int)FastUnaryOp::Sinh>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Cosh:        launch_unary<(int)FastUnaryOp::Cosh>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Asinh:       launch_unary<(int)FastUnaryOp::Asinh>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Acosh:       launch_unary<(int)FastUnaryOp::Acosh>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Atanh:       launch_unary<(int)FastUnaryOp::Atanh>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Erfinv:      launch_unary<(int)FastUnaryOp::Erfinv>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Tanhshrink:  launch_unary<(int)FastUnaryOp::Tanhshrink>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Square:      launch_unary<(int)FastUnaryOp::Square>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Softsign:    launch_unary<(int)FastUnaryOp::Softsign>(x, y, n, p0, p1, flags); break;
+        case FastUnaryOp::Trigamma:    launch_unary<(int)FastUnaryOp::Trigamma>(x, y, n, p0, p1, flags); break;
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1376,6 +1277,9 @@ void cuda_fast_binary_f32(
         case FastBinaryOp::Minimum:   launch_binary<(int)FastBinaryOp::Minimum>(x, y, z, n); break;
         case FastBinaryOp::Hypot:     launch_binary<(int)FastBinaryOp::Hypot>(x, y, z, n); break;
         case FastBinaryOp::LogAddExp: launch_binary<(int)FastBinaryOp::LogAddExp>(x, y, z, n); break;
+        case FastBinaryOp::FloorDiv:  launch_binary<(int)FastBinaryOp::FloorDiv>(x, y, z, n); break;
+        case FastBinaryOp::Fmod:      launch_binary<(int)FastBinaryOp::Fmod>(x, y, z, n); break;
+        case FastBinaryOp::Remainder: launch_binary<(int)FastBinaryOp::Remainder>(x, y, z, n); break;
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1423,7 +1327,7 @@ void cuda_fast_scan_f32(
     int64_t inner, int is_prod
 ) {
     if (outer <= 0 || dim_size <= 0 || inner <= 0) return;
-    if (inner == 1 && dim_size <= 256) {
+    if (inner == 1) {
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (is_prod) k_scan_warp_f32<1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);
         else         k_scan_warp_f32<0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, outer, dim_size);

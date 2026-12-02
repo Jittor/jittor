@@ -2,7 +2,7 @@
 
 import jittor as jt
 
-from ..._runtime.dispatch import register_kernel, select_kernel, try_dispatch
+from ..._runtime.dispatch import cuda_fast_ops, register_kernel, select_kernel, try_dispatch
 
 
 def _embedding_renorm_indices(input):
@@ -38,6 +38,22 @@ def embedding(
     )
     if result is not None:
         return result
+    if (not scale_grad_by_freq and not sparse
+            and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
+            and weight.ndim == 2
+            and (max_norm is None or weight.is_contiguous())):
+        ops = cuda_fast_ops(weight, dtypes=("float32", "float16", "bfloat16"))
+        if ops is not None and cuda_fast_ops(input, dtypes=("int32", "int64")) is not None:
+            fast_emb = getattr(ops, "fast_embedding", None)
+            if fast_emb is not None:
+                pad_i = -1
+                if padding_idx is not None:
+                    pad_i = int(padding_idx)
+                    if pad_i < 0:
+                        pad_i += int(weight.shape[0])
+                has_mn = max_norm is not None
+                mn = float(max_norm) if has_mn else 0.0
+                return fast_emb(weight, input, pad_i, has_mn, mn, float(norm_type))
     if max_norm is not None:
         indices = select_kernel("nn.embedding_renorm_indices", input)(input)
         rows = weight[indices]

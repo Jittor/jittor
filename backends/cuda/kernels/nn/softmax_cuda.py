@@ -954,6 +954,17 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
+    fast_softmax = getattr(jt.core.ops, "fast_softmax", None)
+    if (fast_softmax is not None and not zero_all_neg_inf and length > 0
+            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)):
+        result = fast_softmax(a, -1, bool(log))
+        no_grad = jt.flags.no_grad
+        if (not log and no_grad and a.ndim in (3, 4)
+                and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                     or length >= 128)):
+            from .short_attention_cuda import record_softmax
+            record_softmax(result, a)
+        return result
     kind, threads = _softmax_schedule(length)
     cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
            if kind == "register" else

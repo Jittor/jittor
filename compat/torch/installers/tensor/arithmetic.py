@@ -40,6 +40,17 @@ def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
 def logaddexp(input, other):
     """Return ``log(exp(input) + exp(other))`` without overflowing exp()."""
     from importlib import import_module as _import_module
+    from jittor._core.dtypes import dtype_name as _dt_name
     _owner = _import_module(__package__)
+    jt = _owner.jt
+    fast_bext = getattr(jt.core.ops, "fast_binary_ext", None)
+    if (fast_bext is not None and isinstance(input, jt.Var) and isinstance(other, jt.Var)
+            and jt.flags.use_cuda and not jt.flags.amp_reg
+            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
+            and (input.placement_backend == 1 or input.placement_backend < 0)
+            and (other.placement_backend == 1 or other.placement_backend < 0)
+            and input.dtype == other.dtype
+            and _dt_name(input.dtype) in ("float32", "float16", "bfloat16")):
+        return fast_bext(input, other, 9)
     shift = _owner.jt.maximum(input, other)
     return shift + _owner.jt.log(_owner.jt.exp(input - shift) + _owner.jt.exp(other - shift))

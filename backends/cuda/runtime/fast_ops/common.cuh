@@ -91,6 +91,23 @@ __device__ __forceinline__ void unpack_pair_16f(uint32_t packed, float& f0, floa
     }
 }
 
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t pack_pair_16f(float f0, float f1) {
+    if constexpr (IS_BF16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 11
+        __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f0, f1));
+        return *reinterpret_cast<const uint32_t*>(&b2);
+#else
+        uint16_t b0 = f32_to_bf16_bits(f0);
+        uint16_t b1 = f32_to_bf16_bits(f1);
+        return static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+#endif
+    } else {
+        __half2 h2 = __float22half2_rn(make_float2(f0, f1));
+        return *reinterpret_cast<const uint32_t*>(&h2);
+    }
+}
+
 template <int DTYPE>
 __device__ __forceinline__ float load_elem_f32(const void* p, int64_t i) {
     if constexpr (DTYPE == 0) {
@@ -123,6 +140,49 @@ __device__ __forceinline__ double warp_allsum_f64(double v) {
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+}
+
+__device__ __forceinline__ int64_t warp_allsum_i64(int64_t v) {
+    long long lv = static_cast<long long>(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        lv += __shfl_xor_sync(0xffffffffu, lv, o);
+    }
+    return static_cast<int64_t>(lv);
+}
+
+__device__ __forceinline__ float warp_allmax_nan_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, o);
+        v = (isnan(v) || isnan(other)) ? CUDART_NAN_F : (other > v ? other : v);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_allmin_nan_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, o);
+        v = (isnan(v) || isnan(other)) ? CUDART_NAN_F : (other < v ? other : v);
+    }
+    return v;
+}
+
+template <int IS_MIN>
+__device__ __forceinline__ void cumminmax_combine(
+    float av, int64_t ai, float bv, int64_t bi, float& ov, int64_t& oi
+) {
+    if (isnan(av)) {
+        ov = av; oi = ai;
+        return;
+    }
+    bool b_wins = isnan(bv) || (IS_MIN ? (bv < av) : (bv > av));
+    if (b_wins) {
+        ov = bv; oi = bi;
+    } else {
+        ov = av; oi = ai;
+    }
 }
 
 struct FastOpsScratch {

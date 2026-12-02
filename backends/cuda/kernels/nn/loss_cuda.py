@@ -551,6 +551,24 @@ def _cross_entropy_cuda(output, target, weight=None, ignore_index=None, reductio
     ign = int(ignore_index) if has_ignore else 0
     red_mode = 0 if reduction == "none" else (1 if reduction == "sum" else 2)
 
+    if (dname in ("float32", "float16", "bfloat16")
+            and tname in ("int32", "int64")
+            and (weight is None or weight.dtype == x.dtype)
+            and not getattr(jt.core, "has_rocm", False)
+            and not getattr(jt.core, "has_acl", False)):
+        fast_sm = getattr(jt.core.ops, "fast_softmax", None)
+        fast_nll = getattr(jt.core.ops, "fast_nll_loss", None)
+        if fast_sm is not None and fast_nll is not None:
+            log_p = fast_sm(x, -1, True)
+            ign_val = ign if has_ignore else -100
+            if weight is None:
+                out = fast_nll(log_p, t, ign_val, red_mode)
+            else:
+                out = fast_nll(log_p, t, weight, ign_val, red_mode)
+            if reduction == "none":
+                return out.reshape(target_shape)
+            return out
+
     if jt.flags.no_grad:
         out, _, _, _ = _ce_fwd_cuda(x.contiguous(), t.contiguous(), weight, ign, has_ignore, red_mode)
     else:

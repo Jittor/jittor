@@ -134,7 +134,7 @@ class TestCudaFoundation(unittest.TestCase):
             bout = torch.bmm(torch.tensor(ba_np, device="cuda"), torch.tensor(bb_np, device="cuda"))
             np.testing.assert_allclose(bout.cpu().numpy(), ba_np @ bb_np, rtol=1e-4, atol=1e-4)
 
-            # FastSiluOp fused SwiGLU
+            # FastSiluOp fused SwiGLU (inference)
             g_np = rng.standard_normal((64, 128)).astype(np.float32)
             v_np = rng.standard_normal((64, 128)).astype(np.float32)
             g = torch.tensor(g_np, device="cuda")
@@ -142,6 +142,51 @@ class TestCudaFoundation(unittest.TestCase):
             swiglu = F.silu(g) * v
             ref_swiglu = (g_np / (1.0 + np.exp(-g_np))) * v_np
             np.testing.assert_allclose(swiglu.cpu().numpy(), ref_swiglu, rtol=1e-4, atol=1e-4)
+
+    def test_fast_silu_and_slice_fill_training_unification(self):
+        rng = np.random.default_rng(20261202)
+        with jt.flag_scope(use_cuda=1):
+            for dtype, tol in ((torch.float32, 1e-4), (torch.float16, 1e-2), (torch.bfloat16, 3e-2)):
+                x_np = rng.standard_normal((32, 64)).astype(np.float32)
+                y_np = rng.standard_normal((32, 64)).astype(np.float32)
+                dy_np = rng.standard_normal((32, 64)).astype(np.float32)
+
+                # 1-arg F.silu training forward + backward through FastSiluOp
+                x = torch.tensor(x_np, device="cuda").to(dtype).detach().requires_grad_(True)
+                dy = torch.tensor(dy_np, device="cuda").to(dtype)
+                out = F.silu(x)
+                self.assertTrue(out.requires_grad)
+                out.backward(dy)
+                xq = x.detach().float().cpu().numpy()
+                dyq = dy.detach().float().cpu().numpy()
+                sig = 1.0 / (1.0 + np.exp(-xq))
+                ref_out = xq * sig
+                ref_dx = dyq * sig * (1.0 + xq * (1.0 - sig))
+                np.testing.assert_allclose(out.detach().float().cpu().numpy(), ref_out, rtol=tol, atol=tol)
+                np.testing.assert_allclose(x.grad.detach().float().cpu().numpy(), ref_dx, rtol=tol, atol=tol)
+
+                # 2-arg FastSiluOp (SwiGLU) training forward + backward
+                g = torch.tensor(x_np, device="cuda").to(dtype).detach().requires_grad_(True)
+                u = torch.tensor(y_np, device="cuda").to(dtype).detach().requires_grad_(True)
+                out2 = jt.core.ops.fast_silu(g, u)
+                g_grad, u_grad = jt.grad(out2, [g, u], retain_graph=False)
+                gq = g.detach().float().cpu().numpy()
+                uq = u.detach().float().cpu().numpy()
+                sig2 = 1.0 / (1.0 + np.exp(-gq))
+                s2 = gq * sig2
+                ref_out2 = s2 * uq
+                ref_dg = uq * sig2 * (1.0 + gq * (1.0 - sig2))
+                ref_du = s2
+                np.testing.assert_allclose(out2.float32().numpy(), ref_out2, rtol=tol, atol=tol)
+                np.testing.assert_allclose(g_grad.float32().numpy(), ref_dg, rtol=tol, atol=tol)
+                np.testing.assert_allclose(u_grad.float32().numpy(), ref_du, rtol=tol, atol=tol)
+
+            # FastSliceFillOp on non-grad buffer inside training (no torch.no_grad())
+            mask = torch.zeros((4, 8, 8), device="cuda", dtype=torch.float32, requires_grad=False)
+            mask[1:3, ::2, 2:6] = -1e9
+            ref_m = np.zeros((4, 8, 8), dtype=np.float32)
+            ref_m[1:3, ::2, 2:6] = -1e9
+            np.testing.assert_array_equal(mask.cpu().numpy(), ref_m)
 
     def test_cudnn_conv_epilogue_compact_batch1_routing(self):
         from jittor.backends.cuda.kernels.nn import cudnn_conv_epilogue_cuda as ep

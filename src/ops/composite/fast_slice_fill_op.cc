@@ -27,7 +27,8 @@ inline int slice_fill_dtype_id(NanoString dt) {
 FastSliceFillOp::FastSliceFillOp(
     Var* x, NanoVector starts, NanoVector lens, NanoVector steps, float64 fill_val
 ) : x(x), out(nullptr), starts(starts), lens(lens), steps(steps), fill_val(fill_val) {
-    USER_CHECK(no_grad) << "fast_slice_fill requires no_grad";
+    bool grad_free = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    USER_CHECK(grad_free) << "fast_slice_fill requires no_grad or non-differentiable target";
     USER_CHECK(construction_target_backend(x) == BackendId::Cuda)
         << "fast_slice_fill requires CUDA";
     USER_CHECK(slice_fill_dtype_id(x->dtype()) >= 0)

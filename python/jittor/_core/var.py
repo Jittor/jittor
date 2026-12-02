@@ -1185,6 +1185,21 @@ def _clamp_cpu(x, min_v=None, max_v=None):
 _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
+    # Unified differentiable CUDA clamp for scalar float/int bounds.
+    if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+            and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
+            and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))
+            and _runtime_flags.use_cuda and not _runtime_flags.amp_reg
+            and not getattr(core, "has_rocm", False) and not getattr(core, "has_acl", False)):
+        pb = x.placement_backend
+        if (pb == 1 or pb < 0) and _jittor_dtype_name(x.dtype) in ("float32", "float16", "bfloat16"):
+            lo = 0.0 if min_v is None else ori_float(min_v)
+            hi = 0.0 if max_v is None else ori_float(max_v)
+            cflags = (1 if min_v is not None else 0) | (2 if max_v is not None else 0)
+            if (not (cflags == 3 and lo > hi)) and (lo == lo) and (hi == hi):
+                fast_uext = getattr(core.ops, "fast_unary_ext", None)
+                if fast_uext is not None:
+                    return fast_uext(x, 27, lo, hi, cflags)
     # `_clamp_cpu`'s graph built natively, when nothing but `_clamp_cpu` could
     # be dispatched to. The native path declines (NotImplemented) for any
     # input it does not render exactly -- a Var or numpy bound, a bool, an
@@ -1243,6 +1258,27 @@ def _outer_cpu(x, y):
 _register_kernel("outer", "*", _outer_cpu)
 
 def outer(x, y):
+    if (
+        isinstance(x, Var)
+        and isinstance(y, Var)
+        and x.ndim == 1
+        and y.ndim == 1
+        and x.dtype == y.dtype
+        and _runtime_flags.use_cuda
+        and not _runtime_flags.amp_reg
+        and not getattr(core, "has_rocm", False)
+        and not getattr(core, "has_acl", False)
+    ):
+        pbx = x.placement_backend
+        pby = y.placement_backend
+        if (
+            (pbx == 1 or pbx < 0)
+            and (pby == 1 or pby < 0)
+            and _jittor_dtype_name(x.dtype) in ("float32", "float16", "bfloat16")
+        ):
+            fast_lp = getattr(core.ops, "fast_linalg_pair", None)
+            if fast_lp is not None:
+                return fast_lp(x, y, 0, 0)
     return _try_dispatch("outer", x, y)
 
 Var.outer = outer
@@ -1390,6 +1426,28 @@ Var.type_as = type_as
 Var.astype = Var.cast
 
 def masked_fill(x, mask, value):
+    if (
+        isinstance(x, Var)
+        and isinstance(mask, Var)
+        and isinstance(value, (ori_int, ori_float, ori_bool))
+        and x.shape == mask.shape
+        and _jittor_dtype_name(mask.dtype) == "bool"
+        and _runtime_flags.use_cuda
+        and not getattr(core, "has_rocm", False)
+        and not getattr(core, "has_acl", False)
+    ):
+        pbx = x.placement_backend
+        pbm = mask.placement_backend
+        xdn = _jittor_dtype_name(x.dtype)
+        if (
+            (pbx == 1 or pbx < 0)
+            and (pbm == 1 or pbm < 0)
+            and xdn in ("float32", "float16", "bfloat16", "int32", "int64", "bool")
+            and (xdn != "int64" or not isinstance(value, ori_int) or abs(value) <= (1 << 53))
+        ):
+            fast_mf = getattr(core.ops, "fast_masked_fill", None)
+            if fast_mf is not None:
+                return fast_mf(x, mask, ori_float(value))
     import jittor as jt
     return jt.ternary(mask, value, x)
 

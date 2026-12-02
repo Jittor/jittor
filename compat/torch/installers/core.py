@@ -52,7 +52,10 @@ _UNARY_MATH_FIDELITY_DETAIL = (
 )
 
 
+from jittor._runtime.dispatch import cuda_fast_fp as _can_fast_core_cuda_fp
+
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_FAST_UNARY_EXT = getattr(jt.core.ops, "fast_unary_ext", None)
 
 
 def sign(input):
@@ -64,19 +67,15 @@ def sign(input):
     every input, so the module-level function and ``Tensor.sign`` -- which came
     from a second copy in installers/tensor.py -- disagreed on integer tensors.
     """
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 22)
-        if eager is not None:
-            return eager
+    if _FAST_UNARY_EXT is not None and _can_fast_core_cuda_fp(input):
+        return _FAST_UNARY_EXT(input, 22, 0.0, 0.0, 0)
     return (input > 0).cast(input.dtype) - (input < 0).cast(input.dtype)
 
 
 def trunc(input):
     """Round toward zero elementwise."""
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 21)
-        if eager is not None:
-            return eager
+    if _FAST_UNARY_EXT is not None and _can_fast_core_cuda_fp(input):
+        return _FAST_UNARY_EXT(input, 21, 0.0, 0.0, 0)
     return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
 
 
@@ -87,10 +86,8 @@ def frac(input):
 
 def exp2(input):
     """Return ``2 ** input`` elementwise."""
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 4)
-        if eager is not None:
-            return eager
+    if _FAST_UNARY_EXT is not None and _can_fast_core_cuda_fp(input):
+        return _FAST_UNARY_EXT(input, 4, 0.0, 0.0, 0)
     return jt.exp(input * _LN2)
 
 

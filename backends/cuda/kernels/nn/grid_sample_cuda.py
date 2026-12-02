@@ -897,10 +897,17 @@ def _supports_grid_sample_2d(input, grid, mode="bilinear", padding_mode="zeros",
 def _grid_sample_cuda(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
     mode_id = _MODE_MAP[mode]
     pad_id = _PAD_MAP[padding_mode]
+    dname = _dtype_name(input.dtype)
     with device_scope_like(input):
-        if (jt.flags.no_grad and _dtype_name(input.dtype) == "float32"
+        if (jt.flags.no_grad and dname == "float32"
                 and _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners)):
             return _grid_sample_capture_bilinear(input, grid, mode, padding_mode, align_corners)
+        if (dname in ("float32", "float16", "bfloat16")
+                and not getattr(jt.core, "has_rocm", False)
+                and not getattr(jt.core, "has_acl", False)):
+            fast_gs = getattr(jt.core.ops, "fast_grid_sample", None)
+            if fast_gs is not None:
+                return fast_gs(input, grid, mode_id, pad_id, bool(align_corners))
         if jt.flags.no_grad:
             return _grid_sample_2d_fwd_code(
                 input.contiguous(), grid.contiguous(), mode_id, pad_id, bool(align_corners)
@@ -975,6 +982,13 @@ class _AffineGrid4dCuda(jt.Function):
 
 def _affine_grid_4d_cuda(theta, N, C, H, W, align_corners):
     dname = _dtype_name(theta.dtype)
+    if (dname in ("float32", "float16", "bfloat16")
+            and int(theta.shape[0]) == int(N)
+            and not getattr(jt.core, "has_rocm", False)
+            and not getattr(jt.core, "has_acl", False)):
+        fast_ag = getattr(jt.core.ops, "fast_affine_grid", None)
+        if fast_ag is not None:
+            return fast_ag(theta, int(H), int(W), bool(align_corners))
     if dname not in ("float32", "float64"):
         return None
     with device_scope_like(theta):

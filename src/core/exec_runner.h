@@ -39,4 +39,11 @@ namespace jittor {
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                    vector<Var*>& vars, bool device_sync, int entry_device);
 
+// Fast unified execution path for a single ready CUDA op (both training and
+// inference, preserving all autograd edges, stream handoff, error reporting,
+// and device sync). Returns true if handled, false to fall back to full plan.
+bool try_run_single_cuda_op_fast(
+    Executor& exe, Op* op, const vector<Var*>& vars,
+    bool device_sync, bool weak_sync, int entry_device);
+
 } // jittor

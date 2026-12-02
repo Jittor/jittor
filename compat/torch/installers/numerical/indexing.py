@@ -18,6 +18,19 @@ def take_along_dim(input, indices, dim=None):
 def _masked_select_impl(input, mask, out=None):
     # Keep the compatibility boundary: ``out`` is accepted for API shape
     # compatibility but is not populated by this approximate fallback.
+    from . import jt
+    from jittor._core.dtypes import dtype_name as _dt_name
+    if (isinstance(input, jt.Var) and isinstance(mask, jt.Var)
+            and tuple(input.shape) == tuple(mask.shape)
+            and _dt_name(mask.dtype) == "bool"
+            and 0 <= input.numel() <= 2147483647
+            and jt.flags.use_cuda and not jt.flags.amp_reg
+            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
+            and (input.placement_backend == 1 or input.placement_backend < 0)
+            and (mask.placement_backend == 1 or mask.placement_backend < 0)):
+        fast_ms = getattr(jt.core.ops, "fast_masked_select", None)
+        if fast_ms is not None:
+            return fast_ms(input, mask)
     return input[mask]
 
 
@@ -85,6 +98,18 @@ def tensor_split(input, indices_or_sections, dim=0):
 
 def take(input, index):
     """Select flattened elements using Torch's ``take`` semantics."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name as _dt_name
+    if (isinstance(input, jt.Var) and isinstance(index, jt.Var)
+            and input.numel() > 0 and index.numel() > 0
+            and _dt_name(index.dtype) in ("int32", "int64")
+            and jt.flags.use_cuda and not jt.flags.amp_reg
+            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
+            and (input.placement_backend == 1 or input.placement_backend < 0)
+            and (index.placement_backend == 1 or index.placement_backend < 0)):
+        fast_g = getattr(jt.core.ops, "fast_gather", None)
+        if fast_g is not None:
+            return fast_g(input, index, 0, 2)
     return input.reshape((-1,))[index]
 
 

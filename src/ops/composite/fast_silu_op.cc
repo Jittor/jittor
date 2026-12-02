@@ -21,8 +21,6 @@ static int fast_silu_dtype_id(NanoString dt) {
 }
 
 FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), out(nullptr) {
-    USER_CHECK(no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled))
-        << "fast_silu requires no_grad or non-differentiable input";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
@@ -36,15 +34,13 @@ FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), out(nullptr) {
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, x->dtype());
-    out->set_stop_grad();
+    bool grad_off = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_off) {
+        x->set_flag(VarFlags::_needed_by_backward);
+    }
 }
 
 FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), out(nullptr) {
-    auto grad_off = [](const Var* v) {
-        return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
-    };
-    USER_CHECK(no_grad || (grad_off(x) && grad_off(y)))
-        << "fast_silu requires no_grad or non-differentiable inputs";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
     if (!x->is_contiguous() || !y->is_contiguous()) {
@@ -60,12 +56,68 @@ FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), out(nullptr) {
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, x->dtype());
-    out->set_stop_grad();
+    auto grad_off = [](const Var* v) {
+        return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
+    };
+    if (!no_grad && !(grad_off(x) && grad_off(y))) {
+        x->set_flag(VarFlags::_needed_by_backward);
+        if (!grad_off(x)) {
+            y->set_flag(VarFlags::_needed_by_backward);
+        }
+    }
 }
 
-VarPtr FastSiluOp::grad(Var*, Var*, Var*, int) {
-    USER_ERROR << "fast_silu is inference-only and has no backward";
-    return nullptr;
+VarPtr FastSiluOp::grad(Var* out, Var* dout, Var* v, int v_index) {
+    (void)out;
+    (void)v;
+    static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+    static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+    static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+    static auto make_number = op_constructor<VarPtr, float, Var*>("number");
+    const bool widen = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16);
+    VarPtr xf_hold, df_hold;
+    Var* xf = x;
+    Var* df = dout;
+    if (widen) {
+        xf_hold = make_unary(x, ns_float32);
+        xf = xf_hold.ptr;
+        if (dout->dtype() != ns_float32) {
+            df_hold = make_unary(dout, ns_float32);
+            df = df_hold.ptr;
+        }
+    } else if (dout->dtype() != x->dtype()) {
+        df_hold = make_unary(dout, x->dtype());
+        df = df_hold.ptr;
+    }
+    VarPtr sig = make_unary(xf, ns_sigmoid);
+    if (y && v_index == 1) {
+        VarPtr s = make_binary(xf, sig.ptr, ns_multiply);
+        VarPtr dy = make_binary(df, s.ptr, ns_multiply);
+        return widen ? make_unary(dy.ptr, y->dtype()) : dy;
+    }
+    VarPtr one = make_number(1.0f, xf);
+    VarPtr zero = make_number(0.0f, xf);
+    VarPtr neg88 = make_number(-88.0f, xf);
+    VarPtr one_minus_sig = make_binary(one.ptr, sig.ptr, ns_subtract);
+    VarPtr x_oms = make_binary(xf, one_minus_sig.ptr, ns_multiply);
+    VarPtr inner = make_binary(one.ptr, x_oms.ptr, ns_add);
+    VarPtr dsilu_raw = make_binary(sig.ptr, inner.ptr, ns_multiply);
+    VarPtr under = make_binary(xf, neg88.ptr, ns_less);
+    VarPtr dsilu = make_ternary(under.ptr, zero.ptr, dsilu_raw.ptr);
+    Var* scale = df;
+    VarPtr scale_hold;
+    if (y) {
+        VarPtr yf_hold;
+        Var* yf = y;
+        if (widen) {
+            yf_hold = make_unary(y, ns_float32);
+            yf = yf_hold.ptr;
+        }
+        scale_hold = make_binary(df, yf, ns_multiply);
+        scale = scale_hold.ptr;
+    }
+    VarPtr dx = make_binary(scale, dsilu.ptr, ns_multiply);
+    return widen ? make_unary(dx.ptr, x->dtype()) : dx;
 }
 
 void FastSiluOp::infer_shape() {

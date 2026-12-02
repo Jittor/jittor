@@ -1,0 +1,28 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#pragma once
+#include "core/op.h"
+
+namespace jittor {
+
+// Unified differentiable CUDA indexing read op:
+// mode: 0=gather(x, dim, idx), 1=index_select(x, dim, idx), 2=take(x, idx)
+struct FastGatherOp : Op {
+    Var* x;
+    Var* idx;
+    Var* out;
+    int dim;
+    int mode;
+
+    FastGatherOp(Var* x, Var* idx, int dim, int mode);
+
+    const char* name() const override { return "fast_gather"; }
+    VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
+    void infer_shape() override;
+    void run() override;
+};
+
+} // namespace jittor

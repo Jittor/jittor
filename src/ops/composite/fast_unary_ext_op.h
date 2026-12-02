@@ -1,0 +1,29 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#pragma once
+#include "core/op.h"
+
+namespace jittor {
+
+// Unified differentiable CUDA extended unary math & activation op
+// (FP32 / FP16 / BF16, zero JIT, exact FP32-opmath grad()).
+struct FastUnaryExtOp : Op {
+    Var* x;
+    Var* out;
+    int op_code;
+    float p0;
+    float p1;
+    int flags_arg;
+
+    FastUnaryExtOp(Var* x, int op_code, float64 p0=0.0, float64 p1=0.0, int flags_arg=0);
+
+    const char* name() const override { return "fast_unary_ext"; }
+    VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
+    void infer_shape() override;
+    void run() override;
+};
+
+} // namespace jittor

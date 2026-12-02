@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from jittor._core.function import Function
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import cuda_fast_ops, register_kernel
 
 
 # Templated on the element type. Hard-coded `float*` meant a float64 Var could
@@ -289,7 +289,31 @@ class _CudaGammaSampler(Function):
 register_kernel("math.sample_gamma", "cuda", _CudaGammaSampler.apply, dtypes={"float32", "float64"})
 
 
-for _backend in ("cuda", "rocm_legacy", "corex_legacy"):
+def _fast_lgamma_cuda(owner, x):
+    ops = cuda_fast_ops(x, dtypes=("float32", "float16", "bfloat16"))
+    if ops is not None:
+        fast_uext = getattr(ops, "fast_unary_ext", None)
+        if fast_uext is not None:
+            return fast_uext(x, 25, 0.0, 0.0, 0)
+    return _gamma_cuda(owner, x)
+
+
+def _fast_digamma_cuda(owner, x):
+    ops = cuda_fast_ops(x, dtypes=("float32", "float16", "bfloat16"))
+    if ops is not None:
+        fast_uext = getattr(ops, "fast_unary_ext", None)
+        if fast_uext is not None:
+            return fast_uext(x, 26, 0.0, 0.0, 0)
+    return _digamma_cuda(owner, x)
+
+
+register_kernel("math.lgamma", "cuda", _fast_lgamma_cuda, dtypes={"float32", "float16", "bfloat16"})
+register_kernel("math.lgamma", "cuda", _gamma_cuda, dtypes={"float64"})
+register_kernel("math.digamma", "cuda", _fast_digamma_cuda, dtypes={"float32", "float16", "bfloat16"})
+register_kernel("math.digamma", "cuda", _digamma_cuda, dtypes={"float64"})
+register_kernel("math.polygamma", "cuda", _polygamma_cuda, dtypes={"float32"})
+
+for _backend in ("rocm_legacy", "corex_legacy"):
     # float64 as well, now that both kernels follow the Var's element type. It
     # used to fall through to the primitive-op composite, which is a ~1e-7
     # series; these call the device's own double-precision `::lgamma`/series.

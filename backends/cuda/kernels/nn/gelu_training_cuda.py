@@ -256,7 +256,7 @@ __device__ __forceinline__ float jt_gelu_fwd(float v) {
     float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
     return 0.5f * v * (1.0f + tanhf(inner));
 }
-""" + _GELU_FWD
+""" + _GELU_FWD.replace("GELU_VECTOR_THREADS", "256")
 
 _GELU_TANH_BWD = _GELU_TANH_DERIVATIVE + r"""
 __global__ static void gelu_tanh_backward_vec16(

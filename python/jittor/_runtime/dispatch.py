@@ -582,3 +582,77 @@ def override_kernel(op, backend, implementation, *, dtypes=None,
             else:
                 _kernels.pop((op, backend), None)
             _invalidate()
+
+
+_CUDA_FAST_FP_DTYPES = frozenset(("float32", "float16", "bfloat16"))
+_FAST_BOUND_NATIVE = None
+_FAST_FLAGS = None
+_FAST_OPS = None
+_FAST_VAR_TYPE = None
+_FAST_HAS_CUDA_HOST = False
+
+
+def _bind_cuda_fast_handles():
+    global _FAST_BOUND_NATIVE, _FAST_FLAGS, _FAST_OPS, _FAST_VAR_TYPE, _FAST_HAS_CUDA_HOST
+    native = sys.modules.get("jittor")
+    if native is None:
+        return False
+    core = getattr(native, "core", None)
+    flags = getattr(native, "flags", None)
+    if core is None or flags is None:
+        return False
+    ops = getattr(core, "ops", None)
+    var_type = getattr(core, "Var", None)
+    if ops is None or var_type is None:
+        return False
+    _FAST_BOUND_NATIVE = native
+    _FAST_FLAGS = flags
+    _FAST_OPS = ops
+    _FAST_VAR_TYPE = var_type
+    _FAST_HAS_CUDA_HOST = (
+        not getattr(core, "has_rocm", False) and not getattr(core, "has_acl", False)
+    )
+    return True
+
+
+def cuda_fast_ops(*tensors, dtypes=None, allow_amp=False):
+    """Return ``jittor.core.ops`` when tensors can execute unified CUDA ``fast_*`` ops."""
+    if _FAST_BOUND_NATIVE is not sys.modules.get("jittor"):
+        if not _bind_cuda_fast_handles():
+            return None
+    flags = _FAST_FLAGS
+    if not _FAST_HAS_CUDA_HOST or not flags.use_cuda:
+        return None
+    if not allow_amp and flags.amp_reg:
+        return None
+    var_type = _FAST_VAR_TYPE
+    for t in tensors:
+        if t is None:
+            continue
+        if type(t) is not var_type and not isinstance(t, var_type):
+            return None
+        pb = t.placement_backend
+        if pb != 1 and pb >= 0:
+            return None
+        if dtypes is not None and _jittor_dtype_name(t.dtype) not in dtypes:
+            return None
+    return _FAST_OPS
+
+
+def cuda_fast_fp(x, allow_amp=False):
+    """Return True if ``x`` is a float32/float16/bfloat16 tensor eligible for CUDA ``fast_*`` ops."""
+    if _FAST_BOUND_NATIVE is not sys.modules.get("jittor"):
+        if not _bind_cuda_fast_handles():
+            return False
+    flags = _FAST_FLAGS
+    if not _FAST_HAS_CUDA_HOST or not flags.use_cuda:
+        return False
+    if not allow_amp and flags.amp_reg:
+        return False
+    var_type = _FAST_VAR_TYPE
+    if type(x) is not var_type and not isinstance(x, var_type):
+        return False
+    pb = x.placement_backend
+    if pb != 1 and pb >= 0:
+        return False
+    return _jittor_dtype_name(x.dtype) in _CUDA_FAST_FP_DTYPES

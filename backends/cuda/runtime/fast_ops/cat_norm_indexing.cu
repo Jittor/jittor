@@ -1253,24 +1253,7 @@ __global__ void k_silu_16f_scalar(
     }
 }
 
-// ---- Fast O(L) CumMax / CumMin (first-index tie-breaking, NaN-propagating) ----
-template <int IS_MIN>
-__device__ __forceinline__ void cumminmax_combine(
-    float av, int64_t ai, float bv, int64_t bi, float& ov, int64_t& oi
-) {
-    // a precedes b. Keep a if a is NaN; else take b if b is NaN or strictly better.
-    if (isnan(av)) {
-        ov = av; oi = ai;
-        return;
-    }
-    bool b_wins = isnan(bv) || (IS_MIN ? (bv < av) : (bv > av));
-    if (b_wins) {
-        ov = bv; oi = bi;
-    } else {
-        ov = av; oi = ai;
-    }
-}
-
+// ---- Fast O(L) CumMax / CumMin (uses cumminmax_combine from common.cuh) ----
 template <int IS_MIN>
 __global__ void k_cumminmax_warp_f32(
     const float* __restrict__ xp,

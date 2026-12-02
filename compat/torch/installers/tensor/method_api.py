@@ -224,7 +224,7 @@ def _strip_assignment_leading_axes(value, region_rank):
 
 
 def _try_scalar_slice_fill(self, slices, value):
-    if (not _owner.jt.flags.no_grad
+    if (not (_owner.jt.flags.no_grad or self.is_stop_grad())
             or not _owner.jt.flags.use_cuda
             or not _owner.jt.has_cuda
             or isinstance(value, _NativeVar)

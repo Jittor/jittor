@@ -1168,7 +1168,12 @@ int cuda_fast_svd_batched_f32(
     std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
     auto& sc = fast_ops_detail::device_scratch(dev_id);
     if (!sc.ensure_counts()) return 0;
-    if (M >= N && M <= 76 && N <= 76 && batch <= 65535) {
+    // On consumer Ada/Ampere GPUs FP64 throughput is 1/64 of FP32, so the
+    // FP64-accumulating shared-memory Jacobi SVD wins for small matrices
+    // (N <= 32) or large batches (batch >= 16), while cuSOLVER sgesvd is
+    // ~3x faster for small batches of N=48..76.
+    const bool use_jacobi = M >= N && ((M <= 32 && N <= 32) || (batch >= 16 && M <= 64 && N <= 64)) && batch <= 65535;
+    if (use_jacobi) {
         size_t smem_bytes = static_cast<size_t>(N * (M + 1) + N * (N + 1) + N) * sizeof(float)
                           + static_cast<size_t>(N) * sizeof(int);
         if (smem_bytes <= 48000) {

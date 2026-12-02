@@ -2279,10 +2279,13 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
 
 bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
         NanoVector steps, float64 fill_val) {
-    if (!no_grad || graph_capture_active() || is_view() || views) return false;
+    Var* target = var;
+    bool grad_free = no_grad
+        || target->is_stop_grad()
+        || target->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_free || graph_capture_active() || is_view() || views) return false;
     if (!has_op("fast_slice_fill")) return false;
     const bool capturing_step = state_capture_active();
-    Var* target = var;
     const int rank = (int)target->shape.size();
     const auto dtype = target->dtype();
     if (rank < 1 || rank > 8 || (int)starts.size() != rank

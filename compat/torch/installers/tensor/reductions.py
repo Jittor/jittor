@@ -67,6 +67,48 @@ def _reduce_index(result):
     return result.int64()
 
 
+def _try_fast_arg_reduce(jt, x, dim, keepdim, is_min):
+    from jittor._core.dtypes import dtype_name as _dt_name
+    fast_ar = getattr(jt.core.ops, "fast_arg_reduce", None)
+    if (fast_ar is None or not isinstance(x, jt.Var) or not jt.flags.use_cuda
+            or jt.flags.amp_reg or getattr(jt, "has_rocm", False) or getattr(jt, "has_acl", False)
+            or x.ndim == 0 or x.numel() == 0):
+        return None
+    pb = x.placement_backend
+    if pb != 1 and pb >= 0:
+        return None
+    if _dt_name(x.dtype) not in ("float32", "float16", "bfloat16", "int32", "int64"):
+        return None
+    norm_dim = dim + x.ndim if dim < 0 else dim
+    if norm_dim != x.ndim - 1 or x.shape[norm_dim] <= 0:
+        return None
+    rows = x.numel() // x.shape[norm_dim]
+    if rows < 8 and x.shape[norm_dim] > 16384:
+        return None
+    return fast_ar(x, bool(is_min), bool(keepdim))
+
+
+def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
+    from jittor._core.dtypes import dtype_name as _dt_name
+    fast_rext = getattr(jt.core.ops, "fast_reduce_ext", None)
+    if (fast_rext is None or not isinstance(x, jt.Var) or not jt.flags.use_cuda
+            or jt.flags.amp_reg or getattr(jt, "has_rocm", False) or getattr(jt, "has_acl", False)
+            or x.ndim == 0 or x.numel() == 0):
+        return None
+    pb = x.placement_backend
+    if pb != 1 and pb >= 0:
+        return None
+    if _dt_name(x.dtype) not in ("float32", "float16", "bfloat16"):
+        return None
+    norm_dim = dim + x.ndim if dim < 0 else dim
+    if norm_dim != x.ndim - 1 or x.shape[norm_dim] <= corr_val:
+        return None
+    rows = x.numel() // x.shape[norm_dim]
+    if rows < 8 and x.shape[norm_dim] > 65536:
+        return None
+    return fast_rext(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
+
+
 def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return the indices of the maxima, as Torch's ``argmax`` does."""
     from importlib import import_module as _import_module
@@ -76,7 +118,15 @@ def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     if keepdims is not None:
         keepdim = keepdims
     if dim is None:
-        return _owner._reduce_index(_owner._NATIVE_ARGMAX(input.reshape(-1), 0))
+        flat = input.reshape(-1)
+        fast = _try_fast_arg_reduce(_owner.jt, flat, 0, False, False)
+        if fast is not None:
+            return fast[1]
+        return _owner._reduce_index(_owner._NATIVE_ARGMAX(flat, 0))
+    if isinstance(dim, int):
+        fast = _try_fast_arg_reduce(_owner.jt, input, dim, keepdim, False)
+        if fast is not None:
+            return fast[1]
     try:
         result = _owner._NATIVE_ARGMAX(input, dim, keepdims=keepdim)
     except TypeError:
@@ -93,7 +143,15 @@ def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
     if keepdims is not None:
         keepdim = keepdims
     if dim is None:
-        return _owner._reduce_index(_owner._NATIVE_ARGMIN(input.reshape(-1), 0))
+        flat = input.reshape(-1)
+        fast = _try_fast_arg_reduce(_owner.jt, flat, 0, False, True)
+        if fast is not None:
+            return fast[1]
+        return _owner._reduce_index(_owner._NATIVE_ARGMIN(flat, 0))
+    if isinstance(dim, int):
+        fast = _try_fast_arg_reduce(_owner.jt, input, dim, keepdim, True)
+        if fast is not None:
+            return fast[1]
     try:
         result = _owner._NATIVE_ARGMIN(input, dim, keepdims=keepdim)
     except TypeError:
@@ -141,12 +199,9 @@ def _maxmin(which, x, *args, **kwargs):
         val = native(x, dim, keepdims=keepdim)
         return _owner._MinMax(val, idx.int64())
     if isinstance(dim, int):
-        if not _CUDA_EAGER_RED_PROBED:
-            _probe_eager_red()
-        if _CUDA_EAGER_MINMAX is not None:
-            eager = _CUDA_EAGER_MINMAX(x, dim, bool(keepdim), which == "min")
-            if eager is not None:
-                return _owner._MinMax(eager[0], eager[1])
+        fast = _try_fast_arg_reduce(_owner.jt, x, dim, keepdim, which == "min")
+        if fast is not None:
+            return _owner._MinMax(fast[0], fast[1])
     native_arg = _owner._NATIVE_ARGMAX if which == "max" else _owner._NATIVE_ARGMIN
     try:
         res = native_arg(x, dim, keepdims=keepdim)
@@ -224,12 +279,9 @@ def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     kept = bool(keepdim) or bool(keepdims)
     if isinstance(dim, int):
         corr_val = (float(correction) if correction is not None else (1.0 if biased else 0.0))
-        if not _CUDA_EAGER_RED_PROBED:
-            _probe_eager_red()
-        if _CUDA_EAGER_VAR_STD is not None:
-            eager = _CUDA_EAGER_VAR_STD(input, dim, corr_val, kept, False)
-            if eager is not None:
-                return eager
+        fast_v = _try_fast_var_std(_owner.jt, input, dim, corr_val, kept, False)
+        if fast_v is not None:
+            return fast_v
         from jittor._runtime.dispatch import try_dispatch
         from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
         fast = try_dispatch("math.var_std_lastdim", input, dim, corr_val, kept, False)
@@ -254,12 +306,9 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
         biased = _owner._correction_to_unbiased(unbiased, correction)
         kept = bool(keepdim) or bool(keepdims)
         corr_val = (float(correction) if correction is not None else (1.0 if biased else 0.0))
-        if not _CUDA_EAGER_RED_PROBED:
-            _probe_eager_red()
-        if _CUDA_EAGER_VAR_STD is not None:
-            eager = _CUDA_EAGER_VAR_STD(input, eff_dim, corr_val, kept, True)
-            if eager is not None:
-                return eager
+        fast_s = _try_fast_var_std(_owner.jt, input, eff_dim, corr_val, kept, True)
+        if fast_s is not None:
+            return fast_s
         from jittor._runtime.dispatch import try_dispatch
         from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
         fast = try_dispatch("math.var_std_lastdim", input, eff_dim, corr_val, kept, True)
