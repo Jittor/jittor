@@ -34,11 +34,27 @@ _adaptive_math = importlib.import_module("jittor.nn.functional.pooling.adaptive"
 _core3d_math = importlib.import_module("jittor.nn.functional.pooling.core_3d")
 _unpool_math = importlib.import_module("jittor.nn.functional.pooling.unpool")
 
+def _pool_fields(value):
+    # Registration is Module bookkeeping; pool configuration stays unchanged.
+    # Verify the new metadata independently, including child order and identity,
+    # before comparing the historical configuration and pickle contracts.
+    fields = tuple((key, item) for key, item in value.__dict__.items()
+                   if key != "_registered_modules")
+    children = tuple((key, item) for key, item in fields
+                     if isinstance(item, jt.Module))
+    registered = value.__dict__.get("_registered_modules", {})
+    assert isinstance(registered, dict)
+    assert tuple(registered) == tuple(key for key, _ in children)
+    assert all(registered[key] is item for key, item in children)
+    assert tuple(value.named_children()) == children
+    return fields
+
+
 def _summarize(value):
     if isinstance(value, jt.Module):
         return (
             type(value).__name__,
-            tuple((key, _summarize(item)) for key, item in value.__dict__.items()),
+            tuple((key, _summarize(item)) for key, item in _pool_fields(value)),
         )
     return value
 
@@ -339,7 +355,7 @@ class TestPoolStructure(unittest.TestCase):
         )
         restored = pickle.loads(legacy_pickle)
         self.assertIs(type(restored), pool_facade.Pool)
-        self.assertEqual(restored.__dict__, instance.__dict__)
+        self.assertEqual(dict(_pool_fields(restored)), dict(_pool_fields(instance)))
 
     def _assert_function_dispatch(self, attribute, invoke, expected):
         marker = object()
@@ -518,8 +534,8 @@ class TestPoolStructure(unittest.TestCase):
             instance(value).numpy()
             restored = pickle.loads(pickle.dumps(instance))
             with self.subTest(instance=type(instance).__name__):
-                self.assertEqual(tuple(instance.__dict__.items()), expected)
-                self.assertEqual(tuple(restored.__dict__.items()), expected)
+                self.assertEqual(_pool_fields(instance), expected)
+                self.assertEqual(_pool_fields(restored), expected)
                 self.assertEqual(tuple(instance.state_dict()), ())
                 self.assertEqual(tuple(restored.state_dict()), ())
 
