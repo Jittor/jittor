@@ -27,13 +27,33 @@ class Distribution:
     '''
     has_rsample = False
     arg_constraints = {}
-    batch_shape = ()
-    event_shape = ()
+    _batch_shape = ()
+    _event_shape = ()
 
     def __init__(self, batch_shape=(), event_shape=(), validate_args=None):
-        self.batch_shape = tuple(batch_shape)
-        self.event_shape = tuple(event_shape)
+        self._batch_shape = tuple(batch_shape)
+        self._event_shape = tuple(event_shape)
         self._validate_args = validate_args
+
+    @property
+    def batch_shape(self):
+        return self._batch_shape
+
+    @batch_shape.setter
+    def batch_shape(self, value):
+        self._batch_shape = tuple(value)
+
+    @property
+    def event_shape(self):
+        return self._event_shape
+
+    @event_shape.setter
+    def event_shape(self, value):
+        self._event_shape = tuple(value)
+
+    @property
+    def support(self):
+        raise NotImplementedError
 
     def _extended_shape(self, sample_shape=None):
         return _full_shape(sample_shape, self.batch_shape, self.event_shape)

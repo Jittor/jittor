@@ -156,17 +156,24 @@ def vmap(func, in_dims=0, out_dims=0, *_a, **_k):
             sub = []
             for a, d in zip(args, ids):
                 if d is None:
-                    sub.append(a)
+                    if (not isinstance(a, jt.Var)
+                            and hasattr(type(a), "__torch_function__")
+                            and hasattr(a, "copy")):
+                        sub.append(a.copy())
+                    else:
+                        sub.append(a)
                 else:
                     idx = [slice(None)] * a.ndim; idx[d] = i
                     sub.append(a[tuple(idx)])
             r = func(*sub)
-            if not isinstance(r, jt.Var):
+            if not isinstance(r, jt.Var) and not hasattr(type(r), "__torch_function__"):
                 r = jt.array(r)
             outs.append(r)
         # Native scalar results are genuinely 0-D. Singleton dimensions in
         # non-scalar results are real output axes and must survive batching.
         od = out_dims if isinstance(out_dims, int) else (out_dims[0] if out_dims else 0)
+        if outs and hasattr(type(outs[0]), "__torch_function__"):
+            return get_install_context(jt).target_namespace.stack(outs, dim=od)
         return jt.stack(outs, dim=od)
     wrapped._jittor_vmap_base = base_func
     wrapped._jittor_vmap_specs = specs

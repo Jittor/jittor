@@ -30,11 +30,39 @@ class Sequential(jt.Module):
                     self.append(module)
             else:
                 self.append(mod)
+        self.__dict__["_modules"] = self.layers
+        self._parameters
+        self._buffers
+
+    def _resolve_key(self, idx):
+        if isinstance(idx, str):
+            return idx
+        keys = list(self.layers.keys())
+        if isinstance(idx, int):
+            if idx < 0:
+                idx += len(keys)
+            if not (0 <= idx < len(keys)):
+                raise IndexError("index {} is out of range".format(idx))
+            return keys[idx]
+        raise TypeError("indices must be integers or str, not {}".format(type(idx).__name__))
 
     def __getitem__(self, idx):
         if isinstance(idx, slice) or idx not in self.layers:
             return list(self.layers.values())[idx]
         return self.layers[idx]
+
+    def __setitem__(self, idx, module):
+        key = self._resolve_key(idx)
+        self.add_module(key, module)
+
+    def __delitem__(self, idx):
+        if isinstance(idx, slice):
+            keys = list(self.layers.keys())[idx]
+            for key in keys:
+                del self.layers[key]
+            return
+        key = self._resolve_key(idx)
+        del self.layers[key]
 
     def __iter__(self):
         return self.layers.values().__iter__()
@@ -96,6 +124,7 @@ class Sequential(jt.Module):
         index = max(0, min(index, count))
         values.insert(index, mod)
         self.layers = collections.OrderedDict((str(i), value) for i, value in enumerate(values))
+        self.__dict__["_modules"] = self.layers
         return self
 
     def add_module(self, name, mod):
@@ -112,6 +141,11 @@ class Sequential(jt.Module):
     @property
     def _modules(self):
         return self.layers
+
+    @_modules.setter
+    def _modules(self, value):
+        self.layers = value
+        self.__dict__["_modules"] = value
 
     def __setattr__(self, key, value) -> None:
         if isinstance(key, str) and key.isdigit():
