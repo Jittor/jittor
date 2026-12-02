@@ -70,13 +70,26 @@ static inline void setup_allocator_before_insert(
     a->setup_unregistered(underlying);
     if (underlying) pending_node.push_front(a);
 }
-static inline void setup_allocator_publish_noexcept(
-    Allocator*, list<SFRLAllocator*>&
-) noexcept {}
-static inline void setup_allocator_publish_noexcept(
-    SFRLAllocator* a, list<SFRLAllocator*>& pending_node
-) noexcept {
-    a->register_global_node(pending_node);
+static inline void setup_allocator_commit(
+    Allocator*, unique_ptr<Allocator>& a, unique_ptr<Allocator>* slot_ptr,
+    list<SFRLAllocator*>&
+) {
+    std::lock_guard<std::mutex> guard(allocators_mutex);
+    *slot_ptr = move(a);
+}
+static inline void setup_allocator_commit(
+    SFRLAllocator* p, unique_ptr<Allocator>& a, unique_ptr<Allocator>* slot_ptr,
+    list<SFRLAllocator*>& pending_node
+) {
+    // Acquire Level 1 (`sfrl_allocators_mu`) then Level 3 (`allocators_mutex`)
+    // before performing the two noexcept state transitions (`list::splice` and
+    // `unique_ptr` move-assign) atomically. Neither lock is acquired inside a
+    // noexcept function, and no throw can occur between publication and
+    // ownership transfer.
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    std::lock_guard<std::mutex> guard(allocators_mutex);
+    p->register_global_node_locked(pending_node);
+    *slot_ptr = move(a);
 }
 
 template <class T>
@@ -97,20 +110,14 @@ Allocator* setup_allocator(Allocator* underlying) {
     list<SFRLAllocator*> pending_node;
     setup_allocator_before_insert(a.get(), underlying, pending_node);
     T* p = a.get();
-    // Pre-allocate the map slot before publishing into `sfrl_allocators`.
-    // Everything after this block (list::splice and unique_ptr move-assign) is
-    // noexcept, so `a` can never throw after publication and no caller can
-    // observe `p` in `allocators` before it is registered in `sfrl_allocators`.
+    unique_ptr<Allocator> owned(move(a));
+    // Pre-allocate the map slot before committing publication and ownership.
     unique_ptr<Allocator>* slot_ptr = nullptr;
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         slot_ptr = &allocators[key];
     }
-    setup_allocator_publish_noexcept(p, pending_node);
-    {
-        std::lock_guard<std::mutex> guard(allocators_mutex);
-        *slot_ptr = move(a);
-    }
+    setup_allocator_commit(p, owned, slot_ptr, pending_node);
     return p;
 }
 

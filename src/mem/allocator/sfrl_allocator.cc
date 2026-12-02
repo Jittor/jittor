@@ -805,8 +805,7 @@ void SFRLAllocator::setup_unregistered(Allocator* underlying) {
     }
 }
 
-void SFRLAllocator::register_global_node(list<SFRLAllocator*>& pending_node) noexcept {
-    std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
+void SFRLAllocator::register_global_node_locked(list<SFRLAllocator*>& pending_node) noexcept {
     if (underlying && !registered && !pending_node.empty()) {
         sfrl_allocators.splice(sfrl_allocators.begin(), pending_node);
         iter = sfrl_allocators.begin();

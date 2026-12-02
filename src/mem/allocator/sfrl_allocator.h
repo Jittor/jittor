@@ -332,7 +332,8 @@ struct SFRLAllocator : Allocator {
     void fence_capture(vector<Allocation>& held);
     void try_free_this_allocator();
     void setup_unregistered(Allocator* underlying);
-    void register_global_node(list<SFRLAllocator*>& pending_node) noexcept;
+    // Caller holds `sfrl_allocators_mu`; splices pre-allocated node without throwing.
+    void register_global_node_locked(list<SFRLAllocator*>& pending_node) noexcept;
     void setup(Allocator* underlying);
     uint64 flags() const override { return underlying_cached ? cached_flags : underlying->flags(); }
     int device() const override { return underlying_cached ? cached_device : underlying->device(); }
