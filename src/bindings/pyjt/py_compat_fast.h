@@ -399,4 +399,17 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     PyObject* tensor_type, int dev_id);
 
+// Validate a ModuleRegions `_ModuleState` snapshot (module tree attributes,
+// list/dict containers, and parameter var pointers / requires_grad flags)
+// without per-submodule Python tuple allocations.
+// @pyjt(_module_state_valid)
+bool module_state_valid(PyObject* members, PyObject* list_containers,
+    PyObject* dict_containers, PyObject* parameters, PyObject* pointers,
+    PyObject* grads);
+
+// Build the contiguous tensor signature tuple for ModuleRegions `_Arguments`
+// in one C++ pass; returns None if any tensor is non-contiguous.
+// @pyjt(_region_tensor_specs)
+PyObject* region_tensor_specs(PyObject* tensors);
+
 } // namespace jittor

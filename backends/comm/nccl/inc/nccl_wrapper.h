@@ -135,6 +135,23 @@ bool nccl_comm_wait();
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
                                          const vector<int>& bucket_sizes,
                                          bool inplace=false);
+// Submit ordered dense gradient buckets followed by deferred sparse index/value
+// all-gathers in one eager plan with per-bucket completions.
+// @pyjt(nccl_all_reduce_buckets_sparse)
+vector<VarHolder*> nccl_all_reduce_buckets_sparse(
+    const vector<VarHolder*>& gradients,
+    const vector<int>& bucket_sizes,
+    const vector<VarHolder*>& sparse_idx,
+    const vector<VarHolder*>& sparse_val,
+    bool inplace=false);
+// Whether all ranks are local on one host and lack GPU-to-GPU P2P access
+// (host-staged SHM transport).
+// @pyjt(nccl_is_local_host_shm)
+bool nccl_is_local_host_shm();
+// Lock-free host-memory all-gather of small int64 metadata vectors across
+// local ranks (0 GPU stream sync). Returns {} if local host SHM is unavailable.
+// @pyjt(nccl_host_allgather_int64)
+vector<int64> nccl_host_allgather_int64(const vector<int64>& local_vals);
 // Attach per-bucket completion events to deferred all-reduce outputs and
 // return ordered wait nodes (one per bucket), keeping rank-stable launch order.
 // @pyjt(nccl_wait_buckets)

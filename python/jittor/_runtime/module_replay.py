@@ -6,7 +6,7 @@ import weakref
 import jittor as jt
 
 from .graph_replay import (
-    _Unreplayable, _capture_barriers, _element_size, _module_vars,
+    _TRACING, _Unreplayable, _capture_barriers, _element_size, _module_vars,
     _no_auto, _output_template, _plain_output_state, _rebuild,
 )
 from .step_capture import StepCapture, _GraphPool
@@ -14,10 +14,37 @@ from .step_capture import StepCapture, _GraphPool
 
 # Region recordings are additional to the usual inference working set. Limit
 # both the number of specializations and the space they can retain per device.
-_MAX_VARIANTS = 128
+_MAX_VARIANTS = 256
 _MAX_RETAINED = 8 << 30
 _MIN_HOST_TIME = 0.0005
 _MISSING = object()
+_PLAIN_DESC_CACHE = weakref.WeakKeyDictionary()
+_NO_PLAIN_DESC = object()
+_NATIVE_MODULE_STATE_VALID = getattr(jt.core, "_module_state_valid", None)
+_NATIVE_REGION_TENSOR_SPECS = getattr(jt.core, "_region_tensor_specs", None)
+
+
+def _fast_plain_state(value):
+    cls = type(value)
+    desc = _PLAIN_DESC_CACHE.get(cls)
+    if desc is None:
+        from types import GetSetDescriptorType
+        if any(getattr(cls, name, None) is not getattr(object, name, None) for name in (
+            "__new__", "__getattribute__", "__setattr__", "__getstate__", "__setstate__",
+            "__reduce__", "__reduce_ex__", "__copy__", "__del__",
+        )) or any(base.__dict__.get("__slots__") for base in cls.__mro__):
+            desc = _NO_PLAIN_DESC
+        else:
+            found = next((base.__dict__["__dict__"] for base in cls.__mro__
+                          if "__dict__" in base.__dict__), None)
+            desc = found if isinstance(found, GetSetDescriptorType) else _NO_PLAIN_DESC
+        try:
+            _PLAIN_DESC_CACHE[cls] = desc
+        except TypeError:
+            pass
+    if desc is _NO_PLAIN_DESC:
+        return None
+    return desc.__get__(value, cls) or None
 
 
 class _Arguments:
@@ -43,48 +70,68 @@ class _Arguments:
     def pack(self, value, path, slot=None, *, state=False, root=False):
         kind = type(value)
         if isinstance(value, jt.Var):
-            index = self.index.setdefault(id(value), len(self.tensors))
-            if index == len(self.tensors):
+            vid = id(value)
+            index = self.index.get(vid)
+            if index is None:
+                index = len(self.tensors)
+                self.index[vid] = index
                 self.tensors.append(value)
             if state:
-                self.slots[path] = slot, value
-            return "var", index
-        if kind in self.scalar_types:
-            return "scalar", kind, value
+                self.slots[path] = (slot, value)
+            return ("var", index)
+        if kind in self.scalar_types or (state and isinstance(value, type)):
+            return ("scalar", type if isinstance(value, type) else kind, value)
         if not root:
-            if id(value) in self.seen_containers:
+            vid = id(value)
+            if vid in self.seen_containers:
                 raise _Unreplayable("shared or cyclic argument container")
-            self.seen_containers.add(id(value))
+            self.seen_containers.add(vid)
             self.containers[path] = value
-        if kind in (tuple, list):
-            return "sequence", kind, tuple(
-                self.pack(child, path + (i,), (value, i) if kind is list else None, state=state)
-                for i, child in enumerate(value)
-            )
+        if kind is tuple:
+            items = []
+            for i, child in enumerate(value):
+                items.append(self.pack(child, path + (i,), None, state=state))
+            return ("sequence", tuple, tuple(items))
+        if kind is list:
+            items = []
+            for i, child in enumerate(value):
+                items.append(self.pack(child, path + (i,), (value, i), state=state))
+            return ("sequence", list, tuple(items))
         if kind is dict:
-            return "mapping", self.pack_fields(value, path, state)
-        fields = _plain_output_state(value)
+            return ("mapping", self.pack_fields(value, path, state))
+        fields = _fast_plain_state(value)
         if fields is None or callable(value):
             raise _Unreplayable("opaque Python argument")
         self.objects[path] = value
-        return "object", kind, self.pack_fields(fields, path, True)
+        return ("object", kind, self.pack_fields(fields, path, True))
 
     def pack_fields(self, fields, path, state):
-        if any(type(key) not in (int, str) for key in fields):
-            raise _Unreplayable("unsupported argument key")
-        return tuple((key, self.pack(value, path + (key,), (fields, key), state=state))
-                     for key, value in fields.items())
+        items = []
+        for key, value in fields.items():
+            kt = type(key)
+            if kt is not str and kt is not int:
+                raise _Unreplayable("unsupported argument key")
+            items.append((key, self.pack(value, path + (key,), (fields, key), state=state)))
+        return tuple(items)
 
     def signature(self):
         # Concrete strides are significant even for equal extents. Private
         # feeds use dense slots, so decline nondense input storage.
-        if any(not value._storage_is_contiguous() for value in self.tensors):
-            raise _Unreplayable("noncontiguous region input")
-        return self.layout, tuple(
-            (type(value), tuple(value.shape), value.dtype, value.placement_backend,
-             value.device_id, tuple(value._storage_strides()), bool(value.requires_grad))
-            for value in self.tensors
-        ), jt.flags.amp_reg
+        native_specs = _NATIVE_REGION_TENSOR_SPECS
+        if native_specs is not None:
+            specs = native_specs(self.tensors)
+            if specs is None:
+                raise _Unreplayable("noncontiguous region input")
+            return self.layout, specs, jt.flags.amp_reg
+        specs = []
+        for value in self.tensors:
+            if not value._storage_is_contiguous():
+                raise _Unreplayable("noncontiguous region input")
+            specs.append((
+                type(value), tuple(value.shape), value.dtype, value.placement_backend,
+                value.device_id, tuple(value._storage_strides()), bool(value.requires_grad),
+            ))
+        return self.layout, tuple(specs), jt.flags.amp_reg
 
 
 def _restore(layout, tensors):
@@ -128,35 +175,50 @@ class _ModuleState:
         from jittor._core.module import _walk
 
         self.members = []
-        self.containers = []
+        self.dict_containers = []
+        self.list_containers = []
         for _, child in _walk(module):
-            attrs = vars(child)
-            self.members.append((weakref.ref(child), tuple(attrs), tuple(map(id, attrs.values())),
-                                 getattr(type(child), "forward", None), type(child).execute))
+            attrs = child.__dict__
+            cls = type(child)
+            self.members.append((
+                weakref.ref(child), cls, tuple(attrs), tuple(map(id, attrs.values())),
+                getattr(cls, "forward", None), cls.execute,
+            ))
             for value in attrs.values():
-                if type(value) is list:
-                    self.containers.append((value, tuple(map(id, value))))
-                elif type(value) is dict:
-                    self.containers.append((value, (tuple(value), tuple(map(id, value.values())))))
+                vt = type(value)
+                if vt is list:
+                    self.list_containers.append((value, tuple(map(id, value))))
+                elif vt is dict:
+                    self.dict_containers.append((value, tuple(value), tuple(map(id, value.values()))))
         self.parameters = _module_vars(module)
         self.pointers = [value.var_ptr for value in self.parameters]
         self.grads = [bool(value.requires_grad) for value in self.parameters]
 
     def valid(self):
-        for member, keys, values, forward, execute in self.members:
+        native_valid = _NATIVE_MODULE_STATE_VALID
+        if native_valid is not None:
+            return native_valid(
+                self.members, self.list_containers, self.dict_containers,
+                self.parameters, self.pointers, self.grads,
+            )
+        for member, cls, keys, values, forward, execute in self.members:
             child = member()
-            if (child is None or child.is_training() or child._has_hooks()
-                    or getattr(type(child), "forward", None) is not forward
-                    or type(child).execute is not execute):
+            if child is None or type(child) is not cls:
                 return False
-            attrs = vars(child)
+            attrs = child.__dict__
+            if (attrs.get("is_train", True)
+                    or (child._hook_table_created and child._has_hooks())
+                    or getattr(cls, "forward", None) is not forward
+                    or cls.execute is not execute):
+                return False
             if ("forward" in attrs or "_fsdp_state" in attrs or "_hf_hook" in attrs
                     or tuple(attrs) != keys or tuple(map(id, attrs.values())) != values):
                 return False
-        for container, expected in self.containers:
-            current = ((tuple(container), tuple(map(id, container.values()))) if type(container) is dict
-                       else tuple(map(id, container)))
-            if current != expected:
+        for container, expected in self.list_containers:
+            if tuple(map(id, container)) != expected:
+                return False
+        for container, exp_keys, exp_vals in self.dict_containers:
+            if tuple(container) != exp_keys or tuple(map(id, container.values())) != exp_vals:
                 return False
         return jt.core._first_changed_step_leaf(self.parameters, self.pointers, self.grads) < 0
 
@@ -175,9 +237,10 @@ class _Region:
         def trace(*tensors):
             return self_ref().trace(*tensors)
 
-        self.step = StepCapture(trace, exact_random=True, max_retained_bytes=limit)
+        self.step = StepCapture(
+            trace, exact_random=True, max_retained_bytes=limit, _record_delay=0)
         self.step._seen = self.step._call_signature(arguments.tensors, {})
-        self.step._record_at = 1
+        self.step._record_at = 0
         self.step._pool = pool
 
     def trace(self, *tensors):
@@ -219,8 +282,13 @@ class ModuleRegions:
         self.stats = stats
         stats.update(region_graph=0, region_captured=0, region_replayed=0)
         self.modules = {}
+        self._composite = {}
+        self._observing = False
+        self._empty_steps = 0
+        self._step_progress = False
         self.variants = 0
         self.retained = 0
+        self._pool_scratch = 0
         self.pool = None
         import torch
 
@@ -233,51 +301,103 @@ class ModuleRegions:
         self.device = device
         self.budget = min(_MAX_RETAINED, free // 2, total // 3)
 
+    def begin_step(self):
+        self._step_progress = False
+
+    def end_step(self):
+        if self._step_progress or self.variants > 0:
+            self._empty_steps = 0
+        else:
+            self._empty_steps += 1
+
+    def exhausted(self):
+        return self._empty_steps >= 2 and self.variants == 0
+
+    def _is_composite(self, module):
+        owner = id(module)
+        entry = self._composite.get(owner)
+        if entry is not None and entry[0]() is module:
+            return entry[1]
+        is_comp = any(isinstance(v, jt.nn.Module) for v in vars(module).values())
+        self._composite[owner] = (weakref.ref(module), is_comp)
+        return is_comp
+
     def scope(self):
         from jittor.compat.torch.nn_frontend import module_replay_scope
 
         return module_replay_scope(self)
 
     def call(self, module, args, kwargs, eager):
+        if self._observing or not jt.flags.no_grad or jt.flags.keep_graph:
+            return eager(module, args, kwargs)
         if module._has_hooks():
             with _no_auto():
                 return eager(module, args, kwargs)
-        # A plain tensor-only operation remains in the surrounding lazy
-        # graph. Input staging and a launch per small module are more
-        # expensive than constructing those operations together.
-        if (not jt.flags.no_grad or jt.flags.keep_graph
-                or not any(not isinstance(value, jt.Var) and type(value) not in self.scalar_types
-                           and _plain_output_state(value) is not None
-                           for value in (*args, *kwargs.values()))):
-            return eager(module, args, kwargs)
+        has_state_obj = False
+        if not kwargs and len(args) == 1 and isinstance(args[0], jt.Var):
+            if not self._is_composite(module):
+                return eager(module, args, kwargs)
+        else:
+            scalar_types = self.scalar_types
+            for value in args:
+                if (not isinstance(value, jt.Var) and type(value) not in scalar_types
+                        and _fast_plain_state(value) is not None):
+                    has_state_obj = True
+                    break
+            if not has_state_obj and kwargs:
+                for value in kwargs.values():
+                    if (not isinstance(value, jt.Var) and type(value) not in scalar_types
+                            and _fast_plain_state(value) is not None):
+                        has_state_obj = True
+                        break
+            if not has_state_obj and not self._is_composite(module):
+                return eager(module, args, kwargs)
 
+        owner = id(module)
+        entry = self.modules.get(owner)
+        has_regions = entry is not None and entry[0]() is module and entry[3]
         try:
             arguments = _Arguments(args, kwargs, self.scalar_types)
             key = arguments.signature(), self.precision()
         except _Unreplayable:
+            if has_regions:
+                self._observing = True
+                try:
+                    return eager(module, args, kwargs)
+                finally:
+                    self._observing = False
             return eager(module, args, kwargs)
-        if not arguments.slots or jt.core.current_device() != self.device:
+        if (has_state_obj and not arguments.slots) or not arguments.tensors or jt.core.current_device() != self.device:
+            if has_regions:
+                self._observing = True
+                try:
+                    return eager(module, args, kwargs)
+                finally:
+                    self._observing = False
             return eager(module, args, kwargs)
 
-        owner = id(module)
-        entry = self.modules.get(owner)
         if entry is None or entry[0]() is not module:
             if len(self.modules) >= _MAX_VARIANTS:
                 return eager(module, args, kwargs)
             state = _ModuleState(module)
             if not state.valid():
                 return eager(module, args, kwargs)
-            entry = self.modules[owner] = weakref.ref(module), state, {}
-        _, state, variants = entry
+            entry = self.modules[owner] = [weakref.ref(module), state, {}, False]
+        _, state, variants, has_regions = entry
+        region = variants.get(key, _MISSING)
+        if region is False:
+            if has_regions:
+                self._observing = True
+                try:
+                    return eager(module, args, kwargs)
+                finally:
+                    self._observing = False
+            return eager(module, args, kwargs)
         if not state.valid():
             for variant in variants.values():
                 if isinstance(variant, _Region):
                     variant.step.invalidate()
             del self.modules[owner]
-            return eager(module, args, kwargs)
-
-        region = variants.get(key, _MISSING)
-        if region is False:
             return eager(module, args, kwargs)
         if region is _MISSING:
             return self.observe(variants, key, module, args, kwargs, eager, state, arguments)
@@ -292,8 +412,10 @@ class ModuleRegions:
                 # input and output slots stay live for later calls.
                 self.pool = _GraphPool()
             region = variants[key] = _Region(module, eager, arguments, region, limit, self.pool)
+            entry[3] = True
             self.retained += feeds
             self.variants += 1
+            self._step_progress = True
 
         before = region.step.stats.copy()
         try:
@@ -303,12 +425,19 @@ class ModuleRegions:
             variants[key] = False
         else:
             if region.step._capture is not None and not before["captured"]:
-                self.retained += region.step._capture.graph_bytes
+                cap = region.step._capture
+                out_bytes = sum(o.numel() * _element_size(o.dtype) for o in cap.outputs)
+                scratch = max(0, cap.graph_bytes - out_bytes)
+                extra_scratch = max(0, scratch - self._pool_scratch)
+                self._pool_scratch += extra_scratch
+                self.retained += out_bytes + extra_scratch
             for label in ("graph", "captured", "replayed"):
                 self.stats["region_" + label] += region.step.stats[label] - before[label]
             if region.step.refused or region.step.graph_refused:
                 region.step.invalidate()
                 variants[key] = False
+            else:
+                self._step_progress = True
             return result
         return eager(module, args, kwargs)
 
@@ -318,19 +447,29 @@ class ModuleRegions:
         versions = _versions(arguments.tensors)
         reads = jt.core._host_readback_count()
         start = perf_counter()
-        with _capture_barriers() as barriers, _no_auto():
-            result = eager(module, args, kwargs)
+        self._observing = True
+        _TRACING[0] += 1
+        try:
+            with _capture_barriers() as barriers, _no_auto():
+                result = eager(module, args, kwargs)
+        finally:
+            _TRACING[0] -= 1
+            self._observing = False
+        elapsed = perf_counter() - start
         variants[key] = False
-        if (perf_counter() - start < _MIN_HOST_TIME or barriers
+        min_time = _MIN_HOST_TIME if arguments.slots else _MIN_HOST_TIME * 4
+        if (elapsed < min_time or barriers
                 or jt.core._host_readback_count() != reads or not state.valid()
                 or _versions(arguments.tensors) != versions):
             return result
         try:
             updated = _Arguments(args, kwargs, self.scalar_types)
             changes = _changes(arguments, updated)
-            _output_template(result, [], {}, {id(value) for value in updated.objects.values()})
+            out_leaves = []
+            _output_template(result, out_leaves, {}, {id(value) for value in updated.objects.values()})
         except _Unreplayable:
             return result
-        if changes:
+        if changes or (not arguments.slots and out_leaves):
             variants[key] = changes
+            self._step_progress = True
         return result

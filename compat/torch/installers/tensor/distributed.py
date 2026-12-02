@@ -102,6 +102,67 @@ def _ddp_all_reduce_grads(leaves):
             dep = [producer]
 
 
+def _sparse_gather_profitable(grad_var, n_max, world_size, idx_dsize=8):
+    table_bytes = int(grad_var.nbytes)
+    if table_bytes < (8 << 20) or n_max <= 0 or world_size <= 1:
+        return False
+    rows = int(grad_var.shape[0]) if len(grad_var.shape) >= 2 else 0
+    if rows <= 0:
+        return False
+    row_bytes = table_bytes // rows
+    gather_bytes = int(world_size) * int(n_max) * (row_bytes + int(idx_dsize))
+    return gather_bytes * 2 <= table_bytes
+
+
+def _pad_sparse_tensors(jt, idx_var, val_var, shape, target_n, inv_world=None):
+    """Flatten, optionally scale, and zero-pad sparse (idx, val) to target_n."""
+    idx_flat = idx_var.reshape((-1,))
+    val_flat = val_var.reshape((-1,) + tuple(shape[1:]))
+    if inv_world is not None:
+        scale = jt.array(inv_world, dtype=val_flat.dtype).stop_grad()
+        val_flat = val_flat * scale
+    local_n = int(idx_flat.numel())
+    if local_n < target_n:
+        pad = target_n - local_n
+        pad_idx = jt.zeros((pad,), dtype=idx_flat.dtype).stop_grad()
+        pad_val = jt.zeros((pad,) + tuple(shape[1:]), dtype=val_flat.dtype).stop_grad()
+        idx_flat = jt.concat([idx_flat, pad_idx], dim=0)
+        val_flat = jt.concat([val_flat, pad_val], dim=0)
+    if not idx_flat._storage_is_contiguous():
+        idx_flat = idx_flat.contiguous()
+    if not val_flat._storage_is_contiguous():
+        val_flat = val_flat.contiguous()
+    return idx_flat, val_flat
+
+
+def _build_bucket_sizes(variables, bucket_bytes, first_bucket_bytes=None):
+    buckets, bucket_len, size = [], 0, 0
+    limit = first_bucket_bytes or bucket_bytes
+    for value in variables:
+        value_bytes = value.nbytes
+        if (bucket_len and size + value_bytes > limit
+                and (limit == bucket_bytes or size * 2 >= limit)):
+            buckets.append(bucket_len)
+            bucket_len, size = 0, 0
+            limit = min(bucket_bytes, 4 * limit)
+        if value_bytes >= bucket_bytes:
+            if bucket_len:
+                buckets.append(bucket_len)
+            buckets.append(1)
+            bucket_len, size = 0, 0
+            limit = bucket_bytes
+            continue
+        bucket_len += 1
+        size += value_bytes
+        if size >= limit:
+            buckets.append(bucket_len)
+            bucket_len, size = 0, 0
+            limit = min(bucket_bytes, 4 * limit)
+    if bucket_len:
+        buckets.append(bucket_len)
+    return buckets
+
+
 def _ddp_all_reduce_grouped(pending):
     from importlib import import_module
     from ...context import get_install_context
@@ -169,18 +230,25 @@ def _ddp_all_reduce_grouped(pending):
         target = context.target_namespace
         device_str = 'cuda:%d' % owner.jt.core.current_device()
         agreed_sparse = {}
+        agreed_sparse_equal = {}
         if spec_rows is not None:
             spec_tensor = target.tensor(spec_rows, dtype=target.int64, device=device_str)
             gathered = ops.nccl_all_gather(spec_tensor).cpu().numpy().reshape((world_size, len(pending), 2))
-            for idx_i, (order_id, _, _) in enumerate(pending):
+            for idx_i, (order_id, grad_var, _) in enumerate(pending):
                 n0 = int(gathered[0, idx_i, 0])
                 b0 = int(gathered[0, idx_i, 1])
                 if n0 > 0 and all(
-                    int(gathered[r, idx_i, 0]) == n0 and int(gathered[r, idx_i, 1]) == b0
+                    int(gathered[r, idx_i, 0]) > 0 and int(gathered[r, idx_i, 1]) == b0
                     for r in range(1, world_size)
                 ):
-                    agreed_sparse[order_id] = (n0, bool(b0))
+                    n_max = max(int(gathered[r, idx_i, 0]) for r in range(world_size))
+                    if _sparse_gather_profitable(grad_var, n_max, world_size):
+                        agreed_sparse[order_id] = (n_max, bool(b0))
+                        agreed_sparse_equal[order_id] = all(
+                            int(gathered[r, idx_i, 0]) == n0 for r in range(1, world_size)
+                        )
         state.sparse_scatter_specs = agreed_sparse
+        state.sparse_scatter_equal = agreed_sparse_equal
         indices = sorted(range(len(pending)), key=lambda i: (estimates[i], -pending[i][0]))
         ordered = [pending[i][0] for i in indices]
         tensor = target.tensor(ordered, dtype=target.int64, device=device_str)
@@ -206,7 +274,7 @@ def _ddp_all_reduce_grouped(pending):
             state.captured_bucket_param_order = state.bucket_param_order
     if bucketed and (capturing or eager_buckets):
         order = getattr(state, 'bucket_param_order', None)
-        cap_order = getattr(state, 'captured_bucket_param_order', order) if capturing else order
+        cap_order = getattr(state, 'captured_bucket_param_order', order)
         lookup = {index: grad for index, grad, _ in pending}
         if order is not None and set(order) == set(lookup):
             gradients = [lookup[index] for index in order]
@@ -221,58 +289,129 @@ def _ddp_all_reduce_grouped(pending):
         else:
             gradients = None
         if gradients is not None:
+            nccl_mod = getattr(owner.jt.compile_extern, 'nccl', None)
+            total_grad_bytes = sum(g.nbytes for g in gradients)
             if eager_buckets:
                 cap = getattr(state, 'eager_bucket_cap_bytes', cap)
                 first_bucket = getattr(state, 'eager_first_bucket_bytes', None)
+                if first_bucket is None and total_grad_bytes >= (1 << 30):
+                    first_bucket = 1 << 20
             else:
                 first_bucket = getattr(state, 'first_bucket_bytes', None)
-                if first_bucket is not None and sum(g.nbytes for g in gradients) >= (1 << 30):
+                if first_bucket is not None and total_grad_bytes >= (1 << 30):
                     cap = max(cap, 64 << 20)
-            sparse_specs = getattr(state, 'sparse_scatter_specs', None) if capturing and cap_order is not None else None
+            sparse_specs = getattr(state, 'sparse_scatter_specs', None) if cap_order is not None else None
             if sparse_specs:
                 world_size = owner._collectives._world_size()
-                nccl_mod = getattr(owner.jt.compile_extern, 'nccl', None)
                 decompose = getattr(nccl_mod, 'nccl_decompose_sparse_scatter', None) if nccl_mod is not None else None
                 scatter_add = getattr(nccl_mod, 'nccl_scatter_add_inplace', None) if nccl_mod is not None else None
-                if callable(decompose) and callable(scatter_add) and callable(getattr(ops, 'nccl_all_gather', None)):
-                    dense_targets, dense_tensors, sparse_targets, sparse_gathers = [], [], [], []
-                    detach_pairs = []
-                    matched = True
-                    for ord_id in cap_order:
+                buckets_sparse = getattr(nccl_mod, 'nccl_all_reduce_buckets_sparse', None) if nccl_mod is not None else None
+                host_ag = getattr(nccl_mod, 'nccl_host_allgather_int64', None) if nccl_mod is not None else None
+                can_run_sparse = (
+                    callable(decompose)
+                    and callable(scatter_add)
+                    and callable(getattr(ops, 'nccl_all_gather', None))
+                    and (capturing or callable(buckets_sparse))
+                )
+                if can_run_sparse:
+                    sparse_orders = [ord_id for ord_id in cap_order if ord_id in sparse_specs]
+                    local_parts = {}
+                    local_lens = []
+                    for ord_id in sparse_orders:
                         grad_var = lookup[ord_id]
-                        spec = sparse_specs.get(ord_id)
-                        if spec is None:
-                            dense_targets.append(grad_var)
-                            dense_tensors.append(grad_var)
-                            continue
-                        spec_numel, spec_has_base = spec
+                        _spec_n, spec_has_base = sparse_specs[ord_id]
                         parts = decompose(grad_var, world_size)
-                        if (len(parts) not in (2, 3)
-                                or int(parts[0].numel()) != spec_numel
-                                or (len(parts) == 3) != spec_has_base):
-                            matched = False
-                            break
-                        shape = tuple(grad_var.shape)
-                        if spec_has_base:
-                            base_pos = len(dense_tensors)
-                            dense_targets.append(None)
-                            dense_tensors.append(parts[2])
-                            detach_pairs.append((grad_var, parts[2]))
+                        if len(parts) in (2, 3) and (len(parts) == 3) == spec_has_base:
+                            local_parts[ord_id] = parts
+                            local_lens.append(int(parts[0].numel()))
                         else:
-                            base_pos = None
-                            detach_pairs.append((grad_var, parts[1]))
-                        sparse_targets.append(grad_var)
-                        sparse_gathers.append((parts[0], parts[1], shape, base_pos))
-                    if matched and sparse_gathers:
+                            local_lens.append(-1)
+                    gathered_lens = (
+                        list(host_ag(local_lens))
+                        if (sparse_orders and callable(host_ag)) else []
+                    )
+                    sparse_equal = getattr(state, 'sparse_scatter_equal', {})
+                    active_sparse = {}
+                    if len(gathered_lens) == world_size * len(sparse_orders):
+                        stride = len(sparse_orders)
+                        for k, ord_id in enumerate(sparse_orders):
+                            col = [int(gathered_lens[r * stride + k]) for r in range(world_size)]
+                            if min(col) > 0:
+                                n_max = max(col)
+                                grad_var = lookup[ord_id]
+                                idx_dsize = int(local_parts[ord_id][0].element_size())
+                                if _sparse_gather_profitable(grad_var, n_max, world_size, idx_dsize):
+                                    active_sparse[ord_id] = (n_max, sparse_specs[ord_id][1], local_parts[ord_id])
+                    else:
+                        # Fallback without local host SHM: require equal static length from step 0.
+                        for k, ord_id in enumerate(sparse_orders):
+                            spec_n, spec_has_base = sparse_specs[ord_id]
+                            if (sparse_equal.get(ord_id, True)
+                                    and local_lens[k] == spec_n
+                                    and ord_id in local_parts):
+                                active_sparse[ord_id] = (spec_n, spec_has_base, local_parts[ord_id])
+                    if active_sparse:
+                        dense_targets, dense_tensors, sparse_targets, sparse_gathers = [], [], [], []
+                        detach_pairs = []
+                        for ord_id in cap_order:
+                            grad_var = lookup[ord_id]
+                            entry = active_sparse.get(ord_id)
+                            if entry is None:
+                                dense_targets.append(grad_var)
+                                dense_tensors.append(grad_var)
+                                continue
+                            target_n, has_base, parts = entry
+                            shape = tuple(grad_var.shape)
+                            if has_base:
+                                base_pos = len(dense_tensors)
+                                dense_targets.append(None)
+                                dense_tensors.append(parts[2])
+                                detach_pairs.append((grad_var, parts[2]))
+                            else:
+                                base_pos = None
+                                detach_pairs.append((grad_var, parts[1]))
+                            sparse_targets.append(grad_var)
+                            sparse_gathers.append((parts[0], parts[1], shape, base_pos, target_n))
                         # Release the original SetitemOp output reference before
                         # constructing nccl_all_reduce_many so tied base tensors
                         # have a single consumer and reduce in place with 0 extra VRAM.
                         for grad_var, keep_var in detach_pairs:
                             grad_var.assign(keep_var)
-                        dense_out, sparse_out = owner._collectives._all_reduce_mean_bucketed(
-                            dense_tensors, cap, grouped=False,
-                            first_bucket_bytes=first_bucket, inplace_inputs=True,
-                            sparse_gathers=sparse_gathers)
+                        if capturing:
+                            padded_gathers = []
+                            for idx_var, val_var, shape, base_pos, target_n in sparse_gathers:
+                                p_idx, p_val = _pad_sparse_tensors(
+                                    owner.jt, idx_var, val_var, shape, target_n, inv_world=None)
+                                padded_gathers.append((p_idx, p_val, shape, base_pos))
+                            dense_out, sparse_out = owner._collectives._all_reduce_mean_bucketed(
+                                dense_tensors, cap, grouped=False,
+                                first_bucket_bytes=first_bucket, inplace_inputs=True,
+                                sparse_gathers=padded_gathers)
+                        else:
+                            inv_world = 1.0 / world_size
+                            sparse_idx_vars, sparse_val_vars = [], []
+                            for idx_var, val_var, shape, _base_pos, target_n in sparse_gathers:
+                                p_idx, p_val = _pad_sparse_tensors(
+                                    owner.jt, idx_var, val_var, shape, target_n, inv_world=inv_world)
+                                sparse_idx_vars.append(p_idx)
+                                sparse_val_vars.append(p_val)
+                            bucket_sizes = _build_bucket_sizes(dense_tensors, cap, first_bucket)
+                            joined = list(buckets_sparse(
+                                dense_tensors, bucket_sizes,
+                                sparse_idx_vars, sparse_val_vars, True))
+                            dense_count = len(dense_tensors)
+                            dense_out = joined[:dense_count]
+                            sparse_out = []
+                            cursor = dense_count
+                            for _idx_var, _val_var, shape, base_pos, _target_n in sparse_gathers:
+                                w_idx = joined[cursor]
+                                w_val = joined[cursor + 1]
+                                cursor += 2
+                                if base_pos is not None:
+                                    base_ready = dense_out[base_pos]
+                                else:
+                                    base_ready = owner.jt.zeros(shape, dtype=w_val.dtype)
+                                sparse_out.append(scatter_add(base_ready, w_idx, w_val))
                         for grad_var, value in zip(dense_targets, dense_out):
                             if grad_var is not None:
                                 grad_var.assign(value)

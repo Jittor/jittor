@@ -255,11 +255,17 @@ from types import MappingProxyType
 from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
 from .extra_api import _adapt_extra, _try_single_round_rms_norm
 
+_JT_SOFTMAX = None
+
+
 def _softmax(input, dim=-1, _stacklevel=3, dtype=None):
-    _context = get_install_context(jt)
-    _jt_softmax = _context.state["nn_functional_native"]['_jt_softmax']
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
+    fn = _JT_SOFTMAX
+    if fn is not None:
+        return fn(input, dim=dim)
+    _context = get_install_context(jt)
+    _jt_softmax = _context.state["nn_functional_native"]['_jt_softmax']
     return _jt_softmax(input, dim=dim)
 
 
@@ -539,7 +545,9 @@ def _install_functional(ctx):
         # torch: F.softmax(input, dim=None, _stacklevel=3, dtype=None).
         # When dtype is given, input is cast to it before softmax (used by
         # transformers' eager attention: F.softmax(scores, dim=-1, dtype=fp32)).
+        global _JT_SOFTMAX
         _jt_softmax = nn.softmax
+        _JT_SOFTMAX = _jt_softmax
         F.softmax = _softmax
     if hasattr(nn, "log_softmax"):
         _jt_log_softmax = nn.log_softmax

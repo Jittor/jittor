@@ -102,11 +102,15 @@ from .extra_api import (
     _adapt_extra,
     _act_fn,
     _adaptive_max_pool2d,
+    _conv_reset_parameters,
+    _embedding_reset_parameters,
     _flex_attention,
     _grads_of,
     _l2_normalize,
+    _layer_norm_reset_parameters,
     _lazy_batch_norm_init,
     _linear,
+    _linear_reset_parameters,
     _parameters_are_sharded,
     _resolve_parent,
     _unsupported_prune,
@@ -229,6 +233,7 @@ def _bind_plain_layer_norm(nn):
     if cls is not None and not getattr(cls, "_torch_plain_ln_patched", False):
         cls._plain_layer_norm_execute = _plain_layer_norm_execute
         cls.__init__ = _LayerNormInitializer(cls.__init__)
+        cls.reset_parameters = _layer_norm_reset_parameters
         cls._torch_plain_ln_patched = True
 
 
@@ -637,6 +642,7 @@ def _install_nn_extras(nn, registry=None):
                 _c.transposed = False
             if not hasattr(_c, "output_padding"):
                 _c.output_padding = (0, 0)
+            _c.reset_parameters = _conv_reset_parameters
     for _cn in (
         "ConvTranspose", "ConvTranspose1d", "ConvTranspose2d", "ConvTranspose3d"
     ):
@@ -645,6 +651,7 @@ def _install_nn_extras(nn, registry=None):
             _c.transposed = True
             if not hasattr(_c, "output_padding"):
                 _c.output_padding = (0, 0)
+            _c.reset_parameters = _conv_reset_parameters
     _bind_conv_transpose2d(nn)
 
     # torch's nn.Dropout/Dropout2d/Dropout3d take an `inplace` kwarg that jittor's
@@ -682,6 +689,7 @@ def _install_nn_extras(nn, registry=None):
 
 
         linear_cls.__init__ = linear_init
+        linear_cls.reset_parameters = _linear_reset_parameters
         linear_cls._torch_dtype_patched = True
     if linear_cls is not None and not hasattr(nn, "LazyLinear"):
         nn.LazyLinear = make_lazy_linear(_torch_target, UninitializedParameter)
@@ -711,6 +719,7 @@ def _install_nn_extras(nn, registry=None):
 
 
         embedding_cls.__init__ = embedding_init
+        embedding_cls.reset_parameters = _embedding_reset_parameters
         embedding_cls._torch_dtype_patched = True
 
     _extra_api._bind_upsample(nn, active_registry)
