@@ -2027,10 +2027,12 @@ __global__ void __launch_bounds__(256, 2) forward_short_tile(
     __shared__ __align__(16) float values[KeyPad][D];
     __shared__ float probabilities[Rows][KeyPad];
 
-    const float scale_log2e = scale * LOG2E;
+    // Additive masks stay in natural units until row-max subtraction;
+    // converting finite +/-FLT_MAX biases to log2 units would overflow.
+    const float score_scale = MASK == 2 ? scale : scale * LOG2E;
     if (row < lq) {
-        query[warp][lane] = qb[row][lane] * scale_log2e;
-        query[warp][lane + 32] = qb[row][lane + 32] * scale_log2e;
+        query[warp][lane] = qb[row][lane] * score_scale;
+        query[warp][lane + 32] = qb[row][lane + 32] * score_scale;
     }
     const bool vector = ((reinterpret_cast<uintptr_t>(kb.p) | reinterpret_cast<uintptr_t>(vb.p)) & 15u) == 0
         && ((kb.stride | vb.stride) & 3) == 0;
@@ -2080,14 +2082,14 @@ __global__ void __launch_bounds__(256, 2) forward_short_tile(
         s0 = fmaf(qv, keys[dim][c0], s0);
         s1 = fmaf(qv, keys[dim][c1], s1);
     }
-    const float l0 = en0 ? (MASK == 2 ? s0 + bias0 * LOG2E : s0) : -INFINITY;
-    const float l1 = en1 ? (MASK == 2 ? s1 + bias1 * LOG2E : s1) : -INFINITY;
+    const float l0 = en0 ? (MASK == 2 ? s0 + bias0 : s0) : -INFINITY;
+    const float l1 = en1 ? (MASK == 2 ? s1 + bias1 : s1) : -INFINITY;
 
     float top = fmaxf(l0, l1);
     #pragma unroll
     for (int i = 16; i > 0; i >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, i));
-    const float p0 = (top != -INFINITY && l0 != -INFINITY) ? short_exp2f(l0 - top) : 0.f;
-    const float p1 = (top != -INFINITY && l1 != -INFINITY) ? short_exp2f(l1 - top) : 0.f;
+    const float p0 = (top != -INFINITY && l0 != -INFINITY) ? short_exp2f(MASK == 2 ? (l0 - top) * LOG2E : l0 - top) : 0.f;
+    const float p1 = (top != -INFINITY && l1 != -INFINITY) ? short_exp2f(MASK == 2 ? (l1 - top) * LOG2E : l1 - top) : 0.f;
     probabilities[warp][c0] = p0;
     probabilities[warp][c1] = p1;
     float denom = warp_sum(p0 + p1);
@@ -2141,9 +2143,11 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
 
     float qv[2];
     VecRow<64, 2>::load(qb[row], lane, q_al, qv);
-    const float scale_log2e = scale * LOG2E;
-    qv[0] *= scale_log2e;
-    qv[1] *= scale_log2e;
+    // Additive masks stay in natural units until row-max subtraction;
+    // converting finite +/-FLT_MAX biases to log2 units would overflow.
+    const float score_scale = MASK == 2 ? scale : scale * LOG2E;
+    qv[0] *= score_scale;
+    qv[1] *= score_scale;
 
     const int kend = CAUSAL ? min(lk, row + 1) : lk;
     float kv0[2] = {0.f, 0.f}, kv1[2] = {0.f, 0.f}, kv2[2] = {0.f, 0.f}, kv3[2] = {0.f, 0.f};
@@ -2181,7 +2185,7 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
             if (!static_cast<const bool*>(mask.data)[mask_row + c * mask.col_stride]) s[c] = -INFINITY;
         } else if (MASK == 2) {
             const float mv = static_cast<const float*>(mask.data)[mask_row + c * mask.col_stride];
-            s[c] = (mv == -INFINITY) ? -INFINITY : (s[c] + mv * LOG2E);
+            s[c] = (mv == -INFINITY) ? -INFINITY : (s[c] + mv);
         }
     }
 
@@ -2189,10 +2193,10 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
     float acc[2] = {0.f, 0.f};
     float inv = 0.f;
     if (rmax > -INFINITY) {
-        const float p0 = (s[0] == -INFINITY) ? 0.f : short_exp2f(s[0] - rmax);
-        const float p1 = (s[1] == -INFINITY) ? 0.f : short_exp2f(s[1] - rmax);
-        const float p2 = (s[2] == -INFINITY) ? 0.f : short_exp2f(s[2] - rmax);
-        const float p3 = (s[3] == -INFINITY) ? 0.f : short_exp2f(s[3] - rmax);
+        const float p0 = (s[0] == -INFINITY) ? 0.f : short_exp2f(MASK == 2 ? (s[0] - rmax) * LOG2E : s[0] - rmax);
+        const float p1 = (s[1] == -INFINITY) ? 0.f : short_exp2f(MASK == 2 ? (s[1] - rmax) * LOG2E : s[1] - rmax);
+        const float p2 = (s[2] == -INFINITY) ? 0.f : short_exp2f(MASK == 2 ? (s[2] - rmax) * LOG2E : s[2] - rmax);
+        const float p3 = (s[3] == -INFINITY) ? 0.f : short_exp2f(MASK == 2 ? (s[3] - rmax) * LOG2E : s[3] - rmax);
         const float psum = (p0 + p1) + (p2 + p3);
         if (psum > 0.f) {
             inv = 1.f / psum;
