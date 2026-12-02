@@ -1,20 +1,30 @@
 """Finite additive mask extremes stay finite through short attention softmax."""
+
 from _helpers import capability
 import numpy as np
 import pytest
 import jittor as jt
 
 
-@pytest.mark.skipif(not capability.check_accelerator("cuda", backend=jt).enabled,
-                    reason="no usable CUDA in this build")
-@pytest.mark.parametrize("lq,lk,kernel_name", [
-    (4, 4, "forward_short_ilp4"),
-    (17, 32, "forward_short_tile"),
-])
+@pytest.mark.skipif(
+    not capability.check_accelerator("cuda", backend=jt).enabled,
+    reason="no usable CUDA in this build",
+)
+@pytest.mark.parametrize(
+    "lq,lk,kernel_name",
+    [
+        (4, 4, "forward_short_ilp4"),
+        (17, 32, "forward_short_tile"),
+    ],
+)
 @pytest.mark.parametrize("layout", ["contiguous", "sequence_major_view"])
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("mask_kind", ["negative_max", "positive_max", "negative_inf", "mixed", "ordinary"])
-def test_short_attention_preserves_additive_mask_semantics(lq, lk, kernel_name, layout, causal, mask_kind):
+@pytest.mark.parametrize(
+    "mask_kind", ["negative_max", "positive_max", "negative_inf", "mixed", "ordinary"]
+)
+def test_short_attention_preserves_additive_mask_semantics(
+    lq, lk, kernel_name, layout, causal, mask_kind
+):
     from jittor.backends.cuda.kernels.nn import fused_attention_f32_cuda as kernel
 
     rng = np.random.RandomState(317)
@@ -50,8 +60,12 @@ def test_short_attention_preserves_additive_mask_semantics(lq, lk, kernel_name, 
         if layout == "contiguous":
             inputs = [jt.array(a).stop_grad() for a in (q, k, v)]
         else:
-            inputs = [jt.array(np.ascontiguousarray(a.transpose(0, 2, 1, 3))).stop_grad().transpose(0, 2, 1, 3)
-                      for a in (q, k, v)]
+            inputs = [
+                jt.array(np.ascontiguousarray(a.transpose(0, 2, 1, 3)))
+                .stop_grad()
+                .transpose(0, 2, 1, 3)
+                for a in (q, k, v)
+            ]
         tensor_mask = jt.array(mask).stop_grad()
         result = kernel._fused_attention_f32(*inputs, attn_mask=tensor_mask, is_causal=causal)
         assert result is not None

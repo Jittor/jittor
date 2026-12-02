@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: e7e9ada402abd30c1fe060cd860e6de7af18a692b99fb9ae050f93b7e8124ff8
+# source-wheel-sha256: b3389bfc62b564e2acf7d5252853d73f9d5d274dbcf61bfac6d8ef68acbd775d
 # entries: 1298
 # Regenerate only after reviewing every path and content change.
 b1b9e6397bfe6f9e1896bdefd9b68b59504cafa81efc481cd37a1acf73bf6eaa  jittor-2.0.2.dist-info/METADATA
-b3d0359a464d5e3acda6155e17c134a2d1c55a7991a7a952b7a34553fcc7c3f7  jittor-2.0.2.dist-info/RECORD
+f3bea9c26f961944dd0359a3b918639b893090360c37c7247e50dc5a07be5ae3  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -429,7 +429,7 @@ d3e025e965bb4060b44d174bf009837abf42ecb6c7cb9c944f4d89f65bd2b4da  jittor/backend
 3dac97351c2d5177d10673541ccda59af226f14f29243703a1731527df9c645e  jittor/backends/cuda/kernels/nn/efficient_attention_cuda.py
 54df364d3dd44c0c4d1908eea71dd76d3e6967d88d5fab41139d75be7009ae52  jittor/backends/cuda/kernels/nn/flash_attention_cuda.py
 db9217b1823d4702205754b4f126fa4df7b8ab4e271e1359ff3d90409cda5ce9  jittor/backends/cuda/kernels/nn/full_reduce_cuda.py
-f38a92a06d53d549318aac24e12fe2e861dac1071b3a990449a986af65adcf6e  jittor/backends/cuda/kernels/nn/fused_attention_f32_cuda.py
+24ace457863f5766c99a4f83bab4fa85d9eb10c5ef7eb7e2f4b8f5e79cd5dbe1  jittor/backends/cuda/kernels/nn/fused_attention_f32_cuda.py
 713769bce2eeb6a78c629b2583b33bffe306fb6fe59cc5f32caa80096eb50f16  jittor/backends/cuda/kernels/nn/fused_attention_f32_vjp.cc
 564fe8a0e596ef30f437a714b9ff1ff4e4221e609d4061570f9b1dfbd7f7d50f  jittor/backends/cuda/kernels/nn/gelu_training_cuda.py
 e37965dcb395e3ba52efa6ddde46e3c3fc4f945230db88b1a99cf62e9842e64f  jittor/backends/cuda/kernels/nn/grid_sample_cuda.py
