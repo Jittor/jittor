@@ -716,22 +716,77 @@ class Module:
         '''Move every parameter and buffer to an NPU device, in place.'''
         return self._move_to_accelerator("npu", device)
 
-    def _move_to_accelerator(self, method, device):
-        import jittor as jt
-        if method == "npu" and not getattr(jt.compiler, "has_acl", False):
-            raise RuntimeError("NPU backend is unavailable")
+    def cpu(self):
+        '''Move every parameter and buffer to CPU memory, in place.'''
+        return self._apply_owned_vars(lambda value: value.cpu())
+
+    def to(self, *args, **kwargs):
+        '''Move and/or cast every parameter and buffer in place.'''
+        from jittor.ops.tensor_protocol import _accelerator_index, _device_spec, _parse_to
+        device, dtype, copy = _parse_to(args, kwargs)
+        if dtype is not None and dtype not in (
+            "float16", "bfloat16", "float32", "float64", "complex64", "complex128"
+        ):
+            raise TypeError(
+                "Module.to() only accepts floating point or complex dtypes, got %r"
+                % (dtype,))
+        if device is None and dtype is None and not copy:
+            return self
+        if device is not None:
+            kind, _ = _device_spec(device)
+            if kind in ("cuda", "npu"):
+                self._validate_accelerator_target(kind, device)
+
+        def _convert(value):
+            target_dtype = dtype
+            if target_dtype is not None and not (value.is_floating_point() or value.is_complex()):
+                target_dtype = None
+            if device is None and target_dtype is None and not copy:
+                return value
+            if target_dtype in ("float16", "bfloat16") and value.is_complex():
+                casted = value.cast("float32").cast(target_dtype)
+                return casted if device is None else casted.to(device=device)
+            return value.to(device=device, dtype=target_dtype, copy=copy)
+
+        return self._apply_owned_vars(_convert)
+
+    def _apply_owned_vars(self, fn):
         values = self._named_vars("owned")
         seen = set()
         for _, value in values:
             if id(value) in seen:
                 continue
             seen.add(id(value))
-            moved = getattr(value, method)(device)
+            moved = fn(value)
             if moved is not value:
-                # Module moves are in place: optimizers and state dictionaries
-                # keep referring to the same Var object while its value moves.
-                value.assign(moved)
+                # Module moves and casts rebind each owned Var in place without
+                # writing through a registered view into its former base.
+                value._rebind_detached(moved)
         return self
+
+    @staticmethod
+    def _validate_accelerator_target(method, device):
+        import jittor as jt
+        from jittor.ops.tensor_protocol import _accelerator_index
+        idx = _accelerator_index(None, device, expected_kind=method) if device is not None else None
+        if method == "npu":
+            if not getattr(jt.compiler, "has_acl", False):
+                raise RuntimeError("NPU backend is unavailable")
+        elif method == "cuda":
+            if getattr(jt.compiler, "has_acl", False) or not getattr(jt, "has_cuda", False):
+                raise RuntimeError("CUDA backend is unavailable")
+        count_fn = getattr(jt.core, "get_device_count", None)
+        count = ori_int(count_fn()) if count_fn is not None else 0
+        if count <= 0:
+            raise RuntimeError("%s backend is unavailable" % method.upper())
+        if idx is not None and not (0 <= idx < count):
+            raise RuntimeError(
+                "Invalid %s device index %d; visible device count is %d"
+                % (method.upper(), idx, count))
+
+    def _move_to_accelerator(self, method, device):
+        self._validate_accelerator_target(method, device)
+        return self._apply_owned_vars(lambda value: getattr(value, method)(device))
 
     def modules(self) -> List:
         ''' Returns a list of sub-modules in the module recursively.

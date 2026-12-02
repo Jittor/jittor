@@ -68,17 +68,18 @@ data changes devices. It:
 User-facing spellings:
 
 ```python
-b = a.cuda(3)            # 复制到 3 号卡；已在 3 号卡则返回自身
-b = a.cuda("cuda:3")     # 同上，也接受带 .type/.index 的设备对象
-b = a.to("cuda:3")       # 同上
+b = a.cuda(3)            # copy to card 3; return self if already explicitly placed and resident on card 3
+b = a.cuda("cuda:3")     # same; also accepts device objects with .type/.index
+b = a.to("cuda:3")       # same
 b = a.to(device="cuda:3")
-b = a.to("cuda:3", "float16")   # 换设备顺带换 dtype，顺序无关
-b = a.to(other)          # 取 other 的 dtype 和设备，other 未同步也算数
-c = b.cpu()              # 取回主机内存，返回新 Var，源不变
+b = a.to("cuda:3", "float16")   # move and cast together, order-independent
+b = a.to(other)          # match other's dtype and logical device, even if unsynced
+c = b.cpu()              # host copy with explicit CPU placement; source unchanged
 ```
 
-`.cpu()` allocates its destination buffer **on the host side** and does not occupy
-an equal-sized device allocation.
+Native `jt.Module` likewise exposes in-place `m.cpu()`, `m.cuda(device=None)`, `m.npu(device=None)`, and `m.to(*args, **kwargs)`: parameter object identity is preserved, registered view buffers rebind detached without writing through to their former base, and `Module.to()` accepts only floating-point or complex target dtypes (leaving integer/bool buffers unchanged).
+
+`.cpu()` allocates its destination buffer **on the host side**, does not occupy an equal-sized device allocation, and stamps explicit CPU placement so subsequent ops stay on CPU even while `use_cuda=1`, while retaining `device_id` accelerator affinity so native `x.cpu().cuda()` returns to its original card. `.cuda()` and `.npu()` validate device kind and backend availability up front without mutating the global `jt.flags.use_cuda` default.
 
 Rejected spellings, each of which **raises** instead of quietly doing nothing:
 

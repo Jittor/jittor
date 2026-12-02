@@ -270,22 +270,7 @@ class TestScatterReduce(Base):
 # gather
 # ---------------------------------------------------------------------------
 class TestGather(Base):
-    def test_gather_dim1(self):
-        x = np.random.RandomState(12).randn(3, 4).astype("float32")
-        idx = np.array([[0, 1, 2, 3], [3, 2, 1, 0], [1, 1, 1, 1]], dtype="int64")
-        def body(dev):
-            self.ac(torch.gather(t(x), 1, t(idx)).numpy(),
-                    np.take_along_axis(x, idx, axis=1), msg=f"gather d1 {dev}")
-        both_devices(body)
-
-    def test_gather_dim0(self):
-        x = np.arange(12).reshape(3, 4).astype("float32")
-        idx = np.array([[0, 1, 2, 1], [2, 2, 0, 0]], dtype="int64")
-        def body(dev):
-            self.ac(torch.gather(t(x), 0, t(idx)).numpy(),
-                    np.take_along_axis(x, idx, axis=0), msg=f"gather d0 {dev}")
-        both_devices(body)
-
+    # Basic dim=0 and dim=1 gather coverage lives in test_torch_compat_indexing.py.
     def test_gather_3d(self):
         x = np.random.RandomState(99).randn(2, 3, 4).astype("float32")
         idx = np.random.RandomState(100).randint(0, 4, size=(2, 3, 2)).astype("int64")
@@ -517,22 +502,8 @@ class TestMasked(Base):
 # take / take_along_dim
 # ---------------------------------------------------------------------------
 class TestTake(Base):
-    def test_take_flat(self):
-        x = np.arange(12).reshape(3, 4).astype("float32")
-        idx = np.array([0, 5, 11, 2], dtype="int64")
-        def body(dev):
-            self.ac(torch.take(t(x), t(idx)).numpy(), np.take(x, idx),
-                    msg=f"take flat {dev}")
-        both_devices(body)
-
-    def test_take_along_dim_argsort(self):
-        a = np.random.RandomState(2).randn(3, 4).astype("float32")
-        ti = np.argsort(a, axis=1).astype("int64")
-        def body(dev):
-            self.ac(torch.take_along_dim(t(a), t(ti), dim=1).numpy(),
-                    np.take_along_axis(a, ti, axis=1), msg=f"take_along_dim d1 {dev}")
-        both_devices(body)
-
+    # Basic flat take and dim=1 argsort take_along_dim coverage lives in
+    # test_torch_compat_indexing.py.
     def test_take_along_dim_non_contiguous_input_and_indices(self):
         # Transposed/sliced inputs and broadcast or strided index views reach
         # the native gather as storage views; values must match numpy.

@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <unordered_set>
 #ifdef HAS_ACCELERATOR
@@ -53,6 +54,9 @@
 namespace jittor {
 
 EXTERN_LIB MemoryProfiler memory_profiler;
+#ifdef HAS_ACCELERATOR
+static std::atomic<uint64> outstanding_accelerator_devices{0};
+#endif
 DECLARE_FLAG(int, profile_memory_enable);
 DECLARE_FLAG(int, use_threading);
 DECLARE_FLAG(int, profiler_enable);
@@ -256,7 +260,13 @@ static inline Allocator* var_allocator(Var* v, Allocator* op_allocator) {
 
 static inline int op_target_device(Op* op) {
     for (Var* v : op->outputs())
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+            return v->placement.device.index;
+    for (Var* v : op->outputs())
         if (v->device_id >= 0) return v->device_id;
+    for (Var* v : op->inputs())
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+            return v->placement.device.index;
     for (Var* v : op->inputs())
         if (v->device_id >= 0) return v->device_id;
     return current_device();
@@ -845,6 +855,27 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     // the next one free to read what they are still writing.
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
+    struct EntryDeviceRestoreGuard {
+        int entry_device;
+        bool restored = false;
+        void restore() {
+            restored = true;
+            if (entry_device >= 0 && entry_device != current_device())
+                set_current_device(entry_device);
+        }
+        ~EntryDeviceRestoreGuard() noexcept {
+            if (restored) return;
+            try {
+                restore();
+            } catch (const std::exception& e) {
+                LOGw << "Failed to restore entry device " << entry_device
+                     << " while unwinding execution error: " << e.what();
+            } catch (...) {
+                LOGw << "Failed to restore entry device " << entry_device
+                     << " while unwinding execution error";
+            }
+        }
+    } entry_device_guard{entry_device};
     #else
     (void)entry_device;
     #endif
@@ -1168,6 +1199,13 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 if (v->allocator && !v->allocator->is_cuda()
                         && !op->flag(OpFlags::_manual_device))
                     migrate_to_gpu(v, var_allocator(v, allocator));
+                else if (v->allocator && v->allocator->is_cuda()
+                        && !op->flag(OpFlags::_manual_device)
+                        && execution_device >= 0 && v->allocator->device() >= 0
+                        && v->allocator->device() != execution_device)
+                    USER_ERROR << "Input tensor resides on accelerator device"
+                        << v->allocator->device() << "but op" << op->name()
+                        << "is executing on device" << execution_device;
             }
             for (Var* v : op->outputs()) {
                 if (!v->allocator->is_cuda() && !v->flag(VarFlags::_host_resident))
@@ -1327,8 +1365,23 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     if (device_sync && !runtime_use_cuda())
         backend_ops(BackendId::Cpu).synchronize(0);
     #ifdef HAS_ACCELERATOR
+    if (touched_devices)
+        outstanding_accelerator_devices.fetch_or(touched_devices, std::memory_order_acq_rel);
     uint64 wait_devices = touched_devices;
     if (device_sync) {
+        // Include devices of requested, already-materialized roots so a second
+        // `sync(device_sync=True)` after an async submission still waits on the
+        // tensor's actual device even when the plan itself is empty.
+        for (Var* v : vars) {
+            if (v->allocator && v->allocator->is_cuda()) {
+                int d = v->allocator->device();
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            } else if (v->placement.explicit_backend
+                    && v->placement.device.backend != BackendId::Cpu) {
+                int d = v->placement.device.index;
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            }
+        }
         uint64 fetch_devices = pending_fetch_device_mask();
         // Preserve the implicit current-device wait of an empty batch when
         // adding fetch's copy device makes the mask nonempty. Compute handoff
@@ -1355,13 +1408,33 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
             throw;
         }
+        uint64 synced = wait_devices;
+        if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+            synced = 1ull << entry_device;
+        if (synced)
+            outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
         // Outside the wait on purpose: these are fetch callbacks, and they
         // touch Python objects.
         event_queue.flush();
     }
-    if (entry_device >= 0 && entry_device != current_device())
-        set_current_device(entry_device);
+    entry_device_guard.restore();
     LOGvv << "cudaDeviceSynchronize times:" << sync_times << "/" <<queue.size() << "device_sync:" << device_sync;
+    #endif
+}
+
+void sync_outstanding_accelerator_devices() {
+    #ifdef HAS_ACCELERATOR
+    uint64 pending = outstanding_accelerator_devices.load(std::memory_order_acquire);
+    if (!pending) return;
+    ExecutorEntryScope entry;
+    pending = outstanding_accelerator_devices.load(std::memory_order_acquire);
+    if (!pending) return;
+    {
+        DeviceWaitScope wait;
+        sync_devices(pending);
+    }
+    outstanding_accelerator_devices.fetch_and(~pending, std::memory_order_acq_rel);
+    event_queue.flush();
     #endif
 }
 
@@ -2021,8 +2094,20 @@ bool try_run_single_cuda_op_fast(
     if (!fetcher_to_free.empty())
         fetcher_to_free.clear();
 
+    if (touched_devices)
+        outstanding_accelerator_devices.fetch_or(touched_devices, std::memory_order_acq_rel);
     if (device_sync) {
         uint64 wait_devices = touched_devices | wait_only_devices;
+        for (Var* v : vars) {
+            if (v->allocator && v->allocator->is_cuda()) {
+                int d = v->allocator->device();
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            } else if (v->placement.explicit_backend
+                    && v->placement.device.backend != BackendId::Cpu) {
+                int d = v->placement.device.index;
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            }
+        }
         uint64 fetch_devices = pending_fetch_device_mask();
         if (fetch_devices && !wait_devices && entry_device >= 0 && entry_device < 64)
             wait_devices |= 1ull << entry_device;
@@ -2034,6 +2119,11 @@ bool try_run_single_cuda_op_fast(
         } catch (const std::exception&) {
             throw;
         }
+        uint64 synced = wait_devices;
+        if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+            synced = 1ull << entry_device;
+        if (synced)
+            outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
         event_queue.flush();
     }
     if (entry_device >= 0 && entry_device != current_device())
@@ -2217,6 +2307,8 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     op_hold.clear();
     if (!fetcher_to_free.empty())
         fetcher_to_free.clear();
+    if (touched_devices)
+        outstanding_accelerator_devices.fetch_or(touched_devices, std::memory_order_acq_rel);
     g_eager_other_dispatch_count.fetch_add(1, std::memory_order_relaxed);
     return true;
 #endif

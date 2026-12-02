@@ -4,7 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 import builtins as _builtins
 from jittor_core import Var, ops as _native_ops
-from .._runtime.dispatch import dispatch_context
+from .._core.var import _logical_device_spelling
 
 def __copy__(x):
     return x.copy().detach()
@@ -66,8 +66,8 @@ def clone(x):
 
 
 def cpu(x):
-    """Return ``x`` in host memory without changing the source Var."""
-    if x.location() == "cpu":
+    """Return ``x`` in host memory with explicit CPU placement."""
+    if x.placement_backend == 0 and x.location() != "device":
         return x
     return x._copy_to_cpu()
 
@@ -100,60 +100,32 @@ def _device_spec(value):
 
 def _dtype_spec(value):
     import jittor as jt
-    if isinstance(value, jt.NanoString) or callable(value):
-        return value
-    if isinstance(value, str) and _device_spec(value) is None:
-        return value.replace("torch.", "")
-    # torch spells a dtype as an object, not a string, and code written against
-    # torch hands it straight to `.to()` -- `images.to(dtype=torch.float32)` is
-    # what `transformers/image_processing_backends.py` does for every image it
-    # preprocesses. Only strings were accepted here, so both `x.to(torch.float32)`
-    # and `x.to(dtype=torch.float32)` raised, and the failure surfaced from
-    # inside transformers as "to() expected dtype to be a dtype spelling".
-    #
-    # Matched on `.name` rather than the shim's class, because this is core
-    # jittor and must not import from the compatibility layer. It discriminates:
-    # a `torch.device` has no `.name`, and a Var's `.name` is a bound method,
-    # not a string.
-    name = getattr(value, "name", None)
-    if isinstance(name, str):
-        try:
-            jt.NanoString(name)
-        except RuntimeError:
+    import jittor_utils
+    if value is None or isinstance(value, (bool, np.bool_, Var)):
+        return None
+    if isinstance(value, str):
+        if _device_spec(value) is not None:
             return None
-        return name
-    return None
+        candidate = _jittor_dtype_name(value)
+    elif isinstance(value, jt.NanoString) or callable(value):
+        candidate = value
+    else:
+        # Match torch.dtype / np.dtype objects on `.name` without importing
+        # from the compatibility layer, then validate through the core dtype
+        # checker so operator names (e.g. "sqrt") are rejected.
+        name = getattr(value, "name", None)
+        if not isinstance(name, str):
+            return None
+        candidate = _jittor_dtype_name(name)
+    try:
+        return jt.core._checked_dtype_name(candidate)
+    except (RuntimeError, TypeError, jittor_utils.cc.JittorTypeError):
+        return None
 
 
 def _var_device_spelling(var):
-    """The ``"cpu"``/``"cuda:N"``/``"npu:N"`` ``x.to(other)`` should copy from.
-
-    ``location()`` alone is not enough: it reports ``"none"`` for a Var whose
-    data has not been produced yet, and reading only it made
-    ``jt.ones(2).to(jt.ones(2).cuda(7))`` drop the device outright -- the
-    result stayed on the ambient device although the reference names cuda:7.
-    A pending Var still knows where it will land: its ``device_id``, its
-    ``_pending_host_copy`` mark for a ``.cpu()`` that has not run, and -- for
-    one that carries neither -- the dispatch context, which is where a
-    placement selector asks whether the ambient backend is the host.
-    ``jt.flags.use_cuda`` answers the same question but is a backend flag
-    read, which ``tests/structure/runtime/test_backend_op_registry_contract``
-    forbids in an operator domain: device selection goes through the
-    registered table, not around it.
-    """
-    import jittor as jt
-    where = var.location()
-    if where == "cpu" or (where == "none" and
-                          getattr(var, "_pending_host_copy", False)):
-        return "cpu"
-    selected = dispatch_context(var).backend
-    if selected == "cpu":
-        return "cpu"
-    backend = "npu" if selected == "acl" else "cuda"
-    index = _builtins.int(var.device_id)
-    if index < 0:
-        index = _builtins.int(jt.current_device())
-    return "%s:%d" % (backend, _builtins.max(index, 0))
+    """The logical ``"cpu"``/``"cuda:N"``/``"npu:N"`` ``x.to(other)`` copies."""
+    return _logical_device_spelling(var)
 
 
 def _parse_to(args, kwargs):
@@ -166,7 +138,7 @@ def _parse_to(args, kwargs):
     target_dtype = kwargs.get("dtype")
     device_given = "device" in kwargs and target_device is not None
     dtype_given = "dtype" in kwargs and target_dtype is not None
-    copy = bool(kwargs.get("copy", False))
+    copy = _builtins.bool(kwargs.get("copy", False))
 
     positional = list(args)
     if positional:
@@ -178,53 +150,75 @@ def _parse_to(args, kwargs):
             dtype_given = True
             target_device = _var_device_spelling(first)
             device_given = target_device is not None
+        elif first is None:
+            if device_given:
+                raise TypeError("to() received device twice")
+            if positional and not isinstance(positional[0], (bool, np.bool_)):
+                second = positional.pop(0)
+                if second is not None:
+                    if dtype_given:
+                        raise TypeError("to() received dtype twice")
+                    target_dtype = second
+                    dtype_given = True
         else:
             first_device = _device_spec(first)
-            first_dtype = _dtype_spec(first)
+            first_dtype = _dtype_spec(first) if first_device is None else None
             if first_device is not None:
                 if device_given:
                     raise TypeError("to() received device twice")
                 target_device = first
                 device_given = True
                 if positional and not isinstance(positional[0], (bool, np.bool_)):
-                    if dtype_given:
-                        raise TypeError("to() received dtype twice")
-                    target_dtype = positional.pop(0)
-                    dtype_given = True
+                    second = positional.pop(0)
+                    if second is not None:
+                        if dtype_given:
+                            raise TypeError("to() received dtype twice")
+                        target_dtype = second
+                        dtype_given = True
             elif first_dtype is not None:
                 if dtype_given:
                     raise TypeError("to() received dtype twice")
-                target_dtype = first
+                target_dtype = first_dtype
                 dtype_given = True
+                if positional and not isinstance(positional[0], (bool, np.bool_)):
+                    second = positional.pop(0)
+                    if second is not None:
+                        if _device_spec(second) is None:
+                            raise TypeError(
+                                "to() expected device after dtype, got %r" % (second,))
+                        if device_given:
+                            raise TypeError("to() received device twice")
+                        target_device = second
+                        device_given = True
             else:
+                if isinstance(first, str):
+                    raise TypeError(
+                        "to() expected a device, dtype, or Var, got %r; devices are "
+                        "spelled 'cpu', 'cuda'/'cuda:N' and 'npu'/'npu:N'"
+                        % (first,))
                 raise TypeError("to() expected a device, dtype, or Var")
 
     # Remaining positional arguments are torch's non_blocking and copy flags.
     if len(positional) > 2 or _builtins.any(
             not isinstance(v, (bool, np.bool_)) for v in positional):
         raise TypeError("invalid positional arguments for to()")
-    if len(positional) == 2:
-        copy = bool(positional[1])
+    if len(positional) >= 1 and "non_blocking" in kwargs:
+        raise TypeError("to() got multiple values for argument 'non_blocking'")
+    if len(positional) >= 2:
+        if "copy" in kwargs:
+            raise TypeError("to() got multiple values for argument 'copy'")
+        copy = _builtins.bool(positional[1])
 
-    if dtype_given and _dtype_spec(target_dtype) is None:
-        raise TypeError("to() expected dtype to be a dtype spelling")
-    if dtype_given and isinstance(target_dtype, str):
-        # Any string that is not a device spelling reaches here as a dtype, so
-        # a mistyped device (`x.to("cuda1")`, `x.to("gpu")`) used to surface as
-        # `jt.cast`'s "Wrong inputs arguments, Please refer to examples" -- an
-        # error that names neither the argument nor what was wrong with it.
-        import jittor as jt
-        try:
-            jt.NanoString(target_dtype.replace("torch.", ""))
-        except RuntimeError:
+    parsed_dtype = None
+    if dtype_given:
+        parsed_dtype = _dtype_spec(target_dtype)
+        if parsed_dtype is None:
             raise TypeError(
-                "to() expected a device, dtype, or Var, got %r; devices are "
-                "spelled 'cpu', 'cuda'/'cuda:N' and 'npu'/'npu:N'"
-                % (target_dtype,)) from None
+                "to() expected dtype to be a valid dtype spelling, got %r"
+                % (target_dtype,))
     if device_given and _device_spec(target_device) is None:
         raise TypeError("to() expected device to be cpu, cuda, or npu")
-    return target_device if device_given else None, \
-        _dtype_spec(target_dtype) if dtype_given else None, copy
+    return target_device if device_given else None, parsed_dtype, copy
 
 
 #: `_parse_to`'s answer for a lone positional spelling, by the spelling: a
@@ -257,7 +251,7 @@ def to(x, *args, **kwargs):
     else:
         device, dtype, copy = _parse_to(args, kwargs)
     out = x
-    if dtype is not None and _jittor_dtype_name(out.dtype) != str(getattr(dtype, "name", dtype)):
+    if dtype is not None and _jittor_dtype_name(out.dtype) != dtype:
         out = out.cast(dtype)
     if device is not None:
         kind, index = _device_spec(device)
@@ -309,44 +303,62 @@ def peek(x):
     print(jt.misc.peek_s(x))
 
 
-def _accelerator_index(x, device):
+def _accelerator_index(x, device, expected_kind=None):
     import jittor as jt
     if device is None:
-        index = int(getattr(x, "device_id", -1))
+        index = _builtins.int(getattr(x, "device_id", -1))
         if index >= 0:
             return index
-        index = int(jt.current_device())
+        cur_fn = getattr(jt.core, "current_device", None)
+        index = _builtins.int(cur_fn()) if cur_fn is not None else 0
         return index if index >= 0 else 0
     spec = _device_spec(device)
     if spec is not None:
         kind, index = spec
-        if kind not in ("cuda", "npu"):
+        if expected_kind is not None:
+            if kind != expected_kind:
+                raise RuntimeError(
+                    "expected a %s device, got %s" % (expected_kind, device))
+        elif kind not in ("cuda", "npu"):
             raise RuntimeError("expected an accelerator device, got " + str(device))
         if index is None:
-            return _accelerator_index(x, None)
+            return _accelerator_index(x, None, expected_kind=expected_kind)
+        if index < 0:
+            raise RuntimeError("accelerator device index must be non-negative")
         return index
+    if getattr(device, "type", None) is not None:
+        raise RuntimeError(
+            "expected a %s device, got %s" % (expected_kind or "accelerator", device))
     if isinstance(device, (int, np.integer)) and not isinstance(device, (bool, np.bool_)):
-        return int(device)
+        index = _builtins.int(device)
+        if index < 0:
+            raise RuntimeError("accelerator device index must be non-negative")
+        return index
     index = getattr(device, "index", None)
-    if isinstance(index, int):
+    if isinstance(index, int) and not isinstance(index, bool):
+        if index < 0:
+            raise RuntimeError("accelerator device index must be non-negative")
         return index
     raise RuntimeError("Invalid accelerator device: " + str(device))
 
 
 def cuda(x, device=None):
     import jittor as jt
-    jt.flags.use_cuda = 1
-    if not jt.flags.use_cuda:
+    index = _accelerator_index(x, device, expected_kind="cuda")
+    if getattr(jt.compiler, "has_acl", False):
         raise RuntimeError("CUDA backend is unavailable")
-    return x.to_device(_accelerator_index(x, device))
+    if not getattr(jt, "has_cuda", False):
+        raise RuntimeError("CUDA backend is unavailable")
+    count_fn = getattr(jt.core, "get_device_count", None)
+    if count_fn is None or _builtins.int(count_fn()) <= 0:
+        raise RuntimeError("CUDA backend is unavailable")
+    return x.to_device(index)
 
 
 def npu(x, device=None):
     import jittor as jt
-    index = _accelerator_index(x, device)
+    index = _accelerator_index(x, device, expected_kind="npu")
     if not getattr(jt.compiler, "has_acl", False):
         raise RuntimeError(
             "NPU backend is unavailable; cannot move tensor to npu:%d" % index)
-    jt.flags.use_acl = 1
-    jt.flags.use_cuda = 1
     return x.to_device(index)

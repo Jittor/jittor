@@ -4,6 +4,11 @@ on:
   pull_request:
     types: [labeled, reopened, synchronize]
   push:
+    branches:
+      - "2.0"
+      - "2.0-refactor"
+      - main
+      - master
   schedule:
     - cron: "0 3 * * 0"
   workflow_dispatch:
@@ -17,7 +22,10 @@ concurrency:
 
 jobs:
   baseline:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:cuda')
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:cuda') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:cuda'))
     uses: ./.github/workflows/_ci-baseline.yml
 
   cuda:
@@ -72,11 +80,6 @@ jobs:
           nvcc_flags_hash="$(printf '%s' "${JITTOR_CI_NVCC_FLAGS}" | sha256sum | cut -c1-16)"
           echo "cuda_archs=${cuda_archs}" >> "${GITHUB_OUTPUT}"
           echo "nvcc_flags_hash=${nvcc_flags_hash}" >> "${GITHUB_OUTPUT}"
-      - name: Install pinned development tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          "${JITTOR_CI_PYTHON}" -m pip install -r requirements/dev-tools.txt
       - name: Restore the CUDA Jittor build cache
         uses: actions/cache/restore@v4
         with:
@@ -84,8 +87,15 @@ jobs:
           key: jittor-build-cuda-${{ runner.os }}-${{ needs.baseline.outputs.cuda_version }}-cuda_archs-${{ steps.cuda-config.outputs.cuda_archs }}-nvcc_flags-${{ steps.cuda-config.outputs.nvcc_flags_hash }}-${{ hashFiles('src/**', 'backends/**', 'python/jittor/build/**', 'requirements/dev-tools.txt') }}
           restore-keys: |
             jittor-build-cuda-${{ runner.os }}-${{ needs.baseline.outputs.cuda_version }}-cuda_archs-${{ steps.cuda-config.outputs.cuda_archs }}-nvcc_flags-${{ steps.cuda-config.outputs.nvcc_flags_hash }}-
+      - name: Install pinned development tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${JITTOR_CI_PYTHON}" -m pip install -r requirements/dev-tools.txt
       - name: Run CUDA pytest gates
         shell: bash
+        env:
+          JT_BUILD_NVCC_FLAGS: ${{ vars.JITTOR_CI_NVCC_FLAGS || '' }}
         run: |
           set -euo pipefail
           "${JITTOR_CI_PYTHON}" -m nox -s cuda
