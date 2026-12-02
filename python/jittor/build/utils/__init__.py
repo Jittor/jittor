@@ -1159,6 +1159,13 @@ def get_int_version(output):
 def find_exe(name, check_version=True, silent=False):
     output = shutil.which(name)
     if not output:
+        if name == "g++" and platform.system() == "Linux":
+            from jittor_utils import cuda_wheel as _cuda_wheel
+            raise RuntimeError(
+                "g++ not found. Install a system C++ compiler (e.g. `apt install g++` "
+                "or `dnf install gcc-c++`), or without root install Jittor's relocatable "
+                f"GCC wheel: `pip install jittor-gcc --extra-index-url {_cuda_wheel.JITTOR_WHL_INDEX_URL}`"
+            )
         raise RuntimeError(f"{name} not found")
     if check_version:
         version = get_version(name)
@@ -1424,7 +1431,13 @@ elif platform.system() == "Darwin":
     # macOS has a fake "g++" which is actually clang++, so we search clang.
     cc_path = env_or_find('cc_path', 'clang++', silent=True)
 else:
-    cc_path = env_or_find('cc_path', 'g++', silent=True)
+    if build_env('cc_path', _UNSET) is _UNSET:
+        from jittor_utils import cuda_wheel as _cuda_wheel
+        cc_path = _cuda_wheel.discover_jittor_gcc() or ""
+    else:
+        cc_path = ""
+    if not cc_path:
+        cc_path = env_or_find('cc_path', 'g++', silent=True)
 # Keep the resolved compiler in this module's configuration.  Importing
 # jittor_utils must not alter the caller's environment; callers that spawn
 # tools should construct an explicit environment from ``cc_path``.

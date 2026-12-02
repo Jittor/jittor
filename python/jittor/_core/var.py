@@ -59,6 +59,21 @@ Var.is_floating_point = _is_floating_point
 Var.is_complex = _is_complex
 Var.is_signed = _is_signed
 
+def _wrap_unsigned_nep50_ints(obj):
+    if isinstance(obj, (ori_bool, np.bool_)):
+        return ori_int(obj)
+    if isinstance(obj, (ori_int, np.integer)):
+        iv = ori_int(obj)
+        if iv < -(1 << 63) or iv >= (1 << 64):
+            raise OverflowError(f"Python integer {iv} out of bounds for uint64")
+        return iv & 0xFFFFFFFFFFFFFFFF
+    if isinstance(obj, list):
+        return [_wrap_unsigned_nep50_ints(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_wrap_unsigned_nep50_ints(item) for item in obj)
+    return obj
+
+
 def array(data, dtype=None):
     ''' Constructs a jittor Var from a number, List, numpy array or another jittor Var.
 
@@ -99,7 +114,23 @@ def array(data, dtype=None):
             if dtype == "bfloat16":
                 ret = ops.array(np.array(data, "float32")).cast(dtype)
             else:
-                ret = ops.array(np.array(data, dtype))
+                try:
+                    arr = np.array(data, dtype)
+                except OverflowError:
+                    target = np.dtype(dtype)
+                    if target.kind not in ("i", "u"):
+                        raise
+                    try:
+                        arr = np.array(data, np.int64).astype(target)
+                    except OverflowError:
+                        if target.kind == "u":
+                            try:
+                                arr = np.array(data, np.uint64).astype(target)
+                            except OverflowError:
+                                arr = np.array(_wrap_unsigned_nep50_ints(data), np.uint64).astype(target)
+                        else:
+                            raise
+                ret = ops.array(arr)
     else:
         ret = ops.array(data)
     # TODO: move those code to core
@@ -1871,9 +1902,13 @@ def is_var(v):
     return isinstance(v, Var)
 
 def _var__array__(self, dtype=None, copy=None):
+    if copy is False:
+        raise ValueError("Unable to avoid copy while creating an array as requested.")
     a = self.numpy()
     if dtype is not None:
-        a = a.astype(_jittor_dtype_name(dtype))
+        if not (isinstance(dtype, np.dtype) or (isinstance(dtype, type) and issubclass(dtype, (np.generic, np.dtype)))):
+            dtype = _jittor_dtype_name(dtype)
+        a = a.astype(dtype, copy=False)
     return a
 
 Var.__array__ = _var__array__

@@ -68,6 +68,9 @@ def check_compiler(cc_path=None):
     """A C++ compiler Jittor can drive."""
     if cc_path is None:
         cc_path = build_env("cc_path") or ""
+    if not cc_path and platform.system() == "Linux":
+        from jittor_utils import cuda_wheel
+        cc_path = cuda_wheel.discover_jittor_gcc() or ""
     if not cc_path:
         for candidate in ("g++", "clang++", "clang", "icc"):
             found = shutil.which(candidate)
@@ -75,11 +78,14 @@ def check_compiler(cc_path=None):
                 cc_path = found
                 break
     if not cc_path:
+        from jittor_utils import cuda_wheel
         return _fail(
             "c++ compiler", "no g++, clang++ or icc on PATH",
             "install a C++ compiler (Debian/Ubuntu: `apt install g++`; "
-            "RHEL/Fedora: `dnf install gcc-c++`; macOS: `xcode-select "
-            "--install`), or set cc_path to one that is installed")
+            "RHEL/Fedora: `dnf install gcc-c++`; Linux without root: "
+            "`pip install jittor-gcc --extra-index-url %s`; macOS: "
+            "`xcode-select --install`), or set cc_path to one that is "
+            "installed" % cuda_wheel.JITTOR_WHL_INDEX_URL)
     if not os.path.isfile(cc_path) and not shutil.which(cc_path):
         return _fail(
             "c++ compiler", "cc_path=%s does not exist" % cc_path,
@@ -121,21 +127,34 @@ def check_python_headers():
         % (version, sys.executable))
 
 
-def check_openmp(cc_type=None):
+def check_openmp(cc_type=None, cc_path=None):
     """The OpenMP runtime every CPU kernel links against."""
     if platform.system() != "Linux":
         return _ok("openmp", "not required on " + platform.system())
+    from jittor_utils import cuda_wheel
+    if cc_path is None:
+        cc_path = (build_env("cc_path")
+                   or cuda_wheel.discover_jittor_gcc()
+                   or shutil.which("g++")
+                   or "")
     if cc_type is None:
-        cc_path = build_env("cc_path") or shutil.which("g++") or ""
         cc_type = "clang" if "clang" in os.path.basename(cc_path) else "g++"
     library = {"clang": "omp", "icc": "iomp5", "g++": "gomp"}.get(cc_type, "gomp")
-    found = ctypes.util.find_library(library)
+    found = None
+    if library == "gomp" and cuda_wheel.is_jittor_gcc_path(cc_path):
+        found = cuda_wheel.find_jittor_gcc_openmp(cc_path=cc_path)
+    if not found:
+        found = ctypes.util.find_library(library)
+    if not found and library == "gomp":
+        found = cuda_wheel.find_jittor_gcc_openmp(cc_path=cc_path)
     if not found:
         return _fail(
             "openmp runtime", "lib%s not found" % library,
             "install it (Debian/Ubuntu: `apt install libgomp1` for g++, "
-            "`apt install libomp-dev` for clang), or set cc_path to a "
-            "compiler whose runtime is installed")
+            "`apt install libomp-dev` for clang; Linux without root: "
+            "`pip install jittor-gcc --extra-index-url %s`), or set cc_path "
+            "to a compiler whose runtime is installed"
+            % cuda_wheel.JITTOR_WHL_INDEX_URL)
     return _ok("openmp runtime", found)
 
 
@@ -271,29 +290,36 @@ def check_cuda(nvcc_path=None):
     if nvcc_path == "":
         return _ok("cuda", "nvcc_path is empty, this is a CPU-only build")
     resolved = nvcc_path or shutil.which("nvcc")
+    if not resolved:
+        try:
+            from jittor_utils import cuda_wheel
+            resolved = cuda_wheel.discover_jittor_nvcc() or cuda_wheel.discover_wheel_nvcc()
+        except Exception:
+            resolved = None
     has_driver = os.path.exists("/proc/driver/nvidia/version")
     if not resolved:
         if not has_driver:
             return _ok("cuda", "no GPU driver and no nvcc, CPU-only build")
         return _warn(
             "cuda", "this machine has an NVIDIA driver but no nvcc on PATH",
-            "install a CUDA toolkit and put nvcc on PATH, or set "
-            "nvcc_path=\"\" to make the CPU-only build explicit. Jittor no "
-            "longer downloads a toolkit by itself",
+            'install a CUDA wheel stack (`pip install "jittor[cuda12]"` or '
+            '`pip install "jittor[cu13]"`), install a system CUDA toolkit '
+            'and put nvcc on PATH, or set nvcc_path="" to make the CPU-only '
+            "build explicit",
             fixable=False)
     results = [_ok("cuda", resolved)]
     try:
         from jittor_utils import cuda_wheel
         from jittor_utils import get_version
         version = get_version(resolved)[1:-1]
-        report = cuda_wheel.inspect_cuda_wheel_stack(version)
+        report = cuda_wheel.inspect_cuda_wheel_stack(version, nvcc_path=resolved)
         if report.stack is None and report.present:
             status = _fail if report.broken else _warn
             results.append(status(
                 "cuda pip wheels", report.reason,
-                "the build falls back to the CUDA on this system; if that one "
-                "ships cuDNN 9, the failure you would get later comes from "
-                "here. `pip install jittor[cuda12]` reinstalls the pinned set",
+                "the build falls back to the CUDA on this system; reinstall "
+                'with `pip install "jittor[cuda12]"` or '
+                '`pip install "jittor[cu13]"` if you want the pip CUDA stack',
                 fixable=True))
     except Exception as error:
         results.append(_warn("cuda pip wheels",
@@ -323,7 +349,9 @@ def run_all(config=None):
     results = []
     results.append(check_compiler(config.cc_path if config is not None else None))
     results.append(check_python_headers())
-    results.append(check_openmp(config.cc_type if config is not None else None))
+    results.append(check_openmp(
+        config.cc_type if config is not None else None,
+        config.cc_path if config is not None else None))
     results.append(check_disk_space())
     third_party = check_third_party(config=config)
     results.append(third_party)

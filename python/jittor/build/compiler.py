@@ -716,6 +716,71 @@ ex_python_path = python_path + '.' + str(sys.version_info.minor)
 if os.path.isfile(ex_python_path):
     python_path = ex_python_path
 
+_NVCC_HOST_CHECK_SOURCE = """
+#include <cuda_runtime.h>
+__global__ void _jt_nvcc_host_check_kernel(int *x) { *x = 1; }
+"""
+
+
+def _nvcc_host_check(nvcc, extra_includes=()):
+    """Compile a minimal kernel with `nvcc` and `cc_path`; return '' or an error.
+
+    Some local nvcc installations fail immediately against a newer host
+    compiler or glibc (e.g. CUDA 12.4 refusing g++ 14, or CUDA 12.9 clashing
+    with glibc 2.41 math headers). Probing once (cached by compiler identity)
+    lets discovery skip a broken local toolkit and fall back to the pip nvcc.
+    """
+    include_tuple = tuple(extra_includes or ())
+
+    def _run_probe():
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "probe.cu")
+            obj = os.path.join(tmpdir, "probe.o")
+            with open(src, "w", encoding="utf-8") as handle:
+                handle.write(_NVCC_HOST_CHECK_SOURCE)
+            cmd = [nvcc, "-c", src, "-o", obj, f"-ccbin={cc_path}"]
+            for inc in include_tuple:
+                cmd.append(f"-I{inc}")
+            proc = sp.run(cmd, stdout=sp.PIPE,
+                          stderr=sp.STDOUT, universal_newlines=True)
+            if proc.returncode == 0:
+                return ""
+            lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            return lines[-1] if lines else f"exit code {proc.returncode}"
+    cache_extra = "|".join((cc_path,) + include_tuple)
+    try:
+        return jit_utils.probe.cached(
+            "nvcc_host_check", [nvcc, cc_path], _run_probe, extra=cache_extra)
+    except Exception:
+        return _run_probe()
+
+
+def _local_nvcc_version(nvcc, extra_includes=()):
+    """Version of a local or jittor-nvcc compiler after checking it works with `cc_path`."""
+    version = jit_utils.get_version(nvcc)[1:-1]
+    if install_cuda.cuda_wheel.nvcc_fits_stack(version):
+        failure = _nvcc_host_check(nvcc, extra_includes=extra_includes)
+        if failure:
+            raise RuntimeError("cannot compile with %s: %s" % (cc_path, failure))
+    return version
+
+
+def _local_nvcc_candidates():
+    """Local nvcc paths in the order the system/JTCUDA search has always used."""
+    import shutil
+    candidates = []
+    if install_cuda.has_installation():
+        candidates.append(install_cuda.install_cuda())
+    candidates += [
+        shutil.which("nvcc"),
+        "/usr/local/cuda/bin/nvcc",
+        "/usr/bin/nvcc",
+        "/opt/cuda/bin/nvcc",
+    ]
+    return candidates
+
+
 def _discover_cuda_compiler(requested_backend):
     if requested_backend not in (None, "cuda"):
         return ""
@@ -723,6 +788,7 @@ def _discover_cuda_compiler(requested_backend):
     # force a CPU-only build before probing any cached/system installation).
     if build_env("nvcc_path", None) is not None:
         return env_or_try_find("nvcc_path", "nvcc")
+
     nvcc = None
     # Standard CUDA_HOME / CUDA_PATH take precedence just like PyTorch, so
     # users do not need to duplicate CUDA_HOME into JT_BUILD_NVCC_PATH.
@@ -732,7 +798,89 @@ def _discover_cuda_compiler(requested_backend):
         if cuda_root:
             nvcc = try_find_exe(os.path.join(cuda_root, "bin", nvcc_exe))
             if nvcc:
-                break
+                return build_env("nvcc_path", nvcc)
+
+    cuda_wheel = install_cuda.cuda_wheel
+    wheel_disabled = cuda_wheel._truthy(os.environ.get("JITTOR_CUDA_WHEEL_DISABLE"))
+
+    if not wheel_disabled:
+        # 1. A CUDA 13 wheel stack installed in the active Python environment
+        # owns its own nvcc; prefer it over any unrelated system /usr/local/cuda.
+        if cuda_wheel.has_full_cuda13_stack():
+            wheel_nvcc = cuda_wheel.discover_wheel_nvcc()
+            if wheel_nvcc:
+                nvcc = try_find_exe(wheel_nvcc)
+                if nvcc:
+                    return build_env("nvcc_path", nvcc)
+
+        # 2. A CUDA 12 wheel stack supplies all runtime libraries:
+        #    (a) Prefer a matching Jittor-provided per-minor nvcc wheel
+        #        (`jittor-nvcc-cu128`, etc.) or slim `jtnvcc` cache entry;
+        #    (b) Otherwise prefer a local nvcc 12.2-13.x that compiles with
+        #        cc_path (preserving support for pre-Turing GPUs);
+        #    (c) Finally fall back to the venv's pip CUDA 13 nvcc wheel.
+        stack = cuda_wheel.inspect_cuda_wheel_stack().stack
+        if stack is not None and stack.cuda_major == 12:
+            rt_includes = tuple(stack.include_dirs("cuda_runtime"))
+            jt_nvcc = cuda_wheel.discover_jittor_nvcc(stack.cuda_version)
+            if jt_nvcc:
+                try:
+                    _local_nvcc_version(jt_nvcc, extra_includes=rt_includes)
+                except (RuntimeError, OSError, ValueError) as error:
+                    LOG.w("Not using jittor-nvcc ", jt_nvcc, ": ", error)
+                else:
+                    LOG.i("Using jittor-nvcc at ", jt_nvcc,
+                          "; CUDA libraries come from the pip wheels")
+                    return build_env("nvcc_path", jt_nvcc)
+            local_nvcc, skipped = cuda_wheel.select_local_nvcc(
+                _local_nvcc_candidates(),
+                lambda p: _local_nvcc_version(p, extra_includes=rt_includes),
+                stack.nvcc_max_major)
+            for path, reason in skipped:
+                LOG.i("Not using local nvcc ", path, ": ", reason)
+            if local_nvcc:
+                LOG.i("Found local nvcc at ", local_nvcc,
+                      "; CUDA libraries come from the pip wheels")
+                return build_env("nvcc_path", local_nvcc)
+            pip_nvcc = cuda_wheel.find_pip_nvcc()
+            if pip_nvcc:
+                driver = install_cuda.get_cuda_driver()
+                if driver and tuple(driver[:2]) < (13, 0):
+                    tag = "cu" + stack.cuda_version.replace(".", "")
+                    LOG.w(
+                        f"Selected fallback pip nvcc 13 ({pip_nvcc}) on a driver "
+                        f"supporting CUDA {driver[0]}.{driver[1]}; kernels built "
+                        f"by nvcc 13 may be rejected by older drivers. Install "
+                        f"`jittor-nvcc-{tag}` or run "
+                        f"`python -m jittor_utils.install_cuda --nvcc-only --cuda {stack.cuda_version}` "
+                        f"to use a matching CUDA {stack.cuda_version} nvcc."
+                    )
+                LOG.i("No local nvcc fits the CUDA 12 pip wheels; using ", pip_nvcc)
+                return build_env("nvcc_path", pip_nvcc)
+            low_major, low_minor = cuda_wheel.STACK_NVCC_MIN
+            if "cuda_cccl" not in stack.components:
+                LOG.i("No local nvcc %d.%d through %d.x fits the CUDA 12 pip "
+                      "wheels, which lack %s; searching for the system CUDA" % (
+                          low_major, low_minor, stack.nvcc_max_major,
+                          cuda_wheel.component_requirement("cuda_cccl")[0]))
+            else:
+                raise cuda_wheel.CudaWheelError(
+                    "CUDA 12 pip libraries are installed, but no local nvcc %d.%d "
+                    "through %d.x was found and %s%s is not installed; reinstall "
+                    'with `pip install "jittor[cuda12]"`' % (
+                        low_major, low_minor, stack.nvcc_max_major,
+                        cuda_wheel.CUDA_NVCC_DISTRIBUTION, cuda_wheel.CUDA_NVCC_SPECIFIER))
+
+        # 3. If a pip nvcc wheel is installed in this environment even though
+        # its wheel stack did not resolve above, select it so
+        # get_cuda_wheel_stack reports the missing/conflicting package cleanly
+        # instead of silently picking an unrelated system CUDA.
+        wheel_nvcc = cuda_wheel.discover_jittor_nvcc() or cuda_wheel.discover_wheel_nvcc()
+        if wheel_nvcc:
+            nvcc = try_find_exe(wheel_nvcc)
+            if nvcc:
+                return build_env("nvcc_path", nvcc)
+
     if not nvcc and (install_cuda.has_installation() or os.name == 'nt'):
         nvcc = install_cuda.install_cuda()
         if nvcc:
@@ -743,13 +891,20 @@ def _discover_cuda_compiler(requested_backend):
             try_find_exe('/usr/bin/nvcc') or \
             try_find_exe('/opt/cuda/bin/nvcc')
     if not nvcc:
-        wheel_nvcc = install_cuda.cuda_wheel.discover_wheel_nvcc()
-        if wheel_nvcc:
-            nvcc = try_find_exe(wheel_nvcc)
-    if not nvcc:
         nvcc = install_cuda.install_cuda()
         if nvcc:
             nvcc = try_find_exe(nvcc)
+    if not nvcc and wheel_disabled:
+        try:
+            cuda_wheel.importlib_metadata.distribution(
+                cuda_wheel.CUDA_NVCC_DISTRIBUTION)
+        except cuda_wheel.importlib_metadata.PackageNotFoundError:
+            pass
+        else:
+            LOG.w("JITTOR_CUDA_WHEEL_DISABLE is set, so the pip CUDA "
+                  "compiler and libraries are ignored, and no system nvcc was "
+                  "found: this build is CPU-only. Unset it to use the pip "
+                  "CUDA wheels.")
     return build_env("nvcc_path", nvcc or "")
 
 
@@ -803,8 +958,10 @@ def check_clang_latest_supported_cpu():
 
 # cc_flags += " -Wall -Werror -Wno-unknown-pragmas -std=c++14 -fPIC "
 cc_flags += " -Wall -Wno-unknown-pragmas -std=c++14 -fPIC "
-if nvcc_path and nvcc_version[0] >= 13:
+if nvcc_path and nvcc_version[0] >= 13 and not (cuda_wheel_stack and cuda_wheel_stack.cuda_major == 12):
     # CCCL 3 (CUDA 13) requires C++17, including host-compiled SDK users.
+    # When nvcc 13 builds against a CUDA 12 wheel stack with CCCL 2.x, stay on
+    # C++14 so CUDA 12 headers remain consistent.
     cc_flags = cc_flags.replace("-std=c++14", "-std=c++17")
 # 1. Arch/CPU specific optimization
 if platform.machine() in ["x86_64", "AMD64"]:
@@ -1090,7 +1247,7 @@ if has_cuda:
                     return x
                 return f"-L\"{a}\" -l{b[:-4]}"
             nvcc_flags = map_flags(nvcc_flags, func)
-        if nvcc_version[0] >= 13:
+        if nvcc_version[0] >= 13 and not (cuda_wheel_stack and cuda_wheel_stack.cuda_major == 12):
             pass  # CCCL 3 requires the C++17 dialect selected above.
         elif nvcc_version >= [11,4]:
             nvcc_flags = nvcc_flags.replace("-std=c++17", "-std=c++14 -Xcompiler -std:c++14")
@@ -1112,12 +1269,16 @@ if has_cuda:
         nvcc_flags = nvcc_flags.replace("-fno-omit-frame-pointer",
                                         "-Xcompiler -fno-omit-frame-pointer")
         runtime_flags = "--cudart=shared"
-        if cuda_wheel_stack and cuda_wheel_stack.cuda_version == "13.0":
-            # The pip runtime ships lib/libcudart.so.13, whereas nvcc's
-            # default shared-runtime link requests lib64/libcudart.so.
-            # Explicit SONAME linking also supplies lib's cudadevrt search.
-            runtime_flags = ('--cudart=none --library-path="%s" -l:%s'
-                             % (os.path.dirname(cuda_runtime_lib), os.path.basename(cuda_runtime_lib)))
+        if cuda_wheel_stack and os.name != "nt":
+            # Component wheels ship only versioned SONAME files (libcudart.so.12
+            # or libcudart.so.13), not unversioned libcudart.so. Explicit SONAME
+            # linking prevents nvcc 13 from injecting libcudart.so.13 into a
+            # CUDA 12 wheel stack and supplies lib's cudadevrt search path.
+            if cuda_runtime_lib:
+                runtime_flags = ('--cudart=none --library-path="%s" -l:%s'
+                                 % (os.path.dirname(cuda_runtime_lib), os.path.basename(cuda_runtime_lib)))
+            else:
+                runtime_flags = "--cudart=none"
         nvcc_flags += f" -x cu {runtime_flags} -ccbin=\"{cc_path}\" --use_fast_math "
         # The device half of the per-thread default stream; see cc_flags above.
         nvcc_flags += " --default-stream per-thread "
@@ -1594,15 +1755,32 @@ def build_core(force=False):
 
 
 if platform.system() == 'Linux':
+    from jittor_utils import cuda_wheel as _cuda_wheel
+    if cc_type == "g++" and _cuda_wheel.is_jittor_gcc_path(cc_path):
+        # Ensure bundled libstdc++.so.6 is loaded before numpy/jittor_core even
+        # when Python was started with -S (disabling jittor_gcc.pth).
+        try:
+            import jittor_gcc._preload  # noqa: F401
+        except ImportError:
+            _stdcxx = _cuda_wheel.find_jittor_gcc_libstdcxx(cc_path=cc_path)
+            if _stdcxx:
+                ctypes.CDLL(_stdcxx, os.RTLD_NOW | os.RTLD_GLOBAL)
     libname = {"clang":"omp", "icc":"iomp5", "g++":"gomp"}[cc_type]
     openmp_name = libname
-    libname = ctypes.util.find_library(libname)
+    libname = None
+    if cc_type == "g++" and _cuda_wheel.is_jittor_gcc_path(cc_path):
+        libname = _cuda_wheel.find_jittor_gcc_openmp(cc_path=cc_path)
+    if libname is None:
+        libname = ctypes.util.find_library(openmp_name)
+    if libname is None and cc_type == "g++":
+        libname = _cuda_wheel.find_jittor_gcc_openmp(cc_path=cc_path)
     if libname is None:
         raise RuntimeError(
             f"the OpenMP runtime lib{openmp_name} was not found, and every "
             f"CPU kernel Jittor compiles links against it. Install it "
-            f"(libgomp for g++, libomp for clang) or set cc_path to a "
-            f"compiler whose runtime is installed.")
+            f"(libgomp for g++, libomp for clang), install `jittor-gcc` "
+            f"(`pip install jittor-gcc --extra-index-url {_cuda_wheel.JITTOR_WHL_INDEX_URL}`), "
+            f"or set cc_path to a compiler whose runtime is installed.")
     ctypes.CDLL(libname, os.RTLD_NOW | os.RTLD_GLOBAL)
 
 # NOTE: sw_64 used to disable TLS certificate verification for the whole
@@ -1612,6 +1790,12 @@ if platform.system() == 'Linux':
 
 build_core()
 cc_flags += f" -l\"jittor_core{lib_suffix}\" "
+
+if cuda_wheel_stack:
+    # jittor_core needs libcudart.so.12/13 by SONAME, and the loader searches
+    # LD_LIBRARY_PATH before RUNPATH. Preloading globally binds the wheel's
+    # runtime even when a system CUDA sits on LD_LIBRARY_PATH.
+    preload_cuda_library("cudart", required=True)
 
 # jittor_core's module init imports numpy's C API. If that is numpy's first
 # import, numpy's extension modules and the BLAS they link (numpy wheels ship

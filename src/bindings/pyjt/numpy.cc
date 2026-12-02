@@ -19,7 +19,7 @@ NanoString npy2ns[] = {
     ns_int64, ns_uint64,
     #endif
     ns_int64, ns_uint64,
-    ns_float32, ns_float64, ns_float64,
+    ns_float32, ns_float64, ns_void, // 11=float32(NPY_FLOAT), 12=float64(NPY_DOUBLE), 13=LONGDOUBLE unsupported
     ns_complex64, ns_complex128, ns_void, // 14=complex64(NPY_CFLOAT), 15=complex128(NPY_CDOUBLE), 16=CLONGDOUBLE unsupported
     ns_void, // 17
     ns_void, ns_void, ns_void, ns_void, ns_void, // 22
@@ -44,6 +44,7 @@ NPY_TYPES ns2npy[] = {
 
 void** PyArray_API;
 PyTypeObject *PyArray_Type;
+PyTypeObject *PyBoolArrType_Type;
 PyTypeObject *PyNumberArrType_Type;
 PyTypeObject *PyArrayDescr_Type;
 PyObject* (*PyArray_New)(PyTypeObject *, int, npy_intp const *, int, npy_intp const *, void *, int, int, PyObject *);
@@ -52,17 +53,24 @@ unsigned int (*PyArray_GetNDArrayCFeatureVersion)();
 int (*PyArray_SetBaseObject)(PyObject *arr, PyObject *obj);
 PyObject* (*PyArray_NewCopy)(PyObject *, int);
 int (*PyArray_CopyInto)(PyObject *, PyObject *);
-void (*PyArray_CastScalarToCtype)(PyObject* scalar, void* ctypeptr, PyArrayDescr_Proxy* outcode);
 
 
 void numpy_init() {
-    PyObjHolder np(PyImport_ImportModule("numpy.core.multiarray"), "numpy is not installed");
+    // NumPy 2.0 moved multiarray from numpy.core to numpy._core and deprecated
+    // numpy.core. Try the 2.0 module first and fall back for NumPy 1.x.
+    PyObject* np_mod = PyImport_ImportModule("numpy._core.multiarray");
+    if (!np_mod) {
+        PyErr_Clear();
+        np_mod = PyImport_ImportModule("numpy.core.multiarray");
+    }
+    PyObjHolder np(np_mod, "numpy is not installed");
     PyObjHolder api(PyObject_GetAttrString(np.obj, "_ARRAY_API"), "numpy _ARRAY_API not found, you may need to reinstall numpy");
     PyArray_API = (void **) PyCapsule_GetPointer(api.obj, NULL);
 
     #define fill(name, i) name = (decltype(name))PyArray_API[i]
     fill(PyArray_Type, 2);
     fill(PyArrayDescr_Type, 3);
+    fill(PyBoolArrType_Type, 8);
     fill(PyNumberArrType_Type, 11);
     fill(PyArray_FromAny, 69);
     fill(PyArray_New, 93);
@@ -74,11 +82,13 @@ void numpy_init() {
     // GetNDArrayCFeatureVersion returns 0x11 on numpy<2 and >=0x12 on numpy>=2
     // (NPY_2_0_API_VERSION == 0x12). It is loaded above before this point.
     fill(PyArray_CopyInto, PyArray_GetNDArrayCFeatureVersion() >= 0x12 ? 50 : 82);
-    fill(PyArray_CastScalarToCtype, 63);
 
     ASSERT(PyArray_GetNDArrayCFeatureVersion()>=7);
-    // Fail loudly if a future numpy moves the slot again, instead of a
+    // Fail loudly if a future numpy moves a slot, instead of a
     // silent NULL-pointer call (宁可响亮崩也不静默错).
+    CHECK(PyBoolArrType_Type != nullptr)
+        << "PyBoolArrType_Type C-API slot is NULL (numpy ABI changed); "
+        << "numpy feature version=" << PyArray_GetNDArrayCFeatureVersion();
     CHECK(PyArray_CopyInto != nullptr)
         << "PyArray_CopyInto C-API slot is NULL (numpy ABI changed); "
         << "numpy feature version=" << PyArray_GetNDArrayCFeatureVersion();

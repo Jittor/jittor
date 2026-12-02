@@ -133,6 +133,30 @@ class TestFuseOpLimitKeepsThePlanAcyclic(JittorTestCase):
             return [n6, n4]
         _plans_and_agrees(build, 3)
 
+    def test_merged_group_jumping_above_static_op_rank_keeps_plan_acyclic(self, device):
+        """A path through a merged group can enter below `dst`'s op rank and exit above it.
+
+        Static op-rank pruning (`rank_hi[r] < rank_lo[dst]`) used to prune `{b}`
+        on the path `{m0} -> {b} -> {c1, c2} -> {d}` because `rank[b] < rank[d]`,
+        even though `{c1, c2}` exits at `c2` with `rank[c2] > rank[d]`, allowing
+        `{m0, d}` to merge into a 3-group cycle.
+        """
+        def build():
+            x = _finished_input("float16")
+            y = _finished_input("float16")
+            z = _finished_input("float16")
+            m0 = y + y
+            b = m0 + z
+            bz = z + z
+            c1 = x + b
+            c2 = x + x
+            d = c2 + y
+            dt = d
+            for _ in range(6):
+                dt = dt + dt
+            return [c1, bz, dt]
+        _plans_and_agrees(build, 2)
+
 
 instantiate_device_type_tests(TestFuseOpLimitKeepsThePlanAcyclic, globals())
 
@@ -382,8 +406,132 @@ class TestGateGradientsStayBounded(JittorTestCase):
         self.assertLessEqual(widest, jt.flags.fuse_op_hard_limit)
 
 
+class TestControlDependencyAcyclicity(JittorTestCase):
+    """Control edges must cut fuse levels so fused groups stay acyclic.
+
+    When op P has a control edge to an unfusable op M (e.g. ``fused_adamw``
+    via ``order_after_readers`` or explicit ``_add_dependency``) and M feeds a
+    downstream elementwise op Q that also reads P, ignoring control edges in
+    ``count_fuse`` pass 2 leaves ``fuse_level[P] <= fuse_level[M]``. Pass 3
+    then unions P and Q into one group that both precedes and depends on M,
+    failing ``build_exec_plan`` phase 4 on ``queue.size() == roots.size()``.
+    """
+
+    def test_control_dep_to_unfusable_consumer_keeps_plan_acyclic(self, device):
+        x_np = np.arange(16, dtype="float32").reshape(4, 4)
+        y_np = np.ones((4, 4), dtype="float32")
+        w_np = np.full((4, 4), 0.5, dtype="float32")
+        x, y, w = jt.array(x_np), jt.array(y_np), jt.array(w_np)
+        jt.sync([x, y, w])
+
+        # With a live holder on `a`.
+        a = x + 1.0
+        b = jt.matmul(y, w)
+        b._add_dependency([a])
+        c = a + b
+        np.testing.assert_allclose(c.numpy(), (x_np + 1.0) + (y_np @ w_np), rtol=1e-5, atol=1e-5)
+
+        # Without a holder on `a` (tests materialization across the control cut).
+        a2 = x * 2.0 + 1.0
+        b2 = jt.matmul(y, w)
+        b2._add_dependency([a2])
+        c2 = a2 + b2
+        del a2
+        np.testing.assert_allclose(
+            c2.numpy(), (x_np * 2.0 + 1.0) + (y_np @ w_np), rtol=1e-5, atol=1e-5
+        )
+
+    def test_control_ordered_intermediate_not_recomputed_after_inplace_update(self, device):
+        # `a` reads `w` before AdamW overwrites `w` in place, and `c` consumes
+        # both `a` and the updated `w` with no external holder left on `a`.
+        # `a` must stay materialized before the update instead of being shared
+        # and recomputed inside `c` from the overwritten `w`.
+        w_init = np.array([1.0, 2.0, 3.0, 4.0], dtype="float32")
+        w = jt.array(w_init)
+        jt.sync([w])
+        opt = jt.optim.AdamW([w], lr=0.1, weight_decay=0.0)
+
+        a = w * 2.0
+        loss = (w * w).sum()
+        opt.step(loss)
+        _ = float(loss.item())
+        c = a + w
+        del a
+
+        c_val = c.numpy()
+        w_new = w.numpy()
+        self.assertFalse(np.allclose(w_new, w_init))
+        np.testing.assert_allclose(c_val, w_init * 2.0 + w_new, rtol=1e-5, atol=1e-5)
+
+    def test_control_only_producer_not_pulled_into_sharegraph(self, device):
+        rng = np.random.default_rng(17)
+        a_np = rng.standard_normal((8, 4, 4)).astype("float32")
+        b_np = rng.standard_normal((8, 4, 4)).astype("float32")
+        reduced = (jt.array(a_np) * jt.array(b_np)).sum(-1)
+        side = jt.array(0.0, dtype="float32").broadcast((3, 8, 4))
+        side_reader = side + 1.0
+        reduced._add_dependency([side])
+        del side
+        jt.sync([reduced, side_reader])
+        np.testing.assert_allclose(reduced.numpy(), (a_np * b_np).sum(-1), rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(side_reader.numpy(), np.ones((3, 8, 4), dtype="float32"))
+
+    def test_batchnorm_train_then_eval_without_sync(self, device):
+        from jittor import nn
+
+        class TinyNet(nn.Module):
+            def __init__(self, num_classes=4):
+                super().__init__()
+                # bias=False before BatchNorm avoids exact-zero bias gradients
+                # turning CUDA reduction rounding noise into random AdamW steps.
+                self.conv1 = nn.Conv2d(3, 16, kernel_size=3, padding=1, bias=False)
+                self.bn1 = nn.BatchNorm2d(16)
+                self.conv2 = nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1, bias=False)
+                self.bn2 = nn.BatchNorm2d(32)
+                self.fc = nn.Linear(32, num_classes)
+
+            def execute(self, x):
+                x = nn.relu(self.bn1(self.conv1(x)))
+                x = nn.relu(self.bn2(self.conv2(x)))
+                x = x.mean(dims=[2, 3])
+                return self.fc(x)
+
+        rng = np.random.default_rng(42)
+        xs_np = np.zeros((16, 3, 8, 8), dtype=np.float32)
+        ys_np = np.arange(16, dtype=np.int32) % 4
+        for i in range(16):
+            c_id = ys_np[i]
+            xs_np[i] = rng.normal(0.0, 0.2, size=(3, 8, 8)).astype(np.float32)
+            xs_np[i, c_id % 3, :, :] += 2.0 if c_id < 3 else -2.0
+
+        jt.set_global_seed(42)
+        init_state = {k: v.numpy().copy() for k, v in TinyNet(4).state_dict().items()}
+
+        def run(sync_before_eval):
+            model = TinyNet(4)
+            model.load_state_dict({k: jt.array(v) for k, v in init_state.items()})
+            jt.sync_all()
+            opt = jt.optim.AdamW(model.parameters(), lr=3e-2, weight_decay=1e-4)
+            x_train, y_train = jt.array(xs_np), jt.array(ys_np)
+            model.train()
+            for _ in range(5):
+                loss = nn.cross_entropy_loss(model(x_train), y_train)
+                opt.step(loss)
+                _ = float(loss.item())
+            if sync_before_eval:
+                jt.sync_all()
+            model.eval()
+            with jt.no_grad():
+                return model(x_train).numpy()
+
+        ref = run(sync_before_eval=True)
+        got = run(sync_before_eval=False)
+        np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
 instantiate_device_type_tests(TestScalarChainsFuse, globals())
 instantiate_device_type_tests(TestGateGradientsStayBounded, globals())
+instantiate_device_type_tests(TestControlDependencyAcyclicity, globals())
 
 
 if __name__ == "__main__":
