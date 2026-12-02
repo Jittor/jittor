@@ -67,6 +67,9 @@ def _contains_tensor(value, replacements, seen):
 
 
 def _read_slot(owner, name):
+    getter = getattr(owner, "_get_var_slot", None)
+    if getter is not None:
+        return getter(name)
     owner_vars = vars(owner)
     if name in owner_vars:
         return owner_vars[name]
@@ -79,6 +82,10 @@ def _read_slot(owner, name):
 
 
 def _write_slot(owner, name, value):
+    setter = getattr(owner, "_set_var_slot", None)
+    if setter is not None:
+        setter(name, value)
+        return
     owner_vars = vars(owner)
     if name in owner_vars:
         owner_vars[name] = value

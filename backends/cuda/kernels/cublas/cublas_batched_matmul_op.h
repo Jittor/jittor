@@ -30,6 +30,9 @@ struct CublasBatchedMatmulOp : Op {
                          bool sequence_major_output);
 
     const char* name() const override { return "cublas_batched_matmul"; }
+    bool is_plain_batched_matmul() const override {
+        return !trans_a && !trans_b && alpha == 1.0f;
+    }
     void infer_shape() override;
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void run() override;

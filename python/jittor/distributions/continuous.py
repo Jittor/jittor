@@ -125,7 +125,10 @@ class Uniform(Distribution):
 
     @property
     def stddev(self):
-        return self.variance.sqrt()
+        var = self.variance
+        if hasattr(var, "sqrt"):
+            return var.sqrt()
+        return math.sqrt(var)
 
     def cdf(self, x):
         import jittor as jt

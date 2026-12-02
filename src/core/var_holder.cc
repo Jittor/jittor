@@ -1865,6 +1865,12 @@ string VarHolder::producer_op() {
     return op ? op->name_ex() : "";
 }
 
+bool VarHolder::producer_is_plain_bmm() {
+    if (var->is_finished()) return false;
+    Op* op = var->input();
+    return op && op->is_plain_batched_matmul();
+}
+
 bool VarHolder::is_pending_contiguous() {
     if (var->is_finished()) return false;
     Op* op = var->input();

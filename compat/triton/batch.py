@@ -58,11 +58,46 @@ def _argument_words(call, pointers, backend):
     return words, tuple(aligned)
 
 
+def _batch_const_key(v):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return (bool, v)
+    if isinstance(v, int):
+        return (type(v), v)
+    if isinstance(v, float):
+        import struct as _struct
+        return (type(v), _struct.pack("!d", v))
+    if isinstance(v, tuple):
+        return (type(v), tuple(_batch_const_key(x) for x in v))
+    if hasattr(v, "tobytes") and hasattr(v, "dtype"):
+        return (type(v), str(v.dtype), v.tobytes())
+    return (type(v), v)
+
+
+def _decode_batch_const(key_item):
+    if isinstance(key_item, tuple):
+        if len(key_item) == 2:
+            t, val = key_item
+            if t is float and isinstance(val, bytes):
+                import struct as _struct
+                return _struct.unpack("!d", val)[0]
+            if t is tuple and isinstance(val, tuple):
+                return tuple(_decode_batch_const(x) for x in val)
+            return val
+        if len(key_item) == 3 and isinstance(key_item[2], bytes):
+            import numpy as _np
+            return _np.frombuffer(key_item[2], dtype=key_item[1])[0]
+    return key_item
+
+
 @lru_cache(maxsize=128)
-def _launch_fields(driver, kernel, signature, constants, options, aligned):
+def _launch_fields(driver, kernel, signature, constants_key, options_key, aligned):
     from . import backend
 
-    info = backend._compile(kernel, dict(signature), dict(constants), dict(options),
+    constants = {k: _decode_batch_const(v) for k, v in constants_key}
+    options = {k: _decode_batch_const(v) for k, v in options_key}
+    info = backend._compile(kernel, dict(signature), constants, options,
                             device=driver.ordinal, aligned=aligned)
     if info["scratch"] or info["profile_scratch"]:
         return None
@@ -102,10 +137,12 @@ class _LaunchBatch:
         for name, value in kwargs.items():
             if name in parameters:
                 argument_options[name] = value
-            elif name not in _COMPILER_OPTIONS and (name != "num_ctas" or value != 1):
-                return False
-            if name in _COMPILER_OPTIONS:
+            elif name in _COMPILER_OPTIONS:
                 compiler_options[name] = value
+            elif name == "num_ctas" and value == 1:
+                continue
+            else:
+                return False
 
         bound = bind_arguments(kernel, shape, args, argument_options)
         signature, constants, runtime = {}, {}, []
@@ -150,7 +187,7 @@ class _LaunchBatch:
         if jt.current_device() != self._device:
             with self.suspend():
                 for call in commands:
-                    backend.run(call.kernel, call.args, call.kwargs, call.grid)
+                    backend.run(call.kernel, call.args, call.kwargs, call.launch_grid)
             return
 
         buffers = {id(value): value for call in commands for _, kind, value in call.runtime
@@ -168,12 +205,13 @@ class _LaunchBatch:
             # The specialization includes live pointer alignment, but no
             # tensor address or scalar value is kept in the launch cache.
             fields = _launch_fields(
-                driver, call.kernel, tuple(call.signature.items()), tuple(call.constants.items()),
-                tuple(sorted(call.options.items())), aligned,
+                driver, call.kernel, tuple(call.signature.items()),
+                tuple(sorted((k, _batch_const_key(v)) for k, v in call.constants.items())),
+                tuple(sorted((k, _batch_const_key(v)) for k, v in call.options.items())), aligned,
             )
             if fields is None:
                 with self.suspend():
-                    backend.run(call.kernel, call.args, call.kwargs, call.grid)
+                    backend.run(call.kernel, call.args, call.kwargs, call.launch_grid)
                 continue
             function, threads, shared, parameter_count, extra_slots = fields
             words.extend((0,) * extra_slots)

@@ -680,3 +680,67 @@ def test_winograd_f43_conv2d_epilogue_parity_and_step_capture(dtype, shape, cout
         ref_c = _ref_np()
         np.testing.assert_allclose(got_c, ref_c, **tol)
         assert np.abs(got_c - got_b).max() > 1e-2
+
+
+@pytest.mark.cuda
+def test_ssm_scan_fp16_state_rounding_bmm_attrs_and_mul_order():
+    from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
+
+    bmm = jt.compile_extern.cublas_ops.cublas_batched_matmul
+
+    def _scan_rows(a, u, c, h, trans_a=False, trans_b=False, alpha=1.0):
+        rows = []
+        for t in range(4):
+            h = a[:, :, t, :] * h + u[:, :, t, :]
+            rows.append(bmm(h, c[:, t, :].unsqueeze(-1), trans_a, trans_b, alpha)[:, :, 0])
+        return rows
+
+    # 1. FP16 recurrent state must round between timesteps.
+    with jt.flag_scope(no_grad=1, amp_reg=0, auto_flush_ops=0):
+        a = jt.ones((1, 2, 4, 2), dtype="float16")
+        u = jt.full((1, 2, 4, 2), 2**-12, dtype="float16")
+        c = jt.array(np.array([[[1, 0]] * 4], dtype=np.float16))
+        h = jt.ones((1, 2, 2), dtype="float16")
+        out = try_linear_scan_stack(_scan_rows(a, u, c, h), 2)
+        assert out is not None
+        np.testing.assert_array_equal(out.float32().numpy(), np.ones((1, 2, 4), dtype=np.float32))
+
+    # 2. Transposed or scaled BMM projections must decline fusion.
+    with jt.flag_scope(no_grad=1, amp_reg=0, auto_flush_ops=0):
+        a = jt.ones((1, 2, 4, 2), dtype="float32")
+        u = jt.zeros((1, 2, 4, 2), dtype="float32")
+        c = jt.array(np.array([[[1, 0]] * 4], dtype=np.float32))
+        h = jt.array(np.array([[[1, 2], [3, 4]]], dtype=np.float32))
+        assert try_linear_scan_stack(_scan_rows(a, u, c, h, trans_a=True), 2) is None
+        assert try_linear_scan_stack(_scan_rows(a, u, c, h, alpha=2.0), 2) is None
+
+    # 3. Discretization multiply tree association must be preserved.
+    with jt.flag_scope(no_grad=1, amp_reg=0, auto_flush_ops=0):
+        sh = (1, 2, 4, 2)
+        ap = jt.array(np.zeros((2, 2), dtype=np.float32))
+        dt = jt.array(np.full((1, 2, 4), 2.0**100, dtype=np.float32))
+        x = jt.array(np.full((1, 2, 4), 2.0**-100, dtype=np.float32))
+        bp = jt.array(np.full((1, 4, 2), 2.0**50, dtype=np.float32))
+        dt4 = dt.reshape((1, 2, 4, 1)).broadcast(sh)
+        x4 = x.reshape((1, 2, 4, 1)).broadcast(sh)
+        b4 = bp.reshape((1, 1, 4, 2)).broadcast(sh)
+        a = jt.exp(ap.reshape((1, 2, 1, 2)).broadcast(sh) * dt4)
+        u = (dt4 * x4) * b4
+        c = jt.ones((1, 4, 2), dtype="float32")
+        h = jt.zeros((1, 2, 2), dtype="float32")
+        out = try_linear_scan_stack(_scan_rows(a, u, c, h), 2)
+        assert out is not None
+        np.testing.assert_allclose(out.numpy()[0, :, 0], [2.0**51, 2.0**51], rtol=1e-5)
+
+        # Sibling: (B * x) * dt where B * x cancels before multiplying dt.
+        dt_s = jt.array(np.full((1, 2, 4), 2.0**50, dtype=np.float32))
+        x_s = jt.array(np.full((1, 2, 4), 2.0**-100, dtype=np.float32))
+        bp_s = jt.array(np.full((1, 4, 2), 2.0**100, dtype=np.float32))
+        dt4_s = dt_s.reshape((1, 2, 4, 1)).broadcast(sh)
+        x4_s = x_s.reshape((1, 2, 4, 1)).broadcast(sh)
+        b4_s = bp_s.reshape((1, 1, 4, 2)).broadcast(sh)
+        a_s = jt.exp(ap.reshape((1, 2, 1, 2)).broadcast(sh) * dt4_s)
+        u_s = (b4_s * x4_s) * dt4_s
+        out_s = try_linear_scan_stack(_scan_rows(a_s, u_s, c, h), 2)
+        assert out_s is not None
+        np.testing.assert_allclose(out_s.numpy()[0, :, 0], [2.0**51, 2.0**51], rtol=1e-5)

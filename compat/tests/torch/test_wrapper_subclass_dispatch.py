@@ -86,6 +86,31 @@ class _ScaledInt8Weight(torch.Tensor):
         raise NotImplementedError("Unhandled op %r" % (func,))
 
 
+class _PositionalUnflattenWrapper(torch.Tensor):
+    """Wrapper subclass implementing positional-only __tensor_unflatten__."""
+
+    def __new__(cls, inner):
+        return torch.Tensor._make_wrapper_subclass(
+            cls, inner.shape, dtype=inner.dtype, device=inner.device, requires_grad=False
+        )
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __tensor_flatten__(self):
+        return ["inner"], None
+
+    @staticmethod
+    def __tensor_unflatten__(inner, ctx, size, stride, /):
+        return _PositionalUnflattenWrapper(inner["inner"])
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args, kwargs):
+        if func is torch.ops.aten.detach.default:
+            return cls(args[0].inner.detach())
+        raise NotImplementedError("Unhandled op %r" % (func,))
+
+
 class TestWrapperSubclassAndDispatch(unittest.TestCase):
     def test_aten_overload_caching_and_identity(self):
         aten = torch.ops.aten
@@ -206,6 +231,53 @@ class TestWrapperSubclassAndDispatch(unittest.TestCase):
         self.assertEqual(h.alpha, 3)
         self.assertIsInstance(torch._C._cpu._is_amx_tile_supported(), bool)
         self.assertIsInstance(torch._C._cpu._is_vnni_supported(), bool)
+
+    def test_assign_load_state_dict_preserves_target_requires_grad(self):
+        # D-3: assign=True must preserve destination parameter's requires_grad
+        # for both wrapper and plain parameters, regardless of checkpoint flag.
+        m_train = nn.Module()
+        m_train.weight = nn.Parameter(_PositionalUnflattenWrapper(torch.ones(2)), requires_grad=True)
+        saved_frozen = nn.Parameter(_PositionalUnflattenWrapper(torch.zeros(2)), requires_grad=False)
+        m_train.load_state_dict({"weight": saved_frozen}, assign=True)
+        self.assertIsInstance(m_train.weight, _PositionalUnflattenWrapper)
+        self.assertIsInstance(m_train.weight, nn.Parameter)
+        self.assertTrue(m_train.weight.requires_grad)
+
+        m_frozen = nn.Module()
+        m_frozen.weight = nn.Parameter(_PositionalUnflattenWrapper(torch.ones(2)), requires_grad=False)
+        saved_train = nn.Parameter(_PositionalUnflattenWrapper(torch.zeros(2)), requires_grad=True)
+        m_frozen.load_state_dict({"weight": saved_train}, assign=True)
+        self.assertFalse(m_frozen.weight.requires_grad)
+
+        # Plain wrapper Tensor assigned into a trainable wrapper Parameter.
+        m_plain_val = nn.Module()
+        m_plain_val.weight = nn.Parameter(_PositionalUnflattenWrapper(torch.ones(2)), requires_grad=True)
+        m_plain_val.load_state_dict({"weight": _PositionalUnflattenWrapper(torch.zeros(2))}, assign=True)
+        self.assertIsInstance(m_plain_val.weight, nn.Parameter)
+        self.assertTrue(m_plain_val.weight.requires_grad)
+
+        # Non-wrapper Parameter sibling cases.
+        m_std_t = nn.Module()
+        m_std_t.weight = nn.Parameter(torch.ones(2), requires_grad=True)
+        m_std_t.load_state_dict({"weight": nn.Parameter(torch.zeros(2), requires_grad=False)}, assign=True)
+        self.assertTrue(m_std_t.weight.requires_grad)
+
+        m_std_f = nn.Module()
+        m_std_f.weight = nn.Parameter(torch.ones(2), requires_grad=False)
+        m_std_f.load_state_dict({"weight": nn.Parameter(torch.zeros(2), requires_grad=True)}, assign=True)
+        self.assertFalse(m_std_f.weight.requires_grad)
+
+    def test_portable_load_supports_positional_only_tensor_unflatten(self):
+        # D-9: torch.save/torch.load must invoke __tensor_unflatten__ positionally.
+        import io
+
+        buf = io.BytesIO()
+        original = _PositionalUnflattenWrapper(torch.tensor([3.0, 5.0]))
+        torch.save(original, buf)
+        buf.seek(0)
+        loaded = torch.load(buf, weights_only=False)
+        self.assertIsInstance(loaded, _PositionalUnflattenWrapper)
+        np.testing.assert_allclose(loaded.inner.numpy(), np.array([3.0, 5.0], dtype=np.float32))
 
 
 if __name__ == "__main__":

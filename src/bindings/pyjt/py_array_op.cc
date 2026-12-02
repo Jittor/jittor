@@ -123,14 +123,14 @@ ArrayOp::ArrayOp(PyObject* obj) {
         scalar.i8 = (int8)is_true;
         args = {&scalar, {}, ns_bool};
     } else
-    // Not CheckExact: numpy's complex128 scalar is a subclass of python
-    // complex, and it is the one complex numpy scalar the type table cannot
-    // serve (NPY_CDOUBLE has no NanoString). numpy's complex64 is not a
-    // subclass and goes down the array branch below, which handles it.
-    // jittor's complex support is complex64 throughout -- dtype_infer returns
-    // ns_complex64 for every complex combination, before it looks at anything
-    // else -- so narrow here the same way a python float becomes float32.
-    if (PyComplex_Check(obj)) {
+    // Python complex literals narrow to complex64 with exact double staging
+    // (widened on demand against float64/complex128 operands). NumPy complex128
+    // scalars are subclasses of Python complex, so route them through the NumPy
+    // dtype path when auto_convert_64_to_32 is disabled so full precision is
+    // preserved consistently with 0-D complex128 ndarrays.
+    if (PyComplex_CheckExact(obj)
+            || (PyComplex_Check(obj)
+                && (auto_convert_64_to_32 || !PyObject_TypeCheck(obj, PyNumberArrType_Type)))) {
         // The exact value is kept as for a float, for a complex128 operand.
         python_float = PyComplex_RealAsDouble(obj);
         python_imag = PyComplex_ImagAsDouble(obj);
@@ -157,34 +157,45 @@ ArrayOp::ArrayOp(PyObject* obj) {
             args.shape = NanoVector::make(arr->dimensions, arr->nd);
         // A zero-dimensional NumPy value keeps the empty shape it arrived
         // with; one stored element and one tensor dimension are independent.
-        args.dtype = get_type_str(arr);
+        const NanoString src_dtype = get_type_str(arr);
+        args.dtype = src_dtype;
         if (is_c_style(arr)) {
             args.ptr = arr->data;
             ori_ptr = arr->data;
             can_reuse = (arr->flags & NPY_ARRAY_WRITEABLE) != 0;
         }
 
-        // use 32-bit by default. complex64 is also dsize 8 but must NOT be narrowed
-        // to 32-bit (it's a float32 real/imag pair, not a 64-bit scalar) -> exclude it.
-        if ((auto_convert_64_to_32 || from_py_sequence)
-            && args.dtype.dsize() == 8 && args.ptr && !args.dtype.is_complex()) {
-            auto size = PyArray_Size(arr);
-            args.buffer.reset(new char[size]);
-            auto pre_data = args.ptr;
-            args.ptr = args.buffer.get();
-            auto num = size/8;
-            if (args.dtype.is_int()) {
-                auto* __restrict__ i64 = (int64*)pre_data;
-                auto* __restrict__ i32 = (int32*)args.ptr;
-                for (int i=0; i<num; i++)
-                    i32[i] = (int32)i64[i];
+        // Use 32-bit by default regardless of strides or byte order.
+        // complex64 is also dsize 8 but must NOT be narrowed (it is a float32
+        // real/imag pair, not a 64-bit scalar) -> exclude complex dtypes.
+        const bool narrow_64_to_32 = (auto_convert_64_to_32 || from_py_sequence)
+            && src_dtype.dsize() == 8 && !src_dtype.is_complex()
+            && (src_dtype.is_int() || src_dtype.is_float());
+        if (narrow_64_to_32) {
+            if (src_dtype.is_int()) {
                 args.dtype = ns_int32;
-            } else if (args.dtype.is_float()) {
-                auto* __restrict__ f64 = (float64*)pre_data;
-                auto* __restrict__ f32 = (float32*)args.ptr;
-                for (int i=0; i<num; i++)
-                    f32[i] = (float32)f64[i];
+            } else if (src_dtype.is_float()) {
                 args.dtype = ns_float32;
+            }
+            // Convert contiguous native-endian inputs directly in a 64-bit
+            // counted loop (below) or via PyArray_CopyInto for non-C-style
+            // inputs so all layouts apply the exact same narrowing policy.
+            if (args.ptr) {
+                const int64 num = PyArray_Size(arr) / 8;
+                args.buffer.reset(new char[static_cast<size_t>(num) * 4]);
+                const void* pre_data = args.ptr;
+                args.ptr = args.buffer.get();
+                if (src_dtype.is_int()) {
+                    const auto* __restrict__ i64 = (const int64*)pre_data;
+                    auto* __restrict__ i32 = (int32*)args.ptr;
+                    for (int64 i = 0; i < num; ++i)
+                        i32[i] = (int32)i64[i];
+                } else {
+                    const auto* __restrict__ f64 = (const float64*)pre_data;
+                    auto* __restrict__ f32 = (float32*)args.ptr;
+                    for (int64 i = 0; i < num; ++i)
+                        f32[i] = (float32)f64[i];
+                }
             }
         }
     } else {
@@ -277,7 +288,6 @@ ArrayOp::ArrayOp(PyObject* obj) {
             NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE, // flags
             NULL // obj
         ));
-        // TODO: fix not c style auto convert
         ASSERT(0==PyArray_CopyInto(holder.obj, obj));
     }
 }

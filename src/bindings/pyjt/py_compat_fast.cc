@@ -7,6 +7,7 @@
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "bindings/pyjt/py_type_lifetime.h"
 #include "ops/op_register.h"
+#include "ops/broadcast_to_op.h"
 #include "core/op.h"
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
@@ -87,6 +88,14 @@ static double decode_ieee_fp16(uint16_t h) {
     return static_cast<double>(f);
 }
 
+static inline bool op_has_control_deps(Op* op) {
+    if (!op) return false;
+    for (auto& e : op->_inputs) {
+        if (e.reverse().index < 0) return true;
+    }
+    return false;
+}
+
 PyObject* pending_host_scalar(VarHolder* value) {
     if (!value || !value->var) Py_RETURN_NONE;
     Var* v = value->var;
@@ -94,7 +103,7 @@ PyObject* pending_host_scalar(VarHolder* value) {
     for (int hop = 0; hop < 4; ++hop) {
         if (v->is_finished()) break;
         Op* op = v->input();
-        if (!op) break;
+        if (!op || op_has_control_deps(op)) Py_RETURN_NONE;
         if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to())
                 || (op->is_op(op_ids::unary()) && op->ns == ns_cast))
                 && op->_inputs.size() == 1) {
@@ -109,7 +118,7 @@ PyObject* pending_host_scalar(VarHolder* value) {
             || version->externally_visible.load(std::memory_order_relaxed)))
         Py_RETURN_NONE;
     Op* op = v->input();
-    if (!op || !op->is_op(op_ids::array())) Py_RETURN_NONE;
+    if (!op || !op->is_op(op_ids::array()) || op_has_control_deps(op)) Py_RETURN_NONE;
     auto* arr = static_cast<ArrayOp*>(op);
     if (!arr->host_value_known()) Py_RETURN_NONE;
     double out = 0.0;
@@ -151,7 +160,7 @@ static bool extract_pending_host_f32(Var* v, float& out_f32) {
     for (int hop = 0; hop < 4; ++hop) {
         if (v->is_finished()) return false;
         Op* op = v->input();
-        if (!op) return false;
+        if (!op || op_has_control_deps(op)) return false;
         if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to())
                 || (op->is_op(op_ids::unary()) && op->ns == ns_cast))
                 && op->_inputs.size() == 1) {
@@ -166,7 +175,7 @@ static bool extract_pending_host_f32(Var* v, float& out_f32) {
             || version->externally_visible.load(std::memory_order_relaxed)))
         return false;
     Op* op = v->input();
-    if (!op || !op->is_op(op_ids::array())) return false;
+    if (!op || !op->is_op(op_ids::array()) || op_has_control_deps(op)) return false;
     auto* arr = static_cast<ArrayOp*>(op);
     if (!arr->host_value_known()) return false;
     const NanoString dt = v->dtype();
@@ -1380,11 +1389,41 @@ __global__ void k_swiglu_f32(const float* __restrict__ gate,
     }
 }
 
+struct JtIndexFault {
+    long long index;
+    long long size;
+    int dim;
+    int claimed;
+};
+
+__device__ int printf(const char*, ...);
+
+__device__ __forceinline__ long long jt_bounded_index(
+        long long v, long long size, int dim, JtIndexFault* fault) {
+    long long w = v < 0 ? v + size : v;
+    if (w < 0 || w >= size) {
+        if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+            fault->index = v;
+            fault->size = size;
+            __threadfence_system();
+            fault->dim = dim;
+            __threadfence_system();
+        } else {
+            printf("[jittor] index %lld is out of bounds for dimension %d "
+                   "with size %lld\n", v, dim, size);
+        }
+        __trap();
+        return 0;
+    }
+    return w;
+}
+
 __global__ void k_gather_rows_2d_f32(const float* __restrict__ x,
                                      const void* __restrict__ idx_raw,
                                      float* __restrict__ out,
                                      long long N, long long E, long long C,
-                                     long long bpr, int idx_i32) {
+                                     long long bpr, int idx_i32,
+                                     JtIndexFault* fault) {
     long long total_blocks = E * bpr;
     bool vec16 = ((C * 4LL) & 15LL) == 0LL;
     long long n_vec = C >> 2;
@@ -1394,8 +1433,7 @@ __global__ void k_gather_rows_2d_f32(const float* __restrict__ x,
         long long src_idx = idx_i32
             ? (long long)(reinterpret_cast<const int*>(idx_raw)[row])
             : reinterpret_cast<const long long*>(idx_raw)[row];
-        if (src_idx < 0) src_idx += N;
-        if (src_idx < 0 || src_idx >= N) continue;
+        src_idx = jt_bounded_index(src_idx, N, 0, fault);
         float* __restrict__ dst_row = out + row * C;
         const float* __restrict__ src_row = x + src_idx * C;
         long long start = tile * blockDim.x + threadIdx.x;
@@ -1415,7 +1453,8 @@ __global__ void k_gather_pairs_2d_f32(const float* __restrict__ x,
                                       const void* __restrict__ idx1_raw,
                                       float* __restrict__ out,
                                       long long N, long long K, long long E,
-                                      int idx0_i32, int idx1_i32) {
+                                      int idx0_i32, int idx1_i32,
+                                      JtIndexFault* fault) {
     long long stride = (long long)gridDim.x * blockDim.x;
     for (long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x; e < E; e += stride) {
         long long r = idx0_i32
@@ -1424,9 +1463,9 @@ __global__ void k_gather_pairs_2d_f32(const float* __restrict__ x,
         long long c = idx1_i32
             ? (long long)(reinterpret_cast<const int*>(idx1_raw)[e])
             : reinterpret_cast<const long long*>(idx1_raw)[e];
-        if (r < 0) r += N;
-        if (c < 0) c += K;
-        if (r >= 0 && r < N && c >= 0 && c < K) out[e] = x[r * K + c];
+        r = jt_bounded_index(r, N, 0, fault);
+        c = jt_bounded_index(c, K, 1, fault);
+        out[e] = x[r * K + c];
     }
 }
 
@@ -1436,7 +1475,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
                                      const float* __restrict__ scale,
                                      long long E, long long N, long long C,
                                      long long bpr, float alpha,
-                                     int has_scale, int has_alpha, int idx_i32) {
+                                     int has_scale, int has_alpha, int idx_i32,
+                                     JtIndexFault* fault) {
     long long total_blocks = E * bpr;
     for (long long blk = (long long)blockIdx.x; blk < total_blocks; blk += (long long)gridDim.x) {
         long long row = blk / bpr;
@@ -1444,8 +1484,7 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         long long dst = idx_i32
             ? (long long)(reinterpret_cast<const int*>(idx_raw)[row])
             : reinterpret_cast<const long long*>(idx_raw)[row];
-        if (dst < 0) dst += N;
-        if (dst < 0 || dst >= N) continue;
+        dst = jt_bounded_index(dst, N, 0, fault);
         float sf = has_scale ? scale[row] : 1.0f;
         float* __restrict__ dst_row = out + dst * C;
         const float* __restrict__ val_row = val + row * C;
@@ -1636,6 +1675,9 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
 
     bool launch_gather_rows_2d_f32(const float* x, const void* idx, float* out,
                                    int64_t N, int64_t E, int64_t C, int idx_i32, int dev_id) {
+        static_assert(offsetof(IndexFault, index) == 0 && offsetof(IndexFault, size) == 8
+                      && offsetof(IndexFault, dim) == 16 && offsetof(IndexFault, claimed) == 20
+                      && sizeof(IndexFault) == 24, "JtIndexFault ABI mismatch");
         if (E <= 0 || C <= 0 || N <= 0) return true;
         CtxEntry e{};
         if (!get_entry(e)) return false;
@@ -1651,7 +1693,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         const void* x_p = x;
         const void* i_p = idx;
         void* o_p = out;
-        void* args[] = {&x_p, &i_p, &o_p, &N_ll, &E_ll, &C_ll, &bpr, &idx_i32};
+        void* fault_p = device_index_fault();
+        void* args[] = {&x_p, &i_p, &o_p, &N_ll, &E_ll, &C_ll, &bpr, &idx_i32, &fault_p};
         return cuLaunchKernel(e.fn_gather_rows_2d, static_cast<unsigned int>(blocks), 1, 1,
                               256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
@@ -1672,7 +1715,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         const void* i0_p = idx0;
         const void* i1_p = idx1;
         void* o_p = out;
-        void* args[] = {&x_p, &i0_p, &i1_p, &o_p, &N_ll, &K_ll, &E_ll, &idx0_i32, &idx1_i32};
+        void* fault_p = device_index_fault();
+        void* args[] = {&x_p, &i0_p, &i1_p, &o_p, &N_ll, &K_ll, &E_ll, &idx0_i32, &idx1_i32, &fault_p};
         return cuLaunchKernel(e.fn_gather_pairs_2d, static_cast<unsigned int>(blocks), 1, 1,
                               256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
@@ -1695,7 +1739,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         const void* i_p = idx;
         const void* v_p = val;
         const void* s_p = scale;
-        void* args[] = {&o_p, &i_p, &v_p, &s_p, &E_ll, &N_ll, &C_ll, &bpr, &alpha, &has_scale, &has_alpha, &idx_i32};
+        void* fault_p = device_index_fault();
+        void* args[] = {&o_p, &i_p, &v_p, &s_p, &E_ll, &N_ll, &C_ll, &bpr, &alpha, &has_scale, &has_alpha, &idx_i32, &fault_p};
         return cuLaunchKernel(e.fn_index_add_dim0, static_cast<unsigned int>(blocks), 1, 1,
                               256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
@@ -1886,7 +1931,7 @@ static Var* unwrap_ready_cuda_view(Var* v) {
         }
         if (!cur->is_contiguous()) return nullptr;
         Op* op = cur->input();
-        if (!op || op->_inputs.size() != 1) return nullptr;
+        if (!op || op->_inputs.size() != 1 || op_has_control_deps(op)) return nullptr;
         if (!op->is_op(reshape_id) && !op->is_op(clone_id)) return nullptr;
         Var* src = op->input(0);
         if (!src || !src->is_contiguous() || src->dtype() != cur->dtype()
@@ -5308,7 +5353,7 @@ inline bool is_plain_frontend_var(PyObject* obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
 
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || accelerator_backend_id() != BackendId::Cuda) return false;
     if (!is_plain_frontend_var(obj)) return false;
@@ -6213,7 +6258,7 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
 PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
     PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || length < 0 || !PyType_Check(tensor_type))
@@ -6236,7 +6281,7 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 #if defined(IS_CUDA) && !defined(IS_COREX)
 static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
     const char* dtype_name, PyObject* tensor_type, int dev_id) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dtype_name || !PyType_Check(tensor_type) || n <= 0)
@@ -6464,7 +6509,7 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 
 static bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || graph_capture_active() || state_capture_active()
+    if (!no_grad || keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !is_plain_frontend_var(dst_obj) || !is_plain_frontend_var(src_obj))
@@ -6503,6 +6548,7 @@ static bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
         while (sv && !sv->is_finished()) {
             Op* op = sv->input();
             if (!op || !op->is_op(clone_id) || op->_inputs.empty()) break;
+            if (op_has_control_deps(op)) return false;
             Var* prev = op->inputs().front();
             if (!prev || prev->shape != dst->shape || prev->dtype() != dst->dtype()
                     || !prev->is_contiguous())
@@ -6527,13 +6573,26 @@ static bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
         // already-materialized contiguous CUDA tensor on the same device.
         Op* sop = sv->input();
         static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
-        if (!sop || (!sop->is_op(op_ids::getitem())
-                && !(has_op("reshape") && sop->is_op(reshape_id))))
+        if (!sop || op_has_control_deps(sop)
+                || (!sop->is_op(op_ids::getitem())
+                    && !(has_op("reshape") && sop->is_op(reshape_id))))
             return false;
         Var* base = sv->share_src;
         if (!base->mem_ptr || !base->is_finished() || !base->allocator
                 || !base->allocator->is_cuda() || !base->is_contiguous())
             return false;
+        // Walk every skipped view producer between `sv` and `base` so a control
+        // dependency attached to any intermediate view cannot be bypassed.
+        Var* cur = sv;
+        int hops = 0;
+        while (cur && cur != base && !cur->is_finished()) {
+            if (++hops > 16) return false;
+            Op* cur_op = cur->input();
+            if (!cur_op || op_has_control_deps(cur_op) || cur_op->_inputs.empty())
+                return false;
+            cur = cur_op->inputs().front();
+        }
+        if (cur != base) return false;
         const int base_dev = base->device_id < 0
             ? allocation_device(base->allocator).index : base->device_id;
         if (base_dev != dev_id) return false;
@@ -6580,7 +6639,7 @@ Var* skip_pending_clones(Var* v) {
     if (!has_op("clone")) return v;
     while (v && !v->is_finished()) {
         Op* op = v->input();
-        if (!op || !op->is_op(clone_id) || op->_inputs.empty()) break;
+        if (!op || !op->is_op(clone_id) || op->_inputs.empty() || op_has_control_deps(op)) break;
         v = op->inputs().front();
     }
     return v;
@@ -6592,16 +6651,16 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
     tensor = skip_pending_clones(tensor);
     if (!tensor || tensor->is_finished()) return false;
     Op* r_op = tensor->input();
-    if (!r_op || !r_op->is_op(reshape_id) || r_op->_inputs.empty()) return false;
+    if (!r_op || !r_op->is_op(reshape_id) || r_op->_inputs.empty() || op_has_control_deps(r_op)) return false;
     Var* expanded = skip_pending_clones(r_op->inputs().front());
     if (!expanded || expanded->is_finished()) return false;
     Op* e_op = expanded->input();
-    if (e_op && e_op->is_op(op_ids::contiguous()) && !e_op->_inputs.empty()) {
+    if (e_op && e_op->is_op(op_ids::contiguous()) && !e_op->_inputs.empty() && !op_has_control_deps(e_op)) {
         expanded = skip_pending_clones(e_op->inputs().front());
         if (!expanded || expanded->is_finished()) return false;
         e_op = expanded->input();
     }
-    if (!e_op || !e_op->is_op(op_ids::broadcast_to()) || e_op->_inputs.empty()) return false;
+    if (!e_op || !e_op->is_op(op_ids::broadcast_to()) || e_op->_inputs.empty() || op_has_control_deps(e_op)) return false;
     if (expanded->shape.size() != 5 || tensor->shape.size() != 4) return false;
     int64 b = expanded->shape[0], heads = expanded->shape[1], group = expanded->shape[2],
           length = expanded->shape[3], dim = expanded->shape[4];
@@ -6616,7 +6675,7 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
         return false;
     if (!unsqueezed->is_finished()) {
         Op* u_op = unsqueezed->input();
-        if (u_op && u_op->is_op(op_ids::getitem()) && !u_op->_inputs.empty()) {
+        if (u_op && u_op->is_op(op_ids::getitem()) && !u_op->_inputs.empty() && !op_has_control_deps(u_op)) {
             Var* src = skip_pending_clones(u_op->inputs().front());
             if (src && src->shape.size() == 4
                     && src->shape[0] == b && src->shape[1] == heads
@@ -6743,6 +6802,7 @@ PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool lea
     const int64 N = x->shape[0];
     const int64 E = idx->shape[0];
     const int64 C = x->shape[1];
+    if (E > 0 && (N <= 0 || C <= 0)) Py_RETURN_NONE;
     Var* xr = unwrap_ready_cuda_view(x);
     Var* ir = unwrap_ready_cuda_view(idx);
     if (!xr || !ir) Py_RETURN_NONE;
@@ -6782,6 +6842,7 @@ PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObje
     const int64 N = x->shape[0];
     const int64 K = x->shape[1];
     const int64 E = i0->shape[0];
+    if (E > 0 && (N <= 0 || K <= 0)) Py_RETURN_NONE;
     Var* xr = unwrap_ready_cuda_view(x);
     Var* i0r = unwrap_ready_cuda_view(i0);
     Var* i1r = unwrap_ready_cuda_view(i1);
@@ -6835,6 +6896,7 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
         Py_INCREF(x_obj);
         return x_obj;
     }
+    if (N <= 0 || C <= 0) Py_RETURN_NONE;
     const auto placement = x->placement;
     if (!placement.explicit_backend || placement.device.backend != BackendId::Cuda
             || placement.device.index != current_device()
@@ -6862,29 +6924,50 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
         static const auto clone_id = get_op_id("clone");
         static const auto reshape_id = get_op_id("reshape");
         Var* cur = src;
-        if (cur->input() && cur->input()->is_op(clone_id) && cur->input()->_inputs.size() == 1)
+        if (cur->input() && cur->input()->is_op(clone_id)
+                && cur->input()->_inputs.size() == 1 && !op_has_control_deps(cur->input()))
             cur = cur->input()->input(0);
         Op* mop = cur->is_finished() ? nullptr : cur->input();
-        if (!mop || !mop->is_op(op_ids::binary()) || mop->ns != ns_multiply || mop->_inputs.size() != 2)
+        if (!mop || !mop->is_op(op_ids::binary()) || mop->ns != ns_multiply
+                || mop->_inputs.size() != 2 || op_has_control_deps(mop))
             Py_RETURN_NONE;
         auto unwrap_scale = [&](Var* v) -> Var* {
-            for (int hop = 0; hop < 4 && v; ++hop) {
-                if (v->dtype() != ns_float32) return nullptr;
-                if (v->shape.size() == 1 && v->shape[0] == E) {
-                    if (Var* r = ready_cuda(v)) return r;
-                }
-                if (v->shape.size() == 2 && v->shape[0] == E && v->shape[1] == 1) {
-                    if (Var* r = ready_cuda(v)) return r;
-                }
-                if (v->is_finished()) return nullptr;
+            if (!v || v->dtype() != ns_float32
+                    || v->shape.size() != 2 || v->shape[0] != E || v->shape[1] != C)
+                return nullptr;
+            // Peel at most 2 shape-preserving clone/reshape ops on (E, C).
+            for (int hop = 0; hop < 2 && !v->is_finished(); ++hop) {
                 Op* op = v->input();
-                if (!op || op->_inputs.size() != 1) return nullptr;
-                if (!op->is_op(op_ids::broadcast_to()) && !op->is_op(reshape_id)
-                        && !op->is_op(clone_id))
+                if (!op || op->_inputs.size() != 1 || op_has_control_deps(op)) return nullptr;
+                if (op->is_op(op_ids::broadcast_to())) break;
+                if (!op->is_op(clone_id) && !op->is_op(reshape_id)) return nullptr;
+                Var* in0 = op->input(0);
+                if (!in0 || in0->dtype() != ns_float32
+                        || in0->shape.size() != 2 || in0->shape[0] != E || in0->shape[1] != C)
                     return nullptr;
-                v = op->input(0);
+                v = in0;
             }
-            return nullptr;
+            if (C == 1 && v->shape.size() == 2 && v->shape[0] == E && v->shape[1] == 1) {
+                if (Var* r = ready_cuda(v)) return r;
+            }
+            if (v->is_finished()) return nullptr;
+            Op* op = v->input();
+            if (!op || !op->is_op(op_ids::broadcast_to())
+                    || op->_inputs.size() != 1 || op_has_control_deps(op))
+                return nullptr;
+            auto* bop = static_cast<BroadcastToOp*>(op);
+            // Require a row-scale broadcast: output axis 0 must not be broadcast
+            // (when E > 1) and output axis 1 must be broadcast (when C > 1).
+            if ((E > 1 && (bop->bcast_mask & 1u) != 0)
+                    || (C > 1 && (bop->bcast_mask & 2u) == 0))
+                return nullptr;
+            Var* in_s = bop->input(0);
+            if (!in_s || in_s->dtype() != ns_float32) return nullptr;
+            const bool valid_row_shape =
+                (in_s->shape.size() == 1 && in_s->shape[0] == E)
+                || (in_s->shape.size() == 2 && in_s->shape[0] == E && in_s->shape[1] == 1);
+            if (!valid_row_shape) return nullptr;
+            return ready_cuda(in_s);
         };
         Var* l = mop->input(0);
         Var* r = mop->input(1);

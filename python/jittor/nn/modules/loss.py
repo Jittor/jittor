@@ -74,18 +74,9 @@ class KLDivLoss(jt.Module):
         self.log_target = log_target
 
     def execute(self, input: jt.Var, target: jt.Var) -> jt.Var:
-        if not self.log_target:
-            loss_pointwise = target * (target.log() - input)
-        else:
-            loss_pointwise = target.exp() * (target - input)
+        from ..functional.loss import kl_div
 
-        if self.reduction == "mean":
-            return loss_pointwise.mean()
-        if self.reduction == "batchmean":
-            return loss_pointwise.sum() / input.size(0)
-        if self.reduction == "sum":
-            return loss_pointwise.sum()
-        return loss_pointwise
+        return kl_div(input, target, reduction=self.reduction, log_target=self.log_target)
 
 
 __all__ = [

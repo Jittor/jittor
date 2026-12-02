@@ -86,7 +86,12 @@ class BatchNorm(Module):
         # Whether the job was distributed decided the numbers and the gradient.
         _check_batch_norm_input(x, self.num_features, type(self).__name__)
         dims = [0] + list(range(2, x.ndim))
-        if not self.is_train:
+        if (
+            not self.is_train
+            and self.track_running_stats
+            and self.running_mean is not None
+            and self.running_var is not None
+        ):
             return _batch_norm_eval(
                 x, dims, self.running_mean, self.running_var, self.weight, self.bias, self.eps
             )
@@ -96,17 +101,21 @@ class BatchNorm(Module):
         norm_x, xmean, xvar = _batch_norm_train(
             x, dims, self.weight, self.bias, self.eps, sync=sync
         )
-        if self.track_running_stats:
-            self.num_batches_tracked.update(self.num_batches_tracked + 1)
-        world_size = dist.get_world_size() if sync else 1
-        self.running_mean.update(
-            self.running_mean + (xmean.reshape((-1,)) - self.running_mean) * self.momentum
-        )
-        self.running_var.update(
-            self.running_var
-            + (_unbiased(xvar, x, dims, world_size).reshape((-1,)) - self.running_var)
-            * self.momentum
-        )
+        if self.is_train and self.track_running_stats:
+            if self.num_batches_tracked is not None:
+                self.num_batches_tracked.update(self.num_batches_tracked + 1)
+            world_size = dist.get_world_size() if sync else 1
+            if self.running_mean is not None:
+                self.running_mean.update(
+                    self.running_mean
+                    + (xmean.reshape((-1,)) - self.running_mean) * self.momentum
+                )
+            if self.running_var is not None:
+                self.running_var.update(
+                    self.running_var
+                    + (_unbiased(xvar, x, dims, world_size).reshape((-1,)) - self.running_var)
+                    * self.momentum
+                )
         return norm_x
 
 

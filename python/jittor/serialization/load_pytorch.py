@@ -135,10 +135,7 @@ def rebuild_strided(storage, storage_offset, size, stride):
                 f"truncated or does not match this loader, and loading it "
                 f"would silently produce wrong weights")
     if len(size) == 0:
-        # jittor has no 0-d Var; a 1-element Var is what this loader has always
-        # produced for a scalar. What matters here is that it is *this* element
-        # of the storage, not the whole storage.
-        return jt.array(storage[storage_offset:storage_offset + 1])
+        return jt.array(storage[storage_offset:storage_offset + 1]).reshape(())
     if stride == expected_stride(size):
         return jt.array(
             storage[storage_offset:storage_offset + numel]).reshape(size)

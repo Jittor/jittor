@@ -33,3 +33,39 @@ def test_real_imag_recognize_batched_var():
     # the pre-fix bug: imag() on a BatchedVar returned all zeros regardless
     # of the actual imaginary part.
     assert np.max(np.abs(imag_out.numpy())) > 0.0
+
+
+def test_vmap_preserves_tuple_list_dict_and_namedtuple_outputs():
+    # D-10: per-example vmap fallback must preserve structured outputs and
+    # honor per-leaf out_dims instead of flattening through jt.array(r).
+    import collections
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+
+    out_tuple = torch.vmap(lambda row: (row, row.sum()))(x)
+    assert isinstance(out_tuple, tuple)
+    assert out_tuple[0].tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert out_tuple[1].tolist() == [3.0, 7.0]
+
+    out_transposed = torch.vmap(lambda row: (row, row.sum()), out_dims=(1, 0))(x)
+    assert isinstance(out_transposed, tuple)
+    assert out_transposed[0].tolist() == [[1.0, 3.0], [2.0, 4.0]]
+    assert out_transposed[1].tolist() == [3.0, 7.0]
+
+    out_unbatched = torch.vmap(lambda row: (row, torch.tensor(5.0)), out_dims=(0, None))(x)
+    assert out_unbatched[0].tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert out_unbatched[1].item() == 5.0
+
+    out_dict = torch.vmap(lambda row: {"vec": row, "sum": row.sum()},
+                          out_dims={"vec": 1, "sum": 0})(x)
+    assert isinstance(out_dict, dict)
+    assert out_dict["vec"].tolist() == [[1.0, 3.0], [2.0, 4.0]]
+    assert out_dict["sum"].tolist() == [3.0, 7.0]
+
+    Pair = collections.namedtuple("Pair", ["first", "rest"])
+    out_nested = torch.vmap(lambda row: Pair(row, [row.sum(), row.mean()]))(x)
+    assert isinstance(out_nested, Pair)
+    assert isinstance(out_nested.rest, list)
+    assert out_nested.first.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert out_nested.rest[0].tolist() == [3.0, 7.0]
+    assert out_nested.rest[1].tolist() == [1.5, 3.5]

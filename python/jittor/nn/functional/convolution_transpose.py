@@ -193,8 +193,9 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
         raise jt.JittorShapeError(f'Expected 5D input to conv_transpose3d, but got input of size: {list(x.shape)}')
     N,C,D,H,W = x.shape
     i,o,d,h,w = weight.shape
-    assert C==i
-    assert groups==1, "Group conv not supported yet."
+    assert groups > 0, f"groups must be a positive integer, got {groups}"
+    assert C == i, f"input channels ({C}) must match weight in_channels ({i})"
+    assert C % groups == 0, f"in_channels ({C}) must be divisible by groups ({groups})"
     stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
     if stride[0] <= 0 or stride[1] <= 0 or stride[2] <= 0:
         raise RuntimeError("non-positive stride is not supported")
@@ -214,21 +215,49 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     d_out = (D-1) * stride_d + output_padding[0] - 2*padding_d + 1 + (d-1)*dilation_d
     h_out = (H-1) * stride_h + output_padding[1] - 2*padding_h + 1 + (h-1)*dilation_h
     w_out = (W-1) * stride_w + output_padding[2] - 2*padding_w + 1 + (w-1)*dilation_w
-    out_shape = (N, o, d_out, h_out, w_out)
+    out_channels = o * groups
+    out_shape = (N, out_channels, d_out, h_out, w_out)
     kernel = select_kernel("conv_transpose3d", x, weight, out_shape[2:], stride,
                            padding, dilation, groups)
     if kernel is not None:
         return kernel(x, weight, out_shape[2:], stride, padding, dilation, groups)
-    shape = (N, i, o, D, H, W, d, h, w)
-    xx = x.broadcast(shape, (2, 6, 7, 8)) # i,h,w
-    ww = weight.broadcast(shape, (0, 3, 4, 5)) # N,H,W
-    y = (ww*xx).reindex_reduce("add", out_shape, [
-        'i0', # N
-        'i2', # o
-        f'i3*{stride_d}-{padding_d}+i6*{dilation_d}', # Did+Kdid
-        f'i4*{stride_h}-{padding_h}+i7*{dilation_h}', # Hid+Khid
-        f'i5*{stride_w}-{padding_w}+i8*{dilation_w}', # Wid+KWid
-    ])
+    if groups == 1:
+        shape = (N, i, o, D, H, W, d, h, w)
+        xx = x.broadcast(shape, (2, 6, 7, 8)) # i,h,w
+        ww = weight.broadcast(shape, (0, 3, 4, 5)) # N,H,W
+        y = (ww*xx).reindex_reduce("add", out_shape, [
+            'i0', # N
+            'i2', # o
+            f'i3*{stride_d}-{padding_d}+i6*{dilation_d}', # Did+Kdid
+            f'i4*{stride_h}-{padding_h}+i7*{dilation_h}', # Hid+Khid
+            f'i5*{stride_w}-{padding_w}+i8*{dilation_w}', # Wid+KWid
+        ])
+    else:
+        G = groups
+        i_per_g = i // G
+        shape = (N, G, i_per_g, o, D, H, W, d, h, w)
+        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
+            xx = x.reindex(shape, [
+                'i0',
+                f'i1*{i_per_g}+i2',
+                'i4',
+                'i5',
+                'i6',
+            ])
+            ww = weight.reindex(shape, [
+                f'i1*{i_per_g}+i2',
+                'i3',
+                'i7',
+                'i8',
+                'i9',
+            ])
+            y = (ww*xx).reindex_reduce("add", out_shape, [
+                'i0',
+                f'i1*{o}+i3',
+                f'i4*{stride_d}-{padding_d}+i7*{dilation_d}',
+                f'i5*{stride_h}-{padding_h}+i8*{dilation_h}',
+                f'i6*{stride_w}-{padding_w}+i9*{dilation_w}',
+            ])
     if isinstance(bias, jt.Var):
         b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3,4])
         y = y + b

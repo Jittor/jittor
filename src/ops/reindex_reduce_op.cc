@@ -9,6 +9,7 @@
 #include "core/var.h"
 #include "ops/reindex_reduce_op.h"
 #include "ops/op_register.h"
+#include "ops/composite/index_bounds.h"
 #ifndef JIT
 #include "ops/reindex_op.h"
 #endif
@@ -47,7 +48,9 @@ VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (v_index) return nullptr;
     auto mk_reindex = [&](Var* src) {
         VarPtr r = make_reindex(src, v->shape, clone(indexes), 0, clone(overflow_conditions), clone(extras));
-        if (wrap_neg) static_cast<ReindexOp*>(r->input())->wrap_neg = true;
+        auto* rop = static_cast<ReindexOp*>(r->input());
+        if (wrap_neg) rop->wrap_neg = true;
+        if (check_bounds) rop->check_bounds = true;
         return r;
     };
     if (ns == ns_add)
@@ -93,11 +96,13 @@ void ReindexReduceOp::jit_prepare(JK& jk) {
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
     if (wrap_neg) jk << "«WRAP_NEG=1";
+    if (check_bounds) jk << "«CHECK_BOUNDS=1";
 }
 
 #else // JIT
 void ReindexReduceOp::jit_run() {
     auto* __restrict__ yp = y->ptr<Tx>();
+    @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda), jittor::IndexFault* device_fault = jittor::device_index_fault();)
     // define extra
     @for(i, 0, ESIZE,
         auto* __restrict__ extras@i@@p = extras[@i]->ptr<Te@i>();
@@ -127,11 +132,19 @@ void ReindexReduceOp::jit_run() {
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
         auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
         @for(d, 0, XDIM, index_t xid@d = @expand_macro(INDEX@d);)
-        @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid@d < 0) xid@d += xshape@d;))
+        @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda),
+            @for(d, 0, XDIM, xid@d = index_t(jittor::bounded_index(int64(xid@d), int64(xshape@d), @d, device_fault));)
+        ,
+            @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid@d < 0) xid@d += xshape@d;))
+        )
         auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
-        bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
-        if (!check_overflow)
+        @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda) && OSIZE==0,
             xp[xid] = @expand_op(@OP, @Tx, xp[xid], @Tx, yp[yid], @Tx);
+        ,
+            bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
+            if (!check_overflow)
+                xp[xid] = @expand_op(@OP, @Tx, xp[xid], @Tx, yp[yid], @Tx);
+        )
     }
 }
 #endif // JIT
