@@ -6,7 +6,7 @@ import weakref
 import jittor as jt
 
 from .graph_replay import (
-    _Unreplayable, _capture_barriers, _element_size, _module_vars,
+    _TRACING, _Unreplayable, _capture_barriers, _element_size, _module_vars,
     _no_auto, _output_template, _plain_output_state, _rebuild,
 )
 from .step_capture import StepCapture, _GraphPool
@@ -448,10 +448,12 @@ class ModuleRegions:
         reads = jt.core._host_readback_count()
         start = perf_counter()
         self._observing = True
+        _TRACING[0] += 1
         try:
             with _capture_barriers() as barriers, _no_auto():
                 result = eager(module, args, kwargs)
         finally:
+            _TRACING[0] -= 1
             self._observing = False
         elapsed = perf_counter() - start
         variants[key] = False
