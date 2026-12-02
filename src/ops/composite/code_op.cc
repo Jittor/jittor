@@ -600,6 +600,23 @@ void CodeOp::jit_prepare(JK& jk) {
         jk << "«out" << JK::dec3(i) << "_type:"
             << _outputs[i]->dtype();
     }
+    vector<string> custom_flags;
+    for (auto* output : _outputs) {
+        if (output->loop_options) {
+            for (const auto& kv : output->loop_options.data()) {
+                if (kv.second && kv.first.compare(0, 6, "FLAGS:") == 0) {
+                    custom_flags.push_back(kv.first);
+                }
+            }
+        }
+    }
+    if (!custom_flags.empty()) {
+        std::sort(custom_flags.begin(), custom_flags.end());
+        custom_flags.erase(std::unique(custom_flags.begin(), custom_flags.end()), custom_flags.end());
+        for (const auto& fl : custom_flags) {
+            jk << "«" << fl << ":1";
+        }
+    }
     const bool accel = executes_on_accelerator();
     const string* prepared = accel ? prepared_cuda_source : prepared_cpu_source;
     if (prepared) {

@@ -42,6 +42,20 @@ struct PyRefGuard {
     }
 };
 
+struct PyInputKeepAlive {
+    SmallVector<PyObject*, 16> objs;
+    SmallVector<VarPtr, 16> vars;
+    PyInputKeepAlive() = default;
+    PyInputKeepAlive(const PyInputKeepAlive&) = delete;
+    PyInputKeepAlive& operator=(const PyInputKeepAlive&) = delete;
+    ~PyInputKeepAlive() { clear(); }
+    void clear() {
+        vars.clear();
+        for (PyObject* o : objs) Py_DECREF(o);
+        objs.clear();
+    }
+};
+
 static auto make_code_prepared_single = op_constructor<
     VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,
@@ -143,27 +157,40 @@ static bool parse_scalars_seq(PyObject* obj, CodeScalars& out) {
 }
 
 static bool parse_inputs_seq(
-    PyObject* obj, vector<Var*>& out, SmallVector<PyObject*, 16>& raw_objs, PyRefGuard& keep_alive
+    PyObject* obj, vector<Var*>& out, SmallVector<PyObject*, 16>& raw_objs, PyInputKeepAlive& keep_alive
 ) {
+    keep_alive.clear();
     if (!obj || obj == Py_None) return true;
     PyObject* fast = PySequence_Fast(obj, "inputs must be a sequence of Vars");
     if (!fast) return false;
-    keep_alive.reset(fast);
+    PyRefGuard seq_guard;
+    seq_guard.reset(fast);
     Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
     PyObject** items = PySequence_Fast_ITEMS(fast);
     out.reserve(static_cast<size_t>(n));
+    keep_alive.objs.reserve(static_cast<size_t>(n));
+    keep_alive.vars.reserve(static_cast<size_t>(n));
     for (Py_ssize_t i = 0; i < n; ++i) {
-        if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) {
-            keep_alive.reset();
+        PyObject* item = items[i];
+        if (!PyObject_TypeCheck(item, &PyjtVarHolder.ht_type)) {
+            keep_alive.clear();
+            out.clear();
+            raw_objs.clear();
             return false;
         }
-        auto* vh = GET_RAW_PTR(VarHolder, items[i]);
+        auto* vh = GET_RAW_PTR(VarHolder, item);
         if (!vh || !vh->var) {
-            keep_alive.reset();
+            keep_alive.clear();
+            out.clear();
+            raw_objs.clear();
             return false;
         }
-        out.push_back(vh->grad_input());
-        raw_objs.push_back(items[i]);
+        Var* v = vh->grad_input();
+        Py_INCREF(item);
+        keep_alive.objs.push_back(item);
+        keep_alive.vars.push_back(v);
+        out.push_back(v);
+        raw_objs.push_back(item);
     }
     return true;
 }
@@ -388,7 +415,7 @@ static PyObject* compiled_code_call_impl(
 
     vector<Var*> inputs;
     SmallVector<PyObject*, 16> raw_input_objs;
-    PyRefGuard inputs_keep_alive;
+    PyInputKeepAlive inputs_keep_alive;
     if (!parse_inputs_seq(inputs_obj, inputs, raw_input_objs, inputs_keep_alive)) {
         if (!PyErr_Occurred())
             PyErr_SetString(PyExc_TypeError, "CompiledCodeHandle inputs must be a sequence of jittor.Var");
@@ -710,7 +737,7 @@ static PyObject* fast_code_vectorcall(
 
     vector<Var*> inputs;
     SmallVector<PyObject*, 16> raw_input_objs;
-    PyRefGuard inputs_keep_alive;
+    PyInputKeepAlive inputs_keep_alive;
     if (!parse_inputs_seq(inputs_obj, inputs, raw_input_objs, inputs_keep_alive)) {
         PyErr_Clear();
         return fallback();

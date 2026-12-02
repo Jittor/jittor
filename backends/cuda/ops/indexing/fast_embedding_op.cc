@@ -29,6 +29,8 @@ FastEmbeddingOp::FastEmbeddingOp(
     padding_idx(padding_idx), has_max_norm(has_max_norm),
     max_norm(max_norm), norm_type(norm_type) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_embedding requires CUDA";
+    USER_CHECK(!has_max_norm)
+        << "fast_embedding does not support untracked in-place max_norm renorm; use jittor.nn.embedding";
     USER_CHECK(weight->shape.size() == 2) << "fast_embedding requires 2D weight";
     USER_CHECK(indices->dtype() == ns_int32 || indices->dtype() == ns_int64)
         << "fast_embedding requires int32/int64 indices";
@@ -91,7 +93,7 @@ VarPtr FastEmbeddingOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
     static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
-    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, float, int, bool>("fast_scatter");
+    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
 
     VarPtr df_h;
     Var* df = dout;

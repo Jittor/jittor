@@ -19,11 +19,11 @@ struct FastScatterOp : Op {
     Var* src;
     Var* out;
     int dim;
-    float alpha;
+    double alpha;
     int mode;
     bool zero_base;
 
-    FastScatterOp(Var* x, Var* idx, Var* src, int dim, float alpha=1.0f, int mode=0, bool zero_base=false);
+    FastScatterOp(Var* x, Var* idx, Var* src, int dim, double alpha=1.0, int mode=0, bool zero_base=false);
 
     const char* name() const override { return "fast_scatter"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

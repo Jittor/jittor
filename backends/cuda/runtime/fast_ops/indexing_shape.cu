@@ -277,7 +277,7 @@ __global__ void k_scatter_add_t(
 template <int DTYPE, typename IdxT>
 __global__ void k_index_add_t(
     const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
-    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner, float alpha,
+    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner, double alpha,
     int dim, IndexFault* fault
 ) {
     const int64_t src_di = idx_len * inner;
@@ -294,12 +294,12 @@ __global__ void k_index_add_t(
         const int64_t dst_idx = o * x_di + ti * inner + inn;
         if constexpr (DTYPE == 3) {
             int32_t sv = static_cast<const int32_t*>(srcp)[pos];
-            int32_t v = (alpha == 1.0f)
+            int32_t v = (alpha == 1.0)
                 ? sv
-                : static_cast<int32_t>(static_cast<double>(sv) * static_cast<double>(alpha));
+                : static_cast<int32_t>(static_cast<double>(sv) * alpha);
             atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
         } else {
-            float v = load_elem_f32<DTYPE>(srcp, pos) * alpha;
+            float v = load_elem_f32<DTYPE>(srcp, pos) * static_cast<float>(alpha);
             atomic_add_elem<DTYPE>(out, dst_idx, v);
         }
     }
@@ -796,7 +796,7 @@ void cuda_fast_scatter(
 void cuda_fast_index_add(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
-    int idx_is_i64, float alpha, int dtype_id, int dim, IndexFault* fault
+    int idx_is_i64, double alpha, int dtype_id, int dim, IndexFault* fault
 ) {
     if (x_bytes > 0) {
         if (x != nullptr) {

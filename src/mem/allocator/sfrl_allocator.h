@@ -271,7 +271,9 @@ struct SFRLAllocator : Allocator {
     // addresses remain valid while their arena is live, even when idle.
     std::atomic<bool> retain_free_segments{false};
     static list<SFRLAllocator*> sfrl_allocators;
+    static std::mutex sfrl_allocators_mu;
     list<SFRLAllocator*>::iterator iter;
+    bool registered = false;
     CachingBlockPool* get_blocks(size_t size);
     size_t align_size(size_t size);
     size_t allocation_size(size_t size);
@@ -311,7 +313,6 @@ struct SFRLAllocator : Allocator {
     inline SFRLAllocator(float free_ratio = 1, float min_free_size=0) : free_ratio(free_ratio), min_free_size(min_free_size) {
         small_blocks.ids = &id_space;
         large_blocks.ids = &id_space;
-        sfrl_allocators.push_front(this); iter = sfrl_allocators.begin();
     }
     inline SFRLAllocator(Allocator* underlying, float free_ratio = 1, float min_free_size=0) : SFRLAllocator(free_ratio, min_free_size) {
         setup(underlying);

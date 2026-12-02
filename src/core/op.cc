@@ -965,8 +965,10 @@ void Op::jit_run(JK& jk) {
     jit_op_entry_t entry = nullptr;
     if (jit_ops.find_copy(jk.to_cstring(), (size_t)jk.size, entry)) {
         if (code_op) {
-            if (entry == &nvrtc_code_op_entry && !code_op->nvrtc_code_kernel) {
+            if (entry == &nvrtc_code_op_entry) {
                 code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jk.to_cstring(), (size_t)jk.size);
+            } else {
+                code_op->nvrtc_code_kernel = nullptr;
             }
             if (code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
                 const BackendId actual_backend = execution_backend();

@@ -1929,8 +1929,10 @@ bool try_run_single_cuda_op_fast(
                     if (!jit_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, jit_entry))
                         return false;
                     if (code_op) {
-                        if (jit_entry == &nvrtc_code_op_entry && !code_op->nvrtc_code_kernel) {
+                        if (jit_entry == &nvrtc_code_op_entry) {
                             code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jkl.to_cstring(), (size_t)jkl.size);
+                        } else {
+                            code_op->nvrtc_code_kernel = nullptr;
                         }
                         if (code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
                             code_op->entry_cache_slot->try_publish(

@@ -312,6 +312,7 @@ void sfrl_reset_device_accumulated(int device) {
 }
 
 static void flush_all_sfrl_fast_bins(int device) {
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
     for (auto* a : SFRLAllocator::sfrl_allocators) {
         if (device >= 0 && a->device() != device) continue;
         std::unique_lock<std::recursive_mutex> lk(a->mutex, std::try_to_lock);
@@ -764,10 +765,15 @@ void SFRLAllocator::recycle_block(CachingBlock* block) {
 }
 
 list<SFRLAllocator*> SFRLAllocator::sfrl_allocators;
+std::mutex SFRLAllocator::sfrl_allocators_mu;
 //SFRLAllocator
 SFRLAllocator::~SFRLAllocator() {
     flush_fast_bin();
-    sfrl_allocators.erase(iter);
+    if (registered) {
+        std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
+        sfrl_allocators.erase(iter);
+        registered = false;
+    }
     for (auto it = occupied_blocks.begin(); it != occupied_blocks.end(); ++it) {
         delete it->second;
     }
@@ -784,12 +790,22 @@ size_t SFRLAllocator::align_size(size_t size) {
 }
 
 void SFRLAllocator::setup(Allocator* underlying) {
+    std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
     this->underlying = underlying;
     if (underlying) {
         cached_flags = underlying->flags();
         cached_device = underlying->device();
         underlying_cached = true;
+        if (!registered) {
+            sfrl_allocators.push_front(this);
+            iter = sfrl_allocators.begin();
+            registered = true;
+        }
     } else {
+        if (registered) {
+            sfrl_allocators.erase(iter);
+            registered = false;
+        }
         cached_flags = 0;
         cached_device = -1;
         underlying_cached = false;
@@ -1305,6 +1321,7 @@ void SFRLAllocator::fence_capture(vector<Allocation>& held) {
 }
 
 void sfrl_fence_capture(vector<Allocation>& held) {
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
     for (auto* allocator : SFRLAllocator::sfrl_allocators)
         allocator->fence_capture(held);
 }

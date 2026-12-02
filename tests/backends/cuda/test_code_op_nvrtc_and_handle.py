@@ -436,27 +436,87 @@ def test_auto_nvrtc_index_t_matches_standard_jit():
     if not jt.core._nvrtc_stats()[0]:
         pytest.skip("NVRTC not available in this runtime")
 
-    src = """
-    __global__ static void sizeof_index_k(@ARGS_DEF) {
+    src_nvrtc = """
+    __global__ static void sizeof_index_nvrtc_k(@ARGS_DEF) {
         @PRECALC
         int i = threadIdx.x + blockIdx.x * blockDim.x;
         if (i < out0_shape0) @out0(i) = (out0_type)sizeof(index_t);
     }
-    sizeof_index_k<<<1, 32>>>(@ARGS);
+    sizeof_index_nvrtc_k<<<1, 32>>>(@ARGS);
+    """
+    src_nvcc = """
+    __global__ static void sizeof_index_nvcc_k(@ARGS_DEF) {
+        @PRECALC
+        int i = threadIdx.x + blockIdx.x * blockDim.x;
+        if (i < out0_shape0) @out0(i) = (out0_type)sizeof(index_t);
+    }
+    sizeof_index_nvcc_k<<<1, 32>>>(@ARGS);
     """
     with jt.flag_scope(use_cuda=1, use_nvrtc=1):
         before = jt.core._nvrtc_code_stats()
         x = jt.ones([16], dtype="float32")
-        y_nvrtc = jt.code(x.shape, "int32", [x], cuda_src=src).numpy()
+        y_nvrtc = jt.code(x.shape, "int32", [x], cuda_src=src_nvrtc).numpy()
         after = jt.core._nvrtc_code_stats()
         assert after[2] >= before[2] + 1
 
     with jt.flag_scope(use_cuda=1, use_nvrtc=0):
+        before_nvcc = jt.core._nvrtc_code_stats()
         x2 = jt.ones([16], dtype="float32")
-        y_nvcc = jt.code(x2.shape, "int32", [x2], cuda_src=src).numpy()
+        y_nvcc = jt.code(x2.shape, "int32", [x2], cuda_src=src_nvcc).numpy()
+        after_nvcc = jt.core._nvrtc_code_stats()
+        assert after_nvcc[2] == before_nvcc[2]
 
     np.testing.assert_array_equal(y_nvrtc, y_nvcc)
     np.testing.assert_array_equal(y_nvrtc, np.full(16, 4, dtype=np.int32))
+
+
+def test_compile_code_mutable_inputs_and_flags_isolation():
+    """Mutable input lists cleared during scalar conversion stay alive; FLAGS isolate JIT keys."""
+    _require_cuda()
+    handle = jt.compile_code(
+        cuda_src="""
+        __global__ static void mut_scale_k(
+            const in0_type* __restrict__ x,
+            out0_type* __restrict__ y,
+            int64_t n,
+            float s
+        ) {
+            int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < n) y[i] = (out0_type)((float)x[i] * s);
+        }
+        int64_t n = in0->num;
+        mut_scale_k<<<(n + 255) / 256, 256>>>(in0_p, out0_p, n, (float)scale);
+        """,
+        scalar_names=("scale",),
+    )
+    with jt.flag_scope(use_cuda=1):
+        src_arr = np.arange(32, dtype=np.float32) + 1.0
+        inputs_list = [jt.array(src_arr) * 1.0]
+
+        class _MutatingScalar:
+            def __float__(self):
+                inputs_list.clear()
+                return 3.0
+
+        y = handle([32], "float32", inputs_list, scalars=[_MutatingScalar()])
+        np.testing.assert_allclose(y.numpy(), src_arr * 3.0, rtol=1e-5, atol=1e-5)
+
+        # Identical source with distinct compile_options FLAGS must not share a JIT key.
+        flag_src = """
+        __global__ static void flag_iso_k(@ARGS_DEF) {
+            @PRECALC
+            int i = threadIdx.x + blockIdx.x * blockDim.x;
+            if (i < in0_shape0) @out0(i) = @in0(i) * (in0_type)JT_FLAG_ISO_SCALE;
+        }
+        flag_iso_k<<<1, 32>>>(@ARGS);
+        """
+        a = jt.ones([16], dtype="float32")
+        o1 = jt.code(a.shape, a.dtype, [a], cuda_src=flag_src)
+        o1.compile_options = {"FLAGS: -DJT_FLAG_ISO_SCALE=7.0f": 1}
+        o2 = jt.code(a.shape, a.dtype, [a], cuda_src=flag_src)
+        o2.compile_options = {"FLAGS: -DJT_FLAG_ISO_SCALE=11.0f": 1}
+        np.testing.assert_allclose(o1.numpy(), np.full(16, 7.0, dtype=np.float32), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(o2.numpy(), np.full(16, 11.0, dtype=np.float32), rtol=1e-5, atol=1e-5)
 
 
 def test_compile_cuda_kernel_handle_reuse_and_multigpu_context():

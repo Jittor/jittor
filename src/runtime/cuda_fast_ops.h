@@ -481,7 +481,7 @@ EXTERN_LIB void cuda_fast_scatter(
 EXTERN_LIB void cuda_fast_index_add(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
-    int idx_is_i64, float alpha, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
+    int idx_is_i64, double alpha, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_select(
     const void* x, const void* idx, void* out,

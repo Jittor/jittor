@@ -466,9 +466,9 @@ PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs >= 7 && !parse_bool(args[6], zero_base)) return nullptr;
     if (mode != 0 && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
         return nullptr;
-    static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, float, int, bool>("fast_scatter");
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
     return wrap_one(ctor(x->grad_input(), idx->grad_input(), src->grad_input(),
-                         dim, static_cast<float>(alpha), mode, zero_base));
+                         dim, alpha, mode, zero_base));
 }
 
 PyObject* cuda_dispatch_masked_fill(PyObject* const* args, Py_ssize_t nargs) {

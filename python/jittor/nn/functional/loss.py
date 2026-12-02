@@ -400,6 +400,15 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
                         ignore_index=ignore_index, reduction=reduction)
     if fast is not None:
         return fast
+    if n_classes == 0:
+        if target.numel() > 0 and bool((target != ignore_index).any()):
+            raise IndexError("Target is out of bounds for nll_loss with 0 classes")
+        loss = jt.zeros_like(target).cast(output.dtype)
+        if reduction == "mean":
+            return loss.sum() / jt.zeros((), dtype=output.dtype)
+        if reduction == "sum":
+            return loss.sum()
+        return loss
     ignored = target == ignore_index
     safe_target = jt.ternary(ignored, jt.zeros_like(target), target)
     if weight is None:

@@ -90,11 +90,11 @@ void FastSliceFillOp::run() {
         total *= ln[d];
     }
     if (total <= 0) return;
-    x->note_storage_mutation();
     if (version_recorded) {
         version_recorded = false;
-    } else if (x->autograd_alias) {
-        ++*x->autograd_alias->version;
+    } else {
+        x->note_storage_mutation();
+        if (x->autograd_alias) ++*x->autograd_alias->version;
     }
     int dt_id = slice_fill_dtype_id(x->dtype());
     cuda_fast_slice_fill(out->mem_ptr, strides, st, ln, sp, rank, fill_val, dt_id);

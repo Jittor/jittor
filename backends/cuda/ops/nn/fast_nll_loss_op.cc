@@ -168,15 +168,12 @@ VarPtr FastNllLossOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         VarPtr raw_g = make_unary(make_binary(db.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
         g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
     } else {
-        // mean: divide by sum(row_w); guard total_w == 0 (e.g. all ignored)
-        // and explicitly mask ignored rows to 0 so 0/0 or inf*0 never produces NaN.
+        // mean: divide by sum(row_w); explicitly mask ignored rows to 0 so
+        // all-ignored targets never propagate 0/0 or inf*0 NaN into column 0,
+        // while preserving division-by-zero semantics for active rows whose
+        // positive/negative class weights cancel out.
         VarPtr total_w = make_reduce(row_w.ptr, ns_add, NanoVector(0), false);
-        VarPtr zero_s = make_number(0.0f, total_w.ptr);
-        VarPtr one_s = make_number(1.0f, total_w.ptr);
-        VarPtr has_w = make_binary(total_w.ptr, zero_s.ptr, ns_not_equal);
-        VarPtr safe_total_w = make_ternary(has_w.ptr, total_w.ptr, one_s.ptr);
-        VarPtr raw_ratio = make_binary(df, safe_total_w.ptr, ns_divide);
-        VarPtr ratio = make_ternary(has_w.ptr, raw_ratio.ptr, zero_s.ptr);
+        VarPtr ratio = make_binary(df, total_w.ptr, ns_divide);
         VarPtr rb = make_broadcast(ratio.ptr, target->shape, NanoVector());
         VarPtr raw_g = make_unary(make_binary(rb.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
         g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);

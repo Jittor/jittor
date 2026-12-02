@@ -110,7 +110,8 @@ std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
     const std::vector<std::string>& extra_options = {},
     const std::string& cache_key_hint = "",
     bool include_prelude = true,
-    std::string* error_log = nullptr);
+    std::string* error_log = nullptr,
+    int target_sm_arch = 0);
 
 // Transparent in-process NVRTC compilation for qualifying single-kernel CUDA CodeOps.
 // Returns &nvrtc_code_op_entry on success or nullptr to fall back silently to nvcc.

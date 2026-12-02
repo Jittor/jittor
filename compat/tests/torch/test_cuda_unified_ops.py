@@ -445,6 +445,15 @@ class TestCudaUnifiedOps(unittest.TestCase):
             np.testing.assert_allclose(np.linalg.norm(w_np[0]), 1.0, rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(w_np[1], [0.5, 0.0], rtol=1e-5, atol=1e-5)
 
+            # Trainable leaf weight in grad mode must also renorm cleanly and stay differentiable.
+            wt = torch.tensor([[3.0, 4.0], [0.5, 0.0]], device="cuda", dtype=torch.float32, requires_grad=True)
+            vt_before = wt._version
+            out_t = F.embedding(idx, wt, max_norm=1.0)
+            self.assertGreater(wt._version, vt_before)
+            np.testing.assert_allclose(_to_f64(out_t), [[0.6, 0.8]], rtol=1e-4, atol=1e-4)
+            gw = torch.autograd.grad(out_t.sum(), [wt])[0]
+            np.testing.assert_allclose(_to_f64(gw), [[1.0, 1.0], [0.0, 0.0]], rtol=1e-5, atol=1e-5)
+
     def test_gather_float64_autograd_fallback(self):
         with jt.flag_scope(use_cuda=1):
             x_np = np.arange(12, dtype=np.float64).reshape(3, 4)
@@ -484,6 +493,10 @@ class TestCudaUnifiedOps(unittest.TestCase):
             out_ia2 = base.index_add(0, idx, src, alpha=2)
             np.testing.assert_array_equal(out_ia2.cpu().numpy(), np.array([0, big * 2, 0, 0], dtype=np.int32))
 
+            one_src = torch.tensor([1], device="cuda", dtype=torch.int32)
+            out_ia_big_alpha = base.index_add(0, idx, one_src, alpha=big)
+            np.testing.assert_array_equal(out_ia_big_alpha.cpu().numpy(), np.array([0, big, 0, 0], dtype=np.int32))
+
     def test_nll_loss_all_ignored_mean_grad_and_empty_classes(self):
         with jt.flag_scope(use_cuda=1):
             logits = torch.randn((4, 5), device="cuda", dtype=torch.float32, requires_grad=True)
@@ -499,6 +512,22 @@ class TestCudaUnifiedOps(unittest.TestCase):
             empty_tgt = torch.full((3,), -100, device="cuda", dtype=torch.int64)
             out_sum = F.nll_loss(empty_logits, empty_tgt, ignore_index=-100, reduction="sum")
             np.testing.assert_allclose(_to_f64(out_sum), 0.0, atol=1e-6)
+
+            # [N, 0] with non-ignored targets must raise IndexError instead of silent zero read.
+            bad_tgt = torch.zeros((3,), device="cuda", dtype=torch.int64)
+            with self.assertRaises(IndexError):
+                F.nll_loss(empty_logits, bad_tgt, ignore_index=-100, reduction="sum")
+
+            # Active targets whose class weights cancel to 0 preserve divide-by-zero on active rows
+            # while keeping ignored rows strictly 0.
+            logits_w = torch.randn((3, 2), device="cuda", dtype=torch.float32, requires_grad=True)
+            tgt_w = torch.tensor([0, 1, -100], device="cuda", dtype=torch.int64)
+            cls_w = torch.tensor([1.0, -1.0], device="cuda", dtype=torch.float32)
+            loss_w = F.nll_loss(logits_w, tgt_w, weight=cls_w, ignore_index=-100, reduction="mean")
+            gw = _to_f64(torch.autograd.grad(loss_w, [logits_w])[0])
+            np.testing.assert_allclose(gw[2], [0.0, 0.0], atol=1e-6)
+            self.assertFalse(np.isfinite(gw[0, 0]))
+            self.assertFalse(np.isfinite(gw[1, 1]))
 
     def test_scalar_slice_fill_updates_version_immediately_without_double_bump(self):
         with jt.flag_scope(use_cuda=1), torch.no_grad():
@@ -517,6 +546,19 @@ class TestCudaUnifiedOps(unittest.TestCase):
             expected[1:3, 0:2] = 5.0
             np.testing.assert_allclose(_to_f64(x), expected, atol=1e-6)
             self.assertEqual(x._version, v0 + 2)
+
+        # Verify storage version is not double-incremented on first execution after a pending slice fill:
+        # a differentiable consumer built right after the fill must backward cleanly after sync.
+        with jt.flag_scope(use_cuda=1):
+            y = torch.zeros((4, 4), device="cuda", dtype=torch.float32)
+            with torch.no_grad():
+                y[0:2, :] = 3.0
+            w = torch.ones((4, 4), device="cuda", dtype=torch.float32, requires_grad=True)
+            out = (y * w).sum()
+            gw = torch.autograd.grad(out, [w])[0]
+            expected_y = np.zeros((4, 4), dtype=np.float64)
+            expected_y[0:2, :] = 3.0
+            np.testing.assert_allclose(_to_f64(gw), expected_y, atol=1e-5)
 
 
 if __name__ == "__main__":

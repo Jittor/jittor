@@ -53,20 +53,21 @@ def embedding(
         if res is not None:
             return res
     if max_norm is not None:
-        indices = select_kernel("nn.embedding_renorm_indices", input)(input)
-        rows = weight[indices]
-        norm = (rows.abs() ** norm_type).sum(dim=-1, keepdims=True) ** (1.0 / norm_type)
-        scale = jt.ternary(
-            norm > max_norm,
-            max_norm / jt.maximum(norm, 1e-7),
-            jt.ones_like(norm),
-        )
-        was_trainable = not weight.is_stop_grad()
-        weight[indices] = (rows * scale).stop_grad()
-        if was_trainable and weight.is_stop_grad():
-            weight.start_grad()
-        elif not was_trainable and not weight.is_stop_grad():
-            weight.stop_grad()
+        with jt.no_grad():
+            indices = select_kernel("nn.embedding_renorm_indices", input)(input)
+            rows = weight[indices]
+            norm = (rows.abs() ** norm_type).sum(dim=-1, keepdims=True) ** (1.0 / norm_type)
+            scale = jt.ternary(
+                norm > max_norm,
+                max_norm / jt.maximum(norm, 1e-7),
+                jt.ones_like(norm),
+            )
+            was_trainable = not weight.is_stop_grad()
+            weight[indices] = (rows * scale).stop_grad()
+            if was_trainable and weight.is_stop_grad():
+                weight.start_grad()
+            elif not was_trainable and not weight.is_stop_grad():
+                weight.stop_grad()
     result = weight[input]
     if padding_idx is not None:
         keep = (input != padding_idx).unsqueeze(-1)

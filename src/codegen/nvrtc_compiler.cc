@@ -112,13 +112,18 @@ struct NvrtcApi {
     nvrtcResult (*nvrtcGetCUBIN)(nvrtcProgram, char*) = nullptr;
 
     CUresult (*cuModuleLoadDataEx)(CUmodule*, const void*, unsigned int, void*, void**) = nullptr;
+    CUresult (*cuModuleUnload)(CUmodule) = nullptr;
     CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
     CUresult (*cuLaunchKernel)(CUfunction,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, CUstream, void**, void**) = nullptr;
     CUresult (*cuCtxGetCurrent)(CUcontext*) = nullptr;
+    CUresult (*cuCtxPushCurrent)(CUcontext) = nullptr;
+    CUresult (*cuCtxPopCurrent)(CUcontext*) = nullptr;
     CUresult (*cuCtxGetDevice)(CUdevice*) = nullptr;
+    CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
+    CUresult (*cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
     CUresult (*cuGetErrorString)(CUresult, const char**) = nullptr;
 };
@@ -150,6 +155,13 @@ static NvrtcApi& nvrtc_api() {
             LOGv << "NVRTC disabled: missing required CUDA driver symbols";
             return;
         }
+        load_cu(api->cuModuleUnload, "cuModuleUnload");
+        if (!load_cu(api->cuCtxPushCurrent, "cuCtxPushCurrent_v2"))
+            load_cu(api->cuCtxPushCurrent, "cuCtxPushCurrent");
+        if (!load_cu(api->cuCtxPopCurrent, "cuCtxPopCurrent_v2"))
+            load_cu(api->cuCtxPopCurrent, "cuCtxPopCurrent");
+        load_cu(api->cuDeviceGet, "cuDeviceGet");
+        load_cu(api->cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
         load_cu(api->cuGetErrorString, "cuGetErrorString");
 
         // 2. Collect candidate directories for libnvrtc.so and libnvrtc-builtins.so
@@ -688,6 +700,27 @@ static std::string emit_binary_expr(
     if (op == ns_right_shift) return emit_bit(">>");
 
     return emit_cast(x, tx, tz);
+}
+
+static int detect_device_sm_arch(int device_id) {
+    auto& api = nvrtc_api();
+    if (api.available && api.cuDeviceGet && device_id >= 0) {
+        CUdevice dev = 0;
+        if (api.cuDeviceGet(&dev, device_id) == CUDA_SUCCESS) {
+            int maj = 0, min = 0;
+            if (api.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
+                api.cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS &&
+                maj > 0) {
+                return maj * 10 + min;
+            }
+        }
+    }
+    if (!cuda_archs.empty()) {
+        if (device_id >= 0 && (size_t)device_id < cuda_archs.size() && cuda_archs[device_id] > 0)
+            return cuda_archs[device_id];
+        if (cuda_archs[0] > 0) return cuda_archs[0];
+    }
+    return 0;
 }
 
 static int detect_sm_arch() {
@@ -1497,13 +1530,23 @@ struct NvrtcFusedKernel {
             if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
             LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err;
         }
-        std::lock_guard<std::mutex> lock(mu);
-        auto& slot = loaded[ctx];
-        if (!slot.func) {
-            slot.mod = mod;
-            slot.func = fn;
+        CUfunction out_fn = nullptr;
+        bool unload_dup = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            auto& slot = loaded[ctx];
+            if (!slot.func) {
+                slot.mod = mod;
+                slot.func = fn;
+            } else {
+                unload_dup = true;
+            }
+            out_fn = slot.func;
         }
-        return slot.func;
+        if (unload_dup && mod && api.cuModuleUnload) {
+            api.cuModuleUnload(mod);
+        }
+        return out_fn;
     }
 
     void preload_if_context_active() {
@@ -1916,13 +1959,23 @@ struct NvrtcRawKernel {
             LOGf << "cuModuleGetFunction failed for NVRTC kernel" << kernel_name
                  << "(code=" >> rc_fn << "):" << err;
         }
-        std::lock_guard<std::mutex> lock(mu);
-        auto& slot = loaded[ctx];
-        if (!slot.func) {
-            slot.mod = mod;
-            slot.func = fn;
+        CUfunction out_fn = nullptr;
+        bool unload_dup = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            auto& slot = loaded[ctx];
+            if (!slot.func) {
+                slot.mod = mod;
+                slot.func = fn;
+            } else {
+                unload_dup = true;
+            }
+            out_fn = slot.func;
         }
-        return slot.func;
+        if (unload_dup && mod && api.cuModuleUnload) {
+            api.cuModuleUnload(mod);
+        }
+        return out_fn;
     }
 
     void preload_if_context_active() {
@@ -2030,7 +2083,27 @@ std::mutex g_raw_kernel_mu;
 std::unordered_map<std::string, std::shared_ptr<NvrtcRawKernel>> g_raw_kernel_mem_cache;
 std::unordered_map<int64, std::shared_ptr<NvrtcRawKernel>> g_py_raw_kernels;
 std::unordered_map<const NvrtcRawKernel*, int64> g_py_raw_kernel_ids;
+std::unordered_map<int, CUcontext> g_retained_primary_ctxs;
 int64 g_next_raw_kernel_id = 1;
+
+static CUcontext get_or_retain_primary_ctx(int device_id) {
+    auto& api = nvrtc_api();
+    if (!api.available || !api.cuDeviceGet || !api.cuDevicePrimaryCtxRetain || device_id < 0)
+        return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+        auto it = g_retained_primary_ctxs.find(device_id);
+        if (it != g_retained_primary_ctxs.end()) return it->second;
+    }
+    CUdevice cu_dev = 0;
+    if (api.cuDeviceGet(&cu_dev, device_id) != CUDA_SUCCESS) return nullptr;
+    CUcontext ctx = nullptr;
+    if (api.cuDevicePrimaryCtxRetain(&ctx, cu_dev) != CUDA_SUCCESS || !ctx) return nullptr;
+    std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+    auto& slot = g_retained_primary_ctxs[device_id];
+    if (!slot) slot = ctx;
+    return slot;
+}
 
 // Safe arithmetic expression AST for CodeOp launch grid/block/shared_mem config.
 struct LaunchExpr {
@@ -2453,6 +2526,11 @@ struct LaunchExprParser {
 
 struct NvrtcCodeKernel {
     std::shared_ptr<NvrtcRawKernel> raw;
+    std::string final_src;
+    std::vector<std::string> compile_opts;
+    std::string cache_key_hint;
+    mutable std::mutex arch_mu;
+    mutable std::unordered_map<int, std::shared_ptr<NvrtcRawKernel>> arch_kernels;
     LaunchExprPool pool;
     LaunchDim3Plan grid_plan;
     LaunchDim3Plan block_plan;
@@ -2563,7 +2641,8 @@ std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
     const std::vector<std::string>& extra_options,
     const std::string& cache_key_hint,
     bool include_prelude,
-    std::string* error_log
+    std::string* error_log,
+    int target_sm_arch
 ) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     auto& api = nvrtc_api();
@@ -2571,7 +2650,7 @@ std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
         if (error_log) *error_log = "NVRTC is not available on this runtime";
         return nullptr;
     }
-    int sm_arch = detect_sm_arch();
+    int sm_arch = (target_sm_arch > 0) ? target_sm_arch : detect_sm_arch();
     if (sm_arch <= 0) {
         if (error_log) *error_log = "Failed to detect target CUDA SM architecture";
         return nullptr;
@@ -2691,7 +2770,7 @@ std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
     if (!slot) slot = kernel;
     return slot;
 #else
-    (void)cuda_source; (void)kernel_name; (void)extra_options; (void)cache_key_hint; (void)include_prelude;
+    (void)cuda_source; (void)kernel_name; (void)extra_options; (void)cache_key_hint; (void)include_prelude; (void)target_sm_arch;
     if (error_log) *error_log = "NVRTC is only supported on Linux CUDA builds";
     return nullptr;
 #endif
@@ -2740,46 +2819,56 @@ vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id, int device_id) {
         USER_CHECK(it != g_py_raw_kernels.end()) << "Invalid NVRTC raw kernel handle: " << handle_id;
         kernel = it->second;
     }
-    const int prev_dev = current_device();
-    const int target_dev = (device_id >= 0) ? device_id : (prev_dev >= 0 ? prev_dev : 0);
-    struct DevGuard {
-        int prev;
-        bool active;
-        ~DevGuard() {
-            if (active && prev >= 0) set_current_device(prev);
-        }
-    } dev_guard{prev_dev, prev_dev != target_dev};
-    if (prev_dev != target_dev) {
-        set_current_device(target_dev);
-    }
-    (void)backend_stream({BackendId::Cuda, target_dev}, BackendStreamKind::Compute);
     auto& api = nvrtc_api();
-    CUcontext cur_ctx = nullptr;
-    CUdevice cur_cu_dev = 0;
-    if (api.cuCtxGetCurrent(&cur_ctx) != CUDA_SUCCESS || !cur_ctx
-            || api.cuCtxGetDevice(&cur_cu_dev) != CUDA_SUCCESS
-            || static_cast<int>(cur_cu_dev) != target_dev) {
-        set_current_device(target_dev);
-        (void)backend_stream({BackendId::Cuda, target_dev}, BackendStreamKind::Compute);
+    int target_dev = device_id;
+    if (target_dev < 0) {
+        CUcontext cur_ctx = nullptr;
+        CUdevice cur_dev = 0;
+        if (api.cuCtxGetCurrent(&cur_ctx) == CUDA_SUCCESS && cur_ctx
+                && api.cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS) {
+            target_dev = static_cast<int>(cur_dev);
+        } else {
+            int d = current_device();
+            target_dev = (d >= 0) ? d : 0;
+        }
     }
-    const int target_sm = detect_sm_arch();
-    if (target_sm > 0 && target_sm != kernel->sm_arch && kernel->is_cubin
-            && !kernel->raw_source.empty()) {
+    const int target_sm = detect_device_sm_arch(target_dev);
+    if (target_sm > 0 && target_sm != kernel->sm_arch && !kernel->raw_source.empty()) {
         std::string err_log;
         auto arch_kernel = nvrtc_compile_raw_kernel(
             kernel->raw_source, kernel->kernel_name, kernel->raw_options,
-            "", kernel->raw_include_prelude, &err_log);
+            "", kernel->raw_include_prelude, &err_log, target_sm);
         USER_CHECK(arch_kernel != nullptr)
             << "NVRTC compilation failed for target device " << target_dev
             << " (sm_" << target_sm << "):\n" << err_log;
         kernel = std::move(arch_kernel);
     }
-    CUcontext ctx = nullptr;
-    CUfunction func = kernel->get_or_load_for_current_context(&ctx, true);
+    // Use thread-local CUDA driver context stack (cuCtxPushCurrent/PopCurrent)
+    // so cross-device resolution never mutates Jittor's process-wide current_device().
+    CUcontext target_ctx = get_or_retain_primary_ctx(target_dev);
+    USER_CHECK(target_ctx != nullptr && api.cuCtxPushCurrent && api.cuCtxPopCurrent)
+        << "Failed to obtain CUDA primary context for target device " << target_dev;
+    USER_CHECK(api.cuCtxPushCurrent(target_ctx) == CUDA_SUCCESS)
+        << "cuCtxPushCurrent failed for target device " << target_dev;
+    struct CtxPopGuard {
+        decltype(api.cuCtxPopCurrent) pop_fn;
+        ~CtxPopGuard() {
+            CUcontext popped = nullptr;
+            if (pop_fn) pop_fn(&popped);
+        }
+    } ctx_pop_guard{api.cuCtxPopCurrent};
+
+    CUcontext loaded_ctx = nullptr;
+    CUfunction func = kernel->get_or_load_for_current_context(&loaded_ctx, true);
     USER_CHECK(func != nullptr) << "Failed to resolve NVRTC CUfunction for handle " << handle_id;
+    CUdevice verify_dev = -1;
+    USER_CHECK(loaded_ctx == target_ctx
+               && api.cuCtxGetDevice(&verify_dev) == CUDA_SUCCESS
+               && static_cast<int>(verify_dev) == target_dev)
+        << "Resolved CUDA context does not match target device " << target_dev;
     return {
         reinterpret_cast<uint64>(func),
-        reinterpret_cast<uint64>(ctx),
+        reinterpret_cast<uint64>(loaded_ctx),
         static_cast<uint64>(target_dev),
     };
 #else
@@ -2865,9 +2954,32 @@ void nvrtc_code_op_entry(Op* op) {
     int tmp_arg = 0;
     params[pi++] = &tmp_arg;
 
-    CUfunction func = ck->raw->get_or_load_for_current_context();
-    if (!func) return; // Capture refused as retryable
     int dev = current_device();
+    int cur_sm = detect_sm_arch();
+    std::shared_ptr<NvrtcRawKernel> raw_k = ck->raw;
+    if (cur_sm > 0 && cur_sm != raw_k->sm_arch) {
+        std::shared_ptr<NvrtcRawKernel> cached_sm;
+        {
+            std::lock_guard<std::mutex> lock(ck->arch_mu);
+            auto it = ck->arch_kernels.find(cur_sm);
+            if (it != ck->arch_kernels.end()) cached_sm = it->second;
+        }
+        if (!cached_sm) {
+            std::string err_log;
+            cached_sm = nvrtc_compile_raw_kernel(
+                ck->final_src, "jittor_code_nvrtc_k", ck->compile_opts,
+                ck->cache_key_hint, true, &err_log, cur_sm);
+            USER_CHECK(cached_sm != nullptr)
+                << "NVRTC CodeOp compilation failed for sm_" << cur_sm << ":\n" << err_log;
+            std::lock_guard<std::mutex> lock(ck->arch_mu);
+            auto& slot = ck->arch_kernels[cur_sm];
+            if (!slot) slot = cached_sm;
+            else cached_sm = slot;
+        }
+        raw_k = std::move(cached_sm);
+    }
+    CUfunction func = raw_k->get_or_load_for_current_context();
+    if (!func) return; // Capture refused as retryable
     CUstream stream = reinterpret_cast<CUstream>(
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
     auto& api = nvrtc_api();
@@ -3182,15 +3294,20 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         opts.push_back("--use_fast_math");
     }
 
+    std::string final_src_str = final_src.str();
+    std::string cache_hint = "code_" + jit_key;
     std::string err_log;
     auto raw = nvrtc_compile_raw_kernel(
-        final_src.str(), "jittor_code_nvrtc_k", opts, "code_" + jit_key, true, &err_log);
+        final_src_str, "jittor_code_nvrtc_k", opts, cache_hint, true, &err_log);
     if (!raw) {
         g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
         LOGv << "CodeOp NVRTC compile failed, falling back to nvcc. Log:\n" << err_log;
         return nullptr;
     }
     raw->preload_if_context_active();
+    ck->final_src = std::move(final_src_str);
+    ck->compile_opts = std::move(opts);
+    ck->cache_key_hint = std::move(cache_hint);
     ck->raw = std::move(raw);
     const NvrtcCodeKernel* raw_ptr = ck.release(); // process-lifetime, matching jit_ops
     g_nvrtc_code_kernels.set(jit_key, raw_ptr);

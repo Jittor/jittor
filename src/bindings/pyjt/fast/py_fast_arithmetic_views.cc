@@ -43,7 +43,7 @@ void compat_fast_bind_binary(PyObject* natives, PyObject* mark_cpu_like, bool wi
     for (int i = 0; i < B_COUNT; i++) {
         PyObject* native = PyTuple_GET_ITEM(natives, i);
         binary_slots[i] = nullptr;
-        if (!Py_IS_TYPE(native, &PyWrapperDescr_Type)) continue;
+        if (Py_TYPE(native) != &PyWrapperDescr_Type) continue;
         auto* descr = (PyWrapperDescrObject*)native;
         const char* name = descr->d_base->name;
         binary_slots[i] = (binaryfunc)descr->d_wrapped;

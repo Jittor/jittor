@@ -98,7 +98,8 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     if (v_index != 0) return nullptr;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
-    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, float, int, bool>("fast_scatter");
+    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
+    static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 
     VarPtr df_h;
     Var* df = dout;
@@ -106,17 +107,49 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         df_h = make_unary(dout, x->dtype());
         df = df_h.ptr;
     }
+    const bool scatter_supported = (
+        x->dtype() == ns_float32 || x->dtype() == ns_float16
+        || x->dtype() == ns_bfloat16 || x->dtype() == ns_int32);
+    if (!scatter_supported) {
+        if (mode == 2) {
+            VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
+            VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
+            VarPtr dx_flat = make_reindex_reduce(
+                df_flat.ptr, ns_add, NanoVector(x->num),
+                vector<string>{"@e0(i0)"}, vector<string>{}, vector<Var*>{idx_flat.ptr});
+            return make_reshape(dx_flat.ptr, x->shape);
+        }
+        int ndim = static_cast<int>(x->shape.size());
+        vector<string> indexes;
+        indexes.reserve(static_cast<size_t>(ndim));
+        string idx_expr;
+        if (mode == 0) {
+            idx_expr = "@e0(";
+            for (int a = 0; a < ndim; ++a) {
+                if (a > 0) idx_expr += ",";
+                idx_expr += "i" + std::to_string(a);
+            }
+            idx_expr += ")";
+        } else {
+            idx_expr = "@e0(i" + std::to_string(dim) + ")";
+        }
+        for (int a = 0; a < ndim; ++a) {
+            indexes.push_back(a == dim ? idx_expr : ("i" + std::to_string(a)));
+        }
+        return make_reindex_reduce(
+            df, ns_add, x->shape, move(indexes), vector<string>{}, vector<Var*>{idx});
+    }
     if (mode == 0) {
-        return make_scatter(x, idx, df, dim, 1.0f, 1, true);
+        return make_scatter(x, idx, df, dim, 1.0, 1, true);
     }
     if (mode == 1) {
-        return make_scatter(x, idx, df, dim, 1.0f, 2, true);
+        return make_scatter(x, idx, df, dim, 1.0, 2, true);
     }
     // mode == 2 (take): scatter_add into flat x->num then reshape to x->shape
     VarPtr x_flat = make_reshape(x, NanoVector(x->num));
     VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
     VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
-    VarPtr dx_flat = make_scatter(x_flat.ptr, idx_flat.ptr, df_flat.ptr, 0, 1.0f, 1, true);
+    VarPtr dx_flat = make_scatter(x_flat.ptr, idx_flat.ptr, df_flat.ptr, 0, 1.0, 1, true);
     return make_reshape(dx_flat.ptr, x->shape);
 }
 

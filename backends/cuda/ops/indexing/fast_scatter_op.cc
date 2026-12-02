@@ -26,7 +26,7 @@ static inline int fast_scatter_dtype_id(NanoString dt) {
     return -1;
 }
 
-FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, float alpha, int mode, bool zero_base)
+FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, int mode, bool zero_base)
     : x(x), idx(idx), src(src), out(nullptr), dim(d), alpha(alpha), mode(mode), zero_base(zero_base) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_scatter requires CUDA";
     USER_CHECK(mode >= 0 && mode <= 2) << "fast_scatter invalid mode";
@@ -63,7 +63,7 @@ FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, float alpha, int
         VarPtr xc = (zero_base || x->is_contiguous()) ? VarPtr(x) : contiguous_storage(x);
         VarPtr ic = idx->is_contiguous() ? VarPtr(idx) : contiguous_storage(idx);
         VarPtr sc = src->is_contiguous() ? VarPtr(src) : contiguous_storage(src);
-        static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, float, int, bool>("fast_scatter");
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
         forward(ctor(xc.ptr, ic.ptr, sc.ptr, dim, alpha, mode, zero_base));
         return;
     }
@@ -121,7 +121,7 @@ VarPtr FastScatterOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     static auto make_number = op_constructor<VarPtr, float, Var*>("number");
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_gather = op_constructor<VarPtr, Var*, Var*, int, int>("fast_gather");
-    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, float, int, bool>("fast_scatter");
+    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
 
     VarPtr df_h;
     Var* df = dout;
@@ -133,15 +133,15 @@ VarPtr FastScatterOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         if (mode == 0) {
             // scatter assign: zero out positions overwritten by idx
             VarPtr zeros_src = make_number(0.0f, src);
-            return make_scatter(df, idx, zeros_src.ptr, dim, 1.0f, 0, false);
+            return make_scatter(df, idx, zeros_src.ptr, dim, 1.0, 0, false);
         }
         return VarPtr(df);
     }
     // v_index == 2 (src)
     if (mode == 2) {
         VarPtr g = make_gather(df, idx, dim, 1);
-        if (alpha != 1.0f) {
-            VarPtr a_v = make_number(alpha, g.ptr);
+        if (alpha != 1.0) {
+            VarPtr a_v = make_number(static_cast<float>(alpha), g.ptr);
             g = make_binary(g.ptr, a_v.ptr, ns_multiply);
         }
         return g;
