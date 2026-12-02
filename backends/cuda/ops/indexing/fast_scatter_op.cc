@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/indexing/fast_scatter_op.h"
 #include "core/var.h"
+#include "ops/composite/index_bounds.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -84,24 +85,27 @@ void FastScatterOp::infer_shape() {
 
 void FastScatterOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!out->num) return;
     int ndim = static_cast<int>(x->shape.size());
     int64_t outer = 1, inner = 1;
     for (int i = 0; i < dim; ++i) outer *= x->shape[i];
     for (int i = dim + 1; i < ndim; ++i) inner *= x->shape[i];
     int64_t x_dim = x->shape[dim];
     int64_t x_bytes = out->size;
+    int64_t idx_extent = (mode == 2) ? idx->shape[0] : idx->shape[dim];
+    if (!out->num && !(outer > 0 && inner > 0 && idx_extent > 0)) return;
     int idx_is_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
     int dt = fast_scatter_dtype_id(x->dtype());
     const void* base_ptr = zero_base ? nullptr : x->mem_ptr;
     if (mode == 2) {
         cuda_fast_index_add(
             base_ptr, idx->mem_ptr, src->mem_ptr, out->mem_ptr,
-            x_bytes, outer, x_dim, idx->shape[0], inner, idx_is_i64, alpha, dt);
+            x_bytes, outer, x_dim, idx->shape[0], inner, idx_is_i64, alpha, dt,
+            dim, device_index_fault());
     } else {
         cuda_fast_scatter(
             base_ptr, idx->mem_ptr, src->mem_ptr, out->mem_ptr,
-            x_bytes, outer, x_dim, idx->shape[dim], inner, idx_is_i64, mode == 1 ? 1 : 0, dt);
+            x_bytes, outer, x_dim, idx->shape[dim], inner, idx_is_i64, mode == 1 ? 1 : 0, dt,
+            dim, device_index_fault());
     }
 #else
     USER_ERROR << "fast_scatter requires CUDA";

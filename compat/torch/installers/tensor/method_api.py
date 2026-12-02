@@ -1062,9 +1062,18 @@ def _align_advanced_index(data, index):
 
 
 def _normalize_getitem_index(data, index):
-    if isinstance(index, list) and index and all(isinstance(item, bool) for item in index):
+    if isinstance(index, (bool, _owner.np.bool_)):
         torch = get_install_context(_owner.jt).target_namespace
-        return torch.tensor(index, dtype=torch.bool, device=data.device)
+        return torch.tensor(bool(index), dtype=torch.bool, device=data.device)
+    if isinstance(index, _owner.np.ndarray) and index.ndim == 0:
+        if index.dtype.kind == "b":
+            torch = get_install_context(_owner.jt).target_namespace
+            return torch.tensor(bool(index.item()), dtype=torch.bool, device=data.device)
+        if index.dtype.kind in ("i", "u"):
+            return int(index.item())
+    if isinstance(index, list) and index and all(isinstance(item, (bool, _owner.np.bool_)) for item in index):
+        torch = get_install_context(_owner.jt).target_namespace
+        return torch.tensor([bool(item) for item in index], dtype=torch.bool, device=data.device)
     if isinstance(index, _owner.np.ndarray) and index.ndim:
         if index.dtype.kind not in ("b", "i", "u"):
             return index

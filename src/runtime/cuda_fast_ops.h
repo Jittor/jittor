@@ -471,26 +471,27 @@ EXTERN_LIB void cuda_fast_embedding(
 EXTERN_LIB void cuda_fast_gather(
     const void* x, const void* idx, void* out,
     int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
-    int idx_is_i64, int elem_bytes);
+    int idx_is_i64, int elem_bytes, int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_scatter(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
-    int idx_is_i64, int is_add, int dtype_id);
+    int idx_is_i64, int is_add, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_add(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
-    int idx_is_i64, float alpha, int dtype_id);
+    int idx_is_i64, float alpha, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_select(
     const void* x, const void* idx, void* out,
     int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
-    int idx_is_i64, int elem_bytes);
+    int idx_is_i64, int elem_bytes, int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_take(
     const void* x, const void* idx, void* out,
-    int64_t x_num, int64_t idx_num, int idx_is_i64, int elem_bytes);
+    int64_t x_num, int64_t idx_num, int idx_is_i64, int elem_bytes,
+    IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_masked_fill(
     const void* x, const uint8_t* mask, void* out,

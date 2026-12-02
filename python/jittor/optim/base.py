@@ -572,6 +572,24 @@ class Optimizer(object):
                         parameter.assign(synchronized)
                         add_dep(parameter)
 
+        # Standalone `optimizer.backward(loss)` is used for gradient
+        # accumulation across micro-batches. Materialize the accumulated
+        # gradients so previous micro-batch forward activations are released
+        # immediately instead of growing memory linearly with acc_step.
+        # Keep `optimizer.step(loss)` (`pre_step`) and graph/step capture lazy.
+        if (
+            not getattr(self, "_in_pre_step", False)
+            and not jt.flags.keep_graph
+            and not jt.core.graph_capture_active()
+            and not jt.core._state_capture_active()
+        ):
+            sync_vars = [gradient for _, gradient in entries if gradient is not None]
+            for gradient in grads[pid:]:
+                if gradient is not None:
+                    sync_vars.append(gradient)
+            if sync_vars:
+                jt.sync(sync_vars)
+
     def pre_step(self, loss, retain_graph=False):
         """ something should be done before step, such as calc gradients, mpi sync, and so on.
 
@@ -584,7 +602,12 @@ class Optimizer(object):
                     self.post_step()
         """
         if loss is not None:
-            self.backward(loss, retain_graph)
+            prev = getattr(self, "_in_pre_step", False)
+            self._in_pre_step = True
+            try:
+                self.backward(loss, retain_graph)
+            finally:
+                self._in_pre_step = prev
         _realign_state_buffers(self.param_groups)
         _get_ddp_mod()._assert_ddp_step_ready(self)
         _get_fsdp_opt_mod()._assert_step_ready(self)

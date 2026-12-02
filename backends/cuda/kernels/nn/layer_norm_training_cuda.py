@@ -16,8 +16,9 @@ _WARP_ROW_LIMIT = 1024
 _WARP_ROWS_MIN = 64
 
 #: Blocks of the fused backward: each warp walks rows and leaves a partial row
-#: of each parameter gradient.
-_FUSED_BLOCKS = 256
+#: of each parameter gradient. 128 matches sm_89 SM count while halving partial
+#: buffer traffic compared to 256.
+_FUSED_BLOCKS = 128
 
 
 def _warp_warps_per_block(rows, hidden, backward):

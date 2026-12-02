@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/indexing/fast_gather_op.h"
 #include "core/var.h"
+#include "ops/composite/index_bounds.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -70,7 +71,8 @@ void FastGatherOp::run() {
     int idx_is_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
     int eb = static_cast<int>(x->dsize());
     if (mode == 2) {
-        cuda_fast_take(x->mem_ptr, idx->mem_ptr, out->mem_ptr, x->num, idx->num, idx_is_i64, eb);
+        cuda_fast_take(x->mem_ptr, idx->mem_ptr, out->mem_ptr, x->num, idx->num, idx_is_i64, eb,
+                       device_index_fault());
         return;
     }
     int ndim = static_cast<int>(x->shape.size());
@@ -79,9 +81,11 @@ void FastGatherOp::run() {
     for (int i = dim + 1; i < ndim; ++i) inner *= x->shape[i];
     int64_t x_dim = x->shape[dim];
     if (mode == 0) {
-        cuda_fast_gather(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[dim], inner, idx_is_i64, eb);
+        cuda_fast_gather(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[dim], inner, idx_is_i64, eb,
+                         dim, device_index_fault());
     } else {
-        cuda_fast_index_select(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[0], inner, idx_is_i64, eb);
+        cuda_fast_index_select(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[0], inner, idx_is_i64, eb,
+                               dim, device_index_fault());
     }
 #else
     USER_ERROR << "fast_gather requires CUDA";

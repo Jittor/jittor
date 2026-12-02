@@ -17,6 +17,14 @@ python3 -m venv "$STATE/venv"
 
 macOS 需要 clang 和 OpenMP（可通过 `brew install libomp` 安装）；其它平台的验证范围见[平台支持](../guides/hardware/platform-support.md)。上面的 Linux 命令不能直接用于 Windows。
 
+若在 Linux（`x86_64`）容器、集群或无 `sudo` 权限的机器上缺少系统 `g++` / `libgomp1`（或系统 GCC 版本过新导致 `nvcc` 拒绝编译），可直接安装 Jittor 提供的可重定位 GCC 12 wheel，无需 root 权限：
+
+```bash
+python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与其自带的 `libgomp.so.1`（也可与下面的 `jittor[cu128]`、`jittor-nvcc-cu128` 合并为一条安装命令）。如需强制指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
+
 ## 选择安装来源
 
 只使用已发布版本：
@@ -45,6 +53,126 @@ PYCPU
 ```
 
 结果应为 `[2. 4. 6.]`。首次运行可能需要编译；若失败，先检查错误中提到的编译器、头文件或依赖。更多安装检查可运行 `python -m jittor.selftest`。
+
+## 安装 CUDA 环境（PyPI 一键 wheel）
+
+在 Linux（`x86_64` / `aarch64`）上，只要宿主机具备对应版本的 NVIDIA 驱动与 C++ 编译器，可直接通过 optional dependencies 从 PyPI 一键安装所需 CUDA 运行库、数学库（cuBLAS / cuDNN 9 / NCCL / cuFFT / cuRAND / cuSPARSE）与兜底 `nvcc` 编译器，无需额外安装系统 CUDA Toolkit：
+
+| Extra | 适用场景 | 示例命令（源码安装把 `jittor` 换为 `-e .`） |
+| --- | --- | --- |
+| `cuda12` | CUDA 12.x 范围依赖，支持与 PyTorch 2.5+ 同环境共存 | `python -m pip install "jittor[cuda12]"` |
+| `cu124` / `cu126` / `cu128` / `cu129` | 按需锁定 CUDA 12.4 / 12.6 / 12.8 / 12.9 工具链家族 | `python -m pip install "jittor[cu128]"` |
+| `cu13` / `cu130` | 完整 CUDA 13.0 工具链与数学库（需要支持 CUDA 13.0 的驱动） | `python -m pip install "jittor[cu13]"` |
+
+验证 CUDA 计算：
+
+```bash
+JT_USE_CUDA=1 python -m jittor.selftest
+```
+
+若宿主机仅支持 CUDA 12.x 驱动（或需使用对应小版本的 `nvcc 12.x`，例如老卡 SM < 7.5），可直接在安装命令中附加清华静态 wheel 源一步装齐对应 `nvcc 12.x`（支持 `cu122`/`cu124`/`cu126`/`cu128`/`cu129`）：
+
+```bash
+python -m pip install "jittor[cu128]" jittor-nvcc-cu128 --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+也可单独运行轻量编译器安装命令 `python -m jittor_utils.install_cuda --nvcc-only --cuda 12.8`（约 45 MB，仅包含编译器，与 PyPI 运行库配合使用）。若需要显式指定本机已安装的系统 CUDA，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`；设置 `JITTOR_CUDA_WHEEL_DISABLE=1` 可忽略环境内的 NVIDIA pip wheels。
+
+## 预编译 CUDA 扩展与源码编译
+
+对于常见重型 CUDA 扩展，Jittor 在清华静态 wheel 源提供了零编译、无 PyTorch 依赖的纯 C-ABI 多架构预编译 wheel（`py3-none-manylinux_2_17_x86_64`，跨 Python 3.9+ 与 Jittor 2.x 通用）：
+
+| 预编译包 | 上游内核与导入模块 | 涵盖特性 |
+| --- | --- | --- |
+| `jittor-flash-attn-cu12` | FlashAttention 2 (`flash_attn_jittor`) | `sm_80`/`sm_90` + PTX，全 `head_dim <= 256`、`fp16`/`bf16`、GQA、sliding window、softcap、ALiBi、`varlen`；自动接管 `import flash_attn` 与 `jt.nn.scaled_dot_product_attention` |
+| `jittor-tcnn-cu12` | `NVlabs/tiny-cuda-nn v2.0` (`tcnn_jittor`) | `sm_80`/`86`/`89`/`90` + PTX，`Encoding`（`HashGrid` / `Frequency` / `SphericalHarmonics` 等）、`Network`（`FullyFusedMLP` / `CutlassMLP`）与 `NetworkWithInputEncoding` |
+| `jittor-gsplat-cu12` | `nerfstudio-project/gsplat v1.5.3` (`gsplat_jittor`) | `sm_80`/`86`/`89`/`90` + PTX，`rasterization`（RGB / RGB+D / ED / SH / antialiased / `absgrad` / 任意通道）、`fully_fused_projection`、`isect_tiles`、`rasterize_to_pixels`、`spherical_harmonics`、`quat_scale_to_covar_preci` |
+
+按需直接安装：
+
+```bash
+python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12 \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+### 从源码编译 FlashAttention 2 Wheel
+
+如需面向特定 GPU 架构（例如仅编单卡 `sm_89` / `sm_100`）、裁剪 `head_dim` 子集，或在 `aarch64` 平台上自行打包，可使用仓库提供的 [`tools/release/build_flash_attn_wheel.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/release/build_flash_attn_wheel.py)：
+
+1. 克隆上游 FlashAttention 源码（必须带 `--recursive` 拉取 CUTLASS 子模块）：
+
+```bash
+git clone --depth 1 --branch v2.8.3 --recursive \
+  https://github.com/Dao-AILab/flash-attention.git /path/to/flash-attention
+```
+
+2. 使用系统 CUDA（或环境内已装好的 `jittor[cu128]` + `jittor-nvcc-cu128`）编译并生成 `.whl`：
+
+```bash
+# 方式 A：使用系统 CUDA Toolkit（CUDA_HOME=/usr/local/cuda）
+python tools/release/build_flash_attn_wheel.py \
+  --fa-root /path/to/flash-attention \
+  --output-dir dist/flash-attn \
+  --nvcc-path "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+  --cuda-include "${CUDA_HOME:-/usr/local/cuda}/include" \
+  --cuda-lib "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+  --archs 80,90 \
+  --head-dims all \
+  --jobs 16
+
+# 方式 B：复用当前环境里的 jittor[cu128] + jittor-nvcc-cu128（无需系统 CUDA）
+SITE=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+python tools/release/build_flash_attn_wheel.py \
+  --fa-root /path/to/flash-attention \
+  --output-dir dist/flash-attn \
+  --nvcc-path "$SITE/jittor_nvcc/cu128/bin/nvcc" \
+  --cuda-include "$SITE/nvidia/cuda_runtime/include" \
+  --cuda-include "$SITE/nvidia/cuda_cccl/include" \
+  --cuda-lib "$SITE/nvidia/cuda_runtime/lib" \
+  --archs 80,90 \
+  --head-dims all \
+  --jobs 16
+```
+
+常用参数说明：
+- `--archs`：单机快速编译可仅传本机 SM（如 RTX 4090 用 `--archs 89`）；多机分发传 `--archs 80,90`（脚本自动附加最高 SM 的 PTX 兼容更新架构）。
+- `--head-dims`：默认 `all`（`32,64,96,128,192,256`）；如仅需常见模型维度可传 `--head-dims 64,128` 大幅缩短编译时间。
+- `--build-dir`：指定持久化目录复用 `.o` 中间产物；`--ccbin` 可指定兼容的 `g++`（如系统默认 GCC 过新时）。
+
+3. 安装并验证：
+
+```bash
+python -m pip install dist/flash-attn/jittor_flash_attn_cu12-*.whl
+JT_USE_CUDA=1 python -c "import flash_attn_jittor as fa; print(fa.info())"
+```
+
+### 从源码编译 `tiny-cuda-nn` 与 `gsplat` Wheel
+
+同样可用仓库内对应的纯 C-ABI 打包脚本从上游源码编译（同样支持 `--archs`、`--build-dir`、`--ccbin`、`--jobs`）：
+
+```bash
+# tiny-cuda-nn (v2.0)
+git clone --depth 1 --branch v2.0 --recursive \
+  https://github.com/NVlabs/tiny-cuda-nn.git /path/to/tiny-cuda-nn
+python tools/release/build_tcnn_wheel.py \
+  --tcnn-root /path/to/tiny-cuda-nn \
+  --output-dir dist/tcnn \
+  --nvcc-path "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+  --cuda-include "${CUDA_HOME:-/usr/local/cuda}/include" \
+  --cuda-lib "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+  --archs 80,86,89,90 --jobs 16
+
+# gsplat (v1.5.3)
+git clone --depth 1 --branch v1.5.3 --recursive \
+  https://github.com/nerfstudio-project/gsplat.git /path/to/gsplat
+python tools/release/build_gsplat_wheel.py \
+  --gsplat-root /path/to/gsplat \
+  --output-dir dist/gsplat \
+  --nvcc-path "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+  --cuda-include "${CUDA_HOME:-/usr/local/cuda}/include" \
+  --cuda-lib "${CUDA_HOME:-/usr/local/cuda}/lib64" \
+  --archs 80,86,89,90 --jobs 16
+```
 
 ## 需要 Torch 兼容接口时
 

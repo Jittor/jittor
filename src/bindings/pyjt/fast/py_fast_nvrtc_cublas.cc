@@ -435,11 +435,41 @@ __global__ void k_swiglu_f32(const float* __restrict__ gate,
     }
 }
 
+struct JtIndexFault {
+    long long index;
+    long long size;
+    int dim;
+    int claimed;
+};
+
+__device__ int printf(const char*, ...);
+
+__device__ __forceinline__ long long jt_bounded_index(
+        long long v, long long size, int dim, JtIndexFault* fault) {
+    long long w = v < 0 ? v + size : v;
+    if (w < 0 || w >= size) {
+        if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+            fault->index = v;
+            fault->size = size;
+            __threadfence_system();
+            fault->dim = dim;
+            __threadfence_system();
+        } else {
+            printf("[jittor] index %lld is out of bounds for dimension %d "
+                   "with size %lld\n", v, dim, size);
+        }
+        __trap();
+        return 0;
+    }
+    return w;
+}
+
 __global__ void k_gather_rows_2d_f32(const float* __restrict__ x,
                                      const void* __restrict__ idx_raw,
                                      float* __restrict__ out,
                                      long long N, long long E, long long C,
-                                     long long bpr, int idx_i32) {
+                                     long long bpr, int idx_i32,
+                                     JtIndexFault* fault) {
     long long total_blocks = E * bpr;
     bool vec16 = ((C * 4LL) & 15LL) == 0LL;
     long long n_vec = C >> 2;
@@ -449,8 +479,7 @@ __global__ void k_gather_rows_2d_f32(const float* __restrict__ x,
         long long src_idx = idx_i32
             ? (long long)(reinterpret_cast<const int*>(idx_raw)[row])
             : reinterpret_cast<const long long*>(idx_raw)[row];
-        if (src_idx < 0) src_idx += N;
-        if (src_idx < 0 || src_idx >= N) continue;
+        src_idx = jt_bounded_index(src_idx, N, 0, fault);
         float* __restrict__ dst_row = out + row * C;
         const float* __restrict__ src_row = x + src_idx * C;
         long long start = tile * blockDim.x + threadIdx.x;
@@ -470,7 +499,8 @@ __global__ void k_gather_pairs_2d_f32(const float* __restrict__ x,
                                       const void* __restrict__ idx1_raw,
                                       float* __restrict__ out,
                                       long long N, long long K, long long E,
-                                      int idx0_i32, int idx1_i32) {
+                                      int idx0_i32, int idx1_i32,
+                                      JtIndexFault* fault) {
     long long stride = (long long)gridDim.x * blockDim.x;
     for (long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x; e < E; e += stride) {
         long long r = idx0_i32
@@ -479,9 +509,9 @@ __global__ void k_gather_pairs_2d_f32(const float* __restrict__ x,
         long long c = idx1_i32
             ? (long long)(reinterpret_cast<const int*>(idx1_raw)[e])
             : reinterpret_cast<const long long*>(idx1_raw)[e];
-        if (r < 0) r += N;
-        if (c < 0) c += K;
-        if (r >= 0 && r < N && c >= 0 && c < K) out[e] = x[r * K + c];
+        r = jt_bounded_index(r, N, 0, fault);
+        c = jt_bounded_index(c, K, 1, fault);
+        out[e] = x[r * K + c];
     }
 }
 
@@ -491,7 +521,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
                                      const float* __restrict__ scale,
                                      long long E, long long N, long long C,
                                      long long bpr, float alpha,
-                                     int has_scale, int has_alpha, int idx_i32) {
+                                     int has_scale, int has_alpha, int idx_i32,
+                                     JtIndexFault* fault) {
     long long total_blocks = E * bpr;
     for (long long blk = (long long)blockIdx.x; blk < total_blocks; blk += (long long)gridDim.x) {
         long long row = blk / bpr;
@@ -499,8 +530,7 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         long long dst = idx_i32
             ? (long long)(reinterpret_cast<const int*>(idx_raw)[row])
             : reinterpret_cast<const long long*>(idx_raw)[row];
-        if (dst < 0) dst += N;
-        if (dst < 0 || dst >= N) continue;
+        dst = jt_bounded_index(dst, N, 0, fault);
         float sf = has_scale ? scale[row] : 1.0f;
         float* __restrict__ dst_row = out + dst * C;
         const float* __restrict__ val_row = val + row * C;
@@ -691,6 +721,9 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
 
     bool launch_gather_rows_2d_f32(const float* x, const void* idx, float* out,
                                    int64_t N, int64_t E, int64_t C, int idx_i32, int dev_id) {
+        static_assert(offsetof(IndexFault, index) == 0 && offsetof(IndexFault, size) == 8
+                      && offsetof(IndexFault, dim) == 16 && offsetof(IndexFault, claimed) == 20
+                      && sizeof(IndexFault) == 24, "JtIndexFault ABI mismatch");
         if (E <= 0 || C <= 0 || N <= 0) return true;
         CtxEntry e{};
         if (!get_entry(e)) return false;
@@ -706,7 +739,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         const void* x_p = x;
         const void* i_p = idx;
         void* o_p = out;
-        void* args[] = {&x_p, &i_p, &o_p, &N_ll, &E_ll, &C_ll, &bpr, &idx_i32};
+        void* fault_p = device_index_fault();
+        void* args[] = {&x_p, &i_p, &o_p, &N_ll, &E_ll, &C_ll, &bpr, &idx_i32, &fault_p};
         return cuLaunchKernel(e.fn_gather_rows_2d, static_cast<unsigned int>(blocks), 1, 1,
                               256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
@@ -727,7 +761,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         const void* i0_p = idx0;
         const void* i1_p = idx1;
         void* o_p = out;
-        void* args[] = {&x_p, &i0_p, &i1_p, &o_p, &N_ll, &K_ll, &E_ll, &idx0_i32, &idx1_i32};
+        void* fault_p = device_index_fault();
+        void* args[] = {&x_p, &i0_p, &i1_p, &o_p, &N_ll, &K_ll, &E_ll, &idx0_i32, &idx1_i32, &fault_p};
         return cuLaunchKernel(e.fn_gather_pairs_2d, static_cast<unsigned int>(blocks), 1, 1,
                               256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
@@ -750,7 +785,8 @@ __global__ void k_index_add_dim0_f32(float* __restrict__ out,
         const void* i_p = idx;
         const void* v_p = val;
         const void* s_p = scale;
-        void* args[] = {&o_p, &i_p, &v_p, &s_p, &E_ll, &N_ll, &C_ll, &bpr, &alpha, &has_scale, &has_alpha, &idx_i32};
+        void* fault_p = device_index_fault();
+        void* args[] = {&o_p, &i_p, &v_p, &s_p, &E_ll, &N_ll, &C_ll, &bpr, &alpha, &has_scale, &has_alpha, &idx_i32, &fault_p};
         return cuLaunchKernel(e.fn_index_add_dim0, static_cast<unsigned int>(blocks), 1, 1,
                               256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
     }
@@ -941,7 +977,7 @@ Var* unwrap_ready_cuda_view(Var* v) {
         }
         if (!cur->is_contiguous()) return nullptr;
         Op* op = cur->input();
-        if (!op || op->_inputs.size() != 1) return nullptr;
+        if (!op || op->_inputs.size() != 1 || op_has_control_deps(op)) return nullptr;
         if (!op->is_op(reshape_id) && !op->is_op(clone_id)) return nullptr;
         Var* src = op->input(0);
         if (!src || !src->is_contiguous() || src->dtype() != cur->dtype()

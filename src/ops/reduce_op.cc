@@ -250,6 +250,43 @@ unordered_set<string> reduce_ops = {
 
 EXTERN_LIB int amp_reg;
 
+static VarPtr make_mean_via_sum(
+    Var* x,
+    uint reduce_mask,
+    uint keepdims_mask,
+    bool preserve_reduction_dtype
+) {
+    auto xdim = x->shape.size();
+    int64 red_num = 1;
+    for (uint i = 0; i < xdim; ++i) {
+        if (x->shape[i] < 0) return nullptr;
+        if (reduce_mask >> i & 1) red_num *= x->shape[i];
+    }
+    NanoString y_dtype = reduce_dtype_infer(ns_mean, x->ns, preserve_reduction_dtype);
+    VarPtr src_holder;
+    Var* src = x;
+    if (x->dtype() != y_dtype) {
+        src_holder = make_unary(x, y_dtype);
+        src = src_holder.ptr;
+    }
+    VarPtr sum = make_reduce2(src, ns_add, reduce_mask, keepdims_mask);
+    VarPtr n;
+    if (y_dtype == ns_float64 || y_dtype == ns_complex128) {
+        double count = double(red_num);
+        n = make_array(&count, {}, ns_float64);
+        n->device_id = sum->device_id;
+        if (sum->placement.explicit_backend) n->placement = sum->placement;
+    } else if (y_dtype == ns_float32 || y_dtype == ns_complex64) {
+        float count = float(red_num);
+        n = make_array(&count, {}, ns_float32);
+        n->device_id = sum->device_id;
+        if (sum->placement.explicit_backend) n->placement = sum->placement;
+    } else {
+        n = make_number(float(red_num), sum);
+    }
+    return make_binary(sum, n, ns_divide);
+}
+
 ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
     : x(x) {
     const auto& policy = backend_ops(construction_target_backend(x)).execution;
@@ -293,6 +330,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
                 << "for a" << (int)xdim >> "-D var; valid dims are" << -(int)xdim
                 << "to" << ((int)xdim-1) >> ".";
             reduce_mask |= 1u<<dim;
+        }
+    }
+    if (op == ns_mean && x->dtype() != ns_bool) {
+        if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
+            forward(mean);
+            return;
         }
     }
     // if (x->dtype() == ns_bool && ns == ns_add)
@@ -340,6 +383,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, uint dims_mask, uint keepdims_mask)
             "(bitwise and shift reductions are not defined for floating-point or complex types).";
     reduce_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
+    if (op == ns_mean && x->dtype() != ns_bool) {
+        if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
+            forward(mean);
+            return;
+        }
+    }
     y = create_output(nullptr, reduce_dtype_infer(ns, x->ns, policy.preserve_reduction_dtype));
 }
 

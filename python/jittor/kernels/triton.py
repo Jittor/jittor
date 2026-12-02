@@ -3,6 +3,11 @@
 from dataclasses import dataclass
 from numbers import Integral
 import ctypes
+import hashlib
+import inspect
+import json
+import os
+import tempfile
 import time
 
 import jittor as jt
@@ -21,7 +26,8 @@ _PARAM_SCALAR32 = 5
 _PARAM_SCALAR64 = 6
 
 _SCALAR64_SIGS = frozenset(("i64", "u64", "fp64"))
-_COMPILER_OPTION_KEYS = frozenset(("num_warps", "num_stages", "num_ctas"))
+_COMPILER_OPTION_KEYS = frozenset(("num_warps", "num_stages", "num_ctas", "maxnreg", "launch_cooperative_grid"))
+_LAUNCH_FLAG_COOPERATIVE = 1
 _DRIVER_HANDLES = {}
 _CUDA_LAUNCH = jt.ops.cuda_launch
 _VAR_TYPE = jt.Var
@@ -190,9 +196,13 @@ def _kernel_meta(kernel):
         for index, parameter in enumerate(kernel.params)
     )
     compiled_cache = state.setdefault("_jt_native_compiled", {})
-    cached = (sig, param_names, params_info, compiled_cache)
+    supports_align = hasattr(kernel, "_pack_args")
+    cached = (sig, param_names, params_info, compiled_cache, supports_align)
     state["_jt_native_kernel_meta"] = cached
     return cached
+
+
+_var_is_aligned_16 = _triton_backend._var_is_aligned_16
 
 
 def _driver_handles(device):
@@ -226,8 +236,6 @@ def _compile_cached(kernel, cache, device, kinds_key, constants_key, compiler_ke
             device=device,
             aligned=aligned_key,
         )
-        if info.get("launch_cooperative_grid"):
-            raise NotImplementedError("triton_call does not support launch_cooperative_grid yet")
         if info.get("launch_pdl"):
             raise NotImplementedError("triton_call does not support launch_pdl yet")
         if info.get("has_tensordesc"):
@@ -248,6 +256,7 @@ def _compile_cached(kernel, cache, device, kinds_key, constants_key, compiler_ke
             int(info["profile_scratch_align"]),
             bool(info["has_profile_scratch"]),
             int(info["n_ptx_params"]),
+            bool(info.get("launch_cooperative_grid", False)),
         )
         cache[key] = entry
         return entry
@@ -320,26 +329,30 @@ def _native_triton_call(kernel, args, grid, kwargs):
 
 
 def _submit_native_tensor_spec(kernel, args, grid, options):
-    sig, param_names, params_info, compiled_cache = _kernel_meta(kernel)
+    sig, param_names, params_info, compiled_cache, supports_align = _kernel_meta(kernel)
     values, compiler_key = _split_options(param_names, options)
     bound = _bind_arguments(kernel, sig, args, values)
 
     inputs = []
     shapes = []
     dtypes = []
+    copies = []
     kinds_list = []
     constants_list = []
     param_kinds = []
     param_values = []
+    aligned = []
+    aligned_slots = []
     device = None
     ptr_sigs = _PTR_SIGS
 
-    for _index, name, is_constexpr, annotation_type, _allow_align in params_info:
+    for index, name, is_constexpr, annotation_type, allow_align in params_info:
         value = bound[name]
         if value is None or is_constexpr:
             kinds_list.append((name, "constexpr"))
             constants_list.append((name, getattr(value, "value", value)))
             continue
+        slot_pos = len(param_kinds)
         vtype = type(value)
         if vtype is _VAR_TYPE or isinstance(value, _VAR_TYPE):
             pb = value.placement_backend
@@ -368,6 +381,9 @@ def _submit_native_tensor_spec(kernel, args, grid, options):
             kinds_list.append((name, psig))
             param_kinds.append(_PARAM_INPUT_PTR)
             param_values.append(slot_idx)
+            if supports_align and allow_align and _var_is_aligned_16(value):
+                aligned.append(index)
+                aligned_slots.append(slot_pos)
         elif vtype is _TensorSpec:
             slot_idx = len(shapes)
             shapes.append(value.shape)
@@ -379,13 +395,53 @@ def _submit_native_tensor_spec(kernel, args, grid, options):
             kinds_list.append((name, psig))
             param_kinds.append(_PARAM_OUTPUT_PTR)
             param_values.append(slot_idx)
-        elif vtype is _BoundOutput or vtype is _InitializedOutput:
-            return _prepare_and_submit(kernel, args, grid, options, reusable=False)
+            if supports_align and allow_align and (0 not in value.shape):
+                aligned.append(index)
+                aligned_slots.append(slot_pos)
+        elif vtype is _InitializedOutput:
+            src_var = value.initial
+            pb = src_var.placement_backend
+            if pb == 0:
+                raise RuntimeError("triton_call requires CUDA tensors, got explicit CPU tensor")
+            if pb > 1:
+                raise RuntimeError("triton_call requires CUDA tensors")
+            if pb == -1 and not jt.flags.use_cuda:
+                raise RuntimeError("triton_call requires use_cuda=1 or explicit CUDA tensors")
+            dev = src_var.device_id
+            if dev < 0:
+                dev = jt.current_device()
+            if device is None:
+                device = dev
+            elif dev != device:
+                raise RuntimeError(
+                    f"triton_call: all buffers must be on the same CUDA device "
+                    f"(got cuda:{device} and cuda:{dev})"
+                )
+            in_idx = len(inputs)
+            inputs.append(src_var)
+            out_idx = len(shapes)
+            shapes.append(tuple(src_var.shape))
+            ds = str(src_var.dtype)
+            dtypes.append(ds[6:] if ds.startswith("torch.") else ds)
+            copies.append((out_idx, in_idx))
+            psig = ptr_sigs.get(ds)
+            if psig is None:
+                psig = _triton_backend._ptr_sig(src_var)
+            kinds_list.append((name, psig))
+            param_kinds.append(_PARAM_OUTPUT_PTR)
+            param_values.append(out_idx)
+            if supports_align and allow_align and (0 not in src_var.shape):
+                aligned.append(index)
+                aligned_slots.append(slot_pos)
+        elif vtype is _BoundOutput:
+            return _prepare_and_submit(kernel, args, grid, options, reusable=False, align_16=None)
         elif vtype is int or vtype is float or vtype is bool or isinstance(value, (bool, int, float)):
             scalar_sig, pkind, bits = _scalar_kind_and_bits(value, annotation_type)
             kinds_list.append((name, scalar_sig))
             param_kinds.append(pkind)
             param_values.append(bits)
+            if supports_align and allow_align and vtype is int and value % 16 == 0:
+                aligned.append(index)
         else:
             raise TypeError("kernel arguments must be Vars, TensorSpecs, or scalar values")
 
@@ -412,11 +468,11 @@ def _submit_native_tensor_spec(kernel, args, grid, options):
         tuple(kinds_list),
         tuple(constants_list),
         compiler_key,
-        (),
+        tuple(aligned),
     )
     (func_handle, launcher_handle, ctx_handle, threads, shared,
      scratch_per_cta, scratch_align, has_scratch,
-     prof_per_cta, prof_align, has_prof, n_ptx_params) = compiled
+     prof_per_cta, prof_align, has_prof, n_ptx_params, launch_coop) = compiled
 
     grid_programs = gx * gy * gz
     scratch_bytes = scratch_per_cta * grid_programs if (has_scratch and scratch_per_cta > 0) else 0
@@ -434,13 +490,15 @@ def _submit_native_tensor_spec(kernel, args, grid, options):
             f"packed {len(param_kinds)} params, compiled kernel declares {n_ptx_params}"
         )
 
+    launch_flags = _LAUNCH_FLAG_COOPERATIVE if launch_coop else 0
     launch_config = (
         func_handle, launcher_handle, ctx_handle,
         gx, gy, gz, threads, 1, 1, shared,
-        scratch_bytes, scratch_align, prof_bytes, prof_align, device,
+        scratch_bytes, scratch_align, prof_bytes, prof_align, device, launch_flags,
     )
+    extra_meta = _pack_extra_meta(aligned_slots, copies, ())
     result = _CUDA_LAUNCH(
-        shapes, dtypes, inputs, launch_config, param_kinds, param_values, ()
+        shapes, dtypes, inputs, launch_config, param_kinds, param_values, extra_meta
     )
     return result[0] if len(shapes) == 1 else tuple(result)
 
@@ -459,6 +517,144 @@ def _arg_dtype_tag(arg):
     return None
 
 
+def _autotune_cache_dir():
+    base = os.environ.get("JITTOR_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache", "jittor"
+    )
+    return os.path.join(base, "cache", "triton_autotune")
+
+
+def _autotune_disk_cache_enabled():
+    raw = os.environ.get("JITTOR_TRITON_AUTOTUNE_CACHE", "1")
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _json_safe(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return repr(value)
+
+
+def _config_fingerprint(cfg):
+    return {
+        "kwargs": [[str(k), _json_safe(v)] for k, v in sorted(cfg.kwargs.items())],
+        "num_warps": int(cfg.num_warps),
+        "num_stages": int(cfg.num_stages),
+        "num_ctas": int(getattr(cfg, "num_ctas", 1)),
+        "maxnreg": _json_safe(getattr(cfg, "maxnreg", None)),
+        "has_pre_hook": getattr(cfg, "pre_hook", None) is not None,
+    }
+
+
+def _autotune_disk_key(fn, drv, key_values, dtype_tags, pruned):
+    import triton
+
+    fn_key = getattr(fn, "cache_key", None)
+    if not fn_key:
+        fn_key = getattr(fn, "src", None) or f"{getattr(fn, '__module__', '')}.{getattr(fn, '__qualname__', '')}"
+    payload = {
+        "schema": "v1",
+        "triton": str(getattr(triton, "__version__", "")),
+        "arch": int(drv.arch),
+        "device_name": str(getattr(drv, "device_name", "")),
+        "fn_key": str(fn_key),
+        "fn_name": str(getattr(fn, "__qualname__", getattr(fn, "__name__", ""))),
+        "key_values": _json_safe(key_values),
+        "dtype_tags": list(dtype_tags),
+        "configs": [_config_fingerprint(cfg) for cfg in pruned],
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:32]
+
+
+def _load_autotune_disk_cache(digest, pruned):
+    path = os.path.join(_autotune_cache_dir(), digest + ".json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        idx = int(data["index"])
+        if 0 <= idx < len(pruned) and data.get("fingerprint") == _config_fingerprint(pruned[idx]):
+            return pruned[idx]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def _save_autotune_disk_cache(digest, idx, fp):
+    cache_dir = _autotune_cache_dir()
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        target = os.path.join(cache_dir, digest + ".json")
+        fd, tmp = tempfile.mkstemp(prefix="autotune-", suffix=".json", dir=cache_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"index": int(idx), "fingerprint": fp}, f, sort_keys=True)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError:
+        pass
+
+
+def _unwrap_hook_arg(arg):
+    if isinstance(arg, _BoundOutput):
+        return arg.buffer
+    if isinstance(arg, _InitializedOutput):
+        return arg.initial
+    return arg
+
+
+def _invoke_pre_hook(hook, nargs, *, reset_only=False):
+    try:
+        params = inspect.signature(hook).parameters
+        if "reset_only" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            hook(nargs, reset_only=reset_only)
+            return
+    except (TypeError, ValueError):
+        pass
+    hook(nargs)
+
+
+def _zero_var_inplace(drv, var):
+    if not isinstance(var, jt.Var) or var.numel() <= 0:
+        return
+    if not var._mem_ptr_now:
+        var.sync(False, False)
+    ptr = int(var._mem_ptr_now)
+    if ptr:
+        drv.memset0_async(ptr, var.nbytes)
+    else:
+        var.assign(jt.zeros_like(var))
+        var.sync(False, False)
+
+
+def _copy_var_inplace(drv, dst, src):
+    if not isinstance(dst, jt.Var) or dst.numel() <= 0:
+        return
+    if not dst._mem_ptr_now or not src._mem_ptr_now:
+        jt.sync([dst, src], False, False)
+    dptr = int(dst._mem_ptr_now)
+    sptr = int(src._mem_ptr_now)
+    if dptr and sptr:
+        drv.copy_dtod_async(dptr, sptr, dst.nbytes)
+    else:
+        dst.assign(src)
+        dst.sync(False, False)
+
+
+def _sync_hook_vars(nargs_dict):
+    dirty = [v for v in nargs_dict.values() if isinstance(v, jt.Var) and not v.is_finished]
+    if dirty:
+        jt.sync(dirty, False, False)
+
+
 def _autotuned_triton_call(autotuner, args, grid, kwargs):
     import jittor as jt
     from triton.compiler.errors import CompileTimeAssertionFailure
@@ -469,10 +665,6 @@ def _autotuned_triton_call(autotuner, args, grid, kwargs):
     fn = autotuner.fn
     if not isinstance(fn, JITFunction):
         raise TypeError("triton_call autotuner must wrap a @triton.jit function")
-    if (getattr(autotuner, "user_defined_pre_hook", False)
-            or getattr(autotuner, "user_defined_post_hook", False)
-            or any(getattr(cfg, "pre_hook", None) is not None for cfg in autotuner.configs)):
-        raise NotImplementedError("triton_call does not support autotuner pre_hook/post_hook")
 
     var_inputs = []
     for arg in args:
@@ -497,77 +689,144 @@ def _autotuned_triton_call(autotuner, args, grid, kwargs):
         if len(autotuner.configs) == 1:
             best_cfg = autotuner.configs[0]
         else:
-            if jt.core.graph_capture_active():
-                raise RuntimeError("Warm up @triton.autotune kernel before CUDA graph capture")
-            pruned = autotuner.configs
+            pruned = list(autotuner.configs)
             if autotuner.early_config_prune:
-                pruned = autotuner.early_config_prune(autotuner.configs, named_args, **kwargs)
+                pruned = list(autotuner.early_config_prune(autotuner.configs, named_args, **kwargs))
                 if not pruned:
                     raise AutotunerError("No valid autotuner configs after pruning")
 
-            # Benchmark strictly on detached buffer clones so user inputs and
-            # bound outputs are never mutated or attached to autograd during tuning.
-            with jt.no_grad():
-                bench_args = []
-                tmp_vars = []
-                for arg in args:
-                    if isinstance(arg, jt.Var):
-                        clone = arg.detach().clone()
-                        tmp_vars.append(clone)
-                        bench_args.append(clone)
-                    elif isinstance(arg, _BoundOutput):
-                        clone = arg.buffer.detach().clone()
-                        tmp_vars.append(clone)
-                        bench_args.append(_BoundOutput(clone))
-                    elif isinstance(arg, _InitializedOutput):
-                        clone = arg.initial.detach().clone()
-                        tmp_vars.append(clone)
-                        bench_args.append(_InitializedOutput(clone))
-                    else:
-                        bench_args.append(arg)
-                if tmp_vars:
-                    jt.sync(tmp_vars, True, False)
+            drv = backend._Driver.get(device)
+            disk_enabled = _autotune_disk_cache_enabled()
+            disk_digest = None
+            if disk_enabled:
+                disk_digest = _autotune_disk_key(fn, drv, key_values, dtype_tags, pruned)
+                best_cfg = _load_autotune_disk_cache(disk_digest, pruned)
 
-                timings = {}
-                for cfg in pruned:
-                    conflicts = kwargs.keys() & cfg.kwargs.keys()
-                    if conflicts:
-                        raise ValueError(
-                            f"Conflicting meta-parameters in autotune: {', '.join(sorted(conflicts))}"
-                        )
-                    cfg_kwargs = dict(kwargs)
-                    cfg_kwargs.update(cfg.kwargs)
-                    cfg_kwargs["num_warps"] = cfg.num_warps
-                    cfg_kwargs["num_stages"] = cfg.num_stages
-                    if getattr(cfg, "num_ctas", 1) != 1:
-                        cfg_kwargs["num_ctas"] = cfg.num_ctas
-                    try:
-                        for _ in range(2):
+            if best_cfg is None:
+                if jt.core.graph_capture_active():
+                    raise RuntimeError("Warm up @triton.autotune kernel before CUDA graph capture")
+
+                user_pre_hook = getattr(autotuner, "pre_hook", None) if getattr(autotuner, "user_defined_pre_hook", False) else None
+                user_post_hook = getattr(autotuner, "post_hook", None) if getattr(autotuner, "user_defined_post_hook", False) else None
+                reset_names = tuple(getattr(autotuner, "reset_to_zero", None) or ())
+                restore_names = tuple(getattr(autotuner, "restore_value", None) or ())
+                has_hooks = bool(
+                    user_pre_hook or user_post_hook or reset_names or restore_names
+                    or any(getattr(cfg, "pre_hook", None) is not None for cfg in pruned)
+                )
+
+                # Benchmark strictly on detached buffer clones so user inputs and
+                # bound outputs are never mutated or attached to autograd during tuning.
+                # Run with async_execution=0 so CUDA events bracket kernels cleanly
+                # on the caller's compute stream.
+                with jt.no_grad(), jt.flag_scope(use_cuda=1, async_execution=0):
+                    bench_args = []
+                    tmp_vars = []
+                    for arg in args:
+                        if isinstance(arg, jt.Var):
+                            clone = arg.detach().clone()
+                            tmp_vars.append(clone)
+                            bench_args.append(clone)
+                        elif isinstance(arg, _BoundOutput):
+                            clone = arg.buffer.detach().clone()
+                            tmp_vars.append(clone)
+                            bench_args.append(_BoundOutput(clone))
+                        elif isinstance(arg, _InitializedOutput):
+                            clone = arg.initial.detach().clone()
+                            tmp_vars.append(clone)
+                            bench_args.append(_InitializedOutput(clone))
+                        elif isinstance(arg, _TensorSpec) and has_hooks:
+                            buf = jt.empty(arg.shape, arg.dtype)
+                            tmp_vars.append(buf)
+                            bench_args.append(_BoundOutput(buf))
+                        else:
+                            bench_args.append(arg)
+                    if tmp_vars:
+                        jt.sync(tmp_vars, True, False)
+
+                    bench_nargs = {
+                        name: _unwrap_hook_arg(val)
+                        for name, val in zip(autotuner.arg_names, bench_args)
+                    }
+                    restore_originals = {}
+                    for rname in restore_names:
+                        rv = bench_nargs.get(rname)
+                        if isinstance(rv, jt.Var):
+                            snap = rv.detach().clone()
+                            snap.sync(True, False)
+                            restore_originals[rname] = snap
+
+                    timings = {}
+                    for cfg in pruned:
+                        conflicts = kwargs.keys() & cfg.kwargs.keys()
+                        if conflicts:
+                            raise ValueError(
+                                f"Conflicting meta-parameters in autotune: {', '.join(sorted(conflicts))}"
+                            )
+                        cfg_kwargs = dict(kwargs)
+                        cfg_kwargs.update(cfg.kwargs)
+                        cfg_kwargs["num_warps"] = cfg.num_warps
+                        cfg_kwargs["num_stages"] = cfg.num_stages
+                        if getattr(cfg, "num_ctas", 1) != 1:
+                            cfg_kwargs["num_ctas"] = cfg.num_ctas
+                        if getattr(cfg, "maxnreg", None) is not None:
+                            cfg_kwargs["maxnreg"] = cfg.maxnreg
+                        cfg_pre_hook = getattr(cfg, "pre_hook", None)
+                        full_nargs = {**bench_nargs, **cfg_kwargs}
+                        exc_raised = None
+
+                        def _pre_trial():
+                            for zname in reset_names:
+                                zv = bench_nargs.get(zname)
+                                if isinstance(zv, jt.Var):
+                                    _zero_var_inplace(drv, zv)
+                            if user_pre_hook is not None:
+                                _invoke_pre_hook(user_pre_hook, full_nargs, reset_only=True)
+                                _sync_hook_vars(full_nargs)
+                            if cfg_pre_hook is not None:
+                                cfg_pre_hook(full_nargs)
+                                _sync_hook_vars(full_nargs)
+
+                        def _run_once():
                             out = _native_triton_call(fn, tuple(bench_args), grid, cfg_kwargs)
                             if isinstance(out, tuple):
                                 jt.sync(list(out), False, False)
                             else:
                                 out.sync(False, False)
-                        jt.sync_all(True)
-                        t0 = time.perf_counter()
-                        iters = 10
-                        for _ in range(iters):
-                            out = _native_triton_call(fn, tuple(bench_args), grid, cfg_kwargs)
-                            if isinstance(out, tuple):
-                                jt.sync(list(out), False, False)
-                            else:
-                                out.sync(False, False)
-                        jt.sync_all(True)
-                        timings[cfg] = (time.perf_counter() - t0) / iters
-                    except (OutOfResources, CompileTimeAssertionFailure, PTXASError,
-                            backend.JittorTritonError):
-                        timings[cfg] = float("inf")
 
-                del bench_args, tmp_vars
+                        try:
+                            if user_pre_hook is not None:
+                                _invoke_pre_hook(user_pre_hook, full_nargs, reset_only=False)
+                                _sync_hook_vars(full_nargs)
+                            timings[cfg] = drv.time_fn(
+                                _run_once,
+                                warmup=2,
+                                rep=10,
+                                flush_l2=True,
+                                pre_fn=_pre_trial if (reset_names or user_pre_hook or cfg_pre_hook) else None,
+                                return_mode="median",
+                            )
+                        except (OutOfResources, CompileTimeAssertionFailure, PTXASError,
+                                backend.JittorTritonError) as exc:
+                            exc_raised = exc
+                            timings[cfg] = float("inf")
+                        finally:
+                            for rname, snap in restore_originals.items():
+                                _copy_var_inplace(drv, bench_nargs[rname], snap)
+                            if restore_originals:
+                                drv.synchronize()
+                            if user_post_hook is not None:
+                                user_post_hook(full_nargs, exception=exc_raised)
+                                _sync_hook_vars(full_nargs)
 
-            best_cfg = min(timings, key=timings.get)
-            if timings[best_cfg] == float("inf"):
-                raise AutotunerError("All Triton autotune configurations failed")
+                    del bench_args, tmp_vars, restore_originals
+
+                best_cfg = min(timings, key=timings.get)
+                if timings[best_cfg] == float("inf"):
+                    raise AutotunerError("All Triton autotune configurations failed")
+                if disk_enabled and disk_digest is not None:
+                    best_idx = pruned.index(best_cfg)
+                    _save_autotune_disk_cache(disk_digest, best_idx, _config_fingerprint(best_cfg))
         cache[tuning_key] = best_cfg
 
     autotuner.best_config = best_cfg
@@ -582,7 +841,34 @@ def _autotuned_triton_call(autotuner, args, grid, kwargs):
     merged["num_stages"] = best_cfg.num_stages
     if getattr(best_cfg, "num_ctas", 1) != 1:
         merged["num_ctas"] = best_cfg.num_ctas
-    return _native_triton_call(fn, args, grid, merged)
+    if getattr(best_cfg, "maxnreg", None) is not None:
+        merged["maxnreg"] = best_cfg.maxnreg
+
+    call_args = args
+    best_pre_hook = getattr(best_cfg, "pre_hook", None)
+    if best_pre_hook is not None:
+        real_args = list(args)
+        spec_buffers = {}
+        real_nargs = {}
+        for idx, (name, arg) in enumerate(zip(autotuner.arg_names, real_args)):
+            if isinstance(arg, _TensorSpec):
+                with jt.flag_scope(use_cuda=1):
+                    buf = jt.empty(arg.shape, arg.dtype)
+                spec_buffers[idx] = (name, buf)
+                real_nargs[name] = buf
+            else:
+                real_nargs[name] = _unwrap_hook_arg(arg)
+        full_real_nargs = {**real_nargs, **merged}
+        best_pre_hook(full_real_nargs)
+        for idx, (name, buf) in spec_buffers.items():
+            updated = full_real_nargs.get(name, buf)
+            if jt.flags.no_grad and not jt.core.graph_capture_active() and not jt.core._state_capture_active():
+                real_args[idx] = _BoundOutput(updated)
+            else:
+                real_args[idx] = _InitializedOutput(updated)
+        call_args = tuple(real_args)
+
+    return _native_triton_call(fn, call_args, grid, merged)
 
 
 def _prepared_call(kernel, *args, grid, **options):
@@ -716,7 +1002,7 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
         raise TypeError("prepared Triton requires a JITFunction")
     if not jt.flags.no_grad or not jt.flags.use_cuda or jt.core.graph_capture_active():
         raise RuntimeError("prepare Triton before CUDA recording in no_grad mode")
-    sig, param_names, params_info, compiled_cache = _kernel_meta(kernel)
+    sig, param_names, params_info, compiled_cache, supports_align = _kernel_meta(kernel)
     values, compiler_key = _split_options(param_names, options)
     bound = _bind_arguments(kernel, sig, args, values)
     gx, gy, gz = _normalize_grid(
@@ -791,10 +1077,23 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
             kinds_list.append((name, sig_str))
             param_kinds.append(pkind)
             param_values.append(bits)
-        if align_16 and allow_align:
+        if allow_align and (align_16 is True or (align_16 is None and supports_align)):
             if sig_str.startswith("*"):
-                aligned.append(index)
-                aligned_slots.append(slot_pos)
+                if align_16 is True:
+                    aligned.append(index)
+                    aligned_slots.append(slot_pos)
+                else:
+                    if isinstance(value, _TensorSpec):
+                        is_aligned = (0 not in value.shape)
+                    elif isinstance(value, _BoundOutput):
+                        is_aligned = _var_is_aligned_16(value.buffer)
+                    elif isinstance(value, _InitializedOutput):
+                        is_aligned = _var_is_aligned_16(value.initial)
+                    else:
+                        is_aligned = _var_is_aligned_16(value)
+                    if is_aligned:
+                        aligned.append(index)
+                        aligned_slots.append(slot_pos)
             elif type(value) is int and value % 16 == 0:
                 aligned.append(index)
 
@@ -815,7 +1114,7 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
     )
     (func_handle, launcher_handle, ctx_handle, threads, shared,
      scratch_per_cta, scratch_align, has_scratch,
-     prof_per_cta, prof_align, has_prof, n_ptx_params) = compiled
+     prof_per_cta, prof_align, has_prof, n_ptx_params, launch_coop) = compiled
 
     grid_programs = gx * gy * gz
     scratch_bytes = scratch_per_cta * grid_programs if (has_scratch and scratch_per_cta > 0) else 0
@@ -829,10 +1128,11 @@ def _prepare_and_submit(kernel, args, grid, options, *, reusable, align_16=False
     if n_ptx_params and n_ptx_params != len(param_kinds):
         raise RuntimeError("prepared Triton argument count differs from compiled kernel")
 
+    launch_flags = _LAUNCH_FLAG_COOPERATIVE if launch_coop else 0
     launch_config = (
         func_handle, launcher_handle, ctx_handle,
         gx, gy, gz, threads, 1, 1, shared,
-        scratch_bytes, scratch_align, prof_bytes, prof_align, device,
+        scratch_bytes, scratch_align, prof_bytes, prof_align, device, launch_flags,
     )
     shapes = [spec.shape for spec in outputs]
     dtypes = [spec.dtype.removeprefix("torch.") for spec in outputs]

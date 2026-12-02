@@ -202,6 +202,14 @@ mapping = torch.nn.ParameterDict({"weight": source, "alias": parameter})
 assert type(mapping["weight"]) is torch.nn.Parameter
 assert mapping.get_parameter("weight") is mapping["weight"]
 assert mapping["alias"] is parameter
+replacement_p = torch.nn.Parameter(torch.tensor([9., 10.]))
+parameters._parameters["0"] = replacement_p
+assert parameters[0] is replacement_p and parameters._parameters["0"] is replacement_p
+mapping._parameters["weight"] = replacement_p
+assert mapping["weight"] is replacement_p and mapping._parameters["weight"] is replacement_p
+del mapping._parameters["weight"]
+assert "weight" not in mapping and "weight" not in mapping._parameters
+mapping["weight"] = source
 assert not isinstance(source, torch.nn.Parameter)
 assert torch.nn.modules.parameter.ParameterList is torch.nn.ParameterList
 assert torch.nn.ParameterDict is not torch.nn.ParameterList

@@ -623,7 +623,7 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
 PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
     PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || length < 0 || !PyType_Check(tensor_type))
@@ -646,7 +646,7 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 #if defined(IS_CUDA) && !defined(IS_COREX)
 static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
     const char* dtype_name, PyObject* tensor_type, int dev_id) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dtype_name || !PyType_Check(tensor_type) || n <= 0)
@@ -875,7 +875,7 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 namespace compat_fast_detail {
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || graph_capture_active() || state_capture_active()
+    if (!no_grad || keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !is_plain_frontend_var(dst_obj) || !is_plain_frontend_var(src_obj))
@@ -914,6 +914,7 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
         while (sv && !sv->is_finished()) {
             Op* op = sv->input();
             if (!op || !op->is_op(clone_id) || op->_inputs.empty()) break;
+            if (op_has_control_deps(op)) return false;
             Var* prev = op->inputs().front();
             if (!prev || prev->shape != dst->shape || prev->dtype() != dst->dtype()
                     || !prev->is_contiguous())
@@ -938,13 +939,26 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
         // already-materialized contiguous CUDA tensor on the same device.
         Op* sop = sv->input();
         static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
-        if (!sop || (!sop->is_op(op_ids::getitem())
-                && !(has_op("reshape") && sop->is_op(reshape_id))))
+        if (!sop || op_has_control_deps(sop)
+                || (!sop->is_op(op_ids::getitem())
+                    && !(has_op("reshape") && sop->is_op(reshape_id))))
             return false;
         Var* base = sv->share_src;
         if (!base->mem_ptr || !base->is_finished() || !base->allocator
                 || !base->allocator->is_cuda() || !base->is_contiguous())
             return false;
+        // Walk every skipped view producer between `sv` and `base` so a control
+        // dependency attached to any intermediate view cannot be bypassed.
+        Var* cur = sv;
+        int hops = 0;
+        while (cur && cur != base && !cur->is_finished()) {
+            if (++hops > 16) return false;
+            Op* cur_op = cur->input();
+            if (!cur_op || op_has_control_deps(cur_op) || cur_op->_inputs.empty())
+                return false;
+            cur = cur_op->inputs().front();
+        }
+        if (cur != base) return false;
         const int base_dev = base->device_id < 0
             ? allocation_device(base->allocator).index : base->device_id;
         if (base_dev != dev_id) return false;
@@ -992,7 +1006,7 @@ Var* skip_pending_clones(Var* v) {
     if (!has_op("clone")) return v;
     while (v && !v->is_finished()) {
         Op* op = v->input();
-        if (!op || !op->is_op(clone_id) || op->_inputs.empty()) break;
+        if (!op || !op->is_op(clone_id) || op->_inputs.empty() || op_has_control_deps(op)) break;
         v = op->inputs().front();
     }
     return v;
@@ -1004,16 +1018,16 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
     tensor = skip_pending_clones(tensor);
     if (!tensor || tensor->is_finished()) return false;
     Op* r_op = tensor->input();
-    if (!r_op || !r_op->is_op(reshape_id) || r_op->_inputs.empty()) return false;
+    if (!r_op || !r_op->is_op(reshape_id) || r_op->_inputs.empty() || op_has_control_deps(r_op)) return false;
     Var* expanded = skip_pending_clones(r_op->inputs().front());
     if (!expanded || expanded->is_finished()) return false;
     Op* e_op = expanded->input();
-    if (e_op && e_op->is_op(op_ids::contiguous()) && !e_op->_inputs.empty()) {
+    if (e_op && e_op->is_op(op_ids::contiguous()) && !e_op->_inputs.empty() && !op_has_control_deps(e_op)) {
         expanded = skip_pending_clones(e_op->inputs().front());
         if (!expanded || expanded->is_finished()) return false;
         e_op = expanded->input();
     }
-    if (!e_op || !e_op->is_op(op_ids::broadcast_to()) || e_op->_inputs.empty()) return false;
+    if (!e_op || !e_op->is_op(op_ids::broadcast_to()) || e_op->_inputs.empty() || op_has_control_deps(e_op)) return false;
     if (expanded->shape.size() != 5 || tensor->shape.size() != 4) return false;
     int64 b = expanded->shape[0], heads = expanded->shape[1], group = expanded->shape[2],
           length = expanded->shape[3], dim = expanded->shape[4];
@@ -1028,7 +1042,7 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
         return false;
     if (!unsqueezed->is_finished()) {
         Op* u_op = unsqueezed->input();
-        if (u_op && u_op->is_op(op_ids::getitem()) && !u_op->_inputs.empty()) {
+        if (u_op && u_op->is_op(op_ids::getitem()) && !u_op->_inputs.empty() && !op_has_control_deps(u_op)) {
             Var* src = skip_pending_clones(u_op->inputs().front());
             if (src && src->shape.size() == 4
                     && src->shape[0] == b && src->shape[1] == heads
@@ -1155,6 +1169,7 @@ PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool lea
     const int64 N = x->shape[0];
     const int64 E = idx->shape[0];
     const int64 C = x->shape[1];
+    if (E > 0 && (N <= 0 || C <= 0)) Py_RETURN_NONE;
     Var* xr = unwrap_ready_cuda_view(x);
     Var* ir = unwrap_ready_cuda_view(idx);
     if (!xr || !ir) Py_RETURN_NONE;
@@ -1194,6 +1209,7 @@ PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObje
     const int64 N = x->shape[0];
     const int64 K = x->shape[1];
     const int64 E = i0->shape[0];
+    if (E > 0 && (N <= 0 || K <= 0)) Py_RETURN_NONE;
     Var* xr = unwrap_ready_cuda_view(x);
     Var* i0r = unwrap_ready_cuda_view(i0);
     Var* i1r = unwrap_ready_cuda_view(i1);
@@ -1247,6 +1263,7 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
         Py_INCREF(x_obj);
         return x_obj;
     }
+    if (N <= 0 || C <= 0) Py_RETURN_NONE;
     const auto placement = x->placement;
     if (!placement.explicit_backend || placement.device.backend != BackendId::Cuda
             || placement.device.index != current_device()
@@ -1274,29 +1291,50 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
         static const auto clone_id = get_op_id("clone");
         static const auto reshape_id = get_op_id("reshape");
         Var* cur = src;
-        if (cur->input() && cur->input()->is_op(clone_id) && cur->input()->_inputs.size() == 1)
+        if (cur->input() && cur->input()->is_op(clone_id)
+                && cur->input()->_inputs.size() == 1 && !op_has_control_deps(cur->input()))
             cur = cur->input()->input(0);
         Op* mop = cur->is_finished() ? nullptr : cur->input();
-        if (!mop || !mop->is_op(op_ids::binary()) || mop->ns != ns_multiply || mop->_inputs.size() != 2)
+        if (!mop || !mop->is_op(op_ids::binary()) || mop->ns != ns_multiply
+                || mop->_inputs.size() != 2 || op_has_control_deps(mop))
             Py_RETURN_NONE;
         auto unwrap_scale = [&](Var* v) -> Var* {
-            for (int hop = 0; hop < 4 && v; ++hop) {
-                if (v->dtype() != ns_float32) return nullptr;
-                if (v->shape.size() == 1 && v->shape[0] == E) {
-                    if (Var* r = ready_cuda(v)) return r;
-                }
-                if (v->shape.size() == 2 && v->shape[0] == E && v->shape[1] == 1) {
-                    if (Var* r = ready_cuda(v)) return r;
-                }
-                if (v->is_finished()) return nullptr;
+            if (!v || v->dtype() != ns_float32
+                    || v->shape.size() != 2 || v->shape[0] != E || v->shape[1] != C)
+                return nullptr;
+            // Peel at most 2 shape-preserving clone/reshape ops on (E, C).
+            for (int hop = 0; hop < 2 && !v->is_finished(); ++hop) {
                 Op* op = v->input();
-                if (!op || op->_inputs.size() != 1) return nullptr;
-                if (!op->is_op(op_ids::broadcast_to()) && !op->is_op(reshape_id)
-                        && !op->is_op(clone_id))
+                if (!op || op->_inputs.size() != 1 || op_has_control_deps(op)) return nullptr;
+                if (op->is_op(op_ids::broadcast_to())) break;
+                if (!op->is_op(clone_id) && !op->is_op(reshape_id)) return nullptr;
+                Var* in0 = op->input(0);
+                if (!in0 || in0->dtype() != ns_float32
+                        || in0->shape.size() != 2 || in0->shape[0] != E || in0->shape[1] != C)
                     return nullptr;
-                v = op->input(0);
+                v = in0;
             }
-            return nullptr;
+            if (C == 1 && v->shape.size() == 2 && v->shape[0] == E && v->shape[1] == 1) {
+                if (Var* r = ready_cuda(v)) return r;
+            }
+            if (v->is_finished()) return nullptr;
+            Op* op = v->input();
+            if (!op || !op->is_op(op_ids::broadcast_to())
+                    || op->_inputs.size() != 1 || op_has_control_deps(op))
+                return nullptr;
+            auto* bop = static_cast<BroadcastToOp*>(op);
+            // Require a row-scale broadcast: output axis 0 must not be broadcast
+            // (when E > 1) and output axis 1 must be broadcast (when C > 1).
+            if ((E > 1 && (bop->bcast_mask & 1u) != 0)
+                    || (C > 1 && (bop->bcast_mask & 2u) == 0))
+                return nullptr;
+            Var* in_s = bop->input(0);
+            if (!in_s || in_s->dtype() != ns_float32) return nullptr;
+            const bool valid_row_shape =
+                (in_s->shape.size() == 1 && in_s->shape[0] == E)
+                || (in_s->shape.size() == 2 && in_s->shape[0] == E && in_s->shape[1] == 1);
+            if (!valid_row_shape) return nullptr;
+            return ready_cuda(in_s);
         };
         Var* l = mop->input(0);
         Var* r = mop->input(1);

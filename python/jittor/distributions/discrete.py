@@ -90,12 +90,11 @@ class Categorical(Distribution):
         return (one_hot * index).sum(-1)
 
     def log_prob(self, x):
-        import jittor as jt
-        a = self.probs.ndim
+        a = self.logits.ndim
         b = x.ndim
         indexes = tuple( f'i{i}' for i in range(b-a+1, b) )
         indexes = indexes + (x,)
-        return jt.safe_log(self.probs).getitem(indexes)
+        return self.logits.getitem(indexes)
 
     def entropy(self):
         p_log_p = self.logits * self.probs
@@ -113,9 +112,11 @@ class Geometric(Distribution):
         if probs is None and logits is None:
             raise ValueError("Geometric requires probs or logits")
         if probs is None:
+            self._from_logits = True
             self.prob = jt.sigmoid(logits)
             self.logits = logits
         else:
+            self._from_logits = False
             # assert range on python scalars only (batched Var probs allowed)
             if not isinstance(probs, jt.Var):
                 if not (0 < probs < 1):
@@ -142,6 +143,8 @@ class Geometric(Distribution):
 
     def log_prob(self, x):
         import jittor as jt
+        if self._from_logits:
+            return x * _logsigmoid(-self.logits) + _logsigmoid(self.logits)
         return x*jt.safe_log(-self.prob+1)+jt.safe_log(self.prob)
 
     def entropy(self):

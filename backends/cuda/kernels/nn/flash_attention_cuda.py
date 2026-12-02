@@ -329,14 +329,208 @@ def _peel_concat_dim2_bf16(tensor):
     return ta[2], lay0, lay1
 
 
-@lru_cache(maxsize=64)
-def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True, two_stream=False):
+_SLIDING_WINDOW_CACHE = [None, 0]
+
+
+def _detect_sliding_window_causal(attn_mask, q_len, k_len, batch):
+    """Return window size W (1 <= W < q_len) iff attn_mask is an exact 4D
+    causal sliding-window mask `(1|B, 1, L, L)` (bool or 0/-inf float), else 0."""
+    if attn_mask is None or not isinstance(attn_mask, jt.Var):
+        return 0
+    if q_len != k_len or q_len < 128 or attn_mask.ndim != 4:
+        return 0
+    blocks = int(attn_mask.shape[0])
+    if int(attn_mask.shape[1]) != 1 or blocks not in (1, int(batch)):
+        return 0
+    if int(attn_mask.shape[2]) != q_len or int(attn_mask.shape[3]) != k_len:
+        return 0
+    m_dtype = _jittor_dtype_name(attn_mask.dtype)
+    if m_dtype not in ("bool", "float32", "bfloat16", "float16"):
+        return 0
+    from jittor._runtime import graph_replay, step_capture
+    if bool(graph_replay._TRACING[0]):
+        return 0
+
+    def _build_valid_mask_2d(m2d):
+        if m_dtype == "bool":
+            return m2d, None
+        # Match only -inf or exact dtype finfo.min hard-mask sentinels used by
+        # HuggingFace sliding-window attention (finfo(bf16).min ~= -3.3895e38,
+        # finfo(fp32).min ~= -3.4028e38, finfo(fp16).min == -65504.0), so
+        # ordinary finite additive biases are never dropped as hard masks.
+        thresh = -3.3895313892515355e38 if m_dtype in ("float32", "bfloat16") else -65504.0
+        is_zero = (m2d == 0.0)
+        is_masked = (m2d <= thresh)
+        return is_zero, is_masked
+
+    if step_capture.tracing():
+        cap = step_capture._ACTIVE
+        if cap is None:
+            return 0
+        ckey = ("sliding_causal", int(attn_mask.var_ptr), q_len, k_len, int(batch))
+        cached = cap.mask_terms.get(ckey)
+        if cached is not None:
+            return cached
+        pure_const = cap.scalar_epoch is None
+        with jt.no_grad():
+            blocks_val = attn_mask.reshape((blocks, q_len, k_len))
+            valid_blocks, masked_blocks = _build_valid_mask_2d(blocks_val)
+
+        def _guarded_pred(expr):
+            if pure_const:
+                res = expr._step_guarded_predicate(-1)
+                return bool(res[0]) if (res is not None and len(res[1]) == 0) else None
+            return step_capture.guarded_predicate(expr)
+
+        def _verify_window(w_cand):
+            with jt.no_grad():
+                q_idx = jt.arange(q_len).reshape((q_len, 1))
+                k_idx = jt.arange(k_len).reshape((1, k_len))
+                expected = (k_idx <= q_idx).logical_and(k_idx > (q_idx - w_cand))
+                exp_b = expected.reshape((1, q_len, k_len)).broadcast(valid_blocks.shape) if blocks > 1 else expected
+                vb = valid_blocks.reshape((q_len, k_len)) if blocks == 1 else valid_blocks
+                if masked_blocks is None:
+                    eq_expr = (vb == exp_b).all()
+                else:
+                    mb = masked_blocks.reshape((q_len, k_len)) if blocks == 1 else masked_blocks
+                    eq_expr = (vb == exp_b).logical_and(mb == exp_b.logical_not()).all()
+            return _guarded_pred(eq_expr)
+
+        # Fast path: re-verify the last observed sliding window in a single guarded predicate
+        # (step_guarded_predicate supports up to 4M elements, whereas step_guarded_scalar caps at 4K).
+        hint = _SLIDING_WINDOW_CACHE[1]
+        if 1 <= hint < q_len:
+            ok = _verify_window(hint)
+            if ok is True:
+                cap.mask_terms[ckey] = hint
+                return hint
+            if ok is None:
+                cap.mask_terms[ckey] = 0
+                return 0
+
+        # General fallback: binary search W on the last query row using guarded_predicate only.
+        lo, hi = 1, q_len
+        while lo < hi:
+            mid = (lo + hi) // 2
+            with jt.no_grad():
+                probe = valid_blocks[0, q_len - 1, q_len - 1 - mid]
+            val = _guarded_pred(probe)
+            if val is None:
+                cap.mask_terms[ckey] = 0
+                return 0
+            if val:
+                lo = mid + 1
+            else:
+                hi = mid
+        ans = lo if (1 <= lo < q_len and _verify_window(lo) is True) else 0
+        cap.mask_terms[ckey] = ans
+        return ans
+
+    try:
+        base = attn_mask._view_base_id() if attn_mask._is_view() else -1
+        ckey = (
+            base, int(attn_mask.var_ptr) if base < 0 else 0,
+            attn_mask._saved_storage_version(),
+            tuple(int(s) for s in attn_mask.shape),
+            int(attn_mask._storage_offset()),
+            tuple(int(s) for s in attn_mask._storage_strides()),
+        )
+    except Exception:
+        ckey = None
+    if ckey is not None and _SLIDING_WINDOW_CACHE[0] == ckey:
+        return _SLIDING_WINDOW_CACHE[1]
+    with jt.no_grad():
+        blocks_val = attn_mask.reshape((blocks, q_len, k_len))
+        valid_blocks, masked_blocks = _build_valid_mask_2d(blocks_val)
+        w_val = int(valid_blocks[0, q_len - 1, :].int32().sum().item())
+        if not (1 <= w_val < q_len):
+            ans = 0
+        else:
+            q_idx = jt.arange(q_len).reshape((q_len, 1))
+            k_idx = jt.arange(k_len).reshape((1, k_len))
+            expected = (k_idx <= q_idx).logical_and(k_idx > (q_idx - w_val))
+            exp_b = expected.reshape((1, q_len, k_len)).broadcast(valid_blocks.shape) if blocks > 1 else expected
+            vb = valid_blocks.reshape((q_len, k_len)) if blocks == 1 else valid_blocks
+            if masked_blocks is None:
+                ok = bool((vb == exp_b).all().item())
+            else:
+                mb = masked_blocks.reshape((q_len, k_len)) if blocks == 1 else masked_blocks
+                ok = bool((vb == exp_b).logical_and(mb == exp_b.logical_not()).all().item())
+            ans = w_val if ok else 0
+    if ckey is not None:
+        _SLIDING_WINDOW_CACHE[0], _SLIDING_WINDOW_CACHE[1] = ckey, ans
+    return ans
+
+
+def _peel_neox_rope_4d_bf16(tensor, batch, length, head_dim):
+    """If ``tensor`` is a pending 4D BF16 NeoX RoPE output whose input resolves
+    to a dense 4D strided/PackedLinears view, return
+    ``((x_root, x_strides, x_offset), cos_root, cos_sb, sin_root, sin_sb)``."""
+    from .rms_norm_cuda import _lookup_neox_rope_bf16_src, _resolve_neox_freq_layout
+    entry = _lookup_neox_rope_bf16_src(tensor)
+    if entry is None:
+        return None
+    x, cosine, sine, versions = entry
+    if (not isinstance(x, jt.Var) or not isinstance(cosine, jt.Var) or not isinstance(sine, jt.Var)
+            or (x._saved_storage_version(), cosine._saved_storage_version(),
+                sine._saved_storage_version()) != versions):
+        return None
+    if (_jittor_dtype_name(x.dtype) != "bfloat16"
+            or _jittor_dtype_name(cosine.dtype) != "bfloat16"
+            or _jittor_dtype_name(sine.dtype) != "bfloat16"):
+        return None
+    tshape = tuple(int(s) for s in tensor.shape)
+    if tuple(int(s) for s in x.shape) != tshape:
+        return None
+    freq_roots = []
+    freq_sbs = []
+    for f in (cosine, sine):
+        flay = _resolve_neox_freq_layout(f, tshape)
+        if flay is None:
+            return None
+        froot, fstrides = flay
+        # Unwrap zero-copy contiguous views (e.g. unsqueeze(1)) to the shared base tensor.
+        seen = set()
+        while int(froot.var_ptr) not in seen:
+            seen.add(int(froot.var_ptr))
+            parent = froot._view_base_object()
+            if not isinstance(parent, jt.Var):
+                if froot.is_finished or not froot._producer_is_view():
+                    break
+                ins = froot._inputs()
+                if not ins:
+                    break
+                parent = ins[0]
+            if (not isinstance(parent, jt.Var) or parent.var_ptr == froot.var_ptr
+                    or not parent._storage_is_contiguous()
+                    or int(parent._storage_offset()) != int(froot._storage_offset())
+                    or int(parent.numel()) != int(froot.numel())
+                    or _jittor_dtype_name(parent.dtype) != "bfloat16"):
+                break
+            froot = parent
+        if (not froot._storage_is_contiguous()
+                or int(froot._storage_offset()) != 0
+                or fstrides[1] != 0 or fstrides[2] != head_dim or fstrides[3] != 1):
+            return None
+        freq_roots.append(froot)
+        freq_sbs.append(int(fstrides[0]))
+    lay = _dense_storage_layout_4d_bf16(x)
+    if lay is None:
+        return None
+    return lay, freq_roots[0], freq_sbs[0], freq_roots[1], freq_sbs[1]
+
+
+@lru_cache(maxsize=128)
+def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True,
+                             two_stream=False, group_size=1, window_size=0,
+                             fuse_neox_rope=False):
     bm = 64
     nt_half = bn // 16
     n_sreg = bn // 8
     q_iters = (bm * 8) // 128
     kv_iters = (bn * 8) // 128
     stype = "int" if aligned_qkv else "long long"
+    h_kv_expr = "h" if group_size == 1 else f"(h / {group_size})"
     out_off_r0 = (
         "((long long)b * Lq + r0) * (long long)H * 64LL + (long long)h * 64LL"
         if seq_major_out else
@@ -352,8 +546,61 @@ def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True,
         if seq_major_out else
         "((long long)bh * Lq + r) * 64LL"
     )
+    rope_params = (
+        "\n        const __nv_bfloat16* __restrict__ COS, int cos_sb,\n"
+        "        const __nv_bfloat16* __restrict__ SIN, int sin_sb,"
+    ) if fuse_neox_rope else ""
+    rope_helper = """
+    auto apply_neox_rope_smem = [&](__nv_bfloat16* buf, int row_base, int limit) {
+        const __nv_bfloat16* cb = COS + b * cos_sb;
+        const __nv_bfloat16* sb = SIN + b * sin_sb;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            int idx = tid + p * 128;
+            int r = idx >> 2;
+            int c = idx & 3;
+            int gr = row_base + r;
+            if (gr < limit) {
+                __nv_bfloat16* p_lo = buf + r * 64 + jt_bf16_fa2_swz(r, c);
+                __nv_bfloat16* p_hi = buf + r * 64 + jt_bf16_fa2_swz(r, c + 4);
+                uint4 lo_raw = *reinterpret_cast<const uint4*>(p_lo);
+                uint4 hi_raw = *reinterpret_cast<const uint4*>(p_hi);
+                uint4 clo_raw = *reinterpret_cast<const uint4*>(cb + gr * 64 + c * 8);
+                uint4 chi_raw = *reinterpret_cast<const uint4*>(cb + gr * 64 + 32 + c * 8);
+                uint4 slo_raw = *reinterpret_cast<const uint4*>(sb + gr * 64 + c * 8);
+                uint4 shi_raw = *reinterpret_cast<const uint4*>(sb + gr * 64 + 32 + c * 8);
+                const __nv_bfloat16* lp = reinterpret_cast<const __nv_bfloat16*>(&lo_raw);
+                const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&hi_raw);
+                const __nv_bfloat16* cl = reinterpret_cast<const __nv_bfloat16*>(&clo_raw);
+                const __nv_bfloat16* ch = reinterpret_cast<const __nv_bfloat16*>(&chi_raw);
+                const __nv_bfloat16* sl = reinterpret_cast<const __nv_bfloat16*>(&slo_raw);
+                const __nv_bfloat16* sh = reinterpret_cast<const __nv_bfloat16*>(&shi_raw);
+                uint4 olo_raw, ohi_raw;
+                __nv_bfloat16* ol = reinterpret_cast<__nv_bfloat16*>(&olo_raw);
+                __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ohi_raw);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float x0 = __bfloat162float(lp[k]);
+                    float x1 = __bfloat162float(hp[k]);
+                    float c0 = __bfloat162float(cl[k]);
+                    float c1 = __bfloat162float(ch[k]);
+                    float s0 = __bfloat162float(sl[k]);
+                    float s1 = __bfloat162float(sh[k]);
+                    ol[k] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x0, c0), __fmul_rn(-x1, s0)));
+                    oh[k] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x1, c1), __fmul_rn(x0, s1)));
+                }
+                *reinterpret_cast<uint4*>(p_lo) = olo_raw;
+                *reinterpret_cast<uint4*>(p_hi) = ohi_raw;
+            }
+        }
+        __syncthreads();
+    };""" if fuse_neox_rope else ""
+    rotate_q_call = "apply_neox_rope_smem(smem, q_block, Lq);" if fuse_neox_rope else ""
+    rotate_k_init_call = ""
+    rotate_k_next_call = ""
+
     if two_stream:
-        assert aligned_qkv
+        assert aligned_qkv and not fuse_neox_rope
         ld8_helper = ""
         align_decls = ""
         qkv_params = (
@@ -365,7 +612,8 @@ def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True,
             "        const __nv_bfloat16* __restrict__ V1, int v1sb, int v1sh, int v1ss, int Lv0,"
         )
         base_ptr_decls = (
-            "const __nv_bfloat16* q0b = Q0 + b * q0sb + h * q0sh;\n"
+            f"const int h_kv = {h_kv_expr};\n"
+            "    const __nv_bfloat16* q0b = Q0 + b * q0sb + h * q0sh;\n"
             "    const __nv_bfloat16* q1b = Q1 + b * q1sb + h * q1sh;"
         )
         load_q_body = (
@@ -376,8 +624,8 @@ def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True,
                          const __nv_bfloat16* S0, int s0sb, int s0sh, int s0ss,
                          const __nv_bfloat16* S1, int s1sb, int s1sh, int s1ss,
                          int L0, __nv_bfloat16* dst) {{
-        const __nv_bfloat16* s0 = S0 + b * s0sb + h * s0sh;
-        const __nv_bfloat16* s1 = S1 + b * s1sb + h * s1sh;
+        const __nv_bfloat16* s0 = S0 + b * s0sb + h_kv * s0sh;
+        const __nv_bfloat16* s1 = S1 + b * s1sb + h_kv * s1sh;
         if (k0 + BN <= L0) {{
             #pragma unroll
             for (int i = 0; i < {kv_iters}; ++i) {{
@@ -430,12 +678,13 @@ def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True,
         qkv_params = (
             f"const __nv_bfloat16* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,\n"
             f"        const __nv_bfloat16* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,\n"
-            f"        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,"
+            f"        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,{rope_params}"
         )
         base_ptr_decls = (
-            f"const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;\n"
-            f"    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h * ksh;\n"
-            f"    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h * vsh;"
+            f"const int h_kv = {h_kv_expr};\n"
+            f"    const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;\n"
+            f"    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h_kv * ksh;\n"
+            f"    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h_kv * vsh;"
         )
         load_q_body = "jt_bf16_fa2_cp16(dst, qb + qr * qss + c * 8);"
         load_tile_def = f"""    auto load_tile = [&](int k0, const __nv_bfloat16* src, int ss, __nv_bfloat16* dst) {{
@@ -458,6 +707,7 @@ def _bf16_mma_fa2_d64_header(bn, sk, is_causal, seq_major_out, aligned_qkv=True,
         call_v = "load_tile(k0, vb, vss, sV);"
         call_k_next = "load_tile((t + 1) * BN, kb, kss, sk_nxt);"
     else:
+        assert not fuse_neox_rope
         ld8_helper = """
 __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
     uint4 out;
@@ -476,9 +726,10 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
             f"        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,"
         )
         base_ptr_decls = (
-            f"const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;\n"
-            f"    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h * ksh;\n"
-            f"    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h * vsh;"
+            f"const int h_kv = {h_kv_expr};\n"
+            f"    const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;\n"
+            f"    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h_kv * ksh;\n"
+            f"    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h_kv * vsh;"
         )
         load_q_body = (
             "const __nv_bfloat16* gp = qb + (long long)qr * qss + c * 8; "
@@ -507,11 +758,32 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
         call_v = "load_tile(k0, vb, vss, v_aligned, sV);"
         call_k_next = "load_tile((t + 1) * BN, kb, kss, k_aligned, sk_nxt);"
 
-    if is_causal:
+    if is_causal and window_size > 0:
+        w = int(window_size)
+        tile_bounds = f"""
+    const int win_min_k = max(0, q_block - {w - 1});
+    const int t_start = win_min_k / {bn};
+    const int t_end = (min(Lk, q_block + {bm}) + {bn} - 1) / {bn};
+    const int t_full_start = max(t_start, min(t_end, (max(0, q_block + {bm} - {w}) + {bn} - 1) / {bn}));
+    const int t_full_end = max(t_full_start, min(t_end, min(Lk, q_block) / {bn}));"""
+        rmax_guard_r0 = f"c0 < Lk && c0 <= r0 && c0 > r0 - {w}"
+        rmax_guard_r0p = f"c0 + 1 < Lk && c0 + 1 <= r0 && c0 + 1 > r0 - {w}"
+        rmax_guard_r1 = f"c0 < Lk && c0 <= r1 && c0 > r1 - {w}"
+        rmax_guard_r1p = f"c0 + 1 < Lk && c0 + 1 <= r1 && c0 + 1 > r1 - {w}"
+        p_guard_a0 = f"ca < Lk && ca <= r0 && ca > r0 - {w}"
+        p_guard_a0p = f"ca + 1 < Lk && ca + 1 <= r0 && ca + 1 > r0 - {w}"
+        p_guard_a1 = f"ca < Lk && ca <= r1 && ca > r1 - {w}"
+        p_guard_a1p = f"ca + 1 < Lk && ca + 1 <= r1 && ca + 1 > r1 - {w}"
+        p_guard_b0 = f"cb < Lk && cb <= r0 && cb > r0 - {w}"
+        p_guard_b0p = f"cb + 1 < Lk && cb + 1 <= r0 && cb + 1 > r0 - {w}"
+        p_guard_b1 = f"cb < Lk && cb <= r1 && cb > r1 - {w}"
+        p_guard_b1p = f"cb + 1 < Lk && cb + 1 <= r1 && cb + 1 > r1 - {w}"
+    elif is_causal:
         tile_bounds = f"""
     const int total_tiles = (min(Lk, q_block + {bm}) + {bn} - 1) / {bn};
     const int t_start = 0;
     const int t_end = total_tiles;
+    const int t_full_start = 0;
     const int t_full_end = min(t_end, min(Lk, q_block) / {bn});"""
         rmax_guard_r0 = "c0 < Lk && c0 <= r0"
         rmax_guard_r0p = "c0 + 1 < Lk && c0 + 1 <= r0"
@@ -530,6 +802,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
             tile_bounds = f"""
     const int t_start = 0;
     const int t_end = (Lk + {bn} - 1) / {bn};
+    const int t_full_start = 0;
     const int t_full_end = min(t_end, Lk / {bn});"""
         else:
             tile_bounds = f"""
@@ -537,6 +810,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
     const int tiles_per_split = (total_tiles + {sk} - 1) / {sk};
     const int t_start = sk * tiles_per_split;
     const int t_end = min(total_tiles, t_start + tiles_per_split);
+    const int t_full_start = t_start;
     const int t_full_end = max(t_start, min(t_end, Lk / {bn}));"""
         rmax_guard_r0 = "c0 < Lk"
         rmax_guard_r0p = "c0 + 1 < Lk"
@@ -553,7 +827,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
 
     if sk == 1:
         extra_params = ""
-        bh_sk_decls = "const int bh = blockIdx.y;"
+        bh_sk_decls = "const int bh = bh_sk;"
         epilogue = f"""
     const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
     const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
@@ -571,7 +845,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
         combine_kernel = ""
     else:
         extra_params = ", float* __restrict__ O_part, float* __restrict__ LSE_part"
-        bh_sk_decls = f"const int bh = (int)(blockIdx.y / {sk}); const int sk = (int)(blockIdx.y - bh * {sk});"
+        bh_sk_decls = f"const int bh = (int)(bh_sk / {sk}); const int sk = (int)(bh_sk - bh * {sk});"
         epilogue = f"""
     const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
     const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
@@ -669,7 +943,7 @@ __device__ __forceinline__ int jt_bf16_fa2_swz(int row, int col_chunk) {{
 }}
 {ld8_helper}
 
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, {2 if bn == 64 else 4})
 static void jt_bf16_mma_fa2_d64(
         {qkv_params}
         __nv_bfloat16* __restrict__ O{extra_params},
@@ -677,7 +951,11 @@ static void jt_bf16_mma_fa2_d64(
     constexpr int BN = {bn};
     constexpr int NT_HALF = {nt_half};
     constexpr int N_SREG = {n_sreg};
-    const int q_block = blockIdx.x * {bm};
+    const int q_tiles = (Lq + {bm - 1}) / {bm};
+    const int bh_sk_count = (int)(gridDim.x / (unsigned)q_tiles);
+    const int q_tile_raw = (int)(blockIdx.x / (unsigned)bh_sk_count);
+    const int bh_sk = (int)(blockIdx.x - (unsigned)q_tile_raw * (unsigned)bh_sk_count);
+    const int q_block = ({'q_tiles - 1 - q_tile_raw' if (is_causal and sk == 1) else 'q_tile_raw'}) * {bm};
     {bh_sk_decls}
     const int b = bh / H;
     const int h = bh - b * H;
@@ -690,6 +968,7 @@ static void jt_bf16_mma_fa2_d64(
 
     __shared__ __align__(16) __nv_bfloat16 smem[{smem_elems}];
     __nv_bfloat16* sV = smem + 2 * BN * 64;
+{rope_helper}
 
     #pragma unroll
     for (int i = 0; i < {q_iters}; ++i) {{
@@ -706,6 +985,7 @@ static void jt_bf16_mma_fa2_d64(
     }}
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;\\n");
     __syncthreads();
+    {rotate_q_call}
 
     uint32_t q_reg[4][4];
     #pragma unroll
@@ -734,10 +1014,10 @@ static void jt_bf16_mma_fa2_d64(
         {call_k_init}
         asm volatile("cp.async.wait_group 0;\\n");
         __syncthreads();
+        {rotate_k_init_call}
     }}
 
-    // Hot loop: unmasked full tiles, 2 barriers/tile, fused Softmax+PV
-    for (int t = t_start; t < t_full_end; ++t) {{
+    for (int t = t_start; t < t_end; ++t) {{
         const int k0 = t * BN;
         const int cur = (t - t_start) & 1;
         __nv_bfloat16* sk_cur = smem + (cur ? BN * 64 : 0);
@@ -772,201 +1052,170 @@ static void jt_bf16_mma_fa2_d64(
         __syncthreads();
         if (t + 1 < t_end) {{ {call_k_next} }}
 
-        float rmax[2] = {{-INFINITY, -INFINITY}};
-        #pragma unroll
-        for (int j = 0; j < N_SREG; ++j) {{
-            rmax[0] = fmaxf(rmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
-            rmax[1] = fmaxf(rmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
-        }}
-        rmax[0] *= scale_log2e;
-        rmax[1] *= scale_log2e;
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {{
-            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
-            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
-            if (rmax[r] > m_scaled[r]) {{
-                if (m_scaled[r] > -INFINITY) {{
-                    float a = jt_bf16_fa2_exp2f(m_scaled[r] - rmax[r]);
-                    l_sum[r] *= a;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {{
-                        o_reg[j][r * 2 + 0] *= a;
-                        o_reg[j][r * 2 + 1] *= a;
-                    }}
+        if (t >= t_full_start && t < t_full_end) {{
+            float rmax[2] = {{-INFINITY, -INFINITY}};
+            if (scale_log2e >= 0.0f) {{
+                #pragma unroll
+                for (int j = 0; j < N_SREG; ++j) {{
+                    rmax[0] = fmaxf(rmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
+                    rmax[1] = fmaxf(rmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
                 }}
-                m_scaled[r] = rmax[r];
+                rmax[0] *= scale_log2e;
+                rmax[1] *= scale_log2e;
+            }} else {{
+                #pragma unroll
+                for (int j = 0; j < N_SREG; ++j) {{
+                    rmax[0] = fmaxf(rmax[0], fmaxf(s_reg[j][0] * scale_log2e, s_reg[j][1] * scale_log2e));
+                    rmax[1] = fmaxf(rmax[1], fmaxf(s_reg[j][2] * scale_log2e, s_reg[j][3] * scale_log2e));
+                }}
             }}
-        }}
-
-        const float neg_m0 = (m_scaled[0] > -INFINITY) ? -m_scaled[0] : 0.0f;
-        const float neg_m1 = (m_scaled[1] > -INFINITY) ? -m_scaled[1] : 0.0f;
-        float psum[2] = {{0.0f, 0.0f}};
-        #pragma unroll
-        for (int kt = 0; kt < NT_HALF; ++kt) {{
-            int r = kt * 16 + (lane & 15);
-            int c0 = ((lane >> 4) & 1);
-            jt_bf16_fa2_ldm4_t(b0, b1, b2, b3, sV + r * 64 + jt_bf16_fa2_swz(r, c0));
-
-            float p00 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][0], scale_log2e, neg_m0));
-            float p01 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][1], scale_log2e, neg_m0));
-            float p10 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][2], scale_log2e, neg_m1));
-            float p11 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][3], scale_log2e, neg_m1));
-            float p02 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][0], scale_log2e, neg_m0));
-            float p03 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][1], scale_log2e, neg_m0));
-            float p12 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][2], scale_log2e, neg_m1));
-            float p13 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][3], scale_log2e, neg_m1));
-            psum[0] += (p00 + p01) + (p02 + p03);
-            psum[1] += (p10 + p11) + (p12 + p13);
-            __nv_bfloat162 h0 = __floats2bfloat162_rn(p00, p01);
-            __nv_bfloat162 h1 = __floats2bfloat162_rn(p10, p11);
-            __nv_bfloat162 h2 = __floats2bfloat162_rn(p02, p03);
-            __nv_bfloat162 h3 = __floats2bfloat162_rn(p12, p13);
-            uint32_t pr0 = *reinterpret_cast<uint32_t*>(&h0);
-            uint32_t pr1 = *reinterpret_cast<uint32_t*>(&h1);
-            uint32_t pr2 = *reinterpret_cast<uint32_t*>(&h2);
-            uint32_t pr3 = *reinterpret_cast<uint32_t*>(&h3);
-
             #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {{
-                if (nt + 1 < 4) {{
-                    int cn = (nt + 1) * 2 + ((lane >> 4) & 1);
-                    jt_bf16_fa2_ldm4_t(nb0, nb1, nb2, nb3, sV + r * 64 + jt_bf16_fa2_swz(r, cn));
+            for (int r = 0; r < 2; ++r) {{
+                rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
+                rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
+                if (rmax[r] > m_scaled[r]) {{
+                    if (m_scaled[r] > -INFINITY) {{
+                        float a = jt_bf16_fa2_exp2f(m_scaled[r] - rmax[r]);
+                        l_sum[r] *= a;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {{
+                            o_reg[j][r * 2 + 0] *= a;
+                            o_reg[j][r * 2 + 1] *= a;
+                        }}
+                    }}
+                    m_scaled[r] = rmax[r];
                 }}
-                jt_bf16_fa2_mma(o_reg[nt*2+0][0], o_reg[nt*2+0][1], o_reg[nt*2+0][2], o_reg[nt*2+0][3],
-                                pr0, pr1, pr2, pr3, b0, b1);
-                jt_bf16_fa2_mma(o_reg[nt*2+1][0], o_reg[nt*2+1][1], o_reg[nt*2+1][2], o_reg[nt*2+1][3],
-                                pr0, pr1, pr2, pr3, b2, b3);
-                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
             }}
-        }}
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {{
-            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
-            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
-            l_sum[r] += psum[r];
+
+            const float neg_m0 = (m_scaled[0] > -INFINITY) ? -m_scaled[0] : 0.0f;
+            const float neg_m1 = (m_scaled[1] > -INFINITY) ? -m_scaled[1] : 0.0f;
+            float psum[2] = {{0.0f, 0.0f}};
+            #pragma unroll
+            for (int kt = 0; kt < NT_HALF; ++kt) {{
+                int r = kt * 16 + (lane & 15);
+                int c0 = ((lane >> 4) & 1);
+                jt_bf16_fa2_ldm4_t(b0, b1, b2, b3, sV + r * 64 + jt_bf16_fa2_swz(r, c0));
+
+                float p00 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][0], scale_log2e, neg_m0));
+                float p01 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][1], scale_log2e, neg_m0));
+                float p10 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][2], scale_log2e, neg_m1));
+                float p11 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][3], scale_log2e, neg_m1));
+                float p02 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][0], scale_log2e, neg_m0));
+                float p03 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][1], scale_log2e, neg_m0));
+                float p12 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][2], scale_log2e, neg_m1));
+                float p13 = jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][3], scale_log2e, neg_m1));
+                psum[0] += (p00 + p01) + (p02 + p03);
+                psum[1] += (p10 + p11) + (p12 + p13);
+                __nv_bfloat162 h0 = __floats2bfloat162_rn(p00, p01);
+                __nv_bfloat162 h1 = __floats2bfloat162_rn(p10, p11);
+                __nv_bfloat162 h2 = __floats2bfloat162_rn(p02, p03);
+                __nv_bfloat162 h3 = __floats2bfloat162_rn(p12, p13);
+                uint32_t pr0 = *reinterpret_cast<uint32_t*>(&h0);
+                uint32_t pr1 = *reinterpret_cast<uint32_t*>(&h1);
+                uint32_t pr2 = *reinterpret_cast<uint32_t*>(&h2);
+                uint32_t pr3 = *reinterpret_cast<uint32_t*>(&h3);
+
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {{
+                    if (nt + 1 < 4) {{
+                        int cn = (nt + 1) * 2 + ((lane >> 4) & 1);
+                        jt_bf16_fa2_ldm4_t(nb0, nb1, nb2, nb3, sV + r * 64 + jt_bf16_fa2_swz(r, cn));
+                    }}
+                    jt_bf16_fa2_mma(o_reg[nt*2+0][0], o_reg[nt*2+0][1], o_reg[nt*2+0][2], o_reg[nt*2+0][3],
+                                    pr0, pr1, pr2, pr3, b0, b1);
+                    jt_bf16_fa2_mma(o_reg[nt*2+1][0], o_reg[nt*2+1][1], o_reg[nt*2+1][2], o_reg[nt*2+1][3],
+                                    pr0, pr1, pr2, pr3, b2, b3);
+                    b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+                }}
+            }}
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {{
+                psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
+                psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
+                l_sum[r] += psum[r];
+            }}
+        }} else {{
+            float rmax[2] = {{-INFINITY, -INFINITY}};
+            #pragma unroll
+            for (int j = 0; j < N_SREG; ++j) {{
+                int c0 = k0 + j * 8 + col_in_tile;
+                if ({rmax_guard_r0})  rmax[0] = fmaxf(rmax[0], s_reg[j][0] * scale_log2e);
+                if ({rmax_guard_r0p}) rmax[0] = fmaxf(rmax[0], s_reg[j][1] * scale_log2e);
+                if ({rmax_guard_r1})  rmax[1] = fmaxf(rmax[1], s_reg[j][2] * scale_log2e);
+                if ({rmax_guard_r1p}) rmax[1] = fmaxf(rmax[1], s_reg[j][3] * scale_log2e);
+            }}
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {{
+                rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
+                rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
+                if (rmax[r] > m_scaled[r]) {{
+                    if (m_scaled[r] > -INFINITY) {{
+                        float a = jt_bf16_fa2_exp2f(m_scaled[r] - rmax[r]);
+                        l_sum[r] *= a;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {{
+                            o_reg[j][r * 2 + 0] *= a;
+                            o_reg[j][r * 2 + 1] *= a;
+                        }}
+                    }}
+                    m_scaled[r] = rmax[r];
+                }}
+            }}
+
+            const float neg_m0 = (m_scaled[0] > -INFINITY) ? -m_scaled[0] : 0.0f;
+            const float neg_m1 = (m_scaled[1] > -INFINITY) ? -m_scaled[1] : 0.0f;
+            float psum[2] = {{0.0f, 0.0f}};
+            #pragma unroll
+            for (int kt = 0; kt < NT_HALF; ++kt) {{
+                int ca = k0 + (kt * 2) * 8 + col_in_tile;
+                int cb = ca + 8;
+                float p00 = ({p_guard_a0})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][0], scale_log2e, neg_m0)) : 0.0f;
+                float p01 = ({p_guard_a0p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][1], scale_log2e, neg_m0)) : 0.0f;
+                float p10 = ({p_guard_a1})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][2], scale_log2e, neg_m1)) : 0.0f;
+                float p11 = ({p_guard_a1p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][3], scale_log2e, neg_m1)) : 0.0f;
+                float p02 = ({p_guard_b0})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][0], scale_log2e, neg_m0)) : 0.0f;
+                float p03 = ({p_guard_b0p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][1], scale_log2e, neg_m0)) : 0.0f;
+                float p12 = ({p_guard_b1})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][2], scale_log2e, neg_m1)) : 0.0f;
+                float p13 = ({p_guard_b1p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][3], scale_log2e, neg_m1)) : 0.0f;
+                psum[0] += (p00 + p01) + (p02 + p03);
+                psum[1] += (p10 + p11) + (p12 + p13);
+                __nv_bfloat162 h0 = __floats2bfloat162_rn(p00, p01);
+                __nv_bfloat162 h1 = __floats2bfloat162_rn(p10, p11);
+                __nv_bfloat162 h2 = __floats2bfloat162_rn(p02, p03);
+                __nv_bfloat162 h3 = __floats2bfloat162_rn(p12, p13);
+                uint32_t pr0 = *reinterpret_cast<uint32_t*>(&h0);
+                uint32_t pr1 = *reinterpret_cast<uint32_t*>(&h1);
+                uint32_t pr2 = *reinterpret_cast<uint32_t*>(&h2);
+                uint32_t pr3 = *reinterpret_cast<uint32_t*>(&h3);
+
+                int r = kt * 16 + (lane & 15);
+                int c0 = ((lane >> 4) & 1);
+                jt_bf16_fa2_ldm4_t(b0, b1, b2, b3, sV + r * 64 + jt_bf16_fa2_swz(r, c0));
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {{
+                    if (nt + 1 < 4) {{
+                        int cn = (nt + 1) * 2 + ((lane >> 4) & 1);
+                        jt_bf16_fa2_ldm4_t(nb0, nb1, nb2, nb3, sV + r * 64 + jt_bf16_fa2_swz(r, cn));
+                    }}
+                    jt_bf16_fa2_mma(o_reg[nt*2+0][0], o_reg[nt*2+0][1], o_reg[nt*2+0][2], o_reg[nt*2+0][3],
+                                    pr0, pr1, pr2, pr3, b0, b1);
+                    jt_bf16_fa2_mma(o_reg[nt*2+1][0], o_reg[nt*2+1][1], o_reg[nt*2+1][2], o_reg[nt*2+1][3],
+                                    pr0, pr1, pr2, pr3, b2, b3);
+                    b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
+                }}
+            }}
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {{
+                psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
+                psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
+                l_sum[r] += psum[r];
+            }}
         }}
 
         if (t + 1 < t_end) {{
             asm volatile("cp.async.wait_group 0;\\n");
             __syncthreads();
-        }}
-    }}
-
-    // Masked tail / causal diagonal tiles
-    for (int t = t_full_end; t < t_end; ++t) {{
-        const int k0 = t * BN;
-        const int cur = (t - t_start) & 1;
-        __nv_bfloat16* sk_cur = smem + (cur ? BN * 64 : 0);
-        __nv_bfloat16* sk_nxt = smem + (cur ? 0 : BN * 64);
-
-        {call_v}
-
-        float s_reg[N_SREG][4];
-        #pragma unroll
-        for (int j = 0; j < N_SREG; ++j) s_reg[j][0] = s_reg[j][1] = s_reg[j][2] = s_reg[j][3] = 0.0f;
-        uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
-        #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {{
-            int c = kt * 2 + ((lane >> 4) & 1);
-            int row0 = (lane & 15);
-            jt_bf16_fa2_ldm4(b0, b2, b1, b3, sk_cur + row0 * 64 + jt_bf16_fa2_swz(row0, c));
-            #pragma unroll
-            for (int nt = 0; nt < NT_HALF; ++nt) {{
-                if (nt + 1 < NT_HALF) {{
-                    int rn = (nt + 1) * 16 + (lane & 15);
-                    jt_bf16_fa2_ldm4(nb0, nb2, nb1, nb3, sk_cur + rn * 64 + jt_bf16_fa2_swz(rn, c));
-                }}
-                jt_bf16_fa2_mma(s_reg[nt*2+0][0], s_reg[nt*2+0][1], s_reg[nt*2+0][2], s_reg[nt*2+0][3],
-                                q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b0, b1);
-                jt_bf16_fa2_mma(s_reg[nt*2+1][0], s_reg[nt*2+1][1], s_reg[nt*2+1][2], s_reg[nt*2+1][3],
-                                q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b2, b3);
-                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
-            }}
-        }}
-
-        asm volatile("cp.async.wait_group 0;\\n");
-        __syncthreads();
-        if (t + 1 < t_end) {{ {call_k_next} }}
-
-        float rmax[2] = {{-INFINITY, -INFINITY}};
-        #pragma unroll
-        for (int j = 0; j < N_SREG; ++j) {{
-            int c0 = k0 + j * 8 + col_in_tile;
-            if ({rmax_guard_r0})  rmax[0] = fmaxf(rmax[0], s_reg[j][0] * scale_log2e);
-            if ({rmax_guard_r0p}) rmax[0] = fmaxf(rmax[0], s_reg[j][1] * scale_log2e);
-            if ({rmax_guard_r1})  rmax[1] = fmaxf(rmax[1], s_reg[j][2] * scale_log2e);
-            if ({rmax_guard_r1p}) rmax[1] = fmaxf(rmax[1], s_reg[j][3] * scale_log2e);
-        }}
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {{
-            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 2));
-            rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xffffffffu, rmax[r], 1));
-            if (rmax[r] > m_scaled[r]) {{
-                if (m_scaled[r] > -INFINITY) {{
-                    float a = jt_bf16_fa2_exp2f(m_scaled[r] - rmax[r]);
-                    l_sum[r] *= a;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {{
-                        o_reg[j][r * 2 + 0] *= a;
-                        o_reg[j][r * 2 + 1] *= a;
-                    }}
-                }}
-                m_scaled[r] = rmax[r];
-            }}
-        }}
-
-        const float neg_m0 = (m_scaled[0] > -INFINITY) ? -m_scaled[0] : 0.0f;
-        const float neg_m1 = (m_scaled[1] > -INFINITY) ? -m_scaled[1] : 0.0f;
-        float psum[2] = {{0.0f, 0.0f}};
-        #pragma unroll
-        for (int kt = 0; kt < NT_HALF; ++kt) {{
-            int ca = k0 + (kt * 2) * 8 + col_in_tile;
-            int cb = ca + 8;
-            float p00 = ({p_guard_a0})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][0], scale_log2e, neg_m0)) : 0.0f;
-            float p01 = ({p_guard_a0p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][1], scale_log2e, neg_m0)) : 0.0f;
-            float p10 = ({p_guard_a1})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][2], scale_log2e, neg_m1)) : 0.0f;
-            float p11 = ({p_guard_a1p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+0][3], scale_log2e, neg_m1)) : 0.0f;
-            float p02 = ({p_guard_b0})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][0], scale_log2e, neg_m0)) : 0.0f;
-            float p03 = ({p_guard_b0p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][1], scale_log2e, neg_m0)) : 0.0f;
-            float p12 = ({p_guard_b1})  ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][2], scale_log2e, neg_m1)) : 0.0f;
-            float p13 = ({p_guard_b1p}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[kt*2+1][3], scale_log2e, neg_m1)) : 0.0f;
-            psum[0] += (p00 + p01) + (p02 + p03);
-            psum[1] += (p10 + p11) + (p12 + p13);
-            __nv_bfloat162 h0 = __floats2bfloat162_rn(p00, p01);
-            __nv_bfloat162 h1 = __floats2bfloat162_rn(p10, p11);
-            __nv_bfloat162 h2 = __floats2bfloat162_rn(p02, p03);
-            __nv_bfloat162 h3 = __floats2bfloat162_rn(p12, p13);
-            uint32_t pr0 = *reinterpret_cast<uint32_t*>(&h0);
-            uint32_t pr1 = *reinterpret_cast<uint32_t*>(&h1);
-            uint32_t pr2 = *reinterpret_cast<uint32_t*>(&h2);
-            uint32_t pr3 = *reinterpret_cast<uint32_t*>(&h3);
-
-            int r = kt * 16 + (lane & 15);
-            int c0 = ((lane >> 4) & 1);
-            jt_bf16_fa2_ldm4_t(b0, b1, b2, b3, sV + r * 64 + jt_bf16_fa2_swz(r, c0));
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {{
-                if (nt + 1 < 4) {{
-                    int cn = (nt + 1) * 2 + ((lane >> 4) & 1);
-                    jt_bf16_fa2_ldm4_t(nb0, nb1, nb2, nb3, sV + r * 64 + jt_bf16_fa2_swz(r, cn));
-                }}
-                jt_bf16_fa2_mma(o_reg[nt*2+0][0], o_reg[nt*2+0][1], o_reg[nt*2+0][2], o_reg[nt*2+0][3],
-                                pr0, pr1, pr2, pr3, b0, b1);
-                jt_bf16_fa2_mma(o_reg[nt*2+1][0], o_reg[nt*2+1][1], o_reg[nt*2+1][2], o_reg[nt*2+1][3],
-                                pr0, pr1, pr2, pr3, b2, b3);
-                b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
-            }}
-        }}
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {{
-            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
-            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
-            l_sum[r] += psum[r];
-        }}
-
-        if (t + 1 < t_end) {{
-            asm volatile("cp.async.wait_group 0;\\n");
-            __syncthreads();
+            {rotate_k_next_call}
         }}
     }}
     {epilogue}
@@ -976,11 +1225,593 @@ static void jt_bf16_mma_fa2_d64(
 """
 
 
-def _bf16_mma_fa2_d64_supports(
+@lru_cache(maxsize=128)
+def _bf16_mma_fa2_wide_header(head_dim, sk, is_causal, seq_major_out, aligned_qkv=True,
+                              group_size=1, window_size=0):
+    """High-throughput SM80+ BF16 TensorCore FA2 for wide head_dim (128, 256, 512).
+
+    BM=32, BN=64, 2D warp grid (2 warps on M=16 x WD warps on D/N):
+      - D=128/256: WD=2 (4 warps = 128 threads, 32/64 FP32 o_reg per thread, 0 spills)
+      - D=512:     WD=4 (8 warps = 256 threads, 64 FP32 o_reg per thread, 0 spills)
+      - Dynamic SMEM holds sQ (32xD) + double-buffered sKV (2x64x64) + sP (32x64).
+      - Supports optional Split-KV (sk=2) for low-CTA causal/full attention + GQA + sliding window.
+    """
+    assert head_dim in (128, 256, 512)
+    wd = 4 if head_dim == 512 else 2
+    threads = 64 * wd
+    d_chunks = head_dim // 64
+    d_vec8 = head_dim // 8
+    q_iters = (32 * d_vec8) // threads
+    kv_iters = (64 * 8) // threads
+    s_nt_half = 4 // wd
+    s_cols_per_warp = 64 // wd
+    n_sreg = s_cols_per_warp // 8
+    v_nt_per_warp = 4 // wd
+    o_reg_cnt = (d_chunks // wd) * 8
+    min_blocks = 3 if head_dim == 128 else (2 if head_dim == 256 else 1)
+    stype = "int" if aligned_qkv else "long long"
+    h_kv_expr = "h" if group_size == 1 else f"(h / {group_size})"
+    out_off_r0 = (
+        f"((long long)b * Lq + r0) * (long long)H * {head_dim}LL + (long long)h * {head_dim}LL"
+        if seq_major_out else
+        f"((long long)bh * Lq + r0) * {head_dim}LL"
+    )
+    out_off_r1 = (
+        f"((long long)b * Lq + r1) * (long long)H * {head_dim}LL + (long long)h * {head_dim}LL"
+        if seq_major_out else
+        f"((long long)bh * Lq + r1) * {head_dim}LL"
+    )
+    comb_out_off = (
+        f"((long long)b * Lq + r) * (long long)H * {head_dim}LL + (long long)h * {head_dim}LL"
+        if seq_major_out else
+        f"((long long)bh * Lq + r) * {head_dim}LL"
+    )
+
+    if aligned_qkv:
+        ld8_helper = ""
+        align_decls = ""
+        load_q_body = "jt_bf16_fa2_cp16(dst, qb + qr * qss + col_chunk * 8);"
+        load_kv_body = "jt_bf16_fa2_cp16(dp, src + kr * ss + dc * 64 + c * 8);"
+    else:
+        ld8_helper = """
+__device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
+    uint4 out;
+    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(&out);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = ptr[i];
+    return out;
+}"""
+        align_decls = """
+    const bool q_aligned = ((reinterpret_cast<uintptr_t>(qb) & 15u) == 0) && ((qss & 7LL) == 0);
+    const bool k_aligned = ((reinterpret_cast<uintptr_t>(kb) & 15u) == 0) && ((kss & 7LL) == 0);
+    const bool v_aligned = ((reinterpret_cast<uintptr_t>(vb) & 15u) == 0) && ((vss & 7LL) == 0);"""
+        load_q_body = (
+            "const __nv_bfloat16* gp = qb + (long long)qr * qss + col_chunk * 8; "
+            "if (q_aligned) jt_bf16_fa2_cp16(dst, gp); "
+            "else *reinterpret_cast<uint4*>(dst) = jt_bf16_fa2_ld8(gp);"
+        )
+        load_kv_body = (
+            "const __nv_bfloat16* gp = src + (long long)kr * ss + dc * 64 + c * 8; "
+            "if (aligned) jt_bf16_fa2_cp16(dp, gp); "
+            "else *reinterpret_cast<uint4*>(dp) = jt_bf16_fa2_ld8(gp);"
+        )
+
+    if is_causal and window_size > 0:
+        w = int(window_size)
+        base_bounds = f"""
+    const int base_t_start = max(0, q_block - {w - 1}) / 64;
+    const int base_t_end = (min(Lk, q_block + 32) + 63) / 64;
+    const int full_lo = (max(0, q_block + 32 - {w}) + 63) / 64;
+    const int full_hi = min(Lk, q_block) / 64;"""
+        g_r0 = f"c0 < Lk && c0 <= r0 && c0 > r0 - {w}"
+        g_r0p = f"c0 + 1 < Lk && c0 + 1 <= r0 && c0 + 1 > r0 - {w}"
+        g_r1 = f"c0 < Lk && c0 <= r1 && c0 > r1 - {w}"
+        g_r1p = f"c0 + 1 < Lk && c0 + 1 <= r1 && c0 + 1 > r1 - {w}"
+        pg_00 = f"cg < Lk && cg <= r0 && cg > r0 - {w}"
+        pg_01 = f"cg + 1 < Lk && cg + 1 <= r0 && cg + 1 > r0 - {w}"
+        pg_10 = f"cg < Lk && cg <= r1 && cg > r1 - {w}"
+        pg_11 = f"cg + 1 < Lk && cg + 1 <= r1 && cg + 1 > r1 - {w}"
+    elif is_causal:
+        base_bounds = """
+    const int base_t_start = 0;
+    const int base_t_end = (min(Lk, q_block + 32) + 63) / 64;
+    const int full_lo = 0;
+    const int full_hi = min(Lk, q_block) / 64;"""
+        g_r0 = "c0 < Lk && c0 <= r0"
+        g_r0p = "c0 + 1 < Lk && c0 + 1 <= r0"
+        g_r1 = "c0 < Lk && c0 <= r1"
+        g_r1p = "c0 + 1 < Lk && c0 + 1 <= r1"
+        pg_00 = "cg < Lk && cg <= r0"
+        pg_01 = "cg + 1 < Lk && cg + 1 <= r0"
+        pg_10 = "cg < Lk && cg <= r1"
+        pg_11 = "cg + 1 < Lk && cg + 1 <= r1"
+    else:
+        base_bounds = """
+    const int base_t_start = 0;
+    const int base_t_end = (Lk + 63) / 64;
+    const int full_lo = 0;
+    const int full_hi = Lk / 64;"""
+        g_r0 = "c0 < Lk"
+        g_r0p = "c0 + 1 < Lk"
+        g_r1 = "c0 < Lk"
+        g_r1p = "c0 + 1 < Lk"
+        pg_00 = "cg < Lk"
+        pg_01 = "cg + 1 < Lk"
+        pg_10 = "cg < Lk"
+        pg_11 = "cg + 1 < Lk"
+
+    if sk == 1:
+        extra_params = ""
+        bh_sk_decls = "const int bh = bh_sk;"
+        split_bounds = """
+    const int t_start = base_t_start;
+    const int t_end = base_t_end;
+    const int t_full_start = max(t_start, min(t_end, full_lo));
+    const int t_full_end = max(t_full_start, min(t_end, full_hi));"""
+        empty_split_exit = ""
+        epilogue = f"""
+    const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
+    const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
+    #pragma unroll
+    for (int dc = 0; dc < D_CHUNKS; ++dc) {{
+        int o_base = dc * ({v_nt_per_warp} * 2);
+        #pragma unroll
+        for (int nt = 0; nt < {v_nt_per_warp}; ++nt) {{
+            int col0 = dc * 64 + (wd * {v_nt_per_warp} + nt) * 16 + col_in_tile;
+            int col1 = col0 + 8;
+            if (r0 < Lq) {{
+                *reinterpret_cast<__nv_bfloat162*>(O + {out_off_r0} + col0) =
+                    __floats2bfloat162_rn(o_reg[o_base + nt*2 + 0][0] * inv0, o_reg[o_base + nt*2 + 0][1] * inv0);
+                *reinterpret_cast<__nv_bfloat162*>(O + {out_off_r0} + col1) =
+                    __floats2bfloat162_rn(o_reg[o_base + nt*2 + 1][0] * inv0, o_reg[o_base + nt*2 + 1][1] * inv0);
+            }}
+            if (r1 < Lq) {{
+                *reinterpret_cast<__nv_bfloat162*>(O + {out_off_r1} + col0) =
+                    __floats2bfloat162_rn(o_reg[o_base + nt*2 + 0][2] * inv1, o_reg[o_base + nt*2 + 0][3] * inv1);
+                *reinterpret_cast<__nv_bfloat162*>(O + {out_off_r1} + col1) =
+                    __floats2bfloat162_rn(o_reg[o_base + nt*2 + 1][2] * inv1, o_reg[o_base + nt*2 + 1][3] * inv1);
+            }}
+        }}
+    }}"""
+        combine_kernel = ""
+    else:
+        extra_params = ", float* __restrict__ O_part, float* __restrict__ LSE_part"
+        bh_sk_decls = f"const int bh = (int)(bh_sk / {sk}); const int sk_idx = (int)(bh_sk - bh * {sk});"
+        split_bounds = f"""
+    const int span_tiles = max(0, base_t_end - base_t_start);
+    const int tiles_per_split = (span_tiles + {sk} - 1) / {sk};
+    const int t_start = base_t_start + sk_idx * tiles_per_split;
+    const int t_end = min(base_t_end, t_start + tiles_per_split);
+    const int t_full_start = max(t_start, min(t_end, full_lo));
+    const int t_full_end = max(t_full_start, min(t_end, full_hi));"""
+        empty_split_exit = f"""
+    if (t_start >= t_end) {{
+        if (wd == 0 && (lane & 3) == 0) {{
+            long long base_lse = ((long long)bh * {sk} + sk_idx) * Lq;
+            if (r0 < Lq) LSE_part[base_lse + r0] = -INFINITY;
+            if (r1 < Lq) LSE_part[base_lse + r1] = -INFINITY;
+        }}
+        return;
+    }}"""
+        epilogue = f"""
+    const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
+    const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
+    const float lse0 = (l_sum[0] > 0.0f) ? (m_scaled[0] + __log2f(l_sum[0])) : -INFINITY;
+    const float lse1 = (l_sum[1] > 0.0f) ? (m_scaled[1] + __log2f(l_sum[1])) : -INFINITY;
+    long long base_lse = ((long long)bh * {sk} + sk_idx) * Lq;
+    if (wd == 0 && (lane & 3) == 0) {{
+        if (r0 < Lq) LSE_part[base_lse + r0] = lse0;
+        if (r1 < Lq) LSE_part[base_lse + r1] = lse1;
+    }}
+    #pragma unroll
+    for (int dc = 0; dc < D_CHUNKS; ++dc) {{
+        int o_base = dc * ({v_nt_per_warp} * 2);
+        #pragma unroll
+        for (int nt = 0; nt < {v_nt_per_warp}; ++nt) {{
+            int col0 = dc * 64 + (wd * {v_nt_per_warp} + nt) * 16 + col_in_tile;
+            int col1 = col0 + 8;
+            if (r0 < Lq) {{
+                *reinterpret_cast<float2*>(O_part + (base_lse + r0) * {head_dim}LL + col0) =
+                    make_float2(o_reg[o_base + nt*2 + 0][0] * inv0, o_reg[o_base + nt*2 + 0][1] * inv0);
+                *reinterpret_cast<float2*>(O_part + (base_lse + r0) * {head_dim}LL + col1) =
+                    make_float2(o_reg[o_base + nt*2 + 1][0] * inv0, o_reg[o_base + nt*2 + 1][1] * inv0);
+            }}
+            if (r1 < Lq) {{
+                *reinterpret_cast<float2*>(O_part + (base_lse + r1) * {head_dim}LL + col0) =
+                    make_float2(o_reg[o_base + nt*2 + 0][2] * inv1, o_reg[o_base + nt*2 + 0][3] * inv1);
+                *reinterpret_cast<float2*>(O_part + (base_lse + r1) * {head_dim}LL + col1) =
+                    make_float2(o_reg[o_base + nt*2 + 1][2] * inv1, o_reg[o_base + nt*2 + 1][3] * inv1);
+            }}
+        }}
+    }}"""
+        combine_kernel = f"""
+__global__ __launch_bounds__(128)
+static void jt_bf16_fa2_combine_d{head_dim}(
+        const float* __restrict__ O_part, const float* __restrict__ LSE_part,
+        __nv_bfloat16* __restrict__ O, int BH, int H, int Lq) {{
+    int row_idx = blockIdx.x;
+    if (row_idx >= BH * Lq) return;
+    int bh = row_idx / Lq;
+    int r = row_idx - bh * Lq;
+    int b = bh / H;
+    int h = bh - b * H;
+    float lse[{sk}];
+    float mmax = -INFINITY;
+    #pragma unroll
+    for (int s = 0; s < {sk}; ++s) {{
+        lse[s] = LSE_part[((long long)bh * {sk} + s) * Lq + r];
+        mmax = fmaxf(mmax, lse[s]);
+    }}
+    float w[{sk}];
+    float wsum = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < {sk}; ++s) {{
+        w[s] = (lse[s] > -INFINITY) ? jt_bf16_fa2_exp2f(lse[s] - mmax) : 0.0f;
+        wsum += w[s];
+    }}
+    float inv = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+    #pragma unroll
+    for (int c = threadIdx.x * 2; c < {head_dim}; c += 256) {{
+        float a0 = 0.0f, a1 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < {sk}; ++s) {{
+            if (w[s] > 0.0f) {{
+                float2 v = *reinterpret_cast<const float2*>(
+                    O_part + (((long long)bh * {sk} + s) * Lq + r) * {head_dim}LL + c);
+                a0 = fmaf(w[s], v.x, a0);
+                a1 = fmaf(w[s], v.y, a1);
+            }}
+        }}
+        *reinterpret_cast<__nv_bfloat162*>(O + {comb_out_off} + c) =
+            __floats2bfloat162_rn(a0 * inv, a1 * inv);
+    }}
+}}"""
+
+    aligned_param = "" if aligned_qkv else ", bool aligned"
+    k_aligned_arg = "" if aligned_qkv else ", k_aligned"
+    v_aligned_arg = "" if aligned_qkv else ", v_aligned"
+
+    return f"""
+#include <cuda_bf16.h>
+namespace jittor {{
+__device__ __forceinline__ float jt_bf16_fa2_exp2f(float x) {{
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}}
+__device__ __forceinline__ void jt_bf16_fa2_cp16(void* smem_ptr, const void* gmem_ptr) {{
+    uint32_t smem_addr = __cvta_generic_to_shared(smem_ptr);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\\n" :: "r"(smem_addr), "l"(gmem_ptr));
+}}
+__device__ __forceinline__ void jt_bf16_fa2_mma(
+        float& d0, float& d1, float& d2, float& d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {{
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}};\\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}}
+__device__ __forceinline__ void jt_bf16_fa2_ldm4(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {{
+    uint32_t addr = __cvta_generic_to_shared(ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%0, %1, %2, %3}}, [%4];\\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}}
+__device__ __forceinline__ void jt_bf16_fa2_ldm4_t(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* ptr) {{
+    uint32_t addr = __cvta_generic_to_shared(ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%0, %1, %2, %3}}, [%4];\\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}}
+__device__ __forceinline__ int jt_bf16_fa2_swz(int row, int col_chunk) {{
+    return (col_chunk ^ (row & 7)) * 8;
+}}
+{ld8_helper}
+
+__global__ __launch_bounds__({threads}, {min_blocks})
+static void jt_bf16_mma_fa2_d{head_dim}(
+        const __nv_bfloat16* __restrict__ Q, {stype} qsb, {stype} qsh, {stype} qss,
+        const __nv_bfloat16* __restrict__ K, {stype} ksb, {stype} ksh, {stype} kss,
+        const __nv_bfloat16* __restrict__ V, {stype} vsb, {stype} vsh, {stype} vss,
+        __nv_bfloat16* __restrict__ O{extra_params},
+        int H, int Lq, int Lk, float scale_log2e) {{
+    constexpr int D_CHUNKS = {d_chunks};
+    constexpr int WD = {wd};
+    const int q_tiles = (Lq + 31) / 32;
+    const int bh_sk_count = (int)(gridDim.x / (unsigned)q_tiles);
+    const int q_tile_raw = (int)(blockIdx.x / (unsigned)bh_sk_count);
+    const int bh_sk = (int)(blockIdx.x - (unsigned)q_tile_raw * (unsigned)bh_sk_count);
+    const int q_block = ({'q_tiles - 1 - q_tile_raw' if is_causal else 'q_tile_raw'}) * 32;
+    {bh_sk_decls}
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int h_kv = {h_kv_expr};
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp / WD;
+    const int wd = warp - wm * WD;
+    const int r0_local = lane >> 2;
+    const int r1_local = r0_local + 8;
+    const int r0 = q_block + wm * 16 + r0_local;
+    const int r1 = r0 + 8;
+    const int col_in_tile = (lane & 3) * 2;
+    const int q_row_off = wm * 16;
+
+    {base_bounds}
+    {split_bounds}
+    {empty_split_exit}
+
+    const __nv_bfloat16* qb = Q + ({stype})b * qsb + ({stype})h * qsh;
+    const __nv_bfloat16* kb = K + ({stype})b * ksb + ({stype})h_kv * ksh;
+    const __nv_bfloat16* vb = V + ({stype})b * vsb + ({stype})h_kv * vsh;
+    {align_decls}
+
+    extern __shared__ __align__(16) __nv_bfloat16 smem_dyn[];
+    __nv_bfloat16* sQ = smem_dyn;
+    __nv_bfloat16* sKV = sQ + 32 * {head_dim};
+    __nv_bfloat16* sP = sKV + 2 * 64 * 64;
+    __shared__ float smem_max[2][WD][16];
+    __shared__ float smem_sum[2][WD][16];
+
+    #pragma unroll
+    for (int i = 0; i < {q_iters}; ++i) {{
+        int idx = tid + i * {threads};
+        int r = idx / {d_vec8};
+        int col_chunk = idx - r * {d_vec8};
+        int dc = col_chunk >> 3;
+        int c = col_chunk & 7;
+        int qr = q_block + r;
+        __nv_bfloat16* dst = sQ + dc * (32 * 64) + r * 64 + jt_bf16_fa2_swz(r, c);
+        if (qr < Lq) {{
+            {load_q_body}
+        }} else {{
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }}
+    }}
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;\\n");
+    __syncthreads();
+
+    auto load_kv = [&](int k0, int dc, const __nv_bfloat16* src, {stype} ss{aligned_param}, __nv_bfloat16* dst) {{
+        #pragma unroll
+        for (int i = 0; i < {kv_iters}; ++i) {{
+            int idx = tid + i * {threads};
+            int r = idx >> 3;
+            int c = idx & 7;
+            int kr = k0 + r;
+            __nv_bfloat16* dp = dst + r * 64 + jt_bf16_fa2_swz(r, c);
+            if (kr < Lk) {{
+                {load_kv_body}
+            }} else {{
+                *reinterpret_cast<uint4*>(dp) = make_uint4(0, 0, 0, 0);
+            }}
+        }}
+        asm volatile("cp.async.commit_group;\\n");
+    }};
+
+    float o_reg[{o_reg_cnt}][4];
+    #pragma unroll
+    for (int j = 0; j < {o_reg_cnt}; ++j) o_reg[j][0] = o_reg[j][1] = o_reg[j][2] = o_reg[j][3] = 0.0f;
+    float m_scaled[2] = {{-INFINITY, -INFINITY}};
+    float l_sum[2] = {{0.0f, 0.0f}};
+
+    if (t_start < t_end) {{
+        load_kv(t_start * 64, 0, kb, kss{k_aligned_arg}, sKV);
+        asm volatile("cp.async.wait_group 0;\\n");
+        __syncthreads();
+    }}
+
+    for (int t = t_start; t < t_end; ++t) {{
+        const int k0 = t * 64;
+        float s_reg[{n_sreg}][4];
+        #pragma unroll
+        for (int j = 0; j < {n_sreg}; ++j) s_reg[j][0] = s_reg[j][1] = s_reg[j][2] = s_reg[j][3] = 0.0f;
+
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {{
+            __nv_bfloat16* sk_cur = sKV + (dc & 1) * (64 * 64);
+            __nv_bfloat16* sk_nxt = sKV + ((dc + 1) & 1) * (64 * 64);
+            if (dc + 1 < D_CHUNKS) {{
+                load_kv(k0, dc + 1, kb, kss{k_aligned_arg}, sk_nxt);
+            }} else {{
+                load_kv(k0, 0, vb, vss{v_aligned_arg}, sk_nxt);
+            }}
+            const __nv_bfloat16* sQc = sQ + dc * (32 * 64);
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {{
+                int qr = q_row_off + (lane & 15);
+                int qc = kt * 2 + ((lane >> 4) & 1);
+                uint32_t q0, q1, q2, q3;
+                jt_bf16_fa2_ldm4(q0, q1, q2, q3, sQc + qr * 64 + jt_bf16_fa2_swz(qr, qc));
+                #pragma unroll
+                for (int nt = 0; nt < {s_nt_half}; ++nt) {{
+                    int kr = (wd * {s_nt_half} + nt) * 16 + (lane & 15);
+                    uint32_t b0, b1, b2, b3;
+                    jt_bf16_fa2_ldm4(b0, b2, b1, b3, sk_cur + kr * 64 + jt_bf16_fa2_swz(kr, qc));
+                    jt_bf16_fa2_mma(s_reg[nt*2+0][0], s_reg[nt*2+0][1], s_reg[nt*2+0][2], s_reg[nt*2+0][3],
+                                    q0, q1, q2, q3, b0, b1);
+                    jt_bf16_fa2_mma(s_reg[nt*2+1][0], s_reg[nt*2+1][1], s_reg[nt*2+1][2], s_reg[nt*2+1][3],
+                                    q0, q1, q2, q3, b2, b3);
+                }}
+            }}
+            asm volatile("cp.async.wait_group 0;\\n");
+            __syncthreads();
+        }}
+
+        float wmax[2] = {{-INFINITY, -INFINITY}};
+        if (t >= t_full_start && t < t_full_end) {{
+            if (scale_log2e >= 0.0f) {{
+                #pragma unroll
+                for (int j = 0; j < {n_sreg}; ++j) {{
+                    wmax[0] = fmaxf(wmax[0], fmaxf(s_reg[j][0], s_reg[j][1]));
+                    wmax[1] = fmaxf(wmax[1], fmaxf(s_reg[j][2], s_reg[j][3]));
+                }}
+                wmax[0] *= scale_log2e;
+                wmax[1] *= scale_log2e;
+            }} else {{
+                #pragma unroll
+                for (int j = 0; j < {n_sreg}; ++j) {{
+                    wmax[0] = fmaxf(wmax[0], fmaxf(s_reg[j][0] * scale_log2e, s_reg[j][1] * scale_log2e));
+                    wmax[1] = fmaxf(wmax[1], fmaxf(s_reg[j][2] * scale_log2e, s_reg[j][3] * scale_log2e));
+                }}
+            }}
+        }} else {{
+            #pragma unroll
+            for (int j = 0; j < {n_sreg}; ++j) {{
+                int c0 = k0 + wd * {s_cols_per_warp} + j * 8 + col_in_tile;
+                if ({g_r0})  wmax[0] = fmaxf(wmax[0], s_reg[j][0] * scale_log2e);
+                if ({g_r0p}) wmax[0] = fmaxf(wmax[0], s_reg[j][1] * scale_log2e);
+                if ({g_r1})  wmax[1] = fmaxf(wmax[1], s_reg[j][2] * scale_log2e);
+                if ({g_r1p}) wmax[1] = fmaxf(wmax[1], s_reg[j][3] * scale_log2e);
+            }}
+        }}
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            wmax[r] = fmaxf(wmax[r], __shfl_xor_sync(0xffffffffu, wmax[r], 2));
+            wmax[r] = fmaxf(wmax[r], __shfl_xor_sync(0xffffffffu, wmax[r], 1));
+        }}
+        if ((lane & 3) == 0) {{
+            smem_max[wm][wd][r0_local] = wmax[0];
+            smem_max[wm][wd][r1_local] = wmax[1];
+        }}
+        __syncthreads();
+
+        float rmax[2] = {{-INFINITY, -INFINITY}};
+        #pragma unroll
+        for (int w = 0; w < WD; ++w) {{
+            rmax[0] = fmaxf(rmax[0], smem_max[wm][w][r0_local]);
+            rmax[1] = fmaxf(rmax[1], smem_max[wm][w][r1_local]);
+        }}
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            if (rmax[r] > m_scaled[r]) {{
+                if (m_scaled[r] > -INFINITY) {{
+                    float a = jt_bf16_fa2_exp2f(m_scaled[r] - rmax[r]);
+                    l_sum[r] *= a;
+                    #pragma unroll
+                    for (int j = 0; j < {o_reg_cnt}; ++j) {{
+                        o_reg[j][r * 2 + 0] *= a;
+                        o_reg[j][r * 2 + 1] *= a;
+                    }}
+                }}
+                m_scaled[r] = rmax[r];
+            }}
+        }}
+
+        const float neg_m0 = (m_scaled[0] > -INFINITY) ? -m_scaled[0] : 0.0f;
+        const float neg_m1 = (m_scaled[1] > -INFINITY) ? -m_scaled[1] : 0.0f;
+        float psum[2] = {{0.0f, 0.0f}};
+        if (t >= t_full_start && t < t_full_end) {{
+            #pragma unroll
+            for (int j = 0; j < {n_sreg}; ++j) {{
+                int col_local = wd * {s_cols_per_warp} + j * 8 + col_in_tile;
+                float p00 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0));
+                float p01 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0));
+                float p10 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1));
+                float p11 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1));
+                psum[0] += p00 + p01;
+                psum[1] += p10 + p11;
+                int cc = col_local >> 3;
+                int off = col_local & 7;
+                *reinterpret_cast<__nv_bfloat162*>(
+                    sP + (q_row_off + r0_local) * 64 + jt_bf16_fa2_swz(q_row_off + r0_local, cc) + off) =
+                    __floats2bfloat162_rn(p00, p01);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    sP + (q_row_off + r1_local) * 64 + jt_bf16_fa2_swz(q_row_off + r1_local, cc) + off) =
+                    __floats2bfloat162_rn(p10, p11);
+            }}
+        }} else {{
+            #pragma unroll
+            for (int j = 0; j < {n_sreg}; ++j) {{
+                int col_local = wd * {s_cols_per_warp} + j * 8 + col_in_tile;
+                int cg = k0 + col_local;
+                float p00 = ({pg_00}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0)) : 0.0f;
+                float p01 = ({pg_01}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0)) : 0.0f;
+                float p10 = ({pg_10}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1)) : 0.0f;
+                float p11 = ({pg_11}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1)) : 0.0f;
+                psum[0] += p00 + p01;
+                psum[1] += p10 + p11;
+                int cc = col_local >> 3;
+                int off = col_local & 7;
+                *reinterpret_cast<__nv_bfloat162*>(
+                    sP + (q_row_off + r0_local) * 64 + jt_bf16_fa2_swz(q_row_off + r0_local, cc) + off) =
+                    __floats2bfloat162_rn(p00, p01);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    sP + (q_row_off + r1_local) * 64 + jt_bf16_fa2_swz(q_row_off + r1_local, cc) + off) =
+                    __floats2bfloat162_rn(p10, p11);
+            }}
+        }}
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {{
+            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 2);
+            psum[r] += __shfl_xor_sync(0xffffffffu, psum[r], 1);
+        }}
+        if ((lane & 3) == 0) {{
+            smem_sum[wm][wd][r0_local] = psum[0];
+            smem_sum[wm][wd][r1_local] = psum[1];
+        }}
+        __syncthreads();
+        #pragma unroll
+        for (int w = 0; w < WD; ++w) {{
+            l_sum[0] += smem_sum[wm][w][r0_local];
+            l_sum[1] += smem_sum[wm][w][r1_local];
+        }}
+
+        uint32_t p_reg[4][4];
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {{
+            int pr = q_row_off + (lane & 15);
+            int pc = kt * 2 + ((lane >> 4) & 1);
+            jt_bf16_fa2_ldm4(p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3],
+                             sP + pr * 64 + jt_bf16_fa2_swz(pr, pc));
+        }}
+
+        #pragma unroll
+        for (int dc = 0; dc < D_CHUNKS; ++dc) {{
+            __nv_bfloat16* sv_cur = sKV + ((D_CHUNKS + dc) & 1) * (64 * 64);
+            __nv_bfloat16* sv_nxt = sKV + ((D_CHUNKS + dc + 1) & 1) * (64 * 64);
+            if (dc + 1 < D_CHUNKS) {{
+                load_kv(k0, dc + 1, vb, vss{v_aligned_arg}, sv_nxt);
+            }} else if (t + 1 < t_end) {{
+                load_kv((t + 1) * 64, 0, kb, kss{k_aligned_arg}, sv_nxt);
+            }}
+            int o_base = dc * ({v_nt_per_warp} * 2);
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {{
+                int vr = kt * 16 + (lane & 15);
+                #pragma unroll
+                for (int nt = 0; nt < {v_nt_per_warp}; ++nt) {{
+                    int vc = (wd * {v_nt_per_warp} + nt) * 2 + ((lane >> 4) & 1);
+                    uint32_t b0, b1, b2, b3;
+                    jt_bf16_fa2_ldm4_t(b0, b1, b2, b3, sv_cur + vr * 64 + jt_bf16_fa2_swz(vr, vc));
+                    jt_bf16_fa2_mma(o_reg[o_base + nt*2 + 0][0], o_reg[o_base + nt*2 + 0][1],
+                                    o_reg[o_base + nt*2 + 0][2], o_reg[o_base + nt*2 + 0][3],
+                                    p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b0, b1);
+                    jt_bf16_fa2_mma(o_reg[o_base + nt*2 + 1][0], o_reg[o_base + nt*2 + 1][1],
+                                    o_reg[o_base + nt*2 + 1][2], o_reg[o_base + nt*2 + 1][3],
+                                    p_reg[kt][0], p_reg[kt][1], p_reg[kt][2], p_reg[kt][3], b2, b3);
+                }}
+            }}
+            if (dc + 1 < D_CHUNKS || t + 1 < t_end) {{
+                asm volatile("cp.async.wait_group 0;\\n");
+                __syncthreads();
+            }}
+        }}
+    }}
+
+    {epilogue}
+}}
+{combine_kernel}
+}} // namespace jittor
+"""
+
+
+def _bf16_mma_fa2_supports(
         query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         scale=None, enable_gqa=False, **kwargs):
-    del scale, kwargs
-    if attn_mask is not None or float(dropout_p or 0.0) != 0.0 or enable_gqa:
+    del scale, enable_gqa, kwargs
+    if float(dropout_p or 0.0) != 0.0:
         return False
     if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
         return False
@@ -993,24 +1824,46 @@ def _bf16_mma_fa2_d64_supports(
     b, h, lq, d = (int(s) for s in query.shape)
     kb, kh, lk, kd = (int(s) for s in key.shape)
     vb, vh, lv, vd = (int(s) for s in value.shape)
-    if d != 64 or kd != 64 or vd != 64 or kb != b or vb != b or kh != h or vh != h or lv != lk:
+    if d not in (64, 128, 256, 512) or kd != d or vd != d:
+        return False
+    if kb != b or vb != b or kh <= 0 or vh != kh or (h % kh) != 0 or lv != lk:
         return False
     if b <= 0 or h <= 0 or lq < 128 or lk < 128:
         return False
+    q_blocks = (lq + (63 if d == 64 else 31)) // (64 if d == 64 else 32)
+    max_sk = 3 if d == 64 else 2
+    if b * h * max_sk * q_blocks > 0x7fffffff or b * h * lq > 0x7fffffff:
+        return False
     if _bf16_cuda_min_arch() < 80:
         return False
+    if attn_mask is not None:
+        if is_causal:
+            return False
+        if _detect_sliding_window_causal(attn_mask, lq, lk, b) <= 0:
+            return False
     return True
 
 
-def _bf16_mma_fa2_d64_cuda(
+_bf16_mma_fa2_d64_supports = _bf16_mma_fa2_supports
+
+
+def _bf16_mma_fa2_cuda(
         query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         scale=None, enable_gqa=False, **kwargs):
-    if not _bf16_mma_fa2_d64_supports(
+    if not _bf16_mma_fa2_supports(
             query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
             is_causal=is_causal, scale=scale, enable_gqa=enable_gqa, **kwargs):
         return None
     b, h, lq, d = (int(s) for s in query.shape)
+    kh = int(key.shape[1])
     lk = int(key.shape[2])
+    group_size = h // kh
+    window_size = 0
+    if attn_mask is not None:
+        window_size = _detect_sliding_window_causal(attn_mask, lq, lk, b)
+        if window_size <= 0:
+            return None
+        is_causal = True
     scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
     scale_log2e = scale_val * 1.4426950408889634
 
@@ -1020,6 +1873,79 @@ def _bf16_mma_fa2_d64_cuda(
     seq_major_out = (h > 1 and lq > 1)
     out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
 
+    def _layouts_aligned(items):
+        return (
+            max(int(root.numel()) for root, _, _ in items) < (1 << 30)
+            and all(
+                (int(root._storage_offset()) % 8 == 0
+                 and off % 8 == 0 and st[0] % 8 == 0 and st[1] % 8 == 0 and st[2] % 8 == 0)
+                for root, st, off in items
+            )
+        )
+
+    if d in (128, 256, 512):
+        layouts = []
+        for t in (query, key, value):
+            lay = _dense_storage_layout_4d_bf16(t)
+            if lay is None:
+                tc = t.contiguous().stop_grad()
+                lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
+            layouts.append(lay)
+        (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = layouts
+        for r in (qr, kr, vr):
+            r.__dict__.pop("_jt_packed_4d_views", None)
+        aligned_qkv = _layouts_aligned(layouts)
+        suffix = "" if aligned_qkv else "LL"
+        q_blocks = (lq + 31) // 32
+        bh = b * h
+        sk_wide = 2 if (bh * q_blocks < 96 and lk >= 256) else 1
+        threads = 256 if d == 512 else 128
+        smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
+        smem_cfg = (
+            f"static bool jt_fa2_smem_cfg = false;\n"
+            f"if (!jt_fa2_smem_cfg) {{\n"
+            f"    cudaFuncSetAttribute(jittor::jt_bf16_mma_fa2_d{d}, "
+            f"cudaFuncAttributeMaxDynamicSharedMemorySize, {smem_bytes});\n"
+            f"    jt_fa2_smem_cfg = true;\n"
+            f"}}\n"
+        ) if smem_bytes > 49152 else ""
+        header = _bf16_mma_fa2_wide_header(
+            d, sk_wide, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
+            group_size=group_size, window_size=window_size)
+        if sk_wide == 1:
+            src = (
+                f"{smem_cfg}"
+                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * q_blocks}u, {threads}, {smem_bytes}>>>("
+                f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
+                f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
+                f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
+                f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+            )
+            out = jt.code(out_shape, "bfloat16", [qr, kr, vr], cuda_header=header, cuda_src=src).stop_grad()
+        else:
+            src = (
+                f"{smem_cfg}"
+                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * sk_wide * q_blocks}u, {threads}, {smem_bytes}>>>("
+                f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
+                f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
+                f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
+                f"out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                f"jittor::jt_bf16_fa2_combine_d{d}<<<{bh * lq}u, 128>>>("
+                f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
+                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+            )
+            out, _, _ = jt.code(
+                [out_shape, (bh, sk_wide, lq, d), (bh, sk_wide, lq)],
+                ["bfloat16", "float32", "float32"],
+                [qr, kr, vr],
+                cuda_header=header,
+                cuda_src=src,
+            )
+            out = out.stop_grad()
+        return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+
+    # d == 64 path
     q_blocks = (lq + 63) // 64
     total_blocks = b * h * q_blocks
     n_tiles_64 = (lk + 63) // 64
@@ -1035,65 +1961,94 @@ def _bf16_mma_fa2_d64_cuda(
     else:
         sk = 1
 
-    def _layouts_aligned(items):
-        return (
-            max(int(root.numel()) for root, _, _ in items) < (1 << 30)
-            and all(
-                (int(root._storage_offset()) % 8 == 0
-                 and off % 8 == 0 and st[0] % 8 == 0 and st[1] % 8 == 0 and st[2] % 8 == 0)
-                for root, st, off in items
-            )
-        )
+    if window_size == 0 and group_size == 1:
+        q_cat = _peel_concat_dim2_bf16(query)
+        k_cat = _peel_concat_dim2_bf16(key)
+        v_cat = _peel_concat_dim2_bf16(value)
+        if q_cat is not None and k_cat is not None and v_cat is not None:
+            lq0, ql0, ql1 = q_cat
+            lk0, kl0, kl1 = k_cat
+            lv0, vl0, vl1 = v_cat
+            all_six = (ql0, ql1, kl0, kl1, vl0, vl1)
+            if _layouts_aligned(all_six):
+                (qr0, qs0, qo0), (qr1, qs1, qo1) = ql0, ql1
+                (kr0, ks0, ko0), (kr1, ks1, ko1) = kl0, kl1
+                (vr0, vs0, vo0), (vr1, vs1, vo1) = vl0, vl1
+                header = _bf16_mma_fa2_d64_header(
+                    bn, sk, bool(is_causal), seq_major_out, aligned_qkv=True, two_stream=True)
+                args_str = (
+                    f"in0_p + {qo0}, {qs0[0]}, {qs0[1]}, {qs0[2]}, "
+                    f"in1_p + {qo1}, {qs1[0]}, {qs1[1]}, {qs1[2]}, {lq0}, "
+                    f"in2_p + {ko0}, {ks0[0]}, {ks0[1]}, {ks0[2]}, "
+                    f"in3_p + {ko1}, {ks1[0]}, {ks1[1]}, {ks1[2]}, {lk0}, "
+                    f"in4_p + {vo0}, {vs0[0]}, {vs0[1]}, {vs0[2]}, "
+                    f"in5_p + {vo1}, {vs1[0]}, {vs1[1]}, {vs1[2]}, {lv0}, "
+                )
+                inputs_six = [qr0, qr1, kr0, kr1, vr0, vr1]
+                if sk == 1:
+                    src = (
+                        f"jittor::jt_bf16_mma_fa2_d64<<<{b * h * q_blocks}u, 128>>>("
+                        f"{args_str}out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                        f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+                    )
+                    out = jt.code(out_shape, "bfloat16", inputs_six, cuda_header=header, cuda_src=src).stop_grad()
+                else:
+                    bh = b * h
+                    comb_blocks = (bh * lq + 3) // 4
+                    src = (
+                        f"jittor::jt_bf16_mma_fa2_d64<<<{bh * sk * q_blocks}u, 128>>>("
+                        f"{args_str}out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                        f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}u, 128>>>("
+                        f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
+                        f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+                    )
+                    out, _, _ = jt.code(
+                        [out_shape, (bh, sk, lq, d), (bh, sk, lq)],
+                        ["bfloat16", "float32", "float32"],
+                        inputs_six,
+                        cuda_header=header,
+                        cuda_src=src,
+                    )
+                    out = out.stop_grad()
+                return out.transpose((0, 2, 1, 3)) if seq_major_out else out
 
-    q_cat = _peel_concat_dim2_bf16(query)
-    k_cat = _peel_concat_dim2_bf16(key)
-    v_cat = _peel_concat_dim2_bf16(value)
-    if q_cat is not None and k_cat is not None and v_cat is not None:
-        lq0, ql0, ql1 = q_cat
-        lk0, kl0, kl1 = k_cat
-        lv0, vl0, vl1 = v_cat
-        all_six = (ql0, ql1, kl0, kl1, vl0, vl1)
-        if _layouts_aligned(all_six):
-            (qr0, qs0, qo0), (qr1, qs1, qo1) = ql0, ql1
-            (kr0, ks0, ko0), (kr1, ks1, ko1) = kl0, kl1
-            (vr0, vs0, vo0), (vr1, vs1, vo1) = vl0, vl1
-            header = _bf16_mma_fa2_d64_header(
-                bn, sk, bool(is_causal), seq_major_out, aligned_qkv=True, two_stream=True)
-            args_str = (
-                f"in0_p + {qo0}, {qs0[0]}, {qs0[1]}, {qs0[2]}, "
-                f"in1_p + {qo1}, {qs1[0]}, {qs1[1]}, {qs1[2]}, {lq0}, "
-                f"in2_p + {ko0}, {ks0[0]}, {ks0[1]}, {ks0[2]}, "
-                f"in3_p + {ko1}, {ks1[0]}, {ks1[1]}, {ks1[2]}, {lk0}, "
-                f"in4_p + {vo0}, {vs0[0]}, {vs0[1]}, {vs0[2]}, "
-                f"in5_p + {vo1}, {vs1[0]}, {vs1[1]}, {vs1[2]}, {lv0}, "
-            )
-            inputs_six = [qr0, qr1, kr0, kr1, vr0, vr1]
-            if sk == 1:
+    # Try peeling pending BF16 NeoX RoPE from Q (rotated once in SMEM before the
+    # K-tile loop, avoiding inner-loop barriers and redundant K recomputation).
+    # Keep sliding-window kernels on the minimal-register path where packed-slice
+    # NeoX RoPE already avoids slice copies without adding FA2 register pressure.
+    if sk == 1 and window_size == 0:
+        q_rope = _peel_neox_rope_4d_bf16(query, b, lq, d)
+        if q_rope is not None:
+            kv_layouts = []
+            for t in (key, value):
+                lay = _dense_storage_layout_4d_bf16(t)
+                if lay is None:
+                    tc = t.contiguous().stop_grad()
+                    lay = (tc, tuple(int(s) for s in tc._storage_strides()), 0)
+                kv_layouts.append(lay)
+            rope_layouts = (q_rope[0], kv_layouts[0], kv_layouts[1])
+            if _layouts_aligned(rope_layouts):
+                (qr, qs, qo), (kr, ks, ko), (vr, vs, vo) = rope_layouts
+                cos_var, cos_sb, sin_var, sin_sb = q_rope[1], q_rope[2], q_rope[3], q_rope[4]
+                for r in (qr, kr, vr):
+                    r.__dict__.pop("_jt_packed_4d_views", None)
+                header = _bf16_mma_fa2_d64_header(
+                    bn, 1, bool(is_causal), seq_major_out, aligned_qkv=True,
+                    group_size=group_size, window_size=window_size, fuse_neox_rope=True)
                 src = (
-                    f"jittor::jt_bf16_mma_fa2_d64<<<dim3({q_blocks}, {b * h}), 128>>>("
-                    f"{args_str}out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+                    f"jittor::jt_bf16_mma_fa2_d64<<<{b * h * q_blocks}u, 128>>>("
+                    f"in0_p + {qo}, {qs[0]}, {qs[1]}, {qs[2]}, "
+                    f"in1_p + {ko}, {ks[0]}, {ks[1]}, {ks[2]}, "
+                    f"in2_p + {vo}, {vs[0]}, {vs[1]}, {vs[2]}, "
+                    f"in3_p, {cos_sb}, in4_p, {sin_sb}, "
+                    f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
                     f"CHECK(cudaGetLastError() == cudaSuccess);\n"
                 )
-                out = jt.code(out_shape, "bfloat16", inputs_six, cuda_header=header, cuda_src=src).stop_grad()
-            else:
-                bh = b * h
-                comb_blocks = (bh * lq + 3) // 4
-                src = (
-                    f"jittor::jt_bf16_mma_fa2_d64<<<dim3({q_blocks}, {bh * sk}), 128>>>("
-                    f"{args_str}out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                    f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}, 128>>>("
-                    f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
-                    f"CHECK(cudaGetLastError() == cudaSuccess);\n"
-                )
-                out, _, _ = jt.code(
-                    [out_shape, (bh, sk, lq, d), (bh, sk, lq)],
-                    ["bfloat16", "float32", "float32"],
-                    inputs_six,
-                    cuda_header=header,
-                    cuda_src=src,
-                )
-                out = out.stop_grad()
-            return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+                out = jt.code(
+                    out_shape, "bfloat16", [qr, kr, vr, cos_var, sin_var],
+                    cuda_header=header, cuda_src=src,
+                ).stop_grad()
+                return out.transpose((0, 2, 1, 3)) if seq_major_out else out
 
     layouts = []
     for t in (query, key, value):
@@ -1109,10 +2064,12 @@ def _bf16_mma_fa2_d64_cuda(
     aligned_qkv = _layouts_aligned(layouts)
     suffix = "" if aligned_qkv else "LL"
 
-    header = _bf16_mma_fa2_d64_header(bn, sk, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv)
+    header = _bf16_mma_fa2_d64_header(
+        bn, sk, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
+        group_size=group_size, window_size=window_size)
     if sk == 1:
         src = (
-            f"jittor::jt_bf16_mma_fa2_d64<<<dim3({q_blocks}, {b * h}), 128>>>("
+            f"jittor::jt_bf16_mma_fa2_d64<<<{b * h * q_blocks}u, 128>>>("
             f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
             f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
             f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
@@ -1124,12 +2081,12 @@ def _bf16_mma_fa2_d64_cuda(
         bh = b * h
         comb_blocks = (bh * lq + 3) // 4
         src = (
-            f"jittor::jt_bf16_mma_fa2_d64<<<dim3({q_blocks}, {bh * sk}), 128>>>("
+            f"jittor::jt_bf16_mma_fa2_d64<<<{bh * sk * q_blocks}u, 128>>>("
             f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
             f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
             f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
             f"out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-            f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}, 128>>>("
+            f"jittor::jt_bf16_fa2_combine_d64<<<{comb_blocks}u, 128>>>("
             f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
             f"CHECK(cudaGetLastError() == cudaSuccess);\n"
         )
@@ -1144,7 +2101,13 @@ def _bf16_mma_fa2_d64_cuda(
     return out.transpose((0, 2, 1, 3)) if seq_major_out else out
 
 
+_bf16_mma_fa2_d64_cuda = _bf16_mma_fa2_cuda
+
 register_kernel("nn.fused_attention", "cuda",
-                _bf16_mma_fa2_d64_cuda,
-                supports=_bf16_mma_fa2_d64_supports,
+                _bf16_mma_fa2_cuda,
+                supports=_bf16_mma_fa2_supports,
+                priority=11)
+register_kernel("nn.fused_attention_gqa", "cuda",
+                _bf16_mma_fa2_cuda,
+                supports=_bf16_mma_fa2_supports,
                 priority=11)

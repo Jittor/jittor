@@ -553,16 +553,52 @@ def _array_keep_dtype(data):
     # buffer tensors) -> coerce to a base ndarray (same data, no copy).
     if isinstance(data, _np.ndarray) and type(data) is not _np.ndarray:
         data = _np.asarray(data)
-    if isinstance(data, _np.ndarray):
+    if isinstance(data, (_np.ndarray, _np.generic)):
         dn = data.dtype.name
         # jt.array(numpy_int64) silently downcasts to int32, OVERFLOWING values
         # that don't fit in 32 bits (e.g. byte counts ~1e10) BEFORE any later
         # .int64() cast can recover them. Build the wide-dtype Var directly.
-        if dn in ("int64", "uint64"):
-            return jt.array(data, dtype="int64")
-        if dn == "float64":
-            return jt.array(data, dtype="float64")
+        if dn in ("int64", "uint64", "float64", "complex128"):
+            return jt.array(data, dtype=dn)
     return jt.array(data)
+
+
+def _wrap_unsigned_nep50_ints(_np, obj):
+    if isinstance(obj, (bool, _np.bool_)):
+        return int(obj)
+    if isinstance(obj, (int, _np.integer)):
+        iv = int(obj)
+        if iv < -(1 << 63) or iv >= (1 << 64):
+            raise OverflowError(f"Python integer {iv} out of bounds for uint64")
+        return iv & 0xFFFFFFFFFFFFFFFF
+    if isinstance(obj, list):
+        return [_wrap_unsigned_nep50_ints(_np, item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_wrap_unsigned_nep50_ints(_np, item) for item in obj)
+    return obj
+
+
+def _asarray_compat(_np, data, dtype):
+    if dtype is None:
+        return _np.asarray(data)
+    try:
+        return _np.asarray(data, dtype=dtype)
+    except OverflowError:
+        target = _np.dtype(dtype)
+        if target.kind not in ("i", "u"):
+            raise
+        # Under NumPy 2.0 (NEP 50), converting out-of-range Python ints
+        # directly to a narrower or unsigned integer dtype raises OverflowError
+        # instead of two's-complement wrapping as in PyTorch and NumPy 1.x.
+        try:
+            return _np.asarray(data, dtype=_np.int64).astype(target)
+        except OverflowError:
+            if target.kind == "u":
+                try:
+                    return _np.asarray(data, dtype=_np.uint64).astype(target)
+                except OverflowError:
+                    return _np.asarray(_wrap_unsigned_nep50_ints(_np, data), dtype=_np.uint64).astype(target)
+            raise
 
 
 _BUILTIN_SCALARS = frozenset((bool, int, float, complex))
@@ -642,7 +678,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
         elif isinstance(data, (_np.ndarray, _np.generic)):
             # NumPy input carries its own dtype; explicit conversion happens
             # before the native array constructor can narrow it.
-            data = _np.asarray(data, dtype=_jittor_dtype_name(storage_dtype))
+            data = _asarray_compat(_np, data, _jittor_dtype_name(storage_dtype))
             v = _array_keep_dtype(data)          # explicit numpy: preserve dtype (torch does too)
         else:
             # torch's tensor/as_tensor([t1, t2, ...]) flattens SCALAR tensors into a
@@ -661,7 +697,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
                 ds = storage_dtype = str(_np.result_type(*element_dtypes))
             # Resolve Python defaults before constructing native storage. An
             # explicit float64 value must never pass through float32 first.
-            arr = _np.asarray(data, dtype=_jittor_dtype_name(storage_dtype))
+            arr = _asarray_compat(_np, data, _jittor_dtype_name(storage_dtype))
             if ds is None and arr.dtype.kind in ("f", "c"):
                 getter = getattr(g, "get_default_dtype", None)
                 default_dtype = _dtype_to_str(getter()) if getter is not None else "float32"

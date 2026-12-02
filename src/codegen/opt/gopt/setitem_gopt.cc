@@ -11,6 +11,7 @@
 #include "ops/composite/getitem_op.h"
 #include "ops/reindex_op.h"
 #include "ops/op_register.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 
@@ -431,6 +432,8 @@ static bool all_fusable_consumers(Var* v) {
 }
 
 static void getitem_to_fusable_reindex(GetitemOp* op) {
+    if (op->execution_backend() != BackendId::Cuda)
+        return;
     if (op->storage_view || op->outputs().size() != 1 || op->ns.get(GetitemOp::_inplace)
             || op->flag(OpFlags::_custom_flag) || is_kept_op(op))
         return;
@@ -522,6 +525,7 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     VarPtr rv = make_reindex(in, target_var->shape, move(indexes), 0.0, {}, {idx});
     auto* rop_new = static_cast<ReindexOp*>(rv->input());
     rop_new->wrap_neg = true;
+    rop_new->check_bounds = true;
     if (target_var != out) {
         target_var->share_src = nullptr;
         target_var->share_offset = 0;

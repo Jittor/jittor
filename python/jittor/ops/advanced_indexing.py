@@ -35,12 +35,19 @@ def index_add_(x, dim, index, tensor):
         [  1.,   1.,   1.],
         [  5.,   6.,   7.]])
     """
+    d = _indexing_dim("index_add_", x, dim)
     if len(index.shape) != 1:
         raise ValueError("index_add_: index must be one-dimensional")
-    if tensor.shape[0] != index.shape[0]:
+    if tensor.ndim != x.ndim:
         raise ValueError(
-            "index_add_: tensor and index lengths differ ({} vs {})".format(
-                tensor.shape[0], index.shape[0]
+            "index_add_: tensor and self must have the same number of dimensions ({} vs {})".format(
+                tensor.ndim, x.ndim
+            )
+        )
+    if tensor.shape[d] != index.shape[0]:
+        raise ValueError(
+            "index_add_: tensor and index lengths along dim {} differ ({} vs {})".format(
+                d, tensor.shape[d], index.shape[0]
             )
         )
     # torch parity: index_add_ ACCUMULATES all contributions at DUPLICATE indices
@@ -48,7 +55,7 @@ def index_add_(x, dim, index, tensor):
     # which compiles to a read-add-write and is LAST-WRITE-WINS for dups (drops the
     # earlier contribution). Route through the dup-correct out-of-place index_add
     # (scatter_add path) and assign back in place. See test_torch_compat_scatter.py.
-    x.assign(x.index_add(dim, index, tensor))
+    x.assign(x.index_add(d, index, tensor))
 
 
 def nonzero(x):
@@ -325,7 +332,7 @@ def index_add(x, dim, index, source, alpha=1):
     ACCUMULATING duplicate indices. jittor's native index_add_ uses `+=` on an advanced
     index, which is last-write-wins (does NOT accumulate dups), so route through
     scatter_add (the proper reduce='add' path) with the 1-D index broadcast to source. '''
-    d = dim if dim >= 0 else dim + x.ndim
+    d = _indexing_dim("index_add", x, dim)
     _ensure_cuda_indexing()
     result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
     if result is not None:

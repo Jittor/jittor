@@ -9,6 +9,8 @@ namespace jittor {
 struct CudaLaunchOp : Op {
     static constexpr bool accepts_storage_strides = true;
 
+    static constexpr uint64 kLaunchFlagCooperative = 1ULL << 0;
+
     enum ParamKind : int {
         kInputPtr = 0,
         kOutputPtr = 1,
@@ -36,6 +38,7 @@ struct CudaLaunchOp : Op {
     uint64 profile_scratch_bytes = 0;
     uint64 profile_scratch_align = 1;
     int expected_device = 0;
+    uint64 launch_flags = 0;
     vector<int> param_kinds;
     vector<uint64> param_values;
     vector<int> aligned_slots;

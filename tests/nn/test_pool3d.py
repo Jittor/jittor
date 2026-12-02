@@ -476,5 +476,58 @@ class TestMaxPool3dIndicesCuda(TestMaxPool3dIndices):
             _test_policy_stack.enter_context(jt.runtime.scope(use_cuda=0))
 
 
+class TestAdaptiveAndCeilingPoolRegressions(unittest.TestCase):
+    """Regressions for #452, #469 (AdaptiveMaxPool out>in) and #596 (MaxPool2d ceil/pad)."""
+
+    @jt.flag_scope(use_cuda=0)
+    def test_adaptive_max_pool_2d_and_3d_output_larger_than_input(self):
+        x2_np = np.arange(1, 1 + 2 * 3 * 4, dtype=np.float32).reshape(1, 2, 3, 4)
+        x2 = jt.array(x2_np)
+        y2, idx2 = jt.nn.AdaptiveMaxPool2d((5, 6), return_indices=True)(x2)
+        self.assertEqual(tuple(y2.shape), (1, 2, 5, 6))
+        self.assertEqual(tuple(idx2.shape), (1, 2, 5, 6))
+        self.assertEqual(str(idx2.dtype), "int64")
+        for oh in range(5):
+            sh, eh = (oh * 3) // 5, ((oh + 1) * 3 + 4) // 5
+            for ow in range(6):
+                sw, ew = (ow * 4) // 6, ((ow + 1) * 4 + 5) // 6
+                sub = x2_np[:, :, sh:eh, sw:ew]
+                np.testing.assert_allclose(y2.numpy()[:, :, oh, ow], sub.max(axis=(2, 3)))
+        # Unbatched 3D input supported
+        y2_3d = jt.nn.AdaptiveMaxPool2d((5, 6))(jt.array(x2_np[0]))
+        np.testing.assert_allclose(y2_3d.numpy(), y2.numpy()[0])
+
+        x3_np = np.arange(1, 1 + 2 * 3 * 3 * 4, dtype=np.float32).reshape(1, 2, 3, 3, 4)
+        y3, idx3 = jt.nn.AdaptiveMaxPool3d((5, 4, 6), return_indices=True)(jt.array(x3_np))
+        self.assertEqual(tuple(y3.shape), (1, 2, 5, 4, 6))
+        self.assertEqual(tuple(idx3.shape), (1, 2, 5, 4, 6))
+        self.assertEqual(str(idx3.dtype), "int64")
+        for od in range(5):
+            sd, ed = (od * 3) // 5, ((od + 1) * 3 + 4) // 5
+            for oh in range(4):
+                sh, eh = (oh * 3) // 4, ((oh + 1) * 3 + 3) // 4
+                for ow in range(6):
+                    sw, ew = (ow * 4) // 6, ((ow + 1) * 4 + 5) // 6
+                    sub = x3_np[:, :, sd:ed, sh:eh, sw:ew]
+                    np.testing.assert_allclose(y3.numpy()[:, :, od, oh, ow], sub.max(axis=(2, 3, 4)))
+
+        y3_avg = jt.nn.AdaptiveAvgPool3d((5, 4, 6))(jt.array(x3_np))
+        self.assertEqual(tuple(y3_avg.shape), (1, 2, 5, 4, 6))
+        self.assertTrue(np.isfinite(y3_avg.numpy()).all())
+
+    @jt.flag_scope(use_cuda=0)
+    def test_max_pool2d_ceil_mode_drops_all_padding_window_and_rejects_excess_padding(self):
+        # Regression for #596: ceil_mode=True with padding must drop trailing
+        # windows starting inside right/bottom padding instead of writing -FLT_MAX.
+        x = jt.ones((1, 1, 4, 4), dtype="float32")
+        y = jt.nn.MaxPool2d(kernel_size=2, stride=2, padding=1, ceil_mode=True)(x)
+        self.assertEqual(tuple(y.shape), (1, 1, 3, 3))
+        np.testing.assert_array_equal(y.numpy(), np.ones((1, 1, 3, 3), dtype=np.float32))
+        with self.assertRaises(RuntimeError):
+            jt.nn.MaxPool2d(kernel_size=3, stride=1, padding=2)
+        with self.assertRaises(RuntimeError):
+            jt.nn.MaxPool3d(kernel_size=3, stride=1, padding=2)
+
+
 if __name__ == "__main__":
     unittest.main()

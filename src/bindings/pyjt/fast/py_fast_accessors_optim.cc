@@ -42,7 +42,7 @@ PyObject* pending_host_scalar(VarHolder* value) {
     for (int hop = 0; hop < 4; ++hop) {
         if (v->is_finished()) break;
         Op* op = v->input();
-        if (!op) break;
+        if (!op || op_has_control_deps(op)) Py_RETURN_NONE;
         if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to())
                 || (op->is_op(op_ids::unary()) && op->ns == ns_cast))
                 && op->_inputs.size() == 1) {
@@ -57,7 +57,7 @@ PyObject* pending_host_scalar(VarHolder* value) {
             || version->externally_visible.load(std::memory_order_relaxed)))
         Py_RETURN_NONE;
     Op* op = v->input();
-    if (!op || !op->is_op(op_ids::array())) Py_RETURN_NONE;
+    if (!op || !op->is_op(op_ids::array()) || op_has_control_deps(op)) Py_RETURN_NONE;
     auto* arr = static_cast<ArrayOp*>(op);
     if (!arr->host_value_known()) Py_RETURN_NONE;
     double out = 0.0;
@@ -100,7 +100,7 @@ bool extract_pending_host_f32(Var* v, float& out_f32) {
     for (int hop = 0; hop < 4; ++hop) {
         if (v->is_finished()) return false;
         Op* op = v->input();
-        if (!op) return false;
+        if (!op || op_has_control_deps(op)) return false;
         if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to())
                 || (op->is_op(op_ids::unary()) && op->ns == ns_cast))
                 && op->_inputs.size() == 1) {
@@ -115,7 +115,7 @@ bool extract_pending_host_f32(Var* v, float& out_f32) {
             || version->externally_visible.load(std::memory_order_relaxed)))
         return false;
     Op* op = v->input();
-    if (!op || !op->is_op(op_ids::array())) return false;
+    if (!op || !op->is_op(op_ids::array()) || op_has_control_deps(op)) return false;
     auto* arr = static_cast<ArrayOp*>(op);
     if (!arr->host_value_known()) return false;
     const NanoString dt = v->dtype();

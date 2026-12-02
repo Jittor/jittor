@@ -85,7 +85,7 @@ __global__ void _jt_ce_fwd_k(
         }
 
         const AccT w_t = ignored ? (AccT)0 : (has_weight ? wp[t] : (AccT)1);
-        if (ignored) {
+        if (ignored || w_t == (AccT)0) {
             if (tid == 0) {
                 loss_p[row] = (LossOutType)0;
                 max_p[row] = (AccT)0;

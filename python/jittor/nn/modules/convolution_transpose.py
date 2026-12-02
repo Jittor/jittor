@@ -126,8 +126,11 @@ class ConvTranspose3d(jt.Module):
 
         # added
         self.dilation = dilation
+        self.groups = groups
         self.group = groups
-        assert groups==1, "Group conv not supported yet."
+        assert groups > 0, f"groups must be a positive integer, got {groups}"
+        assert in_channels % groups == 0, "in_channels must be divisible by groups"
+        assert out_channels % groups == 0, "out_channels must be divisible by groups"
 
         self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size, kernel_size)
         self.stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
@@ -144,7 +147,7 @@ class ConvTranspose3d(jt.Module):
             self.output_padding[2] < max(self.stride[2], self.dilation[2]), \
             "output padding must be smaller than max(stride, dilation)"
 
-        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels) + self.kernel_size, dtype="float")
+        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels // groups) + self.kernel_size, dtype="float")
         if bias:
             fan=1
             for i in self.weight.shape[1:]:

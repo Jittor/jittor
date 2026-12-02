@@ -8,6 +8,7 @@
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "bindings/pyjt/py_type_lifetime.h"
 #include "ops/op_register.h"
+#include "ops/broadcast_to_op.h"
 #include "core/op.h"
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
@@ -75,6 +76,14 @@ PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pe
 
 inline bool is_var(PyObject* value) {
     return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);
+}
+
+inline bool op_has_control_deps(Op* op) {
+    if (!op) return false;
+    for (auto& e : op->_inputs) {
+        if (e.reverse().index < 0) return true;
+    }
+    return false;
 }
 
 inline bool is_floating(NanoString dtype) {
@@ -177,7 +186,7 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
 }
 
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || accelerator_backend_id() != BackendId::Cuda) return false;
     if (!is_plain_frontend_var(obj)) return false;

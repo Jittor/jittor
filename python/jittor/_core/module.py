@@ -4,6 +4,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 import weakref
 import itertools
+import warnings
 import numpy as np
 from builtins import int as ori_int
 from jittor_core import Var, ops
@@ -277,16 +278,20 @@ class _ModuleVars(MutableMapping):
                             setattr(value, flag, getattr(old, flag))
                         except Exception:
                             pass
-        object.__setattr__(owner, name, value)
+        if self._kind == "parameters":
+            owner._set_var_slot(name, value)
+        else:
+            object.__setattr__(owner, name, value)
 
     def __delitem__(self, name):
         self[name]
         owner = self._module()
         attrs = vars(owner)
-        attrs.pop(name, None)
         if self._kind == "parameters":
+            owner._del_var_slot(name)
             attrs.get("_parameter_names", set()).discard(name)
         else:
+            attrs.pop(name, None)
             attrs.get("_buffer_names", set()).discard(name)
             attrs.get("_non_persistent_buffer_names", set()).discard(name)
 
@@ -440,8 +445,26 @@ class Module:
         keeps them in ``self.params`` and overrides this; every traversal used to
         carry its own ``if isinstance(v, ParameterList): dc = v.params``.
         '''
-        return [(k, v) for k, v in self.__dict__.items()
-                if isinstance(v, Var) and not (type(k) is str and k[:1] == "_")]
+        d = self.__dict__
+        buffer_names = d.get("_buffer_names", ())
+        parameter_names = d.get("_parameter_names", ())
+        return [(k, v) for k, v in d.items()
+                if isinstance(v, Var)
+                and (not (type(k) is str and k[:1] == "_")
+                     or k in buffer_names
+                     or k in parameter_names)]
+
+    def _get_var_slot(self, name):
+        attrs = self.__dict__
+        if name in attrs:
+            return attrs[name]
+        raise KeyError(name)
+
+    def _set_var_slot(self, name, value):
+        object.__setattr__(self, name, value)
+
+    def _del_var_slot(self, name):
+        self.__dict__.pop(name, None)
 
     def _var_roles(self):
         ''' Classify every Var this module owns: ``[(key, var, role)]``.
@@ -944,6 +967,23 @@ class Module:
                 ret = res
         return ret
 
+    def _run_always_call_forward_hooks(self, hooks, args, kw, exc):
+        for func, info in hooks:
+            try:
+                if info.get("with_kwargs"):
+                    func(self, args, kw, None)
+                else:
+                    func(self, args, None)
+            except Exception as hook_exc:
+                message = (
+                    f"always_call forward hook {func!r} failed during exception "
+                    f"handling: {type(hook_exc).__name__}: {hook_exc}"
+                )
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
+                add_note = getattr(exc, "add_note", None)
+                if callable(add_note):
+                    add_note(message)
+
     def __hooked_call__(self, *args, **kw):
         from jittor.compiler import LOG
         meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
@@ -1006,14 +1046,14 @@ class Module:
         )
         try:
             ret = self._dispatch_call(*args, **kw)
-        except BaseException:
+        except BaseException as exc:
             # torch's always_call=True: the hook runs even when the forward
             # raised. It gets None for the output there -- there is none.
             # accelerate's offload hooks use this to move weights back off the
             # GPU, so skipping it leaks device memory on every failed step.
             always = [(f, i) for f, i in fhooks if i.get("always_call")]
             if always:
-                self._run_forward_hooks(always, args, kw, None)
+                self._run_always_call_forward_hooks(always, args, kw, exc)
             raise
         bohooks = self._hooks("_output_backward_hooks")
         if bohooks:

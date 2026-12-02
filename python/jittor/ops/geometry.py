@@ -130,7 +130,14 @@ def cross(input, other, dim=-1):
     jt = _JT_GEOM
     if input.shape != other.shape:
         raise ValueError("geometry: input shape and other shape must be same")
-    if dim < 0: dim += len(input.shape)
+    ndim = len(input.shape)
+    orig_dim = dim
+    if dim < 0:
+        dim += ndim
+    if dim < 0 or dim >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
+        )
     if input.shape[dim] != 3:
         raise ValueError("geometry: input dimension must have size 3")
     if input.dtype == other.dtype:

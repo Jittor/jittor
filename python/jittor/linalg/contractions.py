@@ -37,7 +37,10 @@ def einsum(equation, *operands):
     # it shape-compatible numpy stand-ins and keep the original jittor Vars.
     fake_ops = [np_cpu.empty([1] * len(o.shape), dtype=np_cpu.float32)
                 for o in operands]
-    in_subs_str, out_sub, _ = np_cpu.core.einsumfunc._parse_einsum_input(
+    _einsumfunc = getattr(getattr(np_cpu, "_core", None), "einsumfunc", None)
+    if _einsumfunc is None:
+        _einsumfunc = np_cpu.core.einsumfunc
+    in_subs_str, out_sub, _ = _einsumfunc._parse_einsum_input(
         [equation, *fake_ops])
     in_subs = in_subs_str.split(",")
     operands = list(operands)
