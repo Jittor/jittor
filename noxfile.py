@@ -1353,8 +1353,9 @@ def docs_links(session):
 
 @nox.session(python="3.11", venv_backend="venv")
 def tutorials(session):
-    """Materialize MyST sources and execute five offline CPU tutorial smokes."""
+    """Materialize MyST sources and execute offline CPU tutorial smokes."""
     _root, env = _session_env(session, "tutorials")
+    env["JITTOR_TEST_MANUAL"] = "1"
     env["nvcc_path"] = ""
     env["JITTOR_TEST_DEVICES"] = "cpu"
     session.install(
@@ -1363,6 +1364,7 @@ def tutorials(session):
         "astunparse==1.6.3",
         "numpy==1.26.4",
         "pillow==11.0.0",
+        MATPLOTLIB,
         PYTEST,
         PYTEST_TIMEOUT,
         SETUPTOOLS,
