@@ -229,3 +229,143 @@ def test_copy_failed_publication_restores_its_previous_binding(failing_name):
     Tensor.reject = False
     _bind(Tensor)
     assert Tensor([1.0]).copy_(object()) == "replacement"
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("reinstall", [False, True])
+def test_copy_owner_publication_can_reenter_installation(phase, reinstall):
+    class Meta(type(jt.Var)):
+        armed = False
+
+        def __setattr__(cls, name, value):
+            reenter = name == "_jittor_eager_copy_owner" and cls.armed
+            if reenter:
+                cls.armed = False
+                if phase == "before":
+                    _bind(cls)
+            super().__setattr__(name, value)
+            if reenter and phase == "after":
+                _bind(cls)
+
+    class Tensor(jt.Var, metaclass=Meta):
+        def copy_(self, value):
+            return "first", value
+
+    previous = None
+    expected = "first"
+    if reinstall:
+        _bind(Tensor)
+        previous = Tensor.copy_
+
+        def replacement(self, value):
+            return "replacement", value
+
+        Tensor.copy_ = replacement
+        expected = "replacement"
+    Tensor.armed = True
+    _bind(Tensor)
+    owner_ref = weakref.ref(Tensor._jittor_eager_copy_owner)
+    gc.collect()
+    value = object()
+    tensor = Tensor([1.0])
+    assert owner_ref() is not None
+    assert Tensor.copy_.__objclass__ is Tensor
+    assert tensor.copy_(value) == (expected, value)
+    if previous is not None:
+        assert previous(tensor, value) == (expected, value)
+    _bind(Tensor)
+    assert tensor.copy_(value) == (expected, value)
+
+
+def test_copy_selected_delegate_survives_import_attribute_callback(monkeypatch):
+    import types
+    import jittor._runtime.graph_replay as replay
+
+    class Fallback:
+        def __call__(self, tensor, value):
+            return "selected", value
+
+    class Tensor(jt.Var):
+        copy_ = Fallback()
+
+    selected_ref = weakref.ref(vars(Tensor)["copy_"])
+    observed = []
+
+    def replacement(self, value):
+        return "replacement", value
+
+    class ModuleCallback(types.ModuleType):
+        armed = True
+
+        def __getattribute__(self, name):
+            if name == "_capture_state" and type(self).armed:
+                type(self).armed = False
+                Tensor.copy_ = replacement
+                gc.collect()
+                observed.append(selected_ref() is not None)
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(replay, "__class__", ModuleCallback)
+    _bind(Tensor)
+    assert observed == [True]
+    assert selected_ref() is not None
+    value = object()
+    assert Tensor([1.0]).copy_(value) == ("selected", value)
+
+
+def test_copy_failed_publication_restores_state_after_import_callback(monkeypatch):
+    import types
+    import jittor._runtime.graph_replay as replay
+
+    class Meta(type(jt.Var)):
+        def __setattr__(cls, name, value):
+            if name == "_jittor_eager_copy_owner":
+                raise RuntimeError("publication rejected after callback")
+            super().__setattr__(name, value)
+
+    class Tensor(jt.Var, metaclass=Meta):
+        def copy_(self, value):
+            return "initial", value
+
+    def replacement(self, value):
+        return "callback", value
+
+    class ModuleCallback(types.ModuleType):
+        armed = True
+
+        def __getattribute__(self, name):
+            if name == "_capture_state" and type(self).armed:
+                type(self).armed = False
+                Tensor.copy_ = replacement
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(replay, "__class__", ModuleCallback)
+    with pytest.raises(RuntimeError, match="publication rejected after callback"):
+        _bind(Tensor)
+    assert vars(Tensor)["copy_"] is replacement
+    assert "_jittor_eager_copy_owner" not in vars(Tensor)
+    value = object()
+    assert Tensor([1.0]).copy_(value) == ("callback", value)
+
+
+@pytest.mark.parametrize("publication", ["ignored", "foreign"])
+def test_copy_owner_publication_must_retain_a_valid_binding(publication):
+    class Meta(type(jt.Var)):
+        def __setattr__(cls, name, value):
+            if name == "_jittor_eager_copy_owner":
+                if publication == "foreign":
+                    super().__setattr__(name, object())
+                return
+            super().__setattr__(name, value)
+
+    class Tensor(jt.Var, metaclass=Meta):
+        def copy_(self, value):
+            return value
+
+    initial = Tensor.copy_
+    with pytest.raises(RuntimeError, match="owner publication was not retained"):
+        _bind(Tensor)
+    assert Tensor.copy_ is initial
+    assert "_jittor_eager_copy_owner" not in vars(Tensor)
+    value = object()
+    assert Tensor([1.0]).copy_(value) is value

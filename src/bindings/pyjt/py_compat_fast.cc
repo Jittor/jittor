@@ -4657,6 +4657,10 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
         PyObject* existing_copy = PyDict_GetItemString(ttype->tp_dict, "copy_");
         if (existing_copy && !(Py_TYPE(existing_copy) == &PyMethodDescr_Type
                 && reinterpret_cast<PyMethodDescrObject*>(existing_copy)->d_method == &copy_method)) {
+            // Imports and attribute access below may run Python callbacks.
+            // Keep the selected delegate alive even if a callback replaces it.
+            Py_INCREF(existing_copy);
+            PyObjHolder selected_copy(existing_copy);
             PyObjHolder gr_mod(PyImport_ImportModule("jittor._runtime.graph_replay"));
             if (gr_mod.obj) {
                 PyObjHolder st(PyObject_GetAttrString(gr_mod.obj, "_capture_state"));
@@ -4680,6 +4684,9 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
             PyObjHolder previous_owner;
             previous_owner.obj = PyDict_GetItemString(ttype->tp_dict, "_jittor_eager_copy_owner");
             Py_XINCREF(previous_owner.obj);
+            PyObjHolder previous_copy;
+            previous_copy.obj = PyDict_GetItemString(ttype->tp_dict, "copy_");
+            Py_XINCREF(previous_copy.obj);
             PyObjHolder previous_binding;
             auto previous = eager_copy_owners.find(ttype);
             if (previous != eager_copy_owners.end()) {
@@ -4690,8 +4697,26 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
             // a delegate. Restore our changes if either setter fails.
             int published = PyObject_SetAttrString(tensor_type, "_jittor_eager_copy_owner", owner.obj);
             if (published == 0) {
-                eager_copy_owners[ttype] = owner.obj;
-                published = PyObject_SetAttrString(tensor_type, "copy_", descr.obj);
+                PyObject* anchor = PyDict_GetItemString(ttype->tp_dict, "_jittor_eager_copy_owner");
+                if (anchor == owner.obj) {
+                    eager_copy_owners[ttype] = owner.obj;
+                    published = PyObject_SetAttrString(tensor_type, "copy_", descr.obj);
+                } else {
+                    // A metaclass setter can finish a nested installation.
+                    // Preserve that complete binding instead of indexing an
+                    // outer owner which the type no longer keeps alive.
+                    auto current = eager_copy_owners.find(ttype);
+                    PyObject* current_copy = PyDict_GetItemString(ttype->tp_dict, "copy_");
+                    bool nested_complete = current != eager_copy_owners.end()
+                        && current->second == anchor && anchor != previous_binding.obj
+                        && current_copy && Py_TYPE(current_copy) == &PyMethodDescr_Type
+                        && PyDescr_TYPE(current_copy) == ttype
+                        && reinterpret_cast<PyMethodDescrObject*>(current_copy)->d_method == &copy_method;
+                    if (!nested_complete) {
+                        PyErr_SetString(PyExc_RuntimeError, "native copy owner publication was not retained");
+                        published = -1;
+                    }
+                }
             }
             if (published < 0) {
                 PyObject *error_type, *error_value, *error_traceback;
@@ -4704,7 +4729,10 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
                     PyDict_SetItemString(ttype->tp_dict, "_jittor_eager_copy_owner", previous_owner.obj);
                 else
                     PyDict_DelItemString(ttype->tp_dict, "_jittor_eager_copy_owner");
-                PyDict_SetItemString(ttype->tp_dict, "copy_", state->fallback);
+                if (previous_copy.obj)
+                    PyDict_SetItemString(ttype->tp_dict, "copy_", previous_copy.obj);
+                else
+                    PyDict_DelItemString(ttype->tp_dict, "copy_");
                 PyType_Modified(ttype);
                 PyErr_Restore(error_type, error_value, error_traceback);
                 return nullptr;
