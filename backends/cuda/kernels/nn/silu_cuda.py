@@ -65,8 +65,12 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)out0_p) & 15) == 0)) {
 def _silu_no_grad_cuda(x, inplace=False):
     fast_silu = getattr(jt.core.ops, "fast_silu", None)
     if fast_silu is not None and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False):
-        return fast_silu(x)
-    return jt.code(x.shape, x.dtype, [x], cuda_src=_SILU_CUDA_SRC).stop_grad()
+        out = fast_silu(x)
+    else:
+        out = jt.code(x.shape, x.dtype, [x], cuda_src=_SILU_CUDA_SRC).stop_grad()
+    if jt.flags.no_grad and not jt.flags.amp_reg and x.placement_backend == 1 and not out.is_finished:
+        out._jt_silu_operand = (x, x.var_ptr, x._saved_storage_version(), out.var_ptr, out._saved_storage_version())
+    return out
 
 
 _SWIGLU_FWD_CUDA_SRC = r'''

@@ -560,6 +560,22 @@ def live_rate(impl, read_lr, frozen):
     return read_lr()
 
 
+def capture_already_refused():
+    """Return True when an active capture has already been refused or did a host readback."""
+    cap = _ACTIVE
+    if cap is None:
+        return False
+    if cap.refused is not None:
+        return True
+    start_rb = cap.start_readbacks
+    if start_rb is not None and _core._host_readback_count() != start_rb:
+        cap.refused = (
+            "the step read a value back to the host, so its path depends on "
+            "tensor values and cannot be replayed")
+        return True
+    return False
+
+
 def refuse(reason):
     """The step being captured cannot be replayed; it keeps running as written."""
     if _ACTIVE is not None and _ACTIVE.refused is None:
@@ -605,7 +621,7 @@ class _Capture:
                  "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
                  "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
-                 "object_arguments", "pure_code", "constant_inputs")
+                 "object_arguments", "pure_code", "constant_inputs", "start_readbacks")
 
     def __init__(self):
         self.prologue = []
@@ -631,6 +647,7 @@ class _Capture:
         self.object_arguments = None
         self.pure_code = []
         self.constant_inputs = ()
+        self.start_readbacks = None
 
 
 def _finish_normally(roots):
@@ -896,6 +913,7 @@ class StepCapture:
             outputs = []
             template = None
             readbacks = _core._host_readback_count()
+            cap.start_readbacks = readbacks
             try:
                 with _capture_barriers() as barriers, _no_auto(), parallel_linear_scope(grouping):
                     result = self._fn(*private_args, **private_kwargs)
