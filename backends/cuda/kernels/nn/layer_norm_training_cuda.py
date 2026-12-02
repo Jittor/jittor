@@ -13,7 +13,7 @@ from jittor._runtime.dispatch import dispatch_context, optional_kernel
 #: Rows at most this wide, when there are at least this many of them, go a
 #: warp each in the forward and the input gradient; see `_warp_kernels`.
 _WARP_ROW_LIMIT = 1024
-_WARP_ROWS_MIN = 64
+_WARP_ROWS_MIN = 16
 
 #: Blocks of the fused backward: each warp walks rows and leaves a partial row
 #: of each parameter gradient. 128 matches sm_89 SM count while halving partial
@@ -22,6 +22,8 @@ _FUSED_BLOCKS = 128
 
 
 def _warp_warps_per_block(rows, hidden, backward):
+    if rows <= 64:
+        return 1
     if rows <= 256:
         return 2
     if backward and hidden > 512:
@@ -1535,12 +1537,454 @@ def _add_layer_norm_bwd_sources(hidden, warp, blocks, bwd_wpb, has_grad_s, split
     return header, src
 
 
+@lru_cache(maxsize=64)
+def _add_dropout_layer_norm_fwd_sources(hidden, fwd_wpb):
+    vec4_n = hidden // 4
+    vec4_per = -(-vec4_n // 32)
+    per = -(-hidden // 32)
+    header = "#include <stdint.h>"
+    src = f"""
+    __device__ __forceinline__ float jt_adln_allsum(float v) {{
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        return v;
+    }}
+    __global__ static void add_dropout_ln_fwd_warp(
+            const float* __restrict__ a, const float* __restrict__ b,
+            const float* __restrict__ weight, const float* __restrict__ bias,
+            const in4_type* __restrict__ mask,
+            float* __restrict__ y, float* __restrict__ s_out,
+            float* __restrict__ mean, float* __restrict__ rstd,
+            long long rows, float eps, float inv_keep) {{
+        long long row = (long long)blockIdx.x * {fwd_wpb} + (threadIdx.x >> 5);
+        int lane = threadIdx.x & 31;
+        if (row >= rows) return;
+        const float* ar = a + row * {hidden}LL;
+        const float* br = b + row * {hidden}LL;
+        const in4_type* mr = mask + row * {hidden}LL;
+        float* yr = y + row * {hidden}LL;
+        float* sr = s_out + row * {hidden}LL;
+        if (({hidden} % 4 == 0)
+                && ((((size_t)a | (size_t)b | (size_t)y | (size_t)s_out | (size_t)weight | (size_t)bias) & 15u) == 0)
+                && (((size_t)mask & 3u) == 0)) {{
+            const float4* a4 = reinterpret_cast<const float4*>(ar);
+            const float4* b4 = reinterpret_cast<const float4*>(br);
+            const uchar4* m4 = reinterpret_cast<const uchar4*>(mr);
+            const float4* w4 = reinterpret_cast<const float4*>(weight);
+            const float4* bi4 = reinterpret_cast<const float4*>(bias);
+            float4* y4 = reinterpret_cast<float4*>(yr);
+            float4* s4 = reinterpret_cast<float4*>(sr);
+            float4 cache[{vec4_per}];
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < {vec4_per}; i++) {{
+                int v = lane + i * 32;
+                if (v < {vec4_n}) {{
+                    float4 av = a4[v];
+                    float4 bv = b4[v];
+                    uchar4 mv = m4[v];
+                    float4 sv = make_float4(
+                        (mv.x ? av.x * inv_keep : 0.0f) + bv.x,
+                        (mv.y ? av.y * inv_keep : 0.0f) + bv.y,
+                        (mv.z ? av.z * inv_keep : 0.0f) + bv.z,
+                        (mv.w ? av.w * inv_keep : 0.0f) + bv.w);
+                    s4[v] = sv;
+                    cache[i] = sv;
+                    sum += sv.x + sv.y + sv.z + sv.w;
+                }}
+            }}
+            float m = jt_adln_allsum(sum) / {hidden}.0f;
+            float sum_d = 0.0f, var = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < {vec4_per}; i++) {{
+                int v = lane + i * 32;
+                if (v < {vec4_n}) {{
+                    float dx = cache[i].x - m, dy = cache[i].y - m;
+                    float dz = cache[i].z - m, dw = cache[i].w - m;
+                    sum_d += dx + dy + dz + dw;
+                    var += dx * dx + dy * dy + dz * dz + dw * dw;
+                }}
+            }}
+            float dm = jt_adln_allsum(sum_d) / {hidden}.0f;
+            m += dm;
+            float v_mean = jt_adln_allsum(var) / {hidden}.0f - dm * dm;
+            float r = rsqrtf((v_mean > 0.0f ? v_mean : 0.0f) + eps);
+            if (lane == 0) {{ mean[row] = m; rstd[row] = r; }}
+            #pragma unroll
+            for (int i = 0; i < {vec4_per}; i++) {{
+                int v = lane + i * 32;
+                if (v < {vec4_n}) {{
+                    float4 val = cache[i];
+                    float4 wv = w4[v], biv = bi4[v];
+                    y4[v] = make_float4(
+                        (val.x - m) * r * wv.x + biv.x,
+                        (val.y - m) * r * wv.y + biv.y,
+                        (val.z - m) * r * wv.z + biv.z,
+                        (val.w - m) * r * wv.w + biv.w);
+                }}
+            }}
+            return;
+        }}
+        float cache[{per}];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < {per}; i++) {{
+            int j = lane + i * 32;
+            if (j < {hidden}) {{
+                float sv = (mr[j] ? ar[j] * inv_keep : 0.0f) + br[j];
+                sr[j] = sv;
+                cache[i] = sv;
+                sum += sv;
+            }} else {{
+                cache[i] = 0.0f;
+            }}
+        }}
+        float m = jt_adln_allsum(sum) / {hidden}.0f;
+        float sum_d = 0.0f, var = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < {per}; i++) {{
+            int j = lane + i * 32;
+            if (j < {hidden}) {{
+                float d = cache[i] - m;
+                sum_d += d;
+                var += d * d;
+            }}
+        }}
+        float dm = jt_adln_allsum(sum_d) / {hidden}.0f;
+        m += dm;
+        float v_mean = jt_adln_allsum(var) / {hidden}.0f - dm * dm;
+        float r = rsqrtf((v_mean > 0.0f ? v_mean : 0.0f) + eps);
+        if (lane == 0) {{ mean[row] = m; rstd[row] = r; }}
+        #pragma unroll
+        for (int i = 0; i < {per}; i++) {{
+            int j = lane + i * 32;
+            if (j < {hidden}) yr[j] = (cache[i] - m) * r * weight[j] + bias[j];
+        }}
+    }}
+    float eps = static_cast<float>(data["eps"]);
+    float inv_keep = static_cast<float>(data["inv_keep"]);
+    long long rows = in0->num / {hidden};
+    add_dropout_ln_fwd_warp<<<(unsigned)((rows + {fwd_wpb - 1}) / {fwd_wpb}), {fwd_wpb * 32}>>>(
+        in0_p, in1_p, in2_p, in3_p, in4_p, out0_p, out1_p, out2_p, out3_p, rows, eps, inv_keep);
+    CHECK(0 == cudaGetLastError());
+    """
+    return header, src
+
+
+@lru_cache(maxsize=64)
+def _add_dropout_layer_norm_bwd_sources(hidden, blocks, bwd_wpb, has_grad_s):
+    vec4_n = hidden // 4
+    vec4_per = -(-vec4_n // 32)
+    per = -(-hidden // 32)
+    threads = bwd_wpb * 32
+    if has_grad_s:
+        s_p, m_p, r_p, w_p, dm_p, dm_t = "in2_p", "in3_p", "in4_p", "in5_p", "in6_p", "in6_type"
+        gs_param = "const float* __restrict__ grad_s, "
+        gs_arg = "in1_p, "
+        gs_v4_ptr = f"const float4* gsr4 = reinterpret_cast<const float4*>(grad_s + row * {hidden}LL);"
+        gs_v4_add = "float4 gsv = gsr4[v]; outv.x += gsv.x; outv.y += gsv.y; outv.z += gsv.z; outv.w += gsv.w;"
+        gs_sc_ptr = f"const float* gsr = grad_s + row * {hidden}LL;"
+        gs_sc_add = " + gsr[j]"
+        gs_al = " | (size_t)in1_p"
+    else:
+        s_p, m_p, r_p, w_p, dm_p, dm_t = "in1_p", "in2_p", "in3_p", "in4_p", "in5_p", "in5_type"
+        gs_param = ""
+        gs_arg = ""
+        gs_v4_ptr = ""
+        gs_v4_add = ""
+        gs_sc_ptr = ""
+        gs_sc_add = ""
+        gs_al = ""
+    header = '#include "core/executor.h"\n#include <stdint.h>'
+    src = f"""
+    __device__ __forceinline__ float jt_adlnb_allsum(float v) {{
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        return v;
+    }}
+    __global__ static void add_dropout_ln_bwd_fused_vec4(
+            const float* __restrict__ grad_y, {gs_param}
+            const float* __restrict__ x, const float* __restrict__ mean,
+            const float* __restrict__ rstd, const float* __restrict__ weight,
+            const {dm_t}* __restrict__ mask,
+            float* __restrict__ grad_a, float* __restrict__ grad_b,
+            float* __restrict__ partial, long long rows, float inv_keep) {{
+        __shared__ __align__(16) float fold[{bwd_wpb}][{hidden}];
+        __shared__ __align__(16) float sw[{hidden}];
+        int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int j = threadIdx.x; j < {hidden}; j += {threads}) sw[j] = weight[j];
+        __syncthreads();
+        float4 acc_w[{vec4_per}], acc_b[{vec4_per}];
+        #pragma unroll
+        for (int i = 0; i < {vec4_per}; i++) {{
+            acc_w[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            acc_b[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }}
+        const float4* sw4 = reinterpret_cast<const float4*>(sw);
+        for (long long row = (long long)blockIdx.x * {bwd_wpb} + warp; row < rows;
+             row += (long long)gridDim.x * {bwd_wpb}) {{
+            const float4* gr4 = reinterpret_cast<const float4*>(grad_y + row * {hidden}LL);
+            const float4* xr4 = reinterpret_cast<const float4*>(x + row * {hidden}LL);
+            const uchar4* mr4 = reinterpret_cast<const uchar4*>(mask + row * {hidden}LL);
+            {gs_v4_ptr}
+            float4* da4 = reinterpret_cast<float4*>(grad_a + row * {hidden}LL);
+            float4* db4 = reinterpret_cast<float4*>(grad_b + row * {hidden}LL);
+            float m = mean[row], r = rstd[row];
+            float4 gv[{vec4_per}], xhat[{vec4_per}];
+            float sum_g = 0.0f, sum_gx = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < {vec4_per}; i++) {{
+                int v = lane + i * 32;
+                if (v < {vec4_n}) {{
+                    float4 dy = gr4[v], xv = xr4[v], wv = sw4[v];
+                    float4 xh = make_float4((xv.x - m) * r, (xv.y - m) * r,
+                                            (xv.z - m) * r, (xv.w - m) * r);
+                    float4 g = make_float4(dy.x * wv.x, dy.y * wv.y,
+                                           dy.z * wv.z, dy.w * wv.w);
+                    gv[i] = g;
+                    xhat[i] = xh;
+                    sum_g += g.x + g.y + g.z + g.w;
+                    sum_gx += g.x * xh.x + g.y * xh.y + g.z * xh.z + g.w * xh.w;
+                    acc_w[i].x += dy.x * xh.x; acc_w[i].y += dy.y * xh.y;
+                    acc_w[i].z += dy.z * xh.z; acc_w[i].w += dy.w * xh.w;
+                    acc_b[i].x += dy.x; acc_b[i].y += dy.y;
+                    acc_b[i].z += dy.z; acc_b[i].w += dy.w;
+                }}
+            }}
+            float mean_g = jt_adlnb_allsum(sum_g) / {hidden}.0f;
+            float mean_gx = jt_adlnb_allsum(sum_gx) / {hidden}.0f;
+            #pragma unroll
+            for (int i = 0; i < {vec4_per}; i++) {{
+                int v = lane + i * 32;
+                if (v < {vec4_n}) {{
+                    float4 outv = make_float4(
+                        r * (gv[i].x - mean_g - xhat[i].x * mean_gx),
+                        r * (gv[i].y - mean_g - xhat[i].y * mean_gx),
+                        r * (gv[i].z - mean_g - xhat[i].z * mean_gx),
+                        r * (gv[i].w - mean_g - xhat[i].w * mean_gx));
+                    {gs_v4_add}
+                    db4[v] = outv;
+                    uchar4 mv = mr4[v];
+                    da4[v] = make_float4(
+                        mv.x ? outv.x * inv_keep : 0.0f,
+                        mv.y ? outv.y * inv_keep : 0.0f,
+                        mv.z ? outv.z * inv_keep : 0.0f,
+                        mv.w ? outv.w * inv_keep : 0.0f);
+                }}
+            }}
+        }}
+        float4* f4 = reinterpret_cast<float4*>(fold[warp]);
+        #pragma unroll
+        for (int pass = 0; pass < 2; pass++) {{
+            #pragma unroll
+            for (int i = 0; i < {vec4_per}; i++) {{
+                int v = lane + i * 32;
+                if (v < {vec4_n}) f4[v] = pass ? acc_b[i] : acc_w[i];
+            }}
+            __syncthreads();
+            for (int j = threadIdx.x; j < {hidden}; j += {threads}) {{
+                float t = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < {bwd_wpb}; k++) t += fold[k][j];
+                partial[((long long)pass * gridDim.x + blockIdx.x) * {hidden} + j] = t;
+            }}
+            __syncthreads();
+        }}
+    }}
+    __global__ static void add_dropout_ln_bwd_fused_scalar(
+            const float* __restrict__ grad_y, {gs_param}
+            const float* __restrict__ x, const float* __restrict__ mean,
+            const float* __restrict__ rstd, const float* __restrict__ weight,
+            const {dm_t}* __restrict__ mask,
+            float* __restrict__ grad_a, float* __restrict__ grad_b,
+            float* __restrict__ partial, long long rows, float inv_keep) {{
+        __shared__ float fold[{bwd_wpb}][{hidden}];
+        __shared__ float sw[{hidden}];
+        int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int j = threadIdx.x; j < {hidden}; j += {threads}) sw[j] = weight[j];
+        __syncthreads();
+        float acc_w[{per}], acc_b[{per}];
+        #pragma unroll
+        for (int i = 0; i < {per}; i++) acc_w[i] = acc_b[i] = 0.0f;
+        for (long long row = (long long)blockIdx.x * {bwd_wpb} + warp; row < rows;
+             row += (long long)gridDim.x * {bwd_wpb}) {{
+            const float* gr = grad_y + row * {hidden}LL;
+            const float* xr = x + row * {hidden}LL;
+            const {dm_t}* mr = mask + row * {hidden}LL;
+            {gs_sc_ptr}
+            float* da = grad_a + row * {hidden}LL;
+            float* db = grad_b + row * {hidden}LL;
+            float m = mean[row], r = rstd[row];
+            float gv[{per}], xhat[{per}];
+            float sum_g = 0.0f, sum_gx = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < {per}; i++) {{
+                int j = lane + i * 32;
+                if (j < {hidden}) {{
+                    float dy = gr[j];
+                    float xh = (xr[j] - m) * r;
+                    float g = dy * sw[j];
+                    gv[i] = g; xhat[i] = xh;
+                    sum_g += g; sum_gx += g * xh;
+                    acc_w[i] += dy * xh; acc_b[i] += dy;
+                }}
+            }}
+            float mean_g = jt_adlnb_allsum(sum_g) / {hidden}.0f;
+            float mean_gx = jt_adlnb_allsum(sum_gx) / {hidden}.0f;
+            #pragma unroll
+            for (int i = 0; i < {per}; i++) {{
+                int j = lane + i * 32;
+                if (j < {hidden}) {{
+                    float dxv = r * (gv[i] - mean_g - xhat[i] * mean_gx){gs_sc_add};
+                    db[j] = dxv;
+                    da[j] = mr[j] ? dxv * inv_keep : 0.0f;
+                }}
+            }}
+        }}
+        #pragma unroll
+        for (int pass = 0; pass < 2; pass++) {{
+            #pragma unroll
+            for (int i = 0; i < {per}; i++) {{
+                int j = lane + i * 32;
+                if (j < {hidden}) fold[warp][j] = pass ? acc_b[i] : acc_w[i];
+            }}
+            __syncthreads();
+            for (int j = threadIdx.x; j < {hidden}; j += {threads}) {{
+                float t = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < {bwd_wpb}; k++) t += fold[k][j];
+                partial[((long long)pass * gridDim.x + blockIdx.x) * {hidden} + j] = t;
+            }}
+            __syncthreads();
+        }}
+    }}
+    __global__ static void add_dropout_ln_bwd_finish(
+            const float* __restrict__ partial, float* __restrict__ grad_w,
+            float* __restrict__ grad_b, int blocks) {{
+        __shared__ float sw[8][32], sb[8][32];
+        int ch = blockIdx.x * 32 + threadIdx.x;
+        float tw = 0.0f, tb = 0.0f;
+        if (ch < {hidden}) {{
+            for (int b = threadIdx.y; b < blocks; b += 8) {{
+                tw += partial[(long long)b * {hidden} + ch];
+                tb += partial[(long long)(blocks + b) * {hidden} + ch];
+            }}
+        }}
+        sw[threadIdx.y][threadIdx.x] = tw;
+        sb[threadIdx.y][threadIdx.x] = tb;
+        __syncthreads();
+        for (int s = 4; s > 0; s >>= 1) {{
+            if (threadIdx.y < s) {{
+                sw[threadIdx.y][threadIdx.x] += sw[threadIdx.y + s][threadIdx.x];
+                sb[threadIdx.y][threadIdx.x] += sb[threadIdx.y + s][threadIdx.x];
+            }}
+            __syncthreads();
+        }}
+        if (threadIdx.y == 0 && ch < {hidden}) {{
+            grad_w[ch] = sw[0][threadIdx.x];
+            grad_b[ch] = sb[0][threadIdx.x];
+        }}
+    }}
+    auto scratch = runtime_executor().alloc_temp(sizeof(float) * {2 * blocks * hidden});
+    float* partial = static_cast<float*>(scratch.ptr);
+    long long rows = in0->num / {hidden};
+    float inv_keep = static_cast<float>(data["inv_keep"]);
+    if (({hidden} % 4 == 0)
+            && ((((size_t)in0_p | (size_t){s_p} | (size_t)out0_p | (size_t)out3_p{gs_al}) & 15u) == 0)
+            && (((size_t){dm_p} & 3u) == 0)) {{
+        add_dropout_ln_bwd_fused_vec4<<<{blocks}, {threads}>>>(
+            in0_p, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, {dm_p}, out0_p, out3_p, partial, rows, inv_keep);
+    }} else {{
+        add_dropout_ln_bwd_fused_scalar<<<{blocks}, {threads}>>>(
+            in0_p, {gs_arg}{s_p}, {m_p}, {r_p}, {w_p}, {dm_p}, out0_p, out3_p, partial, rows, inv_keep);
+    }}
+    add_dropout_ln_bwd_finish<<<{-(-hidden // 32)}, dim3(32, 8)>>>(
+        partial, out1_p, out2_p, {blocks});
+    CHECK(0 == cudaGetLastError());
+    """
+    return header, src
+
+
+def _has_retained_or_hook(v):
+    if (getattr(v, "_backward_hooks", None)
+            or getattr(v, "_jittor_gradient_hooks", None)
+            or getattr(v, "_retains_grad", False)
+            or getattr(v, "retains_grad", False)
+            or getattr(v, "_torch_retains_grad", False)):
+        return True
+    import sys
+    mod = sys.modules.get("jittor.compat.torch.tensor_state")
+    if mod is not None:
+        try:
+            retained = getattr(mod.get_tensor_state(jt), "retained", None)
+            if retained and any(t.var_ptr == v.var_ptr for t in retained.values()):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _match_dropout_mul_f32(var, shape, device_id):
+    """Match ``src * (mask.cast('float32') * inv_keep).stop_grad()`` emitted by F.dropout."""
+    if (var.is_finished or var.is_backward_leaf or _has_retained_or_hook(var)
+            or var._producer_op() != "binary.multiply"):
+        return None
+    ins = var._inputs()
+    if len(ins) != 2:
+        return None
+    for idx_ks in (1, 0):
+        ks = ins[idx_ks]
+        src = ins[1 - idx_ks]
+        if (ks.is_finished or not ks.is_stop_grad()
+                or ks._producer_op() != "binary.multiply"):
+            continue
+        if (tuple(src.shape) != shape or _jittor_dtype_name(src.dtype) != "float32"
+                or src.placement_backend != 1 or src.device_id != device_id
+                or not src._storage_is_contiguous()):
+            continue
+        k_ins = ks._inputs()
+        if len(k_ins) != 2:
+            continue
+        for c_i in (0, 1):
+            cast_v = k_ins[c_i]
+            sc_v = k_ins[1 - c_i]
+            if cast_v.is_finished or cast_v._producer_op() != "unary.cast":
+                continue
+            sc_cur = sc_v
+            for _ in range(4):
+                if not sc_cur.is_finished and sc_cur._producer_op() in ("broadcast_to", "reshape", "clone"):
+                    s_in = sc_cur._inputs()
+                    if len(s_in) == 1:
+                        sc_cur = s_in[0]
+                        continue
+                break
+            inv_keep = jt.core._pending_host_scalar(sc_cur)
+            if inv_keep is None:
+                continue
+            inv_keep = float(inv_keep)
+            if not (inv_keep > 0.0 and math.isfinite(inv_keep)):
+                continue
+            m_ins = cast_v._inputs()
+            if len(m_ins) != 1:
+                continue
+            mask = m_ins[0]
+            if (tuple(mask.shape) == shape
+                    and _jittor_dtype_name(mask.dtype) in ("bool", "uint8")
+                    and mask.placement_backend == 1 and mask.device_id == device_id
+                    and mask._storage_is_contiguous()
+                    and mask.is_stop_grad()):
+                return src, mask, inv_keep
+    return None
+
+
 @lru_cache(maxsize=256)
 def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, param_dtype, eps):
     split_ab = a_dtype != b_dtype
 
     class AddLayerNormTrainingCUDA(jt.Function):
-        def execute(self, a, b, weight, bias):
+        def __init__(self, inv_keep=0.0):
+            super().__init__()
+            self._inv_keep = float(inv_keep)
+
+        def execute(self, a, b, weight, bias, drop_mask=None):
             if not a._storage_is_contiguous():
                 a = a.contiguous()
             if not b._storage_is_contiguous():
@@ -1552,6 +1996,20 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
             rows = int(a.numel()) // hidden
             self.warp = hidden <= _WARP_ROW_LIMIT and rows >= _WARP_ROWS_MIN
             fwd_wpb = _warp_warps_per_block(rows, hidden, False) if self.warp else 8
+            if drop_mask is not None:
+                if not drop_mask._storage_is_contiguous():
+                    drop_mask = drop_mask.contiguous()
+                header, fwd_src = _add_dropout_layer_norm_fwd_sources(hidden, fwd_wpb)
+                y, s_out, mean, rstd = jt.code(
+                    [a.shape, a.shape, (rows,), (rows,)],
+                    ["float32", "float32", "float32", "float32"],
+                    [a, b, weight, bias, drop_mask],
+                    cuda_header=header,
+                    cuda_src=fwd_src,
+                    data={"eps": eps, "inv_keep": self._inv_keep},
+                )
+                self.saved = (s_out, mean, rstd, weight, drop_mask)
+                return y, s_out
             header, fwd_src = _add_layer_norm_fwd_sources(hidden, self.warp, fwd_wpb)
             y, s_out, mean, rstd = jt.code(
                 [a.shape, a.shape, (rows,), (rows,)],
@@ -1561,14 +2019,18 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
                 cuda_src=fwd_src,
                 data={"eps": eps},
             )
-            self.saved = (s_out, mean, rstd, weight)
+            self.saved = (s_out, mean, rstd, weight, None)
             return y, s_out
 
         def grad(self, grad_y, grad_s):
+            s_out, mean, rstd, weight, drop_mask = self.saved
             if grad_y is None and grad_s is None:
-                return None, None, None, None
-            s_out, mean, rstd, weight = self.saved
+                return (None, None, None, None, None) if drop_mask is not None else (None, None, None, None)
             if grad_y is None:
+                if drop_mask is not None:
+                    gs = grad_s if _jittor_dtype_name(grad_s.dtype) == "float32" else grad_s.cast("float32")
+                    ga = gs * (drop_mask.cast("float32") * self._inv_keep)
+                    return ga, gs, None, None, None
                 ga = grad_s if _jittor_dtype_name(grad_s.dtype) == a_dtype else grad_s.cast(a_dtype)
                 gb = ga if not split_ab else (
                     grad_s if _jittor_dtype_name(grad_s.dtype) == b_dtype else grad_s.cast(b_dtype)
@@ -1582,6 +2044,26 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
             bwd_wpb = _warp_warps_per_block(rows, hidden, True) if self.warp else 8
             blocks = min(_FUSED_BLOCKS, -(-rows // bwd_wpb)) if self.warp else 0
             has_gs = grad_s is not None
+            if drop_mask is not None:
+                if has_gs:
+                    if _jittor_dtype_name(grad_s.dtype) != "float32":
+                        grad_s = grad_s.cast("float32")
+                    if not grad_s._storage_is_contiguous():
+                        grad_s = grad_s.contiguous()
+                    inputs = [grad_y, grad_s, s_out, mean, rstd, weight, drop_mask]
+                else:
+                    inputs = [grad_y, s_out, mean, rstd, weight, drop_mask]
+                header, bwd_src = _add_dropout_layer_norm_bwd_sources(
+                    hidden, blocks, bwd_wpb, has_gs)
+                grad_a, grad_w, grad_bias, grad_b = jt.code(
+                    [s_out.shape, weight.shape, weight.shape, s_out.shape],
+                    ["float32", "float32", "float32", "float32"],
+                    inputs,
+                    cuda_header=header,
+                    cuda_src=bwd_src,
+                    data={"inv_keep": self._inv_keep},
+                )
+                return grad_a, grad_b, grad_w, grad_bias, None
             if has_gs:
                 if _jittor_dtype_name(grad_s.dtype) != s_dtype:
                     grad_s = grad_s.cast(s_dtype)
@@ -1618,8 +2100,8 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
         return None
     if getattr(x, "_backward_hooks", None):
         return None
-    shape = x.shape
-    hidden = int(shape[-1])
+    shape = tuple(int(d) for d in x.shape)
+    hidden = shape[-1]
     rows = int(x.numel()) // hidden
     if rows * hidden < 16384 and jt.flags.keep_graph != 2:
         return None
@@ -1636,7 +2118,7 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
     a_dtype = _jittor_dtype_name(a.dtype)
     b_dtype = _jittor_dtype_name(b.dtype)
     s_dtype = _jittor_dtype_name(x.dtype)
-    if (tuple(a.shape) != tuple(shape) or tuple(b.shape) != tuple(shape)
+    if (tuple(int(d) for d in a.shape) != shape or tuple(int(d) for d in b.shape) != shape
             or a_dtype not in ("float32", "bfloat16", "float16")
             or b_dtype not in ("float32", "bfloat16", "float16")
             or s_dtype not in ("float32", "bfloat16", "float16")
@@ -1648,6 +2130,30 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
     param_dtype = _jittor_dtype_name(weight.dtype)
     if _jittor_dtype_name(bias.dtype) != param_dtype:
         return None
+    # Fuse upstream F.dropout (src * (mask.cast(f32) * inv_keep)) into Add+LayerNorm.
+    if (a_dtype == "float32" and b_dtype == "float32" and s_dtype == "float32"
+            and eff_out == "float32" and param_dtype == "float32"
+            and hidden <= _WARP_ROW_LIMIT and (hidden & 3) == 0
+            and rows >= _WARP_ROWS_MIN):
+        dev_id = x.device_id
+        dm = _match_dropout_mul_f32(a, shape, dev_id)
+        if dm is not None:
+            src, mask, inv_keep = dm
+            y, s_new = _add_layer_norm_training_cls(
+                hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
+            )(inv_keep=inv_keep)(src, b, weight, bias, mask)
+            if jt.core._replace_pending_var_training(x, s_new):
+                return y
+            return None
+        dm = _match_dropout_mul_f32(b, shape, dev_id)
+        if dm is not None:
+            src, mask, inv_keep = dm
+            y, s_new = _add_layer_norm_training_cls(
+                hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
+            )(inv_keep=inv_keep)(src, a, weight, bias, mask)
+            if jt.core._replace_pending_var_training(x, s_new):
+                return y
+            return None
     y, s_new = _add_layer_norm_training_cls(
         hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
     ).apply(a, b, weight, bias)

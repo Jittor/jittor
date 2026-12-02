@@ -297,8 +297,271 @@ def _tiny_bmm_launch(a, b, out_bshape, rows, cols, inner, trans_a, trans_b, bcas
                    cuda_header=_TINY_BMM_HEADER, cuda_src=src, backend="cuda")
 
 
+# Lightweight registries of pending 3D FP32 batched matmuls so downstream
+# relative-position gather+masked-softmax kernels can fuse A @ B^T + gather
+# (or plain A @ B) without materializing intermediate (BH, L, S) score matrices.
+_PENDING_BMM_NT = {}
+_PENDING_BMM_NN = {}
+_PENDING_BMM_MAX = 16
+
+
+def _record_pending_bmm(table, out, a, b):
+    if len(table) >= _PENDING_BMM_MAX:
+        stale = [k for k, v in table.items() if v[3].is_finished or v[4].is_finished]
+        for k in stale:
+            table.pop(k, None)
+        while len(table) >= _PENDING_BMM_MAX:
+            table.pop(next(iter(table)))
+    key = out.var_ptr
+    table[key] = (
+        out._saved_storage_version(),
+        a._saved_storage_version(),
+        b._saved_storage_version(),
+        a,
+        b,
+    )
+
+
+def _unwrap_tape_bmm_nt(var):
+    """Unwrap a ``tape(cublas_batched_matmul, tapes(a, contiguous(transpose(b))))`` wrapper."""
+    if var.is_finished or var._producer_op() != "tape":
+        return None
+    ins = var._inputs()
+    if len(ins) < 1:
+        return None
+    inner = ins[0]
+    entry = _PENDING_BMM_NT.get(inner.var_ptr)
+    if entry is None:
+        return None
+    ver, ver_a, ver_b, a_fwd, b_fwd = entry
+    if (inner._saved_storage_version() != ver
+            or a_fwd._saved_storage_version() != ver_a
+            or b_fwd._saved_storage_version() != ver_b):
+        return None
+    if inner._producer_op() not in ("cublas_batched_matmul", "code", "tape"):
+        return None
+    a_out, b_out = a_fwd, b_fwd
+    # If _cublas_matmul_frontend wrapped `b` in a zero-copy getitem when peeling
+    # `.transpose(-1, -2)`, recover the original contiguous `b` verified via tapes.
+    if (not b_fwd.is_finished and b_fwd._producer_op() == "getitem"
+            and len(b_fwd._inputs()) == 1 and len(ins) >= 2
+            and not ins[1].is_finished and ins[1]._producer_op() == "tapes"):
+        t_ins = ins[1]._inputs()
+        if len(t_ins) == 2 and t_ins[0].var_ptr == a_fwd.var_ptr:
+            bt = t_ins[1]
+            if not bt.is_finished and bt._producer_op() in ("contiguous", "clone") and len(bt._inputs()) == 1:
+                bt = bt._inputs()[0]
+            if not bt.is_finished and bt._producer_op() == "transpose" and len(bt._inputs()) == 1:
+                b_cand = bt._inputs()[0]
+                if (b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
+                        and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
+                    b_out = b_cand
+    return a_out, b_out
+
+
+def lookup_pending_bmm_nt(var):
+    """Return ``(a, b)`` if ``var`` is a live pending ``a @ b^T`` (alpha=1) BMM."""
+    if not _PENDING_BMM_NT or var.is_finished:
+        return None
+    entry = _PENDING_BMM_NT.get(var.var_ptr)
+    if entry is None:
+        return _unwrap_tape_bmm_nt(var)
+    ver, ver_a, ver_b, a, b = entry
+    if (var._saved_storage_version() != ver
+            or a._saved_storage_version() != ver_a
+            or b._saved_storage_version() != ver_b):
+        return None
+    if var._producer_op() not in ("cublas_batched_matmul", "code", "tape"):
+        return None
+    return a, b
+
+
+def lookup_pending_bmm_nn(var):
+    """Return ``(a, b)`` if ``var`` is a live pending ``a @ b`` (alpha=1) BMM."""
+    if not _PENDING_BMM_NN or var.is_finished:
+        return None
+    entry = _PENDING_BMM_NN.get(var.var_ptr)
+    if entry is None and var._producer_op() == "tape":
+        ins = var._inputs()
+        if len(ins) >= 1 and not ins[0].is_finished:
+            inner = ins[0]
+            entry = _PENDING_BMM_NN.get(inner.var_ptr)
+            if entry is not None:
+                ver, ver_a, ver_b, a, b = entry
+                if (inner._saved_storage_version() == ver
+                        and a._saved_storage_version() == ver_a
+                        and b._saved_storage_version() == ver_b
+                        and inner._producer_op() in ("cublas_batched_matmul", "code", "tape")):
+                    return a, b
+        return None
+    if entry is None:
+        return None
+    ver, ver_a, ver_b, a, b = entry
+    if (var._saved_storage_version() != ver
+            or a._saved_storage_version() != ver_a
+            or b._saved_storage_version() != ver_b):
+        return None
+    if var._producer_op() not in ("cublas_batched_matmul", "code", "tape"):
+        return None
+    return a, b
+
+
+# ---------------------------------------------------------------------------
+# Medium-small FP32 batched matmul (16 <= M, N, K <= 96, B >= 16) — fwd & bwd
+# Avoids cuBLAS 128x128 tile underutilization on small-batch attention BMMs.
+# ---------------------------------------------------------------------------
+
+_MEDIUM_BMM_HEADER = r"""
+template<bool TransA, bool TransB>
+__global__ void __launch_bounds__(128, 4) medium_batched_product(
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ c,
+        int rows,
+        int cols,
+        int inner,
+        float alpha) {
+    constexpr int TM = 16;
+    constexpr int TN = 32;
+    constexpr int TK = 32;
+    __shared__ float sa[TM][TK + 1];
+    __shared__ float sb[TK][TN + 1];
+
+    const int batch = blockIdx.z;
+    const int m0 = blockIdx.y * TM;
+    const int n0 = blockIdx.x * TN;
+    const int tid = threadIdx.x;
+    const int ty = tid >> 5;   // 0..3 (4 warps, each handles 4 rows)
+    const int tx = tid & 31;   // 0..31 (32 cols)
+
+    const float* ap = a + (int64_t)batch * (int64_t)rows * inner;
+    const float* bp = b + (int64_t)batch * (int64_t)inner * cols;
+    float* cp = c + (int64_t)batch * (int64_t)rows * cols;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int k0 = 0; k0 < inner; k0 += TK) {
+        // Load A tile [TM][TK] = 512 elements with 128 threads (4 each)
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int idx = tid + s * 128;
+            const int r = idx >> 5;
+            const int k = idx & 31;
+            const int gm = m0 + r;
+            const int gk = k0 + k;
+            float val = 0.0f;
+            if (gm < rows && gk < inner) {
+                val = TransA ? ap[(int64_t)gk * rows + gm] : ap[(int64_t)gm * inner + gk];
+            }
+            sa[r][k] = val;
+        }
+        // Load B tile [TK][TN] = 1024 elements with 128 threads (8 each)
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int idx = tid + s * 128;
+            const int k = idx >> 5;
+            const int n = idx & 31;
+            const int gk = k0 + k;
+            const int gn = n0 + n;
+            float val = 0.0f;
+            if (gk < inner && gn < cols) {
+                val = TransB ? bp[(int64_t)gn * inner + gk] : bp[(int64_t)gk * cols + gn];
+            }
+            sb[k][n] = val;
+        }
+        __syncthreads();
+        const int r0 = ty * 4;
+        #pragma unroll
+        for (int k = 0; k < TK; ++k) {
+            const float bv = sb[k][tx];
+            acc0 = __fmaf_rn(sa[r0 + 0][k], bv, acc0);
+            acc1 = __fmaf_rn(sa[r0 + 1][k], bv, acc1);
+            acc2 = __fmaf_rn(sa[r0 + 2][k], bv, acc2);
+            acc3 = __fmaf_rn(sa[r0 + 3][k], bv, acc3);
+        }
+        __syncthreads();
+    }
+    const int gn = n0 + tx;
+    if (gn < cols) {
+        const int r0 = m0 + ty * 4;
+        if (alpha == 1.0f) {
+            if (r0 + 0 < rows) cp[(int64_t)(r0 + 0) * cols + gn] = acc0;
+            if (r0 + 1 < rows) cp[(int64_t)(r0 + 1) * cols + gn] = acc1;
+            if (r0 + 2 < rows) cp[(int64_t)(r0 + 2) * cols + gn] = acc2;
+            if (r0 + 3 < rows) cp[(int64_t)(r0 + 3) * cols + gn] = acc3;
+        } else {
+            if (r0 + 0 < rows) cp[(int64_t)(r0 + 0) * cols + gn] = acc0 * alpha;
+            if (r0 + 1 < rows) cp[(int64_t)(r0 + 1) * cols + gn] = acc1 * alpha;
+            if (r0 + 2 < rows) cp[(int64_t)(r0 + 2) * cols + gn] = acc2 * alpha;
+            if (r0 + 3 < rows) cp[(int64_t)(r0 + 3) * cols + gn] = acc3 * alpha;
+        }
+    }
+}
+"""
+
+
+@lru_cache(maxsize=16)
+def _medium_bmm_src(trans_a, trans_b):
+    ta = "true" if trans_a else "false"
+    tb = "true" if trans_b else "false"
+    return f"""
+    const int rows = (int)data.at("rows");
+    const int cols = (int)data.at("cols");
+    const int inner = (int)data.at("inner");
+    const int batches = (int)data.at("batches");
+    const float alpha_val = (float)data.at("alpha");
+    if (batches > 0 && rows > 0 && cols > 0 && inner > 0) {{
+        const dim3 grid((cols + 31) / 32, (rows + 15) / 16, batches);
+        medium_batched_product<{ta}, {tb}><<<grid, 128>>>(
+            in0_p, in1_p, out0_p, rows, cols, inner, alpha_val);
+        CHECK(0 == cudaGetLastError());
+    }}
+    """
+
+
+def _check_medium_bmm_shapes(a, b, trans_a, trans_b):
+    if (a.ndim < 3 or a.ndim != b.ndim
+            or a.placement_backend != 1 or b.placement_backend != 1
+            or a.device_id != b.device_id
+            or _dtype_name(a.dtype) != "float32" or _dtype_name(b.dtype) != "float32"
+            or (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
+            or jt.core.float32_precision_state()[0] != "highest"):
+        return None
+    if not (a._storage_is_contiguous() and b._storage_is_contiguous()):
+        return None
+    a_bshape = tuple(int(s) for s in a.shape[:-2])
+    b_bshape = tuple(int(s) for s in b.shape[:-2])
+    if a_bshape != b_bshape:
+        return None
+    batches = prod(a_bshape)
+    if not (16 <= batches <= 65535):
+        return None
+    a_r, a_c = int(a.shape[-2]), int(a.shape[-1])
+    b_r, b_c = int(b.shape[-2]), int(b.shape[-1])
+    rows = a_c if trans_a else a_r
+    inner = a_r if trans_a else a_c
+    b_inner = b_c if trans_b else b_r
+    cols = b_r if trans_b else b_c
+    if inner != b_inner:
+        return None
+    if not (16 <= rows <= 96 and 16 <= cols <= 96 and 16 <= inner <= 96):
+        return None
+    return a_bshape, rows, cols, inner
+
+
+def _medium_bmm_launch(a, b, out_bshape, rows, cols, inner, trans_a, trans_b, alpha):
+    batches = prod(out_bshape)
+    return jt.code(
+        (*out_bshape, rows, cols), a.dtype, [a, b],
+        data={"rows": int(rows), "cols": int(cols), "inner": int(inner),
+              "batches": int(batches), "alpha": float(alpha)},
+        cuda_header=_MEDIUM_BMM_HEADER,
+        cuda_src=_medium_bmm_src(bool(trans_a), bool(trans_b)),
+        backend="cuda",
+    )
+
+
 class _TinyBatchedMatmulFn(jt.Function):
-    def __init__(self, trans_a, trans_b, alpha, bcast_a, bcast_b, a_shape, b_shape, out_bshape, rows, cols, inner):
+    def __init__(self, trans_a, trans_b, alpha, bcast_a, bcast_b, a_shape, b_shape, out_bshape, rows, cols, inner, medium=False):
         self.trans_a = bool(trans_a)
         self.trans_b = bool(trans_b)
         self.alpha = float(alpha)
@@ -310,10 +573,16 @@ class _TinyBatchedMatmulFn(jt.Function):
         self.rows = rows
         self.cols = cols
         self.inner = inner
+        self.medium = bool(medium)
 
     def execute(self, a, b):
         self.a = a
         self.b = b
+        if self.medium:
+            return _medium_bmm_launch(
+                a, b, self.out_bshape, self.rows, self.cols, self.inner,
+                self.trans_a, self.trans_b, self.alpha,
+            )
         return _tiny_bmm_launch(
             a, b, self.out_bshape, self.rows, self.cols, self.inner,
             self.trans_a, self.trans_b, self.bcast_a, self.bcast_b, self.alpha,
@@ -355,19 +624,60 @@ class _TinyBatchedMatmulFn(jt.Function):
 
 def tiny_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0):
     meta = _check_tiny_bmm_shapes(a, b, trans_a, trans_b)
-    if meta is None:
-        return None
-    out_bshape, rows, cols, inner, bcast_a, bcast_b = meta
-    if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
-        return _tiny_bmm_launch(
-            a, b, out_bshape, rows, cols, inner,
-            trans_a, trans_b, bcast_a, bcast_b, alpha,
-        ).stop_grad()
-    return _TinyBatchedMatmulFn(
-        trans_a, trans_b, alpha, bcast_a, bcast_b,
-        tuple(int(s) for s in a.shape), tuple(int(s) for s in b.shape),
-        out_bshape, rows, cols, inner,
-    )(a, b)
+    if meta is not None:
+        out_bshape, rows, cols, inner, bcast_a, bcast_b = meta
+        if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
+            return _tiny_bmm_launch(
+                a, b, out_bshape, rows, cols, inner,
+                trans_a, trans_b, bcast_a, bcast_b, alpha,
+            ).stop_grad()
+        return _TinyBatchedMatmulFn(
+            trans_a, trans_b, alpha, bcast_a, bcast_b,
+            tuple(int(s) for s in a.shape), tuple(int(s) for s in b.shape),
+            out_bshape, rows, cols, inner,
+        )(a, b)
+    med = _check_medium_bmm_shapes(a, b, trans_a, trans_b)
+    if med is not None:
+        out_bshape, rows, cols, inner = med
+        if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
+            out = _medium_bmm_launch(
+                a, b, out_bshape, rows, cols, inner, trans_a, trans_b, alpha,
+            ).stop_grad()
+        else:
+            out = _TinyBatchedMatmulFn(
+                trans_a, trans_b, alpha, False, False,
+                tuple(int(s) for s in a.shape), tuple(int(s) for s in b.shape),
+                out_bshape, rows, cols, inner, medium=True,
+            )(a, b)
+        if alpha == 1.0 and len(out_bshape) == 1:
+            if not trans_a and not trans_b:
+                _record_pending_bmm(_PENDING_BMM_NN, out, a, b)
+            elif not trans_a and trans_b:
+                _record_pending_bmm(_PENDING_BMM_NT, out, a, b)
+        return out
+    # Record pending 3D FP32 `a @ b^T` or `a @ b` (alpha=1) cuBLAS BMMs so
+    # downstream gather + masked-softmax can fuse the dot products and avoid
+    # materializing wide (BH, L, S) intermediate score tables.
+    if (not trans_a and alpha == 1.0
+            and a.ndim == 3 and b.ndim == 3
+            and a.placement_backend == 1 and b.placement_backend == 1
+            and a.device_id == b.device_id
+            and _dtype_name(a.dtype) == "float32" and _dtype_name(b.dtype) == "float32"
+            and a._storage_is_contiguous() and b._storage_is_contiguous()
+            and int(a.shape[0]) == int(b.shape[0])
+            and not (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)):
+        inner_dim = int(a.shape[2])
+        b_match = (int(b.shape[2]) == inner_dim) if trans_b else (int(b.shape[1]) == inner_dim)
+        b_outer = int(b.shape[1]) if trans_b else int(b.shape[2])
+        if (b_match and 16 <= inner_dim <= 128
+                and 1 <= int(a.shape[1]) <= 512 and 1 <= b_outer <= 2048):
+            out = jt.core._cublas_matmul_matching_batch(a, b, False, trans_b, 1.0)
+            if out is None:
+                from jittor._runtime.backend_libraries import get_library_ops
+                out = get_library_ops("cublas").cublas_batched_matmul(a, b, False, trans_b)
+            _record_pending_bmm(_PENDING_BMM_NT if trans_b else _PENDING_BMM_NN, out, a, b)
+            return out
+    return None
 
 
 # ---------------------------------------------------------------------------
