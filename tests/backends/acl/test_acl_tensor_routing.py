@@ -298,9 +298,11 @@ class DomainRouting(unittest.TestCase):
                                   "_indexing_dim", "_indexing_index"},
         }
         owner = SimpleNamespace()
+        ensure_cuda_indexing = mock.Mock()
         for module, names in owners.items():
             domain = definitions("ops/" + module + ".py", names,
-                                 jt=jt, Var=Var, try_dispatch=dispatch)
+                                 jt=jt, Var=Var, try_dispatch=dispatch,
+                                 _ensure_cuda_indexing=ensure_cuda_indexing)
             for name in names:
                 setattr(owner, name, getattr(domain, name))
         x = Var()
@@ -313,6 +315,7 @@ class DomainRouting(unittest.TestCase):
         for name, args, key in cases:
             self.assertIs(getattr(owner, name)(*args), result)
             self.assertEqual(calls[-1][0], "tensor." + key)
+        ensure_cuda_indexing.assert_called_once_with()
 
     def test_builtin_adapters_keep_overloads_and_native_misses(self):
         calls, native = [], []
