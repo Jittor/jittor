@@ -1,4 +1,4 @@
-"""Wave 54A 2-GPU CUDA DDP performance & correctness regression tests.
+"""2-GPU CUDA DDP sparse embedding all-gather and SHM AdamW overlap regression tests.
 
 Covers:
 1. CPU unit tests for sparse-gather profitability, bucket sizing, zero-padding,
