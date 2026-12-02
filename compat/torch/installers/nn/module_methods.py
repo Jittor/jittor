@@ -944,6 +944,41 @@ def _module_replace_vars(self, convert, recurse=True):
                     container[name] = new_value
     return self
 
+def _module_to_meta(value, dtype_name):
+    """Move a registered value to real metadata-only storage.
+
+    ``Module.to`` releases storage, unlike ``to_empty`` which allocates it.
+    Preserve the physical dimension order for dense views and compact holes,
+    as Tensor.to(preserve_format) does; no source values are read.
+    """
+    from ...frontend import rebuild_meta_tensor
+
+    shape = tuple(value.shape)
+    strides = tuple(value.stride())
+    if all(shape):
+        # Fastest dimensions first; zero strides and singleton dimensions do
+        # not constrain a physical ordering, so retain row-major tie order.
+        order = list(reversed(range(len(shape))))
+        for index in range(1, len(order)):
+            position = index
+            while position:
+                left, right = order[position - 1], order[position]
+                if (shape[left] < 2 or shape[right] < 2
+                        or strides[left] == 0 or strides[right] == 0
+                        or strides[left] <= strides[right]):
+                    break
+                order[position - 1], order[position] = right, left
+                position -= 1
+        compact = [0] * len(shape)
+        size = 1
+        for axis in order:
+            compact[axis] = size
+            size *= shape[axis]
+        strides = tuple(compact)
+    return rebuild_meta_tensor(
+        type(value), shape, strides, dtype_name, value.requires_grad)
+
+
 def _module_to_conversion(ds, dev, copy, v):
     """Convert one Var for ``_module_to``: dtype cast, then residency.
 
@@ -965,6 +1000,18 @@ def _module_to_conversion(ds, dev, copy, v):
         if copy:
             requested["copy"] = True
         return v.to(**requested)
+    target_meta = getattr(dev, "type", str(dev).split(":", 1)[0]) == "meta"
+    if bool(v._is_meta) and dev is not None and not target_meta:
+        # A storage-free value has no data to copy. Use the real Tensor.to
+        # rejection instead of making it appear resident on the destination.
+        return v.to(device=dev)
+    if target_meta:
+        target_dtype = _jittor_dtype_name(v.dtype)
+        if ds is not None and ds in _MODULE_FLOAT_DTYPES and v.dtype.is_float():
+            target_dtype = ds
+        if bool(v._is_meta) and target_dtype == _jittor_dtype_name(v.dtype) and not copy:
+            return v
+        return _module_to_meta(v, target_dtype)
     out = v
     if ds is not None and ds in _MODULE_FLOAT_DTYPES:
         is_float = v.dtype.is_float() if hasattr(v.dtype, "is_float") else ("float" in _jittor_dtype_name(v.dtype))
@@ -1001,7 +1048,7 @@ def _module_to_conversion(ds, dev, copy, v):
 def _module_to(self, *args, **kwargs):
     """Torch's ``Module.to``: cast floating tensors, migrate residency."""
     # torch Module.to(device/dtype/...) casts floating tensors and migrates
-    # tensor residency when an explicit cpu/cuda device is requested.
+    # tensor residency or metadata-only placement for an explicit device.
     ds = None
     dev = kwargs.get("device")
     copy = bool(kwargs.get("copy", False))
@@ -1030,7 +1077,7 @@ def _module_to(self, *args, **kwargs):
             bare = a.replace("torch.", "")
             if bare in dtype._registry:
                 ds = bare
-            elif bare.split(":")[0] in ("cpu", "cuda", "npu"):
+            elif bare.split(":")[0] in ("cpu", "cuda", "npu", "meta"):
                 dev = bare
             else:
                 # Same policy as Tensor.to: refuse rather than silently leave
