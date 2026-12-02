@@ -12,6 +12,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastLossOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 static inline int fast_loss_dtype_id(NanoString dt) {

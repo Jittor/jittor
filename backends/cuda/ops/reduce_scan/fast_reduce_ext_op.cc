@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastReduceExtOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 static inline int fast_rext_dtype_id(NanoString dt) {

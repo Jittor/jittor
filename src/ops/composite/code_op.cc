@@ -22,6 +22,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(CodeOp)
+
 static auto make_code_prepared = op_constructor<
     VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,

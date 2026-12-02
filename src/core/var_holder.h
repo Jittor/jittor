@@ -1107,6 +1107,8 @@ int64 step_scalar_epoch();
 // @pyjt(_state_capture_active)
 bool state_capture_active();
 void note_shape_readback();
+// @pyjt(_eager_other_dispatch_count)
+int64 eager_other_dispatch_count();
 
 /**
     Start recording which live holders get rebound to a different Var.

@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastSoftmaxOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 static inline int fast_sm_dtype_id(NanoString dt) {

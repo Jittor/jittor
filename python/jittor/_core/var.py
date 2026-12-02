@@ -1190,7 +1190,10 @@ _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
     # Unified differentiable backend clamp for scalar float/int bounds.
+    # Preserve pending binary.add chains so downstream residual_layer_norm
+    # and elementwise fusion can absorb clamp(a + b, lo, hi).
     if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+            and not (not x.is_finished and x._producer_op() == "binary.add")
             and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
             and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))):
         lo = 0.0 if min_v is None else ori_float(min_v)

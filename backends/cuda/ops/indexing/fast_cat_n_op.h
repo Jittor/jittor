@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -14,6 +15,7 @@ namespace jittor {
 // with one vectorized kernel launch that captures cleanly in CUDA Graphs.
 bool fast_cat_n_row_stride_bytes(const Var* v, int dim, int64_t& row_stride_bytes);
 struct FastCatNOp : Op {
+    JT_DECLARE_NODE_POOL()
     vector<Var*> tensors;
     Var* out;
     int dim;

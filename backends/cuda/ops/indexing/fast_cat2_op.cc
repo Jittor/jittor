@@ -14,6 +14,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastCat2Op)
+
 DECLARE_FLAG(bool, no_grad);
 
 static VarPtr make_fast_cat2_self(Var* a, Var* b, int dim, bool neg_a) {

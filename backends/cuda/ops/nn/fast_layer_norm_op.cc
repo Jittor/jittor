@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastLayerNormOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 static int fast_ln_dtype_id(NanoString dt) {

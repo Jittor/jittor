@@ -12,6 +12,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastCatNOp)
+
 static VarPtr make_fast_cat_n_self(vector<Var*>&& tensors, int dim) {
     static auto ctor = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
     return ctor(move(tensors), dim);

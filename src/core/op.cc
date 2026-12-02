@@ -21,6 +21,7 @@
 #include "runtime/tier0_ops.h"
 #include "runtime/launch_diagnostics.h"
 #include "bindings/pybind/py_var_tracer.h"
+#include "core/exec_runner.h"
 #include "core/executor.h"
 #include "core/var_holder.h"
 #include "core/fused_op.h"
@@ -546,6 +547,10 @@ void Op::init() {
             uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
             saved_storage_versions.push_back({move(token), ver, value->id});
         }
+    }
+    if (first_init && type() == OpType::other && !is_storage_view()
+            && !_inputs.empty() && !_outputs.empty()) {
+        try_eager_dispatch_cuda_other_op(this);
     }
 }
 

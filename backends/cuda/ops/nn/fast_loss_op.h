@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -13,6 +14,7 @@ namespace jittor {
 //            5=kl_div(log_target=0), 6=kl_div(log_target=1), 7=bce_with_logits
 // red_mode:  0=none, 1=sum, 2=mean, 3=batchmean
 struct FastLossOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* target;
     Var* out;

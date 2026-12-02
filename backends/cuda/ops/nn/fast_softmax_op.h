@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -12,6 +13,7 @@ namespace jittor {
 // Forward uses 128-bit vectorized warp/block CUDA kernel; grad() uses
 // precompiled FastSoftmaxBwdOp (which itself supports 2nd-order grad()).
 struct FastSoftmaxOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* out;
     int dim;

@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastRmsNormOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 static int fast_rms_dtype_id(NanoString dt) {

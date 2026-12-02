@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -13,6 +14,7 @@ namespace jittor {
 // kind: 0=var(param=correction), 1=std(param=correction),
 //       2=norm_p2, 3=logsumexp, 4=normalize_p2(param=eps)
 struct FastReduceExtOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* out;
     int kind;

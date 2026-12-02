@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -11,6 +12,7 @@ namespace jittor {
 // Precompiled zero-JIT CUDA SiLU (and optional fused silu(x) * y SwiGLU)
 // with FP32 opmath for float32/float16/bfloat16.
 struct FastSiluOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* y;
     Var* out;

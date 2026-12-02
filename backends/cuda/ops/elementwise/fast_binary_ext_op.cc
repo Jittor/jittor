@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastBinaryExtOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 static inline int fast_bext_dtype_id(NanoString dt) {

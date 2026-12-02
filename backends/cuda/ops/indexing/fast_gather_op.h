@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -11,6 +12,7 @@ namespace jittor {
 // Unified differentiable CUDA indexing read op:
 // mode: 0=gather(x, dim, idx), 1=index_select(x, dim, idx), 2=take(x, idx)
 struct FastGatherOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* idx;
     Var* out;

@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -12,6 +13,7 @@ namespace jittor {
 // Avoids allocating an empty tensor plus two JIT setitem kernels (and avoids
 // materializing strided slice inputs such as RoPE's rotate_half).
 struct FastCat2Op : Op {
+    JT_DECLARE_NODE_POOL()
     static constexpr bool accepts_storage_strides = true;
     Var* a;
     Var* b;

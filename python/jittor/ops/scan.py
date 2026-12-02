@@ -256,7 +256,7 @@ def cumprod(x,dim=None):
     if x.numel() == 0:
         return x.clone()
     can_scan = isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0
-    if can_scan and (x.is_finished or str(x.dtype) != "float32"):
+    if can_scan and (x.is_finished or str(x.dtype) not in ("float32", "torch.float32")):
         res = _BACKEND_SCAN(x, int(dim), True)
         if res is not None:
             return res

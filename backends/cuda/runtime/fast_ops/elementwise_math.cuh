@@ -125,7 +125,7 @@ __device__ __forceinline__ float apply_unary_f32(float x, float p0, float p1, in
         case (int)FastUnaryOp::Ceil:        return ::ceilf(x);
         case (int)FastUnaryOp::Round:       return ::rintf(x);
         case (int)FastUnaryOp::Trunc:       return ::truncf(x);
-        case (int)FastUnaryOp::Sign:        return ::isnan(x) ? x : ((x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f));
+        case (int)FastUnaryOp::Sign:        return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
         case (int)FastUnaryOp::Deg2Rad:     return x * 0.017453292519943295f;
         case (int)FastUnaryOp::Rad2Deg:     return x * 57.29577951308232f;
         case (int)FastUnaryOp::Lgamma:      return ::lgammaf(x);

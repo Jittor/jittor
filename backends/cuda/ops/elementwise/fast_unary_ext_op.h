@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -11,6 +12,7 @@ namespace jittor {
 // Unified differentiable CUDA extended unary math & activation op
 // (FP32 / FP16 / BF16, zero JIT, exact FP32-opmath grad()).
 struct FastUnaryExtOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* out;
     int op_code;

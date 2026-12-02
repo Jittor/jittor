@@ -7,6 +7,7 @@
 #pragma once
 #include <atomic>
 #include <memory>
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -29,6 +30,7 @@ struct NativeCudaCode {
 };
 
 struct CodeOp : Op {
+    JT_DECLARE_NODE_POOL()
     vector<Var*> _inputs;
     vector<Var*> _outputs;
     string cpu_src;

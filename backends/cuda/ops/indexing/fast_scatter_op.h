@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include "core/node_pool.h"
 #include "core/op.h"
 
 namespace jittor {
@@ -12,6 +13,7 @@ namespace jittor {
 // mode: 0=scatter(assign), 1=scatter_add, 2=index_add(alpha)
 // When zero_base=true, `x` only provides output shape/dtype and output is zero-initialized.
 struct FastScatterOp : Op {
+    JT_DECLARE_NODE_POOL()
     Var* x;
     Var* idx;
     Var* src;

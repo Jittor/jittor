@@ -11,6 +11,8 @@
 
 namespace jittor {
 
+JT_DEFINE_NODE_POOL(FastGatherOp)
+
 DECLARE_FLAG(bool, no_grad);
 
 FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
