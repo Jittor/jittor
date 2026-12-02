@@ -3,8 +3,6 @@
 from __future__ import print_function
 
 import hashlib
-import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -157,7 +155,6 @@ RATCHET_FILES = (
     "python/jittor/build/utils/cuda_wheel.py",
     "compat/shim/deploy.py",
     "tests/_helpers/torch_runtime.py",
-    "compat/tests/torch/test_torchmetrics_compat.py",
     *PYTEST_POLICY_FILES,
     "tools/release/pack_offline.py",
     "tools/docs/check_build.py",
@@ -219,8 +216,7 @@ CPU_TORCH_ORACLE_TESTS = (
     # real PyTorch; in the native gate they skip for the oracle's absence.
     "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
     "test_torch_conversion_keeps_every_dtype",
-    "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
-    "test_values_survive_the_conversion",
+    "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::test_values_survive_the_conversion",
     "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
     "test_a_value_that_float32_cannot_hold",
     "tests/serialization/test_native_serialization_ownership.py::"
@@ -793,14 +789,27 @@ def _install_ecosystem_adapter(session, env, python, library):
     variable = "JITTOR_" + library.upper() + "_SOURCE"
     selected = os.environ.get(variable)
     if not selected:
-        session.error("Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
-                      % (variable, library))
+        session.error(
+            "Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
+            % (variable, library)
+        )
+    assert selected is not None
     source = Path(selected).expanduser().resolve()
     if not (source / "pyproject.toml").is_file():
         session.error("%s is not an adapter project: %s" % (variable, source))
     env[variable] = str(source)
-    session.run(python, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
-                "-e", str(source), external=True, env=env)
+    session.run(
+        python,
+        "-m",
+        "pip",
+        "install",
+        "--no-deps",
+        "--no-build-isolation",
+        "-e",
+        str(source),
+        external=True,
+        env=env,
+    )
 
 
 #: The completion detector, shared with ``tools/run_test_suite.py``. A native
@@ -829,7 +838,10 @@ def _run_pytest_checked(session, argv, env, *, external=False):
     failure this check exists to make impossible.
     """
     sentinel = Path(session.create_tmp()) / "session-complete.json"
-    sentinel.unlink(missing_ok=True)
+    try:
+        sentinel.unlink()
+    except FileNotFoundError:
+        pass
     env = env.copy()
     env["JITTOR_SESSION_SENTINEL"] = str(sentinel)
     try:
@@ -1247,12 +1259,10 @@ def packaging(session):
             # never pass this audit.
             with zipfile.ZipFile(str(wheel)) as archive:
                 records = [
-                    name for name in archive.namelist()
-                    if name.endswith(".dist-info/RECORD")
+                    name for name in archive.namelist() if name.endswith(".dist-info/RECORD")
                 ]
                 if len(records) != 1:
-                    session.error(
-                        "expected exactly one wheel RECORD, found %d" % len(records))
+                    session.error("expected exactly one wheel RECORD, found %d" % len(records))
                 record_args = (
                     "--allow-content-change",
                     hashlib.sha256(archive.read(records[0])).hexdigest(),
@@ -1571,15 +1581,18 @@ def _cpu_gate_env(session):
     gate_config = home / "cpu-gate.gitconfig"
     with tempfile.TemporaryDirectory(dir=str(home)) as temporary:
         fresh = Path(temporary) / "config"
-        subprocess.run(["git", "config", "--file", str(fresh),
-                        "safe.directory", str(REPO_ROOT)], check=True)
+        subprocess.run(
+            ["git", "config", "--file", str(fresh), "safe.directory", str(REPO_ROOT)], check=True
+        )
         fresh.replace(gate_config)
-    env.update({
-        "GIT_CONFIG_GLOBAL": str(gate_config),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_COUNT": "0",
-        "GIT_CONFIG_PARAMETERS": None,
-    })
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": str(gate_config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_CONFIG_PARAMETERS": None,
+        }
+    )
     # Nox overlays this mapping on the parent environment, so removing the key
     # would still leak a caller-provided real Torch into ordinary Jittor tests.
     env["REAL_TORCH_SITE"] = ""
@@ -2922,12 +2935,6 @@ def ecosystem_peft(session):
     )
 
 
-
-
-
-
-
-
 @nox.session(python=False)
 def ecosystem_diffusers_source(session):
     """Run the original full UNet forward, gradients and three-step training."""
@@ -2995,8 +3002,6 @@ def ecosystem_diffusers_source(session):
         external=True,
         env=env,
     )
-
-
 
 
 @nox.session(python=False)

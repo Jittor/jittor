@@ -4,6 +4,7 @@ import inspect
 from contextlib import contextmanager
 from functools import partial
 from threading import Lock
+from typing import Any, Callable, Optional, Tuple, cast
 
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
@@ -53,10 +54,10 @@ def module_setattr(module, name, value):
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
-_NATIVE_CALL = None
+_NATIVE_CALL: Optional[Callable[..., Any]] = None
 _region_scope_lock = Lock()
 _region_scope_count = 0
-_region_dispatch = None
+_region_dispatch: Optional[Tuple[Optional[Callable[..., Any]], Callable[..., Any]]] = None
 
 
 def module_call(module, *args, **kwargs):
@@ -85,7 +86,7 @@ def module_replay_scope(replay):
         if _region_scope_count == 0:
             original = _NATIVE_CALL
             eager = _python_call if original is None else original
-            dispatch = partial(_call_replay_region, eager)
+            dispatch: Callable[..., Any] = partial(_call_replay_region, eager)
             _region_dispatch = original, dispatch
             _NATIVE_CALL = dispatch
         _region_scope_count += 1
@@ -97,7 +98,7 @@ def module_replay_scope(replay):
         with _region_scope_lock:
             _region_scope_count -= 1
             if _region_scope_count == 0:
-                original, dispatch = _region_dispatch
+                original, dispatch = cast(Tuple[Optional[Callable[..., Any]], Callable[..., Any]], _region_dispatch)
                 if _NATIVE_CALL is dispatch:
                     _NATIVE_CALL = original
                 _region_dispatch = None

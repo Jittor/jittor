@@ -43,7 +43,9 @@ def _antialias_size(input_size, size, scale_factor, recompute_scale_factor):
             return tuple(map(index, size)), (None, None)
         except TypeError as error:
             raise ValueError("size must have two integer spatial dimensions") from error
-    factors = (scale_factor, scale_factor) if isinstance(scale_factor, Real) else tuple(scale_factor)
+    factors = (
+        (scale_factor, scale_factor) if isinstance(scale_factor, Real) else tuple(scale_factor)
+    )
     if len(factors) != 2 or not all(
         isinstance(factor, Real) and math.isfinite(factor) and factor > 0 for factor in factors
     ):
@@ -64,8 +66,11 @@ def _antialias_weights(in_size, out_size, ratio, mode, dtype):
     index = start + tap
     distance = (index.cast(dtype) + 0.5 - center).abs() / jt.array(width, dtype=dtype)
     if mode == "bicubic":
-        weights = jt.ternary(distance < 1, _bicubic(distance, -0.5, 1),
-                             jt.ternary(distance < 2, _bicubic(distance, -0.5, 2), 0))
+        weights = jt.ternary(
+            distance < 1,
+            _bicubic(distance, -0.5, 1),
+            jt.ternary(distance < 2, _bicubic(distance, -0.5, 2), 0),
+        )
     else:
         weights = (1 - distance).maximum(0)
     valid = index < end
@@ -108,8 +113,9 @@ class _AntialiasOutput(jt.Function):
         return None, gradient
 
 
-def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
-                            recompute_scale_factor):
+def _interpolate_antialiased(
+    image, size, scale_factor, mode, align_corners, recompute_scale_factor
+):
     if image.ndim != 4 or mode not in ("bilinear", "bicubic"):
         raise ValueError("antialias=True requires a 4-D input and bilinear or bicubic mode")
     backend = dispatch_context(image).backend
@@ -120,8 +126,10 @@ def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
     if min(*input_size, *size) <= 0 or image.shape[1] <= 0:
         raise RuntimeError("antialiased interpolation requires positive channel and spatial sizes")
     dtype = dtype_name(image.dtype)
-    supported = ("float32", "float64", "uint8") if backend == "cpu" else (
-        "float16", "bfloat16", "float32", "float64"
+    supported = (
+        ("float32", "float64", "uint8")
+        if backend == "cpu"
+        else ("float16", "bfloat16", "float32", "float64")
     )
     if dtype not in supported:
         raise NotImplementedError(f"antialias=True is not implemented for {dtype} on {backend}")
@@ -148,7 +156,9 @@ def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
                 # PyTorch's CPU forward copies an unchanged axis. Its backward
                 # still uses the explicit scale for that axis.
                 if not jt.flags.no_grad and result.requires_grad:
-                    filtered = _antialias_axis(result, out_size, axis, ratio, mode, compute_dtype, byte_image)
+                    filtered = _antialias_axis(
+                        result, out_size, axis, ratio, mode, compute_dtype, byte_image
+                    )
                     result = _AntialiasOutput.apply(result, filtered)
                 continue
             result = _antialias_axis(result, out_size, axis, ratio, mode, compute_dtype, byte_image)
@@ -262,8 +272,10 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
         raise ValueError("unsupported interpolation mode: {}".format(mode))
     if mode == "nearest-exact" and (align_corners or tf_mode):
         raise ValueError("nearest-exact requires align_corners=False and tf_mode=False")
-    if mode == "bilinear" and _CUDA_EAGER_RESIZE_BILINEAR is not None and not (
-        records_no_grad(img) and channels_last_source(img) is not None
+    if (
+        mode == "bilinear"
+        and _CUDA_EAGER_RESIZE_BILINEAR is not None
+        and not (records_no_grad(img) and channels_last_source(img) is not None)
     ):
         eager = _CUDA_EAGER_RESIZE_BILINEAR(img, int(H), int(W), bool(align_corners), bool(tf_mode))
         if eager is not None:
@@ -286,10 +298,16 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
             # floor((i+0.5)*input/output), expressed as an integer quotient
             # to preserve the half-pixel tie rule without float rounding.
             if source is None:
-                return img.reindex([n, c, H, W], [
-                    "i0", "i1", f"(2LL*i2+1)*{h}/(2LL*{H})", f"(2LL*i3+1)*{w}/(2LL*{W})"])
-            return channels_last_view(source.reindex([n, H, W, c], [
-                "i0", f"(2LL*i1+1)*{h}/(2LL*{H})", f"(2LL*i2+1)*{w}/(2LL*{W})", "i3"]))
+                return img.reindex(
+                    [n, c, H, W],
+                    ["i0", "i1", f"(2LL*i2+1)*{h}/(2LL*{H})", f"(2LL*i3+1)*{w}/(2LL*{W})"],
+                )
+            return channels_last_view(
+                source.reindex(
+                    [n, H, W, c],
+                    ["i0", f"(2LL*i1+1)*{h}/(2LL*{H})", f"(2LL*i2+1)*{w}/(2LL*{W})", "i3"],
+                )
+            )
         if source is None:
             return img.reindex([n, c, H, W], ["i0", "i1", f"i2*{h}/{H}", f"i3*{w}/{W}"])
         return channels_last_view(
@@ -381,7 +399,11 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
 
 
 def _integer_scaled_size(x, scale_factor, mode):
-    factors = tuple(scale_factor) if isinstance(scale_factor, (tuple, list)) else (scale_factor, scale_factor)
+    factors = (
+        tuple(scale_factor)
+        if isinstance(scale_factor, (tuple, list))
+        else (scale_factor, scale_factor)
+    )
     if len(factors) != 2:
         raise ValueError(f"{mode} scale_factor must have two spatial factors")
     factors = tuple(float(value) for value in factors)
@@ -389,7 +411,9 @@ def _integer_scaled_size(x, scale_factor, mode):
         # Replacing an explicit fractional scale by floor(input*scale) changes
         # its coordinate mapping. Admit only exact integer scales here until
         # the scale itself can be carried through the resize kernel contract.
-        raise NotImplementedError(f"{mode} supports positive integer scale_factor only; use size= for other output sizes")
+        raise NotImplementedError(
+            f"{mode} supports positive integer scale_factor only; use size= for other output sizes"
+        )
     return tuple(int(size) * int(factor) for size, factor in zip(x.shape[-2:], factors))
 
 
@@ -401,12 +425,12 @@ def _nearest_interpolate_1d(x, size, scale_factor):
         raise RuntimeError("input length must be positive")
     if size is not None:
         if isinstance(size, (tuple, list)):
-            size, = size
+            (size,) = size
         output_width = index(size)
         scale = width / output_width if output_width > 0 else 0.0
     else:
         if isinstance(scale_factor, (tuple, list)):
-            scale_factor, = scale_factor
+            (scale_factor,) = scale_factor
         factor = float(scale_factor)
         if not math.isfinite(factor) or factor <= 0:
             raise ValueError("scale_factor must be finite and positive")

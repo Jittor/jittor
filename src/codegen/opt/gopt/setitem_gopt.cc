@@ -6,9 +6,11 @@
 // ***************************************************************
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include "core/var.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/composite/index_op.h"
 #include "ops/reindex_op.h"
 #include "ops/op_register.h"
 
@@ -447,6 +449,18 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     if (!idx || !idx->is_contiguous() || idx->num <= 0 || idx->shape.size() != 1)
         return;
     if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64)
+        return;
+    // Reindex fills out-of-range reads with zero; Getitem must instead raise.
+    // Only a fresh, unaliased i0 generator proves every index is in bounds.
+    // Retain the checked Getitem for data-dependent or externally held indices.
+    static OpId index_id = get_op_id("index");
+    Op* index_source = idx->input();
+    if (!index_source || !index_source->is_op(index_id)
+            || static_cast<IndexOp*>(index_source)->dim != 0
+            || idx->is_finished() || idx->holder || idx->is_sharing() || idx->share_next
+            || idx->allocator || idx->mem_ptr || idx->shape[0] > in->shape[0]
+            || (idx->dtype() == ns_int32
+                && idx->shape[0] - 1 > std::numeric_limits<int32>::max()))
         return;
     if (op->first_oid_of_var != 0 || op->var_dim != 1 || (int)out->shape.size() != nin)
         return;

@@ -446,7 +446,9 @@ def test_complete_suite_runner_owns_cpu_and_process_mode_environment(monkeypatch
     assert native["TMPDIR"] != torch["TMPDIR"]
 
 
-def test_complete_suite_runner_preserves_oracle_only_for_native_on_each_backend(monkeypatch, tmp_path):
+def test_complete_suite_runner_preserves_oracle_only_for_native_on_each_backend(
+    monkeypatch, tmp_path
+):
     module = _load_test_suite_runner()
     monkeypatch.setattr(module, "_lab_root", lambda: tmp_path)
     monkeypatch.setattr(module, "_resolve_nvcc", lambda: "/toolkit/bin/nvcc")

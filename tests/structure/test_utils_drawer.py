@@ -152,6 +152,25 @@ class TestWhatLeftTheDrawer(unittest.TestCase):
                 self.assertEqual(guard.comparators[0].value, "__main__")
 
 
+class TestNativeStubRepair(unittest.TestCase):
+    def test_real_native_methods_and_array_dtype_survive_regeneration(self):
+        import runpy
+
+        repair = runpy.run_path(str(REPO_ROOT / "tools/build/gen_pyi.py"))["repair_stub_content"]
+        original = "from typing import Any, Callable, List, Optional\nclass Var:\n\tpass\ndef array(obj: object) -> Var: ...\n"
+        repaired = repair(original, {})
+        self.assertEqual(repair(repaired, {}), repaired)
+        tree = ast.parse(repaired)
+        native = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Var")
+        names = {node.name for node in native.body if isinstance(node, ast.FunctionDef)}
+        self.assertTrue({"cpu", "to", "__truediv__", "__rtruediv__", "_saved_storage_version"} <= names)
+        array = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "array")
+        self.assertEqual([arg.arg for arg in array.args.args], ["data", "dtype"])
+        self.assertEqual(len(array.args.defaults), 1)
+        self.assertIsNone(array.args.defaults[0].value)
+        self.assertNotIn("sign", names)
+
+
 class TestWhatStaysAndTheReferenceThatPinsIt(unittest.TestCase):
     """A file may stay only while something outside Python names its path."""
 

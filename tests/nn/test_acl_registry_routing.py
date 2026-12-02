@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import nullcontext
+from operator import index
 import importlib.util
 from pathlib import Path
 import sys
@@ -22,6 +23,9 @@ class Tensor:
     def dim(self):
         return self.ndim
 
+    def is_stop_grad(self):
+        return False
+
     def to(self, dtype):
         assert dtype == self.dtype
         return self
@@ -31,11 +35,20 @@ class Module:
     pass
 
 
-def _definitions(relative, names, namespace):
+def _definitions(relative, names, namespace, constants=()):
     tree = ast.parse((ROOT / "python/jittor" / relative).read_text())
-    tree.body = [node for node in tree.body
+    # Keep explicitly requested initializers from the real module as well as
+    # function bodies. Eager-provider caches are module state, not callbacks
+    # the routing fixture should replace with unconditional success stubs.
+    functions = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-    assert {node.name for node in tree.body} == set(names)
+    initializers = [node for node in tree.body
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in constants]
+    assert {node.name for node in functions} == set(names)
+    assert {node.targets[0].id for node in initializers} == set(constants)
+    tree.body = initializers + functions
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
@@ -54,7 +67,7 @@ def routing(monkeypatch):
         core=SimpleNamespace(Var=Tensor, dispatch_context=lambda tensors: ("acl", 0),
                              _matmul_contraction_call=contraction_call),
         flag_scope=lambda **kwargs: nullcontext(),
-        flags=SimpleNamespace(amp_reg=0),
+        flags=SimpleNamespace(amp_reg=0, no_grad=False),
         amp_flags=SimpleNamespace(keep_reduce=1, reduce16_no_fp32_acc=2,
                                   prefer16=4, prefer32=8),
         JittorShapeError=type("JittorShapeError", (RuntimeError, ValueError), {}),
@@ -70,6 +83,8 @@ def routing(monkeypatch):
     # Activation entry points register optional CUDA providers lazily. Import
     # their real dependencies before replacing the package with this stub.
     importlib.import_module("jittor.backends.cuda.kernels.nn.silu_cuda")
+    importlib.import_module("jittor.backends.cuda.kernels.nn.resize_cuda")
+    importlib.import_module("jittor.backends.cuda.kernels.pooling.avg_pool_cuda")
     monkeypatch.setitem(sys.modules, "jittor", native)
     monkeypatch.setitem(sys.modules, "jittor._core",
                         SimpleNamespace(dtypes=real_dtypes))
@@ -92,7 +107,7 @@ def routing(monkeypatch):
         raise ValueError("non-default inplace rejected before dispatch")
 
     namespace = {
-        "jt": native, "Module": Module,
+        "jt": native, "Module": Module, "index": index,
         "try_dispatch": dispatch.try_dispatch, "select_kernel": dispatch.select_kernel,
         # matrix.py's own import; the extracted routing functions only reach it
         # for a pair whose two dtypes differ, which these Tensors never are.
@@ -118,7 +133,11 @@ def routing(monkeypatch):
 ])
 def test_activation_function_and_existing_class_share_registration(routing, name, key, kwargs):
     routing.namespace["_RESIDUAL_OFFERS"] = {}
-    ns = _definitions("nn/functional/activation.py", [name, "_fused_activation"], routing.namespace)
+    helpers = ["_fused_activation"]
+    if name == "silu":
+        helpers.append("_remember_silu_operand")
+    ns = _definitions("nn/functional/activation.py", [name, *helpers], routing.namespace,
+                      constants=("_CUDA_EAGER_UNARY", "_CUDA_EAGER_SILU"))
     routing.register(key)
     function = ns[name]
     setattr(routing.jt.nn, name, function)
@@ -139,7 +158,9 @@ def test_activation_function_and_existing_class_share_registration(routing, name
 
 
 def test_resize_validates_geometry_and_mode_before_the_registered_kernel(routing):
-    function = _definitions("nn/functional/interpolation.py", ["resize"], routing.namespace)["resize"]
+    function = _definitions("nn/functional/interpolation.py", ["resize", "_ensure_cuda_resize"], routing.namespace,
+                            constants=("_CUDA_RESIZE_LOADED",
+                                       "_CUDA_EAGER_RESIZE_BILINEAR"))["resize"]
     routing.register("nn.resize")
     x = Tensor((1, 3, 4, 5))
     assert function(x, (8, 10)) is routing.marker
@@ -171,8 +192,10 @@ def test_pool_keeps_the_native_module_and_routes_after_validation(routing):
 
 
 def test_average_pooling_uses_the_same_registry_without_duplicating_math(routing):
-    ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d"],
-                      routing.namespace)
+    ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d",
+                       "_ensure_cuda_avg_pool"], routing.namespace,
+                      constants=("_CUDA_AVG_POOL_LOADED", "_CUDA_EAGER_AP2D",
+                                 "_CUDA_EAGER_AP3D"))
     routing.register("nn.pool2d")
     x = Tensor((1, 2, 8, 10))
     assert ns["avg_pool2d"](x, 2, count_include_pad=False) is routing.marker
@@ -313,7 +336,7 @@ def test_sdpa_validates_dtype_and_dropout_before_registered_attention(routing):
     function = _definitions("nn/functional/attention.py",
                             ["causal_mask_rewrite", "_exactly_causal",
                              "scaled_dot_product_attention", "_scaled_dot_product_attention",
-                             "_shape", "_repeated_heads",
+                             "_shape", "_skip_clones", "_repeated_heads",
                              "_expand_heads"],
                             routing.namespace)["scaled_dot_product_attention"]
     routing.register("nn.scaled_dot_product_attention")

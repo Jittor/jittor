@@ -125,13 +125,18 @@ class TestDocsStructure(unittest.TestCase):
         import re
 
         tree = ast.parse((self.docs_root / "conf.py").read_text())
-        handler = next(node for node in tree.body
-                       if isinstance(node, ast.FunctionDef) and node.name == "_expand_sphinx_only")
+        handler = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_expand_sphinx_only"
+        )
         namespace = {"re": re}
         exec(compile(ast.Module(body=[handler], type_ignores=[]), "conf.py", "exec"), namespace)
         for fence in ("```", ":::"):
             directive = fence + "{toctree}\n:hidden:\n\nchild\n" + fence
-            source = ["# Title\n<!-- ordinary comment -->\n<!-- sphinx-only\n" + directive + "\n-->\n"]
+            source = [
+                "# Title\n<!-- ordinary comment -->\n<!-- sphinx-only\n" + directive + "\n-->\n"
+            ]
             namespace["_expand_sphinx_only"](None, "index", source)
             self.assertEqual(source[0], "# Title\n<!-- ordinary comment -->\n" + directive + "\n")
         for page in self.docs_root.rglob("*.md"):
@@ -213,22 +218,34 @@ class TestDocsStructure(unittest.TestCase):
         self.assertTrue(any("duplicate HTML anchors" in issue for issue in issues))
 
     def test_api_build_checker_checks_both_languages(self):
-        spec = spec_from_file_location("_docs_checker", str(
-            self.repo_root / "tools/docs/check_build.py"))
+        spec = spec_from_file_location(
+            "_docs_checker", str(self.repo_root / "tools/docs/check_build.py")
+        )
         checker = module_from_spec(spec)
         spec.loader.exec_module(checker)
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "api").mkdir()
             inventory = root / "inventory.json"
-            inventory.write_text(json.dumps({"pages": [{
-                "docname": "api/sample", "objects": ["jittor.Sample"],
-            }]}), encoding="utf-8")
+            inventory.write_text(
+                json.dumps(
+                    {
+                        "pages": [
+                            {
+                                "docname": "api/sample",
+                                "objects": ["jittor.Sample"],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
             (root / "api/sample.html").write_text('<div id="jittor.Sample"></div>')
             issues, checked = checker._check_api(root, inventory)
             self.assertEqual(checked, 1)
-            self.assertTrue(any("missing API page" in issue and "sample.en.html" in issue
-                                for issue in issues))
+            self.assertTrue(
+                any("missing API page" in issue and "sample.en.html" in issue for issue in issues)
+            )
             translated = root / "api/sample.en.html"
             translated.write_text('<div id="jittor.sample"></div>')
             issues, checked = checker._check_api(root, inventory)
@@ -238,27 +255,47 @@ class TestDocsStructure(unittest.TestCase):
             self.assertEqual(checker._check_api(root, inventory), ([], 2))
             translated.write_text('<div id="jittor.Sample"></div>' * 2)
             issues, checked = checker._check_api(root, inventory)
-            self.assertTrue(any("api/sample.en has duplicate HTML anchors" in issue
-                                for issue in issues))
+            self.assertTrue(
+                any("api/sample.en has duplicate HTML anchors" in issue for issue in issues)
+            )
 
     def test_translated_autodoc_keeps_local_targets_without_global_registration(self):
         from types import SimpleNamespace
 
         source = self.docs_root / "_myst_autodoc.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        bridge = next(node for node in tree.body
-                      if isinstance(node, ast.ClassDef) and node.name == "PublicAutomoduleBridge")
-        method = next(node for node in bridge.body
-                      if isinstance(node, ast.FunctionDef) and node.name == "_source")
-        targets = next(node for node in tree.body
-                       if isinstance(node, ast.FunctionDef) and node.name == "_local_api_targets")
-        namespace = {"_ALIAS_PREFIX": "jittor-rst-", "_public_members": lambda module: [
-            ("Sample", None, "autoclass"), ("extra", None, "autofunction")],
-            "addnodes": SimpleNamespace(desc_signature=object)}
-        exec(compile(ast.Module(body=[method, targets], type_ignores=[]), str(source), "exec"),
-             namespace)
-        owner = SimpleNamespace(arguments=["jittor"], env=SimpleNamespace(docname="api/sample"),
-                                _rich_objects=lambda module: {"jittor.Sample"})
+        bridge = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "PublicAutomoduleBridge"
+        )
+        method = next(
+            node
+            for node in bridge.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_source"
+        )
+        targets = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_local_api_targets"
+        )
+        namespace = {
+            "_ALIAS_PREFIX": "jittor-rst-",
+            "_public_members": lambda module: [
+                ("Sample", None, "autoclass"),
+                ("extra", None, "autofunction"),
+            ],
+            "addnodes": SimpleNamespace(desc_signature=object),
+        }
+        exec(
+            compile(ast.Module(body=[method, targets], type_ignores=[]), str(source), "exec"),
+            namespace,
+        )
+        owner = SimpleNamespace(
+            arguments=["jittor"],
+            env=SimpleNamespace(docname="api/sample"),
+            _rich_objects=lambda module: {"jittor.Sample"},
+        )
         canonical = namespace["_source"](owner)
         self.assertNotIn(":no-index:", canonical)
         owner.env.docname += ".en"
@@ -266,14 +303,18 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(translated.count(":no-index:"), 2)
         self.assertIn("jittor-rst-autoclass:: jittor.Sample", translated)
         self.assertNotIn("jittor.extra", translated)
-        signatures = [dict(module="jittor", fullname="Sample", ids=[]),
-                      dict(module="jittor", fullname="Sample", ids=[]),
-                      dict(module="jittor", fullname="Sample.method", ids=[])]
+        signatures = [
+            dict(module="jittor", fullname="Sample", ids=[]),
+            dict(module="jittor", fullname="Sample", ids=[]),
+            dict(module="jittor", fullname="Sample.method", ids=[]),
+        ]
         document = SimpleNamespace(ids={})
+
         def note_target(node):
             for identifier in node["ids"]:
                 self.assertNotIn(identifier, document.ids)
                 document.ids[identifier] = node
+
         document.note_explicit_target = note_target
         root = SimpleNamespace(findall=lambda kind: signatures)
         namespace["_local_api_targets"]([root], document)
@@ -286,10 +327,16 @@ class TestDocsStructure(unittest.TestCase):
 
         source = self.docs_root / "_myst_autodoc.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        bridge = next(node for node in tree.body
-                      if isinstance(node, ast.ClassDef) and node.name == "PublicAutomoduleBridge")
-        method = next(node for node in bridge.body
-                      if isinstance(node, ast.FunctionDef) and node.name == "_rich_objects")
+        bridge = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "PublicAutomoduleBridge"
+        )
+        method = next(
+            node
+            for node in bridge.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_rich_objects"
+        )
         namespace = {"Path": Path, "json": json}
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
         rich_objects = namespace["_rich_objects"]
@@ -297,22 +344,40 @@ class TestDocsStructure(unittest.TestCase):
             root = Path(directory)
             inventory = root / "api" / "inventory.json"
             inventory.parent.mkdir()
-            inventory.write_text(json.dumps({"pages": [{
-                "docname": "api/contrib",
-                "objects": ["jittor.contrib.concat", "jittor.contrib.stack", "jittor.nn.Linear"],
-            }]}), encoding="utf-8")
+            inventory.write_text(
+                json.dumps(
+                    {
+                        "pages": [
+                            {
+                                "docname": "api/contrib",
+                                "objects": [
+                                    "jittor.contrib.concat",
+                                    "jittor.contrib.stack",
+                                    "jittor.nn.Linear",
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
             dependencies = []
-            env = SimpleNamespace(srcdir=str(root), docname="api/contrib",
-                                  note_dependency=dependencies.append)
+            env = SimpleNamespace(
+                srcdir=str(root), docname="api/contrib", note_dependency=dependencies.append
+            )
             owner = SimpleNamespace(env=env)
             for docname in ("api/contrib", "api/contrib.en"):
                 with self.subTest(docname=docname):
                     env.docname = docname
-                    self.assertEqual(rich_objects(owner, "jittor.contrib"),
-                                     {"jittor.contrib.concat", "jittor.contrib.stack"})
+                    self.assertEqual(
+                        rich_objects(owner, "jittor.contrib"),
+                        {"jittor.contrib.concat", "jittor.contrib.stack"},
+                    )
                     self.assertEqual(dependencies[-1], str(inventory))
             env.docname = "api/missing.en"
-            with self.assertRaisesRegex(RuntimeError, "API inventory has no page for api/missing.en"):
+            with self.assertRaisesRegex(
+                RuntimeError, "API inventory has no page for api/missing.en"
+            ):
                 rich_objects(owner, "jittor.contrib")
             inventory.unlink()
             with self.assertRaises(FileNotFoundError):
@@ -344,9 +409,12 @@ class TestDocsStructure(unittest.TestCase):
                     self.assertEqual(len(errors), 1)
                     self.assertIn(relative, errors[0])
                     self.assertIn("GitHub issues/PRs", errors[0])
-            self.assertEqual(checker.check_document_names([
-                checker.REPO_ROOT / relative for relative in retained
-            ]), [])
+            self.assertEqual(
+                checker.check_document_names(
+                    [checker.REPO_ROOT / relative for relative in retained]
+                ),
+                [],
+            )
 
     def test_documentation_tree_has_no_dated_report_names(self):
         checker_path = self.repo_root / "tools" / "docs" / "check_governance.py"
@@ -615,8 +683,11 @@ class TestDocsStructure(unittest.TestCase):
 
             def git(*arguments):
                 return subprocess.run(
-                    ("git",) + arguments, cwd=str(root), check=True,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    ("git",) + arguments,
+                    cwd=str(root),
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     universal_newlines=True,
                 ).stdout.strip()
 
@@ -625,8 +696,15 @@ class TestDocsStructure(unittest.TestCase):
             report = root / "docs" / "old report.md"
             report.write_text("Historical evidence\n", encoding="utf-8")
             git("add", "docs/old report.md")
-            git("-c", "user.name=Documentation test", "-c",
-                "user.email=docs@example.invalid", "commit", "-m", "Add report")
+            git(
+                "-c",
+                "user.name=Documentation test",
+                "-c",
+                "user.email=docs@example.invalid",
+                "commit",
+                "-m",
+                "Add report",
+            )
             revision = git("rev-parse", "HEAD")
             report.unlink()
             (root / "docs" / "new.md").write_text("Current page\n", encoding="utf-8")
@@ -634,16 +712,22 @@ class TestDocsStructure(unittest.TestCase):
 
             def resolve(kind, ref, path):
                 return checker._resolve(
-                    root, root / "README.md",
-                    base + kind + "/" + ref + "/" + path, "markdown",
+                    root,
+                    root / "README.md",
+                    base + kind + "/" + ref + "/" + path,
+                    "markdown",
                 )
 
             self.assertIsNone(resolve("blob", revision, "docs/old%20report.md#evidence"))
             self.assertIsNone(resolve("tree", revision, "docs"))
-            self.assertIn("missing repository URL target", resolve("blob", "master", "docs/old%20report.md"))
+            self.assertIn(
+                "missing repository URL target", resolve("blob", "master", "docs/old%20report.md")
+            )
             self.assertIsNone(resolve("blob", "master", "docs/new.md"))
             self.assertIn("missing historical", resolve("blob", revision, "docs/new.md"))
-            self.assertIn("tree URL names a Git blob", resolve("tree", revision, "docs/old%20report.md"))
+            self.assertIn(
+                "tree URL names a Git blob", resolve("tree", revision, "docs/old%20report.md")
+            )
             self.assertIn("blob URL names a Git tree", resolve("blob", revision, "docs"))
             self.assertIn("fetch-depth: 0", resolve("blob", "0" * 40, "docs/old%20report.md"))
             self.assertIn("escapes repository", resolve("blob", revision, "../outside.md"))

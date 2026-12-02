@@ -3679,15 +3679,52 @@ PyObject* eager_binary_call(PyObject* self, PyObject* const* args, Py_ssize_t n,
     }
 }
 
-PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+struct EagerCatState {
+    PyObject* values;
+};
+
+int eager_cat_traverse(PyObject* owner, visitproc visit, void* arg) {
+    auto* state = static_cast<EagerCatState*>(PyModule_GetState(owner));
+    if (state) Py_VISIT(state->values);
+    return 0;
+}
+
+int eager_cat_clear(PyObject* owner) {
+    auto* state = static_cast<EagerCatState*>(PyModule_GetState(owner));
+    if (state) Py_CLEAR(state->values);
+    return 0;
+}
+
+void eager_cat_free(void* owner) {
+    eager_cat_clear(static_cast<PyObject*>(owner));
+}
+
+static PyModuleDef eager_cat_owner_definition = {
+    PyModuleDef_HEAD_INIT, "_jittor_eager_cat_binding", nullptr,
+    sizeof(EagerCatState), nullptr, nullptr,
+    eager_cat_traverse, eager_cat_clear, eager_cat_free,
+};
+
+PyObject* eager_cat(PyObject* owner, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    // The function owns this private module for the entire call, including
+    // callbacks and GIL release. Its native state cannot be changed by edits
+    // to a module dictionary, so checks/refcounts belong at binding time.
+    auto* binding = static_cast<EagerCatState*>(PyModule_GetState(owner));
+    if (!binding || !binding->values) {
+        PyErr_SetString(PyExc_RuntimeError, "native cat binding state was cleared");
+        return nullptr;
+    }
+    PyObject* state = binding->values;
     PyObject* fallback = PyTuple_GET_ITEM(state, 2);
+    uint64 binding_thread = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3));
+    if (PyErr_Occurred()) return nullptr;
     PyObject* dim = nullptr;
     if (!keywords && n == 2) dim = args[1];
     if (n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1
             && PyTuple_GET_ITEM(keywords, 0) == cat_dim_key) dim = args[1];
     if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))
             && eager_cuda_arithmetic(PyTuple_GET_ITEM(state, 1),
-                                     PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(state, 3)))) {
+                                     binding_thread)) {
         PyObject* tensors = args[0];
         if (PyTuple_CheckExact(tensors) || PyList_CheckExact(tensors)) {
             auto* type = reinterpret_cast<PyTypeObject*>(PyTuple_GET_ITEM(state, 0));
@@ -4006,11 +4043,17 @@ void bind_eager_neox_rope(PyObject* provider, PyObject* supports, PyObject* sour
 }
 
 PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
-                                  PyObject* autocast_order, PyObject* cat) {
+                                  PyObject* autocast_order, PyObject* cat, PyObject* module_name) {
 #if PY_VERSION_HEX >= 0x03090000
     USER_CHECK(PyType_Check(tensor_type) && PyTuple_CheckExact(operators)
-        && PyTuple_GET_SIZE(operators) == 6 && PyList_CheckExact(autocast_order))
+        && PyType_IsSubtype(reinterpret_cast<PyTypeObject*>(tensor_type), &PyjtVarHolder.ht_type)
+        && PyTuple_GET_SIZE(operators) == 6 && PyList_CheckExact(autocast_order)
+        && PyCallable_Check(cat) && PyUnicode_Check(module_name)
+        && PyUnicode_GET_LENGTH(module_name) > 0)
         << "invalid eager arithmetic binding";
+    for (Py_ssize_t i = 0; i < 6; ++i)
+        USER_CHECK(PyCallable_Check(PyTuple_GET_ITEM(operators, i)))
+            << "invalid eager arithmetic binding";
     static PyMethodDef methods[] = {
         {"__add__", reinterpret_cast<PyCFunction>(eager_binary_call<B_ADD>), METH_FASTCALL | METH_KEYWORDS, nullptr},
         {"__radd__", reinterpret_cast<PyCFunction>(eager_binary_call<B_RADD>), METH_FASTCALL | METH_KEYWORDS, nullptr},
@@ -4090,9 +4133,24 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
         "cat($self, /, tensors, dim=0, out=None, axis=None)\n--\n\n"
         "Concatenate tensors along a dimension."};
     PyObjHolder thread(PyLong_FromUnsignedLongLong(eager_binding_thread));
+    if (!thread.obj) return nullptr;
     PyObjHolder state(PyTuple_Pack(4, tensor_type, autocast_order, cat, thread.obj));
-    PyObjHolder owner(PyObject_GetAttrString(cat, "__module__"));
-    return PyCFunction_NewEx(&cat_method, state.obj, owner.obj);
+    if (!state.obj) return nullptr;
+    // A module-bound builtin uses its public module/name when pickled. A
+    // tuple-bound builtin instead tries getattr(tuple, "cat") on restore.
+    // Each binding gets its own private owner so reinstallation cannot change
+    // the state seen by an already retained function. Do not publish it in
+    // sys.modules or store the function back on the owner (which would cycle).
+    PyObjHolder owner(PyModule_Create(&eager_cat_owner_definition));
+    if (!thread.obj || !state.obj || !owner.obj) return nullptr;
+    auto* binding = static_cast<EagerCatState*>(PyModule_GetState(owner.obj));
+    if (!binding) {
+        PyErr_SetString(PyExc_RuntimeError, "native cat binding state allocation failed");
+        return nullptr;
+    }
+    Py_INCREF(state.obj);
+    binding->values = state.obj;
+    return PyCFunction_NewEx(&cat_method, owner.obj, module_name);
 #else
     Py_INCREF(cat);
     return cat;

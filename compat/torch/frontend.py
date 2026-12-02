@@ -4,10 +4,11 @@ from jittor_core import ops as _native_ops
 
 from functools import update_wrapper
 import numbers as _numbers
+import sys
 import operator as _operator
 from types import MethodType
 import weakref
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Dict, Tuple, FrozenSet, cast
 
 
 def _is_size_argument(value):
@@ -84,7 +85,7 @@ def set_default_device_spelling(device):
 
 
 _BACKEND_IDS = {"cuda": 1, "acl": 2, "acl_legacy": 2, "rocm": 3, "corex": 4}
-_PLACEMENT_CACHE = {}
+_PLACEMENT_CACHE: Dict[Tuple[int, Callable[..., Any]], Tuple[FrozenSet[str], str, Dict[str, int]]] = {}
 
 
 def _backend_accel_info(core):
@@ -129,7 +130,7 @@ def _placement_request(backend, device, like=None, default_placement=True):
         if active_device_context is None:
             from .types import active_device_context
             _active_device_context = active_device_context
-        device = active_device_context()
+        device = cast(Callable[..., Any], active_device_context)()
         if device is None:
             if not default_placement:
                 return None
@@ -500,10 +501,17 @@ def _shared_numpy_dtype(dtype):
     }.get(dtype)
 
 
+def _shared_memory_module():
+    if sys.version_info >= (3, 8):
+        from multiprocessing import shared_memory
+        return shared_memory
+    raise NotImplementedError("CPU shared memory requires Python 3.8 or later")
+
+
 def _tensor_from_shared_memory(tensor_type, name, shape, dtype):
     """Open name and make a CPU Var that aliases its bytes without a copy."""
     import numpy as np
-    from multiprocessing import shared_memory
+    shared_memory = _shared_memory_module()
 
     backend = tensor_type._frontend_backend
     np_dtype = _shared_numpy_dtype(dtype)
@@ -545,7 +553,7 @@ def share_tensor_memory(value):
             "call it before creating views or detached aliases")
 
     import numpy as np
-    from multiprocessing import shared_memory
+    shared_memory = _shared_memory_module()
 
     dtype = _jittor_dtype_name(value.dtype)
     np_dtype = _shared_numpy_dtype(dtype)

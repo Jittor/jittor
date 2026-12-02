@@ -1000,9 +1000,15 @@ class TestFSDP2Compat(unittest.TestCase):
             self.assertIs(wrapped._fsdp_state_dict_type[0], StateDictType.SHARDED_STATE_DICT)
         self.assertIs(wrapped._fsdp_state_dict_type[0], StateDictType.LOCAL_STATE_DICT)
         scaler = ShardedGradScaler(enabled=False)
-        self.assertEqual(scaler.state_dict(), {"enabled": False})
+        # Native disabled GradScaler publishes no state and ignores loads;
+        # loading an enabled key does not turn gradient scaling on.
+        self.assertEqual(scaler.state_dict(), {})
+        self.assertFalse(scaler.is_enabled())
         scaler.load_state_dict({"enabled": True})
-        self.assertEqual(scaler.state_dict(), {"enabled": True})
+        self.assertEqual(scaler.state_dict(), {})
+        self.assertFalse(scaler.is_enabled())
+        scaler.load_state_dict({})
+        self.assertEqual(scaler.state_dict(), {})
         self.assertIsNot(checkpoint_wrapper(module), module)
         self.assertEqual(tuple(checkpoint(module, jt.ones((1, 3))).shape), (1, 2))
 
