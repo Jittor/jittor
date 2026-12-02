@@ -287,16 +287,11 @@ def logsumexp(input, dim, keepdim=False):
             shape = tuple(int(v) for v in input.shape[:-1])
             return result.reshape(shape + ((1,) if keepdim else ()))
     if (isinstance(input, jt.Var) and input.ndim >= 1 and type(dim) is int
-            and dim in (-1, input.ndim - 1) and input.numel() > 0
-            and jt.flags.use_cuda and not jt.flags.amp_reg
-            and not getattr(jt, 'has_rocm', False) and not getattr(jt, 'has_acl', False)):
-        pb = input.placement_backend
-        if pb == 1 or pb < 0:
-            name = str(input.dtype).replace("torch.", "")
-            if name in ("float32", "float16", "bfloat16"):
-                fast_rext = getattr(jt.core.ops, "fast_reduce_ext", None)
-                if fast_rext is not None:
-                    return fast_rext(input, 3, 0.0, bool(keepdim))
+            and dim in (-1, input.ndim - 1) and input.numel() > 0):
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("reduce_ext")(input, 3, 0.0, bool(keepdim))
+        if res is not None:
+            return res
     # The maximum is only a numerical shift. Differentiating through it
     # causes cancellation at the maximum in large rows; its derivative is
     # unnecessary because the shifted expression is invariant to the shift.

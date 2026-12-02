@@ -1174,6 +1174,7 @@ build_config = BuildConfig(
     kernel_compile_flags=cuda_sdk_flags,
     kernel_device_link=bool(has_cuda),
     kernel_source_roots=(os.path.join(backend_root(jittor_path, "cuda"), "kernels/core"),) if has_cuda else (),
+    backend_op_roots=(os.path.join(backend_root(jittor_path, "cuda"), "ops"),) if is_cuda else (),
 )
 _backend_provider = _backend_discovery.load_backend_provider(_requested_backend)
 backend_modules = () if _backend_provider is None else (_backend_provider,)
@@ -1357,6 +1358,7 @@ def core_build_ingredients():
         "is_cuda": int(bool(is_cuda)),
         "extra_core_files": list(extra_core_files),
         "backend_sources": [vars(source) for source in build_config.backend_sources],
+        "backend_op_roots": list(build_config.backend_op_roots),
         "backend_link_flags": build_config.backend_link_flags,
         "kernel_compiler": build_config.kernel_compiler,
         "kernel_language": build_config.kernel_language,
@@ -1514,7 +1516,9 @@ def build_core(force=False):
 
     gen_jit_flags()
     gen_jit_tests()
-    op_headers = glob.glob(core_root(jittor_path)+"/ops/**/*op.h", recursive=True)
+    op_headers = sorted(glob.glob(core_root(jittor_path)+"/ops/**/*op.h", recursive=True))
+    for op_root in build_config.backend_op_roots:
+        op_headers += sorted(glob.glob(os.path.join(op_root, "**/*op.h"), recursive=True))
     jit_src = gen_jit_op_maker(op_headers)
     LOG.vvvv(jit_src)
     with open(os.path.join(cache_path, "gen", "jit_op_maker.h"), 'w', encoding='utf8') as f:
@@ -1546,6 +1550,9 @@ def build_core(force=False):
         files4 += [path for path in sorted(glob.glob(os.path.join(
             backend_root(jittor_path, "cuda"), "kernels", "core", "*_codegen.cc")))
             if path != indexing_schedule_source]
+    for op_root in build_config.backend_op_roots:
+        files4 += [path for path in sorted(glob.glob(os.path.join(op_root, "**/*.cc"), recursive=True))
+                   if not path.endswith(".jit.cc")]
     at_beginning = [
         "src/ops/op_utils.cc",
         "src/ops/op_register.cc",

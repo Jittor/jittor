@@ -6,7 +6,10 @@ import math
 from jittor_core import Var
 import jittor_core as _jittor_core
 from jittor_core import ops as _native_ops
-from .._runtime.dispatch import cuda_fast_fp, select_kernel, try_dispatch
+from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
+
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+_BACKEND_BINARY_EXT = backend_op("binary_ext")
 
 # `jittor.ops.any_` and `all_` are the native ops (jittor/ops/__init__.py
 # resolves every name it does not define there); asked for directly, without
@@ -119,16 +122,11 @@ def normalize(input, p=2, dim=1, eps=1e-12):
     return _normalize(input, p=p, dim=dim, eps=eps)
 
 
-def _can_fast_num_cuda_fp(jt, x):
-    return cuda_fast_fp(x)
-
-
 def hypot(a,b):
     import jittor as jt
-    fast_bext = getattr(jt.core.ops, "fast_binary_ext", None)
-    if (fast_bext is not None and _can_fast_num_cuda_fp(jt, a)
-            and _can_fast_num_cuda_fp(jt, b) and a.dtype == b.dtype):
-        return fast_bext(a, b, 8)
+    res = _BACKEND_BINARY_EXT(a, b, 8)
+    if res is not None:
+        return res
     return jt.sqrt(a.sqr()+b.sqr())
 
 
@@ -137,27 +135,23 @@ _DEGREES_PER_RADIAN = 180.0 / np.pi
 _RADIANS_PER_DEGREE = np.pi / 180.0
 
 def rad2deg(x):
-    import jittor as jt
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if fast_uext is not None and _can_fast_num_cuda_fp(jt, x):
-        return fast_uext(x, 24, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 24, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return x * _DEGREES_PER_RADIAN
 
 
 def deg2rad(x):
-    import jittor as jt
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if fast_uext is not None and _can_fast_num_cuda_fp(jt, x):
-        return fast_uext(x, 23, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 23, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return x * _RADIANS_PER_DEGREE
 
 
 def arctan2(y,x):
-    import jittor as jt
-    fast_bext = getattr(jt.core.ops, "fast_binary_ext", None)
-    if (fast_bext is not None and _can_fast_num_cuda_fp(jt, y)
-            and _can_fast_num_cuda_fp(jt, x) and y.dtype == x.dtype):
-        return fast_bext(y, x, 1)
+    res = _BACKEND_BINARY_EXT(y, x, 1)
+    if res is not None:
+        return res
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("math.atan2", y, x)
@@ -181,9 +175,9 @@ atan2 = arctan2
 
 def log2(x):
     import jittor as jt
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if fast_uext is not None and _can_fast_num_cuda_fp(jt, x):
-        return fast_uext(x, 3, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 3, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return jt.log(x)/math.log(2.0)
 
 
@@ -380,9 +374,9 @@ def isposinf(x):
 
 def rsqrt(x):
     import jittor as jt
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if fast_uext is not None and _can_fast_num_cuda_fp(jt, x):
-        return fast_uext(x, 7, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 7, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("math.rsqrt", x)
@@ -439,9 +433,9 @@ def iinfo(dtype):
 
 def expm1(x):
     import jittor as jt
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if fast_uext is not None and _can_fast_num_cuda_fp(jt, x):
-        return fast_uext(x, 5, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 5, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("math.expm1", x)

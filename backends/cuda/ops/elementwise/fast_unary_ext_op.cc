@@ -1,0 +1,293 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#include "ops/elementwise/fast_unary_ext_op.h"
+#include "core/var.h"
+#include "ops/op_register.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/device.h"
+
+namespace jittor {
+
+DECLARE_FLAG(bool, no_grad);
+
+static inline int fast_uext_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    return -1;
+}
+
+FastUnaryExtOp::FastUnaryExtOp(
+    Var* x, int op_code, float64 p0, float64 p1, int flags_arg
+) : x(x), out(nullptr), op_code(op_code),
+    p0(static_cast<float>(p0)), p1(static_cast<float>(p1)), flags_arg(flags_arg) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_unary_ext requires CUDA";
+    if (!x->is_contiguous()) {
+        VarPtr xc = contiguous_storage(x);
+        static auto ctor = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
+        forward(ctor(xc.ptr, op_code, p0, p1, flags_arg));
+        return;
+    }
+    int dt = fast_uext_dtype_id(x->dtype());
+    USER_CHECK(dt >= 0) << "fast_unary_ext requires float32/float16/bfloat16";
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    bool grad_off = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_off) {
+        x->set_flag(VarFlags::_needed_by_backward);
+    }
+}
+
+void FastUnaryExtOp::infer_shape() {
+    out->set_shape(x->shape);
+}
+
+void FastUnaryExtOp::run() {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!out->num) return;
+    int dt = fast_uext_dtype_id(x->dtype());
+    if (dt == 0) {
+        cuda_fast_unary_f32(
+            static_cast<FastUnaryOp>(op_code),
+            static_cast<const float*>(x->mem_ptr),
+            static_cast<float*>(out->mem_ptr),
+            out->num, p0, p1, flags_arg);
+    } else {
+        cuda_fast_unary_16f(
+            static_cast<FastUnaryOp>(op_code),
+            x->mem_ptr, out->mem_ptr,
+            out->num, p0, p1, flags_arg, dt == 2 ? 1 : 0);
+    }
+#else
+    USER_ERROR << "fast_unary_ext requires CUDA";
+#endif
+}
+
+VarPtr FastUnaryExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
+    (void)out_v;
+    (void)v;
+    (void)v_index;
+    static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+    static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+    static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+    static auto make_number = op_constructor<VarPtr, float, Var*>("number");
+    static auto make_uext = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
+
+    const bool widen = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16);
+    VarPtr xf_hold, df_hold;
+    Var* xf = x;
+    Var* df = dout;
+    if (widen) {
+        xf_hold = make_unary(x, ns_float32);
+        xf = xf_hold.ptr;
+        if (dout->dtype() != ns_float32) {
+            df_hold = make_unary(dout, ns_float32);
+            df = df_hold.ptr;
+        }
+    } else if (dout->dtype() != x->dtype()) {
+        df_hold = make_unary(dout, x->dtype());
+        df = df_hold.ptr;
+    }
+
+    auto finish = [&](VarPtr dx) -> VarPtr {
+        return widen ? make_unary(dx.ptr, x->dtype()) : dx;
+    };
+    auto num = [&](float val) -> VarPtr { return make_number(val, xf); };
+
+    switch (static_cast<FastUnaryOp>(op_code)) {
+        case FastUnaryOp::Log2: {
+            VarPtr c = num(1.4426950408889634f); // 1 / ln(2)
+            return finish(make_binary(make_binary(df, c.ptr, ns_multiply).ptr, xf, ns_divide));
+        }
+        case FastUnaryOp::Exp2: {
+            VarPtr e2 = make_uext(xf, (int)FastUnaryOp::Exp2, 0.0, 0.0, 0);
+            VarPtr c = num(0.6931471805599453f);
+            return finish(make_binary(df, make_binary(e2.ptr, c.ptr, ns_multiply).ptr, ns_multiply));
+        }
+        case FastUnaryOp::Expm1: {
+            VarPtr ex = make_unary(xf, ns_exp);
+            return finish(make_binary(df, ex.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Rsqrt: {
+            VarPtr rs = make_uext(xf, (int)FastUnaryOp::Rsqrt, 0.0, 0.0, 0);
+            VarPtr rs3 = make_binary(make_binary(rs.ptr, rs.ptr, ns_multiply).ptr, rs.ptr, ns_multiply);
+            VarPtr c = num(-0.5f);
+            return finish(make_binary(make_binary(df, c.ptr, ns_multiply).ptr, rs3.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Reciprocal: {
+            VarPtr x2 = make_binary(xf, xf, ns_multiply);
+            VarPtr neg_df = make_unary(df, ns_negative);
+            return finish(make_binary(neg_df.ptr, x2.ptr, ns_divide));
+        }
+        case FastUnaryOp::Trunc:
+        case FastUnaryOp::Sign:
+            return finish(num(0.0f));
+        case FastUnaryOp::Deg2Rad:
+            return finish(make_binary(df, num(0.017453292519943295f).ptr, ns_multiply));
+        case FastUnaryOp::Rad2Deg:
+            return finish(make_binary(df, num(57.29577951308232f).ptr, ns_multiply));
+        case FastUnaryOp::Lgamma: {
+            VarPtr psi = make_uext(xf, (int)FastUnaryOp::Digamma, 0.0, 0.0, 0);
+            return finish(make_binary(df, psi.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Digamma: {
+            VarPtr tri = make_uext(xf, (int)FastUnaryOp::Trigamma, 0.0, 0.0, 0);
+            return finish(make_binary(df, tri.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Clamp: {
+            VarPtr z = num(0.0f);
+            VarPtr cur = df;
+            if (flags_arg & 1) {
+                VarPtr cond_lo = make_binary(xf, num(p0).ptr, ns_less);
+                cur = make_ternary(cond_lo.ptr, z.ptr, cur.ptr);
+            }
+            if (flags_arg & 2) {
+                VarPtr cond_hi = make_binary(xf, num(p1).ptr, ns_greater);
+                cur = make_ternary(cond_hi.ptr, z.ptr, cur.ptr);
+            }
+            return finish(cur);
+        }
+        case FastUnaryOp::Hardswish: {
+            VarPtr z = num(0.0f);
+            VarPtr mid = make_binary(
+                df,
+                make_binary(
+                    make_binary(make_binary(xf, num(2.0f).ptr, ns_multiply).ptr, num(3.0f).ptr, ns_add).ptr,
+                    num(1.0f / 6.0f).ptr, ns_multiply).ptr,
+                ns_multiply);
+            VarPtr hi = make_ternary(make_binary(xf, num(3.0f).ptr, ns_greater_equal).ptr, df, mid.ptr);
+            VarPtr res = make_ternary(make_binary(xf, num(-3.0f).ptr, ns_less_equal).ptr, z.ptr, hi.ptr);
+            return finish(res);
+        }
+        case FastUnaryOp::Hardsigmoid: {
+            VarPtr z = num(0.0f);
+            VarPtr in_range = make_binary(
+                make_binary(xf, num(-3.0f).ptr, ns_greater).ptr,
+                make_binary(xf, num(3.0f).ptr, ns_less).ptr,
+                ns_logical_and);
+            VarPtr scaled = make_binary(df, num(1.0f / 6.0f).ptr, ns_multiply);
+            return finish(make_ternary(in_range.ptr, scaled.ptr, z.ptr));
+        }
+        case FastUnaryOp::Hardtanh: {
+            VarPtr z = num(0.0f);
+            VarPtr out_lo = make_binary(xf, num(p0).ptr, ns_less_equal);
+            VarPtr out_hi = make_binary(xf, num(p1).ptr, ns_greater_equal);
+            VarPtr clamped = make_binary(out_lo.ptr, out_hi.ptr, ns_logical_or);
+            return finish(make_ternary(clamped.ptr, z.ptr, df));
+        }
+        case FastUnaryOp::Elu: {
+            VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
+            VarPtr neg_branch = make_binary(
+                df, make_binary(num(p0).ptr, make_unary(xf, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
+            return finish(make_ternary(pos.ptr, df, neg_branch.ptr));
+        }
+        case FastUnaryOp::Celu: {
+            VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
+            VarPtr scaled_x = make_binary(xf, num(1.0f / p0).ptr, ns_multiply);
+            VarPtr neg_branch = make_binary(df, make_unary(scaled_x.ptr, ns_exp).ptr, ns_multiply);
+            return finish(make_ternary(pos.ptr, df, neg_branch.ptr));
+        }
+        case FastUnaryOp::Selu: {
+            constexpr float s = 1.0507009873554804934193349852946f;
+            constexpr float sa = s * 1.6732632423543772848170429916717f;
+            VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
+            VarPtr pos_b = make_binary(df, num(s).ptr, ns_multiply);
+            VarPtr neg_b = make_binary(
+                df, make_binary(num(sa).ptr, make_unary(xf, ns_exp).ptr, ns_multiply).ptr, ns_multiply);
+            return finish(make_ternary(pos.ptr, pos_b.ptr, neg_b.ptr));
+        }
+        case FastUnaryOp::Softplus: {
+            VarPtr bx = make_binary(xf, num(p0).ptr, ns_multiply);
+            VarPtr above = make_binary(bx.ptr, num(p1).ptr, ns_greater);
+            VarPtr sig = make_unary(bx.ptr, ns_sigmoid);
+            return finish(make_ternary(above.ptr, df, make_binary(df, sig.ptr, ns_multiply).ptr));
+        }
+        case FastUnaryOp::Mish: {
+            VarPtr above = make_binary(xf, num(20.0f).ptr, ns_greater);
+            VarPtr sp = make_uext(xf, (int)FastUnaryOp::Softplus, 1.0, 20.0, 0);
+            VarPtr tsp = make_unary(sp.ptr, ns_tanh);
+            VarPtr sig = make_unary(xf, ns_sigmoid);
+            VarPtr one = num(1.0f);
+            VarPtr sech2 = make_binary(one.ptr, make_binary(tsp.ptr, tsp.ptr, ns_multiply).ptr, ns_subtract);
+            VarPtr term = make_binary(
+                tsp.ptr,
+                make_binary(make_binary(xf, sig.ptr, ns_multiply).ptr, sech2.ptr, ns_multiply).ptr,
+                ns_add);
+            VarPtr dmish = make_ternary(above.ptr, one.ptr, term.ptr);
+            return finish(make_binary(df, dmish.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Logsigmoid: {
+            VarPtr sig_neg = make_unary(make_unary(xf, ns_negative).ptr, ns_sigmoid);
+            return finish(make_binary(df, sig_neg.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Gelu: {
+            VarPtr half = num(0.5f);
+            VarPtr one = num(1.0f);
+            VarPtr inv_sqrt2 = num(0.7071067811865476f);
+            VarPtr inv_sqrt2pi = num(0.3989422804014327f);
+            VarPtr cdf = make_binary(
+                half.ptr,
+                make_binary(one.ptr, make_unary(make_binary(xf, inv_sqrt2.ptr, ns_multiply).ptr, ns_erf).ptr, ns_add).ptr,
+                ns_multiply);
+            VarPtr x2 = make_binary(xf, xf, ns_multiply);
+            VarPtr pdf = make_binary(
+                inv_sqrt2pi.ptr,
+                make_unary(make_binary(num(-0.5f).ptr, x2.ptr, ns_multiply).ptr, ns_exp).ptr,
+                ns_multiply);
+            VarPtr dgelu = make_binary(cdf.ptr, make_binary(xf, pdf.ptr, ns_multiply).ptr, ns_add);
+            return finish(make_binary(df, dgelu.ptr, ns_multiply));
+        }
+        case FastUnaryOp::GeluTanh: {
+            constexpr float c = 0.7978845608028654f;
+            constexpr float k = 0.044715f;
+            VarPtr x2 = make_binary(xf, xf, ns_multiply);
+            VarPtr x3 = make_binary(x2.ptr, xf, ns_multiply);
+            VarPtr inner = make_binary(
+                num(c).ptr,
+                make_binary(xf, make_binary(num(k).ptr, x3.ptr, ns_multiply).ptr, ns_add).ptr,
+                ns_multiply);
+            VarPtr t = make_unary(inner.ptr, ns_tanh);
+            VarPtr one = num(1.0f);
+            VarPtr sech2 = make_binary(one.ptr, make_binary(t.ptr, t.ptr, ns_multiply).ptr, ns_subtract);
+            VarPtr d_inner = make_binary(
+                num(c).ptr,
+                make_binary(one.ptr, make_binary(num(3.0f * k).ptr, x2.ptr, ns_multiply).ptr, ns_add).ptr,
+                ns_multiply);
+            VarPtr dgelu = make_binary(
+                num(0.5f).ptr,
+                make_binary(
+                    make_binary(one.ptr, t.ptr, ns_add).ptr,
+                    make_binary(make_binary(xf, sech2.ptr, ns_multiply).ptr, d_inner.ptr, ns_multiply).ptr,
+                    ns_add).ptr,
+                ns_multiply);
+            return finish(make_binary(df, dgelu.ptr, ns_multiply));
+        }
+        case FastUnaryOp::LeakyRelu: {
+            VarPtr pos = make_binary(xf, num(0.0f).ptr, ns_greater);
+            VarPtr neg_b = make_binary(df, num(p0).ptr, ns_multiply);
+            return finish(make_ternary(pos.ptr, df, neg_b.ptr));
+        }
+        case FastUnaryOp::Tanhshrink: {
+            VarPtr t = make_unary(xf, ns_tanh);
+            VarPtr t2 = make_binary(t.ptr, t.ptr, ns_multiply);
+            return finish(make_binary(df, t2.ptr, ns_multiply));
+        }
+        case FastUnaryOp::Square:
+            return finish(make_binary(df, make_binary(num(2.0f).ptr, xf, ns_multiply).ptr, ns_multiply));
+        case FastUnaryOp::Softsign: {
+            VarPtr d = make_binary(num(1.0f).ptr, make_unary(xf, ns_abs).ptr, ns_add);
+            VarPtr d2 = make_binary(d.ptr, d.ptr, ns_multiply);
+            return finish(make_binary(df, d2.ptr, ns_divide));
+        }
+        default:
+            USER_ERROR << "fast_unary_ext: unsupported grad for op_code=" << op_code;
+            return nullptr;
+    }
+}
+
+} // namespace jittor

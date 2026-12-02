@@ -2,12 +2,12 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._runtime.dispatch import cuda_fast_fp as _can_fast_cuda_fp
+from jittor._runtime.dispatch import backend_op
 
-_FAST_GLU = getattr(jt.core.ops, "fast_glu", None)
-_FAST_REDUCE_EXT = getattr(jt.core.ops, "fast_reduce_ext", None)
-_FAST_COSINE_SIM = getattr(jt.core.ops, "fast_cosine_sim", None)
-_FAST_UNARY_EXT = getattr(jt.core.ops, "fast_unary_ext", None)
+_BACKEND_GLU = backend_op("glu")
+_BACKEND_REDUCE_EXT = backend_op("reduce_ext")
+_BACKEND_COSINE_SIM = backend_op("cosine_sim")
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
 
 
 def glu(input, dim=-1):
@@ -38,8 +38,9 @@ def glu(input, dim=-1):
     size = input.shape[dim]
     if size % 2 != 0:
         raise RuntimeError(f"Halving dimension must be even, but dimension {dim} is size {size}")
-    if _FAST_GLU is not None and _can_fast_cuda_fp(input):
-        return _FAST_GLU(input, int(dim))
+    res = _BACKEND_GLU(input, int(dim))
+    if res is not None:
+        return res
     half = size // 2
     a, b = input.split([half, half], dim=dim)
     return a * b.sigmoid()
@@ -72,11 +73,12 @@ def normalize(input, p=2, dim=1, eps=1e-12):
         >>> y = nn.normalize(x, dim=1)
     '''
     if p == 2:
-        if (_FAST_REDUCE_EXT is not None and isinstance(dim, int)
-                and _can_fast_cuda_fp(input) and input.ndim >= 1):
+        if isinstance(dim, int) and isinstance(input, jt.Var) and input.ndim >= 1:
             norm_dim = dim + input.ndim if dim < 0 else dim
             if norm_dim == input.ndim - 1 and input.shape[norm_dim] > 0:
-                return _FAST_REDUCE_EXT(input, 4, float(eps), False)
+                res = _BACKEND_REDUCE_EXT(input, 4, float(eps), False)
+                if res is not None:
+                    return res
         norm = jt.linalg._try_vector_norm(input, p, dim, True)
         if norm is None:
             norm = (input * input).sum(dim, keepdims=True).sqrt()
@@ -117,13 +119,13 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
         >>> b = jt.randn(4, 8)
         >>> sim = nn.cosine_similarity(a, b)   # sim.shape == [4]
     '''
-    if (_FAST_COSINE_SIM is not None and isinstance(dim, int)
-            and _can_fast_cuda_fp(x1) and _can_fast_cuda_fp(x2)
-            and x1.dtype == x2.dtype and tuple(x1.shape) == tuple(x2.shape)
-            and x1.ndim >= 1):
+    if (isinstance(dim, int) and isinstance(x1, jt.Var) and isinstance(x2, jt.Var)
+            and tuple(x1.shape) == tuple(x2.shape) and x1.ndim >= 1):
         norm_dim = dim + x1.ndim if dim < 0 else dim
         if 0 <= norm_dim < x1.ndim and x1.shape[norm_dim] > 0:
-            return _FAST_COSINE_SIM(x1, x2, int(norm_dim), float(eps))
+            res = _BACKEND_COSINE_SIM(x1, x2, int(norm_dim), float(eps))
+            if res is not None:
+                return res
     w12 = (x1 * x2).sum(dim)
     w1 = (x1 * x1).sum(dim)
     w2 = (x2 * x2).sum(dim)
@@ -187,6 +189,7 @@ def softsign(x):
         >>> a = jt.randn(3)
         >>> nn.softsign(a)
     '''
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 52, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 52, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return x / (1 + x.abs())

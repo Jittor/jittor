@@ -4,19 +4,16 @@ import collections as _collections
 from jittor_core import Var
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from .. import _arg_policy
-from .._runtime.dispatch import cuda_fast_ops, select_kernel
+from .._runtime.dispatch import backend_op, select_kernel
 
-_FAST_ORDER_DTYPES = frozenset(("float32", "float16", "bfloat16"))
-_FAST_UNIQUE_DTYPES = frozenset(("float32", "int32", "int64"))
+_BACKEND_ORDER = backend_op("order")
+_BACKEND_UNIQUE = backend_op("unique")
 
 
-def _can_fast_order_cuda(jt, x, dim):
-    if not isinstance(x, Var) or x.ndim == 0 or dim != x.ndim - 1:
-        return False
-    w = int(x.shape[-1])
-    if w <= 0 or w > 2048 or x.numel() <= 0:
-        return False
-    return cuda_fast_ops(x, dtypes=_FAST_ORDER_DTYPES) is not None
+def _try_backend_order(x, dim, k, largest, mode, keepdim):
+    if not isinstance(x, Var) or x.ndim == 0 or dim != x.ndim - 1 or x.numel() <= 0:
+        return None
+    return _BACKEND_ORDER(x, int(k), bool(largest), int(mode), bool(keepdim))
 
 
 def sort(input, dim=-1, descending=False, stable=False):
@@ -28,10 +25,9 @@ def sort(input, dim=-1, descending=False, stable=False):
     import jittor as jt
     if not stable and isinstance(input, Var) and input.ndim > 0:
         d = dim if dim >= 0 else dim + input.ndim
-        if _can_fast_order_cuda(jt, input, d):
-            fast_ord = getattr(jt.core.ops, "fast_order", None)
-            if fast_ord is not None:
-                return fast_ord(input, 0, bool(descending), 3, False)
+        res = _try_backend_order(input, d, 0, descending, 3, False)
+        if res is not None:
+            return res
     index, value = jt.argsort(input, dim, descending, stable=stable)
     return value, index
 
@@ -40,11 +36,10 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     import jittor as jt
     keepdim = keepdim or keepdims
     if dim is None:
-        if (isinstance(x, Var) and 0 < x.numel() <= 2048
-                and _can_fast_order_cuda(jt, x.reshape(-1), 0)):
-            fast_ord = getattr(jt.core.ops, "fast_order", None)
-            if fast_ord is not None:
-                v, _ = fast_ord(x.reshape(-1), 0, False, 2, False)
+        if isinstance(x, Var) and 0 < x.numel() <= 2048:
+            res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
+            if res is not None:
+                v = res[0]
                 return v.reshape(()) if not keepdim else v.reshape((1,) * x.ndim)
         x = x.reshape(-1)
         dim = 0
@@ -58,13 +53,12 @@ def median(x, dim=None, keepdim=False, keepdims=False):
             f"median(): dimension out of range (expected to be in range of "
             f"[-{x.ndim}, {x.ndim - 1}], but got {requested_dim})"
         )
-    if _can_fast_order_cuda(jt, x, dim):
-        fast_ord = getattr(jt.core.ops, "fast_order", None)
-        if fast_ord is not None:
-            v, _ = fast_ord(x, 0, False, 2, bool(keepdim))
-            if x.ndim == 1 and not keepdim:
-                return v.reshape(())
-            return v
+    res = _try_backend_order(x, dim, 0, False, 2, keepdim)
+    if res is not None:
+        v = res[0]
+        if x.ndim == 1 and not keepdim:
+            return v.reshape(())
+        return v
 
     sorted_result = jt.argsort(x, dim)
     if isinstance(sorted_result, (tuple, list)):
@@ -127,11 +121,9 @@ def unique(
 
     if (dim is None and not return_inverse and not return_counts
             and isinstance(input, Var) and 0 <= input.numel() <= 2147483647):
-        ops = cuda_fast_ops(input, dtypes=_FAST_UNIQUE_DTYPES)
-        if ops is not None:
-            fast_uniq = getattr(ops, "fast_unique", None)
-            if fast_uniq is not None:
-                return fast_uniq(input)
+        res = _BACKEND_UNIQUE(input)
+        if res is not None:
+            return res
 
     # One implementation, every dtype, both devices. There used to be four
     # arms here: the native int32 CUDA kernel; "cast to int32 and recurse" for
@@ -369,10 +361,10 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     if dim<0:
         dim+=input.ndim
 
-    if 0 < k <= int(input.shape[dim]) and _can_fast_order_cuda(jt, input, dim):
-        fast_ord = getattr(jt.core.ops, "fast_order", None)
-        if fast_ord is not None:
-            return fast_ord(input, int(k), bool(largest), 0, False)
+    if 0 < k <= int(input.shape[dim]):
+        res = _try_backend_order(input, dim, k, largest, 0, False)
+        if res is not None:
+            return res
 
     kernel = _select_topk_kernel(input, k, dim, largest, sorted)
     if kernel is not None:
@@ -406,10 +398,10 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         dim = -1
     if dim<0:
         dim+=input.ndim
-    if 1 <= k <= int(input.shape[dim]) and _can_fast_order_cuda(jt, input, dim):
-        fast_ord = getattr(jt.core.ops, "fast_order", None)
-        if fast_ord is not None:
-            v, idx = fast_ord(input, int(k), False, 1, bool(keepdim))
+    if 1 <= k <= int(input.shape[dim]):
+        res = _try_backend_order(input, dim, k, False, 1, keepdim)
+        if res is not None:
+            v, idx = res
             if input.ndim == 1 and not keepdim:
                 return _KthValueResult(v.reshape(()), idx.reshape(()))
             return _KthValueResult(v, idx)

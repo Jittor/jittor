@@ -3,7 +3,9 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from collections.abc import Sequence, Iterable
 from jittor_core import Var
-from .._runtime.dispatch import cuda_fast_ops, select_kernel, try_dispatch
+from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
+
+_BACKEND_SHAPE = backend_op("shape")
 from .indexing import var_getitem
 
 def _repeat_interleave_cpu_source():
@@ -242,11 +244,9 @@ def flip(x, dim=0, dims=None):
     if result is not None:
         return result
     if len(dim) == 1 and isinstance(x, Var):
-        ops = cuda_fast_ops(x)
-        if ops is not None:
-            fast_sh = getattr(ops, "fast_shape", None)
-            if fast_sh is not None:
-                return fast_sh(x, int(dim[0]), 0, 0)
+        res = _BACKEND_SHAPE(x, int(dim[0]), 0, 0)
+        if res is not None:
+            return res
     dim = set(dim)
 
     # Reindex pays index arithmetic for every dimension it is given, and its
@@ -421,14 +421,14 @@ def diag(x,diagonal=0):
     if not (x.ndim == 1 or (x.ndim == 2 and x.shape[0] == x.shape[1])):
         raise ValueError("diag: input must be a vector or square matrix")
     if isinstance(x, Var):
-        ops = cuda_fast_ops(x)
-        if ops is not None:
-            fast_sh = getattr(ops, "fast_shape", None)
-            if fast_sh is not None:
-                if x.ndim == 1:
-                    return fast_sh(x, 0, int(diagonal), 5)
-                if x.ndim == 2 and x.shape[0] - abs(int(diagonal)) >= 0:
-                    return fast_sh(x, 0, int(diagonal), 6)
+        if x.ndim == 1:
+            res = _BACKEND_SHAPE(x, 0, int(diagonal), 5)
+            if res is not None:
+                return res
+        elif x.ndim == 2 and x.shape[0] - abs(int(diagonal)) >= 0:
+            res = _BACKEND_SHAPE(x, 0, int(diagonal), 6)
+            if res is not None:
+                return res
     d = diagonal if diagonal>=0 else -diagonal
     d_str = f'+{diagonal}' if diagonal>=0 else f'{diagonal}'
 
@@ -460,11 +460,9 @@ def diagonal(input, offset=0, dim1=0, dim2=1):
     if dim1 == dim2:
         raise ValueError("diagonal dimensions cannot be identical {}".format(dim1))
     if isinstance(x, Var) and dim1 == x.ndim - 2 and dim2 == x.ndim - 1:
-        ops = cuda_fast_ops(x)
-        if ops is not None:
-            fast_sh = getattr(ops, "fast_shape", None)
-            if fast_sh is not None:
-                return fast_sh(x, 0, int(offset), 6)
+        res = _BACKEND_SHAPE(x, 0, int(offset), 6)
+        if res is not None:
+            return res
 
     if offset >= 0:
         diag_size = max(min(x.shape[dim1], x.shape[dim2] - offset), 0)
@@ -537,12 +535,9 @@ Examples::
     if len(dims) == 1 and isinstance(x, Var) and x.ndim > 0:
         d0 = dims[0] % x.ndim
         if x.shape[d0] > 0:
-            from jittor._runtime.dispatch import cuda_fast_ops
-            ops = cuda_fast_ops(x)
-            if ops is not None:
-                fast_sh = getattr(ops, "fast_shape", None)
-                if fast_sh is not None:
-                    return fast_sh(x, int(d0), int(shifts[0]), 1)
+            res = _BACKEND_SHAPE(x, int(d0), int(shifts[0]), 1)
+            if res is not None:
+                return res
     ids = [ f'i{i}' for i in range(x.ndim) ]
     for i in range(len(dims)):
         shift = shifts[i]
@@ -584,11 +579,9 @@ def triu(input: Var, diagonal:int=0) -> Var:
     if result is not None:
         return result
     if isinstance(input, Var) and input.ndim >= 2:
-        ops = cuda_fast_ops(input, dtypes=("float32", "float16", "bfloat16", "int32"))
-        if ops is not None:
-            fast_sh = getattr(ops, "fast_shape", None)
-            if fast_sh is not None:
-                return fast_sh(input, 0, int(diagonal), 2)
+        res = _BACKEND_SHAPE(input, 0, int(diagonal), 2)
+        if res is not None:
+            return res
     nd = input.ndim
     if nd >= 2:
         d = int(diagonal)
@@ -624,11 +617,9 @@ def tril(input: Var, diagonal:int=0) -> Var:
     '''
     import jittor as jt
     if isinstance(input, Var) and input.ndim >= 2:
-        ops = cuda_fast_ops(input, dtypes=("float32", "float16", "bfloat16", "int32"))
-        if ops is not None:
-            fast_sh = getattr(ops, "fast_shape", None)
-            if fast_sh is not None:
-                return fast_sh(input, 0, int(diagonal), 3)
+        res = _BACKEND_SHAPE(input, 0, int(diagonal), 3)
+        if res is not None:
+            return res
     nd = input.ndim
     if nd >= 2:
         d = int(diagonal)

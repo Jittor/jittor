@@ -134,12 +134,10 @@ def cross(input, other, dim=-1):
     if input.shape[dim] != 3:
         raise ValueError("geometry: input dimension must have size 3")
     if input.dtype == other.dtype:
-        from jittor._runtime.dispatch import cuda_fast_ops
-        ops = cuda_fast_ops(input, other, dtypes=("float32", "float16", "bfloat16"))
-        if ops is not None:
-            fast_lp = getattr(ops, "fast_linalg_pair", None)
-            if fast_lp is not None:
-                return fast_lp(input, other, int(dim), 3)
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("linalg_pair")(input, other, int(dim), 3)
+        if res is not None:
+            return res
     a1 = input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(2,)]-input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(1,)]
     a2 = input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(0,)]-input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(2,)]
     a3 = input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(1,)]-input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(0,)]

@@ -3,7 +3,7 @@
 import numpy as np
 import collections as _collections
 from .._core.function import Function
-from .._runtime.dispatch import cuda_fast_fp, select_kernel, try_dispatch
+from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
 
 def _prod(x,dim=0):
     import jittor as jt
@@ -173,25 +173,21 @@ class _Cumsum(Function):
 _JT_SCAN = None
 _CUDA_EAGER_SCAN = None
 _CUDA_EAGER_CUMMINMAX = None
-_FAST_SCAN = None
-_FAST_CUMMINMAX = None
+_BACKEND_SCAN = None
+_BACKEND_CUMMINMAX = None
 _SCAN_BOUND = False
 
 
 def _ensure_scan_bindings():
-    global _JT_SCAN, _CUDA_EAGER_SCAN, _CUDA_EAGER_CUMMINMAX, _FAST_SCAN, _FAST_CUMMINMAX, _SCAN_BOUND
+    global _JT_SCAN, _CUDA_EAGER_SCAN, _CUDA_EAGER_CUMMINMAX, _BACKEND_SCAN, _BACKEND_CUMMINMAX, _SCAN_BOUND
     if not _SCAN_BOUND:
         import jittor as jt
         _JT_SCAN = jt
         _CUDA_EAGER_SCAN = getattr(jt.core, "_cuda_eager_scan", None)
         _CUDA_EAGER_CUMMINMAX = getattr(jt.core, "_cuda_eager_cumminmax", None)
-        _FAST_SCAN = getattr(jt.core.ops, "fast_scan", None)
-        _FAST_CUMMINMAX = getattr(jt.core.ops, "fast_cumminmax", None)
+        _BACKEND_SCAN = backend_op("scan")
+        _BACKEND_CUMMINMAX = backend_op("cumminmax")
         _SCAN_BOUND = True
-
-
-def _can_fast_scan_cuda(jt, x):
-    return isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0 and cuda_fast_fp(x)
 
 
 def cumsum(x, dim=None):
@@ -213,8 +209,10 @@ def cumsum(x, dim=None):
         _ensure_scan_bindings()
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
-    if _FAST_SCAN is not None and _can_fast_scan_cuda(jt, x):
-        return _FAST_SCAN(x, int(dim), False)
+    if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        res = _BACKEND_SCAN(x, int(dim), False)
+        if res is not None:
+            return res
     result = try_dispatch("tensor.cumsum", x, dim)
     if result is not None:
         return result
@@ -257,14 +255,18 @@ def cumprod(x,dim=None):
     dim = _cumsum_dim(dim, x.ndim)
     if x.numel() == 0:
         return x.clone()
-    can_fast = _FAST_SCAN is not None and _can_fast_scan_cuda(jt, x)
-    if can_fast and (x.is_finished or str(x.dtype) != "float32"):
-        return _FAST_SCAN(x, int(dim), True)
+    can_scan = isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0
+    if can_scan and (x.is_finished or str(x.dtype) != "float32"):
+        res = _BACKEND_SCAN(x, int(dim), True)
+        if res is not None:
+            return res
     result = try_dispatch("tensor.cumprod", x, dim)
     if result is not None:
         return result
-    if can_fast:
-        return _FAST_SCAN(x, int(dim), True)
+    if can_scan:
+        res = _BACKEND_SCAN(x, int(dim), True)
+        if res is not None:
+            return res
     mag = jt.abs(x)
     is_zero = (mag == 0)
     mag_safe = jt.ternary(is_zero, jt.ones_like(mag), mag)
@@ -303,9 +305,10 @@ def _cummax_min(x, dim, is_max):
     if dim is None:
         dim = x.ndim - 1
     d = dim if dim >= 0 else dim + x.ndim
-    if _FAST_CUMMINMAX is not None and _can_fast_scan_cuda(jt, x):
-        res = _FAST_CUMMINMAX(x, int(d), not is_max)
-        return res[0], res[1]
+    if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        res = _BACKEND_CUMMINMAX(x, int(d), not is_max)
+        if res is not None:
+            return res[0], res[1]
     from jittor._core.var import device_scope_like
     perm = [k for k in range(x.ndim) if k != d] + [d]      # move dim d to last
     xt = x.permute(perm)

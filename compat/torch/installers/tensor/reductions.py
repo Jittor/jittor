@@ -68,16 +68,7 @@ def _reduce_index(result):
 
 
 def _try_fast_arg_reduce(jt, x, dim, keepdim, is_min):
-    from jittor._core.dtypes import dtype_name as _dt_name
-    fast_ar = getattr(jt.core.ops, "fast_arg_reduce", None)
-    if (fast_ar is None or not isinstance(x, jt.Var) or not jt.flags.use_cuda
-            or jt.flags.amp_reg or getattr(jt, "has_rocm", False) or getattr(jt, "has_acl", False)
-            or x.ndim == 0 or x.numel() == 0):
-        return None
-    pb = x.placement_backend
-    if pb != 1 and pb >= 0:
-        return None
-    if _dt_name(x.dtype) not in ("float32", "float16", "bfloat16", "int32", "int64"):
+    if not isinstance(x, jt.Var) or x.ndim == 0 or x.numel() == 0:
         return None
     norm_dim = dim + x.ndim if dim < 0 else dim
     if norm_dim != x.ndim - 1 or x.shape[norm_dim] <= 0:
@@ -85,20 +76,12 @@ def _try_fast_arg_reduce(jt, x, dim, keepdim, is_min):
     rows = x.numel() // x.shape[norm_dim]
     if rows < 8 and x.shape[norm_dim] > 16384:
         return None
-    return fast_ar(x, bool(is_min), bool(keepdim))
+    from jittor._runtime.dispatch import backend_op
+    return backend_op("arg_reduce")(x, bool(is_min), bool(keepdim))
 
 
 def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
-    from jittor._core.dtypes import dtype_name as _dt_name
-    fast_rext = getattr(jt.core.ops, "fast_reduce_ext", None)
-    if (fast_rext is None or not isinstance(x, jt.Var) or not jt.flags.use_cuda
-            or jt.flags.amp_reg or getattr(jt, "has_rocm", False) or getattr(jt, "has_acl", False)
-            or x.ndim == 0 or x.numel() == 0):
-        return None
-    pb = x.placement_backend
-    if pb != 1 and pb >= 0:
-        return None
-    if _dt_name(x.dtype) not in ("float32", "float16", "bfloat16"):
+    if not isinstance(x, jt.Var) or x.ndim == 0 or x.numel() == 0:
         return None
     norm_dim = dim + x.ndim if dim < 0 else dim
     if norm_dim != x.ndim - 1 or x.shape[norm_dim] <= corr_val:
@@ -106,7 +89,8 @@ def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
     rows = x.numel() // x.shape[norm_dim]
     if rows < 8 and x.shape[norm_dim] > 65536:
         return None
-    return fast_rext(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
+    from jittor._runtime.dispatch import backend_op
+    return backend_op("reduce_ext")(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
 
 
 def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):

@@ -2,7 +2,9 @@
 
 import math
 import jittor as jt
-from jittor._runtime.dispatch import cuda_fast_ops
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_MAX_POOL = backend_op("max_pool")
 from ._checks import expect_rank
 from jittor.backends.cuda.kernels.pooling.pool3d import pool3d_cuda_options
 from .average import avg_pool3d, _pool_output_size
@@ -70,15 +72,13 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
 
     if use_code_op and _state.pool_use_code_op:
         if op == "maximum" and d > 0 and h > 0 and w > 0:
-            ops = cuda_fast_ops(x, dtypes=("float32", "float16", "bfloat16"), allow_amp=True)
-            if ops is not None:
-                fast_mp = getattr(ops, "fast_max_pool", None)
-                if fast_mp is not None:
-                    out_val, out_idx = fast_mp(
-                        x, list(kernel_size), list(stride), list(padding),
-                        [int(d), int(h), int(w)], bool(return_indices), True,
-                    )
-                    return (out_val, out_idx) if return_indices else out_val
+            res = _BACKEND_MAX_POOL(
+                x, list(kernel_size), list(stride), list(padding),
+                [int(d), int(h), int(w)], bool(return_indices), True,
+            )
+            if res is not None:
+                out_val, out_idx = res
+                return (out_val, out_idx) if return_indices else out_val
         forward_body = f'''
                 int k4 = i4*{stride[2]}-{padding[2]};
                 int k3 = i3*{stride[1]}-{padding[1]};

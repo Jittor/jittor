@@ -10,11 +10,11 @@ import jittor as jt
 from jittor import nn
 from ...types import _dtype_to_str
 
-from jittor._runtime.dispatch import cuda_fast_fp as _can_fast_cuda_fp
+from jittor._runtime.dispatch import backend_op
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
-_FAST_UNARY_EXT = getattr(jt.core.ops, "fast_unary_ext", None)
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
 
 def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
                       norm_type=2.0, scale_grad_by_freq=False, sparse=False):
@@ -121,8 +121,9 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
 
 def _selu(input, inplace=False):
     _check_activation_input(input, "selu")
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(input):
-        return _activation_result(input, _FAST_UNARY_EXT(input, 33, 0.0, 0.0, 0), inplace)
+    res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, 0)
+    if res is not None:
+        return _activation_result(input, res, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
     negative_input = jt.ternary(input > 0, 0.0, input)
@@ -135,9 +136,9 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
     _check_activation_input(input, "hardtanh")
     if min_val > max_val:
         raise ValueError("min_val cannot be greater than max_val")
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(input):
-        return _activation_result(
-            input, _FAST_UNARY_EXT(input, 30, float(min_val), float(max_val), 0), inplace)
+    res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
+    if res is not None:
+        return _activation_result(input, res, inplace)
     dtype = _dtype_to_str(input.dtype)
     if dtype == "bool" or dtype.startswith("complex"):
         raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
@@ -470,8 +471,9 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
 def _api_F_logsigmoid(input):
     # The piecewise min/abs form has a zero subgradient at x=0. Preference
     # losses start at exactly zero log-ratio and require d/dx logsigmoid(0)=1/2.
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(input):
-        return _FAST_UNARY_EXT(input, 36, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(input, 36, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.logsigmoid", input)
@@ -486,8 +488,9 @@ def _api_F_softmin(input, dim=-1, _stacklevel=3, dtype=None):
 
 
 def _api_F_tanhshrink(input):
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(input):
-        return _FAST_UNARY_EXT(input, 50, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(input, 50, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return input - jt.tanh(input)
 
 
@@ -495,8 +498,9 @@ def _api_F_celu(input, alpha=1.0, inplace=False):
     _check_activation_input(input, "celu")
     if alpha == 0:
         raise RuntimeError("ZeroDivisionError: alpha cannot be 0 for CELU")
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(input):
-        return _activation_result(input, _FAST_UNARY_EXT(input, 32, float(alpha), 0.0, 0), inplace)
+    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, 0)
+    if res is not None:
+        return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.celu", input, alpha=alpha)

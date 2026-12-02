@@ -5,7 +5,6 @@ the native backend's function, executed under the frontend's result-type and
 autograd policy. Native-only utilities are not exposed through missing reads.
 """
 from typing import Any
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend
@@ -15,10 +14,9 @@ from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 _JITTOR_MOD: Any = None
 _CUDA_EAGER_UNARY: Any = None
 _CUDA_EAGER_BINARY: Any = None
-_FAST_UNARY_EXT_OP: Any = None
-_FAST_BINARY_EXT_OP: Any = None
+_BACKEND_UNARY_EXT_OP: Any = None
+_BACKEND_BINARY_EXT_OP: Any = None
 _CUDA_EAGER_PROBED: bool = False
-_FAST_FLOAT_DTYPES = frozenset(("float32", "float16", "bfloat16"))
 
 _FAST_UNARY_EXT_IDS = {
     "log2": 3, "exp2": 4, "expm1": 5, "rsqrt": 7, "reciprocal": 8,
@@ -100,46 +98,27 @@ class NativeOperation:
     _TORCH_DEFAULTS = {"linalg.svd": {"full_matrices": True}}
 
     def __call__(self, *args, **kwargs):
-        global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _FAST_UNARY_EXT_OP, _FAST_BINARY_EXT_OP, _CUDA_EAGER_PROBED
+        global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
         if not kwargs:
             if not _CUDA_EAGER_PROBED:
                 jittor_mod = _JITTOR_MOD
                 if jittor_mod is None:
                     import jittor as jittor_mod
                     _JITTOR_MOD = jittor_mod
+                from jittor._runtime.dispatch import backend_op
                 _CUDA_EAGER_UNARY = getattr(jittor_mod.core, "_cuda_eager_unary", None)
                 _CUDA_EAGER_BINARY = getattr(jittor_mod.core, "_cuda_eager_binary", None)
-                _FAST_UNARY_EXT_OP = getattr(jittor_mod.core.ops, "fast_unary_ext", None)
-                _FAST_BINARY_EXT_OP = getattr(jittor_mod.core.ops, "fast_binary_ext", None)
+                _BACKEND_UNARY_EXT_OP = backend_op("unary_ext")
+                _BACKEND_BINARY_EXT_OP = backend_op("binary_ext")
                 _CUDA_EAGER_PROBED = True
-            if self._fast_unary_ext_id >= 0 and len(args) == 1 and _FAST_UNARY_EXT_OP is not None:
-                x = args[0]
-                jm = _JITTOR_MOD
-                if (
-                    isinstance(x, jm.Var)
-                    and _jittor_dtype_name(x.dtype) in _FAST_FLOAT_DTYPES
-                    and (x.placement_backend == 1 or x.placement_backend < 0)
-                    and jm.flags.use_cuda
-                    and not jm.flags.amp_reg
-                    and not getattr(jm, "has_rocm", False)
-                    and not getattr(jm, "has_acl", False)
-                ):
-                    return _FAST_UNARY_EXT_OP(x, self._fast_unary_ext_id, 0.0, 0.0, 0)
-            elif self._fast_binary_ext_id >= 0 and len(args) == 2 and _FAST_BINARY_EXT_OP is not None:
-                a, b = args
-                jm = _JITTOR_MOD
-                if (
-                    isinstance(a, jm.Var) and isinstance(b, jm.Var)
-                    and a.dtype == b.dtype
-                    and _jittor_dtype_name(a.dtype) in _FAST_FLOAT_DTYPES
-                    and (a.placement_backend == 1 or a.placement_backend < 0)
-                    and (b.placement_backend == 1 or b.placement_backend < 0)
-                    and jm.flags.use_cuda
-                    and not jm.flags.amp_reg
-                    and not getattr(jm, "has_rocm", False)
-                    and not getattr(jm, "has_acl", False)
-                ):
-                    return _FAST_BINARY_EXT_OP(a, b, self._fast_binary_ext_id)
+            if self._fast_unary_ext_id >= 0 and len(args) == 1 and _BACKEND_UNARY_EXT_OP is not None:
+                res = _BACKEND_UNARY_EXT_OP(args[0], self._fast_unary_ext_id, 0.0, 0.0, 0)
+                if res is not None:
+                    return res
+            elif self._fast_binary_ext_id >= 0 and len(args) == 2 and _BACKEND_BINARY_EXT_OP is not None:
+                res = _BACKEND_BINARY_EXT_OP(args[0], args[1], self._fast_binary_ext_id)
+                if res is not None:
+                    return res
             if self._eager_unary_id >= 0 and len(args) == 1 and _CUDA_EAGER_UNARY is not None:
                 res = _CUDA_EAGER_UNARY(args[0], self._eager_unary_id)
                 if res is not None:

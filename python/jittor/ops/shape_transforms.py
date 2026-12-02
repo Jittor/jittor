@@ -3,7 +3,9 @@
 from collections.abc import Sequence
 
 import numpy as np
-from .._runtime.dispatch import cuda_fast_ops
+from .._runtime.dispatch import backend_op
+
+_BACKEND_REPEAT = backend_op("repeat")
 
 
 
@@ -45,27 +47,18 @@ def repeat(x, *shape):
         and 1 <= max(len_x_shape, len_shape) <= 6
         and all(isinstance(s, (int, np.integer)) and not isinstance(s, bool) and int(s) >= 0 for s in shape)
     ):
-        ops = cuda_fast_ops(
-            x,
-            dtypes=(
-                "float32", "float16", "bfloat16", "float64",
-                "int32", "int64", "int16", "int8", "uint8", "bool",
-            ),
-            allow_amp=True,
-        )
-        if ops is not None:
-            fast_rep = getattr(ops, "fast_repeat", None)
-            if fast_rep is not None:
-                if len_x_shape < len_shape:
-                    x_in = x.reshape((1,) * (len_shape - len_x_shape) + tuple(x.shape))
-                    reps = [int(s) for s in shape]
-                elif len_x_shape > len_shape:
-                    x_in = x
-                    reps = [1] * (len_x_shape - len_shape) + [int(s) for s in shape]
-                else:
-                    x_in = x
-                    reps = [int(s) for s in shape]
-                return fast_rep(x_in, reps)
+        if len_x_shape < len_shape:
+            x_in = x.reshape((1,) * (len_shape - len_x_shape) + tuple(x.shape))
+            reps = [int(s) for s in shape]
+        elif len_x_shape > len_shape:
+            x_in = x
+            reps = [1] * (len_x_shape - len_shape) + [int(s) for s in shape]
+        else:
+            x_in = x
+            reps = [int(s) for s in shape]
+        res = _BACKEND_REPEAT(x_in, reps)
+        if res is not None:
+            return res
     x_shape = x.shape
     rep_shape = shape
     if len_x_shape < len_shape:

@@ -4,14 +4,14 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 
 import jittor as jt
-from jittor._runtime.dispatch import cuda_fast_fp as _can_fast_cuda_fp, dispatch_context, try_dispatch
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
 
 from ... import _arg_policy
 
 
-_FAST_UNARY_EXT = getattr(jt.core.ops, "fast_unary_ext", None)
-_FAST_PRELU = getattr(jt.core.ops, "fast_prelu", None)
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+_BACKEND_PRELU = backend_op("prelu")
 
 
 _INPLACE_CONSEQUENCE = (
@@ -183,8 +183,9 @@ def leaky_relu(x, scale=0.01, negative_slope=None, inplace=False):
     fast = try_dispatch("nn.leaky_relu", x, scale=scale, inplace=inplace)
     if fast is not None:
         return fast
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 39, float(scale), 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 39, float(scale), 0.0, 0)
+    if res is not None:
+        return res
     return jt.ternary(x>0, x, x*scale)
 
 
@@ -229,8 +230,9 @@ def elu(x: jt.Var, alpha: float = 1.0) -> jt.Var:
         >>> nn.elu(a)
         jt.Var([-0.31873488 -0.6782155   2.128115  ], dtype=float32)
     '''
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 31, float(alpha), 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 31, float(alpha), 0.0, 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.elu", x, alpha=alpha)
     if fast is not None:
@@ -261,8 +263,9 @@ def sign(x: jt.Var) -> jt.Var:
         >>> nn.sign(a)
         jt.Var([ 1.  0. -1.], dtype=float32)
     '''
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 22, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 22, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     one = jt.ones(x.shape)
     x = jt.ternary(x>0, one, x)
     return jt.ternary(x<0, -one, x)
@@ -321,11 +324,14 @@ def gelu(x, approximate='none'):
     fast = try_dispatch("nn.gelu.inference", x, approximate=approximate)
     if fast is not None:
         return _remember_gelu_operand(x, fast, approximate, materialized=True)
-    if approximate == 'none' and _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 37, 0.0, 0.0, 0)
-    if approximate == 'tanh' and _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        res = _FAST_UNARY_EXT(x, 40, 0.0, 0.0, 0)
-        return _remember_gelu_operand(x, res, approximate, materialized=False)
+    if approximate == 'none':
+        res = _BACKEND_UNARY_EXT(x, 37, 0.0, 0.0, 0)
+        if res is not None:
+            return res
+    if approximate == 'tanh':
+        res = _BACKEND_UNARY_EXT(x, 40, 0.0, 0.0, 0)
+        if res is not None:
+            return _remember_gelu_operand(x, res, approximate, materialized=False)
     if approximate == 'none' and _FAST_GELU is not None:
         # The body below, built natively when the frontend's binary operators
         # are bound and no "nn.gelu" kernel is registered; None otherwise.
@@ -601,11 +607,11 @@ def prelu(x, weight):
         value per input channel (broadcast over dim 1).
     :type weight: jt.Var or float
     '''
-    if (isinstance(weight, jt.Var) and _FAST_PRELU is not None
-            and _can_fast_cuda_fp(x) and _can_fast_cuda_fp(weight)
-            and x.dtype == weight.dtype and weight.ndim <= 1
+    if (isinstance(weight, jt.Var) and weight.ndim <= 1
             and (weight.numel() == 1 or (x.ndim >= 2 and weight.numel() == x.size(1)))):
-        return _FAST_PRELU(x, weight)
+        res = _BACKEND_PRELU(x, weight)
+        if res is not None:
+            return res
     if isinstance(weight, jt.Var) and weight.numel() != 1:
         assert weight.numel() == x.size(1), \
             "weight (number of parameters) does not match input channels in prelu"
@@ -636,8 +642,9 @@ def hardswish(x):
         x \\cdot (x + 3) / 6, & \\text{otherwise}
         \\end{cases}
     '''
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 28, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
     if _CUDA_EAGER_UNARY is not None:
@@ -657,8 +664,9 @@ def hardsigmoid(x):
         x / 6 + 1/2, & \\text{otherwise}
         \\end{cases}
     '''
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 29, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 29, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
     if _CUDA_EAGER_UNARY is not None:
@@ -697,8 +705,9 @@ def softplus(x, beta=1.0, threshold=20.0):
     dtype = _jittor_dtype_name(x.dtype)
     if dtype not in ("float16", "bfloat16", "float32", "float64"):
         raise TypeError("softplus requires a real floating input")
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 34, float(beta), float(threshold), 0)
+    res = _BACKEND_UNARY_EXT(x, 34, float(beta), float(threshold), 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.softplus", x, beta=beta, threshold=threshold)
     if fast is not None:
@@ -724,8 +733,9 @@ def mish(x, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.mish", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
-    if _FAST_UNARY_EXT is not None and _can_fast_cuda_fp(x):
-        return _FAST_UNARY_EXT(x, 35, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 35, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.mish", x)
     if fast is not None:

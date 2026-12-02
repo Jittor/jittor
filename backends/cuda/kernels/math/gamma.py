@@ -3,7 +3,9 @@
 from pathlib import Path
 
 from jittor._core.function import Function
-from jittor._runtime.dispatch import cuda_fast_ops, register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
 
 
 # Templated on the element type. Hard-coded `float*` meant a float64 Var could
@@ -290,20 +292,16 @@ register_kernel("math.sample_gamma", "cuda", _CudaGammaSampler.apply, dtypes={"f
 
 
 def _fast_lgamma_cuda(owner, x):
-    ops = cuda_fast_ops(x, dtypes=("float32", "float16", "bfloat16"))
-    if ops is not None:
-        fast_uext = getattr(ops, "fast_unary_ext", None)
-        if fast_uext is not None:
-            return fast_uext(x, 25, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 25, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return _gamma_cuda(owner, x)
 
 
 def _fast_digamma_cuda(owner, x):
-    ops = cuda_fast_ops(x, dtypes=("float32", "float16", "bfloat16"))
-    if ops is not None:
-        fast_uext = getattr(ops, "fast_unary_ext", None)
-        if fast_uext is not None:
-            return fast_uext(x, 26, 0.0, 0.0, 0)
+    res = _BACKEND_UNARY_EXT(x, 26, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return _digamma_cuda(owner, x)
 
 

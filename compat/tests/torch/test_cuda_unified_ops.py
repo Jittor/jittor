@@ -311,6 +311,102 @@ class TestCudaUnifiedOps(unittest.TestCase):
                         err_msg=f"{name} ({dt}) grad sum mismatch",
                     )
 
+    def test_backend_dispatcher_and_remaining_op_grads(self):
+        """Verify lock-free BackendOpDispatcher metadata and remaining CUDA op grads."""
+        dispatched = set(jt.core.backend_dispatched_ops("cuda"))
+        self.assertGreaterEqual(len(dispatched), 38)
+        self.assertIn("softmax", dispatched)
+        self.assertEqual(jt.core.backend_op_impl_name("cuda", "softmax"), "fast_softmax")
+        self.assertEqual(set(jt.core.backend_op_dtypes("cuda", "softmax")), {"float32", "float16", "bfloat16"})
+        self.assertEqual(jt.core.backend_dispatched_ops("cpu"), [])
+
+        rng = np.random.default_rng(505)
+        with jt.flag_scope(use_cuda=1):
+            a_np = rng.standard_normal((4, 8)).astype(np.float32)
+            b_np = rng.standard_normal((4, 8)).astype(np.float32) + 0.5
+            w_np = rng.standard_normal((4, 8)).astype(np.float32)
+            a = torch.tensor(a_np, device="cuda", requires_grad=True)
+            b = torch.tensor(b_np, device="cuda", requires_grad=True)
+            w = torch.tensor(w_np, device="cuda")
+
+            # binary_ext (atan2), silu, glu, prelu, cosine_sim, dot, masked_fill, repeat, shape, gather
+            g_a, g_b = torch.autograd.grad((torch.atan2(a, b) * w).sum(), [a, b])
+            fd_a = _finite_diff_grad(lambda z: (torch.atan2(z, b.detach()) * w).sum(), a_np)
+            np.testing.assert_allclose(_to_f64(g_a), fd_a, rtol=3e-3, atol=3e-3)
+            self.assertTrue(np.all(np.isfinite(_to_f64(g_b))))
+
+            g_silu = torch.autograd.grad((F.silu(a) * w).sum(), [a])[0]
+            fd_silu = _finite_diff_grad(lambda z: (F.silu(z) * w).sum(), a_np)
+            np.testing.assert_allclose(_to_f64(g_silu), fd_silu, rtol=3e-3, atol=3e-3)
+
+            w_half = torch.tensor(rng.standard_normal((4, 4)).astype(np.float32), device="cuda")
+            g_glu = torch.autograd.grad((F.glu(a, dim=-1) * w_half).sum(), [a])[0]
+            fd_glu = _finite_diff_grad(lambda z: (F.glu(z, dim=-1) * w_half).sum(), a_np)
+            np.testing.assert_allclose(_to_f64(g_glu), fd_glu, rtol=3e-3, atol=3e-3)
+
+            pw = torch.tensor(np.array([0.25], dtype=np.float32), device="cuda", requires_grad=True)
+            g_pa, g_pw = torch.autograd.grad((F.prelu(a, pw) * w).sum(), [a, pw])
+            self.assertTrue(np.all(np.isfinite(_to_f64(g_pa))) and np.all(np.isfinite(_to_f64(g_pw))))
+
+            g_cs1, g_cs2 = torch.autograd.grad(F.cosine_similarity(a, b, dim=-1).sum(), [a, b])
+            self.assertTrue(np.all(np.isfinite(_to_f64(g_cs1))) and np.all(np.isfinite(_to_f64(g_cs2))))
+
+            v1 = torch.tensor(a_np.reshape(-1), device="cuda", requires_grad=True)
+            v2 = torch.tensor(b_np.reshape(-1), device="cuda", requires_grad=True)
+            g_d1, g_d2 = torch.autograd.grad(torch.dot(v1, v2), [v1, v2])
+            np.testing.assert_allclose(_to_f64(g_d1), b_np.reshape(-1), rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(_to_f64(g_d2), a_np.reshape(-1), rtol=1e-4, atol=1e-4)
+
+            msk = torch.tensor(a_np > 0.0, device="cuda")
+            g_mf = torch.autograd.grad((a.masked_fill(msk, 0.0) * w).sum(), [a])[0]
+            np.testing.assert_allclose(_to_f64(g_mf), np.where(a_np > 0.0, 0.0, w_np), rtol=1e-4, atol=1e-4)
+
+            g_rep = torch.autograd.grad(a.repeat(2, 1).sum(), [a])[0]
+            np.testing.assert_allclose(_to_f64(g_rep), np.full_like(a_np, 2.0), rtol=1e-4, atol=1e-4)
+
+            g_sh = torch.autograd.grad((torch.flip(a, [1]) * w).sum(), [a])[0]
+            np.testing.assert_allclose(_to_f64(g_sh), np.flip(w_np, axis=1), rtol=1e-4, atol=1e-4)
+
+            idx = torch.tensor(np.array([[0, 2, 1, 3]] * 4, dtype=np.int64), device="cuda")
+            g_ga = torch.autograd.grad(torch.gather(a, 1, idx).sum(), [a])[0]
+            self.assertAlmostEqual(float(_to_f64(g_ga).sum()), 16.0, places=3)
+
+            # cat2, cat_n, nll_loss, arg_reduce, cumminmax, reduce_ext
+            c_out2 = torch.cat([a, b], dim=1)
+            g_c2a, g_c2b = torch.autograd.grad(c_out2.sum(), [a, b])
+            np.testing.assert_allclose(_to_f64(g_c2a), np.ones_like(a_np), atol=1e-5)
+            np.testing.assert_allclose(_to_f64(g_c2b), np.ones_like(b_np), atol=1e-5)
+
+            c_out3 = torch.stack([a, b, a], dim=0)
+            g_c3 = torch.autograd.grad(c_out3.sum(), [a])[0]
+            np.testing.assert_allclose(_to_f64(g_c3), np.full_like(a_np, 2.0), atol=1e-5)
+
+            tgt = torch.tensor(np.array([0, 3, 5, 7], dtype=np.int64), device="cuda")
+            g_nll = torch.autograd.grad(F.nll_loss(F.log_softmax(a, dim=-1), tgt), [a])[0]
+            self.assertTrue(np.all(np.isfinite(_to_f64(g_nll))))
+
+            g_ar = torch.autograd.grad(torch.max(a, dim=-1)[0].sum(), [a])[0]
+            self.assertAlmostEqual(float(_to_f64(g_ar).sum()), 4.0, places=3)
+
+            g_cm = torch.autograd.grad(torch.cummax(a, dim=-1)[0].sum(), [a])[0]
+            self.assertAlmostEqual(float(_to_f64(g_cm).sum()), 32.0, places=3)
+
+            g_re = torch.autograd.grad(torch.logsumexp(a, dim=-1).sum(), [a])[0]
+            self.assertAlmostEqual(float(_to_f64(g_re).sum()), 4.0, places=3)
+
+            # 2nd-order checks for native bwd ops (avg_pool_bwd, max_pool_bwd, pad4d_bwd, resize_bwd)
+            im = torch.tensor(rng.standard_normal((1, 2, 6, 6)).astype(np.float32), device="cuda", requires_grad=True)
+            v_im = torch.tensor(rng.standard_normal((1, 2, 6, 6)).astype(np.float32), device="cuda")
+            for fn_2nd in (
+                lambda z: (F.avg_pool2d(z, 2, stride=2) ** 2).sum(),
+                lambda z: (F.max_pool2d(z, 2, stride=2) ** 2).sum(),
+                lambda z: (F.pad(z, (1, 1, 1, 1), mode="reflect") ** 2).sum(),
+                lambda z: (F.interpolate(z, size=(8, 8), mode="bilinear", align_corners=False) ** 2).sum(),
+            ):
+                g1 = torch.autograd.grad(fn_2nd(im), [im], create_graph=True)[0]
+                g2 = torch.autograd.grad((g1 * v_im).sum(), [im])[0]
+                self.assertTrue(np.all(np.isfinite(_to_f64(g2))))
+
 
 if __name__ == "__main__":
     unittest.main()

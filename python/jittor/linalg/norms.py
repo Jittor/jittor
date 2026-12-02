@@ -205,24 +205,21 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
 def _vector_norm_reduce(x, ord, dims, keepdim=False):
     import jittor as jt
     import math
-    from jittor._core.dtypes import dtype_name as _dt_name
-    if (ord == 2 and isinstance(x, jt.Var) and jt.flags.use_cuda and not jt.flags.amp_reg
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and (x.placement_backend == 1 or x.placement_backend < 0)
-            and _dt_name(x.dtype) in ("float32", "float16", "bfloat16")):
-        fast_rext = getattr(jt.core.ops, "fast_reduce_ext", None)
-        if fast_rext is not None and x.ndim >= 1:
-            single_dim = None
-            if isinstance(dims, int):
-                single_dim = dims
-            elif isinstance(dims, (list, tuple)) and len(dims) == 1:
-                single_dim = int(dims[0])
-            if single_dim is not None:
-                nd = single_dim + x.ndim if single_dim < 0 else single_dim
-                if nd == x.ndim - 1 and x.shape[nd] > 0:
-                    rows = x.numel() // x.shape[nd]
-                    if rows >= 16 or x.shape[nd] <= 65536:
-                        return fast_rext(x, 2, 0.0, bool(keepdim))
+    from jittor._runtime.dispatch import backend_op
+    if ord == 2 and isinstance(x, jt.Var) and x.ndim >= 1:
+        single_dim = None
+        if isinstance(dims, int):
+            single_dim = dims
+        elif isinstance(dims, (list, tuple)) and len(dims) == 1:
+            single_dim = int(dims[0])
+        if single_dim is not None:
+            nd = single_dim + x.ndim if single_dim < 0 else single_dim
+            if nd == x.ndim - 1 and x.shape[nd] > 0:
+                rows = x.numel() // x.shape[nd]
+                if rows >= 16 or x.shape[nd] <= 65536:
+                    res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
+                    if res is not None:
+                        return res
     result = _try_vector_norm(x, ord, dims, keepdim)
     if result is not None:
         return result

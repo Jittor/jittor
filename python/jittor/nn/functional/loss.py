@@ -2,7 +2,7 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._runtime.dispatch import cuda_fast_ops, dispatch_context, try_dispatch
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
 
 from .vector import cosine_similarity
 
@@ -10,19 +10,16 @@ _CUDA_LOSS_KERNELS_LOADED = False
 _CUDA_EAGER_CE = getattr(jt.core, "_cuda_eager_cross_entropy", None)
 _CUDA_EAGER_NLL = getattr(jt.core, "_cuda_eager_nll_loss", None)
 _CUDA_EAGER_BCE_LOGITS = getattr(jt.core, "_cuda_eager_bce_with_logits", None)
-_FAST_LOSS = getattr(jt.core.ops, "fast_loss", None)
-_FAST_NLL_LOSS = getattr(jt.core.ops, "fast_nll_loss", None)
+_BACKEND_LOSS = backend_op("loss")
+_BACKEND_NLL_LOSS = backend_op("nll_loss")
 _RED_MODE = {"none": 0, "sum": 1, "mean": 2}
 _KL_RED_MODE = {"none": 0, "sum": 1, "mean": 2, "batchmean": 3}
-_CUDA_FP_DTYPES = ("float32", "float16", "bfloat16")
 
 
-def _can_fast_loss(x, target):
-    if _FAST_LOSS is None:
-        return False
-    if cuda_fast_ops(x, target, dtypes=_CUDA_FP_DTYPES) is None:
-        return False
-    return x.dtype == target.dtype and tuple(x.shape) == tuple(target.shape) and x.numel() > 0
+def _try_backend_loss(x, target, loss_kind, param, red_mode):
+    if isinstance(x, jt.Var) and x.numel() > 0:
+        return _BACKEND_LOSS(x, target, loss_kind, param, red_mode)
+    return None
 
 
 def _ensure_cuda_loss_kernels():
@@ -239,8 +236,9 @@ cross_entropy = cross_entropy_loss
 
 def mse_loss(output, target, reduction="mean"):
     _check_reduction(reduction)
-    if _can_fast_loss(output, target):
-        return _FAST_LOSS(output, target, 3, 1.0, _RED_MODE[reduction])
+    res = _try_backend_loss(output, target, 3, 1.0, _RED_MODE[reduction])
+    if res is not None:
+        return res
     loss = (output-target).sqr()
     return _reduce(loss, reduction)
 
@@ -259,8 +257,9 @@ def bce_loss(output, target, weight=None, size_average=True):
 
 def l1_loss(output, target, reduction="mean"):
     _check_reduction(reduction)
-    if _can_fast_loss(output, target):
-        return _FAST_LOSS(output, target, 4, 1.0, _RED_MODE[reduction])
+    res = _try_backend_loss(output, target, 4, 1.0, _RED_MODE[reduction])
+    if res is not None:
+        return res
     loss = (output-target).abs()
     return _reduce(loss, reduction)
 
@@ -280,8 +279,9 @@ def smooth_l1_loss(y_true, y_pred, reduction="mean", beta=1.0):
     if beta == 0:
         return l1_loss(y_true, y_pred, reduction)
     _check_reduction(reduction)
-    if _can_fast_loss(y_true, y_pred):
-        return _FAST_LOSS(y_true, y_pred, 0, float(beta), _RED_MODE[reduction])
+    res = _try_backend_loss(y_true, y_pred, 0, float(beta), _RED_MODE[reduction])
+    if res is not None:
+        return res
     diff = jt.abs(y_true - y_pred)
     bounded = jt.minimum(diff, beta)
     loss = jt.ternary(diff < beta, 0.5 * bounded * (bounded / beta), diff - 0.5 * beta)
@@ -293,8 +293,9 @@ def huber_loss(input, target, reduction="mean", delta=1.0):
     if delta <= 0:
         raise ValueError("delta must be greater than zero")
     _check_reduction(reduction)
-    if _can_fast_loss(input, target):
-        return _FAST_LOSS(input, target, 1, float(delta), _RED_MODE[reduction])
+    res = _try_backend_loss(input, target, 1, float(delta), _RED_MODE[reduction])
+    if res is not None:
+        return res
     distance = (input - target).abs()
     loss = jt.ternary(
         distance < delta,
@@ -309,8 +310,10 @@ def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=N
     """Binary cross entropy for probabilities in ``[0, 1]``."""
     reduction = _legacy_reduction(reduction, size_average, reduce)
     _check_reduction(reduction)
-    if weight is None and _can_fast_loss(input, target):
-        return _FAST_LOSS(input, target, 2, 1.0, _RED_MODE[reduction])
+    if weight is None:
+        res = _try_backend_loss(input, target, 2, 1.0, _RED_MODE[reduction])
+        if res is not None:
+            return res
     log_input = jt.maximum(jt.log(jt.maximum(input, 1e-44)), -100.0)
     log_inverse = jt.maximum(jt.log(jt.maximum(1.0 - input, 1e-44)), -100.0)
     loss = -(target * log_input + (1.0 - target) * log_inverse)
@@ -325,8 +328,10 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
     reduction = _legacy_reduction(reduction, size_average, reduce)
     allowed = _REDUCTIONS + ("batchmean",)
     _check_reduction(reduction, allowed)
-    if _can_fast_loss(input, target) and (reduction != "batchmean" or (input.ndim >= 1 and input.shape[0] > 0)):
-        return _FAST_LOSS(input, target, 6 if log_target else 5, 1.0, _KL_RED_MODE[reduction])
+    if reduction != "batchmean" or (input.ndim >= 1 and input.shape[0] > 0):
+        res = _try_backend_loss(input, target, 6 if log_target else 5, 1.0, _KL_RED_MODE[reduction])
+        if res is not None:
+            return res
     if log_target:
         loss = jt.exp(target) * (target - input)
     else:
@@ -372,15 +377,15 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
         f"nll_loss ignore_index {ignore_index} is out of range for "
         f"{n_classes} classes")
     _check_reduction(reduction)
-    if _FAST_NLL_LOSS is not None and output.ndim == 2 and output.shape[0] > 0:
-        if (cuda_fast_ops(output, dtypes=_CUDA_FP_DTYPES) is not None
-                and cuda_fast_ops(target, dtypes=("int32", "int64")) is not None):
-            if weight is None:
-                return _FAST_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
-            if (isinstance(weight, jt.Var) and weight.dtype == output.dtype
-                    and weight.ndim == 1
-                    and cuda_fast_ops(weight, dtypes=_CUDA_FP_DTYPES) is not None):
-                return _FAST_NLL_LOSS(output, target, weight, int(ignore_index), _RED_MODE[reduction])
+    if output.ndim == 2 and output.shape[0] > 0:
+        if weight is None:
+            res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
+            if res is not None:
+                return res
+        elif isinstance(weight, jt.Var) and weight.ndim == 1:
+            res = _BACKEND_NLL_LOSS(output, target, weight, int(ignore_index), _RED_MODE[reduction])
+            if res is not None:
+                return res
     _ensure_cuda_loss_kernels()
     fast = try_dispatch("nn.nll_loss", output, target, weight=weight,
                         ignore_index=ignore_index, reduction=reduction)
@@ -417,8 +422,9 @@ def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=Non
 
     eff_reduction = reduction if reduction is not None else ("mean" if size_average else "sum")
     if weight is None and pos_weight is None and eff_reduction in _REDUCTIONS:
-        if _can_fast_loss(output, target):
-            return _FAST_LOSS(output, target, 7, 1.0, _RED_MODE[eff_reduction])
+        res = _try_backend_loss(output, target, 7, 1.0, _RED_MODE[eff_reduction])
+        if res is not None:
+            return res
         _ensure_cuda_loss_kernels()
         fast = try_dispatch("nn.bce_with_logits", output, target,
                             weight=None, pos_weight=None, reduction=eff_reduction)

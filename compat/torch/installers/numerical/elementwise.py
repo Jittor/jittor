@@ -130,15 +130,10 @@ def logit(input, eps=None, *, out=None):
 
 def reciprocal(x):
     """Compute the elementwise multiplicative reciprocal."""
-    import jittor as jt
-    from jittor._core.dtypes import dtype_name as _dt_name
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if (fast_uext is not None and isinstance(x, jt.Var) and jt.flags.use_cuda
-            and not jt.flags.amp_reg and (x.placement_backend == 1 or x.placement_backend < 0)
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and _dt_name(x.dtype) in ("float32", "float16", "bfloat16")):
-        return fast_uext(x, 8, 0.0, 0.0, 0)
-    from jittor._runtime.dispatch import try_dispatch
+    from jittor._runtime.dispatch import backend_op, try_dispatch
+    res = backend_op("unary_ext")(x, 8, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("math.reciprocal", x)
     if fast is not None:
@@ -365,14 +360,10 @@ def diff(x, n=1, dim=-1, prepend=None, append=None):
 
 def square(x):
     """Return the elementwise square of a tensor."""
-    import jittor as jt
-    from jittor._core.dtypes import dtype_name as _dt_name
-    fast_uext = getattr(jt.core.ops, "fast_unary_ext", None)
-    if (fast_uext is not None and isinstance(x, jt.Var) and jt.flags.use_cuda
-            and not jt.flags.amp_reg and (x.placement_backend == 1 or x.placement_backend < 0)
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and _dt_name(x.dtype) in ("float32", "float16", "bfloat16")):
-        return fast_uext(x, 51, 0.0, 0.0, 0)
+    from jittor._runtime.dispatch import backend_op
+    res = backend_op("unary_ext")(x, 51, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return x * x
 
 

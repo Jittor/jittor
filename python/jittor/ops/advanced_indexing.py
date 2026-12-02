@@ -3,7 +3,11 @@
 import numbers as _numbers
 from jittor_core import Var
 from .._core.dtypes import dtype_name as _jittor_dtype_name
-from .._runtime.dispatch import cuda_fast_ops, try_dispatch
+from .._runtime.dispatch import backend_op, try_dispatch
+
+_BACKEND_NONZERO = backend_op("nonzero")
+_BACKEND_SCATTER = backend_op("scatter")
+_BACKEND_GATHER = backend_op("gather")
 
 _CUDA_INDEXING_LOADED = False
 
@@ -56,11 +60,9 @@ def nonzero(x):
     if result is not None:
         return result
     if isinstance(x, Var) and 1 <= x.ndim <= 8 and 0 <= x.numel() <= 2147483647:
-        ops = cuda_fast_ops(x, dtypes=("float32", "float16", "bfloat16", "int32", "int64", "bool"))
-        if ops is not None:
-            fast_nz = getattr(ops, "fast_nonzero", None)
-            if fast_nz is not None:
-                return fast_nz(x)
+        res = _BACKEND_NONZERO(x)
+        if res is not None:
+            return res
     x = jt.where(x)
     x = [xx.unsqueeze(1) for xx in x]
     if len(x)<2:
@@ -245,16 +247,9 @@ Example::
         _indexing_index("scatter", x, d, index, bounded=True)
         if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
                 and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
-            x_dtypes = (
-                ("float32", "float16", "bfloat16", "int32")
-                if reduce == "add"
-                else ("float32", "float16", "bfloat16", "int32", "int64", "bool")
-            )
-            ops = cuda_fast_ops(x, src, dtypes=x_dtypes)
-            if ops is not None and cuda_fast_ops(index, dtypes=("int32", "int64")) is not None:
-                fast_sc = getattr(ops, "fast_scatter", None)
-                if fast_sc is not None:
-                    return fast_sc(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
+            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
+            if res is not None:
+                return res
     return _scatter_into(x.clone(), dim, index, src, reduce)
 
 
@@ -339,11 +334,9 @@ def index_add(x, dim, index, source, alpha=1):
         if (index.ndim == 1 and source.ndim == x.ndim and x.dtype == source.dtype
                 and source.shape[d] == index.shape[0]
                 and all(source.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
-            ops = cuda_fast_ops(x, source, dtypes=("float32", "float16", "bfloat16", "int32"))
-            if ops is not None and cuda_fast_ops(index, dtypes=("int32", "int64")) is not None:
-                fast_sc = getattr(ops, "fast_scatter", None)
-                if fast_sc is not None:
-                    return fast_sc(x, index, source, d, float(alpha), 2, False)
+            res = _BACKEND_SCATTER(x, index, source, d, float(alpha), 2, False)
+            if res is not None:
+                return res
     src = source if alpha == 1 else source * alpha
     shp = [1] * source.ndim
     shp[d] = index.shape[0]
@@ -382,11 +375,9 @@ Example::
         return result
     if (isinstance(x, Var) and isinstance(index, Var)
             and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)):
-        ops = cuda_fast_ops(x)
-        if ops is not None and cuda_fast_ops(index, dtypes=("int32", "int64")) is not None:
-            fast_g = getattr(ops, "fast_gather", None)
-            if fast_g is not None:
-                return fast_g(x, index, dim, 0)
+        res = _BACKEND_GATHER(x, index, dim, 0)
+        if res is not None:
+            return res
     shape = index.shape
     indexes = [ f'i{i}' for i in range(len(shape)) ]
     indexes[dim] = index

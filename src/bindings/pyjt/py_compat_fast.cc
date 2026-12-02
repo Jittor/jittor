@@ -13,7 +13,6 @@
 #include "ops/composite/code_source.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/fuse_transpose_op.h"
-#include "ops/composite/fast_cat_n_op.h"
 #include "mem/allocator.h"
 #include <array>
 #include <cmath>
@@ -2198,16 +2197,45 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
             && (dtype.dsize() == 1 || dtype.dsize() == 2
                 || dtype.dsize() == 4 || dtype.dsize() == 8)) {
         if (n == 2
+                && has_op("fast_cat2")
                 && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)
                 && query_dispatch_context(vars).backend == "cuda") {
             VarPtr out = make_fast_cat2(vars[0], vars[1], (int)dim, false);
             return to_py_object<VarHolder*>(new VarHolder(move(out)));
         }
-        if (n >= 3 && n <= 32 && query_dispatch_context(vars).backend == "cuda") {
+        if (n >= 3 && n <= 32 && has_op("fast_cat_n")
+                && query_dispatch_context(vars).backend == "cuda") {
+            auto cat_n_row_ok = [](const Var* v, int d) -> bool {
+                int nd = (int)v->shape.size();
+                if (nd <= 0 || d < 0 || d >= nd) return false;
+                if (v->is_contiguous()) return true;
+                if ((int)v->storage_strides.size() != nd) return false;
+                int64_t expected = 1;
+                for (int i = nd - 1; i >= d; --i) {
+                    int64_t sz = v->shape[i];
+                    if (sz > 1 && v->storage_strides[i] != expected) return false;
+                    expected *= sz;
+                }
+                int64_t expected_outer = 0;
+                bool have_outer = false;
+                for (int i = d - 1; i >= 0; --i) {
+                    int64_t sz = v->shape[i];
+                    if (sz <= 1) continue;
+                    int64_t st = v->storage_strides[i];
+                    if (st < 0) return false;
+                    if (!have_outer) {
+                        expected_outer = st * sz;
+                        have_outer = true;
+                    } else {
+                        if (st != expected_outer) return false;
+                        expected_outer *= sz;
+                    }
+                }
+                return true;
+            };
             bool all_supported = true;
             for (auto* v : vars) {
-                int64_t rs = 0;
-                if (!fast_cat_n_row_stride_bytes(v, (int)dim, rs)) {
+                if (!cat_n_row_ok(v, (int)dim)) {
                     all_supported = false;
                     break;
                 }

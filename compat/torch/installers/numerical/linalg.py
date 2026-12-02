@@ -160,15 +160,9 @@ def dot(input, tensor, *, out=None):
             "inconsistent tensor size, expected tensor [%d] and src [%d] to have the same number of elements"
             % (int(input.shape[0]), int(tensor.shape[0])))
     result = None
-    from jittor._core.dtypes import dtype_name as _dt_name
-    fast_dot = getattr(jt.core.ops, "fast_dot", None)
-    if (fast_dot is not None and jt.flags.use_cuda and not jt.flags.amp_reg
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and (input.placement_backend == 1 or input.placement_backend < 0)
-            and (tensor.placement_backend == 1 or tensor.placement_backend < 0)
-            and input.dtype == tensor.dtype and int(input.shape[0]) > 0
-            and _dt_name(input.dtype) in ("float32", "float16", "bfloat16")):
-        result = fast_dot(input, tensor)
+    if int(input.shape[0]) > 0:
+        from jittor._runtime.dispatch import backend_op
+        result = backend_op("dot")(input, tensor)
     if result is None:
         result = _run_in_frontend(lambda a, b: jt.sum(a * b).reshape(()), input, tensor)
     if out is not None:
@@ -292,15 +286,11 @@ def _trace_impl(input):
     size = min(int(input.shape[0]), int(input.shape[1]))
     if size == 0:
         return input.reshape((-1,))[:0].sum()
-    if (isinstance(input, jt.Var) and input.ndim == 2
-            and jt.flags.use_cuda and not jt.flags.amp_reg
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and (input.placement_backend == 1 or input.placement_backend < 0)):
-        from jittor._core.dtypes import dtype_name as _dt_name
-        if _dt_name(input.dtype) in ("float32", "float16", "bfloat16"):
-            fast_sh = getattr(jt.core.ops, "fast_shape", None)
-            if fast_sh is not None:
-                return fast_sh(input, 0, 0, 4)
+    if isinstance(input, jt.Var) and input.ndim == 2:
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("shape")(input, 0, 0, 4)
+        if res is not None:
+            return res
     return input.reindex([size], ["i0", "i0"]).sum()
 
 
@@ -355,21 +345,14 @@ def _mv_impl(input, vec, out=None):
         raise RuntimeError(
             "mv: size mismatch, matrix has %s columns but vector has %s elements"
             % (input.shape[1], vec.shape[0]))
-    if (isinstance(input, jt.Var) and isinstance(vec, jt.Var)
-            and input.dtype == vec.dtype and input.numel() > 0
-            and jt.flags.use_cuda and not jt.flags.amp_reg
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and (input.placement_backend == 1 or input.placement_backend < 0)
-            and (vec.placement_backend == 1 or vec.placement_backend < 0)):
-        from jittor._core.dtypes import dtype_name as _dt_name
-        if _dt_name(input.dtype) in ("float32", "float16", "bfloat16"):
-            fast_lp = getattr(jt.core.ops, "fast_linalg_pair", None)
-            if fast_lp is not None:
-                result = fast_lp(input, vec, 0, 2)
-                if out is not None:
-                    out.assign(result)
-                    return out
-                return result
+    if isinstance(input, jt.Var) and isinstance(vec, jt.Var) and input.numel() > 0:
+        from jittor._runtime.dispatch import backend_op
+        result = backend_op("linalg_pair")(input, vec, 0, 2)
+        if result is not None:
+            if out is not None:
+                out.assign(result)
+                return out
+            return result
     result = jt.matmul(input, vec)
     if out is not None:
         out.assign(result)
@@ -492,17 +475,11 @@ def mm(input, mat2, dtype_or_out=None, *, out=None, out_dtype=None):
 def kron(a, b):
     """Compute the Kronecker product through broadcasted Jittor views."""
     from . import jt
-    if (isinstance(a, jt.Var) and isinstance(b, jt.Var)
-            and a.ndim == 2 and b.ndim == 2 and a.dtype == b.dtype
-            and jt.flags.use_cuda and not jt.flags.amp_reg
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)
-            and (a.placement_backend == 1 or a.placement_backend < 0)
-            and (b.placement_backend == 1 or b.placement_backend < 0)):
-        from jittor._core.dtypes import dtype_name as _dt_name
-        if _dt_name(a.dtype) in ("float32", "float16", "bfloat16"):
-            fast_lp = getattr(jt.core.ops, "fast_linalg_pair", None)
-            if fast_lp is not None:
-                return fast_lp(a, b, 0, 1)
+    if isinstance(a, jt.Var) and isinstance(b, jt.Var) and a.ndim == 2 and b.ndim == 2:
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("linalg_pair")(a, b, 0, 1)
+        if res is not None:
+            return res
     nd = max(a.ndim, b.ndim)
     a2 = a.reshape((1,) * (nd - a.ndim) + tuple(a.shape))
     b2 = b.reshape((1,) * (nd - b.ndim) + tuple(b.shape))
