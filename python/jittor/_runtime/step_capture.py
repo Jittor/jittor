@@ -1861,10 +1861,11 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
         def __init__(self, grp, nn_cands, max_bytes):
             super().__init__(grp, max_bytes)
             # PackedLinears caps total packed parameter bytes at 512 MiB by
-            # default, which truncates multi-stream DiTs with >512 MiB of QKV
-            # projections (leaving late layers unpacked). When plenty of GPU
-            # VRAM is free and max_bytes allows, extend the pack budget up to
-            # min(1 GiB, free_vram // 8) for remaining eligible groups.
+            # default, which truncates deep LLMs and multi-stream DiTs with
+            # >1 GiB of MLP/QKV projections (leaving QKV or late layers
+            # unpacked). When plenty of GPU VRAM is free and max_bytes allows,
+            # extend the pack budget up to min(3 GiB, free_vram // 4) for
+            # remaining eligible groups.
             if grp:
                 packed_keys = set(self.by_parameter.keys())
                 remaining = [
@@ -1873,7 +1874,7 @@ def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes)
                 ]
                 if remaining:
                     free_bytes, _ = _cuda_free_and_total_bytes()
-                    target_cap = min(1024 << 20, free_bytes // 8)
+                    target_cap = min(3072 << 20, free_bytes // 4)
                     if max_bytes is not None:
                         target_cap = min(target_cap, max_bytes)
                     used_bytes = 0

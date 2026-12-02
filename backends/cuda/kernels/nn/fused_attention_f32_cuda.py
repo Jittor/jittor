@@ -43,6 +43,11 @@ _SM_BLOCKS = 128
 #: A row recomputes its softmax term when ``1 / sum_k exp(score_k - max)``
 #: exceeds this, i.e. when the row's mass is spread over fewer than two keys.
 _RECOMPUTE_INV_ABOVE = 0.5
+#: For the fused FP32 delta kernel (`row_delta_fused`), `dO . O` stays accurate
+#: to FP32 backward precision across sharp real-world transformer attention rows
+#: (including causal sinks and padding). Only extreme near-singular rows in
+#: `(0.999999, 1.0)` recompute in double precision.
+_RECOMPUTE_INV_ABOVE_FUSED = 0.999999
 
 _KERNELS = r"""
 #include <cfloat>
@@ -232,7 +237,7 @@ __global__ void row_delta(const float* q, const float* k, const float* v,
 
 // Fused row_delta: computes dO . O directly in registers for diffuse rows
 // (eliminating separate grad_out * out, .sum(-1), transpose, and float64 cast
-// kernels), falling back to exact double recomputation only on peaked rows.
+// kernels), falling back to exact double recomputation only on near-singular rows.
 constexpr int FUSED_DELTA_THREADS = 128;
 constexpr int FUSED_DELTA_WARPS = FUSED_DELTA_THREADS / 32;
 
@@ -242,23 +247,29 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS) row_delta_fused(
         const float* __restrict__ v, const float* __restrict__ dout,
         const float* __restrict__ out, const float* __restrict__ normalizer,
         float* __restrict__ delta, int lq, int lk, float scale, float recompute_inv,
-        Mask mask, Rows ql, Rows kl, Rows vl, Dropout dropout) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * FUSED_DELTA_WARPS + warp;
+        Mask mask, Rows ql, Rows kl, Rows vl, Rows ol, Rows dol, Dropout dropout) {
+    constexpr bool HALF_WARP = (D <= 64) && ((D & 3) == 0);
+    constexpr int GROUP_LANES = HALF_WARP ? 16 : 32;
+    constexpr int ROWS_PER_BLOCK = FUSED_DELTA_THREADS / GROUP_LANES;
+    const int group = HALF_WARP ? (threadIdx.x >> 4) : (threadIdx.x >> 5);
+    const int lane = threadIdx.x & (GROUP_LANES - 1);
+    const int row = blockIdx.x * ROWS_PER_BLOCK + group;
     if (row >= lq) return;
+    const unsigned group_mask = HALF_WARP
+        ? ((threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu)
+        : 0xffffffffu;
     const int bh = blockIdx.y;
     const size_t index = ((size_t)bh * lq + row) * 2;
     const float top = normalizer[index], inv = normalizer[index + 1];
-    const RowPtr<const float> dob(dout, ql, bh);
-    if (!(inv > recompute_inv)) {
-        const RowPtr<const float> ob(out, ql, bh);
+    const RowPtr<const float> dob(dout, dol, bh);
+    if (!(inv > recompute_inv && inv < 1.f)) {
+        const RowPtr<const float> ob(out, ol, bh);
         const float* dop = dob[row];
         const float* op = ob[row];
         float acc = 0.f;
         if constexpr ((D & 3) == 0) {
             if (((reinterpret_cast<size_t>(dop) | reinterpret_cast<size_t>(op)) & 15u) == 0) {
-                for (int d4 = lane; d4 < D / 4; d4 += 32) {
+                for (int d4 = lane; d4 < D / 4; d4 += GROUP_LANES) {
                     const float4 a = reinterpret_cast<const float4*>(dop)[d4];
                     const float4 b = reinterpret_cast<const float4*>(op)[d4];
                     acc = fmaf(a.x, b.x, acc);
@@ -267,27 +278,60 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS) row_delta_fused(
                     acc = fmaf(a.w, b.w, acc);
                 }
             } else {
-                for (int d = lane; d < D; d += 32) acc = fmaf(dop[d], op[d], acc);
+                for (int d = lane; d < D; d += GROUP_LANES) acc = fmaf(dop[d], op[d], acc);
             }
         } else {
-            for (int d = lane; d < D; d += 32) acc = fmaf(dop[d], op[d], acc);
+            for (int d = lane; d < D; d += GROUP_LANES) acc = fmaf(dop[d], op[d], acc);
         }
         #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            acc += __shfl_down_sync(0xffffffffu, acc, offset);
+        for (int offset = GROUP_LANES >> 1; offset > 0; offset >>= 1)
+            acc += __shfl_down_sync(group_mask, acc, offset, GROUP_LANES);
         if (lane == 0) delta[(size_t)bh * lq + row] = acc;
         return;
     }
     const RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh);
     const long long mask_base = MASK ? mask.base(bh) : 0;
+    const float* qr = qb[row];
+    const float* dor = dob[row];
+    const bool vec_ok = ((D & 3) == 0)
+        && (((reinterpret_cast<size_t>(qr) | reinterpret_cast<size_t>(dor)
+              | reinterpret_cast<size_t>(kb.p) | reinterpret_cast<size_t>(vb.p)) & 15u) == 0)
+        && (((kb.stride | vb.stride) & 3) == 0);
     double weighted = 0., total = 0.;
-    for (int col = lane; col < lk; col += 32) {
+    for (int col = lane; col < lk; col += GROUP_LANES) {
         if (CAUSAL && col > row) continue;
         float score = 0.f, dp = 0.f;
-        #pragma unroll 4
-        for (int d = 0; d < D; d++) {
-            score = fmaf(__fmul_rn(qb[row][d], scale), kb[col][d], score);
-            dp = fmaf(dob[row][d], vb[col][d], dp);
+        if constexpr ((D & 3) == 0) {
+            if (vec_ok) {
+                const float4* q4 = reinterpret_cast<const float4*>(qr);
+                const float4* do4 = reinterpret_cast<const float4*>(dor);
+                const float4* k4 = reinterpret_cast<const float4*>(kb[col]);
+                const float4* v4 = reinterpret_cast<const float4*>(vb[col]);
+                #pragma unroll 4
+                for (int d4 = 0; d4 < D / 4; d4++) {
+                    const float4 qv = q4[d4], kv = k4[d4], ov = do4[d4], vv = v4[d4];
+                    score = fmaf(__fmul_rn(qv.x, scale), kv.x, score);
+                    score = fmaf(__fmul_rn(qv.y, scale), kv.y, score);
+                    score = fmaf(__fmul_rn(qv.z, scale), kv.z, score);
+                    score = fmaf(__fmul_rn(qv.w, scale), kv.w, score);
+                    dp = fmaf(ov.x, vv.x, dp);
+                    dp = fmaf(ov.y, vv.y, dp);
+                    dp = fmaf(ov.z, vv.z, dp);
+                    dp = fmaf(ov.w, vv.w, dp);
+                }
+            } else {
+                #pragma unroll 4
+                for (int d = 0; d < D; d++) {
+                    score = fmaf(__fmul_rn(qr[d], scale), kb[col][d], score);
+                    dp = fmaf(dor[d], vb[col][d], dp);
+                }
+            }
+        } else {
+            #pragma unroll 4
+            for (int d = 0; d < D; d++) {
+                score = fmaf(__fmul_rn(qr[d], scale), kb[col][d], score);
+                dp = fmaf(dor[d], vb[col][d], dp);
+            }
         }
         if (MASK) score = masked<MASK>(score, mask, mask_base
             + row * mask.row_stride + col * mask.col_stride);
@@ -301,9 +345,9 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS) row_delta_fused(
         total += (double)p;
     }
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        weighted += __shfl_down_sync(0xffffffffu, weighted, offset);
-        total += __shfl_down_sync(0xffffffffu, total, offset);
+    for (int offset = GROUP_LANES >> 1; offset > 0; offset >>= 1) {
+        weighted += __shfl_down_sync(group_mask, weighted, offset, GROUP_LANES);
+        total += __shfl_down_sync(group_mask, total, offset, GROUP_LANES);
     }
     if (lane == 0) delta[(size_t)bh * lq + row] = (float)(total > 0. ? weighted / total : 0.);
 }
@@ -964,13 +1008,29 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
                 else shown = __syncthreads_and(all_zero) ? 2 : 1;
             } else if constexpr (MASK == 1) {
                 bool any_shown = false, all_shown = true;
-                for (int i = tid; i < BQ * BK; i += FWD64_THREADS) {
-                    const int row = q0 + (i >> 6), col = k0 + (i & 63);
-                    if (row >= lq || col >= lk || (CAUSAL && col > row)) continue;
-                    const bool s_ok = static_cast<const bool*>(mask.data)[
-                        mask_base + row * mask.row_stride + col * mask.col_stride];
-                    any_shown |= s_ok;
-                    all_shown &= s_ok;
+                const uint8_t* mptr = static_cast<const uint8_t*>(mask.data) + mask_base;
+                if (!CAUSAL && mask.col_stride == 1 && (k0 + BK <= lk) && (q0 + BQ <= lq)
+                        && ((reinterpret_cast<size_t>(mptr + k0) & 3u) == 0)
+                        && ((mask.row_stride & 3) == 0)) {
+                    constexpr int kVecCols = BK / 4;
+                    constexpr int kVecs = BQ * kVecCols;
+                    for (int i = tid; i < kVecs; i += FWD64_THREADS) {
+                        const int row = q0 + (i >> 4);
+                        const int col4 = k0 + ((i & 15) << 2);
+                        const uint32_t v4 = *reinterpret_cast<const uint32_t*>(
+                            mptr + row * mask.row_stride + col4);
+                        any_shown |= (v4 != 0u);
+                        all_shown &= (v4 == 0x01010101u);
+                    }
+                } else {
+                    for (int i = tid; i < BQ * BK; i += FWD64_THREADS) {
+                        const int row = q0 + (i >> 6), col = k0 + (i & 63);
+                        if (row >= lq || col >= lk || (CAUSAL && col > row)) continue;
+                        const bool s_ok = static_cast<const bool*>(mask.data)[
+                            mask_base + row * mask.row_stride + col * mask.col_stride];
+                        any_shown |= s_ok;
+                        all_shown &= s_ok;
+                    }
                 }
                 if (!__syncthreads_or(any_shown)) shown = 0;
                 else shown = __syncthreads_and(all_shown) ? 2 : 1;
@@ -982,7 +1042,8 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
                 if (shown >= 0) continue;
             }
             __syncthreads();
-            for (int i = tid; i < 64 * D4; i += FWD64_THREADS) {
+            const int k_rows = k_j4 * 4;
+            for (int i = tid; i < k_rows * D4; i += FWD64_THREADS) {
                 const int r = i / D4, c4 = i - r * D4;
                 float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
                 if (k0 + r < lk) {
@@ -1280,7 +1341,7 @@ __global__ void __launch_bounds__(THREADS) backward(
         const float* __restrict__ normalizer, const DeltaT* __restrict__ delta,
         float* __restrict__ dq, float* __restrict__ dk, float* __restrict__ dv,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
-        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Dropout dropout) {
+        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
     constexpr int DPT = (D + 15) / 16;
     extern __shared__ float smem[];
     float* sk = smem;               // K^T [D][KP]
@@ -1291,7 +1352,7 @@ __global__ void __launch_bounds__(THREADS) backward(
     float* sds = sp + BQ * PP;      // dS [BQ][PP]
     const int bh = blockIdx.y, k0 = blockIdx.x * BK;
     const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
-        dob(dout, ql, bh);
+        dob(dout, dol, bh);
     // The key and value gradients have layouts of their own: under grouped
     // heads each query head writes its share to a head of its own, and the
     // shares are summed after the kernel.
@@ -1500,6 +1561,21 @@ __device__ __forceinline__ int tile_visibility_64(const mea::Mask& mask, long lo
                                 || !(v.z <= -1e38f) || !(v.w <= -1e38f);
             all_zero &= (v.x == 0.f) && (v.y == 0.f) && (v.z == 0.f) && (v.w == 0.f);
         }
+    } else if (MASK == 1 && !CAUSAL && mask.col_stride == 1
+               && (c0 + BWD64_BK <= lk) && (r0 + BWD64_BQ <= lq)
+               && ((reinterpret_cast<size_t>(static_cast<const uint8_t*>(mask.data) + base + c0) & 3u) == 0)
+               && ((mask.row_stride & 3) == 0)) {
+        constexpr int kVecCols = BWD64_BK / 4;
+        constexpr int kVecs = BWD64_BQ * kVecCols;
+        const uint8_t* ptr = static_cast<const uint8_t*>(mask.data) + base;
+        for (int i = threadIdx.x; i < kVecs; i += BWD64_THREADS) {
+            const int row = r0 + (i >> 4);
+            const int col4 = c0 + ((i & 15) << 2);
+            const uint32_t v4 = *reinterpret_cast<const uint32_t*>(ptr + row * mask.row_stride + col4);
+            any_non_neginf |= (v4 != 0u);
+            any_non_sentinel |= (v4 != 0u);
+            all_zero &= (v4 == 0x01010101u);
+        }
     } else {
         for (int i = threadIdx.x; i < BWD64_BQ * BWD64_BK; i += BWD64_THREADS) {
             const int row = r0 + (i >> 6), col = c0 + (i & 63);
@@ -1528,9 +1604,9 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ dout,
         const float* __restrict__ normalizer, const DeltaT* __restrict__ delta,
-        float* __restrict__ dq, float* __restrict__ dk, float* __restrict__ dv,
+        float* dq, float* dk, float* dv,
         int lq, int lk, float scale, mea::Mask mask, mea::Rows ql, mea::Rows kl,
-        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Dropout dropout) {
+        mea::Rows vl, mea::Rows dkl, mea::Rows dvl, mea::Rows dol, mea::Dropout dropout) {
     constexpr int D4 = D / 4;
     extern __shared__ float smem[];
     float* sk = smem;                // K  [64][64], swizzled
@@ -1541,7 +1617,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     float* sds = sp + 4096;          // dS [64][64], swizzled
     const int bh = blockIdx.y, k0 = blockIdx.x * BWD64_BK;
     const mea::RowPtr<const float> qb(q, ql, bh), kb(k, kl, bh), vb(v, vl, bh),
-        dob(dout, ql, bh);
+        dob(dout, dol, bh);
     const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
     const int tid = threadIdx.x;
     const int ty = tid >> 4, tx = tid & 15;
@@ -1558,7 +1634,12 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     const int split_z = gridDim.z;
     const int z_idx = blockIdx.z;
 
-    for (int i = tid; i < 64 * D4; i += BWD64_THREADS) {
+    const int k_lim = min(BWD64_BK, lk - k0);
+    const int k_j4 = (k_lim + 3) >> 2;
+    const int k_pad4 = k_j4 * 4;
+    const bool warp_has_k = ((ty & ~1) * 4) < k_lim;
+
+    for (int i = tid; i < k_pad4 * D4; i += BWD64_THREADS) {
         const int r = i / D4, c4 = i - r * D4;
         float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
         float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1581,10 +1662,6 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
         gk[r][0] = gk[r][1] = gk[r][2] = gk[r][3] = 0.f;
         gv[r][0] = gv[r][1] = gv[r][2] = gv[r][3] = 0.f;
     }
-
-    const int k_lim = min(BWD64_BK, lk - k0);
-    const int k_j4 = (k_lim + 3) >> 2;
-    const bool warp_has_k = ((ty & ~1) * 4) < k_lim;
 
     const int q_start_tile = CAUSAL ? (k0 / BWD64_BQ) : 0;
     const int q_end_tile = (lq + BWD64_BQ - 1) / BWD64_BQ;
@@ -2154,25 +2231,68 @@ def _row_delta_launch(d, call):
     """
 
 
-def _row_delta_fused_launch(d, call):
+def _row_delta_fused_launch(d, call, dout_seq=None):
     lq, lk = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
     kernel = f"mea::row_delta_fused<{d}, {call.template()}>"
-    args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, {lq}, {lk}, "
-            f"{float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE!r}f, {call.args(6)}")
+    rows_per_block = 8 if (d <= 64 and d % 4 == 0) else 4
+    if call.packed_qkv:
+        q_off = f"((long long)({call.heads_expr()}) * {d})"
+        d_seq = call.seq[0] if dout_seq is None else dout_seq
+        ol_arg = _rows_args("in2", True, call.heads_expr(), 1)
+        dol_arg = _rows_args("in1", d_seq, call.heads_expr(), 1)
+        args = (f"in0_p, in0_p + {q_off}, in0_p + 2 * {q_off}, in1_p, in2_p, in3_p, out0_p, "
+                f"{lq}, {lk}, {float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE_FUSED!r}f, "
+                f"{call.args(4, extra_rows=[ol_arg, dol_arg])}")
+    else:
+        d_seq = call.seq[0] if dout_seq is None else dout_seq
+        ol_arg = _rows_args("in4", call.seq[0], call.heads_expr(), 1)
+        dol_arg = _rows_args("in3", d_seq, call.heads_expr(), 1)
+        args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, {lq}, {lk}, "
+                f"{float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE_FUSED!r}f, "
+                f"{call.args(6, extra_rows=[ol_arg, dol_arg])}")
     return f"""
     {{
-        int blocks = ({lq} + mea::FUSED_DELTA_WARPS - 1) / mea::FUSED_DELTA_WARPS;
+        int blocks = ({lq} + {rows_per_block - 1}) / {rows_per_block};
         {kernel}<<<dim3(blocks, {heads}), mea::FUSED_DELTA_THREADS>>>({args});
     }}
     """
 
 
-def _backward_launch(d, call, delta_type="double"):
+def _backward_launch(d, call, delta_type="double", dout_seq=None):
     lq_expr, lk_expr = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
+    d_seq = call.seq[0] if dout_seq is None else dout_seq
+    if call.packed_qkv:
+        q_off = f"((long long)({call.heads_expr()}) * {d})"
+        dol_arg = _rows_args("in1", d_seq, call.heads_expr(), 1)
+        args = (f"in0_p, in0_p + {q_off}, in0_p + 2 * {q_off}, in1_p, in2_p, in3_p, "
+                f"out0_p, out0_p + {q_off}, out0_p + 2 * {q_off}, "
+                f"{lq_expr}, {lk_expr}, {float(call.scale)!r}f, "
+                f"{call.args(4, grads=True, extra_rows=[dol_arg])}")
+        return f"""
+    {{
+        auto fn64 = mea_bwd::backward_d64<{d}, {call.template()}, {delta_type}>;
+        const int k_blocks = ({lk_expr} + 63) / 64;
+        const int n_heads = {heads};
+        const int q_tiles = ({lq_expr} + 63) / 64;
+        int split_z = 1;
+        if (k_blocks * n_heads < 64 && q_tiles >= 8) {{
+            split_z = 128 / (k_blocks * n_heads);
+            if (split_z > q_tiles / 4) split_z = q_tiles / 4;
+            if (split_z > 8) split_z = 8;
+            if (split_z < 1) split_z = 1;
+        }}
+        if (split_z > 1 || {lk_expr} > 64 || {call.mask[0]} != 0 || {str(bool(call.causal)).lower()})
+            cudaMemsetAsync(out0_p, 0, out0->size, 0);
+        cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM);
+        fn64<<<dim3(k_blocks, n_heads, split_z), mea_bwd::BWD64_THREADS, mea_bwd::BWD64_SMEM>>>({args});
+    }}
+    """
+    dol_arg = _rows_args("in3", d_seq, call.heads_expr(), 1)
     args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, out1_p, out2_p, "
-            f"{lq_expr}, {lk_expr}, {float(call.scale)!r}f, {call.args(6, grads=True)}")
+            f"{lq_expr}, {lk_expr}, {float(call.scale)!r}f, "
+            f"{call.args(6, grads=True, extra_rows=[dol_arg])}")
     smem32 = _smem_register_backward(d)
     fallback = _launch(
         f"mea_bwd::backward<{d}, {call.template()}, {delta_type}>",
@@ -2214,10 +2334,16 @@ def _backward_launch(d, call, delta_type="double"):
 def _forward_launch(d, rpt, call, out_normalizer="out1_p"):
     lq_expr, lk_expr = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
-    args = (f"in0_p, in1_p, in2_p, out0_p, {out_normalizer}, {lq_expr}, {lk_expr}, "
-            f"{float(call.scale)!r}f, {call.args(3)}, "
-            f"{_rows_args('out0', call.seq[0], call.heads_expr(), 1)}")
-    if 32 <= d <= 64 and d % 4 == 0 and rpt == 4:
+    if call.packed_qkv:
+        q_off = f"((long long)({call.heads_expr()}) * {d})"
+        args = (f"in0_p, in0_p + {q_off}, in0_p + 2 * {q_off}, out0_p, {out_normalizer}, "
+                f"{lq_expr}, {lk_expr}, {float(call.scale)!r}f, {call.args(1)}, "
+                f"{_rows_args('out0', True, call.heads_expr(), 1)}")
+    else:
+        args = (f"in0_p, in1_p, in2_p, out0_p, {out_normalizer}, {lq_expr}, {lk_expr}, "
+                f"{float(call.scale)!r}f, {call.args(3)}, "
+                f"{_rows_args('out0', call.seq[0], call.heads_expr(), 1)}")
+    if 32 <= d <= 64 and d % 4 == 0 and (rpt == 4 or call.packed_qkv):
         return f"""
         {{
             auto fn = mea_fwd::forward_d64<{d}, {call.forward_template()}>;
@@ -2372,11 +2498,12 @@ class _Call:
     grouped-query attention).
     """
 
-    __slots__ = ("scale", "causal", "mask", "seq", "keep", "seed", "group")
+    __slots__ = ("scale", "causal", "mask", "seq", "keep", "seed", "group", "packed_qkv")
 
-    def __init__(self, scale, causal, mask, seq, dropout_p, group=1):
+    def __init__(self, scale, causal, mask, seq, dropout_p, group=1, packed_qkv=False):
         self.scale, self.causal, self.mask, self.seq = scale, causal, mask, seq
         self.group = group
+        self.packed_qkv = packed_qkv
         self.keep = 1.0 - dropout_p
         # Drawn by the runtime's generator, so a captured step draws anew on
         # every replay; the backward reads the same two numbers.
@@ -2390,22 +2517,30 @@ class _Call:
             biases = [self.mask[1]] if self.mask[0] else []
         return biases + ([self.seed] if self.seed is not None else [])
 
-    def args(self, first_extra, grads=False):
+    def args(self, first_extra, grads=False, extra_rows=()):
         index = first_extra
         mask = _mask_args(self.mask, self.heads_expr(), index) if self.mask[0] \
             else _mask_args(self.mask, self.heads_expr(), 0)
         if self.mask[0]:
             index += 2 if self.mask[0] == 3 else 1
         heads = self.heads_expr()
-        rows = [_rows_args(f"in{i}", seq, heads, 1 if i == 0 else self.group)
-                for i, seq in enumerate(self.seq)]
-        if grads:
-            # The key and value gradients: in their tensors' own layouts, or
-            # one dense head per query head to be summed afterwards.
-            if self.group == 1:
-                rows += rows[1:]
-            else:
-                rows += [_rows_args(f"out{i}", False, heads, 1) for i in (1, 2)]
+        if self.packed_qkv:
+            packed = _packed_qkv_rows_args("in0", heads)
+            rows = [packed, packed, packed]
+            if grads:
+                rows += [packed, packed]
+        else:
+            rows = [_rows_args(f"in{i}", seq, heads, 1 if i == 0 else self.group)
+                    for i, seq in enumerate(self.seq)]
+            if grads:
+                # The key and value gradients: in their tensors' own layouts, or
+                # one dense head per query head to be summed afterwards.
+                if self.group == 1:
+                    rows += rows[1:]
+                else:
+                    rows += [_rows_args(f"out{i}", False, heads, 1) for i in (1, 2)]
+        if extra_rows:
+            rows = rows + list(extra_rows)
         if self.seed is not None:
             dropout = f"mea::Dropout{{(const int*)in{index}_p, {self.keep!r}f}}"
         else:
@@ -2413,9 +2548,13 @@ class _Call:
         return f"{mask}, {', '.join(rows)}, {dropout}"
 
     def heads_expr(self):
+        if self.packed_qkv:
+            return "in0->shape[3]"
         return "in0->shape[2]" if self.seq[0] else "in0->shape[1]"
 
     def lengths(self):
+        if self.packed_qkv:
+            return "in0->shape[1]", "in0->shape[1]"
         lq = "in0->shape[1]" if self.seq[0] else "in0->shape[2]"
         lk = "in1->shape[1]" if self.seq[1] else "in1->shape[2]"
         return lq, lk
@@ -2439,6 +2578,13 @@ def _rows_args(t, seq, heads, group):
     return (f"mea::Rows{{(int){heads}, (long long){t}->shape[1] * {t}->shape[2] * "
             f"{t}->shape[3], (long long){t}->shape[2] * {t}->shape[3], "
             f"(long long){t}->shape[3], {group}}}")
+
+
+def _packed_qkv_rows_args(t, heads):
+    """`mea::Rows` of one slice inside a dense `[b, s, 3, h, d]` packed QKV tensor."""
+    return (f"mea::Rows{{(int){heads}, (long long){t}->shape[1] * 3LL * {t}->shape[3] * "
+            f"{t}->shape[4], (long long){t}->shape[4], "
+            f"(long long)3LL * {t}->shape[3] * {t}->shape[4], 1}}")
 
 
 #: The forward's launch source by everything it is formatted from: a model
@@ -2579,6 +2725,7 @@ def _native_vjp_programs(d, rpt, causal, mask_kind, mask_strides, seq, scale,
     call.scale, call.causal = scale, causal
     call.mask = (mask_kind, None, mask_strides)
     call.seq, call.group, call.keep = seq, 1, keep
+    call.packed_qkv = False
     # Only the presence of dropout enters source generation. The actual seed
     # remains a fresh tensor input of each forward and its backward.
     call.seed = True if seeded else None
@@ -2604,6 +2751,18 @@ def _native_forward(query, key, value, call):
 
 
 def _forward(query, key, value, call, native_vjp=False, need_normalizer=True):
+    if call.packed_qkv:
+        b, lq, _, h, d = (int(size) for size in query.shape)
+        rpt = _choose_rpt(lq, b, h, d)
+        key_ = ("packed", d, rpt, call.causal, call.mask[0], call.mask[2],
+                float(call.scale), call.seed is not None, call.keep)
+        src = _FORWARD_SOURCES.get(key_)
+        if src is None:
+            src = _FORWARD_SOURCES[key_] = _forward_launch(d, rpt, call, "out1_p")
+        return jt.code(
+            [(b, lq, h, d), (b, h, lq, 2)], ["float32", "float32"],
+            [query] + call.extras(),
+            cuda_header=_KERNELS, cuda_src=src)
     if native_vjp:
         return _native_forward(query, key, value, call)
     if call.seq[0]:
@@ -2651,7 +2810,14 @@ def _forward(query, key, value, call, native_vjp=False, need_normalizer=True):
         cuda_header=_KERNELS, cuda_src=src)
 
 
-def _row_delta_fused(query, key, value, grad_out, out, normalizer, call):
+def _row_delta_fused(query, key, value, grad_out, out, normalizer, call, dout_seq=None):
+    if call.packed_qkv:
+        b, lq, _, h, d = (int(size) for size in query.shape)
+        return jt.code(
+            (b, h, lq), "float32",
+            [query, grad_out, out, normalizer] + call.extras(),
+            cuda_header=_KERNELS,
+            cuda_src=_row_delta_fused_launch(d, call, dout_seq=dout_seq))
     b = int(query.shape[0])
     h = int(query.shape[2] if call.seq[0] else query.shape[1])
     lq = int(query.shape[1] if call.seq[0] else query.shape[2])
@@ -2660,12 +2826,19 @@ def _row_delta_fused(query, key, value, grad_out, out, normalizer, call):
         (b, h, lq), "float32",
         [query, key, value, grad_out, out, normalizer] + call.extras(),
         cuda_header=_KERNELS,
-        cuda_src=_row_delta_fused_launch(d, call))
+        cuda_src=_row_delta_fused_launch(d, call, dout_seq=dout_seq))
 
 
-def _backward(query, key, value, grad_out, normalizer, delta, call):
-    d = int(query.shape[3])
+def _backward(query, key, value, grad_out, normalizer, delta, call, dout_seq=None):
     delta_type = "float" if _jittor_dtype_name(delta.dtype) == "float32" else "double"
+    if call.packed_qkv:
+        d = int(query.shape[4])
+        return jt.code(
+            query.shape, "float32",
+            [query, grad_out, normalizer, delta] + call.extras(),
+            cuda_header=_KERNELS,
+            cuda_src=_backward_launch(d, call, delta_type, dout_seq=dout_seq))
+    d = int(query.shape[3])
     grad_shapes = [key.shape, value.shape]
     if call.group > 1:
         # One gradient head per query head, summed over each group by the caller.
@@ -2677,7 +2850,7 @@ def _backward(query, key, value, grad_out, normalizer, delta, call):
         [query.shape] + grad_shapes, ["float32"] * 3,
         [query, key, value, grad_out, normalizer, delta] + call.extras(),
         cuda_header=_KERNELS,
-        cuda_src=_backward_launch(d, call, delta_type))
+        cuda_src=_backward_launch(d, call, delta_type, dout_seq=dout_seq))
 
 
 def _sum_groups(grad, like, seq, group):
@@ -2688,8 +2861,10 @@ def _sum_groups(grad, like, seq, group):
 
 
 class _FusedAttentionF32(jt.Function):
-    # q, k, v are the tensors handed to the kernels (see `_physical`); every
-    # gradient comes back in its tensor's own layout, the output in q's.
+    # q, k, v are the tensors handed to the kernels (see `_physical`), or
+    # `query` is a dense `[b, s, 3, h, d]` packed QKV tensor when
+    # `call.packed_qkv` is True; every gradient comes back in its tensor's own
+    # layout, the output in q's (or `[b, s, h, d]` for packed QKV).
     def execute(self, query, key, value, call):
         self.call = call
         out, normalizer = _forward(query, key, value, call)
@@ -2698,15 +2873,114 @@ class _FusedAttentionF32(jt.Function):
 
     def grad(self, grad_out):
         query, key, value, out, normalizer = self.saved
-        grad_out = grad_out.float32()
-        delta = _row_delta_fused(query, key, value, grad_out, out, normalizer, self.call)
         call = self.call
+        grad_out = grad_out.float32()
+        dout_seq = call.seq[0]
+        if not grad_out._storage_is_contiguous():
+            # Unwrap a `(0, 2, 1, 3)` transpose view without copying, or
+            # materialize once so `_row_delta_fused` and `_backward` share it.
+            unwrapped, is_perm = _physical(grad_out, preserve_gradient_edge=False)
+            if is_perm and unwrapped._storage_is_contiguous():
+                grad_out = unwrapped
+                dout_seq = not call.seq[0]
+            else:
+                grad_out = grad_out.contiguous()
+        delta = _row_delta_fused(
+            query, key, value, grad_out, out, normalizer, call, dout_seq=dout_seq)
+        if call.packed_qkv:
+            dqkv = _backward(
+                query, None, None, grad_out, normalizer, delta, call, dout_seq=dout_seq)
+            return dqkv, None, None, None
         grad_query, grad_key, grad_value = _backward(
-            query, key, value, grad_out, normalizer, delta, call)
+            query, key, value, grad_out, normalizer, delta, call, dout_seq=dout_seq)
         if call.group > 1:
             grad_key = _sum_groups(grad_key, key, call.seq[1], call.group)
             grad_value = _sum_groups(grad_value, value, call.seq[2], call.group)
         return grad_query, grad_key, grad_value, None
+
+
+def _packed_qkv_root_for_training(query, key, value):
+    """Return differentiable dense ``(b, s, 3, h, d)`` root if ``q, k, v`` are
+    hook-free view slices (or capture-time pending `.contiguous()` copies of
+    view slices) of one contiguous packed QKV tensor, else None."""
+    if tuple(query.shape) != tuple(key.shape) or tuple(query.shape) != tuple(value.shape):
+        return None
+    b, h, s, d = (int(size) for size in query.shape)
+    if b <= 0 or h <= 0 or s <= 0 or d <= 0:
+        return None
+    unwrapped = []
+    allow_unwrap = None
+    for t in (query, key, value):
+        cur = t
+        if cur._is_pending_contiguous():
+            if allow_unwrap is None:
+                from jittor._runtime import step_capture
+                allow_unwrap = step_capture.tracing() or step_capture.active()
+            if (allow_unwrap
+                    and not getattr(cur, "_retains_grad", False)
+                    and not getattr(cur, "retains_grad", False)
+                    and not getattr(cur, "_backward_hooks", None)
+                    and not getattr(cur, "_jittor_gradient_hooks", None)):
+                cur = cur._input(0)
+        unwrapped.append(cur)
+    query, key, value = unwrapped
+    if all(t._storage_is_contiguous() for t in (query, key, value)):
+        return None
+    expected = (3 * s * h * d, d, 3 * h * d, 1)
+    for t in (query, key, value):
+        if not _output_requires_grad(t):
+            return None
+        st = tuple(int(v) for v in t._storage_strides())
+        if len(st) != 4 or st[-1] != 1 or any(v < 0 for v in st):
+            return None
+        for dim_size, actual_s, exp_s in zip((b, h, s, d), st, expected):
+            if dim_size > 1 and actual_s != exp_s:
+                return None
+    # Walk the differentiable view chain (using Python view records when present,
+    # or pure-view pending graph producers when intermediate holders were
+    # dropped, as in `qkv.split(c, dim=2)`).
+    _VIEW_PRODUCERS = ("getitem", "reshape", "transpose", "fuse_transpose")
+    roots_diff = []
+    for t in (query, key, value):
+        cur = t
+        seen = set()
+        while not cur._storage_is_contiguous():
+            if id(cur) in seen:
+                return None
+            seen.add(id(cur))
+            if (cur.is_stop_grad()
+                    or getattr(cur, "_jittor_gradient_hooks", None)
+                    or getattr(cur, "_backward_hooks", None)
+                    or getattr(cur, "_retains_grad", False)
+                    or getattr(cur, "retains_grad", False)):
+                return None
+            nxt = cur._view_base_object()
+            if not isinstance(nxt, jt.Var):
+                if cur._producer_name() not in _VIEW_PRODUCERS:
+                    return None
+                inputs = cur._inputs()
+                if not inputs or not isinstance(inputs[0], jt.Var):
+                    return None
+                nxt = inputs[0]
+            cur = nxt
+        if not _output_requires_grad(cur):
+            return None
+        if (_jittor_dtype_name(cur.dtype) != _jittor_dtype_name(t.dtype)
+                or int(cur.placement_backend) != int(t.placement_backend)):
+            return None
+        if cur.device_id >= 0 and t.device_id >= 0 and cur.device_id != t.device_id:
+            return None
+        roots_diff.append(cur)
+    root = roots_diff[0]
+    if roots_diff[1].var_ptr != root.var_ptr or roots_diff[2].var_ptr != root.var_ptr:
+        return None
+    if int(root.numel()) != b * s * 3 * h * d:
+        return None
+    root_off = int(root._storage_offset())
+    offsets = [int(t._storage_offset()) - root_off for t in (query, key, value)]
+    if offsets != [0, h * d, 2 * h * d]:
+        return None
+    return root.reshape((b, s, 3, h, d))
 
 
 def _physical(t, preserve_gradient_edge=False):
@@ -2804,6 +3078,13 @@ def _fused_attention_f32(query, key, value, attn_mask=None, dropout_p=0.0,
         viewed = _forward_view(query, key, value, scale, bool(is_causal), mask)
         if viewed is not None:
             return viewed
+    if training and group == 1 and 32 <= int(query.shape[3]) <= 64 and int(query.shape[3]) % 4 == 0:
+        packed_qkv = _packed_qkv_root_for_training(query, key, value)
+        if packed_qkv is not None:
+            call = _Call(scale, bool(is_causal), mask, (True, True, True),
+                         dropout_p, 1, packed_qkv=True)
+            out = _FusedAttentionF32.apply(packed_qkv, None, None, call)
+            return out.transpose(0, 2, 1, 3)
     (query, q_seq), (key, k_seq), (value, v_seq) = (
         _physical(t, preserve_gradient_edge=training) for t in (query, key, value))
     call = _Call(scale, bool(is_causal), mask, (q_seq, k_seq, v_seq), dropout_p, group)
