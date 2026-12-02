@@ -5118,7 +5118,7 @@ inline bool is_plain_frontend_var(PyObject* obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
 
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || accelerator_backend_id() != BackendId::Cuda) return false;
     if (!is_plain_frontend_var(obj)) return false;
@@ -6023,7 +6023,7 @@ PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool ro
 PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
     PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || length < 0 || !PyType_Check(tensor_type))
@@ -6046,7 +6046,7 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 #if defined(IS_CUDA) && !defined(IS_COREX)
 static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
     const char* dtype_name, PyObject* tensor_type, int dev_id) {
-    if (graph_capture_active() || state_capture_active()
+    if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dtype_name || !PyType_Check(tensor_type) || n <= 0)
@@ -6274,7 +6274,7 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 
 static bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || graph_capture_active() || state_capture_active()
+    if (!no_grad || keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !is_plain_frontend_var(dst_obj) || !is_plain_frontend_var(src_obj))

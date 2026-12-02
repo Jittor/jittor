@@ -529,6 +529,261 @@ class TestStepCapture(unittest.TestCase):
         for d in draws:
             self.assertTrue(((d >= 0) & (d < 1)).all())
 
+    def test_caller_owned_argument_writes_commit_across_capture_and_replay(self):
+        for record in (False, True):
+            with self.subTest(record=record):
+                def step_assign(x):
+                    x.assign(x + 1.0)
+                    return x * 2.0
+
+                cap = jt.capture_step(step_assign, record=record)
+                try:
+                    for val in (0.0, 0.0, 2.0, 4.0, 6.0, 8.0):
+                        a = jt.array([val])
+                        a.sync(True, False)
+                        y = cap(a)
+                        np.testing.assert_allclose(a.numpy(), [val + 1.0], rtol=1e-5)
+                        np.testing.assert_allclose(y.numpy(), [(val + 1.0) * 2.0], rtol=1e-5)
+                    self.assertIsNone(cap.refused)
+                    self.assertEqual(cap.stats["captured"], 1)
+                    self.assertGreaterEqual(cap.stats["replayed"], 4)
+                    if record and jt.flags.use_cuda:
+                        self.assertGreater(cap.stats["graph"], 0, cap.graph_refused)
+                finally:
+                    cap.invalidate()
+
+                # Container argument + indexed write + void return (None).
+                def step_indexed(box):
+                    box["buf"][0] = box["buf"][0] + 3.0
+                    return None
+
+                cap_idx = jt.capture_step(step_indexed, record=record)
+                try:
+                    for val in (1.0, 2.0, 3.0, 4.0, 5.0):
+                        buf = jt.array([val, 10.0]).stop_grad()
+                        buf.sync(True, False)
+                        self.assertIsNone(cap_idx({"buf": buf}))
+                        np.testing.assert_allclose(buf.numpy(), [val + 3.0, 10.0], rtol=1e-5)
+                    self.assertIsNone(cap_idx.refused)
+                    self.assertGreaterEqual(cap_idx.stats["replayed"], 3)
+                finally:
+                    cap_idx.invalidate()
+
+                # Aliased mutated arguments: mutating `a` must be visible through `b`
+                # and committed once to the caller's holder.
+                def step_aliased_mutate(a, b):
+                    a.assign(a + 2.0)
+                    return b * 3.0
+
+                cap_alias = jt.capture_step(step_aliased_mutate, record=record)
+                try:
+                    for val in (1.0, 2.0, 3.0, 4.0, 5.0):
+                        x = jt.array([val]).stop_grad()
+                        x.sync(True, False)
+                        y = cap_alias(x, x)
+                        np.testing.assert_allclose(x.numpy(), [val + 2.0], rtol=1e-5)
+                        np.testing.assert_allclose(y.numpy(), [(val + 2.0) * 3.0], rtol=1e-5)
+                    self.assertIsNone(cap_alias.refused)
+                    self.assertGreaterEqual(cap_alias.stats["replayed"], 3)
+                finally:
+                    cap_alias.invalidate()
+
+    def test_unsupported_caller_argument_mutations_fall_back_soundly(self):
+        # 1. Shape/dtype change on a caller argument must refuse and still update the caller.
+        def change_shape(x):
+            x.update(jt.full((2, 3), 7.0, dtype="float64"))
+            return x.sum()
+
+        cap_shape = jt.capture_step(change_shape, record=False)
+        try:
+            for _ in range(3):
+                a = jt.zeros((1,), dtype="float32")
+                a.sync(True, False)
+                out = cap_shape(a)
+                self.assertEqual(tuple(a.shape), (2, 3))
+                self.assertEqual(str(a.dtype), "float64")
+                np.testing.assert_allclose(out.numpy(), 42.0)
+            self.assertIsNotNone(cap_shape.refused)
+            self.assertEqual(cap_shape.stats["replayed"], 0)
+        finally:
+            cap_shape.invalidate()
+
+        # 2. View argument mutation must preserve write-through to the base tensor.
+        def mutate_view(x):
+            x.assign(x + 5.0)
+            return x.sum()
+
+        cap_view = jt.capture_step(mutate_view, record=False)
+        try:
+            for _ in range(3):
+                base = jt.zeros((4,)).stop_grad()
+                base.sync(True, False)
+                view = base[:2]
+                out = cap_view(view)
+                np.testing.assert_allclose(base.numpy(), [5.0, 5.0, 0.0, 0.0])
+                np.testing.assert_allclose(out.numpy(), 10.0)
+            self.assertIsNotNone(cap_view.refused)
+        finally:
+            cap_view.invalidate()
+
+        # 3. Mutated caller argument aliasing a closure variable must run once eagerly.
+        shared = jt.zeros((1,)).stop_grad()
+        shared.sync(True, False)
+        calls = [0]
+
+        def alias_closure(x):
+            calls[0] += 1
+            x.assign(x + 1.0)
+            return x + shared
+
+        cap_closure = jt.capture_step(alias_closure, record=False)
+        try:
+            r1 = cap_closure(shared)
+            np.testing.assert_allclose(shared.numpy(), [1.0])
+            np.testing.assert_allclose(r1.numpy(), [2.0])
+            r2 = cap_closure(shared)
+            np.testing.assert_allclose(shared.numpy(), [2.0])
+            np.testing.assert_allclose(r2.numpy(), [4.0])
+            r3 = cap_closure(shared)
+            np.testing.assert_allclose(shared.numpy(), [3.0])
+            np.testing.assert_allclose(r3.numpy(), [6.0])
+            self.assertIsNotNone(cap_closure.refused)
+        finally:
+            cap_closure.invalidate()
+
+        # 4. Captured on an unaliased input, then later called with the closure var:
+        #    replay guard must detect aliasing and produce exact eager output.
+        state = jt.array([10.0]).stop_grad()
+        state.sync(True, False)
+
+        def add_state(x):
+            x.assign(x + 1.0)
+            return x + state
+
+        cap_late = jt.capture_step(add_state, record=False)
+        try:
+            for val in (1.0, 2.0, 3.0):
+                arg = jt.array([val]).stop_grad()
+                arg.sync(True, False)
+                out = cap_late(arg)
+                np.testing.assert_allclose(arg.numpy(), [val + 1.0])
+                np.testing.assert_allclose(out.numpy(), [val + 11.0])
+            self.assertGreaterEqual(cap_late.stats["replayed"], 1)
+            # Now pass `state` itself!
+            out = cap_late(state)
+            np.testing.assert_allclose(state.numpy(), [11.0])
+            np.testing.assert_allclose(out.numpy(), [22.0])
+        finally:
+            cap_late.invalidate()
+
+    def test_argument_aliasing_preserves_identity_and_guards_fast_replay(self):
+        for record in (False, True):
+            with self.subTest(record=record):
+                with jt.no_grad():
+                    cap = jt.capture_step(
+                        lambda a, b: a + 1.0 if a is b else a - 1.0,
+                        record=record,
+                    )
+                    try:
+                        # Drive enough calls to reach CUDA graph + fast replay for (x, x).
+                        for val in (3.0, 4.0, 5.0, 6.0, 7.0, 8.0):
+                            x = jt.array([val]).stop_grad()
+                            x.sync(True, False)
+                            np.testing.assert_allclose(cap(x, x).numpy(), [val + 1.0], rtol=1e-5)
+                        if record and jt.flags.use_cuda:
+                            self.assertGreater(cap.stats["graph"], 0, cap.graph_refused)
+                        # Switching to distinct (x, y) must NOT reuse the (x, x) fast replay.
+                        for val in (3.0, 4.0, 5.0, 6.0, 7.0, 8.0):
+                            x = jt.array([val]).stop_grad()
+                            y = jt.array([val]).stop_grad()
+                            jt.sync([x, y], True, False)
+                            np.testing.assert_allclose(cap(x, y).numpy(), [val - 1.0], rtol=1e-5)
+                        # Switching back to aliased (x, x) must NOT reuse the (x, y) fast replay.
+                        x = jt.array([9.0]).stop_grad()
+                        x.sync(True, False)
+                        np.testing.assert_allclose(cap(x, x).numpy(), [10.0], rtol=1e-5)
+                    finally:
+                        cap.invalidate()
+
+                    # Positional-keyword and nested container aliasing.
+                    cap_kw = jt.capture_step(
+                        lambda pair, *, extra: pair[0] + (5.0 if pair[0] is pair[1] and pair[0] is extra["k"] else 1.0),
+                        record=record,
+                    )
+                    try:
+                        for val in (2.0, 3.0, 4.0, 5.0, 6.0):
+                            x = jt.array([val]).stop_grad()
+                            x.sync(True, False)
+                            np.testing.assert_allclose(
+                                cap_kw([x, x], extra={"k": x}).numpy(), [val + 5.0], rtol=1e-5)
+                        x = jt.array([2.0]).stop_grad()
+                        y = jt.array([2.0]).stop_grad()
+                        jt.sync([x, y], True, False)
+                        np.testing.assert_allclose(
+                            cap_kw([x, x], extra={"k": y}).numpy(), [3.0], rtol=1e-5)
+                    finally:
+                        cap_kw.invalidate()
+
+    def test_explicit_capture_step_tracks_module_training_mode(self):
+        for record in (False, True):
+            with self.subTest(record=record), jt.no_grad():
+                # 1. Direct Dropout module wrapped with capture_step.
+                drop = jt.nn.Dropout(p=1.0).train()
+                cap = jt.capture_step(drop, record=record)
+                try:
+                    x = jt.ones((4,)).stop_grad()
+                    x.sync(True, False)
+                    for _ in range(6):
+                        np.testing.assert_allclose(cap(x).numpy(), np.zeros(4), rtol=1e-5)
+                    if record and jt.flags.use_cuda:
+                        self.assertGreater(cap.stats["graph"], 0, cap.graph_refused)
+                    drop.eval()
+                    for val in (1.0, 2.0, 3.0, 4.0, 5.0):
+                        v = jt.full((4,), val).stop_grad()
+                        v.sync(True, False)
+                        np.testing.assert_allclose(cap(v).numpy(), np.full(4, val), rtol=1e-5)
+                    drop.train()
+                    np.testing.assert_allclose(cap(x).numpy(), np.zeros(4), rtol=1e-5)
+                finally:
+                    cap.invalidate()
+
+                # 2. Closure wrapping a module with a nested Dropout submodule.
+                class _Parent(jt.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.drop = jt.nn.Dropout(p=1.0).train()
+
+                    def execute(self, inp):
+                        return self.drop(inp) + 2.0
+
+                parent = _Parent()
+                cap_nested = jt.capture_step(lambda inp: parent(inp), record=record)
+                try:
+                    x = jt.ones((4,)).stop_grad()
+                    x.sync(True, False)
+                    for _ in range(5):
+                        np.testing.assert_allclose(cap_nested(x).numpy(), np.full(4, 2.0), rtol=1e-5)
+                    parent.drop.eval()
+                    for _ in range(3):
+                        np.testing.assert_allclose(cap_nested(x).numpy(), np.full(4, 3.0), rtol=1e-5)
+                    parent.drop.train()
+                    np.testing.assert_allclose(cap_nested(x).numpy(), np.full(4, 2.0), rtol=1e-5)
+                finally:
+                    cap_nested.invalidate()
+
+                # 3. Bound method capture_step(m.execute).
+                drop2 = jt.nn.Dropout(p=1.0).train()
+                cap_bound = jt.capture_step(drop2.execute, record=record)
+                try:
+                    x = jt.ones((4,)).stop_grad()
+                    x.sync(True, False)
+                    for _ in range(3):
+                        np.testing.assert_allclose(cap_bound(x).numpy(), np.zeros(4), rtol=1e-5)
+                    drop2.eval()
+                    np.testing.assert_allclose(cap_bound(x).numpy(), np.ones(4), rtol=1e-5)
+                finally:
+                    cap_bound.invalidate()
+
 
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
