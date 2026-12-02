@@ -6,24 +6,35 @@ from jittor._core.dtypes import dtype_name
 _gelu_training_cuda = None
 
 _GELU_FWD = r"""
-__global__ static void gelu_forward_vec16(
+__global__ static void __launch_bounds__(GELU_VECTOR_THREADS) gelu_forward_vec16(
         const in0_type* __restrict__ x, out0_type* __restrict__ y, long long n) {
     constexpr int VEC = 16 / sizeof(in0_type);
     long long nvec = n / VEC;
     long long stride = (long long)blockDim.x * gridDim.x;
-    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
-    uint4* __restrict__ yv = reinterpret_cast<uint4*>(y);
-    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < nvec; idx += stride) {
-        uint4 in_raw = xv[idx];
-        uint4 out_raw;
-        const in0_type* ie = reinterpret_cast<const in0_type*>(&in_raw);
-        out0_type* oe = reinterpret_cast<out0_type*>(&out_raw);
-        #pragma unroll
-        for (int k = 0; k < VEC; ++k) {
-            oe[k] = out0_type(jt_gelu_fwd(static_cast<float>(ie[k])));
+    if constexpr (sizeof(in0_type) == 4 && sizeof(out0_type) == 4) {
+        const float4* __restrict__ xv = reinterpret_cast<const float4*>(x);
+        float4* __restrict__ yv = reinterpret_cast<float4*>(y);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < nvec; idx += stride) {
+            float4 v = xv[idx];
+            yv[idx] = make_float4(jt_gelu_fwd(v.x), jt_gelu_fwd(v.y),
+                                  jt_gelu_fwd(v.z), jt_gelu_fwd(v.w));
         }
-        yv[idx] = out_raw;
+    } else {
+        const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+        uint4* __restrict__ yv = reinterpret_cast<uint4*>(y);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < nvec; idx += stride) {
+            uint4 in_raw = xv[idx];
+            uint4 out_raw;
+            const in0_type* ie = reinterpret_cast<const in0_type*>(&in_raw);
+            out0_type* oe = reinterpret_cast<out0_type*>(&out_raw);
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                oe[k] = out0_type(jt_gelu_fwd(static_cast<float>(ie[k])));
+            }
+            yv[idx] = out_raw;
+        }
     }
     long long tail = nvec * VEC;
     for (long long i = tail + (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -72,13 +83,13 @@ __device__ __forceinline__ float jt_gelu_fwd(float v) {
 _GELU_EXACT_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_gelu_exact_bwd(float dy, float v) {
     float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865476f));
-    float pdf = 0.3989422804014327f * expf(-0.5f * v * v);
-    return dy * (cdf + v * pdf);
+    float pdf = 0.3989422804014327f * __expf(-0.5f * v * v);
+    return dy * fmaf(v, pdf, cdf);
 }
 """
 
 _GELU_EXACT_BWD = _GELU_EXACT_DERIVATIVE + r"""
-__global__ static void gelu_backward_vec16(
+__global__ static void __launch_bounds__(256) gelu_backward_vec16(
         const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
         out0_type* __restrict__ grad_x, long long n) {
     constexpr int VEC = 16 / sizeof(in0_type);
@@ -211,13 +222,22 @@ _GELU_BIAS_BACKWARD = (_GELU_EXACT_DERIVATIVE
                        + _GELU_BIAS_BACKWARD_BODY.replace("GELU_BWD_FN", "jt_gelu_exact_bwd"))
 
 _GELU_TANH_DERIVATIVE = r"""
+__device__ __forceinline__ float jt_fast_tanhf(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
 __device__ __forceinline__ float jt_gelu_tanh_bwd(float dy, float v) {
     float v2 = v * v;
-    float inner = 0.7978845608028654f * (v + 0.044715f * v2 * v);
-    float t = tanhf(inner);
-    float sech2 = 1.0f - t * t;
-    float d_inner = 0.7978845608028654f * (1.0f + 0.134145f * v2);
-    return dy * (0.5f * (1.0f + t) + 0.5f * v * sech2 * d_inner);
+    float inner = 0.7978845608028654f * fmaf(0.044715f * v2, v, v);
+    float t = jt_fast_tanhf(inner);
+    float sech2 = fmaf(-t, t, 1.0f);
+    float d_inner = fmaf(0.10703222430381376f, v2, 0.7978845608028654f);
+    return dy * fmaf(0.5f * v * sech2, d_inner, 0.5f * (1.0f + t));
 }
 """
 
@@ -252,36 +272,59 @@ def _gelu_backward_bias_cuda(grad):
     return dx, db
 
 _GELU_TANH_FWD = r"""
-__device__ __forceinline__ float jt_gelu_fwd(float v) {
-    float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-    return 0.5f * v * (1.0f + tanhf(inner));
+__device__ __forceinline__ float jt_fast_tanhf(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
 }
-""" + _GELU_FWD
+__device__ __forceinline__ float jt_gelu_fwd(float v) {
+    float inner = 0.7978845608028654f * fmaf(0.044715f * v * v, v, v);
+    return 0.5f * v * (1.0f + jt_fast_tanhf(inner));
+}
+""" + _GELU_FWD.replace("GELU_VECTOR_THREADS", "256")
 
 _GELU_TANH_BWD = _GELU_TANH_DERIVATIVE + r"""
-__global__ static void gelu_tanh_backward_vec16(
+__global__ static void __launch_bounds__(256) gelu_tanh_backward_vec16(
         const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
         out0_type* __restrict__ grad_x, long long n) {
     constexpr int VEC = 16 / sizeof(in0_type);
     long long nvec = n / VEC;
     long long stride = (long long)blockDim.x * gridDim.x;
-    const uint4* __restrict__ gyv = reinterpret_cast<const uint4*>(grad_y);
-    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
-    uint4* __restrict__ gxv = reinterpret_cast<uint4*>(grad_x);
-    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < nvec; idx += stride) {
-        uint4 gy_raw = gyv[idx];
-        uint4 x_raw = xv[idx];
-        uint4 gx_raw;
-        const in0_type* gye = reinterpret_cast<const in0_type*>(&gy_raw);
-        const in1_type* xe = reinterpret_cast<const in1_type*>(&x_raw);
-        out0_type* gxe = reinterpret_cast<out0_type*>(&gx_raw);
-        #pragma unroll
-        for (int k = 0; k < VEC; ++k) {
-            gxe[k] = out0_type(jt_gelu_tanh_bwd(
-                static_cast<float>(gye[k]), static_cast<float>(xe[k])));
+    if constexpr (sizeof(in0_type) == 4 && sizeof(in1_type) == 4 && sizeof(out0_type) == 4) {
+        const float4* __restrict__ gyv = reinterpret_cast<const float4*>(grad_y);
+        const float4* __restrict__ xv = reinterpret_cast<const float4*>(x);
+        float4* __restrict__ gxv = reinterpret_cast<float4*>(grad_x);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < nvec; idx += stride) {
+            float4 gy = gyv[idx];
+            float4 xv4 = xv[idx];
+            gxv[idx] = make_float4(
+                jt_gelu_tanh_bwd(gy.x, xv4.x), jt_gelu_tanh_bwd(gy.y, xv4.y),
+                jt_gelu_tanh_bwd(gy.z, xv4.z), jt_gelu_tanh_bwd(gy.w, xv4.w));
         }
-        gxv[idx] = gx_raw;
+    } else {
+        const uint4* __restrict__ gyv = reinterpret_cast<const uint4*>(grad_y);
+        const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+        uint4* __restrict__ gxv = reinterpret_cast<uint4*>(grad_x);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < nvec; idx += stride) {
+            uint4 gy_raw = gyv[idx];
+            uint4 x_raw = xv[idx];
+            uint4 gx_raw;
+            const in0_type* gye = reinterpret_cast<const in0_type*>(&gy_raw);
+            const in1_type* xe = reinterpret_cast<const in1_type*>(&x_raw);
+            out0_type* gxe = reinterpret_cast<out0_type*>(&gx_raw);
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                gxe[k] = out0_type(jt_gelu_tanh_bwd(
+                    static_cast<float>(gye[k]), static_cast<float>(xe[k])));
+            }
+            gxv[idx] = gx_raw;
+        }
     }
     long long tail = nvec * VEC;
     for (long long i = tail + (long long)blockIdx.x * blockDim.x + threadIdx.x;
