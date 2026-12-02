@@ -231,9 +231,15 @@ def _w_is_contiguous(self, memory_format=None):
     meta = _wrapper_meta(self)
     return meta.strides == _compute_contiguous_strides(meta.shape)
 def _w_requires_grad_get(self): return _wrapper_meta(self).requires_grad
-def _w_requires_grad_set(self, value): _wrapper_meta(self).requires_grad = bool(value)
+def _w_requires_grad_set(self, value):
+    flag = bool(value)
+    _wrapper_meta(self).requires_grad = flag
+    if flag:
+        jt.Var.start_grad(self)
+    else:
+        jt.Var.stop_grad(self)
 def _w_requires_grad_(self, requires_grad=True):
-    _wrapper_meta(self).requires_grad = bool(requires_grad)
+    _w_requires_grad_set(self, requires_grad)
     return self
 
 
