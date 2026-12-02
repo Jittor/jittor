@@ -265,6 +265,36 @@ torch::Tensor view_as_bytes(torch::Tensor x) {
 torch::Tensor zeros_like_with_options(torch::Tensor x) {
     return torch::zeros_like(x, x.options());
 }
+
+torch::Tensor sum_out_dim(torch::Tensor x, int64_t dim) {
+    auto sizes = x.sizes().vec();
+    int64_t d = dim < 0 ? dim + (int64_t)sizes.size() : dim;
+    std::vector<int64_t> out_sizes;
+    for (int64_t i = 0; i < (int64_t)sizes.size(); ++i)
+        if (i != d) out_sizes.push_back(sizes[i]);
+    auto out = torch::empty(out_sizes, x.options());
+    at::sum_out(out, x, {dim});
+    return out;
+}
+
+torch::Tensor sum_out_two_dims(torch::Tensor x, int64_t d0, int64_t d1) {
+    auto sizes = x.sizes().vec();
+    int64_t nd = (int64_t)sizes.size();
+    int64_t a = d0 < 0 ? d0 + nd : d0;
+    int64_t b = d1 < 0 ? d1 + nd : d1;
+    std::vector<int64_t> out_sizes;
+    for (int64_t i = 0; i < nd; ++i)
+        if (i != a && i != b) out_sizes.push_back(sizes[i]);
+    auto out = torch::empty(out_sizes, x.options());
+    at::sum_out(out, x, {d0, d1});
+    return out;
+}
+
+torch::Tensor zero_inplace(torch::Tensor x) {
+    auto y = x.clone();
+    y.zero_();
+    return y;
+}
 """
         build_dir = os.path.join(tempfile.gettempdir(), "jt_cpp_extension_test")
         mod = load_inline(
@@ -275,6 +305,7 @@ torch::Tensor zeros_like_with_options(torch::Tensor x) {
                 "empty_byte_data_ptr_is_null", "resize_byte_buffer",
                 "sort_values", "select_dim0", "mask_ne", "view_as_bytes",
                 "zeros_like_with_options",
+                "sum_out_dim", "sum_out_two_dims", "zero_inplace",
             ],
             build_directory=build_dir,
             verbose=False,
@@ -352,6 +383,47 @@ torch::Tensor zeros_like_with_options(torch::Tensor x) {
         self.assertEqual(float(z.sum().item()), 0.0)
         z[:].copy_(torch.ones_like(z))
         self.assertEqual(float(z.sum().item()), 3.0)
+
+    def test_sum_out_and_zero_inplace_cpu_and_cuda(self):
+        import numpy as np
+        import torch
+
+        mod = self._build_probe_extension()
+        rng = np.random.default_rng(19)
+        arr = rng.normal(0.0, 0.5, (2, 4, 2, 7, 8)).astype("float32")
+
+        # CPU float32: single dim (FlashAttention GQA layout) and non-contiguous dims
+        x_cpu = torch.tensor(arr, device="cpu", dtype=torch.float32)
+        np.testing.assert_allclose(
+            mod.sum_out_dim(x_cpu, 3).numpy(), arr.sum(axis=3), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            mod.sum_out_two_dims(x_cpu, 0, 2).numpy(),
+            arr.sum(axis=(0, 2)), rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(
+            mod.zero_inplace(x_cpu).numpy(), np.zeros_like(arr))
+
+        # CUDA float32, float16, bfloat16 with zero backend fallbacks
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            before = jt.core.backend_fallback_count()
+            for dtype, atol in ((torch.float32, 1e-5), (torch.float16, 1e-2), (torch.bfloat16, 3e-2)):
+                with self.subTest(dtype=dtype):
+                    x_gpu = torch.tensor(arr, device="cuda", dtype=dtype)
+                    out1 = mod.sum_out_dim(x_gpu, 3)
+                    self.assertEqual(out1.device.type, "cuda")
+                    self.assertEqual(out1.dtype, dtype)
+                    np.testing.assert_allclose(
+                        out1.float().cpu().numpy(), arr.sum(axis=3),
+                        rtol=atol, atol=atol)
+                    out2 = mod.sum_out_two_dims(x_gpu, 0, 2)
+                    self.assertEqual(out2.device.type, "cuda")
+                    np.testing.assert_allclose(
+                        out2.float().cpu().numpy(), arr.sum(axis=(0, 2)),
+                        rtol=atol, atol=atol)
+                    zeroed = mod.zero_inplace(x_gpu)
+                    self.assertEqual(zeroed.device.type, "cuda")
+                    np.testing.assert_array_equal(
+                        zeroed.float().cpu().numpy(), np.zeros_like(arr))
+            self.assertEqual(jt.core.backend_fallback_count(), before)
 
 
 class TestShimHeadersInvalidateTheBuildCache(unittest.TestCase):

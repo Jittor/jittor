@@ -113,7 +113,7 @@ class MultiheadAttention(jt.Module):
     def __setstate__(self, state):
         if "_qkv_same_embed_dim" not in state:
             state["_qkv_same_embed_dim"] = True
-        self.__dict__.update(state)
+        super().__setstate__(state)
 
     def execute(
         self,

@@ -18,6 +18,8 @@ from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
 class OneHotCategorical(Distribution):
     def __init__(self, probs=None, logits=None):
         Categorical.__init__(self, probs, logits)
+        self._batch_shape = tuple(self.probs.shape[:-1])
+        self._event_shape = (int(self.probs.shape[-1]),)
 
     def _sample_impl(self, sample_shape=[]):
         # torch parity: sample_shape + batch_shape + event_shape, where for a
@@ -46,7 +48,11 @@ class OneHotCategorical(Distribution):
 
     @property
     def mode(self):
-        return (self.probs == self.probs.max(-1, keepdims=True)).int64()
+        import jittor as jt
+        idx = self.probs.argmax(dim=-1)
+        if isinstance(idx, tuple):
+            idx = idx[0]
+        return jt.nn.one_hot(idx.int64(), int(self.probs.shape[-1])).cast(self.probs.dtype)
 
 class Categorical(Distribution):
     def __init__(self, probs=None, logits=None):
@@ -67,6 +73,8 @@ class Categorical(Distribution):
             logits = jt.safe_log(probs)
         self.probs = probs
         self.logits = logits
+        self._batch_shape = tuple(self.probs.shape[:-1])
+        self._event_shape = ()
         with jt.no_grad():
             self.cum_probs = simple_presum(self.probs)
             self.cum_probs_l = self.cum_probs[..., :-1]
@@ -98,22 +106,31 @@ class Categorical(Distribution):
         return self.probs.argmax(dim=-1)
 
 class Geometric(Distribution):
-    def __init__(self,p=None,logits=None):
+    def __init__(self, probs=None, logits=None, p=None):
         import jittor as jt
-        if p is None and logits is None:
-            raise ValueError("Geometric requires p or logits")
-        if p is None:
+        if probs is None and p is not None:
+            probs = p
+        if probs is None and logits is None:
+            raise ValueError("Geometric requires probs or logits")
+        if probs is None:
             self.prob = jt.sigmoid(logits)
             self.logits = logits
         else:
             # assert range on python scalars only (batched Var probs allowed)
-            if not isinstance(p, jt.Var):
-                if not (0 < p < 1):
-                    raise ValueError("Geometric probability p must be between 0 and 1")
-            self.prob = p
-            self.logits = -jt.safe_log(1. / p - 1)
+            if not isinstance(probs, jt.Var):
+                if not (0 < probs < 1):
+                    raise ValueError("Geometric probability probs must be between 0 and 1")
+            self.prob = probs
+            self.logits = -jt.safe_log(1. / probs - 1)
+        self.probs = self.prob
         # torch parity: batch_shape = broadcast(prob), event_shape = ()
         self.batch_shape = _bshape(self.prob)
+
+    @property
+    def mode(self):
+        import jittor as jt
+        base = self.prob if isinstance(self.prob, jt.Var) else jt.array(self.prob).float32()
+        return jt.zeros(self.batch_shape, dtype=base.dtype)
 
     def _sample_impl(self, sample_shape=None):
         # torch parity: sample_shape + batch_shape. inverse-CDF: floor(log(U)/log(1-p))
