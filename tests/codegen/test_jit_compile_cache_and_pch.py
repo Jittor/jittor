@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -115,6 +116,53 @@ class TestCpuJitPchAndRelocatableRpath(unittest.TestCase):
         if rpaths is not None:
             self.assertIn("$ORIGIN/..", rpaths)
             self.assertNotIn(compiler.cache_path, rpaths)
+
+
+def _tagged_jit_sources(jit_dir, tag):
+    """Find this test's sources while other workers remove their own files."""
+    matches = []
+    for cc_file in jit_dir.glob("*.cc"):
+        try:
+            text = cc_file.read_text(encoding="utf-8", errors="ignore")
+        except FileNotFoundError:
+            continue
+        if tag in text:
+            matches.append(cc_file)
+    if not matches:
+        raise AssertionError(f"local JIT source not found for {tag}")
+    return matches
+
+
+class TestTaggedJitSources(unittest.TestCase):
+    def test_unrelated_source_unlinked_after_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            own, other = root / "own.cc", root / "other.cc"
+            own.write_text("int own_tag = 4;")
+            other.write_text("int other_tag = 4;")
+            listed = [other, own]
+            other.unlink()
+            with mock.patch.object(Path, "glob", return_value=iter(listed)):
+                self.assertEqual(_tagged_jit_sources(root, "own_tag"), [own])
+
+    def test_missing_own_source_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            own = root / "own.cc"
+            own.write_text("int own_tag = 4;")
+            listed = [own]
+            own.unlink()
+            with mock.patch.object(Path, "glob", return_value=iter(listed)):
+                with self.assertRaisesRegex(AssertionError, "own_tag"):
+                    _tagged_jit_sources(root, "own_tag")
+
+    def test_other_read_errors_propagate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "own.cc").touch()
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    _tagged_jit_sources(root, "own_tag")
 
 
 class TestSharedJitCache(unittest.TestCase):
@@ -484,14 +532,13 @@ with jt.flag_scope(use_cuda=0, use_jit_pch=0, use_parallel_op_compiler=0):
                 # Verify atomic copy created an independent inode (not a hardlink)
                 jit_dir = Path(res1["cache_path"]) / "jit"
                 local_so = None
-                for cc_file in jit_dir.glob("*.cc"):
-                    if tag in cc_file.read_text(encoding="utf-8", errors="ignore"):
-                        cand = jit_dir / (cc_file.stem + ".so")
-                        if cand.is_file():
-                            local_so = cand
-                        for companion in jit_dir.glob(cc_file.stem + "*"):
-                            if companion != local_so:
-                                companion.unlink(missing_ok=True)
+                for cc_file in _tagged_jit_sources(jit_dir, tag):
+                    cand = jit_dir / (cc_file.stem + ".so")
+                    if cand.is_file():
+                        local_so = cand
+                    for companion in jit_dir.glob(cc_file.stem + "*"):
+                        if companion != local_so:
+                            companion.unlink(missing_ok=True)
                 self.assertIsNotNone(local_so, f"local .so not found for {tag}")
                 self.assertNotEqual(
                     os.stat(shared_so).st_ino, os.stat(local_so).st_ino,
@@ -521,10 +568,9 @@ with jt.flag_scope(use_cuda=0, use_jit_pch=0, use_parallel_op_compiler=0):
                 self.assertGreater(os.path.getsize(shared_so), 1024, "corrupt shared .so was not self-healed")
 
                 # 4. Delete local artifacts again and confirm the self-healed shared .so now hits!
-                for cc_file in jit_dir.glob("*.cc"):
-                    if tag in cc_file.read_text(encoding="utf-8", errors="ignore"):
-                        for companion in jit_dir.glob(cc_file.stem + "*"):
-                            companion.unlink(missing_ok=True)
+                for cc_file in _tagged_jit_sources(jit_dir, tag):
+                    for companion in jit_dir.glob(cc_file.stem + "*"):
+                        companion.unlink(missing_ok=True)
                 r3 = run_child_script(
                     script,
                     env={
