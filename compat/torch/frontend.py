@@ -446,6 +446,13 @@ def shared_memory_owner(value):
 
 
 def reduce_tensor(value):
+    if value._is_meta:
+        return (
+            rebuild_meta_tensor,
+            (type(value), tuple(value.shape), tuple(value.stride()),
+             _jittor_dtype_name(value.dtype), value.requires_grad),
+            _python_state(value),
+        )
     shared = getattr(value, _SHARED_MEMORY_SPEC, None)
     if shared is not None:
         # .data aliases carry their parameter owner in Python state.  The
@@ -587,11 +594,35 @@ def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
     return value
 
 
+def rebuild_meta_tensor(tensor_type, shape, stride, dtype, requires_grad):
+    """Restore metadata without reading values or allocating real storage."""
+    backend = tensor_type._frontend_backend
+    with tensor_frontend(tensor_type, device="meta"):
+        value = backend.core.meta_empty(shape, dtype)
+        if tuple(value.stride()) != tuple(stride):
+            # A dense permutation is expressible through genuine meta views.
+            # Other layouts must not silently become contiguous when copied.
+            order = sorted(range(len(shape)), key=lambda axis: -stride[axis])
+            value = backend.core.meta_empty(tuple(shape[axis] for axis in order), dtype)
+            value = value.permute(tuple(order.index(axis) for axis in range(len(shape))))
+            if tuple(value.stride()) != tuple(stride):
+                raise NotImplementedError(
+                    "meta serialization cannot preserve this non-dense stride layout")
+        # As in _make_subclass, restored tensors own fresh autograd leaves.
+        value = backend.Var.detach(value)
+        value.requires_grad = requires_grad
+    return value
+
+
 def deepcopy_tensor(value, memo):
     from copy import deepcopy
     from .tensor_object_state import TensorObjectState, get_tensor_object_state
-    result = rebuild_tensor(type(value), value.numpy(), _jittor_dtype_name(value.dtype),
-                            value.requires_grad, str(value.device))
+    if value._is_meta:
+        result = rebuild_meta_tensor(type(value), tuple(value.shape), tuple(value.stride()),
+                                     _jittor_dtype_name(value.dtype), value.requires_grad)
+    else:
+        result = rebuild_tensor(type(value), value.numpy(), _jittor_dtype_name(value.dtype),
+                                value.requires_grad, str(value.device))
     memo[id(value)] = result
     state = _python_state(value)
     original_state = get_tensor_object_state(value)
