@@ -369,3 +369,187 @@ def test_copy_owner_publication_must_retain_a_valid_binding(publication):
     assert "_jittor_eager_copy_owner" not in vars(Tensor)
     value = object()
     assert Tensor([1.0]).copy_(value) is value
+
+
+@pytest.mark.parametrize("publication", ["drop", "foreign", "ignored", "foreign_descriptor"])
+@pytest.mark.parametrize("reinstall", [False, True])
+def test_copy_descriptor_publication_requires_a_retained_binding(publication, reinstall):
+    rejected_owners = []
+
+    class Other(jt.Var):
+        def copy_(self, value):
+            return "other", value
+
+    _bind(Other)
+
+    class Meta(type(jt.Var)):
+        armed = False
+
+        def __setattr__(cls, name, value):
+            if name == "copy_" and cls.armed:
+                cls.armed = False
+                rejected_owners.append(weakref.ref(cls._jittor_eager_copy_owner))
+                if publication == "ignored":
+                    return
+                super().__setattr__(name, value)
+                if publication == "drop":
+                    super().__delattr__("_jittor_eager_copy_owner")
+                elif publication == "foreign":
+                    super().__setattr__("_jittor_eager_copy_owner", Other._jittor_eager_copy_owner)
+                else:
+                    super().__setattr__("copy_", Other.copy_)
+                gc.collect()
+                return
+            super().__setattr__(name, value)
+
+    class Tensor(jt.Var, metaclass=Meta):
+        def copy_(self, value):
+            return "first", value
+
+    old_descriptor = None
+    if reinstall:
+        _bind(Tensor)
+        old_descriptor = Tensor.copy_
+
+        def replacement(self, value):
+            return "replacement", value
+
+        Tensor.copy_ = replacement
+    previous_copy = vars(Tensor)["copy_"]
+    previous_owner = vars(Tensor).get("_jittor_eager_copy_owner")
+    Tensor.armed = True
+    with pytest.raises(RuntimeError, match="copy publication was not retained"):
+        _bind(Tensor)
+    assert vars(Tensor)["copy_"] is previous_copy
+    if reinstall:
+        assert vars(Tensor)["_jittor_eager_copy_owner"] is previous_owner
+    else:
+        assert "_jittor_eager_copy_owner" not in vars(Tensor)
+    marker = object()
+    tensor = Tensor([1.0])
+    assert tensor.copy_(marker) == ("replacement" if reinstall else "first", marker)
+    if old_descriptor is not None:
+        assert old_descriptor(tensor, marker) == ("first", marker)
+    assert Other([1.0]).copy_(marker) == ("other", marker)
+    gc.collect()
+    assert all(reference() is None for reference in rejected_owners)
+    _bind(Tensor)
+    assert tensor.copy_(marker) == ("replacement" if reinstall else "first", marker)
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize("reinstall", [False, True])
+def test_copy_descriptor_publication_preserves_complete_nested_binding(phase, reinstall):
+    outer_owners = []
+
+    def nested(self, value):
+        return "nested", value
+
+    class Meta(type(jt.Var)):
+        armed = False
+
+        def __setattr__(cls, name, value):
+            reenter = name == "copy_" and cls.armed
+            if reenter:
+                cls.armed = False
+                outer_owners.append(weakref.ref(cls._jittor_eager_copy_owner))
+                if phase == "before":
+                    super().__setattr__("copy_", nested)
+                    _bind(cls)
+            super().__setattr__(name, value)
+            if reenter and phase == "after":
+                super().__setattr__("copy_", nested)
+                _bind(cls)
+            if reenter:
+                gc.collect()
+
+    class Tensor(jt.Var, metaclass=Meta):
+        def copy_(self, value):
+            return "initial", value
+
+    old_descriptor = None
+    if reinstall:
+        _bind(Tensor)
+        old_descriptor = Tensor.copy_
+
+        def replacement(self, value):
+            return "replacement", value
+
+        Tensor.copy_ = replacement
+    Tensor.armed = True
+    _bind(Tensor)
+    owner = Tensor._jittor_eager_copy_owner
+    marker = object()
+    tensor = Tensor([1.0])
+    assert inspect.ismethoddescriptor(Tensor.copy_)
+    assert Tensor.copy_.__objclass__ is Tensor
+    assert tensor.copy_(marker) == ("nested", marker)
+    if old_descriptor is not None:
+        assert old_descriptor(tensor, marker) == ("nested", marker)
+    gc.collect()
+    assert all(reference() is None for reference in outer_owners)
+    assert Tensor._jittor_eager_copy_owner is owner
+    assert tensor.copy_(marker) == ("nested", marker)
+    _bind(Tensor)
+    assert Tensor._jittor_eager_copy_owner is owner
+    assert tensor.copy_(marker) == ("nested", marker)
+
+
+@pytest.mark.parametrize("reinstall", [False, True])
+def test_copy_descriptor_failure_after_nested_publication_restores_exact_snapshot(reinstall):
+    rejected_owners = []
+    failure = RuntimeError("copy setter failed after nested installation")
+
+    def nested(self, value):
+        return "nested", value
+
+    class Meta(type(jt.Var)):
+        armed = False
+        record_owners = False
+
+        def __setattr__(cls, name, value):
+            if name == "_jittor_eager_copy_owner" and cls.record_owners:
+                rejected_owners.append(weakref.ref(value))
+            super().__setattr__(name, value)
+            if name == "copy_" and cls.armed:
+                cls.armed = False
+                super().__setattr__("copy_", nested)
+                _bind(cls)
+                super().__delattr__("_jittor_eager_copy_owner")
+                gc.collect()
+                raise failure
+
+    class Tensor(jt.Var, metaclass=Meta):
+        def copy_(self, value):
+            return "initial", value
+
+    old_descriptor = None
+    if reinstall:
+        _bind(Tensor)
+        old_descriptor = Tensor.copy_
+
+        def replacement(self, value):
+            return "replacement", value
+
+        Tensor.copy_ = replacement
+    previous_copy = vars(Tensor)["copy_"]
+    previous_owner = vars(Tensor).get("_jittor_eager_copy_owner")
+    Tensor.record_owners = True
+    Tensor.armed = True
+    with pytest.raises(RuntimeError) as raised:
+        _bind(Tensor)
+    assert raised.value is failure
+    assert vars(Tensor)["copy_"] is previous_copy
+    if reinstall:
+        assert vars(Tensor)["_jittor_eager_copy_owner"] is previous_owner
+    else:
+        assert "_jittor_eager_copy_owner" not in vars(Tensor)
+    marker = object()
+    tensor = Tensor([1.0])
+    assert tensor.copy_(marker) == ("replacement" if reinstall else "initial", marker)
+    if old_descriptor is not None:
+        assert old_descriptor(tensor, marker) == ("initial", marker)
+    # The exception traceback retains the metaclass frame, but not the owners.
+    gc.collect()
+    assert len(rejected_owners) == 2
+    assert all(reference() is None for reference in rejected_owners)

@@ -4693,6 +4693,19 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
                 previous_binding.obj = previous->second;
                 Py_INCREF(previous_binding.obj);
             }
+            // Both setters may reenter installation or alter either anchor.
+            // Accept our binding or a complete nested binding, never a stale
+            // previous binding or a descriptor without its lifetime owner.
+            auto binding_complete = [&]() {
+                auto current = eager_copy_owners.find(ttype);
+                PyObject* anchor = PyDict_GetItemString(ttype->tp_dict, "_jittor_eager_copy_owner");
+                PyObject* current_copy = PyDict_GetItemString(ttype->tp_dict, "copy_");
+                return current != eager_copy_owners.end()
+                    && current->second == anchor && anchor != previous_binding.obj
+                    && current_copy && Py_TYPE(current_copy) == &PyMethodDescr_Type
+                    && PyDescr_TYPE(current_copy) == ttype
+                    && reinterpret_cast<PyMethodDescrObject*>(current_copy)->d_method == &copy_method;
+            };
             // The native index never trusts this writable attribute to resolve
             // a delegate. Restore our changes if either setter fails.
             int published = PyObject_SetAttrString(tensor_type, "_jittor_eager_copy_owner", owner.obj);
@@ -4705,18 +4718,17 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
                     // A metaclass setter can finish a nested installation.
                     // Preserve that complete binding instead of indexing an
                     // outer owner which the type no longer keeps alive.
-                    auto current = eager_copy_owners.find(ttype);
-                    PyObject* current_copy = PyDict_GetItemString(ttype->tp_dict, "copy_");
-                    bool nested_complete = current != eager_copy_owners.end()
-                        && current->second == anchor && anchor != previous_binding.obj
-                        && current_copy && Py_TYPE(current_copy) == &PyMethodDescr_Type
-                        && PyDescr_TYPE(current_copy) == ttype
-                        && reinterpret_cast<PyMethodDescrObject*>(current_copy)->d_method == &copy_method;
-                    if (!nested_complete) {
+                    if (!binding_complete()) {
                         PyErr_SetString(PyExc_RuntimeError, "native copy owner publication was not retained");
                         published = -1;
                     }
                 }
+            }
+            // In particular, the copy_ setter can return successfully after
+            // discarding the owner checked above or ignoring the descriptor.
+            if (published == 0 && !binding_complete()) {
+                PyErr_SetString(PyExc_RuntimeError, "native copy publication was not retained");
+                published = -1;
             }
             if (published < 0) {
                 PyObject *error_type, *error_value, *error_traceback;
