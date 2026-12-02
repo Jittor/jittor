@@ -312,7 +312,8 @@ void sfrl_reset_device_accumulated(int device) {
 }
 
 static void flush_all_sfrl_fast_bins(int device) {
-    for (auto* a : SFRLAllocator::snapshot_allocators()) {
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
         if (device >= 0 && a->device() != device) continue;
         std::unique_lock<std::recursive_mutex> lk(a->mutex, std::try_to_lock);
         if (lk.owns_lock()) a->flush_fast_bin();
@@ -766,18 +767,16 @@ void SFRLAllocator::recycle_block(CachingBlock* block) {
 list<SFRLAllocator*> SFRLAllocator::sfrl_allocators;
 std::mutex SFRLAllocator::sfrl_allocators_mu;
 
-vector<SFRLAllocator*> SFRLAllocator::snapshot_allocators() {
-    std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
-    return vector<SFRLAllocator*>(sfrl_allocators.begin(), sfrl_allocators.end());
-}
 //SFRLAllocator
 SFRLAllocator::~SFRLAllocator() {
-    flush_fast_bin();
-    if (registered) {
+    {
         std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
-        sfrl_allocators.erase(iter);
-        registered = false;
+        if (registered) {
+            sfrl_allocators.erase(iter);
+            registered = false;
+        }
     }
+    flush_fast_bin();
     for (auto it = occupied_blocks.begin(); it != occupied_blocks.end(); ++it) {
         delete it->second;
     }
@@ -794,11 +793,17 @@ size_t SFRLAllocator::align_size(size_t size) {
 }
 
 void SFRLAllocator::setup(Allocator* underlying) {
+    uint64 new_flags = 0;
+    int new_device = -1;
+    if (underlying) {
+        new_flags = underlying->flags();
+        new_device = underlying->device();
+    }
     std::lock_guard<std::mutex> list_lk(sfrl_allocators_mu);
     this->underlying = underlying;
     if (underlying) {
-        cached_flags = underlying->flags();
-        cached_device = underlying->device();
+        cached_flags = new_flags;
+        cached_device = new_device;
         underlying_cached = true;
         if (!registered) {
             sfrl_allocators.push_front(this);
@@ -1325,7 +1330,8 @@ void SFRLAllocator::fence_capture(vector<Allocation>& held) {
 }
 
 void sfrl_fence_capture(vector<Allocation>& held) {
-    for (auto* allocator : SFRLAllocator::snapshot_allocators())
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* allocator : SFRLAllocator::sfrl_allocators)
         allocator->fence_capture(held);
 }
 

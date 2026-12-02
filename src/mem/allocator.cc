@@ -51,18 +51,33 @@ std::unordered_map<
 // The lock is held for a lookup or a single insertion, not across `gc()`: that
 // is the one part that can be slow, and it is why `gc_all` copies the
 // allocators out first.
+// Lock order: allocators_setup_mutex -> SFRLAllocator::sfrl_allocators_mu ->
+// SFRLAllocator::mutex -> {allocators_mutex, capture_held_mutex}.
+// `allocators_mutex` is a strict leaf lock so `gc_all()` (called under
+// `SFRLAllocator::mutex` on OOM retry) can never deadlock with allocator setup.
 static std::mutex allocators_mutex;
+static std::mutex allocators_setup_mutex;
 
 template <class T>
 Allocator* setup_allocator(Allocator* underlying) {
     pair<string, Allocator*> key{typeid(T).name(), underlying};
-    std::lock_guard<std::mutex> guard(allocators_mutex);
-    auto iter = allocators.find(key);
-    if (iter != allocators.end()) return iter->second.get();
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        auto iter = allocators.find(key);
+        if (iter != allocators.end()) return iter->second.get();
+    }
+    std::lock_guard<std::mutex> setup_guard(allocators_setup_mutex);
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        auto iter = allocators.find(key);
+        if (iter != allocators.end()) return iter->second.get();
+    }
     auto a = std::make_unique<T>();
-    auto* p = a.get();
     a->setup(underlying);
-    allocators[key] = move(a);
+    std::lock_guard<std::mutex> guard(allocators_mutex);
+    auto& slot = allocators[key];
+    auto* p = a.get();
+    slot = move(a);
     return p;
 }
 
@@ -150,10 +165,10 @@ vector<Allocation> end_capture_hold() {
     unique_ptr<vector<Allocation>> held;
     {
         std::lock_guard<std::mutex> lock(capture_held_mutex);
-        if (capture_held_frees) sfrl_fence_capture(*capture_held_frees);
         held.reset(capture_held_frees);
         capture_held_frees = nullptr;
     }
+    if (held) sfrl_fence_capture(*held);
     vector<Allocation> result;
     if (held) result = std::move(*held);
     return result;

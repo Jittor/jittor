@@ -71,12 +71,13 @@ std::atomic<int64> g_nvrtc_code_compile_count{0};
 std::atomic<int64> g_nvrtc_code_disk_hit_count{0};
 std::atomic<int64> g_nvrtc_code_launch_count{0};
 std::atomic<int64> g_nvrtc_code_fallback_count{0};
-thread_local bool g_nvrtc_skip_code_compile = false;
 
 constexpr uint32_t kNvrtcCacheMagic = 0x4A544E56u;  // "JTNV"
 constexpr uint32_t kNvrtcCacheVersion = 1u;
 
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+
+thread_local bool g_nvrtc_skip_code_compile = false;
 
 // Minimal NVRTC & CUDA Driver C ABI declarations (zero build-time header/link dep).
 using nvrtcResult = int;
@@ -2978,7 +2979,7 @@ void nvrtc_code_op_entry(Op* op) {
                 nvcc_entry = ck->nvcc_fallback;
             }
         }
-        auto run_nvcc_fallback = [&]() {
+        auto run_nvcc_fallback = [&](bool mark_sm_failed) {
             if (!nvcc_entry) {
                 struct SkipNvrtcGuard {
                     bool prev;
@@ -2991,9 +2992,13 @@ void nvrtc_code_op_entry(Op* op) {
                 nvcc_entry = ck->nvcc_fallback;
             }
             nvcc_entry(op);
+            if (mark_sm_failed) {
+                std::lock_guard<std::mutex> lock(ck->arch_mu);
+                ck->failed_sms.insert(cur_sm);
+            }
         };
         if (sm_failed) {
-            run_nvcc_fallback();
+            run_nvcc_fallback(false);
             return;
         }
         if (!cached_sm) {
@@ -3007,10 +3012,9 @@ void nvrtc_code_op_entry(Op* op) {
                      << ", falling back to nvcc. Log:\n" << err_log;
                 {
                     std::lock_guard<std::mutex> lock(ck->arch_mu);
-                    ck->failed_sms.insert(cur_sm);
                     nvcc_entry = ck->nvcc_fallback;
                 }
-                run_nvcc_fallback();
+                run_nvcc_fallback(true);
                 return;
             }
             std::lock_guard<std::mutex> lock(ck->arch_mu);

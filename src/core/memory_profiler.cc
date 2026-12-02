@@ -71,7 +71,8 @@ std::pair<size_t, size_t> MemoryProfiler::get_memory_info() {
     size_t used = 0;
     size_t unused = 0;
     //TODO add mssfrl allocator
-    for (auto* a : SFRLAllocator::snapshot_allocators()) {
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
         std::unique_lock<std::recursive_mutex> lock(a->mutex);
         used += a->used_memory;
         unused += a->unused_memory;
@@ -89,10 +90,13 @@ void MemoryProfiler::check() {
     // measures their sum.
     {
         std::map<int, int64> device_used;
-        for (auto* a : SFRLAllocator::snapshot_allocators()) {
-            if (!a->is_cuda()) continue;
-            std::unique_lock<std::recursive_mutex> lock(a->mutex);
-            device_used[a->device()] += a->used_memory;
+        {
+            std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+            for (auto* a : SFRLAllocator::sfrl_allocators) {
+                if (!a->is_cuda()) continue;
+                std::unique_lock<std::recursive_mutex> lock(a->mutex);
+                device_used[a->device()] += a->used_memory;
+            }
         }
         for (auto& entry : device_used) {
             int64& seen = max_device_used_memory[entry.first];

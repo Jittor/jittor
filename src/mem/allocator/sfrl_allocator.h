@@ -271,8 +271,9 @@ struct SFRLAllocator : Allocator {
     // addresses remain valid while their arena is live, even when idle.
     std::atomic<bool> retain_free_segments{false};
     static list<SFRLAllocator*> sfrl_allocators;
+    // Guards `sfrl_allocators` membership and pool lifetime during iteration.
+    // Lock order: sfrl_allocators_mu -> SFRLAllocator::mutex -> leaf locks.
     static std::mutex sfrl_allocators_mu;
-    static vector<SFRLAllocator*> snapshot_allocators();
     list<SFRLAllocator*>::iterator iter;
     bool registered = false;
     CachingBlockPool* get_blocks(size_t size);
