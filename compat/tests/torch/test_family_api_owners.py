@@ -58,7 +58,6 @@ def test_public_family_objects_have_real_importable_owners():
              for name in ("tensor", "as_tensor", "from_numpy", "frombuffer",
                           "stack", "no_grad", "enable_grad", "inference_mode", "FloatTensor")]
     pairs += [(torch.Var.backward, autograd._backward),
-              (torch.Var.copy_, methods._copy_),
               (torch.utils.data.DataLoader, data._DataLoader),
               (torch.utils.data.default_collate, data._default_collate),
               (torch.nn.functional.softmax, functional._softmax),
@@ -86,6 +85,16 @@ def test_public_family_objects_have_real_importable_owners():
         assert inspect.isbuiltin(torch.cat)
         assert torch.cat.__module__ == torch.__name__
         assert torch.cat.__self__ is not torch
+    _assert_importable_and_pickleable(methods._copy_)
+    copy_method = torch.Var.copy_
+    if inspect.ismethoddescriptor(copy_method):
+        assert copy_method.__objclass__ is torch.Var
+        assert copy_method.__name__ == "copy_"
+        assert vars(torch.Var)["copy_"] is copy_method
+        assert pickle.loads(pickle.dumps(copy_method)) is copy_method
+    else:
+        assert copy_method is methods._copy_
+        _assert_importable_and_pickleable(copy_method)
     addition = torch.Var.__add__
     if inspect.ismethoddescriptor(addition):
         assert addition.__objclass__ is torch.Var
