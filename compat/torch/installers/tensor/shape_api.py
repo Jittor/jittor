@@ -3,6 +3,9 @@ from ...context import get_install_context
 from . import jt, np, dtype, _jittor_dtype_name, _dtype_to_str, _diff, _trapz, nn
 from .method_api import _ip, _tensor_pow
 from ...amp import _autocast_fp32_call
+from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
+    try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
+)
 
 
 def _torch_view_base(self):
@@ -343,12 +346,14 @@ def _torch_mean(input, *a, **k):
 
 
 def _index_add_inplace(self, dim, index, source, *, alpha=1):
+    if jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1:
+        fast = _try_index_add_inplace_cuda(self, dim, index, source, alpha=alpha)
+        if fast is not None:
+            return fast
     # Through the Tensor in-place owner, not the native `index_add_`: that one
     # assigns without the requires-grad bookkeeping, so the written sources
     # dropped out of the graph whenever the target did not already require grad.
-    if alpha != 1:
-        source = source * alpha
-    return _ip(self, self.index_add(dim, index, source))
+    return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
 
 

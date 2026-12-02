@@ -387,4 +387,16 @@ bool can_replace_pending_var_training(PyObject* x);
 // @pyjt(_replace_pending_var_training)
 bool replace_pending_var_training(PyObject* target, PyObject* replacement);
 
+// @pyjt(_cuda_eager_gather_rows_2d)
+PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool leading_none);
+// @pyjt(_cuda_eager_gather_pairs_2d)
+PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObject* idx1_obj,
+    bool trailing_none);
+// @pyjt(_cuda_eager_index_add_inplace)
+PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
+    PyObject* src_obj, double alpha);
+// @pyjt(_cuda_upload_packed_slices_i64)
+PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
+    PyObject* tensor_type, int dev_id);
+
 } // namespace jittor

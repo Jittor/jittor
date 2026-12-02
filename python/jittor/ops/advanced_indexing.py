@@ -301,11 +301,14 @@ def index_add(x, dim, index, source, alpha=1):
     index, which is last-write-wins (does NOT accumulate dups), so route through
     scatter_add (the proper reduce='add' path) with the 1-D index broadcast to source. '''
     d = dim if dim >= 0 else dim + x.ndim
+    result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
+    if result is not None:
+        return result
     src = source if alpha == 1 else source * alpha
     shp = [1] * source.ndim
     shp[d] = index.shape[0]
-    full_idx = index.reshape(shp).broadcast(source.shape)
-    return x.scatter_add(d, full_idx.int32(), src)
+    full_idx = index.int32().reshape(shp).broadcast(source.shape)
+    return x.scatter_add(d, full_idx, src)
 
 
 def gather(x, dim, index):

@@ -160,9 +160,28 @@ def _same_gemm_dtype(a, b):
     return a.dtype == b.dtype and (a.dtype.is_float() or a.dtype.is_complex())
 
 
+_CUBLAS_READY_NOTIFIED = False
+
+
+def _notify_cublas_ready():
+    global _CUBLAS_READY_NOTIFIED
+    if _CUBLAS_READY_NOTIFIED:
+        return
+    _CUBLAS_READY_NOTIFIED = True
+    from jittor._runtime import dispatch as _dispatch
+    with _dispatch._lock:
+        _dispatch._invalidate()
+
+
 @native_rule("same_float_or_complex:cublas_matmul")
 def _supports_cublas_complex(a, b, trans_a=False, trans_b=False):
-    return _same_gemm_dtype(a, b) and get_library_ops("cublas") is not None
+    if not _same_gemm_dtype(a, b):
+        return False
+    ops = get_library_ops("cublas")
+    if ops is None:
+        return False
+    _notify_cublas_ready()
+    return True
 
 
 def _cublas_matmul(a, b, trans_a=False, trans_b=False):
@@ -172,14 +191,18 @@ def _cublas_matmul(a, b, trans_a=False, trans_b=False):
         specialized = tiny_2d_matmul(a, b, trans_a, trans_b)
         if specialized is not None:
             return specialized
-    return get_library_ops("cublas").cublas_matmul(a, b, trans_a, trans_b)
+    ops = get_library_ops("cublas")
+    _notify_cublas_ready()
+    return ops.cublas_matmul(a, b, trans_a, trans_b)
 
 
 def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0,
                            *, sequence_major_output=False):
     if sequence_major_output:
         a, b = _broadcast_batch_dims(a, b)
-        return get_library_ops("cublas").cublas_batched_matmul(a, b, trans_a, trans_b, alpha, True)
+        ops = get_library_ops("cublas")
+        _notify_cublas_ready()
+        return ops.cublas_batched_matmul(a, b, trans_a, trans_b, alpha, True)
     if _jittor_dtype_name(a.dtype) == "float32" and a.placement_backend == 1:
         from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
             narrow_batched_matmul,
@@ -1317,6 +1340,16 @@ def _matmul_impl(a, b):
             fused_attn = try_fused_attention_matmul(a, b)
             if fused_attn is not None:
                 return fused_attn
+        if (len_a == 3 and jt.flags.no_grad
+                and not (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
+                and a.placement_backend == 1 and b.placement_backend == 1
+                and _jittor_dtype_name(a.dtype) == "float32"
+                and _jittor_dtype_name(b.dtype) == "float32"):
+            from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import try_scaled_or_tuned_bmm_cuda
+
+            scaled_bmm = try_scaled_or_tuned_bmm_cuda(a, b)
+            if scaled_bmm is not None:
+                return scaled_bmm
         a_base = _transpose_base_last2(a)
         b_base = _transpose_base_last2(b)
         aa = a_base if a_base is not None else a

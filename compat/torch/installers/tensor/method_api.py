@@ -17,6 +17,17 @@ from . import interleaved_rope
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
 from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
+from jittor.backends.cuda.kernels.indexing.host_cache import (
+    _HOST_TAGS as _JT_HOST_TAGS,
+    _capture_allows_host_eval as _capture_allows_host_eval,
+    read_host_scalar as _read_host_scalar,
+    tag_lazy_host_expr as _tag_lazy_host_expr,
+    try_host_nonzero_1d_bool as _try_host_nonzero_1d_bool,
+    try_host_scalar_binary as _try_host_scalar_binary,
+)
+from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
+    try_fast_advanced_getitem_cuda as _try_fast_advanced_getitem_cuda,
+)
 _CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
 
 _DTYPE_BYTES = {
@@ -793,6 +804,8 @@ def _nonzero(self, as_tuple=False, **kw):
         if mask is not None:
             idx = _context.target_namespace.tensor(
                 _owner.np.argwhere(mask), dtype="int64", device=self.device)
+    if idx is None and not as_tuple:
+        idx = _try_host_nonzero_1d_bool(self)
     if idx is None:
         idx = _native_nonzero(self)
     if not as_tuple:
@@ -1009,10 +1022,42 @@ def _torch_getitem(self, slices):
     if getattr(self, "_torch_wrapper_meta", None) is not None:
         from ...wrapper_subclass import _w_getitem
         return _w_getitem(self, slices)
+    if _JT_HOST_TAGS:
+        if isinstance(slices, slice):
+            st, sp = slices.start, slices.stop
+            if id(st) in _JT_HOST_TAGS or id(sp) in _JT_HOST_TAGS:
+                new_st, new_sp = st, sp
+                if id(st) in _JT_HOST_TAGS:
+                    ok_s, vs = _read_host_scalar(st, allow_sync=True)
+                    if ok_s and isinstance(vs, int):
+                        new_st = vs
+                if id(sp) in _JT_HOST_TAGS:
+                    ok_e, ve = _read_host_scalar(sp, allow_sync=True)
+                    if ok_e and isinstance(ve, int):
+                        new_sp = ve
+                if new_st is not st or new_sp is not sp:
+                    slices = slice(new_st, new_sp, slices.step)
+        elif (id(slices) in _JT_HOST_TAGS
+                and isinstance(slices, _NativeVar)
+                and _owner.jt.flags.no_grad
+                and self.ndim >= 1
+                and (slices.ndim == 0 or (slices.ndim == 1 and int(slices.shape[0]) == 1))):
+            ok_k, k_val = _read_host_scalar(slices, allow_sync=_capture_allows_host_eval())
+            if ok_k and isinstance(k_val, int):
+                dim0 = int(self.shape[0])
+                if k_val < 0:
+                    k_val += dim0
+                if 0 <= k_val < dim0:
+                    slices = k_val if slices.ndim == 0 else slice(k_val, k_val + 1)
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
     if fast is not NotImplemented:
         return fast
+    if (self.ndim == 2 and self.placement_backend == 1
+            and _owner.jt.flags.no_grad and not _owner.jt.flags.amp_reg):
+        fast = _try_fast_advanced_getitem_cuda(self, slices)
+        if fast is not None:
+            return fast
     original = slices
     slices = _normalize_index_sequence(slices)
     # Convert advanced masks before the native fast path or dispatcher.
@@ -1405,6 +1450,10 @@ def _var_item(self):
                   else guarded_scalar(self))
         if scalar is not None:
             return scalar
+    if _JT_HOST_TAGS and id(self) in _JT_HOST_TAGS:
+        ok, val = _read_host_scalar(self, allow_sync=True)
+        if ok:
+            return val
     return self._item_without_migration()
 
 
@@ -1904,6 +1953,12 @@ def _tile(self, *dims):
 
 
 def _squeeze(self, dim=None):
+    if dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
+        if self.shape[0] != 1:
+            return self
+        fast = _owner.jt.core._fast_getitem(self, 0)
+        if fast is not NotImplemented:
+            return fast
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_squeeze = _native['_native_squeeze']
@@ -2331,6 +2386,11 @@ def _try_rope_add(self, other, cos_term, sin_term, tag, reflected=False):
 
 
 def _tensor_add(self, other):
+    host_tag_pair = bool(_JT_HOST_TAGS) and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS)
+    if host_tag_pair:
+        cached = _try_host_scalar_binary("add", self, other)
+        if cached is not None:
+            return cached
     rope_sin = getattr(other, "_jt_rope_sin", None)
     if rope_sin is not None:
         fused = _try_rope_add(self, other, self, other, rope_sin)
@@ -2369,11 +2429,21 @@ def _tensor_add(self, other):
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 0)
         if out is not None:
+            if host_tag_pair:
+                _tag_lazy_host_expr(out, "add", self, other)
             return _tag_one_plus(self, other, out)
-    return _tag_one_plus(self, other, _promoting_binary(self, other, '__add__', False))
+    out = _promoting_binary(self, other, '__add__', False)
+    if host_tag_pair:
+        _tag_lazy_host_expr(out, "add", self, other)
+    return _tag_one_plus(self, other, out)
 
 
 def _tensor_radd(self, other):
+    host_tag_pair = bool(_JT_HOST_TAGS) and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS)
+    if host_tag_pair:
+        cached = _try_host_scalar_binary("add", other, self)
+        if cached is not None:
+            return cached
     rope_sin = getattr(self, "_jt_rope_sin", None)
     if rope_sin is not None:
         fused = _try_rope_add(self, other, other, self, rope_sin, reflected=True)
@@ -2412,8 +2482,13 @@ def _tensor_radd(self, other):
     if fast is not None and not _autocast_state.order:
         out = fast(self, other, 1)
         if out is not None:
+            if host_tag_pair:
+                _tag_lazy_host_expr(out, "add", other, self)
             return _tag_one_plus(self, other, out)
-    return _tag_one_plus(self, other, _promoting_binary(self, other, '__radd__', True))
+    out = _promoting_binary(self, other, '__radd__', True)
+    if host_tag_pair:
+        _tag_lazy_host_expr(out, "add", other, self)
+    return _tag_one_plus(self, other, out)
 
 
 def _tensor_sub(self, other):
@@ -2556,8 +2631,37 @@ def _pointwise_sigmoid_mul(left, right):
     return offer[1](left)
 
 
+def _try_silu_mul(activated, value, offer):
+    gate, gate_ptr, gate_ver, act_ptr, act_ver = offer
+    if (not _owner.jt.flags.no_grad or _owner.jt.flags.amp_reg or _autocast_state.order
+            or not isinstance(value, _NativeVar) or activated.is_finished
+            or gate.var_ptr != gate_ptr or gate._saved_storage_version() != gate_ver
+            or activated.var_ptr != act_ptr or activated._saved_storage_version() != act_ver
+            or value.placement_backend != 1 or value.device_id != gate.device_id
+            or value.dtype != gate.dtype or tuple(value.shape) != tuple(gate.shape)
+            or not gate._storage_is_contiguous() or not value._storage_is_contiguous()):
+        return None
+    from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_forward_cuda
+    out = _swiglu_forward_cuda(gate, value).stop_grad()
+    if _owner.jt.flags.keep_graph == 2:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+    return out
+
+
+def _silu_mul(left, right):
+    offer = getattr(left, "_jt_silu_operand", None)
+    if offer is not None:
+        return _try_silu_mul(left, right, offer)
+    offer = getattr(right, "_jt_silu_operand", None)
+    return None if offer is None else _try_silu_mul(right, left, offer)
+
+
 def _tensor_mul(self, other):
     gated = _split_silu_mul(self, other)
+    if gated is not None:
+        return gated
+    gated = _silu_mul(self, other)
     if gated is not None:
         return gated
     gated = _gelu_mul(self, other)
@@ -2585,6 +2689,9 @@ def _tensor_mul(self, other):
 
 def _tensor_rmul(self, other):
     gated = _split_silu_mul(other, self)
+    if gated is not None:
+        return gated
+    gated = _silu_mul(other, self)
     if gated is not None:
         return gated
     gated = _gelu_mul(other, self)
@@ -2705,6 +2812,13 @@ def _tensor_eq(self, other):
     # The explicit Tensor.eq / torch.eq APIs retain their argument errors.
     if not _comparison_operand(other):
         return NotImplemented
+    if _JT_HOST_TAGS and (id(self) in _JT_HOST_TAGS or id(other) in _JT_HOST_TAGS):
+        cached = _try_host_scalar_binary(
+            "eq", self, other,
+            fallback_builder=lambda: _binary_native('__eq__', self, other),
+        )
+        if cached is not None:
+            return cached
     return _binary_native('__eq__', self, other)
 
 
@@ -2910,7 +3024,7 @@ def _api_mul(self, o):
 
 
 def _api_div(self, o):
-    return _ip(self, _inplace_saved_input(self, o) / o, preserve_storage=True)
+    return _ip(self, _inplace_saved_input(self, o) / o, preserve_storage=True, fresh_result=True)
 
 
 def _api_lerp(self, end, weight):
