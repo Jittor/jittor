@@ -123,16 +123,22 @@ static string inject_scalar_bindings(const string& src, const vector<string>& sc
 static bool parse_data_dict(PyObject* obj, DataMap& out) {
     if (!obj || obj == Py_None) return true;
     if (!PyDict_Check(obj)) return false;
-    PyObject* key = nullptr;
-    PyObject* val = nullptr;
-    Py_ssize_t pos = 0;
-    while (PyDict_Next(obj, &pos, &key, &val)) {
+    PyObject* items = PyDict_Items(obj);
+    if (!items) { PyErr_Clear(); return false; }
+    PyRefGuard items_guard;
+    items_guard.reset(items);
+    Py_ssize_t n = PyList_GET_SIZE(items);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* pair = PyList_GET_ITEM(items, i);
+        PyObject* key = PyTuple_GET_ITEM(pair, 0);
+        PyObject* val = PyTuple_GET_ITEM(pair, 1);
         Py_ssize_t klen = 0;
         const char* kstr = PyUnicode_AsUTF8AndSize(key, &klen);
         if (!kstr) { PyErr_Clear(); return false; }
+        string k(kstr, static_cast<size_t>(klen));
         double dv = PyFloat_AsDouble(val);
         if (dv == -1.0 && PyErr_Occurred()) { PyErr_Clear(); return false; }
-        out.emplace(string(kstr, static_cast<size_t>(klen)), dv);
+        out.emplace(std::move(k), dv);
     }
     return true;
 }
@@ -142,17 +148,26 @@ static bool parse_scalars_seq(PyObject* obj, CodeScalars& out) {
     PyObject* fast = PySequence_Fast(obj, "scalars must be a sequence of numbers");
     if (!fast) return false;
     Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
-    PyObject** items = PySequence_Fast_ITEMS(fast);
+    PyObject** raw_items = PySequence_Fast_ITEMS(fast);
+    SmallVector<PyObject*, 16> owned;
+    owned.reserve(static_cast<size_t>(n));
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        Py_INCREF(raw_items[i]);
+        owned.push_back(raw_items[i]);
+    }
+    Py_DECREF(fast);
+    struct DecrefAll {
+        SmallVector<PyObject*, 16>& v;
+        ~DecrefAll() { for (PyObject* o : v) Py_DECREF(o); }
+    } guard{owned};
     out.reserve(static_cast<size_t>(n));
     for (Py_ssize_t i = 0; i < n; ++i) {
-        double v = PyFloat_AsDouble(items[i]);
+        double v = PyFloat_AsDouble(owned[i]);
         if (v == -1.0 && PyErr_Occurred()) {
-            Py_DECREF(fast);
             return false;
         }
         out.push_back(v);
     }
-    Py_DECREF(fast);
     return true;
 }
 

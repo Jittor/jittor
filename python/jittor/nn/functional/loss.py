@@ -403,7 +403,8 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
     if n_classes == 0:
         if target.numel() > 0 and bool((target != ignore_index).any()):
             raise IndexError("Target is out of bounds for nll_loss with 0 classes")
-        loss = jt.zeros_like(target).cast(output.dtype)
+        zero_anchor = (output * 0).sum()
+        loss = jt.zeros_like(target).cast(output.dtype) + zero_anchor
         if reduction == "mean":
             return loss.sum() / jt.zeros((), dtype=output.dtype)
         if reduction == "sum":

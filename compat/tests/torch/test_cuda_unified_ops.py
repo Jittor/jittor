@@ -477,6 +477,16 @@ class TestCudaUnifiedOps(unittest.TestCase):
             expected_tk[5] = 1.0
             np.testing.assert_allclose(_to_f64(g_tk).reshape(-1), expected_tk, rtol=1e-5, atol=1e-5)
 
+            # Direct jt.core.ops.fast_gather on FP64 with negative indices must wrap in backward.
+            neg_idx = torch.tensor([[-1, 0], [-2, 1], [0, -1]], device="cuda", dtype=torch.int64)
+            direct_g = jt.core.ops.fast_gather(x, neg_idx, 1, 0)
+            g_direct = jt.grad(direct_g.sum(), x)
+            expected_direct = np.array(
+                [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            np.testing.assert_allclose(g_direct.numpy(), expected_direct, rtol=1e-5, atol=1e-5)
+
     def test_int32_scatter_add_and_index_add_exact_precision(self):
         with jt.flag_scope(use_cuda=1):
             big = 16777217  # 2^24 + 1, loses precision if rounded through float32
@@ -507,25 +517,28 @@ class TestCudaUnifiedOps(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(g_np)), msg=f"non-finite grad on all-ignored nll_loss: {g_np}")
             np.testing.assert_allclose(g_np, np.zeros((4, 5), dtype=np.float64), atol=1e-6)
 
-            # [N, 0] empty-class input with all-ignored targets must not read uninitialized memory.
-            empty_logits = torch.zeros((3, 0), device="cuda", dtype=torch.float32)
+            # [N, 0] empty-class input with all-ignored targets must preserve autograd edge.
+            empty_logits = torch.zeros((3, 0), device="cuda", dtype=torch.float32, requires_grad=True)
             empty_tgt = torch.full((3,), -100, device="cuda", dtype=torch.int64)
             out_sum = F.nll_loss(empty_logits, empty_tgt, ignore_index=-100, reduction="sum")
             np.testing.assert_allclose(_to_f64(out_sum), 0.0, atol=1e-6)
+            g_empty = torch.autograd.grad(out_sum, [empty_logits])[0]
+            self.assertEqual(tuple(g_empty.shape), (3, 0))
 
             # [N, 0] with non-ignored targets must raise IndexError instead of silent zero read.
             bad_tgt = torch.zeros((3,), device="cuda", dtype=torch.int64)
             with self.assertRaises(IndexError):
                 F.nll_loss(empty_logits, bad_tgt, ignore_index=-100, reduction="sum")
 
-            # Active targets whose class weights cancel to 0 preserve divide-by-zero on active rows
-            # while keeping ignored rows strictly 0.
-            logits_w = torch.randn((3, 2), device="cuda", dtype=torch.float32, requires_grad=True)
-            tgt_w = torch.tensor([0, 1, -100], device="cuda", dtype=torch.int64)
-            cls_w = torch.tensor([1.0, -1.0], device="cuda", dtype=torch.float32)
+            # Active targets whose class weights [1, -1, 0] cancel to 0 preserve divide-by-zero
+            # on non-zero-weight active rows while keeping zero-weight and ignored rows strictly 0.
+            logits_w = torch.randn((4, 3), device="cuda", dtype=torch.float32, requires_grad=True)
+            tgt_w = torch.tensor([0, 1, 2, -100], device="cuda", dtype=torch.int64)
+            cls_w = torch.tensor([1.0, -1.0, 0.0], device="cuda", dtype=torch.float32)
             loss_w = F.nll_loss(logits_w, tgt_w, weight=cls_w, ignore_index=-100, reduction="mean")
             gw = _to_f64(torch.autograd.grad(loss_w, [logits_w])[0])
-            np.testing.assert_allclose(gw[2], [0.0, 0.0], atol=1e-6)
+            np.testing.assert_allclose(gw[2], [0.0, 0.0, 0.0], atol=1e-6)
+            np.testing.assert_allclose(gw[3], [0.0, 0.0, 0.0], atol=1e-6)
             self.assertFalse(np.isfinite(gw[0, 0]))
             self.assertFalse(np.isfinite(gw[1, 1]))
 
@@ -548,13 +561,14 @@ class TestCudaUnifiedOps(unittest.TestCase):
             self.assertEqual(x._version, v0 + 2)
 
         # Verify storage version is not double-incremented on first execution after a pending slice fill:
-        # a differentiable consumer built right after the fill must backward cleanly after sync.
+        # a differentiable consumer built right after the fill and synced before backward must succeed.
         with jt.flag_scope(use_cuda=1):
             y = torch.zeros((4, 4), device="cuda", dtype=torch.float32)
             with torch.no_grad():
                 y[0:2, :] = 3.0
             w = torch.ones((4, 4), device="cuda", dtype=torch.float32, requires_grad=True)
             out = (y * w).sum()
+            out.sync()
             gw = torch.autograd.grad(out, [w])[0]
             expected_y = np.zeros((4, 4), dtype=np.float64)
             expected_y[0:2, :] = 3.0

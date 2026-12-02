@@ -159,25 +159,27 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
             stat_allocator_total_free_call >> ")\n";
     }
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
-    for (auto& a : SFRLAllocator::sfrl_allocators) {
-        std::unique_lock<std::recursive_mutex> lock(a->mutex);
-        auto total = a->used_memory + a->unused_memory;
-        all_total += total;
-        a->is_cuda() ? gpu_total += total : cpu_total += total;
-        double used_pct = total > 0 ? a->used_memory * 100.0 / total : 0.0;
-        double unused_pct = total > 0 ? a->unused_memory * 100.0 / total : 0.0;
-        log << "name:" << a->name() << "is_device:" << a->is_cuda()
-            << "used:" << FloatOutput{(double)a->used_memory, " KMG", 1024, "B"}
-                >> "(" >> std::setprecision(p) >> used_pct >> "%)"
-            << "unused:" << FloatOutput{(double)a->unused_memory, " KMG", 1024, "B"}
-                >> "(" >> std::setprecision(p) >> unused_pct >> "%)";
-                
-            if (a->large_blocks.blocks.size()) {
-                size_t largest_block = 0;
-                auto block = a->large_blocks.blocks.rbegin()->second;
-                largest_block = std::get<0>(a->large_blocks.blocks.rbegin()->first);
-                // unused largest block
-                log << "ULB:" << FloatOutput{(double)largest_block, " KMG", 1024, "B"};
+    {
+        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+        for (auto& a : SFRLAllocator::sfrl_allocators) {
+            std::unique_lock<std::recursive_mutex> lock(a->mutex);
+            auto total = a->used_memory + a->unused_memory;
+            all_total += total;
+            a->is_cuda() ? gpu_total += total : cpu_total += total;
+            double used_pct = total > 0 ? a->used_memory * 100.0 / total : 0.0;
+            double unused_pct = total > 0 ? a->unused_memory * 100.0 / total : 0.0;
+            log << "name:" << a->name() << "is_device:" << a->is_cuda()
+                << "used:" << FloatOutput{(double)a->used_memory, " KMG", 1024, "B"}
+                    >> "(" >> std::setprecision(p) >> used_pct >> "%)"
+                << "unused:" << FloatOutput{(double)a->unused_memory, " KMG", 1024, "B"}
+                    >> "(" >> std::setprecision(p) >> unused_pct >> "%)";
+
+                if (a->large_blocks.blocks.size()) {
+                    size_t largest_block = 0;
+                    auto block = a->large_blocks.blocks.rbegin()->second;
+                    largest_block = std::get<0>(a->large_blocks.blocks.rbegin()->first);
+                    // unused largest block
+                    log << "ULB:" << FloatOutput{(double)largest_block, " KMG", 1024, "B"};
                 log << "ULBO:" << FloatOutput{(double)block->origin_size, " KMG", 1024, "B"};
                 int dump_block_info = 0;
                 if (a->is_cuda() && dump_block_info) {
@@ -197,6 +199,7 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
             };
 
             log << "total:" << FloatOutput{(double)total, " KMG", 1024, "B"} >> "\n";
+        }
     }
     if (use_temp_allocator && runtime_executor().temp_allocator) {
         for (auto& a : TempAllocator::temp_allocators) {
@@ -331,9 +334,12 @@ MemInfo::MemInfo() {
     // sigquit_callback.push_back(&meminfo_callback);
     
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
-    for (auto& a : SFRLAllocator::sfrl_allocators) {
-        auto total = a->used_memory + a->unused_memory;
-        a->is_cuda() ? gpu_total += total : cpu_total += total;
+    {
+        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+        for (auto& a : SFRLAllocator::sfrl_allocators) {
+            auto total = a->used_memory + a->unused_memory;
+            a->is_cuda() ? gpu_total += total : cpu_total += total;
+        }
     }
     total_cpu_used = cpu_total;
     total_cuda_used = gpu_total;
@@ -344,6 +350,7 @@ MemInfo mem_info;
 static void device_pool_bytes(int device, int64& used, int64& reserved) {
     used = reserved = 0;
     const bool host = device < 0;
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
     for (auto& a : SFRLAllocator::sfrl_allocators) {
         if (a->is_cuda() == host) continue;
         // The host pools answer to device -1 whatever index they report.

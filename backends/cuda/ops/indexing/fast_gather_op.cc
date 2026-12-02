@@ -111,14 +111,38 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         x->dtype() == ns_float32 || x->dtype() == ns_float16
         || x->dtype() == ns_bfloat16 || x->dtype() == ns_int32);
     if (!scatter_supported) {
+        auto wrap_neg_idx = [](Var* raw_idx, int64 limit_val) -> VarPtr {
+            static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
+            static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+            static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+            static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+            static auto make_number = op_constructor<VarPtr, float, Var*>("number");
+            VarPtr lim_s;
+            if (raw_idx->dtype() == ns_int64) {
+                int64 lv = limit_val;
+                lim_s = make_array(&lv, NanoVector(1), ns_int64);
+            } else {
+                int32 lv = static_cast<int32>(limit_val);
+                lim_s = make_array(&lv, NanoVector(1), ns_int32);
+            }
+            lim_s->device_id = raw_idx->device_id;
+            if (raw_idx->placement.explicit_backend) lim_s->placement = raw_idx->placement;
+            VarPtr lim_b = make_broadcast(lim_s.ptr, raw_idx->shape, NanoVector());
+            VarPtr zero_i = make_number(0.0f, raw_idx);
+            VarPtr is_neg = make_binary(raw_idx, zero_i.ptr, ns_less);
+            VarPtr shifted = make_binary(raw_idx, lim_b.ptr, ns_add);
+            return make_ternary(is_neg.ptr, shifted.ptr, raw_idx);
+        };
         if (mode == 2) {
             VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
+            VarPtr idx_pos = wrap_neg_idx(idx_flat.ptr, x->num);
             VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
             VarPtr dx_flat = make_reindex_reduce(
                 df_flat.ptr, ns_add, NanoVector(x->num),
-                vector<string>{"@e0(i0)"}, vector<string>{}, vector<Var*>{idx_flat.ptr});
+                vector<string>{"@e0(i0)"}, vector<string>{}, vector<Var*>{idx_pos.ptr});
             return make_reshape(dx_flat.ptr, x->shape);
         }
+        VarPtr idx_pos = wrap_neg_idx(idx, x->shape[dim]);
         int ndim = static_cast<int>(x->shape.size());
         vector<string> indexes;
         indexes.reserve(static_cast<size_t>(ndim));
@@ -137,7 +161,7 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             indexes.push_back(a == dim ? idx_expr : ("i" + std::to_string(a)));
         }
         return make_reindex_reduce(
-            df, ns_add, x->shape, move(indexes), vector<string>{}, vector<Var*>{idx});
+            df, ns_add, x->shape, move(indexes), vector<string>{}, vector<Var*>{idx_pos.ptr});
     }
     if (mode == 0) {
         return make_scatter(x, idx, df, dim, 1.0, 1, true);

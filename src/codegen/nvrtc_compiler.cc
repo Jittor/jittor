@@ -2531,6 +2531,7 @@ struct NvrtcCodeKernel {
     std::string cache_key_hint;
     mutable std::mutex arch_mu;
     mutable std::unordered_map<int, std::shared_ptr<NvrtcRawKernel>> arch_kernels;
+    mutable jit_op_entry_t nvcc_fallback = nullptr;
     LaunchExprPool pool;
     LaunchDim3Plan grid_plan;
     LaunchDim3Plan block_plan;
@@ -2822,14 +2823,18 @@ vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id, int device_id) {
     auto& api = nvrtc_api();
     int target_dev = device_id;
     if (target_dev < 0) {
-        CUcontext cur_ctx = nullptr;
-        CUdevice cur_dev = 0;
-        if (api.cuCtxGetCurrent(&cur_ctx) == CUDA_SUCCESS && cur_ctx
-                && api.cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS) {
-            target_dev = static_cast<int>(cur_dev);
+        int d = current_device();
+        if (d >= 0) {
+            target_dev = d;
         } else {
-            int d = current_device();
-            target_dev = (d >= 0) ? d : 0;
+            CUcontext cur_ctx = nullptr;
+            CUdevice cur_dev = 0;
+            if (api.cuCtxGetCurrent(&cur_ctx) == CUDA_SUCCESS && cur_ctx
+                    && api.cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS) {
+                target_dev = static_cast<int>(cur_dev);
+            } else {
+                target_dev = 0;
+            }
         }
     }
     const int target_sm = detect_device_sm_arch(target_dev);
@@ -2969,8 +2974,30 @@ void nvrtc_code_op_entry(Op* op) {
             cached_sm = nvrtc_compile_raw_kernel(
                 ck->final_src, "jittor_code_nvrtc_k", ck->compile_opts,
                 ck->cache_key_hint, true, &err_log, cur_sm);
-            USER_CHECK(cached_sm != nullptr)
-                << "NVRTC CodeOp compilation failed for sm_" << cur_sm << ":\n" << err_log;
+            if (!cached_sm) {
+                g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
+                LOGv << "CodeOp NVRTC compile failed for sm_" << cur_sm
+                     << ", falling back to nvcc. Log:\n" << err_log;
+                jit_op_entry_t nvcc_entry = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(ck->arch_mu);
+                    nvcc_entry = ck->nvcc_fallback;
+                }
+                if (!nvcc_entry) {
+                    int prev_use_nvrtc = use_nvrtc;
+                    use_nvrtc = 0;
+                    struct RestoreNvrtc {
+                        int prev;
+                        ~RestoreNvrtc() { use_nvrtc = prev; }
+                    } restore{prev_use_nvrtc};
+                    nvcc_entry = OpCompiler::do_compile(op);
+                    std::lock_guard<std::mutex> lock(ck->arch_mu);
+                    if (!ck->nvcc_fallback) ck->nvcc_fallback = nvcc_entry;
+                    else nvcc_entry = ck->nvcc_fallback;
+                }
+                nvcc_entry(op);
+                return;
+            }
             std::lock_guard<std::mutex> lock(ck->arch_mu);
             auto& slot = ck->arch_kernels[cur_sm];
             if (!slot) slot = cached_sm;

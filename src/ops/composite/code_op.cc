@@ -600,22 +600,32 @@ void CodeOp::jit_prepare(JK& jk) {
         jk << "«out" << JK::dec3(i) << "_type:"
             << _outputs[i]->dtype();
     }
-    vector<string> custom_flags;
+    uint64 flags_hash = 14695981039346656037ull;
+    bool has_custom_flags = false;
     for (auto* output : _outputs) {
         if (output->loop_options) {
             for (const auto& kv : output->loop_options.data()) {
                 if (kv.second && kv.first.compare(0, 6, "FLAGS:") == 0) {
-                    custom_flags.push_back(kv.first);
+                    has_custom_flags = true;
+                    for (unsigned char c : kv.first) {
+                        flags_hash ^= c;
+                        flags_hash *= 1099511628211ull;
+                    }
+                    flags_hash ^= 0xffu;
+                    flags_hash *= 1099511628211ull;
                 }
             }
         }
     }
-    if (!custom_flags.empty()) {
-        std::sort(custom_flags.begin(), custom_flags.end());
-        custom_flags.erase(std::unique(custom_flags.begin(), custom_flags.end()), custom_flags.end());
-        for (const auto& fl : custom_flags) {
-            jk << "«" << fl << ":1";
+    if (has_custom_flags) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        char buf[17];
+        for (int i = 15; i >= 0; --i) {
+            buf[i] = kHex[flags_hash & 0xfu];
+            flags_hash >>= 4;
         }
+        buf[16] = '\0';
+        jk << "«__JT_CODE_FLAGS_HASH:" << buf;
     }
     const bool accel = executes_on_accelerator();
     const string* prepared = accel ? prepared_cuda_source : prepared_cpu_source;

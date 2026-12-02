@@ -547,12 +547,15 @@ void record_existing_allocations() {
     };
     vector<PoolBlockEntry> pool_blocks;
     std::set<pair<const void*, int64>> emitted;
-    for (SFRLAllocator* a : SFRLAllocator::sfrl_allocators) {
-        std::unique_lock<std::recursive_mutex> lock(a->mutex);
-        const int dev = a->is_cuda() ? a->device() : -1;
-        for (CachingBlock* b : a->id_space.occupied_id_mapper) {
-            if (!b || !b->occupied) continue;
-            pool_blocks.push_back({dev, (int64)b->size, (const void*)a, (int64)b->id});
+    {
+        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+        for (SFRLAllocator* a : SFRLAllocator::sfrl_allocators) {
+            std::unique_lock<std::recursive_mutex> lock(a->mutex);
+            const int dev = a->is_cuda() ? a->device() : -1;
+            for (CachingBlock* b : a->id_space.occupied_id_mapper) {
+                if (!b || !b->occupied) continue;
+                pool_blocks.push_back({dev, (int64)b->size, (const void*)a, (int64)b->id});
+            }
         }
     }
 
@@ -729,17 +732,20 @@ int64 graph_launch_count() { return graph_launches.load(std::memory_order_relaxe
 vector<int64> device_pool_stats(int device) {
     int64 used = 0, reserved = 0, free_blocks = 0, largest_free = 0;
     const bool host = device < 0;
-    for (auto* a : SFRLAllocator::sfrl_allocators) {
-        if (a->is_cuda() == host) continue;
-        if (!host && a->device() != device) continue;
-        std::unique_lock<std::recursive_mutex> lock(a->mutex);
-        used += a->used_memory;
-        reserved += a->used_memory + a->unused_memory;
-        for (auto* pool : {&a->small_blocks, &a->large_blocks})
-            for (auto& kv : pool->blocks) {
-                free_blocks++;
-                largest_free = std::max<int64>(largest_free, kv.second->size);
-            }
+    {
+        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+        for (auto* a : SFRLAllocator::sfrl_allocators) {
+            if (a->is_cuda() == host) continue;
+            if (!host && a->device() != device) continue;
+            std::unique_lock<std::recursive_mutex> lock(a->mutex);
+            used += a->used_memory;
+            reserved += a->used_memory + a->unused_memory;
+            for (auto* pool : {&a->small_blocks, &a->large_blocks})
+                for (auto& kv : pool->blocks) {
+                    free_blocks++;
+                    largest_free = std::max<int64>(largest_free, kv.second->size);
+                }
+        }
     }
     int64 temp_used = 0, temp_reserved = 0;
     for (auto* a : TempAllocator::temp_allocators) {

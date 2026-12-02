@@ -491,30 +491,47 @@ def test_compile_code_mutable_inputs_and_flags_isolation():
     )
     with jt.flag_scope(use_cuda=1):
         src_arr = np.arange(32, dtype=np.float32) + 1.0
-        inputs_list = [jt.array(src_arr) * 1.0]
+        inp_holder = jt.array(src_arr) * 1.0
+        inputs_list = [inp_holder]
+        scalars_list = []
 
         class _MutatingScalar:
             def __float__(self):
                 inputs_list.clear()
+                scalars_list.clear()
+                inp_holder.assign(jt.zeros([32], dtype="float32"))
                 return 3.0
 
-        y = handle([32], "float32", inputs_list, scalars=[_MutatingScalar()])
+        scalars_list.append(_MutatingScalar())
+        scalars_list.append(2.0)
+
+        # Also cover mutating data dict during __float__ conversion.
+        data_dict = {}
+
+        class _MutatingDataVal:
+            def __float__(self):
+                data_dict.pop("k", None)
+                return 1.0
+
+        data_dict["k"] = _MutatingDataVal()
+        y = handle([32], "float32", inputs_list, scalars=scalars_list, data=data_dict)
         np.testing.assert_allclose(y.numpy(), src_arr * 3.0, rtol=1e-5, atol=1e-5)
 
-        # Identical source with distinct compile_options FLAGS must not share a JIT key.
+        # Identical source with distinct compile_options FLAGS (including -DFLAGS=7)
+        # must not share a JIT key and must not pollute macro definitions.
         flag_src = """
         __global__ static void flag_iso_k(@ARGS_DEF) {
             @PRECALC
             int i = threadIdx.x + blockIdx.x * blockDim.x;
-            if (i < in0_shape0) @out0(i) = @in0(i) * (in0_type)JT_FLAG_ISO_SCALE;
+            if (i < in0_shape0) @out0(i) = @in0(i) * (in0_type)FLAGS;
         }
         flag_iso_k<<<1, 32>>>(@ARGS);
         """
         a = jt.ones([16], dtype="float32")
         o1 = jt.code(a.shape, a.dtype, [a], cuda_src=flag_src)
-        o1.compile_options = {"FLAGS: -DJT_FLAG_ISO_SCALE=7.0f": 1}
+        o1.compile_options = {"FLAGS: -DFLAGS=7.0f": 1}
         o2 = jt.code(a.shape, a.dtype, [a], cuda_src=flag_src)
-        o2.compile_options = {"FLAGS: -DJT_FLAG_ISO_SCALE=11.0f": 1}
+        o2.compile_options = {"FLAGS: -DFLAGS=11.0f": 1}
         np.testing.assert_allclose(o1.numpy(), np.full(16, 7.0, dtype=np.float32), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(o2.numpy(), np.full(16, 11.0, dtype=np.float32), rtol=1e-5, atol=1e-5)
 

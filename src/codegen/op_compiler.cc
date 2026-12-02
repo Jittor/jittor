@@ -907,7 +907,7 @@ string OpCompiler::get_jit_src(Op* op, bool fused_member) {
     for (auto &t : jit_define) {
         // don't add CODE in define
         // this allowed comment exsit in CODE
-        if (t.first == "CODE" || t.first == "HEADER")
+        if (t.first == "CODE" || t.first == "HEADER" || t.first == "__JT_CODE_FLAGS_HASH")
             continue;
         string src = "#define " + t.first + " ";
         for (char c : t.second) {

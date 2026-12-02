@@ -159,24 +159,25 @@ VarPtr FastNllLossOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         row_w = make_ternary(valid.ptr, ones_n.ptr, zero_n.ptr);
     }
 
+    VarPtr active = make_binary(row_w.ptr, zero_n.ptr, ns_not_equal);
     VarPtr g_row;
     if (red_mode == 0) {
         VarPtr raw_g = make_unary(make_binary(df, row_w.ptr, ns_multiply).ptr, ns_negative);
-        g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
+        g_row = make_ternary(active.ptr, raw_g.ptr, zero_n.ptr);
     } else if (red_mode == 1) {
         VarPtr db = make_broadcast(df, target->shape, NanoVector());
         VarPtr raw_g = make_unary(make_binary(db.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
-        g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
+        g_row = make_ternary(active.ptr, raw_g.ptr, zero_n.ptr);
     } else {
-        // mean: divide by sum(row_w); explicitly mask ignored rows to 0 so
-        // all-ignored targets never propagate 0/0 or inf*0 NaN into column 0,
-        // while preserving division-by-zero semantics for active rows whose
-        // positive/negative class weights cancel out.
+        // mean: divide by sum(row_w); explicitly mask zero-weight and ignored
+        // rows to 0 so 0/0 or inf*0 never propagates NaN into ignored or
+        // zero-weight rows, while preserving division-by-zero semantics for
+        // active non-zero-weight rows whose weights cancel out.
         VarPtr total_w = make_reduce(row_w.ptr, ns_add, NanoVector(0), false);
         VarPtr ratio = make_binary(df, total_w.ptr, ns_divide);
         VarPtr rb = make_broadcast(ratio.ptr, target->shape, NanoVector());
         VarPtr raw_g = make_unary(make_binary(rb.ptr, row_w.ptr, ns_multiply).ptr, ns_negative);
-        g_row = make_ternary(valid.ptr, raw_g.ptr, zero_n.ptr);
+        g_row = make_ternary(active.ptr, raw_g.ptr, zero_n.ptr);
     }
 
     // Scatter g_row[i0] into dx[i0, safe_tgt[i0]] (ignored rows have g_row == 0).
