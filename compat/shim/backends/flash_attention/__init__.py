@@ -46,6 +46,7 @@ _BACKEND_SPEC = ExternalBackendSpec(
     name="flash-attn",
     source_envs=(
         "JITTOR_FLASH_ATTN_JITTOR_SRC",
+        "JITTOR_FLASH_ATTN_SRC",
         "FLASHATTN_JITTOR_SRC",
         "FLASH_ATTN_JITTOR_SRC",
         "FLASHATTNJITTOR_SRC",
@@ -107,6 +108,9 @@ _BACKEND_SPEC = ExternalBackendSpec(
     environment_names=(
         "JITTOR_FLASH_ATTN_JITTOR",
         "JITTOR_FLASHATTN_JITTOR",
+        "JITTOR_FLASH_ATTN_REQUIRED",
+        "JITTOR_FLASH_ATTN_JITTOR_REQUIRED",
+        "JITTOR_FLASHATTN_JITTOR_REQUIRED",
         "JITTOR_FLASH_ATTN_JITTOR_PROJECT_ROOT",
         "JITTOR_TORCH_PROJECT_ROOT",
         "JITTOR_FLASH_ATTN_HEAD_DIMS",
@@ -178,6 +182,9 @@ from .official_codegen import (
 
 from .official_build import (
     _looks_like_official_flash_attention,
+    _official_head_dim_bucket,
+    _official_source_identity,
+    _official_object_cache_dir,
     _official_build_dir,
     _official_packed_build_dir,
     _official_import_identity,
@@ -234,6 +241,7 @@ def required() -> bool:
     return (
         _truthy(_getenv("JITTOR_FLASH_ATTN_JITTOR_REQUIRED"))
         or _truthy(_getenv("JITTOR_FLASHATTN_JITTOR_REQUIRED"))
+        or _truthy(_getenv("JITTOR_FLASH_ATTN_REQUIRED"))
     )
 
 
@@ -614,7 +622,9 @@ def backend_capability_miss(backend: Optional[ModuleType], head_dim: int,
         return None
     dims = {int(x) for x in getattr(backend, "_flashattn_jittor_head_dims", ())}
     dtypes = set(getattr(backend, "_flashattn_jittor_dtypes", ()))
-    if dims and int(head_dim) not in dims:
+    bucket = _official_head_dim_bucket(int(head_dim))
+    needed_dim = int(bucket) if bucket is not None else int(head_dim)
+    if dims and needed_dim not in dims:
         return "backend_head_dim"
     expected_dtype = {"float16": "fp16", "bfloat16": "bf16"}.get(_jittor_dtype_name(dtype))
     if dtypes and expected_dtype is not None and expected_dtype not in dtypes:
@@ -637,8 +647,10 @@ def _merge_capability_env_list(primary: str, fallback: str, item: object) -> Non
 
 
 def _ensure_capability_compile_env(head_dim: int, dtype: str) -> None:
+    bucket = _official_head_dim_bucket(int(head_dim))
+    target_dim = int(bucket) if bucket is not None else int(head_dim)
     _merge_capability_env_list(
-        "JITTOR_FLASH_ATTN_HEAD_DIMS", "FLASH_ATTN_HEAD_DIMS", int(head_dim))
+        "JITTOR_FLASH_ATTN_HEAD_DIMS", "FLASH_ATTN_HEAD_DIMS", target_dim)
     dtype_name = _jittor_dtype_name(dtype).strip().lower()
     if _jittor_dtype_name(dtype_name) in ("float16", "fp16", "half"):
         compile_dtype = "fp16"

@@ -66,6 +66,33 @@ def _contains_tensor(value, replacements, seen):
     return False
 
 
+def _read_slot(owner, name):
+    owner_vars = vars(owner)
+    if name in owner_vars:
+        return owner_vars[name]
+    values = owner_vars.get("_values")
+    if isinstance(values, dict) and name in values:
+        return values[name]
+    if isinstance(values, list) and name.isdigit() and int(name) < len(values):
+        return values[int(name)]
+    raise KeyError(name)
+
+
+def _write_slot(owner, name, value):
+    owner_vars = vars(owner)
+    if name in owner_vars:
+        owner_vars[name] = value
+        return
+    values = owner_vars.get("_values")
+    if isinstance(values, dict) and name in values:
+        values[name] = value
+        return
+    if isinstance(values, list) and name.isdigit() and int(name) < len(values):
+        values[int(name)] = value
+        return
+    raise KeyError(name)
+
+
 class Capture:
     def __init__(self, function, args, kwargs):
         self.function = function
@@ -185,8 +212,8 @@ class Capture:
         saved = []
         try:
             for owner, name, key in self.slots:
-                saved.append((owner, name, vars(owner)[name]))
-                vars(owner)[name] = replacements[key]
+                saved.append((owner, name, _read_slot(owner, name)))
+                _write_slot(owner, name, replacements[key])
             # Restore original objects afterwards, including any once-updated
             # running buffers from the first forward. Replay changes only copies.
             with jt.no_grad():
@@ -194,9 +221,9 @@ class Capture:
             # A write during forward can replace the buffer holder's native
             # tensor ID. Look up its snapshot using the capture-time ID.
             for owner, name, key, _ in self.buffer_slots:
-                saved.append((owner, name, vars(owner)[name]))
-                vars(owner)[name] = buffers[key]
+                saved.append((owner, name, _read_slot(owner, name)))
+                _write_slot(owner, name, buffers[key])
             yield self._rebind(self.function, replacements, {})
         finally:
             for owner, name, previous in reversed(saved):
-                vars(owner)[name] = previous
+                _write_slot(owner, name, previous)

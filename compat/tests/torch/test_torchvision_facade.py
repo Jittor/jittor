@@ -93,5 +93,33 @@ class TestTorchvisionFacade(unittest.TestCase):
             drawn.numpy()[:, 5, 4], np.array([255, 0, 0], dtype=np.uint8))
 
 
+    def test_normalize_single_value_broadcast_and_random_crop(self):
+        from PIL import Image
+        from torchvision.transforms import Compose, Normalize, RandomCrop, ToTensor
+
+        image = Image.new("RGB", (12, 10), (128, 64, 32))
+        crop = RandomCrop(8)
+        cropped_pil = crop(image)
+        self.assertEqual(cropped_pil.size, (8, 8))
+
+        tensor_out = Compose([RandomCrop((6, 8)), ToTensor(), Normalize([0.5], [0.5])])(image)
+        self.assertEqual(tuple(tensor_out.shape), (3, 6, 8))
+
+        for name, use_cuda in _DEVICES:
+            with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
+                x = torch.ones((3, 6, 8), dtype=torch.float32, device=name) * 0.75
+                y = Normalize([0.5], [0.5])(x)
+                y_scalar = Normalize(0.5, 0.5)(x)
+                c = RandomCrop((4, 5))(x)
+                self.assertEqual(tuple(y.shape), (3, 6, 8))
+                self.assertEqual(tuple(c.shape), (3, 4, 5))
+                if name == "cuda":
+                    jt.sync([y, y_scalar, c])
+                    self.assertEqual(y.location(), "device")
+                    self.assertEqual(c.location(), "device")
+                np.testing.assert_allclose(y.cpu().numpy(), np.full((3, 6, 8), 0.5, dtype=np.float32), rtol=1e-6)
+                np.testing.assert_allclose(y_scalar.cpu().numpy(), np.full((3, 6, 8), 0.5, dtype=np.float32), rtol=1e-6)
+
+
 if __name__ == "__main__":
     unittest.main()

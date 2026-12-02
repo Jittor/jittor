@@ -1,7 +1,7 @@
 """Functional linear transformation."""
 
 import jittor as jt
-from jittor._runtime.dispatch import register_kernel, select_kernel
+from jittor._runtime.dispatch import dispatch_context, register_kernel, select_kernel
 from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
     lt_linear_cuda as _lt_linear_cuda,
     lt_linear_capture_cuda as _lt_linear_capture_cuda,
@@ -17,6 +17,9 @@ from .matrix import _bfloat16_matmul_accumulator, _check_matmul_shapes
 
 def linear(x, weight, bias=None):
     """Return ``x * weight.T`` with an optional bias."""
+    dispatch = getattr(weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
+    if dispatch is not None:
+        return dispatch("linear", x, weight, bias)
     packed = try_parallel_linear(x, weight, bias, _unpacked_linear)
     if packed is not None:
         return packed
@@ -34,6 +37,21 @@ def _unpacked_linear(x, weight, bias):
         fast = _lt_linear_cuda(x, weight, bias)
         if fast is not None:
             return fast
+        if (jt.flags.no_grad and not jt.flags.amp_reg
+                and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
+                and isinstance(bias, jt.Var)
+                and x.ndim >= 3 and not x._storage_is_contiguous()
+                and weight._storage_is_contiguous() and bias._storage_is_contiguous()
+                and len(weight.shape) == 2 and int(x.shape[-1]) == int(weight.shape[1])
+                and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+                and dispatch_context(x, weight).backend == "cuda"):
+            # A rank>=3 non-contiguous activation (e.g. permute().reshape())
+            # has to be materialized dense before cuBLAS anyway; doing so here
+            # lets cuBLASLt fold the bias and FP32 accumulator into one kernel
+            # instead of falling back to separate matmul + cast + add + cast.
+            fast = _lt_linear_cuda(x.contiguous(), weight, bias)
+            if fast is not None:
+                return fast
     elif jt.flags.keep_graph == 2:
         fast = _lt_linear_capture_cuda(x, weight)
         if fast is not None:

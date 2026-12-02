@@ -386,11 +386,107 @@ def sigmoid(x):
     return jt.sigmoid(x)
 
 
+class _SwiGLUTrainingFunction(jt.Function):
+    """Differentiable vectorized CUDA SwiGLU ``silu(gate) * up``."""
+
+    def execute(self, gate, up):
+        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_forward_cuda
+
+        self.saved = (gate, up)
+        return _swiglu_forward_cuda(gate, up)
+
+    def grad(self, grad_out):
+        if grad_out is None:
+            return None, None
+        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_backward_cuda
+
+        gate, up = self.saved
+        return _swiglu_backward_cuda(grad_out, gate, up)
+
+
+class _FusedSwiGLUGateUp(jt.Function):
+    """Fused SwiGLU ``silu(x @ w_gate.T) * (x @ w_up.T)`` for BF16/FP16 training.
+
+    Forward runs a single pointer-batched GEMM (``batch=2``, zero weight copy)
+    into interleaved ``[rows, 2 * inter]`` followed by vectorized interleaved SwiGLU.
+    Backward produces interleaved ``dGU`` ``[rows, 2 * inter]``, accumulates ``dx`` via
+    ``beta=1.0`` (eliminating ``dx_gate + dx_up`` add), and computes ``[dW_gate; dW_up]``
+    in a single packed ``2 * inter`` GEMM with zero-copy contiguous slices.
+    """
+
+    def execute(self, x, w_gate, w_up):
+        from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
+            _lt_gate_up_fwd_batched_cuda,
+            _rows_of,
+        )
+        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_fwd_interleaved_cuda
+
+        self.x = x
+        self.w_gate = w_gate
+        self.w_up = w_up
+        self.rows = _rows_of(x)
+        self.inter = int(w_gate.shape[0])
+        self.hidden = int(w_gate.shape[1])
+        self.dtype = _jittor_dtype_name(x.dtype)
+        self.wants_dx = not x.is_stop_grad()
+        self.wants_dwg = not w_gate.is_stop_grad()
+        self.wants_dwu = not w_up.is_stop_grad()
+        gu = _lt_gate_up_fwd_batched_cuda(x, w_gate, w_up, self.rows, self.hidden, self.inter, self.dtype)
+        self.gu = gu
+        out_shape = list(x.shape[:-1]) + [self.inter]
+        return _swiglu_fwd_interleaved_cuda(gu, out_shape, self.rows, self.inter)
+
+    def grad(self, grad_out):
+        if grad_out is None:
+            return None, None, None
+        from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
+            _lt_gate_up_dx_interleaved_cuda,
+            lt_linear_gemm_cuda,
+        )
+        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_bwd_interleaved_cuda
+
+        x, wg, wu, gu = self.x, self.w_gate, self.w_up, self.gu
+        rows, hidden, inter, dtype = self.rows, self.hidden, self.inter, self.dtype
+        if _jittor_dtype_name(grad_out.dtype) != dtype:
+            grad_out = grad_out.cast(dtype)
+        if not grad_out._storage_is_contiguous():
+            grad_out = grad_out.contiguous()
+        dgu = _swiglu_bwd_interleaved_cuda(grad_out, gu, rows, inter)
+        dx = None
+        if self.wants_dx:
+            dx = _lt_gate_up_dx_interleaved_cuda(dgu, wg, wu, x.shape, rows, hidden, inter, dtype)
+        dwg = None
+        dwu = None
+        if self.wants_dwg and self.wants_dwu:
+            dw_gu = lt_linear_gemm_cuda("dw", x, dgu, rows, hidden, 2 * inter)
+            dwg = dw_gu[:inter]
+            dwu = dw_gu[inter:]
+        elif self.wants_dwg:
+            dg = dgu[:, :inter].contiguous()
+            dwg = lt_linear_gemm_cuda("dw", x, dg, rows, hidden, inter)
+        elif self.wants_dwu:
+            du = dgu[:, inter:].contiguous()
+            dwu = lt_linear_gemm_cuda("dw", x, du, rows, hidden, inter)
+        return dx, dwg, dwu
+
+
+def lt_swiglu_gate_up_train_cuda(x, w_gate, w_up):
+    return _FusedSwiGLUGateUp.apply(x, w_gate, w_up)
+
+
 def _remember_silu_operand(x, output):
-    if (jt.flags.no_grad and int(x.placement_backend) == 1
-            and not x._storage_is_contiguous()):
-        from jittor._runtime.step_capture import tracing
-        if tracing():
+    if int(x.placement_backend) == 1:
+        if jt.flags.no_grad:
+            if not x._storage_is_contiguous():
+                from jittor._runtime.step_capture import tracing
+                if tracing():
+                    output._jt_silu_operand = (
+                        x, x.var_ptr, x._saved_storage_version(),
+                        output.var_ptr, output._saved_storage_version(),
+                    )
+        elif (not jt.flags.amp_reg
+              and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+              and int(x.numel()) >= 65536):
             output._jt_silu_operand = (
                 x, x.var_ptr, x._saved_storage_version(),
                 output.var_ptr, output._saved_storage_version(),

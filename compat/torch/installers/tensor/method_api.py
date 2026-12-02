@@ -16,6 +16,8 @@ from . import interleaved_rope
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
+from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
+_CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
 
 _DTYPE_BYTES = {
     "float64": 8, "float32": 4, "float16": 2, "bfloat16": 2,
@@ -537,6 +539,14 @@ _BATCH_WRITE_PROTOCOL = (
 
 
 def _copy_(self, other, non_blocking=False):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_copy_
+        return _w_copy_(self, other, non_blocking=non_blocking)
+    if (_CUDA_FAST_COPY is not None and _owner.jt.flags.no_grad
+            and isinstance(other, _NativeVar)
+            and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+            and _CUDA_FAST_COPY(self, other)):
+        return self
     # Preserve no-grad alias diagnostics before the generic leaf checks.
     # All checks still precede constructing or storing a result.
     self._check_inplace_autograd()
@@ -671,6 +681,14 @@ def _new_empty(self, *size, dtype=None, device=None, requires_grad=False, **kw):
         return _new_finish(_owner.jt.empty(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
 
 
+def _coerce_new_tensor_data(v):
+    if isinstance(v, _owner.jt.Var):
+        return v.item() if v.numel() == 1 else v.tolist()
+    if isinstance(v, (list, tuple)):
+        return [_coerce_new_tensor_data(e) for e in v]
+    return v
+
+
 def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
     dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
     # torch's new_tensor accepts a python list whose elements are 0-d tensors
@@ -680,13 +698,7 @@ def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
     # jt.array([int, Var, Var, ...]) raises "inhomogeneous shape". Coerce any
     # numel-1 Var element to a python number first so the list is homogeneous.
     if isinstance(data, (list, tuple)):
-        def _coerce(v):
-            if isinstance(v, _owner.jt.Var):
-                return v.item() if v.numel() == 1 else v.tolist()
-            if isinstance(v, (list, tuple)):
-                return [_coerce(e) for e in v]
-            return v
-        data = [_coerce(v) for v in data]
+        data = [_coerce_new_tensor_data(v) for v in data]
     with _new_scope(self, device):
         return _new_finish(_owner.jt.array(data).cast(dt), device, requires_grad)
 
@@ -980,7 +992,23 @@ def _align_advanced_index(data, index):
     return index
 
 
+def _normalize_getitem_index(data, index):
+    if isinstance(index, list) and index and all(isinstance(item, bool) for item in index):
+        torch = get_install_context(_owner.jt).target_namespace
+        return torch.tensor(index, dtype=torch.bool, device=data.device)
+    if isinstance(index, _owner.np.ndarray) and index.ndim:
+        if index.dtype.kind not in ("b", "i", "u"):
+            return index
+        return _owner.jt.array(index, dtype=str(index.dtype))
+    if isinstance(index, tuple):
+        return tuple(_normalize_getitem_index(data, item) for item in index)
+    return index
+
+
 def _torch_getitem(self, slices):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_getitem
+        return _w_getitem(self, slices)
     fast_getitem = _owner.jt.core._fast_getitem
     fast = fast_getitem(self, slices)
     if fast is not NotImplemented:
@@ -988,19 +1016,7 @@ def _torch_getitem(self, slices):
     original = slices
     slices = _normalize_index_sequence(slices)
     # Convert advanced masks before the native fast path or dispatcher.
-    def normalize(index):
-        if isinstance(index, list) and index and all(isinstance(item, bool) for item in index):
-            torch = get_install_context(_owner.jt).target_namespace
-            return torch.tensor(index, dtype=torch.bool, device=self.device)
-        if isinstance(index, _owner.np.ndarray) and index.ndim:
-            if index.dtype.kind not in ("b", "i", "u"):
-                return index
-            return _owner.jt.array(index, dtype=str(index.dtype))
-        if isinstance(index, tuple):
-            return tuple(normalize(item) for item in index)
-        return index
-
-    slices = normalize(slices)
+    slices = _normalize_getitem_index(self, slices)
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     if (isinstance(slices, _NativeVar) and slices.ndim == 0
@@ -1137,6 +1153,9 @@ def _to_channels_last_3d(source, result, copy):
 
 
 def _to(self, *args, **kwargs):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_to
+        return _w_to(self, *args, **kwargs)
     # A dtype-only no-op is common between model layers. Explicit placement
     # already names this tensor's device, so there is no target to resolve.
     # A device tensor parked on the host must still take the migration path.
@@ -1309,6 +1328,9 @@ def _type_as(self, other):
     return _to(self, other)
 
 def _var_detach(self):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_detach
+        return _w_detach(self)
     _context = get_install_context(_owner.jt)
     Var = _context.state["Var"]
     _native = _context.state["tensor_native_api"]
@@ -1542,6 +1564,9 @@ _PINNED_ATTRIBUTE = "_jittor_torch_pinned"
 
 
 def _is_pinned(self, device=None):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_is_pinned
+        return _w_is_pinned(self, device=device)
     """torch.Tensor.is_pinned -- did ``pin_memory()`` produce this tensor?
 
     It used to be ``return False`` unconditionally, next to a ``pin_memory()``
@@ -1556,6 +1581,9 @@ def _is_pinned(self, device=None):
 
 
 def _pin_memory(self, device=None):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_pin_memory
+        return _w_pin_memory(self, device=device)
     """torch.Tensor.pin_memory -- a host copy, not a page-locked one.
 
     Two things used to be wrong rather than merely approximate:
@@ -3039,6 +3067,9 @@ _NATIVE_CONTIGUOUS = None
 
 
 def _api_contiguous(self, memory_format="contiguous_format"):
+    if getattr(self, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_contiguous
+        return _w_contiguous(self, memory_format=memory_format)
     """Torch's ``contiguous``: the same tensor when already contiguous, else a copy.
 
     A Jittor Var can carry storage smaller than its logical shape -- ``broadcast``

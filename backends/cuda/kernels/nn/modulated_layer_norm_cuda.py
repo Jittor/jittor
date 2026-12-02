@@ -155,10 +155,22 @@ def _modulated_ln_source(
     """
     from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _ln_vec_threads
     vec2_n, vec2_t, vec2_w = _ln_vec_threads(hidden, 8)
-    if many_rows and 128 <= vec2_n <= 256:
-        # More blocks can share an SM when each row fits in four vectors
-        # per thread. Retain the wider block for latency-bound grids.
-        vec2_t, vec2_w = 64, 2
+    if many_rows and vec2_n > 0:
+        if 128 <= vec2_n <= 256:
+            # More blocks can share an SM when each row fits in four vectors
+            # per thread. Retain the wider block for latency-bound grids.
+            vec2_t, vec2_w = 64, 2
+        elif vec2_n > 256:
+            # Pick a warp-aligned block size that evenly divides vec2_n with
+            # <= 4 vectors per thread (e.g. 384 -> 128x3, 640 -> 160x4) so no
+            # warps sit idle on the final vector iteration and more blocks can
+            # overlap memory latency on each SM.
+            for per in (3, 4):
+                if vec2_n % per == 0:
+                    cand = vec2_n // per
+                    if 64 <= cand <= 256 and cand % 32 == 0:
+                        vec2_t, vec2_w = cand, cand // 32
+                        break
     vec4_n, vec4_t, vec4_w = _ln_vec_threads(hidden, 4)
     mod_idx_expr = _mod_idx_expr(mod_mode, "rows_per_mod")
     g1_idx_expr = _mod_idx_expr(gate1_mode, "rows_per_g1")
@@ -477,6 +489,34 @@ def _modulated_ln_source(
         {compute} product = {compute}(static_cast<float>(nv) * static_cast<float>(ms));
         return out0_type(static_cast<float>(product) + shift);
     }}
+    __device__ __noinline__ void mln_vec2b_double_fallback(
+            const in0_type* __restrict__ x_src,
+            const in1_type* __restrict__ scale,
+            const in2_type* __restrict__ shift,
+            {"const in3_type* __restrict__ scale_add, const in4_type* __restrict__ shift_add, " if additive else ""}out0_type* __restrict__ y,
+            long long row, int tid, double eps,
+            double* dwbuf, double* d_mean_p, double* d_inv_p) {{
+        constexpr int kThreads = {vec2_t};
+        constexpr int kWarps = {vec2_w};
+        double dsum = 0.0;
+        for (int d = tid; d < {hidden}; d += kThreads) dsum += static_cast<double>(x_src[row * {hidden}LL + d]);
+        double dtot = mln_block_sum_d(dsum, dwbuf, tid, kWarps);
+        if (tid == 0) *d_mean_p = dtot / {hidden}.0;
+        __syncthreads();
+        double dm = *d_mean_p, dvar = 0.0;
+        for (int d = tid; d < {hidden}; d += kThreads) {{
+            double df = static_cast<double>(x_src[row * {hidden}LL + d]) - dm;
+            dvar += df * df;
+        }}
+        double dvtot = mln_block_sum_d(dvar, dwbuf, tid, kWarps);
+        if (tid == 0) *d_inv_p = 1.0 / sqrt(dvtot / {hidden}.0 + eps);
+        __syncthreads();
+        double di = *d_inv_p;
+        for (int d = tid; d < {hidden}; d += kThreads) {{
+            float nv = static_cast<float>((static_cast<double>(x_src[row * {hidden}LL + d]) - dm) * di);
+            y[row * {hidden}LL + d] = mln_modulate(nv, {scale_one}, {shift_one});
+        }}
+    }}
     __global__ __launch_bounds__({vec2_t}) static void mln_vec2b(
             const in0_type* __restrict__ x,
             const in1_type* __restrict__ scale,
@@ -595,24 +635,9 @@ def _modulated_ln_source(
                 }}
                 return;
             }}
-            double dsum = 0.0;
-            for (int d = tid; d < {hidden}; d += kThreads) dsum += static_cast<double>({x_src_scalar}[row * {hidden}LL + d]);
-            double dtot = mln_block_sum_d(dsum, dwbuf, tid, kWarps);
-            if (tid == 0) d_mean = dtot / {hidden}.0;
-            __syncthreads();
-            double dm = d_mean, dvar = 0.0;
-            for (int d = tid; d < {hidden}; d += kThreads) {{
-                double df = static_cast<double>({x_src_scalar}[row * {hidden}LL + d]) - dm;
-                dvar += df * df;
-            }}
-            double dvtot = mln_block_sum_d(dvar, dwbuf, tid, kWarps);
-            if (tid == 0) d_inv = 1.0 / sqrt(dvtot / {hidden}.0 + eps);
-            __syncthreads();
-            double di = d_inv;
-            for (int d = tid; d < {hidden}; d += kThreads) {{
-                float nv = static_cast<float>((static_cast<double>({x_src_scalar}[row * {hidden}LL + d]) - dm) * di);
-                y[row * {hidden}LL + d] = mln_modulate(nv, {scale_one}, {shift_one});
-            }}
+            mln_vec2b_double_fallback(
+                {x_src_scalar}, scale, shift, {"scale_add, shift_add, " if additive else ""}y,
+                row, tid, eps, dwbuf, &d_mean, &d_inv);
         }}
     }}
     __global__ __launch_bounds__({vec4_t}) static void mln_vec4b(
@@ -846,6 +871,33 @@ def _modulated_ln_source(
                  supports=_supports_modulated_layer_norm)
 def _modulated_layer_norm_no_grad_cuda(x, scale, shift, eps, one_plus=True, ignore_consumer=None):
     """Fuse inference LayerNorm with per-channel scale and shift."""
+    import jittor as jt
+
+    # If an auto-flush materialized ``x = src.float()`` before the trailing
+    # modulation ran, ``x._producer_unary()`` is gone, but ``x._jt_widen_src``
+    # still records the unmodified BF16/FP16 source. Route through the mixed
+    # kernel (so additive modulation slices stay unfused and a trailing
+    # ``.type_as(src)`` narrows cleanly to BF16/FP16).
+    if (jt.flags.no_grad and not jt.flags.amp_reg
+            and _jittor_dtype_name(x.dtype) == "float32"):
+        widen = getattr(x, "_jt_widen_src", None)
+        if (widen is not None and isinstance(widen[0], jt.Var)
+                and _jittor_dtype_name(widen[0].dtype) in ("bfloat16", "float16")
+                and tuple(widen[0].shape) == tuple(x.shape)
+                and (widen[0].var_ptr, widen[0]._saved_storage_version()) == widen[1]):
+            src = widen[0]
+            fused = _modulated_layer_norm_code(
+                src, scale, shift, eps, one_plus, output_dtype="float32")
+            if fused is not None:
+                operands = (src, scale, shift)
+                fused._jt_modulated_ln_cast = (
+                    (fused.var_ptr, fused._saved_storage_version()),
+                    operands,
+                    tuple((t.var_ptr, t._saved_storage_version()) for t in operands),
+                    eps,
+                    bool(one_plus),
+                )
+                return fused
     return _modulated_layer_norm_code(x, scale, shift, eps, one_plus, ignore_consumer=ignore_consumer)
 
 
@@ -855,11 +907,40 @@ def _mixed_modulated_layer_norm(x, scale, shift, eps, one_plus=True, *, output_d
     return _modulated_layer_norm_code(x, scale, shift, eps, one_plus, output_dtype, ignore_consumer=ignore_consumer)
 
 
-def _additive_modulation_layout(x_shape, scale, shift, expected):
+def _additive_mod_terms(tensor):
+    """Unwrap a pending FP32 slice-of-add or broadcast-add modulation operand.
+
+    Matches both ``_pending_slice_of_float_add`` (a slice of ``table + temb.float()``)
+    and ``a.float() + b.float()`` (produced by ``_read_broadcast_add_slice`` when
+    a modulation slice is used in a gated residual).
+    """
     from jittor.ops.shape_ops import _pending_slice_of_float_add
 
-    scale_terms = _pending_slice_of_float_add(scale)
-    shift_terms = _pending_slice_of_float_add(shift)
+    terms = _pending_slice_of_float_add(tensor)
+    if terms is not None:
+        return terms
+    if (tensor.is_finished or _jittor_dtype_name(tensor.dtype) != "float32"
+            or tensor._producer_op() != "binary.add"):
+        return None
+    ins = tensor._inputs()
+    if len(ins) != 2:
+        return None
+    unwrapped = []
+    for inp in ins:
+        cur = _unwrap_broadcast(inp)
+        if not cur.is_finished and cur._producer_unary() == "float32":
+            c_ins = cur._inputs()
+            if len(c_ins) == 1 and _jittor_dtype_name(c_ins[0].dtype) in ("bfloat16", "float16", "float32"):
+                cur = c_ins[0]
+        if _jittor_dtype_name(cur.dtype) not in ("bfloat16", "float16", "float32"):
+            return None
+        unwrapped.append(cur)
+    return unwrapped[0], unwrapped[1]
+
+
+def _additive_modulation_layout(x_shape, scale, shift, expected):
+    scale_terms = _additive_mod_terms(scale)
+    shift_terms = _additive_mod_terms(shift)
     if scale_terms is None or shift_terms is None:
         return None
     # The two operands may appear in either order. Drive the row axis with
@@ -933,7 +1014,6 @@ def _pack_mod_operand(tensor, hidden, mod_rows):
 
 def _match_modulated_ln_residual(x, x_shape, x_dtype, total_rows, mixed, ignore_consumer):
     import jittor as jt
-    from jittor.ops.shape_ops import _pending_slice_of_float_add
 
     if not jt.core._can_replace_pending_var(x, ignore_consumer):
         return None
@@ -961,14 +1041,15 @@ def _match_modulated_ln_residual(x, x_shape, x_dtype, total_rows, mixed, ignore_
                         b1, gate1, (g1_rows, g1_rpm) = gm
                         g1_mode = _mod_mode_from_layout(g1_rows, g1_rpm, total_rows)
                         ga_extra = None
-                        ga_terms = _pending_slice_of_float_add(gate1)
+                        ga_terms = _additive_mod_terms(gate1)
                         if ga_terms is not None:
                             g_main, g_add = sorted(ga_terms, key=lambda t: t.numel(), reverse=True)
                             if _resolve_mod_layout(x_shape, tuple(int(s) for s in g_main.shape)) == (g1_rows, g1_rpm):
                                 ga_layout = _resolve_mod_layout(x_shape, tuple(int(s) for s in g_add.shape))
                                 if ga_layout is not None:
+                                    g_main_strided = _strided_modulation_operand(g_main, hidden, g1_rows)
                                     ga_strided = _strided_modulation_operand(g_add, hidden, ga_layout[0])
-                                    if ga_strided is not None:
+                                    if g_main_strided is not None and ga_strided is not None:
                                         gate1 = g_main
                                         ga_extra = (ga_strided, ga_layout[1])
                         g1_packed = _pack_mod_operand(gate1, hidden, g1_rows)

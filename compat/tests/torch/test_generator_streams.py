@@ -82,6 +82,9 @@ def test_every_spelling_of_the_shape_draws_from_the_generators_stream():
             mean=0.0, std=1.0, size=(2, 3), generator=g),
         "randint(0, 9, (2, 3))": lambda g: torch.randint(0, 9, (2, 3), generator=g),
         "randint(9, (2, 3))": lambda g: torch.randint(9, (2, 3), generator=g),
+        "randint(9, t.shape)": lambda g: torch.randint(9, like.shape, generator=g),
+        "randint(high=9, size=t.shape)": lambda g: torch.randint(
+            high=9, size=like.shape, generator=g),
     }
     for label, call in spellings.items():
         first, second = _twice(call)

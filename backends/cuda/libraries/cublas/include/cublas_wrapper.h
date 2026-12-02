@@ -16,6 +16,7 @@
 #include "fp16_emu.h"
 #include "core/common.h"
 #include "type/nano_string.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 

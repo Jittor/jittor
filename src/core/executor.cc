@@ -233,8 +233,11 @@ void Executor::submit_pending(Var* target, bool force) {
         auto_flush();
 #endif
 
+    // Under `keep_graph`, flushing leaves every captured op unfinished and
+    // cannot reduce `number_of_lived_ops`; forcing a sync on every subsequent
+    // holder creation would re-execute the growing kept graph O(N^2) times.
     if (target->is_finished()
-            || (lazy_execution && Op::number_of_lived_ops < 100000)) return;
+            || (lazy_execution && (keep_graph || Op::number_of_lived_ops < 100000))) return;
     auto eager_target = target;
     for (int i=0; i<5; i++) {
         auto op = eager_target->input();
@@ -587,6 +590,12 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // has to be a lock. Explicit dynamic-input prerequisite submissions are
     // on this thread and pass straight through; constructors never submit.
     ExecutorEntryScope entry;
+    // Automatic flush selected pending roots while the preceding batch was
+    // in flight. Some of them may have finished while we waited for it.
+    if (may_defer)
+        vars.erase(std::remove_if(vars.begin(), vars.end(), [](Var* root) {
+            return root->is_finished();
+        }), vars.end());
     // A strong, nonblocking sync of successfully materialized roots has no
     // work to submit. Optimizer stores repeatedly reach this case for both
     // sides of an already completed storage-alias update. Keep the worker

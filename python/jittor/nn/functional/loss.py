@@ -177,9 +177,10 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
     if output.ndim >= 2:
         target = _checked_class_target(target, int(output.shape[1]), ignore_index)
     target_shape = target.shape
-    if len(output.shape) == 4:
+    if len(output.shape) > 2:
         c_dim = output.shape[1]
-        output = output.transpose((0, 2, 3, 1))
+        perm = (0,) + tuple(range(2, len(output.shape))) + (1,)
+        output = output.transpose(perm)
         output = output.reshape((-1, c_dim))
 
     target = target.reshape((-1, ))

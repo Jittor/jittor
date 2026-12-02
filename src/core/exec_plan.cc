@@ -411,6 +411,22 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         } p_queue{scratch.ready};
         p_queue.heap.clear();
         #endif
+        #ifndef JT_bfs_executor
+        auto is_optimizer_seg = [&](int seg_root) -> bool {
+            return ops[seg_root]->flag(OpFlags::_manual_set_vnbb)
+                && ops[seg_root]->outputs().size() >= 3;
+        };
+        auto segment_order = [&](int seg_root, int trigger_op) -> int64 {
+            Op* o = ops[trigger_op];
+            int64 ord = o->order();
+            if (!o->flags.get(NodeFlags::_node_order_low) &&
+                !o->flags.get(NodeFlags::_node_order_high) &&
+                is_optimizer_seg(seg_root)) {
+                return (1ll << 59) + ord;
+            }
+            return ord;
+        };
+        #endif
         for (int root : roots) {
             for (int i=root; i>=0; i=next[i]) {
                 for (int k = in_begin[i]; k < in_begin[i + 1]; k++) {
@@ -436,7 +452,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                 queue.push_back(root);
             #else
             if (deps[root] == 0) 
-                p_queue.emplace(-ops[root]->order(), root);
+                p_queue.emplace(-segment_order(root, root), root);
             #endif
         }
         #ifndef JT_bfs_executor
@@ -472,12 +488,49 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         for (int root : roots)
             for (int i=root; i>=0; i=next[i])
                 if (ops[i]->type() == OpType::other) fusible[root] = 0;
+        // A non-fusible segment (typically a weight-gradient GEMM) that is
+        // the last reader of a live activation can also be pulled forward when
+        // executing it unlocks nothing downstream (`deps > 1` on every external
+        // consumer, or through at most one fusible sink op such as a grad cast).
+        // That lets weight-gradient GEMMs read dying activations hot from L2
+        // and free them immediately instead of holding all experts'/layers'
+        // backward activations live simultaneously, without ever cascading
+        // ahead of ready work or preempting a fusible last-reader.
+        auto is_non_cascading_terminal = [&](int seg_root) -> bool {
+            if (fusible[seg_root] || is_optimizer_seg(seg_root)) return false;
+            for (int i = seg_root; i >= 0; i = next[i]) {
+                for (int k = out_begin[i]; k < out_begin[i + 1]; k++) {
+                    int vi = out_var[k];
+                    if (vi < 0) continue;
+                    for (int c = consumers_begin[vi]; c < consumers_begin[vi + 1]; c++) {
+                        int op2_id = father[consumers[c]];
+                        if (op2_id == seg_root || done[op2_id]) continue;
+                        if (deps[op2_id] <= 1) {
+                            if (!fusible[op2_id]) return false;
+                            for (int j = op2_id; j >= 0; j = next[j]) {
+                                for (int k2 = out_begin[j]; k2 < out_begin[j + 1]; k2++) {
+                                    int vi2 = out_var[k2];
+                                    if (vi2 < 0) continue;
+                                    for (int c2 = consumers_begin[vi2]; c2 < consumers_begin[vi2 + 1]; c2++) {
+                                        int op3_id = father[consumers[c2]];
+                                        if (op3_id == op2_id || done[op3_id]) continue;
+                                        if (deps[op3_id] <= 1) return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        };
         int preferred = -1;
+        vector<int> terminal_ready;
         #endif
         #ifdef JT_bfs_executor
         for (uint s=0; s<queue.size(); s++)
         #else
-        while (p_queue.size() || preferred >= 0)
+        while (p_queue.size() || preferred >= 0 || !terminal_ready.empty())
         #endif
         {
             #ifdef JT_bfs_executor
@@ -485,14 +538,31 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
             #else
             int op_id = preferred;
             preferred = -1;
+            while (op_id < 0 && !terminal_ready.empty()) {
+                int cand = terminal_ready.back();
+                terminal_ready.pop_back();
+                if (!done[cand]) op_id = cand;
+            }
             if (op_id < 0) {
+                if (!p_queue.size()) break;
                 op_id = p_queue.top().second;
                 p_queue.pop();
                 if (done[op_id]) continue;
             }
             done[op_id] = 1;
             queue.push_back(op_id);
-            for_each_read(op_id, [&](int vi) { readers[vi]--; });
+            for_each_read(op_id, [&](int vi) {
+                if (--readers[vi] == 1 && all_vars[vi]->size >= 16384) {
+                    for (int c = consumers_begin[vi]; c < consumers_begin[vi + 1]; c++) {
+                        int op2_id = father[consumers[c]];
+                        if (op2_id == op_id || done[op2_id] || deps[op2_id]) continue;
+                        if (is_non_cascading_terminal(op2_id)) {
+                            terminal_ready.push_back(op2_id);
+                            break;
+                        }
+                    }
+                }
+            });
             int64 preferred_size = -1;
             #endif
             for (int i=op_id; i>=0; i=next[i]) {
@@ -510,18 +580,25 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                             queue.push_back(op2_id);
                         #else
                         if (deps[op2_id] == 0)
-                            p_queue.emplace(-ops[op2]->order(), op2_id);
+                            p_queue.emplace(-segment_order(op2_id, op2), op2_id);
                         #endif
                     }
                     #ifndef JT_bfs_executor
-                    if (readers[vi] == 1 && all_vars[vi]->size > preferred_size)
+                    if (readers[vi] == 1) {
                         for (int c = consumers_begin[vi]; c < consumers_begin[vi + 1]; c++) {
                             int op2_id = father[consumers[c]];
-                            if (op2_id == op_id || done[op2_id] || deps[op2_id] || !fusible[op2_id]) continue;
-                            preferred = op2_id;
-                            preferred_size = all_vars[vi]->size;
+                            if (op2_id == op_id || done[op2_id] || deps[op2_id]) continue;
+                            if (fusible[op2_id]) {
+                                if (all_vars[vi]->size > preferred_size) {
+                                    preferred = op2_id;
+                                    preferred_size = all_vars[vi]->size;
+                                }
+                            } else if (all_vars[vi]->size >= 16384 && is_non_cascading_terminal(op2_id)) {
+                                terminal_ready.push_back(op2_id);
+                            }
                             break;
                         }
+                    }
                     #endif
                 }
             }

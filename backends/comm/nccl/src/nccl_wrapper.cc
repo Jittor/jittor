@@ -9,8 +9,15 @@
 // ***************************************************************
 #include "runtime/device.h"
 #include "nccl_wrapper.h"
+#include "nccl_all_gather_op.h"
+#include "nccl_all_reduce_deferred_op.h"
 #include "nccl_all_reduce_many_op.h"
 #include "nccl_wait_many_op.h"
+#include "ops/binary_op.h"
+#include "ops/composite/array_op.h"
+#include "ops/composite/setitem_op.h"
+#include "ops/composite/tape_op.h"
+#include "ops/unary_op.h"
 #include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
 #include "stream_compat.h"
@@ -99,6 +106,7 @@ struct NcclBucketCompletion {
     cudaEvent_t event = nullptr;
     cudaStream_t stream = nullptr;
     bool recorded = false;
+    bool recorded_in_capture = false;
     vector<Allocation> held;
 
     ~NcclBucketCompletion() {
@@ -106,10 +114,13 @@ struct NcclBucketCompletion {
         // A discarded gradient can take its completion node with it. Keep
         // the reduction buffers reserved until NCCL has finished with them.
         if (!held.empty()) {
-            DeviceWaitScope wait;
-            auto status = recorded ? cudaEventSynchronize(event) : cudaStreamSynchronize(stream);
-            if (status != cudaSuccess)
-                LOGe << "NCCL bucket completion failed:" << cudaGetErrorString(status);
+            if (!recorded_in_capture) {
+                DeviceWaitScope wait;
+                auto status = recorded ? cudaEventSynchronize(event) : cudaStreamSynchronize(stream);
+                if (status != cudaSuccess)
+                    LOGe << "NCCL bucket completion failed:" << cudaGetErrorString(status);
+            }
+            held.clear();
         }
         cudaEventDestroy(event);
     }
@@ -118,8 +129,8 @@ struct NcclBucketCompletion {
 static NcclBucketCompletion* nccl_bucket_completion = nullptr;
 
 void nccl_wait_bucket(NcclBucketCompletion& completion) {
-    if (!completion.recorded || completion.held.empty()) return;
-    if (graph_capture_active()) {
+    if (!completion.recorded) return;
+    if (graph_capture_active() && !completion.recorded_in_capture) {
         // This event was recorded by an earlier eager backward. Finish that
         // live dependency before the captured graph uses the storage.
         DeviceWaitScope wait;
@@ -127,7 +138,73 @@ void nccl_wait_bucket(NcclBucketCompletion& completion) {
     } else {
         checkCudaErrors(cudaStreamWaitEvent(cudaStreamPerThread, completion.event, 0));
     }
+    completion.recorded = false;
+    completion.recorded_in_capture = false;
     completion.held.clear();
+}
+
+void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
+                              NcclBucketCompletion* completion) {
+    auto dtype = nccl_dtype(x->dtype());
+    if (!x->num) return;
+    int device = current_device();
+    const bool same_storage = (x->mem_ptr == y->mem_ptr
+        && x->allocation == y->allocation && x->allocator == y->allocator);
+    bool share = x->allocator && y->allocator
+        && x->allocator->can_share() && y->allocator->can_share();
+    if (completion) {
+        if (!completion->event)
+            checkCudaErrors(cudaEventCreateWithFlags(&completion->event, cudaEventDisableTiming));
+        if (share) {
+            bool held_ok = x->allocator->share_with(x->size, x->allocation, x->storage_offset_bytes);
+            if (held_ok) {
+                completion->held.emplace_back(x->mem_ptr, x->allocation, x->size, x->allocator);
+                if (!same_storage) {
+                    held_ok = y->allocator->share_with(y->size, y->allocation, y->storage_offset_bytes);
+                    if (held_ok)
+                        completion->held.emplace_back(y->mem_ptr, y->allocation, y->size, y->allocator);
+                }
+            }
+            share = held_ok;
+            if (!share) completion->held.clear();
+        }
+        auto stream = nccl_stream_begin();
+        completion->stream = stream;
+        checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
+            mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
+        if (share) {
+            checkCudaErrors(cudaEventRecord(completion->event, stream));
+            completion->recorded = true;
+            completion->recorded_in_capture = graph_capture_active();
+        } else {
+            cuda_default_stream_wait_side(CUDA_COMMUNICATION_STREAM, device, device);
+        }
+        return;
+    }
+    if (share) {
+        // A lazy graph may release either Var before the consumer-side join.
+        // Keep the allocation(s) reserved, including graph-pool scratch.
+        auto hold_one = [&](Var* value) -> bool {
+            if (!value->allocator->share_with(value->size, value->allocation, value->storage_offset_bytes))
+                return false;
+            return cuda_side_stream_hold_block(CUDA_COMMUNICATION_STREAM, device,
+                value->mem_ptr, value->allocation, value->size, value->allocator);
+        };
+        bool held_ok = hold_one(x);
+        if (held_ok && !same_storage) held_ok = hold_one(y);
+        share = held_ok;
+    }
+    auto stream = nccl_stream_begin();
+    checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
+        mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
+    if (share) {
+        // No host group is left open. Subsequent buckets use the same ordered
+        // stream and append their pins until nccl_wait_many joins all of them.
+        cuda_side_stream_defer_join(CUDA_COMMUNICATION_STREAM, device);
+    } else {
+        nccl_stream_end(x, same_storage ? nullptr : y);
+        nccl_comm_wait();
+    }
 }
 
 static bool nccl_hold(int device, Var* v) {
@@ -235,7 +312,7 @@ void nccl_bucket_begin(bool defer_join) {
 }
 
 void nccl_bucket_begin_deferred(NcclBucketCompletion* completion) {
-    if (completion)
+    if (completion && !completion->event)
         checkCudaErrors(cudaEventCreateWithFlags(&completion->event, cudaEventDisableTiming));
     begin_bucket(true, true, completion);
 }
@@ -261,6 +338,7 @@ void nccl_bucket_end() {
         if (defer) {
             checkCudaErrors(cudaEventRecord(completion->event, completion->stream));
             completion->recorded = true;
+            completion->recorded_in_capture = graph_capture_active();
         } else {
             cuda_default_stream_wait_side(
                 CUDA_COMMUNICATION_STREAM, nccl_bucket_device, nccl_bucket_device);
@@ -289,8 +367,8 @@ bool nccl_comm_wait() {
 }
 
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
-        const vector<int>& bucket_sizes) {
-    static auto reduce = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool, bool>(
+        const vector<int>& bucket_sizes, bool inplace) {
+    static auto reduce = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool, bool, bool>(
         "nccl_all_reduce_many");
     static auto join = op_constructor<vector<VarPtr>, vector<Var*>&&, bool>("nccl_wait_many");
     struct OrderScope {
@@ -316,7 +394,7 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
         inputs.reserve(size);
         for (int i = 0; i < size; ++i)
             inputs.push_back(gradients[futures.size() + i]->grad_input());
-        auto values = reduce(move(inputs), 0, true, true);
+        auto values = reduce(move(inputs), 0, true, true, inplace);
         if (!futures.empty()) {
             Op* producer = values.front()->input();
             producer->add_inputs(vector<Node*>{futures.back().ptr});
@@ -362,6 +440,72 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
     return result;
 }
 
+vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures) {
+    static auto join = op_constructor<vector<VarPtr>, vector<Var*>&&, bool>("nccl_wait_many");
+    if (futures.empty()) return {};
+    struct Bucket {
+        Op* producer;
+        vector<Var*> vars;
+    };
+    vector<Bucket> buckets;
+    bool supported = true;
+    for (auto* holder : futures) {
+        Var* v = holder->var;
+        Op* prod = v ? v->input() : nullptr;
+        auto* deferred = dynamic_cast<NcclAllReduceDeferredOp*>(prod);
+        auto* many = dynamic_cast<NcclAllReduceManyOp*>(prod);
+        auto* gather = dynamic_cast<NcclAllGatherOp*>(prod);
+        if (!deferred && !(many && many->defer_join) && !(gather && gather->defer_join)) {
+            supported = false;
+            break;
+        }
+        if (buckets.empty() || buckets.back().producer != prod)
+            buckets.push_back({prod, {v}});
+        else
+            buckets.back().vars.push_back(v);
+    }
+    struct OrderScope {
+        uint8& order = construction_node_order();
+        uint8 previous = order;
+        ~OrderScope() { order = previous; }
+    } scope;
+    scope.order = 2;
+    if (!supported || buckets.size() <= 1) {
+        vector<Var*> pending;
+        pending.reserve(futures.size());
+        for (auto* holder : futures) pending.push_back(holder->var);
+        auto outputs = join(move(pending), false);
+        vector<VarHolder*> result;
+        result.reserve(outputs.size());
+        for (auto& value : outputs) result.push_back(new VarHolder(move(value)));
+        return result;
+    }
+    vector<VarHolder*> result;
+    result.reserve(futures.size());
+    Var* prev_wait = nullptr;
+    Var* last_launch = futures.back()->var;
+    for (size_t i = 0; i < buckets.size(); ++i) {
+        auto completion = std::make_shared<NcclBucketCompletion>();
+        if (auto* deferred = dynamic_cast<NcclAllReduceDeferredOp*>(buckets[i].producer))
+            deferred->completion = completion;
+        else if (auto* many = dynamic_cast<NcclAllReduceManyOp*>(buckets[i].producer))
+            many->completion = completion;
+        else if (auto* gather = dynamic_cast<NcclAllGatherOp*>(buckets[i].producer))
+            gather->completion = completion;
+        auto outputs = join(move(buckets[i].vars), false);
+        auto* wait_op = static_cast<NcclWaitManyOp*>(outputs.front()->input());
+        wait_op->completion = move(completion);
+        Var* dep = (i == 0) ? last_launch : prev_wait;
+        if (dep) {
+            wait_op->add_inputs(vector<Node*>{dep});
+            wait_op->_inputs.back().reverse().index = -1;
+        }
+        prev_wait = outputs.front().ptr;
+        for (auto& value : outputs) result.push_back(new VarHolder(move(value)));
+    }
+    return result;
+}
+
 vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
                                         const vector<VarHolder*>& written) {
     ExecutorEntryScope entry;
@@ -386,6 +530,174 @@ vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
     for (size_t i = 1; i < ranges.size(); ++i)
         if (ranges[i].first - ranges[i - 1].first < ranges[i - 1].second) return {};
     return order;
+}
+
+static bool is_pending_zero_broadcast(Var* v) {
+    if (!v || v->is_finished()) return false;
+    Var* cur = v;
+    for (int depth = 0; depth < 4; ++depth) {
+        Op* prod = cur->input();
+        if (!prod) return false;
+        if (prod->is_op(op_ids::unary())) {
+            auto* u = static_cast<UnaryOp*>(prod);
+            if (!u->ns.is_dtype() || u->inputs().size() != 1) return false;
+            cur = u->input(0);
+            if (!cur || cur->is_finished()) return false;
+            continue;
+        }
+        if (prod->is_op(op_ids::broadcast_to())) {
+            if (prod->inputs().size() == 0) return false;
+            cur = prod->input(0);
+            if (!cur || cur->is_finished()) return false;
+            continue;
+        }
+        if (prod->is_op(op_ids::array())) {
+            auto* arr = static_cast<ArrayOp*>(prod);
+            if (cur->num != 1 || !arr->host_value_known()) return false;
+            int dsize = cur->dtype().dsize();
+            if (dsize <= 0 || dsize > 8) return false;
+            uint64_t raw = 0;
+            std::memcpy(&raw, arr->ptr<char>(), dsize);
+            if (cur->dtype() == ns_float32) {
+                float f = 0.0f;
+                std::memcpy(&f, &raw, sizeof(f));
+                return f == 0.0f;
+            }
+            if (cur->dtype() == ns_float64) {
+                double d = 0.0;
+                std::memcpy(&d, &raw, sizeof(d));
+                return d == 0.0;
+            }
+            return raw == 0;
+        }
+        return false;
+    }
+    return false;
+}
+
+static int count_data_readers(Var* v) {
+    int count = 0;
+    for (auto out : v->outputs_with_index()) {
+        if (out.index >= 0) ++count;
+    }
+    return count;
+}
+
+static Var* unwrap_passthrough(Var* v) {
+    static OpId clone_id = get_op_id("clone");
+    Var* cur = v;
+    for (int depth = 0; depth < 4 && cur && !cur->is_finished(); ++depth) {
+        Op* prod = cur->input();
+        if (!prod) break;
+        if ((dynamic_cast<TapeOp*>(prod) || prod->is_storage_view() || prod->is_op(clone_id))
+                && prod->inputs().size() == 1) {
+            Var* src = prod->input(0);
+            if (src && !src->is_finished() && src->shape == cur->shape
+                    && src->dtype() == cur->dtype() && count_data_readers(src) == 1) {
+                cur = src;
+                continue;
+            }
+        }
+        break;
+    }
+    return cur;
+}
+
+static bool match_row_scatter_setitem(Var* v, Var*& out_base, Var*& out_idx, Var*& out_val) {
+    v = unwrap_passthrough(v);
+    if (!v || v->is_finished()) return false;
+    auto* si = dynamic_cast<SetitemOp*>(v->input());
+    if (!si || si->op != ns_add || si->has_const_val) return false;
+    if (si->vs.n != 1 || !si->vs.slices[0].is_var()) return false;
+    if (si->inputs().size() < 3) return false;
+    Var* base = si->input(0);
+    Var* val = si->input(1);
+    Var* idx = si->vs.slices[0].var;
+    if (!base || !val || !idx) return false;
+    if (v->shape.size() < 2) return false;
+    if (base->shape != v->shape || base->dtype() != v->dtype()) return false;
+    if (val->dtype() != v->dtype()) return false;
+    if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64) return false;
+    if (idx->shape.size() < 1 || idx->num <= 0 || val->num <= 0) return false;
+    if (val->shape.size() != idx->shape.size() + v->shape.size() - 1) return false;
+    for (size_t i = 0; i < idx->shape.size(); ++i)
+        if (val->shape[i] != idx->shape[i]) return false;
+    for (size_t j = 1; j < v->shape.size(); ++j)
+        if (val->shape[idx->shape.size() + j - 1] != v->shape[j]) return false;
+    out_base = base;
+    out_idx = idx;
+    out_val = val;
+    return true;
+}
+
+vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_size) {
+    ExecutorEntryScope entry;
+    if (!gradient || !gradient->var || world_size <= 1) return {};
+    Var* g = unwrap_passthrough(gradient->var);
+    if (g->is_finished() || g->num <= 0 || g->size <= 0) return {};
+    NanoString dt = g->dtype();
+    if (dt != ns_float32 && dt != ns_bfloat16 && dt != ns_float16) return {};
+    if (g->shape.size() < 2) return {};
+
+    Var* base = nullptr;
+    Var* idx = nullptr;
+    Var* val = nullptr;
+    bool zero_base = false;
+    if (match_row_scatter_setitem(g, base, idx, val)) {
+        zero_base = is_pending_zero_broadcast(base);
+    } else if (auto* bin = dynamic_cast<BinaryOp*>(g->input())) {
+        if (bin->ns != ns_add || bin->inputs().size() < 2) return {};
+        Var* bx = bin->input(0);
+        Var* by = bin->input(1);
+        Var* sb = nullptr;
+        if (match_row_scatter_setitem(by, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+            base = unwrap_passthrough(bx);
+            zero_base = is_pending_zero_broadcast(base);
+        } else if (match_row_scatter_setitem(bx, sb, idx, val) && is_pending_zero_broadcast(sb)) {
+            base = unwrap_passthrough(by);
+            zero_base = is_pending_zero_broadcast(base);
+        } else {
+            return {};
+        }
+    } else {
+        return {};
+    }
+
+    if (!zero_base) {
+        if (!base || base->is_finished() || base->shape != g->shape || base->dtype() != dt)
+            return {};
+        if (count_data_readers(base) != 1) return {};
+    }
+
+    // Require at least 8 MiB table and >= 2x communication volume reduction
+    // (AllGather of idx + val vs dense AllReduce of the full table).
+    const size_t table_bytes = static_cast<size_t>(g->size);
+    const size_t val_bytes = static_cast<size_t>(val->num) * static_cast<size_t>(val->dsize());
+    const size_t idx_bytes = static_cast<size_t>(idx->num) * static_cast<size_t>(idx->dsize());
+    const size_t gather_bytes = static_cast<size_t>(world_size) * (val_bytes + idx_bytes);
+    if (table_bytes < (8u << 20) || gather_bytes * 2 > table_bytes) return {};
+
+    vector<VarHolder*> out;
+    out.reserve(zero_base ? 2 : 3);
+    out.push_back(new VarHolder(idx));
+    out.push_back(new VarHolder(val));
+    if (!zero_base) out.push_back(new VarHolder(base));
+    return out;
+}
+
+VarHolder* nccl_scatter_add_inplace(VarHolder* base, VarHolder* idx, VarHolder* val) {
+    static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+    USER_CHECK(base && base->var && idx && idx->var && val && val->var)
+        << "nccl_scatter_add_inplace requires non-null tensors";
+    VarSlices vs(1);
+    vs.slices[0].set_var(idx->var);
+    VarPtr out = make_setitem(base->var, move(vs), val->var, ns_add);
+    Var* b = base->var;
+    if (b && !b->is_finished() && b->num >= 0 && !b->mem_ptr
+            && b->is_contiguous() && count_data_readers(b) == 1) {
+        out->share_with(b);
+    }
+    return new VarHolder(move(out));
 }
 
 void nccl_p2p_sync() {

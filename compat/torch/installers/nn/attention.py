@@ -496,8 +496,10 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         route = _ROUTES.get(route_key)
         if route is not None:
             miss, kernel = route
-            out = kernel(query, key, value, attn_mask=attn_mask, dropout_p=0.0,
-                         is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+            from jittor.nn.functional._layout import peel_attention_qkv_views
+            pq, pk, pv, pscale = peel_attention_qkv_views(query, key, value, scale)
+            out = kernel(pq, pk, pv, attn_mask=attn_mask, dropout_p=0.0,
+                         is_causal=is_causal, scale=pscale, enable_gqa=enable_gqa,
                          **({} if enable_gqa else precision_options))
             if out is not None:
                 _sdpa_flash_miss(miss)
@@ -550,6 +552,12 @@ class ScalingType(_IntEnum):
     BlockWise2D = 5
     DYNAMIC = 6
 
+
+class SwizzleType(_IntEnum):
+    NO_SWIZZLE = 0
+    SWIZZLE_32_4_4 = 1
+    SWIZZLE_128B = 2
+
 def _scaled_grouped_mm(*args, **kwargs):
     raise NotImplementedError(
         "torch.nn.functional.scaled_grouped_mm: grouped scaled matmul "
@@ -564,6 +572,8 @@ def install_attention(ctx):
     g.scaled_dot_product_attention = scaled_dot_product_attention
     if not hasattr(nn.functional, "ScalingType"):
         nn.functional.ScalingType = ScalingType
+    if not hasattr(nn.functional, "SwizzleType"):
+        nn.functional.SwizzleType = SwizzleType
     if not hasattr(nn.functional, "scaled_grouped_mm"):
         nn.functional.scaled_grouped_mm = _scaled_grouped_mm
     g._torch_sdpa_flash_backend_cache = ctx.state["sdpa_backend_cache"]

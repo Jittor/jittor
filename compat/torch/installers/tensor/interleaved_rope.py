@@ -1,5 +1,7 @@
 """Recognize the adjacent-pair RoPE expression built from stock Tensor ops."""
 
+import sys
+
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad
@@ -25,8 +27,11 @@ def _read_tag(value, stage, tag):
 
 
 def _without_clone(value):
-    while value._producer_name() == "clone":
-        value = value._input(0)
+    while not value.is_finished and value._producer_name() == "clone":
+        ins = value._inputs()
+        if not ins:
+            break
+        value = ins[0]
     return value
 
 
@@ -118,7 +123,12 @@ def try_pair_assignment(dst, index, value):
         return None, None
     from jittor._runtime import step_capture
 
-    if not step_capture.active() or dst._is_view():
+    in_capture = step_capture.active()
+    if dst._is_view():
+        return None, None
+    if not in_capture and (jt.flags.keep_graph != 0 or dst._mem_ptr_now
+                           or step_capture.tracing()
+                           or getattr(dst, "_torch_data_owner", None) is not None):
         return None, None
     if dst._producer_name() == "empty":
         operands = _pair_rotation(value, lane)
@@ -132,12 +142,93 @@ def try_pair_assignment(dst, index, value):
     if (operands is None or tuple(tuple(v._saved_storage_version()) for v in operands) != saved[2]
             or tuple(operands[0].shape) != shape or operands[0].dtype != dst.dtype):
         return None, None
-    return try_dispatch("nn.interleaved_rope.inference", *operands, pair_coefficients=True), None
+    fused = try_dispatch("nn.interleaved_rope.inference", *operands, pair_coefficients=True)
+    if fused is None:
+        return None, None
+    if not in_capture:
+        # Outside step capture, Write #1 already proved via
+        # _try_defer_unaliased_inplace that dst started unallocated, unviewed,
+        # unaliased, and unread. Confirm no in-place mutation (version check
+        # above), materialization, or new Python reference (view / .data / alias)
+        # appeared since Write #1, then rebind dst directly to fused so the dead
+        # first-half setitem graph is dropped and _copy_into is a pointer-equal
+        # no-op.
+        if (dst._producer_name() != "setitem"
+                or len(saved) < 4 or sys.getrefcount(dst) >= saved[3]):
+            return None, None
+        dst._jt_pair_assignment = None
+        dst.assign(fused)
+    return fused, None
 
 
 def remember_pair_assignment(dst, tag):
     if tag is not None:
-        dst._jt_pair_assignment = (tuple(dst._saved_storage_version()), *tag)
+        if dst.is_finished or dst._mem_ptr_now:
+            dst._jt_pair_assignment = None
+            return
+        dst._jt_pair_assignment = (
+            tuple(dst._saved_storage_version()), *tag, sys.getrefcount(dst),
+        )
+
+
+_INTERLEAVED_ROTATE_STACK = {}
+
+
+def _record_interleaved_rotate_stack(out, x):
+    orig_x = _without_clone(x)
+    entry = (
+        tuple(int(d) for d in orig_x.shape),
+        int(orig_x.var_ptr),
+        orig_x._autograd_version(),
+    )
+    cur = out
+    for _ in range(6):
+        if not isinstance(cur, jt.Var) or cur.is_finished:
+            break
+        vp = int(cur.var_ptr)
+        if vp not in _INTERLEAVED_ROTATE_STACK and len(_INTERLEAVED_ROTATE_STACK) >= 256:
+            _INTERLEAVED_ROTATE_STACK.pop(next(iter(_INTERLEAVED_ROTATE_STACK)))
+        _INTERLEAVED_ROTATE_STACK[vp] = entry
+        if cur._producer_name() not in ("clone", "reshape"):
+            break
+        ins = cur._inputs()
+        if not ins:
+            break
+        cur = ins[0]
+
+
+def is_interleaved_rotate_of(rot_var, expected_x):
+    """Return True if pending ``rot_var`` is ``stack([-x[..., 1::2], x[..., ::2]], -1).reshape(x.shape)``."""
+    if not isinstance(rot_var, jt.Var) or rot_var.is_finished:
+        return False
+    if not isinstance(expected_x, jt.Var):
+        return False
+    orig_x = _without_clone(expected_x)
+    expected_shape = tuple(int(d) for d in orig_x.shape)
+    if (tuple(int(d) for d in rot_var.shape) != expected_shape
+            or dtype_name(rot_var.dtype) != dtype_name(orig_x.dtype)):
+        return False
+    x_ptr = int(orig_x.var_ptr)
+    x_ver = orig_x._autograd_version()
+    cur = rot_var
+    seen = set()
+    for _ in range(8):
+        if not isinstance(cur, jt.Var) or cur.is_finished:
+            return False
+        vp = int(cur.var_ptr)
+        if vp in seen:
+            return False
+        seen.add(vp)
+        entry = _INTERLEAVED_ROTATE_STACK.get(vp)
+        if entry is not None and entry == (expected_shape, x_ptr, x_ver):
+            return True
+        if cur._producer_name() not in ("clone", "reshape"):
+            break
+        ins = cur._inputs()
+        if not ins:
+            break
+        cur = ins[0]
+    return False
 
 
 def tag_stack(values, dim, out):
@@ -148,32 +239,62 @@ def tag_stack(values, dim, out):
             or _output_requires_grad(negative, real)):
         return out
     negative = _without_clone(negative)
-    if negative._producer_unary() != "negative":
+    if negative.is_finished or negative._producer_unary() != "negative":
         return out
-    imag, real = _without_clone(negative._input(0)), _without_clone(real)
-    if real._producer_name() != "getitem" or imag._producer_name() != "getitem":
+    neg_ins = negative._inputs()
+    if not neg_ins:
         return out
-    packed = real._input(0)
-    dims = tuple(packed.shape)
-    if not (len(dims) >= 2 and dims[-1] == 2 and dims[-2]
-            and packed.var_ptr == imag._input(0).var_ptr
-            and tuple(real.shape) == tuple(imag.shape) == dims[:-1]):
+    imag = _without_clone(neg_ins[0])
+    real = _without_clone(real)
+    if not real.is_finished and real._producer_name() == "contiguous":
+        r_ins = real._inputs()
+        if r_ins:
+            real = _without_clone(r_ins[0])
+    if (real.is_finished or imag.is_finished
+            or real._producer_name() != "getitem" or imag._producer_name() != "getitem"):
         return out
-    strides = tuple(packed._storage_strides())
-    offset = packed._storage_offset()
-    if (tuple(real._storage_strides()) != strides[:-1]
-            or tuple(imag._storage_strides()) != strides[:-1]
-            or real._storage_offset() != offset
-            or imag._storage_offset() != offset + strides[-1]):
+    real_ins = real._inputs()
+    imag_ins = imag._inputs()
+    if not real_ins or not imag_ins:
         return out
-    packed = _without_clone(packed)
-    if packed._producer_name() != "reshape":
+    packed = real_ins[0]
+    if packed.var_ptr != imag_ins[0].var_ptr:
         return out
-    x = packed._input(0)
-    if (tuple(x.shape) != dims[:-2] + (dims[-2] * 2,)
-            or dtype_name(x.dtype) not in ("float32", "bfloat16", "float16")):
-        return out
-    return _tag(out, "stack", x)
+    dims = tuple(int(d) for d in packed.shape)
+    strides = tuple(int(s) for s in packed._storage_strides())
+    offset = int(packed._storage_offset())
+    real_st = tuple(int(s) for s in real._storage_strides())
+    imag_st = tuple(int(s) for s in imag._storage_strides())
+    real_off = int(real._storage_offset())
+    imag_off = int(imag._storage_offset())
+
+    # Pattern 1: packed = x.reshape(..., -1, 2); stack([-packed[..., 1], packed[..., 0]], -1)
+    if (len(dims) >= 2 and dims[-1] == 2 and dims[-2]
+            and tuple(int(d) for d in real.shape) == tuple(int(d) for d in imag.shape) == dims[:-1]
+            and real_st == strides[:-1] and imag_st == strides[:-1]
+            and real_off == offset and imag_off == offset + strides[-1]):
+        unpacked = _without_clone(packed)
+        if not unpacked.is_finished and unpacked._producer_name() == "reshape":
+            u_ins = unpacked._inputs()
+            if u_ins:
+                x = u_ins[0]
+                if (tuple(int(d) for d in x.shape) == dims[:-2] + (dims[-2] * 2,)
+                        and dtype_name(x.dtype) in ("float32", "bfloat16", "float16")):
+                    _record_interleaved_rotate_stack(out, x)
+                    return _tag(out, "stack", x)
+
+    # Pattern 2: direct strided adjacent-pair slices stack([-x[..., 1::2], x[..., ::2]], -1)
+    if (len(dims) >= 1 and dims[-1] >= 2 and dims[-1] % 2 == 0
+            and tuple(int(d) for d in real.shape) == tuple(int(d) for d in imag.shape)
+                == dims[:-1] + (dims[-1] // 2,)
+            and real_st == strides[:-1] + (strides[-1] * 2,)
+            and imag_st == strides[:-1] + (strides[-1] * 2,)
+            and real_off == offset and imag_off == offset + strides[-1]
+            and dtype_name(packed.dtype) in ("float32", "bfloat16", "float16")):
+        _record_interleaved_rotate_stack(out, packed)
+        return _tag(out, "stack", packed)
+
+    return out
 
 
 def flatten(input, start_dim=0, end_dim=-1):
@@ -241,6 +362,10 @@ def tag_sum(out, operands):
 
 
 def fuse(operands):
+    if not operands[0].is_finished:
+        fused = try_dispatch("nn.rms_norm_interleaved_rope.inference", *operands)
+        if fused is not None:
+            return fused
     return try_dispatch("nn.interleaved_rope.inference", *operands)
 
 

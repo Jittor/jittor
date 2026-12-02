@@ -14,6 +14,9 @@
 
 namespace jittor {
 
+DECLARE_FLAG(bool, no_grad);
+DECLARE_FLAG(int, keep_graph);
+
 cudnnHandle_t cudnn_handle = nullptr;
 int max_cache_size = 100;
 float max_workspace_ratio = 0.25;
@@ -151,6 +154,7 @@ void set_algorithm_cache_size(int size) {
 void set_max_workspace_ratio(float64 ratio) { max_workspace_ratio = ratio; }
 void set_benchmark(int enabled) { cudnn_benchmark = enabled < 0 ? -1 : (enabled ? 1 : 0); }
 int get_benchmark() { return cudnn_benchmark; }
+bool cudnn_capture_benchmark_enabled() { return keep_graph == 2 && no_grad; }
 
 void cudnn_shutdown() {
     cudnn_devices.clear();

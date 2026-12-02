@@ -105,3 +105,50 @@ def pdist(input, p=2.0):
         _pdist_impl,
     )
     return _pdist_impl(input, p=p)
+
+
+def _dist_impl(input, other, p=2):
+    from . import jt
+    from ...types import _dtype_to_str
+    from jittor._core.var import placement_scope_like
+
+    diff = input - other
+    dtype = _dtype_to_str(diff.dtype)
+    if dtype not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
+        raise RuntimeError(f"dist: expected floating-point or complex tensors, got {dtype}")
+    out_dtype = ("float64" if dtype == "complex128"
+                 else "float32" if dtype == "complex64"
+                 else dtype)
+    p_val = float(p)
+    if diff.numel() == 0:
+        with placement_scope_like(diff):
+            val = float("inf") if p_val == float("-inf") else 0.0
+            res = jt.full((), val, dtype=out_dtype)
+        return res
+    flat = diff.reshape((-1,))
+    if p_val == 0.0:
+        res = (flat != 0).cast(out_dtype).sum()
+    elif p_val == float("inf"):
+        res = jt.amax(jt.abs(flat))
+    elif p_val == float("-inf"):
+        res = jt.amin(jt.abs(flat))
+    elif p_val == 1.0:
+        res = jt.abs(flat).sum()
+    elif p_val == 2.0:
+        if dtype.startswith("complex"):
+            mag = jt.abs(flat)
+            squared = (mag * mag).sum()
+        else:
+            squared = (flat * flat).sum()
+        coincident = squared == 0
+        safe_squared = jt.ternary(coincident, jt.ones_like(squared), squared)
+        res = jt.ternary(coincident, jt.zeros_like(squared), jt.sqrt(safe_squared))
+    else:
+        res = (jt.abs(flat) ** p_val).sum() ** (1.0 / p_val)
+    return res.reshape(())
+
+
+def dist(input, other, p=2):
+    """Return the p-norm of ``input - other``."""
+    from . import _dist_impl
+    return _dist_impl(input, other, p=p)

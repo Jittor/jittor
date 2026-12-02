@@ -33,6 +33,7 @@ enum {
     FLAG_HAS_BIAS = 8,
     FLAG_HAS_RESIDUAL = 16,
     FLAG_PARAM_FP32 = 32,
+    FLAG_BENCHMARK = 64,
 };
 enum {
     ACT_NONE = 0,
@@ -56,6 +57,8 @@ struct ConvPlan {
     std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> bindings;
     std::mutex plan_mutex;
     int64_t workspace_size = 0;
+    int64_t best_plan_idx = 0;
+    bool benchmarked = false;
 };
 
 std::mutex cache_mutex;
@@ -190,7 +193,8 @@ std::shared_ptr<ConvPlan> build_plan(
         int64_t cout, int64_t kh, int64_t kw,
         int64_t sh, int64_t sw, int64_t ph, int64_t pw,
         int64_t dh, int64_t dw) {
-    Key key{dtype, act, flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw, handle};
+    const int graph_flags = flags & ~FLAG_BENCHMARK;
+    Key key{dtype, act, graph_flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw, handle};
     struct Recent {
         Key key{};
         std::shared_ptr<ConvPlan> plan;
@@ -207,18 +211,19 @@ std::shared_ptr<ConvPlan> build_plan(
     if (unsupported.count(key)) return nullptr;
 
     auto entry = std::make_shared<ConvPlan>();
-    if (!populate_graph(*entry, dtype, act, flags,
+    if (!populate_graph(*entry, dtype, act, graph_flags,
                         n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw)) {
         unsupported[key] = true;
         return nullptr;
     }
     auto& graph = *entry->graph;
 
-    // Build only the top HeurMode_t::A plan (HEURISTICS_CHOICE) with bounded
-    // workspace so first-time graph setup takes milliseconds rather than
-    // compiling dozens of unused NVRTC runtime-fusion plans.
-    graph.deselect_workspace_greater_than(32 << 20);
-    auto status = graph.build(handle, {fe::HeurMode_t::A});
+    // Prefer HeurMode_t::B (ML heuristic, matching cudnn_conv_plan.h), then A,
+    // with a 128 MB workspace cap so large Tensor Core tiles (e.g. 256x128)
+    // remain eligible. Build only the top heuristic plan initially so setup
+    // stays fast; optional benchmarking times top candidates on real buffers.
+    graph.deselect_workspace_greater_than(128 << 20);
+    auto status = graph.build(handle, {fe::HeurMode_t::B, fe::HeurMode_t::A});
     if (status.is_bad() || graph.get_execution_plan_count() <= 0) {
         status = graph.build(handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK});
         if (status.is_bad() || graph.get_execution_plan_count() <= 0) {
@@ -228,6 +233,8 @@ std::shared_ptr<ConvPlan> build_plan(
         }
     }
     entry->workspace_size = graph.get_workspace_size();
+    entry->best_plan_idx = 0;
+    entry->benchmarked = false;
 
     for (const auto& t : {entry->x, entry->w, entry->scale, entry->bias, entry->residual, entry->y})
         if (t) entry->bindings.emplace(t->get_uid(), nullptr);
@@ -258,7 +265,8 @@ int jt_cudnn_conv_epilogue_supported_host(
             return 0;
         }
     }
-    Key key{dtype, act, flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw, probe_handle};
+    const int graph_flags = flags & ~FLAG_BENCHMARK;
+    Key key{dtype, act, graph_flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw, probe_handle};
     auto cached = supported_probe_cache.find(key);
     if (cached != supported_probe_cache.end()) return cached->second ? 1 : 0;
     try {
@@ -266,7 +274,7 @@ int jt_cudnn_conv_epilogue_supported_host(
         // build_plans (avoids NVRTC-compiling plans for intermediate graphs
         // that are later replaced by an activation/residual fusion).
         ConvPlan probe;
-        if (!populate_graph(probe, dtype, act, flags,
+        if (!populate_graph(probe, dtype, act, graph_flags,
                             n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw)) {
             supported_probe_cache[key] = false;
             return 0;
@@ -274,7 +282,7 @@ int jt_cudnn_conv_epilogue_supported_host(
         auto& g = *probe.graph;
         bool ok = g.validate().is_good()
             && g.build_operation_graph(probe_handle).is_good()
-            && g.create_execution_plans({fe::HeurMode_t::A}).is_good()
+            && g.create_execution_plans({fe::HeurMode_t::B, fe::HeurMode_t::A}).is_good()
             && g.check_support(probe_handle).is_good();
         supported_probe_cache[key] = ok;
         return ok ? 1 : 0;
@@ -319,7 +327,90 @@ int jt_cudnn_conv_epilogue_forward(
         if (plan->bias) pack.at(plan->bias->get_uid()) = bias;
         if (plan->residual) pack.at(plan->residual->get_uid()) = residual;
 
-        auto status = plan->graph->execute(handle, pack, workspace);
+        if ((flags & FLAG_BENCHMARK) && !plan->benchmarked) {
+            cudaStream_t stream = nullptr;
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusActive;
+            if (cudnnGetStream(handle, &stream) == CUDNN_STATUS_SUCCESS
+                    && cudaStreamIsCapturing(stream, &capture) == cudaSuccess
+                    && capture == cudaStreamCaptureStatusNone) {
+                plan->benchmarked = true;
+                const int64_t total_plans = plan->graph->get_execution_plan_count();
+                const int64_t limit = std::min<int64_t>(total_plans, 16);
+                if (limit > 1) {
+                    struct Cand { int64_t idx; int64_t ws; };
+                    std::vector<Cand> cands;
+                    int64_t max_ws = plan->workspace_size;
+                    for (int64_t i = 0; i < limit; ++i) {
+                        if (i > 0 && plan->graph->build_plan_at_index(i).is_bad())
+                            continue;
+                        int64_t ws_i = 0;
+                        if (plan->graph->get_workspace_size_plan_at_index(i, ws_i).is_bad())
+                            continue;
+                        if (ws_i < 0 || ws_i > (128 << 20)) continue;
+                        cands.push_back({i, ws_i});
+                        if (ws_i > max_ws) max_ws = ws_i;
+                    }
+                    if (cands.size() > 1) {
+                        void* tmp_ws = nullptr;
+                        bool own_ws = false;
+                        void* bench_ws = workspace;
+                        if (max_ws > plan->workspace_size) {
+                            if (cudaMalloc(&tmp_ws, (size_t)max_ws) == cudaSuccess) {
+                                own_ws = true;
+                                bench_ws = tmp_ws;
+                            } else {
+                                cudaGetLastError();
+                            }
+                        }
+                        cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+                        cudaEventCreate(&ev_start);
+                        cudaEventCreate(&ev_stop);
+                        int64_t best_idx = plan->best_plan_idx;
+                        int64_t best_ws = plan->workspace_size;
+                        float best_ms = std::numeric_limits<float>::max();
+                        for (const auto& c : cands) {
+                            if (!own_ws && c.ws > plan->workspace_size) continue;
+                            if (plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_bad())
+                                continue;
+                            cudaEventRecord(ev_start, stream);
+                            bool ok = plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_good()
+                                && plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_good()
+                                && plan->graph->execute_plan_at_index(handle, pack, bench_ws, c.idx).is_good();
+                            cudaEventRecord(ev_stop, stream);
+                            cudaEventSynchronize(ev_stop);
+                            if (ok) {
+                                float ms = std::numeric_limits<float>::max();
+                                cudaEventElapsedTime(&ms, ev_start, ev_stop);
+                                if (ms < best_ms) {
+                                    best_ms = ms;
+                                    best_idx = c.idx;
+                                    best_ws = c.ws;
+                                }
+                            }
+                        }
+                        cudaEventDestroy(ev_start);
+                        cudaEventDestroy(ev_stop);
+                        if (best_ms < std::numeric_limits<float>::max()) {
+                            plan->best_plan_idx = best_idx;
+                            plan->workspace_size = best_ws;
+                            if (own_ws) {
+                                auto st = plan->graph->execute_plan_at_index(
+                                    handle, pack, bench_ws, best_idx);
+                                cudaStreamSynchronize(stream);
+                                cudaFree(tmp_ws);
+                                if (st.is_good()) return 0;
+                                last_error = st.get_message();
+                                return 1;
+                            }
+                        } else if (own_ws) {
+                            cudaFree(tmp_ws);
+                        }
+                    }
+                }
+            }
+        }
+
+        auto status = plan->graph->execute_plan_at_index(handle, pack, workspace, plan->best_plan_idx);
         if (status.is_good()) return 0;
         last_error = status.get_message();
         return 1;

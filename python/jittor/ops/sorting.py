@@ -116,7 +116,7 @@ def unique(
 
     input_flatten = input_flatten.transpose(dim, 0)
     orig_shape = input_flatten.shape
-    input_flatten = input_flatten.view(orig_shape[0], -1)
+    input_flatten = input_flatten.reshape(orig_shape[0], -1)
 
     code = select_kernel("misc.unique_code", input_flatten)
     indice = code((input_flatten.shape[0], ), 'int32', [input_flatten],

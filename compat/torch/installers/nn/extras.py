@@ -81,6 +81,7 @@ def _ddp_world_size():
 from . import extra_api as _extra_api
 from .lazy import (
     UninitializedBuffer, UninitializedTensorMixin, is_lazy, make_lazy_linear,
+    make_non_dynamically_quantizable_linear,
     make_uninitialized_parameter,
 )
 from .extra_api import (
@@ -156,6 +157,12 @@ def _list_with_default(values, defaults):
     for index, value in enumerate(values):
         result.append(defaults[offset + index] if value is None else value)
     return result
+
+
+def _plain_layer_norm_execute(self, x):
+    return jt.nn.layer_norm(
+        x, self.normalized_shape, self.weight, self.bias, self.eps, self.elementwise_affine
+    )
 
 
 def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
@@ -589,6 +596,25 @@ def _install_nn_extras(nn, registry=None):
             _c.transposed = True
             if not hasattr(_c, "output_padding"):
                 _c.output_padding = (0, 0)
+    _ct2d = getattr(nn, "ConvTranspose2d", None)
+    if _ct2d is not None and not getattr(_ct2d, "_torch_nhwc_peel_patched", False):
+        _orig_ct2d_fn = _ct2d.execute
+
+        def _conv_transpose2d_execute(self, x):
+            if (jt.flags.no_grad and not jt.flags.amp_reg
+                    and self.groups == 1 and self.stride == self.kernel_size
+                    and self.padding == (0, 0) and self.output_padding == (0, 0)
+                    and self.dilation == (1, 1)
+                    and isinstance(x, jt.Var) and x._is_pending_contiguous()):
+                return jt.nn.conv_transpose(
+                    x, self.weight, self.bias,
+                    self.stride, self.padding, self.output_padding,
+                    self.groups, self.dilation,
+                )
+            return _orig_ct2d_fn(self, x)
+
+        _ct2d.execute = _conv_transpose2d_execute
+        _ct2d._torch_nhwc_peel_patched = True
 
     # torch's nn.Dropout/Dropout2d/Dropout3d take an `inplace` kwarg that jittor's
     # don't (DETR-family configs pass dropout=dict(..., inplace=...)). Make the
@@ -628,11 +654,46 @@ def _install_nn_extras(nn, registry=None):
         linear_cls._torch_dtype_patched = True
     if linear_cls is not None and not hasattr(nn, "LazyLinear"):
         nn.LazyLinear = make_lazy_linear(_torch_target, UninitializedParameter)
-        _mk_nn_submod(_modules, modules_pkg, "linear", Linear=linear_cls, LazyLinear=nn.LazyLinear)
+        non_dyn_linear = make_non_dynamically_quantizable_linear(_torch_target)
+        _mk_nn_submod(
+            _modules, modules_pkg, "linear",
+            Linear=linear_cls,
+            LazyLinear=nn.LazyLinear,
+            NonDynamicallyQuantizableLinear=non_dyn_linear,
+        )
         register_api_bindings(
             nn, "torch.nn", ("LazyLinear",), Fidelity.APPROXIMATE,
             "Lazy affine parameters materialize in place from input or a checkpoint",
         )
+        register_api_bindings(
+            _modules["torch.nn.modules.linear"], "torch.nn.modules.linear",
+            ("NonDynamicallyQuantizableLinear",), Fidelity.APPROXIMATE,
+            "Linear subclass marker used by quantization passes such as TorchAO",
+        )
+
+    ln_cls = getattr(nn, "LayerNorm", None)
+    if ln_cls is not None and not getattr(ln_cls, "_torch_plain_ln_patched", False):
+        import functools as _functools_ln
+        _orig_ln_init = ln_cls.__init__
+
+        ln_cls._plain_layer_norm_execute = _plain_layer_norm_execute
+
+        @_functools_ln.wraps(_orig_ln_init)
+        def _layer_norm_init(self, *args, **kwargs):
+            _orig_ln_init(self, *args, **kwargs)
+            if not self.elementwise_affine and self.weight is None and self.bias is None:
+                # Route non-affine LayerNorm through `layer_norm_cuda` so
+                # `_jt_plain_ln` is attached for downstream AdaLN / modulated
+                # LayerNorm (+ gated residual) fusion while keeping affine
+                # LayerNorm on the C++ FastExecuteKind::LayerNorm path.
+                # Opt out of leaf auto_graph_replay so repeated top-level calls
+                # stay lazy and keep `_jt_plain_ln` intact for modulation fusion.
+                from jittor._runtime.graph_replay import release_auto_replay
+                self.execute = self._plain_layer_norm_execute
+                release_auto_replay(self)
+
+        ln_cls.__init__ = _layer_norm_init
+        ln_cls._torch_plain_ln_patched = True
 
     embedding_cls = getattr(nn, "Embedding", None)
     if (embedding_cls is not None and

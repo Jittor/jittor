@@ -39,8 +39,9 @@ struct ConvPlanRequest {
     int64 dtype_x, dtype_w, dtype_y;
     int64 xdim[4], xstride[4], wdim[4], wstride[4], ydim[4], ystride[4];
     int64 pad[2], stride[2], dilation[2];
-    int64 allow_tf32;   // tensor-op numerics for fp32 operands
-    int64 benchmark;    // time the candidate plans instead of trusting heuristic order
+    int64 allow_tf32;     // tensor-op numerics for fp32 operands
+    int64 benchmark;      // time the candidate plans instead of trusting heuristic order
+    int64 deterministic;  // require deterministic engines only
 };
 
 struct ConvPlanRequestHash {
@@ -63,6 +64,8 @@ struct ConvPlanEntry {
     uint64* destroy_counter = nullptr;
     cudnnBackendDescriptor_t plan = nullptr;
     int64 workspace = 0;
+    float best_ms = 1e30f;
+    int8_t prefer_legacy_winograd = -1;
     // Descriptors the plan was built from, kept alive with it.
     std::vector<cudnnBackendDescriptor_t> owned;
     bool valid = false;
@@ -71,7 +74,9 @@ struct ConvPlanEntry {
     ConvPlanEntry& operator=(const ConvPlanEntry&) = delete;
     ConvPlanEntry(ConvPlanEntry&& other) noexcept
         : device(other.device), stream(other.stream), destroy_counter(other.destroy_counter), plan(other.plan),
-          workspace(other.workspace), owned(std::move(other.owned)), valid(other.valid) {
+          workspace(other.workspace), best_ms(other.best_ms),
+          prefer_legacy_winograd(other.prefer_legacy_winograd),
+          owned(std::move(other.owned)), valid(other.valid) {
         other.plan = nullptr;
         other.owned.clear();
     }
@@ -131,7 +136,8 @@ inline bool tensor(Desc& t, int64 uid, int64 dtype, const int64* dims, const int
 // Engines that need runtime compilation are never used; for fp32 operands
 // without tensor-op permission, engines that use tensor cores or down-convert
 // inputs are skipped so the numerics match the legacy FMA path.
-inline bool engine_allowed(cudnnBackendDescriptor_t cfg, bool fp32, bool allow_tf32) {
+inline bool engine_allowed(cudnnBackendDescriptor_t cfg, bool fp32, bool allow_tf32,
+                           bool deterministic) {
     Desc eng(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
     int64_t n = 0;
     if (!eng.ok || cudnnBackendGetAttribute(cfg, CUDNN_ATTR_ENGINECFG_ENGINE,
@@ -142,13 +148,22 @@ inline bool engine_allowed(cudnnBackendDescriptor_t cfg, bool fp32, bool allow_t
             CUDNN_BEHAVIOR_NOTE_TYPE_COUNT, &n, behavior) == CUDNN_STATUS_SUCCESS)
         for (int64_t i = 0; i < n; i++)
             if (behavior[i] == CUDNN_BEHAVIOR_NOTE_RUNTIME_COMPILATION) return false;
-    if (fp32 && !allow_tf32) {
+    if ((fp32 && !allow_tf32) || deterministic) {
         cudnnBackendNumericalNote_t numerical[CUDNN_NUMERICAL_NOTE_TYPE_COUNT];
-        if (cudnnBackendGetAttribute(eng.d, CUDNN_ATTR_ENGINE_NUMERICAL_NOTE, CUDNN_TYPE_NUMERICAL_NOTE,
-                CUDNN_NUMERICAL_NOTE_TYPE_COUNT, &n, numerical) == CUDNN_STATUS_SUCCESS)
-            for (int64_t i = 0; i < n; i++)
-                if (numerical[i] == CUDNN_NUMERICAL_NOTE_TENSOR_CORE
-                    || numerical[i] == CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS) return false;
+        auto status = cudnnBackendGetAttribute(eng.d, CUDNN_ATTR_ENGINE_NUMERICAL_NOTE,
+                CUDNN_TYPE_NUMERICAL_NOTE, CUDNN_NUMERICAL_NOTE_TYPE_COUNT, &n, numerical);
+        if (status != CUDNN_STATUS_SUCCESS) {
+            if (deterministic) return false;
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                if (fp32 && !allow_tf32
+                        && (numerical[i] == CUDNN_NUMERICAL_NOTE_TENSOR_CORE
+                            || numerical[i] == CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS))
+                    return false;
+                if (deterministic && numerical[i] == CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC)
+                    return false;
+            }
+        }
     }
     return true;
 }
@@ -234,8 +249,19 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     const bool prefer_no_workspace = !r.benchmark && r.kind == CONV_PLAN_FWD
         && fp32 && !r.allow_tf32 && (singleton_axis(2) || singleton_axis(3))
         && r.wdim[2] * r.wdim[3] <= 32;
-    int max_candidates = r.benchmark ? 6 : 1;
+    cudaStream_t stream = cuda_compute_stream(current_device());
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
+        cudaGetLastError();
+        capture = cudaStreamCaptureStatusNone;
+    }
+    const bool can_time = r.benchmark && capture == cudaStreamCaptureStatusNone;
+    int max_candidates = can_time ? 20 : 1;
     for (auto mode : modes) {
+        if (mode == CUDNN_HEUR_MODE_FALLBACK && !candidates.empty()) break;
+        const int mode_cap = can_time
+            ? (mode == CUDNN_HEUR_MODE_B ? 12 : max_candidates)
+            : 1;
         Desc heur(CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR);
         heur.set(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &graph.d);
         heur.set(CUDNN_ATTR_ENGINEHEUR_MODE, CUDNN_TYPE_HEUR_MODE, 1, &mode);
@@ -249,8 +275,8 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         int64_t got = 0;
         cudnnBackendGetAttribute(heur.d, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR,
             count, &got, cfgs.data());
-        for (int64_t i = 0; i < got && (int)candidates.size() < max_candidates; i++) {
-            if (!engine_allowed(cfgs[i], fp32, r.allow_tf32)) continue;
+        for (int64_t i = 0; i < got && (int)candidates.size() < mode_cap; i++) {
+            if (!engine_allowed(cfgs[i], fp32, r.allow_tf32, r.deterministic != 0)) continue;
             Desc plan(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
             plan.set(CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &cudnn_handle);
             plan.set(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &cfgs[i]);
@@ -267,7 +293,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
             candidates.push_back({plan.release(), ws});
         }
         for (auto c : cfgs) if (c) cudnnBackendDestroyDescriptor(c);
-        if (candidates.size()) break;
+        if (!can_time && !candidates.empty()) break;
     }
     if (first_with_workspace.plan) {
         if (candidates.empty()) candidates.push_back(first_with_workspace);
@@ -275,19 +301,22 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
     }
     if (candidates.empty()) return;
     int best = 0;
-    if (candidates.size() > 1) {
-        // Measure like cudnnFind: warm once, time twice, keep the fastest.
+    float best_ms = 1e30f;
+    if (candidates.size() > 1 || (can_time && candidates.size() == 1)) {
+        // Measure on the active compute stream: warm once, time four runs, keep the fastest.
         cudaEvent_t start, stop;
         cudaEventCreate(&start); cudaEventCreate(&stop);
-        float best_ms = 1e30f;
         for (size_t i = 0; i < candidates.size(); i++) {
             size_t allocation; void* ws = nullptr;
             if (candidates[i].ws) ws = runtime_executor().temp_allocator->alloc(candidates[i].ws, allocation);
             float ms = 1e30f;
             if (execute(candidates[i].plan, x, w, y, ws)) {
-                cudaEventRecord(start);
-                bool ok = execute(candidates[i].plan, x, w, y, ws) && execute(candidates[i].plan, x, w, y, ws);
-                cudaEventRecord(stop); cudaEventSynchronize(stop);
+                cudaEventRecord(start, stream);
+                bool ok = execute(candidates[i].plan, x, w, y, ws)
+                    && execute(candidates[i].plan, x, w, y, ws)
+                    && execute(candidates[i].plan, x, w, y, ws)
+                    && execute(candidates[i].plan, x, w, y, ws);
+                cudaEventRecord(stop, stream); cudaEventSynchronize(stop);
                 if (ok) cudaEventElapsedTime(&ms, start, stop);
             }
             if (ws) runtime_executor().temp_allocator->free(ws, candidates[i].ws, allocation);
@@ -303,6 +332,7 @@ inline void build(const ConvPlanRequest& r, ConvPlanEntry& e, void* x, void* w, 
         if ((int)i != best) cudnnBackendDestroyDescriptor(candidates[i].plan);
     e.plan = candidates[best].plan;
     e.workspace = candidates[best].ws;
+    e.best_ms = best_ms;
     e.owned.reserve(6);
     e.owned.push_back(X.release()); e.owned.push_back(W.release()); e.owned.push_back(Y.release());
     e.owned.push_back(conv.release()); e.owned.push_back(op.release()); e.owned.push_back(graph.release());
@@ -350,22 +380,26 @@ inline ConvPlanRequest conv_plan_request(
     // build picks.
     r.allow_tf32 = math_type == CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION;
     // The default (-1) and an explicit 1 both time candidates; an explicit
-    // 0 must select the heuristic path for every layout and dtype. Otherwise
-    // disabling benchmark does not make channels-last plan selection stable.
-    r.benchmark = cudnn_benchmark != 0;
+    // 0 selects the heuristic path outside inference static-graph capture.
+    // During inference static-graph capture (keep_graph == 2 && no_grad),
+    // forward half/bf16 convolutions time deterministic heuristic plans once
+    // per shape before CUDA-graph replay.
+    const bool deterministic = backend_deterministic_algorithms_enabled();
+    r.deterministic = deterministic ? 1 : 0;
+    const bool half_capture_fwd = kind == CONV_PLAN_FWD
+        && (dtype_x == CUDNN_DATA_HALF || dtype_x == CUDNN_DATA_BFLOAT16)
+        && cudnn_capture_benchmark_enabled();
+    r.benchmark = (!deterministic && (cudnn_benchmark != 0 || half_capture_fwd)) ? 1 : 0;
     return r;
 }
 
-// Runs the convolution through a cached backend plan. Returns false when the
-// backend declined the request (also cached), and the caller must then use
-// its legacy path.
-inline bool cudnn_conv_backend_run(const ConvPlanRequest& r, void* x, void* w, void* y) {
+inline ConvPlanEntry* cudnn_conv_backend_entry(const ConvPlanRequest& r, void* x, void* w, void* y) {
     if (r.dtype_x == CUDNN_DATA_DOUBLE || (((uintptr_t)x | (uintptr_t)w | (uintptr_t)y) & 15))
-        return false;
+        return nullptr;
     auto& cache = conv_plan_cache();
     auto it = cache.find(r);
     if (it == cache.end()) {
-        if (cache.size() >= 4096) return false;
+        if (cache.size() >= 4096) return nullptr;
         it = cache.emplace(r, ConvPlanEntry()).first;
         initialize_conv_plan_owner(it->second);
         try {
@@ -376,12 +410,25 @@ inline bool cudnn_conv_backend_run(const ConvPlanRequest& r, void* x, void* w, v
         }
     }
     auto& e = it->second;
-    if (!e.valid) return false;
+    if (!e.valid) return nullptr;
+    return &e;
+}
+
+inline void cudnn_conv_backend_execute_entry(const ConvPlanEntry& e, int64 kind, void* x, void* w, void* y) {
     size_t allocation; void* ws = nullptr;
     if (e.workspace) ws = runtime_executor().temp_allocator->alloc(e.workspace, allocation);
     bool ok = conv_plan_detail::execute(e.plan, x, w, y, ws);
     if (ws) runtime_executor().temp_allocator->free(ws, e.workspace, allocation);
-    ASSERT(ok) << "cuDNN backend convolution execution failed for kind" << r.kind;
+    ASSERT(ok) << "cuDNN backend convolution execution failed for kind" << kind;
+}
+
+// Runs the convolution through a cached backend plan. Returns false when the
+// backend declined the request (also cached), and the caller must then use
+// its legacy path.
+inline bool cudnn_conv_backend_run(const ConvPlanRequest& r, void* x, void* w, void* y) {
+    ConvPlanEntry* e = cudnn_conv_backend_entry(r, x, w, y);
+    if (!e) return false;
+    cudnn_conv_backend_execute_entry(*e, r.kind, x, w, y);
     return true;
 }
 

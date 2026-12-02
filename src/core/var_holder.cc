@@ -2541,6 +2541,8 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                             && version->value.load(std::memory_order_relaxed)))) Py_RETURN_NONE;
         if (!op->is_storage_view() && !pure_ops.count(op->name()))
             Py_RETURN_NONE;
+        if (epoch < 0 && op->is_op(op_ids::array()) && value->num != 1)
+            Py_RETURN_NONE;
         for (auto* input : op->inputs()) stack.push_back(input);
     }
     return guards.release();
@@ -2577,12 +2579,17 @@ PyObject* VarHolder::step_guarded_array(int64 epoch) {
 }
 
 PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
-    if (!can_guard_step_readback() || var->num != 1 || !var->dtype().is_bool())
+    const bool pure_const = (epoch < 0);
+    const bool allowed = pure_const
+        ? (state_capture && !capture_saw_readback && keep_graph == 2)
+        : can_guard_step_readback();
+    if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;
     ExecutorEntryScope entry;
     PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 4ll * 1024ll * 1024ll));
     if (!guards.obj) return nullptr;
     if (guards.obj == Py_None) Py_RETURN_NONE;
+    if (pure_const && PyList_GET_SIZE(guards.obj) != 0) Py_RETURN_NONE;
     PyObjHolder scalar(to_py_object(read_item(false)));
     if (!scalar.obj) return nullptr;
     return PyTuple_Pack(2, scalar.obj, guards.obj);

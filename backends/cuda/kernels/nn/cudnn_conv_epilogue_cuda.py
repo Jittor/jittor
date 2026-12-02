@@ -31,6 +31,7 @@ _FLAG_HAS_SCALE = 4
 _FLAG_HAS_BIAS = 8
 _FLAG_HAS_RESIDUAL = 16
 _FLAG_PARAM_FP32 = 32
+_FLAG_BENCHMARK = 64
 
 _lock = threading.Lock()
 _state = {}
@@ -158,6 +159,8 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     """
     if not jt.flags.use_cuda or not jt.flags.no_grad or jt.flags.amp_reg:
         return None
+    if jt.core.backend_deterministic_algorithms_enabled():
+        return None
     if w_oihw:
         return None
     dtype_name = _jittor_dtype_name(x.dtype)
@@ -239,6 +242,12 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
                       sh, sw, ph, pw, dh, dw):
         return None
 
+    from jittor._runtime.backend_libraries import get_library_ops
+    cudnn_ops = get_library_ops("cudnn")
+    bench_flag = cudnn_ops.get_benchmark() if cudnn_ops is not None and hasattr(cudnn_ops, "get_benchmark") else 0
+    if jt.flags.keep_graph == 2 or bench_flag != 0:
+        flags |= _FLAG_BENCHMARK
+
     if _HEADER_TEXT[0] is None:
         _HEADER_TEXT[0] = _HEADER_TMPL.format(descriptor=_DESCRIPTOR)
 
@@ -248,9 +257,6 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     else:
         y_storage = jt.code((n, oh, ow, cout), x.dtype, inputs,
                             cuda_header=_HEADER_TEXT[0], cuda_src=src)
-    if jt.flags.keep_graph == 2:
-        from jittor._runtime.step_capture import _remember_pure_code
-        y_storage = _remember_pure_code(y_storage)
     from jittor.nn.functional._layout import channels_last_view
     return channels_last_view(y_storage), y_storage
 

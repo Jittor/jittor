@@ -84,6 +84,168 @@ __global__ void _jt_resize_bilinear_fwd_k(
     }
 }
 
+template <typename T, typename VecT, typename AccT, int VEC>
+__global__ void _jt_resize_bilinear_nhwc_3d_k(
+    const VecT* __restrict__ xp,
+    VecT* __restrict__ yp,
+    int64_t H, int64_t W,
+    int64_t oH, int64_t oW, int64_t Cvec,
+    int align_corners, int tf_mode
+) {
+    const int64_t oh = (int64_t)blockIdx.y;
+    const int64_t n = (int64_t)blockIdx.z;
+    const int64_t row_vecs = oW * Cvec;
+    const int64_t in_row_stride = W * Cvec;
+    const int64_t in_batch_offset = n * H * in_row_stride;
+    const int64_t out_row_offset = (n * oH + oh) * row_vecs;
+
+    AccT x = _jt_rs_coord<AccT>(oh, H, oH, align_corners, tf_mode);
+    int64_t fx = (int64_t)_jt_rs_floor(x);
+    int64_t cx = fx + 1;
+    AccT dx = x - (AccT)fx;
+    AccT dnx = (AccT)1 - dx;
+    if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+    if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+
+    const VecT* r0 = xp + in_batch_offset + fx * in_row_stride;
+    const VecT* r1 = xp + in_batch_offset + cx * in_row_stride;
+    VecT* yrow = yp + out_row_offset;
+
+    const bool use_u32 = (row_vecs <= 0x7fffffffLL);
+    const uint32_t u_cvec = (uint32_t)Cvec;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < row_vecs;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        int64_t ow, cv;
+        if (use_u32) {
+            uint32_t u = (uint32_t)idx;
+            uint32_t u_ow = u / u_cvec;
+            ow = (int64_t)u_ow;
+            cv = (int64_t)(u - u_ow * u_cvec);
+        } else {
+            ow = idx / Cvec;
+            cv = idx - ow * Cvec;
+        }
+
+        AccT y = _jt_rs_coord<AccT>(ow, W, oW, align_corners, tf_mode);
+        int64_t fy = (int64_t)_jt_rs_floor(y);
+        int64_t cy = fy + 1;
+        AccT dy = y - (AccT)fy;
+        AccT dny = (AccT)1 - dy;
+        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+
+        const int64_t fy_off = fy * Cvec + cv;
+        const int64_t cy_off = cy * Cvec + cv;
+        const VecT va = __ldg(&r0[fy_off]);
+        const VecT vb = __ldg(&r1[fy_off]);
+        const VecT vc = __ldg(&r0[cy_off]);
+        const VecT vd = __ldg(&r1[cy_off]);
+
+        const T* pa = reinterpret_cast<const T*>(&va);
+        const T* pb = reinterpret_cast<const T*>(&vb);
+        const T* pc = reinterpret_cast<const T*>(&vc);
+        const T* pd = reinterpret_cast<const T*>(&vd);
+
+        VecT vout;
+        T* po = reinterpret_cast<T*>(&vout);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            AccT a = (AccT)pa[k];
+            AccT b = (AccT)pb[k];
+            AccT c = (AccT)pc[k];
+            AccT d = (AccT)pd[k];
+            AccT ab = dx * b + dnx * a;
+            AccT cd = dx * d + dnx * c;
+            po[k] = (T)(ab * dny + cd * dy);
+        }
+        yrow[idx] = vout;
+    }
+}
+
+template <typename T, typename VecT, typename AccT, int VEC>
+__global__ void _jt_resize_bilinear_nhwc_vec_k(
+    const VecT* __restrict__ xp,
+    VecT* __restrict__ yp,
+    int64_t N, int64_t H, int64_t W,
+    int64_t oH, int64_t oW, int64_t Cvec,
+    int align_corners, int tf_mode
+) {
+    const int64_t total = N * oH * oW * Cvec;
+    const int64_t in_row_stride = W * Cvec;
+    const int64_t in_batch_stride = H * in_row_stride;
+    const bool use_u32 = (total <= 0x7fffffffLL);
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        int64_t n, oh, ow, cv;
+        if (use_u32) {
+            uint32_t u = (uint32_t)idx;
+            uint32_t u_cvec = (uint32_t)Cvec;
+            uint32_t u_ow = (uint32_t)oW;
+            uint32_t u_oh = (uint32_t)oH;
+            uint32_t pix = u / u_cvec;
+            cv = (int64_t)(u - pix * u_cvec);
+            uint32_t row = pix / u_ow;
+            ow = (int64_t)(pix - row * u_ow);
+            uint32_t un = row / u_oh;
+            n = (int64_t)un;
+            oh = (int64_t)(row - un * u_oh);
+        } else {
+            int64_t pix = idx / Cvec;
+            cv = idx - pix * Cvec;
+            int64_t row = pix / oW;
+            ow = pix - row * oW;
+            n = row / oH;
+            oh = row - n * oH;
+        }
+
+        AccT x = _jt_rs_coord<AccT>(oh, H, oH, align_corners, tf_mode);
+        AccT y = _jt_rs_coord<AccT>(ow, W, oW, align_corners, tf_mode);
+
+        int64_t fx = (int64_t)_jt_rs_floor(x);
+        int64_t fy = (int64_t)_jt_rs_floor(y);
+        int64_t cx = fx + 1;
+        int64_t cy = fy + 1;
+        AccT dx = x - (AccT)fx;
+        AccT dy = y - (AccT)fy;
+        AccT dnx = (AccT)1 - dx;
+        AccT dny = (AccT)1 - dy;
+
+        if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+        if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+
+        const VecT* base = xp + n * in_batch_stride + cv;
+        const VecT* r0 = base + fx * in_row_stride;
+        const VecT* r1 = base + cx * in_row_stride;
+        const VecT va = r0[fy * Cvec];
+        const VecT vb = r1[fy * Cvec];
+        const VecT vc = r0[cy * Cvec];
+        const VecT vd = r1[cy * Cvec];
+
+        const T* pa = reinterpret_cast<const T*>(&va);
+        const T* pb = reinterpret_cast<const T*>(&vb);
+        const T* pc = reinterpret_cast<const T*>(&vc);
+        const T* pd = reinterpret_cast<const T*>(&vd);
+
+        VecT vout;
+        T* po = reinterpret_cast<T*>(&vout);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            AccT a = (AccT)pa[k];
+            AccT b = (AccT)pb[k];
+            AccT c = (AccT)pc[k];
+            AccT d = (AccT)pd[k];
+            AccT ab = dx * b + dnx * a;
+            AccT cd = dx * d + dnx * c;
+            po[k] = (T)(ab * dny + cd * dy);
+        }
+        yp[idx] = vout;
+    }
+}
+
 template <typename T, typename AccT>
 __global__ void _jt_resize_bilinear_bwd_k(
     const T* __restrict__ dop,
@@ -128,7 +290,205 @@ __global__ void _jt_resize_bilinear_bwd_k(
         atomicAdd(&dxplane[cx * W + cy], g * dx * dy);
     }
 }
+
+template <typename VecT>
+__global__ void _jt_nearest2x_nhwc_vec_k(
+    const VecT* __restrict__ xp,
+    VecT* __restrict__ yp,
+    int64_t N, int64_t H, int64_t W, int64_t Cvec
+) {
+    const int64_t row_vecs = W * Cvec;
+    const int64_t out_row_vecs = 2 * row_vecs;
+    const int64_t total = N * H * row_vecs;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nh = idx / row_vecs;
+        const int64_t rem = idx - nh * row_vecs;
+        const int64_t w = rem / Cvec;
+        const int64_t cv = rem - w * Cvec;
+        const VecT v = xp[idx];
+        const int64_t out_row0 = (nh * 2) * out_row_vecs + (w * 2) * Cvec + cv;
+        const int64_t out_row1 = out_row0 + out_row_vecs;
+        yp[out_row0] = v;
+        yp[out_row0 + Cvec] = v;
+        yp[out_row1] = v;
+        yp[out_row1 + Cvec] = v;
+    }
+}
+
+template <typename T>
+__global__ void _jt_nearest2x_nchw_fwd_k(
+    const T* __restrict__ xp,
+    T* __restrict__ yp,
+    int64_t NC, int64_t H, int64_t W
+) {
+    const int64_t total = NC * H * W;
+    const int64_t oW = W * 2;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nch = idx / W;
+        const int64_t w = idx - nch * W;
+        const T v = xp[idx];
+        const int64_t base0 = (nch * 2) * oW + w * 2;
+        const int64_t base1 = base0 + oW;
+        yp[base0] = v;
+        yp[base0 + 1] = v;
+        yp[base1] = v;
+        yp[base1 + 1] = v;
+    }
+}
+
+__global__ void _jt_nearest2x_nchw_fwd_f32x4_k(
+    const float4* __restrict__ xp,
+    float4* __restrict__ yp,
+    int64_t NC, int64_t H, int64_t W4
+) {
+    const int64_t total = NC * H * W4;
+    const int64_t oW4 = W4 * 2;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nch = idx / W4;
+        const int64_t w4 = idx - nch * W4;
+        const float4 v = xp[idx];
+        const float4 lo = make_float4(v.x, v.x, v.y, v.y);
+        const float4 hi = make_float4(v.z, v.z, v.w, v.w);
+        const int64_t base0 = (nch * 2) * oW4 + w4 * 2;
+        const int64_t base1 = base0 + oW4;
+        yp[base0] = lo;
+        yp[base0 + 1] = hi;
+        yp[base1] = lo;
+        yp[base1 + 1] = hi;
+    }
+}
+
+template <typename T>
+__global__ void _jt_nearest2x_nchw_bwd_k(
+    const T* __restrict__ dop,
+    T* __restrict__ dxp,
+    int64_t NC, int64_t H, int64_t W
+) {
+    const int64_t total = NC * H * W;
+    const int64_t oW = W * 2;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nch = idx / W;
+        const int64_t w = idx - nch * W;
+        const int64_t base0 = (nch * 2) * oW + w * 2;
+        const int64_t base1 = base0 + oW;
+        float s = (float)dop[base0] + (float)dop[base0 + 1]
+                + (float)dop[base1] + (float)dop[base1 + 1];
+        dxp[idx] = (T)s;
+    }
+}
+
+__global__ void _jt_nearest2x_nchw_bwd_f32x4_k(
+    const float4* __restrict__ dop,
+    float4* __restrict__ dxp,
+    int64_t NC, int64_t H, int64_t W4
+) {
+    const int64_t total = NC * H * W4;
+    const int64_t oW4 = W4 * 2;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (int64_t)gridDim.x * blockDim.x) {
+        const int64_t nch = idx / W4;
+        const int64_t w4 = idx - nch * W4;
+        const int64_t base0 = (nch * 2) * oW4 + w4 * 2;
+        const int64_t base1 = base0 + oW4;
+        const float4 a0 = dop[base0], a1 = dop[base0 + 1];
+        const float4 b0 = dop[base1], b1 = dop[base1 + 1];
+        dxp[idx] = make_float4(
+            (a0.x + a0.y) + (b0.x + b0.y),
+            (a0.z + a0.w) + (b0.z + b0.w),
+            (a1.x + a1.y) + (b1.x + b1.y),
+            (a1.z + a1.w) + (b1.z + b1.w));
+    }
+}
 """
+
+
+def _resize_bilinear_nhwc_fwd_code(source, out_h, out_w, align_corners, tf_mode):
+    dname = _dtype_name(source.dtype)
+    acc_t = "double" if dname == "float64" else "float"
+    elem_bytes = 2 if dname in ("float16", "bfloat16") else (4 if dname == "float32" else 8)
+    vec16 = 16 // elem_bytes
+    vec8 = 8 // elem_bytes
+    n, _, _, c = (int(v) for v in source.shape)
+
+    def _launch_branch(vec_t, vec_n, ptr_cast, cvec_expr):
+        if ptr_cast:
+            in_arg = f"reinterpret_cast<const {vec_t}*>(in0_p)"
+            out_arg = f"reinterpret_cast<{vec_t}*>(out0_p)"
+        else:
+            in_arg = "in0_p"
+            out_arg = "out0_p"
+        return f"""
+            const int64_t Cvec = {cvec_expr};
+            const int64_t row_vecs = oW * Cvec;
+            if (N > 0 && oH > 0 && row_vecs > 0) {{
+                if (oH <= 65535 && N <= 65535) {{
+                    const int64_t raw_bx = (row_vecs + threads - 1) / threads;
+                    const unsigned bx = (unsigned)(raw_bx > 65535 ? 65535 : raw_bx);
+                    _jt_resize_bilinear_nhwc_3d_k<in0_type, {vec_t}, {acc_t}, {vec_n}>
+                        <<<dim3(bx, (unsigned)oH, (unsigned)N), threads>>>(
+                            {in_arg}, {out_arg},
+                            H, W, oH, oW, Cvec,
+                            (int)data["align"], (int)data["tf_mode"]
+                        );
+                }} else {{
+                    const int64_t total = N * oH * row_vecs;
+                    const int64_t raw_blocks = (total + threads - 1) / threads;
+                    const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                    _jt_resize_bilinear_nhwc_vec_k<in0_type, {vec_t}, {acc_t}, {vec_n}>
+                        <<<blocks, threads>>>(
+                            {in_arg}, {out_arg},
+                            N, H, W, oH, oW, Cvec,
+                            (int)data["align"], (int)data["tf_mode"]
+                        );
+                }}
+                CHECK(0 == cudaGetLastError());
+            }}"""
+
+    vec8_branch = ""
+    if vec8 > 1:
+        vec8_branch = (
+            "\n        } else if ((row_bytes & 7u) == 0 && (ptr_bits & 7u) == 0) {"
+            + _launch_branch("uint2", vec8, True, f"C / {vec8}")
+        )
+    vec2_branch = ""
+    if elem_bytes == 2:
+        vec2_branch = (
+            "\n        } else if ((row_bytes & 3u) == 0 && (ptr_bits & 3u) == 0) {"
+            + _launch_branch("uint32_t", 2, True, "C >> 1")
+        )
+    return jt.code(
+        [n, out_h, out_w, c],
+        source.dtype,
+        [source],
+        cuda_header=_RESIZE_CUDA_HEADER,
+        cuda_src=f"""
+        const int64_t N = (int64_t)in0->shape[0];
+        const int64_t H = (int64_t)in0->shape[1];
+        const int64_t W = (int64_t)in0->shape[2];
+        const int64_t C = (int64_t)in0->shape[3];
+        const int64_t oH = (int64_t)out0->shape[1];
+        const int64_t oW = (int64_t)out0->shape[2];
+        const size_t row_bytes = (size_t)C * sizeof(in0_type);
+        const size_t ptr_bits = (size_t)in0_p | (size_t)out0_p;
+        constexpr int threads = 256;
+        if ((row_bytes & 15u) == 0 && (ptr_bits & 15u) == 0) {{{_launch_branch("uint4", vec16, True, f"C / {vec16}")}{vec8_branch}{vec2_branch}
+        }} else {{{_launch_branch("in0_type", 1, False, "C")}
+        }}
+        """,
+        data={
+            "align": float(1 if align_corners else 0),
+            "tf_mode": float(1 if tf_mode else 0),
+        },
+    )
 
 
 def _resize_bilinear_fwd_code(x, out_h, out_w, align_corners, tf_mode):
@@ -203,14 +563,17 @@ def _resize_bilinear_bwd_code(dout, in_shape, align_corners, tf_mode):
 
 
 class _ResizeBilinear2dCuda(jt.Function):
-    def __init__(self, out_h, out_w, align_corners, tf_mode):
+    def __init__(self, out_h, out_w, align_corners, tf_mode, mode="bilinear"):
         self.out_h = out_h
         self.out_w = out_w
         self.align_corners = align_corners
         self.tf_mode = tf_mode
+        self.mode = mode
 
     def execute(self, x):
-        self.in_shape = tuple(x.shape)
+        self.in_shape = tuple(int(v) for v in x.shape)
+        if self.mode == "nearest":
+            return _nearest2x_nchw_fwd_code(x.contiguous())
         return _resize_bilinear_fwd_code(
             x.contiguous(), self.out_h, self.out_w, self.align_corners, self.tf_mode
         )
@@ -219,26 +582,165 @@ class _ResizeBilinear2dCuda(jt.Function):
         if dout is None:
             return None
         with device_scope_like(dout):
+            if self.mode == "nearest":
+                return _nearest2x_nchw_bwd_code(dout.contiguous(), self.in_shape)
             return _resize_bilinear_bwd_code(
                 dout.contiguous(), self.in_shape, self.align_corners, self.tf_mode
             )
+
+
+def _nearest2x_nhwc_fwd_code(source):
+    n, h, w, c = (int(v) for v in source.shape)
+    return jt.code(
+        [n, h * 2, w * 2, c],
+        source.dtype,
+        [source],
+        cuda_header=_RESIZE_CUDA_HEADER,
+        cuda_src="""
+        const int64_t N = (int64_t)in0->shape[0];
+        const int64_t H = (int64_t)in0->shape[1];
+        const int64_t W = (int64_t)in0->shape[2];
+        const int64_t C = (int64_t)in0->shape[3];
+        const size_t elem_bytes = sizeof(in0_type);
+        const size_t row_bytes = (size_t)C * elem_bytes;
+        constexpr int threads = 256;
+        if ((row_bytes & 15u) == 0 && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
+            const int64_t Cvec = (int64_t)(row_bytes / 16u);
+            const int64_t total = N * H * W * Cvec;
+            if (total > 0) {
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_nearest2x_nhwc_vec_k<uint4><<<blocks, threads>>>(
+                    reinterpret_cast<const uint4*>(in0_p),
+                    reinterpret_cast<uint4*>(out0_p), N, H, W, Cvec);
+                CHECK(0 == cudaGetLastError());
+            }
+        } else {
+            const int64_t total = N * H * W * C;
+            if (total > 0) {
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_nearest2x_nhwc_vec_k<in0_type><<<blocks, threads>>>(
+                    in0_p, out0_p, N, H, W, C);
+                CHECK(0 == cudaGetLastError());
+            }
+        }
+        """,
+    )
+
+
+def _nearest2x_nchw_fwd_code(x):
+    n, c, h, w = (int(v) for v in x.shape)
+    return jt.code(
+        [n, c, h * 2, w * 2],
+        x.dtype,
+        [x],
+        cuda_header=_RESIZE_CUDA_HEADER,
+        cuda_src="""
+        const int64_t NC = (int64_t)in0->shape[0] * (int64_t)in0->shape[1];
+        const int64_t H = (int64_t)in0->shape[2];
+        const int64_t W = (int64_t)in0->shape[3];
+        constexpr int threads = 256;
+        if (sizeof(in0_type) == 4 && (W & 3) == 0
+                && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
+            const int64_t W4 = W >> 2;
+            const int64_t total = NC * H * W4;
+            if (total > 0) {
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_nearest2x_nchw_fwd_f32x4_k<<<blocks, threads>>>(
+                    reinterpret_cast<const float4*>(in0_p),
+                    reinterpret_cast<float4*>(out0_p), NC, H, W4);
+                CHECK(0 == cudaGetLastError());
+            }
+        } else {
+            const int64_t total = NC * H * W;
+            if (total > 0) {
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_nearest2x_nchw_fwd_k<in0_type><<<blocks, threads>>>(
+                    in0_p, out0_p, NC, H, W);
+                CHECK(0 == cudaGetLastError());
+            }
+        }
+        """,
+    )
+
+
+def _nearest2x_nchw_bwd_code(dout, in_shape):
+    return jt.code(
+        list(in_shape),
+        dout.dtype,
+        [dout],
+        cuda_header=_RESIZE_CUDA_HEADER,
+        cuda_src="""
+        const int64_t NC = (int64_t)out0->shape[0] * (int64_t)out0->shape[1];
+        const int64_t H = (int64_t)out0->shape[2];
+        const int64_t W = (int64_t)out0->shape[3];
+        constexpr int threads = 256;
+        if (sizeof(in0_type) == 4 && (W & 3) == 0
+                && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
+            const int64_t W4 = W >> 2;
+            const int64_t total = NC * H * W4;
+            if (total > 0) {
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_nearest2x_nchw_bwd_f32x4_k<<<blocks, threads>>>(
+                    reinterpret_cast<const float4*>(in0_p),
+                    reinterpret_cast<float4*>(out0_p), NC, H, W4);
+                CHECK(0 == cudaGetLastError());
+            }
+        } else {
+            const int64_t total = NC * H * W;
+            if (total > 0) {
+                const int64_t raw_blocks = (total + threads - 1) / threads;
+                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
+                _jt_nearest2x_nchw_bwd_k<in0_type><<<blocks, threads>>>(
+                    in0_p, out0_p, NC, H, W);
+                CHECK(0 == cudaGetLastError());
+            }
+        }
+        """,
+    )
 
 
 def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mode=False):
     if (mode == "bicubic" and img.ndim == 4 and _dtype_name(img.dtype) == "float32"
             and _supports_bicubic(img, size, mode, align_corners, tf_mode)):
         return _resize_bicubic_cuda(img, size, mode, align_corners, tf_mode)
+    dname = _dtype_name(img.dtype)
+    if (mode == "nearest" and img.ndim == 4 and not align_corners
+            and dname in ("float32", "float16", "bfloat16")):
+        out_h, out_w = int(size[0]), int(size[1])
+        in_h, in_w = int(img.shape[2]), int(img.shape[3])
+        if in_h > 0 and in_w > 0 and out_h == in_h * 2 and out_w == in_w * 2:
+            from jittor.nn.functional._layout import (
+                channels_last_source, channels_last_view, records_no_grad,
+            )
+            with device_scope_like(img):
+                if records_no_grad(img):
+                    source = channels_last_source(img)
+                    if source is not None:
+                        return channels_last_view(_nearest2x_nhwc_fwd_code(source))
+                    return _nearest2x_nchw_fwd_code(img.contiguous())
+                return _ResizeBilinear2dCuda(out_h, out_w, False, False, mode="nearest")(img)
     if mode != "bilinear" or img.ndim != 4:
         return None
-    dname = _dtype_name(img.dtype)
     if dname not in ("float32", "float64", "float16", "bfloat16"):
         return None
-    # Preserve existing channels-last optimization path when active
-    from jittor.nn.functional._layout import channels_last_source, records_no_grad
-    if records_no_grad(img) and channels_last_source(img) is not None:
-        return None
+    from jittor.nn.functional._layout import (
+        channels_last_source, channels_last_view, records_no_grad,
+    )
     out_h, out_w = int(size[0]), int(size[1])
     with device_scope_like(img):
+        if records_no_grad(img):
+            source = channels_last_source(img)
+            if source is not None:
+                return channels_last_view(
+                    _resize_bilinear_nhwc_fwd_code(
+                        source, out_h, out_w, bool(align_corners), bool(tf_mode)
+                    )
+                ).stop_grad()
         if jt.flags.no_grad:
             return _resize_bilinear_fwd_code(
                 img.contiguous(), out_h, out_w, bool(align_corners), bool(tf_mode)

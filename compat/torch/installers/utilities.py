@@ -9,6 +9,7 @@ from tqdm import tqdm as _tqdm_hub
 
 from ..context import get_install_context, registry_for
 from ..fidelity import Fidelity, register_api_bindings, register_fidelity
+from .. import benchmark as _torch_benchmark
 from .. import profiler as _torch_profiler
 from .._placeholder_context import _PlaceholderContext
 
@@ -143,6 +144,22 @@ class TorchDispatchMode:
 class FakeTensorMode(_PlaceholderContext):
     """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
 
+
+
+def _set_obj_state(obj, state):
+    """Restore pickled object state (dict or (dict, slots) tuple), matching torch._utils."""
+    if isinstance(state, tuple):
+        if len(state) != 2:
+            raise RuntimeError("Invalid state tuple length %d" % len(state))
+        obj_state, slot_state = state
+    else:
+        obj_state, slot_state = state, None
+    if obj_state:
+        obj.__dict__.update(obj_state)
+    if slot_state:
+        for k, v in slot_state.items():
+            setattr(obj, k, v)
+    return obj
 
 
 def _flatten_dense_tensors(tensors):
@@ -690,6 +707,10 @@ def _api_fake_tensor_unset_fake_temporarily():
     return _ctxlib_utils.nullcontext()
 
 
+def _api_fake_tensor_is_fake(tensor=None):
+    return False
+
+
 def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
     return None
 
@@ -734,7 +755,8 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 _UTILITY_PLACEHOLDERS = frozenset((
     FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
     FlopCounterMode,
-    _api_fake_tensor_unset_fake_temporarily, _api_python_dispatch__get_current_dispatch_mode,
+    _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
+    _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     _dlpack_not_implemented, load_url,
 ))
@@ -848,6 +870,7 @@ def install(ctx):
     _tutils._rebuild_tensor_v2 = _api_tutils__rebuild_tensor_v2
     _tutils._rebuild_parameter = _api_tutils__rebuild_parameter
     _tutils._rebuild_parameter_with_state = _api_tutils__rebuild_parameter_with_state
+    _tutils._set_obj_state = _set_obj_state
     _modules["torch._utils"] = _tutils
     _tutils.is_compiling = _is_compiling
     g._utils = _tutils
@@ -993,6 +1016,7 @@ def install(ctx):
         _fake_tensor.unset_fake_temporarily = (
             _api_fake_tensor_unset_fake_temporarily
         )
+        _fake_tensor.is_fake = _api_fake_tensor_is_fake
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor
@@ -1010,6 +1034,38 @@ def install(ctx):
         _flop_counter.FlopCounterMode = FlopCounterMode
         _modules["torch.utils.flop_counter"] = _flop_counter
     g.utils.flop_counter = _modules["torch.utils.flop_counter"]
+    if "torch.utils.benchmark" not in _modules:
+        _bench = _types2.ModuleType("torch.utils.benchmark")
+        _bench.__path__ = []
+        _bench_utils = _types2.ModuleType("torch.utils.benchmark.utils")
+        _bench_utils.__path__ = []
+        _bench_common = _types2.ModuleType("torch.utils.benchmark.utils.common")
+        _bench_timer = _types2.ModuleType("torch.utils.benchmark.utils.timer")
+        _bench_compare = _types2.ModuleType("torch.utils.benchmark.utils.compare")
+        _bench.Timer = _torch_benchmark.Timer
+        _bench.Measurement = _torch_benchmark.Measurement
+        _bench.TaskSpec = _torch_benchmark.TaskSpec
+        _bench.Compare = _torch_benchmark.Compare
+        _bench_common.Measurement = _torch_benchmark.Measurement
+        _bench_common.TaskSpec = _torch_benchmark.TaskSpec
+        _bench_timer.Timer = _torch_benchmark.Timer
+        _bench_compare.Compare = _torch_benchmark.Compare
+        _bench_utils.common = _bench_common
+        _bench_utils.timer = _bench_timer
+        _bench_utils.compare = _bench_compare
+        _bench.utils = _bench_utils
+        _modules["torch.utils.benchmark"] = _bench
+        _modules["torch.utils.benchmark.utils"] = _bench_utils
+        _modules["torch.utils.benchmark.utils.common"] = _bench_common
+        _modules["torch.utils.benchmark.utils.timer"] = _bench_timer
+        _modules["torch.utils.benchmark.utils.compare"] = _bench_compare
+        register_api_bindings(
+            _bench, "torch.utils.benchmark",
+            ("Timer", "Measurement", "TaskSpec", "Compare"),
+            Fidelity.APPROXIMATE,
+            "Python timeit-backed timing with Jittor CUDA synchronization; C++ timer language and callgrind are not implemented.",
+        )
+    g.utils.benchmark = _modules["torch.utils.benchmark"]
     from jittor.compat.shim import cpp_extension as _cpp_extension
     from jittor.compat.shim.cpp_extension.torch_utils import install_cpp_extension
 

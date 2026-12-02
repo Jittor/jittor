@@ -27,6 +27,20 @@ int accelerator_count() {
     return count;
 }
 
+static std::atomic<bool> cuda_deterministic_algorithms{false};
+
+void set_deterministic_algorithms(bool enabled) {
+    if (!runtime_device_state().use_cuda || accelerator_count() <= 0)
+        throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    cuda_deterministic_algorithms.store(enabled, std::memory_order_release);
+}
+
+bool get_deterministic_algorithms() {
+    if (!runtime_device_state().use_cuda || accelerator_count() <= 0)
+        throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    return cuda_deterministic_algorithms.load(std::memory_order_acquire);
+}
+
 // The device the calling thread is actually bound to, or -1 when unknown.
 //
 // CUDA's current device is per-host-thread and starts at 0 on every new thread;
@@ -600,11 +614,11 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
     int device = target.backend == BackendId::Cpu ? source.index : target.index;
     on_device_void(device, [&] {
         if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {
-            // Small same-device feeds need compute order, not a separate
-            // transfer engine. Two event joins cost more than copying these
-            // bytes and serialize every input of a replayed step. Keep large
-            // and peer transfers on the existing copy-stream path.
-            if (source.index == target.index && size <= (64u << 10)) {
+            // Same-device ordered D2D copies already need compute-stream order:
+            // routing them to the copy stream forces two event joins and a
+            // cross-stream handoff with zero overlap opportunity. Keep peer
+            // transfers on the copy stream.
+            if (source.index == target.index) {
                 copy_async(dst, target, src, source, size,
                            backend_stream(target, BackendStreamKind::Compute));
                 return;
@@ -774,6 +788,8 @@ BackendOps make_cuda_backend() {
     ops.memory_allocate = raw_allocate;
     ops.memory_free = raw_free;
     ops.memory_info = memory_info;
+    ops.set_deterministic_algorithms = set_deterministic_algorithms;
+    ops.get_deterministic_algorithms = get_deterministic_algorithms;
     ops.check_error = check_error;
     ops.compute_stream = compute_stream;
     ops.graph_capture_begin = graph_capture_begin;

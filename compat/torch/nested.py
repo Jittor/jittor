@@ -295,6 +295,15 @@ class _NestedTensor:
     def numel(self):
         return sum(int(t.numel()) for t in self._tensors)
 
+    def _nested_tensor_size(self):
+        """Return an int64 tensor of per-element shapes matching PyTorch's nested tensor API."""
+        rows = [[int(d) for d in t.shape] for t in self._tensors]
+        arr = np.asarray(rows, dtype=np.int64)
+        out = jt.array(arr).int64()
+        if getattr(self._values, "is_cuda", False) and hasattr(out, "cuda"):
+            return out.cuda()
+        return out
+
     def numpy(self):
         return self.to_padded_tensor(0).numpy()
 

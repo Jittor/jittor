@@ -7,9 +7,16 @@ import jittor as jt
 from ...diagnostics import swallowed
 from ...permissive import install_permissive_package
 from ...transaction import active_transaction
-from ..fidelity import Fidelity, register_fidelity
+from ..fidelity import Fidelity, register_api_bindings, register_fidelity
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
+from ..quantization import (
+    MinMaxObserver,
+    PerChannelMinMaxObserver,
+    QSCHEMES,
+    install_quantized_decomposed,
+    qscheme,
+)
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
@@ -523,6 +530,10 @@ def _api_dynamo_allow_in_graph(f=None, **k):
     return f if f is not None else _identity
 
 
+def _api_dynamo_nonstrict_trace(f=None, **k):
+    return f if f is not None else _identity
+
+
 def _api_dynamo_disallow_in_graph(f=None, **k):
     return f if f is not None else _identity
 
@@ -977,13 +988,28 @@ def install(ctx):
     _bind_missing(g, "jit", _jit)
     _bind_missing(g, "ScriptModule", _jit.ScriptModule)
     _modules.setdefault("torch.jit", _jit)
-    # torch.ao: the quantization stubs eager models construct unconditionally.
+    # torch.ao: quantization stubs, min/max observers, and qschemes.
+    _bind_missing(g, "qscheme", qscheme)
+    for _qs_name, _qs_val in QSCHEMES.items():
+        _bind_missing(g, _qs_name, _qs_val)
     _adapt_module = ctx.state.get("nn_class_adapter", _identity)
     _ao = _types2.ModuleType("torch.ao")
     _ao.__path__ = []
     _ao_quantization = _types2.ModuleType("torch.ao.quantization")
+    _ao_quantization.__path__ = []
     _ao_quantization.QuantStub = _adapt_module(QuantStub)
     _ao_quantization.DeQuantStub = _adapt_module(DeQuantStub)
+    _ao_quantization.MinMaxObserver = _adapt_module(MinMaxObserver)
+    _ao_quantization.PerChannelMinMaxObserver = _adapt_module(PerChannelMinMaxObserver)
+    _ao_observer = _types2.ModuleType("torch.ao.quantization.observer")
+    _ao_observer.MinMaxObserver = _ao_quantization.MinMaxObserver
+    _ao_observer.PerChannelMinMaxObserver = _ao_quantization.PerChannelMinMaxObserver
+    _ao_quantization.observer = _ao_observer
+    _ao_fx = _types2.ModuleType("torch.ao.quantization.fx")
+    _ao_fx.__path__ = []
+    _ao_fx_decomposed = _types2.ModuleType("torch.ao.quantization.fx._decomposed")
+    _ao_fx._decomposed = _ao_fx_decomposed
+    _ao_quantization.fx = _ao_fx
     _ao_nn = _types2.ModuleType("torch.ao.nn")
     _ao_nn.__path__ = []
     _ao_quantized = _types2.ModuleType("torch.ao.nn.quantized")
@@ -992,9 +1018,18 @@ def install(ctx):
     _ao.nn = _ao_nn
     _ao_nn.quantized = _ao_quantized
     for _name, _module in (("torch.ao", _ao), ("torch.ao.quantization", _ao_quantization),
+                           ("torch.ao.quantization.observer", _ao_observer),
+                           ("torch.ao.quantization.fx", _ao_fx),
+                           ("torch.ao.quantization.fx._decomposed", _ao_fx_decomposed),
                            ("torch.ao.nn", _ao_nn), ("torch.ao.nn.quantized", _ao_quantized)):
         _modules.setdefault(_name, _module)
     _bind_missing(g, "ao", _modules["torch.ao"])
+    register_api_bindings(
+        _ao_quantization, "torch.ao.quantization",
+        ("MinMaxObserver", "PerChannelMinMaxObserver"),
+        Fidelity.APPROXIMATE,
+        "Eager min/max calibration observers computing uniform affine/symmetric qparams.",
+    )
     # torch.fx: a real, eager graph model.  DeepSpeed imports the graph IR and
     # Interpreter at module scope (runtime.engine -> compile.passes ->
     # profilers.graph_profile), so an importable placeholder is not enough:
@@ -1084,6 +1119,7 @@ def install(ctx):
     _dynamo.__path__ = []
     _dynamo.disable = _api_dynamo_disable
     _dynamo.allow_in_graph = _api_dynamo_allow_in_graph
+    _dynamo.nonstrict_trace = _api_dynamo_nonstrict_trace
     _dynamo.disallow_in_graph = _api_dynamo_disallow_in_graph
     _dynamo.assume_constant_result = _api_dynamo_assume_constant_result
     _dynamo.is_compiling = _api_dynamo_is_compiling
@@ -1125,6 +1161,7 @@ def install(ctx):
     _modules["torch._functorch.vmap"] = _functorch_vmap
     setattr(g, "_functorch", _functorch_pkg)
     install_torch_library(g, _modules)
+    install_quantized_decomposed(g, _modules.get("torch.ao.quantization.fx._decomposed"))
 
     # torch.func (functorch): functional transforms used by LoRA / meta-learning /
     # model ensembling (functorch). Jittor's autograd is graph-based, so these are

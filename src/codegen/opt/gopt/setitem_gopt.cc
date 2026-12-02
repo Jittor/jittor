@@ -36,9 +36,44 @@ static inline bool is_kept_op(Node* op) {
     return false;
 }
 
+static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
+    root = v;
+    offset = 0;
+    int guard = 0;
+    while (root && root->share_src && guard++ < 512) {
+        offset += root->share_offset;
+        root = root->share_src;
+    }
+}
+
 static void setitem_inplace(SetitemOp* op) {
     // LOGir << "in setitem_inplace";
     auto input = op->inputs().front();
+    // Reverse-BFS planning visits the tail of a chained slice-write sequence
+    // (e.g. per-expert gradients writing slices 0..E-1 into one tensor) before
+    // earlier links. Optimize earlier pending SetitemOps in the chain first so
+    // disjoint-slice dependency lifting below sees them already inplaced.
+    {
+        vector<SetitemOp*> chain;
+        for (Var* cur = input; cur && chain.size() < 256; ) {
+            Op* cur_op = cur->input();
+            if (!cur_op || !cur_op->is_op(op_ids::setitem())
+                    || !cur_op->flag(OpFlags::_has_gopt)
+                    || cur_op->flags.get(NodeFlags::_queued_for_free))
+                break;
+            auto* si = static_cast<SetitemOp*>(cur_op);
+            chain.push_back(si);
+            if (si->inputs().size() == 0) break;
+            cur = si->inputs().front();
+        }
+        for (int ci = (int)chain.size() - 1; ci >= 0; --ci) {
+            if (!chain[ci]->flag(OpFlags::_has_gopt)
+                    || chain[ci]->flags.get(NodeFlags::_queued_for_free))
+                continue;
+            chain[ci]->set_flag(OpFlags::_has_gopt, 0);
+            chain[ci]->graph_optimize();
+        }
+    }
     int owners = input->liveness.forward.count();
     int consumers = input->outputs().size();
     // State a step capture replays is owned by the capture's record too, and
@@ -184,8 +219,46 @@ static void setitem_inplace(SetitemOp* op) {
         // A value broadcast into the region does not cover it.
         return;
     }
-    add_dependency(data->input(), input->node());
-    data->share_with(input, size);
+    // Walk back past earlier inplace SetitemOps on the same root buffer whose
+    // written byte ranges are strictly disjoint from [size, size + data->size).
+    // That removes false serialization between disjoint slice producers (e.g.
+    // per-expert weight gradients writing disjoint rows of a 3D grad tensor),
+    // letting each producer run while its activations are still hot in L2.
+    // `op` itself still takes `input` as input(0), so readers of the final
+    // tensor still wait for every slice write.
+    Var* dep_input = input;
+    const size_t cur_lo = static_cast<size_t>(size);
+    const size_t cur_hi = cur_lo + static_cast<size_t>(data->size);
+    for (int hop = 0; hop < 256; ++hop) {
+        Op* prev_op = dep_input->input();
+        if (!prev_op || !prev_op->is_op(op_ids::setitem())) break;
+        auto* prev_si = static_cast<SetitemOp*>(prev_op);
+        if (prev_si->op != ns_void || prev_si->has_const_val
+                || !prev_si->ns.get(GetitemOp::_inplace)
+                || prev_si->inputs().size() < 2
+                || prev_si->outputs().size() != 1
+                || prev_si->outputs().front() != dep_input)
+            break;
+        Var* prev_in = prev_si->input(0);
+        Var* prev_data = prev_si->input(1);
+        if (!prev_in || !prev_data || prev_in == data
+                || prev_in->size != input->size
+                || prev_in->dtype() != input->dtype()
+                || dep_input->share_src != prev_in
+                || dep_input->share_offset != 0)
+            break;
+        Var *prev_in_root = nullptr, *prev_data_root = nullptr;
+        size_t prev_in_off = 0, prev_data_off = 0;
+        share_root_and_offset(prev_in, prev_in_root, prev_in_off);
+        share_root_and_offset(prev_data, prev_data_root, prev_data_off);
+        if (prev_data_root != prev_in_root || prev_data_off < prev_in_off) break;
+        const size_t prev_lo = prev_data_off - prev_in_off;
+        const size_t prev_hi = prev_lo + static_cast<size_t>(prev_data->size);
+        if (!(cur_hi <= prev_lo || prev_hi <= cur_lo)) break;
+        dep_input = prev_in;
+    }
+    add_dependency(data->input(), dep_input->node());
+    data->share_with(dep_input, size);
     rebase_saved_storage_versions(data);
     op->ns.set(GetitemOp::_inplace);
     // LOGir << input->shape << input->dtype() << data->shape << data->dtype() << vs << data->input();

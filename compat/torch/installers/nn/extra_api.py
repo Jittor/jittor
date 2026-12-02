@@ -12,6 +12,7 @@ import types as _types_nn_private
 import warnings
 from ...context import get_install_context
 from ...types import _dtype_to_str
+from jittor._core.flags import _output_requires_grad as _output_requires_grad_fn
 from jittor._runtime.dispatch import try_dispatch as _try_dispatch
 from ...tensor_state import latest_optimizer
 from ...grad import _clip_grad_norm_device
@@ -533,9 +534,14 @@ class ModuleDict(nn.Module):
         for k, v in items:
             self[k] = v
     def __setitem__(self, key, module):
-        setattr(self, key, module)
-        if key not in self._keys:
-            self._keys.append(key)
+        self.add_module(key, module)
+    def add_module(self, name, module):
+        super().add_module(name, module)
+        if name not in self._keys:
+            self._keys.append(name)
+    def clear(self):
+        for key in list(self._keys):
+            del self[key]
     def __getitem__(self, key):
         try:
             return getattr(self, key)
@@ -661,22 +667,31 @@ class LocalResponseNorm(nn.Module):
 
 
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
-    """Fuse CUDA inference normalization over a half-precision row."""
+    """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
-    if not (
-        jt.flags.no_grad
-        and name in ("float16", "bfloat16")
-        and weight is not None
-        and _dtype_to_str(weight.dtype) == name
-        and len(normalized_shape) == 1
-        and tuple(x.shape[-1:]) == normalized_shape
-        and tuple(weight.shape) == normalized_shape
-        and weight._storage_is_contiguous()
+    if (
+        weight is None
+        or _dtype_to_str(weight.dtype) != name
+        or len(normalized_shape) != 1
+        or tuple(x.shape[-1:]) != normalized_shape
+        or tuple(weight.shape) != normalized_shape
+        or not weight._storage_is_contiguous()
     ):
         return None
-    if not x._storage_is_contiguous():
-        return _try_dispatch("nn.rms_norm.view.inference", x, weight, eps)
-    return _try_dispatch("nn.rms_norm.single_round.inference", x, weight, eps)
+    if not _output_requires_grad_fn(x, weight):
+        if name not in ("float16", "bfloat16"):
+            return None
+        if not x._storage_is_contiguous():
+            return _try_dispatch("nn.rms_norm.view.inference", x, weight, eps)
+        return _try_dispatch("nn.rms_norm.single_round.inference", x, weight, eps)
+    if (
+        name in ("float32", "float16", "bfloat16")
+        and isinstance(eps, _Real)
+        and _math.isfinite(float(eps))
+        and eps > 0
+    ):
+        return _try_dispatch("nn.rms_norm.single_round.training", x, weight, float(eps))
+    return None
 
 
 class RMSNorm(nn.Module):
@@ -970,6 +985,22 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
 @_fx_wrap
 def _linear(input, weight, bias=None):
     _context = get_install_context(jt)
+    target = _context.target_namespace
+    tensor_type = _context.state["Var"]
+    param_type = _context.state.get("Parameter")
+    if (type(weight) not in (jt.Var, tensor_type, param_type)
+            or type(input) not in (jt.Var, tensor_type, param_type)
+            or (bias is not None and type(bias) not in (jt.Var, tensor_type, param_type))):
+        from ...wrapper_subclass import dispatch_subclass_op
+        lin_args = (input, weight) if bias is None else (input, weight, bias)
+        handled, res = dispatch_subclass_op(
+            target.nn.functional.linear,
+            target.ops.aten.linear.default,
+            lin_args,
+            {},
+        )
+        if handled:
+            return res
     _jt_linear = _context.state["nn_extra_native"]['_jt_linear']
     if hasattr(weight, "ndim") and weight.ndim == 1:
         out = (input * weight).sum(-1)

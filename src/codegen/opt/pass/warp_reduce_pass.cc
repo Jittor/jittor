@@ -45,9 +45,10 @@ static bool is_identifier(const string& s) {
     return true;
 }
 
-// Types __shfl_down_sync has an overload for.
+// Types __shfl_down_sync has an overload for (float16/bfloat16 shuffle in float).
 static bool shuffleable(NanoString dtype) {
     return dtype == ns_float32 || dtype == ns_float64
+        || dtype == ns_float16 || dtype == ns_bfloat16
         || dtype == ns_int32 || dtype == ns_int64
         || dtype == ns_uint32 || dtype == ns_uint64;
 }
@@ -60,6 +61,7 @@ void WarpReducePass::run() {
     ir->dfs([&](unique_ptr<KernelIR>& i) {
         if (!i->has_attr(kir::code)) return;
         bool has_direct = i->has_attr(kir::direct_store_tnum);
+        bool has_warp_direct = !no_warp_reduce && i->has_attr(kir::warp_direct_tnum);
         if (no_warp_reduce && !has_direct) return;
         auto& code = i->attrs[kir::code];
         if (!startswith(code, "atomicAdd")) return;
@@ -106,19 +108,37 @@ void WarpReducePass::run() {
         // complex64 sum of 2^20 terms was 200x less accurate than the float
         // sum of the same magnitudes (9e-6 against 4e-8).
         bool complex = var->dtype() == ns_complex64 || var->dtype() == ns_complex128;
+        bool half_float = var->dtype() == ns_float16 || var->dtype() == ns_bfloat16;
         string fallback = "atomicAdd(&(" + pointer + "[" + index + "]), " + value + ");";
+        string init_wr = half_float ? ("float _wr_value = float(" + value + ");") : ("auto _wr_value = " + value + ";");
+        string cast_wr = half_float ? ("decltype(" + value + ")(_wr_value)") : "_wr_value";
         string body;
+        string warp_direct_body;
         if (!no_warp_reduce && (shuffleable(var->dtype()) || complex)) {
             string shuffle = complex
                 ? " { _wr_value.real += __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
                   " _wr_value.imag += __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off); }"
                 : " _wr_value += __shfl_down_sync(_wr_mask, _wr_value, _wr_off);";
+            string full_shuffle = complex
+                ? " { _wr_value.real += __shfl_down_sync(0xffffffffu, _wr_value.real, _wr_off);"
+                  " _wr_value.imag += __shfl_down_sync(0xffffffffu, _wr_value.imag, _wr_off); }"
+                : " _wr_value += __shfl_down_sync(0xffffffffu, _wr_value, _wr_off);";
             string strided_shuffle = complex
                 ? " { auto _wr_pr = __shfl_down_sync(_wr_mask, _wr_value.real, _wr_off);"
                   " auto _wr_pi = __shfl_down_sync(_wr_mask, _wr_value.imag, _wr_off);"
                   " if (_wr_strided && _wr_off >= _wr_s) { _wr_value.real += _wr_pr; _wr_value.imag += _wr_pi; } }"
                 : " { auto _wr_pv = __shfl_down_sync(_wr_mask, _wr_value, _wr_off);"
                   " if (_wr_strided && _wr_off >= _wr_s) _wr_value += _wr_pv; }";
+            if (has_warp_direct) {
+                warp_direct_body =
+                    "{ unsigned _wr_tid = threadIdx.x + blockDim.x *"
+                    " (threadIdx.y + blockDim.y * threadIdx.z);"
+                    " " + init_wr +
+                    " for (int _wr_off = 16; _wr_off > 0; _wr_off >>= 1)"
+                    + full_shuffle +
+                    " if ((_wr_tid & 31) == 0)"
+                    " " + pointer + "[" + index + "] = " + cast_wr + "; }";
+            }
             body =
                 "{ auto _wr_mask = __activemask();"
                 // A lane is its linear thread index modulo 32; blockDim.x alone
@@ -126,13 +146,13 @@ void WarpReducePass::run() {
                 // emits one today, but the leader test should not depend on that.
                 " unsigned _wr_tid = threadIdx.x + blockDim.x *"
                 " (threadIdx.y + blockDim.y * threadIdx.z);"
-                " auto _wr_value = " + value + ";"
+                " " + init_wr +
                 " if (_wr_mask == 0xffffffffu && __all_sync(_wr_mask,"
                 " " + index + " == __shfl_sync(_wr_mask, " + index + ", 0))) {"
                 " for (int _wr_off = 16; _wr_off > 0; _wr_off >>= 1)"
                 + shuffle +
                 " if ((_wr_tid & 31) == 0)"
-                " atomicAdd(&(" + pointer + "[" + index + "]), _wr_value);"
+                " atomicAdd(&(" + pointer + "[" + index + "]), " + cast_wr + ");"
                 " }\n#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700\n"
                 " else {"
                 " unsigned _wr_peers = __match_any_sync(_wr_mask, (unsigned long long)(" + index + "));"
@@ -153,7 +173,7 @@ void WarpReducePass::run() {
                 " }"
                 " if (_wr_strided) {"
                 " if (_wr_lane == _wr_leader)"
-                " atomicAdd(&(" + pointer + "[" + index + "]), _wr_value);"
+                " atomicAdd(&(" + pointer + "[" + index + "]), " + cast_wr + ");"
                 " } else " + fallback +
                 " }\n#else\n"
                 " else " + fallback +
@@ -163,7 +183,12 @@ void WarpReducePass::run() {
         } else {
             return;
         }
-        if (has_direct) {
+        if (has_direct && !warp_direct_body.empty()) {
+            string tnum_var = i->attrs[kir::direct_store_tnum];
+            string wtnum_var = i->attrs[kir::warp_direct_tnum];
+            code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value
+                + "; } else if (" + wtnum_var + "==32) " + warp_direct_body + " else " + body;
+        } else if (has_direct) {
             string tnum_var = i->attrs[kir::direct_store_tnum];
             code = "if (" + tnum_var + "==1) { " + pointer + "[" + index + "]=" + value + "; } else " + body;
         } else {
