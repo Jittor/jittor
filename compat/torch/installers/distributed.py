@@ -140,10 +140,67 @@ def _clear_stale_rendezvous_atexit(rootinfo):
                       % path, exc)
 
 
+def _bootstrap_hccl_var_all_reduce(self, op="mean"):
+    return _process_group.get_default_group().all_reduce(self, op)
+
+
+def _bootstrap_hccl_var_broadcast(self, root=0):
+    return _process_group.get_default_group().broadcast(self, int(root))
+
+
+def _bootstrap_native_hccl(rank, world_size):
+    """Bind the Torch initialization boundary to the native ACL communicator."""
+    if not getattr(jt.compiler, "has_acl", False):
+        raise RuntimeError("Jittor dynamic HCCL bootstrap requires ACL")
+    rank, world_size = int(rank), int(world_size)
+    if world_size < 1 or not 0 <= rank < world_size:
+        raise ValueError("Invalid HCCL rank or world size")
+    local_world_size = int(os.environ.get(
+        "LOCAL_WORLD_SIZE", os.environ.get("RAY_LOCAL_WORLD_SIZE", world_size)))
+    rootinfo = os.environ.get("JT_HCCL_ROOTINFO_FILE", "").strip()
+    if not rootinfo:
+        directory = os.environ.get("JITTOR_DIST_RENDEZVOUS_DIR", "").strip()
+        if local_world_size != world_size and not directory:
+            raise RuntimeError(
+                "multi-node Jittor HCCL requires JT_HCCL_ROOTINFO_FILE or "
+                "JITTOR_DIST_RENDEZVOUS_DIR on shared storage")
+        directory = directory or "/tmp"
+        os.makedirs(directory, exist_ok=True)
+        key = "{}-{}".format(os.environ.get("MASTER_ADDR", "localhost"),
+                             os.environ.get("MASTER_PORT", "default"))
+        key = "".join(c if c.isalnum() or c in "_.-" else "_" for c in key)
+        rootinfo = os.path.join(directory, "jittor-hccl-{}.bin".format(key))
+    visible = [v for v in os.environ.get(
+        "ASCEND_RT_VISIBLE_DEVICES", "").split(",") if v.strip()]
+    local_rank = 0 if len(visible) == 1 else int(os.environ.get("LOCAL_RANK", rank))
+    _clear_stale_rendezvous(rootinfo, rank)
+    for name, value in (("WORLD_SIZE", world_size), ("RANK", rank),
+                        ("LOCAL_RANK", local_rank), ("ROOTINFO_FILE", rootinfo)):
+        set_env("JT_HCCL_" + name, value)
+    set_env("JT_BUILD_USE_MPI", "0")
+    set_flag(jt.flags, "use_cuda", 1)
+    jt.compile_extern.setup_hccl(no_mpi=True)
+    module = jt.compile_extern.get_library("hccl")
+    if module is None:
+        raise RuntimeError("Jittor HCCL setup did not publish collective ops")
+    # Compilation has returned and released its lock before ranks rendezvous.
+    module.hccl_init()
+    if not module.hccl_is_initialized():
+        raise RuntimeError("Jittor HCCL communicator initialization failed")
+    jt.compile_extern.rank = rank
+    jt.compile_extern.world_size = world_size
+    jt.compile_extern.in_mpi = True
+    jt.core.Var.mpi_all_reduce = _bootstrap_hccl_var_all_reduce
+    jt.core.Var.mpi_broadcast = _bootstrap_hccl_var_broadcast
+    return True
+
+
 def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
     if not _is_truthy(os.environ.get("JITTOR_TORCH_DISTRIBUTED_AUTO_INIT")):
         return False
     backend_name = str(backend or "nccl").lower()
+    if _backend_matches_active(backend_name, "hccl"):
+        return _bootstrap_native_hccl(rank, world_size)
     if "nccl" not in backend_name:
         raise NotImplementedError(
             "Jittor dynamic torch.distributed bootstrap currently supports NCCL only"
@@ -352,8 +409,23 @@ def _reduce_name(op, reduce_op):
     )
 
 
+def _mixed_cpu_group(tensor, group):
+    context = get_install_context(jt).state["distributed_api"]
+    cpu_group = context["state"].get("mixed_cpu_group")
+    if (cpu_group is not None
+            and (group is None or group is context["world_group"]
+                 or group is _process_group.get_default_group())
+            and jt.core.dispatch_context([tensor])[0] == "cpu"):
+        return cpu_group
+    return None
+
+
 def _native_all_gather_flat(tensor, group=None):
     flat = tensor.reshape((-1,))
+    cpu_group = _mixed_cpu_group(flat, group)
+    if cpu_group is not None:
+        with jt.flag_scope(use_cuda=0):
+            return cpu_group.all_gather(flat)
     if group is not None:
         return _process_group.all_gather(flat, group=group)
     return _collectives._all_gather_shards(flat)
@@ -478,7 +550,13 @@ def _init_process_group(*args, **kwargs):
         backend_name is not None
         and any(tok.strip() in ("gloo", "cpu:gloo") for tok in backend_name.split(","))
     )
-    if gloo_requested and not _native_distributed_active():
+    requested_components = (
+        [part.strip() for part in backend_name.split(",")]
+        if backend_name is not None else []
+    )
+    mixed_hccl = (requested_world_size > 1 and len(requested_components) == 2
+                  and set(requested_components) == {"cpu:gloo", "npu:hccl"})
+    if gloo_requested and not mixed_hccl and not _native_distributed_active():
         _process_group.init_process_group(
             backend="gloo",
             store=store,
@@ -513,6 +591,25 @@ def _init_process_group(*args, **kwargs):
             raise RuntimeError("torch/Jittor distributed world-size mismatch")
         if "rank" in kwargs and requested_rank != _distributed_rank():
             raise RuntimeError("torch/Jittor distributed rank mismatch")
+    if mixed_hccl:
+        if world_group._get_backend_name() != "hccl":
+            raise RuntimeError("A mixed CPU/NPU process group requires native HCCL")
+        timeout = kwargs.get("timeout")
+        if store is None:
+            store, _, _ = next(_store_rendezvous(
+                "env://", rank=requested_rank, world_size=requested_world_size,
+                timeout=timeout,
+            ))
+        from jittor.distributed.gloo import GlooCommunicator
+        from jittor.distributed.store import _timeout_seconds
+
+        cpu_group = _JittorProcessGroup(name="mixed-world-cpu")
+        cpu_group._backend_kind = "gloo"
+        cpu_group._gloo_comm = GlooCommunicator(
+            store, rank=requested_rank, world_size=requested_world_size,
+            prefix="jittor/torch/mixed-world-cpu", timeout=_timeout_seconds(timeout),
+        )
+        state["mixed_cpu_group"] = cpu_group
     state["initialized"] = True
     state["store"] = store
     return None
@@ -521,6 +618,9 @@ def _init_process_group(*args, **kwargs):
 def _destroy_process_group(*args, **kwargs):
     _context = get_install_context(jt).state["distributed_api"]
     state = _context['state']
+    cpu_group = state.pop("mixed_cpu_group", None)
+    if cpu_group is not None:
+        cpu_group._gloo_comm.close()
     if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
         _process_group.destroy_process_group()
         state["store"] = None
@@ -586,6 +686,12 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
         # on -- work it is not part of.
         return _collective_result(tensor, async_op, issued=False)
     reduce_name = _reduce_name(op, _ReduceOp)
+    cpu_group = _mixed_cpu_group(tensor, group)
+    if cpu_group is not None and size > 1:
+        with jt.flag_scope(use_cuda=0):
+            result = cpu_group.all_reduce(tensor, reduce_name)
+        _copy_tensor(tensor, result)
+        return _collective_result(tensor, async_op, issued=True)
     if group is not None and hasattr(group, "_all_reduce"):
         result = group._all_reduce(tensor, reduce_name)
         _copy_tensor(tensor, result)
@@ -656,7 +762,12 @@ def _reduce_scatter_tensor(output, input, op=None, group=None, async_op=False):
     world = get_install_context(jt).state["distributed_api"]["world_group"]
     active_group = world if group is None else group
     flat = input.reshape((-1,))
-    result = (flat if size == 1 else active_group.reduce_scatter(flat))
+    cpu_group = _mixed_cpu_group(flat, group)
+    if cpu_group is not None:
+        with jt.flag_scope(use_cuda=0):
+            result = cpu_group.reduce_scatter(flat)
+    else:
+        result = flat if size == 1 else active_group.reduce_scatter(flat)
     _copy_tensor(output, result.reshape(output.shape))
     return _collective_result(output, async_op, issued=size > 1)
 
@@ -683,6 +794,12 @@ def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
         return _collective_result(tensor, async_op, issued=False)
     root = int(src if group_src is None else
                _api_dist_get_global_rank(group, group_src))
+    cpu_group = _mixed_cpu_group(tensor, group)
+    if cpu_group is not None and size > 1:
+        with jt.flag_scope(use_cuda=0):
+            result = cpu_group.broadcast(tensor, src=root)
+        _copy_tensor(tensor, result)
+        return _collective_result(tensor, async_op, issued=True)
     if size > 1:
         use_pg = (
             group is not None
