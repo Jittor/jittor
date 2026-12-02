@@ -286,9 +286,7 @@ public:
     Tensor index(std::initializer_list<indexing::TensorIndex>) const {
         throw std::runtime_error("Tensor::index is not implemented in the Jittor torch shim");
     }
-    Tensor& zero_() {
-        throw std::runtime_error("Tensor::zero_ is not implemented in the Jittor torch shim");
-    }
+    Tensor& zero_();
     Tensor& fill_(double) {
         throw std::runtime_error("Tensor::fill_ is not implemented in the Jittor torch shim");
     }
@@ -343,9 +341,7 @@ Tensor argsort(const Tensor& self, int64_t dim = -1, bool descending = false);
 std::tuple<Tensor, Tensor> sort(const Tensor& self, int64_t dim = -1, bool descending = false);
 Tensor index_select(const Tensor& self, int64_t dim, const Tensor& index);
 inline Tensor reshape(const Tensor& self, IntArrayRef shape) { return self.reshape(shape); }
-inline void sum_out(Tensor&, const Tensor&, IntArrayRef) {
-    throw std::runtime_error("at::sum_out is not implemented in the Jittor torch shim");
-}
+void sum_out(Tensor& out, const Tensor& self, IntArrayRef dim);
 // at::_unique(self, sorted=true, return_inverse=false) -> (unique_values, inverse_indices)
 std::tuple<Tensor, Tensor> _unique(const Tensor& self, bool sorted = true, bool return_inverse = false);
 

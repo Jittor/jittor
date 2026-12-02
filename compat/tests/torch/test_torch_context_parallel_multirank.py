@@ -9,6 +9,7 @@ Every case executes inside each rank; the reference is the same full-sequence
 computation reconstructed locally, so no cross-rank assertion exchange is needed.
 """
 
+import os
 import unittest
 
 import pytest
@@ -191,6 +192,64 @@ class TestContextParallelMultiRank(unittest.TestCase):
         self.assertEqual(state.world_size, self.world_size)
         self.assertEqual(state.rank, int(mesh.get_coordinate()[1]))
         self.assertEqual(state.start, state.rank * state.local_len)
+
+    def test_flash_attention_gqa_forward_and_backward_match_full_sequence(self):
+        if not os.environ.get("JITTOR_FLASH_ATTN_JITTOR_SRC"):
+            self.skipTest("requires official FlashAttention CUDA backend")
+        from torch.distributed.tensor.experimental import context_parallel
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from jittor.compat.diagnostics import sdpa_flash_stats
+
+        sequence = 64 * self.world_size
+        q_heads, kv_heads, head_dim = 14, 2, 64
+        local_len = sequence // self.world_size
+        start = self.rank * local_len
+        rng = np.random.default_rng(314)
+        q_np = rng.normal(0.0, 0.2, (1, q_heads, sequence, head_dim)).astype("float32")
+        k_np = rng.normal(0.0, 0.2, (1, kv_heads, sequence, head_dim)).astype("float32")
+        v_np = rng.normal(0.0, 0.2, (1, kv_heads, sequence, head_dim)).astype("float32")
+
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            query = torch.nn.Parameter(torch.tensor(q_np, device="cuda", dtype=torch.bfloat16))
+            key = torch.nn.Parameter(torch.tensor(k_np, device="cuda", dtype=torch.bfloat16))
+            value = torch.nn.Parameter(torch.tensor(v_np, device="cuda", dtype=torch.bfloat16))
+            ref_q = torch.nn.Parameter(torch.tensor(q_np, device="cuda", dtype=torch.bfloat16))
+            ref_k = torch.nn.Parameter(torch.tensor(k_np, device="cuda", dtype=torch.bfloat16))
+            ref_v = torch.nn.Parameter(torch.tensor(v_np, device="cuda", dtype=torch.bfloat16))
+
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                reference = torch.nn.functional.scaled_dot_product_attention(
+                    ref_q, ref_k, ref_v, is_causal=True, enable_gqa=True)
+                reference.float().sum().backward()
+
+            marker = torch.zeros((1, sequence), device="cuda", dtype=torch.long)
+            local_q = query[:, :, start:start + local_len]
+            local_k = key[:, :, start:start + local_len]
+            local_v = value[:, :, start:start + local_len]
+            hits_before = sdpa_flash_stats(jt)["hits"]
+            fb_before = jt.core.backend_fallback_count()
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                with context_parallel(
+                        self.mesh, buffers=[marker], buffer_seq_dims=[1]):
+                    output = torch.nn.functional.scaled_dot_product_attention(
+                        local_q, local_k, local_v, is_causal=True, enable_gqa=True)
+                    output.float().sum().backward()
+            self.assertGreater(sdpa_flash_stats(jt)["hits"], hits_before)
+            self.assertEqual(jt.core.backend_fallback_count(), fb_before)
+
+            np.testing.assert_allclose(
+                output.detach().float().cpu().numpy(),
+                reference[:, :, start:start + local_len].detach().float().cpu().numpy(),
+                rtol=2e-2, atol=2e-2)
+            for name, actual, expected in (
+                    ("q", query.grad, ref_q.grad),
+                    ("k", key.grad, ref_k.grad),
+                    ("v", value.grad, ref_v.grad)):
+                with self.subTest(grad=name):
+                    np.testing.assert_allclose(
+                        actual[:, :, start:start + local_len].float().cpu().numpy(),
+                        expected[:, :, start:start + local_len].float().cpu().numpy(),
+                        rtol=5e-2, atol=5e-2)
 
 
 if __name__ == "__main__":
