@@ -99,7 +99,7 @@ def _init(self, *a, **k):
             group['params'] = list(group['params'])
             for key, value in values.items():
                 group.setdefault(key, value)
-            self.param_groups.append(group)
+            self.add_param_group(group)
         reg = get_tensor_state(jt).active_optimizers
         reg[:] = [r for r in reg if r() is not None and r() is not self]
         reg.append(_weakref.ref(self))

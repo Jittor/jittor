@@ -1855,7 +1855,14 @@ def _api_c_mod__cuda_setAllocatorSettings(*args, **kwargs):
 
 
 def _api_accelerator_is_available(*a, **k):
-    return True
+    target = _cuda_target()
+    cuda_mod = getattr(target, "cuda", None)
+    if cuda_mod is not None and cuda_mod.is_available():
+        return True
+    npu_mod = getattr(target, "npu", None)
+    if npu_mod is not None and npu_mod.is_available():
+        return True
+    return False
 
 
 def _api_accelerator_current_device_index(*a, **k):
@@ -1871,7 +1878,14 @@ def _api_accelerator_set_stream(*a, **k):
 
 
 def _api_accelerator_current_accelerator(*a, **k):
-    return _cuda_target().device('cuda')
+    target = _cuda_target()
+    cuda_mod = getattr(target, "cuda", None)
+    if cuda_mod is not None and cuda_mod.is_available():
+        return target.device('cuda')
+    npu_mod = getattr(target, "npu", None)
+    if npu_mod is not None and npu_mod.is_available():
+        return target.device('npu')
+    return target.device('cpu')
 
 
 _CUDA_FIDELITY_DETAILS = {

@@ -228,6 +228,8 @@ class LayerInitializer:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
                 adopt_owned_children(owner, module, external, frozen)
+                for _view_attr in ("_modules", "_parameters", "_buffers"):
+                    getattr(module, _view_attr, None)
                 if issubclass(self.native, getattr(owner.backend.nn, "BatchNorm", ())):
                     standard_norms = tuple(getattr(owner.backend.nn, name, None) for name in
                                            ("BatchNorm", "BatchNorm1d", "BatchNorm2d", "BatchNorm3d"))
