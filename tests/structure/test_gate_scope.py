@@ -518,3 +518,51 @@ def test_skip_reason_summary_and_threshold_are_wired():
     # and the sixth a placeholder reason string.
     assert "_OTHER_SKIP_REASONS[reason] += 1" in source
     assert "_OTHER_SKIP_REASONS.most_common(10)" in source
+
+
+def test_smoke_ignore_arguments_exclude_whole_slow_files_before_collection():
+    from _helpers import tiers
+
+    ignores = gate_scope.smoke_ignore_arguments()
+    assert len(ignores) == len(tiers.slow_paths())
+    assert all(arg.startswith("--ignore=") for arg in ignores)
+
+    smoke_native = gate_scope.selected_files(REPO_ROOT, gate_scope.native_arguments() + ignores)
+    smoke_torch = gate_scope.selected_files(REPO_ROOT, gate_scope.torch_arguments() + ignores)
+    assert (smoke_native | smoke_torch) & set(tiers.slow_paths()) == set()
+
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "jittor_run_test_suite_smoke_ignores",
+            REPO_ROOT / "tools" / "run_test_suite.py",
+        )
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+    finally:
+        sys.path.remove(str(REPO_ROOT / "tools"))
+    smoke_args = runner._tier_arguments("smoke")
+    assert "-m" in smoke_args and "not slow" in smoke_args
+    for ignore in ignores:
+        assert ignore in smoke_args
+
+
+def test_cpu_workflow_separates_smoke_and_full_and_uses_ccache():
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "cpu.yml").read_text(encoding="utf-8")
+    )
+    jobs = workflow["jobs"]
+    smoke_if = jobs["smoke"].get("if", "")
+    cpu_if = jobs["cpu"].get("if", "")
+    assert "github.event_name == 'pull_request'" in smoke_if
+    assert "!contains(github.event.pull_request.labels.*.name, 'ci:full')" in smoke_if
+    assert "github.event.action != 'labeled'" in smoke_if
+    assert "github.event.label.name == 'ci:full'" in cpu_if
+    assert "JT_CCACHE" in str(jobs["smoke"]["steps"])
+    assert "JT_CCACHE" in str(jobs["cpu"]["steps"])
+    smoke_save = [
+        s for s in jobs["smoke"]["steps"] if s.get("uses") == "actions/cache/save@v4"
+    ]
+    assert smoke_save == [], "smoke only runs on PRs and should not race full on cache save"

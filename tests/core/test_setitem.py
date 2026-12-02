@@ -9,6 +9,13 @@
 import unittest
 import jittor as jt
 import numpy as np
+
+try:
+    import pytest
+except ImportError:
+    pytest = None
+
+_slow = pytest.mark.slow if pytest is not None else (lambda fn: fn)
 skip_this_test = False
 
 @unittest.skipIf(skip_this_test, "No Torch found")
@@ -301,7 +308,7 @@ class TestSetitem(unittest.TestCase):
         np.testing.assert_allclose(d.data,
             np.concatenate([b.data,c.data]))
         
-    def test_concat_random(self):
+    def _run_concat_random_seeds(self, seeds):
         def check(backward=False):
             n1, n2, n3 = 1000, 20, 10
             # n1, n2, n3 = 3, 2, 3
@@ -365,8 +372,7 @@ class TestSetitem(unittest.TestCase):
                 return jt.concat(grads).numpy()
             return ret.numpy()
 
-        for s in range(100):
-            print("check", s)
+        for s in seeds:
             for check_grad in [True, False]:
                 jt.set_global_seed(s)
                 data = check(check_grad)
@@ -377,28 +383,46 @@ class TestSetitem(unittest.TestCase):
                 jt.gc()
                 np.testing.assert_allclose(data, data2, atol=1e-5, rtol=1e-5)
 
-    def test_concat_grad(self):
-        n = 30000
-        m = 100
-        arr = []
-        for i in range(n):
-            arr.append(jt.random((m,)))
+    def test_concat_random(self):
+        # Eight deterministic seeds cover forward/backward + gopt_disable in smoke.
+        self._run_concat_random_seeds(range(8))
+
+    @_slow
+    def test_concat_random_stress(self):
+        # Full 100-seed sweep stays gated in the full tier.
+        self._run_concat_random_seeds(range(8, 100))
+
+    def _run_concat_grad(self, n, m=100):
+        arr = [jt.random((m,)) for _ in range(n)]
         x = jt.concat(arr)
         y = jt.rand_like(x)
-        grads = jt.grad(x*y, arr)
-        for i in range(n):
-            np.testing.assert_allclose(grads[i].numpy(), y[i*m:(i+1)*m].numpy())
+        grads = jt.grad(x * y, arr)
+        y_np = y.numpy()
+        grads_np = jt.concat(grads).numpy()
+        np.testing.assert_allclose(grads_np, y_np)
+
+    def test_concat_grad(self):
+        self._run_concat_grad(n=1000, m=100)
+
+    @_slow
+    def test_concat_grad_large(self):
+        self._run_concat_grad(n=30000, m=100)
+
+    def _run_split_grad(self, n, m=100):
+        x = jt.random((n * m,))
+        arr = x.split(m)
+        yy = [jt.rand(m) for _ in range(n)]
+        arr2 = [y * yy[i] for i, y in enumerate(arr)]
+        g = jt.grad(jt.concat(arr2), x)
+        expected = jt.concat(yy).numpy()
+        np.testing.assert_allclose(g.numpy(), expected)
 
     def test_split_grad(self):
-        n = 30000
-        m = 100
-        x = jt.random((n*m,))
-        arr = x.split(m)
-        yy = [ jt.rand(m) for i in range(n) ]
-        arr2 = [ y*yy[i] for i,y in enumerate(arr) ]
-        g = jt.grad(jt.concat(arr2), x)
-        for i in range(n):
-            np.testing.assert_allclose(g.data[i*m:(i+1)*m], yy[i].data)
+        self._run_split_grad(n=1000, m=100)
+
+    @_slow
+    def test_split_grad_large(self):
+        self._run_split_grad(n=30000, m=100)
 
     def test_dfs_memopt(self):
         with jt.flag_scope(profile_memory_enable=1):

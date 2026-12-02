@@ -111,7 +111,8 @@ JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q tests/structure
 
 - **修改文档或链接**：额外运行 `python tools/docs/check_links.py`，并确认中英文页面成对且均纳入 `toctree`。
 - **修改 `src/` 或 `backends/` C++ 源码**：在 CUDA 与 CPU-only 两种宏配置下确认新增/改动编译单元无新增告警；新增仅源码文件时先运行 `python tools/build/generate_manifest.py` 更新 `MANIFEST.in`。
-- **修改 `compat/`**：补充运行 `JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q python/jittor/compat/tests/structure`。
+- **修改 `compat/`**：可一次合并运行两个 Torch 结构目录，避免重复启动 pytest：
+  `JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q tests/structure python/jittor/compat/tests/structure`。
 
 `tests/structure` 属于 Torch 模式路径（见 `tests/_helpers/process_modes.py`），
 不带 `JITTOR_TORCH_SHIM=1` 会直接被 pytest 策略拒绝收集。
