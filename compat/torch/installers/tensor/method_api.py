@@ -1207,7 +1207,14 @@ def _to_channels_last_3d(source, result, copy):
 
 
 def _to(self, *args, **kwargs):
-    if getattr(self, "_torch_wrapper_meta", None) is not None:
+    d = getattr(self, "__dict__", None)
+    if not d:
+        if len(args) == 1 and not kwargs and isinstance(args[0], _owner.dtype):
+            if _jittor_dtype_name(self.dtype) == args[0].name:
+                placement = self.placement_backend
+                if placement == 0 or (placement > 0 and self.location() != "cpu"):
+                    return self
+    elif d.get("_torch_wrapper_meta") is not None:
         from ...wrapper_subclass import _w_to
         return _w_to(self, *args, **kwargs)
     # A dtype-only no-op is common between model layers. Explicit placement

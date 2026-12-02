@@ -115,7 +115,8 @@ def _clear_stale_rendezvous(rootinfo, rank):
     if int(rank) != 0:
         return
     stale = [rootinfo] + glob.glob(rootinfo + ".pg*") + \
-        glob.glob(rootinfo + ".hb*") + glob.glob(rootinfo + ".tmp")
+        glob.glob(rootinfo + ".hb*") + glob.glob(rootinfo + ".host_sync*") + \
+        glob.glob(rootinfo + ".tmp")
     for path in stale:
         try:
             os.remove(path)
@@ -132,7 +133,8 @@ def _clear_stale_rendezvous(rootinfo, rank):
 
 def _clear_stale_rendezvous_atexit(rootinfo):
     for path in [rootinfo] + glob.glob(rootinfo + ".pg*") + \
-            glob.glob(rootinfo + ".hb*") + glob.glob(rootinfo + ".tmp"):
+            glob.glob(rootinfo + ".hb*") + glob.glob(rootinfo + ".host_sync*") + \
+            glob.glob(rootinfo + ".tmp"):
         try:
             os.remove(path)
         except OSError as exc:

@@ -540,6 +540,70 @@ class ModuleDict(nn.Module):
         v = getattr(self, key); self.__delitem__(key); return v
 
 
+@jt.no_grad()
+def _conv_reset_parameters(self):
+    from jittor._core.var import device_scope_like
+
+    torch_init = get_install_context(jt).target_namespace.nn.init
+    weight = self.weight
+    with device_scope_like(weight):
+        torch_init.kaiming_uniform_(weight, a=_math.sqrt(5))
+    if self.bias is not None:
+        fan_in, _ = torch_init._calculate_fan_in_and_fan_out(weight)
+        if fan_in != 0:
+            bound = 1.0 / _math.sqrt(fan_in)
+            with device_scope_like(self.bias):
+                torch_init.uniform_(self.bias, -bound, bound)
+
+
+@jt.no_grad()
+def _linear_reset_parameters(self):
+    from jittor._core.var import device_scope_like
+
+    torch_init = get_install_context(jt).target_namespace.nn.init
+    weight = self.weight
+    with device_scope_like(weight):
+        torch_init.kaiming_uniform_(weight, a=_math.sqrt(5))
+    if self.bias is not None:
+        fan_in, _ = torch_init._calculate_fan_in_and_fan_out(weight)
+        bound = 1.0 / _math.sqrt(fan_in) if fan_in > 0 else 0.0
+        with device_scope_like(self.bias):
+            torch_init.uniform_(self.bias, -bound, bound)
+
+
+@jt.no_grad()
+def _layer_norm_reset_parameters(self):
+    from jittor._core.var import device_scope_like
+
+    torch_init = get_install_context(jt).target_namespace.nn.init
+    if isinstance(self.weight, jt.Var):
+        with device_scope_like(self.weight):
+            torch_init.ones_(self.weight)
+    if isinstance(self.bias, jt.Var):
+        with device_scope_like(self.bias):
+            torch_init.zeros_(self.bias)
+
+
+@jt.no_grad()
+def _embedding_reset_parameters(self):
+    from jittor._core.var import device_scope_like
+
+    torch_init = get_install_context(jt).target_namespace.nn.init
+    weight = self.weight
+    with device_scope_like(weight):
+        before = weight._saved_storage_version() if hasattr(weight, "_saved_storage_version") else None
+        torch_init.normal_(weight)
+        if self.padding_idx is not None:
+            after = weight._saved_storage_version() if hasattr(weight, "_saved_storage_version") else None
+            if before is None or after != before:
+                was_trainable = bool(weight.requires_grad)
+                weight[self.padding_idx] = 0
+                if was_trainable:
+                    weight.start_grad()
+                else:
+                    weight.stop_grad()
+
+
 class ConvTranspose1d(nn.Module):
     # Real 1D transpose-conv (SABL's side_aware_feature_extractor uses it),
     # implemented via conv_transpose2d with a unit height dim so it also
@@ -570,17 +634,7 @@ class ConvTranspose1d(nn.Module):
         else:
             self.bias = None
 
-    @jt.no_grad()
-    def reset_parameters(self):
-        from jittor._core.var import device_scope_like
-
-        fan_in = (self.out_channels // self.groups) * self.kernel_size[0]
-        bound = 1.0 / _math.sqrt(fan_in) if fan_in else 0.0
-        with device_scope_like(self.weight):
-            jt.init.uniform_(self.weight, -bound, bound)
-        if self.bias is not None:
-            with device_scope_like(self.bias):
-                jt.init.uniform_(self.bias, -bound, bound)
+    reset_parameters = _conv_reset_parameters
 
     def execute(self, x):
         import jittor as _jt2
@@ -672,6 +726,15 @@ class RMSNorm(nn.Module):
         self.normalized_shape = tuple(normalized_shape)
         self.eps = eps
         self.weight = _jt2.ones(normalized_shape) if elementwise_affine else None
+
+    @jt.no_grad()
+    def reset_parameters(self):
+        from jittor._core.var import device_scope_like
+
+        if isinstance(self.weight, jt.Var):
+            torch_init = get_install_context(jt).target_namespace.nn.init
+            with device_scope_like(self.weight):
+                torch_init.ones_(self.weight)
     def execute(self, x):
         import jittor as _jt2
         # ATen accumulates the statistic in float32 for half and bfloat16 and
