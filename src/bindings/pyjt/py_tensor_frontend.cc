@@ -10,21 +10,46 @@ namespace jittor {
 
 extern PyHeapTypeObject PyjtVarHolder;
 
+namespace {
+unordered_map<PyObject*, bool> view_base_ownership_cache;
+PyObject* last_ownership_tp = nullptr;
+bool last_ownership_retain = false;
+void forget_view_base_ownership(PyObject* dead) {
+    if (last_ownership_tp == dead) last_ownership_tp = nullptr;
+    view_base_ownership_cache.erase(dead);
+}
+} // namespace
+
 void bind_python_tensor_owner(PyObject* object) {
     bool retain = false;
-    if (Py_TYPE(object) != &PyjtVarHolder.ht_type) {
-        static PyObject* ownership = PyUnicode_InternFromString("_frontend_view_base_ownership");
-        if (!ownership) throw std::runtime_error("cannot intern frontend view ownership");
-        PyObjHolder requested;
-        requested.obj = PyObject_GetAttr(reinterpret_cast<PyObject*>(Py_TYPE(object)), ownership);
-        if (!requested.obj) {
-            if (!PyErr_ExceptionMatches(PyExc_AttributeError))
-                throw std::runtime_error("cannot read frontend view ownership");
-            PyErr_Clear();
+    PyTypeObject* tp = Py_TYPE(object);
+    if (tp != &PyjtVarHolder.ht_type) {
+        PyObject* tp_obj = reinterpret_cast<PyObject*>(tp);
+        if (tp_obj == last_ownership_tp) {
+            retain = last_ownership_retain;
         } else {
-            if (!PyBool_Check(requested.obj))
-                throw std::runtime_error("frontend view ownership must be a bool");
-            retain = requested.obj == Py_True;
+            auto it = view_base_ownership_cache.find(tp_obj);
+            if (it != view_base_ownership_cache.end()) {
+                retain = it->second;
+            } else {
+                static PyObject* ownership = PyUnicode_InternFromString("_frontend_view_base_ownership");
+                if (!ownership) throw std::runtime_error("cannot intern frontend view ownership");
+                PyObjHolder requested;
+                requested.obj = PyObject_GetAttr(tp_obj, ownership);
+                if (!requested.obj) {
+                    if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+                        throw std::runtime_error("cannot read frontend view ownership");
+                    PyErr_Clear();
+                } else {
+                    if (!PyBool_Check(requested.obj))
+                        throw std::runtime_error("frontend view ownership must be a bool");
+                    retain = requested.obj == Py_True;
+                }
+                on_type_collected(tp_obj, forget_view_base_ownership);
+                view_base_ownership_cache[tp_obj] = retain;
+            }
+            last_ownership_tp = tp_obj;
+            last_ownership_retain = retain;
         }
     }
     GET_RAW_PTR(VarHolder, object)->bind_python_owner(object, retain);
@@ -105,6 +130,15 @@ PyObject* current_tensor_frontend_type() {
     PyObject* value = selected_type();
     if (!value) {
         value = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
+        Py_INCREF(value);
+    }
+    return value;
+}
+
+PyObject* fast_wrap_plain_frontend_type(PyObject* self) {
+    PyObject* value = selected_type();
+    if (!value) {
+        value = reinterpret_cast<PyObject*>(Py_TYPE(self));
         Py_INCREF(value);
     }
     return value;

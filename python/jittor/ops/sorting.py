@@ -2,8 +2,19 @@
 
 import collections as _collections
 from jittor_core import Var
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from .. import _arg_policy
-from .._runtime.dispatch import select_kernel
+from .._runtime.dispatch import backend_op, select_kernel
+
+_BACKEND_ORDER = backend_op("order")
+_BACKEND_UNIQUE = backend_op("unique")
+
+
+def _try_backend_order(x, dim, k, largest, mode, keepdim):
+    if not isinstance(x, Var) or x.ndim == 0 or dim != x.ndim - 1 or x.numel() <= 0:
+        return None
+    return _BACKEND_ORDER(x, int(k), bool(largest), int(mode), bool(keepdim))
+
 
 def sort(input, dim=-1, descending=False, stable=False):
     ''' Sort along ``dim``, returning ``(values, indices)`` like ``torch.sort``.
@@ -12,6 +23,11 @@ def sort(input, dim=-1, descending=False, stable=False):
     The default keeps the existing, potentially unstable ordering.
     '''
     import jittor as jt
+    if not stable and isinstance(input, Var) and input.ndim > 0:
+        d = dim if dim >= 0 else dim + input.ndim
+        res = _try_backend_order(input, d, 0, descending, 3, False)
+        if res is not None:
+            return res
     index, value = jt.argsort(input, dim, descending, stable=stable)
     return value, index
 
@@ -20,6 +36,11 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     import jittor as jt
     keepdim = keepdim or keepdims
     if dim is None:
+        if isinstance(x, Var) and 0 < x.numel() <= 2048:
+            res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
+            if res is not None:
+                v = res[0]
+                return v.reshape(()) if not keepdim else v.reshape((1,) * x.ndim)
         x = x.reshape(-1)
         dim = 0
         requested_dim = dim
@@ -32,6 +53,12 @@ def median(x, dim=None, keepdim=False, keepdims=False):
             f"median(): dimension out of range (expected to be in range of "
             f"[-{x.ndim}, {x.ndim - 1}], but got {requested_dim})"
         )
+    res = _try_backend_order(x, dim, 0, False, 2, keepdim)
+    if res is not None:
+        v = res[0]
+        if x.ndim == 1 and not keepdim:
+            return v.reshape(())
+        return v
 
     sorted_result = jt.argsort(x, dim)
     if isinstance(sorted_result, (tuple, list)):
@@ -91,6 +118,12 @@ def unique(
     '''
     from jittor.backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_ops
     import jittor as jt
+
+    if (dim is None and not return_inverse and not return_counts
+            and isinstance(input, Var) and 0 <= input.numel() <= 2147483647):
+        res = _BACKEND_UNIQUE(input)
+        if res is not None:
+            return res
 
     # One implementation, every dtype, both devices. There used to be four
     # arms here: the native int32 CUDA kernel; "cast to int32 and recurse" for
@@ -328,6 +361,11 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     if dim<0:
         dim+=input.ndim
 
+    if 0 < k <= int(input.shape[dim]):
+        res = _try_backend_order(input, dim, k, largest, 0, False)
+        if res is not None:
+            return res
+
     kernel = _select_topk_kernel(input, k, dim, largest, sorted)
     if kernel is not None:
         return kernel(input, k, dim, largest, sorted)
@@ -360,6 +398,13 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         dim = -1
     if dim<0:
         dim+=input.ndim
+    if 1 <= k <= int(input.shape[dim]):
+        res = _try_backend_order(input, dim, k, False, 1, keepdim)
+        if res is not None:
+            v, idx = res
+            if input.ndim == 1 and not keepdim:
+                return _KthValueResult(v.reshape(()), idx.reshape(()))
+            return _KthValueResult(v, idx)
     # native jt.argsort returns (index, values); the torch_compat layer overrides
     # the module-level argsort to torch's indices-only. Handle both.
     sorter = select_kernel("misc.kthvalue_argsort", input)

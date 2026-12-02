@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include "core/var.h"
 #include "codegen/op_compiler.h"
+#include "codegen/nvrtc_compiler.h"
+#include "ops/composite/code_op.h"
 #include "runtime/profiler/profiler.h"
 #include "mem/allocator.h"
 #include "runtime/device.h"
@@ -19,6 +21,7 @@
 #include "runtime/tier0_ops.h"
 #include "runtime/launch_diagnostics.h"
 #include "bindings/pybind/py_var_tracer.h"
+#include "core/exec_runner.h"
 #include "core/executor.h"
 #include "core/var_holder.h"
 #include "core/fused_op.h"
@@ -615,6 +618,10 @@ void Op::init() {
             saved_storage_versions.push_back({move(token), ver, value->id});
         }
     }
+    if (first_init && type() == OpType::other && !is_storage_view()
+            && !_inputs.empty() && !_outputs.empty()) {
+        try_eager_dispatch_cuda_other_op(this);
+    }
 }
 
 vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
@@ -854,6 +861,23 @@ string Op::get_hash_name() {
     return hash_name;
 }
 
+bool Op::uses_int64_index() {
+    if (try_use_32bit_index) return false;
+    for (Var* var : inputs()) {
+        if (var->num >= std::numeric_limits<int32_t>::max()
+                || (var->storage_strides.size() && var->num
+                    && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
+            return true;
+    }
+    for (Var* var : outputs()) {
+        if (var->num >= std::numeric_limits<int32_t>::max()
+                || (var->storage_strides.size() && var->num
+                    && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
+            return true;
+    }
+    return false;
+}
+
 void Op::prepare_codegen_key(JK& jk) {
     JT_GBP_SCOPE(gbp_jit_key);
     memcheck_all_exist();
@@ -868,25 +892,13 @@ void Op::prepare_codegen_key(JK& jk) {
         CHECK(has_cuda || has_cpu);
         jk.clear();
     } else {
-        bool use_int64_t = false;
         // TODO: fused op do not have inputs,
         //   check use_cuda_op from outputs may not be enough
         bool use_cuda_op = backend != BackendId::Cpu;
         if (backend == BackendId::Cuda && is_op(op_ids::contiguous())
                 && static_cast<ContiguousOp*>(this)->cuda_transpose_axis >= 0)
             jk << "«TILED_TRANSPOSE=1";
-        for (Var* var : inputs()) {
-            if (var->num >= std::numeric_limits<int32_t>::max()
-                    || (var->storage_strides.size() && var->num
-                        && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
-                use_int64_t = true;
-        }
-        for (Var* var : outputs()) {
-            if (var->num >= std::numeric_limits<int32_t>::max()
-                    || (var->storage_strides.size() && var->num
-                        && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
-                use_int64_t = true;
-        }
+        bool use_int64_t = uses_int64_index();
         jk << "«JIT:1";
         if (use_cuda_op) {
             jk << "«JIT_cuda:1";
@@ -904,7 +916,6 @@ void Op::prepare_codegen_key(JK& jk) {
                 << "Op" << name() << "doesn't have cpu version";
             jk << "«JIT_cpu:1";
         }
-        if (try_use_32bit_index) use_int64_t = false;
         if (use_int64_t)
             jk << "«index_t:int64";
         else
@@ -1016,8 +1027,29 @@ string Op::file_name_to_class_name(const string& s) {
 void Op::jit_run(JK& jk) {
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_op(this, jk))
         return;
+    CodeOp* code_op = is_op(op_ids::code()) ? static_cast<CodeOp*>(this) : nullptr;
+    if (code_op && !profiler_enable && code_op->cached_entry_matches(execution_backend())) {
+        code_op->cached_jit_entry(this);
+        return;
+    }
     jit_op_entry_t entry = nullptr;
     if (jit_ops.find_copy(jk.to_cstring(), (size_t)jk.size, entry)) {
+        if (code_op) {
+            if (entry == &nvrtc_code_op_entry) {
+                code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jk.to_cstring(), (size_t)jk.size);
+            } else {
+                code_op->nvrtc_code_kernel = nullptr;
+            }
+            if (code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
+                const BackendId actual_backend = execution_backend();
+                code_op->entry_cache_slot->try_publish(
+                    entry,
+                    code_op->nvrtc_code_kernel,
+                    static_cast<int>(actual_backend),
+                    uses_int64_index() ? 1 : 0,
+                    actual_backend != BackendId::Cpu ? current_code_math_policy_tag() : 0);
+            }
+        }
         if (PREDICT_BRANCH_NOT_TAKEN(profiler_enable)) {
             // Own the key before running: subsequent preparation can reuse `jk`.
             string jit_key = jk.to_string();
@@ -1047,6 +1079,15 @@ void Op::jit_run(JK& jk) {
     CHECK(get_jit_key(jk) == jit_key) << "Non-fused compilation changed its JIT key";
     jit_ops.set(jit_key, op_entry);
     jit_key_mapper.set(jit_key, jit_key);
+    if (code_op && code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
+        const BackendId actual_backend = execution_backend();
+        code_op->entry_cache_slot->try_publish(
+            op_entry,
+            code_op->nvrtc_code_kernel,
+            static_cast<int>(actual_backend),
+            uses_int64_index() ? 1 : 0,
+            actual_backend != BackendId::Cpu ? current_code_math_policy_tag() : 0);
+    }
     LOGvv << "Get jit op entry:" << (void*)op_entry;
     Profiler::record_and_run(op_entry, this, jit_key.c_str());
 }

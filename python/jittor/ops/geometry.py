@@ -122,11 +122,10 @@ def cross(input, other, dim=-1):
         [-0.40861478  0.01496297  0.38638002]
         [ 0.18393655 -0.04907863 -0.17928357]]
     '''
-    global _JT_GEOM, _CUDA_EAGER_CROSS, _GEOM_BOUND
+    global _JT_GEOM, _GEOM_BOUND
     if not _GEOM_BOUND:
         import jittor as jt
         _JT_GEOM = jt
-        _CUDA_EAGER_CROSS = getattr(jt.core, "_cuda_eager_cross", None)
         _GEOM_BOUND = True
     jt = _JT_GEOM
     if input.shape != other.shape:
@@ -141,10 +140,11 @@ def cross(input, other, dim=-1):
         )
     if input.shape[dim] != 3:
         raise ValueError("geometry: input dimension must have size 3")
-    if _CUDA_EAGER_CROSS is not None:
-        eager = _CUDA_EAGER_CROSS(input, other, int(dim))
-        if eager is not None:
-            return eager
+    if input.dtype == other.dtype:
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("linalg_pair")(input, other, int(dim), 3)
+        if res is not None:
+            return res
     a1 = input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(2,)]-input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(1,)]
     a2 = input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(0,)]-input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(2,)]
     a3 = input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(1,)]-input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(0,)]

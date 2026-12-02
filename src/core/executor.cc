@@ -280,6 +280,18 @@ Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, in
 }
 
 static void top_weak_sync(vector<Var*>& vars) {
+    if (vars.size() == 1 && !vars[0]->is_finished()) {
+        auto& roots = runtime_holder_state();
+        auto* holder = roots.peek_pending();
+        if (!holder || holder->var->id > vars[0]->id)
+            return;
+        if (holder->var == vars[0]) {
+            roots.consume_pending();
+            auto* next = roots.peek_pending();
+            if (!next || next->var->id > vars[0]->id)
+                return;
+        }
+    }
     TraversalEpoch epoch("top_weak_sync");
     int64 max_id=0;
     for (auto v : vars) {
@@ -617,16 +629,34 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     pipeline.last_run_ops = Op::number_of_created_ops;
     if (weak_sync && !use_threading)
         top_weak_sync(vars);
+    int entry_device = -1;
+    #ifdef HAS_ACCELERATOR
+    entry_device = current_device();
+    #endif
+    if ((!may_defer || device_sync) && !vars.empty()) {
+        Op* single_op = nullptr;
+        bool single_candidate = true;
+        for (Var* v : vars) {
+            if (v->is_finished()) continue;
+            Op* producer = v->input();
+            if (!producer || (single_op && producer != single_op)) {
+                single_candidate = false;
+                break;
+            }
+            single_op = producer;
+        }
+        if (single_candidate && single_op
+                && try_run_single_cuda_op_fast(*this, single_op, vars, device_sync, weak_sync, entry_device)) {
+            pipeline.last_run_ops = Op::number_of_created_ops;
+            return;
+        }
+    }
     resolve_dynamic_inputs(*this, vars);
     this->allocator = get_allocator();
     this->temp_allocator = get_allocator(true);
     // Each op allocates from and launches on the device its outputs live on;
     // the caller gets its own current device back when the run is over, and
     // every device the run touched is waited on rather than just one.
-    int entry_device = -1;
-    #ifdef HAS_ACCELERATOR
-    entry_device = current_device();
-    #endif
     // == phases 2-5: graph -> execution plan ==
     auto state = acquire_batch_state();
     ExecPlan& plan = state->plan;
@@ -659,11 +689,32 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // edges released (`release_inputs`, which the shim uses to park tensors),
     // and the planner reads them.
     VarPtrBatch& batch_hold = state->batch_hold;
+    // Multi-output ops reached through only one output (for example `topk`
+    // reached via `idxs` during backward while `vals` is skipped by
+    // `auto_flush`) still allocate, inspect `allocator->is_cuda()`, write, and
+    // finish every Var in `op->outputs()` inside `run_exec_plan`. Hold any
+    // unreached sibling outputs so the main thread cannot concurrently drop
+    // their pending liveness and call `free_var_mem` while the async worker is
+    // executing that op.
+    auto& extra_vars = plan.scratch.new_planning_vars;
+    extra_vars.clear();
+    for (Var* o : plan.op_outputs) {
+        if (!plan.epoch->marked(o))
+            extra_vars.push_back(o);
+    }
     if (planning_hold.size() == plan.all_vars.size()
             && std::equal(plan.all_vars.begin(), plan.all_vars.end(), planning_hold.vars.begin())) {
         // The traversal can own exactly the runner's Vars in release-slot
         // order. Transfer those claims without a second liveness pass.
         batch_hold = std::move(planning_hold);
+        if (!extra_vars.empty()) {
+            if (extra_vars.size() > 1) {
+                std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
+                extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
+            }
+            batch_hold.own_all(extra_vars);
+            extra_vars.clear();
+        }
     } else {
         std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
         batch_hold.own_all_locked(plan.all_vars);
@@ -671,13 +722,16 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
             // Waiting for the previous batch can finish some requested roots
             // before planning starts. The runner still checks them at the
             // end, after the caller has resumed and can rebind their holders.
-            auto& ready_roots = plan.scratch.new_planning_vars;
             for (Var* v : vars)
-                if (!plan.epoch->marked(v)) ready_roots.push_back(v);
-            std::sort(ready_roots.begin(), ready_roots.end(), std::less<Var*>{});
-            ready_roots.erase(std::unique(ready_roots.begin(), ready_roots.end()), ready_roots.end());
-            batch_hold.own_all_locked(ready_roots);
-            ready_roots.clear();
+                if (!plan.epoch->marked(v)) extra_vars.push_back(v);
+        }
+        if (!extra_vars.empty()) {
+            if (extra_vars.size() > 1) {
+                std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
+                extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
+            }
+            batch_hold.own_all_locked(extra_vars);
+            extra_vars.clear();
         }
         // The final batch hold now owns every pointer the plan keeps. Releasing
         // traversal-only holds may discard superseded nodes from earlier graph

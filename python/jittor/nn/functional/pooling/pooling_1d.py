@@ -2,6 +2,10 @@
 
 import math
 import jittor as jt
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_AVG_POOL = backend_op("avg_pool")
+_BACKEND_MAX_POOL = backend_op("max_pool")
 
 
 def _with_batch_dim(x, operation):
@@ -26,9 +30,13 @@ def _adaptive_avg_pool1d_batched(x, *, output_size):
     ol = output_size[0] if isinstance(output_size, (tuple, list)) else output_size
     if ol is None:
         ol = x.shape[2]
+    N, C, L = x.shape
+    if ol > 0 and L > 0:
+        res = _BACKEND_AVG_POOL(x.reshape((N, C, 1, L)), [], [], [], [1, int(ol)], True, 2)
+        if res is not None:
+            return res.reshape((N, C, int(ol)))
     if ol == 1:
         return x.reduce("mean", [2], keepdims=True)
-    N, C, L = x.shape
     s = math.floor(L / ol)
     ks = L - (ol - 1) * s
     l = (L - ks) // s + 1
@@ -70,6 +78,13 @@ def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, s
         lo = (L + 2 * p - k + s - 1) // s + 1
     else:
         lo = (L + 2 * p - k) // s + 1
+    if not return_indices and lo > 0 and (lo - 1) * s < L + p:
+        res = _BACKEND_MAX_POOL(
+            x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
+            [1, int(lo)], False, False,
+        )
+        if res is not None:
+            return res[0].reshape((N, C, int(lo)))
     xx = x.reindex([N, C, lo, k], ["i0", "i1", f"i2*{s}+i3-{p}"],
                    overflow_value=float("-inf"))
     return xx.reduce("maximum", [3])
@@ -98,22 +113,22 @@ def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride
             padding=padding, stride=stride))
 
 
-_CUDA_EAGER_AP1D = getattr(jt.core, "_cuda_eager_avg_pool1d", None)
-
-
 def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
-    if _CUDA_EAGER_AP1D is not None:
-        eager = _CUDA_EAGER_AP1D(
-            x, int(kernel_size), int(stride), int(padding),
-            bool(ceil_mode), bool(count_include_pad))
-        if eager is not None:
-            return eager
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
     if ceil_mode:
         lo = (L + 2 * p - k + s - 1) // s + 1
+        if (lo - 1) * s >= L + p:
+            lo -= 1
     else:
         lo = (L + 2 * p - k) // s + 1
+    if lo > 0:
+        res = _BACKEND_AVG_POOL(
+            x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
+            [1, int(lo)], bool(count_include_pad), 0,
+        )
+        if res is not None:
+            return res.reshape((N, C, int(lo)))
     idx = ["i0", "i1", f"i2*{s}+i3-{p}"]
     summed = x.reindex([N, C, lo, k], idx, overflow_value=0.0).reduce("add", [3])
     if count_include_pad:

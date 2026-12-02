@@ -210,6 +210,11 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     has_epilogue = (scale is not None or bias is not None or residual is not None or act != "")
     if not has_epilogue:
         return None
+    # For single-sample (N=1) compact CNN activations (e.g. ResNet-50 batch=1,
+    # <=2M output elements) intermediates stay L2-resident and legacy cuDNN conv
+    # + fused Jittor epilogue runs ~1.6x faster than cuDNN Frontend graph plans.
+    if n < 2 and n * oh * ow * cout <= 2_000_000:
+        return None
     if x_nchw:
         # Stem / channel-expanding convs (e.g. cin=3 -> cout=64) have a tiny
         # NCHW input compared to their NHWC output; converting x to NHWC avoids

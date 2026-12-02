@@ -1,7 +1,9 @@
 """Selection tensor operations."""
 
 from jittor_core import Var
-from .._runtime.dispatch import optional_kernel
+from .._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_GATHER = backend_op("gather")
 
 @optional_kernel("misc.index_select", "acl")
 def _index_select_acl(input, dim, indices):
@@ -59,4 +61,7 @@ The returned var has the same number of dimensions as the original var (x). The 
     result = _index_select_acl(input, dim, indices)
     if result is not None:
         return result
+    res = _BACKEND_GATHER(input, indices, dim, 1)
+    if res is not None:
+        return res
     return input[(slice(None),) * dim + (indices,)]

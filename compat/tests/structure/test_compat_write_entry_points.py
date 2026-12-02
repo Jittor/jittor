@@ -279,9 +279,6 @@ CLASSIFIED = {
 
     # ---- runtime requests, not installation steps --------------------------
     # torch.backends.cuda.matmul.allow_tf32 = True and friends.
-    # Module.to(device="cuda") turns CUDA on because the caller asked, after the
-    # install has finished.
-    (C + "torch/installers/nn/module_methods.py", "_module_to", "flags"): "runtime",
     # Scoped: the autocast region records jt.flags.amp_reg on the way in
     # (`baseline_reg`) and puts it back when the last region closes, so this is
     # the caller's own request with a scope, not install state. grad.py used to

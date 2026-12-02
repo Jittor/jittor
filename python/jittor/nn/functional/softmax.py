@@ -2,6 +2,10 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+_BACKEND_REDUCE_EXT = backend_op("reduce_ext")
 
 
 def _get_softmax_dim(ndim):
@@ -55,11 +59,20 @@ def log_softmax(x,dim=None):
 
 
 def log_sigmoid(x):
+    res = _BACKEND_UNARY_EXT(x, 36, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return jt.log(jt.sigmoid(x))
 
 
 def logsumexp(x, dim, keepdims=False, keepdim=False):
     keep = keepdim or keepdims
+    if isinstance(dim, int) and isinstance(x, jt.Var) and x.ndim >= 1:
+        norm_dim = dim + x.ndim if dim < 0 else dim
+        if norm_dim == x.ndim - 1 and x.shape[norm_dim] > 0:
+            res = _BACKEND_REDUCE_EXT(x, 3, 0.0, bool(keep))
+            if res is not None:
+                return res
     maximum = jt.max(x, dim, keepdims=True)
     result = (x - maximum).exp().sum(dim, keepdims=True).log() + maximum
     # The shift-exp-sum-log chain runs in float32 for a half input -- `exp` is

@@ -25,6 +25,10 @@ const string& code_source_token(const string& header, const string& src);
 // stands for, or nullptr if this process has not seen it.
 const string* code_source_tail(const string& token);
 
+// Retrieve the original interned (header, src) strings for a token, or false
+// if this process has not seen it.
+bool code_source_raw(const string& token, const string*& out_header, const string*& out_src);
+
 // Whether `value` is such a token.
 inline bool is_code_source_token(const string& value) {
     return value.compare(0, 7, code_source_prefix) == 0;

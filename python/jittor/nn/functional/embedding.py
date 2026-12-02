@@ -2,7 +2,9 @@
 
 import jittor as jt
 
-from ..._runtime.dispatch import register_kernel, select_kernel, try_dispatch
+from ..._runtime.dispatch import backend_op, register_kernel, select_kernel, try_dispatch
+
+_BACKEND_EMBEDDING = backend_op("embedding")
 
 
 def _embedding_renorm_indices(input):
@@ -38,21 +40,34 @@ def embedding(
     )
     if result is not None:
         return result
+    if (not scale_grad_by_freq and not sparse
+            and max_norm is None
+            and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
+            and weight.ndim == 2):
+        pad_i = -1
+        if padding_idx is not None:
+            pad_i = int(padding_idx)
+            if pad_i < 0:
+                pad_i += int(weight.shape[0])
+        res = _BACKEND_EMBEDDING(weight, input, pad_i, False, 0.0, float(norm_type))
+        if res is not None:
+            return res
     if max_norm is not None:
-        indices = select_kernel("nn.embedding_renorm_indices", input)(input)
-        rows = weight[indices]
-        norm = (rows.abs() ** norm_type).sum(dim=-1, keepdims=True) ** (1.0 / norm_type)
-        scale = jt.ternary(
-            norm > max_norm,
-            max_norm / jt.maximum(norm, 1e-7),
-            jt.ones_like(norm),
-        )
-        was_trainable = not weight.is_stop_grad()
-        weight[indices] = (rows * scale).stop_grad()
-        if was_trainable and weight.is_stop_grad():
-            weight.start_grad()
-        elif not was_trainable and not weight.is_stop_grad():
-            weight.stop_grad()
+        with jt.no_grad():
+            indices = select_kernel("nn.embedding_renorm_indices", input)(input)
+            rows = weight[indices]
+            norm = (rows.abs() ** norm_type).sum(dim=-1, keepdims=True) ** (1.0 / norm_type)
+            scale = jt.ternary(
+                norm > max_norm,
+                max_norm / jt.maximum(norm, 1e-7),
+                jt.ones_like(norm),
+            )
+            was_trainable = not weight.is_stop_grad()
+            weight[indices] = (rows * scale).stop_grad()
+            if was_trainable and weight.is_stop_grad():
+                weight.start_grad()
+            elif not was_trainable and not weight.is_stop_grad():
+                weight.stop_grad()
     result = weight[input]
     if padding_idx is not None:
         keep = (input != padding_idx).unsqueeze(-1)

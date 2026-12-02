@@ -16,8 +16,12 @@ from jittor_core import _fast_permute, _fast_transpose, _fast_unsqueeze, _fast_v
 from .flags import flag_scope, flags as _runtime_flags
 from .._runtime.acl_clamp import dispatch_acl_clamp
 from .._runtime.backend_libraries import get_library as _get_library
-from .._runtime.dispatch import register_kernel as _register_kernel, try_dispatch as _try_dispatch
+from .._runtime.dispatch import backend_op as _backend_op, register_kernel as _register_kernel, try_dispatch as _try_dispatch
 from .._runtime.dispatch import dispatch_context as _dispatch_context
+
+_BACKEND_UNARY_EXT = _backend_op("unary_ext")
+_BACKEND_LINALG_PAIR = _backend_op("linalg_pair")
+_BACKEND_MASKED_FILL = _backend_op("masked_fill")
 
 unary = ops.unary
 int32 = ops.int32
@@ -1224,6 +1228,20 @@ def _clamp_cpu(x, min_v=None, max_v=None):
 _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
+    # Unified differentiable backend clamp for scalar float/int bounds.
+    # Preserve pending binary.add chains so downstream residual_layer_norm
+    # and elementwise fusion can absorb clamp(a + b, lo, hi).
+    if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+            and not (not x.is_finished and x._producer_op() == "binary.add")
+            and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
+            and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))):
+        lo = 0.0 if min_v is None else ori_float(min_v)
+        hi = 0.0 if max_v is None else ori_float(max_v)
+        cflags = (1 if min_v is not None else 0) | (2 if max_v is not None else 0)
+        if (not (cflags == 3 and lo > hi)) and (lo == lo) and (hi == hi):
+            res = _BACKEND_UNARY_EXT(x, 27, lo, hi, cflags)
+            if res is not None:
+                return res
     # `_clamp_cpu`'s graph built natively, when nothing but `_clamp_cpu` could
     # be dispatched to. The native path declines (NotImplemented) for any
     # input it does not render exactly -- a Var or numpy bound, a bool, an
@@ -1282,6 +1300,10 @@ def _outer_cpu(x, y):
 _register_kernel("outer", "*", _outer_cpu)
 
 def outer(x, y):
+    if isinstance(x, Var) and isinstance(y, Var) and x.ndim == 1 and y.ndim == 1:
+        res = _BACKEND_LINALG_PAIR(x, y, 0, 0)
+        if res is not None:
+            return res
     return _try_dispatch("outer", x, y)
 
 Var.outer = outer
@@ -1429,6 +1451,16 @@ Var.type_as = type_as
 Var.astype = Var.cast
 
 def masked_fill(x, mask, value):
+    if (
+        isinstance(x, Var)
+        and isinstance(mask, Var)
+        and isinstance(value, (ori_int, ori_float, ori_bool))
+        and x.shape == mask.shape
+        and (_jittor_dtype_name(x.dtype) != "int64" or not isinstance(value, ori_int) or abs(value) <= (1 << 53))
+    ):
+        res = _BACKEND_MASKED_FILL(x, mask, ori_float(value))
+        if res is not None:
+            return res
     import jittor as jt
     return jt.ternary(mask, value, x)
 

@@ -54,6 +54,19 @@ enum class FastUnaryOp : int {
     Silu = 38,
     LeakyRelu = 39,    // p0=negative_slope
     GeluTanh = 40,
+    Asin = 41,
+    Acos = 42,
+    Atan = 43,
+    Sinh = 44,
+    Cosh = 45,
+    Asinh = 46,
+    Acosh = 47,
+    Atanh = 48,
+    Erfinv = 49,
+    Tanhshrink = 50,
+    Square = 51,
+    Softsign = 52,
+    Trigamma = 53,
 };
 
 enum class FastBinaryOp : int {
@@ -67,6 +80,9 @@ enum class FastBinaryOp : int {
     Minimum = 7,
     Hypot = 8,
     LogAddExp = 9,
+    FloorDiv = 10,
+    Fmod = 11,
+    Remainder = 12,
 };
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
@@ -254,6 +270,363 @@ EXTERN_LIB void cuda_fast_where(
 
 EXTERN_LIB void cuda_fast_arange_i64(
     int64_t* out, int64_t start, int64_t step, int64_t n);
+
+// dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64, 5=bool
+EXTERN_LIB void cuda_fast_slice_fill(
+    void* dst, const int64_t* dst_strides, const int64_t* starts,
+    const int64_t* lens, const int64_t* steps, int rank,
+    double fill_val, int dtype_id);
+
+// Fused SwiGLU: out[i] = silu(x[i]) * y[i] with FP32 opmath (dtype_id: 0=f32, 1=f16, 2=bf16)
+EXTERN_LIB void cuda_fast_silu_mul(
+    const void* x, const void* y, void* out, int64_t n, int dtype_id);
+
+// Precompiled FP32 tiny-dim matmul/bmm fast paths (avoids cuBLAS launch/tile overhead on K<=4 / N<=4 / 3x3)
+EXTERN_LIB void cuda_fast_tiny_matmul_f32(
+    const float* a, const float* b, float* c,
+    int64_t n, int64_t m, int64_t k, int trans_a, int trans_b, void* stream);
+
+EXTERN_LIB void cuda_fast_tiny_bmm_f32(
+    const float* a, const float* b, float* c,
+    int64_t batch, int64_t n, int64_t m, int64_t k, int trans_a, int trans_b, void* stream);
+
+// Compare: op 0=eq, 1=ne, 2=lt, 3=le, 4=gt, 5=ge; dtype_id: 0=f32,1=f16,2=bf16,3=i32,4=i64,5=bool
+EXTERN_LIB void cuda_fast_compare(
+    const void* a, const void* b, uint8_t* out, int64_t n, int op, int dtype_id);
+
+EXTERN_LIB void cuda_fast_compare_scalar(
+    const void* x, double scalar, uint8_t* out, int64_t n, int op, int dtype_id);
+
+// Multi-dtype (FP16 / BF16 / Int / Bool) elementwise & reduction/scan kernels
+EXTERN_LIB void cuda_fast_unary_16f(
+    FastUnaryOp op, const void* x, void* y, int64_t n,
+    float p0, float p1, int flags, int is_bf16);
+
+EXTERN_LIB void cuda_fast_binary_16f(
+    FastBinaryOp op, const void* x, const void* y, void* z,
+    int64_t n, int is_bf16);
+
+// Bitwise & Logical:
+// op: 0=bit_and, 1=bit_or, 2=bit_xor, 3=lshift, 4=rshift, 5=bit_not,
+//     6=log_and, 7=log_or, 8=log_xor, 9=log_not
+// dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64, 5=bool
+EXTERN_LIB void cuda_fast_bitwise(
+    const void* a, const void* b, void* out, int64_t n, int op, int dtype_id);
+
+// Predicate: op 0=isnan, 1=isinf, 2=isfinite; dtype_id: 0=f32, 1=f16, 2=bf16
+EXTERN_LIB void cuda_fast_predicate(
+    const void* x, uint8_t* out, int64_t n, int op, int dtype_id);
+
+EXTERN_LIB void cuda_fast_glu(
+    const void* x, void* out, int64_t outer, int64_t half, int64_t inner, int dtype_id);
+
+EXTERN_LIB void cuda_fast_prelu(
+    const void* x, const void* w, void* out,
+    int64_t n, int64_t C, int64_t inner, int per_channel, int dtype_id);
+
+// Last-dim reductions:
+// op: 0=sum, 1=mean, 2=amax, 3=amin, 4=logsumexp, 5=any, 6=all, 7=count_nonzero
+// dtype_id: 0=f32, 1=f16, 2=bf16, 3=i32, 4=i64, 5=bool
+EXTERN_LIB void cuda_fast_reduce_lastdim(
+    const void* x, void* out, int64_t rows, int64_t width, int op, int dtype_id, int out_i64);
+
+EXTERN_LIB void cuda_fast_var_std_lastdim_16f(
+    const void* x, void* out, int64_t rows, int64_t width,
+    float correction, int take_sqrt, int is_bf16);
+
+EXTERN_LIB void cuda_fast_prod_lastdim_16f(
+    const void* x, void* out, int64_t rows, int64_t width, int is_bf16);
+
+EXTERN_LIB void cuda_fast_prod_lastdim_int(
+    const void* x, void* out, int64_t rows, int64_t width, int is_i64);
+
+EXTERN_LIB void cuda_fast_arg_reduce_lastdim_16f(
+    const void* x, void* val_out, int64_t* idx_out,
+    int64_t rows, int64_t width, int is_min, int is_bf16);
+
+EXTERN_LIB void cuda_fast_arg_reduce_lastdim_int(
+    const void* x, void* val_out, int64_t* idx_out,
+    int64_t rows, int64_t width, int is_min, int is_i64);
+
+EXTERN_LIB void cuda_fast_scan_16f(
+    const void* x, void* y, int64_t outer, int64_t dim_size,
+    int64_t inner, int is_prod, int is_bf16);
+
+// Zero-safe O(D) exact cumprod backward (FP32/FP16/BF16, FP32 opmath).
+// `pref_buf` has `outer * dim_size * inner` floats (or nullptr for f32).
+EXTERN_LIB void cuda_fast_cumprod_bwd(
+    const void* x, const void* dy, void* dx, float* pref_buf,
+    int64_t outer, int64_t dim_size, int64_t inner, int dtype_id);
+
+EXTERN_LIB void cuda_fast_cumminmax_16f(
+    const void* x, void* vals, int64_t* idxs,
+    int64_t outer, int64_t dim_size, int64_t inner, int is_min, int is_bf16);
+
+EXTERN_LIB void cuda_fast_norm_p2_lastdim(
+    const void* x, void* out, int64_t rows, int64_t width, int dtype_id);
+
+EXTERN_LIB void cuda_fast_normalize_p2_lastdim(
+    const void* x, void* out, int64_t rows, int64_t width, float eps, int dtype_id);
+
+EXTERN_LIB void cuda_fast_cosine_similarity(
+    const void* x1, const void* x2, void* out,
+    int64_t outer, int64_t dim_sz, int64_t inner, float eps, int dtype_id);
+
+EXTERN_LIB void cuda_fast_count_nonzero(
+    const void* x, int64_t* out, int64_t n, int dtype_id);
+
+EXTERN_LIB void cuda_fast_count_nonzero_dim(
+    const void* x, int64_t* out,
+    int64_t outer, int64_t dim_sz, int64_t inner, int dtype_id);
+
+// Last-dim softmax & log_softmax forward and backward (dtype_id: 0=f32, 1=f16, 2=bf16)
+EXTERN_LIB void cuda_fast_softmax(
+    const void* x, void* y, int64_t rows, int64_t width, int is_log, int dtype_id);
+
+EXTERN_LIB void cuda_fast_softmax_bwd(
+    const void* y, const void* dy, void* dx,
+    int64_t rows, int64_t width, int is_log, int dtype_id);
+
+// Pointwise losses:
+// loss_kind: 0=smooth_l1(beta), 1=huber(delta), 2=bce, 3=mse, 4=l1,
+//            5=kl_div(log_target=0), 6=kl_div(log_target=1), 7=bce_with_logits
+// red_mode: 0=none, 1=sum, 2=mean, 3=batchmean
+EXTERN_LIB void cuda_fast_pointwise_loss(
+    const void* x, const void* target, void* out, float* part_buf,
+    int64_t n, int n_blocks, int loss_kind, float param, int red_mode,
+    int dtype_id, int64_t batch_div = 1);
+
+EXTERN_LIB void cuda_fast_cross_entropy_t(
+    const void* x, const void* target, int target_is_i64,
+    const void* weight, void* out, float* temp_losses, float* temp_weights,
+    int64_t N, int64_t C, int has_ignore, int64_t ignore_idx,
+    int red_mode, int dtype_id, IndexFault* fault);
+
+EXTERN_LIB void cuda_fast_nll_loss_t(
+    const void* x, const void* target, int target_is_i64,
+    const void* weight, void* out, float* temp_losses, float* temp_weights,
+    int64_t N, int64_t C, int64_t ignore_idx,
+    int red_mode, int dtype_id, IndexFault* fault);
+
+// Register optional library path for lazy dlopen (kind: 0=cublas, 1=cudnn, 2=cusolver)
+EXTERN_LIB void cuda_fast_set_lib_path(int kind, const char* path);
+
+// Native CUDA batched FP32 linalg (shared-memory fast path + lazy cuSOLVER fallback,
+// zero CuPy dependency). Return 1 on success, -1 on singular/non-SPD, 0 if unsupported.
+EXTERN_LIB int cuda_fast_solve_batched_f32(
+    int dev_id, const float* A, const float* B, float* X,
+    int64_t batch, int64_t N, int64_t K);
+
+EXTERN_LIB int cuda_fast_inv_batched_f32(
+    int dev_id, const float* A, float* out, int64_t batch, int64_t N);
+
+EXTERN_LIB int cuda_fast_det_slogdet_batched_f32(
+    int dev_id, const float* A, float* out_det, float* out_sign, float* out_logabs,
+    int64_t batch, int64_t N);
+
+EXTERN_LIB int cuda_fast_cholesky_batched_f32(
+    int dev_id, const float* A, float* out, int64_t batch, int64_t N);
+
+// mode_id: 0 = reduced, 1 = complete, 2 = r-only (Q may be nullptr)
+EXTERN_LIB int cuda_fast_qr_batched_f32(
+    int dev_id, const float* A, float* Q, float* R,
+    int64_t batch, int64_t M, int64_t N, int mode_id);
+
+// Reduced SVD: U[batch, M, K], S[batch, K], Vh[batch, K, N] with K = min(M, N)
+EXTERN_LIB int cuda_fast_svd_batched_f32(
+    int dev_id, const float* A, float* U, float* S, float* Vh,
+    int64_t batch, int64_t M, int64_t N);
+
+// Async device-to-device memcpy on cudaStreamPerThread
+EXTERN_LIB void cuda_fast_memcpy_d2d(void* dst, const void* src, size_t bytes);
+
+// ---- Stage C: Ordering/CUB, Indexing/Embedding/Shape, Vision/Pool/Pad (fwd + bwd) ----
+
+// mode: 0=topk, 1=kthvalue, 2=median, 3=sort, 4=argsort (width <= 2048, dtype_id: 0=f32,1=f16,2=bf16)
+EXTERN_LIB void cuda_fast_topk_select_lastdim(
+    const void* x, void* val_out, int64_t* idx_out,
+    int64_t rows, int64_t width, int64_t k, int largest, int mode, int dtype_id);
+
+EXTERN_LIB int64_t cuda_fast_unique_1d(
+    int dev_id, const void* x, void* out_buf, int64_t n, int dtype_id);
+
+EXTERN_LIB int64_t cuda_fast_nonzero(
+    int dev_id, const void* x, int64_t* out_coords,
+    int ndim, const int64_t* shape, int64_t n, int dtype_id);
+
+EXTERN_LIB int64_t cuda_fast_masked_select_flat(
+    int dev_id, const void* x, const uint8_t* mask, void* out_buf,
+    int64_t n, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_searchsorted(
+    const void* sorted, const void* values, void* out,
+    int64_t batches, int64_t sorted_len, int64_t vals_per_batch, int64_t batch_stride,
+    int right, int out_i32, int dtype_id);
+
+EXTERN_LIB void cuda_fast_embedding(
+    void* weight, const void* indices, void* out, uint8_t* used_buf,
+    int64_t V, int64_t D, int64_t n_idx, int idx_is_i64,
+    int has_max_norm, float max_norm, float norm_type, int dtype_id, IndexFault* fault);
+
+EXTERN_LIB void cuda_fast_gather(
+    const void* x, const void* idx, void* out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int elem_bytes, int dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_scatter(
+    const void* x, const void* idx, const void* src, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int is_add, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_index_add(
+    const void* x, const void* idx, const void* src, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
+    int idx_is_i64, double alpha, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_index_select(
+    const void* x, const void* idx, void* out,
+    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
+    int idx_is_i64, int elem_bytes, int dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_take(
+    const void* x, const void* idx, void* out,
+    int64_t x_num, int64_t idx_num, int idx_is_i64, int elem_bytes,
+    IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_masked_fill(
+    const void* x, const uint8_t* mask, void* out,
+    int64_t n, double fill_val, int dtype_id);
+
+EXTERN_LIB void cuda_fast_flip_1d(
+    const void* x, void* out,
+    int64_t outer, int64_t dim_size, int64_t inner, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_roll_1d(
+    const void* x, void* out,
+    int64_t outer, int64_t dim_size, int64_t inner, int64_t shift, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_triu_tril_16f(
+    const void* x, void* y,
+    int64_t batch, int64_t rows, int64_t cols, int64_t diagonal, int is_lower);
+
+EXTERN_LIB void cuda_fast_trace_t(
+    const void* x, void* out, int64_t size, int64_t stride, int dtype_id);
+
+EXTERN_LIB void cuda_fast_diag_1d_to_2d(
+    const void* v, void* out, int64_t n, int64_t diag, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_diagonal_last2(
+    const void* x, void* out,
+    int64_t batch, int64_t rows, int64_t cols, int64_t offset, int64_t diag_len, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_repeat_nd(
+    const void* src, void* dst, int ndim,
+    const int64_t* in_shape, const int64_t* out_shape, int64_t total, int elem_bytes);
+
+EXTERN_LIB void cuda_fast_outer(
+    const void* a, const void* b, void* out, int64_t m, int64_t n, int dtype_id);
+
+EXTERN_LIB void cuda_fast_kron_2d(
+    const void* a, const void* b, void* out,
+    int64_t ah, int64_t aw, int64_t bh, int64_t bw, int dtype_id);
+
+EXTERN_LIB void cuda_fast_mv(
+    const void* mat, const void* vec, void* out,
+    int64_t M, int64_t K, int dtype_id);
+
+EXTERN_LIB void cuda_fast_cross_16f(
+    const void* a, const void* b, void* out,
+    int64_t outer, int64_t inner, int is_bf16);
+
+EXTERN_LIB void cuda_fast_affine_grid_4d_16f(
+    const void* theta, void* out,
+    int64_t N, int64_t H, int64_t W, int align_corners, int is_bf16);
+
+EXTERN_LIB void cuda_fast_adaptive_avg_pool2d_16f(
+    const void* x, void* y,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW, int is_bf16);
+
+EXTERN_LIB void cuda_fast_adaptive_avg_pool2d_bwd(
+    const void* dy, void* dx,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW, int dtype_id);
+
+EXTERN_LIB void cuda_fast_avg_pool2d_16f(
+    const void* x, void* y,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int64_t kH, int64_t kW, int64_t sH, int64_t sW,
+    int64_t pH, int64_t pW, int count_pad, int is_bf16);
+
+EXTERN_LIB void cuda_fast_avg_pool2d_bwd(
+    const void* dy, void* dx,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int64_t kH, int64_t kW, int64_t sH, int64_t sW,
+    int64_t pH, int64_t pW, int count_pad, int dtype_id);
+
+EXTERN_LIB void cuda_fast_avg_pool3d_16f(
+    const void* x, void* y,
+    int64_t N, int64_t C, int64_t D, int64_t H, int64_t W,
+    int64_t oD, int64_t oH, int64_t oW,
+    int64_t kD, int64_t kH, int64_t kW,
+    int64_t sD, int64_t sH, int64_t sW,
+    int64_t pD, int64_t pH, int64_t pW, int count_pad, int is_bf16);
+
+EXTERN_LIB void cuda_fast_avg_pool3d_bwd(
+    const void* dy, void* dx,
+    int64_t N, int64_t C, int64_t D, int64_t H, int64_t W,
+    int64_t oD, int64_t oH, int64_t oW,
+    int64_t kD, int64_t kH, int64_t kW,
+    int64_t sD, int64_t sH, int64_t sW,
+    int64_t pD, int64_t pH, int64_t pW, int count_pad, int dtype_id);
+
+EXTERN_LIB void cuda_fast_max_pool2d_t(
+    const void* x, void* y, int64_t* idx_out,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int64_t kH, int64_t kW, int64_t sH, int64_t sW, int64_t pH, int64_t pW, int dtype_id);
+
+EXTERN_LIB void cuda_fast_max_pool3d_t(
+    const void* x, void* y, int64_t* idx_out,
+    int64_t N, int64_t C, int64_t D, int64_t H, int64_t W,
+    int64_t oD, int64_t oH, int64_t oW,
+    int64_t kD, int64_t kH, int64_t kW,
+    int64_t sD, int64_t sH, int64_t sW,
+    int64_t pD, int64_t pH, int64_t pW, int dtype_id);
+
+EXTERN_LIB void cuda_fast_max_pool_bwd(
+    const void* dy, const int64_t* idx, void* dx,
+    int64_t NC, int64_t in_spatial, int64_t out_spatial, int dtype_id);
+
+EXTERN_LIB void cuda_fast_grid_sample_2d_t(
+    const void* x, const void* grid, void* y,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int mode, int padding_mode, int align_corners, int dtype_id);
+
+EXTERN_LIB void cuda_fast_grid_sample_2d_bwd(
+    const void* x, const void* grid, const void* dy,
+    void* dx, void* dgrid,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int mode, int padding_mode, int align_corners, int dtype_id);
+
+EXTERN_LIB void cuda_fast_resize_2d_t(
+    const void* x, void* y,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int mode, int align_corners, int tf_mode, int dtype_id);
+
+EXTERN_LIB void cuda_fast_resize_2d_bwd(
+    const void* dy, void* dx,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int mode, int align_corners, int tf_mode, int dtype_id);
+
+EXTERN_LIB void cuda_fast_pad_4d(
+    const void* x, void* y,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t pl, int64_t pr, int64_t pt, int64_t pb,
+    int mode, double fill_val, int dtype_id);
+
+EXTERN_LIB void cuda_fast_pad_4d_bwd(
+    const void* dy, void* dx,
+    int64_t N, int64_t C, int64_t H, int64_t W,
+    int64_t pl, int64_t pr, int64_t pt, int64_t pb,
+    int mode, int dtype_id);
 
 #endif
 

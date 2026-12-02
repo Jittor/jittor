@@ -46,6 +46,7 @@ class BuildConfig:
     kernel_compile_flags: str = ""
     kernel_flag_filter: Tuple[str, ...] = ()
     kernel_source_roots: Tuple[str, ...] = ()
+    backend_op_roots: Tuple[str, ...] = ()
     kernel_source_suffix: str = ".cc"
     kernel_device_link: bool = False
     environment: Mapping[str, str] = field(default_factory=dict)
@@ -57,6 +58,7 @@ class BuildConfig:
         object.__setattr__(self, "backend_sources", tuple(self.backend_sources))
         object.__setattr__(self, "kernel_flag_filter", tuple(self.kernel_flag_filter))
         object.__setattr__(self, "kernel_source_roots", tuple(self.kernel_source_roots))
+        object.__setattr__(self, "backend_op_roots", tuple(self.backend_op_roots))
         if self.kernel_language not in ("cxx", "cuda", "hip"):
             raise ValueError("unsupported JIT source language: " + self.kernel_language)
         if any(not isinstance(source, BuildSource) for source in self.backend_sources):

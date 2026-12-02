@@ -1,0 +1,748 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+// Single registration source of truth for all precompiled differentiable CUDA
+// operators under backends/cuda/ops/. Frontends dispatch through the backend-
+// neutral BackendOpSlot table (src/ops/backend_dispatch.{h,cc}).
+
+#include "ops/backend_dispatch.h"
+#include "bindings/pyjt/py_converter.h"
+#include "core/var.h"
+#include "core/var_holder.h"
+#include "ops/op_register.h"
+#include "runtime/backend.h"
+#include "runtime/device.h"
+#include "runtime/runtime.h"
+
+namespace jittor {
+
+DECLARE_FLAG(bool, no_grad);
+
+namespace {
+
+inline bool var_is_cuda_target(const Var* v) {
+    if (!v) return false;
+    if (v->placement.explicit_backend) {
+        return v->placement.device.backend == BackendId::Cuda;
+    }
+    return runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda;
+}
+
+inline int var_cuda_device_index(const Var* v) {
+    if (v->placement.explicit_backend) return v->placement.device.index;
+    return current_device();
+}
+
+inline VarHolder* check_cuda_vh(PyObject* obj, uint32_t dtype_mask = kDtypeAll) {
+    if (!obj || !PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return nullptr;
+    VarHolder* vh = GET_RAW_PTR(VarHolder, obj);
+    if (!vh || !vh->var) return nullptr;
+    if (!var_is_cuda_target(vh->var)) return nullptr;
+    if (dtype_mask != kDtypeAll && (backend_dtype_bit(vh->var->dtype()) & dtype_mask) == 0)
+        return nullptr;
+    return vh;
+}
+
+inline bool same_cuda_device(const Var* a, const Var* b) {
+    return var_cuda_device_index(a) == var_cuda_device_index(b);
+}
+
+inline bool parse_int(PyObject* obj, int& out) {
+    if (!obj) return false;
+    long v = PyLong_AsLong(obj);
+    if (v == -1 && PyErr_Occurred()) { PyErr_Clear(); return false; }
+    out = static_cast<int>(v);
+    return true;
+}
+
+inline bool parse_int64(PyObject* obj, int64& out) {
+    if (!obj) return false;
+    long long v = PyLong_AsLongLong(obj);
+    if (v == -1 && PyErr_Occurred()) { PyErr_Clear(); return false; }
+    out = static_cast<int64>(v);
+    return true;
+}
+
+inline bool parse_double(PyObject* obj, double& out) {
+    if (!obj) return false;
+    double v = PyFloat_AsDouble(obj);
+    if (v == -1.0 && PyErr_Occurred()) { PyErr_Clear(); return false; }
+    out = v;
+    return true;
+}
+
+inline bool parse_bool(PyObject* obj, bool& out) {
+    if (!obj) return false;
+    int v = PyObject_IsTrue(obj);
+    if (v < 0) { PyErr_Clear(); return false; }
+    out = (v != 0);
+    return true;
+}
+
+inline bool parse_nanovec(PyObject* obj, NanoVector& out) {
+    if (!obj || !is_type<NanoVector>(obj)) return false;
+    out = from_py_object<NanoVector>(obj);
+    return true;
+}
+
+inline PyObject* wrap_one(VarPtr&& vp) {
+    return to_py_object<VarHolder*>(new VarHolder(move(vp)));
+}
+
+inline PyObject* wrap_many(vector<VarPtr>&& vps) {
+    return to_py_object<vector_to_tuple<VarHolder*>>(make_vh_vector(move(vps)));
+}
+
+inline bool dsize_1_2_4_8(const Var* v) {
+    size_t ds = v->dsize();
+    return ds == 1 || ds == 2 || ds == 4 || ds == 8;
+}
+
+// ---------------- Elementwise ----------------
+
+PyObject* cuda_dispatch_unary_ext(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 5) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int op_code = 0, flags_arg = 0;
+    double p0 = 0.0, p1 = 0.0;
+    if (!parse_int(args[1], op_code)) return nullptr;
+    if (nargs >= 3 && !parse_double(args[2], p0)) return nullptr;
+    if (nargs >= 4 && !parse_double(args[3], p1)) return nullptr;
+    if (nargs >= 5 && !parse_int(args[4], flags_arg)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int, float64, float64, int>("fast_unary_ext");
+    return wrap_one(ctor(x->grad_input(), op_code, p0, p1, flags_arg));
+}
+
+PyObject* cuda_dispatch_binary_ext(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* y = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!x || !y || x->var->dtype() != y->var->dtype()
+            || x->var->shape != y->var->shape || !same_cuda_device(x->var, y->var))
+        return nullptr;
+    int op_code = 0;
+    if (!parse_int(args[2], op_code)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int>("fast_binary_ext");
+    return wrap_one(ctor(x->grad_input(), y->grad_input(), op_code));
+}
+
+PyObject* cuda_dispatch_silu(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs == 1) {
+        VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+        if (!x) return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*>("fast_silu");
+        return wrap_one(ctor(x->grad_input()));
+    }
+    if (nargs == 2) {
+        VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+        VarHolder* y = check_cuda_vh(args[1], kDtypeFloat3);
+        if (!x || !y || x->var->dtype() != y->var->dtype() || !same_cuda_device(x->var, y->var))
+            return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*, Var*>("fast_silu");
+        return wrap_one(ctor(x->grad_input(), y->grad_input()));
+    }
+    return nullptr;
+}
+
+PyObject* cuda_dispatch_glu(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 2) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int dim = -1;
+    if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    int ndim = static_cast<int>(x->var->shape.size());
+    if (ndim < 1) return nullptr;
+    int d = dim < 0 ? dim + ndim : dim;
+    if (d < 0 || d >= ndim || (x->var->shape[d] % 2) != 0) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int>("fast_glu");
+    return wrap_one(ctor(x->grad_input(), d));
+}
+
+PyObject* cuda_dispatch_prelu(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* w = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!x || !w || x->var->dtype() != w->var->dtype() || !same_cuda_device(x->var, w->var))
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*>("fast_prelu");
+    return wrap_one(ctor(x->grad_input(), w->grad_input()));
+}
+
+// ---------------- NN ----------------
+
+PyObject* cuda_dispatch_softmax(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int dim = -1;
+    bool is_log = false;
+    if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    if (nargs >= 3 && !parse_bool(args[2], is_log)) return nullptr;
+    int ndim = static_cast<int>(x->var->shape.size());
+    if (ndim < 1) return nullptr;
+    int d = dim < 0 ? dim + ndim : dim;
+    if (d < 0 || d >= ndim) return nullptr;
+    for (int i = d + 1; i < ndim; ++i) {
+        if (x->var->shape[i] != 1) return nullptr;
+    }
+    static auto ctor = op_constructor<VarPtr, Var*, int, bool>("fast_softmax");
+    return wrap_one(ctor(x->grad_input(), d, is_log));
+}
+
+PyObject* cuda_dispatch_loss(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 3 || nargs > 5) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* t = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!x || !t || x->var->dtype() != t->var->dtype()
+            || x->var->shape != t->var->shape || !same_cuda_device(x->var, t->var))
+        return nullptr;
+    int loss_kind = 0, red_mode = 2;
+    double param = 1.0;
+    if (!parse_int(args[2], loss_kind)) return nullptr;
+    if (nargs >= 4 && !parse_double(args[3], param)) return nullptr;
+    if (nargs >= 5 && !parse_int(args[4], red_mode)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int, float64, int>("fast_loss");
+    return wrap_one(ctor(x->grad_input(), t->grad_input(), loss_kind, param, red_mode));
+}
+
+PyObject* cuda_dispatch_nll_loss(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 5) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* t = check_cuda_vh(args[1], kDtypeInt32_64);
+    if (!x || !t || !same_cuda_device(x->var, t->var)) return nullptr;
+    if (x->var->shape.size() != 2 || x->var->shape[0] <= 0 || x->var->shape[1] <= 0)
+        return nullptr;
+    // Overload 1: (x, target, ignore_idx=-100, red_mode=2)
+    // Overload 2: (x, target, weight, ignore_idx=-100, red_mode=2)
+    if (nargs >= 3 && PyObject_TypeCheck(args[2], &PyjtVarHolder.ht_type)) {
+        VarHolder* w = check_cuda_vh(args[2], kDtypeFloat3);
+        if (!w || w->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, w->var))
+            return nullptr;
+        int64 ignore_idx = -100;
+        int red_mode = 2;
+        if (nargs >= 4 && !parse_int64(args[3], ignore_idx)) return nullptr;
+        if (nargs >= 5 && !parse_int(args[4], red_mode)) return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int64, int>("fast_nll_loss");
+        return wrap_one(ctor(x->grad_input(), t->grad_input(), w->grad_input(), ignore_idx, red_mode));
+    }
+    if (nargs > 4) return nullptr;
+    int64 ignore_idx = -100;
+    int red_mode = 2;
+    if (nargs >= 3 && !parse_int64(args[2], ignore_idx)) return nullptr;
+    if (nargs >= 4 && !parse_int(args[3], red_mode)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int64, int>("fast_nll_loss");
+    return wrap_one(ctor(x->grad_input(), t->grad_input(), ignore_idx, red_mode));
+}
+
+PyObject* cuda_dispatch_cosine_sim(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 4) return nullptr;
+    VarHolder* x1 = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* x2 = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!x1 || !x2 || x1->var->dtype() != x2->var->dtype() || !same_cuda_device(x1->var, x2->var))
+        return nullptr;
+    int dim = 1;
+    double eps = 1e-8;
+    if (nargs >= 3 && !parse_int(args[2], dim)) return nullptr;
+    if (nargs >= 4 && !parse_double(args[3], eps)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int, float64>("fast_cosine_sim");
+    return wrap_one(ctor(x1->grad_input(), x2->grad_input(), dim, eps));
+}
+
+PyObject* cuda_dispatch_layer_norm(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 4) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    if (nargs == 1 || (nargs == 2 && !PyObject_TypeCheck(args[1], &PyjtVarHolder.ht_type))) {
+        double eps = 1e-5;
+        if (nargs == 2 && !parse_double(args[1], eps)) return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*, float64>("fast_layer_norm");
+        return wrap_one(ctor(x->grad_input(), eps));
+    }
+    VarHolder* w = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!w || w->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, w->var))
+        return nullptr;
+    if (nargs == 2 || (nargs == 3 && !PyObject_TypeCheck(args[2], &PyjtVarHolder.ht_type))) {
+        double eps = 1e-5;
+        if (nargs == 3 && !parse_double(args[2], eps)) return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, float64>("fast_layer_norm");
+        return wrap_one(ctor(x->grad_input(), w->grad_input(), eps));
+    }
+    VarHolder* b = check_cuda_vh(args[2], kDtypeFloat3);
+    if (!b || b->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, b->var))
+        return nullptr;
+    double eps = 1e-5;
+    if (nargs == 4 && !parse_double(args[3], eps)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, float64>("fast_layer_norm");
+    return wrap_one(ctor(x->grad_input(), w->grad_input(), b->grad_input(), eps));
+}
+
+PyObject* cuda_dispatch_rms_norm(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* w = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!x || !w || x->var->dtype() != w->var->dtype() || !same_cuda_device(x->var, w->var))
+        return nullptr;
+    double eps = 1e-6;
+    if (nargs == 3 && !parse_double(args[2], eps)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
+    return wrap_one(ctor(x->grad_input(), w->grad_input(), eps));
+}
+
+// ---------------- Reduce & Scan ----------------
+
+PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 4) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int kind = 0;
+    double param = 0.0;
+    bool keepdims = false;
+    if (!parse_int(args[1], kind)) return nullptr;
+    if (nargs >= 3 && !parse_double(args[2], param)) return nullptr;
+    if (nargs >= 4 && !parse_bool(args[3], keepdims)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int, float64, bool>("fast_reduce_ext");
+    return wrap_one(ctor(x->grad_input(), kind, param, keepdims));
+}
+
+PyObject* cuda_dispatch_arg_reduce(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3 | kDtypeInt32_64);
+    if (!x) return nullptr;
+    bool is_min = false, keepdims = false;
+    if (nargs >= 2 && !parse_bool(args[1], is_min)) return nullptr;
+    if (nargs >= 3 && !parse_bool(args[2], keepdims)) return nullptr;
+    static auto ctor = op_constructor<vector<VarPtr>, Var*, bool, bool>("fast_arg_reduce");
+    return wrap_many(ctor(x->grad_input(), is_min, keepdims));
+}
+
+PyObject* cuda_dispatch_scan(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int dim = -1;
+    bool is_prod = false;
+    if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    if (nargs >= 3 && !parse_bool(args[2], is_prod)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int, bool>("fast_scan");
+    return wrap_one(ctor(x->grad_input(), dim, is_prod));
+}
+
+PyObject* cuda_dispatch_cumminmax(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int dim = -1;
+    bool is_min = false;
+    if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    if (nargs >= 3 && !parse_bool(args[2], is_min)) return nullptr;
+    static auto ctor = op_constructor<vector<VarPtr>, Var*, int, bool>("fast_cumminmax");
+    return wrap_many(ctor(x->grad_input(), dim, is_min));
+}
+
+PyObject* cuda_dispatch_count_nonzero(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 2) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
+    if (!x) return nullptr;
+    int dim = -1000;
+    if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int>("fast_count_nonzero");
+    return wrap_one(ctor(x->grad_input(), dim));
+}
+
+// ---------------- Sorting & Selection ----------------
+
+PyObject* cuda_dispatch_order(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 4 || nargs > 5) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x || x->var->shape.size() < 1) return nullptr;
+    int64 width = x->var->shape[x->var->shape.size() - 1];
+    if (width <= 0 || width > 2048) return nullptr;
+    int64 k = 0;
+    bool largest = true, keepdim = false;
+    int mode = 0;
+    if (!parse_int64(args[1], k)) return nullptr;
+    if (!parse_bool(args[2], largest)) return nullptr;
+    if (!parse_int(args[3], mode)) return nullptr;
+    if (nargs >= 5 && !parse_bool(args[4], keepdim)) return nullptr;
+    static auto ctor = op_constructor<vector<VarPtr>, Var*, int64, bool, int, bool>("fast_order");
+    return wrap_many(ctor(x->grad_input(), k, largest, mode, keepdim));
+}
+
+PyObject* cuda_dispatch_unique(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 1) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat32 | kDtypeInt32_64);
+    if (!x) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*>("fast_unique");
+    return wrap_one(ctor(x->grad_input()));
+}
+
+PyObject* cuda_dispatch_nonzero(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 1) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
+    if (!x) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*>("fast_nonzero");
+    return wrap_one(ctor(x->grad_input()));
+}
+
+PyObject* cuda_dispatch_masked_select(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
+    VarHolder* m = check_cuda_vh(args[1], kDtypeBool);
+    if (!x || !m || !dsize_1_2_4_8(x->var) || x->var->shape != m->var->shape
+            || !same_cuda_device(x->var, m->var))
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*>("fast_masked_select");
+    return wrap_one(ctor(x->grad_input(), m->grad_input()));
+}
+
+PyObject* cuda_dispatch_searchsorted(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 4) return nullptr;
+    constexpr uint32_t kMask = kDtypeFloat3 | kDtypeInt32_64;
+    VarHolder* s = check_cuda_vh(args[0], kMask);
+    VarHolder* v = check_cuda_vh(args[1], kMask);
+    if (!s || !v || s->var->dtype() != v->var->dtype() || !same_cuda_device(s->var, v->var))
+        return nullptr;
+    bool right = false, out_i32 = false;
+    if (nargs >= 3 && !parse_bool(args[2], right)) return nullptr;
+    if (nargs >= 4 && !parse_bool(args[3], out_i32)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, bool, bool>("fast_searchsorted");
+    return wrap_one(ctor(s->grad_input(), v->grad_input(), right, out_i32));
+}
+
+// ---------------- Indexing & Shape ----------------
+
+PyObject* cuda_dispatch_embedding(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 6) return nullptr;
+    VarHolder* w = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
+    if (!w || !idx || !same_cuda_device(w->var, idx->var)) return nullptr;
+    int64 padding_idx = -1;
+    bool has_max_norm = false;
+    double max_norm = 0.0, norm_type = 2.0;
+    if (nargs >= 3 && !parse_int64(args[2], padding_idx)) return nullptr;
+    if (nargs >= 4 && !parse_bool(args[3], has_max_norm)) return nullptr;
+    if (has_max_norm) return nullptr;
+    if (nargs >= 5 && !parse_double(args[4], max_norm)) return nullptr;
+    if (nargs >= 6 && !parse_double(args[5], norm_type)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int64, bool, float, float>("fast_embedding");
+    return wrap_one(ctor(w->grad_input(), idx->grad_input(), padding_idx,
+                         has_max_norm, static_cast<float>(max_norm), static_cast<float>(norm_type)));
+}
+
+PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
+    VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
+    if (!x || !idx || !dsize_1_2_4_8(x->var) || !same_cuda_device(x->var, idx->var))
+        return nullptr;
+    const bool need_grad = !no_grad
+        && !x->var->is_stop_grad()
+        && !x->var->flag(VarFlags::_requires_grad_disabled);
+    if (need_grad && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
+        return nullptr;
+    int dim = 0, mode = 0;
+    if (!parse_int(args[2], dim) || !parse_int(args[3], mode)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int, int>("fast_gather");
+    return wrap_one(ctor(x->grad_input(), idx->grad_input(), dim, mode));
+}
+
+PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 4 || nargs > 7) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
+    VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
+    VarHolder* src = check_cuda_vh(args[2], kDtypeBasic6);
+    if (!x || !idx || !src || x->var->dtype() != src->var->dtype()
+            || !same_cuda_device(x->var, idx->var) || !same_cuda_device(x->var, src->var))
+        return nullptr;
+    int dim = 0, mode = 0;
+    double alpha = 1.0;
+    bool zero_base = false;
+    if (!parse_int(args[3], dim)) return nullptr;
+    if (nargs >= 5 && !parse_double(args[4], alpha)) return nullptr;
+    if (nargs >= 6 && !parse_int(args[5], mode)) return nullptr;
+    if (nargs >= 7 && !parse_bool(args[6], zero_base)) return nullptr;
+    if (mode != 0 && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
+    return wrap_one(ctor(x->grad_input(), idx->grad_input(), src->grad_input(),
+                         dim, alpha, mode, zero_base));
+}
+
+PyObject* cuda_dispatch_masked_fill(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
+    VarHolder* m = check_cuda_vh(args[1], kDtypeBool);
+    if (!x || !m || x->var->shape != m->var->shape || !same_cuda_device(x->var, m->var))
+        return nullptr;
+    double fill_val = 0.0;
+    if (!parse_double(args[2], fill_val)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, double>("fast_masked_fill");
+    return wrap_one(ctor(x->grad_input(), m->grad_input(), fill_val));
+}
+
+PyObject* cuda_dispatch_shape(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
+    if (!x || !dsize_1_2_4_8(x->var)) return nullptr;
+    int p0 = 0, mode = 0;
+    int64 p1 = 0;
+    if (!parse_int(args[1], p0) || !parse_int64(args[2], p1) || !parse_int(args[3], mode))
+        return nullptr;
+    if ((mode == 2 || mode == 3) && x->var->dsize() != 2 && x->var->dsize() != 4)
+        return nullptr;
+    if (mode == 4 && (backend_dtype_bit(x->var->dtype()) & kDtypeFloat3) == 0)
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int, int64, int>("fast_shape");
+    return wrap_one(ctor(x->grad_input(), p0, p1, mode));
+}
+
+PyObject* cuda_dispatch_repeat(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
+    if (!x || !dsize_1_2_4_8(x->var)) return nullptr;
+    int ndim = static_cast<int>(x->var->shape.size());
+    if (ndim < 1 || ndim > 6) return nullptr;
+    NanoVector repeats;
+    if (!parse_nanovec(args[1], repeats) || static_cast<int>(repeats.size()) != ndim)
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, NanoVector>("fast_repeat");
+    return wrap_one(ctor(x->grad_input(), repeats));
+}
+
+PyObject* cuda_dispatch_cat2(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs >= 2 && nargs <= 4 && PyObject_TypeCheck(args[1], &PyjtVarHolder.ht_type)) {
+        VarHolder* a = check_cuda_vh(args[0], kDtypeAll);
+        VarHolder* b = check_cuda_vh(args[1], kDtypeAll);
+        if (!a || !b || !dsize_1_2_4_8(a->var) || a->var->dtype() != b->var->dtype()
+                || !same_cuda_device(a->var, b->var))
+            return nullptr;
+        int dim = 0;
+        bool neg_a = false;
+        if (nargs >= 3 && !parse_int(args[2], dim)) return nullptr;
+        if (nargs >= 4 && !parse_bool(args[3], neg_a)) return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
+        return wrap_one(ctor(a->grad_input(), b->grad_input(), dim, neg_a));
+    }
+    if (nargs == 5) {
+        VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
+        if (!x || !dsize_1_2_4_8(x->var)) return nullptr;
+        int dim = 0;
+        int64 fill_len = 0, fill_bits = 0;
+        bool fill_first = false;
+        if (!parse_int(args[1], dim) || !parse_int64(args[2], fill_len)
+                || !parse_int64(args[3], fill_bits) || !parse_bool(args[4], fill_first))
+            return nullptr;
+        static auto ctor = op_constructor<VarPtr, Var*, int, int64, int64, bool>("fast_cat2");
+        return wrap_one(ctor(x->grad_input(), dim, fill_len, fill_bits, fill_first));
+    }
+    return nullptr;
+}
+
+PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 2) return nullptr;
+    PyObject* seq = args[0];
+    Py_ssize_t len = 0;
+    bool is_list = PyList_Check(seq);
+    bool is_tuple = PyTuple_Check(seq);
+    if (!is_list && !is_tuple) return nullptr;
+    len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
+    if (len < 2 || len > 32) return nullptr;
+    int dim = 0;
+    if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    vector<Var*> vars;
+    vars.reserve(static_cast<size_t>(len));
+    Var* first = nullptr;
+    for (Py_ssize_t i = 0; i < len; ++i) {
+        PyObject* item = is_list ? PyList_GET_ITEM(seq, i) : PyTuple_GET_ITEM(seq, i);
+        VarHolder* vh = check_cuda_vh(item, kDtypeAll);
+        if (!vh || !dsize_1_2_4_8(vh->var)) return nullptr;
+        if (!first) first = vh->var;
+        else if (vh->var->dtype() != first->dtype() || !same_cuda_device(first, vh->var))
+            return nullptr;
+        vars.push_back(vh->grad_input());
+    }
+    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+    return wrap_one(ctor(move(vars), dim));
+}
+
+PyObject* cuda_dispatch_slice_fill(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 5) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
+    if (!x) return nullptr;
+    NanoVector starts, lens, steps;
+    double fill_val = 0.0;
+    if (!parse_nanovec(args[1], starts) || !parse_nanovec(args[2], lens)
+            || !parse_nanovec(args[3], steps) || !parse_double(args[4], fill_val))
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, float64>("fast_slice_fill");
+    return wrap_one(ctor(x->grad_input(), starts, lens, steps, fill_val));
+}
+
+// ---------------- Vision ----------------
+
+PyObject* cuda_dispatch_avg_pool(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 7) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    NanoVector kernel, stride, padding, out_spatial;
+    bool count_include_pad = true;
+    int mode = 0;
+    if (!parse_nanovec(args[1], kernel) || !parse_nanovec(args[2], stride)
+            || !parse_nanovec(args[3], padding) || !parse_nanovec(args[4], out_spatial)
+            || !parse_bool(args[5], count_include_pad) || !parse_int(args[6], mode))
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, NanoVector, bool, int>("fast_avg_pool");
+    return wrap_one(ctor(x->grad_input(), kernel, stride, padding, out_spatial, count_include_pad, mode));
+}
+
+PyObject* cuda_dispatch_max_pool(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 5 || nargs > 7) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    NanoVector kernel, stride, padding, out_spatial;
+    bool need_indices = false, is_3d = false;
+    if (!parse_nanovec(args[1], kernel) || !parse_nanovec(args[2], stride)
+            || !parse_nanovec(args[3], padding) || !parse_nanovec(args[4], out_spatial))
+        return nullptr;
+    if (nargs >= 6 && !parse_bool(args[5], need_indices)) return nullptr;
+    if (nargs >= 7 && !parse_bool(args[6], is_3d)) return nullptr;
+    static auto ctor = op_constructor<vector<VarPtr>, Var*, NanoVector, NanoVector, NanoVector, NanoVector, bool, bool>("fast_max_pool");
+    return wrap_many(ctor(x->grad_input(), kernel, stride, padding, out_spatial, need_indices, is_3d));
+}
+
+PyObject* cuda_dispatch_resize(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 3 || nargs > 6) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!x) return nullptr;
+    int64 oH = 0, oW = 0;
+    int mode = 0;
+    bool align_corners = false, tf_mode = false;
+    if (!parse_int64(args[1], oH) || !parse_int64(args[2], oW)) return nullptr;
+    if (nargs >= 4 && !parse_int(args[3], mode)) return nullptr;
+    if (nargs >= 5 && !parse_bool(args[4], align_corners)) return nullptr;
+    if (nargs >= 6 && !parse_bool(args[5], tf_mode)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int64, int64, int, bool, bool>("fast_resize");
+    return wrap_one(ctor(x->grad_input(), oH, oW, mode, align_corners, tf_mode));
+}
+
+PyObject* cuda_dispatch_grid_sample(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 2 || nargs > 5) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* grid = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!x || !grid || x->var->dtype() != grid->var->dtype() || !same_cuda_device(x->var, grid->var))
+        return nullptr;
+    int mode = 0, padding_mode = 0;
+    bool align_corners = false;
+    if (nargs >= 3 && !parse_int(args[2], mode)) return nullptr;
+    if (nargs >= 4 && !parse_int(args[3], padding_mode)) return nullptr;
+    if (nargs >= 5 && !parse_bool(args[4], align_corners)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int, int, bool>("fast_grid_sample");
+    return wrap_one(ctor(x->grad_input(), grid->grad_input(), mode, padding_mode, align_corners));
+}
+
+PyObject* cuda_dispatch_affine_grid(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 3 || nargs > 4) return nullptr;
+    VarHolder* theta = check_cuda_vh(args[0], kDtypeFloat3);
+    if (!theta) return nullptr;
+    int64 H = 0, W = 0;
+    bool align_corners = false;
+    if (!parse_int64(args[1], H) || !parse_int64(args[2], W)) return nullptr;
+    if (nargs >= 4 && !parse_bool(args[3], align_corners)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int64, int64, bool>("fast_affine_grid");
+    return wrap_one(ctor(theta->grad_input(), H, W, align_corners));
+}
+
+PyObject* cuda_dispatch_pad4d(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs < 5 || nargs > 7) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3 | kDtypeInt32_64);
+    if (!x || x->var->shape.size() != 4) return nullptr;
+    int64 pl = 0, pr = 0, pt = 0, pb = 0;
+    int mode = 0;
+    double fill_val = 0.0;
+    if (!parse_int64(args[1], pl) || !parse_int64(args[2], pr)
+            || !parse_int64(args[3], pt) || !parse_int64(args[4], pb))
+        return nullptr;
+    if (pl < 0 || pr < 0 || pt < 0 || pb < 0) return nullptr;
+    if (nargs >= 6 && !parse_int(args[5], mode)) return nullptr;
+    if (nargs >= 7 && !parse_double(args[6], fill_val)) return nullptr;
+    if (mode < 0 || mode > 3) return nullptr;
+    if (mode == 2 && (pl >= x->var->shape[3] || pr >= x->var->shape[3]
+                      || pt >= x->var->shape[2] || pb >= x->var->shape[2]))
+        return nullptr;
+    if (mode == 3 && (pl > x->var->shape[3] || pr > x->var->shape[3]
+                      || pt > x->var->shape[2] || pb > x->var->shape[2]))
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, int64, int64, int64, int64, int, double>("fast_pad4d");
+    return wrap_one(ctor(x->grad_input(), pl, pr, pt, pb, mode, fill_val));
+}
+
+// ---------------- Linalg ----------------
+
+PyObject* cuda_dispatch_dot(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) return nullptr;
+    VarHolder* a = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* b = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!a || !b || a->var->dtype() != b->var->dtype() || !same_cuda_device(a->var, b->var))
+        return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*>("fast_dot");
+    return wrap_one(ctor(a->grad_input(), b->grad_input()));
+}
+
+PyObject* cuda_dispatch_linalg_pair(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) return nullptr;
+    VarHolder* a = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* b = check_cuda_vh(args[1], kDtypeFloat3);
+    if (!a || !b || a->var->dtype() != b->var->dtype() || !same_cuda_device(a->var, b->var))
+        return nullptr;
+    int dim = 0, mode = 0;
+    if (!parse_int(args[2], dim) || !parse_int(args[3], mode)) return nullptr;
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, int, int>("fast_linalg_pair");
+    return wrap_one(ctor(a->grad_input(), b->grad_input(), dim, mode));
+}
+
+// ---------------- Static Registration Table ----------------
+
+RegisterBackendOp reg_cuda_unary_ext    (BackendId::Cuda, BackendOpSlot::UnaryExt,     cuda_dispatch_unary_ext,     "fast_unary_ext",     kDtypeFloat3);
+RegisterBackendOp reg_cuda_binary_ext   (BackendId::Cuda, BackendOpSlot::BinaryExt,    cuda_dispatch_binary_ext,    "fast_binary_ext",    kDtypeFloat3);
+RegisterBackendOp reg_cuda_silu         (BackendId::Cuda, BackendOpSlot::Silu,         cuda_dispatch_silu,          "fast_silu",          kDtypeFloat3);
+RegisterBackendOp reg_cuda_glu          (BackendId::Cuda, BackendOpSlot::Glu,          cuda_dispatch_glu,           "fast_glu",           kDtypeFloat3);
+RegisterBackendOp reg_cuda_prelu        (BackendId::Cuda, BackendOpSlot::Prelu,        cuda_dispatch_prelu,         "fast_prelu",         kDtypeFloat3);
+RegisterBackendOp reg_cuda_softmax      (BackendId::Cuda, BackendOpSlot::Softmax,      cuda_dispatch_softmax,       "fast_softmax",       kDtypeFloat3);
+RegisterBackendOp reg_cuda_loss         (BackendId::Cuda, BackendOpSlot::Loss,         cuda_dispatch_loss,          "fast_loss",          kDtypeFloat3);
+RegisterBackendOp reg_cuda_nll_loss     (BackendId::Cuda, BackendOpSlot::NllLoss,      cuda_dispatch_nll_loss,      "fast_nll_loss",      kDtypeFloat3);
+RegisterBackendOp reg_cuda_cosine_sim   (BackendId::Cuda, BackendOpSlot::CosineSim,    cuda_dispatch_cosine_sim,    "fast_cosine_sim",    kDtypeFloat3);
+RegisterBackendOp reg_cuda_layer_norm   (BackendId::Cuda, BackendOpSlot::LayerNorm,    cuda_dispatch_layer_norm,    "fast_layer_norm",    kDtypeFloat3);
+RegisterBackendOp reg_cuda_rms_norm     (BackendId::Cuda, BackendOpSlot::RmsNorm,      cuda_dispatch_rms_norm,      "fast_rms_norm",      kDtypeFloat3);
+RegisterBackendOp reg_cuda_reduce_ext   (BackendId::Cuda, BackendOpSlot::ReduceExt,    cuda_dispatch_reduce_ext,    "fast_reduce_ext",    kDtypeFloat3);
+RegisterBackendOp reg_cuda_arg_reduce   (BackendId::Cuda, BackendOpSlot::ArgReduce,    cuda_dispatch_arg_reduce,    "fast_arg_reduce",    kDtypeFloat3 | kDtypeInt32_64);
+RegisterBackendOp reg_cuda_scan         (BackendId::Cuda, BackendOpSlot::Scan,         cuda_dispatch_scan,          "fast_scan",          kDtypeFloat3);
+RegisterBackendOp reg_cuda_cumminmax    (BackendId::Cuda, BackendOpSlot::Cumminmax,    cuda_dispatch_cumminmax,     "fast_cumminmax",     kDtypeFloat3);
+RegisterBackendOp reg_cuda_count_nonzero(BackendId::Cuda, BackendOpSlot::CountNonzero, cuda_dispatch_count_nonzero, "fast_count_nonzero", kDtypeBasic6, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_order        (BackendId::Cuda, BackendOpSlot::Order,        cuda_dispatch_order,         "fast_order",         kDtypeFloat3);
+RegisterBackendOp reg_cuda_unique       (BackendId::Cuda, BackendOpSlot::Unique,       cuda_dispatch_unique,        "fast_unique",        kDtypeFloat32 | kDtypeInt32_64);
+RegisterBackendOp reg_cuda_nonzero      (BackendId::Cuda, BackendOpSlot::Nonzero,      cuda_dispatch_nonzero,       "fast_nonzero",       kDtypeBasic6);
+RegisterBackendOp reg_cuda_masked_select(BackendId::Cuda, BackendOpSlot::MaskedSelect, cuda_dispatch_masked_select, "fast_masked_select", kDtypeAll);
+RegisterBackendOp reg_cuda_searchsorted (BackendId::Cuda, BackendOpSlot::Searchsorted, cuda_dispatch_searchsorted,  "fast_searchsorted",  kDtypeFloat3 | kDtypeInt32_64);
+RegisterBackendOp reg_cuda_embedding    (BackendId::Cuda, BackendOpSlot::Embedding,    cuda_dispatch_embedding,     "fast_embedding",     kDtypeFloat3);
+RegisterBackendOp reg_cuda_gather       (BackendId::Cuda, BackendOpSlot::Gather,       cuda_dispatch_gather,        "fast_gather",        kDtypeAll);
+RegisterBackendOp reg_cuda_scatter      (BackendId::Cuda, BackendOpSlot::Scatter,      cuda_dispatch_scatter,       "fast_scatter",       kDtypeBasic6);
+RegisterBackendOp reg_cuda_masked_fill  (BackendId::Cuda, BackendOpSlot::MaskedFill,   cuda_dispatch_masked_fill,   "fast_masked_fill",   kDtypeBasic6, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_shape        (BackendId::Cuda, BackendOpSlot::Shape,        cuda_dispatch_shape,         "fast_shape",         kDtypeAll);
+RegisterBackendOp reg_cuda_repeat       (BackendId::Cuda, BackendOpSlot::Repeat,       cuda_dispatch_repeat,        "fast_repeat",        kDtypeAll, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_cat2         (BackendId::Cuda, BackendOpSlot::Cat2,         cuda_dispatch_cat2,          "fast_cat2",          kDtypeAll, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_cat_n        (BackendId::Cuda, BackendOpSlot::CatN,         cuda_dispatch_cat_n,         "fast_cat_n",         kDtypeAll, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_slice_fill   (BackendId::Cuda, BackendOpSlot::SliceFill,    cuda_dispatch_slice_fill,    "fast_slice_fill",    kDtypeBasic6);
+RegisterBackendOp reg_cuda_avg_pool     (BackendId::Cuda, BackendOpSlot::AvgPool,      cuda_dispatch_avg_pool,      "fast_avg_pool",      kDtypeFloat3, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_max_pool     (BackendId::Cuda, BackendOpSlot::MaxPool,      cuda_dispatch_max_pool,      "fast_max_pool",      kDtypeFloat3, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_resize       (BackendId::Cuda, BackendOpSlot::Resize,       cuda_dispatch_resize,        "fast_resize",        kDtypeFloat3);
+RegisterBackendOp reg_cuda_grid_sample  (BackendId::Cuda, BackendOpSlot::GridSample,   cuda_dispatch_grid_sample,   "fast_grid_sample",   kDtypeFloat3);
+RegisterBackendOp reg_cuda_affine_grid  (BackendId::Cuda, BackendOpSlot::AffineGrid,   cuda_dispatch_affine_grid,   "fast_affine_grid",   kDtypeFloat3);
+RegisterBackendOp reg_cuda_pad4d        (BackendId::Cuda, BackendOpSlot::Pad4d,        cuda_dispatch_pad4d,         "fast_pad4d",         kDtypeFloat3 | kDtypeInt32_64, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_dot          (BackendId::Cuda, BackendOpSlot::Dot,          cuda_dispatch_dot,           "fast_dot",           kDtypeFloat3);
+RegisterBackendOp reg_cuda_linalg_pair  (BackendId::Cuda, BackendOpSlot::LinalgPair,   cuda_dispatch_linalg_pair,   "fast_linalg_pair",   kDtypeFloat3);
+
+} // namespace
+} // namespace jittor

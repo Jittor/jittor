@@ -180,6 +180,9 @@ struct Var final : Node {
     inline Op* output(uint i) { return Node::output(i)->op(); }
 
     Var(NanoVector shape, NanoString dtype);
+    // Lightweight eager accelerator Var constructor: skips ambient
+    // PyContextVar placement lookup, current_device(), and compile_options copy.
+    Var(NanoVector shape, NanoString dtype, Device dev, bool is_scalar);
 
     string to_string();
     int64 numel();

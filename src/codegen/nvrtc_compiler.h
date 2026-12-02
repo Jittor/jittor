@@ -72,6 +72,7 @@ struct NvrtcCompileSnapshot {
 };
 
 struct NvrtcFusedKernel;
+struct NvrtcRawKernel;
 
 // Whether libnvrtc and libcuda driver APIs are dynamically available.
 bool nvrtc_is_available();
@@ -101,9 +102,48 @@ bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk);
 // Generic jit_op_entry_t trampoline for launching an NVRTC-compiled FusedOp.
 void nvrtc_fused_entry(Op* op);
 
+// Compile any self-contained CUDA `__global__` source in-process via NVRTC
+// (with .nvrtc.cubin disk cache and per-CUcontext CUmodule cache).
+std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
+    const std::string& cuda_source,
+    const std::string& kernel_name,
+    const std::vector<std::string>& extra_options = {},
+    const std::string& cache_key_hint = "",
+    bool include_prelude = true,
+    std::string* error_log = nullptr,
+    int target_sm_arch = 0);
+
+// Transparent in-process NVRTC compilation for qualifying single-kernel CUDA CodeOps.
+// Returns &nvrtc_code_op_entry on success or nullptr to fall back silently to nvcc.
+jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key);
+
+// Generic jit_op_entry_t trampoline for launching an NVRTC-compiled CodeOp.
+void nvrtc_code_op_entry(Op* op);
+
+// Look up a compiled NVRTC CodeOp kernel by jit_key (nullptr if not found).
+const void* nvrtc_find_code_kernel(const char* jit_key, size_t len);
+
 // Internal diagnostic counters for tests/benchmarks:
 // [available, compile_count, disk_cache_hit_count, launch_count, fallback_count]
 // @pyjt(_nvrtc_stats)
 vector<int64> nvrtc_stats();
+
+// CodeOp auto-NVRTC diagnostic counters:
+// [code_compile_count, code_disk_hit_count, code_launch_count, code_fallback_count]
+// @pyjt(_nvrtc_code_stats)
+vector<int64> nvrtc_code_stats();
+
+// Compile raw CUDA source in-process via NVRTC and return [handle_id, sm_arch, is_cubin].
+// @pyjt(_nvrtc_compile_raw_kernel)
+vector<int64> py_nvrtc_compile_raw_kernel(
+    const string& source,
+    const string& kernel_name,
+    vector<string>&& options = {},
+    bool include_prelude = true);
+
+// Resolve an NVRTC raw kernel handle for the target (or active) CUDA context:
+// returns [cu_function_u64, cu_context_u64, device_id].
+// @pyjt(_nvrtc_raw_kernel_func)
+vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id, int device_id = -1);
 
 } // namespace jittor
