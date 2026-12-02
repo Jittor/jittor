@@ -27,6 +27,9 @@ class _Tensor:
             result *= size
         return result
 
+    def _storage_is_contiguous(self):
+        return True
+
     def is_stop_grad(self):
         return True
 
@@ -66,8 +69,10 @@ def providers(monkeypatch):
         monkeypatch.setitem(sys.modules, name, package)
     native = sys.modules["jittor"]
     native.Var = _Tensor
-    native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0))
-    native.flags = SimpleNamespace(no_grad=1)
+    native.compiler = SimpleNamespace(has_acl=True)
+    native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0),
+                                  backend_device_name=lambda backend: "Ascend910B3")
+    native.flags = SimpleNamespace(no_grad=1, amp_reg=0)
     native.runtime = SimpleNamespace(use_cuda=1)
     native.ops = SimpleNamespace(arg_reduce=lambda *args: ("indices", "values"))
     # The real module, not a stub. `dispatch.py` gained
@@ -144,8 +149,8 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # A literal count is the canary that a new registration was deliberate.
     # The duplicate check above catches a name registered twice, but not a
     # kernel that appears because an import side effect grew the table.
-    # 51: Adds the measured 310P last-axis Euclidean inference subset.
-    assert len(operations) == 51, "ACL kernel count changed; update deliberately"
+    # 52 includes the Ascend910B biased linear inference kernel.
+    assert len(operations) == 52, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl
@@ -210,6 +215,27 @@ def test_acl_registered_call_preserves_operator_error(providers, monkeypatch):
     monkeypatch.setattr(providers.tensor, "TriuACL", failed)
     with pytest.raises(RuntimeError, match="recorded ACL allocation failure"):
         providers.dispatch.try_dispatch("tensor.triu", _Tensor(), 0)
+
+
+def test_acl_linear_bias_dispatch_requires_dense_910b_fp32(providers, monkeypatch):
+    x, weight, bias = _Tensor((3, 2, 4)), _Tensor((6, 4)), _Tensor((6,))
+    supported = providers.neural.linear_bias_supported
+    assert supported(x, weight, bias)
+    assert not supported(x, weight, None)
+    assert not supported(x, weight, _Tensor((6,), dtype="float16"))
+    assert not supported(_Tensor((0, 4)), weight, bias)
+    assert not supported(x, _Tensor((6, 8)), bias)
+    with monkeypatch.context() as m:
+        m.setattr(weight, "_storage_is_contiguous", lambda: False)
+        assert not supported(x, weight, bias)
+    with monkeypatch.context() as m:
+        m.setattr(providers.native.flags, "amp_reg", 1)
+        assert not supported(x, weight, bias)
+    with monkeypatch.context() as m:
+        m.setattr(providers.native.flags, "no_grad", 0)
+        assert supported(x, weight, bias)
+    monkeypatch.setattr(providers.neural, "soc_name", lambda: "Ascend310P")
+    assert not supported(x, weight, bias)
 
 
 def test_acl_matrix_transpose_flags_reach_the_shared_provider(providers):

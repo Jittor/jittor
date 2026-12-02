@@ -1133,7 +1133,13 @@ class GraphReplay:
                 "over the %.1f MiB allowed" %
                 ((self._graph_bytes + prefix_bytes) / 2**20, limit / 2**20))
             return False
-        outs = [_empty_like(o) for o in cap.outputs]
+        # ACL recordings write into the same pinned result allocations on
+        # every launch. Retain those addresses as finished leaves; the caller
+        # still receives its own snapshot, including across a later replay.
+        pin_results = (getattr(jt.compiler, "has_acl", False) and not host
+                       and all(o.location() == "device" and o._storage_is_contiguous()
+                               for o in cap.outputs))
+        outs = [] if pin_results else [_empty_like(o) for o in cap.outputs]
         before = jt.flags.keep_graph
         rank_before = jt.flags.auto_compile_shapes_rank
         # 2, as for a replay: an intermediate's memory goes back after its
@@ -1157,9 +1163,11 @@ class GraphReplay:
                 return False
             try:
                 jt.sync(cap.outputs, False, False)
-                # Inside the recording, so a launch leaves the answer here.
-                for out, src in zip(outs, cap.outputs):
-                    out._copy_into(src, False)
+                if pin_results:
+                    outs = [_core._ready_step_gradient(src) for src in cap.outputs]
+                else:
+                    for out, src in zip(outs, cap.outputs):
+                        out._copy_into(src, False)
             finally:
                 handle = _core.graph_capture_end()
         except Exception as exc:            # a capture poisons its stream

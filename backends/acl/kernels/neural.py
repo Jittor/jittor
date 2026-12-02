@@ -10,7 +10,7 @@ from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
 from .ops.grid_sample_op import GridSampler2DACL
-from .ops.matmul_op import MatmulACL
+from .ops.matmul_op import MatmulACL, linear_bias
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
@@ -116,6 +116,23 @@ def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", al
 
 def grid_sample_acl(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
     return GridSampler2DACL()(input, grid)
+
+
+def linear_bias_supported(x, weight, bias):
+    # The 910B Addmm runner accepts a dense FP32 matrix and one unexpanded bias.
+    return (not jt.flags.amp_reg
+            and isinstance(x, jt.Var) and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)
+            and str(x.dtype) == str(weight.dtype) == str(bias.dtype) == "float32"
+            and x.ndim >= 2 and weight.ndim == 2 and bias.ndim == 1
+            and x.numel() > 0 and weight.shape[0] > 0
+            and x.shape[-1] == weight.shape[1] and bias.shape[0] == weight.shape[0]
+            and soc_name().startswith("Ascend910B")
+            and x._storage_is_contiguous() and weight._storage_is_contiguous()
+            and bias._storage_is_contiguous())
+
+
+def linear_bias_acl(x, weight, bias):
+    return linear_bias(x, weight, bias)
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
