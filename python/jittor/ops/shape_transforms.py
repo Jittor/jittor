@@ -91,8 +91,14 @@ def chunk(x, chunks, dim=0):
         >>> print(res[0].shape, res[1].shape)
         [5,3,3,] [5,3,3,]
     '''
-    if dim<0:
-        dim += x.ndim
+    ndim = x.ndim
+    orig_dim = dim
+    if dim < 0:
+        dim += ndim
+    if dim < 0 or dim >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
+        )
     l = x.shape[dim]
     res = []
     if l <= chunks:

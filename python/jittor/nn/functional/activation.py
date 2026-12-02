@@ -595,10 +595,15 @@ def prelu(x, weight):
     :type weight: jt.Var or float
     '''
     if isinstance(weight, jt.Var) and weight.numel() != 1:
-        assert weight.numel() == x.size(1), \
+        if x.ndim == 0:
+            raise ValueError(
+                f"prelu: weight with {weight.numel()} parameters cannot be applied to a 0-D input"
+            )
+        ch_dim = 0 if x.ndim == 1 else 1
+        assert weight.numel() == x.size(ch_dim), \
             "weight (number of parameters) does not match input channels in prelu"
-        dims = [i for i in range(x.ndim) if i != 1]
-        w = weight.broadcast(x, dims)
+        dims = [i for i in range(x.ndim) if i != ch_dim]
+        w = weight.broadcast(x, dims) if dims else weight
     else:
         w = weight
     return jt.maximum(0, x) + w * jt.minimum(0, x)

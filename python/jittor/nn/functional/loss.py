@@ -306,8 +306,10 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
     if log_target:
         loss = jt.exp(target) * (target - input)
     else:
-        safe_target = jt.maximum(target, 1e-12)
-        loss = target * (jt.log(safe_target) - input)
+        positive = target > 0
+        safe_target = jt.ternary(positive, target, jt.ones_like(target))
+        loss = jt.ternary(positive, target * (jt.log(safe_target) - input), jt.zeros_like(input))
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     allowed = _REDUCTIONS + ("batchmean",)
     _check_reduction(reduction, allowed)
     if reduction == "batchmean":

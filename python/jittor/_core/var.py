@@ -773,6 +773,11 @@ def std(x, dim=None, keepdim=False, keepdims=None):
 Var.std = std
 
 def norm(x, p=2, dim=-1, keepdims=False, eps=1e-30, keepdim=False):
+    '''Compute the p-norm (p=1 or p=2) of ``x`` along ``dim``.
+
+    By default ``dim=-1`` reduces over the last dimension of ``x``. Pass a
+    tuple/list of dimensions to reduce over multiple axes.
+    '''
     keepdim = keepdim or keepdims
     if p not in (1, 2):
         raise ValueError("norm: only p=1 and p=2 are supported")

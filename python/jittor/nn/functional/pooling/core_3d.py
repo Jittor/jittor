@@ -38,6 +38,11 @@ def _pool3d_parameters(kernel_size, stride=None, padding=0, dilation=None, retur
         raise RuntimeError(f"stride must be greater than zero, but got {stride}")
     if p_padding[0] < 0 or p_padding[1] < 0 or p_padding[2] < 0:
         raise RuntimeError(f"padding must be non-negative, but got {padding}")
+    for pad_i, ker_i in zip(p_padding, p_kernel_size):
+        if pad_i * 2 > ker_i:
+            raise RuntimeError(
+                f"padding should be at most half of kernel size, but got padding={padding} and kernel_size={kernel_size}"
+            )
     return {
         "ceil_mode": p_ceil_mode,
         "count_include_pad": p_count_include_pad,
