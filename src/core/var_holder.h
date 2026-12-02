@@ -197,7 +197,12 @@ struct VarHolder {
     // @pyjt(assign)
     // @attrs(return_self)
     VarHolder* assign(VarHolder* v);
-    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy);
+    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached = false);
+    // Detach any view relationship and rebind this holder in place without
+    // writing through to a former view's base (used by Module.to/cpu/cuda).
+    // @pyjt(_rebind_detached)
+    // @attrs(return_self)
+    VarHolder* rebind_detached(VarHolder* v);
 
     /**
      * update parameter and global variable,
@@ -315,7 +320,7 @@ struct VarHolder {
     inline VarHolder* migrate_to_gpu_() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        migrate_to_gpu(var, get_allocator());
+        migrate_to_gpu(var, device_migration_allocator());
         #endif
         return this;
     }
@@ -680,16 +685,52 @@ public:
      * ambient one.
      */
     inline int migration_device() {
+        if (var->placement.explicit_backend) {
+            if (var->placement.device.backend == BackendId::Cpu) return -1;
+            return var->placement.device.index;
+        }
         int device = (int)var->device_id;
         return device < 0 ? current_device() : device;
+    }
+
+    inline Allocator* device_migration_allocator() {
+        #ifdef HAS_ACCELERATOR
+        if (var->placement.explicit_backend) {
+            USER_CHECK(var->placement.device.backend != BackendId::Cpu)
+                << "Cannot acquire accelerator device pointer for an explicitly CPU tensor";
+            return get_allocator(var->placement.device, false);
+        }
+        int dev = migration_device();
+        USER_CHECK(dev >= 0) << "No active accelerator device for device pointer";
+        return get_allocator({accelerator_backend_id(), dev}, false);
+        #else
+        USER_ERROR << "Accelerator backend is unavailable";
+        return nullptr;
+        #endif
+    }
+
+    inline bool resident_on_target_accelerator() {
+        #ifdef HAS_ACCELERATOR
+        if (!var->allocator || !var->allocator->is_cuda()) return false;
+        if (var->placement.explicit_backend && var->placement.device.backend == BackendId::Cpu)
+            return false;
+        int expected = migration_device();
+        return expected < 0 || var->allocator->device() < 0
+            || var->allocator->device() == expected;
+        #else
+        return false;
+        #endif
     }
 
     // @pyjt(__get__device_raw_ptr)
     inline uint64 device_raw_ptr() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (!var->allocator->is_cuda())
-            migrate_to_gpu(var, get_allocator(migration_device(), false));
+        if (var->size > 0 && !resident_on_target_accelerator())
+            migrate_to_gpu(var, device_migration_allocator());
+        if (var->size > 0)
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;
@@ -723,8 +764,11 @@ public:
     inline uint64 device_ptr_ready() {
         if (!var->mem_ptr) sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (!var->allocator->is_cuda())
-            migrate_to_gpu(var, get_allocator(migration_device(), false));
+        if (var->size > 0 && !resident_on_target_accelerator())
+            migrate_to_gpu(var, device_migration_allocator());
+        if (var->size > 0)
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;

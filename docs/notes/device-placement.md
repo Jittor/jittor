@@ -55,16 +55,18 @@ kernel。一次运行结束时会等待它触及过的每一张卡，并恢复�
 面向用户的写法：
 
 ```python
-b = a.cuda(3)            # 复制到 3 号卡；已在 3 号卡则返回自身
+b = a.cuda(3)            # 复制到 3 号卡；已带显式放置且驻留于 3 号卡则返回自身
 b = a.cuda("cuda:3")     # 同上，也接受带 .type/.index 的设备对象
 b = a.to("cuda:3")       # 同上
 b = a.to(device="cuda:3")
 b = a.to("cuda:3", "float16")   # 换设备顺带换 dtype，顺序无关
 b = a.to(other)          # 取 other 的 dtype 和设备，other 未同步也算数
-c = b.cpu()              # 取回主机内存，返回新 Var，源不变
+c = b.cpu()              # 取回主机内存，返回带显式 CPU 放置的新 Var，源不变
 ```
 
-`.cpu()` 的目标缓冲分配在**主机侧**，不会在设备上再占一份等大显存。
+原生 `jt.Module` 同样提供原地生效的 `m.cpu()`、`m.cuda(device=None)`、`m.npu(device=None)` 与 `m.to(*args, **kwargs)`：保持参数对象标识不变，对已注册视图缓冲区以分离方式重绑而不回写源张量，并仅接受浮点或复数目标 dtype（整型/布尔缓冲区保持原 dtype）。
+
+`.cpu()` 的目标缓冲分配在**主机侧**，不会在设备上再占一份等大显存，并写上显式 CPU 放置，因此在 `use_cuda=1` 下也不会被后续算子悄悄上传；原生 `device_id` 仍保留来源卡亲和，供 `x.cpu().cuda()` 回到原卡。`.cuda()` / `.npu()` 会先校验设备类型与后端可用性，且不再改写全局 `jt.flags.use_cuda`。
 
 不接受的写法，每一条都会**报错**而不是悄悄不动：
 
