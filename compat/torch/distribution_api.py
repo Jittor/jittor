@@ -2,12 +2,23 @@
 from contextlib import nullcontext
 from functools import wraps
 from types import MappingProxyType
-from typing import Any, ContextManager, cast
+from typing import Any, Callable, ContextManager, TYPE_CHECKING, Tuple, cast
 import jittor as jt
 from jittor import nn
 from ..diagnostics import EXPECTED, swallowed
 from .context import get_install_context
 from .frontend import tensor_frontend
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Protocol
+
+    # Native bindings accept Python scalars; the generated stub only lists Var.
+    _ScalarMaximum = Callable[[jt.Var, float], jt.Var]
+
+    class _SupportsUnsqueeze(Protocol):
+        # Installed on Var by jittor._core.var, outside the generated stub.
+        def unsqueeze(self, dim: int) -> jt.Var: ...
 
 
 def _native_distribution_call(name, arguments):
@@ -466,7 +477,7 @@ def _as_float_var(value, reference=None):
 def _broadcast_vars(*values):
     ref = next((v for v in values if isinstance(v, jt.Var)), None)
     tensors = [_as_float_var(v, ref) for v in values]
-    out_shape = ()
+    out_shape: Tuple[int, ...] = ()
     for tensor in tensors:
         shape = tuple(int(s) for s in tensor.shape)
         merged = []
@@ -582,7 +593,7 @@ class Binomial(jt.distributions.Distribution):
             log_factorial_n = jt.lgamma.apply(self.total_count + 1.0)
             log_factorial_k = jt.lgamma.apply(v + 1.0)
             log_factorial_nmk = jt.lgamma.apply(self.total_count - v + 1.0)
-            clamped_logits = jt.maximum(self.logits, 0.0)
+            clamped_logits = cast("_ScalarMaximum", jt.maximum)(self.logits, 0.0)
             normalize_term = (
                 self.total_count * clamped_logits
                 + self.total_count * jt.log1p(jt.exp(-jt.abs(self.logits)))
@@ -647,19 +658,19 @@ class LKJCholesky(jt.distributions.Distribution):
             beta_conc1 = np.where(offset == 0.0, 1.0, offset)
             y_np = np.random.beta(beta_conc1, beta_conc0)
             y_np[..., 0] = 0.0
-            y = jt.array(y_np).cast(self.concentration.dtype).unsqueeze(-1)
+            y = cast("_SupportsUnsqueeze", jt.array(y_np).cast(self.concentration.dtype)).unsqueeze(-1)
             u_normal = jt.randn(shape, dtype=self.concentration.dtype)
             # Strictly lower triangular mask (k=-1)
             rows = jt.arange(self.dim).unsqueeze(1)
             cols = jt.arange(self.dim).unsqueeze(0)
             tril_mask = (rows > cols).cast(u_normal.dtype)
             u_normal = u_normal * tril_mask
-            norm = jt.sqrt(jt.maximum((u_normal * u_normal).sum(dim=-1, keepdims=True), 1e-12))
+            norm = jt.sqrt(cast("_ScalarMaximum", jt.maximum)((u_normal * u_normal).sum(dim=-1, keepdims=True), 1e-12))
             u_hypersphere = (u_normal / norm) * tril_mask
-            w = jt.sqrt(jt.maximum(y, 0.0)) * u_hypersphere
-            diag_elems = jt.sqrt(jt.maximum(1.0 - (w * w).sum(dim=-1), 1e-12))
+            w = jt.sqrt(cast("_ScalarMaximum", jt.maximum)(y, 0.0)) * u_hypersphere
+            diag_elems = jt.sqrt(cast("_ScalarMaximum", jt.maximum)(1.0 - (w * w).sum(dim=-1), 1e-12))
             eye = (rows == cols).cast(w.dtype)
-            w = w + diag_elems.unsqueeze(-1) * eye
+            w = w + cast("_SupportsUnsqueeze", diag_elems).unsqueeze(-1) * eye
             return w
 
     def log_prob(self, value):
