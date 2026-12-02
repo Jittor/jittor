@@ -32,58 +32,61 @@ DeviceCopyOp::DeviceCopyOp(Var* x, int device) : x(x), device(device) {
     // Op::init must leave the placement alone.
     set_flag(OpFlags::_manual_device);
     int count = get_device_count();
-    USER_CHECK(device >= -1 && (device < 0 || count == 0 || device < count))
+#ifdef HAS_ACCELERATOR
+    bool valid_device = device >= -1 && (device < 0 || count == 0 || device < count);
+#else
+    bool valid_device = device == -1;
+#endif
+    USER_CHECK(valid_device)
         << "Invalid CUDA device index" << device >> ", visible device count is" << count;
     y = create_output(nullptr, x->dtype());
     y->set_flag(VarFlags::_is_scalar, x->flag(VarFlags::_is_scalar));
     y->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
-    // `_is_scalar` is carried for dtype promotion -- `x.cuda(1) * 2` must keep
-    // promoting like `x * 2`. It must NOT also make the result a *movable*
-    // pending scalar: `Op::propagate_device` retargets one of those, and the
-    // pending subgraph behind it, onto whatever device the other operand is
-    // on, which silently undoes the copy the caller just asked for. Measured
-    // before this line existed, with 8 visible devices:
-    //
-    //     a = jt.ones(3).cuda(1); b = jt.ones(3).cuda(2)   # neither synced
-    //     (a + b).sync()      -> ran on cuda:1, and b.device read "cuda:1"
-    //
-    // i.e. an explicit `.cuda(2)` became cuda:1 with no error, while the same
-    // expression with the operands synced raises. `.cpu()` lost the same way:
-    // `jt.ones(3).cpu() + jt.ones(3).cuda(2)` put everything on cuda:0.
-    // `_placement_published` is exactly "this Var's device is a published
-    // fact", and it is what `is_pending_scalar` already tests. The accepted
-    // edge of docs/notes/device-placement.md section 3 -- an unsynced
-    // `jt.ones(n)` following its operand -- is untouched: that Var has no
-    // device_copy behind it and so never reaches this constructor.
     y->set_flag(VarFlags::_placement_published);
-    // The host copy is placed in host memory directly. The executor used to
-    // allocate every output on the op's device and this one then threw that
-    // block away after the D2H transfer, so `x.cpu()` transiently held twice
-    // the tensor on the device and raised `cudaMalloc failed` for anything
-    // over half the card -- failing precisely when freeing device memory is
-    // the point. `run()` keeps its fallback for the swap path.
-    if (device < 0)
+    int host_affinity = x->placement.explicit_backend
+        ? (x->placement.device.backend == BackendId::Cpu ? x->device_id : x->placement.device.index)
+        : x->device_id;
+    if (device < 0) {
         y->set_flag(VarFlags::_host_resident);
-    if (x->placement.explicit_backend || y->placement.explicit_backend) {
-        y->placement = TensorPlacement({device < 0 ? BackendId::Cpu : accelerator_backend_id(),
-                                       device < 0 ? 0 : device});
-        y->device_id = device;
+        y->placement = TensorPlacement({BackendId::Cpu, 0});
+        // Under an explicit CPU construction scope (e.g. Torch Tensor.cpu()),
+        // clear device_id to -1. Native Var.cpu() keeps the source accelerator
+        // affinity on `device_id` so `x.cuda(3).cpu().cuda()` returns to card 3
+        // while `placement` pins operations on the host copy to CPU even under `use_cuda=1`.
+        TensorPlacement scoped = current_tensor_placement();
+        y->device_id = (scoped.explicit_backend && scoped.device.backend == BackendId::Cpu)
+            ? -1 : host_affinity;
     } else {
-        y->device_id = device < 0 ? x->device_id : device;
+        y->placement = TensorPlacement({accelerator_backend_id(), device});
+        y->device_id = device;
     }
     if (x->name.ptr)
         y->name = x->name;
 }
 
 VarPtr DeviceCopyOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    // The gradient of a move is a move back.
-    return make_device_copy(dout, x->placement.explicit_backend &&
-        x->placement.device.backend == BackendId::Cpu ? -1 : x->device_id);
+    // The gradient of a move is a move back to the source's logical placement.
+    bool source_is_cpu = x->placement.explicit_backend
+        ? x->placement.device.backend == BackendId::Cpu
+        : (x->allocator ? !x->allocator->is_cuda()
+                        : (x->flag(VarFlags::_host_resident) || !runtime_use_cuda()));
+    int target_dev = source_is_cpu
+        ? -1
+        : (x->placement.explicit_backend ? x->placement.device.index : x->device_id);
+    return make_device_copy(dout, target_dev);
 }
 
 void DeviceCopyOp::infer_shape() {
     y->set_shape(x->shape);
-    y->device_id = y->placement.explicit_backend ? device : (device < 0 ? x->device_id : device);
+    if (device < 0) {
+        if (y->device_id >= 0) {
+            y->device_id = x->placement.explicit_backend
+                ? (x->placement.device.backend == BackendId::Cpu ? x->device_id : x->placement.device.index)
+                : x->device_id;
+        }
+    } else {
+        y->device_id = device;
+    }
 }
 
 void DeviceCopyOp::jit_prepare(JK& jk) {
@@ -161,7 +164,10 @@ void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& ow
                     || value->flag(VarFlags::_is_constant))) continue;
         if (value->placement.device.backend == BackendId::Cpu && value->shape.size() == 0) continue;
         USER_CHECK(!target.explicit_backend || target == value->placement)
-            << "Expected all tensor inputs on the same backend and device";
+            << "Expected all tensor inputs on the same backend and device"
+            << ((target.device.backend == value->placement.device.backend
+                    && target.device.backend != BackendId::Cpu)
+                ? " (expected all inputs to be on the same CUDA device)" : "");
         target = value->placement;
     }
     if (!target.explicit_backend || target.device.backend == BackendId::Cpu) return;

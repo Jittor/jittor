@@ -573,3 +573,85 @@ def test_cuda_boolean_index_with_trailing_ellipsis_matches_mask_assignment():
         np.testing.assert_array_equal(value.cpu().numpy(), [
             [[0, 0], [0, 0]], [[4, 5], [6, 7]], [[0, 0], [0, 0]],
         ])
+
+
+def test_torch_to_rejects_invalid_keyword_devices_and_unknown_kwargs():
+    import torch
+
+    tensor = torch.ones((2,))
+    with pytest.raises((RuntimeError, TypeError, ValueError, NotImplementedError)):
+        tensor.to(device="cdua:0")
+    module = torch.nn.Linear(2, 2)
+    with pytest.raises((RuntimeError, TypeError, ValueError, NotImplementedError)):
+        module.to(device="cdua:0")
+    with pytest.raises(TypeError):
+        module.to(devcie="cpu")
+    with pytest.raises(TypeError):
+        module.to(dtype=torch.int32)
+
+
+def test_torch_module_npu_raises_when_unavailable_and_never_moves_to_cuda():
+    import jittor as jt
+    import torch
+
+    if getattr(jt.compiler, "has_acl", False):
+        pytest.skip("requires non-ACL build")
+    module = torch.nn.Linear(2, 2)
+    with pytest.raises(RuntimeError):
+        module.npu()
+    assert module.weight.device.type == "cpu"
+    assert module.weight.location() == "cpu"
+
+
+def test_torch_module_apply_handles_native_child_and_grandchild_override():
+    import jittor as jt
+    import torch
+
+    seen = []
+
+    class GrandChild(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias = torch.nn.Parameter(torch.ones((2,)))
+
+        def _apply(self, fn, recurse=True):
+            seen.append("grandchild")
+            return super()._apply(fn, recurse=recurse)
+
+    class NativeChild(jt.Module):
+        def __init__(self):
+            self.weight = jt.ones((2,))
+            self.grandchild = GrandChild()
+
+        def execute(self, x):
+            return x + self.weight
+
+    parent = torch.nn.Module()
+    parent.child = NativeChild()
+    parent.cpu()
+    parent.to(dtype=torch.float16)
+    assert seen == ["grandchild", "grandchild"]
+    assert str(parent.child.weight.dtype) == "float16"
+    assert parent.child.weight.placement_backend == 0
+    assert parent.child.grandchild.bias.dtype == torch.float16
+
+
+def test_torch_module_complex_buffer_converts_and_cuda_ptr_under_use_cuda_zero():
+    import jittor as jt
+    import torch
+
+    module = torch.nn.Module()
+    module.register_buffer("phase", torch.tensor([1.0 + 2.0j], dtype=torch.complex64))
+    module.to(dtype=torch.complex128)
+    assert module.phase.dtype == torch.complex128
+
+    with _cuda_runtime():
+        x = torch.ones((4,), device="cuda")
+        x.sync()
+        x.migrate_to_cpu()
+        assert x.location() == "cpu"
+        with jt.flag_scope(use_cuda=0):
+            ptr = x.device_raw_ptr
+            assert ptr != 0
+            assert x.location() == "device"
+            assert jt.ones((4,)).to(x).device == "cuda:0"

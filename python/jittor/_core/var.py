@@ -315,37 +315,47 @@ def _copy_to_cpu(self):
 Var._copy_to_cpu = _copy_to_cpu
 
 
-def _device(self):
-    '''Where this Var's data is, as a torch-style ``"cpu"`` or ``"cuda:N"``.
+def _logical_device_spelling(var):
+    '''Logical placement of ``var`` as ``"cpu"``, ``"cuda:N"``, or ``"npu:N"``.
 
-    Reports the residency :meth:`location` reports, not the global
-    ``use_cuda`` flag: a Var that has been copied to the host reads ``"cpu"``
-    even while the flag is on. A Var whose data has not been produced yet has
-    no residency to report, so it answers with where it will land -- the
-    current device when the flag is on, the host when it is off -- which is
-    what ``location() == "none"`` means.
-
-    ``device_id`` is the index alone and keeps the source device across a
-    ``cpu()``; this is the pair, and it is what a torch caller reads.
+    Explicit placement (``placement_backend >= 0``) is authoritative even when
+    the executor temporarily parked the bytes in host memory (e.g., via
+    ``migrate_to_cpu()``) or before materialization. Unplaced Vars fall back to
+    pending host copies, materialized residency, or the ambient backend.
     '''
-    where = self.location()
+    pb = ori_int(var.placement_backend)
+    if pb == 0:
+        return "cpu"
+    if pb > 0:
+        backend = "npu" if pb == 2 else "cuda"
+        index = ori_int(var.device_id)
+        if index < 0:
+            cur_fn = getattr(core, "current_device", None)
+            index = ori_int(cur_fn()) if cur_fn is not None else 0
+        return "%s:%d" % (backend, index if index >= 0 else 0)
+    if getattr(var, "_pending_host_copy", False):
+        return "cpu"
+    where = var.location()
     if where == "cpu":
         return "cpu"
-    if where in ("device", "disk"):
-        return "cuda:%d" % ori_int(self.device_id)
-    # Not materialized: no allocation exists to ask, so report the placement it
-    # will get. A test that wants the settled answer syncs first.
-    if getattr(self, "_pending_host_copy", False):
-        # ...except for a pending `.cpu()`, whose destination is already
-        # decided. See _copy_to_cpu.
-        return "cpu"
     import jittor as _jt
+    accel_kind = "npu" if getattr(_jt.compiler, "has_acl", False) else "cuda"
+    if where in ("device", "disk"):
+        index = ori_int(var.device_id)
+        if index < 0:
+            cur_fn = getattr(core, "current_device", None)
+            index = ori_int(cur_fn()) if cur_fn is not None else 0
+        return "%s:%d" % (accel_kind, index if index >= 0 else 0)
     if not _jt.flags.use_cuda:
         return "cpu"
-    index = ori_int(self.device_id)
-    return "cuda:%d" % (index if index >= 0 else ori_int(core.current_device()))
+    index = ori_int(var.device_id)
+    if index < 0:
+        cur_fn = getattr(core, "current_device", None)
+        index = ori_int(cur_fn()) if cur_fn is not None else 0
+    return "%s:%d" % (accel_kind, index if index >= 0 else 0)
 
-Var.device = property(_device)
+
+Var.device = property(_logical_device_spelling)
 
 def float_auto(x):
     import jittor as jt

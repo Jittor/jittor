@@ -1971,6 +1971,12 @@ VarHolder* VarHolder::assign(VarHolder* v) {
     return assign_impl(v, true);
 }
 
+VarHolder* VarHolder::rebind_detached(VarHolder* v) {
+    drop_view();
+    orphan_views();
+    return assign_impl(v, true);
+}
+
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy) {
     if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());

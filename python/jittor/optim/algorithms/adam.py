@@ -16,10 +16,13 @@ def _all_same_cuda_device(active):
         return False
     pb0 = first.placement_backend
     dev0 = first.device_id
+    loc0 = first.location() if pb0 < 0 else None
     eff0 = None
     for p, m, v, g, _ in active:
         for tensor in (p, m, v, g):
-            if tensor.placement_backend == pb0 and tensor.device_id == dev0:
+            if (tensor.placement_backend == pb0
+                    and tensor.device_id == dev0
+                    and (pb0 >= 0 or tensor.location() == loc0)):
                 continue
             if eff0 is None:
                 eff0 = _effective_device(first)

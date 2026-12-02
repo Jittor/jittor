@@ -23,7 +23,7 @@ from ...context import registry_for
 from ...fidelity import Fidelity, register_fidelity
 from ...nested import _torch_register_leaf
 from ...tensor_state import get_tensor_state
-from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _is_index, _make_cpu_resident, _make_cuda_resident, current_accelerator_index, device, dtype, _cuda_index_of
+from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
 from ....diagnostics import EXPECTED, swallowed
 from ....stub_policy import unimplemented as _unimplemented
 from .... import fsdp_hooks as _fsdp_hooks
@@ -1005,6 +1005,7 @@ def _eval(self):
 
 
 _MODULE_FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
+_MODULE_CONVERTIBLE_DTYPES = _MODULE_FLOAT_DTYPES + ("complex64", "complex128")
 
 
 def _module_cast_var_if_needed(v, ds, copy=False):
@@ -1024,8 +1025,31 @@ def _module_cast_float_dtype(self, ds):
             if p.dtype.is_float() if hasattr(p.dtype, "is_float") else ("float" in _jittor_dtype_name(p.dtype)):
                 new_p = _module_cast_var_if_needed(p, ds)
                 if new_p is not p:
-                    p.assign(new_p)
+                    p._rebind_detached(new_p)
     return self
+
+
+def _apply_native_module(module, convert):
+    """Apply ``convert`` to a native ``jt.Module`` subtree, honoring child ``_apply``."""
+    seen = set()
+    for child in module.children():
+        if id(child) in seen:
+            continue
+        seen.add(id(child))
+        child_apply = getattr(child, "_apply", None)
+        if callable(child_apply):
+            child_apply(convert)
+        else:
+            _apply_native_module(child, convert)
+    seen_vars = set()
+    for _, value in module._named_vars("owned", recurse=False):
+        if id(value) in seen_vars:
+            continue
+        seen_vars.add(id(value))
+        moved = convert(value)
+        if moved is not value:
+            value._rebind_detached(moved)
+    return module
 
 
 def _module_apply(self, convert, recurse=True):
@@ -1039,7 +1063,11 @@ def _module_apply(self, convert, recurse=True):
         for child in self.children():
             if id(child) not in seen:
                 seen.add(id(child))
-                child._apply(convert)
+                child_apply = getattr(child, "_apply", None)
+                if callable(child_apply):
+                    child_apply(convert)
+                else:
+                    _apply_native_module(child, convert)
     return _module_replace_vars(self, convert, recurse=False)
 
 
@@ -1078,7 +1106,7 @@ def _module_replace_vars(self, convert, recurse=True):
                                 # Module conversion changes parameter storage, not
                                 # its identity or its position as a graph leaf.
                                 on_cpu = replacement.location() == "cpu"
-                                value.assign(replacement.detach())
+                                value._rebind_detached(replacement.detach())
                                 if on_cpu:
                                     _make_cpu_resident(value, inplace=True)
                                 replacement = value
@@ -1179,50 +1207,60 @@ def _module_to_conversion(ds, dev, copy, v):
             requested["copy"] = True
         return v.to(**requested)
     out = v
-    if ds is not None and ds in _MODULE_FLOAT_DTYPES:
-        is_float = v.dtype.is_float() if hasattr(v.dtype, "is_float") else ("float" in _jittor_dtype_name(v.dtype))
-        if is_float:
+    if ds is not None and ds in _MODULE_CONVERTIBLE_DTYPES:
+        is_target_complex = ds in ("complex64", "complex128")
+        if hasattr(v, "is_floating_point") and hasattr(v, "is_complex"):
+            is_convertible = (
+                (v.is_floating_point() or v.is_complex())
+                if is_target_complex
+                else v.is_floating_point()
+            )
+        else:
+            name = _jittor_dtype_name(v.dtype)
+            is_convertible = (
+                name in _MODULE_CONVERTIBLE_DTYPES
+                if is_target_complex
+                else name in _MODULE_FLOAT_DTYPES
+            )
+        if is_convertible:
             out = _module_cast_var_if_needed(out, ds, copy=copy)
     # A moved view must be rebound instead of assigning through its old storage.
     if _device_is_cpu(dev):
-        out = _make_cpu_resident(out, inplace=out is v and v._base is None)
+        out = _make_cpu_resident(out, inplace=out is v and getattr(v, "_base", None) is None)
         if getattr(out, "_jittor_torch_meta", False):
             out._jittor_torch_meta = False
     elif _device_is_cuda(dev):
-        inplace = out is v and v._base is None
-        out = _make_cuda_resident(out, force=True, inplace=inplace)
+        kind = _device_type_name(dev)
         # A bare .to("cuda")/.cuda() is the *current* device, as in torch --
         # `model_on_cuda1.cuda()` with current_device()==0 lands on cuda:0.
-        # This used to fall back to the parameter's own device, which kept the
-        # model on cuda:1 and disagreed with `Tensor.to("cuda")` in the same
-        # installation. See types.current_accelerator_index.
+        # Resolve the full target once and pass it straight to the first copy
+        # so unavailable backends fail cleanly and cross-card moves never stage
+        # through card 0.
         idx = _cuda_index_of(dev)
         if idx is None:
             idx = current_accelerator_index()
-        if idx is not None and isinstance(out, jt.Var):
-            cur = getattr(out, "device_id", -1)
-            if cur >= 0 and cur != int(idx):
-                moved = out.to_device(int(idx))
-                if out is v and inplace:
-                    # torch's Module.to is in place: the Parameter
-                    # object keeps its identity -- an optimizer or a
-                    # state_dict already holding it must keep working
-                    # -- and only its storage moves.
-                    v.assign(moved)
-                    out = v
-                else:
-                    out = moved
+        target_dev = device(kind, int(idx))
+        inplace = out is v and getattr(v, "_base", None) is None
+        out = _make_cuda_resident(out, force=True, inplace=inplace, device=target_dev)
         if getattr(out, "_jittor_torch_meta", False):
             out._jittor_torch_meta = False
     return out
 
 
 def _module_to(self, *args, **kwargs):
-    """Torch's ``Module.to``: cast floating tensors, migrate residency."""
-    # torch Module.to(device/dtype/...) casts floating tensors and migrates
-    # tensor residency when an explicit cpu/cuda device is requested.
+    """Torch's ``Module.to``: cast floating/complex tensors, migrate residency."""
+    # torch Module.to(device/dtype/...) casts floating/complex tensors and
+    # migrates tensor residency when an explicit cpu/cuda/npu device is given.
+    _KNOWN_MODULE_TO_KEYWORDS = ("device", "dtype", "non_blocking", "copy", "memory_format")
+    unknown = [name for name in kwargs if name not in _KNOWN_MODULE_TO_KEYWORDS]
+    if unknown:
+        raise TypeError(
+            "Module.to() got an unexpected keyword argument %r"
+            % (sorted(unknown)[0],))
     ds = None
-    dev = kwargs.get("device")
+    dev = None
+    if "device" in kwargs and kwargs["device"] is not None:
+        dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to")
     copy = bool(kwargs.get("copy", False))
     scanned = list(args)
     if kwargs.get("dtype") is not None:
@@ -1249,19 +1287,17 @@ def _module_to(self, *args, **kwargs):
             bare = a.replace("torch.", "")
             if bare in dtype._registry:
                 ds = bare
-            elif bare.split(":")[0] in ("cpu", "cuda", "npu"):
-                dev = bare
             else:
-                # Same policy as Tensor.to: refuse rather than silently leave
-                # every parameter where it was.
-                device(bare.split(":")[0])
-                _unimplemented(
-                    "torch.nn.Module.to(%r)" % (a,),
-                    "leave every parameter and buffer on its old device while "
-                    "reporting that the move to %r succeeded" % (a,),
-                    "This layer places tensors on cpu, cuda and npu only.",
-                    stub_result=None)
-    if _device_is_cuda(dev):
+                dev = _normalize_device_arg(a, "torch.nn.Module.to")
+    if ds is not None and ds not in _MODULE_CONVERTIBLE_DTYPES:
+        raise TypeError(
+            "nn.Module.to only accepts floating point or complex dtypes, "
+            "but got desired dtype=%s" % (ds,))
+    dev_kind = _device_type_name(dev)
+    if dev_kind == "npu":
+        if not getattr(jt.compiler, "has_acl", False):
+            raise RuntimeError("NPU backend is unavailable")
+    elif dev_kind == "cuda":
         jt.flags.use_cuda = 1
     if dev is not None or ds is not None:
         # `_apply` rebinds every parameter and buffer with ``.data = ...``;
@@ -1307,7 +1343,7 @@ def _module_accelerator_device(kind, dev):
         resolved = device(dev.type, getattr(dev, "index", None))
     else:
         resolved = device(dev)
-    if resolved.type not in ("cuda", "npu"):
+    if resolved.type != kind:
         raise ValueError("Expected a %s device, but got: %s" % (kind, dev))
     return resolved
 

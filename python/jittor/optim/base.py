@@ -20,13 +20,17 @@ from copy import deepcopy
 
 
 def _grad_matches_param(p, g):
-    return isinstance(g, jt.Var) and g.shape == p.shape
+    if not isinstance(g, jt.Var) or g.shape != p.shape:
+        return False
+    if p.placement_backend >= 0 and g.placement_backend == p.placement_backend and g.device_id == p.device_id:
+        return True
+    return _effective_device(g) == _effective_device(p)
 
 def _param_requires_grad(p):
     return bool(p.requires_grad)
 
 #: Group-dict keys that are not per-parameter state buffers.
-_NON_STATE_KEYS = frozenset(("params", "grads", "_adagrad_steps"))
+_NON_STATE_KEYS = frozenset(("params", "_adagrad_steps"))
 _EMPTY_FROZENSET = frozenset()
 
 # Lazily cached submodules to avoid per-step import overhead while preserving
@@ -111,19 +115,23 @@ def _realign_state_buffers(param_groups):
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
-            # The same raw placement is the same device, whatever the
-            # ambient flag says -- and it is what every step of an
-            # unmoved model sees, so the resolution below (a dispatch
-            # lookup for an unplaced Var) is kept for the pairs that differ.
+            # Explicit placement fields alone identify the device; unplaced
+            # Vars must also match storage residency because a host-resident
+            # copy can share raw placement fields with a device buffer.
             p_backend = param.placement_backend
             p_device = param.device_id
+            p_loc = param.location() if p_backend < 0 else None
+            target = None
             for buffers in state_lists:
                 buffer = buffers[i]
                 if not isinstance(buffer, var_type):
                     continue
-                if buffer.placement_backend == p_backend and buffer.device_id == p_device:
+                if (buffer.placement_backend == p_backend
+                        and buffer.device_id == p_device
+                        and (p_backend >= 0 or buffer.location() == p_loc)):
                     continue
-                target = _effective_device(param)
+                if target is None:
+                    target = _effective_device(param)
                 if _effective_device(buffer) == target:
                     continue
                 # `update` keeps the buffer's object identity, which a caller
@@ -150,6 +158,8 @@ def _effective_device(var):
         return -1
     if backend > 0:
         return int(var.device_id)
+    if getattr(var, "_pending_host_copy", False) or var.location() == "cpu":
+        return -1
     # Unplaced: ask the dispatch table where this Var's ops would run, not the
     # `use_cuda` flag. The two answer the same question, but a backend-flag
     # read inside an operator domain is what
@@ -366,7 +376,11 @@ class Optimizer(object):
                         continue
                     key = id(g)
                     zero = cache.get(key)
-                    if zero is None or zero.shape != g.shape or zero.dtype != g.dtype:
+                    if (zero is None or zero.shape != g.shape or zero.dtype != g.dtype
+                            or zero.placement_backend != g.placement_backend
+                            or zero.device_id != g.device_id
+                            or (g.placement_backend < 0
+                                and _effective_device(zero) != _effective_device(g))):
                         zero = cache[key] = jt.zeros_like(g).stop_grad()
                     g.update(zero)
         seen_ddp_states = None
@@ -521,6 +535,10 @@ class Optimizer(object):
                         pg_grads[i] = g
                     else:
                         if not self.__zero_grad:
+                            target = _effective_device(g)
+                            if _effective_device(slot) != target:
+                                slot.update(slot._copy_to_cpu() if target < 0
+                                            else slot.to_device(target))
                             g = g + slot
                         slot.update(g)
                     entries.append((p, pg_grads[i]))

@@ -9,6 +9,7 @@ from typing import cast
 
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
+from ..stub_policy import unimplemented as _unimplemented
 
 class _CallableBool(int):
     """A bool that also answers a call, for the two APIs that read it.
@@ -471,6 +472,48 @@ def _device_is_cuda(dev):
     return _device_type_name(dev) in ("cuda", "npu")
 
 
+def _normalize_device_arg(raw_dev, api_name):
+    """Validate and normalize a Torch ``device=`` argument (str, int, or device)."""
+    if isinstance(raw_dev, device):
+        return raw_dev
+    if _is_index(raw_dev):
+        idx = int(raw_dev)
+        if idx < 0:
+            raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
+        return device("cuda", idx)
+    if isinstance(raw_dev, str):
+        bare = raw_dev.replace("torch.", "")
+        head, sep, tail = bare.partition(":")
+        if head in ("cpu", "cuda", "npu"):
+            if sep:
+                if head == "cpu":
+                    if tail not in ("", "0"):
+                        raise RuntimeError("CPU device does not accept index " + tail)
+                else:
+                    try:
+                        idx = int(tail)
+                    except ValueError:
+                        raise RuntimeError("Invalid device string: %r" % (raw_dev,)) from None
+                    if idx < 0:
+                        raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
+            return bare
+        device(head)
+    else:
+        dev_type = getattr(raw_dev, "type", None)
+        if not isinstance(dev_type, str):
+            raise TypeError("%s() expected device to be a device, str, or int, got %r"
+                            % (api_name, raw_dev))
+        if dev_type in ("cpu", "cuda", "npu"):
+            return raw_dev
+        device(dev_type)
+    _unimplemented(
+        "%s(device=%r)" % (api_name, raw_dev),
+        "leave tensors on their old device while reporting that the move to %r succeeded" % (raw_dev,),
+        "This layer places tensors on cpu, cuda and npu only.",
+        stub_result=None)
+    return None
+
+
 def _cuda_index_of(dev):
     """The CUDA device index a torch ``device=`` argument names, or None.
 
@@ -627,51 +670,24 @@ def _make_cpu_resident(v, inplace=False):
     """
     if not isinstance(v, jt.Var):
         return v
-    if v.placement_backend >= 0:
-        if v.placement_backend == 0:
-            return v
-        moved = v._copy_to_cpu()
-        if inplace:
-            trainable = bool(v.requires_grad)
-            v.assign(moved.detach())
-            v.requires_grad = trainable
-            return v
-        return moved
-    if _var_is_cpu_resident(v):
+    if v.placement_backend == 0 and v.location() != "device":
         return v
-    if v.numel() == 0:
-        out = v if inplace else v.clone()
-        out._jittor_torch_force_cpu = True
-        out._jittor_torch_force_cuda = False
-        return out
-    if hasattr(v, "migrate_to_cpu"):
+    from .frontend import tensor_frontend
+    if getattr(type(v), "_frontend_backend", None) is not None:
+        with tensor_frontend(type(v), device="cpu"):
+            moved = v._copy_to_cpu()
+    else:
+        token = jt.core._set_construction_placement(0, 0)
         try:
-            out = v if inplace else v.clone()
-            out.migrate_to_cpu()
-            try:
-                out._jittor_torch_force_cpu = True
-            except (AttributeError, TypeError) as exc:
-                swallowed("torch/types.py _make_cpu_resident: out._jittor_torch_force_cpu = True", exc,
-                          "the Var will report residency from the global use_cuda flag "
-                          "instead of from where it actually lives")
-            return out
-        except EXPECTED as exc:
-            swallowed("torch/types.py _make_cpu_resident: out = v if inplace else v.clone()", exc)
-    try:
-        arr = v.clone().numpy()
-    except EXPECTED as exc:
-        swallowed("torch/types.py _make_cpu_resident: arr = v.clone().numpy()", exc)
-        arr = v.numpy()
-    with jt.flag_scope(use_cuda=0):
-        out = jt.array(arr)
-        out.sync()
-    try:
-        out._jittor_torch_force_cpu = True
-    except (AttributeError, TypeError) as exc:
-        swallowed("torch/types.py _make_cpu_resident: out._jittor_torch_force_cpu = True", exc,
-                  "the Var will report residency from the global use_cuda flag "
-                  "instead of from where it actually lives")
-    return out
+            moved = v._copy_to_cpu()
+        finally:
+            jt.core._restore_construction_placement(token)
+    if inplace:
+        trainable = bool(v.requires_grad)
+        v._rebind_detached(moved.detach())
+        v.requires_grad = trainable
+        return v
+    return moved
 
 
 def _make_cuda_resident(v, force=False, inplace=False, device=None):
@@ -682,7 +698,7 @@ def _make_cuda_resident(v, force=False, inplace=False, device=None):
     """
     if not isinstance(v, jt.Var):
         return v
-    if v.placement_backend >= 0:
+    if v.placement_backend >= 0 or device is not None:
         from .frontend import _placement_request
         request = device
         if request is None:
@@ -697,7 +713,7 @@ def _make_cuda_resident(v, force=False, inplace=False, device=None):
         moved = v.to_device(index)
         if inplace:
             trainable = bool(v.requires_grad)
-            v.assign(moved.detach())
+            v._rebind_detached(moved.detach())
             v.requires_grad = trainable
             return v
         return moved

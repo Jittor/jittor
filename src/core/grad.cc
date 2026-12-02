@@ -611,11 +611,19 @@ vector<VarPtr> grad(
                 }
                 auto stacked = make_stack_scalars(move(values));
                 VarPtr index;
-                if (var->num <= std::numeric_limits<int32>::max()) {
-                    vector<int32> narrow(offsets.begin(), offsets.end());
-                    index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
-                } else {
-                    index = make_array(offsets.data(), {(int64)offsets.size()}, ns_int64);
+                {
+                    // Construct scatter indices on the differentiated tensor's
+                    // own placement/device rather than the ambient device.
+                    TensorPlacement idx_placement = var->placement;
+                    TensorPlacementScope idx_scope(idx_placement);
+                    if (var->num <= std::numeric_limits<int32>::max()) {
+                        vector<int32> narrow(offsets.begin(), offsets.end());
+                        index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
+                    } else {
+                        index = make_array(offsets.data(), {(int64)offsets.size()}, ns_int64);
+                    }
+                    if (!var->placement.explicit_backend && var->device_id >= 0)
+                        index->device_id = var->device_id;
                 }
                 VarPtr acc = grad ? move(grad) : make_number(0, var);
                 VarSlices vs(1);

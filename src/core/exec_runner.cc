@@ -235,7 +235,13 @@ static inline Allocator* var_allocator(Var* v, Allocator* op_allocator) {
 
 static inline int op_target_device(Op* op) {
     for (Var* v : op->outputs())
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+            return v->placement.device.index;
+    for (Var* v : op->outputs())
         if (v->device_id >= 0) return v->device_id;
+    for (Var* v : op->inputs())
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+            return v->placement.device.index;
     for (Var* v : op->inputs())
         if (v->device_id >= 0) return v->device_id;
     return current_device();
@@ -824,6 +830,13 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     // the next one free to read what they are still writing.
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
+    struct EntryDeviceRestoreGuard {
+        int entry_device;
+        ~EntryDeviceRestoreGuard() {
+            if (entry_device >= 0 && entry_device != current_device())
+                set_current_device(entry_device);
+        }
+    } entry_device_guard{entry_device};
     #else
     (void)entry_device;
     #endif
@@ -1308,6 +1321,19 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     #ifdef HAS_ACCELERATOR
     uint64 wait_devices = touched_devices;
     if (device_sync) {
+        // Include devices of requested, already-materialized roots so a second
+        // `sync(device_sync=True)` after an async submission still waits on the
+        // tensor's actual device even when the plan itself is empty.
+        for (Var* v : vars) {
+            if (v->allocator && v->allocator->is_cuda()) {
+                int d = v->allocator->device();
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            } else if (v->placement.explicit_backend
+                    && v->placement.device.backend != BackendId::Cpu) {
+                int d = v->placement.device.index;
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            }
+        }
         uint64 fetch_devices = pending_fetch_device_mask();
         // Preserve the implicit current-device wait of an empty batch when
         // adding fetch's copy device makes the mask nonempty. Compute handoff
