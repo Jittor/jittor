@@ -57,6 +57,7 @@ built state, such as optimizer moments); the second is captured; later calls
 replay. `stats` says what happened.
 """
 
+import functools
 import weakref
 from contextlib import contextmanager
 
@@ -65,9 +66,10 @@ import numpy as np
 import jittor as jt
 import jittor_core as _core
 
-from .graph_replay import (_TRACING, _auto_inputs, _capture_barriers, _compile_rebuilder,
-                           _RERECORD_LIMIT, _Unreplayable, _WorkingSet, _dense, _empty_like,
-                           _host_state, _module_vars, _native_dtype, _object_ids, _training,
+from .graph_replay import (_TRACING, _ModuleBindings, _auto_inputs, _capture_barriers,
+                           _compile_rebuilder, _RERECORD_LIMIT, _Unreplayable, _WorkingSet,
+                           _dense, _element_size, _empty_like, _host_state, _module_vars,
+                           _native_dtype, _object_ids, _training,
                            _graph_has_nondeterministic_op,
                            _input_vars, _map_inputs, _no_auto, _output_template,
                            _rebuild, _signature)
@@ -621,7 +623,8 @@ class _Capture:
                  "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
                  "scalar_epoch", "scalar_guards",
                  "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
-                 "object_arguments", "pure_code", "constant_inputs", "start_readbacks")
+                 "object_arguments", "pure_code", "constant_inputs", "start_readbacks",
+                 "mutated_inputs", "non_input_leaves")
 
     def __init__(self):
         self.prologue = []
@@ -648,6 +651,135 @@ class _Capture:
         self.pure_code = []
         self.constant_inputs = ()
         self.start_readbacks = None
+        self.mutated_inputs = ()
+        self.non_input_leaves = ()
+
+
+def _vars_alias_storage(a, b):
+    """Whether two Var holders refer to the same or overlapping storage."""
+    if a is b or a.var_ptr == b.var_ptr:
+        return True
+    ver_a = a._step_guarded_storage_version()
+    ver_b = b._step_guarded_storage_version()
+    if len(ver_a) >= 2 and len(ver_b) >= 2 and ver_a[1] and ver_a[1] == ver_b[1]:
+        return True
+    ptr_a = a._mem_ptr_now
+    ptr_b = b._mem_ptr_now
+    if not ptr_a or not ptr_b or a.location() != b.location():
+        return False
+    if a.location() == "device" and int(a.device_id) != int(b.device_id):
+        return False
+    size_a = a.numel() * _element_size(a.dtype)
+    size_b = b.numel() * _element_size(b.dtype)
+    if size_a <= 0 or size_b <= 0:
+        return ptr_a == ptr_b
+    return ptr_a < ptr_b + size_b and ptr_b < ptr_a + size_a
+
+
+def _collect_captured_modules(fn, args, kwargs):
+    """Discover `jt.Module` instances reachable from `fn` and call arguments."""
+    from jittor._core.module import _walk
+    roots = []
+    root_ids = set()
+    visited = set()
+    budget = [256]
+
+    def visit(obj, depth):
+        if obj is None or budget[0] <= 0 or depth > 4:
+            return
+        if isinstance(obj, (bool, int, float, str, bytes, jt.Var, type)):
+            return
+        if isinstance(obj, weakref.ReferenceType):
+            visit(obj(), depth + 1)
+            return
+        obj_id = id(obj)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
+        budget[0] -= 1
+        if isinstance(obj, jt.Module):
+            if obj_id not in root_ids:
+                root_ids.add(obj_id)
+                roots.append(obj)
+            return
+        if type(obj) in (tuple, list, set, frozenset):
+            for item in obj:
+                visit(item, depth + 1)
+            return
+        if type(obj) is dict:
+            for item in obj.values():
+                visit(item, depth + 1)
+            return
+        if isinstance(obj, functools.partial):
+            visit(obj.func, depth + 1)
+            visit(obj.args, depth + 1)
+            visit(obj.keywords, depth + 1)
+            return
+        owner = getattr(obj, "__self__", None)
+        if owner is not None:
+            visit(owner, depth + 1)
+        wrapped = getattr(obj, "__wrapped__", None)
+        if wrapped is not None:
+            visit(wrapped, depth + 1)
+        closure = getattr(obj, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    continue
+                visit(cell_val, depth + 1)
+        code = getattr(obj, "__code__", None)
+        fn_globals = getattr(obj, "__globals__", None)
+        if code is not None and isinstance(fn_globals, dict):
+            for name in code.co_names:
+                if name in fn_globals:
+                    val = fn_globals[name]
+                    if (isinstance(val, jt.Module)
+                            or type(val) in (tuple, list, dict)
+                            or hasattr(val, "__code__")
+                            or isinstance(val, functools.partial)):
+                        visit(val, depth + 1)
+        elif not callable(obj) or not hasattr(obj, "__code__"):
+            attrs = getattr(obj, "__dict__", None)
+            if isinstance(attrs, dict):
+                for val in attrs.values():
+                    if isinstance(val, jt.Module) or type(val) in (tuple, list, dict):
+                        visit(val, depth + 1)
+
+    visit(fn, 0)
+    visit(args, 0)
+    if kwargs:
+        visit(kwargs, 0)
+    if not roots:
+        return (), ()
+    fast_modes = []
+    custom_modes = []
+    seen_mods = set()
+    default_is_training = jt.Module.is_training
+    for root in roots:
+        for _, mod in _walk(root):
+            mid = id(mod)
+            if mid in seen_mods:
+                continue
+            seen_mods.add(mid)
+            if type(mod).is_training is default_is_training:
+                fast_modes.append((weakref.ref(mod), bool(mod.__dict__.get("is_train", True))))
+            else:
+                custom_modes.append((weakref.ref(mod), _training(mod)))
+    return tuple(fast_modes), tuple(custom_modes)
+
+
+def _module_modes_unchanged(fast_modes, custom_modes):
+    for ref, expected in fast_modes:
+        mod = ref()
+        if mod is None or bool(mod.__dict__.get("is_train", True)) != expected:
+            return False
+    for ref, expected in custom_modes:
+        mod = ref()
+        if mod is None or _training(mod) != expected:
+            return False
+    return True
 
 
 def _finish_normally(roots):
@@ -889,12 +1021,16 @@ class StepCapture:
             _auto_inputs((args, kwargs), None, objects)
         host_state = _host_state(objects) if objects else None
 
+        original_inputs = _input_vars((args, kwargs), [])
+
         def private_copy(value):
             copy = _empty_like(value)
             with jt.no_grad():
                 copy._copy_into(value)
             return copy
         private_args, private_kwargs = _map_inputs((args, kwargs), private_copy)
+        private_inputs = _input_vars((private_args, private_kwargs), [])
+        private_input_index = {id(v): i for i, v in enumerate(private_inputs)}
 
         cap = _Capture()
         cap.scalar_epoch = scalar_epoch
@@ -973,6 +1109,38 @@ class StepCapture:
                                 for holder in published.values()]
             roots = _unique([source for _, source in gradient_sources]
                             + outputs + [new for _, _, new in records] + cap.shape_dependencies)
+            mutated_arg_records = []
+            for holder, old, new in records:
+                arg_idx = private_input_index.get(id(holder))
+                if arg_idx is not None:
+                    mutated_arg_records.append((arg_idx, original_inputs[arg_idx], holder, old, new))
+            mutated_non_input_leaves = ()
+            mutated_arg_aliased = False
+            if mutated_arg_records:
+                mutated_non_input_leaves = tuple(
+                    v for v in _core._step_leaf_holders(roots)
+                    if id(v) not in private_input_index
+                )
+                for arg_idx, caller_var, holder, old, new in mutated_arg_records:
+                    if (tuple(new.shape) != tuple(old.shape)
+                            or str(_native_dtype(new)) != str(_native_dtype(old))
+                            or int(new.device_id) != int(old.device_id)
+                            or new.placement_backend != old.placement_backend):
+                        cap.refused = cap.refused or (
+                            "the step changed the shape, dtype, or device of a caller argument")
+                    elif caller_var._is_view() or not caller_var._storage_is_contiguous():
+                        cap.refused = cap.refused or (
+                            "the step mutated a view or non-contiguous caller argument")
+                    elif any(j != arg_idx and _vars_alias_storage(caller_var, other)
+                             for j, other in enumerate(original_inputs)):
+                        cap.refused = cap.refused or (
+                            "the step mutated a caller argument that aliases another argument")
+                        mutated_arg_aliased = True
+                    elif any(_vars_alias_storage(caller_var, leaf)
+                             for leaf in mutated_non_input_leaves):
+                        cap.refused = cap.refused or (
+                            "the step mutated a caller argument that aliases captured state")
+                        mutated_arg_aliased = True
             # Everything that can refuse is decided before the graph runs: a
             # refused step then runs exactly once, as written. Deciding after --
             # running it kept, then putting the state back and running it again --
@@ -1018,14 +1186,43 @@ class StepCapture:
             if cap.refused is not None:
                 self._refused = cap.refused
                 cap.pure_code.clear()
+                if (mutated_arg_aliased
+                        and _core._host_readback_count() == readbacks
+                        and not barriers):
+                    # Private input copies separated an argument from another
+                    # argument or captured leaf it aliases. Nothing ran yet:
+                    # drop the speculative trace and execute eager once.
+                    with jt.no_grad():
+                        for holder, old, _ in records:
+                            holder._update(old)
+                        for root in roots:
+                            if not root.is_finished:
+                                root._release_kept()
+                    jt.flags.async_flush_ops = async_flush_before
+                    jt.flags.auto_flush_ops = flush_before
+                    with _no_auto():
+                        return None, self._fn(*args, **kwargs)
                 _finish_normally(roots)
-                _commit_captured_state(records)
+                if mutated_arg_records:
+                    non_arg_records = [r for r in records if id(r[0]) not in private_input_index]
+                    _commit_captured_state(non_arg_records)
+                    for _, caller_var, _, _, new in mutated_arg_records:
+                        if (not caller_var._is_view()
+                                and caller_var._storage_is_contiguous()
+                                and tuple(new.shape) == tuple(caller_var.shape)
+                                and str(_native_dtype(new)) == str(_native_dtype(caller_var))
+                                and int(new.device_id) == int(caller_var.device_id)):
+                            with jt.no_grad():
+                                caller_var._copy_into(new, False)
+                        else:
+                            caller_var.assign(new)
+                else:
+                    _commit_captured_state(records)
                 return None, result
 
             # Fold pure input-independent constant subgraphs (e.g. static position
             # biases, shifted-window masks, cuDNN attention mask checks) for
             # stateless inference captures before materializing the kept graph.
-            private_inputs = _input_vars((private_args, private_kwargs), [])
             if (bool(jt.flags.no_grad) and not records and not gradient_sources
                     and not cap.prologue and not cap.frozen_random
                     and cap.dynamic_prefix is None):
@@ -1037,7 +1234,6 @@ class StepCapture:
                 # leaf, and validate the caller's version before every replay.
                 stable = {}
                 if self._input_versions:
-                    original_inputs = _input_vars((args, kwargs), [])
                     for i, (source, version) in enumerate(zip(original_inputs, self._input_versions)):
                         if version and version == _input_storage_version(source):
                             stable[i] = (private_inputs[i], version)
@@ -1116,7 +1312,16 @@ class StepCapture:
                     # changes to an inputless view of its storage.
                     holder._update(_core._ready_step_gradient(source))
 
-        cap.inputs = _input_vars((private_args, private_kwargs), [])
+        cap.inputs = private_inputs
+        if mutated_arg_records:
+            cap.mutated_inputs = tuple((arg_idx, old) for arg_idx, _, _, old, _ in mutated_arg_records)
+            cap.non_input_leaves = mutated_non_input_leaves
+        fast_modes, custom_modes = _collect_captured_modules(self._fn, args, kwargs)
+        if fast_modes or custom_modes:
+            cap.guards.append((
+                lambda _f=fast_modes, _c=custom_modes: _module_modes_unchanged(_f, _c),
+                True,
+            ))
         # What the step reads that asks for a gradient besides its inputs --
         # a parameter, a closure tensor. Its result then has gradients a
         # replay cannot give; see `_results`.
@@ -1143,6 +1348,8 @@ class StepCapture:
         cap.graph_bytes = working.bytes()
         if cap.dynamic_prefix is not None:
             cap.dynamic_prefix.seal()
+        if cap.mutated_inputs:
+            self._commit_mutated_inputs(cap, original_inputs)
         return cap, self._results(cap, outputs, (args, kwargs))
 
     def _results(self, cap, sources, call_inputs):
@@ -1219,12 +1426,28 @@ class StepCapture:
             for holder, ptr in cap.leaf_ptr_guards:
                 if holder.var_ptr != ptr:
                     return "a value the step baked in has changed"
+        if cap.mutated_inputs:
+            given = _input_vars((args, kwargs), [])
+            for arg_idx, _ in cap.mutated_inputs:
+                caller_var = given[arg_idx]
+                if caller_var._is_view() or not caller_var._storage_is_contiguous():
+                    return "a mutated caller argument is a view or non-contiguous"
+                if any(j != arg_idx and _vars_alias_storage(caller_var, other)
+                       for j, other in enumerate(given)):
+                    return "a mutated caller argument aliases another argument"
+                if any(_vars_alias_storage(caller_var, leaf) for leaf in cap.non_input_leaves):
+                    return "a mutated caller argument aliases captured state"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
         return None
 
     # -- replay --------------------------------------------------------
+    def _commit_mutated_inputs(self, cap, given):
+        with jt.no_grad():
+            for arg_idx, updated in cap.mutated_inputs:
+                given[arg_idx]._copy_into(updated, False)
+
     def _write_back(self, cap):
         with jt.no_grad():
             for _, old, new, inplace in cap.state:
@@ -1375,6 +1598,7 @@ class StepCapture:
         # the graph from the first copy through the replay and its outputs.
         before = jt.flags.keep_graph
         jt.flags.keep_graph = 2
+        ran = False
         try:
             # A graph built after the capture -- an unrelated forward from a
             # parameter, left pending -- saves activations whose inputs are
@@ -1428,7 +1652,9 @@ class StepCapture:
                     recorded = True
                 if recorded:
                     self.stats["graph"] += 1
-                    return self._results(cap, self._graph_out, (args, kwargs))
+                    result = self._results(cap, self._graph_out, (args, kwargs))
+                    ran = True
+                    return result
             if self._cuda_graph:
                 # A leaf the recording reads has moved -- a parameter read back
                 # to the host migrates -- so its addresses are stale; this step
@@ -1462,9 +1688,13 @@ class StepCapture:
                     self._write_back(cap)
             finally:
                 jt.flags.auto_compile_shapes_rank = rank_before
-            return self._results(cap, cap.outputs, (args, kwargs))
+            result = self._results(cap, cap.outputs, (args, kwargs))
+            ran = True
+            return result
         finally:
             jt.flags.keep_graph = before
+            if ran and cap.mutated_inputs:
+                self._commit_mutated_inputs(cap, given)
 
     def _build_fast_replay(self, cap, args, kwargs):
         self._fast_replay = None
@@ -1472,7 +1702,8 @@ class StepCapture:
         self._fast_rebuilder = None
         if (not self._cuda_graph or self._graph_out is None
                 or self._graph_has_host_prefix or cap.host_inputs
-                or cap.dynamic_prefix is not None):
+                or cap.dynamic_prefix is not None
+                or cap.mutated_inputs):
             return
         builder = getattr(_core, "_build_fast_cuda_step_replay", None)
         if builder is None:
@@ -1727,6 +1958,8 @@ class _PolicyStep(StepCapture):
         leaves = [v for v in _module_vars(module) if isinstance(v, jt.Var)]
         ref = self._module_ref
         cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
+        bindings = _ModuleBindings(module)
+        cap.guards.append((bindings.valid, True))
         cap.guards.append((lambda: _training(ref()), _training(module)))
         return cap, result
 

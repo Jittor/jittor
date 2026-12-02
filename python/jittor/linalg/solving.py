@@ -270,7 +270,32 @@ class _Det(Function):
         return self.d
 
     def grad(self, dout):
+        import jittor as jt
         x = self.x
+        n = x.shape[-1]
+        if n == 0:
+            return jt.zeros_like(x)
+        if n == 1:
+            return dout.reshape(x.shape)
+        d_arr = self.d.numpy()
+        if np.any(d_arr == 0) or not np.all(np.isfinite(d_arr)):
+            # Singular (or underflowing-det) inputs cannot be inverted, but
+            # det(A) is a smooth polynomial with gradient adj(A)^H. Compute
+            # adj(A)^H = conj(det(U @ Vh)) * U @ diag(prod_{j != i} s_j) @ Vh
+            # from the full square SVD without dividing by zero singular values.
+            u, s, vh = jt.linalg.svd(x)
+            ones = jt.ones(list(s.shape[:-1]) + [1], dtype=s.dtype)
+            prefix = [ones]
+            for i in range(n - 1):
+                prefix.append(prefix[-1] * s[..., i:i + 1])
+            suffix = [ones]
+            for i in range(n - 1, 0, -1):
+                suffix.append(suffix[-1] * s[..., i:i + 1])
+            suffix.reverse()
+            cof_s = jt.concat(prefix, dim=-1) * jt.concat(suffix, dim=-1)
+            sign = det(jt.matmul(u, vh)).reshape(list(x.shape[:-2]) + [1, 1]).conj()
+            n_d = dout.reshape(list(x.shape[:-2]) + [1, 1])
+            return (n_d * sign * jt.matmul(u * cof_s.unsqueeze(-2), vh)).reshape(x.shape)
         d = _reconnect(self.d, det(x))
         n_d = dout.reshape(list(dout.shape) + [1, 1])
         n_o = d.reshape(list(d.shape) + [1, 1])

@@ -368,3 +368,54 @@ def test_jt_array_nep50_integer_wrapping():
         jt.array([2**63], dtype="int64")
     with pytest.raises(OverflowError):
         jt.array([2**64], dtype="uint64")
+    np.testing.assert_array_equal(
+        jt.array([range(-1, 0), [2**63]], dtype="uint64").numpy(),
+        np.array([[2**64 - 1], [2**63]], dtype=np.uint64),
+    )
+    np.testing.assert_array_equal(
+        jt.array((range(-2, 0), (2**63, 2**64 - 1)), dtype="uint64").numpy(),
+        np.array([[2**64 - 2, 2**64 - 1], [2**63, 2**64 - 1]], dtype=np.uint64),
+    )
+    np.testing.assert_array_equal(
+        jt.array([range(-1, 0), [256]], dtype="uint8").numpy(),
+        np.array([[255], [0]], dtype=np.uint8),
+    )
+    with pytest.raises(OverflowError):
+        jt.array([range(-1, 0), [2**64]], dtype="uint64")
+
+
+def test_numpy_complex128_scalar_preserves_precision_when_auto_convert_disabled():
+    z = np.complex128(1.0 + 2**-40 + 2j)
+    with jt.flag_scope(auto_convert_64_to_32=0):
+        as_scalar = jt.array(z)
+        as_ndarray = jt.array(np.asarray(z))
+        assert str(as_scalar.dtype) == "complex128"
+        assert str(as_ndarray.dtype) == "complex128"
+        assert as_scalar.shape == ()
+        assert as_scalar.item() == as_ndarray.item() == complex(z)
+
+
+def test_numpy_auto_convert_64_to_32_consistent_across_layouts_and_byteorder():
+    with jt.flag_scope(auto_convert_64_to_32=1):
+        for src_dt, want_dt, be_dt in (
+            (np.float64, "float32", ">f8"),
+            (np.int64, "int32", ">i8"),
+            (np.uint64, "int32", ">u8"),
+        ):
+            base = np.arange(12, dtype=src_dt).reshape(3, 4)
+            variants = (
+                base,
+                base[:, ::2],
+                base[::-1, ::-2],
+                np.asfortranarray(base),
+                np.broadcast_to(base[:1, :], (3, 4)),
+                base.astype(be_dt),
+            )
+            for arr in variants:
+                v = jt.array(arr)
+                assert str(v.dtype) == want_dt, (src_dt, arr.dtype, arr.strides, v.dtype)
+                np.testing.assert_array_equal(v.numpy(), arr.astype(want_dt))
+        # Complex dtypes must not be narrowed by auto_convert_64_to_32 regardless of layout.
+        for c_dt, c_name in ((np.complex64, "complex64"), (np.complex128, "complex128")):
+            c_arr = (np.arange(6, dtype=np.float64) + 1j).astype(c_dt)
+            assert str(jt.array(c_arr[::2]).dtype) == c_name

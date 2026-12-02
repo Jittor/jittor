@@ -207,6 +207,35 @@ class TestAlwaysCall(unittest.TestCase):
         m(_x())
         self.assertEqual(seen, ["once"])
 
+    def test_failing_always_call_hook_preserves_original_error_and_runs_remaining_hooks(self):
+        import warnings
+
+        seen = []
+        m = Boom()
+
+        def failing_hook(mod, a, o):
+            seen.append("first")
+            raise RuntimeError("cleanup boom")
+
+        def second_hook(mod, a, o):
+            seen.append(("second", o))
+
+        def kwargs_hook(mod, a, kw, o):
+            seen.append(("kwargs", dict(kw), o))
+
+        m.register_forward_hook(failing_hook, always_call=True)
+        m.register_forward_hook(second_hook, always_call=True)
+        m.register_forward_hook(kwargs_hook, with_kwargs=True, always_call=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with self.assertRaisesRegex(ValueError, "boom") as raised:
+                m(_x())
+        self.assertEqual(seen, ["first", ("second", None), ("kwargs", {}, None)])
+        self.assertEqual(len(caught), 1)
+        self.assertIn("cleanup boom", str(caught[0].message))
+        if hasattr(raised.exception, "__notes__"):
+            self.assertTrue(any("cleanup boom" in n for n in raised.exception.__notes__))
+
 
 class TestBackwardHooksStillWork(unittest.TestCase):
     def test_register_backward_hook_replaces_the_input_gradient(self):

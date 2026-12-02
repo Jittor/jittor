@@ -964,7 +964,13 @@ def _scalar_sig(v):
     if isinstance(v, bool):
         return "i1"
     if isinstance(v, int):
-        return "i32" if (-(2 ** 31) <= v < 2 ** 31) else "i64"
+        if -(2 ** 31) <= v < 2 ** 31:
+            return "i32"
+        if -(2 ** 63) <= v < 2 ** 63:
+            return "i64"
+        if 2 ** 63 <= v < 2 ** 64:
+            return "u64"
+        raise OverflowError("integer to be specialized too large to represent: %r" % (v,))
     if isinstance(v, float):
         return "fp32"
     raise JittorTritonError(
@@ -974,9 +980,13 @@ def _scalar_sig(v):
 
 def _pack_scalar(sig, v):
     """ctypes value object whose bytes are the kernel arg (width per ``sig``)."""
-    if sig in ("i64", "u64"):
+    if sig == "i64":
         return ctypes.c_int64(int(v))
-    if sig in ("i32", "u32", "i16", "u16", "i8", "u8", "i1", "u1"):
+    if sig == "u64":
+        return ctypes.c_uint64(int(v))
+    if sig in ("u32", "u16", "u8", "u1"):
+        return ctypes.c_uint32(int(v))
+    if sig in ("i32", "i16", "i8", "i1"):
         return ctypes.c_int32(int(v))
     if sig == "fp32":
         return ctypes.c_float(float(v))
@@ -1285,10 +1295,28 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
     """
     if {name for name, kind in signature.items() if kind == "constexpr"} != set(constants):
         raise JittorTritonError("Triton constants must match the constexpr signature slots")
+
+    def _const_key(v):
+        if v is None:
+            return None
+        if isinstance(v, bool):
+            return (bool, v)
+        if isinstance(v, int):
+            return (type(v), v)
+        if isinstance(v, float):
+            import struct as _struct
+            return (type(v), _struct.pack("!d", v))
+        if isinstance(v, tuple):
+            return (type(v), tuple(_const_key(x) for x in v))
+        if hasattr(v, "tobytes") and hasattr(v, "dtype"):
+            return (type(v), str(v.dtype), v.tobytes())
+        return (type(v), v)
+
     drv = _Driver.get(device)
-    opt_items = tuple(sorted((options or {}).items()))
+    const_items = tuple(sorted((k, _const_key(v)) for k, v in constants.items()))
+    opt_items = tuple(sorted((k, _const_key(v)) for k, v in (options or {}).items()))
     key = (id(jitfn), tuple(sorted(signature.items())),
-           tuple(sorted(constants.items())), opt_items, drv.arch, aligned)
+           const_items, opt_items, drv.arch, aligned)
     cached = _COMPILE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1318,6 +1346,7 @@ def _compile(jitfn, signature, constants, options=None, device=0, aligned=()):
             # reused by a different kernel with the same argument signature,
             # silently launching the first kernel's cubin for the second one.
             "_kernel_owner": jitfn,
+            "compiled": compiled,
             "cubin": compiled.asm["cubin"],
             "name": name,
             "num_warps": int(md.num_warps),
@@ -1562,44 +1591,128 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
         return None
 
     body_lines = [ln.strip() for ln in ttir[brace_start + 1:body_end - 1].splitlines() if ln.strip()]
-    ssa_re = re.compile(r"%[A-Za-z0-9_$.-]+")
-    iter_arg_re = re.compile(r"(%[A-Za-z0-9_$.-]+)\s*=\s*(%[A-Za-z0-9_$.-]+)")
+    ssa_re = re.compile(r"%[A-Za-z0-9_$.#-]+")
+    lhs_item_re = re.compile(r"(%[A-Za-z0-9_$.-]+)(?::(\d+))?")
+    iter_arg_re = re.compile(r"(%[A-Za-z0-9_$.#-]+)\s*=\s*(%[A-Za-z0-9_$.#-]+)")
     assign_re = re.compile(r"^((?:%[A-Za-z0-9_$.-]+(?::\d+)?(?:\s*,\s*)?)+)\s*=\s*([A-Za-z0-9_$.-]+)\b(.*)$")
     op_re = re.compile(r"^([A-Za-z0-9_$.-]+)\b(.*)$")
+    else_re = re.compile(r"^\}\s*else\s*\{$")
+    do_re = re.compile(r"^\}\s*do\s*\{$")
+    bb_args_re = re.compile(r"^\^[A-Za-z0-9_$.-]+\s*(?:\(([^)]*)\))?\s*:")
+
+    def _expand_lhs(lhs_raw):
+        tokens = []
+        for m_l in lhs_item_re.finditer(lhs_raw):
+            base, count = m_l.group(1), m_l.group(2)
+            if count is not None:
+                n_res = int(count)
+                if n_res <= 0:
+                    return None
+                tokens.extend("%s#%d" % (base, i) for i in range(n_res))
+            else:
+                tokens.append(base)
+        return tokens
+
+    def _merge_taint(dst_tok, src_taint):
+        if not src_taint:
+            return False
+        prev = taint.get(dst_tok, frozenset())
+        merged = prev | src_taint
+        if merged != prev:
+            taint[dst_tok] = merged
+            return True
+        return False
 
     written = set()
-    for _pass in range(8):
+    for _pass in range(16):
         changed = False
         scf_stack = []
         for line in body_lines:
-            if line.startswith("}"):
-                if scf_stack:
-                    scf_stack.pop()
-                if "else" in line and "{" in line:
-                    scf_stack.append(([], []))
-                continue
             if line.startswith("//") or line.startswith("#"):
+                continue
+            if line.startswith("}"):
+                if else_re.match(line):
+                    if not scf_stack or scf_stack[-1]["kind"] != "scf.if" or scf_stack[-1]["phase"] != "then":
+                        return None
+                    scf_stack[-1]["phase"] = "else"
+                    continue
+                if do_re.match(line):
+                    if not scf_stack or scf_stack[-1]["kind"] != "scf.while" or scf_stack[-1]["phase"] != "before":
+                        return None
+                    scf_stack[-1]["phase"] = "do"
+                    continue
+                if "{" in line:
+                    return None
+                if not scf_stack:
+                    return None
+                scf_stack.pop()
+                continue
+            if line.startswith("^"):
+                if not scf_stack or scf_stack[-1]["kind"] != "scf.while" or scf_stack[-1]["phase"] != "do":
+                    return None
+                m_bb = bb_args_re.match(line)
+                if not m_bb:
+                    return None
+                do_args = []
+                if m_bb.group(1):
+                    for decl in _split_balanced_commas(m_bb.group(1)):
+                        m_p = re.match(r"^(%[A-Za-z0-9_$.#-]+)\s*:", decl)
+                        if not m_p:
+                            return None
+                        do_args.append(m_p.group(1))
+                frame = scf_stack[-1]
+                frame["do_args"] = do_args
+                for idx_a, ct in enumerate(frame["cond_taints"]):
+                    if idx_a < len(do_args) and _merge_taint(do_args[idx_a], ct):
+                        changed = True
                 continue
 
             m_as = assign_re.match(line)
             if m_as:
                 lhs_raw, op_name, rest = m_as.group(1), m_as.group(2), m_as.group(3)
-                lhs_tokens = [tok.split(":")[0] for tok in ssa_re.findall(lhs_raw)]
+                lhs_tokens = _expand_lhs(lhs_raw)
+                if lhs_tokens is None:
+                    return None
                 iter_pairs = []
-                if op_name in ("scf.for", "scf.while"):
+                if op_name == "scf.for":
                     m_ia = re.search(r"iter_args\s*\(([^)]*)\)", rest)
                     if m_ia:
                         for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
                             iter_pairs.append((dst_tok, src_tok))
-                            src_t = taint.get(src_tok)
-                            if src_t:
-                                prev = taint.get(dst_tok, frozenset())
-                                merged = prev | src_t
-                                if merged != prev:
-                                    taint[dst_tok] = merged
-                                    changed = True
+                            if _merge_taint(dst_tok, taint.get(src_tok)):
+                                changed = True
+                elif op_name == "scf.while":
+                    m_ia = re.match(r"^\s*\(([^)]*)\)", rest)
+                    if m_ia:
+                        for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
+                            iter_pairs.append((dst_tok, src_tok))
+                            if _merge_taint(dst_tok, taint.get(src_tok)):
+                                changed = True
                 if line.endswith("{"):
-                    scf_stack.append((lhs_tokens, [p[0] for p in iter_pairs]))
+                    if op_name == "scf.if":
+                        scf_stack.append({
+                            "kind": "scf.if", "phase": "then",
+                            "res": lhs_tokens, "iter": [], "do_args": [], "cond_taints": [],
+                        })
+                    elif op_name == "scf.for":
+                        # Zero-trip scf.for returns the initial iter_args directly.
+                        for idx_p, (_dst_tok, src_tok) in enumerate(iter_pairs):
+                            if idx_p < len(lhs_tokens) and _merge_taint(lhs_tokens[idx_p], taint.get(src_tok)):
+                                changed = True
+                        scf_stack.append({
+                            "kind": "scf.for", "phase": "body",
+                            "res": lhs_tokens, "iter": [p[0] for p in iter_pairs],
+                            "do_args": [], "cond_taints": [],
+                        })
+                    elif op_name == "scf.while":
+                        scf_stack.append({
+                            "kind": "scf.while", "phase": "before",
+                            "res": lhs_tokens, "iter": [p[0] for p in iter_pairs],
+                            "do_args": [], "cond_taints": [],
+                        })
+                    else:
+                        return None
+                    continue
 
                 rhs_tokens = ssa_re.findall(rest)
                 in_taint = set()
@@ -1621,24 +1734,15 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     )
                     if returns_ptr:
                         for lt in lhs_tokens:
-                            prev = taint.get(lt, frozenset())
-                            merged = prev | in_frozen
-                            if merged != prev:
-                                taint[lt] = merged
+                            if _merge_taint(lt, in_frozen):
                                 changed = True
                 elif op_name in _TTIR_PURE_PTR_OPS:
                     for lt in lhs_tokens:
-                        prev = taint.get(lt, frozenset())
-                        merged = prev | in_frozen
-                        if merged != prev:
-                            taint[lt] = merged
+                        if _merge_taint(lt, in_frozen):
                             changed = True
                 elif op_name == "tt.ptr_to_int":
                     for lt in lhs_tokens:
-                        prev = taint.get(lt, frozenset())
-                        merged = prev | in_frozen
-                        if merged != prev:
-                            taint[lt] = merged
+                        if _merge_taint(lt, in_frozen):
                             changed = True
                 else:
                     written.update(in_taint)
@@ -1646,43 +1750,88 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                 m_op = op_re.match(line)
                 op_name = m_op.group(1) if m_op else ""
                 rest = m_op.group(2) if m_op else line
-                if op_name in ("scf.for", "scf.while", "scf.if") and line.endswith("{"):
-                    iter_dsts = []
-                    m_ia = re.search(r"iter_args\s*\(([^)]*)\)", rest)
-                    if m_ia:
-                        for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
-                            iter_dsts.append(dst_tok)
-                            src_t = taint.get(src_tok)
-                            if src_t:
-                                prev = taint.get(dst_tok, frozenset())
-                                merged = prev | src_t
-                                if merged != prev:
-                                    taint[dst_tok] = merged
+                if line.endswith("{"):
+                    if op_name == "scf.if":
+                        scf_stack.append({
+                            "kind": "scf.if", "phase": "then",
+                            "res": [], "iter": [], "do_args": [], "cond_taints": [],
+                        })
+                        continue
+                    if op_name in ("scf.for", "scf.while"):
+                        iter_dsts = []
+                        m_ia = (re.search(r"iter_args\s*\(([^)]*)\)", rest)
+                                if op_name == "scf.for"
+                                else re.match(r"^\s*\(([^)]*)\)", rest))
+                        if m_ia:
+                            for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
+                                iter_dsts.append(dst_tok)
+                                if _merge_taint(dst_tok, taint.get(src_tok)):
                                     changed = True
-                    scf_stack.append(([], iter_dsts))
+                        scf_stack.append({
+                            "kind": op_name,
+                            "phase": "body" if op_name == "scf.for" else "before",
+                            "res": [], "iter": iter_dsts, "do_args": [], "cond_taints": [],
+                        })
+                        continue
+                    return None
+                if op_name == "scf.condition":
+                    if not scf_stack or scf_stack[-1]["kind"] != "scf.while" or scf_stack[-1]["phase"] != "before":
+                        return None
+                    m_cond = re.match(r"^\s*\([^)]*\)(.*)$", rest)
+                    if not m_cond:
+                        return None
+                    cond_vals = ssa_re.findall(m_cond.group(1).split(":", 1)[0])
+                    frame = scf_stack[-1]
+                    if frame["res"] and len(cond_vals) > len(frame["res"]):
+                        return None
+                    cond_taints = []
+                    for y_i, ytok in enumerate(cond_vals):
+                        yt = taint.get(ytok, frozenset())
+                        cond_taints.append(yt)
+                        if y_i < len(frame["res"]) and _merge_taint(frame["res"][y_i], yt):
+                            changed = True
+                        if y_i < len(frame["do_args"]) and _merge_taint(frame["do_args"][y_i], yt):
+                            changed = True
+                    frame["cond_taints"] = cond_taints
                     continue
-                if op_name in ("scf.yield", "scf.condition"):
-                    yield_toks = ssa_re.findall(rest)
-                    if scf_stack:
-                        res_toks, iter_dsts = scf_stack[-1]
-                        targets = iter_dsts if iter_dsts else res_toks
+                if op_name == "scf.yield":
+                    if not scf_stack:
+                        return None
+                    yield_toks = ssa_re.findall(rest.split(":", 1)[0])
+                    frame = scf_stack[-1]
+                    kind = frame["kind"]
+                    if kind == "scf.if":
+                        res_toks = frame["res"]
+                        if len(yield_toks) > len(res_toks):
+                            return None
+                        for y_i, ytok in enumerate(yield_toks):
+                            if _merge_taint(res_toks[y_i], taint.get(ytok)):
+                                changed = True
+                    elif kind == "scf.for":
+                        res_toks = frame["res"]
+                        iter_dsts = frame["iter"]
+                        if yield_toks and len(yield_toks) > max(len(iter_dsts), len(res_toks)):
+                            return None
                         for y_i, ytok in enumerate(yield_toks):
                             yt = taint.get(ytok)
-                            if yt and y_i < len(targets):
-                                dst_t = targets[y_i]
-                                prev = taint.get(dst_t, frozenset())
-                                merged = prev | yt
-                                if merged != prev:
-                                    taint[dst_t] = merged
-                                    changed = True
-                                if y_i < len(res_toks):
-                                    rtok = res_toks[y_i]
-                                    prev_r = taint.get(rtok, frozenset())
-                                    merged_r = prev_r | yt
-                                    if merged_r != prev_r:
-                                        taint[rtok] = merged_r
-                                        changed = True
+                            if y_i < len(iter_dsts) and _merge_taint(iter_dsts[y_i], yt):
+                                changed = True
+                            if y_i < len(res_toks) and _merge_taint(res_toks[y_i], yt):
+                                changed = True
+                    elif kind == "scf.while":
+                        if frame["phase"] != "do":
+                            return None
+                        iter_dsts = frame["iter"]
+                        if len(yield_toks) > len(iter_dsts):
+                            return None
+                        for y_i, ytok in enumerate(yield_toks):
+                            if _merge_taint(iter_dsts[y_i], taint.get(ytok)):
+                                changed = True
+                    else:
+                        return None
                     continue
+                if op_name in ("cf.br", "cf.cond_br"):
+                    return None
                 if op_name in _TTIR_CF_TERMINATORS:
                     continue
                 rhs_tokens = ssa_re.findall(rest)
@@ -1690,6 +1839,8 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     t = taint.get(tok)
                     if t:
                         written.update(t)
+        if scf_stack:
+            return None
         if not changed:
             return frozenset(written)
     return None
@@ -1726,7 +1877,7 @@ def _pack_extra_meta_graph(aligned_slots, bound_pairs):
     return meta
 
 
-def _try_graph_node_launch(jitfn, args, kwargs, grid):
+def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
     """Attempt to schedule a bridge launch as a native CudaLaunchOp graph node.
 
     Returns True if the launch was submitted into Jittor's graph (enabling
@@ -1766,7 +1917,7 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid):
         return False
 
     kw = dict(kwargs)
-    if kw.get("launch_pdl", False):
+    if kw.get("launch_pdl", False) and "launch_pdl" not in python_signature.parameters:
         raise JittorTritonError("CUDA programmatic dependent launch is not supported")
     if "num_ctas" in kw and "num_ctas" not in python_signature.parameters:
         nctas = kw.pop("num_ctas")
@@ -1802,6 +1953,9 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid):
         meta.update(bound_arguments)
         grid = grid(meta)
         bound_arguments = {name: meta[name] for name in bound_arguments}
+        if _resolved is not None:
+            _resolved["grid"] = grid
+            _resolved["bound_arguments"] = dict(bound_arguments)
 
     if isinstance(grid, int):
         g = (grid, 1, 1)
@@ -1885,6 +2039,9 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid):
             raise JittorTritonError("CUDA programmatic dependent launch is not supported")
         if info.get("has_tensordesc"):
             raise JittorTritonError("TMA tensor descriptors are not supported yet")
+        if g[0] == 0 or g[1] == 0 or g[2] == 0:
+            drv.check_shared_memory(info["shared"])
+            return True
 
         written_indices = _written_param_indices(info, len(runtime_vals))
         if not written_indices:
@@ -1991,7 +2148,7 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid):
                 swallowed("triton/backend.py _try_graph_node_launch: rt.cudaSetDevice(before)", exc)
 
 
-def run(jitfn, args, kwargs, grid):
+def run(jitfn, args, kwargs, grid, warmup=False):
     """Launch on the operands' device, and leave the caller's device current.
 
     :func:`_run` makes the operands' device current (``_Driver.ensure_ctx``)
@@ -2011,19 +2168,39 @@ def run(jitfn, args, kwargs, grid):
     failed launch leaves the switch behind exactly like a successful one, hence
     the ``finally``.
     """
-    if _try_graph_node_launch(jitfn, args, kwargs, grid):
+    is_warmup = bool(warmup)
+    if not is_warmup and kwargs.get("warmup", False):
+        sig = getattr(jitfn, "signature", None)
+        params_map = getattr(sig, "parameters", None)
+        if not params_map or "warmup" not in params_map:
+            is_warmup = True
+    if is_warmup:
+        rt = _ambient_runtime()
+        before = _current_device(rt)
+        try:
+            return _run(jitfn, args, kwargs, grid, warmup=True)
+        finally:
+            if before is not None and _current_device(rt) != before:
+                try:
+                    rt.cudaSetDevice(ctypes.c_int(before))
+                except EXPECTED as exc:
+                    swallowed("triton/backend.py run: rt.cudaSetDevice(before)", exc)
+    resolved = {}
+    if _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=resolved):
         return None
+    resolved_grid = resolved.get("grid", grid)
+    resolved_bound = resolved.get("bound_arguments")
     from jittor._runtime.graph_replay import graph_replay_barrier
     graph_replay_barrier("Triton launch is not recorded in the native graph")
     batch = current_batch()
     if batch is not None:
-        if batch.enqueue(jitfn, args, kwargs, grid):
+        if batch.enqueue(jitfn, args, kwargs, resolved_grid):
             return None
         batch.flush()
     rt = _ambient_runtime()
     before = _current_device(rt)
     try:
-        return _run(jitfn, args, kwargs, grid)
+        return _run(jitfn, args, kwargs, resolved_grid, _bound_arguments=resolved_bound)
     finally:
         if before is not None and _current_device(rt) != before:
             try:
@@ -2032,7 +2209,7 @@ def run(jitfn, args, kwargs, grid):
                 swallowed("triton/backend.py run: rt.cudaSetDevice(before)", exc)
 
 
-def _run(jitfn, args, kwargs, grid):
+def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     """Compile + launch a real ``@triton.jit`` kernel on jittor Vars.
 
     ``jitfn`` is the upstream triton ``JITFunction``; ``args``/``kwargs`` are the
@@ -2063,7 +2240,7 @@ def _run(jitfn, args, kwargs, grid):
 
     # -- separate launch-meta kwargs (num_warps/...) from real kernel kwargs --
     kwargs = dict(kwargs)
-    if kwargs.get("launch_pdl", False):
+    if kwargs.get("launch_pdl", False) and "launch_pdl" not in python_signature.parameters:
         raise JittorTritonError("CUDA programmatic dependent launch is not supported")
     if "num_ctas" in kwargs and "num_ctas" not in python_signature.parameters:
         _nctas = kwargs.pop("num_ctas")
@@ -2071,7 +2248,7 @@ def _run(jitfn, args, kwargs, grid):
             raise JittorTritonError("num_ctas != 1 is not supported (got %r)" % (_nctas,))
     options = {}
     for m in ("num_warps", "num_stages"):
-        if m in kwargs:
+        if m in kwargs and m not in python_signature.parameters:
             options[m] = kwargs.pop(m)
     if "maxnreg" in kwargs and "maxnreg" not in python_signature.parameters:
         _mreg = kwargs.pop("maxnreg")
@@ -2081,10 +2258,12 @@ def _run(jitfn, args, kwargs, grid):
         _lcoop = kwargs.pop("launch_cooperative_grid")
         if _lcoop:
             options["launch_cooperative_grid"] = True
+    if "warmup" in kwargs and "warmup" not in python_signature.parameters:
+        warmup = bool(warmup or kwargs.pop("warmup"))
     # triton launch-only kwargs that are NOT kernel parameters: drop them so they
     # don't get bound to the @triton.jit signature. The set grew across triton
     # versions (3.2 added Hopper warp-specialisation knobs), so keep it broad.
-    for m in ("warmup", "grid", "extern_libs", "stream",
+    for m in ("grid", "extern_libs", "stream",
               "num_buffers_warp_spec", "num_consumer_groups",
               "reg_dec_producer", "reg_inc_consumer",
               "launch_pdl", "profile_scratch"):
@@ -2105,13 +2284,16 @@ def _run(jitfn, args, kwargs, grid):
                 constexpr_names.add(n)
 
     # -- bind call args to parameter names ---------------------------------- #
-    try:
-        bound_arguments = bind_arguments(jitfn, python_signature, args, kwargs)
-    except TypeError as e:
-        raise JittorTritonError(
-            "could not bind args for triton kernel %r: %s" % (kname, e))
+    if _bound_arguments is not None:
+        bound_arguments = dict(_bound_arguments)
+    else:
+        try:
+            bound_arguments = bind_arguments(jitfn, python_signature, args, kwargs)
+        except TypeError as e:
+            raise JittorTritonError(
+                "could not bind args for triton kernel %r: %s" % (kname, e))
 
-    if callable(grid):
+    if not warmup and callable(grid):
         # Match Triton's callable-grid contract. Buffer setup in the callback
         # must also precede device submission and argument pointer collection.
         meta = {"num_warps": options.get("num_warps", 4),
@@ -2124,6 +2306,8 @@ def _run(jitfn, args, kwargs, grid):
     constants = {}        # explicit constexpr or implicit None -> python value
     runtime_vals = []     # (name, sig, value) in param order, runtime only
     out_vars = []         # jittor Vars touched (kept alive across launch)
+    migrated_host = []    # (rt_idx, orig_host_var, gpu_copy) for write-back
+    migrated_by_id = {}   # id(orig_host_var) -> gpu_copy (preserve aliasing)
 
     def _unwrap_constexpr(v):
         # tl.constexpr(value) -> value
@@ -2180,13 +2364,19 @@ def _run(jitfn, args, kwargs, grid):
                 #      tables) are read-only, so a detached GPU copy as the kernel
                 #      arg is exactly correct.
                 moved = False
+                orig_host_val = None
                 if _is_var(val):
                     try:
                         import jittor as _jt
                         if getattr(_jt.flags, "use_cuda", 0):
-                            gpu = val.detach().cuda()
-                            gpu.sync(True)
+                            orig_id = id(val)
+                            gpu = migrated_by_id.get(orig_id)
+                            if gpu is None:
+                                gpu = val.detach().cuda()
+                                gpu.sync(True)
                             if bool(_tensor_is_cuda(gpu)):
+                                migrated_by_id[orig_id] = gpu
+                                orig_host_val = val
                                 val = gpu
                                 moved = True
                     except EXPECTED as exc:
@@ -2198,6 +2388,8 @@ def _run(jitfn, args, kwargs, grid):
                         "jittor triton backend launches on CUDA only. Set "
                         "`jt.flags.use_cuda = 1` before allocating the tensors (or "
                         "move them to GPU)." % (kname, name))
+                if orig_host_val is not None:
+                    migrated_host.append((len(runtime_vals), orig_host_val, val))
             signature[name] = _ptr_sig(val)
             runtime_vals.append((name, signature[name], val))
             out_vars.append(val)
@@ -2310,6 +2502,10 @@ def _run(jitfn, args, kwargs, grid):
         raise JittorTritonError("TMA tensor descriptors are not supported yet")
     drv.check_shared_memory(info["shared"])
 
+    if warmup:
+        del keepalive, out_vars
+        return info.get("compiled", info)
+
     if os.environ.get("JT_TRITON_DEBUG"):
         import sys as _sys
         print("[JT_TRITON_DEBUG] kernel=%s" % kname, file=_sys.stderr)
@@ -2333,8 +2529,31 @@ def _run(jitfn, args, kwargs, grid):
     g = grid
     if isinstance(g, int):
         g = (g,)
-    g = tuple(int(x) for x in g)
+    else:
+        try:
+            g = tuple(int(x) for x in g)
+        except (TypeError, ValueError) as e:
+            raise JittorTritonError(
+                "invalid triton grid %r for kernel %r: %s" % (grid, kname, e))
+    if not 1 <= len(g) <= 3:
+        raise JittorTritonError(
+            "triton grid for kernel %r must have 1 to 3 dimensions, got %r" % (kname, g))
     g = (g + (1, 1, 1))[:3]
+    if g[0] < 0 or g[1] < 0 or g[2] < 0:
+        raise JittorTritonError(
+            "triton grid dimensions for kernel %r must be non-negative, got %r" % (kname, g))
+    if g[0] == 0 or g[1] == 0 or g[2] == 0:
+        del keepalive, out_vars
+        return None
+
+    migrated_written = []
+    migrated_written_ptrs = set()
+    if migrated_host:
+        written_indices = _written_param_indices(info, len(runtime_vals))
+        for rt_idx, orig_host_val, gpu_copy in migrated_host:
+            if written_indices is None or rt_idx in written_indices:
+                migrated_written.append((orig_host_val, gpu_copy))
+                migrated_written_ptrs.add(pointers[runtime_vals[rt_idx][0]])
 
     guard_enabled = _guard_enabled()
     launch_coop = bool(info.get("launch_cooperative_grid", False))
@@ -2467,8 +2686,10 @@ def _run(jitfn, args, kwargs, grid):
     # an extra full-device wait per launch, which measured 2.4 ms of a 5.0 ms
     # launch on MiniMax-H3's video VAE.
     _copy_back = bool(bounced) and _copy_bounced_inputs_back()
-    if _copy_back:
+    if bounced and (_copy_back or migrated_written_ptrs):
         for (orig_ptr, bbase, nbytes, _bcap) in bounced:
+            if not _copy_back and orig_ptr not in migrated_written_ptrs:
+                continue
             try:
                 _t_dtod = time.perf_counter()
                 drv.copy_dtod_async(orig_ptr, bbase, nbytes)
@@ -2482,9 +2703,29 @@ def _run(jitfn, args, kwargs, grid):
     # A bounce buffer does NOT: its copy-back is on the launch stream, and the
     # only other access to a pooled buffer is `guard_acquire`'s memset of the
     # *tail*, which is disjoint from the payload that copy-back reads.
-    need_sync_after_launch = _sync_after_launch_enabled(fast_sync) or bool(scratch_bases)
+    need_sync_after_launch = (
+        _sync_after_launch_enabled(fast_sync)
+        or bool(scratch_bases)
+        or bool(migrated_written)
+    )
     if need_sync_after_launch:
         drv.synchronize()
+    if migrated_written:
+        seen_host = set()
+        for orig_host_val, gpu_copy in migrated_written:
+            oid = id(orig_host_val)
+            if oid in seen_host:
+                continue
+            seen_host.add(oid)
+            with jt.no_grad():
+                if (getattr(orig_host_val, "_has_view_provenance", None)
+                        and orig_host_val._has_view_provenance()):
+                    host_copy = gpu_copy.cpu()
+                    host_copy.sync(True)
+                    if not orig_host_val._copy_view_into(host_copy):
+                        orig_host_val._copy_into(host_copy, False)
+                else:
+                    orig_host_val._copy_into(gpu_copy, False)
     if _ptrtrace:
         import sys as _sys
         print("  PTRTRACE after  launch  : %r" % {k: hex(x) for k, x in _ptd().items()}, file=_sys.stderr)

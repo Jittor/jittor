@@ -662,11 +662,10 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
             return self.named_parameters()
         return self._named_vars("parameters", recurse=False)
 
-    trainable = set()
+    param_requires_grad = {}
     try:
         for name, parameter in named_parameters():
-            if parameter.requires_grad:
-                trainable.add(name)
+            param_requires_grad[name] = bool(parameter.requires_grad)
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _load_state_dict: read trainable parameters", exc)
     # A lazy-to-lazy checkpoint carries no tensor contents to copy.
@@ -686,9 +685,12 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
                     assigned = value
                     if (param_cls is not None
                             and isinstance(target, param_cls)
-                            and isinstance(value, jt.Var)
-                            and not isinstance(value, param_cls)):
-                        assigned = param_cls(value, requires_grad=bool(value.requires_grad))
+                            and isinstance(value, jt.Var)):
+                        target_requires_grad = bool(target.requires_grad)
+                        if not isinstance(value, param_cls):
+                            assigned = param_cls(value, requires_grad=target_requires_grad)
+                        else:
+                            assigned.requires_grad_(target_requires_grad)
                     setattr(owner, leaf, assigned)
                     continue
             remaining[key] = value
@@ -723,8 +725,16 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         _ORIG_MODULE_LOAD_STATE_DICT(self, load_state)
     try:
         for name, parameter in named_parameters():
-            if name in trainable and parameter.is_stop_grad():
+            if name not in param_requires_grad:
+                continue
+            want_grad = param_requires_grad[name]
+            if is_wrapper_subclass(parameter):
+                if bool(parameter.requires_grad) != want_grad:
+                    parameter.requires_grad_(want_grad)
+            elif want_grad and parameter.is_stop_grad():
                 parameter.start_grad()
+            elif not want_grad and not parameter.is_stop_grad():
+                parameter.stop_grad()
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _load_state_dict: restore trainable parameters", exc)
 

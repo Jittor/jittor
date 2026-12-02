@@ -1877,7 +1877,7 @@ def _api_accelerator_set_stream(*a, **k):
     return None
 
 
-def _api_accelerator_current_accelerator(*a, **k):
+def _api_accelerator_current_accelerator(check_available: bool = False):
     target = _cuda_target()
     cuda_mod = getattr(target, "cuda", None)
     if cuda_mod is not None and cuda_mod.is_available():
@@ -1885,7 +1885,13 @@ def _api_accelerator_current_accelerator(*a, **k):
     npu_mod = getattr(target, "npu", None)
     if npu_mod is not None and npu_mod.is_available():
         return target.device('npu')
-    return target.device('cpu')
+    if check_available:
+        return None
+    if bool(getattr(jt, "has_cuda", False)):
+        return target.device('cuda')
+    if bool(getattr(jt, "has_npu", False)) or bool(getattr(jt, "has_acl", False)):
+        return target.device('npu')
+    return None
 
 
 _CUDA_FIDELITY_DETAILS = {

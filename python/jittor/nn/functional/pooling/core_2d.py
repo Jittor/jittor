@@ -160,9 +160,13 @@ def _pool2d_parameters(kernel_size, stride=None, padding=0, dilation=None, retur
     for item in p_stride:
         if item <= 0:
             raise RuntimeError(f"stride must be greater than zero, but got {item}")
-    for item in p_padding:
+    for item, k in zip(p_padding, p_kernel_size):
         if item < 0:
             raise RuntimeError(f"padding must be non-negative, but got {item}")
+        if item * 2 > k:
+            raise RuntimeError(
+                f"padding should be at most half of kernel size, but got padding={padding} and kernel_size={kernel_size}"
+            )
     return {
         "ceil_mode": p_ceil_mode,
         "count_include_pad": p_count_include_pad,
@@ -205,6 +209,13 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     else:
         h = (H+padding[0]*2-kernel_size[0] + stride[0] - 1)//stride[0]+1
         w = (W+padding[1]*2-kernel_size[1] + stride[1] - 1)//stride[1]+1
+        # Match PyTorch pooling_output_shape_pad_lr: drop trailing windows
+        # starting completely inside the right/bottom padding so max pooling
+        # never emits uninitialized -FLT_MAX entries.
+        if (h - 1) * stride[0] >= H + padding[0]:
+            h -= 1
+        if (w - 1) * stride[1] >= W + padding[1]:
+            w -= 1
         use_code_op = op in ['maximum', 'minimum']
 
     fast = try_dispatch(

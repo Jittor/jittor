@@ -29,6 +29,7 @@ _INDEX_ADD_HEADER = r"""
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <type/fp16_compute.h>
+#include "ops/composite/index_bounds.h"
 
 template <typename T>
 __device__ __forceinline__ void jt_atomic_add_elem(T* addr, T val) {
@@ -93,12 +94,11 @@ __global__ __launch_bounds__(256) static void jt_index_add_dim0_rows_k(
         int64_t C,
         int64_t blocks_per_row,
         float alpha,
-        bool has_alpha) {
+        bool has_alpha,
+        jittor::IndexFault* fault) {
     const int64_t row = (int64_t)blockIdx.x / blocks_per_row;
     if (row >= E) return;
-    int64_t dst = static_cast<int64_t>(idx[row]);
-    if (dst < 0) dst += N;
-    if (dst < 0 || dst >= N) return;
+    const int64_t dst = jittor::bounded_index(static_cast<int64_t>(idx[row]), N, 0, fault);
     const int64_t tile = (int64_t)blockIdx.x - row * blocks_per_row;
     const int64_t col_start = tile * blockDim.x + threadIdx.x;
     const int64_t col_step = blocks_per_row * blockDim.x;
@@ -127,12 +127,11 @@ __global__ __launch_bounds__(256) static void jt_index_add_dim0_scaled_rows_k(
         int64_t C,
         int64_t blocks_per_row,
         float alpha,
-        bool has_alpha) {
+        bool has_alpha,
+        jittor::IndexFault* fault) {
     const int64_t row = (int64_t)blockIdx.x / blocks_per_row;
     if (row >= E) return;
-    int64_t dst = static_cast<int64_t>(idx[row]);
-    if (dst < 0) dst += N;
-    if (dst < 0 || dst >= N) return;
+    const int64_t dst = jittor::bounded_index(static_cast<int64_t>(idx[row]), N, 0, fault);
     const float sf = static_cast<float>(scale[row]);
     const int64_t tile = (int64_t)blockIdx.x - row * blocks_per_row;
     const int64_t col_start = tile * blockDim.x + threadIdx.x;
@@ -162,7 +161,9 @@ __global__ __launch_bounds__(256) static void jt_index_add_general_k(
         int64_t E,
         int64_t inner,
         float alpha,
-        bool has_alpha) {
+        bool has_alpha,
+        int dim,
+        jittor::IndexFault* fault) {
     const int64_t total = outer * E * inner;
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     const int64_t e_inner = E * inner;
@@ -174,12 +175,9 @@ __global__ __launch_bounds__(256) static void jt_index_add_general_k(
         const int64_t rem = tid - o * e_inner;
         const int64_t e = rem / inner;
         const int64_t c = rem - e * inner;
-        int64_t dst = static_cast<int64_t>(idx[e]);
-        if (dst < 0) dst += N;
-        if (dst >= 0 && dst < N) {
-            T v = has_alpha ? static_cast<T>(static_cast<float>(src[tid]) * alpha) : src[tid];
-            jt_atomic_add_elem(out + o * n_inner + dst * inner + c, v);
-        }
+        const int64_t dst = jittor::bounded_index(static_cast<int64_t>(idx[e]), N, dim, fault);
+        T v = has_alpha ? static_cast<T>(static_cast<float>(src[tid]) * alpha) : src[tid];
+        jt_atomic_add_elem(out + o * n_inner + dst * inner + c, v);
     }
 }
 """
@@ -189,6 +187,7 @@ const int64_t outer = (int64_t)data.at("outer");
 const int64_t N = (int64_t)data.at("N");
 const int64_t E = (int64_t)data.at("E");
 const int64_t inner = (int64_t)data.at("inner");
+const int dim = (int)data.at("dim");
 const float alpha = (float)data.at("alpha");
 const bool has_alpha = (alpha != 1.0f);
 const int64_t n_out = out0->num;
@@ -197,12 +196,13 @@ if (n_out > 0 && out0_p != in0_p) {
                           cudaMemcpyDeviceToDevice, cudaStreamPerThread) == cudaSuccess);
 }
 if (outer <= 0 || E <= 0 || inner <= 0 || N <= 0) return;
-if (outer == 1 && inner >= 32) {
+if (outer == 1 && inner >= 32 && dim == 0) {
     const int64_t blocks_per_row = std::max<int64_t>(1, std::min<int64_t>((inner + 255) / 256, 32));
     const int64_t total_blocks = E * blocks_per_row;
     if (total_blocks <= 65535) {
         jt_index_add_dim0_rows_k<out0_type, in1_type><<<(int)total_blocks, 256, 0, cudaStreamPerThread>>>(
-            out0_p, in1_p, in2_p, E, N, inner, blocks_per_row, alpha, has_alpha);
+            out0_p, in1_p, in2_p, E, N, inner, blocks_per_row, alpha, has_alpha,
+            jittor::device_index_fault());
         CHECK(0 == cudaGetLastError());
         return;
     }
@@ -210,7 +210,8 @@ if (outer == 1 && inner >= 32) {
 const int64_t total = outer * E * inner;
 const int blocks = (int)std::min<int64_t>((total + 255) / 256, 65535);
 jt_index_add_general_k<out0_type, in1_type><<<blocks, 256, 0, cudaStreamPerThread>>>(
-    out0_p, in1_p, in2_p, outer, N, E, inner, alpha, has_alpha);
+    out0_p, in1_p, in2_p, outer, N, E, inner, alpha, has_alpha, dim,
+    jittor::device_index_fault());
 CHECK(0 == cudaGetLastError());
 """
 
@@ -230,12 +231,14 @@ if (E <= 0 || inner <= 0 || N <= 0) return;
 const int64_t blocks_per_row = std::max<int64_t>(1, std::min<int64_t>((inner + 255) / 256, 32));
 const int64_t total_blocks = E * blocks_per_row;
 jt_index_add_dim0_scaled_rows_k<out0_type, in1_type><<<(int)total_blocks, 256, 0, cudaStreamPerThread>>>(
-    out0_p, in1_p, in2_p, in3_p, E, N, inner, blocks_per_row, alpha, has_alpha);
+    out0_p, in1_p, in2_p, in3_p, E, N, inner, blocks_per_row, alpha, has_alpha,
+    jittor::device_index_fault());
 CHECK(0 == cudaGetLastError());
 """
 
 _GATHER_ROWS_2D_HEADER = r"""
 #include <stdint.h>
+#include "ops/composite/index_bounds.h"
 
 template <typename T, typename IdxT>
 __global__ __launch_bounds__(256) static void jt_gather_rows_2d_k(
@@ -245,16 +248,15 @@ __global__ __launch_bounds__(256) static void jt_gather_rows_2d_k(
         int64_t N,
         int64_t E,
         int64_t C,
-        int64_t blocks_per_row) {
+        int64_t blocks_per_row,
+        jittor::IndexFault* fault) {
     const int64_t total_blocks = E * blocks_per_row;
     const bool vec16 = ((C * (int64_t)sizeof(T)) & 15LL) == 0;
     const int64_t n_vec = (C * (int64_t)sizeof(T)) >> 4;
     for (int64_t blk = (int64_t)blockIdx.x; blk < total_blocks; blk += (int64_t)gridDim.x) {
         const int64_t row = blk / blocks_per_row;
         const int64_t tile = blk - row * blocks_per_row;
-        int64_t src_idx = static_cast<int64_t>(idx[row]);
-        if (src_idx < 0) src_idx += N;
-        if (src_idx < 0 || src_idx >= N) continue;
+        const int64_t src_idx = jittor::bounded_index(static_cast<int64_t>(idx[row]), N, 0, fault);
         T* __restrict__ dst_row = out + row * C;
         const T* __restrict__ src_row = x + src_idx * C;
         if (vec16 && ((((uintptr_t)dst_row | (uintptr_t)src_row) & 15u) == 0)) {
@@ -286,12 +288,13 @@ const int64_t work_per_row = vec16 ? ((C * (int64_t)sizeof(out0_type)) >> 4) : C
 const int64_t blocks_per_row = std::max<int64_t>(1, std::min<int64_t>((work_per_row + 255) / 256, 16));
 const int blocks = (int)std::min<int64_t>(E * blocks_per_row, 65535);
 jt_gather_rows_2d_k<out0_type, in1_type><<<blocks, 256, 0, cudaStreamPerThread>>>(
-    out0_p, in0_p, in1_p, N, E, C, blocks_per_row);
+    out0_p, in0_p, in1_p, N, E, C, blocks_per_row, jittor::device_index_fault());
 CHECK(0 == cudaGetLastError());
 """
 
 _GATHER_PAIRS_2D_HEADER = r"""
 #include <stdint.h>
+#include "ops/composite/index_bounds.h"
 
 template <typename T, typename Idx0T, typename Idx1T>
 __global__ __launch_bounds__(256) static void jt_gather_pairs_2d_k(
@@ -301,16 +304,13 @@ __global__ __launch_bounds__(256) static void jt_gather_pairs_2d_k(
         const Idx1T* __restrict__ idx1,
         int64_t N,
         int64_t K,
-        int64_t E) {
+        int64_t E,
+        jittor::IndexFault* fault) {
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (int64_t e = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; e < E; e += stride) {
-        int64_t r = static_cast<int64_t>(idx0[e]);
-        int64_t c = static_cast<int64_t>(idx1[e]);
-        if (r < 0) r += N;
-        if (c < 0) c += K;
-        if (r >= 0 && r < N && c >= 0 && c < K) {
-            out[e] = x[r * K + c];
-        }
+        const int64_t r = jittor::bounded_index(static_cast<int64_t>(idx0[e]), N, 0, fault);
+        const int64_t c = jittor::bounded_index(static_cast<int64_t>(idx1[e]), K, 1, fault);
+        out[e] = x[r * K + c];
     }
 }
 """
@@ -322,32 +322,64 @@ const int64_t E = (int64_t)in1_shape0;
 if (E <= 0 || N <= 0 || K <= 0) return;
 const int blocks = (int)std::min<int64_t>((E + 255) / 256, 65535);
 jt_gather_pairs_2d_k<out0_type, in1_type, in2_type><<<blocks, 256, 0, cudaStreamPerThread>>>(
-    out0_p, in0_p, in1_p, in2_p, N, K, E);
+    out0_p, in0_p, in1_p, in2_p, N, K, E, jittor::device_index_fault());
 CHECK(0 == cudaGetLastError());
 """
 
 
-def _unwrap_row_scale_1d(t, e_dim, dtype, dev):
+def _unwrap_row_scale_1d(t, e_dim, c_dim, dtype, dev):
+    if (t.ndim != 2 or int(t.shape[0]) != e_dim or int(t.shape[1]) != c_dim
+            or t.placement_backend != 1 or t.device_id != dev
+            or _FAST_DTYPE_MAP.get(str(t.dtype)) != dtype):
+        return None
     cur = t
-    for _ in range(4):
-        if cur.placement_backend != 1 or cur.device_id != dev:
-            return None
-        if _FAST_DTYPE_MAP.get(str(cur.dtype)) != dtype:
-            return None
-        nd = cur.ndim
-        if nd == 1 and int(cur.shape[0]) == e_dim and cur._storage_is_contiguous():
-            return cur
-        if nd == 2 and int(cur.shape[0]) == e_dim and int(cur.shape[1]) == 1 and cur._storage_is_contiguous():
-            return cur
+    for _ in range(2):
         if cur.is_finished:
-            return None
+            break
         op = cur._producer_op()
-        if op not in ("broadcast_to", "reshape", "clone"):
+        if op == "broadcast_to":
+            break
+        if op not in ("clone", "reshape"):
             return None
         ins = cur._inputs()
         if len(ins) != 1:
             return None
-        cur = ins[0]
+        nxt = ins[0]
+        if (nxt.ndim != 2 or int(nxt.shape[0]) != e_dim or int(nxt.shape[1]) != c_dim
+                or nxt.placement_backend != 1 or nxt.device_id != dev
+                or _FAST_DTYPE_MAP.get(str(nxt.dtype)) != dtype):
+            return None
+        cur = nxt
+    if c_dim == 1 and cur._storage_is_contiguous():
+        return cur
+    if cur.is_finished or cur._producer_op() != "broadcast_to":
+        return None
+    ins = cur._inputs()
+    if len(ins) != 1:
+        return None
+    if e_dim > 1:
+        # For non-singleton sources, BroadcastToOp sets storage_strides with
+        # stride 0 on broadcast axes and non-zero stride on kept axes. Require
+        # axis 0 to vary contiguously (row scale) and axis 1 to be broadcast.
+        st = tuple(int(s) for s in cur._storage_strides())
+        if len(st) != 2 or st[0] != 1 or (c_dim > 1 and st[1] != 0):
+            return None
+    src = ins[0]
+    for _ in range(3):
+        if (src.placement_backend != 1 or src.device_id != dev
+                or _FAST_DTYPE_MAP.get(str(src.dtype)) != dtype):
+            return None
+        nd = src.ndim
+        if nd == 1 and int(src.shape[0]) == e_dim and src._storage_is_contiguous():
+            return src
+        if nd == 2 and int(src.shape[0]) == e_dim and int(src.shape[1]) == 1 and src._storage_is_contiguous():
+            return src
+        if src.is_finished or src._producer_op() not in ("clone", "reshape"):
+            return None
+        s_ins = src._inputs()
+        if len(s_ins) != 1:
+            return None
+        src = s_ins[0]
     return None
 
 
@@ -364,11 +396,11 @@ def _extract_row_scaled_source(source, e_dim, c_dim, dtype, dev):
     if len(ins) != 2:
         return None
     lhs, rhs = ins[0], ins[1]
-    sc = _unwrap_row_scale_1d(rhs, e_dim, dtype, dev)
+    sc = _unwrap_row_scale_1d(rhs, e_dim, c_dim, dtype, dev)
     if sc is not None:
         val = lhs
     else:
-        sc = _unwrap_row_scale_1d(lhs, e_dim, dtype, dev)
+        sc = _unwrap_row_scale_1d(lhs, e_dim, c_dim, dtype, dev)
         if sc is None:
             return None
         val = rhs
@@ -404,6 +436,8 @@ def _supports_index_add_cuda(x, dim, index, source, alpha=1):
     for axis in range(x.ndim):
         if axis != d and int(source.shape[axis]) != int(x.shape[axis]):
             return False
+    if int(index.shape[0]) > 0 and any(int(s) <= 0 for s in x.shape):
+        return False
     return True
 
 
@@ -452,6 +486,7 @@ def _launch_index_add_cuda(x_c, d, idx_c, source, alpha, inplace_bound):
         "N": n_dim,
         "E": e_dim,
         "inner": inner,
+        "dim": d,
         "alpha": float(alpha),
     }
     if inplace_bound:
@@ -527,6 +562,8 @@ def try_index_add_inplace_cuda(x, dim, index, source, alpha=1):
             return None
     if e_dim == 0:
         return x
+    if any(int(s) <= 0 for s in x.shape):
+        return None
     idx_c = index if index._storage_is_contiguous() else index.contiguous()
     out = _launch_index_add_cuda(x, d, idx_c, source, alpha, inplace_bound=True)
     x.assign(out)
@@ -536,6 +573,8 @@ def try_index_add_inplace_cuda(x, dim, index, source, alpha=1):
 def try_fast_advanced_getitem_cuda(x, slices):
     """Fast vectorized CUDA gather for 2D row/pair advanced indexing under ``no_grad``."""
     if _CUDA_INF_CODE is None or not x._storage_is_contiguous():
+        return None
+    if int(x.shape[0]) <= 0 or int(x.shape[1]) <= 0:
         return None
     dt = _FAST_DTYPE_MAP.get(str(x.dtype))
     if dt is None:

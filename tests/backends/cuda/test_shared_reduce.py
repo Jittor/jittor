@@ -174,6 +174,34 @@ class TestSharedReduce(unittest.TestCase):
             grad = jt.grad(loss, x).numpy()
             np.testing.assert_allclose(grad, np.full_like(value, 2.0), rtol=1e-6)
 
+    def test_fused_orthogonal_reductions_do_not_fail_or_corrupt(self):
+        # Regression: fusing a row reduction marked use_shared_reduce=2 (e.g.
+        # full_reduce stage 1) with a column reduction (e.g. backward over batch)
+        # previously emitted `shared_reduce<auto, ...>` and mixed distinct output
+        # columns across threads in the same block.
+        rng = np.random.RandomState(20261202)
+        x_np = rng.randn(1024, 512).astype("float32")
+        p_np = np.full((512,), 0.2, dtype="float32")
+        for level in (3, 4):
+            with self.subTest(para_opt_level=level):
+                with jt.runtime.scope(para_opt_level=level):
+                    x = jt.array(x_np)
+                    p = jt.array(p_np)
+                    p.start_grad()
+                    y = jt.exp(jt.sin(jt.tanh(x * p)))
+                    loss = y.mean()
+                    gp = jt.grad(loss, p)
+                    jt.sync([loss, gp])
+                    # Reference in float64
+                    xp = x_np.astype("float64") * p_np.astype("float64")
+                    t = np.tanh(xp)
+                    s = np.sin(t)
+                    e = np.exp(s)
+                    ref_loss = e.mean()
+                    ref_gp = (e * np.cos(t) * (1.0 - t * t) * x_np.astype("float64")).sum(axis=0) / x_np.size
+                    np.testing.assert_allclose(float(loss.item()), ref_loss, rtol=1e-5, atol=1e-6)
+                    np.testing.assert_allclose(gp.numpy(), ref_gp, rtol=1e-4, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

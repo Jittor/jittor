@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace jittor {
@@ -162,7 +163,7 @@ constexpr size_t kFastHostStateLimit = 4096;
 constexpr int kFastHostStateMaxDepth = 64;
 
 struct FastArgSlot {
-    enum class Kind : uint8_t { Var, Scalar, Seq, Dict, Object };
+    enum class Kind : uint8_t { Var, VarAlias, Scalar, Seq, Dict, Object };
     Kind kind = Kind::Scalar;
     PyTypeObject* py_type = nullptr; // owned ref for Var/Seq
     NanoVector shape;
@@ -402,16 +403,25 @@ inline bool same_scalar_or_key(PyObject* val, PyObject* expected) {
     return eq == 1;
 }
 
-bool build_arg_slot(PyObject* val, int& next_input_idx, FastArgSlot& out, int depth = 0) {
+bool build_arg_slot(PyObject* val, int& next_input_idx,
+                    std::unordered_map<VarHolder*, int>& seen_vars,
+                    FastArgSlot& out, int depth = 0) {
     if (depth > 16) return false;
     if (PyObject_TypeCheck(val, &PyjtVarHolder.ht_type)) {
         auto* vh = GET_RAW_PTR(VarHolder, val);
+        auto it = seen_vars.find(vh);
+        if (it != seen_vars.end()) {
+            out.kind = FastArgSlot::Kind::VarAlias;
+            out.input_idx = it->second;
+            return true;
+        }
         out.kind = FastArgSlot::Kind::Var;
         out.py_type = Py_TYPE(val);
         Py_INCREF((PyObject*)out.py_type);
         out.shape = vh->var->shape;
         out.dtype = vh->var->dtype();
         out.input_idx = next_input_idx++;
+        seen_vars.emplace(vh, out.input_idx);
         return true;
     }
     if (is_auto_scalar(val)) {
@@ -430,7 +440,7 @@ bool build_arg_slot(PyObject* val, int& next_input_idx, FastArgSlot& out, int de
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject* item = is_tuple ? PyTuple_GET_ITEM(val, i) : PyList_GET_ITEM(val, i);
             FastArgSlot child;
-            if (!build_arg_slot(item, next_input_idx, child, depth + 1)) return false;
+            if (!build_arg_slot(item, next_input_idx, seen_vars, child, depth + 1)) return false;
             out.children.push_back(move(child));
         }
         return true;
@@ -443,7 +453,7 @@ bool build_arg_slot(PyObject* val, int& next_input_idx, FastArgSlot& out, int de
         while (PyDict_Next(val, &pos, &k, &v)) {
             if (!is_auto_scalar(k)) return false;
             FastArgSlot child;
-            if (!build_arg_slot(v, next_input_idx, child, depth + 1)) return false;
+            if (!build_arg_slot(v, next_input_idx, seen_vars, child, depth + 1)) return false;
             Py_INCREF(k);
             out.dict_entries.emplace_back(k, move(child));
         }
@@ -466,8 +476,18 @@ bool match_arg_slot(PyObject* val, const FastArgSlot& slot, bool guard_external_
             if (guard_external_backward && vh->get_requires_grad()) return false;
             Var* v = vh->var;
             if (v->shape != slot.shape || v->dtype() != slot.dtype) return false;
-            if (given) (*given)[slot.input_idx] = vh;
+            if (given) {
+                for (int k = 0; k < slot.input_idx; ++k) {
+                    if ((*given)[k] == vh) return false;
+                }
+                (*given)[slot.input_idx] = vh;
+            }
             return true;
+        }
+        case FastArgSlot::Kind::VarAlias: {
+            if (!PyObject_TypeCheck(val, &PyjtVarHolder.ht_type)) return false;
+            if (!given) return false;
+            return GET_RAW_PTR(VarHolder, val) == (*given)[slot.input_idx];
         }
         case FastArgSlot::Kind::Scalar:
             return same_scalar_or_key(val, slot.expected);
@@ -867,11 +887,12 @@ PyObject* build_fast_cuda_step_replay(
     state->output_kind = output_kind;
 
     int next_input_idx = 0;
+    std::unordered_map<VarHolder*, int> seen_vars;
     Py_ssize_t n_pos = PyTuple_GET_SIZE(pos_args);
     state->pos_slots.reserve(n_pos);
     for (Py_ssize_t i = 0; i < n_pos; ++i) {
         FastArgSlot slot;
-        if (!build_arg_slot(PyTuple_GET_ITEM(pos_args, i), next_input_idx, slot))
+        if (!build_arg_slot(PyTuple_GET_ITEM(pos_args, i), next_input_idx, seen_vars, slot))
             Py_RETURN_NONE;
         state->pos_slots.push_back(move(slot));
     }
@@ -883,7 +904,7 @@ PyObject* build_fast_cuda_step_replay(
         while (PyDict_Next(kwargs, &pos, &key, &val)) {
             if (!PyUnicode_CheckExact(key)) Py_RETURN_NONE;
             FastKwargSlot kw;
-            if (!build_arg_slot(val, next_input_idx, kw.slot)) Py_RETURN_NONE;
+            if (!build_arg_slot(val, next_input_idx, seen_vars, kw.slot)) Py_RETURN_NONE;
             Py_INCREF(key);
             kw.key = key;
             state->kw_slots.push_back(move(kw));
@@ -1160,7 +1181,8 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); return false; }
     if (bool(no_grad) != state->expect_no_grad) return false;
-    return match_call_args(*state, args, kwargs, nullptr);
+    vector<VarHolder*> given(state->targets.size(), nullptr);
+    return match_call_args(*state, args, kwargs, &given);
 }
 
 PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs) {

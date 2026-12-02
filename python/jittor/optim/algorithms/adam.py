@@ -101,6 +101,30 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     return param - momentum * step_size / (jt.sqrt(value) + eps)
 
 
+def _param_steps(pg):
+    """Per-parameter completed step counts; seeds legacy groups from ``n_step``."""
+    count = len(pg["params"])
+    steps = pg.get("param_steps")
+    if not isinstance(steps, list):
+        steps = [int(pg.get("n_step", 0))] * count
+        pg["param_steps"] = steps
+    elif len(steps) < count:
+        steps.extend([int(pg.get("n_step", 0))] * (count - len(steps)))
+    return steps
+
+
+def _restore_param_steps(optimizer, state):
+    defaults = state.get("defaults") if isinstance(state, dict) else None
+    if not isinstance(defaults, dict):
+        return
+    saved_groups = defaults.get("param_groups") or []
+    for pg, saved in zip(optimizer.param_groups, saved_groups):
+        if "param_steps" in saved:
+            _param_steps(pg)
+            continue
+        pg["param_steps"] = [int(saved.get("n_step", 0))] * len(pg.get("params", []))
+
+
 class Adam(Optimizer):
     """ Adam Optimizer.
 
@@ -123,6 +147,7 @@ class Adam(Optimizer):
             for p in pg["params"]:
                 values.append(_state_buffer(p))
                 m.append(_state_buffer(p))
+            pg["param_steps"] = [0] * len(pg["params"])
 
     def add_param_group(self, group):
         _normalize_param_group(group)
@@ -131,24 +156,33 @@ class Adam(Optimizer):
         for p in group["params"]:
             values.append(_state_buffer(p))
             m.append(_state_buffer(p))
+        group["param_steps"] = [0] * len(group["params"])
         self.param_groups.append(group)
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        _restore_param_steps(self, state)
 
     def step(self, loss=None, retain_graph=False):
         self.pre_step(loss, retain_graph)
         jt.flags.node_order = 1
+        absent = getattr(self, "_absent_grads", ())
         for pg in self.param_groups:
+            param_steps = _param_steps(pg)
             # bias correction counts optimizer steps, not backward calls
-            n = float(self._advance_step_count(pg))
+            self._advance_step_count(pg)
             # get arguments from each param_groups
             lr = pg.get("lr", self.lr)
             eps = pg.get("eps", self.eps)
             weight_decay = pg.get("weight_decay", self.weight_decay)
             b0, b1 = pg.get("betas", self.betas)
-            for p, g, v, m in zip(pg["params"], pg["grads"], pg["values"], pg["m"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
+            for i, (p, g, v, m) in enumerate(zip(pg["params"], pg["grads"], pg["values"], pg["m"])):
+                if not _param_requires_grad(p) or not _grad_matches_param(p, g) or id(p) in absent:
+                    continue
+                param_steps[i] += 1
                 _update_preserve_dtype(p, adam_update(
                     p, g, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
-                    betas=(b0, b1), step=n))
+                    betas=(b0, b1), step=float(param_steps[i])))
         self.post_step()
 
 
@@ -176,6 +210,7 @@ class AdamW(Optimizer):
             for p in pg["params"]:
                 values.append(_state_buffer(p))
                 m.append(_state_buffer(p))
+            pg["param_steps"] = [0] * len(pg["params"])
 
     def add_param_group(self, group):
         _normalize_param_group(group)
@@ -184,25 +219,39 @@ class AdamW(Optimizer):
         for p in group["params"]:
             values.append(_state_buffer(p))
             m.append(_state_buffer(p))
+        group["param_steps"] = [0] * len(group["params"])
         self.param_groups.append(group)
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        _restore_param_steps(self, state)
 
     def step(self, loss=None, retain_graph=False):
         self.pre_step(loss, retain_graph)
+        absent = getattr(self, "_absent_grads", ())
         for pg in self.param_groups:
+            param_steps = _param_steps(pg)
             # bias correction counts optimizer steps, not backward calls
-            n = float(self._advance_step_count(pg))
+            self._advance_step_count(pg)
             # get arguments from each param_groups
             lr = pg.get("lr", self.lr)
             eps = pg.get("eps", self.eps)
             weight_decay = pg.get("weight_decay", self.weight_decay)
             b0, b1 = pg.get("betas", self.betas)
+            active_indices = [
+                i for i, (p, g) in enumerate(zip(pg["params"], pg["grads"]))
+                if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
+            ]
+            if not active_indices:
+                continue
             requested_fused = pg.get("fused", self.fused)
             fused = None
             if requested_fused is not False:
-                active = [(p, m, v, g, n - 1) for p, g, v, m in zip(
-                    pg["params"], pg["grads"], pg["values"], pg["m"])
-                    if _param_requires_grad(p) and _grad_matches_param(p, g)]
-                if active and (
+                active = [
+                    (pg["params"][i], pg["m"][i], pg["values"][i], pg["grads"][i], param_steps[i])
+                    for i in active_indices
+                ]
+                if (
                     requested_fused is True
                     or (not isinstance(lr, jt.Var)
                         and _all_same_cuda_device(active))
@@ -211,17 +260,23 @@ class AdamW(Optimizer):
             if fused is not None:
                 updates = fused(
                     active, lr, b0, b1, weight_decay, eps)
-                for (p, m, v, _, _), (new_p, new_m, new_v) in zip(
-                        active, updates):
+                for i, ((p, m, v, _, _), (new_p, new_m, new_v)) in zip(
+                        active_indices, zip(active, updates)):
                     _update_preserve_dtype(p, new_p)
                     _update_preserve_dtype(m, new_m)
                     _update_preserve_dtype(v, new_v)
+                    param_steps[i] += 1
                     if p.is_stop_grad():
                         p.start_grad()
                 continue
-            for p, g, v, m in zip(pg["params"], pg["grads"], pg["values"], pg["m"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
+            for i in active_indices:
+                p = pg["params"][i]
+                g = pg["grads"][i]
+                v = pg["values"][i]
+                m = pg["m"][i]
+                param_steps[i] += 1
                 _update_preserve_dtype(p, adam_update(
                     p, g, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
-                    betas=(b0, b1), step=n, decoupled_weight_decay=True))
+                    betas=(b0, b1), step=float(param_steps[i]),
+                    decoupled_weight_decay=True))
         self.post_step()

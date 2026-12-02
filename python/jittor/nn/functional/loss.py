@@ -104,8 +104,10 @@ class _CrossEntropyRows(jt.Function):
         if self.narrow_dtype is not None:
             x = x.float32()
         # An ignored or zero-weight target still has to index somewhere; its
-        # weight is 0, so which column it reads does not matter.
-        safe = jt.ternary(target_weight != 0, target, jt.zeros_like(target))
+        # weight is 0, so mask its row explicitly rather than multiplying by 0
+        # (a -inf/NaN logit on an ignored row otherwise produces inf * 0 = NaN).
+        active = target_weight != 0
+        safe = jt.ternary(active, target, jt.zeros_like(target))
         # Spelled exactly as the composite did: under the Torch frontend
         # `x.max(1)` is torch's (values, indices) pair.
         top = x.max([1], keepdims=True)
@@ -120,12 +122,14 @@ class _CrossEntropyRows(jt.Function):
         self.saved = (x, safe, top, logsum, target_weight)
         # Gather before shifting the target: sharing `shifted` between the
         # reduction and gather would materialize another full [N, C] tensor.
-        return (logsum - (picked - top.reshape((rows,)))) * target_weight
+        row_loss = (logsum - (picked - top.reshape((rows,)))) * target_weight
+        return jt.ternary(active, row_loss, jt.zeros_like(row_loss))
 
     def grad(self, dloss):
         # Not cleared: a retain_graph backward may call grad() again.
         x, safe, top, logsum, target_weight = self.saved
-        scale = dloss * target_weight
+        active = target_weight != 0
+        scale = jt.ternary(active, dloss * target_weight, jt.zeros_like(target_weight))
         # `scale` at each row's target column and 0 elsewhere, built by the
         # reindex itself -- a one-hot from `index(1) == target` would
         # materialise an [N, C] index grid first.
@@ -133,7 +137,11 @@ class _CrossEntropyRows(jt.Function):
                                   overflow_conditions=["i1 != @e0(i0)"],
                                   extras=[safe])
         logp = (x - top) - logsum.broadcast(x, [1])
-        dx = logp.exp() * scale.broadcast(x, [1]) - at_target
+        dx = jt.ternary(
+            active.broadcast(x, [1]),
+            logp.exp() * scale.broadcast(x, [1]) - at_target,
+            jt.zeros_like(x),
+        )
         if self.narrow_dtype is not None:
             dx = dx.cast(self.narrow_dtype)
         return dx, None, None
@@ -298,8 +306,10 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
     if log_target:
         loss = jt.exp(target) * (target - input)
     else:
-        safe_target = jt.maximum(target, 1e-12)
-        loss = target * (jt.log(safe_target) - input)
+        positive = target > 0
+        safe_target = jt.ternary(positive, target, jt.ones_like(target))
+        loss = jt.ternary(positive, target * (jt.log(safe_target) - input), jt.zeros_like(input))
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     allowed = _REDUCTIONS + ("batchmean",)
     _check_reduction(reduction, allowed)
     if reduction == "batchmean":
@@ -351,27 +361,29 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
                         ignore_index=ignore_index, reduction=reduction)
     if fast is not None:
         return fast
-    if weight is None and ignore_index < 0 and output.ndim == 2:
-        loss = -output.reindex([output.shape[0]], ["i0", "@e0(i0)"], extras=[target])
-        return _reduce(loss, reduction)
+    ignored = target == ignore_index
+    safe_target = jt.ternary(ignored, jt.zeros_like(target), target)
     if weight is None:
-        weight = jt.ones((n_classes,))
-    # torch ignores the class `ignore_index` (any value >=0 is a valid class id, incl.
-    # 0); the default -100 is a sentinel for "ignore nothing". The old `>0` test silently
-    # let ignore_index=0 through, so class 0 was still counted. Clone before zeroing so a
-    # user-supplied weight Var isn't mutated in place.
-    if ignore_index>=0:
-        weight = weight.clone()
-        weight[ignore_index]=0
-    if output.ndim==2:
-        index = jt.index((output.shape[0],),dim=0)
-        loss = -output[index,target]*weight[target]
+        row_weight = jt.ternary(
+            ignored, jt.zeros_like(target).float32(), jt.ones_like(target).float32()
+        )
     else:
-        loss = -output[target[0]]*weight[target[0]]
-    if reduction=="mean":
-        total_weight  = weight[target].sum() if output.ndim==2 else weight[target[0]].sum()
-        return loss.sum()/total_weight
-    if reduction=="sum":
+        row_weight = jt.ternary(
+            ignored, jt.zeros_like(target).cast(weight.dtype), weight[safe_target]
+        )
+    active = row_weight != 0
+    if output.ndim == 2:
+        picked = output.reindex([output.shape[0]], ["i0", "@e0(i0)"], extras=[safe_target])
+        raw_loss = -picked * row_weight
+        loss = jt.ternary(active, raw_loss, jt.zeros_like(raw_loss))
+    else:
+        picked = output[safe_target[0]]
+        w0 = row_weight[0]
+        raw_loss = -picked * w0
+        loss = jt.ternary(w0 != 0, raw_loss, jt.zeros_like(raw_loss))
+    if reduction == "mean":
+        return loss.sum() / row_weight.sum()
+    if reduction == "sum":
         return loss.sum()
     return loss
 
