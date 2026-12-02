@@ -177,7 +177,9 @@ MIGRATED_SET_DATA_USER_BOUNDARIES = {
 }
 
 MIGRATED_PY_ARRAY_USER_BOUNDARIES = {
-    "src/bindings/pyjt/py_array_op.cc": 2,
+    # 3 since 2026-12-01: reuse_np_array also rejects read-only NumPy arrays
+    # (NPY_ARRAY_WRITEABLE) before aliasing their backing memory.
+    "src/bindings/pyjt/py_array_op.cc": 3,
 }
 
 MIGRATED_RANDOM_TYPE_USER_BOUNDARIES = {

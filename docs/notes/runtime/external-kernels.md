@@ -33,7 +33,7 @@ with jt.flag_scope(use_cuda=1):
     print((z * 2).numpy())
 ```
 
-支持上游 JIT 特化与磁盘编译缓存、constexpr、编译选项、标量/元组/可调用 grid、零输入 kernel、多个输出、`@triton.autotune` 以及需要全局/profile scratch 的 kernel（通过执行器临时存储分配）。发射通过原生 C++ 算子直接调用 CUDA driver `cuLaunchKernel` 在 Jittor 计算流上执行，无需 PyTorch，支持异步执行（`async_execution`）和 CUDA Graph 捕获与回放（`jt.graph_replay` 与 `jt.capture_step`，覆盖推理和 `jt.Function` 训练）。非连续输入保留真实 stride；kernel 必须显式接收并正确使用 stride，线性寻址的 kernel 不会自动变成支持任意布局的 kernel。暂不支持 Triton 解释器、`launch_cooperative_grid`、`launch_pdl`、TMA tensor descriptor 以及 autotuner 的 `pre_hook`/`post_hook`。
+支持上游 JIT 特化（含指针与标量 16 字节对齐特化）与磁盘编译缓存、constexpr、编译选项（含 `num_warps`、`num_stages`、`maxnreg`、`launch_cooperative_grid`）、标量/元组/可调用 grid、零输入 kernel、多个输出、`@triton.autotune`（含 `pre_hook`/`post_hook`/`Config.pre_hook`/`reset_to_zero`/`restore_value`、CUDA Event 计时与 L2 缓存冲刷、以及磁盘持久化调优缓存）以及需要全局/profile scratch 的 kernel（通过执行器临时存储分配）。发射通过原生 C++ 算子直接调用 CUDA driver `cuLaunchKernel` / `cuLaunchCooperativeKernel` 在 Jittor 计算流上执行，无需 PyTorch，支持异步执行（`async_execution`）和 CUDA Graph 捕获与回放（`jt.graph_replay` 与 `jt.capture_step`，覆盖推理和 `jt.Function` 训练）。通过 `jittor.compat.triton` 桥接调用标准 `kernel[grid]` 发射语法时，推理或图捕获路径会自动基于 TTIR 读写分析下沉到同一原生 C++ 图算子，从而直接进入 `jt.graph_replay` 与 `async_execution`。非连续输入保留真实 stride；kernel 必须显式接收并正确使用 stride，线性寻址的 kernel 不会自动变成支持任意布局的 kernel。暂不支持 Triton 解释器、`launch_pdl`、`num_ctas != 1` 以及 TMA tensor descriptor。
 
 在 Triton 输出参数位置传入 `jittor.kernels.BoundOutput(buffer)`，可在推理时更新已有的 CUDA 存储。绑定的输出保留原地址，执行器会把写入排在既有读取操作之后。同一次调用也可以用 `TensorSpec` 声明新输出。这一路径在 CUDA 录制前准备发射，要求处于 `jt.no_grad()`，输入为当前设备上的连续 CUDA 张量，绑定输出已就绪且非空，grid 各维均为正数。输出之间不可重叠。kernel 同时读写某个缓冲区时，需要自行避免发射内的读写竞争。
 

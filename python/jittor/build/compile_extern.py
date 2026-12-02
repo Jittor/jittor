@@ -518,10 +518,13 @@ def setup_cuda_lib(lib_name, link=True, extra_flags=""):
         if component_wheel:
             component_include_dirs = cuda_wheel_stack.include_dirs(lib_name)
             component_lib_dirs = cuda_wheel_stack.lib_dirs(lib_name)
-        include_search_dirs = cuda_include_search_dirs(
-            component_include_dirs, cuda_include, extra_include_path)
-        library_search_dirs = cuda_library_search_dirs(
-            component_lib_dirs, cuda_bin, cuda_lib, extra_lib_path, arch_key)
+            include_search_dirs = list(component_include_dirs)
+            library_search_dirs = list(component_lib_dirs)
+        else:
+            include_search_dirs = cuda_include_search_dirs(
+                component_include_dirs, cuda_include, extra_include_path)
+            library_search_dirs = cuda_library_search_dirs(
+                component_lib_dirs, cuda_bin, cuda_lib, extra_lib_path, arch_key)
         cuda_include_name = search_file(include_search_dirs,
                                         _CUDA_LIBRARY_HEADERS.get(lib_name, lib_name + ".h"))
         extra_flags = f' -I"{os.path.dirname(cuda_include_name)}" ' + extra_flags

@@ -19,12 +19,17 @@ using CuLaunchKernelFn = int (*)(
     void*, unsigned, unsigned, unsigned,
     unsigned, unsigned, unsigned, unsigned,
     void*, void**, void**);
+using CuLaunchCooperativeKernelFn = int (*)(
+    void*, unsigned, unsigned, unsigned,
+    unsigned, unsigned, unsigned, unsigned,
+    void*, void**);
 using CuCtxGetCurrentFn = int (*)(void**);
 using CuCtxSetCurrentFn = int (*)(void*);
 using CuGetErrorStringFn = int (*)(int, const char**);
 
 struct CudaDriverSymbols {
     CuLaunchKernelFn launch_kernel = nullptr;
+    CuLaunchCooperativeKernelFn launch_cooperative_kernel = nullptr;
     CuCtxGetCurrentFn ctx_get_current = nullptr;
     CuCtxSetCurrentFn ctx_set_current = nullptr;
     CuGetErrorStringFn get_error_string = nullptr;
@@ -40,6 +45,8 @@ static const CudaDriverSymbols& cuda_driver_symbols() {
         if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) lib = RTLD_DEFAULT;
         syms.launch_kernel = reinterpret_cast<CuLaunchKernelFn>(dlsym(lib, "cuLaunchKernel"));
+        syms.launch_cooperative_kernel = reinterpret_cast<CuLaunchCooperativeKernelFn>(
+            dlsym(lib, "cuLaunchCooperativeKernel"));
         syms.ctx_get_current = reinterpret_cast<CuCtxGetCurrentFn>(dlsym(lib, "cuCtxGetCurrent"));
         syms.ctx_set_current = reinterpret_cast<CuCtxSetCurrentFn>(dlsym(lib, "cuCtxSetCurrent"));
         syms.get_error_string = reinterpret_cast<CuGetErrorStringFn>(dlsym(lib, "cuGetErrorString"));
@@ -57,8 +64,8 @@ static inline bool is_power_of_two_or_zero(uint64 x) {
 
 void CudaLaunchOp::parse_and_validate(const vector<uint64>& launch_config,
                                       const vector<int>& extra_meta) {
-    USER_CHECK(launch_config.size() == 15)
-        << "cuda_launch: launch_config must contain 15 elements, got " << launch_config.size();
+    USER_CHECK(launch_config.size() == 15 || launch_config.size() == 16)
+        << "cuda_launch: launch_config must contain 15 or 16 elements, got " << launch_config.size();
     function_handle = launch_config[0];
     launcher_handle = launch_config[1];
     ctx_handle = launch_config[2];
@@ -74,6 +81,9 @@ void CudaLaunchOp::parse_and_validate(const vector<uint64>& launch_config,
     profile_scratch_bytes = launch_config[12];
     profile_scratch_align = launch_config[13];
     expected_device = static_cast<int>(launch_config[14]);
+    launch_flags = launch_config.size() >= 16 ? launch_config[15] : 0;
+    USER_CHECK((launch_flags & ~kLaunchFlagCooperative) == 0)
+        << "cuda_launch: unsupported launch_flags " << launch_flags;
 
     USER_CHECK(function_handle != 0) << "cuda_launch: null CUDA function handle";
     USER_CHECK(bx > 0 && by > 0 && bz > 0) << "cuda_launch: block dimensions must be positive";
@@ -351,18 +361,30 @@ void CudaLaunchOp::run() {
             << "unaligned prepared Triton pointer at slot " << slot;
     }
 
-    CuLaunchKernelFn launcher = launcher_handle
-        ? reinterpret_cast<CuLaunchKernelFn>(launcher_handle)
-        : syms.launch_kernel;
-    USER_CHECK(launcher != nullptr) << "cuda_launch: cuLaunchKernel symbol is unavailable";
-    const int status = launcher(
-        reinterpret_cast<void*>(function_handle),
-        gx, gy, gz, bx, by, bz, shared_mem,
-        stream.handle, ptrs, nullptr);
+    int status = 0;
+    const char* launch_api = "cuLaunchKernel";
+    if (PREDICT_BRANCH_NOT_TAKEN((launch_flags & kLaunchFlagCooperative) != 0)) {
+        launch_api = "cuLaunchCooperativeKernel";
+        USER_CHECK(syms.launch_cooperative_kernel != nullptr)
+            << "cuda_launch: cuLaunchCooperativeKernel symbol is unavailable";
+        status = syms.launch_cooperative_kernel(
+            reinterpret_cast<void*>(function_handle),
+            gx, gy, gz, bx, by, bz, shared_mem,
+            stream.handle, ptrs);
+    } else {
+        CuLaunchKernelFn launcher = launcher_handle
+            ? reinterpret_cast<CuLaunchKernelFn>(launcher_handle)
+            : syms.launch_kernel;
+        USER_CHECK(launcher != nullptr) << "cuda_launch: cuLaunchKernel symbol is unavailable";
+        status = launcher(
+            reinterpret_cast<void*>(function_handle),
+            gx, gy, gz, bx, by, bz, shared_mem,
+            stream.handle, ptrs, nullptr);
+    }
     if (PREDICT_BRANCH_NOT_TAKEN(status != 0)) {
         const char* err_str = nullptr;
         if (syms.get_error_string) syms.get_error_string(status, &err_str);
-        USER_ERROR << "cuda_launch: cuLaunchKernel failed with CUresult " << status
+        USER_ERROR << "cuda_launch: " << launch_api << " failed with CUresult " << status
                    << " (" << (err_str ? err_str : "unknown error") << ")";
     }
 #endif

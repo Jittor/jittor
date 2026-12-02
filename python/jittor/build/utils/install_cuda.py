@@ -13,12 +13,12 @@ from jittor_utils.misc import download_url_to_local
 from jittor_utils import cuda_wheel
 from jittor_utils import manifest
 from jittor_utils.env_config import build_env
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 
-#: (nvcc version, compiler path) -> resolved wheel stack, or None when the build
-#: falls back to the system CUDA. None is a cached answer, not a cache miss.
-_cuda_wheel_stacks: Dict[Tuple[str, str], Optional[cuda_wheel.CudaWheelStack]] = {}
+#: (nvcc_version, nvcc_path) -> the resolved wheel stack, or None when the
+#: build falls back to the system CUDA. None is a cached answer, not a miss.
+_cuda_wheel_stacks: Dict[Tuple[str, str], Any] = {}
 
 
 def _truthy(value):
@@ -39,26 +39,36 @@ def get_cuda_wheel_stack(nvcc_version=None, refresh=False, nvcc_path=None):
         return _cuda_wheel_stacks[key]
     report = cuda_wheel.inspect_cuda_wheel_stack(nvcc_version, nvcc_path=nvcc_path)
     stack = report.stack
+    if stack is None and nvcc_path and cuda_wheel.is_wheel_nvcc_path(nvcc_path):
+        if report.requirers:
+            advice = (
+                "Reinstalling the jittor CUDA extra would move that wheel back and "
+                "break what requires it; upgrade that package to a compatible CUDA "
+                "release, or keep it in a separate environment.")
+        else:
+            advice = 'Reinstall with `pip install "jittor[cuda12]"` or `pip install "jittor[cu13]"`.'
+        raise cuda_wheel.CudaWheelError(
+            "%s is a pip NVIDIA nvcc wheel, so CUDA libraries are taken only "
+            "from the pip CUDA wheel stack, and those do not resolve: %s. %s"
+            % (nvcc_path, report.reason or "the CUDA wheel stack is unavailable",
+               advice))
     if stack is None and report.reason:
         # A failure here is not fatal -- the build falls back to the system
         # CUDA, which is a supported way to run. What was fatal was doing it
         # in silence: the user who installed jittor[cuda12] and got the
-        # system CUDA anyway learned about it several minutes later through a
-        # cuDNN 9 error with no visible connection to the cause.
+        # system CUDA anyway learned about it several minutes later through an
+        # unrelated error with no visible connection to the cause.
         #
         # JITTOR_CUDA_WHEEL_STRICT=1 turns any such failure into an error;
-        # without it, a stack that resolved completely at its pinned versions
-        # and then failed validation still raises, because nothing but a
-        # broken jittor[cuda12] can produce that.
+        # without it, a broken wheel stack still raises.
         if _truthy(os.environ.get("JITTOR_CUDA_WHEEL_STRICT")) or report.broken:
             raise cuda_wheel.CudaWheelError(report.reason)
         message = (
             "not using the NVIDIA CUDA pip wheels: %s. Falling back to the "
-            "CUDA found on this system. If that CUDA ships cuDNN 9, the "
-            "failure you get later comes from here." % report.reason)
+            "CUDA found on this system." % report.reason)
         if report.present:
             # Some of the stack is installed, so this is plausibly a
-            # jittor[cuda12] that drifted rather than a machine that never
+            # pip CUDA install that drifted rather than a machine that never
             # had one.
             LOG.w(message)
         else:
@@ -263,8 +273,68 @@ def install_cuda():
     return nvcc_path
 
 
+def install_nvcc(cuda_version=None):
+    """Download and extract a slim nvcc-only compiler archive into ``~/.cache/jittor/jtnvcc/``.
+
+    Pairs with ``jittor[cu124]``/``cu126``/``cu128``/``cu129`` when the host has
+    no local ``nvcc`` and needs a matching CUDA 12 compiler rather than the
+    CUDA 13 fallback wheel. Override the mirror base URL with
+    ``JITTOR_NVCC_BASE_URL``.
+    """
+    if build_env("nvcc_path", None) == "":
+        return None
+    if cuda_version:
+        target = [int(x) for x in str(cuda_version).split(".")[:2]]
+    else:
+        target = get_cuda_driver()
+        if not target:
+            LOG.w("No NVIDIA driver detected; pass --cuda <major.minor> explicitly.")
+            return None
+    asset = manifest.jtnvcc_asset(target)
+    if asset is None:
+        LOG.w(f"No slim jtnvcc archive is declared for CUDA {target}")
+        return None
+    jtnvcc_root = os.path.join(jit_utils.home(), ".cache", "jittor", "jtnvcc")
+    tag_dir = f"cu{target[0]}.{target[1]}"
+    nvcc_path = os.path.join(jtnvcc_root, tag_dir, "bin", "nvcc")
+    if os.path.isfile(nvcc_path):
+        return nvcc_path
+    if not _download_is_allowed(asset):
+        return None
+    os.makedirs(jtnvcc_root, exist_ok=True)
+    digest = manifest.digest_of(asset)[1] or None
+    LOG.i(f"Downloading slim nvcc {asset.filename} from {asset.url} into {jtnvcc_root}")
+    download_url_to_local(asset.url, asset.filename, jtnvcc_root, digest)
+    archive_path = os.path.join(jtnvcc_root, asset.filename)
+    import tarfile
+    from jittor_utils.misc import safe_tar_extractall
+    with tarfile.open(archive_path, "r:*") as tar:
+        safe_tar_extractall(tar, jtnvcc_root)
+    if not os.path.isfile(nvcc_path):
+        raise RuntimeError(f"Expected nvcc at {nvcc_path} after extracting {archive_path}")
+    return nvcc_path
+
+
 if __name__ == "__main__":
     # Running the module *is* the request; the import path never is.
     _install_cuda_requested = True
-    nvcc_path = install_cuda()
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Install a CUDA toolkit or slim nvcc-only compiler for Jittor."
+    )
+    parser.add_argument(
+        "--nvcc-only", action="store_true",
+        help="Install only the slim nvcc compiler (~60 MB) for pairing with PyPI CUDA wheels.",
+    )
+    parser.add_argument(
+        "--cuda", default=None,
+        help="Target CUDA major.minor version (e.g. 12.8, 12.6, 12.4).",
+    )
+    args = parser.parse_args()
+    if args.nvcc_only:
+        nvcc_path = install_nvcc(args.cuda)
+    else:
+        if args.cuda:
+            os.environ["JTCUDA_VERSION"] = args.cuda
+        nvcc_path = install_cuda()
     LOG.i("nvcc is installed at ", nvcc_path)

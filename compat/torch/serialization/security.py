@@ -97,12 +97,28 @@ _SAFE_GLOBALS = frozenset((
 ))
 
 
+_SAFE_NUMPY_DTYPE_CLASSES = frozenset((
+    "BoolDType",
+    "Int8DType", "ByteDType", "UInt8DType", "UByteDType",
+    "Int16DType", "ShortDType", "UInt16DType", "UShortDType",
+    "Int32DType", "IntDType", "UInt32DType", "UIntDType",
+    "Int64DType", "LongDType", "UInt64DType", "ULongDType",
+    "LongLongDType", "ULongLongDType",
+    "Float16DType", "Float32DType", "Float64DType", "LongDoubleDType",
+    "Complex64DType", "Complex128DType", "CLongDoubleDType",
+    "BytesDType", "StrDType", "StringDType", "VoidDType",
+    "DateTime64DType", "TimeDelta64DType",
+))
+
+
 def _is_safe_global(module, name):
     if (module, name) in _SAFE_GLOBALS:
         return True
     if module in ("numpy", "numpy.core.multiarray", "numpy._core.multiarray",
                   "numpy.core.numeric", "numpy._core.numeric"):
         return name in _SAFE_NUMPY_NAMES
+    if module == "numpy.dtypes":
+        return name in _SAFE_NUMPY_DTYPE_CLASSES
     return False
 
 

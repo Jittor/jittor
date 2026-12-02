@@ -526,3 +526,154 @@ def test_tilelang_async_worker_execution():
         actual = x.numpy()
         assert jt.core.async_exec_batches() > before
         np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_triton_alignment_specialization_and_unaligned_slice():
+    triton = pytest.importorskip("triton")
+    import triton.language as tl
+
+    @triton.jit
+    def scale_add(X, Y, O, N, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        tl.store(O + i, tl.load(X + i, m, 0.0) * 2.0 + tl.load(Y + i, m, 0.0), m)
+
+    # Contiguous/lazy tensors + divisible-by-16 N specialize all 4 runtime args.
+    x = jt.array(np.arange(256, dtype=np.float32)) + 0.0
+    y = jt.full((256,), 1.5, dtype="float32")
+    out = triton_call(scale_add, x, y, TensorSpec((256,), "float32"), 256, BLOCK=128, grid=2)
+    np.testing.assert_allclose(out.numpy(), np.arange(256, dtype=np.float32) * 2.0 + 1.5)
+    aligned_keys = [k[4] for k in scale_add.__dict__.get("_jt_native_compiled", {})]
+    if hasattr(scale_add, "_pack_args"):
+        assert any((0, 1, 2, 3) == ak for ak in aligned_keys), f"expected full 16B alignment, got {aligned_keys}"
+
+    # Unaligned sliced view (offset=1 float32 = 4 bytes) and non-16-divisible N must NOT crash.
+    base = jt.array(np.arange(140, dtype=np.float32))
+    base.sync(True, False)
+    unaligned_x = base[1:130]  # 129 elems, offset 4 bytes
+    y2 = jt.full((129,), 0.5, dtype="float32")
+    out2 = triton_call(scale_add, unaligned_x, y2, TensorSpec((129,), "float32"), 129, BLOCK=128, grid=2)
+    np.testing.assert_allclose(out2.numpy(), np.arange(1, 130, dtype=np.float32) * 2.0 + 0.5)
+    aligned_keys_after = [k[4] for k in scale_add.__dict__.get("_jt_native_compiled", {})]
+    if hasattr(scale_add, "_pack_args"):
+        # Slot 0 (unaligned_x) and slot 3 (N=129) must not be marked aligned.
+        assert any(0 not in ak and 3 not in ak and 1 in ak and 2 in ak for ak in aligned_keys_after), (
+            f"expected safe partial alignment for unaligned slice, got {aligned_keys_after}"
+        )
+
+
+def test_triton_autotune_hooks_cuda_event_and_disk_cache(tmp_path, monkeypatch):
+    triton = pytest.importorskip("triton")
+    import triton.language as tl
+    from unittest import mock
+    from jittor.compat.triton import backend
+
+    monkeypatch.setenv("JITTOR_HOME", str(tmp_path))
+    monkeypatch.setenv("JITTOR_TRITON_AUTOTUNE_CACHE", "1")
+
+    hook_events = {"pre": 0, "post": 0, "cfg_pre": 0}
+
+    def user_pre(nargs, reset_only=False):
+        hook_events["pre"] += 1
+
+    def user_post(nargs, exception=None):
+        hook_events["post"] += 1
+
+    def cfg_zero_out(nargs):
+        hook_events["cfg_pre"] += 1
+        out_v = nargs["O"]
+        out_v.assign(jt.zeros_like(out_v))
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK": 64}, num_warps=2, pre_hook=cfg_zero_out),
+            triton.Config({"BLOCK": 128}, num_warps=4, pre_hook=cfg_zero_out),
+        ],
+        key=["N"],
+        pre_hook=user_pre,
+        post_hook=user_post,
+    )
+    @triton.jit
+    def atomic_accum(X, O, N, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        tl.atomic_add(O + i, tl.load(X + i, m, 0.0), mask=m)
+
+    data = np.linspace(1.0, 5.0, 256, dtype=np.float32)
+    x = jt.array(data)
+    out = triton_call(
+        atomic_accum, x, TensorSpec((256,), "float32"), 256,
+        grid=lambda meta: triton.cdiv(meta["N"], meta["BLOCK"]),
+    )
+    # Without cfg_zero_out on the final real launch, atomic_add onto uninitialized empty() would fail!
+    np.testing.assert_allclose(out.numpy(), data, rtol=1e-5, atol=1e-5)
+    assert hook_events["pre"] >= 2
+    assert hook_events["post"] >= 2
+    assert hook_events["cfg_pre"] >= 3
+
+    cache_files = list((tmp_path / "cache" / "triton_autotune").glob("*.json"))
+    assert len(cache_files) == 1, f"expected 1 autotune disk cache file, got {cache_files}"
+
+    # Clear in-memory autotune cache and prove the second call hits disk cache without re-timing.
+    atomic_accum.__dict__["_jt_native_autotune_cache"].clear()
+    with mock.patch.object(backend._Driver, "time_fn", side_effect=AssertionError("should hit disk cache")):
+        out_cached = triton_call(
+            atomic_accum, x, TensorSpec((256,), "float32"), 256,
+            grid=lambda meta: triton.cdiv(meta["N"], meta["BLOCK"]),
+        )
+    np.testing.assert_allclose(out_cached.numpy(), data, rtol=1e-5, atol=1e-5)
+
+    # Also test reset_to_zero without Torch shim on BoundOutput
+    from jittor.kernels import BoundOutput
+
+    @triton.autotune(
+        configs=[
+            triton.Config({"BLOCK": 64}, num_warps=2),
+            triton.Config({"BLOCK": 128}, num_warps=4),
+        ],
+        key=["N"],
+        reset_to_zero=["O"],
+    )
+    @triton.jit
+    def add_into(X, O, N, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        tl.store(O + i, tl.load(O + i, m, 0.0) + tl.load(X + i, m, 0.0), m)
+
+    with jt.no_grad():
+        buf = jt.full((256,), 10.0, dtype="float32")
+        buf.sync(True, False)
+        res = triton_call(
+            add_into, x, BoundOutput(buf), 256,
+            grid=lambda meta: triton.cdiv(meta["N"], meta["BLOCK"]),
+        )
+        res.sync(True, False)
+        np.testing.assert_allclose(buf.numpy(), data + 10.0, rtol=1e-5, atol=1e-5)
+
+
+def test_triton_cooperative_grid_and_maxnreg():
+    kernel = add_kernel()
+    a = jt.array(np.arange(256, dtype=np.float32))
+    b = jt.full((256,), 3.0, dtype="float32")
+    y = triton_call(
+        kernel, a, b, TensorSpec((256,), "float32"),
+        N=256, BLOCK=128, grid=(2,),
+        launch_cooperative_grid=True, maxnreg=64,
+    )
+    np.testing.assert_allclose(y.numpy(), np.arange(256, dtype=np.float32) + 3.0)
+
+    class CoopModel(jt.nn.Module):
+        def execute(self, x):
+            return triton_call(
+                kernel, x, x, TensorSpec(x.shape, "float32"),
+                N=256, BLOCK=128, grid=(2,),
+                launch_cooperative_grid=True, maxnreg=64,
+            ) + 1.0
+
+    with jt.flag_scope(auto_graph_replay=0, async_execution=1), jt.no_grad():
+        replay = jt.graph_replay(CoopModel())
+        before = jt.core.graph_launch_count()
+        for v in (1.0, 2.0, 4.0, 6.0):
+            out = replay(jt.full((256,), v, dtype="float32"))
+            np.testing.assert_array_equal(out.numpy(), np.full(256, 2.0 * v + 1.0, dtype=np.float32))
+        assert jt.core.graph_launch_count() > before

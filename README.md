@@ -36,6 +36,12 @@ Jittor 在本机编译内核，需要 **Python、C++ 编译器与 OpenMP**。
 建议使用独立虚拟环境；Linux、macOS 与兼容包的准备步骤见
 [安装指南](docs/getting-started/installation.md)。
 
+> **Linux 无系统 `g++` / 无 `sudo` 权限（如精简容器、集群节点，或系统 GCC 过新被 `nvcc` 拒绝）**：可直接通过 pip 安装 Jittor 提供的可重定位 GCC 12 wheel（内置 `g++`、`libgomp` 与 sysroot，无需 root）：
+> ```bash
+> python -m pip install jittor-gcc --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+> ```
+> 安装后 Jittor 会自动发现环境内的 `jittor-gcc` 与 OpenMP 运行库；如需指定系统编译器，设置 `JT_BUILD_CC_PATH` 即可覆盖。
+
 ### 安装当前开发分支
 
 ```bash
@@ -54,16 +60,39 @@ python -m jittor.selftest
 
 ### 使用 CUDA
 
-先准备与设备匹配的 NVIDIA 驱动及完整 CUDA 工具链。在已安装 Jittor 的环境中：
+在 Linux（`x86_64` / `aarch64`）上，只需本机已装好对应版本的 NVIDIA 驱动，即可像 PyTorch 一样直接通过 PyPI extras 一键安装全套 CUDA 环境包（包含编译器、运行库、cuBLAS、cuDNN 9、NCCL 与 cuDNN frontend，无需单独安装系统 CUDA Toolkit）：
 
 ```bash
-export JT_BUILD_NVCC_PATH="$(command -v nvcc)"
+# CUDA 12.x（范围版本，兼容 PyTorch 2.5+ 同环境安装）
+python -m pip install "jittor[cuda12]"
+
+# 或按需指定具体 CUDA 版本（也支持 cu124 / cu126 / cu128 / cu129 / cu13 / cu130）
+python -m pip install "jittor[cu128]"
+python -m pip install "jittor[cu13]"
+
+# 从本仓库源码安装时：
+python -m pip install --config-settings editable_mode=compat -e ".[cu128]"
+
+# 若需要匹配小版本的 nvcc 12.x（支持 cu122/cu124/cu126/cu128/cu129，例如老卡或仅装 CUDA 12 驱动），
+# 或在无系统 g++ / libgomp1 的精简 Linux 容器中一步装齐全部编译工具链：
+python -m pip install "jittor[cu128]" jittor-nvcc-cu128 jittor-gcc \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+
+# 可选：零编译安装预编译纯 C-ABI CUDA 扩展（CUDA 12，跨 Python 3.9+ 通用）
+# - FlashAttention 2: jittor-flash-attn-cu12
+# - tiny-cuda-nn (HashGrid / FullyFusedMLP): jittor-tcnn-cu12
+# - gsplat (3D Gaussian Splatting): jittor-gsplat-cu12
+python -m pip install jittor-flash-attn-cu12 jittor-tcnn-cu12 jittor-gsplat-cu12 \
+  --extra-index-url https://cg.cs.tsinghua.edu.cn/jittor/assets/whl/
+```
+
+安装完成后运行自检验证 GPU 计算：
+
+```bash
 JT_USE_CUDA=1 python -m jittor.selftest
 ```
 
-运行模型时可设置 `jt.flags.use_cuda = 1`。CUDA 工具链需要包含模型所用的数学库；
-仅有驱动或运行时组件不等于具备 JIT 编译条件。Jittor 在导入时**不会自动下载** CUDA。
-`JT_BUILD_NVCC_PATH` 是编译器路径配置，旧名 `nvcc_path` 仍可识别。
+如果机器已安装系统 CUDA 工具链并希望显式指定，可设置 `CUDA_HOME` 或 `JT_BUILD_NVCC_PATH`（旧名 `nvcc_path` 仍可识别）。运行模型时可设置 `jt.flags.use_cuda = 1`；Jittor 在导入时**不会自动下载**旧版 CUDA 压缩包。
 昇腾配置见 [910B 指南](docs/guides/hardware/ascend-910b.md)与
 [310P 指南](docs/guides/hardware/ascend-310p.md)。
 
