@@ -37,14 +37,21 @@ def _unpacked_linear(x, weight, bias):
         fast = _lt_linear_cuda(x, weight, bias)
         if fast is not None:
             return fast
-        if (jt.flags.no_grad and not jt.flags.amp_reg
-                and isinstance(x, jt.Var) and isinstance(weight, jt.Var)
-                and isinstance(bias, jt.Var)
-                and x.ndim >= 3 and not x._storage_is_contiguous()
-                and weight._storage_is_contiguous() and bias._storage_is_contiguous()
-                and len(weight.shape) == 2 and int(x.shape[-1]) == int(weight.shape[1])
-                and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
-                and dispatch_context(x, weight).backend == "cuda"):
+        if (
+            jt.flags.no_grad
+            and not jt.flags.amp_reg
+            and isinstance(x, jt.Var)
+            and isinstance(weight, jt.Var)
+            and isinstance(bias, jt.Var)
+            and x.ndim >= 3
+            and not x._storage_is_contiguous()
+            and weight._storage_is_contiguous()
+            and bias._storage_is_contiguous()
+            and len(weight.shape) == 2
+            and int(x.shape[-1]) == int(weight.shape[1])
+            and dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+            and dispatch_context(x, weight).backend == "cuda"
+        ):
             # A rank>=3 non-contiguous activation (e.g. permute().reshape())
             # has to be materialized dense before cuBLAS anyway; doing so here
             # lets cuBLASLt fold the bias and FP32 accumulator into one kernel
