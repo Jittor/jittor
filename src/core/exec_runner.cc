@@ -19,6 +19,8 @@
 #include "runtime/launch_diagnostics.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/code_op.h"
+#include "codegen/nvrtc_compiler.h"
 #include "ops/composite/fetch_op.h"
 #include "ops/composite/tape_op.h"
 #include "core/exec_runner.h"
@@ -1894,25 +1896,47 @@ bool try_run_single_cuda_op_fast(
             native_fn = kernel.native;
             mode = FastMode::NativeOther;
         } else if (kernel.jit == execute_registered_jit && jit_tier_mode() != 0) {
-            ExecutionBackendScope op_backend_scope(BackendId::Cuda);
-            TensorPlacementScope placement_scope(placement);
-            Float32PrecisionScope precision_scope(op->float32_precision);
-            JK& jkl = get_jk();
-            try {
-                op->prepare_execution_on(jkl, BackendId::Cuda);
-            } catch (const std::exception& e) {
-                for (Var* v : op->outputs())
-                    v->set_flag(VarFlags::_execution_failed);
-                check_op_async_error(op, false, e, "");
+            CodeOp* code_op = op->is_op(op_ids::code()) ? static_cast<CodeOp*>(op) : nullptr;
+            bool use_cached_code = (code_op && code_op->cached_jit_entry);
+            if (use_cached_code) {
+                for (Var* out : code_op->_outputs) {
+                    if (out->loop_options) { use_cached_code = false; break; }
+                }
             }
-            if (jkl.empty()) {
-                if (!kernel.native) return false;
-                native_fn = kernel.native;
-                mode = FastMode::NativeOther;
-            } else {
-                if (!jit_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, jit_entry))
-                    return false;
+            if (use_cached_code) {
+                jit_entry = code_op->cached_jit_entry;
                 mode = FastMode::CachedJitOther;
+            } else {
+                ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+                TensorPlacementScope placement_scope(placement);
+                Float32PrecisionScope precision_scope(op->float32_precision);
+                JK& jkl = get_jk();
+                try {
+                    op->prepare_execution_on(jkl, BackendId::Cuda);
+                } catch (const std::exception& e) {
+                    for (Var* v : op->outputs())
+                        v->set_flag(VarFlags::_execution_failed);
+                    check_op_async_error(op, false, e, "");
+                }
+                if (jkl.empty()) {
+                    if (!kernel.native) return false;
+                    native_fn = kernel.native;
+                    mode = FastMode::NativeOther;
+                } else {
+                    if (!jit_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, jit_entry))
+                        return false;
+                    if (code_op) {
+                        if (jit_entry == &nvrtc_code_op_entry && !code_op->nvrtc_code_kernel) {
+                            code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jkl.to_cstring(), (size_t)jkl.size);
+                        }
+                        if (code_op->entry_cache_slot) {
+                            if (code_op->nvrtc_code_kernel)
+                                code_op->entry_cache_slot->nvrtc_kernel.store(code_op->nvrtc_code_kernel, std::memory_order_release);
+                            code_op->entry_cache_slot->entry.store(jit_entry, std::memory_order_release);
+                        }
+                    }
+                    mode = FastMode::CachedJitOther;
+                }
             }
         } else {
             return false;

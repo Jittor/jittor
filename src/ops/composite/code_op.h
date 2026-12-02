@@ -5,13 +5,21 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
+#include <memory>
 #include "core/op.h"
 
 namespace jittor {
 
 typedef unordered_map<string,double> DataMap;
+typedef SmallVector<double, 8> CodeScalars;
 
 struct CodeOp;
+
+struct CodeEntrySlot {
+    std::atomic<jit_op_entry_t> entry{nullptr};
+    std::atomic<const void*> nvrtc_kernel{nullptr};
+};
 
 struct NativeCudaCode {
     void (*launch)(Var* const*, Var*, const NativeCudaCode&);
@@ -30,9 +38,15 @@ struct CodeOp : Op {
     vector<string> cuda_grad_src;
     string cuda_header;
     DataMap data;
+    CodeScalars scalar_args;
     string backend;
     bool order_bound_outputs = false;
+    bool is_code_backward = false;
+    const string* prepared_cpu_source = nullptr;
     const string* prepared_cuda_source = nullptr;
+    jit_op_entry_t cached_jit_entry = nullptr;
+    const void* nvrtc_code_kernel = nullptr;
+    std::shared_ptr<CodeEntrySlot> entry_cache_slot;
     NativeCudaCode native_cuda_code{};
     /**
     Code Operator for easily customized op.
@@ -286,6 +300,15 @@ struct CodeOp : Op {
     CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
            const string* cuda_token, DataMap&& data, string&& backend);
 
+    // Pre-interned handle constructor (single output, CPU and/or CUDA, inline scalars).
+    // @pybind(None)
+    CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
+           const string* cpu_token, const string* cuda_token,
+           CodeScalars&& scalar_args, DataMap&& data, string&& backend,
+           std::shared_ptr<CodeEntrySlot> cache_slot = nullptr,
+           vector<string>&& cpu_grad_src = {}, string&& cpu_header = "",
+           vector<string>&& cuda_grad_src = {}, string&& cuda_header = "");
+
     // @attrs(multiple_outputs)
     CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs={}, string&& cpu_src="", vector<string>&& cpu_grad_src={}, string&& cpu_header="", string&& cuda_src="", vector<string>&& cuda_grad_src={}, string&& cuda_header="", DataMap&& data={}, string&& backend="");
 
@@ -293,6 +316,16 @@ struct CodeOp : Op {
     // @attrs(multiple_outputs)
     CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs,
            const string* cuda_token, DataMap&& data, string&& backend);
+
+    // Pre-interned handle constructor (multiple outputs, CPU and/or CUDA, inline scalars).
+    // @pybind(None)
+    // @attrs(multiple_outputs)
+    CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes, vector<Var*>&& inputs,
+           const string* cpu_token, const string* cuda_token,
+           CodeScalars&& scalar_args, DataMap&& data, string&& backend,
+           std::shared_ptr<CodeEntrySlot> cache_slot = nullptr,
+           vector<string>&& cpu_grad_src = {}, string&& cpu_header = "",
+           vector<string>&& cuda_grad_src = {}, string&& cuda_header = "");
 
     // Internal CUDA source which reads every strided input through its layout.
     // @pybind(None)
