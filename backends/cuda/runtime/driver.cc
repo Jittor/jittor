@@ -141,6 +141,7 @@ void accelerator_sync(uint64 devices) {
             if (!(devices & (1ull << device))) continue;
             if (device != accelerator_current()) accelerator_set(device);
             LaunchErrorScope device_error_scope({BackendId::Cuda, device});
+            checkCudaErrors(cudaGetLastError());
             checkCudaErrors(cudaDeviceSynchronize());
         }
     } catch (...) {

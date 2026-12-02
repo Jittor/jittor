@@ -58,15 +58,25 @@ std::unordered_map<
 static std::mutex allocators_mutex;
 static std::mutex allocators_setup_mutex;
 
-static inline void setup_allocator_before_insert(Allocator* a, Allocator* underlying) {
+template <class T>
+static inline void setup_allocator_before_insert(
+    T* a, Allocator* underlying, list<SFRLAllocator*>&
+) {
     a->setup(underlying);
 }
-static inline void setup_allocator_before_insert(SFRLAllocator* a, Allocator* underlying) {
+static inline void setup_allocator_before_insert(
+    SFRLAllocator* a, Allocator* underlying, list<SFRLAllocator*>& pending_node
+) {
     a->setup_unregistered(underlying);
+    if (underlying) pending_node.push_front(a);
 }
-static inline void setup_allocator_after_insert(Allocator*) {}
-static inline void setup_allocator_after_insert(SFRLAllocator* a) {
-    a->register_global();
+static inline void setup_allocator_publish_noexcept(
+    Allocator*, list<SFRLAllocator*>&
+) noexcept {}
+static inline void setup_allocator_publish_noexcept(
+    SFRLAllocator* a, list<SFRLAllocator*>& pending_node
+) noexcept {
+    a->register_global_node(pending_node);
 }
 
 template <class T>
@@ -75,26 +85,32 @@ Allocator* setup_allocator(Allocator* underlying) {
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         auto iter = allocators.find(key);
-        if (iter != allocators.end()) return iter->second.get();
+        if (iter != allocators.end() && iter->second) return iter->second.get();
     }
     std::lock_guard<std::mutex> setup_guard(allocators_setup_mutex);
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         auto iter = allocators.find(key);
-        if (iter != allocators.end()) return iter->second.get();
+        if (iter != allocators.end() && iter->second) return iter->second.get();
     }
     auto a = std::make_unique<T>();
-    setup_allocator_before_insert(a.get(), underlying);
+    list<SFRLAllocator*> pending_node;
+    setup_allocator_before_insert(a.get(), underlying, pending_node);
     T* p = a.get();
+    // Pre-allocate the map slot before publishing into `sfrl_allocators`.
+    // Everything after this block (list::splice and unique_ptr move-assign) is
+    // noexcept, so `a` can never throw after publication and no caller can
+    // observe `p` in `allocators` before it is registered in `sfrl_allocators`.
+    unique_ptr<Allocator>* slot_ptr = nullptr;
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
-        auto& slot = allocators[key];
-        slot = move(a);
+        slot_ptr = &allocators[key];
     }
-    // Publish SFRL pools to `sfrl_allocators` only after `allocators` owns
-    // them permanently, so an insertion exception can never destroy a pool
-    // already visible to concurrent readers.
-    setup_allocator_after_insert(p);
+    setup_allocator_publish_noexcept(p, pending_node);
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        *slot_ptr = move(a);
+    }
     return p;
 }
 
@@ -319,7 +335,8 @@ void gc_all() {
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         all.reserve(allocators.size());
-        for (auto& kv : allocators) all.push_back(kv.second.get());
+        for (auto& kv : allocators)
+            if (kv.second) all.push_back(kv.second.get());
     }
     for (auto* allocator : all) allocator->gc();
 }

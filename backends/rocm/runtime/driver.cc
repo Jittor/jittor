@@ -51,10 +51,17 @@ template<class F> void on_device_void(int device, F&& f) { on_device(device, [&]
 void synchronize(uint64 devices) {
     if (!devices) { hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize"); return; }
     int previous = current_device();
-    for (int device = 0; device < 64; ++device) if (devices & (1ull << device)) {
-        set_device(device); hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize");
+    try {
+        for (int device = 0; device < 64; ++device) if (devices & (1ull << device)) {
+            if (device != current_device()) set_device(device);
+            hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize");
+        }
+    } catch (...) {
+        try { if (previous >= 0 && previous != current_device()) set_device(previous); }
+        catch (...) { LOGe << "Could not restore ROCm device after synchronization failure"; }
+        throw;
     }
-    if (previous >= 0) set_device(previous);
+    if (previous >= 0 && previous != current_device()) set_device(previous);
 }
 void enable_peer(int from, int to) {
     int can = 0;
