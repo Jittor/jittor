@@ -4,6 +4,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   push:
+    branches:
+      - "2.0"
+      - "2.0-refactor"
+      - main
+      - master
   schedule:
     # Nightly, so the full tier keeps running once `smoke` becomes what a pull
     # request waits for (0.15).
@@ -21,15 +26,66 @@ jobs:
   baseline:
     uses: ./.github/workflows/_ci-baseline.yml
 
-  smoke:
+  changes:
     needs: baseline
+    name: detect-changes
+    runs-on: ${{ needs.baseline.outputs.host_runner }}
+    timeout-minutes: 5
+    outputs:
+      run_cpu: ${{ steps.filter.outputs.run_cpu }}
+    steps:
+      - name: Check out source
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect whether CPU runtime/tests are affected
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_cpu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          head_sha="${{ github.event.pull_request.head.sha }}"
+          changed="$(git diff --name-only "${base_sha}...${head_sha}")"
+          if [ -z "${changed}" ]; then
+            echo "run_cpu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          run_cpu=false
+          while IFS= read -r path; do
+            case "${path}" in
+              docs/*|README.md|README.en.md|*.md|.github/workflows/docs.yml|.github/workflows/containers.yml|Dockerfile|.dockerignore)
+                ;;
+              *)
+                run_cpu=true
+                break
+                ;;
+            esac
+          done <<< "${changed}"
+          echo "run_cpu=${run_cpu}" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: [baseline, changes]
+    # Run smoke on PRs that affect code/tests and are not already running the
+    # full CPU gate; ignore unrelated PR label additions to avoid cancelling an
+    # in-flight smoke run.
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.changes.outputs.run_cpu == 'true' &&
+      !contains(github.event.pull_request.labels.*.name, 'ci:full') &&
+      github.event.action != 'labeled'
     name: nox / smoke
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     container:
       image: ${{ needs.baseline.outputs.cpu_ci_image }}
     # The pull-request tier (0.15): every file the gate reaches in both process
-    # modes, minus the 37 recorded in tests/_helpers/tiers.SLOW_FILES, under
-    # xdist. The tier's promise -- five minutes -- is asserted in
+    # modes, minus the recorded entries in tests/_helpers/tiers.SLOW_FILES,
+    # under xdist. The tier's promise -- five minutes -- is asserted in
     # tests/structure/test_gate_tiers.py, arithmetically, against measured
     # per-file costs; an assertion on elapsed wall clock would fail on a busy
     # runner for reasons that have nothing to do with the change. The number
@@ -40,7 +96,7 @@ jobs:
       - name: Install native CPU toolchain
         run: |
           apt-get update
-          apt-get install --yes --no-install-recommends build-essential libomp-dev git ca-certificates
+          apt-get install --yes --no-install-recommends build-essential ccache libomp-dev git ca-certificates
       - name: Check out source
         uses: actions/checkout@v6
         with:
@@ -52,31 +108,35 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
-      - name: Install pinned development tools
-        run: python -m pip install -r requirements/dev-tools.txt
-      # The fast tier is only fast with the kernels already built; see the same
-      # step in the `cpu` job.
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
+      # Restore before pip install so both pip wheels and compiled kernels/ccache
+      # are warm; prefer an exact source-hash match over the broad OS fallback.
       - name: Restore the Jittor build cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/jittor-lab/_state/nox/cache
           key: jittor-build-${{ runner.os }}-${{ hashFiles('src/**', 'backends/**', 'python/jittor/build/**', 'requirements/dev-tools.txt') }}-${{ github.run_id }}
           restore-keys: |
+            jittor-build-${{ runner.os }}-${{ hashFiles('src/**', 'backends/**', 'python/jittor/build/**', 'requirements/dev-tools.txt') }}-
             jittor-build-${{ runner.os }}-
+      - name: Install pinned development tools
+        run: python -m pip install -r requirements/dev-tools.txt
       - name: Run the fast CPU tier
+        env:
+          JT_CCACHE: "1"
+          CCACHE_DIR: ${{ runner.temp }}/jittor-lab/_state/nox/cache/ccache
         run: python -m nox -s smoke
-      - name: Save the Jittor build cache
-        if: always() && github.event_name == 'push'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/jittor-lab/_state/nox/cache
-          key: jittor-build-${{ runner.os }}-${{ hashFiles('src/**', 'backends/**', 'python/jittor/build/**', 'requirements/dev-tools.txt') }}-${{ github.run_id }}
 
   cpu:
     needs: baseline
-    # Pull requests wait for `smoke`; run the 4-hour full tier on push,
-    # nightly schedule, workflow_dispatch, or PRs explicitly labeled `ci:full`.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    # Pull requests wait for `smoke`; run the 4-hour full tier on push to
+    # integration branches, nightly schedule, workflow_dispatch, or PRs
+    # explicitly labeled `ci:full` (ignoring unrelated label additions).
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:full') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:full'))
     name: nox / cpu
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     container:
@@ -88,7 +148,7 @@ jobs:
       - name: Install native CPU toolchain
         run: |
           apt-get update
-          apt-get install --yes --no-install-recommends build-essential libomp-dev git ca-certificates
+          apt-get install --yes --no-install-recommends build-essential ccache libomp-dev git ca-certificates
       - name: Check out source
         uses: actions/checkout@v6
         with:
@@ -100,8 +160,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
-      - name: Install pinned development tools
-        run: python -m pip install -r requirements/dev-tools.txt
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       # Without this the gate rebuilds Jittor from scratch on every run: the
       # nox sessions share one cache under $JITTOR_LAB_ROOT/_state/nox/cache,
       # which persists on a self-hosted runner and is empty in a fresh
@@ -116,7 +176,10 @@ jobs:
           path: ${{ runner.temp }}/jittor-lab/_state/nox/cache
           key: jittor-build-${{ runner.os }}-${{ hashFiles('src/**', 'backends/**', 'python/jittor/build/**', 'requirements/dev-tools.txt') }}-${{ github.run_id }}
           restore-keys: |
+            jittor-build-${{ runner.os }}-${{ hashFiles('src/**', 'backends/**', 'python/jittor/build/**', 'requirements/dev-tools.txt') }}-
             jittor-build-${{ runner.os }}-
+      - name: Install pinned development tools
+        run: python -m pip install -r requirements/dev-tools.txt
       - name: Install independent CPU PyTorch oracle
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
@@ -124,9 +187,11 @@ jobs:
       - name: Run CPU pytest gates
         env:
           JITTOR_REQUIRE_REAL_TORCH: "1"
+          JT_CCACHE: "1"
+          CCACHE_DIR: ${{ runner.temp }}/jittor-lab/_state/nox/cache/ccache
         run: python -m nox -s full
       - name: Save the Jittor build cache
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/jittor-lab/_state/nox/cache

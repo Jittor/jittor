@@ -3,6 +3,11 @@ name: Documentation
 on:
   pull_request:
   push:
+    branches:
+      - "2.0"
+      - "2.0-refactor"
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
@@ -15,6 +20,52 @@ concurrency:
 jobs:
   baseline:
     uses: ./.github/workflows/_ci-baseline.yml
+
+  changes:
+    needs: baseline
+    name: detect-changes
+    runs-on: ${{ needs.baseline.outputs.host_runner }}
+    timeout-minutes: 5
+    outputs:
+      run_docs: ${{ steps.filter.outputs.run_docs }}
+      run_tutorials: ${{ steps.filter.outputs.run_tutorials }}
+    steps:
+      - name: Check out source
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect whether docs or tutorials are affected
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_docs=true" >> "$GITHUB_OUTPUT"
+            echo "run_tutorials=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          head_sha="${{ github.event.pull_request.head.sha }}"
+          changed="$(git diff --name-only "${base_sha}...${head_sha}")"
+          run_docs=false
+          run_tutorials=false
+          while IFS= read -r path; do
+            [ -n "${path}" ] || continue
+            case "${path}" in
+              docs/*|README.md|README.en.md|python/*|compat/*|requirements/docs.*|tools/docs/*|noxfile.py|.github/workflows/docs.yml)
+                run_docs=true
+                ;;
+            esac
+            case "${path}" in
+              examples/*|tests/integration/test_notebooks.py|python/*|src/*|backends/*|compat/*|requirements/docs.*|noxfile.py|.github/workflows/docs.yml)
+                run_tutorials=true
+                ;;
+            esac
+          done <<< "${changed}"
+          echo "run_docs=${run_docs}" >> "$GITHUB_OUTPUT"
+          echo "run_tutorials=${run_tutorials}" >> "$GITHUB_OUTPUT"
 
   links:
     needs: baseline
@@ -31,13 +82,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Check internal documentation links
         run: python -m nox -s docs_links
 
   en:
-    needs: baseline
+    needs: [baseline, changes]
+    if: needs.changes.outputs.run_docs == 'true'
     name: nox / docs (en)
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 45
@@ -54,13 +108,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: 构建文档（严格模式）
         run: python -m nox -s docs
 
   tutorials-fast:
-    needs: baseline
+    needs: [baseline, changes]
+    if: needs.changes.outputs.run_tutorials == 'true'
     name: nox / tutorials (offline CPU)
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 45
@@ -77,6 +134,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Validate and execute tutorials

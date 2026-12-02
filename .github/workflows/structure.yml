@@ -3,6 +3,11 @@ name: Structure
 on:
   pull_request:
   push:
+    branches:
+      - "2.0"
+      - "2.0-refactor"
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
@@ -16,6 +21,49 @@ jobs:
   baseline:
     uses: ./.github/workflows/_ci-baseline.yml
 
+  changes:
+    needs: baseline
+    name: detect-changes
+    runs-on: ${{ needs.baseline.outputs.host_runner }}
+    timeout-minutes: 5
+    outputs:
+      run_code: ${{ steps.filter.outputs.run_code }}
+    steps:
+      - name: Check out source
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect whether non-doc code or packaging files changed
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          head_sha="${{ github.event.pull_request.head.sha }}"
+          changed="$(git diff --name-only "${base_sha}...${head_sha}")"
+          if [ -z "${changed}" ]; then
+            echo "run_code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          run_code=false
+          while IFS= read -r path; do
+            case "${path}" in
+              docs/*|README.md|README.en.md|*.md)
+                ;;
+              *)
+                run_code=true
+                break
+                ;;
+            esac
+          done <<< "${changed}"
+          echo "run_code=${run_code}" >> "$GITHUB_OUTPUT"
+
   checks:
     needs: baseline
     name: nox / ${{ matrix.session }}
@@ -26,8 +74,7 @@ jobs:
       matrix:
         session:
           - structure
-          - lint
-          - format
+          - ruff
           - typing
     steps:
       - name: Check out source
@@ -39,13 +86,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Run ${{ matrix.session }} checks
         run: python -m nox -s "${{ matrix.session }}"
 
   packaging:
-    needs: baseline
+    needs: [baseline, changes]
+    if: needs.changes.outputs.run_code == 'true'
     name: nox / packaging
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     container:
@@ -73,13 +123,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Build, audit, and self-test distributions
         run: python -m nox -s packaging
 
   python37:
-    needs: baseline
+    needs: [baseline, changes]
+    if: needs.changes.outputs.run_code == 'true'
     name: nox / py37
     runs-on: ${{ needs.baseline.outputs.py37_runner }}
     timeout-minutes: 20
@@ -96,13 +149,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Compile with real Python 3.7
         run: python -m nox -s py37
 
   python312:
-    needs: baseline
+    needs: [baseline, changes]
+    if: needs.changes.outputs.run_code == 'true'
     name: nox / py312
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 30
@@ -119,13 +175,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Build and self-test with real Python 3.12
         run: python -m nox -s py312
 
   python313:
-    needs: baseline
+    needs: [baseline, changes]
+    if: needs.changes.outputs.run_code == 'true'
     name: nox / py313
     runs-on: ${{ needs.baseline.outputs.host_runner }}
     timeout-minutes: 30
@@ -142,6 +201,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ needs.baseline.outputs.python_version }}
+          cache: pip
+          cache-dependency-path: requirements/dev-tools.txt
       - name: Install pinned development tools
         run: python -m pip install -r requirements/dev-tools.txt
       - name: Build and self-test with real Python 3.13

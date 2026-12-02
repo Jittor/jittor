@@ -24,7 +24,6 @@ nothing. They now carry an expiry date; see
 from __future__ import print_function
 
 import ast
-import copy
 import datetime
 import importlib.util
 import os
@@ -216,14 +215,17 @@ class TestCleanupStructure(unittest.TestCase):
                     continue
                 if getattr(node, "end_lineno", node.lineno) - node.lineno < 3:
                     continue
-                normalized = copy.deepcopy(node)
-                normalized.name = "_"
-                normalized.decorator_list = []
-                fingerprint = ast.dump(normalized, include_attributes=False)
+                orig_name = node.name
+                orig_decorators = node.decorator_list
+                node.name = "_"
+                node.decorator_list = []
+                fingerprint = ast.dump(node, include_attributes=False)
+                node.name = orig_name
+                node.decorator_list = orig_decorators
                 implementations.setdefault(fingerprint, []).append(
                     (
                         path.relative_to(self.repo_root).as_posix(),
-                        node.name,
+                        orig_name,
                     )
                 )
 

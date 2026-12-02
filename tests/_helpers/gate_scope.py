@@ -248,6 +248,18 @@ def torch_arguments():
     return selected + _ignores(excluded + NATIVE_MODE_PATHS)
 
 
+def smoke_ignore_arguments():
+    """Collection-time ``--ignore`` flags for whole-file ``SLOW_FILES`` entries.
+
+    Excluding recorded slow files before pytest imports them avoids importing
+    heavy modules (and expanding OpInfo tables) on every xdist worker while
+    still leaving ``-m "not slow"`` active for individual slow test cases.
+    """
+    from _helpers import tiers
+
+    return _ignores(tiers.slow_paths())
+
+
 def selected_files(repo_root, arguments):
     """The test files a pytest invocation with ``arguments`` would collect.
 
