@@ -136,3 +136,51 @@ def test_tensor_inventory_preserves_device_and_missing_operand_checks(bind_launc
     with pytest.raises(bind_launch.error, match="no tensor arguments"):
         bind_launch(kernel, (3,), {})
     assert bind_launch(kernel, (other, None), {})[3] == 1
+
+
+def test_ttir_written_param_analysis_soundness():
+    from jittor.compat.triton import backend
+
+    ttir_add = """
+    module {
+      tt.func public @add(%X: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.contiguity = 16 : i32} loc("X"), %Y: !tt.ptr<f32> {tt.divisibility = 16 : i32} loc("Y"), %O: !tt.ptr<f32> {tt.divisibility = 16 : i32} loc("O")) attributes {noinline = false} {
+        %0 = tt.splat %O : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+        %1 = tt.splat %X : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+        %2 = tt.load %1 : tensor<128x!tt.ptr<f32>>
+        %3 = tt.splat %Y : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+        %4 = tt.load %3 : tensor<128x!tt.ptr<f32>>
+        %5 = arith.addf %2, %4 : tensor<128xf32>
+        tt.store %0, %5 : tensor<128x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_add, 3) == frozenset({2})
+
+    ttir_loop_and_atomic = """
+    module {
+      tt.func public @k(%A: !tt.ptr<f32>, %Out: !tt.ptr<f32>, %N: i32) {
+        %p0 = tt.make_tensor_ptr %A, [%N], [%N], [%N] : <!tt.ptr<f32>>
+        %res = scf.for %iv = %c0 to %N step %c16 iter_args(%p = %p0) -> (!tt.ptr<f32>) {
+          %v = tt.load %p : !tt.ptr<f32>
+          %pn = tt.advance %p, [%c16] : <!tt.ptr<f32>>
+          scf.yield %pn : !tt.ptr<f32>
+        }
+        %o0 = tt.addptr %Out, %N : !tt.ptr<f32>, i32
+        %old = tt.atomic_rmw fadd, relaxed, gpu, %o0, %val : (!tt.ptr<f32>, f32) -> f32
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_loop_and_atomic, 3) == frozenset({1})
+
+    ttir_int_to_ptr = """
+    module {
+      tt.func public @unsafe(%A: !tt.ptr<f32>) {
+        %p = tt.int_to_ptr %c0 : i64 -> !tt.ptr<f32>
+        tt.store %p, %v : !tt.ptr<f32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_int_to_ptr, 1) is None
