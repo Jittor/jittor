@@ -1,5 +1,7 @@
 """Stable compiler/transform facades and explicit installation bindings."""
 
+import collections as _collections
+import contextlib as _contextlib
 import sys as _sys
 
 import jittor as jt
@@ -1137,6 +1139,11 @@ def install(ctx):
     _dynamo.OptimizedModule = _eval_frame.OptimizedModule
     _dynamo.eval_frame = _eval_frame
     _modules["torch._dynamo.eval_frame"] = _eval_frame
+    _dynamo_utils = _types2.ModuleType("torch._dynamo.utils")
+    _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
+    _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
+    _dynamo.utils = _dynamo_utils
+    _modules["torch._dynamo.utils"] = _dynamo_utils
     _twh = _types2.ModuleType("torch._dynamo._trace_wrapped_higher_order_op")
 
     _twh.TransformGetItemToIndex = TransformGetItemToIndex

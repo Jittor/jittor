@@ -10,8 +10,21 @@ from ..types import _make_cpu_resident, _make_cuda_resident, _move_to_cuda_index
 from ...diagnostics import EXPECTED, swallowed
 from .security import _portable_pickle_load
 from .torch_archive import _load_parameter, _load_torch_pt, _meta_tensor
+from ..wrapper_subclass import is_wrapper_subclass
 
 _VAR_TAG = "__jt_var__"
+_WRAPPER_TAG = "__jt_wrapper_subclass__"
+
+
+def _wrapper_inner_dict(obj):
+    if hasattr(obj, "__tensor_flatten__"):
+        names, ctx = obj.__tensor_flatten__()
+        return {name: getattr(obj, name) for name in names}, ctx, True
+    inner = {
+        k: v for k, v in getattr(obj, "__dict__", {}).items()
+        if k not in ("_torch_wrapper_meta", "_is_param")
+    }
+    return inner, None, False
 
 
 def _to_portable(obj, snapshots):
@@ -21,6 +34,22 @@ def _to_portable(obj, snapshots):
     if (type(obj).__name__ == "NanoVector"
             and type(obj).__module__ == "jittor_core"):
         return g.Size(tuple(int(value) for value in obj))
+    if is_wrapper_subclass(obj):
+        inner, ctx, has_flatten = _wrapper_inner_dict(obj)
+        meta = obj._torch_wrapper_meta
+        return {
+            _WRAPPER_TAG: True,
+            "cls": type(obj),
+            "has_flatten": has_flatten,
+            "inner": {k: _to_portable(v, snapshots) for k, v in inner.items()},
+            "ctx": _to_portable(ctx, snapshots),
+            "outer_size": tuple(int(d) for d in obj.shape),
+            "outer_stride": tuple(int(s) for s in obj.stride()),
+            "dtype": _jittor_dtype_name(meta.dtype),
+            "parameter": bool(getattr(obj, "_is_param", False)),
+            "requires_grad": bool(obj.requires_grad),
+            "device": str(getattr(obj, "device", "cpu")),
+        }
     if isinstance(obj, jt.Var):
         # Batched fetch supplies a host copy without moving live tensors.
         # Persist the native name, not the frontend object's torch-prefixed
@@ -58,6 +87,28 @@ def _to_portable(obj, snapshots):
 def _from_portable(obj, source_devices):
     g = get_install_context(jt).target_namespace
     if isinstance(obj, dict):
+        if obj.get(_WRAPPER_TAG):
+            cls = obj["cls"]
+            inner = {k: _from_portable(v, source_devices) for k, v in obj["inner"].items()}
+            ctx = _from_portable(obj.get("ctx"), source_devices)
+            outer_size = g.Size(tuple(int(d) for d in obj["outer_size"]))
+            outer_stride = tuple(int(s) for s in obj["outer_stride"])
+            if obj.get("has_flatten", False) and hasattr(cls, "__tensor_unflatten__"):
+                value = cls.__tensor_unflatten__(
+                    inner, ctx, outer_size=outer_size, outer_stride=outer_stride,
+                )
+            else:
+                req_dtype = getattr(g, str(obj.get("dtype", "float32")), g.float32)
+                value = g.Tensor._make_wrapper_subclass(
+                    cls, outer_size, strides=outer_stride, dtype=req_dtype,
+                    device="cpu", requires_grad=bool(obj.get("requires_grad", False)),
+                )
+                for k, v in inner.items():
+                    setattr(value, k, v)
+            if obj.get("parameter", False):
+                value = g.nn.Parameter(value, requires_grad=bool(obj.get("requires_grad", False)))
+            source_devices[id(value)] = obj.get("device", "cpu")
+            return value
         if obj.get(_VAR_TAG):
             # from_numpy preserves wide dtypes (float64/int64); jt.array narrows
             # them to float32/int32 -> torch.save/load silently downcast checkpoints.
@@ -86,7 +137,12 @@ class _TensorSnapshots:
         if id(value) in self.seen:
             return
         self.seen.add(id(value))
-        if isinstance(value, jt.Var):
+        if is_wrapper_subclass(value):
+            inner, ctx, _ = _wrapper_inner_dict(value)
+            for item in inner.values():
+                self.collect(item)
+            self.collect(ctx)
+        elif isinstance(value, jt.Var):
             self.tensors.append(value)
         elif isinstance(value, dict):
             for item in value.values():
@@ -185,6 +241,35 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None):
                 return type(obj)(*built)
             return tuple(built) if type(obj) is tuple else type(obj)(built)
         return type(obj)(built) if type(obj) is not list else built
+    if is_wrapper_subclass(obj):
+        source = (source_devices or {}).get(id(obj), "cpu")
+        target = map_location if map_location is not None else source
+        if callable(target) and not isinstance(target, (str, dict)):
+            moved = target(obj, source)
+            if isinstance(moved, jt.Var):
+                return moved
+            target = source
+        if isinstance(target, dict):
+            target = target.get(source, source)
+        name = str(getattr(target, "type", None) or target).split(":")[0]
+        if name == "gpu":
+            target = "cuda" + str(target)[3:]
+            name = "cuda"
+        if name in ("cuda", "npu") and not jt.flags.use_cuda:
+            if not jt.has_cuda and not getattr(jt.flags, "use_acl", False):
+                raise RuntimeError(
+                    "torch.load(map_location=%r) asks for an accelerator, but "
+                    "no CUDA/NPU device is available. Load with "
+                    "map_location='cpu'." % (map_location,))
+            jt.flags.use_cuda = 1
+        if name in ("cpu", "cuda", "npu", "meta"):
+            is_param = bool(getattr(obj, "_is_param", False))
+            req_grad = bool(obj.requires_grad)
+            moved = obj.to(device=g.device(target))
+            if is_param and not getattr(moved, "_is_param", False):
+                moved = g.nn.Parameter(moved, requires_grad=req_grad)
+            return moved
+        return obj
     if not isinstance(obj, jt.Var):
         return obj
     source = (source_devices or {}).get(id(obj), "cpu")

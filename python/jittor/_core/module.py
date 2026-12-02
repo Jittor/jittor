@@ -226,22 +226,111 @@ class _ModuleChildren(MutableMapping):
         return result
 
 
+_EMPTY_HOOK_INFO = {}
+
+
+class _ModuleVars(MutableMapping):
+    """Live parameter/buffer view stored in ``__dict__``; attributes own values."""
+
+    def __init__(self, owner, kind):
+        self._owner = weakref.ref(owner)
+        self._kind = kind
+
+    def _module(self):
+        owner = self._owner()
+        if owner is None:
+            raise ReferenceError("module registration view has lost its owner")
+        return owner
+
+    def _entries(self):
+        return self._module()._named_vars(self._kind, recurse=False, remove_duplicate=False)
+
+    def __iter__(self):
+        return iter(tuple(name for name, _ in self._entries()))
+
+    def __len__(self):
+        return len(self._entries())
+
+    def __getitem__(self, name):
+        for key, value in self._entries():
+            if key == name:
+                return value
+        raise KeyError(name)
+
+    def __setitem__(self, name, value):
+        owner = self._module()
+        attrs = vars(owner)
+        if self._kind == "parameters":
+            attrs.setdefault("_parameter_names", set()).add(name)
+            attrs.setdefault("_non_parameter_names", set()).discard(name)
+            attrs.setdefault("_buffer_names", set()).discard(name)
+            attrs.setdefault("_non_persistent_buffer_names", set()).discard(name)
+        else:
+            attrs.setdefault("_buffer_names", set()).add(name)
+            attrs.setdefault("_parameter_names", set()).discard(name)
+            attrs.setdefault("_non_parameter_names", set()).discard(name)
+            old = attrs.get(name)
+            if old is not None and isinstance(value, Var):
+                for flag in ("is_buffer", "persistent"):
+                    if hasattr(old, flag):
+                        try:
+                            setattr(value, flag, getattr(old, flag))
+                        except Exception:
+                            pass
+        object.__setattr__(owner, name, value)
+
+    def __delitem__(self, name):
+        self[name]
+        owner = self._module()
+        attrs = vars(owner)
+        attrs.pop(name, None)
+        if self._kind == "parameters":
+            attrs.get("_parameter_names", set()).discard(name)
+        else:
+            attrs.get("_buffer_names", set()).discard(name)
+            attrs.get("_non_persistent_buffer_names", set()).discard(name)
+
+    def copy(self):
+        return dict(self)
+
+    def __reduce__(self):
+        return dict, (dict(self),)
+
+    def __copy__(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        result = {}
+        memo[id(self)] = result
+        for name, value in self.items():
+            result[name] = deepcopy(value, memo)
+        return result
+
+    def __repr__(self):
+        return repr(dict(self))
+
+
 class Module:
     def __init__(self, *args, **kw):
         # Some consumers access __dict__ directly after super().__init__.
         self._modules
+        self._parameters
+        self._buffers
 
     def __getstate__(self):
         state = vars(self).copy()
-        if "_modules" in state:
-            state["_modules"] = None
+        for key in ("_modules", "_parameters", "_buffers"):
+            if key in state:
+                state[key] = None
         return state
 
     def __setstate__(self, state):
         vars(self).update(state)
-        if "_modules" in state:
-            vars(self).pop("_modules", None)
-            self._modules
+        for key in ("_modules", "_parameters", "_buffers"):
+            if key in state:
+                vars(self).pop(key, None)
+                getattr(self, key)
     def execute(self, *args, **kw):
         ''' Executes the module computation.
 
@@ -685,12 +774,14 @@ class Module:
     @property
     def _parameters(self):
         # This module's own parameters, keyed by attribute name -- torch's
-        # ``_parameters``. It used to return EVERY Var, exactly like ``_buffers``,
-        # so accelerate's `is_buffer = name in module._buffers` was True for the
-        # weights too. write-through: accelerate's `module._parameters[name] = value`
-        # has to reach the attribute (see _WriteThroughDict).
-        return _WriteThroughDict(
-            self, self._named_vars("parameters", recurse=False, remove_duplicate=False))
+        # ``_parameters``. Stored as a live weakref view in ``__dict__`` so
+        # direct ``__dict__["_parameters"]`` readers and write-through
+        # assignments both stay coherent with module attributes.
+        attributes = vars(self)
+        view = attributes.get("_parameters")
+        if not isinstance(view, _ModuleVars) or view._owner() is not self:
+            view = attributes["_parameters"] = _ModuleVars(self, "parameters")
+        return view
 
     def requires_grad_(self, requires_grad=True):
         ''' Sets requires_grad for all parameters and sub-modules.
@@ -782,14 +873,66 @@ class Module:
                 or d.get("_output_backward_hooks")
                 or d.get("_full_backward_hooks"))
 
+    @property
+    def _forward_hooks(self):
+        return self._hooks("_forward_hooks", create=True)
+
+    @_forward_hooks.setter
+    def _forward_hooks(self, value):
+        self.__dict__["_forward_hooks"] = value
+        self.__dict__["_hook_table_created"] = True
+
+    @property
+    def _forward_pre_hooks(self):
+        return self._hooks("_forward_pre_hooks", create=True)
+
+    @_forward_pre_hooks.setter
+    def _forward_pre_hooks(self, value):
+        self.__dict__["_forward_pre_hooks"] = value
+        self.__dict__["_hook_table_created"] = True
+
+    @property
+    def _backward_hooks(self):
+        return self._hooks("_backward_hooks", create=True)
+
+    @_backward_hooks.setter
+    def _backward_hooks(self, value):
+        self.__dict__["_backward_hooks"] = value
+        self.__dict__["_hook_table_created"] = True
+
+    @property
+    def _backward_pre_hooks(self):
+        return self._hooks("_backward_pre_hooks", create=True)
+
+    @_backward_pre_hooks.setter
+    def _backward_pre_hooks(self, value):
+        self.__dict__["_backward_pre_hooks"] = value
+        self.__dict__["_hook_table_created"] = True
+
     def _add_hook(self, name, func, prepend=False, **info):
         """Append (or prepend) one hook and return the handle that removes it."""
         hooks = self._hooks(name, create=True)
+        meta = self.__dict__.get("_hook_meta")
+        if meta is None:
+            meta = {}
+            self.__dict__["_hook_meta"] = meta
         key = next(Module._hook_serial)
-        hooks[key] = (func, info)
+        hooks[key] = func
+        if info:
+            meta[key] = info
         if prepend:
             hooks.move_to_end(key, last=False)
-        return _RemovableHandle(lambda: hooks.pop(key, None))
+
+        def _remove():
+            hooks.pop(key, None)
+            meta.pop(key, None)
+
+        return _RemovableHandle(_remove)
+
+    def _unpack_hook(self, key, entry, meta):
+        if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict):
+            return entry[0], entry[1]
+        return entry, meta.get(key, _EMPTY_HOOK_INFO)
 
     def _run_forward_hooks(self, hooks, args, kw, ret):
         for func, info in hooks:
@@ -803,8 +946,10 @@ class Module:
 
     def __hooked_call__(self, *args, **kw):
         from jittor.compiler import LOG
+        meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
         pre = self._hooks("_forward_pre_hooks")
-        for func, info in list(pre.values()) if pre else ():
+        for key, entry in list(pre.items()) if pre else ():
+            func, info = self._unpack_hook(key, entry, meta)
             # torch's forward_pre_hook convention:
             #   default:          hook(module, args) -> None | new_args
             #   with_kwargs=True: hook(module, args, kwargs) -> None | (new_args, new_kwargs)
@@ -836,22 +981,29 @@ class Module:
         if bihooks:
             if len(kw):
                 LOG.w("backward hook not support kw")
-            for func, _info in list(bihooks.values()):
+            for key, entry in list(bihooks.items()):
+                func, _info = self._unpack_hook(key, entry, meta)
                 args = grad_hooker(args, func)
         full = None
         full_hooks = self._hooks("_full_backward_hooks")
         if full_hooks:
             from .flags import flags
             if not flags.no_grad:
-                full = _ModuleBackwardHooks(self, tuple(func for func, _ in full_hooks.values()))
+                full = _ModuleBackwardHooks(
+                    self,
+                    tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
+                )
                 args = full.wrap_inputs(args)
         # NB: do NOT wrap the forward in no_grad when `_requires_grad` is False.
         # torch's requires_grad_(False) freezes parameters, it does not stop the
         # forward from building the autograd graph; gating here severs grad for
         # re-enabled sub-params (LoRA adapters) and upstream trainables. Freezing is
         # enforced at the parameter level (see Module.requires_grad_).
-        fhooks = self._hooks("_forward_hooks")
-        fhooks = list(fhooks.values()) if fhooks else []
+        fhooks_table = self._hooks("_forward_hooks")
+        fhooks = (
+            [self._unpack_hook(k, e, meta) for k, e in fhooks_table.items()]
+            if fhooks_table else []
+        )
         try:
             ret = self._dispatch_call(*args, **kw)
         except BaseException:
@@ -867,7 +1019,8 @@ class Module:
         if bohooks:
             if len(kw):
                 LOG.w("backward hook not support kw")
-            for func, _info in list(bohooks.values()):
+            for key, entry in list(bohooks.items()):
+                func, _info = self._unpack_hook(key, entry, meta)
                 if isinstance(ret, Var):
                     ret = grad_hooker((ret,), func)[0]
                 else:
@@ -1323,11 +1476,12 @@ Returns a handle that removes both halves.
     @property
     def _buffers(self):
         # This module's own buffers, persistent and not, keyed by attribute name --
-        # torch's ``_buffers``. write-through so accelerate's
-        # `module._buffers[name] = value` (the is_buffer branch of
-        # set_module_tensor_to_device) persists to the module attribute.
-        return _WriteThroughDict(
-            self, self._named_vars("buffers", recurse=False, remove_duplicate=False))
+        # torch's ``_buffers``. Stored as a live weakref view in ``__dict__``.
+        attributes = vars(self)
+        view = attributes.get("_buffers")
+        if not isinstance(view, _ModuleVars) or view._owner() is not self:
+            view = attributes["_buffers"] = _ModuleVars(self, "buffers")
+        return view
 
     def named_buffers(self, recurse=True):
         ''' Returns a list of (name, buffer) for all registered buffers.

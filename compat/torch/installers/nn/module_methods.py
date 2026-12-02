@@ -423,6 +423,25 @@ _IncompatibleKeys = _collections.namedtuple(
     "IncompatibleKeys", ["missing_keys", "unexpected_keys"])
 
 
+def _find_state_owner(root, key):
+    """Resolve a dotted state-dict key to ``(owner, leaf_name)``."""
+    parts = str(key).split(".")
+    obj = root
+    for part in parts[:-1]:
+        if isinstance(obj, nn.Sequential):
+            if part in obj.layers:
+                obj = obj.layers[part]
+            elif str(part).isdigit() and int(part) in obj.layers:
+                obj = obj.layers[int(part)]
+            else:
+                return None, None
+        elif hasattr(obj, part):
+            obj = getattr(obj, part)
+        else:
+            return None, None
+    return obj, parts[-1]
+
+
 def _find_state_target(root, key):
     """Resolve a dotted state-dict key to the live attribute it names."""
     obj = root
@@ -461,9 +480,12 @@ def _preserve_target_dtypes_for_load(root, state_dict):
     if not isinstance(state_dict, dict):
         return state_dict
     converted = None
+    from ...wrapper_subclass import is_wrapper_subclass
     for key, value in state_dict.items():
         target = _find_state_target(root, key)
-        if not isinstance(target, jt.Var):
+        if not isinstance(target, jt.Var) or is_wrapper_subclass(target):
+            continue
+        if is_wrapper_subclass(value):
             continue
         src = _state_source_to_var(value)
         if not isinstance(src, jt.Var):
@@ -650,7 +672,27 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
     # A lazy-to-lazy checkpoint carries no tensor contents to copy.
     if any(is_lazy(value) for value in state_dict.values()):
         state_dict = {key: value for key, value in state_dict.items() if not is_lazy(value)}
+    from ...wrapper_subclass import is_wrapper_subclass
     load_state = state_dict if assign else _preserve_target_dtypes_for_load(self, state_dict)
+    if assign:
+        from ...context import get_install_context
+        remaining = {}
+        param_cls = getattr(getattr(get_install_context(jt).target_namespace, "nn", None), "Parameter", None)
+        for key, value in load_state.items():
+            target = _find_state_target(self, key)
+            if is_wrapper_subclass(value) or is_wrapper_subclass(target):
+                owner, leaf = _find_state_owner(self, key)
+                if owner is not None and leaf is not None:
+                    assigned = value
+                    if (param_cls is not None
+                            and isinstance(target, param_cls)
+                            and isinstance(value, jt.Var)
+                            and not isinstance(value, param_cls)):
+                        assigned = param_cls(value, requires_grad=bool(value.requires_grad))
+                    setattr(owner, leaf, assigned)
+                    continue
+            remaining[key] = value
+        load_state = remaining
     if not assign:
         # Native loading rebinds each holder. Torch's copying form preserves
         # allocations shared with flat optimizer buffers and detached aliases.
@@ -666,7 +708,9 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
                 # in-place update of this existing leaf. Native Module
                 # parameters are plain Vars and have no Torch ``copy_`` method.
                 with jt.no_grad():
-                    if not target._copy_view_into(value):
+                    if is_wrapper_subclass(target):
+                        target.copy_(value)
+                    elif not target._copy_view_into(value):
                         target._copy_into(value)
             else:
                 remaining[key] = value
@@ -874,6 +918,7 @@ def _parameter_map_set(self, value):
     if not isinstance(value, _MutableMapping):
         raise TypeError("Module._parameters must be assigned a mutable mapping")
     object.__setattr__(self, "_torch_parameter_mapping_override", value)
+    vars(self)["_parameters"] = value
 
 def _parameters(self, recurse=True):
     """Torch's ``parameters()``: iterable *and* indexable. See `_ParamList`."""

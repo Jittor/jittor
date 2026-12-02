@@ -376,7 +376,9 @@ def _decode_object_lengths(words, size):
 
 
 def _native_all_gather_object(object_list, obj, group=None):
-    size = _require_supported_group(group)
+    size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return None
     if len(object_list) < size:
         raise ValueError(
             "all_gather_object output list is shorter than group size")
@@ -613,7 +615,9 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
 def _all_gather(tensor_list, tensor, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_gather")
-    size = _require_supported_group(group)
+    size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return _collective_result(tensor_list, async_op, issued=False)
     if len(tensor_list) < size:
         raise ValueError("all_gather output list is shorter than group size")
     if size == 1:
@@ -630,7 +634,9 @@ def _all_gather(tensor_list, tensor, group=None, async_op=False):
 
 def _all_gather_into_tensor(output_tensor, input_tensor, group=None,
                             async_op=False):
-    size = _require_supported_group(group)
+    size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return _collective_result(output_tensor, async_op, issued=False)
     gathered = (
         input_tensor.reshape((-1,)) if size == 1
         else _native_all_gather_flat(input_tensor, group=group)
@@ -641,6 +647,8 @@ def _all_gather_into_tensor(output_tensor, input_tensor, group=None,
 
 def _reduce_scatter_tensor(output, input, op=None, group=None, async_op=False):
     size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return _collective_result(output, async_op, issued=False)
     if _reduce_name(op, _ReduceOp) != "sum":
         raise NotImplementedError("reduce_scatter supports SUM only")
     if int(input.numel()) != int(output.numel()) * size:
@@ -657,6 +665,8 @@ def _reduce_scatter(output, input_list, op=None, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.reduce_scatter")
     size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return _collective_result(output, async_op, issued=False)
     if len(input_list) != size:
         raise ValueError("reduce_scatter needs one input tensor per group rank")
     if any(int(value.numel()) != int(output.numel()) for value in input_list):
@@ -668,7 +678,9 @@ def _reduce_scatter(output, input_list, op=None, group=None, async_op=False):
 def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
 
     _opaque_for_graph_replay("torch.distributed.broadcast")
-    size = _require_supported_group(group)
+    size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return _collective_result(tensor, async_op, issued=False)
     root = int(src if group_src is None else
                _api_dist_get_global_rank(group, group_src))
     if size > 1:
@@ -684,28 +696,52 @@ def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
 
 def _barrier(group=None, async_op=False, device_ids=None):
     size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return _collective_result(None, async_op, issued=False)
     if size > 1 and _process_group.is_initialized() and _process_group.get_backend(group) == "gloo":
         _process_group.barrier(group=group)
         return _collective_result(None, async_op, issued=False)
     marker = None
     if size > 1:
+        if group is not None and hasattr(group, "barrier"):
+            group.barrier()
+            return _collective_result(None, async_op, issued=False)
         marker = jt.array(np.asarray([_distributed_rank()], dtype=np.int32))
         marker = marker.mpi_all_reduce("sum")
         marker.sync()
     return _collective_result(marker, async_op, issued=False)
 
 
-def _broadcast_object_list(object_list, src=0, group=None, device=None):
-    gathered = [None] * _group_size(group)
-    local = object_list if _get_rank(group) == int(src) else None
+def _broadcast_object_list(object_list, src=0, group=None, device=None,
+                           group_src=None):
+    size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return None
+    if group_src is not None:
+        source = int(group_src)
+    elif group is not None and getattr(group, "ranks", None) is not None:
+        try:
+            source = group.ranks.index(int(src))
+        except ValueError as error:
+            raise ValueError(
+                "broadcast_object_list source rank is outside the group"
+            ) from error
+    else:
+        source = int(src)
+    if not 0 <= source < size:
+        raise ValueError("broadcast_object_list source rank is outside the group")
+    gathered = [None] * size
+    local = object_list if _get_rank(group) == source else None
     _native_all_gather_object(gathered, local, group)
-    object_list[:] = gathered[int(src)]
+    object_list[:] = gathered[source]
     return None
 
 
 def _gather_object(obj, object_gather_list=None, dst=0, group=None,
                    group_dst=None):
-    size = _require_supported_group(group)
+    size = _require_supported_group(group, allow_subgroup=True)
+    if group is not None and _get_rank(group) < 0:
+        return None
     if group_dst is not None:
         destination = int(group_dst)
     elif group is not None and getattr(group, "ranks", None) is not None:

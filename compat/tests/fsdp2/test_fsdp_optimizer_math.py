@@ -80,6 +80,73 @@ class TestSharedOptimizerMath(unittest.TestCase):
         np.testing.assert_allclose(result.numpy(), p - 0.02 * update, rtol=2e-6, atol=2e-7)
         np.testing.assert_allclose(value.numpy(), new_v, rtol=2e-6, atol=2e-7)
 
+    def test_flat_fsdp_optimizer_step_updates_in_place_and_matches_reference(self):
+        from unittest import mock
+        import jittor as jt
+        import torch
+        from jittor.compat.fsdp2 import common as fsdp_common
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, ShardingStrategy
+
+        devices = ["cpu"]
+        if jt.flags.use_cuda:
+            devices.append("cuda")
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(42)
+                scope = jt.flag_scope(use_cuda=1) if device == "cuda" else jt.flag_scope(use_cuda=0)
+                with scope:
+                    ref = torch.nn.Sequential(
+                        torch.nn.Linear(8, 12),
+                        torch.nn.ReLU(),
+                        torch.nn.Linear(12, 4),
+                    ).to(device)
+                    fsdp_inner = torch.nn.Sequential(
+                        torch.nn.Linear(8, 12),
+                        torch.nn.ReLU(),
+                        torch.nn.Linear(12, 4),
+                    ).to(device)
+                    fsdp_inner.load_state_dict(ref.state_dict())
+                    mesh = init_device_mesh(device, (1,))
+                    with mock.patch.object(fsdp_common, "_in_true_distributed", return_value=True):
+                        fsdp_model = FSDP(
+                            fsdp_inner, device_mesh=mesh,
+                            sharding_strategy=ShardingStrategy.NO_SHARD,
+                        )
+
+                        ref_opt = torch.optim.AdamW(ref.parameters(), lr=1e-2, weight_decay=0.05)
+                        fsdp_opt = torch.optim.AdamW(fsdp_model.parameters(), lr=1e-2, weight_decay=0.05)
+                        state = getattr(fsdp_model, "_fsdp_state", None)
+                        self.assertIsNotNone(state)
+                        self.assertTrue(getattr(state, "true_fsdp_flat", False))
+                        flat_before = state.true_fsdp_flat_shard
+                        flat_before.sync()
+                        ptr_before = flat_before.data_ptr()
+
+                        for _ in range(2):
+                            x = torch.randn(3, 8, device=device)
+                            ref_opt.zero_grad()
+                            fsdp_opt.zero_grad()
+                            ref(x).square().mean().backward()
+                            fsdp_model(x).square().mean().backward()
+                            ref_opt.step()
+                            with mock.patch.object(
+                                jt, "concat",
+                                side_effect=AssertionError("flat FSDP optimizer should update in place"),
+                            ):
+                                fsdp_opt.step()
+                            self.assertEqual(state.true_fsdp_flat_shard.data_ptr(), ptr_before)
+                            self.assertFalse(state.true_fsdp_flat_shard.is_stop_grad())
+
+                    for (name, p_ref), (_, p_fsdp) in zip(
+                        ref.named_parameters(), fsdp_model.named_parameters()
+                    ):
+                        with self.subTest(param=name):
+                            np.testing.assert_allclose(
+                                p_fsdp.full_tensor().detach().cpu().numpy(),
+                                p_ref.detach().cpu().numpy(),
+                                rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
