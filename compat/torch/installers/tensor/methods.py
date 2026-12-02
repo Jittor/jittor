@@ -260,7 +260,11 @@ def _bind_native_binary(jt, natives, mark_cpu_like):
 def _api_iter(self):
     if not self.ndim:
         raise TypeError("iteration over a 0-d tensor")
-    return iter(self.unbind(0))
+    elems = self.unbind(0)
+    if self.placement_backend == 1:
+        from jittor.backends.cuda.kernels.indexing.host_cache import tag_iter_elements
+        elems = tag_iter_elements(self, elems)
+    return iter(elems)
 
 
 def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):

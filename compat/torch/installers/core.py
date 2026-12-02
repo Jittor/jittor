@@ -564,6 +564,11 @@ def set_autocast_cache_enabled(enabled, *a, **k):
 
 def where(condition, input=None, other=None, *, out=None):
     if input is None and other is None:
+        if isinstance(condition, jt.Var) and condition.placement_backend == 1 and condition._is_view():
+            from jittor.backends.cuda.kernels.indexing.host_cache import try_host_where
+            cached = try_host_where(condition)
+            if cached is not None:
+                return cached
         native = _misc_context().state["core_native_api"]
         native_where = native["where"]
         native_nonzero = native["nonzero"]

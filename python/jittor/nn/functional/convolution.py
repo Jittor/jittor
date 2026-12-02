@@ -157,6 +157,34 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
             b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])
             y = y + b
         return y
+    if (groups == 1 and Kh == 1 and Kw == 1
+            and stride == (1, 1) and padding == (0, 0)
+            and jt.flags.no_grad and not jt.flags.amp_reg
+            and out_channels % 8 != 0 and in_channels % 8 == 0
+            and out_height * out_width >= 256
+            and dtype_name(x.dtype) in ("float16", "bfloat16")
+            and x.dtype == weight.dtype
+            and weight._storage_is_contiguous()
+            and dispatch_context(x, weight).backend == "cuda"):
+        from ._layout import channels_last_source
+        src = channels_last_source(x)
+        if src is not None:
+            b_var = bias_for_compute_dtype(src, bias) if bias is not None else None
+            y2d = jt.nn.linear(
+                src.reshape((-1, in_channels)),
+                weight.reshape((out_channels, in_channels)),
+                b_var,
+            )
+            # Non-8-aligned output channels (e.g. prediction/segmentation heads)
+            # do not benefit from Tensor Core NHWC downstream and are typically
+            # upsampled or returned as contiguous NCHW logits; transposing the
+            # compact pre-upsample tensor here avoids a much larger copy later.
+            return (
+                y2d.reshape((int(x.shape[0]), out_height, out_width, out_channels))
+                .transpose(0, 3, 1, 2)
+                .contiguous()
+                .stop_grad()
+            )
     kernel = select_kernel("conv2d", x, weight, bias, stride, padding, dilation, groups,
                            _depthwise_fast_path=_depthwise_fast_path)
     if kernel is not None:

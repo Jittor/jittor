@@ -938,9 +938,11 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
             return {};
     }
     TryExecutorEntryScope entry;
-    if (!entry.owns || !backend_compute_stream_owned_here()) return {};
+    if (!entry.owns) return {};
+    backend_compute_stream_acquire();
     // Normal batches acquire/release this same stream under the same lock.
-    // Decline a handoff so a small eager kernel never waits for the worker.
+    // Once the worker is idle (entry.owns && !async_exec_inflight), acquire
+    // transfers stream ownership via a non-blocking GPU event wait.
     VarPtr output = alloc_cuda_var(shape, dtype, placement.device.index, shape.size() == 0);
     LaunchRecord launch;
     launch.origin = capture_launch_origin();
@@ -1071,6 +1073,10 @@ struct FastMeanNvrtc {
         CUfunction fn_mean_partial = nullptr;
         CUfunction fn_affine_mean_partial = nullptr;
         CUfunction fn_mean_finish = nullptr;
+        CUfunction fn_swiglu = nullptr;
+        CUfunction fn_gather_rows_2d = nullptr;
+        CUfunction fn_gather_pairs_2d = nullptr;
+        CUfunction fn_index_add_dim0 = nullptr;
     };
 
     bool available = false;
@@ -1094,6 +1100,8 @@ struct FastMeanNvrtc {
     CUresult (*cuCtxGetCurrent)(CUcontext*) = nullptr;
     CUresult (*cuCtxGetDevice)(CUdevice*) = nullptr;
     CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
+    CUresult (*cuMemsetD8Async)(unsigned long long, unsigned char, size_t, CUstream) = nullptr;
+    CUresult (*cuMemcpyHtoDAsync)(unsigned long long, const void*, size_t, CUstream) = nullptr;
 
     std::mutex mu;
     std::unordered_map<int, std::string> ptx_by_arch;
@@ -1125,6 +1133,9 @@ struct FastMeanNvrtc {
             !load_cu(cuDeviceGetAttribute, "cuDeviceGetAttribute")) {
             return;
         }
+        load_cu(cuMemsetD8Async, "cuMemsetD8Async");
+        if (!load_cu(cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2"))
+            load_cu(cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync");
 
         std::vector<std::string> dirs;
         auto add_dir = [&](const std::string& d) {
@@ -1332,6 +1343,126 @@ __global__ void k_mean_finish_f32(const float* __restrict__ partial,
     }
 }
 
+__global__ void k_swiglu_f32(const float* __restrict__ gate,
+                             const float* __restrict__ up,
+                             float* __restrict__ out,
+                             long long n) {
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    if (n >= 4 && ((((unsigned long long)gate | (unsigned long long)up | (unsigned long long)out) & 15ull) == 0ull)) {
+        long long n4 = n >> 2;
+        const float4* __restrict__ g4 = reinterpret_cast<const float4*>(gate);
+        const float4* __restrict__ u4 = reinterpret_cast<const float4*>(up);
+        float4* __restrict__ o4 = reinterpret_cast<float4*>(out);
+        for (long long i = tid; i < n4; i += stride) {
+            float4 g = g4[i];
+            float4 u = u4[i];
+            float4 r;
+            r.x = (g.x / (1.0f + expf(-g.x))) * u.x;
+            r.y = (g.y / (1.0f + expf(-g.y))) * u.y;
+            r.z = (g.z / (1.0f + expf(-g.z))) * u.z;
+            r.w = (g.w / (1.0f + expf(-g.w))) * u.w;
+            o4[i] = r;
+        }
+        long long tail = n4 << 2;
+        if (blockIdx.x == 0 && threadIdx.x < 4) {
+            long long i = tail + threadIdx.x;
+            if (i < n) {
+                float gx = gate[i];
+                out[i] = (gx / (1.0f + expf(-gx))) * up[i];
+            }
+        }
+    } else {
+        for (long long i = tid; i < n; i += stride) {
+            float gx = gate[i];
+            out[i] = (gx / (1.0f + expf(-gx))) * up[i];
+        }
+    }
+}
+
+__global__ void k_gather_rows_2d_f32(const float* __restrict__ x,
+                                     const void* __restrict__ idx_raw,
+                                     float* __restrict__ out,
+                                     long long N, long long E, long long C,
+                                     long long bpr, int idx_i32) {
+    long long total_blocks = E * bpr;
+    bool vec16 = ((C * 4LL) & 15LL) == 0LL;
+    long long n_vec = C >> 2;
+    for (long long blk = (long long)blockIdx.x; blk < total_blocks; blk += (long long)gridDim.x) {
+        long long row = blk / bpr;
+        long long tile = blk - row * bpr;
+        long long src_idx = idx_i32
+            ? (long long)(reinterpret_cast<const int*>(idx_raw)[row])
+            : reinterpret_cast<const long long*>(idx_raw)[row];
+        if (src_idx < 0) src_idx += N;
+        if (src_idx < 0 || src_idx >= N) continue;
+        float* __restrict__ dst_row = out + row * C;
+        const float* __restrict__ src_row = x + src_idx * C;
+        long long start = tile * blockDim.x + threadIdx.x;
+        long long step = bpr * blockDim.x;
+        if (vec16 && ((((unsigned long long)dst_row | (unsigned long long)src_row) & 15ull) == 0ull)) {
+            uint4* __restrict__ dv = reinterpret_cast<uint4*>(dst_row);
+            const uint4* __restrict__ sv = reinterpret_cast<const uint4*>(src_row);
+            for (long long i = start; i < n_vec; i += step) dv[i] = sv[i];
+        } else {
+            for (long long c = start; c < C; c += step) dst_row[c] = src_row[c];
+        }
+    }
+}
+
+__global__ void k_gather_pairs_2d_f32(const float* __restrict__ x,
+                                      const void* __restrict__ idx0_raw,
+                                      const void* __restrict__ idx1_raw,
+                                      float* __restrict__ out,
+                                      long long N, long long K, long long E,
+                                      int idx0_i32, int idx1_i32) {
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long e = (long long)blockIdx.x * blockDim.x + threadIdx.x; e < E; e += stride) {
+        long long r = idx0_i32
+            ? (long long)(reinterpret_cast<const int*>(idx0_raw)[e])
+            : reinterpret_cast<const long long*>(idx0_raw)[e];
+        long long c = idx1_i32
+            ? (long long)(reinterpret_cast<const int*>(idx1_raw)[e])
+            : reinterpret_cast<const long long*>(idx1_raw)[e];
+        if (r < 0) r += N;
+        if (c < 0) c += K;
+        if (r >= 0 && r < N && c >= 0 && c < K) out[e] = x[r * K + c];
+    }
+}
+
+__global__ void k_index_add_dim0_f32(float* __restrict__ out,
+                                     const void* __restrict__ idx_raw,
+                                     const float* __restrict__ val,
+                                     const float* __restrict__ scale,
+                                     long long E, long long N, long long C,
+                                     long long bpr, float alpha,
+                                     int has_scale, int has_alpha, int idx_i32) {
+    long long total_blocks = E * bpr;
+    for (long long blk = (long long)blockIdx.x; blk < total_blocks; blk += (long long)gridDim.x) {
+        long long row = blk / bpr;
+        long long tile = blk - row * bpr;
+        long long dst = idx_i32
+            ? (long long)(reinterpret_cast<const int*>(idx_raw)[row])
+            : reinterpret_cast<const long long*>(idx_raw)[row];
+        if (dst < 0) dst += N;
+        if (dst < 0 || dst >= N) continue;
+        float sf = has_scale ? scale[row] : 1.0f;
+        float* __restrict__ dst_row = out + dst * C;
+        const float* __restrict__ val_row = val + row * C;
+        long long start = tile * blockDim.x + threadIdx.x;
+        long long step = bpr * blockDim.x;
+        if (!has_scale && !has_alpha) {
+            for (long long c = start; c < C; c += step) atomicAdd(dst_row + c, val_row[c]);
+        } else if (has_scale && !has_alpha) {
+            for (long long c = start; c < C; c += step) atomicAdd(dst_row + c, val_row[c] * sf);
+        } else if (!has_scale && has_alpha) {
+            for (long long c = start; c < C; c += step) atomicAdd(dst_row + c, val_row[c] * alpha);
+        } else {
+            for (long long c = start; c < C; c += step) atomicAdd(dst_row + c, (val_row[c] * sf) * alpha);
+        }
+    }
+}
+
 } // extern "C"
 )";
     }
@@ -1396,7 +1527,11 @@ __global__ void k_mean_finish_f32(const float* __restrict__ partial,
             return false;
         if (cuModuleGetFunction(&entry.fn_mean_partial, entry.mod, "k_mean_partial_f32") != kCudaSuccess ||
             cuModuleGetFunction(&entry.fn_affine_mean_partial, entry.mod, "k_affine_mean_partial_f32") != kCudaSuccess ||
-            cuModuleGetFunction(&entry.fn_mean_finish, entry.mod, "k_mean_finish_f32") != kCudaSuccess) {
+            cuModuleGetFunction(&entry.fn_mean_finish, entry.mod, "k_mean_finish_f32") != kCudaSuccess ||
+            cuModuleGetFunction(&entry.fn_swiglu, entry.mod, "k_swiglu_f32") != kCudaSuccess ||
+            cuModuleGetFunction(&entry.fn_gather_rows_2d, entry.mod, "k_gather_rows_2d_f32") != kCudaSuccess ||
+            cuModuleGetFunction(&entry.fn_gather_pairs_2d, entry.mod, "k_gather_pairs_2d_f32") != kCudaSuccess ||
+            cuModuleGetFunction(&entry.fn_index_add_dim0, entry.mod, "k_index_add_dim0_f32") != kCudaSuccess) {
             return false;
         }
         by_ctx.emplace(ctx, entry);
@@ -1464,7 +1599,335 @@ __global__ void k_mean_finish_f32(const float* __restrict__ partial,
         void* args2[] = {&p_p, &o_p, &blocks, &n_ll};
         return cuLaunchKernel(e.fn_mean_finish, 1, 1, 1, 256, 1, 1, 0, stream, args2, nullptr) == kCudaSuccess;
     }
+
+    bool memset_zero_async(void* ptr, size_t nbytes, int dev_id) {
+        if (!available || !cuMemsetD8Async) return false;
+        if (nbytes == 0) return true;
+        Device dev{BackendId::Cuda, dev_id};
+        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
+        unsigned long long dptr = reinterpret_cast<unsigned long long>(ptr);
+        return cuMemsetD8Async(dptr, 0, nbytes, stream) == kCudaSuccess;
+    }
+
+    bool memcpy_htod_async(void* dst, const void* src, size_t nbytes, int dev_id) {
+        if (!available || !cuMemcpyHtoDAsync) return false;
+        if (nbytes == 0) return true;
+        Device dev{BackendId::Cuda, dev_id};
+        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
+        unsigned long long dptr = reinterpret_cast<unsigned long long>(dst);
+        return cuMemcpyHtoDAsync(dptr, src, nbytes, stream) == kCudaSuccess;
+    }
+
+    bool launch_swiglu_f32(const float* gate, const float* up, float* out, int64_t n, int dev_id) {
+        CtxEntry e{};
+        if (!get_entry(e)) return false;
+        Device dev{BackendId::Cuda, dev_id};
+        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
+        int64_t work = n >= 4 ? (n >> 2) : n;
+        int blocks = static_cast<int>(std::min<int64_t>(65535, std::max<int64_t>(1, (work + 255) / 256)));
+        long long n_ll = static_cast<long long>(n);
+        const void* g_p = gate;
+        const void* u_p = up;
+        void* o_p = out;
+        void* args[] = {&g_p, &u_p, &o_p, &n_ll};
+        return cuLaunchKernel(e.fn_swiglu, static_cast<unsigned int>(blocks), 1, 1,
+                              256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
+    }
+
+    bool launch_gather_rows_2d_f32(const float* x, const void* idx, float* out,
+                                   int64_t N, int64_t E, int64_t C, int idx_i32, int dev_id) {
+        if (E <= 0 || C <= 0 || N <= 0) return true;
+        CtxEntry e{};
+        if (!get_entry(e)) return false;
+        Device dev{BackendId::Cuda, dev_id};
+        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
+        bool vec16 = ((C * 4LL) & 15LL) == 0LL;
+        int64_t work_per_row = vec16 ? (C >> 2) : C;
+        long long bpr = static_cast<long long>(std::max<int64_t>(1, std::min<int64_t>((work_per_row + 255) / 256, 16)));
+        int blocks = static_cast<int>(std::min<int64_t>(E * bpr, 65535));
+        long long N_ll = static_cast<long long>(N);
+        long long E_ll = static_cast<long long>(E);
+        long long C_ll = static_cast<long long>(C);
+        const void* x_p = x;
+        const void* i_p = idx;
+        void* o_p = out;
+        void* args[] = {&x_p, &i_p, &o_p, &N_ll, &E_ll, &C_ll, &bpr, &idx_i32};
+        return cuLaunchKernel(e.fn_gather_rows_2d, static_cast<unsigned int>(blocks), 1, 1,
+                              256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
+    }
+
+    bool launch_gather_pairs_2d_f32(const float* x, const void* idx0, const void* idx1,
+                                    float* out, int64_t N, int64_t K, int64_t E,
+                                    int idx0_i32, int idx1_i32, int dev_id) {
+        if (E <= 0 || N <= 0 || K <= 0) return true;
+        CtxEntry e{};
+        if (!get_entry(e)) return false;
+        Device dev{BackendId::Cuda, dev_id};
+        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
+        int blocks = static_cast<int>(std::min<int64_t>((E + 255) / 256, 65535));
+        long long N_ll = static_cast<long long>(N);
+        long long K_ll = static_cast<long long>(K);
+        long long E_ll = static_cast<long long>(E);
+        const void* x_p = x;
+        const void* i0_p = idx0;
+        const void* i1_p = idx1;
+        void* o_p = out;
+        void* args[] = {&x_p, &i0_p, &i1_p, &o_p, &N_ll, &K_ll, &E_ll, &idx0_i32, &idx1_i32};
+        return cuLaunchKernel(e.fn_gather_pairs_2d, static_cast<unsigned int>(blocks), 1, 1,
+                              256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
+    }
+
+    bool launch_index_add_dim0_f32(float* out, const void* idx, const float* val,
+                                   const float* scale, int64_t E, int64_t N, int64_t C,
+                                   float alpha, int has_scale, int has_alpha,
+                                   int idx_i32, int dev_id) {
+        if (E <= 0 || N <= 0 || C <= 0) return true;
+        CtxEntry e{};
+        if (!get_entry(e)) return false;
+        Device dev{BackendId::Cuda, dev_id};
+        CUstream stream = static_cast<CUstream>(backend_stream(dev, BackendStreamKind::Compute).handle);
+        long long bpr = static_cast<long long>(std::max<int64_t>(1, std::min<int64_t>((C + 255) / 256, 32)));
+        int blocks = static_cast<int>(std::min<int64_t>(E * bpr, 65535));
+        long long E_ll = static_cast<long long>(E);
+        long long N_ll = static_cast<long long>(N);
+        long long C_ll = static_cast<long long>(C);
+        void* o_p = out;
+        const void* i_p = idx;
+        const void* v_p = val;
+        const void* s_p = scale;
+        void* args[] = {&o_p, &i_p, &v_p, &s_p, &E_ll, &N_ll, &C_ll, &bpr, &alpha, &has_scale, &has_alpha, &idx_i32};
+        return cuLaunchKernel(e.fn_index_add_dim0, static_cast<unsigned int>(blocks), 1, 1,
+                              256, 1, 1, 0, stream, args, nullptr) == kCudaSuccess;
+    }
 };
+
+struct FastCublasEager {
+    using cublasHandle_t = void*;
+    using cublasStatus_t = int;
+    static constexpr cublasStatus_t kSuccess = 0;
+
+    bool available = false;
+    void* cublas_h = nullptr;
+    cublasStatus_t (*cublasCreate_v2)(cublasHandle_t*) = nullptr;
+    cublasStatus_t (*cublasSetStream_v2)(cublasHandle_t, void*) = nullptr;
+    cublasStatus_t (*cublasSetMathMode)(cublasHandle_t, int) = nullptr;
+    cublasStatus_t (*cublasSgemm_v2)(cublasHandle_t, int, int, int, int, int,
+                                     const float*, const float*, int,
+                                     const float*, int,
+                                     const float*, float*, int) = nullptr;
+
+    std::mutex mu;
+    std::unordered_map<void*, cublasHandle_t> by_ctx;
+    void* last_ctx = nullptr;
+    cublasHandle_t last_handle = nullptr;
+
+    static FastCublasEager& instance() {
+        static FastCublasEager* inst = new FastCublasEager();
+        static std::once_flag once;
+        std::call_once(once, [&]() { inst->init(); });
+        return *inst;
+    }
+
+    void init() {
+        if (!FastMeanNvrtc::instance().cuCtxGetCurrent) return;
+        std::vector<std::string> dirs;
+        auto add_dir = [&](const std::string& d) {
+            if (!d.empty() && std::find(dirs.begin(), dirs.end(), d) == dirs.end())
+                dirs.push_back(d);
+        };
+        auto add_root = [&](const std::string& r) {
+            if (r.empty()) return;
+            add_dir(r + "/lib64");
+            add_dir(r + "/lib");
+            add_dir(r + "/targets/x86_64-linux/lib");
+            add_dir(r + "/targets/aarch64-linux/lib");
+        };
+        if (!nvcc_path.empty()) {
+            auto s1 = nvcc_path.rfind('/');
+            if (s1 != std::string::npos) {
+                std::string bin_dir = nvcc_path.substr(0, s1);
+                auto s2 = bin_dir.rfind('/');
+                if (s2 != std::string::npos) {
+                    std::string root = bin_dir.substr(0, s2);
+                    add_root(root);
+                    auto s3 = root.rfind('/');
+                    if (s3 != std::string::npos)
+                        add_dir(root.substr(0, s3) + "/cublas/lib");
+                }
+            }
+        }
+        if (const char* ch = std::getenv("CUDA_HOME")) add_root(ch);
+        if (const char* ch = std::getenv("CUDA_PATH")) add_root(ch);
+        if (const char* ldp = std::getenv("LD_LIBRARY_PATH")) {
+            std::string s(ldp);
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t next = s.find(':', pos);
+                if (next == std::string::npos) next = s.size();
+                if (next > pos) add_dir(s.substr(pos, next - pos));
+                pos = next + 1;
+            }
+        }
+        if (PyGILState_Check()) {
+            PyObject* nc = PyImport_ImportModule("nvidia.cublas");
+            if (nc) {
+                PyObject* paths = PyObject_GetAttrString(nc, "__path__");
+                if (paths) {
+                    PyObject* it = PyObject_GetIter(paths);
+                    if (it) {
+                        while (PyObject* item = PyIter_Next(it)) {
+                            if (PyUnicode_Check(item)) {
+                                const char* p = PyUnicode_AsUTF8(item);
+                                if (p && *p) {
+                                    add_dir(std::string(p) + "/lib");
+                                    add_dir(std::string(p) + "/lib64");
+                                }
+                            }
+                            Py_DECREF(item);
+                        }
+                        Py_DECREF(it);
+                    }
+                    Py_DECREF(paths);
+                }
+                Py_DECREF(nc);
+            }
+            PyErr_Clear();
+        }
+        add_root("/usr/local/cuda");
+
+        void* cublaslt_h = nullptr;
+        const char* lt_names[] = {"libcublasLt.so.12", "libcublasLt.so.13", "libcublasLt.so", "libcublasLt.so.11"};
+        const char* names[] = {"libcublas.so.12", "libcublas.so.13", "libcublas.so", "libcublas.so.11"};
+        for (const auto& d : dirs) {
+            if (!cublaslt_h) {
+                for (const char* lnm : lt_names) {
+                    std::string lp = d + "/" + lnm;
+                    if (access(lp.c_str(), R_OK) == 0) {
+                        cublaslt_h = dlopen(lp.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+                        if (cublaslt_h) break;
+                    }
+                }
+            }
+            for (const char* nm : names) {
+                std::string p = d + "/" + nm;
+                if (access(p.c_str(), R_OK) == 0) {
+                    cublas_h = dlopen(p.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                    if (cublas_h) break;
+                }
+            }
+            if (cublas_h) break;
+        }
+        (void)cublaslt_h;
+        if (!cublas_h) cublas_h = dlopen("libcublas.so.12", RTLD_LAZY | RTLD_LOCAL);
+        if (!cublas_h) cublas_h = dlopen("libcublas.so", RTLD_LAZY | RTLD_LOCAL);
+        void* sym_src = cublas_h ? cublas_h : RTLD_DEFAULT;
+
+        auto load_cb = [&](auto& fn, const char* sym) -> bool {
+            using FnT = typename std::remove_reference<decltype(fn)>::type;
+            fn = reinterpret_cast<FnT>(dlsym(sym_src, sym));
+            return fn != nullptr;
+        };
+        if (!load_cb(cublasCreate_v2, "cublasCreate_v2") ||
+            !load_cb(cublasSetStream_v2, "cublasSetStream_v2") ||
+            !load_cb(cublasSetMathMode, "cublasSetMathMode") ||
+            !load_cb(cublasSgemm_v2, "cublasSgemm_v2")) {
+            return;
+        }
+        available = true;
+    }
+
+    cublasHandle_t get_handle() {
+        if (!available) return nullptr;
+        void* ctx = nullptr;
+        if (FastMeanNvrtc::instance().cuCtxGetCurrent(&ctx) != 0 || !ctx) return nullptr;
+        if (!PREDICT_BRANCH_NOT_TAKEN(!(ctx == last_ctx && last_handle))) {
+            return last_handle;
+        }
+        std::lock_guard<std::mutex> g(mu);
+        auto it = by_ctx.find(ctx);
+        if (it != by_ctx.end()) {
+            last_ctx = ctx;
+            last_handle = it->second;
+            return it->second;
+        }
+        cublasHandle_t h = nullptr;
+        if (cublasCreate_v2(&h) != kSuccess || !h) return nullptr;
+        cublasSetMathMode(h, 0); // CUBLAS_DEFAULT_MATH (strict FP32, no TF32)
+        by_ctx.emplace(ctx, h);
+        last_ctx = ctx;
+        last_handle = h;
+        return h;
+    }
+
+    bool launch_sgemm_nt(const float* x, const float* w, float* y,
+                         int M, int N, int K, int dev_id) {
+        cublasHandle_t h = get_handle();
+        if (!h) return false;
+        Device dev{BackendId::Cuda, dev_id};
+        void* stream = backend_stream(dev, BackendStreamKind::Compute).handle;
+        if (cublasSetStream_v2(h, stream) != kSuccess) return false;
+        const float one = 1.0f;
+        const float zero = 0.0f;
+        // Row-major Y[M,N] = X[M,K] @ W[N,K]^T  <=>  Col-major Y^T[N,M] = W[N,K] @ X^T[K,M]
+        return cublasSgemm_v2(h, 1 /*OP_T*/, 0 /*OP_N*/, N, M, K,
+                              &one, w, K, x, K, &zero, y, N) == kSuccess;
+    }
+};
+
+static Var* unwrap_ready_cuda_view(Var* v) {
+    if (!v) return nullptr;
+    static const auto clone_id = get_op_id("clone");
+    static const auto reshape_id = get_op_id("reshape");
+    Var* cur = v;
+    for (int hop = 0; hop < 4 && cur; ++hop) {
+        if (cur->is_finished()) {
+            return (cur->mem_ptr && cur->allocator && cur->allocator->is_cuda()
+                    && cur->is_contiguous()) ? cur : nullptr;
+        }
+        if (!cur->is_contiguous()) return nullptr;
+        Op* op = cur->input();
+        if (!op || op->_inputs.size() != 1) return nullptr;
+        if (!op->is_op(reshape_id) && !op->is_op(clone_id)) return nullptr;
+        Var* src = op->input(0);
+        if (!src || !src->is_contiguous() || src->dtype() != cur->dtype()
+                || src->num != cur->num || src->placement != cur->placement)
+            return nullptr;
+        cur = src;
+    }
+    return nullptr;
+}
+
+void run_eager_sgemm_nt(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    CHECK(FastCublasEager::instance().launch_sgemm_nt(
+        inputs[0]->ptr<float>(), inputs[1]->ptr<float>(), out->ptr<float>(),
+        static_cast<int>(kernel.first), static_cast<int>(kernel.second),
+        static_cast<int>(inputs[1]->shape[1]), out->device_id));
+}
+
+void run_eager_swiglu_f32(Var* const* inputs, Var* out, const NativeCudaCode&) {
+    CHECK(FastMeanNvrtc::instance().launch_swiglu_f32(
+        inputs[0]->ptr<float>(), inputs[1]->ptr<float>(), out->ptr<float>(),
+        out->num, out->device_id));
+}
+
+void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    const int64 C = kernel.first;
+    const int64 N = kernel.second >> 1;
+    const int idx_i32 = static_cast<int>(kernel.second & 1);
+    CHECK(FastMeanNvrtc::instance().launch_gather_rows_2d_f32(
+        inputs[0]->ptr<float>(), inputs[1]->mem_ptr, out->ptr<float>(),
+        N, inputs[1]->shape[0], C, idx_i32, out->device_id));
+}
+
+void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    const int64 N = kernel.first >> 1;
+    const int i0_i32 = static_cast<int>(kernel.first & 1);
+    const int64 K = kernel.second >> 1;
+    const int i1_i32 = static_cast<int>(kernel.second & 1);
+    CHECK(FastMeanNvrtc::instance().launch_gather_pairs_2d_f32(
+        inputs[0]->ptr<float>(), inputs[1]->mem_ptr, inputs[2]->mem_ptr, out->ptr<float>(),
+        N, K, inputs[1]->shape[0], i0_i32, i1_i32, out->device_id));
+}
 #endif
 #endif
 
@@ -2526,38 +2989,58 @@ PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var
 
 VarPtr cuda_inference_row_linear(Var* input, Var* weight) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || amp_reg || keep_graph
-            || !input->is_finished() || !weight->is_finished()
-            || !input->mem_ptr || !weight->mem_ptr)
+    if (!no_grad || amp_reg || keep_graph || !weight->is_finished() || !weight->mem_ptr)
         return {};
+    Var* in_ready = input;
+#if !defined(_WIN32)
+    if (!in_ready->is_finished()) in_ready = unwrap_ready_cuda_view(input);
+#endif
+    if (!in_ready || !in_ready->is_finished() || !in_ready->mem_ptr) return {};
     const auto dtype = input->dtype();
     const int64 width = weight->shape[1], columns = weight->shape[0];
     if (dtype == ns_float32) {
-        if (float32_matmul_tier() != F32_HIGHEST
-                || input->num != width
-                || !cuda_fast_row_product_f32_supports(static_cast<const float*>(input->mem_ptr),
-                    static_cast<const float*>(weight->mem_ptr), width, columns))
-            return {};
-        const auto rank = input->shape.size();
-        NanoVector shape;
-        for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
-        shape.push_back_check_overflow(columns);
-        Var* inputs[] = {input, weight};
-        return try_eager_cuda_code(shape, ns_float32, inputs, 2,
-            {run_eager_row_product, width, columns}, "cuda_eager_linear");
+        if (float32_matmul_tier() != F32_HIGHEST) return {};
+        if (input->num == width
+                && cuda_fast_row_product_f32_supports(static_cast<const float*>(in_ready->mem_ptr),
+                    static_cast<const float*>(weight->mem_ptr), width, columns)) {
+            const auto rank = input->shape.size();
+            NanoVector shape;
+            for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
+            shape.push_back_check_overflow(columns);
+            Var* inputs[] = {in_ready, weight};
+            return try_eager_cuda_code(shape, ns_float32, inputs, 2,
+                {run_eager_row_product, width, columns}, "cuda_eager_linear");
+        }
+#if !defined(_WIN32)
+        if (weight->dtype() == ns_float32 && width >= 32 && columns >= 1
+                && input->num > width && input->num % width == 0
+                && in_ready->is_contiguous() && weight->is_contiguous()) {
+            const int64 rows = input->num / width;
+            if (rows >= 2 && rows <= 1024 && FastCublasEager::instance().available) {
+                const auto rank = input->shape.size();
+                NanoVector shape;
+                for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
+                shape.push_back_check_overflow(columns);
+                Var* inputs[] = {in_ready, weight};
+                return try_eager_cuda_code(shape, ns_float32, inputs, 2,
+                    {run_eager_sgemm_nt, rows, columns}, "cuda_eager_sgemm");
+            }
+        }
+#endif
+        return {};
     }
     if ((dtype == ns_bfloat16 || dtype == ns_float16) && weight->dtype() == dtype
             && width >= 64 && (width & 7) == 0 && columns >= 64
             && input->num > 0 && input->num % width == 0) {
         const int64 rows = input->num / width;
         if (rows >= 1 && rows <= 4
-                && ((reinterpret_cast<uintptr_t>(input->mem_ptr) & 15u) == 0)
+                && ((reinterpret_cast<uintptr_t>(in_ready->mem_ptr) & 15u) == 0)
                 && ((reinterpret_cast<uintptr_t>(weight->mem_ptr) & 15u) == 0)) {
             const auto rank = input->shape.size();
             NanoVector shape;
             for (int i = 0; i + 1 < rank; ++i) shape.push_back_check_overflow(input->shape[i]);
             shape.push_back_check_overflow(columns);
-            Var* inputs[] = {input, weight};
+            Var* inputs[] = {in_ready, weight};
             return try_eager_cuda_code(shape, dtype, inputs, 2,
                 {run_eager_gemv_16f, rows, columns}, "cuda_eager_gemv_16f");
         }
@@ -3534,6 +4017,32 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                             : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
                         const NanoVector& out_shape = (a->shape.size() >= b->shape.size())
                             ? a->shape : b->shape;
+#if !defined(_WIN32)
+                        if ((Code == B_MUL || Code == B_RMUL) && a->shape == b->shape
+                                && (a->is_finished() != b->is_finished())
+                                && FastMeanNvrtc::instance().available) {
+                            Var* pending_s = a->is_finished() ? b : a;
+                            Var* ready_u = a->is_finished() ? a : b;
+                            Op* sop = pending_s->input();
+                            static const auto fast_silu_id = get_op_id("fast_silu");
+                            if (sop && sop->is_op(fast_silu_id) && sop->_inputs.size() == 1) {
+                                Var* gate_v = sop->input(0);
+                                if (gate_v && gate_v->is_finished() && gate_v->dtype() == ns_float32
+                                        && gate_v->shape == ready_u->shape
+                                        && same_cuda_placement(gate_v, ready_u)) {
+                                    Var* sg_in[] = {gate_v, ready_u};
+                                    if (auto out = try_eager_cuda_code(out_shape, dtype, sg_in, 2,
+                                            {run_eager_swiglu_f32, 0, 0}, "cuda_eager_swiglu")) {
+                                        if (no_outer_placement)
+                                            return make_py_var_typed(Py_TYPE(self), move(out), false);
+                                        PyObject* operands[] = {self, other};
+                                        PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                                        return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                                    }
+                                }
+                            }
+                        }
+#endif
                         // If both are 1-element scalars and one side is a pending
                         // host constant (e.g. `torch.zeros((1,))`), materialize the
                         // 4-byte constant eagerly on GPU so accumulator chains run
@@ -4560,10 +5069,23 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     const bool indexed = update->is_op(op_ids::setitem())
         && !update->_inputs.empty() && update->inputs().front() == a;
     if (!indexed && !update->is_op(op_ids::binary())) return false;
-    int readers = 0;
-    for (auto* consumer : a->outputs())
-        if (consumer != update || ++readers > 1) return false;
-    if (readers != 1) return false;
+    int update_readers = 0;
+    for (auto* consumer : a->outputs()) {
+        if (consumer == update) {
+            ++update_readers;
+            continue;
+        }
+        // For a fresh non-indexed binary replacement (e.g. `x /= x.sum(-1, keepdim=True)`),
+        // rebinding `target` to `b` leaves the unaliased pre-write Var `a` untouched for
+        // existing pure value-reading consumers (reduce/unary/binary).
+        if (!indexed && fresh_result && (consumer->is_op(op_ids::reduce())
+                || consumer->is_op(op_ids::unary())
+                || consumer->is_op(op_ids::binary()))) {
+            continue;
+        }
+        return false;
+    }
+    if (update_readers != 1) return false;
     // A pending producer can contribute forward liveness even for a stopped
     // tensor. The backward claims on this destination must be exactly the
     // holder and its sole indexed reader. Aliases or queued batches add claims.
@@ -6163,6 +6685,375 @@ PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn
     (void)q; (void)k; (void)v; (void)attn_mask; (void)dropout_p;
     (void)is_causal; (void)scale_obj; (void)enable_gqa; (void)default_impl;
     return none();
+#endif
+}
+
+PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool leading_none) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+            || !is_var(x_obj) || !is_var(idx_obj)
+            || !FastMeanNvrtc::instance().available)
+        Py_RETURN_NONE;
+    Var* x = GET_RAW_PTR(VarHolder, x_obj)->var;
+    Var* idx = GET_RAW_PTR(VarHolder, idx_obj)->var;
+    if (x->dtype() != ns_float32 || x->shape.size() != 2 || idx->shape.size() != 1)
+        Py_RETURN_NONE;
+    const NanoString idt = idx->dtype();
+    if (idt != ns_int64 && idt != ns_int32) Py_RETURN_NONE;
+    const int64 N = x->shape[0];
+    const int64 E = idx->shape[0];
+    const int64 C = x->shape[1];
+    Var* xr = unwrap_ready_cuda_view(x);
+    Var* ir = unwrap_ready_cuda_view(idx);
+    if (!xr || !ir) Py_RETURN_NONE;
+    NanoVector out_shape;
+    if (leading_none) out_shape.push_back_check_overflow(1);
+    out_shape.push_back_check_overflow(E);
+    out_shape.push_back_check_overflow(C);
+    Var* inputs[] = {xr, ir};
+    const int64 packed_n = (N << 1) | (idt == ns_int32 ? 1 : 0);
+    auto out = try_eager_cuda_code(out_shape, ns_float32, inputs, 2,
+        {run_eager_gather_rows_2d_f32, C, packed_n}, "cuda_eager_gather_rows");
+    if (!out) Py_RETURN_NONE;
+    return make_py_var_typed(Py_TYPE(x_obj), move(out), false);
+#else
+    (void)x_obj; (void)idx_obj; (void)leading_none;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObject* idx1_obj,
+                                     bool trailing_none) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+            || !is_var(x_obj) || !is_var(idx0_obj) || !is_var(idx1_obj)
+            || !FastMeanNvrtc::instance().available)
+        Py_RETURN_NONE;
+    Var* x = GET_RAW_PTR(VarHolder, x_obj)->var;
+    Var* i0 = GET_RAW_PTR(VarHolder, idx0_obj)->var;
+    Var* i1 = GET_RAW_PTR(VarHolder, idx1_obj)->var;
+    if (x->dtype() != ns_float32 || x->shape.size() != 2
+            || i0->shape.size() != 1 || i1->shape.size() != 1
+            || i0->shape[0] != i1->shape[0])
+        Py_RETURN_NONE;
+    const NanoString d0 = i0->dtype(), d1 = i1->dtype();
+    if ((d0 != ns_int64 && d0 != ns_int32) || (d1 != ns_int64 && d1 != ns_int32))
+        Py_RETURN_NONE;
+    const int64 N = x->shape[0];
+    const int64 K = x->shape[1];
+    const int64 E = i0->shape[0];
+    Var* xr = unwrap_ready_cuda_view(x);
+    Var* i0r = unwrap_ready_cuda_view(i0);
+    Var* i1r = unwrap_ready_cuda_view(i1);
+    if (!xr || !i0r || !i1r) Py_RETURN_NONE;
+    NanoVector out_shape;
+    out_shape.push_back_check_overflow(E);
+    if (trailing_none) out_shape.push_back_check_overflow(1);
+    Var* inputs[] = {xr, i0r, i1r};
+    const int64 packed_n = (N << 1) | (d0 == ns_int32 ? 1 : 0);
+    const int64 packed_k = (K << 1) | (d1 == ns_int32 ? 1 : 0);
+    auto out = try_eager_cuda_code(out_shape, ns_float32, inputs, 3,
+        {run_eager_gather_pairs_2d_f32, packed_n, packed_k},
+        "cuda_eager_gather_pairs");
+    if (!out) Py_RETURN_NONE;
+    return make_py_var_typed(Py_TYPE(x_obj), move(out), false);
+#else
+    (void)x_obj; (void)idx0_obj; (void)idx1_obj; (void)trailing_none;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
+                                       PyObject* src_obj, double alpha) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire)
+            || dim != 0
+            || !is_var(x_obj) || !is_var(idx_obj) || !is_var(src_obj)
+            || !FastMeanNvrtc::instance().available)
+        Py_RETURN_NONE;
+    VarHolder* xh = GET_RAW_PTR(VarHolder, x_obj);
+    Var* x = xh->var;
+    Var* idx = GET_RAW_PTR(VarHolder, idx_obj)->var;
+    Var* src = GET_RAW_PTR(VarHolder, src_obj)->var;
+    if (xh->view || xh->views || x->share_next || x->capture_owners || xh->get_requires_grad()
+            || x->flag(VarFlags::_kept) || x->flag(VarFlags::_execution_failed)
+            || !x->_outputs.empty())
+        Py_RETURN_NONE;
+    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    PyObject** xd = _PyObject_GetDictPtr(x_obj);
+    if (xd && *xd && PyDict_GetItem(*xd, data_owner_key)) Py_RETURN_NONE;
+    if (x->dtype() != ns_float32 || src->dtype() != ns_float32
+            || x->shape.size() != 2 || src->shape.size() != 2 || idx->shape.size() != 1)
+        Py_RETURN_NONE;
+    const NanoString idt = idx->dtype();
+    if (idt != ns_int64 && idt != ns_int32) Py_RETURN_NONE;
+    const int64 N = x->shape[0], C = x->shape[1], E = idx->shape[0];
+    if (src->shape[0] != E || src->shape[1] != C) Py_RETURN_NONE;
+    if (E == 0) {
+        Py_INCREF(x_obj);
+        return x_obj;
+    }
+    const auto placement = x->placement;
+    if (!placement.explicit_backend || placement.device.backend != BackendId::Cuda
+            || placement.device.index != current_device()
+            || placement.device.index < 0 || placement.device.index >= 64)
+        Py_RETURN_NONE;
+    const int dev_id = placement.device.index;
+    const auto ambient = frontend_placement_request();
+    if (ambient.explicit_backend && ambient != placement) Py_RETURN_NONE;
+    auto ready_cuda = [&](Var* v) -> Var* {
+        Var* r = unwrap_ready_cuda_view(v);
+        if (!r || r->flag(VarFlags::_kept) || r->flag(VarFlags::_execution_failed)
+                || r->placement != placement || r->device_id != dev_id)
+            return nullptr;
+        return r;
+    };
+    Var* idx_r = ready_cuda(idx);
+    if (!idx_r) Py_RETURN_NONE;
+
+    // Resolve src: either finished (E, C) or pending binary.multiply(val, scale_col).
+    Var* val = nullptr;
+    Var* scale = nullptr;
+    if (Var* src_r = ready_cuda(src)) {
+        val = src_r;
+    } else if (!src->is_finished()) {
+        static const auto clone_id = get_op_id("clone");
+        static const auto reshape_id = get_op_id("reshape");
+        Var* cur = src;
+        if (cur->input() && cur->input()->is_op(clone_id) && cur->input()->_inputs.size() == 1)
+            cur = cur->input()->input(0);
+        Op* mop = cur->is_finished() ? nullptr : cur->input();
+        if (!mop || !mop->is_op(op_ids::binary()) || mop->ns != ns_multiply || mop->_inputs.size() != 2)
+            Py_RETURN_NONE;
+        auto unwrap_scale = [&](Var* v) -> Var* {
+            for (int hop = 0; hop < 4 && v; ++hop) {
+                if (v->dtype() != ns_float32) return nullptr;
+                if (v->shape.size() == 1 && v->shape[0] == E) {
+                    if (Var* r = ready_cuda(v)) return r;
+                }
+                if (v->shape.size() == 2 && v->shape[0] == E && v->shape[1] == 1) {
+                    if (Var* r = ready_cuda(v)) return r;
+                }
+                if (v->is_finished()) return nullptr;
+                Op* op = v->input();
+                if (!op || op->_inputs.size() != 1) return nullptr;
+                if (!op->is_op(op_ids::broadcast_to()) && !op->is_op(reshape_id)
+                        && !op->is_op(clone_id))
+                    return nullptr;
+                v = op->input(0);
+            }
+            return nullptr;
+        };
+        Var* l = mop->input(0);
+        Var* r = mop->input(1);
+        Var* sc = unwrap_scale(r);
+        Var* vv = nullptr;
+        if (sc) { vv = l; }
+        else { sc = unwrap_scale(l); vv = r; }
+        Var* vr = (sc && vv && vv->dtype() == ns_float32 && vv->shape.size() == 2
+                && vv->shape[0] == E && vv->shape[1] == C) ? ready_cuda(vv) : nullptr;
+        if (!vr) Py_RETURN_NONE;
+        val = vr;
+        scale = sc;
+    } else {
+        Py_RETURN_NONE;
+    }
+
+    // Check whether x is already finished or a pending zero-fill.
+    bool x_pending_zero = false;
+    if (x->is_finished() && !x->flag(VarFlags::_kept) && !x->flag(VarFlags::_execution_failed)
+            && x->mem_ptr && x->allocator && x->allocator->is_cuda()
+            && x->placement == placement && x->device_id == dev_id && x->is_contiguous()) {
+        x_pending_zero = false;
+    } else if (!x->is_finished()) {
+        float cval = 1.0f;
+        if (!extract_pending_host_f32(x, cval) || cval != 0.0f) Py_RETURN_NONE;
+        x_pending_zero = true;
+    } else {
+        Py_RETURN_NONE;
+    }
+
+    VarPtr fresh_x;
+    {
+        TryExecutorEntryScope entry;
+        if (!entry.owns) Py_RETURN_NONE;
+        backend_compute_stream_acquire();
+        float* dst_ptr = nullptr;
+        if (x_pending_zero) {
+            fresh_x = alloc_cuda_var(x->shape, ns_float32, dev_id, false);
+            if (!FastMeanNvrtc::instance().memset_zero_async(
+                    fresh_x->mem_ptr, static_cast<size_t>(fresh_x->num) * sizeof(float), dev_id)) {
+                Py_RETURN_NONE;
+            }
+            dst_ptr = fresh_x->ptr<float>();
+        } else {
+            dst_ptr = x->ptr<float>();
+        }
+        const float alpha_f = static_cast<float>(alpha);
+        const int has_scale = scale ? 1 : 0;
+        const int has_alpha = (alpha_f != 1.0f) ? 1 : 0;
+        const int idx_i32 = (idt == ns_int32) ? 1 : 0;
+        bool ok = FastMeanNvrtc::instance().launch_index_add_dim0_f32(
+            dst_ptr, idx_r->mem_ptr, val->ptr<float>(),
+            scale ? scale->ptr<float>() : nullptr,
+            E, N, C, alpha_f, has_scale, has_alpha, idx_i32, dev_id);
+        backend_compute_stream_release(1ull << dev_id);
+        if (!ok) Py_RETURN_NONE;
+        if (fresh_x) fresh_x->finish_pending_liveness();
+    }
+    if (fresh_x) {
+        VarHolder* tmp = new VarHolder(move(fresh_x));
+        xh->assign(tmp);
+        delete tmp;
+    } else {
+        xh->record_inplace_write();
+    }
+    Py_INCREF(x_obj);
+    return x_obj;
+#else
+    (void)x_obj; (void)dim; (void)idx_obj; (void)src_obj; (void)alpha;
+    Py_RETURN_NONE;
+#endif
+}
+
+PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
+                                        PyObject* tensor_type, int dev_id) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire)
+            || !FastMeanNvrtc::instance().available
+            || !PyType_Check(tensor_type)
+            || dev_id < 0 || dev_id >= 64 || dev_id != current_device())
+        Py_RETURN_NONE;
+    const auto ambient = frontend_placement_request();
+    if (ambient.explicit_backend
+            && (ambient.device.backend != BackendId::Cuda || ambient.device.index != dev_id))
+        Py_RETURN_NONE;
+    Py_buffer view;
+    if (PyObject_GetBuffer(arr_obj, &view, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) != 0) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+    }
+    if (view.ndim != 2 || !view.shape || view.shape[0] != 2 || view.itemsize != 8) {
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+    const int64 nnz = static_cast<int64>(view.shape[1]);
+    if (nnz < 0) {
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+    PyObjHolder seq(PySequence_Fast(bounds_obj, "bounds"));
+    if (!seq.obj) {
+        PyErr_Clear();
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+    const Py_ssize_t n_bounds = PySequence_Fast_GET_SIZE(seq.obj);
+    if (n_bounds < 2) {
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+    const Py_ssize_t n_buckets = n_bounds - 1;
+    std::vector<int64> bounds(static_cast<size_t>(n_bounds));
+    PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+    for (Py_ssize_t i = 0; i < n_bounds; ++i) {
+        long long v = PyLong_AsLongLong(items[i]);
+        if (v == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            PyBuffer_Release(&view);
+            Py_RETURN_NONE;
+        }
+        bounds[static_cast<size_t>(i)] = static_cast<int64>(v);
+        if (v < 0 || v > nnz || (i > 0 && bounds[static_cast<size_t>(i)] < bounds[static_cast<size_t>(i - 1)])) {
+            PyBuffer_Release(&view);
+            Py_RETURN_NONE;
+        }
+    }
+    if (bounds[static_cast<size_t>(n_buckets)] != nnz) {
+        PyBuffer_Release(&view);
+        Py_RETURN_NONE;
+    }
+
+    VarPtr packed;
+    std::vector<VarPtr> r0s;
+    std::vector<VarPtr> r1s;
+    r0s.reserve(static_cast<size_t>(n_buckets));
+    r1s.reserve(static_cast<size_t>(n_buckets));
+    {
+        TryExecutorEntryScope entry;
+        if (!entry.owns) {
+            PyBuffer_Release(&view);
+            Py_RETURN_NONE;
+        }
+        backend_compute_stream_acquire();
+        NanoVector pshape;
+        pshape.push_back_check_overflow(2);
+        pshape.push_back_check_overflow(nnz);
+        packed = alloc_cuda_var(pshape, ns_int64, dev_id, false);
+        bool copy_ok = true;
+        if (nnz > 0) {
+            copy_ok = FastMeanNvrtc::instance().memcpy_htod_async(
+                packed->mem_ptr, view.buf, static_cast<size_t>(2 * nnz) * sizeof(int64), dev_id);
+        }
+        backend_compute_stream_release(1ull << dev_id);
+        if (!copy_ok) {
+            PyBuffer_Release(&view);
+            Py_RETURN_NONE;
+        }
+        Device dev{BackendId::Cuda, dev_id};
+        auto make_slice = [&](int64 len, size_t byte_off) -> VarPtr {
+            NanoVector sshape;
+            sshape.push_back_check_overflow(len);
+            VarPtr vp(sshape, ns_int64);
+            vp->placement = TensorPlacement(dev);
+            vp->device_id = dev_id;
+            vp->set_flag(VarFlags::_stop_fuse, 1);
+            vp->set_stop_grad();
+            if (len > 0) {
+                vp->share_with(packed.ptr, byte_off);
+                vp->alloc(packed->allocator);
+            } else {
+                vp->alloc(packed->allocator);
+            }
+            vp->finish_pending_liveness();
+            return vp;
+        };
+        for (Py_ssize_t bk = 0; bk < n_buckets; ++bk) {
+            const int64 s = bounds[static_cast<size_t>(bk)];
+            const int64 len = bounds[static_cast<size_t>(bk + 1)] - s;
+            r0s.push_back(make_slice(len, static_cast<size_t>(s) * sizeof(int64)));
+            r1s.push_back(make_slice(len, static_cast<size_t>(nnz + s) * sizeof(int64)));
+        }
+    }
+    PyBuffer_Release(&view);
+
+    PyTypeObject* ttype = reinterpret_cast<PyTypeObject*>(tensor_type);
+    PyObjHolder packed_py(make_py_var_typed(ttype, move(packed), false));
+    if (!packed_py.obj) return nullptr;
+    PyObjHolder pairs_py(PyList_New(n_buckets));
+    if (!pairs_py.obj) return nullptr;
+    for (Py_ssize_t bk = 0; bk < n_buckets; ++bk) {
+        PyObjHolder p0(make_py_var_typed(ttype, move(r0s[static_cast<size_t>(bk)]), false));
+        PyObjHolder p1(make_py_var_typed(ttype, move(r1s[static_cast<size_t>(bk)]), false));
+        if (!p0.obj || !p1.obj) return nullptr;
+        PyObject* tup = PyTuple_New(2);
+        if (!tup) return nullptr;
+        PyTuple_SET_ITEM(tup, 0, p0.release());
+        PyTuple_SET_ITEM(tup, 1, p1.release());
+        PyList_SET_ITEM(pairs_py.obj, bk, tup);
+    }
+    PyObject* res = PyTuple_New(2);
+    if (!res) return nullptr;
+    PyTuple_SET_ITEM(res, 0, packed_py.release());
+    PyTuple_SET_ITEM(res, 1, pairs_py.release());
+    return res;
+#else
+    (void)arr_obj; (void)bounds_obj; (void)tensor_type; (void)dev_id;
+    Py_RETURN_NONE;
 #endif
 }
 

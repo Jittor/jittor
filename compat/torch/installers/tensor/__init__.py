@@ -1005,6 +1005,16 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                     _kw["out"] = out
                 _types = tuple(dict.fromkeys(type(_x) for _x in values))
                 return _tf(g.stack, _types, (values,), _kw)
+    if (n >= 4 and type(dim) is int and jt.flags.use_cuda and jt.flags.no_grad
+            and not jt.flags.amp_reg and isinstance(values[-1], jt.Var)
+            and not values[-1].is_finished and values[-1].ndim == 2):
+        from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
+        fused_scan = try_linear_scan_stack(values, dim)
+        if fused_scan is not None:
+            if out is not None:
+                out.assign(fused_scan)
+                return out
+            return tag_stack(values, dim, fused_scan)
     if 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
         eager = _CUDA_EAGER_STACK(values, dim)
         if eager is not None:

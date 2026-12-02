@@ -829,7 +829,8 @@ __global__ __launch_bounds__(256) static void jt_rowscale_stack_axis0_scalar(
 @lru_cache(maxsize=256)
 def _strided_batched_gemm_source(batch, m, n, k, trans_a, trans_b,
                                  stride_a, stride_b, stride_c, dtype,
-                                 capture_tuning):
+                                 capture_tuning, alpha_val=1.0,
+                                 device_alpha=False):
     ct, _ = _STRIDED_BATCHED_LT_TYPES[dtype]
     m_col, n_col, k_col = n, m, k
     ta = "CUBLAS_OP_T" if trans_b else "CUBLAS_OP_N"
@@ -891,10 +892,19 @@ def _strided_batched_gemm_source(batch, m, n, k, trans_a, trans_b,
         }}
         jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {4 if k_col >= max(m_col, n_col) else 2}, true);
     """ if (half_safe and capture_tuning) else "")
+    pm_setup = (
+        "cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;\n"
+        "        cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm));"
+        if device_alpha else ""
+    )
+    alpha_arg = "in2_p" if device_alpha else "&alpha"
+    beta_arg = "in3_p" if device_alpha else "&beta"
+    ex_enter = "cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);" if device_alpha else ""
+    ex_exit = "cublasSetPointerMode(h, CUBLAS_POINTER_MODE_HOST);" if device_alpha else ""
     return f"""
     const int batch = {batch}, m_col = {m_col}, n_col = {n_col}, k_col = {k_col};
     const int64_t stride_a = {stride_b}LL, stride_b = {stride_a}LL, stride_c = {stride_c}LL;
-    const float alpha = 1.0f, beta = 0.0f;
+    const float alpha = {repr(float(alpha_val))}f, beta = 0.0f;
     cublasLtHandle_t lt = jt_lt_handle();
     int tier = {"jittor::float32_matmul_tier()" if dtype == "float32" else "0"};
     cublasComputeType_t compute = tier == jittor::F32_HIGH ? CUBLAS_COMPUTE_32F_FAST_TF32
@@ -906,6 +916,7 @@ def _strided_batched_gemm_source(batch, m, n, k, trans_a, trans_b,
         cublasOperation_t ta_v = {ta}, tb_v = {tb};
         cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_TRANSA, &ta_v, sizeof(ta_v));
         cublasLtMatmulDescSetAttribute(ops[slot], CUBLASLT_MATMUL_DESC_TRANSB, &tb_v, sizeof(tb_v));
+        {pm_setup}
     }}
     cublasLtMatmulDesc_t op = ops[slot];
     static cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
@@ -944,16 +955,19 @@ def _strided_batched_gemm_source(batch, m, n, k, trans_a, trans_b,
         cublasHandle_t h = jittor::cublas_bind_stream();
         size_t selected = jt_lt_tune(candidates.size() + 1, [&](size_t index) {{
             if (index == candidates.size()) {{
-                return cublasGemmStridedBatchedEx(
-                    h, {ta}, {tb}, m_col, n_col, k_col, &alpha,
+                {ex_enter}
+                cublasStatus_t st = cublasGemmStridedBatchedEx(
+                    h, {ta}, {tb}, m_col, n_col, k_col, {alpha_arg},
                     in1_p, {ct}, {lda}, stride_a,
                     in0_p, {ct}, {ldb}, stride_b,
-                    &beta, out0_p, {ct}, {ldc}, stride_c,
+                    {beta_arg}, out0_p, {ct}, {ldc}, stride_c,
                     batch, compute, CUBLAS_GEMM_DEFAULT);
+                {ex_exit}
+                return st;
             }}
             const auto& cand = candidates[index];
-            return cublasLtMatmul(lt, op, &alpha, in1_p, la, in0_p, lb,
-                                  &beta, out0_p, lc, out0_p, lc,
+            return cublasLtMatmul(lt, op, {alpha_arg}, in1_p, la, in0_p, lb,
+                                  {beta_arg}, out0_p, lc, out0_p, lc,
                                   &cand.result.algo, ws, cand.result.workspaceSize,
                                   cudaStreamPerThread);
         }});
@@ -967,37 +981,179 @@ def _strided_batched_gemm_source(batch, m, n, k, trans_a, trans_b,
     }}
     if (choice.usable) {{
         JtLtWorkspace workspace(choice.workspace);
-        CHECK(cublasLtMatmul(lt, op, &alpha, in1_p, la, in0_p, lb,
-                             &beta, out0_p, lc, out0_p, lc,
+        CHECK(cublasLtMatmul(lt, op, {alpha_arg}, in1_p, la, in0_p, lb,
+                             {beta_arg}, out0_p, lc, out0_p, lc,
                              &choice.algo, workspace.ptr,
                              workspace.ptr ? choice.workspace : 0,
                              cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
     }} else {{
         cublasHandle_t h = jittor::cublas_bind_stream();
-        CHECK(cublasGemmStridedBatchedEx(
-            h, {ta}, {tb}, m_col, n_col, k_col, &alpha,
+        {ex_enter}
+        cublasStatus_t st = cublasGemmStridedBatchedEx(
+            h, {ta}, {tb}, m_col, n_col, k_col, {alpha_arg},
             in1_p, {ct}, {lda}, stride_a,
             in0_p, {ct}, {ldb}, stride_b,
-            &beta, out0_p, {ct}, {ldc}, stride_c,
-            batch, compute, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
+            {beta_arg}, out0_p, {ct}, {ldc}, stride_c,
+            batch, compute, CUBLAS_GEMM_DEFAULT);
+        {ex_exit}
+        CHECK(st == CUBLAS_STATUS_SUCCESS);
     }}
     """
 
 
+_BMM_ZERO_CACHE = {}
+
+
+def _get_bmm_zero_f32(ref_var):
+    dev = ref_var.device_id
+    if dev < 0:
+        dev = 0
+    z = _BMM_ZERO_CACHE.get(dev)
+    if z is None:
+        import numpy as _np
+        from jittor._core.var import device_scope_like
+        with device_scope_like(ref_var, prefer_reference=True):
+            z = jt.ops.array(_np.zeros((1,), dtype=_np.float32)).stop_grad()
+        if z.placement_backend != 1 or z.device_id != dev:
+            z = z.to_device(dev).stop_grad()
+        z.sync()
+        _BMM_ZERO_CACHE[dev] = z
+    return z
+
+
 def _strided_batched_gemm_cuda(a, b, batch, m, n, k, trans_a, trans_b,
-                               stride_a, stride_b, stride_c, out_shape):
+                               stride_a, stride_b, stride_c, out_shape,
+                               alpha=1.0, alpha_var=None):
     from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
         _BIASLESS_HEADER,
         _capture_tuning,
     )
     dtype = _dtype_name(a.dtype)
+    cap_tune = bool(_capture_tuning(dtype)) or (dtype == "float32" and jt.flags.keep_graph == 2)
+    dev_alpha = alpha_var is not None
     src = _strided_batched_gemm_source(
         batch, m, n, k, trans_a, trans_b,
         stride_a, stride_b, stride_c, dtype,
-        capture_tuning=_capture_tuning(dtype),
+        capture_tuning=cap_tune,
+        alpha_val=float(alpha),
+        device_alpha=dev_alpha,
     )
-    return jt.code(out_shape, dtype, [a, b],
-                   cuda_header=_BIASLESS_HEADER, cuda_src=src, backend="cuda")
+    inputs = [a, b, alpha_var, _get_bmm_zero_f32(a)] if dev_alpha else [a, b]
+    out = jt.code(out_shape, dtype, inputs,
+                  cuda_header=_BIASLESS_HEADER, cuda_src=src, backend="cuda")
+    if jt.flags.keep_graph == 2:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+    return out
+
+
+def try_scaled_or_tuned_bmm_cuda(a, b):
+    """Fold scalar div/mul on 3D FP32 CUDA bmm operands into GEMM alpha and tune during capture."""
+    if (not jt.flags.no_grad or (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
+            or not jt.flags.use_cuda
+            or a.ndim != 3 or b.ndim != 3
+            or a.placement_backend != 1 or b.placement_backend != 1
+            or a.device_id != b.device_id
+            or _dtype_name(a.dtype) != "float32" or _dtype_name(b.dtype) != "float32"):
+        return None
+    from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+        _try_eval_const_scalar,
+        _unwrap_device_f32_scalar,
+    )
+    dev = a.device_id
+
+    def _unwrap_scaled(t):
+        if t.is_finished:
+            return t, 1.0, None, False
+        op = t._producer_op()
+        if op not in ("binary.divide", "binary.multiply"):
+            return t, 1.0, None, False
+        ins = t._inputs()
+        if len(ins) != 2:
+            return t, 1.0, None, False
+        s_r = _try_eval_const_scalar(ins[1])
+        if s_r is not None:
+            if op == "binary.divide":
+                if s_r == 0.0:
+                    return t, 1.0, None, False
+                return ins[0], 1.0 / s_r, None, True
+            return ins[0], s_r, None, True
+        if op == "binary.multiply":
+            s_l = _try_eval_const_scalar(ins[0])
+            if s_l is not None:
+                return ins[1], s_l, None, True
+        dv_r = _unwrap_device_f32_scalar(ins[1], dev)
+        if dv_r is not None:
+            return ins[0], 1.0, (dv_r, op == "binary.divide"), True
+        if op == "binary.multiply":
+            dv_l = _unwrap_device_f32_scalar(ins[0], dev)
+            if dv_l is not None:
+                return ins[1], 1.0, (dv_l, False), True
+        return t, 1.0, None, False
+
+    a_raw, alpha_a, dev_a, scaled_a = _unwrap_scaled(a)
+    b_raw, alpha_b, dev_b, scaled_b = _unwrap_scaled(b)
+    has_scale = scaled_a or scaled_b
+    in_capture = jt.flags.keep_graph == 2
+    if not has_scale and not in_capture:
+        return None
+
+    def _untrans(t):
+        from jittor.backends.cuda.kernels.indexing.gather_cuda import _unwrap_single_op
+        cur = _unwrap_single_op(t, ("clone",))
+        fn = getattr(cur, "_is_last2_transpose_view", None)
+        if fn is not None and fn():
+            base = cur._transpose_view_base()
+            if base is not None and base._storage_is_contiguous():
+                return base, True
+        if not cur.is_finished and cur._producer_op() == "transpose":
+            ins = cur._inputs()
+            if len(ins) == 1 and ins[0].ndim == 3 and ins[0]._storage_is_contiguous():
+                s_in = tuple(int(d) for d in ins[0].shape)
+                s_out = tuple(int(d) for d in cur.shape)
+                # Verify unambiguous (0, 2, 1) swap when last two dims are distinct.
+                if s_in[0] == s_out[0] and s_in[1] == s_out[2] and s_in[2] == s_out[1] and s_in[1] != s_in[2]:
+                    return ins[0], True
+        if cur._storage_is_contiguous():
+            return cur, False
+        return None, False
+
+    aa, ta = _untrans(a_raw)
+    bb, tb = _untrans(b_raw)
+    if aa is None or bb is None:
+        return None
+    batch = int(a.shape[0])
+    if int(b.shape[0]) != batch or batch <= 0:
+        return None
+    m, k = int(a.shape[1]), int(a.shape[2])
+    k2, n = int(b.shape[1]), int(b.shape[2])
+    if k != k2 or m <= 0 or n <= 0 or k <= 0:
+        return None
+    if not has_scale and (batch * m * n * k) < (1 << 20):
+        return None
+    alpha_var = None
+    alpha_host = alpha_a * alpha_b
+    if dev_a is not None or dev_b is not None:
+        from jittor._core.var import device_scope_like
+        with device_scope_like(a, prefer_reference=True):
+            acc = None
+            if dev_a is not None:
+                va, is_div = dev_a
+                acc = va.reciprocal() if is_div else va
+            if dev_b is not None:
+                vb, is_div = dev_b
+                tb_var = vb.reciprocal() if is_div else vb
+                acc = tb_var if acc is None else (acc * tb_var)
+            if alpha_host != 1.0:
+                acc = acc * float(alpha_host)
+            alpha_var = acc.reshape(1).stop_grad()
+            alpha_host = 1.0
+    return _strided_batched_gemm_cuda(
+        aa, bb, batch, m, n, k, ta, tb,
+        m * k, k * n, m * n, (batch, m, n),
+        alpha=alpha_host,
+        alpha_var=alpha_var,
+    ).stop_grad()
 
 
 @lru_cache(maxsize=64)

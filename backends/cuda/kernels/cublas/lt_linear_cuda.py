@@ -2565,6 +2565,9 @@ def lt_linear_capture_cuda(x, weight):
             or not jt.flags.use_cuda or not _CUDA_BUILD
             or not isinstance(x, jt.Var) or not isinstance(weight, jt.Var)):
         return None
+    from jittor._runtime.step_capture import capture_already_refused
+    if capture_already_refused():
+        return None
     dtype = _jittor_dtype_name(x.dtype)
     if dtype not in ("bfloat16", "float16") or weight.dtype != x.dtype:
         return None
@@ -2792,6 +2795,60 @@ _GATED_PACKED_BYTES = 0
 _GATED_MAX_PACK_BYTES = 3 << 30
 _GATED_MIN_FREE_BYTES = 2 << 30
 _GATED_DISCOVERY = _ContextVar("jittor_gated_mlp_discovery", default=None)
+_CUBLAS_MATMUL_FN = None
+_EAGER_PACK_CHECK_COUNT = 0
+_EAGER_CACHED_FREE_BYTES = 0
+_CUDA_INF_CODE = getattr(jt.core, "_cuda_inference_code", None)
+
+
+def _get_cublas_matmul():
+    global _CUBLAS_MATMUL_FN
+    fn = _CUBLAS_MATMUL_FN
+    if fn is not None:
+        return fn
+    cublas = get_library_ops("cublas")
+    if cublas is None:
+        return None
+    fn = cublas.cublas_matmul
+    _CUBLAS_MATMUL_FN = fn
+    return fn
+
+
+def _lookup_or_pack_gate_up_eager(w_gate, w_up):
+    """Lookup packed ``[w_gate; w_up]`` or pack lazily once in eager inference."""
+    global _GATED_PACKED_BYTES, _EAGER_PACK_CHECK_COUNT, _EAGER_CACHED_FREE_BYTES
+    g_ver = w_gate._step_guarded_storage_version()
+    u_ver = w_up._step_guarded_storage_version()
+    if not (g_ver and u_ver):
+        return None
+    g_ptr, u_ptr = w_gate.var_ptr, w_up.var_ptr
+    cache_key = (id(w_gate), id(w_up))
+    cached = _GATED_WEIGHT_CACHE.get(cache_key)
+    if cached is not None:
+        packed, cg_ptr, cg_ver, cu_ptr, cu_ver, c_bytes = cached
+        if cg_ptr == g_ptr and cg_ver == g_ver and cu_ptr == u_ptr and cu_ver == u_ver:
+            return packed
+        _evict_gated_pack(cache_key, c_bytes)
+    need_bytes = (int(w_gate.numel()) + int(w_up.numel())) * 2
+    if _GATED_PACKED_BYTES + need_bytes > _GATED_MAX_PACK_BYTES:
+        return None
+    if _EAGER_PACK_CHECK_COUNT == 0 or _EAGER_CACHED_FREE_BYTES < need_bytes * 2 + _GATED_MIN_FREE_BYTES:
+        _EAGER_CACHED_FREE_BYTES = _cuda_free_bytes()
+    _EAGER_PACK_CHECK_COUNT = (_EAGER_PACK_CHECK_COUNT + 1) & 31
+    if _EAGER_CACHED_FREE_BYTES < need_bytes * 2 + _GATED_MIN_FREE_BYTES:
+        return None
+    with jt.no_grad():
+        packed = jt.concat([w_gate, w_up], dim=0).stop_grad()
+    jt.sync([packed])
+    _EAGER_CACHED_FREE_BYTES = max(0, _EAGER_CACHED_FREE_BYTES - need_bytes)
+    _GATED_PACKED_BYTES += need_bytes
+    _GATED_WEIGHT_CACHE[cache_key] = (packed, g_ptr, g_ver, u_ptr, u_ver, need_bytes)
+    try:
+        _weakref.finalize(w_gate, _evict_gated_pack, cache_key, need_bytes)
+        _weakref.finalize(w_up, _evict_gated_pack, cache_key, need_bytes)
+    except TypeError:
+        pass
+    return packed
 
 
 def _cuda_free_bytes():
@@ -2948,62 +3005,87 @@ def _dense_matmul_inference(x, weight, *, capture_tune):
         fast = lt_linear_capture_cuda(x, weight)
         if fast is not None:
             return fast
-    cublas = get_library_ops("cublas")
-    if cublas is None:
+    mm = _get_cublas_matmul()
+    if mm is None:
         return None
-    return cublas.cublas_matmul(x, weight, False, True, False)
+    return mm(x, weight, False, True, False)
 
 
 def lt_gated_mlp_cuda(x, w_gate, w_up, w_down, act):
     """Fused no-grad gated MLP: ``down_proj(act(gate_proj(x)) * up_proj(x))``.
 
-    During CUDA graph capture (``keep_graph == 2``), horizontally packs
-    ``[w_gate; w_up]`` when VRAM headroom permits so gate and up execute as a
-    single cuBLASLt GEMM followed by a 128-bit vectorized GeGLU/SwiGLU kernel.
-    Outside capture or when VRAM is tight, falls back to two biasless GEMMs plus
-    the vectorized pair GeGLU/SwiGLU kernel (zero extra weight memory).
+    Horizontally packs ``[w_gate; w_up]`` when VRAM headroom permits so gate and
+    up execute as a single GEMM followed by a 128-bit vectorized GeGLU/SwiGLU
+    kernel, in both CUDA graph capture and eager inference (e.g. dynamic MoE
+    experts). Falls back to two biasless GEMMs plus the vectorized pair kernel
+    when VRAM is tight.
     """
     if (not jt.flags.no_grad or jt.flags.amp_reg or not jt.flags.use_cuda or not _CUDA_BUILD
-            or act not in ("gelu_tanh", "silu")):
+            or (act != "silu" and act != "gelu_tanh")):
         return None
-    if not all(isinstance(v, jt.Var) for v in (x, w_gate, w_up, w_down)):
+    dt_name = _jittor_dtype_name(x.dtype)
+    if dt_name != "bfloat16" and dt_name != "float16":
         return None
-    dtype = _jittor_dtype_name(x.dtype)
-    if dtype not in ("bfloat16", "float16"):
+    if (_jittor_dtype_name(w_gate.dtype) != dt_name
+            or _jittor_dtype_name(w_up.dtype) != dt_name
+            or _jittor_dtype_name(w_down.dtype) != dt_name):
         return None
-    if any(_jittor_dtype_name(w.dtype) != dtype for w in (w_gate, w_up, w_down)):
+    dt = jt.bfloat16 if dt_name == "bfloat16" else jt.float16
+    x_shape = x.shape
+    wg_shape = w_gate.shape
+    wu_shape = w_up.shape
+    wd_shape = w_down.shape
+    if len(x_shape) < 2 or len(wg_shape) != 2 or len(wu_shape) != 2 or len(wd_shape) != 2:
         return None
-    if x.ndim < 2 or w_gate.ndim != 2 or w_up.ndim != 2 or w_down.ndim != 2:
+    inter = int(wg_shape[0])
+    hidden = int(wg_shape[1])
+    if (int(x_shape[-1]) != hidden or int(wu_shape[0]) != inter or int(wu_shape[1]) != hidden
+            or int(wd_shape[0]) != hidden or int(wd_shape[1]) != inter):
         return None
-    inter, hidden = int(w_gate.shape[0]), int(w_gate.shape[1])
-    if (int(x.shape[-1]) != hidden or int(w_up.shape[0]) != inter or int(w_up.shape[1]) != hidden
-            or int(w_down.shape[0]) != hidden or int(w_down.shape[1]) != inter):
+    if inter <= 0 or hidden <= 0 or (inter & 7) != 0 or (hidden & 7) != 0:
         return None
-    if inter <= 0 or hidden <= 0 or (inter % 8) != 0 or (hidden % 8) != 0:
+    if (x.placement_backend != 1 or w_gate.placement_backend != 1
+            or w_up.placement_backend != 1 or w_down.placement_backend != 1):
         return None
-    rows = _rows_of(x)
-    if rows <= 0:
+    dev = x.device_id
+    if w_gate.device_id != dev or w_up.device_id != dev or w_down.device_id != dev:
         return None
-    if not _on_the_device(x, w_gate, w_up, w_down):
+    if (not x._storage_is_contiguous() or not w_gate._storage_is_contiguous()
+            or not w_up._storage_is_contiguous() or not w_down._storage_is_contiguous()):
         return None
-    if any(not v._storage_is_contiguous() or (v._storage_offset() % 8) != 0
-           for v in (x, w_gate, w_up, w_down)):
+    if ((x._storage_offset() | w_gate._storage_offset()
+         | w_up._storage_offset() | w_down._storage_offset()) & 7) != 0:
         return None
-    if get_library_ops("cublas") is None:
+    mm = _get_cublas_matmul()
+    if mm is None:
         return None
 
     in_capture = jt.flags.keep_graph == 2
+    if in_capture:
+        from jittor._runtime.step_capture import capture_already_refused
+        if capture_already_refused():
+            in_capture = False
     is_silu = act == "silu"
-    mid_shape = list(x.shape[:-1]) + [inter]
+    mid_shape = list(x_shape[:-1])
+    rows = 1
+    for d in mid_shape:
+        rows *= int(d)
+    if rows <= 0:
+        return None
+    mid_shape.append(inter)
 
     if not in_capture and rows >= 16:
         discovery = _GATED_DISCOVERY.get()
         if discovery is not None:
             discovery.append((w_gate, w_up))
 
-    if in_capture and rows >= 16:
-        w_gate_up = _lookup_packed_gate_up(w_gate, w_up)
-        if w_gate_up is not None:
+    if in_capture:
+        w_gate_up = _lookup_packed_gate_up(w_gate, w_up) if rows >= 16 else None
+    else:
+        w_gate_up = _lookup_or_pack_gate_up_eager(w_gate, w_up)
+
+    if w_gate_up is not None:
+        if in_capture:
             from jittor._runtime.step_capture import _remember_folded_leaves, _remember_pure_code
             _remember_folded_leaves([
                 (w_gate, w_gate.var_ptr, w_gate._step_guarded_storage_version()),
@@ -3012,21 +3094,39 @@ def lt_gated_mlp_cuda(x, w_gate, w_up, w_down, act):
             gate_up = _dense_matmul_inference(x, w_gate_up, capture_tune=True)
             if gate_up is not None:
                 gated = _remember_pure_code(
-                    jt.code(mid_shape, x.dtype, [gate_up],
+                    jt.code(mid_shape, dt, [gate_up],
                             cuda_src=_gated_act_packed_source(inter, is_silu)).stop_grad()
                 )
                 return _dense_matmul_inference(gated, w_down, capture_tune=True)
+        else:
+            gate_up = mm(x, w_gate_up, False, True, False)
+            src = _gated_act_packed_source(inter, is_silu)
+            if _CUDA_INF_CODE is not None:
+                gated = _CUDA_INF_CODE(mid_shape, dt, [gate_up], src, "")
+            else:
+                gated = jt.code(mid_shape, dt, [gate_up], cuda_src=src).stop_grad()
+            return mm(gated, w_down, False, True, False)
 
-    gate = _dense_matmul_inference(x, w_gate, capture_tune=in_capture)
-    up = _dense_matmul_inference(x, w_up, capture_tune=in_capture)
-    if gate is None or up is None:
-        return None
-    gated = jt.code(mid_shape, x.dtype, [gate, up],
-                    cuda_src=_gated_act_pair_source(is_silu)).stop_grad()
     if in_capture:
+        gate = _dense_matmul_inference(x, w_gate, capture_tune=True)
+        up = _dense_matmul_inference(x, w_up, capture_tune=True)
+        if gate is None or up is None:
+            return None
         from jittor._runtime.step_capture import _remember_pure_code
-        gated = _remember_pure_code(gated)
-    return _dense_matmul_inference(gated, w_down, capture_tune=in_capture)
+        gated = _remember_pure_code(
+            jt.code(mid_shape, dt, [gate, up],
+                    cuda_src=_gated_act_pair_source(is_silu)).stop_grad()
+        )
+        return _dense_matmul_inference(gated, w_down, capture_tune=True)
+
+    gate = mm(x, w_gate, False, True, False)
+    up = mm(x, w_up, False, True, False)
+    src = _gated_act_pair_source(is_silu)
+    if _CUDA_INF_CODE is not None:
+        gated = _CUDA_INF_CODE(mid_shape, dt, [gate, up], src, "")
+    else:
+        gated = jt.code(mid_shape, dt, [gate, up], cuda_src=src).stop_grad()
+    return mm(gated, w_down, False, True, False)
 
 
 _GATED_MLP_CLASS_CACHE = {}
