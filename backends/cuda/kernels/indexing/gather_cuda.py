@@ -247,7 +247,15 @@ def _supports_gather_cuda(x, dim, index):
     for d in range(x.ndim - 1):
         if int(index.shape[d]) != int(x.shape[d]):
             return False
-    return _unwrap_last_dim_index(index) is not None
+    unwrapped = _unwrap_last_dim_index(index)
+    if unwrapped is None:
+        return False
+    _, _, _, rows_per_group, mode_tag = unwrapped
+    # Plain contiguous last-dim gathers belong to zero-JIT precompiled fast_gather,
+    # except 3D FP32 gathers which feed downstream DeBERTa relative-bias masked-softmax fusion.
+    if mode_tag == 1 and rows_per_group == 0:
+        return x.ndim == 3 and _dtype_name(x.dtype) == "float32"
+    return True
 
 
 @optional_kernel("tensor.gather", _CUDA_BACKENDS, supports=_supports_gather_cuda)

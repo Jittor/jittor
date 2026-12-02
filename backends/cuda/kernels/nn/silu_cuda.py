@@ -3,14 +3,15 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad
-from jittor._runtime.dispatch import optional_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_SILU = backend_op("silu")
 
 
 def _supports_silu_no_grad(x, inplace=False):
     if jt.flags.amp_reg or int(x.numel()) <= 0 or not x._storage_is_contiguous():
         return False
-    fast_silu = getattr(jt.core.ops, "fast_silu", None)
-    if fast_silu is not None and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False):
+    if jt.core.backend_op_impl_name("cuda", "silu"):
         return True
     return not _output_requires_grad(x)
 
@@ -67,10 +68,8 @@ if (VEC > 1 && n >= VEC && ((((size_t)in0_p | (size_t)out0_p) & 15) == 0)) {
 @optional_kernel("nn.silu", "cuda", dtypes={"float32", "float16", "bfloat16"},
                  supports=_supports_silu_no_grad)
 def _silu_no_grad_cuda(x, inplace=False):
-    fast_silu = getattr(jt.core.ops, "fast_silu", None)
-    if fast_silu is not None and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False):
-        out = fast_silu(x)
-    else:
+    out = _BACKEND_SILU(x)
+    if out is None:
         out = jt.code(x.shape, x.dtype, [x], cuda_src=_SILU_CUDA_SRC).stop_grad()
     if jt.flags.no_grad and not jt.flags.amp_reg and x.placement_backend == 1 and not out.is_finished:
         out._jt_silu_operand = (x, x.var_ptr, x._saved_storage_version(), out.var_ptr, out._saved_storage_version())

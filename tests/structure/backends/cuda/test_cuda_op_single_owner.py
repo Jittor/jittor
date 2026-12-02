@@ -58,3 +58,21 @@ def test_every_cuda_forward_op_is_registered_once_in_backend_dispatcher():
         f"missing={sorted(set(forward_ops) - set(registered))}, "
         f"extra={sorted(set(registered) - set(forward_ops))}"
     )
+
+
+def test_cuda_python_kernels_do_not_call_core_ops_fast_directly():
+    forbidden = re.compile(
+        r"getattr\s*\(\s*jt\.core\.ops\s*,\s*['\"]fast_[a-z0-9_]+['\"]"
+        r"|\bjt\.core\.ops\.fast_[a-z0-9_]+"
+    )
+    kernels_root = ROOT / "backends/cuda/kernels"
+    violations = []
+    for path in sorted(kernels_root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for idx, line in enumerate(text.splitlines(), 1):
+            if forbidden.search(line):
+                violations.append(f"{path.relative_to(ROOT)}:{idx}: {line.strip()}")
+    assert violations == [], (
+        "backends/cuda/kernels/ must dispatch precompiled ops via backend_op(...):\n"
+        + "\n".join(violations)
+    )

@@ -3,7 +3,9 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_RESIZE = backend_op("resize")
 
 
 _RESIZE_CUDA_HEADER = r"""
@@ -514,98 +516,6 @@ __global__ void _jt_nearest2x_nhwc_vec_k(
         yp[out_row1 + Cvec] = v;
     }
 }
-
-template <typename T>
-__global__ void _jt_nearest2x_nchw_fwd_k(
-    const T* __restrict__ xp,
-    T* __restrict__ yp,
-    int64_t NC, int64_t H, int64_t W
-) {
-    const int64_t total = NC * H * W;
-    const int64_t oW = W * 2;
-    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t nch = idx / W;
-        const int64_t w = idx - nch * W;
-        const T v = xp[idx];
-        const int64_t base0 = (nch * 2) * oW + w * 2;
-        const int64_t base1 = base0 + oW;
-        yp[base0] = v;
-        yp[base0 + 1] = v;
-        yp[base1] = v;
-        yp[base1 + 1] = v;
-    }
-}
-
-__global__ void _jt_nearest2x_nchw_fwd_f32x4_k(
-    const float4* __restrict__ xp,
-    float4* __restrict__ yp,
-    int64_t NC, int64_t H, int64_t W4
-) {
-    const int64_t total = NC * H * W4;
-    const int64_t oW4 = W4 * 2;
-    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t nch = idx / W4;
-        const int64_t w4 = idx - nch * W4;
-        const float4 v = xp[idx];
-        const float4 lo = make_float4(v.x, v.x, v.y, v.y);
-        const float4 hi = make_float4(v.z, v.z, v.w, v.w);
-        const int64_t base0 = (nch * 2) * oW4 + w4 * 2;
-        const int64_t base1 = base0 + oW4;
-        yp[base0] = lo;
-        yp[base0 + 1] = hi;
-        yp[base1] = lo;
-        yp[base1 + 1] = hi;
-    }
-}
-
-template <typename T>
-__global__ void _jt_nearest2x_nchw_bwd_k(
-    const T* __restrict__ dop,
-    T* __restrict__ dxp,
-    int64_t NC, int64_t H, int64_t W
-) {
-    const int64_t total = NC * H * W;
-    const int64_t oW = W * 2;
-    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t nch = idx / W;
-        const int64_t w = idx - nch * W;
-        const int64_t base0 = (nch * 2) * oW + w * 2;
-        const int64_t base1 = base0 + oW;
-        float s = (float)dop[base0] + (float)dop[base0 + 1]
-                + (float)dop[base1] + (float)dop[base1 + 1];
-        dxp[idx] = (T)s;
-    }
-}
-
-__global__ void _jt_nearest2x_nchw_bwd_f32x4_k(
-    const float4* __restrict__ dop,
-    float4* __restrict__ dxp,
-    int64_t NC, int64_t H, int64_t W4
-) {
-    const int64_t total = NC * H * W4;
-    const int64_t oW4 = W4 * 2;
-    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t nch = idx / W4;
-        const int64_t w4 = idx - nch * W4;
-        const int64_t base0 = (nch * 2) * oW4 + w4 * 2;
-        const int64_t base1 = base0 + oW4;
-        const float4 a0 = dop[base0], a1 = dop[base0 + 1];
-        const float4 b0 = dop[base1], b1 = dop[base1 + 1];
-        dxp[idx] = make_float4(
-            (a0.x + a0.y) + (b0.x + b0.y),
-            (a0.z + a0.w) + (b0.z + b0.w),
-            (a1.x + a1.y) + (b1.x + b1.y),
-            (a1.z + a1.w) + (b1.z + b1.w));
-    }
-}
 """
 
 
@@ -798,17 +708,14 @@ def _resize_bilinear_bwd_code(dout, in_shape, align_corners, tf_mode):
 
 
 class _ResizeBilinear2dCuda(jt.Function):
-    def __init__(self, out_h, out_w, align_corners, tf_mode, mode="bilinear"):
+    def __init__(self, out_h, out_w, align_corners, tf_mode):
         self.out_h = out_h
         self.out_w = out_w
         self.align_corners = align_corners
         self.tf_mode = tf_mode
-        self.mode = mode
 
     def execute(self, x):
         self.in_shape = tuple(int(v) for v in x.shape)
-        if self.mode == "nearest":
-            return _nearest2x_nchw_fwd_code(x.contiguous())
         return _resize_bilinear_fwd_code(
             x.contiguous(), self.out_h, self.out_w, self.align_corners, self.tf_mode
         )
@@ -817,8 +724,6 @@ class _ResizeBilinear2dCuda(jt.Function):
         if dout is None:
             return None
         with device_scope_like(dout):
-            if self.mode == "nearest":
-                return _nearest2x_nchw_bwd_code(dout.contiguous(), self.in_shape)
             return _resize_bilinear_bwd_code(
                 dout.contiguous(), self.in_shape, self.align_corners, self.tf_mode
             )
@@ -864,81 +769,6 @@ def _nearest2x_nhwc_fwd_code(source):
     )
 
 
-def _nearest2x_nchw_fwd_code(x):
-    n, c, h, w = (int(v) for v in x.shape)
-    return jt.code(
-        [n, c, h * 2, w * 2],
-        x.dtype,
-        [x],
-        cuda_header=_RESIZE_CUDA_HEADER,
-        cuda_src="""
-        const int64_t NC = (int64_t)in0->shape[0] * (int64_t)in0->shape[1];
-        const int64_t H = (int64_t)in0->shape[2];
-        const int64_t W = (int64_t)in0->shape[3];
-        constexpr int threads = 256;
-        if (sizeof(in0_type) == 4 && (W & 3) == 0
-                && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
-            const int64_t W4 = W >> 2;
-            const int64_t total = NC * H * W4;
-            if (total > 0) {
-                const int64_t raw_blocks = (total + threads - 1) / threads;
-                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_nearest2x_nchw_fwd_f32x4_k<<<blocks, threads>>>(
-                    reinterpret_cast<const float4*>(in0_p),
-                    reinterpret_cast<float4*>(out0_p), NC, H, W4);
-                CHECK(0 == cudaGetLastError());
-            }
-        } else {
-            const int64_t total = NC * H * W;
-            if (total > 0) {
-                const int64_t raw_blocks = (total + threads - 1) / threads;
-                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_nearest2x_nchw_fwd_k<in0_type><<<blocks, threads>>>(
-                    in0_p, out0_p, NC, H, W);
-                CHECK(0 == cudaGetLastError());
-            }
-        }
-        """,
-    )
-
-
-def _nearest2x_nchw_bwd_code(dout, in_shape):
-    return jt.code(
-        list(in_shape),
-        dout.dtype,
-        [dout],
-        cuda_header=_RESIZE_CUDA_HEADER,
-        cuda_src="""
-        const int64_t NC = (int64_t)out0->shape[0] * (int64_t)out0->shape[1];
-        const int64_t H = (int64_t)out0->shape[2];
-        const int64_t W = (int64_t)out0->shape[3];
-        constexpr int threads = 256;
-        if (sizeof(in0_type) == 4 && (W & 3) == 0
-                && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
-            const int64_t W4 = W >> 2;
-            const int64_t total = NC * H * W4;
-            if (total > 0) {
-                const int64_t raw_blocks = (total + threads - 1) / threads;
-                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_nearest2x_nchw_bwd_f32x4_k<<<blocks, threads>>>(
-                    reinterpret_cast<const float4*>(in0_p),
-                    reinterpret_cast<float4*>(out0_p), NC, H, W4);
-                CHECK(0 == cudaGetLastError());
-            }
-        } else {
-            const int64_t total = NC * H * W;
-            if (total > 0) {
-                const int64_t raw_blocks = (total + threads - 1) / threads;
-                const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_nearest2x_nchw_bwd_k<in0_type><<<blocks, threads>>>(
-                    in0_p, out0_p, NC, H, W);
-                CHECK(0 == cudaGetLastError());
-            }
-        }
-        """,
-    )
-
-
 def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mode=False):
     if (mode == "bicubic" and img.ndim == 4 and _dtype_name(img.dtype) == "float32"
             and _supports_bicubic(img, size, mode, align_corners, tf_mode)):
@@ -946,9 +776,7 @@ def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mod
     dname = _dtype_name(img.dtype)
     if (img.ndim == 4 and mode in ("bilinear", "nearest", "nearest-exact")
             and not (mode == "nearest" and align_corners)
-            and dname in ("float32", "float16", "bfloat16")
-            and not getattr(jt.core, "has_rocm", False)
-            and not getattr(jt.core, "has_acl", False)):
+            and dname in ("float32", "float16", "bfloat16")):
         from jittor.nn.functional._layout import (
             channels_last_source, channels_last_view, records_no_grad,
         )
@@ -961,10 +789,10 @@ def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mod
             if mode != "bilinear":
                 return None
         else:
-            fast_rs = getattr(jt.core.ops, "fast_resize", None)
-            if fast_rs is not None:
-                _rm = 0 if mode == "bilinear" else (1 if mode == "nearest" else 2)
-                return fast_rs(img, out_h, out_w, _rm, bool(align_corners), bool(tf_mode))
+            _rm = 0 if mode == "bilinear" else (1 if mode == "nearest" else 2)
+            res = _BACKEND_RESIZE(img, out_h, out_w, _rm, bool(align_corners), bool(tf_mode))
+            if res is not None:
+                return res
     if mode != "bilinear" or img.ndim != 4:
         return None
     if dname not in ("float32", "float64", "float16", "bfloat16"):

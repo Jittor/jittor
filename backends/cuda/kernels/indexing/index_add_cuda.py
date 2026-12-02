@@ -351,7 +351,7 @@ def _unwrap_row_scale_1d(t, e_dim, dtype, dev):
     return None
 
 
-def _extract_row_scaled_source(source, e_dim, c_dim, dtype, dev):
+def _extract_row_scaled_source(source, e_dim, c_dim, dtype, dev, *, materialize=True):
     """Detect pending ``val * scale_col`` where ``val`` is ``(E, C)`` and ``scale`` is ``(E, 1)``/``(E,)``."""
     cur = source
     if not cur.is_finished and cur._producer_op() == "clone":
@@ -376,6 +376,8 @@ def _extract_row_scaled_source(source, e_dim, c_dim, dtype, dev):
             or val.placement_backend != 1 or val.device_id != dev
             or _FAST_DTYPE_MAP.get(str(val.dtype)) != dtype):
         return None
+    if not materialize:
+        return val, sc
     val_c = val if val._storage_is_contiguous() else val.contiguous()
     return val_c, sc
 
@@ -404,7 +406,20 @@ def _supports_index_add_cuda(x, dim, index, source, alpha=1):
     for axis in range(x.ndim):
         if axis != d and int(source.shape[axis]) != int(x.shape[axis]):
             return False
-    return True
+    # Plain functional index_add belongs to zero-JIT precompiled fast_scatter;
+    # keep this specialized kernel exclusively for fused pending row-scaled MoE sources.
+    if d != 0 or x.ndim != 2:
+        return False
+    e_dim = int(index.shape[0])
+    inner = int(x.shape[1])
+    if e_dim <= 0 or inner < 32:
+        return False
+    blocks_per_row = max(1, min((inner + 255) // 256, 32))
+    if e_dim * blocks_per_row > 65535:
+        return False
+    return _extract_row_scaled_source(
+        source, e_dim, inner, dtype, x.device_id, materialize=False
+    ) is not None
 
 
 def _launch_index_add_cuda(x_c, d, idx_c, source, alpha, inplace_bound):

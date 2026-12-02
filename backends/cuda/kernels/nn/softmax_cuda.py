@@ -7,7 +7,9 @@ from jittor import nn
 from functools import lru_cache
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.backend_libraries import library_resource
-from jittor._runtime.dispatch import optional_kernel, select_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel, select_kernel
+
+_BACKEND_SOFTMAX = backend_op("softmax")
 
 
 _MASKED_ROW_SOFTMAX_HEADER = r"""
@@ -962,17 +964,16 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         fused_masked = try_fused_masked_gather_softmax(a)
         if fused_masked is not None:
             return fused_masked
-    fast_softmax = getattr(jt.core.ops, "fast_softmax", None)
-    if (fast_softmax is not None and not zero_all_neg_inf and length > 0
-            and not getattr(jt, "has_rocm", False) and not getattr(jt, "has_acl", False)):
-        result = fast_softmax(a, -1, bool(log))
-        no_grad = jt.flags.no_grad
-        if (not log and no_grad and a.ndim in (3, 4)
-                and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
-                     or length >= 128)):
-            from .short_attention_cuda import record_softmax
-            record_softmax(result, a)
-        return result
+    if not zero_all_neg_inf and length > 0 and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
+        result = _BACKEND_SOFTMAX(a, -1, bool(log))
+        if result is not None:
+            no_grad = jt.flags.no_grad
+            if (not log and no_grad and a.ndim in (3, 4)
+                    and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                         or length >= 128)):
+                from .short_attention_cuda import record_softmax
+                record_softmax(result, a)
+            return result
     kind, threads = _softmax_schedule(length)
     cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
            if kind == "register" else

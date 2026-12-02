@@ -407,6 +407,30 @@ class TestCudaUnifiedOps(unittest.TestCase):
                 g2 = torch.autograd.grad((g1 * v_im).sum(), [im])[0]
                 self.assertTrue(np.all(np.isfinite(_to_f64(g2))))
 
+    def test_phase2_no_grad_dispatch_priority(self):
+        """Plain gather/index_add/grid_sample route to precompiled ops even under no_grad."""
+        with jt.flag_scope(use_cuda=1), torch.no_grad():
+            x2d = torch.randn((16, 64), device="cuda", dtype=torch.float32)
+            idx2d = torch.randint(0, 64, (16, 32), device="cuda", dtype=torch.int64)
+            g_out = torch.gather(x2d, 1, idx2d)
+            self.assertEqual(g_out._producer_name(), "fast_gather")
+
+            src2d = torch.randn((8, 64), device="cuda", dtype=torch.float32)
+            idx1d = torch.randint(0, 16, (8,), device="cuda", dtype=torch.int64)
+            ia_out = x2d.index_add(0, idx1d, src2d, alpha=0.5)
+            self.assertEqual(ia_out._producer_name(), "fast_scatter")
+
+            # Fused row-scaled MoE source still routes to the specialized kernel.
+            scale = torch.randn((8, 1), device="cuda", dtype=torch.float32)
+            ia_scaled = x2d.index_add(0, idx1d, src2d * scale)
+            self.assertEqual(ia_scaled._producer_name(), "code")
+
+            # Spatial grid_sample (W_out > 8) routes to precompiled fast_grid_sample.
+            im = torch.randn((2, 8, 16, 16), device="cuda", dtype=torch.float32)
+            grid = torch.zeros((2, 16, 16, 2), device="cuda", dtype=torch.float32)
+            gs_out = F.grid_sample(im, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+            self.assertEqual(gs_out._producer_name(), "fast_grid_sample")
+
 
 if __name__ == "__main__":
     unittest.main()

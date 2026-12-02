@@ -3,7 +3,11 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import dispatch_context, register_kernel
+from jittor._runtime.dispatch import backend_op, dispatch_context, register_kernel
+
+_BACKEND_SOFTMAX = backend_op("softmax")
+_BACKEND_NLL_LOSS = backend_op("nll_loss")
+_BACKEND_LOSS = backend_op("loss")
 
 
 _LOSS_CUDA_HEADER = r"""
@@ -553,21 +557,17 @@ def _cross_entropy_cuda(output, target, weight=None, ignore_index=None, reductio
 
     if (dname in ("float32", "float16", "bfloat16")
             and tname in ("int32", "int64")
-            and (weight is None or weight.dtype == x.dtype)
-            and not getattr(jt.core, "has_rocm", False)
-            and not getattr(jt.core, "has_acl", False)):
-        fast_sm = getattr(jt.core.ops, "fast_softmax", None)
-        fast_nll = getattr(jt.core.ops, "fast_nll_loss", None)
-        if fast_sm is not None and fast_nll is not None:
-            log_p = fast_sm(x, -1, True)
+            and (weight is None or weight.dtype == x.dtype)):
+        log_p = _BACKEND_SOFTMAX(x, -1, True)
+        if log_p is not None:
             ign_val = ign if has_ignore else -100
-            if weight is None:
-                out = fast_nll(log_p, t, ign_val, red_mode)
-            else:
-                out = fast_nll(log_p, t, weight, ign_val, red_mode)
-            if reduction == "none":
-                return out.reshape(target_shape)
-            return out
+            out = (_BACKEND_NLL_LOSS(log_p, t, ign_val, red_mode)
+                   if weight is None
+                   else _BACKEND_NLL_LOSS(log_p, t, weight, ign_val, red_mode))
+            if out is not None:
+                if reduction == "none":
+                    return out.reshape(target_shape)
+                return out
 
     if jt.flags.no_grad:
         out, _, _, _ = _ce_fwd_cuda(x.contiguous(), t.contiguous(), weight, ign, has_ignore, red_mode)
@@ -718,6 +718,12 @@ def _nll_loss_cuda(output, target, weight=None, ignore_index=-100, reduction="me
 
     ign = int(ignore_index)
     red_mode = 0 if reduction == "none" else (1 if reduction == "sum" else 2)
+    if weight is None or weight.dtype == output.dtype:
+        out = (_BACKEND_NLL_LOSS(output, t, ign, red_mode)
+               if weight is None
+               else _BACKEND_NLL_LOSS(output, t, weight, ign, red_mode))
+        if out is not None:
+            return out
     if jt.flags.no_grad:
         out, _ = _nll_fwd_cuda(output.contiguous(), t.contiguous(), weight, ign, red_mode)
     else:
@@ -834,6 +840,9 @@ def _bce_with_logits_cuda(output, target, weight=None, pos_weight=None, reductio
     if reduction not in ("none", "mean", "sum"):
         return None
     red_mode = 0 if reduction == "none" else (1 if reduction == "sum" else 2)
+    res = _BACKEND_LOSS(output, target, 7, 1.0, red_mode)
+    if res is not None:
+        return res
     if jt.flags.no_grad:
         return _bce_logits_fwd_cuda(output, target, red_mode)
     return _BceWithLogitsCuda(red_mode)(output, target)
