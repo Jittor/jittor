@@ -104,26 +104,49 @@ def cudnn_major_version(culib_path, cudnn_header_path=None):
     """The major version of the cuDNN that `culib_path` is, or None.
 
     The SONAME carries it (``libcudnn.so.9``); a path that does not, such as a
-    plain ``libcudnn.so``, falls back to ``cudnn_version.h`` next to the header
-    jittor is about to compile against. Returning None means "could not tell",
-    which is a different thing from "old": callers treat it as the current
-    layout rather than guessing a legacy one.
+    plain ``libcudnn.so``, falls back to ``cudnn_version.h`` (including
+    versioned/symlinked headers such as ``cudnn_v9.h`` / ``cudnn_version_v9.h``)
+    next to the header or its resolved target. Returning None means "could not
+    tell", which is a different thing from "old": callers treat it as the
+    current layout rather than guessing a legacy one.
     """
-    match = re.search(r"\.so\.(\d+)", os.path.basename(os.path.realpath(culib_path)))
-    if match:
-        return int(match.group(1))
+    for candidate in (os.path.realpath(culib_path), culib_path):
+        match = re.search(r"\.so\.(\d+)", os.path.basename(candidate))
+        if match:
+            return int(match.group(1))
     if not cudnn_header_path:
         return None
-    version_header = os.path.join(
-        os.path.dirname(cudnn_header_path), "cudnn_version.h")
-    try:
-        with open(version_header, "r", encoding="utf-8") as f:
-            version_text = f.read()
-    except OSError:
-        return None
-    match = re.search(
-        r"^\s*#\s*define\s+CUDNN_MAJOR\s+(\d+)", version_text, re.MULTILINE)
-    return int(match.group(1)) if match else None
+    real_header = os.path.realpath(cudnn_header_path)
+    header_suffix = re.search(r"_v(\d+)\.h$", os.path.basename(real_header))
+    candidate_names = ["cudnn_version.h"]
+    if header_suffix:
+        candidate_names.insert(0, f"cudnn_version_v{header_suffix.group(1)}.h")
+    for extra_name in ("cudnn_version_v9.h", "cudnn_version_v8.h"):
+        if extra_name not in candidate_names:
+            candidate_names.append(extra_name)
+    search_dirs = []
+    for header_dir in (os.path.dirname(cudnn_header_path), os.path.dirname(real_header)):
+        if header_dir and header_dir not in search_dirs:
+            search_dirs.append(header_dir)
+    candidate_paths = [
+        os.path.join(header_dir, name)
+        for header_dir in search_dirs
+        for name in candidate_names
+    ]
+    candidate_paths.append(real_header)
+    for version_header in candidate_paths:
+        try:
+            with open(version_header, "r", encoding="utf-8") as f:
+                version_text = f.read()
+        except OSError:
+            continue
+        match = re.search(
+            r"^\s*#\s*define\s+CUDNN_MAJOR\s+(\d+)", version_text, re.MULTILINE)
+        if match:
+            return int(match.group(1))
+    if header_suffix:
+        return int(header_suffix.group(1))
+    return None
 
 
 def cudnn_split_libraries(cudnn_major):
