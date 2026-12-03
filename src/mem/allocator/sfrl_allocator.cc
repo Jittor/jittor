@@ -232,7 +232,7 @@ inline void record_block_alloc(
 
 inline void record_block_free(
     int device, int pool, int64 blk_size, int64 blk_requested,
-    int64 prev_split_size, int64 next_split_size, int64 merged_split_size
+    int64 neighbor_split_count, int64 neighbor_split_bytes, int64 merged_split_size
 ) {
     int s = slot(device);
     if (s < 0) return;
@@ -240,14 +240,16 @@ inline void record_block_free(
     auto& st = telemetry[s];
     st.add_device_free(blk_size);
     st.add_block_neg(pool, blk_size, blk_requested);
-    if (prev_split_size >= 0) st.add_inactive_split_neg(pool, prev_split_size);
-    if (next_split_size >= 0) st.add_inactive_split_neg(pool, next_split_size);
+    if (neighbor_split_count) {
+        st.add_stat_neg(sfrl_stat_inactive_split, pool, neighbor_split_count);
+        st.add_stat_neg(sfrl_stat_inactive_split_bytes, pool, neighbor_split_bytes);
+    }
     if (merged_split_size >= 0) st.add_inactive_split_pos(pool, merged_split_size);
 }
 
 inline void record_inactive_split_merge(
     int device, int pool,
-    int64 self_split_size, int64 prev_split_size, int64 next_split_size,
+    int64 self_split_size, int64 neighbor_split_count, int64 neighbor_split_bytes,
     int64 merged_split_size
 ) {
     int s = slot(device);
@@ -255,8 +257,10 @@ inline void record_inactive_split_merge(
     SlotGuard guard(telemetry[s]);
     auto& st = telemetry[s];
     if (self_split_size >= 0) st.add_inactive_split_neg(pool, self_split_size);
-    if (prev_split_size >= 0) st.add_inactive_split_neg(pool, prev_split_size);
-    if (next_split_size >= 0) st.add_inactive_split_neg(pool, next_split_size);
+    if (neighbor_split_count) {
+        st.add_stat_neg(sfrl_stat_inactive_split, pool, neighbor_split_count);
+        st.add_stat_neg(sfrl_stat_inactive_split_bytes, pool, neighbor_split_bytes);
+    }
     if (merged_split_size >= 0) st.add_inactive_split_pos(pool, merged_split_size);
 }
 
@@ -918,18 +922,41 @@ void SFRLAllocator::remove_from_fast_bin(CachingBlock* block) {
     block->in_fast_bin = false;
 }
 
+namespace {
+struct CoalescedSplits {
+    int64 count = 0, bytes = 0;
+};
+
+// Fast-bin frees can leave a whole run of adjacent free fragments. Consume
+// every neighbor, then publish one aggregate telemetry change: intermediate
+// merged fragments were never independently cached or observable.
+CoalescedSplits coalesce_free_neighbors(SFRLAllocator& allocator, CachingBlock* block) {
+    CoalescedSplits merged;
+    auto consume = [&](CachingBlock* neighbor) {
+        if (inactive_split(neighbor)) {
+            ++merged.count;
+            merged.bytes += neighbor->size;
+        }
+        allocator.try_merge_two_blocks(block, neighbor);
+    };
+    while (block->prev && !block->prev->occupied)
+        consume(block->prev);
+    while (block->next && !block->next->occupied)
+        consume(block->next);
+    return merged;
+}
+}
+
 void SFRLAllocator::evict_fast_block(CachingBlock* block) {
     remove_from_fast_bin(block);
     const int dev = device();
     const int blk_pool = pool_of(block);
     const int64 self_split_size = inactive_split(block) ? (int64)block->size : -1;
-    const int64 prev_split_size = inactive_split(block->prev) ? (int64)block->prev->size : -1;
-    const int64 next_split_size = inactive_split(block->next) ? (int64)block->next->size : -1;
-    try_merge_two_blocks(block, block->prev);
-    try_merge_two_blocks(block, block->next);
+    const auto merged = coalesce_free_neighbors(*this, block);
     const int64 merged_split_size = inactive_split(block) ? (int64)block->size : -1;
-    if (prev_split_size >= 0 || next_split_size >= 0 || self_split_size != merged_split_size) {
-        record_inactive_split_merge(dev, blk_pool, self_split_size, prev_split_size, next_split_size, merged_split_size);
+    if (merged.count || self_split_size != merged_split_size) {
+        record_inactive_split_merge(dev, blk_pool, self_split_size,
+                                    merged.count, merged.bytes, merged_split_size);
     }
     block->blocks = get_blocks(block->size);
     block->blocks->insert(block);
@@ -1215,7 +1242,7 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
             }
             block->occupied = false;
             const int64 self_split = inactive_split(block) ? blk_size : -1;
-            record_block_free(dev, blk_pool, blk_size, blk_requested, -1, -1, self_split);
+            record_block_free(dev, blk_pool, blk_size, blk_requested, 0, 0, self_split);
             step_trace_mem(stm_pool, is_cuda() ? dev : -1, -blk_size, this, allocation);
             block->freed_at = alloc_count;
             block->blocks = get_blocks(block->size);
@@ -1226,13 +1253,10 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
         block->occupied = false;
         // The free neighbours it absorbs stop being separate inactive splits;
         // what remains is one, unless it is now the whole segment.
-        const int64 prev_split_size = inactive_split(block->prev) ? (int64)block->prev->size : -1;
-        const int64 next_split_size = inactive_split(block->next) ? (int64)block->next->size : -1;
-        try_merge_two_blocks(block, block->prev);
-        try_merge_two_blocks(block, block->next);
+        const auto merged = coalesce_free_neighbors(*this, block);
         const int64 merged_split_size = inactive_split(block) ? (int64)block->size : -1;
         record_block_free(dev, blk_pool, blk_size, blk_requested,
-                          prev_split_size, next_split_size, merged_split_size);
+                          merged.count, merged.bytes, merged_split_size);
         if (PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_memory))
             step_trace_mem(stm_pool, is_cuda() ? dev : -1, -blk_size, this, allocation);
         if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
