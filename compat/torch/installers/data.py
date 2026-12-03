@@ -970,6 +970,168 @@ def _generate_state(base_seed, worker_id):
     return [rng.randrange(0, 2**32) for _ in range(4)]
 
 
+def _worker_loop(dataset_kind, dataset, index_queue, data_queue, done_event,
+                 auto_collation, collate_fn, drop_last, base_seed, init_fn,
+                 worker_id, num_workers, persistent_workers, shared_seed):
+    """DataLoader worker loop matching ``torch.utils.data._utils.worker._worker_loop``."""
+    import queue as _queue
+    if init_fn is not None:
+        init_fn(worker_id)
+    fetcher_cls = _MapDatasetFetcher if dataset_kind == 1 else _IterableDatasetFetcher
+    fetcher = fetcher_cls(dataset, auto_collation, collate_fn, drop_last)
+    while True:
+        try:
+            r = index_queue.get(timeout=5.0)
+        except _queue.Empty:
+            if done_event is not None and done_event.is_set():
+                break
+            continue
+        if r is None:
+            break
+        idx, index = r
+        data = fetcher.fetch(index)
+        data_queue.put((idx, data))
+
+
+def noop_context_fn():
+    """Return a pair of no-op context managers matching ``torch.utils.checkpoint.noop_context_fn``."""
+    import contextlib as _cl
+    return _cl.nullcontext(), _cl.nullcontext()
+
+
+def check_backward_validity(inputs):
+    """Warn if none of ``inputs`` require gradients, matching ``torch.utils.checkpoint``."""
+    import warnings
+    if not any(isinstance(inp, jt.Var) and getattr(inp, "requires_grad", False) for inp in inputs):
+        warnings.warn(
+            "None of the inputs have requires_grad=True. Gradients will be None",
+            UserWarning,
+            stacklevel=2,
+        )
+
+
+def detach_variable(inputs):
+    """Detach tensors in ``inputs`` while keeping leaf ``requires_grad`` flags."""
+    if not isinstance(inputs, tuple):
+        raise RuntimeError(f"Only tuple of tensors is supported. Got Unsupported input type: {type(inputs).__name__}")
+    out = []
+    for inp in inputs:
+        if not isinstance(inp, jt.Var):
+            out.append(inp)
+            continue
+        x = inp.detach()
+        x.requires_grad = bool(getattr(inp, "requires_grad", False))
+        out.append(x)
+    return tuple(out)
+
+
+class DefaultDeviceType:
+    """Default accelerator device type used by ``torch.utils.checkpoint``."""
+    _default_device_type = "cuda"
+
+    @staticmethod
+    def set_device_type(device="cuda"):
+        DefaultDeviceType._default_device_type = str(device)
+
+    @staticmethod
+    def get_device_type():
+        return DefaultDeviceType._default_device_type
+
+
+def _infer_device_type(*args):
+    """Infer non-CPU accelerator device type from ``args`` tensors."""
+    device_types = []
+    for arg in args:
+        if isinstance(arg, jt.Var):
+            dev = getattr(arg, "device", None)
+            dev_type = getattr(dev, "type", str(dev).split(":")[0] if dev is not None else "cpu")
+            if dev_type not in ("cpu", "meta") and dev_type not in device_types:
+                device_types.append(dev_type)
+    if len(device_types) == 1:
+        return device_types[0]
+    if len(device_types) > 1:
+        import warnings
+        warnings.warn(
+            f"Tensor arguments, providing different devices: {device_types}. "
+            f"Using {DefaultDeviceType.get_device_type()} as default.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return DefaultDeviceType.get_device_type()
+
+
+def _get_device_module(device="cuda"):
+    """Return the device module for ``device`` (delegating to ``torch.get_device_module``)."""
+    from ..context import get_install_context
+    return get_install_context(jt).target_namespace.get_device_module(device)
+
+
+def _get_autocast_kwargs(device="cuda"):
+    """Return ``(device_autocast_kwargs, cpu_autocast_kwargs)`` matching ``torch.utils.checkpoint``."""
+    from ..amp import autocast_is_enabled, autocast_configured_dtype, autocast_cache_enabled
+    cache_enabled = autocast_cache_enabled()
+    dev_type = str(device).split(":")[0]
+    gpu_autocast_kwargs = {
+        "enabled": autocast_is_enabled(dev_type),
+        "dtype": autocast_configured_dtype(dev_type),
+        "cache_enabled": cache_enabled,
+    }
+    cpu_autocast_kwargs = {
+        "enabled": autocast_is_enabled("cpu"),
+        "dtype": autocast_configured_dtype("cpu"),
+        "cache_enabled": cache_enabled,
+    }
+    return gpu_autocast_kwargs, cpu_autocast_kwargs
+
+
+_DEFAULT_DETERMINISM_MODE = "default"
+
+
+def _checkpoint_without_reentrant_generator(
+    function,
+    preserve_rng_state=True,
+    context_fn=noop_context_fn,
+    determinism_check=_DEFAULT_DETERMINISM_MODE,
+    debug=False,
+    *args,
+    **kwargs,
+):
+    """Generator matching ``torch.utils.checkpoint._checkpoint_without_reentrant_generator``."""
+    fwd_ctx, _ = context_fn() if callable(context_fn) else noop_context_fn()
+    yield
+    with fwd_ctx:
+        if context_fn is noop_context_fn and not debug and determinism_check == _DEFAULT_DETERMINISM_MODE:
+            return _checkpoint(
+                function, *args, use_reentrant=False,
+                preserve_rng_state=preserve_rng_state, **kwargs,
+            )
+        return function(*args, **kwargs)
+
+
+class CheckpointFunction:
+    """Reentrant activation checkpoint ``Function`` surface matching ``torch.utils.checkpoint.CheckpointFunction``."""
+
+    @classmethod
+    def apply(cls, run_function, preserve_rng_state, *args):
+        return _checkpoint(run_function, *args, use_reentrant=True,
+                           preserve_rng_state=bool(preserve_rng_state))
+
+    @staticmethod
+    def forward(ctx, run_function, preserve_rng_state, *args):
+        check_backward_validity(args)
+        ctx.run_function = run_function
+        ctx.preserve_rng_state = bool(preserve_rng_state)
+        ctx.save_for_backward(*[a for a in args if isinstance(a, jt.Var)])
+        with jt.no_grad():
+            return run_function(*args)
+
+    @staticmethod
+    def backward(ctx, *args):
+        raise RuntimeError(
+            "CheckpointFunction.backward should be invoked through CheckpointFunction.apply"
+        )
+
+
 def _checkpoint(fn, *args, use_reentrant=None, preserve_rng_state=True,
                 context_fn=None, determinism_check="default", debug=False, **kwargs):
     """Adapt Torch's reentrant checkpoint to native activation replay.
@@ -1347,6 +1509,7 @@ def install(ctx):
         _duc.np_str_obj_array_pattern = _NP_STR_OBJ_ARRAY_PATTERN
         _du.collate = _duc
         _duw._generate_state = _generate_state
+        _duw._worker_loop = _worker_loop
         _du.worker = _duw
         _duf._BaseDatasetFetcher = _BaseDatasetFetcher
         _duf._IterableDatasetFetcher = _IterableDatasetFetcher
@@ -1420,8 +1583,22 @@ def install(ctx):
         _modules["torch.utils.checkpoint"] = _ckpt
     else:
         _ckpt = _modules["torch.utils.checkpoint"]
+    import contextlib as _ckpt_contextlib
+    from typing import ContextManager as _CkptContextManager
+    _ckpt.contextlib = _ckpt_contextlib
+    _ckpt.ContextManager = _CkptContextManager
     _ckpt.checkpoint = _checkpoint
     _ckpt.get_device_states = _get_device_states
     _ckpt.set_device_states = _set_device_states
+    _ckpt.noop_context_fn = noop_context_fn
+    _ckpt.check_backward_validity = check_backward_validity
+    _ckpt.detach_variable = detach_variable
+    _ckpt.CheckpointFunction = CheckpointFunction
+    _ckpt._checkpoint_without_reentrant_generator = _checkpoint_without_reentrant_generator
+    _ckpt._get_device_module = _get_device_module
+    _ckpt._get_autocast_kwargs = _get_autocast_kwargs
+    _ckpt._DEFAULT_DETERMINISM_MODE = _DEFAULT_DETERMINISM_MODE
+    _ckpt.DefaultDeviceType = DefaultDeviceType
+    _ckpt._infer_device_type = _infer_device_type
     g.utils.checkpoint = _ckpt
     _install_torchdata_stateful_dataloader(g, ctx.registry)

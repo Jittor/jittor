@@ -6,6 +6,10 @@ from ...diagnostics import EXPECTED, swallowed
 from .tensor.autograd_api import _get_grad_fn_or_grad_acc
 
 
+def _is_checkpoint_valid():
+    return True
+
+
 def _install_autograd(g, registry=None):
     ctx = get_install_context(g)
     registry = registry or ctx.registry
@@ -16,6 +20,7 @@ def _install_autograd(g, registry=None):
     from .core import is_grad_enabled, set_grad_enabled
     autograd.set_grad_enabled = set_grad_enabled
     autograd.is_grad_enabled = is_grad_enabled
+    autograd._is_checkpoint_valid = _is_checkpoint_valid
     autograd.Variable = g.Tensor
     g.Tensor._execution_engine = api._Engine()
     for name in ("grad", "backward", "gradcheck", "set_detect_anomaly", "detect_anomaly"):

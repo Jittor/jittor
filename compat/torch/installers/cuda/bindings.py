@@ -5,6 +5,7 @@ from .api import (
     CUDAPluggableAllocator,
     CudaRuntimeState,
     DisableTorchFunctionSubclass,
+    _EnableTorchFunction,
     _DisableAutocast,
     _DisableTorchDispatch,
     EXPECTED,
@@ -84,6 +85,7 @@ from .api import (
     _api_functorch_c__remove_batch_dim,
     _api_functorch_c_get_unwrapped,
     _api_functorch_c_is_batchedtensor,
+    _api_functorch_c_is_functionaltensor,
     _api_g__C__autograd__pop_saved_tensors_default_hooks,
     _api_g__C__autograd__push_saved_tensors_default_hooks,
     _api_mkldnn_is_available,
@@ -410,12 +412,16 @@ def _install_cuda(g, registry=None):
         c_mod._cuda_clearCublasWorkspaces = _api_c_mod__cuda_clearCublasWorkspaces
         c_mod._cuda_getCurrentRawStream = _api_c_mod__cuda_getCurrentRawStream
         c_mod.DisableTorchFunctionSubclass = DisableTorchFunctionSubclass
+        c_mod._EnableTorchFunction = _EnableTorchFunction
         c_mod._DisableAutocast = _DisableAutocast
         c_mod._DisableTorchDispatch = _DisableTorchDispatch
         c_mod._disabled_torch_function_impl = _api_c_mod__disabled_torch_function_impl
+        if hasattr(g, "Size"):
+            c_mod.Size = g.Size
         functorch_c = _types.ModuleType("torch._C._functorch")
         functorch_c.get_unwrapped = _api_functorch_c_get_unwrapped
         functorch_c.is_batchedtensor = _api_functorch_c_is_batchedtensor
+        functorch_c.is_functionaltensor = _api_functorch_c_is_functionaltensor
         functorch_c._add_batch_dim = _api_functorch_c__add_batch_dim
         functorch_c._remove_batch_dim = _api_functorch_c__remove_batch_dim
         c_mod._distributed_c10d = _types.SimpleNamespace(Reducer=type("Reducer", (), {}))
@@ -454,6 +460,10 @@ def _install_cuda(g, registry=None):
         g._C._DisableAutocast = _DisableAutocast
     if not hasattr(g._C, "_DisableTorchDispatch"):
         g._C._DisableTorchDispatch = _DisableTorchDispatch
+    if not hasattr(g._C, "_EnableTorchFunction"):
+        g._C._EnableTorchFunction = _EnableTorchFunction
+    if not hasattr(g._C, "Size") and hasattr(g, "Size"):
+        g._C.Size = g.Size
     if not hasattr(g._C, "_autograd"):
         g._C._autograd = _types.SimpleNamespace()
     g._C._autograd._push_saved_tensors_default_hooks = _api_g__C__autograd__push_saved_tensors_default_hooks

@@ -143,11 +143,18 @@ class TorchDispatchMode:
     """Annotation placeholder; native dispatch does not consult this mode."""
 
 
+class UnsupportedFakeTensorException(RuntimeError):
+    """Exception raised when an op is unsupported under ``FakeTensorMode``."""
+
+
 class FakeTensorMode(_PlaceholderContext):
     """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
 
     def is_our_fake(self, t):
         return isinstance(t, FakeTensor) and getattr(t, "fake_mode", None) is self
+
+    def from_tensor(self, tensor, static_shapes=None, shape_env=None, **kwargs):
+        return tensor
 
 
 def _api_is_fbcode():
@@ -605,6 +612,8 @@ class _UtilsNS(_types2.ModuleType):
 
 
 class LeafSpec:
+    num_leaves = 1
+
     def __eq__(self, other):
         return type(self) is type(other)
 
@@ -617,6 +626,7 @@ class TreeSpec:
         self.type = type
         self.context = context
         self.children_specs = list(children_specs)
+        self.num_leaves = sum(getattr(c, "num_leaves", 1) for c in self.children_specs)
 
     def __eq__(self, other):
         if self is other:
@@ -771,6 +781,77 @@ def _treespec_dumps(treespec, protocol=None):
                 "children_spec": [encode(child) for child in spec.children_specs]}
 
     return json.dumps([1, encode(treespec)])
+
+
+def _treespec_loads(serialized):
+    """Deserialize a ``TreeSpec`` JSON string produced by ``treespec_dumps``."""
+    import importlib
+    raw = json.loads(serialized)
+    if not isinstance(raw, list) or len(raw) != 2 or raw[0] != 1:
+        raise ValueError(f"Unsupported serialized TreeSpec format: {raw!r}")
+    nodes = _utilities_context().state["pytree_nodes"]
+    builtin_types = {
+        "builtins.list": list,
+        "builtins.tuple": tuple,
+        "builtins.dict": dict,
+        "collections.OrderedDict": OrderedDict,
+        "collections.defaultdict": defaultdict,
+    }
+    by_name = dict(builtin_types)
+    for node_cls, node_def in nodes.items():
+        sname = getattr(node_def, "serialized_type_name", None)
+        if sname:
+            by_name[sname] = node_cls
+
+    def decode(data):
+        tname = data["type"]
+        if tname is None:
+            return LeafSpec()
+        node_cls = by_name.get(tname)
+        if node_cls is None:
+            raise NotImplementedError(f"Unknown serialized TreeSpec type: {tname!r}")
+        node_def = nodes.get(node_cls)
+        from_dump = getattr(node_def, "from_dumpable_context", None)
+        raw_ctx = data["context"]
+        if from_dump is not None:
+            ctx = from_dump(raw_ctx)
+        elif node_cls is defaultdict and isinstance(raw_ctx, dict):
+            mod = importlib.import_module(raw_ctx["default_factory_module"])
+            factory = getattr(mod, raw_ctx["default_factory_name"])
+            ctx = (factory, raw_ctx["dict_context"])
+        elif isinstance(raw_ctx, str):
+            ctx = json.loads(raw_ctx)
+        else:
+            ctx = raw_ctx
+        children = [decode(c) for c in data["children_spec"]]
+        return TreeSpec(node_cls, ctx, children)
+
+    return decode(raw[1])
+
+
+def _broadcast_to_and_flatten(tree, treespec):
+    """Prefix-broadcast ``tree`` to match ``treespec`` and return flattened leaves, or ``None``."""
+    if _tree_is_leaf(tree):
+        return [tree] * getattr(treespec, "num_leaves", 1)
+    if isinstance(treespec, LeafSpec):
+        return None
+    node_type = _get_node_type(tree)
+    if node_type is not treespec.type:
+        return None
+    nodes = _utilities_context().state["pytree_nodes"]
+    node_def = nodes.get(node_type)
+    if node_def is None:
+        return None
+    children, context = node_def.flatten_fn(tree)
+    if context != treespec.context or len(children) != len(treespec.children_specs):
+        return None
+    out = []
+    for child, child_spec in zip(children, treespec.children_specs):
+        sub = _broadcast_to_and_flatten(child, child_spec)
+        if sub is None:
+            return None
+        out.extend(sub)
+    return out
 
 
 def _tree_flatten(x):
@@ -1024,6 +1105,28 @@ def _api_tutils__rebuild_parameter_with_state(data, requires_grad=True, backward
     return _torch_make_parameter(data, requires_grad)
 
 
+def _api_tutils__element_size(dtype):
+    """Return byte size of ``dtype``, matching ``torch._utils._element_size``."""
+    from ..wrapper_subclass import _dtype_element_size
+    return _dtype_element_size(dtype)
+
+
+def _rebuild_from_type_v2(func, new_type, args, state):
+    """Rebuild a tensor or tensor subclass via ``func(*args)`` and restore ``state``."""
+    ret = func(*args)
+    if state:
+        _set_obj_state(ret, state)
+    if new_type is not None and isinstance(new_type, type) and not isinstance(ret, new_type):
+        if hasattr(new_type, "_make_subclass"):
+            ret = new_type._make_subclass(new_type, ret, getattr(ret, "requires_grad", False))
+    return ret
+
+
+def _api_python_dispatch__disable_current_modes():
+    import contextlib as _cl
+    return _cl.nullcontext()
+
+
 def _api_hub_get_dir():
     return _os_hub.path.join(_hub_dir(), 'hub')
 
@@ -1250,9 +1353,17 @@ def install(ctx):
     _tutils._rebuild_parameter = _api_tutils__rebuild_parameter
     _tutils._rebuild_parameter_with_state = _api_tutils__rebuild_parameter_with_state
     _tutils._set_obj_state = _set_obj_state
+    _tutils._element_size = _api_tutils__element_size
     _modules["torch._utils"] = _tutils
     _tutils.is_compiling = _is_compiling
     g._utils = _tutils
+
+    if "torch._tensor" not in _modules:
+        _ttensor = _types2.ModuleType("torch._tensor")
+        _ttensor.Tensor = getattr(g, "Tensor", jt.Var)
+        _ttensor._rebuild_from_type_v2 = _rebuild_from_type_v2
+        _modules["torch._tensor"] = _ttensor
+    g._tensor = _modules["torch._tensor"]
 
     # PyTorch also publishes these helpers through the private C namespace.
     # DeepSpeed ZenFlow uses that spelling directly. Keep both owners pointed
@@ -1379,6 +1490,8 @@ def install(ctx):
         _pytree.tree_is_leaf = _tree_is_leaf
         _pytree._is_leaf = _tree_is_leaf
         _pytree.treespec_dumps = _treespec_dumps
+        _pytree.treespec_loads = _treespec_loads
+        _pytree._broadcast_to_and_flatten = _broadcast_to_and_flatten
         _pytree._list_flatten = _list_flatten
         _pytree._list_unflatten = _list_unflatten
         _pytree._list_flatten_with_keys = _list_flatten_with_keys
@@ -1426,6 +1539,7 @@ def install(ctx):
         _functional_tensor = _types2.ModuleType("torch._subclasses.functional_tensor")
         _fake_tensor.FakeTensor = FakeTensor
         _fake_tensor.FakeTensorMode = FakeTensorMode
+        _fake_tensor.UnsupportedFakeTensorException = UnsupportedFakeTensorException
         _fake_tensor.unset_fake_temporarily = (
             _api_fake_tensor_unset_fake_temporarily
         )
@@ -1438,6 +1552,7 @@ def install(ctx):
         # from whichever of the two spellings it was written against.
         _subclasses.FakeTensor = _fake_tensor.FakeTensor
         _subclasses.FakeTensorMode = _fake_tensor.FakeTensorMode
+        _subclasses.UnsupportedFakeTensorException = UnsupportedFakeTensorException
         _subclasses.FunctionalTensor = _functional_tensor.FunctionalTensor
         _modules["torch._subclasses"] = _subclasses
         _modules["torch._subclasses.fake_tensor"] = _fake_tensor
@@ -1528,6 +1643,7 @@ def install_parity(ctx):
         python_dispatch, "TorchDispatchMode", TorchDispatchMode
     )
     python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
+    python_dispatch._disable_current_modes = _api_python_dispatch__disable_current_modes
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
     g.utils._python_dispatch = python_dispatch
     _register_utility_fidelity(ctx)

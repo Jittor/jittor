@@ -28,10 +28,10 @@ from __future__ import absolute_import
 
 import jittor as jt
 
-from .graph import Graph, PythonCode, _Namespace
+from .graph import CodeGen, Graph, PythonCode, _Namespace
 from .interpreter import GraphModule, Interpreter, Transformer
 from .node import (
-    Argument, Node, Target, TraceError, _legal_ops,
+    Argument, Node, Target, TraceError, _get_qualified_name, _legal_ops,
     _side_effectful_functions, has_side_effect, map_aggregate, map_arg,
 )
 from .proxy import (
@@ -41,7 +41,7 @@ from .proxy import (
 
 
 __all__ = [
-    "Argument", "Attribute", "Graph", "GraphAppendingTracer", "GraphModule",
+    "Argument", "Attribute", "CodeGen", "Graph", "GraphAppendingTracer", "GraphModule",
     "Interpreter", "Node", "ParameterProxy", "Proxy", "PythonCode",
     "TraceError", "Tracer", "Transformer", "has_side_effect", "is_fx_tracing",
     "map_aggregate", "map_arg", "symbolic_trace", "wrap",

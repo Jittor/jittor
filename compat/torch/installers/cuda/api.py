@@ -1027,6 +1027,18 @@ class DisableTorchFunctionSubclass:
         _TORCH_FUNCTION_STATE.depth -= 1
 
 
+class _EnableTorchFunction:
+    """Temporarily re-enable __torch_function__ dispatch."""
+
+    def __enter__(self):
+        state = _TORCH_FUNCTION_STATE
+        self._prev = getattr(state, "depth", 0)
+        state.depth = 0
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _TORCH_FUNCTION_STATE.depth = self._prev
+
+
 class _DisableTorchDispatch:
     """Context manager temporarily disabling ``__torch_dispatch__``."""
 
@@ -2093,6 +2105,10 @@ def _api_functorch_c_get_unwrapped(x):
 
 
 def _api_functorch_c_is_batchedtensor(*a, **k):
+    return False
+
+
+def _api_functorch_c_is_functionaltensor(*a, **k):
     return False
 
 

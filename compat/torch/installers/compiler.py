@@ -22,9 +22,9 @@ from ..quantization import (
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
-    Argument, Attribute, Graph, GraphAppendingTracer, GraphModule, Node,
+    Argument, Attribute, CodeGen, Graph, GraphAppendingTracer, GraphModule, Node,
     ParameterProxy, Proxy, PythonCode, _COPY_META_FIELDS, _Namespace,
-    Interpreter, Target, Transformer, Tracer, TraceError, _legal_ops,
+    Interpreter, Target, Transformer, Tracer, TraceError, _get_qualified_name, _legal_ops,
     _side_effectful_functions, has_side_effect, is_fx_tracing, map_aggregate,
     map_arg, set_public_graph_module_class, symbolic_trace, wrap,
 )
@@ -610,8 +610,8 @@ def _api_fx_dict_flatten_spec(d, spec):
     return [d[key] for key in spec.context]
 
 
-def _api_dynamo_disable(f=None, **k):
-    return f if f is not None else _identity
+def _api_dynamo_disable(f=None, *args, **k):
+    return f if callable(f) else _identity
 
 
 def _api_dynamo_allow_in_graph(f=None, **k):
@@ -872,6 +872,52 @@ def _prims_is_integer_dtype(dtype):
         name = str(dtype).replace("torch.", "")
     return name in _PRIMS_INTEGER_DTYPE_NAMES
 
+
+import enum as _enum_prims
+
+
+class ELEMENTWISE_TYPE_PROMOTION_KIND(_enum_prims.Enum):
+    DEFAULT = (0,)
+    NO_OPMATH = (1,)
+    INT_TO_FLOAT = (2,)
+    ALWAYS_BOOL = (3,)
+    COMPLEX_TO_FLOAT = (4,)
+    BOOL_TO_LONG = (5,)
+
+
+def _prims_elementwise_dtypes(*args, type_promotion_kind):
+    """Return ``(computation_dtype, result_dtype)`` matching ``torch._prims_common.elementwise_dtypes``."""
+    target = get_install_context(jt).target_namespace
+    vals = [a for a in args if a is not None]
+    if not vals:
+        dt = target.get_default_dtype()
+        return dt, dt
+    result_dtype = vals[0].dtype if isinstance(vals[0], jt.Var) else target.result_type(vals[0], vals[0])
+    for v in vals[1:]:
+        result_dtype = target.result_type(result_dtype, v)
+    name = getattr(result_dtype, "_jittor_name", str(result_dtype).replace("torch.", ""))
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT:
+        if name in _PRIMS_INTEGER_DTYPE_NAMES or name == "bool":
+            result_dtype = target.get_default_dtype()
+            name = getattr(result_dtype, "_jittor_name", str(result_dtype).replace("torch.", ""))
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.BOOL_TO_LONG:
+        if name == "bool":
+            result_dtype = target.int64
+            name = "int64"
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.COMPLEX_TO_FLOAT:
+        if name == "complex64":
+            result_dtype = target.float32
+        elif name == "complex128":
+            result_dtype = target.float64
+    computation_dtype = result_dtype
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT and name in ("float16", "bfloat16"):
+        computation_dtype = target.float32
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT and name in ("float16", "bfloat16"):
+        computation_dtype = target.float32
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL:
+        result_dtype = target.bool
+    return computation_dtype, result_dtype
+
 def _prims_maybe_convert_to_dtype(value, dtype):
     current = getattr(value, "dtype", None)
     if current is not None and dtype is not None and current != dtype:
@@ -1077,6 +1123,7 @@ def install(ctx):
     _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
 
     _bind_missing(g, "compile", compile)
+    _bind_missing(g, "_disable_dynamo", _api_dynamo_disable)
     # torch.jit: jittor has no TorchScript; the script/trace decorators are pass-throughs
     # (the eager fn already runs), and is_scripting/is_tracing report False.
     import types as _types2
@@ -1211,6 +1258,8 @@ def install(ctx):
     _prims_common.make_contiguous_strides_for = _prims_make_contiguous_strides_for
     _prims_common.compute_required_storage_length = _prims_compute_required_storage_length
     _prims_common.is_integer_dtype = _prims_is_integer_dtype
+    _prims_common.ELEMENTWISE_TYPE_PROMOTION_KIND = ELEMENTWISE_TYPE_PROMOTION_KIND
+    _prims_common.elementwise_dtypes = _prims_elementwise_dtypes
     _prims_wrappers = _types2.ModuleType("torch._prims_common.wrappers")
 
     _prims_wrappers._maybe_convert_to_dtype = _prims_maybe_convert_to_dtype
@@ -1380,11 +1429,13 @@ def install(ctx):
     _fx_node.Argument = Argument
     _fx_node.Target = Target
     _fx_node.has_side_effect = has_side_effect
+    _fx_node._get_qualified_name = _get_qualified_name
     # DeepSpeed's deepcompile passes register effectful overloads here; the
     # interpreter's elimination honours the same set.
     _fx_node._side_effectful_functions = _side_effectful_functions
     _fx_node._legal_ops = _legal_ops
     _fx_graph = _types2.ModuleType("torch.fx.graph")
+    _fx_graph.CodeGen = CodeGen
     _fx_graph.Graph = Graph
     _fx_graph.Node = Node
     _fx_graph.PythonCode = PythonCode

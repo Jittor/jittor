@@ -200,7 +200,7 @@ class _LibraryAutograd(jt.Function):
 
 class _RegisteredOp:
     def __init__(self, namespace, name, namespace_obj=None):
-        self.namespace = namespace
+        self._namespace = namespace
         self.name = name
         # `ns.op` is the packet its overloads hang off; `ns.op.overload` is a
         # `_RegisteredOp` too, created and stored under the full name.
@@ -213,6 +213,19 @@ class _RegisteredOp:
         self._backward = None
         self._setup_context = None
         self._overridden_by_integration = None
+
+    @property
+    def namespace(self):
+        return self._namespace
+
+    @property
+    def tags(self):
+        return self._tags
+
+    def has_kernel_for_dispatch_key(self, k):
+        key = str(k.name if hasattr(k, "name") else k)
+        key = _DEVICE_DISPATCH_KEYS.get(key, key)
+        return key in self._implementations
 
     def register_impl(self, dispatch_key, function, allow_override=False):
         with InstallTransaction._lock:
@@ -273,7 +286,7 @@ class _RegisteredOp:
                 return ops[full]
         raise AttributeError(
             "torch.ops.%s.%s has no overload '%s'"
-            % (object.__getattribute__(self, "namespace"),
+            % (object.__getattribute__(self, "_namespace"),
                object.__getattribute__(self, "name"), name))
 
     def overloads(self):
@@ -321,6 +334,18 @@ class _AtenOpOverloadProxy:
             args,
             kwargs,
         )
+
+    @property
+    def namespace(self):
+        return "aten"
+
+    @property
+    def tags(self):
+        return ()
+
+    def has_kernel_for_dispatch_key(self, k):
+        key = str(k.name if hasattr(k, "name") else k)
+        return key in ("CPU", "CUDA", "CompositeExplicitAutograd", "CompositeImplicitAutograd", "Autograd")
 
     def __repr__(self):
         return "torch.ops.aten.%s.%s" % (

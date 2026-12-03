@@ -1,11 +1,13 @@
 """Torch serialization composed from module-owned codecs and readers."""
 import os
+from typing import Any, Callable, Dict, Optional, Union
 from .portable import load, save
 from .safetensors import _install_safetensors_shim as _install_safetensors_shim
 from ..fidelity import Fidelity, register_api_bindings
 from .security import add_safe_globals, get_safe_globals, clear_safe_globals, safe_globals
 
 DEFAULT_PROTOCOL = 2
+MAP_LOCATION = Optional[Union[Callable[[Any, str], Any], Any, str, Dict[str, str]]]
 _ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
 
 
@@ -34,6 +36,7 @@ def install(ctx):
     module.clear_safe_globals = clear_safe_globals
     module.safe_globals = safe_globals
     module.DEFAULT_PROTOCOL = DEFAULT_PROTOCOL
+    module.MAP_LOCATION = MAP_LOCATION
     module._is_zipfile = _is_zipfile
     module.load = load
     module.save = save
