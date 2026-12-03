@@ -182,3 +182,62 @@ def test_empty_module_boundary_keeps_pending_work_for_the_next_matmul(device, as
                 assert jt.flags.exec_called == before
             np.testing.assert_array_equal(result.numpy(), np.full((8, 16), 656.))
             _physical(result, device)
+
+
+@pytest.mark.parametrize("alias_kind", ["cast", "holder"])
+@pytest.mark.parametrize("discard", ["original", "newest", "middle", "all_but_newest"])
+def test_pending_readout_survives_same_var_wrapper_deletion(device, alias_kind, discard):
+    """A no-op wrapper cannot unpublish another wrapper's pending readout."""
+    from jittor._runtime import forbid_backend_fallbacks
+    with torch.no_grad(), forbid_backend_fallbacks():
+        source = torch.tensor([1., 2., 3.], device=device)
+        pointer = source.data_ptr()
+        first = source * 2
+        alias = (lambda t: t.cast(t.dtype)) if alias_kind == "cast" else (lambda t: t._alias())
+        wrappers = [first, alias(first), alias(first)]
+        del first
+        if discard == "all_but_newest":
+            del wrappers[:2]
+        else:
+            del wrappers[{"original": 0, "newest": 2, "middle": 1}[discard]]
+        source.add_(1.)
+        assert source.data_ptr() == pointer
+        for readout in wrappers:
+            np.testing.assert_array_equal(readout.numpy(), [2., 4., 6.])
+        np.testing.assert_array_equal(source.numpy(), [2., 3., 4.])
+
+
+@pytest.mark.parametrize("change", ["inline_cast", "rebind", "swap", "release", "self_swap"])
+def test_pending_readout_survives_holder_transitions(device, change):
+    from jittor._runtime import forbid_backend_fallbacks
+    with torch.no_grad(), forbid_backend_fallbacks():
+        source = torch.tensor([1., 2., 3.], device=device)
+        pointer = source.data_ptr()
+        readout = (source * 2).cast(source.dtype)
+        if change != "inline_cast":
+            temporary = readout._alias()
+            if change == "rebind":
+                temporary.assign(torch.tensor([9., 9., 9.], device=device))
+            elif change == "swap":
+                temporary.swap(torch.tensor([9., 9., 9.], device=device))
+            elif change == "self_swap":
+                temporary.swap(temporary)
+            else:
+                temporary.release_from_holders()
+                temporary.release_from_holders()
+            del temporary
+        source.add_(1.)
+        assert source.data_ptr() == pointer
+        np.testing.assert_array_equal(readout.numpy(), [2., 4., 6.])
+
+
+def test_same_var_wrapper_deletion_keeps_higher_derivatives(device):
+    source = torch.tensor([1., 2., 3.], device=device, requires_grad=True)
+    first = source * source
+    second = first.cast(first.dtype)
+    third = second._alias()
+    del first, second
+    gradient, = torch.autograd.grad(third.sum(), source, create_graph=True)
+    second_gradient, = torch.autograd.grad(gradient.sum(), source)
+    np.testing.assert_array_equal(gradient.numpy(), [2., 4., 6.])
+    np.testing.assert_array_equal(second_gradient.numpy(), [2., 2., 2.])

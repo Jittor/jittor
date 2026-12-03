@@ -914,7 +914,13 @@ VarHolder::VarHolder(VarPtr&& v) {
 }
 
 VarHolder::VarHolder(VarHolder* v) : var(v->var) {
-    own_holder();
+    // The source is freed without a destructor below. Unlink it while its
+    // address is valid, then publish this replacement without changing Var
+    // liveness. An explicitly released source must remain unpublished.
+    if (v->var_holder_prev) {
+        v->release_holder();
+        own_holder();
+    }
     runtime_holder_state().replace(v->holder_link, holder_link,
                                    v->pending_link, pending_link, this);
     capture_record = v->capture_record;
