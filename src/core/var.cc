@@ -37,12 +37,18 @@ void Var::refresh_alias_requires_grad() {
 void Var::check_alias_history() const {
     if (autograd_alias && autograd_alias->custom_backward_view) {
         USER_CHECK(*autograd_alias->version == autograd_alias->creation_version)
-            << "A custom backward view or another view of its base has been modified inplace.";
+            << "A custom backward view or another view of its base has been modified inplace "
+            << "(view shape" << shape << ", dtype" << dtype()
+            << ", created at storage version" << autograd_alias->creation_version
+            << ", current version" << *autograd_alias->version
+            >> "). Avoid modifying tensors needed for backward in place, or clone before mutating.";
     }
     USER_CHECK(!autograd_alias || !autograd_alias->stale_unrecorded_view())
         << "A view was created in no_grad mode and its base or another view "
-           "of its base has been modified inplace. This use of the view is "
-           "ambiguous; create the view and perform the inplace operation "
+           "of its base has been modified inplace (view shape" << shape << ", dtype" << dtype()
+        << ", created at storage version" << (autograd_alias ? autograd_alias->creation_version : 0)
+        << ", current version" << (autograd_alias && autograd_alias->version ? *autograd_alias->version : 0)
+        >> "). This use of the view is ambiguous; create the view and perform the inplace operation "
            "in the same grad mode.";
 }
 

@@ -1,6 +1,7 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
+#include "runtime/graph_capture.h"
 #include "ops/composite/index_bounds.h"
 #include <cuda_runtime.h>
 #include "helper_cuda.h"
@@ -405,6 +406,16 @@ void* graph_capture_end(int device) {
         auto status = cudaStreamEndCapture(cudaStreamPerThread, &graph);
         if (status != cudaSuccess || !graph) {
             cudaGetLastError();
+            string reason = string("CUDA graph capture failed: ") + cudaGetErrorString(status);
+            if (status == cudaErrorStreamCaptureUnsupported
+                    || status == cudaErrorStreamCaptureInvalidated
+                    || status == cudaErrorStreamCaptureImplicit
+                    || status == cudaErrorStreamCaptureIsolation
+                    || status == cudaErrorStreamCaptureUnjoined) {
+                reason += " (likely caused by a host sync such as .item()/.numpy()/.sync(), "
+                          "a synchronous allocation, or work on an untracked stream during capture)";
+            }
+            graph_capture_refuse(reason, false);
             LOGvv << "graph capture did not close:" << cudaGetErrorString(status);
             return nullptr;
         }

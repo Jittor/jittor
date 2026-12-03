@@ -83,10 +83,12 @@ def embedding_bag(
     mode="mean",
     per_sample_weights=None,
 ):
-    assert mode in ("sum", "mean", "max"), "unsupported mode {} in embedding_bag".format(mode)
+    if mode not in ("sum", "mean", "max"):
+        raise jt.JittorValueError(f"embedding_bag: unsupported mode {mode!r}; expected one of 'sum', 'mean', 'max'")
     input = input if isinstance(input, jt.Var) else jt.array(input)
     if input.ndim == 1:
-        assert offsets is not None, "offsets has to be provided when input is 1-D in embedding_bag"
+        if offsets is None:
+            raise jt.JittorValueError("embedding_bag: offsets has to be provided when input is 1-D")
         offsets = offsets if isinstance(offsets, jt.Var) else jt.array(offsets)
         ends = jt.concat(
             [offsets[1:], jt.array([input.shape[0]]).cast(offsets.dtype)],
@@ -115,7 +117,10 @@ def embedding_bag(
             bags.append(bag.reshape((1, -1)))
         return jt.concat(bags, dim=0)
 
-    assert input.ndim == 2, "input must be 1-D or 2-D in embedding_bag"
+    if input.ndim != 2:
+        raise jt.JittorShapeError(
+            f"embedding_bag: input must be 1-D or 2-D, got shape {list(input.shape)}"
+        )
     values = weight[input]
     if per_sample_weights is not None and mode == "sum":
         sample_weights = (

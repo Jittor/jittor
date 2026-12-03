@@ -736,9 +736,11 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
             need_broadcast = true;
             continue;
         }
-        USER_CHECKop(xshape,==,yshape) << "Shape not match for binary op '" >> op.to_cstring()
-            >> "', x:" >> x->to_string() >> ", y:" >> y->to_string()
-            << "(broadcasting requires matching dims or one of them to be 1).";
+        auto out_dim = std::max(xdim, ydim) - i - 1;
+        USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match for binary op '" >> op.to_cstring()
+            >> "' at dim " >> out_dim >> " (from right: -" >> (i + 1) >> "): x:" >> x->to_string()
+            >> ", y:" >> y->to_string() << "(conflicting sizes " >> xshape >> " vs " >> yshape
+            >> "; broadcasting requires matching dims or one of them to be 1).";
     }
     if (need_broadcast) {
         // Reached only when the op is constructed directly: the op maker asks

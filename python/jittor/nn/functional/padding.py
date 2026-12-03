@@ -73,10 +73,15 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
     # ``padding``. Keep both spellings on the canonical function.
     if padding is None:
         padding = pad
-    assert mode in ("constant", "replicate", "reflect", "circular"), (
-        "only support constant,replicate,reflect,circular pad"
-    )
-    assert len(padding) % 2 == 0 and len(padding) // 2 <= x.ndim
+    if mode not in ("constant", "replicate", "reflect", "circular"):
+        raise jt.JittorValueError(
+            f"pad: unsupported mode {mode!r}; expected one of 'constant', 'replicate', 'reflect', 'circular'"
+        )
+    if len(padding) % 2 != 0 or len(padding) // 2 > x.ndim:
+        raise jt.JittorValueError(
+            f"pad: padding length ({len(padding)}) must be even and at most 2 * input.ndim ({2 * x.ndim}), "
+            f"got padding={padding} for input shape {list(x.shape)}"
+        )
 
     # Widths are shape metadata. Normalize before either backend dispatch or
     # reindex expression construction; formatting a Var is not an index, and

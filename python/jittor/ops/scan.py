@@ -28,9 +28,7 @@ def numpy_cumsum(x, dim=None):
         out = data['outputs'][0]
         np.cumsum(np.flip(dout, dim), axis=dim, out=out)
         np.copyto(out, np.flip(out, dim))
-    if (dim == None):
-        dim = -1
-    assert(dim >= -1 and dim < len(x.shape))
+    dim = _cumsum_dim(dim, len(x.shape))
     return jt.numpy_code(x.shape, x.dtype, [x], cumsum_forward, [cumsum_backward])
 
 
@@ -46,9 +44,7 @@ def cub_cumsum(x, dim=None):
     result = try_dispatch("tensor.cumsum", x, -1 if dim is None else dim)
     if result is not None:
         return result
-    if (dim == None):
-        dim = -1
-    assert(dim >= -1 and dim < len(x.shape))
+    dim = _cumsum_dim(dim, len(x.shape))
     shape = list(x.shape)
     if (dim != -1 and dim != len(shape) - 1):
         order = list(range(len(shape)))

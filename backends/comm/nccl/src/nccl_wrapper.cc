@@ -52,7 +52,8 @@ namespace jittor {
 // runtime/collective_dtype.h. NCCL has no 16-bit integer type, so int16 is
 // declared as a hole rather than quietly missing from the table.
 static ncclDataType_t nccl_dtype_unsupported(NanoString dtype) {
-    LOGf << "NCCL collectives do not support dtype" << dtype;
+    USER_VALUE_ERROR << "NCCL collectives do not support dtype '" >> dtype
+        >> "' (supported dtypes: float16, bfloat16, float32, float64, int32, int64, uint8).";
     return ncclFloat;
 }
 

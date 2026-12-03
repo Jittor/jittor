@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fstream>
 #include <unordered_set>
 #ifdef HAS_ACCELERATOR
 #include "core/event_queue.h"
@@ -154,12 +155,41 @@ static inline void propergate_needed_flags(FusedOp& fused_op) {
 // <file:line>]` prefix inside the outer one -- two timestamps and two source
 // locations for one error. Everything below the reason is still here; it is
 // just below it.
+static string format_var_device(const Var* v) {
+    auto backend_label = [](BackendId backend, int index) -> string {
+        if (backend == BackendId::Cpu) return "cpu";
+        const char* name = backend_ops(backend).name;
+        string label = (name && name[0]) ? string(name) : string("accelerator");
+        if (index >= 0) label += ":" + S(index);
+        return label;
+    };
+    if (v->placement.explicit_backend) {
+        string label = backend_label(v->placement.device.backend, v->placement.device.index);
+        if (v->placement.device.backend != BackendId::Cpu && v->mem_ptr && v->allocator
+                && !v->allocator->is_cuda()) {
+            label += "(host-staged)";
+        }
+        return label;
+    }
+    if (v->mem_ptr && v->allocator) {
+        if (!v->allocator->is_cuda()) {
+            if (v->flag(VarFlags::_host_resident) || !runtime_use_cuda()) return "cpu";
+            return backend_label(accelerator_backend_id(), v->device_id) + "(host-staged)";
+        }
+        int dev = v->device_id >= 0 ? v->device_id : v->allocator->device();
+        return backend_label(accelerator_backend_id(), dev);
+    }
+    if (v->flag(VarFlags::_host_resident) || !runtime_use_cuda()) return "cpu";
+    int dev = v->device_id >= 0 ? v->device_id : current_device();
+    return backend_label(accelerator_backend_id(), dev);
+}
+
 static string describe_vars(const vector<Var*>& vars) {
     string out;
     for (auto v : vars) {
         if (out.size()) out += ", ";
         std::stringstream ss;
-        ss << v->dtype() << v->shape;
+        ss << v->dtype() << v->shape << '@' << format_var_device(v);
         // `Var::name` is a `cstr`, not a `std::string`; stream it rather than
         // concatenating.
         if (v->name.size()) ss << ' ' << v->name;
@@ -168,29 +198,90 @@ static string describe_vars(const vector<Var*>& vars) {
     return out.size() ? out : "(none)";
 }
 
+// Read one source line for error reporting only (zero cost on the hot path).
+static string read_source_line(const char* path, int line) {
+    if (!path || !path[0] || line <= 0) return "";
+    if (path[0] == '<') return "";
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return "";
+    string text;
+    for (int cur = 1; cur <= line; ++cur) {
+        if (!std::getline(ifs, text)) return "";
+    }
+    size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == string::npos) return "";
+    size_t end = text.find_last_not_of(" \t\r\n");
+    text = text.substr(start, end - start + 1);
+    if (text.size() > 160) text = text.substr(0, 157) + "...";
+    return text;
+}
+
 // The Python lines that built the operator, from the origin every op records
 // at construction (`Op::launch_origin`, no tracing needed). A fused op names
-// each distinct line of its members: which member failed is not known here.
-static string creation_sites(Op* op, bool is_fused_op) {
-    vector<uint64> origins;
+// each distinct line of its members alongside the fused member op names and
+// source snippets.
+static string creation_sites(Op* op, bool is_fused_op, string* detail_block = nullptr) {
+    struct OriginEntry {
+        uint64 id;
+        vector<string> ops;
+    };
+    vector<OriginEntry> entries;
+    auto record = [&](uint64 id, const string& name) {
+        if (!id) return;
+        for (auto& entry : entries) {
+            if (entry.id == id) {
+                if (std::find(entry.ops.begin(), entry.ops.end(), name) == entry.ops.end())
+                    entry.ops.push_back(name);
+                return;
+            }
+        }
+        entries.push_back({id, {name}});
+    };
     if (is_fused_op) {
         for (auto* sub : ((FusedOp*)op)->ops)
-            if (std::find(origins.begin(), origins.end(), sub->launch_origin) == origins.end())
-                origins.push_back(sub->launch_origin);
+            record(sub->launch_origin, sub->name_ex());
     } else {
-        origins.push_back(op->launch_origin);
+        record(op->launch_origin, op->name_ex());
     }
-    string out;
+    string summary;
+    std::ostringstream detail;
     int shown = 0;
-    for (auto id : origins) {
+    int extra = 0;
+    for (const auto& entry : entries) {
         LaunchOrigin where;
-        if (!id || !runtime_launch_history().origin(id, where)) continue;
-        if (shown == 4) { out += ", ..."; break; }
-        if (out.size()) out += ", ";
-        out += string(where.file) + ":" + S(where.line);
+        if (!runtime_launch_history().origin(entry.id, where)) continue;
+        if (shown >= 6) {
+            extra++;
+            continue;
+        }
+        string loc = string(where.file) + ":" + S(where.line);
+        if (shown < 4) {
+            if (summary.size()) summary += ", ";
+            summary += loc;
+        } else if (shown == 4) {
+            summary += ", ...";
+        }
+        if (detail_block) {
+            string src_line = read_source_line(where.file, where.line);
+            if (is_fused_op) {
+                detail << "    " << loc << " (";
+                for (size_t i = 0; i < entry.ops.size(); ++i) {
+                    if (i) detail << ", ";
+                    detail << entry.ops[i];
+                }
+                detail << ")\n";
+                if (src_line.size()) detail << "      > " << src_line << "\n";
+            } else if (src_line.size()) {
+                detail << "    > " << src_line << "\n";
+            }
+        }
         shown++;
     }
-    return out;
+    if (detail_block && extra > 0) {
+        detail << "    ... and " << extra << " more fused site(s)\n";
+    }
+    if (detail_block) *detail_block = detail.str();
+    return summary;
 }
 
 void check_op_async_error(Op* op, bool is_fused_op, const std::exception& e,
@@ -225,7 +316,8 @@ void check_op_async_error(Op* op, bool is_fused_op, const std::exception& e,
     // The Python frames are the second thing a reader wants and the only part
     // that names their own code: the traceback points at the line that needed
     // the result, not the one that built the operator.
-    string sites = stack.size() ? "" : creation_sites(op, is_fused_op);
+    string site_detail;
+    string sites = stack.size() ? "" : creation_sites(op, is_fused_op, &site_detail);
     if (stack.size()) {
         report << "\n[Async Backtrace]: ---";
         for (auto& s : stack) {
@@ -237,6 +329,7 @@ void check_op_async_error(Op* op, bool is_fused_op, const std::exception& e,
         report << "\n";
     } else if (sites.size()) {
         report << "\nThe failing operator was created at: " << sites << "\n";
+        if (site_detail.size()) report << site_detail;
     } else {
         report << "\n[Async Backtrace]: unavailable\n";
     }
