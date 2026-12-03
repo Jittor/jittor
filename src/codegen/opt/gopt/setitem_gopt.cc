@@ -439,6 +439,10 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     if (op->storage_view || op->outputs().size() != 1 || op->ns.get(GetitemOp::_inplace)
             || op->flag(OpFlags::_custom_flag) || is_kept_op(op))
         return;
+    // Only lower to unchecked ReindexOp on CUDA: CPU getitem enforces exact
+    // host-side out-of-bounds IndexError checks (e.g. cross_entropy targets).
+    if (op->execution_backend() != BackendId::Cuda)
+        return;
     Var* in = op->inputs().front();
     Var* out = op->outputs().front();
     int nin = (int)in->shape.size();

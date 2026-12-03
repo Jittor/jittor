@@ -16,8 +16,12 @@ from jittor_core import _fast_permute, _fast_transpose, _fast_unsqueeze, _fast_v
 from .flags import flag_scope, flags as _runtime_flags
 from .._runtime.acl_clamp import dispatch_acl_clamp
 from .._runtime.backend_libraries import get_library as _get_library
-from .._runtime.dispatch import register_kernel as _register_kernel, try_dispatch as _try_dispatch
+from .._runtime.dispatch import backend_op as _backend_op, register_kernel as _register_kernel, try_dispatch as _try_dispatch
 from .._runtime.dispatch import dispatch_context as _dispatch_context
+
+_BACKEND_UNARY_EXT = _backend_op("unary_ext")
+_BACKEND_LINALG_PAIR = _backend_op("linalg_pair")
+_BACKEND_MASKED_FILL = _backend_op("masked_fill")
 
 unary = ops.unary
 int32 = ops.int32
@@ -289,7 +293,7 @@ def to_device(self, device):
     # Testing `location() != "cpu"` also accepted "none", which is what an
     # unmaterialized Var reports -- so `x.cpu().cuda()` with no sync in between
     # matched the index, skipped the copy and silently stayed on the host.
-    if device == self.device_id and self.location() == "device":
+    if self.placement_backend > 0 and device == self.device_id and self.location() == "device":
         return self
     return _core_to_device(self, device)
 
@@ -315,37 +319,38 @@ def _copy_to_cpu(self):
 Var._copy_to_cpu = _copy_to_cpu
 
 
-def _device(self):
-    '''Where this Var's data is, as a torch-style ``"cpu"`` or ``"cuda:N"``.
+def _logical_device_spelling(var):
+    '''Logical placement of ``var`` as ``"cpu"``, ``"cuda:N"``, or ``"npu:N"``.
 
-    Reports the residency :meth:`location` reports, not the global
-    ``use_cuda`` flag: a Var that has been copied to the host reads ``"cpu"``
-    even while the flag is on. A Var whose data has not been produced yet has
-    no residency to report, so it answers with where it will land -- the
-    current device when the flag is on, the host when it is off -- which is
-    what ``location() == "none"`` means.
-
-    ``device_id`` is the index alone and keeps the source device across a
-    ``cpu()``; this is the pair, and it is what a torch caller reads.
+    Explicit placement (``placement_backend >= 0``) is authoritative even when
+    the executor temporarily parked the bytes in host memory (e.g., via
+    ``migrate_to_cpu()``) or before materialization. Unplaced native Vars follow
+    the ambient runtime backend rather than temporary host staging.
     '''
-    where = self.location()
-    if where == "cpu":
+    pb = ori_int(var.placement_backend)
+    if pb == 0:
         return "cpu"
-    if where in ("device", "disk"):
-        return "cuda:%d" % ori_int(self.device_id)
-    # Not materialized: no allocation exists to ask, so report the placement it
-    # will get. A test that wants the settled answer syncs first.
-    if getattr(self, "_pending_host_copy", False):
-        # ...except for a pending `.cpu()`, whose destination is already
-        # decided. See _copy_to_cpu.
+    if pb > 0:
+        backend = "npu" if pb == 2 else "cuda"
+        index = ori_int(var.device_id)
+        if index < 0:
+            cur_fn = getattr(core, "current_device", None)
+            index = ori_int(cur_fn()) if cur_fn is not None else 0
+        return "%s:%d" % (backend, index if index >= 0 else 0)
+    if getattr(var, "_pending_host_copy", False):
         return "cpu"
     import jittor as _jt
     if not _jt.flags.use_cuda:
         return "cpu"
-    index = ori_int(self.device_id)
-    return "cuda:%d" % (index if index >= 0 else ori_int(core.current_device()))
+    accel_kind = "npu" if getattr(_jt.compiler, "has_acl", False) else "cuda"
+    index = ori_int(var.device_id)
+    if index < 0:
+        cur_fn = getattr(core, "current_device", None)
+        index = ori_int(cur_fn()) if cur_fn is not None else 0
+    return "%s:%d" % (accel_kind, index if index >= 0 else 0)
 
-Var.device = property(_device)
+
+Var.device = property(_logical_device_spelling)
 
 def float_auto(x):
     import jittor as jt
@@ -1223,6 +1228,20 @@ def _clamp_cpu(x, min_v=None, max_v=None):
 _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
+    # Unified differentiable backend clamp for scalar float/int bounds.
+    # Preserve pending binary.add chains so downstream residual_layer_norm
+    # and elementwise fusion can absorb clamp(a + b, lo, hi).
+    if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+            and not (not x.is_finished and x._producer_op() == "binary.add")
+            and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
+            and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))):
+        lo = 0.0 if min_v is None else ori_float(min_v)
+        hi = 0.0 if max_v is None else ori_float(max_v)
+        cflags = (1 if min_v is not None else 0) | (2 if max_v is not None else 0)
+        if (not (cflags == 3 and lo > hi)) and (lo == lo) and (hi == hi):
+            res = _BACKEND_UNARY_EXT(x, 27, lo, hi, cflags)
+            if res is not None:
+                return res
     # `_clamp_cpu`'s graph built natively, when nothing but `_clamp_cpu` could
     # be dispatched to. The native path declines (NotImplemented) for any
     # input it does not render exactly -- a Var or numpy bound, a bool, an
@@ -1281,6 +1300,10 @@ def _outer_cpu(x, y):
 _register_kernel("outer", "*", _outer_cpu)
 
 def outer(x, y):
+    if isinstance(x, Var) and isinstance(y, Var) and x.ndim == 1 and y.ndim == 1:
+        res = _BACKEND_LINALG_PAIR(x, y, 0, 0)
+        if res is not None:
+            return res
     return _try_dispatch("outer", x, y)
 
 Var.outer = outer
@@ -1428,6 +1451,16 @@ Var.type_as = type_as
 Var.astype = Var.cast
 
 def masked_fill(x, mask, value):
+    if (
+        isinstance(x, Var)
+        and isinstance(mask, Var)
+        and isinstance(value, (ori_int, ori_float, ori_bool))
+        and x.shape == mask.shape
+        and (_jittor_dtype_name(x.dtype) != "int64" or not isinstance(value, ori_int) or abs(value) <= (1 << 53))
+    ):
+        res = _BACKEND_MASKED_FILL(x, mask, ori_float(value))
+        if res is not None:
+            return res
     import jittor as jt
     return jt.ternary(mask, value, x)
 

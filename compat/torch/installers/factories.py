@@ -9,6 +9,9 @@ Split out of the tensor installer, which it runs as part of.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core import var as _native_creation
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_SHAPE = backend_op("shape")
 
 import functools
 import inspect
@@ -378,10 +381,26 @@ def randperm(*args, **kwargs):
 
 
 def tril(*args, **kwargs):
+    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
+        if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
+            x = args[0]
+            if x.ndim >= 2:
+                diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
+                res = _BACKEND_SHAPE(x, 0, int(diag), 3)
+                if res is not None:
+                    return res
     return _invoke_factory("tril", args, kwargs)
 
 
 def triu(*args, **kwargs):
+    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
+        if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
+            x = args[0]
+            if x.ndim >= 2:
+                diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
+                res = _BACKEND_SHAPE(x, 0, int(diag), 2)
+                if res is not None:
+                    return res
     return _invoke_factory("triu", args, kwargs)
 
 

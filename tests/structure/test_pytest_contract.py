@@ -3,6 +3,7 @@
 from __future__ import print_function
 
 import ast
+from functools import lru_cache
 import importlib.util
 import os
 from pathlib import Path
@@ -31,6 +32,12 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_ROOT = REPO_ROOT / "tests"
+
+
+@lru_cache(maxsize=None)
+def _parsed_ast(path):
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
 
 _ALLOWED_COLLECTION_GENERATORS = {
     ("backends/parity/test_device_parity.py", "_install"),
@@ -398,7 +405,7 @@ def test_native_tests_do_not_claim_torch_namespace_during_collection():
         relative = path.relative_to(REPO_ROOT).as_posix()
         if relative.startswith(torch_mode_paths):
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         for node in _runtime_nodes(tree):
             imported = []
             if isinstance(node, ast.Import):
@@ -537,7 +544,7 @@ def test_complete_suite_runner_uses_the_last_summary():
 
 def test_network_access_is_explicitly_marked():
     path = TEST_ROOT / "bindings" / "test_trace_var.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = _parsed_ast(path)
     functions = {
         node.name: {_dotted_name(decorator) for decorator in node.decorator_list}
         for node in ast.walk(tree)
@@ -689,7 +696,7 @@ def test_the_mixin_rule_only_looks_where_pytest_collects():
 
 def test_optimizer_roundtrip_helper_is_not_collected_as_a_test():
     path = TEST_ROOT / "optim" / "test_optimizer_save_load.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    tree = _parsed_ast(path)
     module_tests = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
     assert "test_optim" not in module_tests
     assert "_run_optimizer_roundtrip" in module_tests
@@ -723,7 +730,7 @@ def test_private_test_method_holders_are_plain_mixins():
     """
     offenders = []
     for path in _test_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         for node in _collectible_classes(tree):
             if not node.name.startswith("_"):
                 continue
@@ -766,23 +773,31 @@ def _fixtures_declared_in(tree):
     return names
 
 
-def _fixtures_from_conftests(path):
+@lru_cache(maxsize=None)
+def _fixtures_in_file(file_path):
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    except SyntaxError:
+        return frozenset()
+    return frozenset(_fixtures_declared_in(tree))
+
+
+@lru_cache(maxsize=None)
+def _fixtures_from_conftest_dir(directory):
     # Both root adapters register this one plugin before collection.
-    policy = TEST_ROOT / "_helpers/pytest_policy.py"
-    names = _fixtures_declared_in(ast.parse(policy.read_text(encoding="utf-8")))
-    directory = path.parent
+    names = set(_fixtures_in_file(TEST_ROOT / "_helpers/pytest_policy.py"))
+    current = directory
     while True:
-        conftest = directory / "conftest.py"
+        conftest = current / "conftest.py"
         if conftest.is_file():
-            try:
-                names |= _fixtures_declared_in(
-                    ast.parse(conftest.read_text(encoding="utf-8"), filename=str(conftest))
-                )
-            except SyntaxError:
-                pass
-        if directory == REPO_ROOT:
-            return names
-        directory = directory.parent
+            names |= _fixtures_in_file(conftest)
+        if current == REPO_ROOT or current.parent == current:
+            return frozenset(names)
+        current = current.parent
+
+
+def _fixtures_from_conftests(path):
+    return _fixtures_from_conftest_dir(path.parent)
 
 
 def _parametrized_arguments(node):
@@ -822,7 +837,7 @@ def test_module_level_helpers_are_not_named_like_tests():
     """
     offenders = []
     for path in all_test_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         available = _BUILTIN_FIXTURES | _fixtures_declared_in(tree) | _fixtures_from_conftests(path)
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -865,7 +880,7 @@ def _without_docstring(body):
 def test_test_bodies_do_not_start_with_an_unconditional_return():
     offenders = []
     for path in _test_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         for node in _test_functions(tree):
             body = _without_docstring(node.body)
             if body and isinstance(body[0], ast.Return):
@@ -880,7 +895,7 @@ def test_test_bodies_do_not_start_with_an_unconditional_return():
 def test_tests_do_not_use_constant_true_skip_decorators():
     offenders = []
     for path in _test_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
@@ -926,7 +941,7 @@ def test_test_modules_do_not_import_other_test_modules():
     test_module_stems = {path.stem for path in test_files}
     violations = []
     for path in test_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         for node in ast.walk(tree):
             imported = []
             if isinstance(node, ast.Import):
@@ -1082,7 +1097,7 @@ def test_test_modules_avoid_collection_time_backend_side_effects():
     violations = []
     for path in _test_files():
         relative_text = relative_test_path(path).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = _parsed_ast(path)
         violations.extend(_collection_side_effects(relative_text, tree))
     assert not violations, "collection must not execute tests or mutate backends:\n" + "\n".join(
         violations
@@ -1158,3 +1173,37 @@ def test_the_collection_scanner_reaches_decorators_class_bodies_and_defaults():
         "blind_spot.py:29 imports triton during collection",
         "blind_spot.py:31 writes jt.flags.use_cuda during collection",
     ], found
+
+
+def test_notebook_structure_checks_are_not_marked_manual_or_slow():
+    """Static structure checks in test_notebooks.py must not be skipped as manual."""
+    notebook_file = REPO_ROOT / "tests/integration/test_notebooks.py"
+
+    class FakeItem:
+        def __init__(self, markers):
+            self.fspath = str(notebook_file)
+            self._markers = dict(markers)
+
+        def get_closest_marker(self, name):
+            return self._markers.get(name)
+
+        def add_marker(self, mark):
+            self._markers[mark.name] = mark
+
+    class FakeConfig:
+        class option:
+            file_or_dir = []
+
+        def getoption(self, name):
+            return False
+
+    structure_item = FakeItem({"structure": SimpleNamespace(name="structure")})
+    execution_item = FakeItem({})
+    pytest_policy.pytest_collection_modifyitems(FakeConfig(), [structure_item, execution_item])
+
+    assert "manual" not in structure_item._markers
+    assert "slow" not in structure_item._markers
+    assert "skip" not in structure_item._markers
+    assert "manual" in execution_item._markers
+    assert "slow" in execution_item._markers
+    assert "skip" in execution_item._markers

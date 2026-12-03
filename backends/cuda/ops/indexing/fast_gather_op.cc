@@ -1,0 +1,178 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#include "ops/indexing/fast_gather_op.h"
+#include "core/var.h"
+#include "ops/composite/index_bounds.h"
+#include "ops/op_register.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/device.h"
+
+namespace jittor {
+
+JT_DEFINE_NODE_POOL(FastGatherOp)
+
+DECLARE_FLAG(bool, no_grad);
+
+FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
+    : x(x), idx(idx), out(nullptr), dim(d), mode(mode) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_gather requires CUDA";
+    USER_CHECK(mode >= 0 && mode <= 2) << "fast_gather invalid mode";
+    USER_CHECK(idx->dtype() == ns_int32 || idx->dtype() == ns_int64) << "fast_gather requires int32/int64 idx";
+    int eb = static_cast<int>(x->dsize());
+    USER_CHECK(eb == 1 || eb == 2 || eb == 4 || eb == 8) << "fast_gather unsupported element size";
+    if (mode != 2) {
+        int ndim = static_cast<int>(x->shape.size());
+        USER_CHECK(ndim >= 1) << "fast_gather requires rank >= 1";
+        if (dim < 0) dim += ndim;
+        USER_CHECK(dim >= 0 && dim < ndim) << "fast_gather dim out of range";
+        if (mode == 0) {
+            USER_CHECK(idx->shape.size() == x->shape.size()) << "gather rank mismatch";
+            for (int i = 0; i < ndim; ++i) {
+                if (i != dim) USER_CHECK(idx->shape[i] == x->shape[i]) << "gather non-dim shape mismatch";
+            }
+        } else {
+            USER_CHECK(idx->shape.size() == 1) << "index_select requires 1D idx";
+        }
+    }
+    if (!x->is_contiguous() || !idx->is_contiguous()) {
+        VarPtr xc = x->is_contiguous() ? VarPtr(x) : contiguous_storage(x);
+        VarPtr ic = idx->is_contiguous() ? VarPtr(idx) : contiguous_storage(idx);
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, int, int>("fast_gather");
+        forward(ctor(xc.ptr, ic.ptr, dim, mode));
+        return;
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    bool grad_off = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_off) {
+        idx->set_flag(VarFlags::_needed_by_backward);
+    }
+}
+
+void FastGatherOp::infer_shape() {
+    if (mode == 0 || mode == 2) {
+        out->set_shape(idx->shape);
+    } else {
+        NanoVector oshape;
+        for (int i = 0; i < (int)x->shape.size(); ++i)
+            oshape.push_back(i == dim ? idx->shape[0] : x->shape[i]);
+        out->set_shape(oshape);
+    }
+}
+
+void FastGatherOp::run() {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!out->num) return;
+    int idx_is_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
+    int eb = static_cast<int>(x->dsize());
+    if (mode == 2) {
+        cuda_fast_take(x->mem_ptr, idx->mem_ptr, out->mem_ptr, x->num, idx->num, idx_is_i64, eb,
+                       device_index_fault());
+        return;
+    }
+    int ndim = static_cast<int>(x->shape.size());
+    int64_t outer = 1, inner = 1;
+    for (int i = 0; i < dim; ++i) outer *= x->shape[i];
+    for (int i = dim + 1; i < ndim; ++i) inner *= x->shape[i];
+    int64_t x_dim = x->shape[dim];
+    if (mode == 0) {
+        cuda_fast_gather(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[dim], inner, idx_is_i64, eb,
+                         dim, device_index_fault());
+    } else {
+        cuda_fast_index_select(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[0], inner, idx_is_i64, eb,
+                               dim, device_index_fault());
+    }
+#else
+    USER_ERROR << "fast_gather requires CUDA";
+#endif
+}
+
+VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
+    (void)out_v;
+    (void)v;
+    if (v_index != 0) return nullptr;
+    static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+    static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
+    static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
+
+    VarPtr df_h;
+    Var* df = dout;
+    if (dout->dtype() != x->dtype()) {
+        df_h = make_unary(dout, x->dtype());
+        df = df_h.ptr;
+    }
+    const bool scatter_supported = (
+        x->dtype() == ns_float32 || x->dtype() == ns_float16
+        || x->dtype() == ns_bfloat16 || x->dtype() == ns_int32);
+    if (!scatter_supported) {
+        auto wrap_neg_idx = [&](Var* raw_idx, int64 limit_val) -> VarPtr {
+            static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
+            static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+            static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+            static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
+            static auto make_number = op_constructor<VarPtr, float, Var*>("number");
+            // Widen to int64 before wrapping so negative indices remain exact
+            // even when limit_val exceeds INT32_MAX (matching forward 64-bit wrap).
+            VarPtr idx64 = (raw_idx->dtype() == ns_int64)
+                ? VarPtr(raw_idx) : make_unary(raw_idx, ns_int64);
+            int64 lv = limit_val;
+            VarPtr lim_s = make_array(&lv, NanoVector(1), ns_int64);
+            lim_s->device_id = idx64->device_id;
+            if (idx64->placement.explicit_backend) lim_s->placement = idx64->placement;
+            VarPtr lim_b = make_broadcast(lim_s.ptr, idx64->shape, NanoVector());
+            VarPtr zero_i = make_number(0.0f, idx64.ptr);
+            VarPtr is_neg = make_binary(idx64.ptr, zero_i.ptr, ns_less);
+            VarPtr shifted = make_binary(idx64.ptr, lim_b.ptr, ns_add);
+            return make_ternary(is_neg.ptr, shifted.ptr, idx64.ptr);
+        };
+        if (mode == 2) {
+            VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
+            VarPtr idx_pos = wrap_neg_idx(idx_flat.ptr, x->num);
+            VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
+            VarPtr dx_flat = make_reindex_reduce(
+                df_flat.ptr, ns_add, NanoVector(x->num),
+                vector<string>{"@e0(i0)"}, vector<string>{}, vector<Var*>{idx_pos.ptr});
+            return make_reshape(dx_flat.ptr, x->shape);
+        }
+        VarPtr idx_pos = wrap_neg_idx(idx, x->shape[dim]);
+        int ndim = static_cast<int>(x->shape.size());
+        vector<string> indexes;
+        indexes.reserve(static_cast<size_t>(ndim));
+        string idx_expr;
+        if (mode == 0) {
+            idx_expr = "@e0(";
+            for (int a = 0; a < ndim; ++a) {
+                if (a > 0) idx_expr += ",";
+                idx_expr += "i" + std::to_string(a);
+            }
+            idx_expr += ")";
+        } else {
+            idx_expr = "@e0(i" + std::to_string(dim) + ")";
+        }
+        for (int a = 0; a < ndim; ++a) {
+            indexes.push_back(a == dim ? idx_expr : ("i" + std::to_string(a)));
+        }
+        return make_reindex_reduce(
+            df, ns_add, x->shape, move(indexes), vector<string>{}, vector<Var*>{idx_pos.ptr});
+    }
+    if (mode == 0) {
+        return make_scatter(x, idx, df, dim, 1.0, 1, true);
+    }
+    if (mode == 1) {
+        return make_scatter(x, idx, df, dim, 1.0, 2, true);
+    }
+    // mode == 2 (take): scatter_add into flat x->num then reshape to x->shape
+    VarPtr x_flat = make_reshape(x, NanoVector(x->num));
+    VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
+    VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
+    VarPtr dx_flat = make_scatter(x_flat.ptr, idx_flat.ptr, df_flat.ptr, 0, 1.0, 1, true);
+    return make_reshape(dx_flat.ptr, x->shape);
+}
+
+} // namespace jittor

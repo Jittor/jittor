@@ -9,7 +9,7 @@ from ...tensor_layout import (
     CHANNELS_LAST_3D, copy_channels_last_3d, is_channels_last_3d, suggests_channels_last_3d,
 )
 from ...amp import _autocast_state, _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
-from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _var_is_cpu_resident
+from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, _var_is_cpu_resident
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _promote_pair
 from . import interleaved_rope
@@ -234,8 +234,64 @@ def _strip_assignment_leading_axes(value, region_rank):
     return value
 
 
+def _try_scalar_slice_fill(self, slices, value):
+    if (not (_owner.jt.flags.no_grad or self.is_stop_grad())
+            or not _owner.jt.flags.use_cuda
+            or not _owner.jt.has_cuda
+            or isinstance(value, _NativeVar)
+            or not isinstance(value, (int, float, bool))):
+        return False
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > (1 << 53):
+        return False
+    if getattr(self, '_torch_data_owner', None) is not None:
+        return False
+    shape = self.shape
+    ndim = len(shape)
+    if ndim < 1 or ndim > 8:
+        return False
+    parts = slices if isinstance(slices, tuple) else (slices,)
+    if len(parts) > ndim:
+        return False
+    starts, lens, steps = [], [], []
+    for axis, part in enumerate(parts):
+        dim_size = int(shape[axis])
+        if isinstance(part, slice):
+            if (part.start is not None
+                    and not (isinstance(part.start, int) and not isinstance(part.start, bool))):
+                return False
+            if (part.stop is not None
+                    and not (isinstance(part.stop, int) and not isinstance(part.stop, bool))):
+                return False
+            step = 1 if part.step is None else part.step
+            if not isinstance(step, int) or isinstance(step, bool) or step < 1:
+                return False
+            start, stop, step = part.indices(dim_size)
+            length = (stop - start + step - 1) // step if stop > start else 0
+            starts.append(start)
+            lens.append(length)
+            steps.append(step)
+        elif isinstance(part, int) and not isinstance(part, bool):
+            idx = part + dim_size if part < 0 else part
+            if idx < 0 or idx >= dim_size:
+                return False
+            starts.append(idx)
+            lens.append(1)
+            steps.append(1)
+        else:
+            return False
+    for axis in range(len(parts), ndim):
+        starts.append(0)
+        lens.append(int(shape[axis]))
+        steps.append(1)
+    if self._mem_ptr_now and not _owner.jt.core._state_capture_active():
+        _owner.jt.graph_replay_barrier("an in-place storage update requires step capture")
+    return self._try_slice_fill_write(starts, lens, steps, float(value))
+
+
 def _torch_setitem(self, slices, value):
     if _try_captured_indexed_store(self, slices, value):
+        return self
+    if _try_scalar_slice_fill(self, slices, value):
         return self
     slices = _normalize_index_sequence(slices)
     _context = get_install_context(_owner.jt)
@@ -1289,11 +1345,9 @@ def _to(self, *args, **kwargs):
     memory_format = kwargs.get("memory_format")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
         raise NotImplementedError("to supports preserve_format, contiguous_format and channels_last_3d")
-    # The keyword form accepts accelerator indices as well as device objects.
-    if "device" in kwargs:
-        dev = kwargs["device"]
-        if _owner._is_index(dev):
-            dev = _owner.device(dev)
+    # The keyword form accepts accelerator indices, strings, and device objects.
+    if "device" in kwargs and kwargs["device"] is not None:
+        dev = _normalize_device_arg(kwargs["device"], "torch.Tensor.to")
     # Only the two keywords that can *carry* a device or a dtype join the
     # positional scan. Sweeping every keyword value into it dragged
     # `memory_format="contiguous_format"` through the string branch below,
@@ -1304,14 +1358,21 @@ def _to(self, *args, **kwargs):
     if unknown:
         raise TypeError("to() got an unexpected keyword argument %r"
                         % (sorted(unknown)[0],))
-    scanned = list(args)
-    if kwargs.get("dtype") is not None:
-        scanned.append(kwargs["dtype"])
-    for a in scanned:
+    if "dtype" in kwargs and kwargs["dtype"] is not None:
+        raw_dt = kwargs["dtype"]
+        if isinstance(raw_dt, _owner.dtype):
+            ds = raw_dt.name
+        elif type(raw_dt) is type and raw_dt in _PYTHON_SCALAR_DTYPES:
+            ds = _PYTHON_SCALAR_DTYPES[raw_dt]
+        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in _owner.dtype._registry:
+            ds = raw_dt.replace("torch.", "")
+        else:
+            raise TypeError("to() expected dtype to be a torch.dtype, got %r" % (raw_dt,))
+    for a in args:
         if isinstance(a, _owner.dtype):
             ds = a.name
         elif isinstance(a, _owner.device):
-            dev = a
+            dev = _normalize_device_arg(a, "torch.Tensor.to")
         elif isinstance(a, _NativeVar):
             # .to(other) copies other's dtype AND device.
             ds = _jittor_dtype_name(a.dtype)
@@ -1339,27 +1400,8 @@ def _to(self, *args, **kwargs):
             bare = a.replace("torch.", "")
             if bare in _owner.dtype._registry:
                 ds = bare
-            elif bare.split(":")[0] in ("cpu", "cuda", "npu"):
-                dev = bare
             else:
-                # An unrecognised string used to fall off the end of this
-                # chain and be **dropped**: `x.to("cuda1")` -- any typo, or a
-                # device type this layer does not serve -- returned the tensor
-                # unchanged on the ambient device, with no error, while the
-                # caller believed it had moved. A string that is not a device
-                # type at all is refused by `device()` with torch's own
-                # message; one that is a real torch device this layer cannot
-                # place a tensor on goes through the stub policy, so it fails
-                # loudly by default and is still escapable with
-                # JITTOR_TORCH_ALLOW_STUB=1 for the meta-device flows that
-                # only ever read the result back.
-                _owner.device(bare.split(":")[0])
-                _unimplemented(
-                    "torch.Tensor.to(%r)" % (a,),
-                    "hand back a tensor that is still on its old device while "
-                    "reporting that the move to %r succeeded" % (a,),
-                    "This layer places tensors on cpu, cuda and npu only.",
-                    stub_result=None)
+                dev = _normalize_device_arg(a, "torch.Tensor.to")
     if dev is None:
         dev = self.device
     channels_last = memory_format == CHANNELS_LAST_3D
@@ -1374,15 +1416,9 @@ def _to(self, *args, **kwargs):
         if out.placement_backend >= 0:
             out = _owner._make_cuda_resident(out, force=True, device=dev)
             return _to_channels_last_3d(self, out, copy) if channels_last else out
-        out = _owner._make_cuda_resident(out, force=True)
-        # .to("cuda:N") copies across devices when N is not where the Var
-        # already is; a bare .to("cuda") names the *current* device, as in
-        # torch -- not "wherever it already is".
-        moved = _owner._move_to_cuda_index(
-            out, dev, _owner.current_accelerator_index())
-        if moved is not out and getattr(out, "_torch_0d", False):
-            moved._torch_0d = True
-        out = moved
+        out = _owner._make_cuda_resident(out, force=True, device=dev)
+        if out is not self and getattr(self, "_torch_0d", False):
+            out._torch_0d = True
     if getattr(self, "_torch_0d", False):
         out._torch_0d = True
     return _to_channels_last_3d(self, out, copy) if channels_last else out

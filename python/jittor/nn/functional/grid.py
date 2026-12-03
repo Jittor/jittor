@@ -9,8 +9,6 @@ from .interpolation import _interpolate
 from ..._runtime.dispatch import register_kernel, select_kernel
 
 _CUDA_GRID_SAMPLE_LOADED = False
-_CUDA_EAGER_GS2D = getattr(jt.core, "_cuda_eager_grid_sample_2d", None)
-_CUDA_EAGER_AFFINE4D = getattr(jt.core, "_cuda_eager_affine_grid_4d", None)
 _GS_MODE_MAP = {"bilinear": 0, "nearest": 1}
 _GS_PAD_MAP = {"zeros": 0, "border": 1, "reflection": 2}
 
@@ -143,10 +141,6 @@ def make_base_grid_5D(theta, N, C, D, H, W, align_corners):
 
 
 def affine_grid_generator_4D(theta, N, C, H, W, align_corners):
-    if _CUDA_EAGER_AFFINE4D is not None:
-        eager = _CUDA_EAGER_AFFINE4D(theta, int(N), int(H), int(W), bool(align_corners))
-        if eager is not None:
-            return eager
     from ..._runtime.dispatch import try_dispatch
 
     _ensure_cuda_grid_sample()
@@ -165,7 +159,7 @@ def affine_grid_generator_5D(theta, N, C, D, H, W, align_corners):
 
 
 def affine_grid(theta, size, align_corners=False):
-    assert _jittor_dtype_name(theta.dtype) in ["float", "float32", "float64"]
+    assert _jittor_dtype_name(theta.dtype) in ["float", "float16", "bfloat16", "float32", "float64"]
     assert min(size) > 0
     assert len(size) in [4, 5]
     if len(size) == 4:
@@ -339,12 +333,6 @@ def grid_sample(
     assert padding_mode in ["zeros", "border", "reflection"], (
         f"grid_sample padding_mode must be zeros, border or reflection, got {padding_mode!r}"
     )
-    if _CUDA_EAGER_GS2D is not None:
-        eager = _CUDA_EAGER_GS2D(
-            input, grid, _GS_MODE_MAP[mode], _GS_PAD_MAP[padding_mode], bool(align_corners)
-        )
-        if eager is not None:
-            return eager
     _ensure_cuda_grid_sample()
     kernel = select_kernel("nn.grid_sample", input, grid, mode, padding_mode, align_corners)
     if kernel is not None:

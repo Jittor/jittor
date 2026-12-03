@@ -1,0 +1,148 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#pragma once
+#include <Python.h>
+#include "core/common.h"
+#include "runtime/backend.h"
+#include "type/nano_string.h"
+
+namespace jittor {
+
+// Unified backend operator slots. Frontends (python/jittor and compat/torch)
+// dispatch through these backend-neutral slots rather than naming backend-
+// specific operators (e.g. CUDA fast_* ops). Each backend registers its own
+// native differentiable implementation into the flat lock-free table below.
+enum class BackendOpSlot : uint16_t {
+    UnaryExt = 0,
+    BinaryExt,
+    Silu,
+    Glu,
+    Prelu,
+    Softmax,
+    Loss,
+    NllLoss,
+    CosineSim,
+    LayerNorm,
+    RmsNorm,
+    ReduceExt,
+    ArgReduce,
+    Scan,
+    Cumminmax,
+    CountNonzero,
+    Order,
+    Unique,
+    Nonzero,
+    MaskedSelect,
+    Searchsorted,
+    Embedding,
+    Gather,
+    Scatter,
+    MaskedFill,
+    Shape,
+    Repeat,
+    Cat2,
+    CatN,
+    SliceFill,
+    AvgPool,
+    MaxPool,
+    Resize,
+    GridSample,
+    AffineGrid,
+    Pad4d,
+    Dot,
+    LinalgPair,
+    kCount
+};
+
+constexpr size_t kBackendOpSlotCount = static_cast<size_t>(BackendOpSlot::kCount);
+constexpr size_t kBackendSlotBackendCount = 5; // Cpu, Cuda, Acl, Rocm, Corex
+
+enum BackendDtypeBits : uint32_t {
+    kDtypeNone     = 0u,
+    kDtypeFloat32  = 1u << 0,
+    kDtypeFloat16  = 1u << 1,
+    kDtypeBFloat16 = 1u << 2,
+    kDtypeFloat64  = 1u << 3,
+    kDtypeInt32    = 1u << 4,
+    kDtypeInt64    = 1u << 5,
+    kDtypeInt16    = 1u << 6,
+    kDtypeInt8     = 1u << 7,
+    kDtypeUInt8    = 1u << 8,
+    kDtypeBool     = 1u << 9,
+    kDtypeFloat3   = kDtypeFloat32 | kDtypeFloat16 | kDtypeBFloat16,
+    kDtypeFloat4   = kDtypeFloat3 | kDtypeFloat64,
+    kDtypeInt32_64 = kDtypeInt32 | kDtypeInt64,
+    kDtypeBasic6   = kDtypeFloat3 | kDtypeInt32 | kDtypeInt64 | kDtypeBool,
+    kDtypeAll      = 0x3FFu,
+};
+
+inline uint32_t backend_dtype_bit(NanoString dt) {
+    if (dt == ns_float32) return kDtypeFloat32;
+    if (dt == ns_float16) return kDtypeFloat16;
+    if (dt == ns_bfloat16) return kDtypeBFloat16;
+    if (dt == ns_float64) return kDtypeFloat64;
+    if (dt == ns_int32) return kDtypeInt32;
+    if (dt == ns_int64) return kDtypeInt64;
+    if (dt == ns_int16) return kDtypeInt16;
+    if (dt == ns_int8) return kDtypeInt8;
+    if (dt == ns_uint8) return kDtypeUInt8;
+    if (dt == ns_bool) return kDtypeBool;
+    return kDtypeNone;
+}
+
+// Fast Python vectorcall backend handler:
+// - Returns a new PyObject* reference when handled.
+// - Returns nullptr with NO Python error set to decline (caller falls back).
+// - Returns nullptr WITH a Python error set to propagate a real error.
+using BackendPyDispatchFn = PyObject* (*)(PyObject* const* args, Py_ssize_t nargs);
+
+struct BackendOpEntry {
+    BackendPyDispatchFn py_fn = nullptr;
+    const char* impl_name = "";
+    uint32_t dtype_mask = 0;
+    bool allow_amp = false;
+};
+
+EXTERN_LIB const char* backend_op_slot_name(BackendOpSlot slot);
+EXTERN_LIB bool parse_backend_op_slot(const string& name, BackendOpSlot& out);
+
+EXTERN_LIB void register_backend_op(
+    BackendId backend,
+    BackendOpSlot slot,
+    BackendPyDispatchFn py_fn,
+    const char* impl_name,
+    uint32_t dtype_mask,
+    bool allow_amp = false);
+
+EXTERN_LIB const BackendOpEntry& lookup_backend_op(BackendId backend, BackendOpSlot slot);
+EXTERN_LIB vector<string> backend_dtype_mask_names(uint32_t dtype_mask);
+
+class RegisterBackendOp {
+public:
+    RegisterBackendOp(BackendId backend, BackendOpSlot slot,
+                      BackendPyDispatchFn py_fn, const char* impl_name,
+                      uint32_t dtype_mask, bool allow_amp = false) {
+        register_backend_op(backend, slot, py_fn, impl_name, dtype_mask, allow_amp);
+    }
+};
+
+// Returns a fast C++ vectorcall callable for `slot_name` (or raises ValueError
+// if `slot_name` is unknown). Calling it dispatches directly into the active
+// backend's registered op or returns None when the backend declines.
+// @pyjt(_get_backend_op)
+PyObject* get_backend_op_callable(const string& slot_name);
+
+// Introspection APIs for tests and diagnostics.
+// @pyjt(backend_dispatched_ops)
+vector<string> backend_dispatched_ops(const string& backend);
+
+// @pyjt(backend_op_dtypes)
+vector<string> backend_op_dtypes(const string& backend, const string& slot_name);
+
+// @pyjt(backend_op_impl_name)
+string backend_op_impl_name(const string& backend, const string& slot_name);
+
+} // namespace jittor

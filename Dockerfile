@@ -28,15 +28,16 @@ RUN python3 -m venv "${VIRTUAL_ENV}" \
 
 WORKDIR /opt/jittor
 
-COPY pyproject.toml setup.py README.md MANIFEST.in LICENSE.txt ./
 COPY requirements/examples.txt ./requirements/examples.txt
+RUN python -m pip install --no-cache-dir -r requirements/examples.txt
+
+COPY pyproject.toml setup.py README.md MANIFEST.in LICENSE.txt ./
 COPY python ./python
 COPY src ./src
 COPY backends ./backends
 COPY examples ./examples
 
 RUN python -m pip install --no-cache-dir . \
-    && python -m pip install --no-cache-dir -r requirements/examples.txt \
     && find examples/notebooks -type f -name '*.md' ! -name README.md -print0 \
        | xargs -0 -n1 python -m jupytext --to ipynb \
     && nvcc_path= python -m jittor.selftest

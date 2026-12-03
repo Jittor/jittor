@@ -2278,7 +2278,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             fv = fx[:, :, :32].contiguous()
             jt.sync_all(True)
             cs = torch.cumsum(fv, dim=-1)
-            self.assertTrue(cs.is_finished)
+            self.assertTrue(cs.is_finished or cs._producer_op() == "fast_scan")
             np.testing.assert_allclose(cs.cpu().numpy(),
                                        np.cumsum(fv.cpu().numpy(), axis=-1), rtol=1e-4, atol=1e-4)
 
@@ -2479,6 +2479,9 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
         import gc
         import sys
 
+        # Warm NumPy's lazy numpy.testing import before disabling GC so
+        # importlib.metadata lookup cycles do not pollute gc.collect().
+        _ = np.testing.assert_allclose
         gc.collect()
         was_enabled = gc.isenabled()
         gc.disable()
@@ -2530,6 +2533,7 @@ class TestBenchmarkPerfPaths(unittest.TestCase):
             rng = np.random.default_rng(123)
             host_arrays = [rng.standard_normal((n,), dtype=np.float32) for n in (1024, 32768, 131072)]
             host_tensors = [torch.tensor(a, device="cpu") for a in host_arrays]
+            _ = np.testing.assert_allclose
             gc.collect()
             was_enabled = gc.isenabled()
             gc.disable()

@@ -1,9 +1,11 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.flags import _output_requires_grad
 from enum import IntEnum as _IntEnum
 import math as _math
 import jittor as jt
 from jittor._runtime import dispatch as _dispatch_module
 from jittor.nn.backends import hooks as _backend_hooks
+from jittor.nn.functional._layout import peel_attention_qkv_views as _peel_attention_qkv_views
 from jittor.nn.functional.attention import (
     causal_mask_rewrite,
     scaled_dot_product_attention as _native_scaled_dot_product_attention,
@@ -352,18 +354,14 @@ _ROUTES = {}
 
 
 def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa):
-    """What decides where an inference call goes, or None if it is not one
+    """What decides where a CUDA SDPA call goes, or None if it is not one
     to remember.
 
-    The walk -- the flash attempt here, the native function's flash kernel,
-    then `nn.fused_attention`'s selection -- reads only these: shapes, dtypes,
-    the mask's shape and dtype, the switches, grad mode, the kernel registry
-    and the flash loader's token. 17-27 us of Python a call, where the kernel
-    it ends in builds its operator in a third of that. Whether key and value
-    are grouped heads still in the making (`_repeated_heads`) depends on how
-    they were built, so a key whose producer is a reshape is not remembered.
+    Shared across both training and inference: the key carries whether any Q/K/V
+    input requires gradients (`training`), shapes, dtypes, mask shape/dtype,
+    switches, placement, dispatch generation, and flash loader token.
     """
-    if not jt.flags.no_grad or not jt.flags.use_cuda or jt.flags.amp_reg \
+    if not jt.flags.use_cuda or jt.flags.amp_reg \
             or dropout_p or not isinstance(query, jt.Var) \
             or not isinstance(key, jt.Var) or not isinstance(value, jt.Var):
         return None
@@ -375,6 +373,8 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     if attn_mask is None:
         mask = None
     elif isinstance(attn_mask, jt.Var):
+        if _output_requires_grad(attn_mask):
+            return None
         mask = (tuple(attn_mask.shape), str(attn_mask.dtype))
     else:
         return None
@@ -389,11 +389,12 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     token = loader.backend_cache_token()
     if token is None:
         return None
+    training = bool(_output_requires_grad(query, key, value))
     # Whether flash may take float32 as half precision, which decides a
     # "dtype" miss as much as the dtypes do.
     # Where the query lives, too: a route found for device tensors is a device
     # kernel, and the same shapes on the host took it and failed.
-    return (tuple(query.shape), tuple(key.shape), tuple(value.shape),
+    return (training, tuple(query.shape), tuple(key.shape), tuple(value.shape),
             str(query.dtype), str(key.dtype), str(value.dtype), mask, bool(is_causal),
             None if scale is None else float(scale), jt.flags.device_id,
             int(query.placement_backend), int(query.device_id),
@@ -537,8 +538,10 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         route = _ROUTES.get(route_key)
         if route is not None:
             miss, kernel = route
-            from jittor.nn.functional._layout import peel_attention_qkv_views
-            pq, pk, pv, pscale = peel_attention_qkv_views(query, key, value, scale)
+            if route_key[0]:
+                pq, pk, pv, pscale = query, key, value, scale
+            else:
+                pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
             out = kernel(pq, pk, pv, attn_mask=attn_mask, dropout_p=0.0,
                          is_causal=is_causal, scale=pscale, enable_gqa=enable_gqa,
                          **({} if enable_gqa else precision_options))
@@ -582,7 +585,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     # has no kernel for.
     kernel = (_NATIVE_LAST_GROUPED if enable_gqa else _NATIVE_LAST_FUSED)[0]
     if route_key is not None and kernel is not None \
-            and miss in ("mask", "no_backend", "dtype", "head_dim") and len(_ROUTES) < 256:
+            and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)
     return out
 

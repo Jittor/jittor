@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
 #include <functional>
 #include "core/common.h"
 #include "runtime/backend.h"
@@ -97,6 +98,10 @@ EXTERN_LIB Allocator* cpu_allocator;
 // recording's owner takes the list and destroys it, which frees each block,
 // when the graph goes (see runtime/graph_capture.cc). Null otherwise.
 EXTERN_LIB vector<Allocation>* capture_held_frees;
+// Stays true from begin_capture_hold() until end_capture_hold() finishes
+// fencing every SFRL pool, so concurrent GC/trim cannot reclaim a captured
+// segment during teardown.
+EXTERN_LIB std::atomic<bool> capture_hold_active;
 // Hold one free for the recording in progress; false if none is.
 bool hold_free_for_capture(Allocator* allocator, void* mem_ptr, size_t size,
                            size_t allocation);

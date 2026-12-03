@@ -40,6 +40,10 @@ def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
 def logaddexp(input, other):
     """Return ``log(exp(input) + exp(other))`` without overflowing exp()."""
     from importlib import import_module as _import_module
+    from jittor._runtime.dispatch import backend_op
     _owner = _import_module(__package__)
+    res = backend_op("binary_ext")(input, other, 9)
+    if res is not None:
+        return res
     shift = _owner.jt.maximum(input, other)
     return shift + _owner.jt.log(_owner.jt.exp(input - shift) + _owner.jt.exp(other - shift))

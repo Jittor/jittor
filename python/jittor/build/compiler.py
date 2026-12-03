@@ -99,7 +99,7 @@ def compile_backend_sources(config, common_flags):
             # here only because a user-supplied `cc_flags`/`nvcc_flags` can
             # still carry it in.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " -O2 "
-        elif "tier0_cuda" in path or "fast_ops_cuda" in path:
+        elif "tier0_cuda" in path or "fast_ops" in path:
             # Precompiled Tier-0 and eager fast CUDA kernels keep strict IEEE
             # div/sqrt accuracy without --use_fast_math.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " --prec-div=true --prec-sqrt=true "
@@ -1305,7 +1305,27 @@ build_config = BuildConfig(
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/tier0_cuda.cu"),
                     language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops_cuda.cu"),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/runtime_state.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_f32.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_16f.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/reduce_scan.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/nn_loss_softmax.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/sorting_cub.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/indexing_shape.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/vision_pool.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/gemm_sdpa.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/cat_norm_indexing.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/linalg.cu"),
                     language="cuda", flags=cuda_sdk_flags),
     ) if has_cuda else (),
     backend_link_flags=cuda_link_flags,
@@ -1315,6 +1335,7 @@ build_config = BuildConfig(
     kernel_compile_flags=cuda_sdk_flags,
     kernel_device_link=bool(has_cuda),
     kernel_source_roots=(os.path.join(backend_root(jittor_path, "cuda"), "kernels/core"),) if has_cuda else (),
+    backend_op_roots=(os.path.join(backend_root(jittor_path, "cuda"), "ops"),) if is_cuda else (),
 )
 _backend_provider = _backend_discovery.load_backend_provider(_requested_backend)
 backend_modules = () if _backend_provider is None else (_backend_provider,)
@@ -1498,6 +1519,7 @@ def core_build_ingredients():
         "is_cuda": int(bool(is_cuda)),
         "extra_core_files": list(extra_core_files),
         "backend_sources": [vars(source) for source in build_config.backend_sources],
+        "backend_op_roots": list(build_config.backend_op_roots),
         "backend_link_flags": build_config.backend_link_flags,
         "kernel_compiler": build_config.kernel_compiler,
         "kernel_language": build_config.kernel_language,
@@ -1655,7 +1677,9 @@ def build_core(force=False):
 
     gen_jit_flags()
     gen_jit_tests()
-    op_headers = glob.glob(core_root(jittor_path)+"/ops/**/*op.h", recursive=True)
+    op_headers = sorted(glob.glob(core_root(jittor_path)+"/ops/**/*op.h", recursive=True))
+    for op_root in build_config.backend_op_roots:
+        op_headers += sorted(glob.glob(os.path.join(op_root, "**/*op.h"), recursive=True))
     jit_src = gen_jit_op_maker(op_headers)
     LOG.vvvv(jit_src)
     with open(os.path.join(cache_path, "gen", "jit_op_maker.h"), 'w', encoding='utf8') as f:
@@ -1687,6 +1711,9 @@ def build_core(force=False):
         files4 += [path for path in sorted(glob.glob(os.path.join(
             backend_root(jittor_path, "cuda"), "kernels", "core", "*_codegen.cc")))
             if path != indexing_schedule_source]
+    for op_root in build_config.backend_op_roots:
+        files4 += [path for path in sorted(glob.glob(os.path.join(op_root, "**/*.cc"), recursive=True))
+                   if not path.endswith(".jit.cc")]
     at_beginning = [
         "src/ops/op_utils.cc",
         "src/ops/op_register.cc",

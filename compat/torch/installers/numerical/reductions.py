@@ -286,6 +286,12 @@ def logsumexp(input, dim, keepdim=False):
             result = _fixed_row_logsumexp_class()()(row)
             shape = tuple(int(v) for v in input.shape[:-1])
             return result.reshape(shape + ((1,) if keepdim else ()))
+    if (isinstance(input, jt.Var) and input.ndim >= 1 and type(dim) is int
+            and dim in (-1, input.ndim - 1) and input.numel() > 0):
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("reduce_ext")(input, 3, 0.0, bool(keepdim))
+        if res is not None:
+            return res
     # The maximum is only a numerical shift. Differentiating through it
     # causes cancellation at the maximum in large rows; its derivative is
     # unnecessary because the shifted expression is invariant to the shift.

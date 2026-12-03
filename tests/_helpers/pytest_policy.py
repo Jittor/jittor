@@ -478,8 +478,9 @@ def pytest_collection_modifyitems(config, items):
         if "manual" in parts or "system" in parts:
             item.add_marker(pytest.mark.manual)
         if relative[-1] == "test_notebooks.py":
-            item.add_marker(pytest.mark.slow)
-            item.add_marker(pytest.mark.manual)
+            if item.get_closest_marker("structure") is None:
+                item.add_marker(pytest.mark.slow)
+                item.add_marker(pytest.mark.manual)
         if not manual_enabled and item.get_closest_marker("manual") is not None:
             # These probes drive Jupyter kernels or spawn their own processes
             # and do not survive being run after a thousand other tests have

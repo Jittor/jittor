@@ -41,6 +41,7 @@ struct CachingBlock {
     bool rb_red = false;
     bool in_pool = false;
     bool occupied;
+    bool in_fast_bin = false;
     // The owning allocator's allocation count when this block last became
     // free: how long a free segment has sat unused (see trim_before_growing).
     uint64 freed_at = 0;
@@ -270,7 +271,11 @@ struct SFRLAllocator : Allocator {
     // addresses remain valid while their arena is live, even when idle.
     std::atomic<bool> retain_free_segments{false};
     static list<SFRLAllocator*> sfrl_allocators;
+    // Guards `sfrl_allocators` membership and pool lifetime during iteration.
+    // Lock order: sfrl_allocators_mu -> SFRLAllocator::mutex -> leaf locks.
+    static std::mutex sfrl_allocators_mu;
     list<SFRLAllocator*>::iterator iter;
+    bool registered = false;
     CachingBlockPool* get_blocks(size_t size);
     size_t align_size(size_t size);
     size_t allocation_size(size_t size);
@@ -290,6 +295,12 @@ struct SFRLAllocator : Allocator {
     // global heap alloc/free on the hot path.
     std::vector<CachingBlock*> block_freelist;
     static constexpr size_t BLOCK_FREELIST_CAP = 4096;
+    static constexpr int FAST_BIN_CAP = 4;
+    CachingBlock* fast_bin[FAST_BIN_CAP]{};
+    int fast_bin_n = 0;
+    void remove_from_fast_bin(CachingBlock* block);
+    void evict_fast_block(CachingBlock* block);
+    void flush_fast_bin();
     size_t cached_allocation_padding = 0;
     bool padding_cached = false;
     uint64 cached_flags = 0;
@@ -304,7 +315,6 @@ struct SFRLAllocator : Allocator {
     inline SFRLAllocator(float free_ratio = 1, float min_free_size=0) : free_ratio(free_ratio), min_free_size(min_free_size) {
         small_blocks.ids = &id_space;
         large_blocks.ids = &id_space;
-        sfrl_allocators.push_front(this); iter = sfrl_allocators.begin();
     }
     inline SFRLAllocator(Allocator* underlying, float free_ratio = 1, float min_free_size=0) : SFRLAllocator(free_ratio, min_free_size) {
         setup(underlying);
@@ -321,6 +331,9 @@ struct SFRLAllocator : Allocator {
     CachingBlock* carve_free(CachingBlock* block, char* begin, char* end);
     void fence_capture(vector<Allocation>& held);
     void try_free_this_allocator();
+    void setup_unregistered(Allocator* underlying);
+    // Caller holds `sfrl_allocators_mu`; splices pre-allocated node without throwing.
+    void register_global_node_locked(list<SFRLAllocator*>& pending_node) noexcept;
     void setup(Allocator* underlying);
     uint64 flags() const override { return underlying_cached ? cached_flags : underlying->flags(); }
     int device() const override { return underlying_cached ? cached_device : underlying->device(); }

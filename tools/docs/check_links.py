@@ -117,11 +117,18 @@ def _markdown_targets(path):
 _REPOSITORY_BLOB = re.compile(r"^/Jittor/jittor/(?P<kind>blob|tree)/(?P<ref>[^/]+)/(?P<path>.+)$")
 
 
+_GIT_OBJECT_TYPE_CACHE = {}
+
+
 def _historical_target(repo_root, revision, path, kind, raw_target):
     """Validate immutable links against local Git objects, never the network."""
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    cache_root = str(Path(repo_root).resolve())
 
     def object_type(name):
+        key = (cache_root, name)
+        if key in _GIT_OBJECT_TYPE_CACHE:
+            return _GIT_OBJECT_TYPE_CACHE[key]
         result = subprocess.run(
             ("git", "--no-replace-objects", "cat-file", "-t", name),
             cwd=str(repo_root),
@@ -131,7 +138,9 @@ def _historical_target(repo_root, revision, path, kind, raw_target):
             universal_newlines=True,
             check=False,
         )
-        return result.stdout.strip() if result.returncode == 0 else None
+        resolved = result.stdout.strip() if result.returncode == 0 else None
+        _GIT_OBJECT_TYPE_CACHE[key] = resolved
+        return resolved
 
     if object_type(revision) != "commit":
         return (

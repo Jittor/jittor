@@ -7,7 +7,9 @@ from jittor import nn
 from functools import lru_cache
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.backend_libraries import library_resource
-from jittor._runtime.dispatch import optional_kernel, select_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel, select_kernel
+
+_BACKEND_SOFTMAX = backend_op("softmax")
 
 
 _MASKED_ROW_SOFTMAX_HEADER = r"""
@@ -428,15 +430,36 @@ CHECK(0 == cudaGetLastError());
         return jt.code(x.shape, x.dtype, [x], cuda_header=header, cuda_src=ordinary_source)
 
     class CodeSoftmax(jt.Function):
+        def __init__(self, fused_rel_spec=None):
+            super().__init__()
+            self._fused_rel_spec = fused_rel_spec
+
         @staticmethod
         def inference(x):
             return forward(x, True)
 
-        def execute(self, x):
+        def execute(self, *args):
+            if self._fused_rel_spec is not None:
+                from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+                    run_fused_2bmm_gather_masked_softmax_fwd,
+                )
+                out = run_fused_2bmm_gather_masked_softmax_fwd(self._fused_rel_spec, args)
+                self.save_vars = (out,) + args
+                return out
+            x = args[0]
             self.save_vars = forward(x, False)
             return self.save_vars
 
         def grad(self, grad_x):
+            if self._fused_rel_spec is not None:
+                from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+                    run_fused_2bmm_gather_masked_softmax_bwd,
+                )
+                out = self.save_vars[0]
+                saved_args = self.save_vars[1:]
+                return run_fused_2bmm_gather_masked_softmax_bwd(
+                    self._fused_rel_spec, out, grad_x, saved_args
+                )
             x = self.save_vars
             # Non-vectorized register kernels above roughly 48K columns spill
             # heavily in backward (for example, 255 registers at 65535). Keep
@@ -954,14 +977,34 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
-    if (not log and not zero_all_neg_inf and jt.flags.no_grad and not jt.flags.amp_reg
+    if (not log and not zero_all_neg_inf and not jt.flags.amp_reg
             and a.ndim == 4 and 16 <= length <= 2048
             and a.placement_backend == 1 and _dtype_name(a.dtype) == "float32"
             and not a.is_finished and a._producer_op() == "ternary"):
-        from jittor.backends.cuda.kernels.indexing.gather_cuda import try_fused_masked_gather_softmax
-        fused_masked = try_fused_masked_gather_softmax(a)
-        if fused_masked is not None:
-            return fused_masked
+        if jt.flags.no_grad:
+            from jittor.backends.cuda.kernels.indexing.gather_cuda import try_fused_masked_gather_softmax
+            fused_masked = try_fused_masked_gather_softmax(a)
+            if fused_masked is not None:
+                return fused_masked
+        elif length <= 512:
+            from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+                match_fused_2bmm_gather_masked_softmax_train,
+            )
+            matched_rel = match_fused_2bmm_gather_masked_softmax_train(a)
+            if matched_rel is not None:
+                rel_spec, rel_args = matched_rel
+                cls = _softmax_v1_cls(length, False, False)
+                return cls(rel_spec)(*rel_args)
+    if not zero_all_neg_inf and length > 0 and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
+        result = _BACKEND_SOFTMAX(a, -1, bool(log))
+        if result is not None:
+            no_grad = jt.flags.no_grad
+            if (not log and no_grad and a.ndim in (3, 4)
+                    and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                         or length >= 128)):
+                from .short_attention_cuda import record_softmax
+                record_softmax(result, a)
+            return result
     kind, threads = _softmax_schedule(length)
     cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
            if kind == "register" else

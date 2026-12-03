@@ -298,6 +298,27 @@ void CublasBatchedMatmulOp::jit_run() {
     bool has_fp64 = a->dtype() == ns_float64
         || b->dtype() == ns_float64 || c->dtype() == ns_float64
         || c->dtype() == ns_complex128;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32) {
+        const bool small_3x3 = (batch_size >= 64 && n <= 4 && m <= 4 && k <= 4);
+        const bool tiny_k = (batch_size <= 65535 && m <= 4 && k >= 32
+                             && ((k + 127) / 128) <= 65535 && ((n + 7) / 8) <= 65535);
+        const bool tiny_n = (batch_size <= 65535 && k <= 4 && m <= 256 && n >= 32
+                             && ((n + 255) / 256) <= 65535);
+        if (small_3x3 || tiny_k || tiny_n) {
+            cudaStream_t stream;
+            checkCudaErrors(cublasGetStream(handle_, &stream));
+            cuda_fast_tiny_bmm_f32(
+                static_cast<const float*>(a->mem_ptr),
+                static_cast<const float*>(b->mem_ptr),
+                static_cast<float*>(c->mem_ptr),
+                batch_size, n, m, k,
+                '@Trans_a' == 'T' ? 1 : 0, '@Trans_b' == 'T' ? 1 : 0,
+                static_cast<void*>(stream));
+            return;
+        }
+    }
+#endif
     // a: [b,n,m], b: [b,m,k], c: [b,n,k]
     CublasGemmMode mode = cublas_gemm_mode(has_fp16, has_bf16, has_fp64, c->dtype().is_complex());
     auto computeType = mode.compute;

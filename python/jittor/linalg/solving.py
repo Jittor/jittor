@@ -9,8 +9,11 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 """Linear solves, inverses, determinants and matrix powers."""
+import importlib.util as _importlib_util
+import os as _os
 import numpy as np
 
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.function import Function
 from ._helpers import (
     _cuda_gesv, _cuda_trsm, _host_lapack, _host_trsm, _is_batched, _is_cupy,
@@ -20,6 +23,94 @@ from ._helpers import (
 )
 from .results import INVEX
 from jittor._runtime.dispatch import select_kernel
+
+_CUSOLVER_PATH_REGISTERED = False
+
+
+def _ensure_cusolver_path(jt):
+    global _CUSOLVER_PATH_REGISTERED
+    if _CUSOLVER_PATH_REGISTERED:
+        return
+    _CUSOLVER_PATH_REGISTERED = True
+    setter = getattr(jt.core, "_cuda_eager_set_lib_path", None)
+    if setter is None or _importlib_util.find_spec("nvidia") is None:
+        return
+    for mod_name in ("nvidia.cu13", "nvidia.cusolver"):
+        spec = _importlib_util.find_spec(mod_name)
+        locs = getattr(spec, "submodule_search_locations", None) if spec is not None else None
+        if locs:
+            for base in locs:
+                for fn in ("libcusolver.so.12", "libcusolver.so.11", "libcusolver.so"):
+                    cand = _os.path.join(base, "lib", fn)
+                    if _os.path.isfile(cand):
+                        setter(2, cand)
+                        return
+
+
+def _materialize_cuda_f32(jt, xt):
+    pb = int(getattr(xt, "placement_backend", -1))
+    if _jittor_dtype_name(xt.dtype) != "float32" or not (pb == 1 or (pb == -1 and jt.flags.use_cuda)):
+        return None
+    src = xt.detach().stop_grad()
+    if not src.is_finished:
+        src.sync()
+    if src.location() != "device" or int(getattr(src, "device_id", -1)) < 0:
+        if pb == -1 and jt.flags.use_cuda:
+            dev = int(getattr(src, "device_id", -1))
+            src = src.to_device(dev if dev >= 0 else 0).stop_grad()
+            if not src.is_finished:
+                src.sync()
+        if src.location() != "device" or int(getattr(src, "device_id", -1)) < 0:
+            return None
+    if hasattr(src, "_storage_is_contiguous") and not src._storage_is_contiguous():
+        src = src.contiguous().stop_grad()
+        if not src.is_finished:
+            src.sync()
+    return src
+
+
+def _try_cuda_eager_f32(jt, fn_name, xt, *extra, materialize=False):
+    fn = getattr(jt.core, fn_name, None)
+    if fn is None:
+        return None
+    if not _CUSOLVER_PATH_REGISTERED:
+        _ensure_cusolver_path(jt)
+    if materialize:
+        need_grad = (not jt.flags.no_grad) and (not xt.is_stop_grad())
+        with jt.no_grad():
+            src = _materialize_cuda_f32(jt, xt)
+            if src is None:
+                return None
+            res = fn(src, *extra, need_grad)
+            if res is None:
+                src = src.clone().stop_grad()
+                src.sync()
+                res = fn(src, *extra, need_grad)
+            return res
+    return fn(xt, *extra)
+
+
+def _try_cuda_eager_solve_f32(jt, at, bt, materialize=False):
+    fn = getattr(jt.core, "_cuda_eager_solve_f32", None)
+    if fn is None:
+        return None
+    if not _CUSOLVER_PATH_REGISTERED:
+        _ensure_cusolver_path(jt)
+    if materialize:
+        need_grad = (not jt.flags.no_grad) and ((not at.is_stop_grad()) or (not bt.is_stop_grad()))
+        with jt.no_grad():
+            sa = _materialize_cuda_f32(jt, at)
+            sb = _materialize_cuda_f32(jt, bt)
+            if sa is None or sb is None:
+                return None
+            res = fn(sa, sb, need_grad)
+            if res is None:
+                sa = sa.clone().stop_grad()
+                sb = sb.clone().stop_grad()
+                jt.sync([sa, sb])
+                res = fn(sa, sb, need_grad)
+            return res
+    return fn(at, bt)
 
 
 @_batching_aware("single")
@@ -33,10 +124,10 @@ def inv(x):
     from .complex import complex_inv
     if isinstance(x, ComplexNumber):
         return complex_inv(x)
-    # Native complex takes the same path as real: numpy_code carries complex
-    # dtypes, and the backward below is written with conjugate transposes.
-    # Bridging to the ComplexNumber callback chain instead left its backward
-    # an opaque callback, so a second derivative raised.
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", x)
+    if eager is not None:
+        return eager
     return _Inv(x)(x)
 
 
@@ -81,6 +172,10 @@ class _Inv(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", xt, materialize=True)
+        if eager is not None:
+            self.mx = eager
+            return self.mx
         kernel = select_kernel("linalg_inv", xt)
         if kernel is not None:
             self.mx = kernel(xt)
@@ -237,6 +332,10 @@ def det(x):
     :param x (...,M,M):
     :return:|x| (...,1)
     """
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", x, True)
+    if eager is not None:
+        return eager
     return _Det(x)(x)
 
 
@@ -263,6 +362,10 @@ class _Det(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", xt, True, materialize=True)
+        if eager is not None:
+            self.d = eager
+            return self.d
         x_s = xt.shape[:-2]
         if len(xt.shape) == 2:
             x_s.append(1)
@@ -314,6 +417,10 @@ def slogdet(x):
     sign array decides the sign of determinant and their values can be -1,0,1.Only Real number now.0 means det is 0 and logdet is -inf.
     logdet in shape (...,1).
     """
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", x, True)
+    if eager is not None:
+        return eager
     sign, mx = _Slogdet(x)(x)
     return sign, mx
 
@@ -341,6 +448,10 @@ class _Slogdet(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", xt, True, materialize=True)
+        if eager is not None:
+            self.sign, self.logabs = eager
+            return self.sign, self.logabs
         det_s = xt.shape[:-2]
         if len(det_s) == 0:
             det_s.append(1)
@@ -448,6 +559,10 @@ class _Solve(Function):
         if self.known is not None:
             self.x = self.known
             return self.x
+        eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
+        if eager is not None:
+            self.x = eager
+            return self.x
         kernel = select_kernel("linalg_solve", at, bt)
         if kernel is not None:
             self.x = kernel(at, bt)
@@ -514,6 +629,10 @@ class _SolveTriangular(Function):
 
     def execute(self, at, bt):
         import jittor as jt
+        eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
+        if eager is not None:
+            self.x = eager
+            return self.x
         kernel = select_kernel("linalg_solve_triangular", at, bt, self.upper)
         if kernel is not None:
             self.x = kernel(at, bt, self.upper)

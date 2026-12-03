@@ -26,6 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 try:
     from _helpers.gate_scope import (  # noqa: E402
         native_arguments as gate_native_arguments,
+        smoke_ignore_arguments as gate_smoke_ignores,
         torch_arguments as gate_torch_arguments,
     )
     from _helpers.tiers import (  # noqa: E402
@@ -399,6 +400,9 @@ _SESSION_ENV_PASSTHROUGH = (
     "CUDA_HOME",
     "CUDA_PATH",
     "CUDA_VISIBLE_DEVICES",
+    "JT_BUILD_NVCC_FLAGS",
+    "JT_CCACHE",
+    "CCACHE_DIR",
     "HIP_PATH",
     "ROCM_HOME",
     "ROCM_PATH",
@@ -1084,6 +1088,14 @@ def format(session):
     session.run("ruff", "format", "--check", "--no-cache", *FORMAT_FILES)
 
 
+@nox.session(python="3.11")
+def ruff(session):
+    """Run both Ruff lint and format ratchets in one shared environment."""
+    session.install(RUFF)
+    session.run("ruff", "check", "--no-cache", *RATCHET_FILES)
+    session.run("ruff", "format", "--check", "--no-cache", *FORMAT_FILES)
+
+
 @nox.session(python="3.11", venv_backend="none")
 def imports(session):
     """Check import direction and the import-cycle ratchet.
@@ -1355,9 +1367,10 @@ def docs_links(session):
 def tutorials(session):
     """Materialize MyST sources and execute offline CPU tutorial smokes."""
     _root, env = _session_env(session, "tutorials")
-    env["JITTOR_TEST_MANUAL"] = "1"
     env["nvcc_path"] = ""
     env["JITTOR_TEST_DEVICES"] = "cpu"
+    env["JITTOR_TEST_MANUAL"] = "1"
+    env["JITTOR_TEST_REQUIRE_EXECUTION"] = "1"
     session.install(
         "-r",
         str(DOCS_REQUIREMENTS),
@@ -1641,6 +1654,9 @@ def smoke(session):
     interpreter or a Jupyter kernel, and neither is what a pull request is
     waiting to hear.
     """
+    workers = _runtime_gate_workers()
+    if not session.posargs:
+        _enforce_smoke_budget(session, workers)
     env = _require_execution(_cpu_gate_env(session))
     session.install(*CPU_GATE_REQUIREMENTS)
     session.run("python", "-c", _CPU_PROBE, env=env)
@@ -1652,9 +1668,7 @@ def smoke(session):
     # ``loadgroup``: the four tests that intentionally share module state are
     # marked as one xdist group, while independent tests in the same file can
     # run on other workers.  Full keeps loadfile's surveyed ordering.
-    workers = _runtime_gate_workers()
-    _enforce_smoke_budget(session, workers)
-    fast = ("-m", "not slow") + _xdist(workers, distribution="loadgroup")
+    fast = ("-m", "not slow") + gate_smoke_ignores() + _xdist(workers, distribution="loadgroup")
     env = _split_threads(env, workers)
     _run_pytest_once(session, gate_native_arguments() + fast, env)
     torch_env = env.copy()

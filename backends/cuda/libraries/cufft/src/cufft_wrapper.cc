@@ -62,18 +62,13 @@ void cufft_set_plan_cache_size(int size) {
     for (auto& bank : cufft_devices) bank.second->trim(cufft_max_cache_size);
 }
 
-cufftHandle cufft_get_plan(const CufftPlanKey& key) {
-    ExecutorEntryScope entry;
-    int device = -1;
-    checkCudaErrors(cudaGetDevice(&device));
-    // Same as the cuTT cache: cufft_fft_op fills key.device from
-    // cudaGetDevice() immediately before calling in, so this is an internal
-    // invariant and not a caller-supplied value.
-    ASSERT(device == key.device) << "cuFFT plan key must name the current device";
-    auto& cache = cufft_cache(device);
+static cufftHandle cufft_get_plan_locked(const CufftPlanKey& key, bool bind_on_hit) {
+    auto& cache = cufft_cache(key.device);
     if (auto* found = cache.find(key)) {
-        CUFFT_CALL(cufftSetStream(found->value, cache.stream));
-        cache.binds++;
+        if (bind_on_hit) {
+            CUFFT_CALL(cufftSetStream(found->value, cache.stream));
+            cache.binds++;
+        }
         return found->value;
     }
 
@@ -106,6 +101,17 @@ cufftHandle cufft_get_plan(const CufftPlanKey& key) {
     CUFFT_CALL(cufftSetStream(plan->value, cache.stream));
     cache.binds++;
     return cache.publish(key, std::move(plan));
+}
+
+cufftHandle cufft_get_plan(const CufftPlanKey& key) {
+    ExecutorEntryScope entry;
+    int device = -1;
+    checkCudaErrors(cudaGetDevice(&device));
+    // Same as the cuTT cache: cufft_fft_op fills key.device from
+    // cudaGetDevice() immediately before calling in, so this is an internal
+    // invariant and not a caller-supplied value.
+    ASSERT(device == key.device) << "cuFFT plan key must name the current device";
+    return cufft_get_plan_locked(key, true);
 }
 
 uint64 cufft_stream_bind_count(int device) {
@@ -170,8 +176,9 @@ inline bool cufft_can_eager(PyObject* obj, Var*& out_var, int& dev_id) {
         return false;
     if (!PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
     PyTypeObject* t = Py_TYPE(obj);
+    static PyObject* k_frontend_backend = PyUnicode_InternFromString("_frontend_backend");
     if (t != &PyjtVarHolder.ht_type
-            && (!t->tp_dict || PyDict_GetItemString(t->tp_dict, "_frontend_backend") == nullptr))
+            && (!t->tp_dict || !k_frontend_backend || PyDict_GetItem(t->tp_dict, k_frontend_backend) == nullptr))
         return false;
     auto* vh = GET_RAW_PTR(VarHolder, obj);
     Var* v = vh->var;
@@ -192,8 +199,19 @@ inline bool cufft_can_eager(PyObject* obj, Var*& out_var, int& dev_id) {
     return true;
 }
 
+inline cufftHandle cufft_get_plan_eager(const CufftPlanKey& key) {
+    // Caller already holds CufftEagerStreamScope (ExecutorEntryScope + current device set).
+    // Avoid double-locking ExecutorEntryScope and skip redundant cufftSetStream on cache hits.
+    return cufft_get_plan_locked(key, false);
+}
+
 inline VarPtr cufft_alloc_var(const NanoVector& shape, NanoString dtype, int dev_id) {
-    VarPtr vp(shape, dtype);
+    Var* v = new Var(shape, dtype);
+    v->liveness.forward.own();
+    v->liveness.backward.own();
+    v->liveness.pending.own();
+    VarPtr vp;
+    vp.ptr = v;
     Device dev{BackendId::Cuda, dev_id};
     Allocator* alloc = get_allocator(dev, false);
     Allocation buf(alloc, vp->size);
@@ -206,12 +224,14 @@ inline VarPtr cufft_alloc_var(const NanoVector& shape, NanoString dtype, int dev
     vp->placement = TensorPlacement(dev);
     vp->device_id = dev_id;
     vp->set_flag(VarFlags::_stop_fuse, 1);
+    vp->set_flag(VarFlags::_placement_published);
     vp->set_stop_grad();
-    vp->finish_pending_liveness();
+    vp->flags.set(NodeFlags::_finished);
     return vp;
 }
 
 struct CufftEagerStreamScope {
+    ExecutorEntryScope entry;
     int dev_id;
     explicit CufftEagerStreamScope(int d) : dev_id(d) {
         if (d != current_device()) set_current_device(d);
@@ -227,9 +247,15 @@ struct CufftEagerStreamScope {
 };
 
 inline PyObject* cufft_wrap(PyObject* like, VarPtr&& vp) {
-    unique_ptr<VarHolder> owned(new VarHolder(std::move(vp)));
-    PyTensorFrontendScope scope(like, nullptr, 0, false);
-    return to_py_object<VarHolder*>(owned.release());
+    PyObjHolder type_ref(fast_wrap_plain_frontend_type(like));
+    auto* vh_type = reinterpret_cast<PyTypeObject*>(type_ref.obj);
+    PyObjHolder obj(vh_type->tp_alloc(vh_type, 0));
+    if (!obj.obj) return nullptr;
+    auto* ptr = GET_RAW_PTR(VarHolder, obj.obj);
+    new (ptr) VarHolder(std::move(vp));
+    GET_INITED_FLAG(VarHolder, 1, obj.obj) = 1;
+    bind_python_tensor_owner(obj.obj);
+    return obj.release();
 }
 
 } // namespace
@@ -254,7 +280,7 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
     key.n1 = L;
     key.type = (int64)(dt == ns_float64 ? CUFFT_D2Z : CUFFT_R2C);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan(key);
+    cufftHandle plan = cufft_get_plan_eager(key);
 
     NanoVector out_shape;
     for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
@@ -295,7 +321,7 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     key.n1 = length;
     key.type = (int64)(dt == ns_complex128 ? CUFFT_Z2D : CUFFT_C2R);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan(key);
+    cufftHandle plan = cufft_get_plan_eager(key);
 
     auto stream = cuda_compute_stream(dev_id);
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_id}, true);
@@ -341,7 +367,7 @@ PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale) {
     key.n1 = L;
     key.type = (int64)(dt == ns_complex128 ? CUFFT_Z2Z : CUFFT_C2C);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan(key);
+    cufftHandle plan = cufft_get_plan_eager(key);
 
     VarPtr out = cufft_alloc_var(xv->shape, dt, dev_id);
     auto stream = cuda_compute_stream(dev_id);
@@ -381,7 +407,7 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     key.n1 = L;
     key.type = (int64)(dt == ns_float64 ? CUFFT_D2Z : CUFFT_R2C);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan(key);
+    cufftHandle plan = cufft_get_plan_eager(key);
 
     auto stream = cuda_compute_stream(dev_id);
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_id}, true);
