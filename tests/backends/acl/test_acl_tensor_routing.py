@@ -63,12 +63,12 @@ def definitions(relative, names=None, **namespace):
         def visit_ImportFrom(self, node):
             node.names = [alias for alias in node.names
                           if (alias.asname or alias.name) not in namespace]
-            return node if node.names else None
+            return node if node.names else ast.copy_location(ast.Pass(), node)
 
         def visit_Import(self, node):
             node.names = [alias for alias in node.names
                           if (alias.asname or alias.name) not in namespace]
-            return node if node.names else None
+            return node if node.names else ast.copy_location(ast.Pass(), node)
     tree = InjectedImports().visit(tree)
     exec(compile(tree, str(path), "exec"), namespace)
     return SimpleNamespace(**namespace)
