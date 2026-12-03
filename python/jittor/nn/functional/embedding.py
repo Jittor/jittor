@@ -40,10 +40,14 @@ def embedding(
     )
     if result is not None:
         return result
-    if (not scale_grad_by_freq and not sparse
-            and max_norm is None
-            and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
-            and weight.ndim == 2):
+    if (
+        not scale_grad_by_freq
+        and not sparse
+        and max_norm is None
+        and isinstance(input, jt.Var)
+        and isinstance(weight, jt.Var)
+        and weight.ndim == 2
+    ):
         pad_i = -1
         if padding_idx is not None:
             pad_i = int(padding_idx)

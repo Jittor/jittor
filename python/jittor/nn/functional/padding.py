@@ -5,10 +5,10 @@ import operator
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.dispatch import backend_op, dispatch_context
 
-_BACKEND_PAD4D = backend_op("pad4d")
-
 from ..backends import hooks as _backend_hooks
 from ._layout import channels_last_source, channels_last_view
+
+_BACKEND_PAD4D = backend_op("pad4d")
 
 
 def _concat_pad(x, left, right, mode, value):
@@ -119,12 +119,7 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
         if backend == "cuda" and mode == "constant" and len(padding) <= 4
         else None
     )
-    if (
-        source is None
-        and x.ndim == 4
-        and len(padding) in (2, 4)
-        and all(w >= 0 for w in padding)
-    ):
+    if source is None and x.ndim == 4 and len(padding) in (2, 4) and all(w >= 0 for w in padding):
         pl = int(padding[0])
         pr = int(padding[1])
         pt = int(padding[2]) if len(padding) == 4 else 0
@@ -137,12 +132,20 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
             or (mode == "reflect" and pl < in_w and pr < in_w and pt < in_h and pb_pad < in_h)
             or (
                 mode == "circular"
-                and in_h > 0 and in_w > 0
-                and pl <= in_w and pr <= in_w and pt <= in_h and pb_pad <= in_h
+                and in_h > 0
+                and in_w > 0
+                and pl <= in_w
+                and pr <= in_w
+                and pt <= in_h
+                and pb_pad <= in_h
             )
         )
         if pad_ok:
-            _pm = 0 if mode == "constant" else (1 if mode == "replicate" else (2 if mode == "reflect" else 3))
+            _pm = (
+                0
+                if mode == "constant"
+                else (1 if mode == "replicate" else (2 if mode == "reflect" else 3))
+            )
             res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, _pm, 0.0 if value is None else float(value))
             if res is not None:
                 return res
