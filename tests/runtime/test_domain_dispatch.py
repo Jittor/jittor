@@ -16,22 +16,26 @@ from jittor._runtime.dispatch import dispatch_context, select_kernel
 def test_gamma_legacy_accelerators_keep_typed_kernel_registration(monkeypatch):
     gamma = importlib.import_module("jittor.math_util.gamma")
     dispatch = importlib.import_module("jittor._runtime.dispatch")
-    # The accelerators keep the device kernels for the widths those kernels
-    # were written for; every other width falls through to the primitive-op
-    # composite. `lgamma`/`digamma` became type-generic in 37256905 -- their
-    # kernels are templated on the element type and `::lgamma` has a double
-    # overload, so a float64 Var calls the device's own double-precision
-    # routine instead of the ~1e-7 Lanczos series -- while `polygamma`'s CUDA
-    # kernel is still hard-coded to `float`, which is what leaves one
-    # composite in the float64 row. A half Var has no device kernel on any
-    # width's registration, so all three composite.
-    rows = {
+    # CUDA's typed fast wrappers retain their original kernel when the
+    # extension declines. The two legacy backends keep their own typed route.
+    # Float64 remains native; polygamma has only a float32 device kernel.
+    composite = (gamma._lgamma_composite, gamma._digamma_composite,
+                 gamma._polygamma_composite)
+    legacy_rows = {
         "float32": (gamma._gamma_cuda, gamma._digamma_cuda, gamma._polygamma_cuda),
         "float64": (gamma._gamma_cuda, gamma._digamma_cuda, gamma._polygamma_composite),
-        "float16": (gamma._lgamma_composite, gamma._digamma_composite,
-                    gamma._polygamma_composite),
+        "float16": composite,
+        "bfloat16": composite,
+    }
+    fast = gamma._cuda_gamma
+    cuda_rows = {
+        "float32": (fast._fast_lgamma_cuda, fast._fast_digamma_cuda, gamma._polygamma_cuda),
+        "float64": legacy_rows["float64"],
+        "float16": (fast._fast_lgamma_cuda, fast._fast_digamma_cuda, gamma._polygamma_composite),
+        "bfloat16": (fast._fast_lgamma_cuda, fast._fast_digamma_cuda, gamma._polygamma_composite),
     }
     for backend in ("cuda", "rocm_legacy", "corex_legacy"):
+        rows = cuda_rows if backend == "cuda" else legacy_rows
         for dtype, expected in rows.items():
             context = dispatch.DispatchContext(backend, 0, (dtype,))
             monkeypatch.setattr(dispatch, "dispatch_context", lambda *args, **kwargs: context)
@@ -104,7 +108,7 @@ def test_cpu_tensor_can_feed_the_cuda_runtime_target():
         assert x.location() == "cpu"
     with jt.flag_scope(use_cuda=1):
         assert dispatch_context(x).backend == "cuda"
-        assert select_kernel("math.lgamma", x) is gamma._gamma_cuda
+        assert select_kernel("math.lgamma", x) is gamma._cuda_gamma._fast_lgamma_cuda
         assert select_kernel("misc.scan_2d", x, False) is tensor_ops._scan_2d_cuda
         result = jt.cumsum(x, 0)
         result.sync()
@@ -119,7 +123,7 @@ def test_cuda_gamma_kernels_follow_the_element_type():
         single = jt.array([0.5, 1.5, 3.0], dtype="float32")
         double = single.float64()
         assert dispatch_context(single).backend == "cuda"
-        assert select_kernel("math.lgamma", single) is gamma._gamma_cuda
+        assert select_kernel("math.lgamma", single) is gamma._cuda_gamma._fast_lgamma_cuda
         # lgamma/digamma follow the Var's width (37256905); polygamma's CUDA
         # kernel is still a `float*` one, so a double Var keeps the composite.
         assert select_kernel("math.lgamma", double) is gamma._gamma_cuda
@@ -131,3 +135,28 @@ def test_cuda_gamma_kernels_follow_the_element_type():
         np.testing.assert_allclose(
             gamma.lgamma.apply(double).numpy(), [math.lgamma(v) for v in (0.5, 1.5, 3.0)],
             rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("name,operation,original", [
+    ("_fast_lgamma_cuda", 25, "_gamma_cuda"),
+    ("_fast_digamma_cuda", 26, "_digamma_cuda"),
+])
+def test_gamma_cuda_fast_wrappers_preserve_provider_and_decline_route(monkeypatch, name, operation, original):
+    backend = importlib.import_module("jittor.backends.cuda.kernels.math.gamma")
+    owner, value, fast_result, original_result = object(), object(), object(), object()
+    calls = []
+    def fast(x, op, p0, p1, flag):
+        calls.append((x, op, p0, p1, flag))
+        return fast_result
+    def typed(previous_owner, x):
+        assert previous_owner is owner and x is value
+        calls.append("typed")
+        return original_result
+    monkeypatch.setattr(backend, "_BACKEND_UNARY_EXT", fast)
+    monkeypatch.setattr(backend, original, typed)
+    function = getattr(backend, name)
+    assert function(owner, value) is fast_result
+    assert calls == [(value, operation, 0.0, 0.0, 0)]
+    monkeypatch.setattr(backend, "_BACKEND_UNARY_EXT", lambda *args: None)
+    assert function(owner, value) is original_result
+    assert calls[-1] == "typed"

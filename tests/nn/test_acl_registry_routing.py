@@ -161,11 +161,12 @@ def test_activation_function_and_existing_class_share_registration(routing, name
 
 def test_resize_validates_geometry_and_mode_before_the_registered_kernel(routing):
     function = _definitions("nn/functional/interpolation.py", ["resize", "_ensure_cuda_resize"], routing.namespace,
-                            constants=("_CUDA_RESIZE_LOADED",
-                                       "_CUDA_EAGER_RESIZE_BILINEAR"))["resize"]
+                            constants=("_CUDA_RESIZE_LOADED",))["resize"]
+    assert routing.namespace["_CUDA_RESIZE_LOADED"] is False
     routing.register("nn.resize")
     x = Tensor((1, 3, 4, 5))
     assert function(x, (8, 10)) is routing.marker
+    assert routing.namespace["_CUDA_RESIZE_LOADED"] is True
     assert routing.seen[0][1] == (x, (8, 10), "nearest", False, False)
     for tensor, size, mode in ((Tensor((3, 4, 5)), (8, 10), "nearest"),
                                (x, (0, 10), "nearest"), (x, (8, 10), "bad")):
@@ -196,11 +197,12 @@ def test_pool_keeps_the_native_module_and_routes_after_validation(routing):
 def test_average_pooling_uses_the_same_registry_without_duplicating_math(routing):
     ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d",
                        "_ensure_cuda_avg_pool"], routing.namespace,
-                      constants=("_CUDA_AVG_POOL_LOADED", "_CUDA_EAGER_AP2D",
-                                 "_CUDA_EAGER_AP3D"))
+                      constants=("_CUDA_AVG_POOL_LOADED",))
+    assert ns["_CUDA_AVG_POOL_LOADED"] is False
     routing.register("nn.pool2d")
     x = Tensor((1, 2, 8, 10))
     assert ns["avg_pool2d"](x, 2, count_include_pad=False) is routing.marker
+    assert ns["_CUDA_AVG_POOL_LOADED"] is True
     assert routing.seen[0][1] == (x, (2, 2), (2, 2), (0, 0), None, False,
                                   False, False, "mean")
     with pytest.raises(RuntimeError, match="kernel_size"):
