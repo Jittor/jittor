@@ -169,3 +169,95 @@ def test_transpose_of_a_transpose_keeps_the_intermediate(device, case):
     np.testing.assert_allclose(gbase.numpy(), expected_base)
     np.testing.assert_allclose(y.numpy(), np.transpose(np.transpose(base.numpy(),
         (1, 0) if case == "cancel" else (1, 0, 2)), perm))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("rebind", ["operand", "base"])
+def test_saved_transpose_operand_survives_caller_rebind(device, dtype, rebind):
+    # The upstream assign-isolation case covers a base rebind in 2-D float32.
+    # Exercise the transposed caller itself and a batched complex base as well.
+    a_np, b_np = _operands(dtype, batch=(3,))
+    a = jt.array(a_np, dtype=dtype)
+    b, base = _operand(b_np, True, dtype)
+    out = jt.matmul(a, b)
+    target = b if rebind == "operand" else base
+    target.assign(jt.zeros(target.shape, dtype=dtype))
+    loss = out.real.sum() if dtype == "complex64" else out.sum()
+    with jt.flag_scope(missing_grad_error=1):
+        da = jt.grad(loss, a)
+    expected = np.ones(out.shape, dtype=dtype) @ np.swapaxes(b_np.conj(), -1, -2)
+    np.testing.assert_allclose(out.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_allclose(da.numpy(), expected, rtol=_TOL[dtype], atol=_TOL[dtype])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("release", [False, True], ids=["delete", "release_then_delete"])
+def test_saved_transpose_operand_outlives_caller_holders(device, dtype, release):
+    import gc
+
+    a_np, b_np = _operands(dtype, batch=(3,))
+    a = jt.array(a_np, dtype=dtype)
+    b, base = _operand(b_np, True, dtype)
+    target = a._alias()
+    out = jt.matmul(a, b)
+    loss = out.real.sum() if dtype == "complex64" else out.sum()
+    if release:
+        a.release_from_holders()
+        b.release_from_holders()
+        base.release_from_holders()
+    del a, b, base
+    gc.collect()
+    with jt.flag_scope(missing_grad_error=1):
+        da = jt.grad(loss, target)
+    expected = np.ones(out.shape, dtype=dtype) @ np.swapaxes(b_np.conj(), -1, -2)
+    np.testing.assert_allclose(out.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_allclose(da.numpy(), expected, rtol=_TOL[dtype], atol=_TOL[dtype])
+    del da, loss, out, target
+    gc.collect()
+    jt.graph_check()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("mode", ["no_grad", "stopped_right"])
+def test_saved_transpose_operand_gradient_modes(device, dtype, mode):
+    a_np, b_np = _operands(dtype, batch=(3,))
+    a, _ = _operand(a_np, True, dtype)
+    b, _ = _operand(b_np, True, dtype)
+    if mode == "no_grad":
+        with jt.no_grad():
+            out = jt.matmul(a, b)
+        assert out.is_stop_grad()
+    else:
+        b.stop_grad()
+        out = jt.matmul(a, b)
+        assert not out.is_stop_grad()
+        loss = out.real.sum() if dtype == "complex64" else out.sum()
+        with jt.flag_scope(missing_grad_error=1):
+            da = jt.grad(loss, a)
+        expected = np.ones(out.shape, dtype=dtype) @ np.swapaxes(b_np.conj(), -1, -2)
+        np.testing.assert_allclose(da.numpy(), expected, rtol=_TOL[dtype], atol=_TOL[dtype])
+        assert b.is_stop_grad()
+    np.testing.assert_allclose(out.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+def test_saved_transpose_operand_survives_reversible_leaf_freeze(device, dtype):
+    a_np, b_np = _operands(dtype, batch=(3,))
+    a = jt.array(a_np, dtype=dtype)
+    b, base = _operand(b_np, True, dtype)
+    out = jt.matmul(a, b)
+    ids = (a.id, base.id)
+    a.requires_grad = False
+    base.requires_grad = False
+    assert not a.requires_grad and not base.requires_grad
+    a.requires_grad = True
+    base.requires_grad = True
+    assert (a.id, base.id) == ids
+    loss = out.real.sum() if dtype == "complex64" else out.sum()
+    with jt.flag_scope(missing_grad_error=1):
+        da, dbase = jt.grad(loss, [a, base])
+    ones = np.ones(out.shape, dtype=dtype)
+    expected_a = ones @ np.swapaxes(b_np.conj(), -1, -2)
+    expected_base = np.swapaxes(np.swapaxes(a_np.conj(), -1, -2) @ ones, -1, -2)
+    np.testing.assert_allclose(da.numpy(), expected_a, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_allclose(dbase.numpy(), expected_base, rtol=_TOL[dtype], atol=_TOL[dtype])

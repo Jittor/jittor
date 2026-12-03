@@ -672,8 +672,8 @@ class _AdjointOfTransposeView(jt.Function):
         return _conj_last2(g)
 
 
-def _conj_last2(x):
-    base = _transpose_base_last2(x)
+def _conj_last2(x, *, _base=None):
+    base = _transpose_base_last2(x) if _base is None else _base
     if base is not None:
         adjoint = base.conj() if x.dtype.is_complex() else base
         if jt.flags.no_grad:
@@ -718,11 +718,14 @@ class _ProductOfOperands(jt.Function):
     back over broadcast batch axes, so it differentiates again.
     """
 
-    def __init__(self, a, b, product):
-        # Hold independent graph-preserving holders so caller assign() after
-        # matmul cannot mutate the operands saved for backward.
-        self.a = jt.ops.reshape(a, a.shape)
-        self.b = jt.ops.reshape(b, b.shape)
+    def __init__(self, a, b, aa, bb, product):
+        # Freeze holder rebinding without adding pending operand readers.
+        self.a = a._alias()
+        self.b = b._alias()
+        # The resolved bases belong to this forward. Keep them separately:
+        # same-Var holder aliases do not copy transpose view metadata.
+        self.a_base = aa._alias() if aa is not a else None
+        self.b_base = bb._alias() if bb is not b else None
         self.product = product
 
     def execute(self, a, b):
@@ -731,8 +734,8 @@ class _ProductOfOperands(jt.Function):
     def grad(self, g):
         a, b = self.a, self.b
         g = g.cast(self.product.dtype)
-        da = _sum_to_shape(matmul(g, _conj_last2(b)), a.shape).cast(a.dtype)
-        db = _sum_to_shape(matmul(_conj_last2(a), g), b.shape).cast(b.dtype)
+        da = _sum_to_shape(matmul(g, _conj_last2(b, _base=self.b_base)), a.shape).cast(a.dtype)
+        db = _sum_to_shape(matmul(_conj_last2(a, _base=self.a_base), g), b.shape).cast(b.dtype)
         return da, db
 
 
@@ -743,7 +746,7 @@ def _keep_operand_grads(a, b, aa, bb, product):
         return product
     if (aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad()):
         return product
-    wrapped = _ProductOfOperands(a, b, product)(a, b)
+    wrapped = _ProductOfOperands(a, b, aa, bb, product)(a, b)
     if (
         wrapped.placement_backend == 1
         and wrapped.ndim == 3
