@@ -9,6 +9,16 @@ inline DispatchContext dispatch_context(const vector<VarHolder*>& inputs) {
     return query_dispatch_context(convert(inputs));
 }
 
+// Cheap proof for optimizer buffers in one placement. Scoped implicit inputs
+// still need individual dispatch queries, and Python handles pending host copies.
+// @pyjt(_matching_optimizer_layout)
+inline bool matching_optimizer_layout(VarHolder* a, VarHolder* b, bool check_dtype) {
+    const Var *x = a->var, *y = b->var;
+    return x->shape == y->shape && (!check_dtype || x->dtype() == y->dtype())
+        && x->device_id == y->device_id && x->placement == y->placement
+        && (x->placement.explicit_backend || !current_tensor_placement().explicit_backend);
+}
+
 // Geometry accepted by the dense FP32 linear epilogue. The provider still
 // owns SoC and precision admission and the registry chooses the implementation.
 // @pyjt(_dense_fp32_linear_layout)

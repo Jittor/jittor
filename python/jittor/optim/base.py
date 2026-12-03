@@ -19,12 +19,37 @@ import warnings
 from copy import deepcopy
 
 
+_DEFAULT_DISPATCH_CONTEXT = dispatch_context
+
+
+def _matching_optimizer_layout(a, b, check_dtype):
+    return (type(a) is jt.Var and type(b) is jt.Var
+            and dispatch_context is _DEFAULT_DISPATCH_CONTEXT
+            and not getattr(a, "_pending_host_copy", False)
+            and not getattr(b, "_pending_host_copy", False)
+            and jt.core._matching_optimizer_layout(a, b, check_dtype))
+
+
 def _grad_matches_param(p, g):
+    if _matching_optimizer_layout(p, g, False):
+        return True
     if not isinstance(g, jt.Var) or g.shape != p.shape:
         return False
     if p.placement_backend >= 0 and g.placement_backend == p.placement_backend and g.device_id == p.device_id:
         return True
     return _effective_device(g) == _effective_device(p)
+
+
+def _zero_matches_grad(zero, g):
+    if zero is None:
+        return False
+    if _matching_optimizer_layout(zero, g, True):
+        return True
+    return (zero.shape == g.shape and zero.dtype == g.dtype
+            and zero.placement_backend == g.placement_backend
+            and zero.device_id == g.device_id
+            and (g.placement_backend >= 0 or _effective_device(zero) == _effective_device(g)))
+
 
 def _param_requires_grad(p):
     return bool(p.requires_grad)
@@ -367,11 +392,7 @@ class Optimizer(object):
                         continue
                     key = id(g)
                     zero = cache.get(key)
-                    if (zero is None or zero.shape != g.shape or zero.dtype != g.dtype
-                            or zero.placement_backend != g.placement_backend
-                            or zero.device_id != g.device_id
-                            or (g.placement_backend < 0
-                                and _effective_device(zero) != _effective_device(g))):
+                    if not _zero_matches_grad(zero, g):
                         zero = cache[key] = jt.zeros_like(g).stop_grad()
                     g.update(zero)
         seen_ddp_states = None
