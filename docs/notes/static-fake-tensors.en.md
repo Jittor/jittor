@@ -29,3 +29,29 @@ This capability does not prove real NPU execution, complete official RMSNorm
 nodes, or a complete Support workflow.
 
 Custom autograd wrapping with differentiable inputs, reflected arithmetic, memory-format migration and inplace-view checks explicitly fail in this static scope. Registered operations and supported forward arithmetic recover the real FakeTensor owner outside a mode; internal metadata kernels have a separate re-entry guard.
+
+## Eager custom-operator mutation lowering
+
+`torch._higher_order_ops.auto_functionalize.auto_functionalized(op, **kwargs)`
+now has a bounded real CPU eager implementation. It clones declared writable
+Tensors in schema order, preserving supported shape, strides, storage offset,
+dtype and device, executes the registered operator exactly once, and returns
+its outputs followed by the updated writable arguments. A void operator places
+`None` first. Inputs are not committed back; read-only argument identities are
+preserved. Kernels must honor their declared schemas: the separate `test_schema`
+check, rather than this lowering, detects undeclared mutation.
+
+The scope is ordinary static, nonempty CPU Tensors without autograd, including
+nonoverlapping padded/permuted layouts expressible as real slices, reshapes and
+permutations. Optional writable `None` arguments remain `None`. Shared storage
+involving writable inputs, overlapping/unknown layouts, Tensor lists, symbolic
+shapes, Tensor subclasses, autograd, FakeTensor/proxy/dispatch modes and selective
+reinplacing are explicitly refused. Outputs must not alias any input or other
+output, and kernels must not change writable input metadata.
+
+This is an eager building block for future functionalization: no graph or
+compiled artifact is produced, and FunctionalTensor, mutation commit and dynamic
+AOT remain unsupported. `torch.func.functionalize` now explicitly rejects calls
+instead of returning the unchanged function as if it were transformed.
+`test_aot_dispatch_dynamic` and `test_aot_dispatch_static` still fail. This stage
+does not qualify the 23 official RMSNorm AOT cases or real NPU execution.

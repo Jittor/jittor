@@ -602,7 +602,9 @@ def _api_func_ns_vmap(*a, **k):
 
 
 def _api_func_ns_functionalize(fn, **k):
-    return fn
+    raise NotImplementedError(
+        "torch.func.functionalize requires a full functionalization transform; "
+        "eager custom-op mutation lowering alone cannot transform a function")
 
 
 def _api_onnx_parse_args(*arg_descriptors, **kwargs):
@@ -664,7 +666,7 @@ def _register_fx_fidelity(graph_module_cls):
         "Reports membership in the side-effectful callable registry.")
 
 
-_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule,))
+_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule, _api_func_ns_functionalize))
 
 
 def _register_compiler_fidelity(ctx):
@@ -1126,6 +1128,8 @@ def install(ctx):
     _func_ns.jacfwd = _jacrev          # same numerics; forward-mode falls back to reverse
     _func_ns.stack_module_state = _stack_module_state
     _func_ns.functionalize = _api_func_ns_functionalize
+    from ..auto_functionalize import install as _install_mutation_lowering
+    _install_mutation_lowering(ctx)
     _modules["torch.func"] = _func_ns
     g.func = _func_ns
     # torch.nn.utils also exposes stateless.functional_call (older API path).

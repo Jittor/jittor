@@ -22,3 +22,24 @@ CPU 路径，比较输出形状、dtype、逻辑设备、requires-grad、offset 
 计算、完整官方 RMSNorm 节点或完整 Support 工作流通过。
 
 当前静态范围不包含带梯度输入的自定义 autograd 包装、反向算术快捷运算、内存格式迁移或 inplace-view 检查；这些路径明确报错。注册算子与已接入的正向算术在 mode 外会按 FakeTensor 的真实 owner 重新进入模式，内部 metadata kernel 单独抑制重入。
+
+## 自定义算子的 eager mutation lowering
+
+`torch._higher_order_ops.auto_functionalize.auto_functionalized(op, **kwargs)`
+现在提供有界的真实 CPU eager 实现。它按 schema 顺序复制声明为可写的 Tensor，
+保留可表达的 shape、stride、storage offset、dtype 与设备；执行真实注册算子一次，
+返回原输出，随后是更新后的可写参数。无返回值算子的首项是 `None`。调用方输入不
+写回，未声明可写的参数保持对象身份；kernel 必须遵守真实 schema，未声明 mutation
+仍由独立 `test_schema` 检查，不能由此 lowering 替代。
+
+支持静态、非空、无梯度的普通 CPU Tensor，以及可通过真实 slice/reshape/permute
+表达的非重叠 padded/permuted 布局。可选可写 Tensor 为 `None` 时保留 `None`。
+只读参数与可写参数之间或可写参数之间共享存储、重叠/未知布局、Tensor 列表、
+符号形状、Tensor 子类、autograd、FakeTensor/proxy/dispatch-mode、选择性 reinplacing
+都明确拒绝；输出不得与输入或其他输出共享存储，kernel 不得更改可写输入元数据。
+
+这只是后续 functionalization 的 eager 基础，不建立图，不产生编译产物，
+不提供 FunctionalTensor、输入 mutation commit 或动态 AOT。
+`torch.func.functionalize` 原来的 identity 返回已改为明确拒绝，避免把原函数当作
+完成变换的函数。`test_aot_dispatch_dynamic` 与 `test_aot_dispatch_static` 仍失败。
+本阶段不能作为 23 个 RMSNorm 官方 AOT 节点或 NPU 执行通过的证据。
