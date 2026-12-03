@@ -55,8 +55,8 @@ class TestBroadcastToOp(unittest.TestCase):
         )
         expect_error(
             lambda: jt.ops.broadcast(value, [-1]),
-            exc_type=RuntimeError,
-            match="Shape should greater than 0",
+            exc_type=jt.JittorValueError,
+            match="must be non-negative",
         )
 
     def test_binary_shape_mismatch_is_a_catchable_user_error(self):

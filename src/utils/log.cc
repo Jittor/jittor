@@ -10,6 +10,7 @@
 #include <ucontext.h>
 #include <dlfcn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <iomanip>
 #include <thread>
@@ -151,6 +152,14 @@ uint32_t get_tid() {
 }
 
 static bool supports_color() {
+    const char* const no_color = getenv("NO_COLOR");
+    if (no_color != NULL && no_color[0] != '\0') return false;
+    const char* const force_color = getenv("FORCE_COLOR");
+    if (force_color != NULL && force_color[0] != '\0' && strcmp(force_color, "0") != 0)
+        return true;
+    const char* const clicolor_force = getenv("CLICOLOR_FORCE");
+    if (clicolor_force != NULL && clicolor_force[0] != '\0' && strcmp(clicolor_force, "0") != 0)
+        return true;
     #ifdef _WIN32
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut == INVALID_HANDLE_VALUE) return 0;
@@ -162,23 +171,26 @@ static bool supports_color() {
     if (!SetConsoleMode(hOut, dwMode)) return 0;
     return 1;
 
-    #endif
-    bool term_supports_color = false;
+    #else
+    if (!isatty(STDERR_FILENO)) return false;
     const char* const term = getenv("TERM");
-    if (term != NULL && term[0] != '\0') {
-    term_supports_color =
-        !strcmp(term, "xterm") ||
-        !strcmp(term, "xterm-color") ||
-        !strcmp(term, "xterm-256color") ||
-        !strcmp(term, "screen-256color") ||
-        !strcmp(term, "konsole") ||
-        !strcmp(term, "konsole-16color") ||
-        !strcmp(term, "konsole-256color") ||
+    if (term == NULL || term[0] == '\0' || !strcmp(term, "dumb"))
+        return false;
+    string t(term);
+    if (t.find("color") != string::npos || t.find("256") != string::npos
+            || t.find("direct") != string::npos || t.find("ansi") != string::npos)
+        return true;
+    return !strcmp(term, "xterm") ||
         !strcmp(term, "screen") ||
+        !strcmp(term, "tmux") ||
         !strcmp(term, "linux") ||
-        !strcmp(term, "cygwin");
-    }
-    return term_supports_color;
+        !strcmp(term, "cygwin") ||
+        !strcmp(term, "alacritty") ||
+        !strcmp(term, "kitty") ||
+        !strcmp(term, "wezterm") ||
+        !strcmp(term, "foot") ||
+        !strcmp(term, "xterm-ghostty");
+    #endif
 }
 bool g_supports_color = supports_color();
 string thread_local thread_name;
@@ -919,6 +931,8 @@ template <class Error>
 void throw_same_kind(const std::exception& like, const string& message, bool executed) {
     // Most derived first.
     if (dynamic_cast<const UserIndexError*>(&like)) throw_kind<UserIndexError>(message, executed);
+    if (dynamic_cast<const UserShapeError*>(&like)) throw_kind<UserShapeError>(message, executed);
+    if (dynamic_cast<const UserValueError*>(&like)) throw_kind<UserValueError>(message, executed);
     if (dynamic_cast<const UserLinAlgError*>(&like)) throw_kind<UserLinAlgError>(message, executed);
     if (dynamic_cast<const UserError*>(&like)) throw_kind<UserError>(message, executed);
     if (dynamic_cast<const InternalInvariantError*>(&like))

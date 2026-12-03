@@ -19,6 +19,7 @@
 #include "runtime/device.h"
 #include "runtime/submission_pipeline.h"
 #include <atomic>
+#include <cstring>
 #include <limits>
 #include <algorithm>
 
@@ -489,6 +490,20 @@ bool any_active_grad_target_ptrs(const vector<int64>& ptrs) {
     return false;
 }
 
+static bool is_user_custom_grad_op(const Op* op) {
+    if (!op) return false;
+    const char* n = op->name();
+    return n && (!std::strcmp(n, "tape") || !std::strcmp(n, "tapes")
+                 || !std::strcmp(n, "numpy_code") || !std::strcmp(n, "code"));
+}
+
+static string format_forward_op_origin(const Op* op) {
+    if (!op || !op->launch_origin) return "";
+    LaunchOrigin where;
+    if (!runtime_launch_history().origin(op->launch_origin, where)) return "";
+    return string(" (forward op '") + op->name_ex() + "' created at " + where.file + ":" + S(where.line) + ")";
+}
+
 vector<VarPtr> grad(
     Var* loss,
     vector<Var*> targets,
@@ -499,13 +514,18 @@ vector<VarPtr> grad(
     // `SubmissionPipeline::grad_construction_depth`.
     GradConstructionScope construction(runtime_submission_pipeline());
     LOGvv << "loss:" >> loss << "targets:" >> targets;
-    USER_CHECK(loss->is_float()) << "Loss should be float";
+    USER_CHECK(loss->is_float()) << "Loss should be float, got dtype"
+        << loss->dtype() << "with shape" << loss->shape
+        << "(loss must be a floating-point tensor).";
     USER_CHECK(!loss->flag(VarFlags::_first_order_only))
         << "Higher-order gradients are not supported because this loss "
         << "depends on a first-order-only gradient result.";
-    for (Var* var : targets)
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+        Var* var = targets[idx];
         USER_CHECK(var->is_float() || var->dtype().is_complex())
-            << "Targets of grad should be float or complex";
+            << "Targets of grad should be float or complex, got target[" >> idx
+            >> "] with dtype" << var->dtype() << "and shape" << var->shape >> ".";
+    }
     // A var whose differentiability an earlier backward gave up (see the
     // retain_graph branch at the end of this function). Reaching one means the
     // caller is backwarding through a graph that was already released.
@@ -1003,9 +1023,22 @@ vector<VarPtr> grad(
                     if (id>=0) {
                         auto din = normalize_recorded_gradient(gvars[id], move(dins[i]));
                         if (din) {
-                            if (din->num>=0 && gvars[id]->num>0 && !gvars[id]->recorded_gradient_shape)
-                                ASSERT(din->shape == gvars[id]->shape)
-                                << "dvar" << din << "var" << gvars[id];
+                            if (din->num>=0 && gvars[id]->num>0 && !gvars[id]->recorded_gradient_shape) {
+                                if (din->shape != gvars[id]->shape) {
+                                    if (is_user_custom_grad_op(op)) {
+                                        USER_SHAPE_ERROR << "Custom backward for input " >> i
+                                            << "returned gradient with shape" << din->shape
+                                            >> ", expected shape" << gvars[id]->shape
+                                            >> format_forward_op_origin(op) >> ".";
+                                    }
+                                    ASSERT(din->shape == gvars[id]->shape)
+                                        << "Backward op '" >> op->name_ex()
+                                        >> "' produced gradient shape" << din->shape
+                                        << "for input " >> i << "with shape" << gvars[id]->shape
+                                        >> format_forward_op_origin(op)
+                                        << "(dvar" << din << "var" << gvars[id] >> ")";
+                                }
+                            }
                             auto& grad = grads[id];
                             if (grad) {
                                 grad = make_binary(grad, din, ns_add);
@@ -1047,10 +1080,23 @@ vector<VarPtr> grad(
                     VarPtr dvar = make_grad(
                         op, out, dout, var, snapshot.input_index);
                     dvar = normalize_recorded_gradient(var, move(dvar));
-                    if (dvar && dvar->num>=0 && var->num>0 && !var->recorded_gradient_shape)
+                    if (dvar && dvar->num>=0 && var->num>0 && !var->recorded_gradient_shape) {
                         // var->num == 0 represents a any match var
-                        ASSERT(dvar->shape == var->shape)
-                        << "dvar" << dvar << "var" << var;
+                        if (dvar->shape != var->shape) {
+                            if (is_user_custom_grad_op(op)) {
+                                USER_SHAPE_ERROR << "Custom backward for input " >> snapshot.input_index
+                                    << "returned gradient with shape" << dvar->shape
+                                    >> ", expected shape" << var->shape
+                                    >> format_forward_op_origin(op) >> ".";
+                            }
+                            ASSERT(dvar->shape == var->shape)
+                                << "Backward op '" >> op->name_ex()
+                                >> "' produced gradient shape" << dvar->shape
+                                << "for input " >> snapshot.input_index << "with shape" << var->shape
+                                >> format_forward_op_origin(op)
+                                << "(dvar" << dvar << "var" << var >> ")";
+                        }
+                    }
                     if (!grad)
                         grad = move(dvar);
                     else if (dvar) {
