@@ -52,12 +52,20 @@ def _make_on_device(ref, factory):
         with flag_scope(use_cuda=1):
             out = factory()
             to_device = getattr(out, "to_device", None)
-            if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+            if (
+                to_device is not None
+                and ctx.device_id >= 0
+                and getattr(out, "device_id", -1) != ctx.device_id
+            ):
                 out = to_device(ctx.device_id)
             return out
     out = factory()
     to_device = getattr(out, "to_device", None)
-    if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+    if (
+        to_device is not None
+        and ctx.device_id >= 0
+        and getattr(out, "device_id", -1) != ctx.device_id
+    ):
         out = to_device(ctx.device_id)
     return out
 
@@ -84,9 +92,14 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
         return False
     try:
         base = mask._view_base_id() if mask._is_view() else -1
-        key = (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-               mask._storage_offset(), tuple(mask._storage_strides()),
-               mask._saved_storage_version())
+        key = (
+            base,
+            mask.var_ptr if base < 0 else 0,
+            tuple(mask.shape),
+            mask._storage_offset(),
+            tuple(mask._storage_strides()),
+            mask._saved_storage_version(),
+        )
     except Exception:
         key = None
     if key is not None and _EXACT_CAUSAL[0] == key:

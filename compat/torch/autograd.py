@@ -4,6 +4,7 @@ Installation publishes these objects. Native delegates belong to InstallContext;
 Function input/output bookkeeping belongs to each native one-shot call context.
 """
 import contextlib
+import typing as _typing
 from contextvars import ContextVar
 from typing import Callable, Deque, Optional
 import threading
@@ -339,7 +340,7 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
             raise RuntimeError(
                 "got %d grad_outputs for %d outputs" % (len(batched_gos), len(outs)))
         batch_size = None
-        norm_gos = []
+        norm_gos: _typing.List[_typing.Any] = []
         for o, w in zip(outs, batched_gos):
             if w is None:
                 raise RuntimeError(
@@ -356,15 +357,15 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                     "All batched grad_outputs must share the same batch size")
             norm_gos.append(w_var)
         per_batch = []
-        for idx in range(batch_size):
+        for idx in range(_typing.cast(int, batch_size)):
             slice_gos = [w[idx] for w in norm_gos]
             per_batch.append(grad(
                 outs, ins, grad_outputs=slice_gos,
-                retain_graph=(True if idx + 1 < batch_size else rg),
+                retain_graph=(True if idx + 1 < _typing.cast(int, batch_size) else rg),
                 create_graph=create_graph, only_inputs=only_inputs,
                 allow_unused=allow_unused, is_grads_batched=False,
                 materialize_grads=materialize_grads))
-        stacked = []
+        stacked: _typing.List[_typing.Optional[jt.Var]] = []
         for inp_idx, inp in enumerate(ins):
             items = [row[inp_idx] for row in per_batch]
             if all(item is None for item in items):
