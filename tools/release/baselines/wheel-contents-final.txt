@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: a6e34ea37d59bd387f157f92d251073014dbc78702d765f03b72631c777bc826
+# source-wheel-sha256: b3d00ebde11aff7e7f1ba65ab45d799ce9a59fd34724370b244b539e9958d742
 # entries: 1403
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-3a7453f7bcc115fae15953020d97f747264414cb9a8c4726f7df92c3cecfb852  jittor-2.0.2.dist-info/RECORD
+55d8e45dd0e5b49c0217547499408cf1c1776816f60ca197c5cbc14804992f5b  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -36,7 +36,7 @@ a0c4010b7955a24b5621b09a94303b4eeca57977a1bdc97090c695f4c3df0118  jittor/_runtim
 3c764a39cb9f01f13551b4b41053dd21e33adbaac155159b9ae82822c305095e  jittor/_runtime/environment.py
 057ec0c5ed250b66fedeaba3afbd0e9fb8592a8d7b04befc4cbcc5d80812f43b  jittor/_runtime/fallback.py
 765710214cdef8a2013292da4b2d70d56b377ccbc026aad6f8db0ab355952a9c  jittor/_runtime/flag_policy.py
-63112a650a896a15651f3223657aef8d3c6d30b540b351b5abdb85648ea9b393  jittor/_runtime/graph_replay.py
+65c628dd3eaf98b9de1c79833bb35167f4054c6e5b45bbdb06023028b18a17cc  jittor/_runtime/graph_replay.py
 e4fa5c600cc8d416d2b43fb69e4ff22af39f4182173df7716256b5a1d17771ff  jittor/_runtime/graphed_module.py
 d3f6b42926c4446c6a537b21d4634f4ff0d0640583e43d11e7013bc82af1dc20  jittor/_runtime/import_aliases.py
 13fa2fa5ade168538f2260d4ad5de7ea8a398c48d699df236b5364cebcac3d9e  jittor/_runtime/install_order.py
@@ -1182,7 +1182,7 @@ a2442989d97784f6809a2f55f9193e43071034d7ed669ff1eeb0715fbb5e7bc4  jittor/src/ops
 5955df81759c0d686390a108ec8880b82003236b36f296e91692082327c2588e  jittor/src/ops/composite/fused_adamw_op.h
 1d89abbe383298177602360387c767c02698b47c2dd8a520109c5282115f2567  jittor/src/ops/composite/fused_sgd_op.cc
 47c4e7eb9b5a5122b1c729bfd972f9adb805e1a4dd4822e9d09cd758210145ab  jittor/src/ops/composite/fused_sgd_op.h
-45dd3ef41cce68e8cd12bef88125e18a49391e6f655389421968e6c068b6e959  jittor/src/ops/composite/getitem_op.cc
+d611d028fe9ee1afa94923e8a13ac0cfe4d7402525af5acb09a2b0950daa4bfc  jittor/src/ops/composite/getitem_op.cc
 203888ad307ed05908428a8a000b3db00bdaed830fca5e722f81c3ca5fd5de47  jittor/src/ops/composite/getitem_op.h
 e726bbc8326cf139e08c8606aea1d2008a29897a25b82f40a0a541c5463939e8  jittor/src/ops/composite/index_bounds.h
 9d65195ea7ff92c8acb7c5543092fa961b39d5d17ddb45e3f09d4e594b3445b8  jittor/src/ops/composite/index_op.cc
