@@ -40,6 +40,8 @@ from .api import (
     _api_c_mod__cpu_is_vnni_supported,
     _api_c_mod__log_api_usage_once,
     _api_c_nn_linear,
+    _api_c_nn_avg_pool2d,
+    _api_c_nn_avg_pool3d,
     _api_cpu_get_cpu_capability,
     _api_cuda__is_in_bad_fork,
     _api_cuda_backend_enable_cudnn_sdp,
@@ -420,6 +422,8 @@ def _install_cuda(g, registry=None):
         nn_c = _types.ModuleType("torch._C._nn")
         nn_c._parse_to = _parse_to
         nn_c.linear = _api_c_nn_linear
+        nn_c.avg_pool2d = _api_c_nn_avg_pool2d
+        nn_c.avg_pool3d = _api_c_nn_avg_pool3d
         c_mod._nn = nn_c
         cpu_c = _types.ModuleType("torch._C._cpu")
         cpu_c._is_amx_tile_supported = _api_c_mod__cpu_is_amx_tile_supported

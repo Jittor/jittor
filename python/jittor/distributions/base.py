@@ -26,6 +26,7 @@ class Distribution:
     parameters to their own samples.
     '''
     has_rsample = False
+    has_enumerate_support = False
     arg_constraints = {}
     _validate_args = False
     _batch_shape = ()

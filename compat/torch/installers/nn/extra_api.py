@@ -68,6 +68,36 @@ def fuse_conv_bn_eval(conv, bn, transpose=False):
     return fused
 
 
+def fuse_linear_bn_weights(linear_w, linear_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b):
+    """Fuse inference BatchNorm statistics into Linear layer parameters."""
+    w_dtype = linear_w.dtype
+    b_dtype = linear_b.dtype if linear_b is not None else w_dtype
+    bias_requires_grad = linear_b.requires_grad if linear_b is not None else False
+    if linear_b is None:
+        linear_b = bn_rm.new_zeros(bn_rm.shape, requires_grad=False)
+    if bn_w is None:
+        bn_w = bn_rm.new_ones(bn_rm.shape)
+    if bn_b is None:
+        bn_b = bn_rm.new_zeros(bn_rm.shape)
+    bn_scale = bn_w * (bn_rv + bn_eps).rsqrt()
+    fused_w = (linear_w * bn_scale.unsqueeze(-1)).to(dtype=w_dtype)
+    fused_b = ((linear_b - bn_rm) * bn_scale + bn_b).to(dtype=b_dtype)
+    parameter = get_install_context(jt).target_namespace.nn.Parameter
+    return parameter(fused_w, linear_w.requires_grad), parameter(fused_b, bias_requires_grad)
+
+
+def fuse_linear_bn_eval(linear, bn):
+    if linear.training or bn.training:
+        raise AssertionError("Fusion only for eval!")
+    if bn.running_mean is None or bn.running_var is None:
+        raise AssertionError("BatchNorm running statistics are required")
+    fused = _copy.deepcopy(linear)
+    fused.weight, fused.bias = fuse_linear_bn_weights(
+        fused.weight, fused.bias, bn.running_mean, bn.running_var,
+        bn.eps, bn.weight, bn.bias)
+    return fused
+
+
 class _DataParallel(nn.Module):
     def __init__(self, module, *args, **kwargs):
         super().__init__()
@@ -840,6 +870,65 @@ def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
         input.assign(out)
         return input
     return out
+
+
+def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
+    """Channel-wise 1D feature-map dropout (``torch.nn.functional.dropout1d``)."""
+    p = float(p)
+    if p < 0.0 or p > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+    if input.ndim not in (2, 3):
+        raise RuntimeError(
+            f"Expected 2D (unbatched) or 3D (batched) input to dropout1d, but got {input.ndim}D"
+        )
+    if not training or p == 0.0:
+        return input
+    if p == 1.0:
+        out = jt.zeros_like(input)
+        if inplace:
+            input.assign(out)
+            return input
+        return out
+    from jittor._core.var import device_scope_like
+    target = get_install_context(jt).target_namespace
+    keep_prob = 1.0 - p
+    mask_shape = tuple(input.shape[:-1]) + (1,)
+    with device_scope_like(input):
+        with jt.no_grad():
+            mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
+        out = input * mask * (1.0 / keep_prob)
+    if inplace:
+        input.assign(out)
+        return input
+    return out
+
+
+class Dropout1d(nn.Dropout):
+    """Randomly zero out entire 1D channels (``torch.nn.Dropout1d``)."""
+
+    _torch_inplace_patched = True
+
+    def __init__(self, p=0.5, inplace=False):
+        nn.Module.__init__(self)
+        p = float(p)
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        self.p = p
+        self.inplace = bool(inplace)
+
+    def execute(self, input):
+        return _dropout1d_fn(input, self.p, self.is_training(), self.inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
+
+class LogSigmoid(nn.Module):
+    """Applies elementwise ``log(sigmoid(x))`` (``torch.nn.LogSigmoid``)."""
+
+    def execute(self, input):
+        from .functional import _api_F_logsigmoid
+        return _api_F_logsigmoid(input)
 
 
 class Dropout3d(nn.Dropout):
@@ -1877,6 +1966,22 @@ def _api_parametrize_type_before_parametrizations(module):
     return vars(type(module)).get("_jittor_weight_norm_base", type(module))
 
 
+def _make_parametrize_cached(mod):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def cached():
+        mod._cache_enabled += 1
+        try:
+            yield
+        finally:
+            mod._cache_enabled -= 1
+            if not mod._cache_enabled:
+                mod._cache = {}
+
+    return cached
+
+
 def _api_parametrizations_orthogonal(module, *a, **k):
     return module
 
@@ -1886,8 +1991,9 @@ def _api_prune_is_pruned(module):
 
 
 def _api_F_relu_(input):
+    from ..tensor.method_api import _ip
     nn = get_install_context(jt).target_namespace.nn
-    return nn.relu(input)
+    return _ip(input, nn.relu(input), preserve_storage=True)
 
 
 class _WeightNorm(nn.Module):

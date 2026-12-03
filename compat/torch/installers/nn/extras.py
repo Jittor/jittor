@@ -251,8 +251,12 @@ def _install_nn_extras(nn, registry=None):
     _mk_nn_submod(_modules, modules_pkg, "lazy", LazyModuleMixin=LazyModuleMixin)
     if not hasattr(nn, "AlphaDropout"):
         nn.AlphaDropout = _adapt_extra(_extra_api.AlphaDropout, active_registry)
+    if not hasattr(nn, "Dropout1d"):
+        nn.Dropout1d = _adapt_extra(_extra_api.Dropout1d, active_registry)
     if not hasattr(nn, "Dropout3d"):
         nn.Dropout3d = _adapt_extra(_extra_api.Dropout3d, active_registry)
+    if not hasattr(nn, "LogSigmoid"):
+        nn.LogSigmoid = _adapt_extra(_extra_api.LogSigmoid, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "dropout",
                   _DropoutNd=getattr(nn, "Dropout", None),
                   Dropout=getattr(nn, "Dropout", None),
@@ -428,13 +432,18 @@ def _install_nn_extras(nn, registry=None):
     _fusion = _types_nn_utils.ModuleType("torch.nn.utils.fusion")
     _fusion.fuse_conv_bn_weights = _extra_api.fuse_conv_bn_weights
     _fusion.fuse_conv_bn_eval = _extra_api.fuse_conv_bn_eval
+    _fusion.fuse_linear_bn_weights = _extra_api.fuse_linear_bn_weights
+    _fusion.fuse_linear_bn_eval = _extra_api.fuse_linear_bn_eval
     _modules["torch.nn.utils.fusion"] = _fusion
     _u.fusion = _fusion
     _u.fuse_conv_bn_weights = _fusion.fuse_conv_bn_weights
     _u.fuse_conv_bn_eval = _fusion.fuse_conv_bn_eval
+    _u.fuse_linear_bn_weights = _fusion.fuse_linear_bn_weights
+    _u.fuse_linear_bn_eval = _fusion.fuse_linear_bn_eval
     register_api_bindings(_fusion, "torch.nn.utils.fusion",
-        ("fuse_conv_bn_weights", "fuse_conv_bn_eval"), Fidelity.APPROXIMATE,
-        "Inference-only fusion of convolution and BatchNorm parameters.")
+        ("fuse_conv_bn_weights", "fuse_conv_bn_eval", "fuse_linear_bn_weights", "fuse_linear_bn_eval"),
+        Fidelity.APPROXIMATE,
+        "Inference-only fusion of convolution/linear and BatchNorm parameters.")
     _clip_grad = _types_nn_utils.ModuleType("torch.nn.utils.clip_grad")
 
     _clip_grad._get_total_norm = _get_total_norm
@@ -453,6 +462,41 @@ def _install_nn_extras(nn, registry=None):
         _modules["torch.nn.utils.parametrize"] = _parametrize
     else:
         _modules.setdefault("torch.nn.utils.parametrize", _u.parametrize)
+    if not hasattr(_u.parametrize, "_cache_enabled"):
+        _u.parametrize._cache_enabled = 0
+    if not hasattr(_u.parametrize, "_cache"):
+        _u.parametrize._cache = {}
+    if not hasattr(_u.parametrize, "cached"):
+        _u.parametrize.cached = _extra_api._make_parametrize_cached(_u.parametrize)
+    if "torch.nn.common_types" not in _modules:
+        import typing as _typing_ct
+        _ct = _types_nn_utils.ModuleType("torch.nn.common_types")
+        _T = _typing_ct.TypeVar("T")
+        _ct.T = _T
+        _ct._scalar_or_tuple_any_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, ...]]
+        _ct._scalar_or_tuple_1_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T]]
+        _ct._scalar_or_tuple_2_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T]]
+        _ct._scalar_or_tuple_3_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T]]
+        _ct._scalar_or_tuple_4_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T, _T]]
+        _ct._scalar_or_tuple_5_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T, _T, _T]]
+        _ct._scalar_or_tuple_6_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T, _T, _T, _T]]
+        _ct._size_any_t = _ct._scalar_or_tuple_any_t[int]
+        _ct._size_1_t = _ct._scalar_or_tuple_1_t[int]
+        _ct._size_2_t = _ct._scalar_or_tuple_2_t[int]
+        _ct._size_3_t = _ct._scalar_or_tuple_3_t[int]
+        _ct._size_4_t = _ct._scalar_or_tuple_4_t[int]
+        _ct._size_5_t = _ct._scalar_or_tuple_5_t[int]
+        _ct._size_6_t = _ct._scalar_or_tuple_6_t[int]
+        _ct._size_any_opt_t = _ct._scalar_or_tuple_any_t[_typing_ct.Optional[int]]
+        _ct._size_2_opt_t = _ct._scalar_or_tuple_2_t[_typing_ct.Optional[int]]
+        _ct._size_3_opt_t = _ct._scalar_or_tuple_3_t[_typing_ct.Optional[int]]
+        _ct._ratio_2_t = _ct._scalar_or_tuple_2_t[float]
+        _ct._ratio_3_t = _ct._scalar_or_tuple_3_t[float]
+        _ct._ratio_any_t = _ct._scalar_or_tuple_any_t[float]
+        _ct._tensor_list_t = _ct._scalar_or_tuple_any_t[jt.Var]
+        _ct._maybe_indices_t = _ct._scalar_or_tuple_2_t[jt.Var]
+        _modules["torch.nn.common_types"] = _ct
+        nn.common_types = _ct
     if not hasattr(_u, "fusion"):
         _fusion = _types_nn_utils.ModuleType("torch.nn.utils.fusion")
         _fusion.fuse_conv_bn_eval = _api_fuse_conv_bn_eval

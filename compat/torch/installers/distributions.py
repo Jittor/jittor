@@ -60,6 +60,16 @@ def probs_to_logits(probs, is_binary=False):
     return jt.log(ps_clamped)
 
 
+def clamp_probs(probs):
+    """Clamp probability tensor away from 0 and 1 using dtype machine epsilon."""
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    dt = dtype_name(probs.dtype)
+    eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
+    return jt.clamp(probs, min_v=eps, max_v=1.0 - eps)
+
+
 class TanhTransform(Transform):
     """Transform via the mapping ``y = tanh(x)``."""
     domain = CONSTRAINTS["real"]
@@ -187,6 +197,238 @@ class SigmoidTransform(Transform):
         return -jt.nn.softplus(-x) - jt.nn.softplus(x)
 
 
+class _IdentityTransform(Transform):
+    """Identity bijection ``y = x``."""
+    bijective = True
+    sign = +1
+
+    def _call(self, x):
+        return x
+
+    def _inverse(self, y):
+        return y
+
+    def log_abs_det_jacobian(self, x, y):
+        import jittor as jt
+        return jt.zeros_like(x)
+
+
+identity_transform = _IdentityTransform()
+
+
+class AbsTransform(Transform):
+    """Transform via the mapping ``y = |x|``."""
+    domain = CONSTRAINTS["real"]
+    codomain = CONSTRAINTS["positive"]
+    bijective = False
+
+    def _call(self, x):
+        import jittor as jt
+        return jt.abs(x)
+
+    def _inverse(self, y):
+        return y
+
+
+class LowerCholeskyTransform(Transform):
+    """Transform unconstrained square matrices to lower-triangular with positive diagonal."""
+    domain = CONSTRAINTS["real"]
+    codomain = CONSTRAINTS["lower_cholesky"]
+    bijective = True
+
+    def _call(self, x):
+        import jittor as jt
+        n = int(x.shape[-1])
+        lower = jt.tril(x, diagonal=-1)
+        diag = jt.exp(jt.diagonal(x, dim1=-2, dim2=-1))
+        eye = jt.init.eye(n, dtype=x.dtype)
+        if x.ndim > 2:
+            eye = eye.reshape((1,) * (x.ndim - 2) + (n, n))
+        return lower + diag.unsqueeze(-1) * eye
+
+    def _inverse(self, y):
+        import jittor as jt
+        n = int(y.shape[-1])
+        lower = jt.tril(y, diagonal=-1)
+        diag = jt.log(jt.diagonal(y, dim1=-2, dim2=-1))
+        eye = jt.init.eye(n, dtype=y.dtype)
+        if y.ndim > 2:
+            eye = eye.reshape((1,) * (y.ndim - 2) + (n, n))
+        return lower + diag.unsqueeze(-1) * eye
+
+    def log_abs_det_jacobian(self, x, y):
+        import jittor as jt
+        return jt.diagonal(x, dim1=-2, dim2=-1).sum(-1)
+
+
+class CorrCholeskyTransform(Transform):
+    """Transform unconstrained vector ``(..., d*(d-1)//2)`` to correlation Cholesky factor ``(..., d, d)``."""
+    domain = CONSTRAINTS["real_vector"]
+    codomain = CONSTRAINTS["corr_cholesky"]
+    bijective = True
+
+    def _call(self, x):
+        import math
+        import jittor as jt
+        from jittor._core.var import device_scope_like
+        m = int(x.shape[-1])
+        n = int(round((1.0 + math.sqrt(1.0 + 8.0 * m)) / 2.0))
+        if n * (n - 1) // 2 != m:
+            raise ValueError(f"CorrCholeskyTransform: invalid input last dim {m}")
+        batch = tuple(int(s) for s in x.shape[:-1])
+        z = jt.tanh(x)
+        with device_scope_like(x):
+            rows = []
+            offset = 0
+            one = jt.ones(batch + (1,), dtype=x.dtype)
+            zero = jt.zeros(batch + (1,), dtype=x.dtype)
+            for i in range(n):
+                if i == 0:
+                    cols = [one] + [zero] * (n - 1)
+                else:
+                    row_z = z[..., offset:offset + i]
+                    offset += i
+                    rem = one
+                    cols = []
+                    for j in range(i):
+                        zj = row_z[..., j:j + 1]
+                        cols.append(zj * rem)
+                        rem = rem * jt.sqrt(jt.clamp(1.0 - zj * zj, min_v=1e-12))
+                    cols.append(rem)
+                    for _ in range(i + 1, n):
+                        cols.append(zero)
+                rows.append(jt.concat(cols, dim=-1))
+            return jt.stack(rows, dim=-2)
+
+    def _inverse(self, y):
+        import jittor as jt
+        import numpy as np
+        from jittor._core.dtypes import dtype_name
+        from jittor._core.var import device_scope_like
+        n = int(y.shape[-1])
+        dt = dtype_name(y.dtype)
+        eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
+        batch = tuple(int(s) for s in y.shape[:-2])
+        with device_scope_like(y):
+            parts = []
+            for i in range(1, n):
+                rem_sq = jt.ones(batch + (1,), dtype=y.dtype)
+                for j in range(i):
+                    yij = y[..., i, j:j + 1]
+                    rem = jt.sqrt(jt.clamp(rem_sq, min_v=1e-12))
+                    zij = jt.clamp(yij / rem, min_v=-1.0 + eps, max_v=1.0 - eps)
+                    parts.append(0.5 * (jt.log1p(zij) - jt.log1p(-zij)))
+                    rem_sq = rem_sq - yij * yij
+            if not parts:
+                return jt.empty(batch + (0,), dtype=y.dtype)
+            return jt.concat(parts, dim=-1)
+
+    def log_abs_det_jacobian(self, x, y):
+        import math
+        import jittor as jt
+        from jittor._core.var import device_scope_like
+        m = int(x.shape[-1])
+        n = int(round((1.0 + math.sqrt(1.0 + 8.0 * m)) / 2.0))
+        weights = []
+        for i in range(1, n):
+            for k in range(i):
+                weights.append(0.5 * float(i - k + 1))
+        with device_scope_like(x):
+            w = jt.array(weights, dtype=x.dtype)
+            log_sech2 = 2.0 * (math.log(2.0) - x - jt.nn.softplus(-2.0 * x))
+            return (log_sech2 * w).sum(-1)
+
+
+class ConstraintRegistry:
+    """Registry mapping ``Constraint`` instances/types to ``Transform`` factories."""
+
+    def __init__(self):
+        self._registry = {}
+
+    def register(self, constraint, factory=None):
+        if factory is None:
+            def _decorator(fn):
+                self._registry[constraint] = fn
+                return fn
+            return _decorator
+        self._registry[constraint] = factory
+        return factory
+
+    def __call__(self, constraint):
+        factory = self._registry.get(constraint)
+        if factory is None:
+            for cls in type(constraint).__mro__:
+                factory = self._registry.get(cls)
+                if factory is not None:
+                    break
+        if factory is None:
+            raise NotImplementedError(f"Cannot transform {constraint!r} constraints")
+        return factory(constraint)
+
+
+def _transform_real(constraint):
+    return identity_transform
+
+
+def _transform_greater_than(constraint):
+    lb = getattr(constraint, "lower_bound", 0)
+    if lb == 0:
+        return ExpTransform()
+    return ComposeTransform([ExpTransform(), AffineTransform(lb, 1.0)])
+
+
+def _transform_less_than(constraint):
+    ub = getattr(constraint, "upper_bound", 0)
+    return ComposeTransform([ExpTransform(), AffineTransform(ub, -1.0)])
+
+
+def _transform_interval(constraint):
+    lb = getattr(constraint, "lower_bound", 0)
+    ub = getattr(constraint, "upper_bound", 1)
+    if lb == 0 and ub == 1:
+        return SigmoidTransform()
+    return ComposeTransform([SigmoidTransform(), AffineTransform(lb, ub - lb)])
+
+
+def _transform_lower_cholesky(constraint):
+    return LowerCholeskyTransform()
+
+
+def _transform_corr_cholesky(constraint):
+    return CorrCholeskyTransform()
+
+
+def _build_default_constraint_registry():
+    from jittor.distributions._constraints import (
+        _Real, _GreaterThan, _GreaterThanEq, _LessThan, _LessThanEq,
+        _Interval, _LowerCholesky, _CorrCholesky, _LowerTriangular, _RealVector,
+    )
+    reg = ConstraintRegistry()
+    reg.register(_Real, _transform_real)
+    reg.register(_RealVector, _transform_real)
+    reg.register(_LowerTriangular, _transform_real)
+    reg.register(_GreaterThan, _transform_greater_than)
+    reg.register(_GreaterThanEq, _transform_greater_than)
+    reg.register(_LessThan, _transform_less_than)
+    reg.register(_LessThanEq, _transform_less_than)
+    reg.register(_Interval, _transform_interval)
+    reg.register(_LowerCholesky, _transform_lower_cholesky)
+    reg.register(_CorrCholesky, _transform_corr_cholesky)
+    reg.register(CONSTRAINTS["real"], _transform_real)
+    reg.register(CONSTRAINTS["real_vector"], _transform_real)
+    reg.register(CONSTRAINTS["lower_triangular"], _transform_real)
+    reg.register(CONSTRAINTS["positive"], lambda _c: ExpTransform())
+    reg.register(CONSTRAINTS["nonnegative"], lambda _c: ExpTransform())
+    reg.register(CONSTRAINTS["unit_interval"], lambda _c: SigmoidTransform())
+    reg.register(CONSTRAINTS["lower_cholesky"], _transform_lower_cholesky)
+    reg.register(CONSTRAINTS["corr_cholesky"], _transform_corr_cholesky)
+    return reg
+
+
+biject_to = _build_default_constraint_registry()
+transform_to = _build_default_constraint_registry()
+
+
 def install(ctx):
     _install_distribution_surface(ctx)
 
@@ -208,6 +450,10 @@ def _install_distribution_surface(ctx):
             setattr(_constraints, _cn, _constraint)
         _constraints.Constraint = _Constraint
         _dist.constraints = _constraints
+    if not hasattr(_dist.constraints, "__all__"):
+        _dist.constraints.__all__ = sorted(
+            _k for _k in vars(_dist.constraints) if not _k.startswith("_")
+        )
     _modules["torch.distributions"] = _dist
     _modules["torch.distributions.constraints"] = _dist.constraints
     g.distributions = _dist
@@ -218,6 +464,7 @@ def _install_distribution_surface(ctx):
     _dist_utils.lazy_property = lazy_property
     _dist_utils.logits_to_probs = logits_to_probs
     _dist_utils.probs_to_logits = probs_to_logits
+    _dist_utils.clamp_probs = clamp_probs
     _modules["torch.distributions.utils"] = _dist_utils
     _dist.utils = _dist_utils
     for _cls_name, _mod_suffix in (
@@ -307,7 +554,20 @@ def _install_distribution_surface(ctx):
     _dist.PowerTransform = getattr(_dist, "PowerTransform", PowerTransform)
     _dist.SigmoidTransform = getattr(_dist, "SigmoidTransform", SigmoidTransform)
     _dist.TanhTransform = getattr(_dist, "TanhTransform", TanhTransform)
+    _dist.AbsTransform = getattr(_dist, "AbsTransform", AbsTransform)
+    _dist.LowerCholeskyTransform = getattr(_dist, "LowerCholeskyTransform", LowerCholeskyTransform)
+    _dist.CorrCholeskyTransform = getattr(_dist, "CorrCholeskyTransform", CorrCholeskyTransform)
+    _dist.identity_transform = getattr(_dist, "identity_transform", identity_transform)
     _dist.TransformedDistribution = getattr(_dist, "TransformedDistribution", TransformedDistribution)
+    _dist.biject_to = biject_to
+    _dist.transform_to = transform_to
+    _constraint_registry = _types_dist.ModuleType("torch.distributions.constraint_registry")
+    _constraint_registry.ConstraintRegistry = ConstraintRegistry
+    _constraint_registry.biject_to = biject_to
+    _constraint_registry.transform_to = transform_to
+    _constraint_registry.__all__ = ["ConstraintRegistry", "biject_to", "transform_to"]
+    _modules["torch.distributions.constraint_registry"] = _constraint_registry
+    _dist.constraint_registry = _constraint_registry
     for _cls_name, _mod_suffix in (
         ("StudentT", "studentT"),
         ("NegativeBinomial", "negative_binomial"),
@@ -327,7 +587,14 @@ def _install_distribution_surface(ctx):
     _transforms.PowerTransform = _dist.PowerTransform
     _transforms.SigmoidTransform = _dist.SigmoidTransform
     _transforms.TanhTransform = _dist.TanhTransform
+    _transforms.AbsTransform = _dist.AbsTransform
+    _transforms.LowerCholeskyTransform = _dist.LowerCholeskyTransform
+    _transforms.CorrCholeskyTransform = _dist.CorrCholeskyTransform
+    _transforms.identity_transform = _dist.identity_transform
     _transforms._clipped_sigmoid = _clipped_sigmoid
+    _transforms.__all__ = sorted(
+        _k for _k in vars(_transforms) if not _k.startswith("_")
+    )
     _modules["torch.distributions.transforms"] = _transforms
     _dist.transforms = _transforms
     _transformed = _types_dist.ModuleType("torch.distributions.transformed_distribution")
@@ -356,7 +623,9 @@ def _install_distribution_surface(ctx):
         Fidelity.APPROXIMATE,
         "Native distributions retain their backend limits; sampling fallbacks clamp random values and have limited validation")
     register_api_bindings(_dist.transforms, "torch.distributions.transforms",
-        ("Transform", "AffineTransform", "ComposeTransform", "ExpTransform", "PowerTransform", "SigmoidTransform", "TanhTransform"),
+        ("Transform", "AffineTransform", "ComposeTransform", "ExpTransform", "PowerTransform",
+         "SigmoidTransform", "TanhTransform", "AbsTransform", "LowerCholeskyTransform",
+         "CorrCholeskyTransform", "identity_transform"),
         Fidelity.APPROXIMATE, "Bijective transform surface over native tensor arithmetic")
     register_api_bindings(_dist.transformed_distribution, "torch.distributions.transformed_distribution",
         ("TransformedDistribution",),

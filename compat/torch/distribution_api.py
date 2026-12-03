@@ -74,7 +74,8 @@ class _Constraint:
 
 CONSTRAINTS = MappingProxyType({name: _Constraint() for name in (
     "positive", "real", "nonnegative", "nonnegative_integer", "positive_integer",
-    "unit_interval", "simplex", "lower_cholesky", "positive_definite", "boolean",
+    "unit_interval", "simplex", "lower_triangular", "lower_cholesky", "corr_cholesky",
+    "positive_definite", "positive_semidefinite", "square", "symmetric", "boolean",
     "real_vector", "dependent", "independent",
 )})
 

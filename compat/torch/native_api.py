@@ -324,11 +324,12 @@ def install(context):
         return
     delegates = dict(context.state.get("native_torch_operations", {}))
     for name in _NATIVE_NAMES:
-        if name in vars(target):
-            continue
         implementation = getattr(context.native_backend, name, None)
         if callable(implementation):
             delegates[name] = implementation
+        if name in vars(target):
+            continue
+        if callable(implementation):
             api = _OPERATIONS[name]
             setattr(target, name, api)
             register_fidelity("torch." + name, api, Fidelity.APPROXIMATE,

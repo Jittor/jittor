@@ -81,7 +81,8 @@ class DistributionMethod:
         elif isinstance(instance, (native.Gamma, native.GammaDistribution, native.Dirichlet)):
             reference = instance.concentration
         elif isinstance(instance, native.Beta):
-            reference = instance.concentration1
+            inst_dict = getattr(instance, "__dict__", {})
+            reference = inst_dict.get("_concentration1", inst_dict.get("concentration1"))
         elif isinstance(instance, native.Wishart):
             inst_dict = getattr(instance, "__dict__", {})
             reference = next(
@@ -97,8 +98,9 @@ class DistributionMethod:
         if reference is None and instance is not None and hasattr(instance, "__dict__"):
             inst_dict = instance.__dict__
             for attr in (
-                "loc", "mu", "probs", "logits", "rate", "scale",
-                "low", "concentration", "concentration1", "cov_diag", "df", "alpha",
+                "_loc", "loc", "mu", "_probs", "probs", "_logits", "logits", "rate",
+                "_scale", "scale", "low", "concentration", "_concentration1", "concentration1",
+                "_concentration0", "concentration0", "cov_diag", "df", "alpha",
             ):
                 cand = inst_dict.get(attr)
                 if isinstance(cand, state.tensor_type):

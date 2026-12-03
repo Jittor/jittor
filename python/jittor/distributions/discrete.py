@@ -16,6 +16,8 @@ from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
 
 
 class OneHotCategorical(Distribution):
+    has_enumerate_support = True
+
     def __init__(self, probs=None, logits=None):
         Categorical.__init__(self, probs, logits)
         self._batch_shape = tuple(self._probs.shape[:-1])
@@ -69,6 +71,8 @@ class OneHotCategorical(Distribution):
         return type(self)(probs=expanded_probs)
 
 class Categorical(Distribution):
+    has_enumerate_support = True
+
     def __init__(self, probs=None, logits=None):
         import jittor as jt
         from jittor import nn
@@ -183,6 +187,8 @@ class Geometric(Distribution):
 class Bernoulli(Distribution):
     ''' torch.distributions.Bernoulli. NB: for Bernoulli the logits->probs map IS
     sigmoid (unlike Categorical, where it is softmax -- see the Categorical fix). '''
+    has_enumerate_support = True
+
     def __init__(self, probs=None, logits=None):
         import jittor as jt
         if probs is None and logits is None:
@@ -270,5 +276,16 @@ class Poisson(Distribution):
         return self.rate
 
     @property
+    def mode(self):
+        import jittor as jt
+        return jt.floor(self.rate)
+
+    @property
     def variance(self):
         return self.rate
+
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        r = self.rate
+        er = r.expand(batch_shape) if hasattr(r, "expand") else r.broadcast(batch_shape)
+        return type(self)(er)

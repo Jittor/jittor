@@ -282,6 +282,171 @@ def _avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False,
         return _native_avg_pool1d(input, **params)
 
 
+def _norm_pool_tuple(value, ndim, name):
+    if value is None:
+        return None
+    if isinstance(value, (tuple, list)):
+        if len(value) != ndim:
+            raise ValueError(f"{name} expects {ndim} elements, got {value!r}")
+        return tuple(int(v) for v in value)
+    v = int(value)
+    return (v,) * ndim
+
+
+def _max_pool3d(input, kernel_size, stride=None, padding=0, dilation=1,
+                ceil_mode=False, return_indices=False):
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.pooling.entrypoints import max_pool3d as _native_max_pool3d
+    unbatched = (input.ndim == 4)
+    x = input.unsqueeze(0) if unbatched else input
+    ks = _norm_pool_tuple(kernel_size, 3, "kernel_size")
+    st = _norm_pool_tuple(stride, 3, "stride") if stride is not None else None
+    pd = _norm_pool_tuple(padding, 3, "padding")
+    dl = _norm_pool_tuple(dilation, 3, "dilation") if dilation is not None else 1
+    with device_scope_like(input):
+        out = _native_max_pool3d(
+            x, ks, stride=st, padding=pd, dilation=dl,
+            return_indices=bool(return_indices), ceil_mode=bool(ceil_mode),
+        )
+    if unbatched:
+        if return_indices:
+            return out[0].squeeze(0), out[1].squeeze(0)
+        return out.squeeze(0)
+    return out
+
+
+def _max_unpool2d(input, indices, kernel_size, stride=None, padding=0, output_size=None):
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.pooling.unpool import (
+        _max_unpool2d as _native_max_unpool2d,
+        _max_unpool2d_parameters,
+    )
+    unbatched = (input.ndim == 3)
+    x = input.unsqueeze(0) if unbatched else input
+    idx = indices.unsqueeze(0) if unbatched else indices
+    ks = _norm_pool_tuple(kernel_size, 2, "kernel_size")
+    st = _norm_pool_tuple(stride, 2, "stride") if stride is not None else ks
+    pd = _norm_pool_tuple(padding, 2, "padding")
+    params = _max_unpool2d_parameters(ks, st)
+    b, c, ph, pw = (int(d) for d in x.shape)
+    if output_size is not None:
+        out_h, out_w = int(output_size[-2]), int(output_size[-1])
+    else:
+        out_h = (ph - 1) * st[0] - 2 * pd[0] + ks[0]
+        out_w = (pw - 1) * st[1] - 2 * pd[1] + ks[1]
+    with device_scope_like(input):
+        if pd == (0, 0):
+            out = _native_max_unpool2d(
+                x, idx, output_size=(b, c, out_h, out_w), **params
+            )
+        else:
+            out = x.reindex_reduce(
+                op="add",
+                shape=[b, c, out_h, out_w],
+                indexes=[
+                    "i0", "i1",
+                    "@e0(i0,i1,i2,i3)/xshape3",
+                    "@e0(i0,i1,i2,i3)%xshape3",
+                ],
+                extras=[idx],
+            )
+    return out.squeeze(0) if unbatched else out
+
+
+def _max_unpool3d(input, indices, kernel_size, stride=None, padding=0, output_size=None):
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.pooling.unpool import (
+        _max_unpool3d as _native_max_unpool3d,
+        _max_unpool3d_parameters,
+    )
+    unbatched = (input.ndim == 4)
+    x = input.unsqueeze(0) if unbatched else input
+    idx = indices.unsqueeze(0) if unbatched else indices
+    ks = _norm_pool_tuple(kernel_size, 3, "kernel_size")
+    st = _norm_pool_tuple(stride, 3, "stride") if stride is not None else ks
+    pd = _norm_pool_tuple(padding, 3, "padding")
+    params = _max_unpool3d_parameters(ks, st)
+    b, c, pd_in, ph, pw = (int(d) for d in x.shape)
+    if output_size is not None:
+        out_d, out_h, out_w = int(output_size[-3]), int(output_size[-2]), int(output_size[-1])
+    else:
+        out_d = (pd_in - 1) * st[0] - 2 * pd[0] + ks[0]
+        out_h = (ph - 1) * st[1] - 2 * pd[1] + ks[1]
+        out_w = (pw - 1) * st[2] - 2 * pd[2] + ks[2]
+    with device_scope_like(input):
+        if pd == (0, 0, 0):
+            out = _native_max_unpool3d(
+                x, idx, output_size=(b, c, out_d, out_h, out_w), **params
+            )
+        else:
+            out = x.reindex_reduce(
+                op="add",
+                shape=[b, c, out_d, out_h, out_w],
+                indexes=[
+                    "i0", "i1",
+                    "@e0(i0,i1,i2,i3,i4)/(xshape4*xshape3)",
+                    "@e0(i0,i1,i2,i3,i4)/xshape4%xshape3",
+                    "@e0(i0,i1,i2,i3,i4)%xshape4",
+                ],
+                extras=[idx],
+            )
+    return out.squeeze(0) if unbatched else out
+
+
+def _adaptive_avg_pool3d(input, output_size):
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.pooling.adaptive import (
+        _adaptive_avg_pool3d as _native_adaptive_avg_pool3d,
+    )
+    if input.ndim not in (4, 5):
+        raise RuntimeError(f"adaptive_avg_pool3d expects 4D or 5D input, got {input.ndim}D")
+    unbatched = (input.ndim == 4)
+    x = input.unsqueeze(0) if unbatched else input
+    spatial = tuple(int(s) for s in x.shape[2:])
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 3:
+            raise ValueError(f"adaptive_avg_pool3d expects 3 output sizes, got {output_size!r}")
+        out_sz = tuple(spatial[i] if v is None else int(v) for i, v in enumerate(output_size))
+    elif output_size is None:
+        out_sz = spatial
+    else:
+        v = int(output_size)
+        out_sz = (v, v, v)
+    with device_scope_like(input):
+        out = _native_adaptive_avg_pool3d(x, output_size=out_sz)
+    return out.squeeze(0) if unbatched else out
+
+
+def _selu_(input):
+    return _selu(input, inplace=True)
+
+
+def _hardtanh_(input, min_val=-1.0, max_val=1.0):
+    return _hardtanh(input, min_val=min_val, max_val=max_val, inplace=True)
+
+
+def _celu_(input, alpha=1.0):
+    return _api_F_celu(input, alpha=alpha, inplace=True)
+
+
+def _leaky_relu_(input, negative_slope=0.01):
+    _check_activation_input(input, "leaky_relu_")
+    out = jt.nn.leaky_relu(input, scale=negative_slope)
+    return _activation_result(input, out, True)
+
+
+def _elu_(input, alpha=1.0):
+    _check_activation_input(input, "elu_")
+    out = jt.nn.elu(input, alpha=alpha)
+    return _activation_result(input, out, True)
+
+
+def _rrelu_(input, lower=1.0 / 8, upper=1.0 / 3, training=False):
+    _check_activation_input(input, "rrelu_")
+    out = jt.nn.rrelu(input, lower=lower, upper=upper, training=training)
+    return _activation_result(input, out, True)
+
+
 def _threshold(input, threshold, value, inplace=False):
     out = jt.ternary(input > threshold, input, jt.full_like(input, value))
     return _activation_result(input, out, inplace)
@@ -824,27 +989,52 @@ def _install_functional(ctx):
         F.tanhshrink = _api_F_tanhshrink
     if not hasattr(F, "celu"):
         F.celu = _api_F_celu
+    if not hasattr(F, "celu_"):
+        F.celu_ = _celu_
     if not hasattr(F, "selu"):
         F.selu = _selu
+    if not hasattr(F, "selu_"):
+        F.selu_ = _selu_
     F.hardtanh = _hardtanh
+    F.hardtanh_ = _hardtanh_
+    if not hasattr(F, "leaky_relu_"):
+        F.leaky_relu_ = _leaky_relu_
+    if not hasattr(F, "elu_"):
+        F.elu_ = _elu_
+    if not hasattr(F, "rrelu_"):
+        F.rrelu_ = _rrelu_
     if not hasattr(F, "threshold"):
         F.threshold = _threshold
     if not hasattr(F, "max_pool1d"):
         F.max_pool1d = _max_pool1d
+    F.max_pool3d = _max_pool3d
+    if not hasattr(F, "max_unpool2d"):
+        F.max_unpool2d = _max_unpool2d
+    if not hasattr(F, "max_unpool3d"):
+        F.max_unpool3d = _max_unpool3d
     if not hasattr(F, "avg_pool1d"):
         F.avg_pool1d = _avg_pool1d
+    if not hasattr(g, "avg_pool1d"):
+        g.avg_pool1d = F.avg_pool1d
     if not hasattr(F, "adaptive_max_pool1d"):
         from .extra_api import _adaptive_max_pool1d_fn
         F.adaptive_max_pool1d = _adaptive_max_pool1d_fn
     if not hasattr(F, "adaptive_avg_pool1d"):
         from .extra_api import _adaptive_avg_pool1d_fn
         F.adaptive_avg_pool1d = _adaptive_avg_pool1d_fn
+    if not hasattr(g, "adaptive_avg_pool1d"):
+        g.adaptive_avg_pool1d = F.adaptive_avg_pool1d
+    if not hasattr(F, "adaptive_avg_pool3d"):
+        F.adaptive_avg_pool3d = _adaptive_avg_pool3d
     if not hasattr(F, "channel_shuffle"):
         from .extra_api import _channel_shuffle_fn
         F.channel_shuffle = _channel_shuffle_fn
     if not hasattr(F, "alpha_dropout"):
         from .extra_api import _alpha_dropout_fn
         F.alpha_dropout = _alpha_dropout_fn
+    if not hasattr(F, "dropout1d"):
+        from .extra_api import _dropout1d_fn
+        F.dropout1d = _dropout1d_fn
     if not hasattr(F, "dropout3d"):
         from .extra_api import _dropout3d_fn
         F.dropout3d = _dropout3d_fn
@@ -889,7 +1079,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('adaptive_avg_pool1d', 'avg_pool1d', 'celu', 'cross_entropy', 'ctc_loss', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'interpolate', 'layer_norm', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'selu', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",
