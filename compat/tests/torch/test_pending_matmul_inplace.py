@@ -373,3 +373,48 @@ def test_matmul_transpose_physical_write_rejects_saved_version(device, dtype, wr
     np.testing.assert_array_equal(base.detach().cpu().numpy(), expected_base)
     np.testing.assert_array_equal(b.detach().cpu().numpy(), expected_base.T)
     np.testing.assert_array_equal(out.detach().cpu().numpy(), expected_out)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64], ids=["float32", "complex64"])
+@pytest.mark.parametrize("trainable,write", [
+    ("a", "a"), ("a", "base"), ("a", "b"),
+    ("base", "a"), ("base", "base"), ("base", "b"),
+    ("both_request_a", "a"), ("both_request_a", "base"),
+])
+def test_matmul_transpose_saved_versions_follow_forward_gradient_needs(device, dtype, trainable, write):
+    numpy_dtype = np.complex64 if dtype == torch.complex64 else np.float32
+    a_np = np.arange(1, 7).reshape(2, 3).astype(numpy_dtype)
+    base_np = np.arange(1, 13).reshape(4, 3).astype(numpy_dtype)
+    a = torch.tensor(a_np, dtype=dtype, device=device, requires_grad=trainable != "base")
+    base = torch.tensor(base_np, dtype=dtype, device=device, requires_grad=trainable != "a")
+    b = base.transpose(0, 1)
+    out = torch.matmul(a, b)
+    expected_out = a_np @ base_np.T
+    np.testing.assert_array_equal(out.detach().cpu().numpy(), expected_out)
+    values = {"a": a, "base": base, "b": b, "out": out}
+    pointers = {name: value.data_ptr() for name, value in values.items()}
+    target = values[write]
+    with torch.no_grad():
+        assert target.copy_(torch.zeros_like(target)) is target
+    loss = out.real.sum() if dtype == torch.complex64 else out.sum()
+    requested = base if trainable == "base" else a
+    rejects = (trainable == "both_request_a"
+               or (trainable == "a" and write != "a")
+               or (trainable == "base" and write == "a"))
+    if rejects:
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            torch.autograd.grad(loss, [requested])
+    else:
+        (gradient,) = torch.autograd.grad(loss, [requested])
+        expected = (np.broadcast_to(base_np.conj().sum(axis=0), a_np.shape)
+                    if trainable == "a"
+                    else np.broadcast_to(a_np.conj().sum(axis=0), base_np.shape))
+        np.testing.assert_array_equal(gradient.detach().cpu().numpy(), expected)
+        assert gradient.device.type == device
+    assert {name: value.data_ptr() for name, value in values.items()} == pointers
+    expected_a = np.zeros_like(a_np) if write == "a" else a_np
+    expected_base = base_np if write == "a" else np.zeros_like(base_np)
+    np.testing.assert_array_equal(a.detach().cpu().numpy(), expected_a)
+    np.testing.assert_array_equal(base.detach().cpu().numpy(), expected_base)
+    np.testing.assert_array_equal(b.detach().cpu().numpy(), expected_base.T)
+    np.testing.assert_array_equal(out.detach().cpu().numpy(), expected_out)
