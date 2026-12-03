@@ -214,17 +214,26 @@ def logit(input, eps=None, *, out=None):
     return result
 
 
-def reciprocal(x):
+def reciprocal(input, *, out=None):
     """Compute the elementwise multiplicative reciprocal."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import backend_op, try_dispatch
-    res = backend_op("unary_ext")(x, 8, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("math.reciprocal", x)
-    if fast is not None:
-        return fast
-    return 1.0 / x
+    val = input
+    if isinstance(val, jt.Var) and not dtype_name(val.dtype).startswith(("float", "bfloat", "complex")):
+        val = val.cast("float32")
+    res = backend_op("unary_ext")(val, 8, 0.0, 0.0, 0)
+    if res is None:
+        from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+        res = try_dispatch("math.reciprocal", val)
+    if res is None:
+        res = 1.0 / val
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.assign(res.cast(out.dtype))
+            return out
+        return out.copy_(res)
+    return res
 
 
 def remainder(input, other):
@@ -753,3 +762,71 @@ def conj_physical(input, *, out=None):
             out.resize_(result.shape)
         return out.copy_(result)
     return result
+
+
+def _fminmax_impl(input, other, is_max, *, out=None):
+    from . import jt, _dtype_to_str
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    ref = input if isinstance(input, jt.Var) else (other if isinstance(other, jt.Var) else None)
+    with tensor_frontend(target.Var, like=ref):
+        a = input if isinstance(input, jt.Var) else jt.array(input)
+        b = other if isinstance(other, jt.Var) else jt.array(other)
+        if not isinstance(input, jt.Var) and a.ndim == 1 and int(a.shape[0]) == 1:
+            a = a.reshape(())
+        if not isinstance(other, jt.Var) and b.ndim == 1 and int(b.shape[0]) == 1:
+            b = b.reshape(())
+        promo = target.result_type(a, b)
+        p_name = _dtype_to_str(promo)
+        if dtype_name(a.dtype) != p_name:
+            a = a.cast(p_name)
+        if dtype_name(b.dtype) != p_name:
+            b = b.cast(p_name)
+        shapes = (tuple(int(d) for d in a.shape), tuple(int(d) for d in b.shape))
+        out_shape = ()
+        for shape in shapes:
+            res_dims = []
+            for i in range(1, max(len(out_shape), len(shape)) + 1):
+                da = out_shape[-i] if i <= len(out_shape) else 1
+                db = shape[-i] if i <= len(shape) else 1
+                if da == 1:
+                    res_dims.append(db)
+                elif db == 1 or da == db:
+                    res_dims.append(da)
+                else:
+                    raise RuntimeError(f"fmax/fmin operands could not be broadcast: {shapes}")
+            out_shape = tuple(reversed(res_dims))
+        is_scalar = (len(out_shape) == 0)
+        bshape = (1,) if is_scalar else out_shape
+        aa = a.reshape(bshape) if tuple(int(d) for d in a.shape) == () else (
+            a if tuple(int(d) for d in a.shape) == bshape else a.broadcast(bshape)
+        )
+        bb = b.reshape(bshape) if tuple(int(d) for d in b.shape) == () else (
+            b if tuple(int(d) for d in b.shape) == bshape else b.broadcast(bshape)
+        )
+        base = jt.maximum(aa, bb) if is_max else jt.minimum(aa, bb)
+        if p_name.startswith(("float", "bfloat")):
+            result = jt.ternary(jt.isnan(aa), bb, jt.ternary(jt.isnan(bb), aa, base))
+        else:
+            result = base
+        if is_scalar and result.ndim != 0:
+            result = result.reshape(())
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
+    return result
+
+
+def fmax(input, other, *, out=None):
+    """Elementwise maximum ignoring NaNs, matching ``torch.fmax``."""
+    return _fminmax_impl(input, other, True, out=out)
+
+
+def fmin(input, other, *, out=None):
+    """Elementwise minimum ignoring NaNs, matching ``torch.fmin``."""
+    return _fminmax_impl(input, other, False, out=out)

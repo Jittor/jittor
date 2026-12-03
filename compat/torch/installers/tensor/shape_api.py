@@ -350,18 +350,12 @@ def _torch_sum(input, *a, **k):
 
 
 def _torch_mean(input, *a, **k):
-    """torch.mean with torch's dim spellings.
-
-    The Tensor method normalizes a tuple/list of dims onto jittor's ``dims``
-    overload, but the module-level spelling still referred to the native
-    function, which rejects ``torch.mean(x, dim=[1, 2, 3])`` (torchmetrics'
-    SpatialCorrelationCoefficient reduces four axes this way).
-    """
+    """torch.mean with torch's dim, dtype, out, and 0-D scalar semantics."""
     _context = get_install_context(jt)
     Var = _context.state["Var"]
     _orig_module_mean = _context.state["tensor_shape_api"]['_orig_module_mean']
     if isinstance(input, (Var, jt.Var)):
-        a, k = _norm_reduce_kw(a, k)
+        return _method_mean(input, *a, **k)
     return _orig_module_mean(input, *a, **k)
 
 
@@ -415,10 +409,35 @@ def _reduction_dtype(name, requested):
 def _method_mean(self, *a, **k):
     # torch casts the input before reducing when dtype is supplied. The native
     # reduction has no dtype keyword, and passing it through raises TypeError.
+    out = k.pop('out', None)
     reduce_dtype = k.pop('dtype', None)
+    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
+        reduce_dtype = a[0]
+        a = a[1:]
+    if out is not None:
+        if reduce_dtype is not None and _reduction_dtype('mean', reduce_dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("mean(): dtype must match the dtype of out")
+        if reduce_dtype is None:
+            reduce_dtype = out.dtype
     if reduce_dtype is not None:
         self = self.cast(_reduction_dtype('mean', reduce_dtype))
-    if (self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
+    if self.ndim == 0:
+        _, k_norm = _norm_reduce_kw(a, dict(k))
+        if 'dim' in k_norm or 'dims' in k_norm:
+            requested = k_norm.get('dim', k_norm.get('dims'))
+            dims = requested if isinstance(requested, (tuple, list)) else (requested,)
+            if not all(int(dim) in (0, -1) for dim in dims):
+                raise IndexError(
+                    "Dimension out of range (expected to be in range of [-1, 0], "
+                    "but got %d)" % int(dims[0]))
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
+                return out
+            return out.copy_(result)
+        return result
+    if (out is None and self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
             and not jt.flags.amp_reg and not self._storage_is_contiguous()):
         dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
         keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
@@ -429,7 +448,13 @@ def _method_mean(self, *a, **k):
             fast = try_nhwc_channel_mean_cuda(self)
             if fast is not None:
                 return fast
-    return _plain_reduce('mean', self, *a, **k)
+    result = _plain_reduce('mean', self, *a, **k)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
+    return result
 
 
 def _method_prod(self, *a, **k):

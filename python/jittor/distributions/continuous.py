@@ -209,6 +209,28 @@ class Exponential(Distribution):
         import jittor as jt
         return 1 - jt.safe_log(self.rate)
 
+    @property
+    def mean(self):
+        return 1.0 / self.rate
+
+    @property
+    def mode(self):
+        import jittor as jt
+        if isinstance(self.rate, jt.Var):
+            return jt.zeros_like(self.rate)
+        return jt.zeros(self.batch_shape, dtype="float32")
+
+    @property
+    def variance(self):
+        return 1.0 / (self.rate * self.rate)
+
+    def expand(self, batch_shape, _instance=None):
+        import jittor as jt
+        batch_shape = tuple(batch_shape)
+        r = self.rate if isinstance(self.rate, jt.Var) else jt.array(self.rate)
+        expanded = r.expand(batch_shape) if hasattr(r, "expand") else r.broadcast(batch_shape)
+        return type(self)(expanded)
+
 class Beta(Distribution):
     ''' torch.distributions.Beta(concentration1, concentration0). '''
     def __init__(self, concentration1, concentration0):

@@ -389,6 +389,47 @@ def _linear_interpolate_1d(input, size, scale_factor, align_corners, recompute_s
     return (first * (1 - weight) + second * weight).cast(dtype)
 
 
+def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
+                                 recompute_scale_factor, _jt_interpolate):
+    if isinstance(scale_factor, (tuple, list)):
+        if len(scale_factor) != 2:
+            raise ValueError(f"{mode} scale_factor must have two spatial factors")
+        sf_h, sf_w = float(scale_factor[0]), float(scale_factor[1])
+    else:
+        sf_h = sf_w = float(scale_factor)
+    if not (math.isfinite(sf_h) and math.isfinite(sf_w)) or sf_h <= 0 or sf_w <= 0:
+        raise ValueError("scale_factor must be finite and positive")
+    n, c, h, w = (int(d) for d in input.shape)
+    out_h = math.floor(h * sf_h)
+    out_w = math.floor(w * sf_w)
+    if out_h <= 0 or out_w <= 0:
+        raise RuntimeError(f"Output size ({out_h}, {out_w}) must be positive")
+    exact_size = (h * sf_h == float(out_h) and w * sf_w == float(out_w))
+    if align_corners or recompute_scale_factor or exact_size:
+        return _jt_interpolate(input, size=(out_h, out_w), scale_factor=None,
+                               mode=mode, align_corners=align_corners)
+    from jittor.nn.functional.interpolation import _interpolate as _interp_coords
+    nid, cid, hid, wid = jt.index((n, c, out_h, out_w))
+    in_dtype = _jittor_dtype_name(input.dtype)
+    if in_dtype == "float64":
+        hid, wid = hid.float64(), wid.float64()
+    scale_h = 1.0 / sf_h
+    scale_w = 1.0 / sf_w
+    if mode == "nearest":
+        x = jt.floor(hid * scale_h).clamp(0, h - 1)
+        y = jt.floor(wid * scale_w).clamp(0, w - 1)
+    elif mode == "bicubic":
+        x = (hid + 0.5) * scale_h - 0.5
+        y = (wid + 0.5) * scale_w - 0.5
+    else:
+        x = ((hid + 0.5) * scale_h - 0.5).clamp(0, h - 1)
+        y = ((wid + 0.5) * scale_w - 0.5).clamp(0, w - 1)
+    res = _interp_coords(input, x, y, (nid, cid), mode)
+    if mode in ("bilinear", "bicubic") and _jittor_dtype_name(res.dtype) != in_dtype:
+        res = res.cast(input.dtype)
+    return res
+
+
 def _interpolate(input=None, size=None, scale_factor=None,
                  mode="nearest", align_corners=None,
                  recompute_scale_factor=None, antialias=False,
@@ -405,6 +446,11 @@ def _interpolate(input=None, size=None, scale_factor=None,
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
         if mode == "linear":
             return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
+        if (scale_factor is not None and size is None
+                and input.ndim == 4 and mode in ("nearest", "bilinear", "bicubic")):
+            return _interpolate_2d_scale_factor(
+                input, scale_factor, mode, ac, recompute_scale_factor, _jt_interpolate,
+            )
         return _jt_interpolate(input, size=size,
                                scale_factor=scale_factor, mode=mode,
                                align_corners=ac)

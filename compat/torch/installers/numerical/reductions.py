@@ -181,45 +181,107 @@ def nanquantile(input, q, dim=None, keepdim=False,
         interpolation=interpolation, **kwargs)
 
 
-def _std_mean_impl(input, dim=None, unbiased=True, keepdim=False,
-                   correction=None, **kwargs):
-    mean = (input.mean() if dim is None
-            else input.mean(dim, keepdims=keepdim))
-    std = input.std() if dim is None else input.std(dim)
+def _var_mean_impl(input, dim=None, unbiased=None, keepdim=False,
+                   correction=None, out=None, keepdims=None, **kwargs):
+    from ..tensor.reductions import var as _tensor_var
+    if isinstance(dim, bool):
+        if unbiased is not None:
+            raise TypeError("var_mean() got multiple values for argument 'unbiased'")
+        unbiased = dim
+        dim = None
+    if keepdims is not None:
+        keepdim = bool(keepdims)
+    else:
+        keepdim = bool(keepdim)
+    if correction is not None and unbiased is not None:
+        raise RuntimeError("var_mean(): cannot specify both 'unbiased' and 'correction'")
+    if correction is None:
+        eff_correction = 1.0 if (unbiased is None or bool(unbiased)) else 0.0
+    else:
+        eff_correction = float(correction)
+    if dim is None:
+        mean = input.mean()
+        if keepdim and input.ndim > 0:
+            mean = mean.reshape((1,) * input.ndim)
+    else:
+        mean = input.mean(dim=dim, keepdim=keepdim)
+    if eff_correction in (0.0, 1.0):
+        variance = _tensor_var(
+            input, dim=dim, unbiased=(eff_correction == 1.0), keepdim=keepdim,
+        )
+        if dim is None and keepdim and input.ndim > 0 and tuple(variance.shape) != (1,) * input.ndim:
+            variance = variance.reshape((1,) * input.ndim)
+    else:
+        if dim is None:
+            dims = tuple(range(input.ndim))
+        elif isinstance(dim, (tuple, list)):
+            dims = tuple(int(d) % input.ndim for d in dim) if input.ndim > 0 else ()
+        else:
+            dims = (int(dim) % input.ndim,) if input.ndim > 0 else ()
+        mean_keep = (input.mean().reshape((1,) * input.ndim)
+                     if dim is None else input.mean(dim=dims, keepdim=True))
+        sq_sum = (input - mean_keep).sqr().sum(dim=dims if dims else None, keepdim=keepdim)
+        if dim is None and keepdim and input.ndim > 0:
+            sq_sum = sq_sum.reshape((1,) * input.ndim)
+        count = 1
+        for d in dims:
+            count *= int(input.shape[d])
+        denom = max(float(count) - eff_correction, 0.0)
+        variance = sq_sum / denom
+    if out is not None:
+        out_var, out_mean = out
+        if tuple(out_var.shape) != tuple(variance.shape):
+            out_var.assign(variance.cast(out_var.dtype))
+        else:
+            out_var.copy_(variance)
+        if tuple(out_mean.shape) != tuple(mean.shape):
+            out_mean.assign(mean.cast(out_mean.dtype))
+        else:
+            out_mean.copy_(mean)
+        return out_var, out_mean
+    return variance, mean
+
+
+def _std_mean_impl(input, dim=None, unbiased=None, keepdim=False,
+                   correction=None, out=None, keepdims=None, **kwargs):
+    variance, mean = _var_mean_impl(
+        input, dim=dim, unbiased=unbiased, keepdim=keepdim,
+        correction=correction, out=None, keepdims=keepdims, **kwargs)
+    std = variance.sqrt()
+    if out is not None:
+        out_std, out_mean = out
+        if tuple(out_std.shape) != tuple(std.shape):
+            out_std.assign(std.cast(out_std.dtype))
+        else:
+            out_std.copy_(std)
+        if tuple(out_mean.shape) != tuple(mean.shape):
+            out_mean.assign(mean.cast(out_mean.dtype))
+        else:
+            out_mean.copy_(mean)
+        return out_std, out_mean
     return std, mean
 
 
-def std_mean(input, dim=None, unbiased=True, keepdim=False,
-             correction=None, **kwargs):
-    """Return standard deviation and mean using current Jittor semantics."""
+def std_mean(input, dim=None, unbiased=None, keepdim=False,
+             correction=None, out=None, **kwargs):
+    """Return standard deviation and mean matching Torch semantics."""
     from . import (
         _std_mean_impl,
     )
     return _std_mean_impl(
         input, dim=dim, unbiased=unbiased, keepdim=keepdim,
-        correction=correction, **kwargs)
+        correction=correction, out=out, **kwargs)
 
 
-def _var_mean_impl(input, dim=None, unbiased=True, keepdim=False,
-                   correction=None, **kwargs):
-    from . import (
-        _std_mean_impl,
-    )
-    standard_deviation, mean = _std_mean_impl(
-        input, dim=dim, unbiased=unbiased, keepdim=keepdim,
-        correction=correction, **kwargs)
-    return standard_deviation * standard_deviation, mean
-
-
-def var_mean(input, dim=None, unbiased=True, keepdim=False,
-             correction=None, **kwargs):
-    """Return variance and mean using current Jittor semantics."""
+def var_mean(input, dim=None, unbiased=None, keepdim=False,
+             correction=None, out=None, **kwargs):
+    """Return variance and mean matching Torch semantics."""
     from . import (
         _var_mean_impl,
     )
     return _var_mean_impl(
         input, dim=dim, unbiased=unbiased, keepdim=keepdim,
-        correction=correction, **kwargs)
+        correction=correction, out=out, **kwargs)
 
 
 def _aminmax_impl(input, dim=None, keepdim=False):

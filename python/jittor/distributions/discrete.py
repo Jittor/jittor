@@ -62,6 +62,12 @@ class OneHotCategorical(Distribution):
             idx = idx[0]
         return jt.nn.one_hot(idx.int64(), int(self.probs.shape[-1])).cast(self.probs.dtype)
 
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        param_shape = batch_shape + (int(self._probs.shape[-1]),)
+        expanded_probs = self._probs.expand(param_shape) if hasattr(self._probs, "expand") else self._probs.broadcast(param_shape)
+        return type(self)(probs=expanded_probs)
+
 class Categorical(Distribution):
     def __init__(self, probs=None, logits=None):
         import jittor as jt
@@ -120,6 +126,12 @@ class Categorical(Distribution):
     def mode(self):
         return self.probs.argmax(dim=-1)
 
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        param_shape = batch_shape + (int(self._probs.shape[-1]),)
+        expanded_probs = self._probs.expand(param_shape) if hasattr(self._probs, "expand") else self._probs.broadcast(param_shape)
+        return type(self)(probs=expanded_probs)
+
 class Geometric(Distribution):
     def __init__(self, probs=None, logits=None, p=None):
         import jittor as jt
@@ -176,15 +188,30 @@ class Bernoulli(Distribution):
         if probs is None and logits is None:
             raise ValueError("Bernoulli requires probs or logits")
         if logits is not None:
-            self.logits = logits
-            self.probs = jt.sigmoid(logits)
+            self._logits = logits
+            self._probs = jt.sigmoid(logits)
         else:
-            self.probs = probs
-            self.logits = jt.safe_log(probs) - jt.safe_log(1 - probs)
+            self._probs = probs
+            self._logits = jt.safe_log(probs) - jt.safe_log(1 - probs)
         # torch parity: batch_shape = broadcast(params), event_shape = ().
         # Compute from the RAW arg so a python scalar -> () (torch 0-d), not the
         # (1,) that _as_var/jt.array forces (jittor has no 0-d Var).
         self.batch_shape = _bshape(logits if logits is not None else probs)
+
+    @property
+    def probs(self):
+        return self._probs
+
+    @property
+    def logits(self):
+        return self._logits
+
+    def expand(self, batch_shape, _instance=None):
+        import jittor as jt
+        batch_shape = tuple(batch_shape)
+        p = self._probs if isinstance(self._probs, jt.Var) else jt.array(self._probs)
+        expanded = p.expand(batch_shape) if hasattr(p, "expand") else p.broadcast(batch_shape)
+        return type(self)(probs=expanded)
 
     def _sample_impl(self, sample_shape=None):
         # torch parity: sample_shape + batch_shape. Draw U of the FULL shape so
@@ -209,6 +236,10 @@ class Bernoulli(Distribution):
     @property
     def mean(self):
         return self.probs
+
+    @property
+    def variance(self):
+        return self.probs * (1 - self.probs)
 
 class Poisson(Distribution):
     ''' torch.distributions.Poisson(rate). NB: torch defines no closed-form entropy

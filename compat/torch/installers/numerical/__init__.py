@@ -1326,7 +1326,7 @@ def install(ctx):
         g.divide = divide
     from .elementwise import (
         true_divide, erfc, erfcx, log_ndtr, round as _torch_round,
-        _tensor_round, isreal, conj_physical,
+        _tensor_round, isreal, conj_physical, fmax, fmin,
     )
     g.true_divide = true_divide
     g.round = _torch_round
@@ -1335,6 +1335,18 @@ def install(ctx):
     Var.isreal = isreal
     _bind_missing(g, "conj_physical", conj_physical)
     Var.conj_physical = conj_physical
+    _bind_missing(g, "fmax", fmax)
+    Var.fmax = fmax
+    _bind_missing(g, "fmin", fmin)
+    Var.fmin = fmin
+    register_fidelity(
+        "torch.fmax", fmax, Fidelity.APPROXIMATE,
+        "NaN-ignoring elementwise maximum matching PyTorch semantics with broadcasting and out=.",
+    )
+    register_fidelity(
+        "torch.fmin", fmin, Fidelity.APPROXIMATE,
+        "NaN-ignoring elementwise minimum matching PyTorch semantics with broadcasting and out=.",
+    )
     # The method spellings take the same `rounding_mode` in torch, and jittor's
     # are auto-generated from the op name, so they need the adapter too.
     Var.div = _tensor_div
@@ -1666,7 +1678,7 @@ def install_parity(ctx):
     g.linalg = linalg
 
     special = registry.ensure("torch.special")
-    for name in ("erf", "erfc", "exp", "expm1", "log1p", "sinc"):
+    for name in ("erf", "erfc", "erfinv", "exp", "expm1", "log1p", "sinc"):
         value = getattr(g, name, None)
         if value is not None:
             setattr(special, name, value)
