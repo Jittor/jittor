@@ -1,7 +1,8 @@
 """ACL neural-network kernels without Module or facade replacement."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-from numbers import Integral
+from math import prod
+from numbers import Integral, Real
 
 import jittor as jt
 from .ops._code import ACL_FLOAT_DTYPES
@@ -280,6 +281,81 @@ def _silu_and_mul_acl(x):
     return None
 
 
+def _pointwise_activation(x, kind, first=0., second=0.):
+    if (soc_name().startswith("Ascend910B") and _dtype_in(x, _ACL_FLOATS)
+            and isinstance(first, Real) and isinstance(second, Real)):
+        if x.ndim > 8:
+            flat = jt.core.ops.mapped_activation([x.reshape((x.numel(),))], kind, 0, False, first, second)
+            return flat.reshape(x.shape)
+        return jt.core.ops.mapped_activation([x], kind, 0, False, first, second)
+
+
+def _pool1d(x, kernel, stride, padding, ceil_mode, include_pad, maximum, indices):
+    if not soc_name().startswith("Ascend910B") or not _dtype_in(x, _ACL_FLOATS):
+        return None
+    from jittor.nn.functional.pooling.average import _pool_output_size
+    n, c, length = x.shape
+    output = _pool_output_size(length, kernel, stride, padding, ceil_mode) if stride > 0 else 0
+    if kernel <= 0 or stride <= 0 or not 0 <= padding <= kernel//2 or output <= 0 or not c or not length:
+        raise RuntimeError("invalid pool1d window or input dimensions")
+    if maximum and prod(x.shape[2:]) > (1 << 31):
+        raise RuntimeError("CANN max pooling requires spatial indices to fit int32")
+    if maximum and not x._storage_is_contiguous():
+        x = x.contiguous()
+    shape = (n, c, 1, output)
+    result = jt.core.ops.mapped_pool([x.unsqueeze(2)], (1, kernel), (1, stride), (0, padding),
+                                     shape, maximum, ceil_mode, include_pad, False, maximum)
+    values = result[0].reshape((n, c, output))
+    return (values, result[1].reshape(values.shape).int64()) if indices else values
+
+
+def avg_pool1d_acl(x, kernel, stride, padding, ceil_mode, count_include_pad):
+    return _pool1d(x, kernel, stride, padding, ceil_mode, count_include_pad, False, False)
+
+
+def max_pool1d_acl(x, kernel, stride, padding, ceil_mode, indices):
+    return _pool1d(x, kernel, stride, padding, ceil_mode, False, True, indices)
+
+
+def _pool3d(x, kernel, strides, pads, ceil_mode, include_pad, maximum, indices):
+    if not soc_name().startswith("Ascend910B") or not _dtype_in(x, _ACL_FLOATS):
+        return None
+    from jittor.nn.functional.pooling.average import _pool_output_size
+    if any(k <= 0 or s <= 0 or not 0 <= p <= k//2 for k, s, p in zip(kernel, strides, pads)):
+        raise RuntimeError("invalid pool3d window")
+    shape = [*x.shape[:2], *(_pool_output_size(n, k, s, p, ceil_mode)
+                              for n, k, s, p in zip(x.shape[2:], kernel, strides, pads))]
+    if min(shape[1:]) <= 0 or min(x.shape[1:]) <= 0:
+        raise RuntimeError("invalid pool3d input or output dimensions")
+    if maximum and prod(x.shape[2:]) > (1 << 31):
+        raise RuntimeError("CANN max pooling requires spatial indices to fit int32")
+    if maximum and not x._storage_is_contiguous():
+        x = x.contiguous()
+    result = jt.core.ops.mapped_pool([x], kernel, strides, pads, shape, maximum,
+                                     ceil_mode, include_pad, False, maximum)
+    return (result[0], result[1].int64()) if indices else result[0]
+
+
+def avg_pool3d_acl(x, kernel, strides, pads, ceil_mode, count_include_pad):
+    return _pool3d(x, kernel, strides, pads, ceil_mode, count_include_pad, False, False)
+
+
+def max_pool3d_acl(x, kernel, strides, pads, ceil_mode, indices):
+    return _pool3d(x, kernel, strides, pads, ceil_mode, False, True, indices)
+
+
+def hardswish_acl(x):
+    return _pointwise_activation(x, "hardswish")
+
+
+def hardsigmoid_acl(x):
+    return _pointwise_activation(x, "hardsigmoid")
+
+
+def hardtanh_acl(x, min_val=-1., max_val=1.):
+    return _pointwise_activation(x, "hardtanh", min_val, max_val)
+
+
 def softmax_supported(x, log=False, zero_all_neg_inf=False, dim=None):
     return not zero_all_neg_inf
 
@@ -290,6 +366,12 @@ def softmax_acl(x, log=False, zero_all_neg_inf=False, dim=None):
     if dim is None:
         dim = 0 if x.ndim in (0, 1, 3) else 1
     if log:
+        if soc_name().startswith("Ascend910B") and _dtype_in(x, _ACL_FLOATS):
+            if x.ndim > 8:
+                axis = dim % x.ndim
+                flat = x.reshape((prod(x.shape[:axis]), x.shape[axis], prod(x.shape[axis+1:])))
+                return jt.core.ops.mapped_activation([flat], "log_softmax", 1).reshape(x.shape)
+            return jt.core.ops.mapped_activation([x], "log_softmax", dim)
         x = x.float32()
         m = jt.max(x, dim, keepdims=True)
         shifted = x - m

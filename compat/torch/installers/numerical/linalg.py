@@ -201,6 +201,17 @@ def inner(input, other, *, out=None):
 def cross(input, other, *, dim=-1, out=None):
     """torch.linalg.cross: 3-element vector cross product along ``dim``."""
     from . import jt
+    if input.shape != other.shape:
+        if input.ndim != other.ndim or not -input.ndim <= dim < input.ndim:
+            raise RuntimeError("linalg.cross requires equal ranks and a valid vector dimension")
+        if input.shape[dim] != 3 or other.shape[dim] != 3:
+            raise RuntimeError("linalg.cross requires vectors of length 3")
+        from . import np
+        try:
+            shape = np.broadcast_shapes(tuple(input.shape), tuple(other.shape))
+        except ValueError as error:
+            raise RuntimeError("linalg.cross batch dimensions must broadcast") from error
+        input, other = input.broadcast(shape), other.broadcast(shape)
     result = _run_in_frontend(jt.cross, input, other, dim=dim)
     if out is not None:
         out.copy_(result)

@@ -154,8 +154,8 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # A literal count is the canary that a new registration was deliberate.
     # The duplicate check above catches a name registered twice, but not a
     # kernel that appears because an import side effect grew the table.
-    # 52 includes the Ascend910B biased linear inference kernel.
-    assert len(operations) == 52, "ACL kernel count changed; update deliberately"
+    # Includes the 910B tensor, pooling and activation providers.
+    assert len(operations) == 64, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl
@@ -217,7 +217,7 @@ def test_acl_registered_call_preserves_operator_error(providers, monkeypatch):
     def failed(*args):
         raise RuntimeError("recorded ACL allocation failure")
 
-    monkeypatch.setattr(providers.tensor, "TriuACL", failed)
+    monkeypatch.setattr(providers.native.core, "ops", SimpleNamespace(mapped_triangular=failed), raising=False)
     with pytest.raises(RuntimeError, match="recorded ACL allocation failure"):
         providers.dispatch.try_dispatch("tensor.triu", _Tensor(), 0)
 

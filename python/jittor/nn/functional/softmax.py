@@ -73,6 +73,10 @@ def logsumexp(x, dim, keepdims=False, keepdim=False):
             res = _BACKEND_REDUCE_EXT(x, 3, 0.0, bool(keep))
             if res is not None:
                 return res
+    from jittor._runtime.dispatch import try_dispatch
+    native = try_dispatch("nn.logsumexp", x, dim, keep)
+    if native is not None:
+        return native
     maximum = jt.max(x, dim, keepdims=True)
     result = (x - maximum).exp().sum(dim, keepdims=True).log() + maximum
     # The shift-exp-sum-log chain runs in float32 for a half input -- `exp` is

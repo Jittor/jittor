@@ -650,6 +650,9 @@ def hardswish(x):
     res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
     if res is not None:
         return res
+    native = try_dispatch("nn.hardswish", x)
+    if native is not None:
+        return native
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
     if _CUDA_EAGER_UNARY is not None:
@@ -672,6 +675,9 @@ def hardsigmoid(x):
     res = _BACKEND_UNARY_EXT(x, 29, 0.0, 0.0, 0)
     if res is not None:
         return res
+    native = try_dispatch("nn.hardsigmoid", x)
+    if native is not None:
+        return native
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
     if _CUDA_EAGER_UNARY is not None:
@@ -731,6 +737,9 @@ def softplus(x, beta=1.0, threshold=20.0):
 
 
 def hardtanh(x, min_val=-1, max_val=1):
+    native = try_dispatch("nn.hardtanh", x, min_val, max_val)
+    if native is not None:
+        return native
     return jt.clamp(x, min_v=min_val, max_v=max_val)
 
 

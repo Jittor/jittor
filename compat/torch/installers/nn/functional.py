@@ -203,6 +203,10 @@ def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
             raise RuntimeError(f"hardtanh bounds are outside the representable range of {dtype}")
         output = jt.nn.hardtanh(input, max(min_val, info.min), min(max_val, info.max))
     else:
+        from jittor._runtime.dispatch import try_dispatch
+        native = try_dispatch("nn.hardtanh", input, min_val, max_val)
+        if native is not None:
+            return _activation_result(input, native, inplace)
         # Hardtanh has zero gradient at either bound. Compare in opmath
         # precision for half and bfloat16, whose clipping rounds the bounds.
         compare = input.float32() if dtype in ("float16", "bfloat16") else input

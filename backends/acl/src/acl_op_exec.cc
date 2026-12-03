@@ -55,6 +55,39 @@
 #include "codegen/opt/tuner_manager.h"
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
+#include "ops/composite/mapped_atan2_op.h"
+#include "ops/composite/mapped_cross_op.h"
+#include "ops/composite/mapped_logsumexp_op.h"
+#include "ops/composite/mapped_pad_op.h"
+#include "ops/composite/mapped_triangular_op.h"
+#include <aclnnop/aclnn_atan2.h>
+#include <aclnnop/aclnn_avgpool3d.h>
+#include <aclnnop/aclnn_avgpool3d_backward.h>
+#include <aclnnop/aclnn_constant_pad_nd.h>
+#include <aclnnop/aclnn_hardsigmoid.h>
+#include <aclnnop/aclnn_hardsigmoid_backward.h>
+#include <aclnnop/aclnn_hardswish.h>
+#include <aclnnop/aclnn_hardswish_backward_v2.h>
+#include <aclnnop/aclnn_hardtanh.h>
+#include <aclnnop/aclnn_linalg_cross.h>
+#include <aclnnop/aclnn_logsoftmax.h>
+#include <aclnnop/aclnn_logsoftmax_backward.h>
+#include <aclnnop/aclnn_logsumexp.h>
+#include <aclnnop/aclnn_max_pool3d_with_argmax.h>
+#include <aclnnop/aclnn_max_pool3d_with_argmax_backward.h>
+#include <aclnnop/aclnn_pad2d_backward.h>
+#include <aclnnop/aclnn_reflection_pad1d.h>
+#include <aclnnop/aclnn_reflection_pad1d_backward.h>
+#include <aclnnop/aclnn_reflection_pad2d.h>
+#include <aclnnop/aclnn_reflection_pad3d.h>
+#include <aclnnop/aclnn_reflection_pad3d_backward.h>
+#include <aclnnop/aclnn_replication_pad1d.h>
+#include <aclnnop/aclnn_replication_pad1d_backward.h>
+#include <aclnnop/aclnn_replication_pad2d.h>
+#include <aclnnop/aclnn_replication_pad3d.h>
+#include <aclnnop/aclnn_replication_pad3d_backward.h>
+#include <aclnnop/aclnn_tril.h>
+#include <aclnnop/aclnn_triu.h>
 #include "aclops/aclops.h"
 #include "aclops/native_indexing_op_acl.h"
 #include "acl_fused_ascendc.h"
@@ -939,6 +972,124 @@ namespace jittor
         return dims;
     }
 
+    // Typed queries share the normal scratch, stride descriptors, workspace
+    // and capture-aware launch lifecycle with the existing native runners.
+    template<class Query>
+    struct MappedQueryRunner : BaseOpRunner {
+        Query query;
+        AclOpFunctions::Execute execute;
+        MappedQueryRunner(const char* name, Query query, AclOpFunctions::Execute execute)
+            : BaseOpRunner(name), query(query), execute(execute) {}
+        void executeOp(AclOpRegistry::const_iterator&) override {
+            auto status = query(inputTensors, outputTensors, &workspaceSize, &executor);
+            launch(status, execute);
+        }
+    };
+
+    template<class Query>
+    static void launch_mapped_query(const char* name, const vector<Var*>& inputs, Var* output,
+                                    Query query, AclOpFunctions::Execute execute) {
+        if (!output->num) return;
+        auto first_output = [&](auto& in, auto& out, auto* size, auto** executor) {
+            return query(in, out[0], size, executor);
+        };
+        AclExecutionRunner<MappedQueryRunner<decltype(first_output)>, false> runner(name, first_output, execute);
+        runner.jt_name = name;
+        for (auto* input : inputs) runner.add(input, true);
+        runner.add(output, false);
+        runner.run();
+    }
+
+    static void exec_mapped_atan2(Op* base) {
+        auto* op = static_cast<MappedAtan2Op*>(base);
+        launch_mapped_query(op->name(), {op->y, op->x}, op->result,
+            [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                return aclnnAtan2GetWorkspaceSize(inputs[0], inputs[1], out, size, executor);
+            }, aclnnAtan2);
+    }
+
+    static void exec_mapped_logsumexp(Op* base) {
+        auto* op = static_cast<MappedLogsumexpOp*>(base);
+        auto axes = acl_dimensions(op->axes);
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> dims(
+            aclCreateIntArray(axes.data(), axes.size()), aclDestroyIntArray);
+        CHECK(dims) << "failed to create logsumexp dimensions";
+        launch_mapped_query(op->name(), {op->input}, op->result,
+            [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                return aclnnLogSumExpGetWorkspaceSize(inputs[0], dims.get(), true, out, size, executor);
+            }, aclnnLogSumExp);
+    }
+
+    static void exec_mapped_cross(Op* base) {
+        auto* op = static_cast<MappedCrossOp*>(base);
+        launch_mapped_query(op->name(), {op->a, op->b}, op->result,
+            [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                return aclnnLinalgCrossGetWorkspaceSize(inputs[0], inputs[1], op->axis, out, size, executor);
+            }, aclnnLinalgCross);
+    }
+
+    static void exec_mapped_triangular(Op* base) {
+        auto* op = static_cast<MappedTriangularOp*>(base);
+        auto query = op->upper ? aclnnTriuGetWorkspaceSize : aclnnTrilGetWorkspaceSize;
+        auto execute = op->upper ? aclnnTriu : aclnnTril;
+        // The mask is constant beyond these bounds. Clamp in 64 bits before
+        // handing the offset to device kernels with narrower index arithmetic.
+        const auto& shape = op->input->shape;
+        int64 diagonal = std::max(-shape[shape.size()-2], std::min(op->diagonal, shape[shape.size()-1]));
+        launch_mapped_query(op->name(), {op->input}, op->result,
+            [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                return query(inputs[0], diagonal, out, size, executor);
+            }, execute);
+    }
+
+    static void exec_mapped_pad(Op* base) {
+        auto* op = static_cast<MappedPadOp*>(base);
+        auto widths = acl_dimensions(op->widths);
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> pad(
+            aclCreateIntArray(widths.data(), widths.size()), aclDestroyIntArray);
+        CHECK(pad) << "failed to create padding descriptor";
+        if (op->mode == "constant") {
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> value(
+                (op->result->dtype().is_int() ? aclCreateScalar(&op->integer_value, ACL_INT64) :
+                 aclCreateScalar(&op->value, ACL_DOUBLE)), aclDestroyScalar);
+            CHECK(value) << "failed to create padding scalar";
+            launch_mapped_query(op->name(), op->operands, op->result,
+                [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                    return aclnnConstantPadNdGetWorkspaceSize(inputs[0], pad.get(), value.get(), out, size, executor);
+                }, aclnnConstantPadNd);
+            return;
+        }
+        const auto dim = widths.size() / 2 - 1;
+        const bool reflect = op->mode == "reflect";
+        if (op->backward) {
+            using Query = decltype(&aclnnReflectionPad1dBackwardGetWorkspaceSize);
+            static constexpr Query queries[][3] = {
+                {aclnnReplicationPad1dBackwardGetWorkspaceSize, aclnnReplicationPad2dBackwardGetWorkspaceSize, aclnnReplicationPad3dBackwardGetWorkspaceSize},
+                {aclnnReflectionPad1dBackwardGetWorkspaceSize, aclnnReflectionPad2dBackwardGetWorkspaceSize, aclnnReflectionPad3dBackwardGetWorkspaceSize}};
+            static constexpr AclOpFunctions::Execute execute[][3] = {
+                {aclnnReplicationPad1dBackward, aclnnReplicationPad2dBackward, aclnnReplicationPad3dBackward},
+                {aclnnReflectionPad1dBackward, aclnnReflectionPad2dBackward, aclnnReflectionPad3dBackward}};
+            const Query query = queries[reflect][dim];
+            launch_mapped_query(op->name(), op->operands, op->result,
+                [query, &pad](auto& inputs, auto* out, auto* size, auto** executor) {
+                    return query(inputs[0], inputs[1], pad.get(), out, size, executor);
+                }, execute[reflect][dim]);
+        } else {
+            using Query = decltype(&aclnnReflectionPad1dGetWorkspaceSize);
+            static constexpr Query queries[][3] = {
+                {aclnnReplicationPad1dGetWorkspaceSize, aclnnReplicationPad2dGetWorkspaceSize, aclnnReplicationPad3dGetWorkspaceSize},
+                {aclnnReflectionPad1dGetWorkspaceSize, aclnnReflectionPad2dGetWorkspaceSize, aclnnReflectionPad3dGetWorkspaceSize}};
+            static constexpr AclOpFunctions::Execute execute[][3] = {
+                {aclnnReplicationPad1d, aclnnReplicationPad2d, aclnnReplicationPad3d},
+                {aclnnReflectionPad1d, aclnnReflectionPad2d, aclnnReflectionPad3d}};
+            const Query query = queries[reflect][dim];
+            launch_mapped_query(op->name(), op->operands, op->result,
+                [query, &pad](auto& inputs, auto* out, auto* size, auto** executor) {
+                    return query(inputs[0], pad.get(), out, size, executor);
+                }, execute[reflect][dim]);
+        }
+    }
+
     static void exec_mapped_activation(Op *base)
     {
         auto *op = static_cast<MappedActivationOp *>(base);
@@ -954,6 +1105,48 @@ namespace jittor
                 attr->dim = op->option;
                 runner.op_attr = move(attr);
             });
+        } else if (op->kind == "log_softmax") {
+            if (op->backward) {
+                launch_mapped_query(op->name(), op->operands, op->results[0],
+                    [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                        return aclnnLogSoftmaxBackwardGetWorkspaceSize(inputs[0], inputs[1], op->option, out, size, executor);
+                    }, aclnnLogSoftmaxBackward);
+            } else {
+                launch_mapped_query(op->name(), op->operands, op->results[0],
+                    [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                        return aclnnLogSoftmaxGetWorkspaceSize(inputs[0], op->option, out, size, executor);
+                    }, aclnnLogSoftmax);
+            }
+        } else if (op->kind == "hardswish" || op->kind == "hardsigmoid") {
+            const bool swish = op->kind == "hardswish";
+            if (op->backward) {
+                auto query = swish ? aclnnHardswishBackwardV2GetWorkspaceSize : aclnnHardsigmoidBackwardGetWorkspaceSize;
+                launch_mapped_query(op->name(), op->operands, op->results[0],
+                    [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                        return query(inputs[0], inputs[1], out, size, executor);
+                    }, swish ? aclnnHardswishBackwardV2 : aclnnHardsigmoidBackward);
+            } else {
+                launch_mapped_query(op->name(), op->operands, op->results[0],
+                    [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                        if (swish) return aclnnHardswishGetWorkspaceSize(inputs[0], out, size, executor);
+                        return aclnnHardsigmoidGetWorkspaceSize(inputs[0], out, size, executor);
+                    }, swish ? aclnnHardswish : aclnnHardsigmoid);
+            }
+        } else if (op->kind == "hardtanh" && op->backward) {
+            // Saved x contributes a zero Hessian. Only the mask, zero and
+            // incoming cotangent are needed by the device selection.
+            launch_mapped_query(op->name(), {op->operands[2], op->operands[3], op->operands[0]}, op->results[0],
+                [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                    return aclnnSWhereGetWorkspaceSize(inputs[0], inputs[1], inputs[2], out, size, executor);
+                }, aclnnSWhere);
+        } else if (op->kind == "hardtanh") {
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> first(aclCreateScalar(&op->first, ACL_DOUBLE), aclDestroyScalar);
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> second(aclCreateScalar(&op->second, ACL_DOUBLE), aclDestroyScalar);
+            CHECK(first && second) << "failed to create activation parameters";
+            launch_mapped_query(op->name(), op->operands, op->results[0],
+                [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                    return aclnnHardtanhGetWorkspaceSize(inputs[0], first.get(), second.get(), out, size, executor);
+                }, aclnnHardtanh);
         } else if (op->backward) {
             AclExecutionRunner<LeakyReLUBackwardOpRunner, false> runner;
             auto attr = std::make_unique<LeakyReluAttr>();
@@ -1007,9 +1200,101 @@ namespace jittor
         });
     }
 
+    // Vendor pool values can lose the sign of the first winning zero. The
+    // int32 indices retain that winner (including PyTorch's last NaN). Read
+    // its original bits on device, using the same spatial index for the VJP.
+    class PoolWinnerRunner : public BaseOpRunner {
+        void describe(Var* v, aclTensor** tensor) {
+            CHECK(v->is_contiguous());
+            int64_t planes = v->shape[0] * v->shape[1];
+            std::vector<int64_t> shape{planes, v->num / planes};
+            CHECK(AcquireAclTensor(scratch->descriptors, shape, v->mem_ptr, v->size,
+                                   get_dtype(v->dtype()), tensor) == ACL_SUCCESS);
+        }
+    public:
+        PoolWinnerRunner() : BaseOpRunner("PoolWinner") {}
+        void setupInputDesc() override {
+            inputTensors.assign(2, nullptr);
+            describe(in_[0], &inputTensors[0]);
+            describe(in_[1], &inputTensors[1]);
+        }
+        void setupOutputDesc() override {
+            outputTensors.assign(1, nullptr);
+            describe(out_[0], &outputTensors[0]);
+        }
+        void executeOp(AclOpRegistry::const_iterator&) override {
+            auto status = aclnnGatherGetWorkspaceSize(inputTensors[0], 1, inputTensors[1],
+                                                       outputTensors[0], &workspaceSize, &executor);
+            launch(status, aclnnGather);
+        }
+    };
+
+    static void gather_pool_winners(MappedPoolOp* op) {
+        AclExecutionRunner<PoolWinnerRunner, false> runner;
+        runner.jt_name = op->name();
+        runner.add(op->operands[0], true);
+        runner.add(op->gather_only() ? op->operands[1] : op->results[1], true);
+        runner.add(op->results[0], false);
+        runner.run();
+    }
+
     static void exec_mapped_pool(Op *base)
     {
         auto *op = static_cast<MappedPoolOp *>(base);
+        if (!op->results[0]->num) return;
+        if (op->gather_only()) {
+            gather_pool_winners(op);
+            return;
+        }
+        if (op->kernel.size() == 3 || op->indexed_values) {
+            auto int_array = [](const NanoVector& shape) {
+                auto dims = acl_dimensions(shape);
+                std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> result(
+                    aclCreateIntArray(dims.data(), dims.size()), aclDestroyIntArray);
+                CHECK(result) << "failed to create pooling dimensions";
+                return result;
+            };
+            auto kernel = int_array(op->kernel), stride = int_array(op->stride), padding = int_array(op->padding);
+            if (op->maximum) {
+                const bool volume = op->kernel.size() == 3;
+                auto dilation = int_array(volume ? NanoVector{1, 1, 1} : NanoVector{1, 1});
+                if (op->backward) {
+                    auto query = volume ? aclnnMaxPool3dWithArgmaxBackwardGetWorkspaceSize
+                                        : aclnnMaxPool2dWithIndicesBackwardGetWorkspaceSize;
+                    launch_mapped_query(op->name(), op->operands, op->results[0],
+                        [&](auto& in, auto* out, auto* size, auto** executor) {
+                            return query(in[0], in[1], in[2], kernel.get(), stride.get(), padding.get(),
+                                         dilation.get(), op->ceil_mode, out, size, executor);
+                        }, volume ? aclnnMaxPool3dWithArgmaxBackward : aclnnMaxPool2dWithIndicesBackward);
+                } else {
+                    auto forward = volume ? aclnnMaxPool3dWithArgmaxGetWorkspaceSize
+                                          : aclnnMaxPool2dWithIndicesGetWorkspaceSize;
+                    auto query = [&](auto& in, auto& out, auto* size, auto** executor) {
+                        return forward(in[0], kernel.get(), stride.get(), padding.get(), dilation.get(),
+                                       op->ceil_mode, out[0], out[1], size, executor);
+                    };
+                    AclExecutionRunner<MappedQueryRunner<decltype(query)>, false> runner(op->name(), query,
+                        volume ? aclnnMaxPool3dWithArgmax : aclnnMaxPool2dWithIndices);
+                    launch_neural(runner, op);
+                    gather_pool_winners(op);
+                }
+                return;
+            }
+            if (op->backward) {
+                launch_mapped_query(op->name(), op->operands, op->results[0],
+                    [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                        return aclnnAvgPool3dBackwardGetWorkspaceSize(inputs[0], inputs[1], kernel.get(), stride.get(),
+                            padding.get(), op->ceil_mode, op->include_pad, 0, out, size, executor);
+                    }, aclnnAvgPool3dBackward);
+            } else {
+                launch_mapped_query(op->name(), op->operands, op->results[0],
+                    [&](auto& inputs, auto* out, auto* size, auto** executor) {
+                        return aclnnAvgPool3dGetWorkspaceSize(inputs[0], kernel.get(), stride.get(), padding.get(),
+                            op->ceil_mode, op->include_pad, 0, out, size, executor);
+                    }, aclnnAvgPool3d);
+            }
+            return;
+        }
         auto configure = [&](auto &runner) {
             auto attr = std::make_unique<PoolAttr>();
             attr->kernel_size = acl_dimensions(op->kernel);
@@ -1020,10 +1305,11 @@ namespace jittor
             attr->countIncludePad = op->include_pad;
             runner.op_attr = move(attr);
         };
-        if (op->maximum)
+        if (op->maximum) {
             launch_neural_pair<MaxpoolOpRunner, MaxpoolBackwardOpRunner>(op, configure);
-        else
+        } else {
             launch_neural_pair<AvgpoolOpRunner, AvgpoolBackwardOpRunner>(op, configure);
+        }
     }
 
     static void exec_mapped_embedding(Op *base)
@@ -1050,6 +1336,11 @@ namespace jittor
     }
 
     static const unordered_map<string, jit_op_entry_t> acl_ops = {
+        {"mapped_atan2", exec_mapped_atan2},
+        {"mapped_logsumexp", exec_mapped_logsumexp},
+        {"mapped_cross", exec_mapped_cross},
+        {"mapped_triangular", exec_mapped_triangular},
+        {"mapped_pad", exec_mapped_pad},
         {"mapped_activation", exec_mapped_activation},
         {"mapped_layer_norm", exec_mapped_layer_norm},
         {"mapped_batch_norm", exec_mapped_batch_norm},
