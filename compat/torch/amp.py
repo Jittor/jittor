@@ -502,8 +502,7 @@ def _amp_cast(value, device_type, dtype):
     name = _autocast_dtype_name(dtype)
     if isinstance(value, jt.Var):
         current = _jittor_dtype_name(value.dtype)
-        eligible = (current.startswith("float")
-                    and current != "float64"
+        eligible = (current in ("float32", "float16", "bfloat16")
                     and _var_device_type(value) == device_type)
         return value.cast(name) if eligible and current != name else value
     if isinstance(value, (str, bytes, np.ndarray)):

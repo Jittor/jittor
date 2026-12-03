@@ -1051,6 +1051,11 @@ def _apply_native_module(module, convert):
         moved = convert(value)
         if moved is not value:
             value._rebind_detached(moved)
+        gradient = getattr(value, "_torch_grad", None)
+        if isinstance(gradient, jt.Var):
+            new_gradient = convert(gradient)
+            if new_gradient is not gradient:
+                gradient._rebind_detached(new_gradient.detach())
     return module
 
 
@@ -1163,7 +1168,14 @@ def _module_replace_vars(self, convert, recurse=True):
                             except (AttributeError, TypeError) as exc:
                                 swallowed("torch/installers/nn.py _module_replace_vars: new_value.is_buffer = getattr(value, 'is_buffer')", exc)
                             try:
-                                new_value._torch_grad = getattr(value, "_torch_grad")
+                                gradient = getattr(value, "_torch_grad", None)
+                                if isinstance(gradient, jt.Var):
+                                    new_gradient = convert(gradient)
+                                    if new_gradient is not gradient:
+                                        gradient.assign(new_gradient)
+                                    new_value._torch_grad = gradient
+                                elif hasattr(value, "_torch_grad"):
+                                    new_value._torch_grad = gradient
                             except (AttributeError, TypeError) as exc:
                                 swallowed("torch/installers/nn.py _module_replace_vars: new_value._torch_grad = getattr(value, '_torch_grad')", exc)
                             try:

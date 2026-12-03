@@ -54,6 +54,10 @@ FastEmbeddingOp::FastEmbeddingOp(
 }
 
 void FastEmbeddingOp::infer_shape() {
+    if (indices->num > 0) {
+        USER_INDEX_CHECK(weight->shape[0] > 0)
+            << "index is out of bounds for dimension 0 with size 0";
+    }
     NanoVector oshape = indices->shape;
     oshape.push_back(weight->shape[1]);
     out->set_shape(oshape);
@@ -107,16 +111,16 @@ VarPtr FastEmbeddingOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     VarPtr idx1d = make_reshape(indices, NanoVector(n_idx));
     VarPtr dy2d = make_reshape(df, NanoVector(n_idx, D));
     if (padding_idx >= 0 && padding_idx < V) {
-        VarPtr pad_s;
-        if (idx1d->dtype() == ns_int64) {
-            int64 pv = padding_idx;
-            pad_s = make_array(&pv, NanoVector(1), ns_int64);
-        } else {
-            int32 pv = static_cast<int32>(padding_idx);
-            pad_s = make_array(&pv, NanoVector(1), ns_int32);
-        }
-        VarPtr pad_b = make_broadcast(pad_s.ptr, NanoVector(n_idx), NanoVector());
-        VarPtr keep = make_binary(idx1d.ptr, pad_b.ptr, ns_not_equal);
+        VarPtr idx64 = (idx1d->dtype() == ns_int64) ? idx1d : make_unary(idx1d.ptr, ns_int64);
+        int64 zero_v = 0;
+        int64 v_val = V;
+        int64 pv = padding_idx;
+        VarPtr zero_b = make_broadcast(make_array(&zero_v, NanoVector(1), ns_int64).ptr, NanoVector(n_idx), NanoVector());
+        VarPtr v_b = make_broadcast(make_array(&v_val, NanoVector(1), ns_int64).ptr, NanoVector(n_idx), NanoVector());
+        VarPtr is_neg = make_binary(idx64.ptr, zero_b.ptr, ns_less);
+        VarPtr idx_norm = make_ternary(is_neg.ptr, make_binary(idx64.ptr, v_b.ptr, ns_add).ptr, idx64.ptr);
+        VarPtr pad_b = make_broadcast(make_array(&pv, NanoVector(1), ns_int64).ptr, NanoVector(n_idx), NanoVector());
+        VarPtr keep = make_binary(idx_norm.ptr, pad_b.ptr, ns_not_equal);
         VarPtr keep2d = make_broadcast(make_reshape(keep.ptr, NanoVector(n_idx, 1)).ptr, NanoVector(n_idx, D), NanoVector());
         VarPtr z = make_number(0.0f, dy2d.ptr);
         dy2d = make_ternary(keep2d.ptr, dy2d.ptr, z.ptr);

@@ -948,7 +948,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
         dq_acc[d][0] = dq_acc[d][1] = dq_acc[d][2] = dq_acc[d][3] = 0.0f;
     }
 
-    int causal_shift = Skv - Sq;
+    int causal_shift = 0;
     int max_n = CAUSAL ? min(Skv, m_start + BM + causal_shift) : Skv;
     int num_n_tiles = (max_n + BN - 1) / BN;
 
@@ -1134,7 +1134,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
 
     int gn0 = n_start + warp_row + g;
     int gn1 = gn0 + 8;
-    int causal_shift = Skv - Sq;
+    int causal_shift = 0;
     int start_m_row = CAUSAL ? max(0, n_start - causal_shift) : 0;
     int start_m_tile = start_m_row / BM;
     int num_m_tiles = (Sq + BM - 1) / BM;

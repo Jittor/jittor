@@ -220,7 +220,13 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     kernel = select_kernel("conv_transpose3d", x, weight, out_shape[2:], stride,
                            padding, dilation, groups)
     if kernel is not None:
-        return kernel(x, weight, out_shape[2:], stride, padding, dilation, groups)
+        y = kernel(x, weight, out_shape[2:], stride, padding, dilation, groups)
+        if isinstance(bias, jt.Var):
+            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3, 4])
+            y = y + b
+        else:
+            assert not bias, "Bias should be none or jittor var"
+        return y
     if groups == 1:
         shape = (N, i, o, D, H, W, d, h, w)
         xx = x.broadcast(shape, (2, 6, 7, 8)) # i,h,w

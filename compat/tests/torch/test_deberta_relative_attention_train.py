@@ -847,6 +847,7 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
         pk_i = torch.tensor(pk_np, device="cuda", requires_grad=True)
         pq_i = torch.tensor(pq_np, device="cuda", requires_grad=True)
         idx_oob = torch.tensor(np.full((1, L, L), 1 << 32, dtype=np.int64), device="cuda").expand(BH, L, L)
+        mask_all = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
         p_i = F.softmax(
             (torch.bmm(q_i, k_i.transpose(-1, -2))
              + torch.gather(torch.bmm(q_i, pk_i.transpose(-1, -2)), -1, idx_oob)

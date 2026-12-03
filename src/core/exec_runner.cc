@@ -530,7 +530,10 @@ static bool releases_pending(Op* op, FusedOp& fused, const vector<Var*>& last_us
         int index = fused.var_index.get(out);
         if (index < 0) { releases = false; break; }
         int type = fused.vars[index].type;
-        if (type == 2) continue;
+        if (type == 2) {
+            if (out->flag(VarFlags::_kept)) { releases = false; break; }
+            continue;
+        }
         if (type != 1 || out->holder) { releases = false; break; }
         int edges = 0;
         for (Op* consumer : out->outputs()) {
@@ -538,7 +541,7 @@ static bool releases_pending(Op* op, FusedOp& fused, const vector<Var*>& last_us
                 releases = false;
                 break;
             }
-            for (Var* in : consumer->inputs()) edges += in == out;
+            edges += 1;
         }
         int hold = std::find(last_used.begin(), last_used.end(), out) != last_used.end();
         if (!releases || out->liveness.pending.count() != edges + hold) { releases = false; break; }
@@ -574,13 +577,14 @@ static bool dies_after(Var* v, FusedOp& fused, const vector<Var*>& last_used,
     }
     int hold = last_use;
     if (v->liveness.pending.count() != edges + hold) return false;
-    return !v->flag(VarFlags::_needed_by_backward) || !v->liveness.forward.active();
+    return !v->flag(VarFlags::_needed_by_backward);
 }
 
 // Whether the kernel reads every element of `v` only in the iteration that
-// writes the same element of `out`, and before that write: each op reading
-// `v` is elementwise over `v`'s own shape and feeds `out`. A read after the
-// store would see the new value, a read at another index another thread's.
+// writes the same element of `out`, and before that write: every op inside the
+// segment reachable forward from `v` (up to `out`) is elementwise over `v`'s
+// own shape and feeds `out`. A read after the store would see the new value,
+// and an intervening transpose/reindex would read another thread's index.
 static bool reads_before_writing(Var* v, Var* out, FusedOp& fused) {
     Op* producer = out->input();
     if (!producer || producer->type() != OpType::element || !fused.op_index.has(producer))
@@ -596,15 +600,26 @@ static bool reads_before_writing(Var* v, Var* out, FusedOp& fused) {
             if (p && fused.op_index.has(p)) stack.push_back(p);
         }
     }
-    for (Op* op : fused.ops) {
-        bool reads = false;
-        for (Var* in : op->inputs()) reads |= in == v;
-        if (!reads) continue;
-        if (op->type() != OpType::element || !feeds.count(op)) return false;
-        for (Var* o : op->outputs())
-            if (o->shape != v->shape) return false;
+    unordered_set<Op*> seen_ops;
+    vector<Var*> var_stack = {v};
+    bool has_reader = false;
+    while (!var_stack.empty()) {
+        Var* cur = var_stack.back();
+        var_stack.pop_back();
+        for (Op* op : fused.ops) {
+            bool reads = false;
+            for (Var* in : op->inputs()) reads |= in == cur;
+            if (!reads) continue;
+            if (cur == v) has_reader = true;
+            if (!seen_ops.insert(op).second) continue;
+            if (op->type() != OpType::element || !feeds.count(op)) return false;
+            for (Var* o : op->outputs()) {
+                if (o->shape != v->shape) return false;
+                if (o != out) var_stack.push_back(o);
+            }
+        }
     }
-    return true;
+    return has_reader;
 }
 
 // Give each output of an elementwise segment the block of an input the
@@ -648,6 +663,7 @@ static bool shares_only_with_its_tape_source(Var* v) {
     if (!op || !dynamic_cast<TapeOp*>(op)) return false;
     Var* source = v->share_next;
     return op->inputs().front() == source && !source->holder && source->outputs().size() == 1
+        && !source->flag(VarFlags::_needed_by_backward) && !source->liveness.pending.active()
         && source->mem_ptr == v->mem_ptr && source->size == v->size
         && !source->flag(VarFlags::_host_resident);
 }
@@ -1182,7 +1198,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 if (op->flag(OpFlags::_no_input_storage)) break;
                 // A control edge orders two ops and carries no data: what it
                 // comes from may have no memory of its own (fused away).
-                if (edge.reverse().index < 0) continue;
+                if (edge.is_control()) continue;
                 Var* v = edge.node->var();
                 // An input with no allocator has no memory to read, and the
                 // launch below would dereference the null one -- a segfault
@@ -1205,7 +1221,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         } else {
             for (auto& edge : op->_inputs) {
                 if (op->flag(OpFlags::_no_input_storage)) break;
-                if (edge.reverse().index < 0) continue;  // a control edge
+                if (edge.is_control()) continue;  // a control edge
                 Var* v = edge.node->var();
                 check_input_is_backed(v, op);
                 // device_copy deliberately accepts a host-resident input and
@@ -1237,7 +1253,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     ASSERT(vi.var->mem_ptr || vi.var->size == 0) << vi.var;
         } else if (!op->flag(OpFlags::_no_input_storage)) {
             for (auto& edge : op->_inputs)
-                if (edge.reverse().index >= 0)
+                if (!edge.is_control())
                     ASSERT(edge.node->var()->mem_ptr || edge.node->var()->size == 0)
                         << edge.node->var();
         }
@@ -1961,7 +1977,7 @@ bool try_run_single_cuda_op_fast(
         return false;
 
     for (auto& edge : op->_inputs) {
-        if (edge.reverse().index < 0) {
+        if (edge.is_control()) {
             if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
                     && !step_readout_ready(edge.node))
                 return false;
@@ -2061,7 +2077,7 @@ bool try_run_single_cuda_op_fast(
     // pending liveness cannot destroy a Var while it is still referenced.
     SmallVector<VarPtr, 8> op_hold;
     for (auto& edge : op->_inputs)
-        if (edge.reverse().index >= 0) op_hold.push_back(edge.node->var());
+        if (!edge.is_control()) op_hold.push_back(edge.node->var());
     for (Var* out : op->outputs())
         op_hold.push_back(out);
 
@@ -2256,7 +2272,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         return false;
 
     for (auto& edge : op->_inputs) {
-        if (edge.reverse().index < 0) {
+        if (edge.is_control()) {
             if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
                     && !step_readout_ready(edge.node))
                 return false;
@@ -2296,7 +2312,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
 
     SmallVector<VarPtr, 8> op_hold;
     for (auto& edge : op->_inputs)
-        if (edge.reverse().index >= 0) op_hold.push_back(edge.node->var());
+        if (!edge.is_control()) op_hold.push_back(edge.node->var());
     for (Var* out : op->outputs())
         op_hold.push_back(out);
 

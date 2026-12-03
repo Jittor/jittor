@@ -352,6 +352,9 @@ bool Var::alloc(Allocator* allocator) {
         }
         share_src = nullptr;
         share_offset = 0;
+        // Independent storage gets an independent mutation version token so
+        // writes here do not bump the untouched source's saved version.
+        set_storage_version(StorageVersionPtr::make(id));
         USER_CHECK(size == 0 || (is_contiguous() && (!input() || !input()->is_storage_view())))
             << "Allocator cannot represent shared strided storage";
     }

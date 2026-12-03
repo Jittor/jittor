@@ -25,6 +25,7 @@ struct GradCallback;
 // A caller with a successful device-synchronous receipt may publish the
 // existing bytes through an inputless, finished storage owner. No sync here.
 VarPtr ready_storage_alias(VarHolder* source);
+VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_version);
 // @pyjt(submit_pending_fetches)
 void submit_pending_fetches();
 VarPtr detach(Var* x);
@@ -967,11 +968,14 @@ public:
         USER_CHECK(!var->is_finished()) << "_add_dependency requires an unexecuted tensor";
         auto a = var->input();
         var->input()->add_inputs(b);
-        auto edge = a->_inputs.end();
-        for (int i=0; i<b.size(); i++) {
-            edge = std::prev(edge);
-            // set -1 mean this is a control dependency edge
-            edge->reverse().index = -1;
+        {
+            std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+            auto edge = a->_inputs.end();
+            for (int i=0; i<b.size(); i++) {
+                edge = std::prev(edge);
+                // set -1 mean this is a control dependency edge
+                edge->mark_control();
+            }
         }
         return this;
     }

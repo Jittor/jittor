@@ -307,8 +307,9 @@ __global__ void _jt_wino4_out_nhwc_vec2_k(
 def _transform_filter_u(filter_):
     """Transform OHWI [cout, 3, 3, cin] filter to [36, cout, cin], cached on static finished weights."""
     cout, _, _, cin = (int(v) for v in filter_.shape)
+    from jittor._runtime import step_capture
     state = getattr(filter_, "__dict__", None)
-    if state is not None:
+    if state is not None and not step_capture.tracing() and not jt.flags.keep_graph:
         cached = state.get(_WINO4_CACHE_KEY)
         if (cached is not None and cached[0] == filter_.var_ptr
                 and cached[1] == filter_._saved_storage_version()):

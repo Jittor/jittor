@@ -557,8 +557,11 @@ def _try_eval_greater_sum_3d_on_host(t):
     sshape = tuple(int(x) for x in src.shape)
     sstrides = tuple(int(x) for x in src._storage_strides())
     # Match permute(2, 1, 0) or permute(2, 0, 1) reduced over last 2 dims -> shape (d2,)
-    if int(t.shape[0]) == d2 and ((sshape == (d2, d1, d0) and sstrides == (1, d2, d1 * d2))
-                                  or (sshape == (d2, d0, d1) and sstrides == (1, d1 * d2, d2))):
+    # Require d2 to be distinct from d0 and d1 so reducing over another axis pair
+    # cannot produce the same output length.
+    if (int(t.shape[0]) == d2 and d2 != d0 and d2 != d1
+            and ((sshape == (d2, d1, d0) and sstrides == (1, d2, d1 * d2))
+                 or (sshape == (d2, d0, d1) and sstrides == (1, d1 * d2, d2)))):
         _, _, flat_np = _get_or_snap_base_np(base)
         return flat_np.reshape(d0, d1, d2).sum(axis=(0, 1)) > 0
     return None

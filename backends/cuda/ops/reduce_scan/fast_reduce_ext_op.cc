@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <limits>
 #include "ops/reduce_scan/fast_reduce_ext_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -59,6 +60,8 @@ void FastReduceExtOp::infer_shape() {
     if (keepdims) oshape.push_back(1);
     out->set_shape(oshape);
     if (oshape.size() == 0) out->set_flag(VarFlags::_is_scalar);
+    USER_CHECK(x->shape[ndim - 1] > 0 || out->num == 0)
+        << "fast_reduce_ext does not support nonempty output over empty reduction axis";
 }
 
 void FastReduceExtOp::run() {
@@ -147,8 +150,11 @@ VarPtr FastReduceExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
 
     if (kind == 0 || kind == 1) {
         // var / std along last dim
-        float denom = static_cast<float>(width) - param;
-        float coeff = (denom > 0.0f) ? (2.0f / denom) : 0.0f;
+        double denom = static_cast<double>(width) - static_cast<double>(param);
+        if (denom <= 0.0) {
+            return finish(num(std::numeric_limits<float>::quiet_NaN()));
+        }
+        float coeff = static_cast<float>(2.0 / denom);
         VarPtr mean = make_reduce(xf, ns_mean, NanoVector(last), true);
         VarPtr mean_b = make_broadcast(mean.ptr, x->shape, NanoVector());
         VarPtr diff = make_binary(xf, mean_b.ptr, ns_subtract);
@@ -179,10 +185,22 @@ VarPtr FastReduceExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     }
 
     if (kind == 3) {
-        // logsumexp: dx = dout * exp(x - out)
+        // logsumexp: dx = dout * softmax(x). For fp16/bf16, recompute softmax
+        // in fp32 rather than using the rounded 16-bit forward output.
         VarPtr g_b = expand_last(df);
-        VarPtr out_b = expand_last(of);
-        VarPtr p = make_unary(make_binary(xf, out_b.ptr, ns_subtract).ptr, ns_exp);
+        VarPtr p;
+        if (widen) {
+            VarPtr row_max = make_reduce(xf, ns_maximum, NanoVector(last), true);
+            VarPtr row_max_b = make_broadcast(row_max.ptr, x->shape, NanoVector());
+            VarPtr shifted = make_binary(xf, row_max_b.ptr, ns_subtract);
+            VarPtr ex = make_unary(shifted.ptr, ns_exp);
+            VarPtr sum_ex = make_reduce(ex.ptr, ns_add, NanoVector(last), true);
+            VarPtr sum_ex_b = make_broadcast(sum_ex.ptr, x->shape, NanoVector());
+            p = make_binary(ex.ptr, sum_ex_b.ptr, ns_divide);
+        } else {
+            VarPtr out_b = expand_last(of);
+            p = make_unary(make_binary(xf, out_b.ptr, ns_subtract).ptr, ns_exp);
+        }
         return finish(make_binary(g_b.ptr, p.ptr, ns_multiply));
     }
 
@@ -198,7 +216,7 @@ VarPtr FastReduceExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         make_binary(df, make_binary(of, dot_b.ptr, ns_multiply).ptr, ns_subtract).ptr,
         clamped_b.ptr, ns_divide);
     VarPtr lin = make_binary(df, eps_v.ptr, ns_divide);
-    return finish(make_ternary(make_binary(raw_b.ptr, eps_v.ptr, ns_greater).ptr, proj.ptr, lin.ptr));
+    return finish(make_ternary(make_binary(raw_b.ptr, eps_v.ptr, ns_less_equal).ptr, lin.ptr, proj.ptr));
 }
 
 } // namespace jittor

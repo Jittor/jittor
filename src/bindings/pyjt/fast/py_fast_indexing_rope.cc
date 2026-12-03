@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "ops/broadcast_to_op.h"
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -510,10 +511,25 @@ Var* rope_factor_source(Var* factor, Var* source) {
     static const OpId clone = get_op_id("clone");
     while (factor != source) {
         auto* op = pending_producer(factor);
-        if (!op || op->_inputs.empty()
-                || (!op->is_op(clone) && !op->is_op(op_ids::broadcast_to())))
+        if (!op || op->_inputs.empty())
             break;
-        factor = op->input(0);
+        if (op->is_op(clone)) {
+            factor = op->input(0);
+            continue;
+        }
+        if (op->is_op(op_ids::broadcast_to())) {
+            auto* bcast = static_cast<BroadcastToOp*>(op);
+            Var* src = op->input(0);
+            if (src->shape.size() > factor->shape.size())
+                break;
+            uint32 inserted = bcast->bcast_mask & ~bcast->keepdims_mask;
+            uint32 pad = (uint32)(factor->shape.size() - src->shape.size());
+            if ((inserted >> pad) != 0)
+                break;
+            factor = src;
+            continue;
+        }
+        break;
     }
     return factor;
 }

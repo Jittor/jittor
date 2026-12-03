@@ -805,22 +805,34 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
 // issued, which is a lost block at best and someone else's block at worst.
 struct ForeignCudaAllocation { size_t size, allocation; Allocator* allocator; };
 static unordered_map<void*, ForeignCudaAllocation> foreign_cuda_allocations;
+static std::mutex foreign_cuda_allocations_mutex;
 
 extern "C" void* jittor_cuda_malloc(void*, size_t size, int device_id) {
     size_t allocation;
-    auto* allocator = runtime_executor().allocator;
-    void* ptr=allocator->alloc(size, allocation);
-    if (ptr) foreign_cuda_allocations[ptr] = {size, allocation, allocator};
+    Allocator* allocator = runtime_executor().allocator;
+#ifdef HAS_ACCELERATOR
+    if (device_id >= 0)
+        allocator = get_allocator({accelerator_backend_id(), device_id}, false);
+#endif
+    void* ptr = allocator->alloc(size, allocation);
+    if (ptr) {
+        std::lock_guard<std::mutex> guard(foreign_cuda_allocations_mutex);
+        foreign_cuda_allocations[ptr] = {size, allocation, allocator};
+    }
     return ptr;
 }
 
 extern "C" void jittor_cuda_free(void*, void* ptr, int device_id) {
     if (!ptr) return;
-    auto iter = foreign_cuda_allocations.find(ptr);
-    CHECK(iter != foreign_cuda_allocations.end())
-        << "jittor_cuda_free: pointer was not allocated by jittor_cuda_malloc" << ptr;
-    auto info = iter->second;
-    foreign_cuda_allocations.erase(iter);
+    ForeignCudaAllocation info;
+    {
+        std::lock_guard<std::mutex> guard(foreign_cuda_allocations_mutex);
+        auto iter = foreign_cuda_allocations.find(ptr);
+        CHECK(iter != foreign_cuda_allocations.end())
+            << "jittor_cuda_free: pointer was not allocated by jittor_cuda_malloc" << ptr;
+        info = iter->second;
+        foreign_cuda_allocations.erase(iter);
+    }
     info.allocator->free(ptr, info.size, info.allocation);
 }
 

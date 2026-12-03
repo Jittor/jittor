@@ -101,10 +101,9 @@ def _unwrap_last_dim_index(index):
             if len(ins) == 1:
                 src = ins[0]
                 src_shape = tuple(int(d) for d in src.shape)
-                if src._storage_is_contiguous():
-                    # Pad leading 1s to compare shapes.
-                    padded = (1,) * (ndim - len(src_shape)) + src_shape
-                    if len(padded) == ndim and padded[-1] == cols:
+                if len(src_shape) == ndim and src._storage_is_contiguous():
+                    padded = src_shape
+                    if padded[-1] == cols:
                         # Common case: leading dim(s) are 1, trailing 2 dims match (R, C).
                         if ndim >= 3 and padded[-2] == out_shape[-2] and all(d == 1 for d in padded[:-2]):
                             return src, cols, 0, out_shape[-2], 1
@@ -856,7 +855,8 @@ def _extract_scaled_gather_term(term, expected_3d_shape, device_id):
         if base_g is not None:
             cur = base_g
             transposed = True
-    elif not cur.is_finished and cur._producer_op() == "transpose":
+    elif (not cur.is_finished and cur._producer_op() == "transpose"
+            and tuple(int(a) for a in cur._producer_transpose_axes()) == (0, 2, 1)):
         ins = cur._inputs()
         if len(ins) == 1 and tuple(int(d) for d in ins[0].shape) == expected_3d_shape:
             # Verify last-2 transpose only when square (L == L) and lookup succeeds.

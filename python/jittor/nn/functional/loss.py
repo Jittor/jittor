@@ -172,7 +172,9 @@ def _checked_class_target(target, classes, ignore_index):
     if ignore_index is not None:
         keep = target == ignore_index
         probe = jt.ternary(keep, jt.zeros_like(target), probe)
-    checked = jt.arange(classes, dtype=target.dtype)[probe]
+    from jittor._core.var import device_scope_like
+    with device_scope_like(target):
+        checked = jt.arange(classes, dtype=target.dtype)[probe]
     return checked if keep is None else jt.ternary(keep, target, checked)
 
 

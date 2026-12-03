@@ -1318,8 +1318,8 @@ def _matmul_impl(a, b):
         # a: [n, m], b:[m], c:[n]
         return (a * b).sum(-1)
     if len_a == 1:
-        # a: [n], b:[n,k], c:[k]
-        return (a.broadcast(b, [-1]) * b).sum(0)
+        # a: [n], b: [..., n, k], c: [..., k]
+        return (a.broadcast(b, [-1]) * b).sum(-2)
     if len_a == 2 and len_b == 2:
         # a: [n, m], b: [m, k], c: [n, k]
         a_base = _transpose_base_last2(a)

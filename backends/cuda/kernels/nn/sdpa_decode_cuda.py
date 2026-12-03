@@ -50,7 +50,11 @@ def _unwrap_repeated_heads(tensor):
     if (len(u_shape) != 5 or u_shape[0] != b or u_shape[1] != heads
             or u_shape[2] != 1 or u_shape[3] != length or u_shape[4] != dim):
         return None
-    if not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem":
+    if (not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem"
+            and unsqueezed._producer_is_view()
+            and len(unsqueezed._inputs()) == 1
+            and unsqueezed._storage_is_contiguous()
+            and unsqueezed._storage_offset() == 0):
         src = _skip_clones(unsqueezed._input(0))
         s_shape = src.shape
         if len(s_shape) == 4 and s_shape[0] == b and s_shape[1] == heads and s_shape[2] == length and s_shape[3] == dim:

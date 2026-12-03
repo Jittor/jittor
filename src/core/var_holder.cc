@@ -90,8 +90,10 @@ PyObject* new_var_data_owner(VarHolder* vh) {
     return capsule;
 }
 
-static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) {
-    Var* original = source->var;
+static std::atomic<uint64> scalar_read_storage_epoch{0};
+
+static VarPtr ready_storage_alias_var_impl(Var* original, std::shared_ptr<uint64> alias_version,
+                                           bool physical_window) {
     USER_CHECK(original->num >= 0 && !original->flag(VarFlags::_execution_failed)
             && original->allocator && (original->mem_ptr || !original->size))
         << "rematerialization needs successfully materialized output storage";
@@ -115,15 +117,24 @@ static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) 
 
     // Share mutation detection, not trainability or the source graph's owner.
     ready->autograd_alias = std::make_shared<AutogradAliasState>();
-    ready->autograd_alias->version = source->ensure_autograd_alias()->version;
+    ready->autograd_alias->version = move(alias_version);
     ready->autograd_alias->creation_version = *ready->autograd_alias->version;
     // Complete only this new inputless leaf. Original nodes remain untouched.
     ready->finish_pending_liveness();
     return ready;
 }
 
+static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) {
+    return ready_storage_alias_var_impl(source->var, source->ensure_autograd_alias()->version,
+                                        physical_window);
+}
+
 VarPtr ready_storage_alias(VarHolder* source) {
     return ready_storage_alias_impl(source, false);
+}
+
+VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_version) {
+    return ready_storage_alias_var_impl(original, move(alias_version), false);
 }
 
 extern bool no_grad;
@@ -342,8 +353,35 @@ static inline bool readback_waits_for_devices() {
 
 // Whether the value can be read from host memory without running anything.
 static inline bool host_value_ready(Var* var) {
-    return var->mem_ptr && !var->allocator->is_cuda()
+    return var->is_finished() && var->mem_ptr && !var->allocator->is_cuda()
         && !var->flag(VarFlags::_execution_failed);
+}
+
+static bool array_args_is_contiguous(const ArrayArgs& array) {
+    if (!array.storage_strides.size()) return true;
+    int64 expected = 1;
+    for (int i = int(array.shape.size()) - 1; i >= 0; --i) {
+        if (array.shape[i] != 1 && array.storage_strides[i] != expected) return false;
+        expected *= std::abs(array.shape[i]);
+    }
+    return true;
+}
+
+static unique_ptr<char[]> pack_contiguous_array_args(const ArrayArgs& array, int64 numel) {
+    const int64 dsize = array.dtype.dsize();
+    unique_ptr<char[]> packed(new char[numel * dsize]);
+    const int nd = int(array.shape.size());
+    for (int64 i = 0; i < numel; ++i) {
+        int64 rem = i, src_off = 0;
+        for (int d = nd - 1; d >= 0; --d) {
+            const int64 dim = array.shape[d];
+            src_off += (rem % dim) * array.storage_strides[d];
+            rem /= dim;
+        }
+        std::memcpy(packed.get() + i * dsize,
+                    (const char*)array.ptr + src_off * dsize, dsize);
+    }
+    return packed;
 }
 
 DataView VarHolder::data() {
@@ -440,7 +478,13 @@ void VarHolder::write_inplace(ArrayArgs&& array) {
     // read them, which is stream order, not a host-side wait. See the H2D
     // branch in the CUDA backend's copy() for why the difference is 1000x.
     var->note_storage_mutation();
-    backend_copy(var->mem_ptr, dst, array.ptr, {}, size, true);
+    unique_ptr<char[]> packed;
+    const void* src_ptr = array.ptr;
+    if (var->num > 0 && !array_args_is_contiguous(array)) {
+        packed = pack_contiguous_array_args(array, var->num);
+        src_ptr = packed.get();
+    }
+    backend_copy(var->mem_ptr, dst, src_ptr, {}, size, true);
 }
 
 enum class StorageCopy { Direct, Snapshot, NoOp };
@@ -884,8 +928,14 @@ void VarHolder::set_data(ArrayArgs&& array) {
     migrate_to_cpu(var, runtime_executor().allocator);
 #endif
     var->note_storage_mutation();
+    unique_ptr<char[]> packed;
+    const void* src_ptr = array.ptr;
+    if (var->num > 0 && !array_args_is_contiguous(array)) {
+        packed = pack_contiguous_array_args(array, var->num);
+        src_ptr = packed.get();
+    }
     if (var->is_contiguous()) {
-        std::memcpy(var->mem_ptr, array.ptr, size);
+        std::memcpy(var->mem_ptr, src_ptr, size);
     } else {
         for (int64 i=0; i<var->num; ++i) {
             int64 remainder=i, offset=0;
@@ -894,7 +944,7 @@ void VarHolder::set_data(ArrayArgs&& array) {
                 remainder /= var->shape[d];
             }
             std::memcpy((char*)var->mem_ptr+offset*var->dsize(),
-                        (const char*)array.ptr+i*var->dsize(), var->dsize());
+                        (const char*)src_ptr+i*var->dsize(), var->dsize());
         }
     }
 }
@@ -1827,6 +1877,9 @@ VarHolder* VarHolder::storage_data_alias() {
     alias->stop_grad();
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
+    // Mark the base storage externally visible so scalar read caches do not
+    // miss writes performed through the `.data` alias's separate token.
+    var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
     alias->var->autograd_alias = std::make_shared<AutogradAliasState>();
     alias->var->set_storage_version(StorageVersionPtr::make(alias->var->id));
     return alias;
@@ -1981,11 +2034,25 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
 }
 
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
-    if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
+    if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
     VarPtr replacement(v->var);
-    if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment
+    if (detached) {
+        if (preserve_grad_policy) {
+            bool can_require_grad = replacement->dtype().is_float()
+                || replacement->dtype().is_complex();
+            bool target_stop_grad = !can_require_grad || var->is_stop_grad();
+            if (target_stop_grad != replacement->is_stop_grad())
+                replacement.set_stop_grad(target_stop_grad);
+            if (can_require_grad && var->flag(VarFlags::_explicit_requires_grad))
+                replacement->set_flag(VarFlags::_explicit_requires_grad);
+            replacement->set_flag(VarFlags::_requires_grad_disabled,
+                can_require_grad && var->flag(VarFlags::_requires_grad_disabled));
+        }
+        if (var->flag(VarFlags::_stop_fuse))
+            replacement->set_flag(VarFlags::_stop_fuse);
+    } else if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment
             && !var->is_stop_grad() && replacement->is_stop_grad()) {
         // A reversibly frozen destination must not become permanently stopped
         // because its replacement was computed under no-grad. Use the same
@@ -2412,6 +2479,7 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         var->share_with(replacement.ptr);
         var->set_storage_version(move(version));
         CHECK(var->alloc(replacement->allocator));
+        scalar_read_storage_epoch.fetch_add(1, std::memory_order_relaxed);
         return this;
     }
     // Python in-place wrappers call `_update` directly. A view must write the
@@ -2521,7 +2589,17 @@ ArrayArgs VarHolder::read_array(bool weak_sync) {
         {
             if (save_mem || _HAS_ACCELERATOR)
                 migrate_to_cpu(target, runtime_executor().allocator);
-            result.ptr = target->mem_ptr;
+            // If another thread rebound this holder while waiting, `snapshot`
+            // may be the last owner of `target->mem_ptr`; copy into the
+            // returned ArrayArgs buffer before `snapshot` releases it.
+            if (target != var && target->mem_ptr && target->size > 0) {
+                auto bytes = target->storage_span_bytes();
+                result.buffer.reset(new char[bytes]);
+                std::memcpy(result.buffer.get(), target->mem_ptr, bytes);
+                result.ptr = result.buffer.get();
+            } else {
+                result.ptr = target->mem_ptr;
+            }
         }
     }
     graph_check();
@@ -2782,6 +2860,7 @@ bool use_scalar_read_cache(const Var* value, bool migrate) {
 }
 
 ScalarRead* prepare_scalar_read_key(Var* value, ScalarReadKey& key) {
+    key.push(scalar_read_storage_epoch.load(std::memory_order_relaxed));
     key.push(value->placement.device.index);
     return key.append(value) ? scalar_read_slot(key) : nullptr;
 }
@@ -3086,7 +3165,14 @@ vector<ArrayArgs> fetch_sync(const vector<VarHolder*>& vh) {
             #endif
             if (save_mem || _HAS_ACCELERATOR)
                 migrate_to_cpu(var, runtime_executor().allocator);
-            ret[i].ptr = var->mem_ptr;
+            if (var != vh[i]->var && var->mem_ptr && var->size > 0) {
+                auto bytes = var->storage_span_bytes();
+                ret[i].buffer.reset(new char[bytes]);
+                std::memcpy(ret[i].buffer.get(), var->mem_ptr, bytes);
+                ret[i].ptr = ret[i].buffer.get();
+            } else {
+                ret[i].ptr = var->mem_ptr;
+            }
         }
     }
     graph_check();

@@ -315,7 +315,7 @@ def _torch_setitem(self, slices, value):
         mask = slices.unsqueeze(-1).broadcast(self.shape)
         rhs_shape = (1,) * len(slices.shape) + (int(self.shape[-1]),)
         expanded = value.reshape(rhs_shape).broadcast(self.shape)
-        _ip(self, self + mask * (expanded - self), preserve_storage=True)
+        _ip(self, _owner.jt.ternary(mask, expanded, self), preserve_storage=True)
         return self
     # A lower-rank boolean mask with a per-selected-row source (for example
     # SmolVLM's ``image_embeds[image_mask] = image_hidden_states[...]``) must
@@ -335,7 +335,10 @@ def _torch_setitem(self, slices, value):
                 trailing *= int(dimension)
             selected = int(slices.sum().item())
             if selected > 0 and int(value.numel()) == selected * trailing:
-                _ip(self, _owner.masked_scatter(self, slices, value), preserve_storage=True)
+                expanded_mask = slices.reshape(
+                    tuple(slices.shape) + (1,) * (len(self.shape) - len(slices.shape))
+                ).broadcast(self.shape)
+                _ip(self, _owner.masked_scatter(self, expanded_mask, value), preserve_storage=True)
                 return self
         except _owner.EXPECTED as exc:
             _owner.swallowed(

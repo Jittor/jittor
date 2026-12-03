@@ -1042,7 +1042,9 @@ bool unwrap_repeated_kv_heads(Var* tensor, VarPtr& out_src, int64& out_group) {
         return false;
     if (!unsqueezed->is_finished()) {
         Op* u_op = unsqueezed->input();
-        if (u_op && u_op->is_op(op_ids::getitem()) && !u_op->_inputs.empty() && !op_has_control_deps(u_op)) {
+        if (u_op && u_op->is_op(op_ids::getitem()) && u_op->is_storage_view()
+                && u_op->_inputs.size() == 1 && !op_has_control_deps(u_op)
+                && unsqueezed->is_contiguous() && unsqueezed->storage_offset_bytes == 0) {
             Var* src = skip_pending_clones(u_op->inputs().front());
             if (src && src->shape.size() == 4
                     && src->shape[0] == b && src->shape[1] == heads

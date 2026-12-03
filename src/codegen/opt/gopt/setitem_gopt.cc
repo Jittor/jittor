@@ -25,7 +25,10 @@ static inline void add_dependency(Node* a, Node* b) {
     }
     a->add_inputs({b});
     // set -1 mean this is a control dependency edge
-    a->_inputs.back().reverse().index = -1;
+    {
+        std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+        a->_inputs.back().mark_control();
+    }
 }
 
 // Whether `op` belongs to a graph someone keeps to run again.

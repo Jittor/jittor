@@ -26,7 +26,14 @@ FastOrderOp::FastOrderOp(Var* x, int64 k, bool largest, int mode, bool keepdim)
     USER_CHECK(mode >= 0 && mode <= 4) << "fast_order invalid mode " << mode;
     USER_CHECK(x->shape.size() >= 1) << "fast_order requires rank >= 1";
     int64 width = x->shape[x->shape.size() - 1];
-    USER_CHECK(width > 0 && width <= 2048) << "fast_order requires 0 < width <= 2048";
+    if (mode == 0) {
+        USER_CHECK(k >= 0 && k <= width) << "fast_order topk k out of range: k=" << k << " width=" << width;
+        USER_CHECK(width <= 2048) << "fast_order requires width <= 2048";
+    } else if (mode == 3 || mode == 4) {
+        USER_CHECK(width >= 0 && width <= 2048) << "fast_order requires 0 <= width <= 2048";
+    } else {
+        USER_CHECK(width > 0 && width <= 2048) << "fast_order requires 0 < width <= 2048";
+    }
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
         static auto ctor = op_constructor<vector<VarPtr>, Var*, int64, bool, int, bool>("fast_order");

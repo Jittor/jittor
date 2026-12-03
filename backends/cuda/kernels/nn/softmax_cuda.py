@@ -1532,7 +1532,7 @@ def _unwrap_bcast_axis_m2(v, out_shape, expected_dtype, device_id):
         s = tuple(int(d) for d in cur.shape)
         if (cur.dtype == expected_dtype and cur.placement_backend == 1
                 and cur.device_id == device_id and cur._storage_is_contiguous()):
-            if s == outer_shape + (1, inner) or s == outer_shape + (inner,):
+            if s == outer_shape + (1, inner):
                 return cur
         if not cur.is_finished and cur._producer_op() in ("broadcast_to", "reshape", "clone"):
             ins = cur._inputs()
