@@ -4,7 +4,6 @@ from ..distribution_api import (
     CONSTRAINTS, _Constraint, _InverseTransform, AffineTransform, Binomial,
     ComposeTransform, Gumbel, LKJCholesky, NegativeBinomial, RelaxedBernoulli,
     RelaxedOneHotCategorical, StudentT, Transform, TransformedDistribution,
-    unsupported_register_kl,
 )
 from ..distribution_extra import EXTRA_DISTRIBUTIONS
 from ..distribution_extra_mv import EXTRA_DISTRIBUTIONS_MV
@@ -17,6 +16,95 @@ def _sum_rightmost(value, dim):
         return value
     required_shape = tuple(value.shape[:-dim]) + (-1,)
     return value.reshape(required_shape).sum(-1)
+
+
+class lazy_property:
+    """Caching descriptor matching ``torch.distributions.utils.lazy_property``."""
+
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.__doc__ = getattr(wrapped, "__doc__", None)
+        self.__name__ = getattr(wrapped, "__name__", None)
+
+    def __get__(self, instance, obj_type=None):
+        if instance is None:
+            return self
+        value = self.wrapped(instance)
+        setattr(instance, self.wrapped.__name__, value)
+        return value
+
+
+def _standard_normal(shape, dtype, device):
+    import jittor as jt
+    from ..context import get_install_context
+    target = get_install_context(jt).target_namespace
+    return target.randn(tuple(shape), dtype=dtype, device=device)
+
+
+def logits_to_probs(logits, is_binary=False):
+    import jittor as jt
+    if is_binary:
+        return jt.sigmoid(logits)
+    return jt.nn.softmax(logits, dim=-1)
+
+
+def probs_to_logits(probs, is_binary=False):
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    dt = dtype_name(probs.dtype)
+    eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
+    ps_clamped = jt.clamp(probs, min_v=eps, max_v=1.0 - eps)
+    if is_binary:
+        return jt.log(ps_clamped) - jt.log1p(-ps_clamped)
+    return jt.log(ps_clamped)
+
+
+class TanhTransform(Transform):
+    """Transform via the mapping ``y = tanh(x)``."""
+    domain = CONSTRAINTS["real"]
+    codomain = CONSTRAINTS["interval"] if "interval" in CONSTRAINTS else CONSTRAINTS["real"]
+    bijective = True
+    sign = +1
+
+    def _call(self, x):
+        import jittor as jt
+        return jt.tanh(x)
+
+    def _inverse(self, y):
+        import jittor as jt
+        import numpy as np
+        from jittor._core.dtypes import dtype_name
+        dt = dtype_name(y.dtype)
+        eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
+        y_c = jt.clamp(y, min_v=-1.0 + eps, max_v=1.0 - eps)
+        return 0.5 * (jt.log1p(y_c) - jt.log1p(-y_c))
+
+    def log_abs_det_jacobian(self, x, y):
+        import math
+        import jittor as jt
+        return 2.0 * (math.log(2.0) - x - jt.nn.softplus(-2.0 * x))
+
+
+_KL_REGISTRY = {}
+
+
+def _kl_divergence_with_registry(p, q, fallback):
+    pair = (type(p), type(q))
+    fn = _KL_REGISTRY.get(pair)
+    if fn is not None:
+        return fn(p, q)
+    for (tp, tq), handler in _KL_REGISTRY.items():
+        if isinstance(p, tp) and isinstance(q, tq):
+            return handler(p, q)
+    return fallback(p, q)
+
+
+def _register_kl(type_p, type_q):
+    def _decorator(fun):
+        _KL_REGISTRY[(type_p, type_q)] = fun
+        return fun
+    return _decorator
 
 
 def _clipped_sigmoid(x):
@@ -126,6 +214,10 @@ def _install_distribution_surface(ctx):
     _dist_utils = _types_dist.ModuleType("torch.distributions.utils")
     _dist_utils.broadcast_all = getattr(_dist, "broadcast_all")
     _dist_utils._sum_rightmost = _sum_rightmost
+    _dist_utils._standard_normal = _standard_normal
+    _dist_utils.lazy_property = lazy_property
+    _dist_utils.logits_to_probs = logits_to_probs
+    _dist_utils.probs_to_logits = probs_to_logits
     _modules["torch.distributions.utils"] = _dist_utils
     _dist.utils = _dist_utils
     for _cls_name, _mod_suffix in (
@@ -165,12 +257,19 @@ def _install_distribution_surface(ctx):
         _relaxed_categorical.RelaxedOneHotCategorical = _dist.RelaxedOneHotCategorical
         _modules["torch.distributions.relaxed_categorical"] = _relaxed_categorical
         _dist.relaxed_categorical = _relaxed_categorical
+    if hasattr(_dist, "MultivariateNormal") and hasattr(_dist, "Distribution"):
+        _mv_sub = ctx.registry.ensure("torch.distributions.multivariate_normal")
+        _mv_sub.Distribution = _dist.Distribution
     if hasattr(_dist, "kl_divergence"):
         _kl = _types_dist.ModuleType("torch.distributions.kl")
-        _kl.kl_divergence = _dist.kl_divergence
-        _kl.register_kl = getattr(_dist, "register_kl", unsupported_register_kl)
+        _native_kl = _dist.kl_divergence
+        _kl._KL_REGISTRY = _KL_REGISTRY
+        _kl.kl_divergence = lambda p, q, _fb=_native_kl: _kl_divergence_with_registry(p, q, _fb)
+        _kl.register_kl = _register_kl
         _modules["torch.distributions.kl"] = _kl
         _dist.kl = _kl
+        _dist.kl_divergence = _kl.kl_divergence
+        _dist.register_kl = _register_kl
     _adapter_state = getattr(_dist, "_distribution_adapter_state", None)
     for _cls_name, _cls in (
         ("Gumbel", Gumbel),
@@ -199,6 +298,7 @@ def _install_distribution_surface(ctx):
     _dist.ExpTransform = getattr(_dist, "ExpTransform", ExpTransform)
     _dist.PowerTransform = getattr(_dist, "PowerTransform", PowerTransform)
     _dist.SigmoidTransform = getattr(_dist, "SigmoidTransform", SigmoidTransform)
+    _dist.TanhTransform = getattr(_dist, "TanhTransform", TanhTransform)
     _dist.TransformedDistribution = getattr(_dist, "TransformedDistribution", TransformedDistribution)
     for _cls_name, _mod_suffix in (
         ("StudentT", "studentT"),
@@ -218,6 +318,7 @@ def _install_distribution_surface(ctx):
     _transforms.ExpTransform = _dist.ExpTransform
     _transforms.PowerTransform = _dist.PowerTransform
     _transforms.SigmoidTransform = _dist.SigmoidTransform
+    _transforms.TanhTransform = _dist.TanhTransform
     _transforms._clipped_sigmoid = _clipped_sigmoid
     _modules["torch.distributions.transforms"] = _transforms
     _dist.transforms = _transforms
@@ -247,7 +348,7 @@ def _install_distribution_surface(ctx):
         Fidelity.APPROXIMATE,
         "Native distributions retain their backend limits; sampling fallbacks clamp random values and have limited validation")
     register_api_bindings(_dist.transforms, "torch.distributions.transforms",
-        ("Transform", "AffineTransform", "ComposeTransform", "ExpTransform", "PowerTransform", "SigmoidTransform"),
+        ("Transform", "AffineTransform", "ComposeTransform", "ExpTransform", "PowerTransform", "SigmoidTransform", "TanhTransform"),
         Fidelity.APPROXIMATE, "Bijective transform surface over native tensor arithmetic")
     register_api_bindings(_dist.transformed_distribution, "torch.distributions.transformed_distribution",
         ("TransformedDistribution",),
@@ -273,11 +374,13 @@ def _install_distribution_surface(ctx):
         ("kl_divergence", "broadcast_all", "simple_presum"), Fidelity.APPROXIMATE,
         "Native distribution mathematics under the active Tensor frontend scope; "
         "native argument and distribution-pair restrictions remain")
-    register_api_bindings(_dist_utils, "torch.distributions.utils", ("broadcast_all",),
-        Fidelity.APPROXIMATE, "Shared native broadcasting with frontend Tensor results")
+    register_api_bindings(_dist_utils, "torch.distributions.utils",
+        ("broadcast_all", "lazy_property", "logits_to_probs", "probs_to_logits"),
+        Fidelity.APPROXIMATE, "Shared native distribution utilities with frontend Tensor results")
     if hasattr(_dist, "kl"):
-        register_api_bindings(_dist.kl, "torch.distributions.kl", ("kl_divergence",),
-            Fidelity.APPROXIMATE, "Shared native KL implementation and supported distribution pairs")
+        register_api_bindings(_dist.kl, "torch.distributions.kl",
+            ("kl_divergence", "register_kl"),
+            Fidelity.APPROXIMATE, "Shared native KL implementation and custom KL registry")
 
 
 def install_parity(ctx):

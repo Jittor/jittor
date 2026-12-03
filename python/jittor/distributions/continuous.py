@@ -76,6 +76,13 @@ class Normal(Distribution):
     def stddev(self):
         return self.sigma
 
+    def expand(self, batch_shape, _instance=None):
+        import jittor as jt
+        batch_shape = tuple(batch_shape)
+        mu = self.mu if isinstance(self.mu, jt.Var) else jt.array(self.mu)
+        sigma = self.sigma if isinstance(self.sigma, jt.Var) else jt.array(self.sigma)
+        return type(self)(mu.expand(batch_shape), sigma.expand(batch_shape))
+
 class Uniform(Distribution):
     def __init__(self,low,high):
         import jittor as jt
@@ -316,6 +323,11 @@ class LogNormal(Distribution):
     def mean(self):
         import jittor as jt
         return jt.exp(self.loc + self.scale * self.scale / 2)
+
+    @property
+    def mode(self):
+        import jittor as jt
+        return jt.exp(self.loc - self.scale * self.scale)
 
     @property
     def variance(self):

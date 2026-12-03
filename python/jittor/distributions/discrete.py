@@ -18,8 +18,16 @@ from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
 class OneHotCategorical(Distribution):
     def __init__(self, probs=None, logits=None):
         Categorical.__init__(self, probs, logits)
-        self._batch_shape = tuple(self.probs.shape[:-1])
-        self._event_shape = (int(self.probs.shape[-1]),)
+        self._batch_shape = tuple(self._probs.shape[:-1])
+        self._event_shape = (int(self._probs.shape[-1]),)
+
+    @property
+    def probs(self):
+        return self._probs
+
+    @property
+    def logits(self):
+        return self._logits
 
     def _sample_impl(self, sample_shape=[]):
         # torch parity: sample_shape + batch_shape + event_shape, where for a
@@ -71,14 +79,22 @@ class Categorical(Distribution):
         else:
             probs = probs / probs.sum(-1, True)
             logits = jt.safe_log(probs)
-        self.probs = probs
-        self.logits = logits
-        self._batch_shape = tuple(self.probs.shape[:-1])
+        self._probs = probs
+        self._logits = logits
+        self._batch_shape = tuple(self._probs.shape[:-1])
         self._event_shape = ()
         with jt.no_grad():
-            self.cum_probs = simple_presum(self.probs)
+            self.cum_probs = simple_presum(self._probs)
             self.cum_probs_l = self.cum_probs[..., :-1]
             self.cum_probs_r = self.cum_probs[..., 1:]
+
+    @property
+    def probs(self):
+        return self._probs
+
+    @property
+    def logits(self):
+        return self._logits
 
     def _sample_impl(self, sample_shape=()):
         # torch parity: returns sample_shape + batch_shape, batch_shape = probs.shape[:-1].

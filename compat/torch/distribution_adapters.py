@@ -92,7 +92,8 @@ class DistributionMethod:
         elif isinstance(instance, state.relaxed_types):
             reference = instance.logits
         elif isinstance(instance, (native.Categorical, native.OneHotCategorical)):
-            reference = instance.probs
+            inst_dict = getattr(instance, "__dict__", {})
+            reference = inst_dict.get("_probs", inst_dict.get("probs"))
         if reference is None and instance is not None and hasattr(instance, "__dict__"):
             inst_dict = instance.__dict__
             for attr in (
