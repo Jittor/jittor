@@ -275,6 +275,7 @@ def _install_nn_extras(nn, registry=None):
     for _mod_name in (
         "ChannelShuffle", "Softmin", "Softmax2d",
         "AdaptiveMaxPool1d", "FractionalMaxPool2d", "FractionalMaxPool3d",
+        "ReplicationPad1d",
     ):
         if not hasattr(nn, _mod_name):
             setattr(nn, _mod_name, _adapt_extra(getattr(_extra_api, _mod_name), active_registry))
@@ -346,6 +347,8 @@ def _install_nn_extras(nn, registry=None):
     ):
         setattr(grad_mod, _gname, getattr(_extra_api, _gname))
     nn.grad = grad_mod
+    if hasattr(nn, "functional") and not hasattr(nn.functional, "grad"):
+        nn.functional.grad = grad_mod
 
     # transformers 4.56.x imports torch.nn.attention.flex_attention from
     # masking_utils when torch is reported available. TRELLIS does not execute

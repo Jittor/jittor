@@ -594,6 +594,17 @@ def _state_getter(self):
     return get_install_context(jt).target_namespace.optim.Optimizer._OptState(self)
 
 
+def _state_setter(self, value):
+    if not isinstance(value, Mapping):
+        raise TypeError("optimizer state must be a mapping")
+    view = _state_getter(self)
+    for param in list(view.keys()):
+        del view[param]
+    _optimizer_extra_state(self).clear()
+    for param, entry in value.items():
+        view[param] = entry
+
+
 def _lbfgs_type(base):
     if base is jt.optim.Optimizer:
         return LBFGS

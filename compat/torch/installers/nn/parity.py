@@ -229,7 +229,7 @@ def install_parity(ctx):
     )
     for name in (
         "ConstantPad1d", "ConstantPad2d", "ConstantPad3d", "ZeroPad2d",
-        "ReflectionPad1d", "ReflectionPad2d", "ReplicationPad2d",
+        "ReflectionPad1d", "ReflectionPad2d", "ReplicationPad1d", "ReplicationPad2d",
     ):
         value = getattr(nn, name, None)
         if value is not None and not hasattr(padding, name):
@@ -296,3 +296,10 @@ def install_parity(ctx):
         if value is not None:
             setattr(rnn_mod, name, value)
     modules.rnn = rnn_mod
+
+    sparse_mod = registry.ensure("torch.nn.modules.sparse")
+    for name in ("Embedding", "EmbeddingBag"):
+        value = getattr(nn, name, None)
+        if value is not None:
+            setattr(sparse_mod, name, value)
+    modules.sparse = sparse_mod

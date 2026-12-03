@@ -36,7 +36,7 @@ from .tensor_state import get_tensor_state
 
 from .optimizer_api import (
     adam_step, adamw_step, _STEP_APIS, _INITIALIZER_APIS,
-    _state_getter, _lbfgs_type,
+    _state_getter, _state_setter, _lbfgs_type,
     LBFGS,
     _OptState,
     _ParamState,
@@ -176,7 +176,7 @@ def _install_optimizers(g, registry=None):
     # exp_avg_sq via mask/cat, del old key, set new key after replacing the param).
     if not hasattr(Base, "_torch_state_installed"):
         Base._OptState = _OptState
-        Base.state = property(_state_getter)
+        Base.state = property(_state_getter, _state_setter)
         Base._torch_state_installed = True
     if not getattr(Base, "_torch_state_dict_wrapped", False):
         _native_load_state_dict = Base.load_state_dict

@@ -79,8 +79,10 @@ def grid_sample_v0(input, grid, mode="bilinear", padding_mode="zeros"):
 
 
 def linspace_from_neg_one(grid, num_steps, align_corners):
-    if num_steps <= 1:
+    if num_steps <= 0:
         return jt.array([], dtype=grid.dtype)
+    if num_steps == 1:
+        return jt.zeros((1,), dtype=grid.dtype)
     # Build coordinates directly on the target device with jt.index instead of
     # np.linspace (which forces a host-to-device copy on every affine_grid call).
     idx = jt.index((num_steps,), dim=0).cast(grid.dtype)
@@ -101,13 +103,7 @@ def _make_base_grid_4d_acl(theta, N, C, H, W, align_corners):
 
 
 def _make_base_grid_4d(theta, N, C, H, W, align_corners):
-    base_grid = jt.zeros((N, H, W, 3), dtype=theta.dtype)
-    if W > 1:
-        base_grid[..., 0] = jt.nn.linspace_from_neg_one(theta, W, align_corners)
-    if H > 1:
-        base_grid[..., 1] = jt.unsqueeze(jt.nn.linspace_from_neg_one(theta, H, align_corners), -1)
-    base_grid[..., -1] = 1
-    return base_grid
+    return _make_base_grid_4d_acl(theta, N, C, H, W, align_corners)
 
 
 def _make_base_grid_5d_acl(theta, N, C, D, H, W, align_corners):
@@ -122,17 +118,7 @@ def _make_base_grid_5d_acl(theta, N, C, D, H, W, align_corners):
 
 
 def _make_base_grid_5d(theta, N, C, D, H, W, align_corners):
-    base_grid = jt.zeros((N, D, H, W, 4), dtype=theta.dtype)
-    if W > 1:
-        base_grid[..., 0] = jt.nn.linspace_from_neg_one(theta, W, align_corners)
-    if H > 1:
-        base_grid[..., 1] = jt.unsqueeze(jt.nn.linspace_from_neg_one(theta, H, align_corners), -1)
-    if D > 1:
-        base_grid[..., 2] = jt.unsqueeze(
-            jt.unsqueeze(jt.nn.linspace_from_neg_one(theta, D, align_corners), -1), -1
-        )
-    base_grid[..., -1] = 1
-    return base_grid
+    return _make_base_grid_5d_acl(theta, N, C, D, H, W, align_corners)
 
 
 register_kernel("nn.base_grid_4d", "*", _make_base_grid_4d)

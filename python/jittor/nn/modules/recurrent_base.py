@@ -27,6 +27,10 @@ class RNNBase(jt.Module):
         self.proj_size = proj_size
         self.nonlinearity = nonlinearity
 
+    def flatten_parameters(self):
+        """Compact parameter layout for cuDNN; Jittor packs weights on demand."""
+        return None
+
         if mode == 'LSTM':
             gate_size = 4 * hidden_size
         elif mode == 'GRU':

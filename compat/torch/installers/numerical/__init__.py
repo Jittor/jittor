@@ -1731,6 +1731,8 @@ def install_parity(ctx):
         value = getattr(g, name, None)
         if value is not None:
             setattr(functional_mod, name, value)
+    if hasattr(g, "nn") and hasattr(g.nn, "functional"):
+        functional_mod.F = g.nn.functional
     g.functional = functional_mod
 
 def _special_logit(input, eps=None, *, out=None):

@@ -862,6 +862,39 @@ class Dropout3d(nn.Dropout):
         return f"p={self.p}, inplace={self.inplace}"
 
 
+class ReplicationPad1d(nn.Module):
+    """Pads the input tensor using replication of the input boundary (``torch.nn.ReplicationPad1d``)."""
+
+    def __init__(self, padding):
+        super().__init__()
+        if isinstance(padding, int):
+            self.padding = (padding, padding)
+        elif isinstance(padding, (tuple, list)) and len(padding) == 2:
+            self.padding = (int(padding[0]), int(padding[1]))
+        else:
+            raise TypeError(f"ReplicationPad1d padding must be an int or 2-tuple, got {padding!r}")
+        if self.padding[0] < 0 or self.padding[1] < 0:
+            raise ValueError(f"padding must be non-negative, got {self.padding}")
+
+    def execute(self, input):
+        if input.ndim not in (2, 3):
+            raise RuntimeError(
+                f"Expected 2D or 3D input to ReplicationPad1d, but got {input.ndim}D"
+            )
+        pl, pr = self.padding
+        L = int(input.shape[-1])
+        out_len = L + pl + pr
+        r = pl + L - 1
+        out_shape = list(input.shape[:-1]) + [out_len]
+        dims = [f"i{k}" for k in range(input.ndim - 1)] + [
+            f"i{input.ndim - 1}<{pl} ? 0 : i{input.ndim - 1} > {r} ? {L - 1} : i{input.ndim - 1}-{pl}"
+        ]
+        return input.reindex(out_shape, dims)
+
+    def extra_repr(self):
+        return f"{self.padding}"
+
+
 def _slice_batch_item(obj, idx, batch_dim):
     if isinstance(obj, jt.Var):
         sl = [slice(None)] * obj.ndim

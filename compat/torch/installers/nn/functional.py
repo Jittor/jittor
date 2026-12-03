@@ -454,6 +454,13 @@ def _cross_entropy(input, target, weight=None, size_average=None,
             out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
                          weight=weight, ignore_index=ii, reduction=reduction)
             return out.reshape(()) if reduction == "none" else out
+        if input.ndim > 2:
+            perm = [0] + list(range(2, input.ndim)) + [1]
+            x_flat = input.transpose(perm).reshape((-1, C))
+            t_flat = target.reshape((-1,))
+            res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ii,
+                         reduction=reduction)
+            return res.reshape(target.shape) if reduction == "none" else res
         return _jt_ce(input, target, weight=weight, ignore_index=ii,
                       reduction=reduction)
     target = _checked_class_target(target, C, ignore_index)
@@ -491,6 +498,55 @@ def _cross_entropy(input, target, weight=None, size_average=None,
             return loss.reshape(())
         return loss.reshape(target.shape) if input.ndim > 2 else loss
     return loss.sum() / norm
+
+
+def _pdist(input, p=2.0):
+    """Computes the p-norm distance between every pair of row vectors in ``input`` (2D)."""
+    if input.ndim != 2:
+        raise RuntimeError(f"pdist only supports 2D tensors, got: {input.ndim}D")
+    p = float(p)
+    if p < 0:
+        raise ValueError(f"pdist requires non-negative p, got {p}")
+    n = int(input.shape[0])
+    from jittor._core.var import device_scope_like
+    with device_scope_like(input):
+        if n <= 1:
+            return jt.empty((0,), dtype=input.dtype)
+        # Build upper-triangular pair indices (i < j)
+        rows = []
+        cols = []
+        for i in range(n):
+            for j in range(i + 1, n):
+                rows.append(i)
+                cols.append(j)
+        idx_i = jt.array(rows, dtype="int64")
+        idx_j = jt.array(cols, dtype="int64")
+        diff = jt.abs(input[idx_i] - input[idx_j])
+        if p == 0.0:
+            return (diff != 0).cast(input.dtype).sum(dim=-1)
+        if p == 1.0:
+            return diff.sum(dim=-1)
+        if p == float("inf"):
+            m = diff.max(dim=-1)
+            return m.values if hasattr(m, "values") else m
+        if p == 2.0:
+            return jt.sqrt((diff * diff).sum(dim=-1))
+        return (diff ** p).sum(dim=-1) ** (1.0 / p)
+
+
+def _wrap_conv_input_kw(fn):
+    def _conv_wrapper(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+        if isinstance(stride, list):
+            stride = tuple(stride)
+        if isinstance(padding, list):
+            padding = tuple(padding)
+        if isinstance(dilation, list):
+            dilation = tuple(dilation)
+        return fn(input, weight, bias=bias, stride=stride, padding=padding,
+                  dilation=dilation, groups=groups)
+    _conv_wrapper.__name__ = getattr(fn, "__name__", "conv")
+    _conv_wrapper._torch_input_kw_wrapped = True
+    return _conv_wrapper
 
 
 def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
@@ -739,6 +795,14 @@ def _install_functional(ctx):
     if not hasattr(F, "dropout3d"):
         from .extra_api import _dropout3d_fn
         F.dropout3d = _dropout3d_fn
+    if not hasattr(F, "pdist"):
+        F.pdist = _pdist
+    for _conv_name in ("conv1d", "conv2d", "conv3d"):
+        _native_conv = getattr(F, _conv_name, None)
+        if _native_conv is not None and not getattr(_native_conv, "_torch_input_kw_wrapped", False):
+            setattr(F, _conv_name, _wrap_conv_input_kw(_native_conv))
+    if hasattr(nn, "grad") and not hasattr(F, "grad"):
+        F.grad = nn.grad
     if not hasattr(F, "triplet_margin_loss"):
         F.triplet_margin_loss = _triplet
     if not hasattr(F, "poisson_nll_loss"):
@@ -754,6 +818,9 @@ def _install_functional(ctx):
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
     nn.functional = F
     g.nn.functional = nn.functional
+    _top_functional = ctx.registry.get("torch.functional")
+    if _top_functional is not None:
+        _top_functional.F = nn.functional
     if not hasattr(nn.functional, "cosine_similarity") and hasattr(nn, "cosine_similarity"):
         nn.functional.cosine_similarity = nn.cosine_similarity
     if not hasattr(nn.functional, "pairwise_distance") and hasattr(nn, "pairwise_distance"):

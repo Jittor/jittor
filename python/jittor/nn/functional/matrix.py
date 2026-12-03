@@ -499,12 +499,35 @@ class _BFloat16MatmulAccumulator(jt.Function):
         return da, db
 
 
+_CPU_HAS_ONEDNN_BF16 = None
+
+
+def _cpu_has_onednn_bf16():
+    global _CPU_HAS_ONEDNN_BF16
+    if _CPU_HAS_ONEDNN_BF16 is None:
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+                flags = f.read()
+            _CPU_HAS_ONEDNN_BF16 = (
+                "avx512_bf16" in flags
+                or "amx_bf16" in flags
+                or all(tok in flags for tok in ("avx512f", "avx512bw", "avx512vl"))
+            )
+        except OSError:
+            _CPU_HAS_ONEDNN_BF16 = True
+    return _CPU_HAS_ONEDNN_BF16
+
+
 def _bfloat16_matmul_accumulator(a, b):
     """CPU BF16 operands with a FP32 result, before Linear's bias rounding."""
+    if 0 in a.shape or 0 in b.shape:
+        from jittor._core.var import device_scope_like
+        with device_scope_like(a):
+            return jt.zeros((int(a.shape[0]), int(b.shape[0])), dtype="float32")
     ops = get_library_ops("mkl", load=True)
-    if ops is not None:
+    if ops is not None and _cpu_has_onednn_bf16():
         return ops.mkl_matmul(a, b, False, True, True)
-    # use_mkl=0 is a real native opmath route, sharing the existing contraction.
+    # use_mkl=0 or CPUs without AVX512/AMX BF16 use the native opmath route.
     return _BFloat16MatmulAccumulator.apply(a, b)
 
 
