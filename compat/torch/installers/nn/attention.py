@@ -86,10 +86,16 @@ def _bottom_right_causal_mask(query, query_length, key_length):
         with jt.flag_scope(use_cuda=0):
             positions = jt.arange(k_len, dtype="int64").reshape((1, k_len))
             queries = jt.arange(q_len, dtype="int64").reshape((q_len, 1)) + offset
-            return positions <= queries
+            mask = positions <= queries
+        return mask.cpu()
     positions = jt.arange(k_len, dtype="int64").reshape((1, k_len))
     queries = jt.arange(q_len, dtype="int64").reshape((q_len, 1)) + offset
-    return positions <= queries
+    mask = positions <= queries
+    if on_cpu and query.placement_backend == 0:
+        return mask.cpu()
+    if not on_cpu and query.placement_backend > 0 and query.device_id >= 0:
+        return mask.to_device(query.device_id)
+    return mask
 
 
 def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
@@ -449,7 +455,7 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
         if output is not None:
             return output
     if causal_alignment == "bottom_right" and causal and mask is None \
-            and 0 < int(query.shape[-2]) < int(key.shape[-2]):
+            and int(query.shape[-2]) > 0 and int(query.shape[-2]) != int(key.shape[-2]):
         mask = _bottom_right_causal_mask(query, query.shape[-2], key.shape[-2])
         causal = False
     for enabled, operation in ((efficient, 'nn.memory_efficient_attention'),
@@ -472,14 +478,20 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                  scale=None, enable_gqa=False, **kw):
     global _autocast_dtype_fn
     causal_alignment = kw.pop("_causal_alignment", "top_left")
-    del kw
+    if kw:
+        unexpected = ", ".join(repr(key) for key in sorted(kw))
+        raise TypeError(
+            "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
+            % unexpected)
+    if is_causal and attn_mask is not None:
+        raise RuntimeError(
+            "Explicit attn_mask should not be set when is_causal=True")
     ac_dtype = _autocast_dtype_fn
     if ac_dtype is None:
         from ...amp import autocast_dtype as ac_dtype
         _autocast_dtype_fn = ac_dtype
-    target = ac_dtype('cuda')
-    if target is not None and _dispatch_module.dispatch_context(query, key, value).backend != 'cuda':
-        target = None
+    backend = _dispatch_module.dispatch_context(query, key, value).backend
+    target = ac_dtype(backend) if backend in ('cuda', 'cpu') else None
     if target is not None:
         eligible = ('float32', 'float16', 'bfloat16')
         query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
@@ -561,7 +573,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     if flash is not None:
         return flash
     if causal_alignment == "bottom_right" and is_causal and attn_mask is None \
-            and 0 < int(query.shape[-2]) < int(key.shape[-2]):
+            and int(query.shape[-2]) > 0 and int(query.shape[-2]) != int(key.shape[-2]):
         attn_mask = _bottom_right_causal_mask(query, query.shape[-2], key.shape[-2])
         is_causal = False
     miss = _LAST_MISS[0]

@@ -153,11 +153,15 @@ def _peel_slice_view_with_meta(tensor):
         if (r.is_finished or r._producer_name() != "reshape"
                 or r.ndim != 5 or g.ndim != 4):
             return tensor, None, 0
-        # Only trust getitem offset when g is a strided view of r (e.g. kv[:, :, idx]).
+        # Only trust getitem offset when g is a strided view of r (e.g. kv[:, :, idx])
+        # whose head stride still equals dh (contiguous along heads and head_dim).
         if g._storage_is_contiguous() and int(r.shape[2]) > 1:
             return tensor, None, 0
         sub_off = int(g._storage_offset()) - int(r._storage_offset())
         if sub_off < 0 or sub_off % (h * dh) != 0:
+            return tensor, None, 0
+        g_strides = tuple(int(st) for st in g._storage_strides())
+        if len(g_strides) != 4 or g_strides[3] != 1 or (h > 1 and g_strides[2] != dh):
             return tensor, None, 0
         cur = r
     if cur.is_finished or cur._producer_name() != "reshape":
@@ -213,9 +217,12 @@ def _read_constant_scalar(var):
     if not isinstance(var, jt.Var):
         return None
     cur = var
+    cast_dtypes = []
     while not cur.is_finished and cur._producer_name() in ("broadcast_to", "reshape", "clone", "unary"):
-        if cur._producer_name() == "unary" and cur._producer_op() != "unary.cast":
-            return None
+        if cur._producer_name() == "unary":
+            if cur._producer_op() != "unary.cast":
+                return None
+            cast_dtypes.append(str(cur.dtype))
         inputs = cur._inputs()
         if not inputs:
             return None
@@ -227,8 +234,24 @@ def _read_constant_scalar(var):
         return None
     if step_capture.tracing():
         val = step_capture.guarded_scalar(cur)
-        return None if val is None else float(val)
-    return float(cur.item())
+        if val is None:
+            return None
+    else:
+        val = cur.item()
+    if cast_dtypes:
+        import numpy as np
+        arr = np.asarray(val)
+        for dt_name in reversed(cast_dtypes):
+            if dt_name == "bfloat16":
+                arr = arr.astype(np.float32)
+            elif dt_name == "bool":
+                arr = arr.astype(np.bool_)
+            elif hasattr(np, dt_name):
+                arr = arr.astype(getattr(np, dt_name))
+            else:
+                return None
+        val = arr.item()
+    return float(val)
 
 
 def peel_query_scalar_scale(query, scale):

@@ -1107,11 +1107,12 @@ def _torch_getitem(self, slices):
                     slices = slice(new_st, new_sp, slices.step)
         elif (id(slices) in _JT_HOST_TAGS
                 and isinstance(slices, _NativeVar)
+                and _jittor_dtype_name(slices.dtype) != "bool"
                 and _owner.jt.flags.no_grad
                 and self.ndim >= 1
                 and (slices.ndim == 0 or (slices.ndim == 1 and int(slices.shape[0]) == 1))):
             ok_k, k_val = _read_host_scalar(slices, allow_sync=_capture_allows_host_eval())
-            if ok_k and isinstance(k_val, int):
+            if ok_k and isinstance(k_val, int) and not isinstance(k_val, bool):
                 dim0 = int(self.shape[0])
                 if k_val < 0:
                     k_val += dim0
@@ -2622,6 +2623,10 @@ def _try_split_silu_mul(activated, value, tag):
             or gate.var_ptr != gate_ptr or gate._saved_storage_version() != gate_version
             or activated.var_ptr != activation_ptr
             or activated._saved_storage_version() != activation_version):
+        return None
+    act_dict = activated.__dict__
+    if (act_dict.get("_torch_hooks")
+            or id(activated) in _owner.get_tensor_state(_owner.jt).retained):
         return None
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.nn import swiglu_cuda  # noqa: F401

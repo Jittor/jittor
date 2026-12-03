@@ -1154,24 +1154,40 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
             note_counter(dev, sfrl_counter_alloc_retries);
             release_cached(large_blocks);
             release_cached(small_blocks);
+            // Unlock before gc_all() so async_exec_wait() cannot deadlock if
+            // the async executor worker needs this pool to allocate or free.
+            lock.unlock();
             gc_all();
-            try {
-                ptr = underlying->alloc(alloc_size, under_allocation);
-            } catch (...) {
-                note_counter(dev, sfrl_counter_ooms);
-                if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
-                    note_history_oom(requested);
-                throw;
+            lock.lock();
+            block = blocks->pop_block(size);
+            if (block == nullptr && fast_bin_n > 0) {
+                flush_fast_bin();
+                block = blocks->pop_block(size);
+            }
+            if (block != nullptr) {
+                unused_memory -= block->size;
+                if (inactive_split(block)) popped_split_size = (int64)block->size;
+            } else {
+                try {
+                    ptr = underlying->alloc(alloc_size, under_allocation);
+                } catch (...) {
+                    note_counter(dev, sfrl_counter_ooms);
+                    if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
+                        note_history_oom(requested);
+                    throw;
+                }
             }
         }
-        if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
-            memory_history_segment(mha_segment_alloc, dev, ptr, alloc_size);
-        held_high = std::max(held_high, used_memory + unused_memory + (int64)alloc_size);
-        block = new_block(alloc_size, alloc_size, blocks, ptr);
-        block->allocation = under_allocation;
-        note_segment_allocated(dev, pool_of(block), (int64)alloc_size);
-        if (PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_memory))
-            step_trace_mem(stm_reserve, is_cuda() ? dev : -1, alloc_size, this, 0);
+        if (block == nullptr) {
+            if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
+                memory_history_segment(mha_segment_alloc, dev, ptr, alloc_size);
+            held_high = std::max(held_high, used_memory + unused_memory + (int64)alloc_size);
+            block = new_block(alloc_size, alloc_size, blocks, ptr);
+            block->allocation = under_allocation;
+            note_segment_allocated(dev, pool_of(block), (int64)alloc_size);
+            if (PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_memory))
+                step_trace_mem(stm_reserve, is_cuda() ? dev : -1, alloc_size, this, 0);
+        }
     } else {
         unused_memory -= block->size;
         if (inactive_split(block)) popped_split_size = (int64)block->size;

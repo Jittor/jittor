@@ -250,11 +250,17 @@ def to(x, *args, **kwargs):
         device, dtype, copy = parsed
     else:
         device, dtype, copy = _parse_to(args, kwargs)
+    device_target = None
+    if device is not None:
+        kind, index = _device_spec(device)
+        if kind in ("cuda", "npu") and index is None and int(x.device_id) >= 0:
+            index = int(x.device_id)
+        device_target = (kind, index)
     out = x
     if dtype is not None and _jittor_dtype_name(out.dtype) != dtype:
         out = out.cast(dtype)
-    if device is not None:
-        kind, index = _device_spec(device)
+    if device_target is not None:
+        kind, index = device_target
         if kind == "cpu":
             out = cpu(out)
         elif kind == "cuda":

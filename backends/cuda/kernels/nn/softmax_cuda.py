@@ -387,7 +387,7 @@ __global__ void kernel(in0_type* x, in1_type* y, out0_type* z, int len) {{
     {for_loop} 
         #pragma unroll
         for (int j=0; j<{ILP}; j++)
-            v1 += {"float(vy[i][j]);" if log else "float(vx[i][j]*vy[i][j]);"}
+            v1 += {"float(vy[i][j]);" if log else "float(vx[i][j]) * float(vy[i][j]);"}
 
     typedef cub::BlockReduce<float, {tnum}> BlockReduce;
     __shared__ typename BlockReduce::TempStorage temp_storage;
@@ -401,8 +401,8 @@ __global__ void kernel(in0_type* x, in1_type* y, out0_type* z, int len) {{
         #pragma unroll
         for (int j=0; j<{ILP}; j++)
             vx[i][j] = {
-                "vy[i][j] - in0_type(expf(vx[i][j]) * reduce_var);" if log 
-                else "vx[i][j] * (vy[i][j] - in0_type(reduce_var));"
+                "in0_type(float(vy[i][j]) - expf(float(vx[i][j])) * reduce_var);" if log
+                else "in0_type(float(vx[i][j]) * (float(vy[i][j]) - reduce_var));"
             }
 
     {for_loop}
@@ -803,17 +803,20 @@ __global__ void softmax_strided_reg(
     long long base = o * (long long)K * inner + c;
     float vals[K];
     float vmax = -INFINITY;
+    bool has_nan = false;
     #pragma unroll
     for (int k = 0; k < K; ++k) {{
         float v = float(x[base + (long long)k * inner]) * mul_scale;
         vals[k] = v;
+        if (isnan(v)) has_nan = true;
         vmax = fmaxf(vmax, v);
     }}
-    if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
+    if (zero_neg_inf && !need_log && !has_nan && vmax == -INFINITY) {{
         #pragma unroll
         for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
         return;
     }}
+    if (has_nan) vmax = NAN;
     float vsum = 0.0f;
     #pragma unroll
     for (int k = 0; k < K; ++k) {{
@@ -860,13 +863,17 @@ __global__ void softmax_strided_stream(
     long long c = idx - o * inner;
     long long base = o * (long long)K * inner + c;
     float vmax = -INFINITY;
+    bool has_nan = false;
     for (int k = 0; k < K; ++k) {{
-        vmax = fmaxf(vmax, float(x[base + (long long)k * inner]) * mul_scale);
+        float v = float(x[base + (long long)k * inner]) * mul_scale;
+        if (isnan(v)) has_nan = true;
+        vmax = fmaxf(vmax, v);
     }}
-    if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
+    if (zero_neg_inf && !need_log && !has_nan && vmax == -INFINITY) {{
         for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
         return;
     }}
+    if (has_nan) vmax = NAN;
     float vsum = 0.0f;
     for (int k = 0; k < K; ++k) {{
         vsum += expf(float(x[base + (long long)k * inner]) * mul_scale - vmax);
@@ -1527,19 +1534,36 @@ def _unwrap_bcast_axis_m2(v, out_shape, expected_dtype, device_id):
     """Unwrap ``broadcast_to`` / ``reshape`` / ``clone`` of ``(outer..., 1, C)``."""
     cur = v
     outer_shape = out_shape[:-2]
+    k_len = out_shape[-2]
     inner = out_shape[-1]
+    target_src = outer_shape + (1, inner)
+    full_shape = outer_shape + (k_len, inner)
     for _ in range(5):
         s = tuple(int(d) for d in cur.shape)
         if (cur.dtype == expected_dtype and cur.placement_backend == 1
                 and cur.device_id == device_id and cur._storage_is_contiguous()):
-            if s == outer_shape + (1, inner):
+            if s == target_src:
                 return cur
-        if not cur.is_finished and cur._producer_op() in ("broadcast_to", "reshape", "clone"):
-            ins = cur._inputs()
-            if len(ins) == 1:
-                cur = ins[0]
-                continue
-        break
+        if cur.is_finished:
+            break
+        op = cur._producer_op()
+        if op not in ("broadcast_to", "reshape", "clone"):
+            break
+        ins = cur._inputs()
+        if len(ins) != 1:
+            break
+        nxt = ins[0]
+        ns = tuple(int(d) for d in nxt.shape)
+        if op == "broadcast_to":
+            # Only unwrap a broadcast that expands axis -2 from 1 -> k_len
+            # while preserving the exact outer_shape and inner dims.
+            if s != full_shape or ns != target_src:
+                break
+        elif op == "reshape":
+            # Never cross a reshape that reinterprets outer vs k_len axes.
+            if s != target_src or ns != target_src:
+                break
+        cur = nxt
     return None
 
 

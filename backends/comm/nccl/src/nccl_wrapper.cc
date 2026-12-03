@@ -874,7 +874,8 @@ static Var* unwrap_passthrough(Var* v) {
                 && prod->inputs().size() == 1) {
             Var* src = prod->input(0);
             if (src && !src->is_finished() && src->shape == cur->shape
-                    && src->dtype() == cur->dtype() && count_data_readers(src) == 1) {
+                    && src->dtype() == cur->dtype() && count_data_readers(src) == 1
+                    && cur->is_contiguous() && src->is_contiguous()) {
                 cur = src;
                 continue;
             }

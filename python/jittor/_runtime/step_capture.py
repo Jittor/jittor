@@ -57,6 +57,7 @@ built state, such as optimizer moments); the second is captured; later calls
 replay. `stats` says what happened.
 """
 
+import copy
 import functools
 import weakref
 from contextlib import contextmanager
@@ -241,13 +242,13 @@ def live_array(value, refresh, dtype="float32"):
     # learning rate is the same from one step to the next, and building an
     # array and copying it in was most of a ResNet-50 replay's host time
     # before its graph could launch.
-    last = [value]
+    last = [_snapshot_guard_value(value)]
 
     def refill():
         now = refresh()
-        if now == last[0]:
+        if _guard_values_equal(now, last[0]):
             return
-        last[0] = now
+        last[0] = _snapshot_guard_value(now)
         var._write_inplace(np.asarray(now, dtype=dtype))
     cap.prologue.append(refill)
     return var
@@ -299,10 +300,29 @@ def _observe_dynamic_indices(values):
         _ACTIVE.shape_dependencies.extend(values)
 
 
+def _snapshot_guard_value(value):
+    if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
+        return value
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, tuple):
+        return tuple(_snapshot_guard_value(item) for item in value)
+    if isinstance(value, (list, dict, set)):
+        return copy.deepcopy(value)
+    return value
+
+
+def _guard_values_equal(lhs, rhs):
+    if isinstance(lhs, np.ndarray) or isinstance(rhs, np.ndarray):
+        return (isinstance(lhs, np.ndarray) and isinstance(rhs, np.ndarray)
+                and lhs.dtype == rhs.dtype and np.array_equal(lhs, rhs))
+    return lhs == rhs
+
+
 def guard(read):
     """Re-capture whenever `read()` differs from its value now."""
     if _ACTIVE is not None:
-        _ACTIVE.guards.append((read, read()))
+        _ACTIVE.guards.append((read, _snapshot_guard_value(read())))
 
 
 def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
@@ -729,6 +749,14 @@ def _collect_captured_modules(fn, args, kwargs):
                 except ValueError:
                     continue
                 visit(cell_val, depth + 1)
+        defaults = getattr(obj, "__defaults__", None)
+        if defaults:
+            for val in defaults:
+                visit(val, depth + 1)
+        kwdefaults = getattr(obj, "__kwdefaults__", None)
+        if isinstance(kwdefaults, dict):
+            for val in kwdefaults.values():
+                visit(val, depth + 1)
         code = getattr(obj, "__code__", None)
         fn_globals = getattr(obj, "__globals__", None)
         if code is not None and isinstance(fn_globals, dict):
@@ -1110,12 +1138,17 @@ class StepCapture:
             roots = _unique([source for _, source in gradient_sources]
                             + outputs + [new for _, _, new in records] + cap.shape_dependencies)
             mutated_arg_records = []
+            mutated_non_input_leaves = ()
+            mutated_arg_aliased = False
             for holder, old, new in records:
                 arg_idx = private_input_index.get(id(holder))
                 if arg_idx is not None:
                     mutated_arg_records.append((arg_idx, original_inputs[arg_idx], holder, old, new))
-            mutated_non_input_leaves = ()
-            mutated_arg_aliased = False
+                elif any(_vars_alias_storage(holder, caller_var)
+                         for caller_var in original_inputs):
+                    cap.refused = cap.refused or (
+                        "the step mutated captured state that aliases a caller argument")
+                    mutated_arg_aliased = True
             if mutated_arg_records:
                 mutated_non_input_leaves = tuple(
                     v for v in _core._step_leaf_holders(roots)

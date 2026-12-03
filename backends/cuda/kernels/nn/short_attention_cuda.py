@@ -455,7 +455,9 @@ def _trace_score_matmul(capture, node, target_dtype, lq, lk, depth=0):
         return None
     if op in ("clone", "reshape") and node._storage_is_contiguous():
         ins = node._inputs()
-        if len(ins) == 1 and ins[0]._storage_is_contiguous() and ins[0].numel() == node.numel():
+        if (len(ins) == 1 and ins[0]._storage_is_contiguous() and ins[0].numel() == node.numel()
+                and (op != "reshape" or (ins[0].ndim >= 1 and node.ndim >= 1
+                                         and int(ins[0].shape[-1]) == lk and int(node.shape[-1]) == lk))):
             found = _trace_score_matmul(capture, ins[0], target_dtype, lq, lk, depth + 1)
             if found is None:
                 return None
@@ -557,7 +559,9 @@ def try_fused_attention_matmul(probs, value):
             continue
         if (op in ("clone", "reshape") and len(ins) == 1
                 and cur._storage_is_contiguous() and ins[0]._storage_is_contiguous()
-                and ins[0].numel() == cur.numel()):
+                and ins[0].numel() == cur.numel()
+                and (op != "reshape" or (ins[0].ndim >= 1 and cur.ndim >= 1
+                                         and int(ins[0].shape[-1]) == lk and int(cur.shape[-1]) == lk))):
             cur = ins[0]
             continue
         return None
@@ -2455,6 +2459,8 @@ def _fast_encoder_attention_supports(
         scale=None, enable_gqa=False, **kwargs):
     del kwargs
     if float(dropout_p or 0.0) != 0.0 or enable_gqa:
+        return False
+    if scale is not None and float(scale) <= 0.0:
         return False
     if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
         return False

@@ -461,8 +461,11 @@ def matmul_transpose(a, b, *, _op="matmul_transpose", _names=("a", "b")):
             fast = _matmul_2d_cublas(a, b, 0, 1)
             if fast is not None:
                 return fast
-        restore = a.shape[:-1] + (-1,)
-        a = a.reshape((-1, a.shape[-1]))
+        restore = tuple(int(d) for d in a.shape[:-1]) + (int(b.shape[0]),)
+        m_rows = 1
+        for d in a.shape[:-1]:
+            m_rows *= int(d)
+        a = a.reshape((m_rows, int(a.shape[-1])))
     fast = _matmul_2d_cublas(a, b, 0, 1)
     if fast is not None:
         return fast if restore is None else fast.reshape(restore)
@@ -716,7 +719,11 @@ class _ProductOfOperands(jt.Function):
     """
 
     def __init__(self, a, b, product):
-        self.a, self.b, self.product = a, b, product
+        # Hold independent graph-preserving holders so caller assign() after
+        # matmul cannot mutate the operands saved for backward.
+        self.a = jt.ops.reshape(a, a.shape)
+        self.b = jt.ops.reshape(b, b.shape)
+        self.product = product
 
     def execute(self, a, b):
         return self.product
