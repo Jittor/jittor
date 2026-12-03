@@ -27,6 +27,7 @@
 #include "mem/allocator/foreign_allocator.h"
 #include "ops/op_register.h"
 #include "ops/composite/transpose_op.h"
+#include "ops/composite/tape_op.h"
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/reshape_op.h"
 #include "ops/composite/clone_op.h"
@@ -1323,6 +1324,36 @@ VarHolder* VarHolder::set_dtype_view_of(VarHolder* base) {
 
 VarHolder* VarHolder::storage_permute(NanoVector axes) {
     return new VarHolder(storage_view_transpose(grad_input(), axes));
+}
+
+Maybe<VarHolder> VarHolder::matmul_transpose_operand() {
+    auto* logical = grad_input();
+    if (logical->is_finished()) return nullptr;
+    auto* op = dynamic_cast<TransposeOp*>(logical->input());
+    if (!op || !op->acl_matrix) return nullptr;
+    if (op->storage_view)
+        return new VarHolder(storage_view_transpose(logical, op->axes));
+
+    // Read the transpose's original input. The control edge forwards only
+    // its cotangent to the logical transpose, so a GEMM never demands the
+    // copy's bytes. A materialized operand above keeps its current value.
+    if (no_grad || logical->is_stop_grad())
+        return new VarHolder(jittor::detach(op->x));
+    if (op->x->is_stop_grad() || op->x->flag(VarFlags::_requires_grad_disabled))
+        return nullptr;
+    // Weak sync may otherwise execute this sibling of the value path even
+    // though the VJP is its only reader. Explicit readers still run it.
+    op->set_flag(OpFlags::_must_stay_pending);
+    static auto make_clone = op_constructor<VarPtr, Var*>("clone");
+    static auto make_tape = op_constructor<VarPtr, Var*>("tape");
+    // Tapes stops its private value input, never the original matrix.
+    unique_ptr<VarHolder> result(new VarHolder(make_tape(make_clone(op->x))));
+    auto axes = op->axes;
+    GradCallback vjp([axes](int, Var** douts, int, VarPtr* dins) {
+        if (douts[0]) dins[0] = storage_view_transpose(douts[0], axes);
+    }, []{});
+    new Tapes(vector<Var*>{logical}, result.get(), move(vjp));
+    return result.release();
 }
 
 VarHolder* VarHolder::transpose_view_base() {

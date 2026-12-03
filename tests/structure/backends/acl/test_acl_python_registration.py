@@ -240,11 +240,11 @@ def test_acl_linear_bias_dispatch_requires_dense_910b_fp32(providers, monkeypatc
 
 def test_acl_matrix_transpose_flags_reach_the_shared_provider(providers):
     x = _Tensor((2, 4, 4))
-    providers.neural.bmm_acl(x, x, trans_a=False, trans_b=True)
-    assert providers.calls[0] == ("BmmACL", "construct", (True,), {})
+    providers.neural.bmm_acl(x, x, trans_a=True, trans_b=True)
+    assert providers.calls[0] == ("BmmACL", "construct", (True, True), {})
     providers.calls.clear()
-    providers.neural.matmul_acl(x, x, trans_b=True)
-    assert providers.calls[0] == ("MatmulACL", "construct", (True,), {})
+    providers.neural.matmul_acl(x, x, trans_a=True, trans_b=True)
+    assert providers.calls[0] == ("MatmulACL", "construct", (True, True), {})
 
 
 @pytest.mark.parametrize(

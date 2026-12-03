@@ -30,8 +30,8 @@ def test_acl_tensor_creation_returns_a_real_failure_status():
     header = UTILS_H.read_text(encoding="utf-8")
     source = UTILS_CC.read_text(encoding="utf-8")
     assert "aclError CreateAclTensor(" in header
-    assert "aclError CreateFakeTransAclTensor(" in header
-    for signature in ("aclError CreateAclTensor(", "aclError CreateFakeTransAclTensor("):
+    assert "aclError AcquireFakeTransAclTensor(" in header
+    for signature in ("aclError CreateAclTensor(", "aclError acquire_descriptor("):
         body = _function_body(source, signature)
         assert "*tensor == nullptr" in body
         assert "ACL_ERROR_FAILURE" in body

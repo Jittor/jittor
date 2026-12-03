@@ -165,6 +165,11 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
             // this var has been fetched
             if (weak_sync || node->flags.get(NodeFlags::_fetch)) {
                 for (auto& n : node->_outputs) {
+                    // A control-only or still-being-wired sibling must not
+                    // be submitted just because its source is ready. Any
+                    // actual reader reaches it in the input walk above.
+                    if (!n.node->is_var() && n.node->op()->flag(OpFlags::_must_stay_pending)
+                            && !n.node->flags.get(NodeFlags::_fetch)) continue;
                     // if not in queue and is fetch op
                     if (!batch_epoch->marked(n.node) &&
                         n.node->liveness.pending.active() &&

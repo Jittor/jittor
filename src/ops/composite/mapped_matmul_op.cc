@@ -26,13 +26,6 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
     USER_CHECK(a->dtype() == b->dtype())
         << "mapped_matmul operands must have the same dtype, but got a:"
         << a->dtype() << "b:" << b->dtype();
-    // Both transposed is unreachable, not merely unsupported: a forward is
-    // built with at most one transpose and the gradient below preserves that.
-    // Saying so here keeps a backend descriptor -- which can present exactly
-    // one operand transposed -- from having to invent an answer.
-    USER_CHECK(!(trans_a && trans_b))
-        << "mapped_matmul transposes at most one operand; transpose the other"
-        << "one in the graph instead";
     c = create_output(nullptr, a->dtype());
 }
 

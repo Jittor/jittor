@@ -16,7 +16,8 @@ from .matmul_op import align_operands, mapped_matmul
 
 
 class BmmACL:
-    def __init__(self, trans_x2=False):
+    def __init__(self, trans_x2=False, trans_a=False):
+        self.trans_a = trans_a
         self.trans_x2 = trans_x2
 
     def __call__(self, x1, x2):
@@ -24,7 +25,7 @@ class BmmACL:
 
     def execute(self, x1, x2):
         x1, x2 = align_operands(x1, x2)
-        return mapped_matmul(x1, x2, False, self.trans_x2)
+        return mapped_matmul(x1, x2, self.trans_a, self.trans_x2)
 
 
 __all__ = ["BmmACL"]

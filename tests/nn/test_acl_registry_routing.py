@@ -14,10 +14,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class Tensor:
+    placement_backend = 2  # BackendId::Acl
+
     def __init__(self, shape, dtype="float32"):
         self.shape = tuple(shape)
         self.ndim = len(shape)
         self.dtype = dtype
+
+    def _storage_is_contiguous(self):
+        return True
+
+    def _matmul_transpose_operand(self):
+        return None
 
     def dim(self):
         return self.ndim
@@ -54,7 +62,7 @@ def routing(monkeypatch):
         core=SimpleNamespace(Var=Tensor, dispatch_context=lambda tensors: ("acl", 0),
                              _matmul_contraction_call=contraction_call),
         flag_scope=lambda **kwargs: nullcontext(),
-        flags=SimpleNamespace(amp_reg=0),
+        flags=SimpleNamespace(amp_reg=0, no_grad=False),
         amp_flags=SimpleNamespace(keep_reduce=1, reduce16_no_fp32_acc=2,
                                   prefer16=4, prefer32=8),
         JittorShapeError=type("JittorShapeError", (RuntimeError, ValueError), {}),
@@ -252,7 +260,8 @@ def test_layer_norm_keeps_affine_parameters_and_validates_before_dispatch(routin
 
 
 def test_matmul_bmm_and_transpose_reuse_existing_keys(routing):
-    names = ["_operand", "_check_matmul_shapes", "_transpose_base_last2", "_keep_operand_grads",
+    names = ["_operand", "_check_matmul_shapes", "_transpose_base_last2", "_matmul_operand",
+             "_keep_operand_grads", "_try_batched_slice_matmul",
              "_matmul_2d_cublas",
              "_mixed_float_compute_dtype", "_matmul_kernel_dispatch",
              # The AMP scope the three generic contractions share. It is a

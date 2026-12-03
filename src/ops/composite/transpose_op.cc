@@ -65,6 +65,12 @@ TransposeOp::TransposeOp(Var* x, NanoVector axes_) : x(x), axes(axes_) {
         for (int i=0; i<(int)xdim; i++)
             axes.push_back(xdim-1-i);
     }
+    // Keep the actual matrix and permutation available to GEMM. A caller
+    // that reads this transpose still gets the usual dense result.
+#ifdef IS_ACL
+    acl_matrix = x->dtype().is_float() && x->is_contiguous()
+        && construction_target_backend(x) == BackendId::Acl && is_last_two();
+#endif
     // Moving only unit axes moves no element: every non-unit axis keeps its
     // place relative to the others, so the dense result is the input's own
     // bytes under another shape. Decoding one token transposes [b, 1, h, d]
@@ -105,7 +111,7 @@ TransposeOp::TransposeOp(Var* x, NanoVector axes_) : x(x), axes(axes_) {
     // arithmetic (and cuTT a plan) per axis it is given. Moving one axis of
     // a [2]*20 state to the front is a rank-2 or rank-3 transpose of the
     // same bytes; at rank 20 it ran at a third of copy bandwidth.
-    if (!as_view && x->num >= 0 && axes.size() == xdim && xdim > 2) {
+    if (!as_view && !acl_matrix && x->num >= 0 && axes.size() == xdim && xdim > 2) {
         int pos[NanoVector::max_tensor_rank];
         int nonunit = 0;
         for (uint i=0; i<xdim; i++)
@@ -190,9 +196,18 @@ TransposeOp::TransposeOp(Var* x, NanoVector axes_) : x(x), axes(axes_) {
     y = create_output(nullptr, x->dtype());
     // Decided here rather than in infer_shape so the flag is read once, at
     // construction, and the op's identity does not change under it afterwards.
-    storage_view = transpose_storage_view != 0;
+    storage_view = as_view;
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
+}
+
+bool TransposeOp::is_last_two() const {
+    const int rank = x->shape.size();
+    if (rank < 2 || axes.size() != rank
+            || axes[rank-2] != rank-1 || axes[rank-1] != rank-2) return false;
+    for (int i=0; i<rank-2; ++i)
+        if (axes[i] != i) return false;
+    return true;
 }
 
 void TransposeOp::infer_shape() {
@@ -237,7 +252,7 @@ VarPtr TransposeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // activation is read through (NCHW over NHWC memory) used to hand back a
     // materialised NCHW copy of every gradient reaching it, which the next
     // convolution's backward then converted back to NHWC.
-    if (storage_view) return storage_view_transpose(dout, reverse);
+    if (storage_view || acl_matrix) return storage_view_transpose(dout, reverse);
     return make_transpose(dout, reverse);
 }
 

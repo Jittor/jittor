@@ -26,7 +26,8 @@ namespace jittor
     aclError CreateAclTensor(const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                              aclDataType dataType, aclTensor **tensor, bool use_nchw = false, const Var* storage = nullptr);
 
-    aclError CreateFakeTransAclTensor(std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+    aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
+                                      std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                                       aclDataType dataType, aclTensor **tensor, bool use_nchw = false, const Var* storage = nullptr);
 
     // Descriptor recycling for the per-operator launch path.

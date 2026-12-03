@@ -99,9 +99,7 @@ def conv_transpose2d_acl(x, weight, bias, stride, padding, output_padding,
 
 
 def bmm_acl(x1, x2, trans_a=False, trans_b=False):
-    if trans_a:
-        x1 = _transpose_last_two(x1)
-    return BmmACL(trans_b)(x1, x2)
+    return BmmACL(trans_b, trans_a)(x1, x2)
 
 
 def grid_sample_supported(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
@@ -136,28 +134,15 @@ def linear_bias_acl(x, weight, bias):
 
 
 def matmul_acl(x1, x2, trans_a=False, trans_b=False):
-    if trans_a:
-        x1 = _transpose_last_two(x1)
-    if trans_b:
-        return MatmulACL(True)(x1, x2)
+    if x1.ndim >= 2 and x2.ndim >= 2:
+        return MatmulACL(trans_b, trans_a)(x1, x2)
     if x1.ndim == 1 and x2.ndim == 1:
         return MatmulACL()(x1.reshape((1, -1)), x2.reshape((-1, 1))).reshape((1,))
     if x1.ndim == 1:
-        output_shape = x2.shape[:-2] + x2.shape[-1:]
-        return MatmulACL()(x1.reshape((1, -1)), x2).reshape(output_shape)
-    if x2.ndim == 1:
-        output_shape = x1.shape[:-1]
-        return MatmulACL()(x1, x2.reshape((-1, 1))).reshape(output_shape)
-    return MatmulACL()(x1, x2)
-
-
-def _transpose_last_two(x):
-    #: The core transpose op is a single aclnnPermute on this backend
-    #: (the `transpose` row of `acl_ops` in `backends/acl/src/acl_op_exec.cc`),
-    #: so there is nothing left for a CodeOp override to add here.
-    axes = list(range(x.ndim))
-    axes[-2], axes[-1] = axes[-1], axes[-2]
-    return x.transpose(axes)
+        output_shape = list(x2.shape[:-2]) + [x2.shape[-2 if trans_b else -1]]
+        return MatmulACL(trans_x2=trans_b)(x1.reshape((1, -1)), x2).reshape(output_shape)
+    output_shape = list(x1.shape[:-2]) + [x1.shape[-1 if trans_a else -2]]
+    return MatmulACL(trans_a=trans_a)(x1, x2.reshape((-1, 1))).reshape(output_shape)
 
 
 def resize_acl(input, size, mode="nearest", align_corners=False, tf_mode=False):

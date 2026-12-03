@@ -652,6 +652,22 @@ def _transpose_base_last2(x):
     return None
 
 
+def _matmul_operand(x):
+    """Return the untransposed operand and whether bypassing x needs a tape."""
+    placement = x.placement_backend
+    if placement == 2 or (placement == -1 and _matrix_dispatch.dispatch_context(x).backend == "acl"):
+        if not x._storage_is_contiguous():
+            axes = list(range(x.ndim))
+            axes[-1], axes[-2] = axes[-2], axes[-1]
+            dense = x._storage_permute(axes)
+            if dense._storage_is_contiguous():
+                return dense, False
+        # A finished dense transpose already has the layout needed by GEMM.
+        return x._matmul_transpose_operand(), False
+    base = _transpose_base_last2(x)
+    return base, base is not None
+
+
 class _AdjointOfTransposeView(jt.Function):
     """Use the base's data and differentiate with respect to the view."""
 
@@ -734,12 +750,11 @@ class _ProductOfOperands(jt.Function):
         return da, db
 
 
-def _keep_operand_grads(a, b, aa, bb, product):
-    """``product`` (a GEMM of ``aa``/``bb``) with its gradient routed to
-    ``a``/``b`` when an operand was replaced by its transpose base."""
-    if product is None or (aa is a and bb is b) or jt.flags.no_grad:
+def _keep_operand_grads(a, b, bypass_a, bypass_b, product):
+    """Reconnect logical operands bypassed by a GEMM of their bases."""
+    if product is None or (not bypass_a and not bypass_b) or jt.flags.no_grad:
         return product
-    if ((aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad())):
+    if ((not bypass_a or a.is_stop_grad()) and (not bypass_b or b.is_stop_grad())):
         return product
     wrapped = _ProductOfOperands(a, b, product)(a, b)
     if wrapped.placement_backend == 1 and wrapped.ndim == 3 and _jittor_dtype_name(product.dtype) == "float32":
@@ -1334,8 +1349,8 @@ def _matmul_impl(a, b):
         return (a.broadcast(b, [-1]) * b).sum(-2)
     if len_a == 2 and len_b == 2:
         # a: [n, m], b: [m, k], c: [n, k]
-        a_base = _transpose_base_last2(a)
-        b_base = _transpose_base_last2(b)
+        a_base, bypass_a = _matmul_operand(a)
+        b_base, bypass_b = _matmul_operand(b)
         if a_base is None:
             batched = _try_batched_slice_matmul(a, b_base if b_base is not None else b,
                                                 trans_b=(b_base is not None))
@@ -1350,7 +1365,7 @@ def _matmul_impl(a, b):
             1 if b_base is not None else 0,
         )
         if fast is not None:
-            return _keep_operand_grads(a, b, aa, bb, fast)
+            return _keep_operand_grads(a, b, bypass_a, bypass_b, fast)
     if len_a >= 3 and len_a == len_b:
         # bmm
         # a: [..., n, m], b: [..., m, k], c:[..., n, k]
@@ -1371,8 +1386,8 @@ def _matmul_impl(a, b):
             scaled_bmm = try_scaled_or_tuned_bmm_cuda(a, b)
             if scaled_bmm is not None:
                 return scaled_bmm
-        a_base = _transpose_base_last2(a)
-        b_base = _transpose_base_last2(b)
+        a_base, bypass_a = _matmul_operand(a)
+        b_base, bypass_b = _matmul_operand(b)
         aa = a_base if a_base is not None else a
         bb = b_base if b_base is not None else b
         trans_a, trans_b = a_base is not None, b_base is not None
@@ -1383,7 +1398,7 @@ def _matmul_impl(a, b):
                 from jittor.backends.cuda.kernels.nn.short_attention_cuda import record_matmul
 
                 record_matmul(fast, a, b)
-            return _keep_operand_grads(a, b, aa, bb, fast)
+            return _keep_operand_grads(a, b, bypass_a, bypass_b, fast)
     shape = []
     len_c = max(len_a, len_b)
     (n, m), (m_, k) = a.shape[-2:], b.shape[-2:]
@@ -1403,11 +1418,11 @@ def _matmul_impl(a, b):
         # and 34% of a stack of Linears. `a` must actually be dense for the
         # flattening to describe it, so a strided view keeps the old route.
         if a._storage_is_contiguous():
-            b_base = _transpose_base_last2(b)
+            b_base, bypass_b = _matmul_operand(b)
             bb = b_base if b_base is not None else b
             fast = _matmul_2d_cublas(a, bb, 0, 1 if b_base is not None else 0)
             if fast is not None:
-                return _keep_operand_grads(a, b, a, bb, fast)
+                return _keep_operand_grads(a, b, False, bypass_b, fast)
         # An empty contraction has a known row count even though reshape
         # cannot infer it by dividing the element count by the inner size.
         rows = prod(a.shape[:-1]) if m == 0 else -1

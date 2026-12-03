@@ -820,8 +820,9 @@ namespace jittor
              if (_op->a->shape.size() == 2)
              {
                  AclExecutionRunner<MatMulOpRunner, false> runner;
-                 runner.jt_name = _op->trans_b ? "matmul_trans_1"
-                     : _op->trans_a ? "matmul_trans_0" : "matmul";
+                 runner.jt_name = "matmul";
+                 runner.trans_a = _op->trans_a;
+                 runner.trans_b = _op->trans_b;
                  runner.cube_math_type = cube_math_type;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
@@ -832,8 +833,9 @@ namespace jittor
              else
              {
                  AclExecutionRunner<BatchMatMulOpRunner, false> runner;
-                 runner.jt_name = _op->trans_b ? "bmm_trans_1"
-                     : _op->trans_a ? "bmm_trans_0" : "bmm";
+                 runner.jt_name = "bmm";
+                 runner.trans_a = _op->trans_a;
+                 runner.trans_b = _op->trans_b;
                  runner.cube_math_type = cube_math_type;
                  runner.add(_op->a, true);
                  runner.add(_op->b, true);
