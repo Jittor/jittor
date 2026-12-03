@@ -1443,7 +1443,16 @@ bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_res
     // These providers allocate a fresh result, rather than a view or an
     // output aliased with an input. Broader producers retain the store path.
     Op* producer = a->input();
-    if (!producer || !producer->saved_storage_versions.empty()) return false;
+    if (!producer || a->_inputs.size() != 1
+            || a->flags.get(NodeFlags::_released) || producer->flags.get(NodeFlags::_released)
+            || !producer->saved_storage_versions.empty()) return false;
+    // Rebinding is safe only for the sole external owner. A released holder
+    // or a VarPtr still owns forward liveness even when absent from the ring.
+    if (a->holder != target || target->var_holder_prev != target
+            || target->var_holder_next != target) return false;
+    const int producer_claim = !producer->is_stop_grad()
+        && producer->liveness.forward.active();
+    if (a->liveness.forward.count() != 1 + producer_claim) return false;
     bool fresh_non_alias = false;
     if (fresh_result) {
         static OpId copy_id = has_op("copy") ? get_op_id("copy") : OpId{};
