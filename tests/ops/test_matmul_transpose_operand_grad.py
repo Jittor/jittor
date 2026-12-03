@@ -261,3 +261,69 @@ def test_saved_transpose_operand_survives_reversible_leaf_freeze(device, dtype):
     expected_base = np.swapaxes(np.swapaxes(a_np.conj(), -1, -2) @ ones, -1, -2)
     np.testing.assert_allclose(da.numpy(), expected_a, rtol=_TOL[dtype], atol=_TOL[dtype])
     np.testing.assert_allclose(dbase.numpy(), expected_base, rtol=_TOL[dtype], atol=_TOL[dtype])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+def test_saved_transpose_operand_survives_physical_base_write(device, dtype):
+    a_np, b_np = _operands(dtype)
+    a = jt.array(a_np, dtype=dtype)
+    b, base = _operand(b_np, True, dtype)
+    out = jt.matmul(a, b)
+    out.sync(weak_sync=False)
+    pointer = base._storage_address
+    version = tuple(base._saved_storage_version())
+    with jt.no_grad():
+        base._copy_into(jt.zeros(base.shape, dtype=dtype))
+    loss = out.real.sum() if dtype == "complex64" else out.sum()
+    with jt.flag_scope(missing_grad_error=1):
+        da = jt.grad(loss, a)
+    da.sync(weak_sync=False)
+    expected = np.ones(out.shape, dtype=dtype) @ np.swapaxes(b_np.conj(), -1, -2)
+    np.testing.assert_allclose(da.numpy(), expected, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_allclose(out.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_array_equal(b.numpy(), b_np)
+    np.testing.assert_array_equal(base.numpy(), np.zeros(base.shape, dtype=dtype))
+    assert base._storage_address == pointer
+    changed = tuple(base._saved_storage_version())
+    assert changed[:2] == version[:2]
+    assert changed[2] > version[2]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("write", ["a", "b_lazy", "b_materialized"])
+def test_saved_transpose_operand_preserves_physical_operand_write_semantics(device, dtype, write):
+    # Native's existing contract observes a direct operand's physical write.
+    # This differs from writing its transpose base, which preserves the copy.
+    a_np, b_np = _operands(dtype)
+    a = jt.array(a_np, dtype=dtype)
+    b, base = _operand(b_np, True, dtype)
+    out = jt.matmul(a, b)
+    out.sync(weak_sync=False)
+    if write == "b_materialized":
+        b.sync(weak_sync=False)
+    target = a if write == "a" else b
+    version = tuple(target._saved_storage_version())
+    pointer = target._storage_address if write != "b_lazy" else None
+    with jt.no_grad():
+        target._copy_into(jt.zeros(target.shape, dtype=dtype))
+    loss = out.real.sum() if dtype == "complex64" else out.sum()
+    with jt.flag_scope(missing_grad_error=1):
+        da, db = jt.grad(loss, [a, b])
+    da.sync(weak_sync=False)
+    db.sync(weak_sync=False)
+    effective_a = np.zeros_like(a_np) if write == "a" else a_np
+    effective_b = b_np if write == "a" else np.zeros_like(b_np)
+    ones = np.ones(out.shape, dtype=dtype)
+    expected_a = ones @ np.swapaxes(effective_b.conj(), -1, -2)
+    expected_b = np.swapaxes(effective_a.conj(), -1, -2) @ ones
+    np.testing.assert_allclose(da.numpy(), expected_a, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_allclose(db.numpy(), expected_b, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_allclose(out.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+    np.testing.assert_array_equal(a.numpy(), effective_a)
+    np.testing.assert_array_equal(b.numpy(), effective_b)
+    np.testing.assert_array_equal(base.numpy(), np.swapaxes(b_np, -1, -2))
+    changed = tuple(target._saved_storage_version())
+    assert changed[:2] == version[:2]
+    assert changed[2] > version[2]
+    if pointer is not None:
+        assert target._storage_address == pointer

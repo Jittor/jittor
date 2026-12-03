@@ -726,6 +726,11 @@ class _ProductOfOperands(jt.Function):
         # same-Var holder aliases do not copy transpose view metadata.
         self.a_base = aa._alias() if aa is not a else None
         self.b_base = bb._alias() if bb is not b else None
+        # Base substitution is valid only for the forward-time storage values.
+        self.a_version = tuple(a._saved_storage_version())
+        self.b_version = tuple(b._saved_storage_version())
+        self.a_base_version = tuple(aa._saved_storage_version())
+        self.b_base_version = tuple(bb._saved_storage_version())
         self.product = product
 
     def execute(self, a, b):
@@ -734,8 +739,19 @@ class _ProductOfOperands(jt.Function):
     def grad(self, g):
         a, b = self.a, self.b
         g = g.cast(self.product.dtype)
-        da = _sum_to_shape(matmul(g, _conj_last2(b, _base=self.b_base)), a.shape).cast(a.dtype)
-        db = _sum_to_shape(matmul(_conj_last2(a, _base=self.a_base), g), b.shape).cast(b.dtype)
+        a_base, b_base = self.a_base, self.b_base
+        if a_base is not None and (
+            tuple(a._saved_storage_version()) != self.a_version
+            or tuple(a_base._saved_storage_version()) != self.a_base_version
+        ):
+            a_base = None
+        if b_base is not None and (
+            tuple(b._saved_storage_version()) != self.b_version
+            or tuple(b_base._saved_storage_version()) != self.b_base_version
+        ):
+            b_base = None
+        da = _sum_to_shape(matmul(g, _conj_last2(b, _base=b_base)), a.shape).cast(a.dtype)
+        db = _sum_to_shape(matmul(_conj_last2(a, _base=a_base), g), b.shape).cast(b.dtype)
         return da, db
 
 
