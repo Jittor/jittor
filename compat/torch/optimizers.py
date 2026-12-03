@@ -34,9 +34,10 @@ from .. import optimizer_kinds as _optimizer_kinds
 from .tensor_state import get_tensor_state
 
 
+from .optimizer_state import _state_setter
 from .optimizer_api import (
     adam_step, adamw_step, _STEP_APIS, _INITIALIZER_APIS,
-    _state_getter, _state_setter, _lbfgs_type,
+    _state_getter, _lbfgs_type,
     LBFGS,
     _OptState,
     _ParamState,
