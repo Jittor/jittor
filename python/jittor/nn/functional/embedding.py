@@ -83,9 +83,12 @@ def embedding(
             num_emb = int(weight.shape[0])
             ones = jt.ones((int(flat_idx.shape[0]),), dtype="float32").stop_grad()
             freq = ones.reindex_reduce("add", [num_emb], ["@e0(i0)"], extras=[flat_idx])
-            inv_freq = (1.0 / jt.maximum(freq[flat_idx], 1.0)).reshape(
-                tuple(input.shape) + (1,)
-            ).cast(result.dtype).stop_grad()
+            inv_freq = (
+                (1.0 / jt.maximum(freq[flat_idx], 1.0))
+                .reshape(tuple(input.shape) + (1,))
+                .cast(result.dtype)
+                .stop_grad()
+            )
             # Keep exact forward values while scaling each occurrence's backward gradient by 1/freq.
             result_det = result.detach()
             result = result_det + (result - result_det) * inv_freq

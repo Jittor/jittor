@@ -106,6 +106,7 @@ class BatchNorm(Module):
                 _batch_statistics_with_count,
                 _bn_normalize,
             )
+
             xmean, xvar, total_count = _batch_statistics_with_count(
                 x, dims, True, process_group=process_group
             )
@@ -125,7 +126,10 @@ class BatchNorm(Module):
             if self.running_var is not None:
                 self.running_var.update(
                     self.running_var
-                    + (_unbiased(xvar, x, dims, total_count=total_count).reshape((-1,)) - self.running_var)
+                    + (
+                        _unbiased(xvar, x, dims, total_count=total_count).reshape((-1,))
+                        - self.running_var
+                    )
                     * self.momentum
                 )
         return norm_x
