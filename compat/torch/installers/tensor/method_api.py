@@ -827,13 +827,17 @@ def _comparison_operand(other):
                               _owner.np.number, _owner.np.bool_))
 
 
-def _torch_eq(input, other):
+def _torch_eq(input, other, *, out=None):
     if not _comparison_operand(other):
         raise TypeError("eq(): other must be a Tensor or Number, not " + type(other).__name__)
-    return _binary_native('__eq__', input, other)
+    res = _binary_native('__eq__', input, other)
+    if out is not None:
+        out.assign(res.cast(out.dtype))
+        return out
+    return res
 
 
-def _torch_ne(input, other):
+def _torch_ne(input, other, *, out=None):
     if not _comparison_operand(other):
         raise TypeError("ne(): other must be a Tensor or Number, not " + type(other).__name__)
     if (input is other and isinstance(input, _NativeVar)
@@ -843,14 +847,22 @@ def _torch_ne(input, other):
         # building subtraction and duplicate NaN-classification graphs.
         # Other holders use the native elementwise comparison below.
         with _new_scope(input, None):
-            return _owner.jt.isnan(input)
+            res = _owner.jt.isnan(input)
+        if out is not None:
+            out.assign(res.cast(out.dtype))
+            return out
+        return res
     # Arithmetic emulation overflows at the minimum signed integer and
     # allocates intermediate scalar tensors. The native predicate compares
     # values directly, retaining its frontend and placement policies.
     if type(other) in (bool, int, float) and other == 0:
         # Zero is exact in every numeric dtype; no promoted scalar is needed
         # for the truth conversion used by all/any and mask construction.
-        return _binary_native('__ne__', input, other)
+        res = _binary_native('__ne__', input, other)
+        if out is not None:
+            out.assign(res.cast(out.dtype))
+            return out
+        return res
     context = get_install_context(_owner.jt)
     dtype = _owner._dtype_to_str(context.target_namespace.result_type(input, other))
     a = input
@@ -874,7 +886,11 @@ def _torch_ne(input, other):
         a = a.cast(dtype)
     if _jittor_dtype_name(b.dtype) != dtype:
         b = b.cast(dtype)
-    return _binary_native('__ne__', a, b, context.state["tensor_native_api"])
+    res = _binary_native('__ne__', a, b, context.state["tensor_native_api"])
+    if out is not None:
+        out.assign(res.cast(out.dtype))
+        return out
+    return res
 
 
 def _nonzero(self, as_tuple=False, **kw):

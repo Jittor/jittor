@@ -1603,10 +1603,9 @@ def _mp_worker_entry(fn, rank, args, error_queue):
     except KeyboardInterrupt:
         return
     except Exception:
-        import sys
         import traceback
         error_queue.put(traceback.format_exc())
-        sys.exit(1)
+        raise
 
 
 class ProcessContext:

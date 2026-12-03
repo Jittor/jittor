@@ -2,6 +2,8 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 class _SparseCOO:
+    is_sparse = True
+
     def __init__(self, dense=None, *, coo=None, coalesced=False):
         self._dense = dense
         self._coo = coo
@@ -15,6 +17,16 @@ class _SparseCOO:
     @property
     def shape(self):
         return (self._coo if self._coo is not None else self._dense).shape
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def dim(self):
+        return len(self.shape)
+
+    def size(self, dim=None):
+        return self.shape if dim is None else self.shape[dim]
 
     @property
     def dtype(self):
