@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 from pathlib import Path
 
@@ -79,13 +80,20 @@ class TestCpuJitPchAndRelocatableRpath(unittest.TestCase):
         # Run with PCH enabled: verify PCH builds, extra_flags works cleanly,
         # and outputs are numerically identical.
         with jt.flag_scope(use_cuda=0, use_jit_pch=1):
-            # Trigger a fresh CPU kernel so PCH is definitely built & exercised.
+            # Keep the arithmetic coverage and compile an owned fresh PCH probe.
             d = jt.array(rs.uniform(0.5, 2.0, (13, 23)).astype(np.float32))
             e = jt.array(rs.uniform(0.5, 2.0, (13, 23)).astype(np.float32))
-            so_before = _jit_so_set(compiler.cache_path)
             z = ((d * 2.5 - e).sin() + (d + e * 0.5).tanh()).sum(dim=0)
             z.sync()
-            so_after = _jit_so_set(compiler.cache_path)
+            # A global jit/*.so snapshot can select another worker's temporary
+            # cache probe, which its owner may unlink before readelf opens it.
+            pch_tag = "cpu_pch_rpath_" + uuid.uuid4().hex
+            pch_probe = jt.code(
+                [1], "float32", [],
+                cpu_src=f"const float {pch_tag} = 1.0f; @out0(0) = {pch_tag};",
+            )
+            pch_probe.sync()
+            np.testing.assert_array_equal(pch_probe.numpy(), np.array([1.0], dtype=np.float32))
 
             got = run_ops()
             for g, r in zip(got, ref):
@@ -110,7 +118,8 @@ class TestCpuJitPchAndRelocatableRpath(unittest.TestCase):
         self.assertTrue(os.path.isfile(pch_gch + ".key"), f"missing CPU JIT PCH key: {pch_gch}.key")
 
         # Verify newly compiled .so uses relocatable $ORIGIN/.. rpath
-        sample_sos = sorted(so_after - so_before) or sorted(so_after)
+        sample_sos = [str(source.with_suffix(".so")) for source in
+                      _tagged_jit_sources(Path(compiler.cache_path) / "jit", pch_tag)]
         self.assertTrue(sample_sos)
         rpaths = _readelf_rpaths(sample_sos[0])
         if rpaths is not None:
