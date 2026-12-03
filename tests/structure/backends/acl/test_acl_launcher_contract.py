@@ -931,7 +931,7 @@ int acl_result = ACL_SUCCESS;
 aclTensor descriptor;
 std::ostringstream diagnostic;
 #define LOGf diagnostic
-int CreateAclTensor(const vector<int64_t>& shape, void* data, int64_t size,
+int AcquireAclTensor(vector<aclTensor*>& pool, const vector<int64_t>& shape, void* data, int64_t size,
                     int dtype, aclTensor** tensor, bool nchw) {
     assert(shape == vector<int64_t>({2, 3}));
     assert(data != nullptr && size == 24 && dtype == 7);
@@ -940,6 +940,8 @@ int CreateAclTensor(const vector<int64_t>& shape, void* data, int64_t size,
     return acl_result;
 }
 struct BatchNormOpRunner {
+    struct Scratch { vector<aclTensor*> descriptors; } storage;
+    Scratch* scratch = &storage;
     string name = "BatchNorm";
     vector<Var*> in_, out_;
     vector<vector<int64_t>> inputShapes, outputShapes;

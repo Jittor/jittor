@@ -1,17 +1,5 @@
-from ._code import code_with_attributes
-from ._attributes import attribute_program, code_program, runner_for_alias
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
 import jittor as jt
-import math
 import numpy as np
-
-from typing import Union
-from collections.abc import Sequence, Iterable
 
 from ._code import acl_code as embedding_cmd
 from .._soc import kernel_available
@@ -22,6 +10,12 @@ class EmbeddingACL(jt.Function):
         super(EmbeddingACL, self).__init__()
         self.padding_idx = -1 if padding_idx is None else int(padding_idx)
         self.scale_grad_by_freq = bool(scale_grad_by_freq)
+
+    def __call__(self, indices, weight):
+        if kernel_available("EmbeddingBackward"):
+            return jt.core.ops.mapped_embedding(
+                [weight, indices], weight.shape[0], self.padding_idx, self.scale_grad_by_freq)
+        return super().__call__(indices, weight)
 
     def execute(
         self,
@@ -40,29 +34,7 @@ class EmbeddingACL(jt.Function):
         return result
 
     def grad(self, grad_output):
-        if not kernel_available("EmbeddingBackward"):
-            return None, self._grad_composite(grad_output)
-        inputs = [grad_output, self.indices]
-        outputs = [jt.empty(self.weight_shape, grad_output.dtype)]
-        attr_code = code_program(
-            [
-                '\n        op.jt_name = "embeddingbackward";\n        ',
-                attribute_program(
-                    "EmbeddingBackward",
-                    {
-                        "numEmbeddings": self.weight_shape[0],
-                        "paddingIdx": self.padding_idx,
-                        "scaleGradByFreq": bool(self.scale_grad_by_freq),
-                    },
-                    variable="op",
-                ),
-                "\n        ",
-            ]
-        )
-        grad_weight = embedding_cmd(
-            "EmbeddingBackward", inputs=inputs, outputs=outputs, attr_code=attr_code
-        )[0]
-        return None, grad_weight
+        return None, self._grad_composite(grad_output)
 
     def _grad_composite(self, grad_output):
         """Embedding backward for SoCs whose CANN opp lacks the dense-grad

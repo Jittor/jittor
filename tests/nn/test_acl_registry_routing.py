@@ -3,6 +3,7 @@
 import ast
 from contextlib import nullcontext
 import importlib.util
+from operator import index
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -26,6 +27,9 @@ class Tensor:
 
     def _matmul_transpose_operand(self):
         return None
+
+    def is_stop_grad(self):
+        return False
 
     def dim(self):
         return self.ndim
@@ -100,7 +104,9 @@ def routing(monkeypatch):
         raise ValueError("non-default inplace rejected before dispatch")
 
     namespace = {
-        "jt": native, "Module": Module,
+        "jt": native, "Module": Module, "index": index,
+        "_CUDA_EAGER_UNARY": None, "_CUDA_EAGER_SILU": None, "_CUDA_EAGER_AP2D": None,
+        "_CUDA_RESIZE_LOADED": True, "_CUDA_AVG_POOL_LOADED": True,
         "try_dispatch": dispatch.try_dispatch, "select_kernel": dispatch.select_kernel,
         # matrix.py's own import; the extracted routing functions only reach it
         # for a pair whose two dtypes differ, which these Tensors never are.
@@ -126,7 +132,7 @@ def routing(monkeypatch):
 ])
 def test_activation_function_and_existing_class_share_registration(routing, name, key, kwargs):
     routing.namespace["_RESIDUAL_OFFERS"] = {}
-    ns = _definitions("nn/functional/activation.py", [name, "_fused_activation"], routing.namespace)
+    ns = _definitions("nn/functional/activation.py", [name, "_fused_activation", "_remember_silu_operand"], routing.namespace)
     routing.register(key)
     function = ns[name]
     setattr(routing.jt.nn, name, function)
@@ -147,7 +153,7 @@ def test_activation_function_and_existing_class_share_registration(routing, name
 
 
 def test_resize_validates_geometry_and_mode_before_the_registered_kernel(routing):
-    function = _definitions("nn/functional/interpolation.py", ["resize"], routing.namespace)["resize"]
+    function = _definitions("nn/functional/interpolation.py", ["resize", "_ensure_cuda_resize"], routing.namespace)["resize"]
     routing.register("nn.resize")
     x = Tensor((1, 3, 4, 5))
     assert function(x, (8, 10)) is routing.marker
@@ -179,7 +185,7 @@ def test_pool_keeps_the_native_module_and_routes_after_validation(routing):
 
 
 def test_average_pooling_uses_the_same_registry_without_duplicating_math(routing):
-    ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d"],
+    ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d", "_ensure_cuda_avg_pool"],
                       routing.namespace)
     routing.register("nn.pool2d")
     x = Tensor((1, 2, 8, 10))
@@ -322,7 +328,7 @@ def test_sdpa_validates_dtype_and_dropout_before_registered_attention(routing):
     function = _definitions("nn/functional/attention.py",
                             ["causal_mask_rewrite", "_exactly_causal",
                              "scaled_dot_product_attention", "_scaled_dot_product_attention",
-                             "_shape", "_repeated_heads",
+                             "_shape", "_repeated_heads", "_skip_clones",
                              "_expand_heads"],
                             routing.namespace)["scaled_dot_product_attention"]
     routing.register("nn.scaled_dot_product_attention")

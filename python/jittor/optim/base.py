@@ -159,6 +159,10 @@ def _effective_device(var):
 def _update_preserve_dtype(target, value):
     if value.dtype != target.dtype and _jittor_dtype_name(value.dtype) != _jittor_dtype_name(target.dtype):
         value = value.to(target.dtype)
+    _update_same_dtype(target, value)
+
+
+def _update_same_dtype(target, value):
     if type(target) is jt.Var:
         target.update(value)
         return

@@ -34,6 +34,13 @@
 #include "ops/composite/mapped_concat_op.h"
 #include "ops/composite/mapped_packed_matmul_op.h"
 #include "ops/composite/mapped_rms_norm_op.h"
+#include "ops/composite/mapped_activation_op.h"
+#include "ops/composite/mapped_layer_norm_op.h"
+#include "ops/composite/mapped_batch_norm_op.h"
+#include "ops/composite/mapped_convolution_op.h"
+#include "ops/composite/mapped_pool_op.h"
+#include "ops/composite/mapped_cross_entropy_op.h"
+#include "ops/composite/mapped_embedding_op.h"
 #include "ops/composite/write_back_op.h"
 #include "core/fused_op.h"
 #include "ops/unary_op.h"
@@ -899,7 +906,157 @@ namespace jittor
         runner.run();
     }
 
+
+    // Both phases store their arguments in the vendor signature's order.
+    // Control edges inserted by the executor are never tensor descriptors.
+    template<class Runner, class NeuralOp>
+    static void launch_neural(Runner &runner, NeuralOp *op)
+    {
+        runner.jt_name = op->name();
+        for (Var *v : op->operands) runner.add(v, true);
+        for (Var *v : op->results) runner.add(v, false);
+        runner.run();
+    }
+
+    template<class Forward, class Backward, class NeuralOp, class Configure>
+    static void launch_neural_pair(NeuralOp *op, Configure configure)
+    {
+        if (op->backward) {
+            AclExecutionRunner<Backward, false> runner;
+            configure(runner);
+            launch_neural(runner, op);
+        } else {
+            AclExecutionRunner<Forward, false> runner;
+            configure(runner);
+            launch_neural(runner, op);
+        }
+    }
+
+    static std::vector<int64_t> acl_dimensions(const NanoVector &shape)
+    {
+        std::vector<int64_t> dims(shape.size());
+        for (int i = 0; i < shape.size(); ++i) dims[i] = shape[i];
+        return dims;
+    }
+
+    static void exec_mapped_activation(Op *base)
+    {
+        auto *op = static_cast<MappedActivationOp *>(base);
+        if (op->kind == "gelu") {
+            launch_neural_pair<GeluOpRunner, GeluBackwardOpRunner>(op, [&](auto &runner) {
+                auto attr = std::make_unique<GeluAttr>();
+                attr->approximate = op->option;
+                runner.op_attr = move(attr);
+            });
+        } else if (op->kind == "softmax") {
+            launch_neural_pair<SoftmaxOpRunner, SoftmaxBackwardOpRunner>(op, [&](auto &runner) {
+                auto attr = std::make_unique<SoftmaxAttr>();
+                attr->dim = op->option;
+                runner.op_attr = move(attr);
+            });
+        } else if (op->backward) {
+            AclExecutionRunner<LeakyReLUBackwardOpRunner, false> runner;
+            auto attr = std::make_unique<LeakyReluAttr>();
+            attr->negativeSlope = 0;
+            attr->selfIsResult = false;
+            runner.op_attr = move(attr);
+            launch_neural(runner, op);
+        } else {
+            AclExecutionRunner<UnaryOpRunner> runner;
+            runner.name = "ReLU";
+            launch_neural(runner, op);
+        }
+    }
+
+    static void exec_mapped_layer_norm(Op *base)
+    {
+        auto *op = static_cast<MappedLayerNormOp *>(base);
+        launch_neural_pair<LayerNormOpRunner, LayerNormBackwardOpRunner>(op, [&](auto &runner) {
+            auto attr = std::make_unique<LayerNormAttr>();
+            attr->eps = op->eps;
+            attr->normalizedShape = acl_dimensions(op->normalized_shape);
+            attr->size = attr->normalizedShape.size();
+            runner.op_attr = move(attr);
+        });
+    }
+
+    static void exec_mapped_batch_norm(Op *base)
+    {
+        auto *op = static_cast<MappedBatchNormOp *>(base);
+        launch_neural_pair<BatchNormOpRunner, BatchNormBackwardOpRunner>(op, [&](auto &runner) {
+            auto attr = std::make_unique<BatchNormAttr>();
+            attr->is_train = op->training;
+            attr->momentum = op->momentum;
+            attr->eps = op->eps;
+            runner.op_attr = move(attr);
+        });
+    }
+
+    static void exec_mapped_convolution(Op *base)
+    {
+        auto *op = static_cast<MappedConvolutionOp *>(base);
+        launch_neural_pair<Conv2dOpRunner, Conv2dBackwardOpRunner>(op, [&](auto &runner) {
+            auto attr = std::make_unique<ConvAttr>();
+            attr->group = op->groups;
+            attr->convStrides = acl_dimensions(op->stride);
+            attr->convPads = acl_dimensions(op->padding);
+            attr->convDilations = acl_dimensions(op->dilation);
+            attr->convOutPads.assign(op->stride.size(), 0);
+            runner.cube_math_type = op->hf32;
+            runner.op_attr = move(attr);
+        });
+    }
+
+    static void exec_mapped_pool(Op *base)
+    {
+        auto *op = static_cast<MappedPoolOp *>(base);
+        auto configure = [&](auto &runner) {
+            auto attr = std::make_unique<PoolAttr>();
+            attr->kernel_size = acl_dimensions(op->kernel);
+            attr->poolStrides = acl_dimensions(op->stride);
+            attr->poolPads = acl_dimensions(op->padding);
+            attr->poolDilations = {1, 1};
+            attr->poolCeil = op->ceil_mode;
+            attr->countIncludePad = op->include_pad;
+            runner.op_attr = move(attr);
+        };
+        if (op->maximum)
+            launch_neural_pair<MaxpoolOpRunner, MaxpoolBackwardOpRunner>(op, configure);
+        else
+            launch_neural_pair<AvgpoolOpRunner, AvgpoolBackwardOpRunner>(op, configure);
+    }
+
+    static void exec_mapped_embedding(Op *base)
+    {
+        auto *op = static_cast<MappedEmbeddingOp *>(base);
+        if (op->backward) {
+            AclExecutionRunner<EmbeddingBackwardOpRunner, false> runner;
+            auto attr = std::make_unique<EmbeddingAttr>();
+            attr->numEmbeddings = op->num_embeddings;
+            attr->paddingIdx = op->padding_idx;
+            attr->scaleGradByFreq = op->scale_grad_by_freq;
+            runner.op_attr = move(attr);
+            launch_neural(runner, op);
+        } else {
+            AclExecutionRunner<EmbeddingOpRunner, false> runner;
+            launch_neural(runner, op);
+        }
+    }
+
+    static void exec_mapped_cross_entropy(Op *base)
+    {
+        auto *op = static_cast<MappedCrossEntropyOp *>(base);
+        launch_neural_pair<CrossEntropyLossOpRunner, CrossEntropyLossBackwardOpRunner>(op, [](auto &) {});
+    }
+
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
+        {"mapped_activation", exec_mapped_activation},
+        {"mapped_layer_norm", exec_mapped_layer_norm},
+        {"mapped_batch_norm", exec_mapped_batch_norm},
+        {"mapped_convolution", exec_mapped_convolution},
+        {"mapped_pool", exec_mapped_pool},
+        {"mapped_cross_entropy", exec_mapped_cross_entropy},
+        {"mapped_embedding", exec_mapped_embedding},
         {"getitem", exec_native_acl_getitem},
         {"setitem", exec_native_acl_setitem},
         {"transpose", [](Op *op)

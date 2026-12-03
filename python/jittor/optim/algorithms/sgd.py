@@ -1,5 +1,7 @@
 """Stochastic gradient descent optimizer."""
 
+from itertools import chain
+
 import jittor as jt
 
 from ..._core.dtypes import dtype_name
@@ -11,6 +13,7 @@ from ..base import (
     _normalize_param_group,
     _param_requires_grad,
     _state_buffer,
+    _update_same_dtype,
     _update_preserve_dtype,
 )
 
@@ -148,13 +151,13 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
     """
     from jittor.backends.acl.kernels.ops.fused_sgd_op import fused_sgd_acl
 
-    parameters = [entry[0] for entry in entries]
-    gradients = [entry[1] for entry in entries]
-    velocities = [entry[2] for entry in entries]
+    if not entries:
+        raise ValueError("fused SGD TensorLists must have one or more entries")
+    parameters, gradients, velocities = zip(*entries)
     new_parameters, new_velocities = fused_sgd_acl(
         parameters, velocities, gradients, lr, momentum, weight_decay, dampening, nesterov, step
     )
-    return list(zip(new_parameters, new_velocities))
+    return zip(new_parameters, new_velocities)
 
 
 # float32 only: the ACL runner hands the CANN foreach operators their
@@ -317,7 +320,7 @@ class SGD(Optimizer):
                 # kernel to select and the same script trained.
                 fused = select_kernel(
                     "optim.sgd_fused",
-                    [var for item in active for var in item if isinstance(var, jt.Var)],
+                    list(chain.from_iterable(active)),
                 )
             if fused is not None:
                 rate = lr
@@ -336,16 +339,19 @@ class SGD(Optimizer):
                 # buffers seeding now and buffers continuing their recurrence
                 # go in separate launches (`step` 1 and 2). Without momentum
                 # the switch is unused and the list stays one launch.
-                batches = [active_index]
+                batches = [(1, active)]
                 if uses_momentum:
-                    batches = [
-                        [i for i in active_index if not initialized[i]],
-                        [i for i in active_index if initialized[i]],
-                    ]
-                for step, batch in zip((1, 2), batches):
-                    if not batch:
+                    if all(initialized[i] for i in active_index):
+                        batches = [(2, active)]
+                    else:
+                        seed, resume = [], []
+                        for i, entry in zip(active_index, active):
+                            (resume if initialized[i] else seed).append(entry)
+                        batches = [(1, seed), (2, resume)]
+                write = _update_same_dtype if fused is _acl_fused_sgd_updates else _update_preserve_dtype
+                for step, entries in batches:
+                    if not entries:
                         continue
-                    entries = [(pg["params"][i], pg["grads"][i], pg["values"][i]) for i in batch]
                     updates = fused(
                         entries, rate, momentum, weight_decay, dampening, nesterov, step
                     )
@@ -356,8 +362,8 @@ class SGD(Optimizer):
                         # rebinding it would be a holder write per parameter
                         # for no reason.
                         if new_v is not v:
-                            _update_preserve_dtype(v, new_v)
-                        _update_preserve_dtype(p, new_p)
+                            write(v, new_v)
+                        write(p, new_p)
             else:
                 # Baked into the graph as numbers; a captured step re-captures
                 # when they change.

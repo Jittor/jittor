@@ -55,8 +55,6 @@ class TestAclDtypePreservation(unittest.TestCase):
     # (module, launcher attribute, callable building the op invocation)
     CASES = [
         ("silu", silu_op, "acl_emit", lambda m, x: m.SiLUACL()(x)),
-        ("softmax", softmax_op, "acl_code", lambda m, x: m.SoftmaxACL().execute(x, -1)),
-        ("relu", relu_op, "acl_emit", lambda m, x: m.ReLUACL()(x)),
         ("leaky_relu", relu_op, "acl_emit", lambda m, x: m.LeakyReLUACL()(x, 0.01)),
     ]
 
@@ -94,20 +92,20 @@ class TestAclDtypePreservation(unittest.TestCase):
                         "{} allocated {} outputs for a {} input".format(
                             name, recorder.seen_output_dtypes, dtype))
 
-    def test_layernorm_keeps_its_input_dtype(self):
+    def test_native_wrappers_keep_their_input_dtype(self):
+        from unittest.mock import patch
         for dtype in ("float16", "bfloat16", "float32"):
-            with self.subTest(dtype=dtype):
-                x = jt.ones([2, 4], dtype="float32").cast(dtype)
-                w = jt.ones([4], dtype="float32").cast(dtype)
-                b = jt.zeros([4], dtype="float32").cast(dtype)
-                recorder = _Recorder()
-                original = norms_op.acl_emit
-                norms_op.acl_emit = recorder
-                try:
-                    norms_op.LayerNormACL([4])(x, w, b)
-                finally:
-                    norms_op.acl_emit = original
-                self.assertEqual(recorder.seen_dtype, dtype)
+            x = jt.ones([2, 4], dtype=dtype)
+            w = jt.ones([4], dtype=dtype)
+            b = jt.zeros([4], dtype=dtype)
+            with patch.object(jt.core.ops, "mapped_layer_norm", return_value=(x,)) as norm:
+                self.assertIs(norms_op.LayerNormACL([4])(x, w, b), x)
+                self.assertIs(norm.call_args.args[0][0], x)
+            with patch.object(jt.core.ops, "mapped_activation", return_value=x) as activation:
+                self.assertIs(relu_op.ReLUACL()(x), x)
+                self.assertIs(softmax_op.SoftmaxACL()(x, -1), x)
+                for call in activation.call_args_list:
+                    self.assertIs(call.args[0][0], x)
 
     def test_unsupported_dtype_is_rejected_not_widened(self):
         # float64 / integers have no ACL float kernel. Saying so beats turning

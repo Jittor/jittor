@@ -310,27 +310,17 @@ def test_acl_pool_uses_canonical_output_geometry(
     providers.native.Function = Function
     launches = []
 
-    def record_pool(name, inputs, output_dtypes, output_shapes, attributes):
-        launches.append((name, output_shapes, attributes))
-        return [_Tensor(shape, dtype) for shape, dtype in zip(output_shapes, output_dtypes)]
-
+    def record_pool(inputs, kernel_size, stride, pads, shape, maximum, ceil, include_pad):
+        launches.append((maximum, include_pad))
+        return [_Tensor(shape, inputs[0].dtype)]
+    providers.native.core = SimpleNamespace(ops=SimpleNamespace(mapped_pool=record_pool))
     pool_source = (KERNELS / "ops/pool_op.py").read_text(encoding="utf-8")
     pool_tree = ast.parse(pool_source)
     pool_tree.body = [node for node in pool_tree.body
                       if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-                      and node.name in {"PoolACL", "_output_size_fn", "_pool_program"}]
-
-    def record_program(name, input_count, output_count, attributes):
-        return name, attributes
-
-    def record_emit(program, inputs, output_dtypes, output_shapes):
-        return record_pool(program[0], inputs, output_dtypes, output_shapes, program[1])
-
-    namespace = {"jt": providers.native, "acl_program": record_program,
-                 "acl_emit": record_emit, "_POOL_PROGRAMS": {}, "_pool_output_size": None,
-                 # The stripped AST keeps only PoolACL's geometry path; the
-                 # SoC gate stays open so the canonical launch is what runs.
-                 "kernel_available": lambda *_args, **_kwargs: True}
+                      and node.name in {"PoolACL", "_output_size_fn"}]
+    namespace = {"jt": providers.native, "_pool_output_size": None,
+                 "kernel_available": lambda *_: True}
     exec(compile(pool_tree, "<actual_pool_acl>", "exec"), namespace)
     monkeypatch.setattr(providers.neural, "PoolACL", namespace["PoolACL"])
     value = _Tensor((1, 2, size, size))
@@ -339,8 +329,7 @@ def test_acl_pool_uses_canonical_output_geometry(
     )
     assert result.shape == (1, 2, expected, expected)
     assert geometry_calls == [(size, kernel, stride, padding, ceil_mode)] * 2
-    assert launches[0][0] == ("Maxpool" if op == "maximum" else "Avgpool")
-    assert launches[0][2]["countIncludePad"] is False
+    assert launches == [(op == "maximum", False)]
 
 
 @pytest.mark.parametrize(

@@ -1,19 +1,9 @@
-from ._code import acl_emit, acl_program, scalar_key, structured_program
-from ._attributes import attribute_program, code_program, runner_for_alias
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
 import jittor as jt
-import math
 import numpy as np
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-from typing import Union
-from collections.abc import Sequence, Iterable
-
+from ._attributes import code_program
+from ._code import acl_emit, acl_program, scalar_key, structured_program
 from ._code import acl_code as norms_cmd
 from ._code import check_acl_float_dtype
 from .._soc import soc_name
@@ -26,14 +16,8 @@ class BatchNormACL:
         self.is_train = bool(is_train)
 
     def __call__(self, x, weight, bias, running_mean, running_var):
-        channels = int(x.shape[1])
-        program = _batchnorm_program(self.is_train, self.momentum, self.eps)
-        return acl_emit(
-            program,
-            [x, weight, bias, running_mean, running_var],
-            [x.dtype] * 3,
-            [x.shape, (channels,), (channels,)],
-        )[0]
+        return jt.core.ops.mapped_batch_norm(
+            [x, weight, bias, running_mean, running_var], self.is_train, self.momentum, self.eps)[0]
 
 
 class LayerNormACL:
@@ -46,17 +30,7 @@ class LayerNormACL:
 
     def __call__(self, x, weight, bias):
         input_value = check_acl_float_dtype(x, "layernorm")
-        # aclnnLayerNorm outputs: out (x.shape), mean & rstd (reduced over the
-        # normalized dims -> same leading shape with the normalized dims = 1).
-        nd = len(self.normalized_shape)
-        reduced_shape = list(x.shape[: len(x.shape) - nd]) + [1] * nd
-        program = _layernorm_program(self.normalized_shape, self.eps)
-        return acl_emit(
-            program,
-            [input_value, weight, bias],
-            [input_value.dtype] * 3,
-            [input_value.shape, reduced_shape, reduced_shape],
-        )[0]
+        return jt.core.ops.mapped_layer_norm([input_value, weight, bias], self.normalized_shape, self.eps)[0]
 
 
 class GroupNormACL:
@@ -220,50 +194,11 @@ class GroupedDualBFloat16RmsNormACL:
         return result[0], result[1]
 
 
-_BATCHNORM_GRAD_SRC = "\n            // aclop\n            BatchNormBackwardOpRunner op;\n            op.add(dout, true);\n            op.add(in0, true);\n            op.add(in1, true);\n            op.add(in3, true);\n            op.add(in4, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            \n            op.run();\n            "
-
-_LAYERNORM_GRAD_SRC = "\n            // aclop\n            LayerNormBackwardOpRunner op;\n            op.add(dout, true);\n            op.add(in0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(in1, true);\n            op.add(in2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            \n            op.run();\n            "
-
 _GROUPNORM_GRAD_SRC = "\n            // aclop\n            GroupNormBackwardOpRunner op;\n            op.add(dout, true);\n            op.add(in0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(in1, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            \n            op.run();\n            "
 
 #: A normalisation's whole program follows from its hyper-parameters, and a
 #: layer keeps those for its lifetime: one entry serves every step.
 _NORM_PROGRAMS = {}
-
-
-def _batchnorm_program(is_train, momentum, eps):
-    key = ("BatchNorm", bool(is_train), scalar_key(momentum), scalar_key(eps))
-    program = _NORM_PROGRAMS.get(key)
-    if program is None:
-        attributes = {"is_train": bool(is_train), "momentum": momentum, "eps": eps}
-        program = acl_program(
-            "BatchNorm",
-            5,
-            3,
-            attributes=attributes,
-            multi_grad_input_count=3,
-            multi_grad_src=_BATCHNORM_GRAD_SRC,
-            multi_grad_attributes=attributes,
-        )
-        _NORM_PROGRAMS[key] = program
-    return program
-
-
-def _layernorm_program(normalized_shape, eps):
-    key = ("LayerNorm", tuple(normalized_shape), scalar_key(eps))
-    program = _NORM_PROGRAMS.get(key)
-    if program is None:
-        attributes = {"eps": eps, "normalizedShape": list(normalized_shape)}
-        program = acl_program(
-            "LayerNorm",
-            3,
-            3,
-            attributes=attributes,
-            multi_grad_src=_LAYERNORM_GRAD_SRC,
-            multi_grad_attributes=attributes,
-        )
-        _NORM_PROGRAMS[key] = program
-    return program
 
 
 def _groupnorm_program(batch, channels, spatial_size, groups, eps):

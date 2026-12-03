@@ -1,18 +1,4 @@
-from ._code import code_with_attributes
-from ._attributes import attribute_program, code_program, runner_for_alias
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
-import jittor.compiler as compiler
 import jittor as jt
-import math
-import numpy as np
-
-from typing import Union
-from collections.abc import Sequence, Iterable
-
 
 from ._code import acl_emit, acl_program
 from .._soc import kernel_available
@@ -30,35 +16,6 @@ def _output_size_fn():
         from jittor.nn.functional.pooling.average import _pool_output_size as fn
         _pool_output_size = fn
     return _pool_output_size
-
-
-#: Assembled programs per (runner, geometry). `acl_code` re-derives its program
-#: key from a freshly built attribute mapping on every call; a pooling geometry
-#: is fixed by the module that owns it, so a keyed lookup answers instead.
-_POOL_PROGRAMS = {}
-
-
-def _pool_program(name, input_count, output_count, kernel, stride, padding,
-                  dilation, ceil_mode, count_include_pad):
-    key = (name, input_count, output_count, kernel, stride, padding, dilation,
-           ceil_mode, count_include_pad)
-    program = _POOL_PROGRAMS.get(key)
-    if program is None:
-        program = acl_program(
-            name,
-            input_count,
-            output_count,
-            attributes={
-                "kernel_size": [kernel[0], kernel[1]],
-                "poolStrides": [stride[0], stride[1]],
-                "poolPads": [padding[0], padding[1]],
-                "poolDilations": [dilation[0], dilation[1]],
-                "poolCeil": ceil_mode,
-                "countIncludePad": count_include_pad,
-            },
-        )
-        _POOL_PROGRAMS[key] = program
-    return program
 
 
 class PoolACL(jt.Function):
@@ -97,14 +54,15 @@ class PoolACL(jt.Function):
         self.ceil_mode = ceil_mode
         self.count_include_pad = count_include_pad
 
-    def _geometry(self):
-        return (self.kernel_size, self.stride, self.padding, self.dilation,
-                bool(self.ceil_mode), bool(self.count_include_pad))
+    def __call__(self, input):
+        runner = "Maxpool" if self.op == "maximum" else "Avgpool"
+        if not kernel_available(runner):
+            return super().__call__(input)
+        return self.execute(input)
 
     def execute(self, input):
         output_size = _output_size_fn()
 
-        self.input = input
         output_height, output_width = (
             output_size(size, kernel, stride, padding, self.ceil_mode)
             for size, kernel, stride, padding in zip(
@@ -114,64 +72,20 @@ class PoolACL(jt.Function):
 
         output_shape = (input.shape[0], input.shape[1], output_height, output_width)
 
-        inputs = [input]
-
         runner = "Maxpool" if self.op == "maximum" else "Avgpool"
         if self.op not in ("maximum", "mean"):
             raise ValueError("no this type pool")
         if not kernel_available(runner):
             # The installed CANN opp has no fixed-window pooling kernels for
             # this SoC (Ascend310P): compose pooling from strided views.
-            self._composite = True
+            self.input = input
             return self._composite_forward(input, output_shape)
-        self._composite = False
-
-        if self.op == "maximum":
-            result = acl_emit(
-                _pool_program("Maxpool", 1, 2, *self._geometry()),
-                inputs,
-                [input.dtype, "int32"],
-                [output_shape, output_shape],
-            )
-        else:
-            result = acl_emit(
-                _pool_program("Avgpool", 1, 1, *self._geometry()),
-                inputs,
-                [input.dtype],
-                [output_shape],
-            )
-
-        if self.op == "maximum":
-            self.index = result[1]
-
-        if self.return_indices:
-            return result[0], result[1]
-        else:
-            return result[0]
+        result = jt.core.ops.mapped_pool([input], self.kernel_size, self.stride, self.padding, output_shape,
+                                self.op == "maximum", bool(self.ceil_mode), bool(self.count_include_pad))
+        return (result[0], result[1]) if self.return_indices else result[0]
 
     def grad(self, grad_output):
-        input = self.input
-        if getattr(self, "_composite", False):
-            return self._composite_grad(input, grad_output)
-        output_shapes = [input.shape]
-        output_dtypes = [input.dtype]
-        if self.op == "maximum":
-            result = acl_emit(
-                _pool_program("MaxpoolBackward", 3, 1, *self._geometry()),
-                [grad_output, input, self.index],
-                output_dtypes,
-                output_shapes,
-            )[0]
-        elif self.op == "mean":
-            result = acl_emit(
-                _pool_program("AvgpoolBackward", 2, 1, *self._geometry()),
-                [grad_output, input],
-                output_dtypes,
-                output_shapes,
-            )[0]
-        else:
-            raise ValueError("no this type pool")
-        return result
+        return self._composite_grad(self.input, grad_output)
 
     # ---- composite pooling (SoCs without fixed-window pool kernels) ----
     # The installed Ascend310P CANN opp ships no Maxpool/Avgpool aclnn kernels;
