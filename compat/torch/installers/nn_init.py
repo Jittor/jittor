@@ -174,13 +174,50 @@ def constant_(tensor, val=0.0, *, value=None):
     return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype) * val)
 
 
+def _erfinv_np(x):
+    import math as _math
+    import numpy as _np
+    # Winitzki initial approximation + 3 Newton refinements on math.erf,
+    # accurate to ~1e-14 across (-1, 1) without requiring scipy.
+    x = _np.asarray(x, dtype=_np.float64)
+    sign = _np.sign(x)
+    ax = _np.abs(x)
+    ax = _np.minimum(ax, 1.0 - 1e-15)
+    a = 0.147
+    ln = _np.log(1.0 - ax * ax)
+    t = 2.0 / (_np.pi * a) + ln * 0.5
+    y = sign * _np.sqrt(_np.maximum(_np.sqrt(t * t - ln / a) - t, 0.0))
+    vec_erf = _np.vectorize(_math.erf, otypes=[_np.float64])
+    inv_sqrt_pi = 2.0 / _math.sqrt(_math.pi)
+    for _ in range(3):
+        err = vec_erf(y) - x
+        dy = inv_sqrt_pi * _np.exp(-y * y)
+        y = y - err / _np.maximum(dy, 1e-300)
+    return y
+
+
 def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     if _not_var(tensor): return tensor
+    if a > b:
+        raise ValueError("trunc_normal_: lower bound a must be <= upper bound b")
+    import math as _math
     import numpy as _np
-    # simple clamp of a normal sample (no scipy dependency)
-    x = _np.random.normal(mean, std, tensor.shape).astype("float32")
-    x = _np.clip(x, mean + a * std, mean + b * std)
-    return _assign(tensor, _jt2.array(x).cast(_jittor_dtype_name(tensor.dtype)))
+    # Exact inverse-CDF sampling on absolute interval [a, b], matching PyTorch.
+    sqrt2 = _math.sqrt(2.0)
+    low_u = _math.erf((float(a) - float(mean)) / (float(std) * sqrt2))
+    high_u = _math.erf((float(b) - float(mean)) / (float(std) * sqrt2))
+    if generator is not None and hasattr(generator, "_rng"):
+        u = generator._rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
+    elif generator is not None and hasattr(generator, "initial_seed"):
+        rng = _np.random.RandomState(int(generator.initial_seed()) & 0xFFFFFFFF)
+        u = rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
+    else:
+        u = _np.random.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
+    z = _erfinv_np(u) * sqrt2
+    x = _np.clip(z * float(std) + float(mean), float(a), float(b))
+    with device_scope_like(tensor):
+        src = _jt2.array(x, dtype="float64").cast(_jittor_dtype_name(tensor.dtype))
+    return _assign(tensor, src)
 
 
 def _fan(t):

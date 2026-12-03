@@ -304,9 +304,14 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
                 values[i] = new_value
                 new_momentum = None
             else:
+                decoupled = (
+                    kind == "adamw"
+                    or bool(pg.get("decoupled_weight_decay",
+                                   getattr(opt, "decoupled_weight_decay", False)))
+                )
                 new_param, new_value, new_momentum = _adam_update_for_param(
                     opt, pg, entry.shard, grad, values[i], momentums[i],
-                    decoupled_weight_decay=(kind == "adamw"),
+                    decoupled_weight_decay=decoupled,
                     n_step=param_steps[i])
                 values[i] = new_value
                 momentums[i] = new_momentum

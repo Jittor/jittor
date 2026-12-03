@@ -149,7 +149,11 @@ class _DistributedDataParallel(_DataParallel):
         super().__init__(module, *args, **kwargs)
         self.broadcast_buffers = bool(kwargs.get(
             "broadcast_buffers", args[3] if len(args) > 3 else True))
+        process_group = kwargs.get(
+            "process_group", args[4] if len(args) > 4 else None)
         bucket_mb = kwargs.get('bucket_cap_mb', args[5] if len(args) > 5 else None)
+        find_unused_parameters = bool(kwargs.get(
+            "find_unused_parameters", args[6] if len(args) > 6 else False))
         # Submit early-ready gradients while the remaining buckets grow.
         first_bucket_bytes = 1 << 20 if bucket_mb is None else None
         eager_first_bucket_bytes = 256 << 10 if bucket_mb is None else None
@@ -159,8 +163,20 @@ class _DistributedDataParallel(_DataParallel):
         bucket_mb = 25 if bucket_mb is None else eager_bucket_mb
         if not _math.isfinite(bucket_mb) or bucket_mb <= 0:
             raise ValueError('bucket_cap_mb must be finite and positive')
+        if process_group is not None:
+            from jittor import distributed as _dist
+            world_size = int(_dist.get_world_size(process_group))
+            ranks = getattr(process_group, "ranks", None)
+            src_rank = int(ranks[0]) if ranks else 0
+        else:
+            world_size = _ddp_world_size()
+            src_rank = 0
+        params = tuple(p for p in self._jittor_ddp_named_parameters() if isinstance(p, _jt.Var))
         state = _types_nn_private.SimpleNamespace(
-            sync_enabled=True, world_size=_ddp_world_size(),
+            sync_enabled=True, world_size=world_size,
+            process_group=process_group, src_rank=src_rank,
+            find_unused_parameters=find_unused_parameters,
+            parameters=params,
             bucket_cap_bytes=max(1, int(bucket_mb * 1024**2)),
             first_bucket_bytes=first_bucket_bytes,
             eager_bucket_cap_bytes=max(1, int(eager_bucket_mb * 1024**2)),
@@ -182,8 +198,23 @@ class _DistributedDataParallel(_DataParallel):
 
     forward = execute
 
+    def _jittor_ddp_broadcast_values(self, values):
+        if not values:
+            return
+        state = self._jittor_ddp_state
+        if state.world_size <= 1:
+            return
+        if state.process_group is None:
+            _collectives._broadcast_from_rank0_many(values)
+            return
+        from jittor import distributed as _dist
+        for value in values:
+            result = _dist.broadcast(value, src=state.src_rank, group=state.process_group)
+            if result is not None and result is not value:
+                value.assign(result)
+
     def _jittor_ddp_broadcast_buffers(self):
-        if not self.broadcast_buffers or _ddp_world_size() <= 1:
+        if not self.broadcast_buffers or self._jittor_ddp_state.world_size <= 1:
             return
         buffers = getattr(self.module, "buffers", None)
         if callable(buffers):
@@ -192,7 +223,7 @@ class _DistributedDataParallel(_DataParallel):
                 buffer = buffer[1] if isinstance(buffer, tuple) else buffer
                 if isinstance(buffer, _jt.Var):
                     values.append(buffer)
-            _collectives._broadcast_from_rank0_many(values)
+            self._jittor_ddp_broadcast_values(values)
 
     def _jittor_ddp_named_parameters(self):
         named = getattr(self.module, "named_parameters", None)
@@ -205,7 +236,7 @@ class _DistributedDataParallel(_DataParallel):
 
     def _jittor_ddp_broadcast_parameters(self):
         """Make every rank start from rank 0's weights."""
-        if _ddp_world_size() <= 1:
+        if self._jittor_ddp_state.world_size <= 1:
             return
         values = [p for p in self._jittor_ddp_named_parameters() if isinstance(p, _jt.Var)]
         buffers = getattr(self.module, "buffers", None)
@@ -214,7 +245,7 @@ class _DistributedDataParallel(_DataParallel):
                 b = b[1] if isinstance(b, tuple) else b
                 if isinstance(b, _jt.Var):
                     values.append(b)
-        _collectives._broadcast_from_rank0_many(values)
+        self._jittor_ddp_broadcast_values(values)
         _jt.sync_all()
 
     def _jittor_ddp_mark_parameters(self):
@@ -840,18 +871,21 @@ class TransformerEncoderLayer(nn.Module):
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
                                                batch_first=batch_first, bias=bias)
         self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias)
+        self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias)
         self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps)
         self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
         self.norm_first = norm_first
         self.activation = _act_fn(activation)
 
     def _sa(self, x, attn_mask, kpm, is_causal):
-        return self.self_attn(x, x, x, attn_mask=attn_mask, key_padding_mask=kpm,
-                              need_weights=False, is_causal=is_causal)[0]
+        return self.dropout1(self.self_attn(x, x, x, attn_mask=attn_mask, key_padding_mask=kpm,
+                                            need_weights=False, is_causal=is_causal)[0])
 
     def _ff(self, x):
-        return self.linear2(self.activation(self.linear1(x)))
+        return self.dropout2(self.linear2(self.dropout(self.activation(self.linear1(x)))))
 
     def execute(self, src, src_mask=None, src_key_padding_mask=None, is_causal=False):
         x = src
@@ -897,23 +931,27 @@ class TransformerDecoderLayer(nn.Module):
         self.multihead_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout,
                                                     batch_first=batch_first, bias=bias)
         self.linear1 = nn.Linear(d_model, dim_feedforward, bias=bias)
+        self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_feedforward, d_model, bias=bias)
         self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps)
         self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps)
         self.norm3 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
         self.norm_first = norm_first
         self.activation = _act_fn(activation)
 
     def _sa(self, x, m, kpm, ic):
-        return self.self_attn(x, x, x, attn_mask=m, key_padding_mask=kpm,
-                              need_weights=False, is_causal=ic)[0]
+        return self.dropout1(self.self_attn(x, x, x, attn_mask=m, key_padding_mask=kpm,
+                                            need_weights=False, is_causal=ic)[0])
 
     def _ca(self, x, mem, m, kpm, ic):
-        return self.multihead_attn(x, mem, mem, attn_mask=m, key_padding_mask=kpm,
-                                   need_weights=False, is_causal=ic)[0]
+        return self.dropout2(self.multihead_attn(x, mem, mem, attn_mask=m, key_padding_mask=kpm,
+                                                 need_weights=False, is_causal=ic)[0])
 
     def _ff(self, x):
-        return self.linear2(self.activation(self.linear1(x)))
+        return self.dropout3(self.linear2(self.dropout(self.activation(self.linear1(x)))))
 
     def execute(self, tgt, memory, tgt_mask=None, memory_mask=None,
                 tgt_key_padding_mask=None, memory_key_padding_mask=None,
@@ -1008,6 +1046,7 @@ class SyncBatchNorm(nn.BatchNorm):
                  track_running_stats=True, process_group=None, **kw):
         super().__init__(num_features, eps=eps, momentum=momentum, affine=affine,
                          sync=True, track_running_stats=track_running_stats, **kw)
+        object.__setattr__(self, "process_group", process_group)
     @classmethod
     def convert_sync_batchnorm(cls, module, process_group=None):
         # Retain this adapter's existing module identities and shared buffers,
@@ -1015,6 +1054,7 @@ class SyncBatchNorm(nn.BatchNorm):
         for child in module.modules():
             if isinstance(child, nn.BatchNorm):
                 object.__setattr__(child, "sync", True)
+                object.__setattr__(child, "process_group", process_group)
         return module
 
 

@@ -214,7 +214,7 @@ class LayerInitializer:
         padding_mode = self._take_torch_only_kwargs(kwargs)
         arguments = self.signature.bind_partial(module, *args, **kwargs)
         requested_dtype = arguments.arguments.get("dtype")
-        requested_device = arguments.arguments.get("device") if self._group_norm else None
+        requested_device = arguments.arguments.get("device")
         external = owner.external_objects(args, kwargs)
         frozen = False
         if self.native.__name__ == "Embedding":

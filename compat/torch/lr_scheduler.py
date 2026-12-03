@@ -370,8 +370,25 @@ class ReduceLROnPlateau:
     def __init__(self, optimizer, mode="min", factor=0.1, patience=10, threshold=1e-4,
                  min_lr=0.0, **k):
         self.optimizer = optimizer; self.mode = mode; self.factor = factor
-        self.patience = patience; self.threshold = threshold; self.min_lr = min_lr
+        self.patience = patience; self.threshold = threshold
+        n_groups = max(1, len(getattr(optimizer, "param_groups", ())))
+        if isinstance(min_lr, (list, tuple)):
+            if len(min_lr) != n_groups:
+                raise ValueError(f"expected {n_groups} min_lrs, got {len(min_lr)}")
+            self.min_lrs = [float(v) for v in min_lr]
+        else:
+            self.min_lrs = [float(min_lr)] * n_groups
+        self.min_lr = min_lr
         self.best = None; self.num_bad = 0
+        self._last_lr = self._current_lrs()
+
+    def _current_lrs(self):
+        pgs = getattr(self.optimizer, "param_groups", None)
+        if pgs:
+            default_lr = float(getattr(self.optimizer, "lr", 0.0))
+            return [float(pg.get("lr", default_lr)) for pg in pgs]
+        return [float(getattr(self.optimizer, "lr", 0.0))]
+
     def step(self, metric=None, epoch=None):
         if metric is None: return
         m = float(metric)
@@ -383,11 +400,19 @@ class ReduceLROnPlateau:
         else:
             self.num_bad += 1
             if self.num_bad > self.patience:
-                new = max(self.min_lr, getattr(self.optimizer, "lr", 0.0) * self.factor)
-                _set_lrs(self.optimizer, [new] * len(_base_lrs(self.optimizer)))
+                cur_lrs = self._current_lrs()
+                min_lrs = self.min_lrs
+                if len(min_lrs) < len(cur_lrs):
+                    min_lrs = list(min_lrs) + [min_lrs[-1] if min_lrs else 0.0] * (len(cur_lrs) - len(min_lrs))
+                new_lrs = [max(floor, lr * self.factor) for lr, floor in zip(cur_lrs, min_lrs)]
+                _set_lrs(self.optimizer, new_lrs)
+                self._last_lr = list(new_lrs)
                 self.num_bad = 0
+                return
+        self._last_lr = self._current_lrs()
+
     def get_last_lr(self):
-        return [getattr(self.optimizer, "lr", 0.0)]
+        return list(self._last_lr)
     def state_dict(self):
         return {k: v for k, v in self.__dict__.items() if k != "optimizer"}
     def load_state_dict(self, sd): self.__dict__.update(sd)

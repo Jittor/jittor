@@ -124,7 +124,8 @@ def _var_to_host_numpy(var, upcast_low_fp=False):
 
 
 def _host_numpy_to_var(arr, dtype_str, was_cuda):
-    out = jt.array(arr)
+    target_dtype = "float32" if dtype_str == "bfloat16" else dtype_str
+    out = jt.array(arr, dtype=target_dtype)
     if str(out.dtype) != dtype_str:
         out = out.cast(dtype_str)
     if was_cuda and getattr(jt.flags, "use_cuda", 0):

@@ -1211,9 +1211,21 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return promote ? make_unary(result, x->dtype()) : result;
     }
 
-    // dasinh(x) = 1/sqrt(x^2+1)
+    // dasinh(x) = 1/sqrt(x^2+1); scale by max(|x|, 1) to avoid x^2 overflow.
     if (ns == ns_asinh) {
         auto one = make_number(1, x);
+        if (!x->dtype().is_complex()) {
+            auto ax = make_unary(x, ns_abs);
+            auto m = make_binary(ax, one, ns_maximum);
+            auto rx = make_binary(ax, m, ns_divide);
+            auto r1 = make_binary(one, m, ns_divide);
+            auto s = make_binary(
+                make_binary(rx, rx, ns_multiply),
+                make_binary(r1, r1, ns_multiply),
+                ns_add);
+            auto denom = make_binary(m, make_unary(s, ns_sqrt), ns_multiply);
+            return make_binary(dout, denom, ns_divide);
+        }
         auto x2 = make_binary(x, x, ns_multiply);
         x2 = make_binary(x2, one, ns_add);
         x2 = make_unary(x2, ns_sqrt);

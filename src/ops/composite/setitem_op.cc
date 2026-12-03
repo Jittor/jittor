@@ -204,6 +204,13 @@ void SetitemOp::infer_shape() {
     // optimized shape (each dim is a loop var)
     StackVector<> o_shape;
     int fov = -1;
+    if (first_oid_of_var == 0 && var_dim > 0) {
+        fov = 0;
+        for (int j = 0; j < var_dim; j++) {
+            o_shape.push_back(out_shape[j]);
+            bmask2 |= ((bmask >> j) & 1) << (o_shape.size() - 1);
+        }
+    }
     for (int i=0; i<nin; i++) {
         auto& vid = i_to_vs[i];
         auto& oid = i_to_o[i];

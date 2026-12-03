@@ -255,10 +255,14 @@ def optimizer_has_non_fsdp_params(opt):
 
 def collect_fsdp_full_params_for_backward(optimizers):
     targets = []
+    seen = set()
     for state in _fsdp_states_from_optimizers(optimizers):
-        has_forward_params = all(getattr(entry, "full_param", None) is not None
-                                 for entry in state.true_fsdp_params
-                                 if getattr(entry, "requires_grad", True))
+        has_forward_params = all(
+            (getattr(entry, "full_param", None) is not None
+             or bool(getattr(entry, "pending_full_params", None)))
+            for entry in state.true_fsdp_params
+            if getattr(entry, "requires_grad", True)
+        )
         if not has_forward_params:
             module = getattr(state, "true_fsdp_module", None)
             if module is not None:
@@ -266,9 +270,16 @@ def collect_fsdp_full_params_for_backward(optimizers):
         for entry in state.true_fsdp_params:
             if not getattr(entry, "requires_grad", True):
                 continue
+            pending = getattr(entry, "pending_full_params", None)
+            candidates = list(pending) if pending else []
             full = getattr(entry, "full_param", None)
-            if full is not None:
-                targets.append(full)
+            if full is not None and all(item is not full for item in candidates):
+                candidates.append(full)
+            for item in candidates:
+                item_id = id(item)
+                if item_id not in seen:
+                    seen.add(item_id)
+                    targets.append(item)
     return targets
 
 
@@ -300,13 +311,32 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 full_grads.append(common._zeros_like_shape(
                     entry.shard, entry.shape, dtype=entry.dtype))
                 continue
+            pending_fulls = list(getattr(entry, "pending_full_params", None) or ())
             full = getattr(entry, "full_param", None)
-            if full is not None:
-                full_id = id(full)
-                object.__setattr__(entry, "_jittor_fsdp_full_param_id", full_id)
+            if full is not None and all(item is not full for item in pending_fulls):
+                pending_fulls.append(full)
+            if pending_fulls:
+                full_ids = []
+                seen_ids = set()
+                for item in pending_fulls:
+                    item_id = id(item)
+                    if item_id not in seen_ids:
+                        seen_ids.add(item_id)
+                        full_ids.append(item_id)
+                object.__setattr__(entry, "_jittor_fsdp_full_param_ids", tuple(full_ids))
+                object.__setattr__(entry, "_jittor_fsdp_full_param_id", full_ids[-1])
             else:
-                full_id = getattr(entry, "_jittor_fsdp_full_param_id", None)
-            grad = grad_by_id.get(full_id) if full_id is not None else None
+                saved_ids = getattr(entry, "_jittor_fsdp_full_param_ids", None)
+                if saved_ids:
+                    full_ids = list(saved_ids)
+                else:
+                    saved_one = getattr(entry, "_jittor_fsdp_full_param_id", None)
+                    full_ids = [saved_one] if saved_one is not None else []
+            grad = None
+            for full_id in full_ids:
+                part = grad_by_id.get(full_id)
+                if part is not None:
+                    grad = part if grad is None else (grad + part)
             pending_grad = (pending[len(full_grads)] if pending is not None
                             else None)
             local_used.append(grad is not None or pending_grad is not None)

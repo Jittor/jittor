@@ -198,17 +198,15 @@ VarPtr FastLossOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             return finish(make_binary(make_binary(g, et.ptr, ns_multiply).ptr, d.ptr, ns_multiply));
         }
         case 7: { // bce_with_logits
-            VarPtr cx = make_uext(xf, (int)FastUnaryOp::Clamp, -50.0, 50.0, 3);
+            VarPtr finite = make_unary(xf, ns_isfinite);
+            VarPtr clamped = make_uext(xf, (int)FastUnaryOp::Clamp, -50.0, 50.0, 3);
+            VarPtr sx = make_ternary(finite.ptr, xf, clamped.ptr);
             if (v_index == 0) {
-                VarPtr sig = make_unary(cx.ptr, ns_sigmoid);
+                VarPtr sig = make_unary(sx.ptr, ns_sigmoid);
                 VarPtr raw = make_binary(g, make_binary(sig.ptr, tf, ns_subtract).ptr, ns_multiply);
-                VarPtr in_b = make_binary(
-                    make_binary(xf, num(-50.0f).ptr, ns_greater_equal).ptr,
-                    make_binary(xf, num(50.0f).ptr, ns_less_equal).ptr,
-                    ns_logical_and);
-                return finish(make_ternary(in_b.ptr, raw.ptr, num(0.0f).ptr));
+                return finish(make_ternary(finite.ptr, raw.ptr, num(0.0f).ptr));
             }
-            return finish(make_unary(make_binary(g, cx.ptr, ns_multiply).ptr, ns_negative));
+            return finish(make_unary(make_binary(g, sx.ptr, ns_multiply).ptr, ns_negative));
         }
         default:
             USER_ERROR << "fast_loss: invalid loss_kind=" << loss_kind;

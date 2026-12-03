@@ -74,7 +74,7 @@ def _rotary_embedding_cuda(
     __global__ static void rotary_embedding(
             const in0_type* positions, const in1_type* q, const in2_type* k,
             const in3_type* cache, out0_type* out_q, out1_type* out_k,
-            int64_t q_total, int64_t k_total) {
+            int64_t q_total, int64_t k_total, jittor::IndexFault* device_fault) {
         // Keep the real and imaginary products in the same FP32 arithmetic
         // order as the standalone CUDA rotation, including its final fma.
         auto rotate = [](float value, float other, float c, float s, bool first) {
@@ -92,7 +92,8 @@ def _rotary_embedding_cuda(
                 if (dim >= %(rotary_dim)d) {
                     out_q[index] = q[index];
                 } else {
-                    int64_t position = (int64_t)positions[token];
+                    int64_t position = jittor::bounded_index(
+                        (int64_t)positions[token], (int64_t)%(cache_rows)d, 0, device_fault);
                     int half = %(rotary_dim)d / 2;
                     int other_dim = dim < half ? dim + half : dim - half;
                     int64_t other_index = index - dim + other_dim;
@@ -112,7 +113,8 @@ def _rotary_embedding_cuda(
                 if (dim >= %(rotary_dim)d) {
                     out_k[index] = k[index];
                 } else {
-                    int64_t position = (int64_t)positions[token];
+                    int64_t position = jittor::bounded_index(
+                        (int64_t)positions[token], (int64_t)%(cache_rows)d, 0, device_fault);
                     int half = %(rotary_dim)d / 2;
                     int other_dim = dim < half ? dim + half : dim - half;
                     int64_t other_index = index - dim + other_dim;
@@ -134,11 +136,13 @@ def _rotary_embedding_cuda(
     int threads = 256;
     int blocks = (int)((total + threads - 1) / threads);
     if (blocks > 4096) blocks = 4096;
+    jittor::IndexFault* device_fault = jittor::device_index_fault();
     if (total) rotary_embedding<<<blocks, threads>>>(
-        in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, q_total, k_total);
+        in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, q_total, k_total, device_fault);
     CHECK(0 == cudaGetLastError());
     """, {
         "float32": int(_jittor_dtype_name(q.dtype) == "float32"),
+        "cache_rows": cache_shape[0],
         "cache_width": cache_shape[1],
         "head_size": head_size,
         "k_token_stride": k_shape[1],
@@ -147,7 +151,9 @@ def _rotary_embedding_cuda(
     })
     return _stop_grad_outputs(jt.code(
         [q.shape, k.shape], [q.dtype, k.dtype],
-        [positions, q, k, cos_sin_cache], cuda_src=cuda_src,
+        [positions, q, k, cos_sin_cache],
+        cuda_header="#include <ops/composite/index_bounds.h>\n",
+        cuda_src=cuda_src,
     ))
 
 

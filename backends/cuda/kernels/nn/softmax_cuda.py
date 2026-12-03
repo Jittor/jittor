@@ -179,15 +179,15 @@ def _softmax_streaming_grad(x, grad_x, threads, log=False):
 #include <type/fp16_compute.h>
 ''',
         cuda_src=f'''
-__global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int len) {{
+__global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int64_t len) {{
     typedef cub::BlockReduce<float, {threads}> BlockReduce;
     constexpr int need_log = {int(log)};
     __shared__ typename BlockReduce::TempStorage storage;
     __shared__ float row_sum;
-    int base = blockIdx.x * len;
+    int64_t base = (int64_t)blockIdx.x * len;
 
     float local = 0.0f;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x)
         local += need_log
             ? float(g[base + col])
             : float(x[base + col]) * float(g[base + col]);
@@ -195,7 +195,7 @@ __global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int len) {{
     if (threadIdx.x == 0) row_sum = reduced;
     __syncthreads();
 
-    for (int col = threadIdx.x; col < len; col += blockDim.x) {{
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x) {{
         float xv = float(x[base + col]);
         float gv = float(g[base + col]);
         dx[base + col] = need_log
@@ -203,9 +203,9 @@ __global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int len) {{
             : out0_type(xv * (gv - row_sum));
     }}
 }}
-int len = in0->shape[in0->shape.size()-1];
-int rows = in0->numel() / len;
-kernel<<<rows, {threads}>>>(in0_p, in1_p, out0_p, len);
+int64_t len = in0->shape[in0->shape.size()-1];
+int64_t rows = in0->numel() / len;
+kernel<<<(unsigned)rows, {threads}>>>(in0_p, in1_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 ''')
 
@@ -656,17 +656,17 @@ def _softmax_streaming_cls(threads, log=False, zero_all_neg_inf=False):
     # max, exp-sum and output instead; this remains one launch and bounds
     # register use independently of vocabulary size.
     execute_source = f'''
-__global__ void kernel(in0_type* x, out0_type* y, int len) {{
+__global__ void kernel(in0_type* x, out0_type* y, int64_t len) {{
     typedef cub::BlockReduce<float, {threads}> BlockReduce;
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
     __shared__ typename BlockReduce::TempStorage storage;
     __shared__ float row_max;
     __shared__ float row_sum;
-    int base = blockIdx.x * len;
+    int64_t base = (int64_t)blockIdx.x * len;
 
     float local = -INFINITY;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x)
         local = ::max(local, float(x[base + col]));
 #if CUB_VERSION >= 300000
     float reduced = BlockReduce(storage).Reduce(local, ::cuda::maximum<>());
@@ -677,14 +677,14 @@ __global__ void kernel(in0_type* x, out0_type* y, int len) {{
     __syncthreads();
 
     local = 0.0f;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x)
         local += (zero_neg_inf && !need_log && row_max == -INFINITY)
             ? 0.0f : expf(float(x[base + col]) - row_max);
     reduced = BlockReduce(storage).Sum(local);
     if (threadIdx.x == 0) row_sum = reduced;
     __syncthreads();
 
-    for (int col = threadIdx.x; col < len; col += blockDim.x) {{
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x) {{
         float shifted = float(x[base + col]) - row_max;
         y[base + col] = (zero_neg_inf && !need_log && row_max == -INFINITY)
             ? out0_type(0.0f) : need_log
@@ -692,9 +692,9 @@ __global__ void kernel(in0_type* x, out0_type* y, int len) {{
             : out0_type(expf(shifted) / row_sum);
     }}
 }}
-int len = in0->shape[in0->shape.size()-1];
-int rows = in0->numel() / len;
-kernel<<<rows, {threads}>>>(in0_p, out0_p, len);
+int64_t len = in0->shape[in0->shape.size()-1];
+int64_t rows = in0->numel() / len;
+kernel<<<(unsigned)rows, {threads}>>>(in0_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 '''
 
@@ -967,6 +967,8 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         inner = 1
         for s in a.shape[norm_dim + 1:]:
             inner *= int(s)
+        if inner == 0:
+            return a + 0
         if inner > 1:
             axis_len = int(a.shape[norm_dim])
             cls = _softmax_strided_cls(

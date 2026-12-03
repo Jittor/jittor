@@ -255,11 +255,18 @@ def _as_list(x):
     return list(x)
 
 
+def _is_complex_var(var):
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    return isinstance(var, jt.Var) and _dtype_name(var.dtype).startswith("complex")
+
+
 class _VJPSeed(jt.Function):
-    """Form ``(out * seed).sum()`` without differentiating ``seed`` in this pass."""
+    """Form the real VJP inner product without differentiating ``seed`` in this pass."""
 
     def execute(self, out, seed):
         self._seed = seed
+        if _is_complex_var(out):
+            return (out * seed.conj()).real.sum()
         return (out * seed).sum()
 
     def grad(self, grad_out):
@@ -273,7 +280,7 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
                 "grad can be implicitly created only for scalar outputs "
                 "(got output shape(s) %s); pass grad_outputs="
                 % str(tuple(out.shape)))
-        return out.sum()
+        return out.real.sum() if _is_complex_var(out) else out.sum()
     w = weight if isinstance(weight, jt.Var) else jt.array(weight)
     if tuple(w.shape) != tuple(out.shape):
         raise RuntimeError(
@@ -284,6 +291,8 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
         return _VJPSeed()(out, w)
     w_det = w.detach()
     w_det.stop_grad()
+    if _is_complex_var(out):
+        return (out * w_det.conj()).real.sum()
     return (out * w_det).sum()
 
 

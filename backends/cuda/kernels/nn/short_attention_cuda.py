@@ -2630,6 +2630,8 @@ def _fast_encoder_attention_cuda(
     out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
 
     if qd == "float16":
+        if b * h > 65535:
+            return None
         if lq <= 32 and lk <= 32:
             mask_info = _prepare_mask_4d(attn_mask, b, h, lq, lk, allow_fp16=True)
             if mask_info is None:

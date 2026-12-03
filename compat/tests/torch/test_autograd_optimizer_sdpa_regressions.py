@@ -162,13 +162,14 @@ def test_optimizer_closure_enables_grad_inside_no_grad(device, opt_cls):
 
 
 @pytest.mark.parametrize("device", _both_devices())
-def test_complex_adam_uses_squared_magnitude_for_second_moment(device):
+def test_complex_adam_uses_componentwise_second_moment(device):
     p = torch.nn.Parameter(torch.tensor([1.0 + 0.0j], dtype=torch.complex64, device=device))
     opt = torch.optim.Adam([p], lr=0.1, betas=(0.9, 0.999), eps=1e-8)
     p.grad = torch.tensor([1.0 + 2.0j], dtype=torch.complex64, device=device)
     opt.step()
-    # With step=1: m_hat = g = 1+2j, v_hat = |g|^2 = 5, denom = sqrt(5) + 1e-8
-    expected = (1.0 + 0.0j) - 0.1 * (1.0 + 2.0j) / (math.sqrt(5.0) + 1e-8)
+    # PyTorch updates real and imaginary components independently via view_as_real:
+    # step=1 -> m_hat = (1, 2), sqrt(v_hat) = (1, 2), step = 0.1 * (1/(1+eps), 2/(2+eps)).
+    expected = (1.0 - 0.1 * 1.0 / (1.0 + 1e-8)) + 1j * (0.0 - 0.1 * 2.0 / (2.0 + 1e-8))
     actual = p.detach().cpu().numpy()[0]
     np.testing.assert_allclose(actual.real, expected.real, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(actual.imag, expected.imag, rtol=1e-5, atol=1e-5)

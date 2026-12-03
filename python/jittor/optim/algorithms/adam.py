@@ -73,8 +73,13 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     elif weight_decay != 0 or not torch_math and not decoupled_weight_decay:
         grad = grad + param * weight_decay
     is_complex = dtype_name(grad.dtype).startswith("complex")
-    grad_sq = ((grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
-               if is_complex else grad * grad)
+    if is_complex and torch_math:
+        # PyTorch updates complex parameters via componentwise real/imag second moments.
+        grad_sq = (grad.real * grad.real + jt.unary(grad.imag * grad.imag, "as_imag")).cast(value.dtype)
+    elif is_complex:
+        grad_sq = (grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
+    else:
+        grad_sq = grad * grad
     stable_state = torch_math and dispatch_context(param).backend == "cpu"
     if stable_state:
         # Checkpointed states and a live state's views can give the CPU fuser
@@ -93,6 +98,14 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     else:
         _update_preserve_dtype(momentum, b0 * momentum + (1 - b0) * grad)
         _update_preserve_dtype(value, b1 * value + (1 - b1) * grad_sq)
+    if is_complex and torch_math:
+        correction = (1 - b1 ** float(step)) ** 0.5
+        step_scale = lr / (1 - b0 ** float(step))
+        denom_r = jt.sqrt(value.real) / correction + eps
+        denom_i = jt.sqrt(value.imag) / correction + eps
+        upd_r = param.real - momentum.real * step_scale / denom_r
+        upd_i = param.imag - momentum.imag * step_scale / denom_i
+        return (upd_r + jt.unary(upd_i, "as_imag")).cast(param.dtype)
     v_for_sqrt = value.real if is_complex else value
     if torch_math or decoupled_weight_decay:
         correction = (1 - b1 ** float(step)) ** 0.5

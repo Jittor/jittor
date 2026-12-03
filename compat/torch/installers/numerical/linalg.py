@@ -68,10 +68,14 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
 
 def svd(x, some=True, compute_uv=True, **kwargs):
     """Compute a singular value decomposition via Jittor's native linalg owner."""
+    from jittor.linalg._helpers import _conj_T
+
     from . import (
         jt,
     )
-    return jt.linalg.svd(x)
+    u, s, vh = jt.linalg.svd(x, full_matrices=not bool(some))
+    v = _conj_T(vh)
+    return u, s, v
 
 
 def svd_lowrank(A, q=6, niter=2, M=None):

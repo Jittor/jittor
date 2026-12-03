@@ -160,25 +160,27 @@ __global__ static void select_tile(@ARGS_DEF) {
     @PRECALC
     using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
     __shared__ typename Sort::TempStorage storage;
-    int row = blockIdx.y;
     int tile = blockIdx.x;
-    unsigned keys[8];
-    int ids[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
-        int id = col < COLUMNS ? FETCH_ID : -1;
-        ids[j] = id;
-        keys[j] = id < 0 ? 0 : order_key(@in0(row, id));
-    }
-    Sort(storage).SortDescending(keys, ids, FIRST_RADIX_BIT, 32);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int rank = threadIdx.x * 8 + j;
-        if (rank < SMALL_K) @out0(row, tile*SMALL_K + rank) = ids[j];
+    for (int64_t row = blockIdx.y; row < out0_shape0; row += gridDim.y) {
+        unsigned keys[8];
+        int ids[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
+            int id = col < COLUMNS ? FETCH_ID : -1;
+            ids[j] = id;
+            keys[j] = id < 0 ? 0 : order_key(@in0(row, id));
+        }
+        Sort(storage).SortDescending(keys, ids, FIRST_RADIX_BIT, 32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int rank = threadIdx.x * 8 + j;
+            if (rank < SMALL_K) @out0(row, tile*SMALL_K + rank) = ids[j];
+        }
+        __syncthreads();
     }
 }
-select_tile<<<dim3(out0_shape1 / SMALL_K, out0_shape0), 128>>>(@ARGS);
+select_tile<<<dim3((unsigned)(out0_shape1 / SMALL_K), (unsigned)(out0_shape0 < 65535 ? out0_shape0 : 65535)), 128>>>(@ARGS);
 """
 
 _TILE_GEN = """
@@ -187,24 +189,30 @@ __global__ static void select_tile_gen(@ARGS_DEF) {
     using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
     __shared__ typename Sort::TempStorage storage;
     int row = blockIdx.x;
-    int tile = blockIdx.y;
-    unsigned keys[8];
-    int ids[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
-        int id = col < COLUMNS ? FETCH_ID : -1;
-        ids[j] = id;
-        keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
-    }
-    Sort(storage).SORT_METHOD(keys, ids, FIRST_RADIX_BIT, 32);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int rank = threadIdx.x * 8 + j;
-        if (rank < SMALL_K) @out0(row, tile * SMALL_K + rank) = ids[j];
+    int64_t num_tiles = out0_shape1 / SMALL_K;
+    for (int64_t tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
+        unsigned keys[8];
+        int ids[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int64_t col = tile * 1024 + threadIdx.x * 8 + j;
+            int id = col < COLUMNS ? FETCH_ID : -1;
+            ids[j] = id;
+            keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
+        }
+        Sort(storage).SORT_METHOD(keys, ids, FIRST_RADIX_BIT, 32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int rank = threadIdx.x * 8 + j;
+            if (rank < SMALL_K) @out0(row, tile * SMALL_K + rank) = ids[j];
+        }
+        __syncthreads();
     }
 }
-select_tile_gen<<<dim3(out0_shape0, out0_shape1 / SMALL_K), 128>>>(@ARGS);
+{
+    int64_t _ntiles = out0_shape1 / SMALL_K;
+    select_tile_gen<<<dim3((unsigned)out0_shape0, (unsigned)(_ntiles < 65535 ? _ntiles : 65535)), 128>>>(@ARGS);
+}
 """
 
 _ONE_PASS = """

@@ -180,7 +180,8 @@ class RNNBase(jt.Module):
             if self.mode in ['RNN', 'GRU']:
                 hx = jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype)
             elif self.mode == 'LSTM':
-                hx = (jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype),
+                h_size = self.proj_size if self.proj_size > 0 else self.hidden_size
+                hx = (jt.zeros((num_directions * self.num_layers, input.shape[1], h_size), dtype=input.dtype),
                       jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype))
 
         parameters = tuple(self.parameters())
@@ -216,8 +217,8 @@ class RNNBase(jt.Module):
                     output = jt.concat([output, output_b], dim=-1)
                     hidden_n.append(_hidden)
 
-                if self.dropout > 0:
-                    input = jt.nn.dropout(output, p=self.dropout)
+                if self.dropout > 0 and l < self.num_layers - 1:
+                    input = jt.nn.dropout(output, p=self.dropout, is_train=self.is_training())
                 else:
                     input = output
 
