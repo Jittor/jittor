@@ -3205,6 +3205,14 @@ def _api_clamp_max(input, v):
     return _clamp(input, max=v)
 
 
+def _api_clamp_min_(self, min):
+    return _ip(self, _clamp(self, min=min), preserve_storage=True)
+
+
+def _api_clamp_max_(self, max):
+    return _ip(self, _clamp(self, max=max), preserve_storage=True)
+
+
 def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
     return _clamp(self, min, max, min_v, max_v)
 
@@ -3298,6 +3306,21 @@ def _bernoulli_values(tensor, p=0.5, generator=None):
 
 def _api_bernoulli(self, p=0.5, *, generator=None):
     return _random_inplace(self, _bernoulli_values, p, generator=generator)
+
+
+def _api_bernoulli_out(self, p=None, *, generator=None):
+    prob = self if p is None else p
+    return _bernoulli_values(self, prob, generator=generator)
+
+
+def _api_to_dense(self, dtype=None, *, masked_grad=None):
+    if dtype is not None:
+        return self.to(dtype=dtype)
+    return self
+
+
+def _api_is_inference(self):
+    return bool(getattr(self, "_jittor_is_inference", False))
 
 
 def _random_integer_values(tensor, low=None, high=None, generator=None):

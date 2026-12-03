@@ -397,7 +397,7 @@ def _install_reductions(g):
     Var.rsqrt = tensor_rsqrt
 
     # Methods with no module-level torch spelling to widen.
-    Var.masked_scatter = masked_scatter
+    g.masked_scatter = Var.masked_scatter = masked_scatter
     Var.masked_scatter_ = masked_scatter_
     Var.unfold = unfold
     # Functional callers use the same arithmetic owner as Tensor methods.
@@ -474,11 +474,38 @@ def _grad_compat(loss, targets, *a, **k):
 
 
 def _index_select(input, dim, index, *, out=None):
-    result = _native_index_select(input, dim, index)
+    d = int(dim)
+    if d < 0:
+        d += input.ndim
+    result = _native_index_select(input, d, index)
     if out is not None:
         out[...] = result
         return out
     return result
+
+
+def _tensor_index_select(self, dim, index):
+    d = int(dim)
+    if d < 0:
+        d += self.ndim
+    return _native_index_select(self, d, index)
+
+
+def _as_tensor_fullprec(t):
+    """Convert scalar/sequence to full-precision Tensor (float64/int64/complex128)."""
+    target = compatibility_owner(jt)
+    if isinstance(t, jt.Var):
+        return t
+    if isinstance(t, bool):
+        return target.tensor(t, dtype=target.bool)
+    if isinstance(t, int):
+        return target.tensor(t, dtype=target.int64)
+    if isinstance(t, float):
+        return target.tensor(t, dtype=target.float64)
+    if isinstance(t, complex):
+        return target.tensor(t, dtype=target.complex128)
+    arr = np.asarray(t)
+    return target.as_tensor(arr)
 
 
 def _select(input, dim, index):
@@ -1422,7 +1449,9 @@ def install(ctx):
     Var = ctx.state["Var"]
     from ...frontend import frontend_factory
     g.index_select = _index_select
+    Var.index_select = _tensor_index_select
     g.select = _select
+    g._as_tensor_fullprec = _as_tensor_fullprec
     # torch.Tensor is both (a) the isinstance target and (b) a legacy constructor:
     # torch.Tensor(d0, d1, ...) makes an UNINITIALISED tensor of that shape (DETR's
     # _init_layers: torch.Tensor(num_levels, embed_dims)), while torch.Tensor(data)

@@ -61,12 +61,19 @@ def topk(input, k, dim=-1, largest=True, sorted=True):
     return _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
 
 
-def median(input, dim=None, keepdim=False):
+def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     """Return Torch's lower median, with indices when ``dim`` is given."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
+    if keepdims is not None:
+        keepdim = bool(keepdims)
     if dim is None:
-        return _owner._NATIVE_MEDIAN(input, keepdim=keepdim)
+        res = _owner._NATIVE_MEDIAN(input, keepdim=keepdim)
+        if out is not None:
+            if tuple(out.shape) != tuple(res.shape):
+                out.resize_(res.shape)
+            return out.copy_(res)
+        return res
     axis = dim if dim >= 0 else dim + input.ndim
     if axis < 0 or axis >= input.ndim:
         raise IndexError(
@@ -76,11 +83,21 @@ def median(input, dim=None, keepdim=False):
     if fast is not None:
         v, idx = fast
         if input.ndim == 1 and not keepdim:
-            return _owner._Median(v.reshape(()), idx.reshape(()))
-        return _owner._Median(v, idx)
-    indices, values = _owner._NATIVE_ARGSORT(input, dim=axis)
-    lower = (input.shape[axis] - 1) // 2
-    window = [slice(None)] * input.ndim
-    window[axis] = slice(lower, lower + 1) if keepdim else lower
-    window = tuple(window)
-    return _owner._Median(values[window], indices[window].int64())
+            v, idx = v.reshape(()), idx.reshape(())
+    else:
+        indices, values = _owner._NATIVE_ARGSORT(input, dim=axis)
+        lower = (input.shape[axis] - 1) // 2
+        window = [slice(None)] * input.ndim
+        window[axis] = slice(lower, lower + 1) if keepdim else lower
+        window = tuple(window)
+        v, idx = values[window], indices[window].int64()
+    if out is not None:
+        out_v, out_i = out
+        if tuple(out_v.shape) != tuple(v.shape):
+            out_v.resize_(v.shape)
+        out_v.copy_(v)
+        if tuple(out_i.shape) != tuple(idx.shape):
+            out_i.resize_(idx.shape)
+        out_i.copy_(idx)
+        return _owner._Median(out_v, out_i)
+    return _owner._Median(v, idx)

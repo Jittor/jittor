@@ -302,6 +302,169 @@ def inverse(input):
     return jt.linalg.inv(input)
 
 
+def vecdot(x, y, *, dim=-1, out=None):
+    """``torch.linalg.vecdot``: vector dot product ``sum(conj(x) * y, dim=dim)``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    ndim = max(x.ndim, y.ndim)
+    if ndim == 0:
+        raise RuntimeError("vecdot expects inputs with at least 1 dimension")
+    axis = int(dim)
+    if axis < 0:
+        axis += ndim
+    if axis < 0 or axis >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {dim})"
+        )
+    like = x if x.ndim >= y.ndim else y
+    with tensor_frontend(target.Var, like=like):
+        lhs = x.conj() if dtype_name(x.dtype).startswith("complex") else x
+        prod = lhs * y
+        result = jt.sum(prod, dim=axis, keepdims=False)
+        if prod.ndim == 1:
+            result = result.reshape(())
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def cholesky_solve(B, L, upper=False, *, out=None):
+    """``torch.cholesky_solve``: solve ``A @ X = B`` given Cholesky factor ``L``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=B):
+        l_t = L.conj().transpose(-2, -1) if dtype_name(L.dtype).startswith("complex") else L.transpose(-2, -1)
+        if upper:
+            y = solve_triangular(l_t, B, upper=False, left=True)
+            result = solve_triangular(L, y, upper=True, left=True)
+        else:
+            y = solve_triangular(L, B, upper=False, left=True)
+            result = solve_triangular(l_t, y, upper=True, left=True)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def cov(input, *, correction=1, fweights=None, aweights=None):
+    """``torch.cov``: estimate covariance matrix of variables in rows of ``input``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    from ...types import _dtype_to_str
+
+    if input.ndim > 2:
+        raise RuntimeError(f"cov(): expected input to have two or fewer dimensions but got an input with {input.ndim} dimensions")
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        name = dtype_name(input.dtype)
+        if name == "bool" or name.startswith(("int", "uint")):
+            work_dtype = _dtype_to_str(target.get_default_dtype())
+            x = input.cast(work_dtype)
+        else:
+            work_dtype = name
+            x = input
+        squeeze_scalar = x.ndim < 2
+        if x.ndim == 0:
+            x = x.reshape(1, 1)
+        elif x.ndim == 1:
+            x = x.reshape(1, -1)
+        n = int(x.shape[1])
+
+        w = None
+        fw = None
+        aw = None
+        if fweights is not None:
+            fw = fweights if isinstance(fweights, jt.Var) else target.as_tensor(fweights, device=x.device)
+            if fw.ndim > 1 or int(fw.numel()) != n:
+                raise RuntimeError("cov(): expected fweights to be 1D with length equal to input.size(-1)")
+            fw = fw.reshape(1, n).cast(work_dtype)
+            w = fw
+        if aweights is not None:
+            aw = aweights if isinstance(aweights, jt.Var) else target.as_tensor(aweights, device=x.device)
+            if aw.ndim > 1 or int(aw.numel()) != n:
+                raise RuntimeError("cov(): expected aweights to be 1D with length equal to input.size(-1)")
+            aw = aw.reshape(1, n).cast(work_dtype)
+            w = aw if w is None else (w * aw)
+
+        corr = int(correction)
+        if w is None:
+            avg = jt.mean(x, dim=1, keepdims=True)
+            xc = x - avg
+            fact = float(max(n - corr, 0))
+            cov_mat = jt.matmul(xc, xc.transpose(1, 0)) / fact
+        else:
+            w_sum = jt.sum(w)
+            avg = jt.sum(x * w, dim=1, keepdims=True) / w_sum
+            xc = x - avg
+            if aw is None:
+                fact = jt.maximum(w_sum - corr, 0.0)
+            else:
+                fact = jt.maximum(w_sum - corr * jt.sum(w * aw) / w_sum, 0.0)
+            cov_mat = jt.matmul(xc * w, xc.transpose(1, 0)) / fact
+
+        if squeeze_scalar:
+            return cov_mat.reshape(())
+        return cov_mat
+
+
+def spmm(input, mat2, *, out=None):
+    """``torch.spmm``: matrix multiplication supporting sparse COO or dense 2-D inputs."""
+    from . import jt, sparse_mm
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    if getattr(input, "is_sparse", False):
+        result = sparse_mm(input, mat2)
+    else:
+        if input.ndim != 2 or mat2.ndim != 2:
+            raise RuntimeError(
+                f"spmm expects 2D matrices, got {input.ndim}D and {mat2.ndim}D"
+            )
+        target = compatibility_owner(jt)
+        with tensor_frontend(target.Var, like=input):
+            in_dtype = dtype_name(input.dtype)
+            if in_dtype.startswith(("int", "uint", "bool")):
+                # Native matmul kernels target floating types on CUDA/CPU; compute in float64 and cast back.
+                result = jt.matmul(input.cast("float64"), mat2.cast("float64")).cast(in_dtype)
+            else:
+                result = jt.matmul(input, mat2)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def ger(input, vec2, *, out=None):
+    """``torch.ger``: outer product alias for ``torch.outer`` with ``out=``."""
+    from . import jt
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        result = jt.outer(input, vec2)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
 def solve(A, B, *, left=True, out=None):
     """Solve ``A @ X = B`` or, with ``left=False``, ``X @ A = B``.
 

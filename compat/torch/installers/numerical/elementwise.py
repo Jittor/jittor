@@ -518,6 +518,164 @@ def div(input, other, *, rounding_mode=None, out=None):
 divide = div
 
 
+def true_divide(dividend, divisor, *, out=None):
+    """``torch.true_divide``: alias for true division with optional ``out=``."""
+    result = div(dividend, divisor, rounding_mode=None)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+# Cody (1969) Chebyshev rational approximations for erfcx(x) = exp(x^2) * erfc(x)
+_ERFCX_C = (
+    5.64188496988670089e-1,
+    8.88314979438837594e0,
+    6.61191906371416295e1,
+    2.98635138197400131e2,
+    8.81952221241769090e2,
+    1.71204761263407058e3,
+    2.05107837782607147e3,
+    1.23033935479799725e3,
+    2.15311535474403846e-8,
+)
+_ERFCX_D = (
+    1.57449261107098347e1,
+    1.17693950891312499e2,
+    5.37181101862009858e2,
+    1.62138957456669019e3,
+    3.29079923573345963e3,
+    4.36261909014324716e3,
+    3.43936767414372164e3,
+    1.23033935480374942e3,
+)
+_ERFCX_P = (
+    3.05326634961232344e-1,
+    3.60344899949804439e-1,
+    1.25781726111229246e-1,
+    1.60837851487422766e-2,
+    6.58749161529837803e-4,
+    1.63153871373020978e-2,
+)
+_ERFCX_Q = (
+    2.56852019228982242e0,
+    1.87295284992346047e0,
+    5.27905102951428412e-1,
+    6.05183413124413191e-2,
+    2.33520497626869185e-3,
+)
+
+
+def _promote_special_real(input, op_name):
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    name = dtype_name(input.dtype)
+    if name.startswith("complex"):
+        raise RuntimeError(f"{op_name} is not implemented for complex tensors")
+    if name == "bool" or name.startswith(("int", "uint")):
+        default = get_install_context(jt).target_namespace.get_default_dtype()
+        name = _dtype_to_str(default)
+    compute = "float64" if name == "float64" else "float32"
+    return input.cast(compute), name, compute
+
+
+def _erfcx_nonneg(a):
+    """Differentiable high-precision erfcx(a) for a >= 0 on CPU and CUDA."""
+    import math
+    from . import jt
+
+    # Region 1: 0 <= a <= 0.46875
+    a_lo = jt.minimum(a, 0.46875)
+    r_lo = jt.exp(a_lo * a_lo) * (1.0 - jt.erf(a_lo))
+
+    # Region 2: 0.46875 < a <= 4.0
+    a_mid = jt.clamp(a, min_v=0.46875, max_v=4.0)
+    xnum = _ERFCX_C[8] * a_mid
+    xden = a_mid
+    for i in range(7):
+        xnum = (xnum + _ERFCX_C[i]) * a_mid
+        xden = (xden + _ERFCX_D[i]) * a_mid
+    r_mid = (xnum + _ERFCX_C[7]) / (xden + _ERFCX_D[7])
+
+    # Region 3: a > 4.0
+    a_hi = jt.maximum(a, 4.0)
+    y = 1.0 / (a_hi * a_hi)
+    pnum = _ERFCX_P[5] * y
+    pden = y
+    for i in range(4):
+        pnum = (pnum + _ERFCX_P[i]) * y
+        pden = (pden + _ERFCX_Q[i]) * y
+    r_hi = (1.0 / math.sqrt(math.pi) - y * (pnum + _ERFCX_P[4]) / (pden + _ERFCX_Q[4])) / a_hi
+
+    return jt.where(a <= 0.46875, r_lo, jt.where(a <= 4.0, r_mid, r_hi))
+
+
+def _finalize_special(result, out_dtype, compute_dtype, out):
+    if compute_dtype != out_dtype:
+        result = result.cast(out_dtype)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def erfcx(input, *, out=None):
+    """Scaled complementary error function ``exp(x^2) * erfc(x)``."""
+    from . import jt
+
+    x, out_dtype, compute = _promote_special_real(input, "erfcx")
+    pos = _erfcx_nonneg(jt.abs(x))
+    x_neg = jt.minimum(x, 0.0)
+    neg_val = 2.0 * jt.exp(x_neg * x_neg) - pos
+    result = jt.where(x >= 0.0, pos, neg_val)
+    return _finalize_special(result, out_dtype, compute, out)
+
+
+def erfc(input, *, out=None):
+    """Complementary error function ``1 - erf(x)`` without tail cancellation."""
+    from . import jt
+
+    x, out_dtype, compute = _promote_special_real(input, "erfc")
+    x_le = jt.minimum(x, 0.5)
+    r_le = 1.0 - jt.erf(x_le)
+    x_gt = jt.maximum(x, 0.5)
+    r_gt = jt.exp(-(x_gt * x_gt)) * _erfcx_nonneg(x_gt)
+    result = jt.where(x <= 0.5, r_le, r_gt)
+    return _finalize_special(result, out_dtype, compute, out)
+
+
+def log_ndtr(input, *, out=None):
+    """Log of the standard normal CDF ``log(Phi(x))``, accurate on all reals."""
+    import math
+    from . import jt
+
+    x, out_dtype, compute = _promote_special_real(input, "log_ndtr")
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+
+    # x >= 0: log1p(-0.5 * erfc(x / sqrt(2))) avoids catastrophic cancellation near 1
+    x_pos = jt.maximum(x, 0.0)
+    t_pos = x_pos * inv_sqrt2
+    erfc_pos = jt.where(
+        t_pos <= 0.5,
+        1.0 - jt.erf(jt.minimum(t_pos, 0.5)),
+        jt.exp(-(jt.maximum(t_pos, 0.5) * jt.maximum(t_pos, 0.5)))
+        * _erfcx_nonneg(jt.maximum(t_pos, 0.5)),
+    )
+    r_pos = jt.ops.log1p(-0.5 * erfc_pos)
+
+    # x < 0: -(t^2) + log(0.5 * erfcx(t)) with t = -x / sqrt(2) > 0, never underflows
+    t_neg = -jt.minimum(x, 0.0) * inv_sqrt2
+    r_neg = -(t_neg * t_neg) + jt.log(0.5 * _erfcx_nonneg(t_neg))
+
+    result = jt.where(x >= 0.0, r_pos, r_neg)
+    return _finalize_special(result, out_dtype, compute, out)
+
+
 def _tensor_div(self, other, *, rounding_mode=None):
     """``Tensor.div`` -- the method spelling of the same operation.
 

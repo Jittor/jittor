@@ -1324,12 +1324,17 @@ def install(ctx):
         g.div = div
     if callable(_orig_divide):
         g.divide = divide
+    from .elementwise import true_divide, erfc, erfcx, log_ndtr
+    g.true_divide = true_divide
     # The method spellings take the same `rounding_mode` in torch, and jittor's
     # are auto-generated from the op name, so they need the adapter too.
     Var.div = _tensor_div
     Var.divide = _tensor_div
+    Var.true_divide = true_divide
     _bind_missing(g, "isclose", isclose)
     _bind_missing(g, "allclose", allclose)
+    Var.allclose = allclose
+    _bind_missing(g, "erfc", erfc)
     _bind_missing(g, "cosine_similarity", cosine_similarity)
     _bind_missing(g, "pairwise_distance", pairwise_distance)
     # torch.take_along_dim(input, indices, dim): like gather, but torch BROADCASTS
@@ -1578,7 +1583,8 @@ def install_parity(ctx):
     from .linalg import eig
     linalg.eig = eig
     from .linalg import (
-        cholesky_ex, det, slogdet, eigh, eigvalsh, qr, cross,
+        cholesky_ex, cholesky_solve, cov, det, ger, slogdet, spmm, vecdot,
+        eigh, eigvalsh, qr, cross,
         dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
     )
     linalg.cholesky_ex = cholesky_ex
@@ -1588,6 +1594,9 @@ def install_parity(ctx):
     linalg.eigvalsh = eigvalsh
     linalg.qr = qr
     linalg.cross = cross
+    linalg.vecdot = vecdot
+    register_fidelity("torch.linalg.vecdot", vecdot, Fidelity.APPROXIMATE,
+                      "Conjugate-first vector dot product along dim with broadcasting and out=.")
     register_fidelity("torch.linalg.cholesky_ex", cholesky_ex, Fidelity.APPROXIMATE,
                       "Backed by native jt.linalg.cholesky returning (L, info) with upper/check_errors/out.")
     register_fidelity("torch.linalg.qr", qr, Fidelity.APPROXIMATE,
@@ -1600,12 +1609,21 @@ def install_parity(ctx):
         ("neg", neg),
         ("bitwise_left_shift", bitwise_left_shift),
         ("bitwise_right_shift", bitwise_right_shift),
+        ("cholesky_solve", cholesky_solve),
+        ("cov", cov),
+        ("spmm", spmm),
+        ("ger", ger),
     ):
         _bind_missing(g, _pub_name, _pub_fn)
         register_fidelity(
             "torch." + _pub_name, _pub_fn, Fidelity.APPROXIMATE,
             "Native-backed Torch operator with frontend result types.",
         )
+    Var = ctx.state["Var"]
+    if not hasattr(Var, "cholesky_solve"):
+        Var.cholesky_solve = cholesky_solve
+    from ..nn.functional import _selu
+    _bind_missing(g, "selu", _selu)
     registry.publish("torch.linalg", linalg)
     g.linalg = linalg
 
@@ -1616,11 +1634,22 @@ def install_parity(ctx):
             setattr(special, name, value)
     special.expit = getattr(g, "sigmoid")
     special.entr = _special_entr
-    from .elementwise import i0, logit
+    from .elementwise import erfc as _special_erfc, erfcx as _special_erfcx, i0, log_ndtr as _special_log_ndtr, logit
     special.logit = logit
     special.i0 = i0
+    special.erfc = _special_erfc
+    special.erfcx = _special_erfcx
+    special.log_ndtr = _special_log_ndtr
+    special.logsumexp = _special_logsumexp
     _bind_missing(g, "logit", logit)
+    _bind_missing(g, "erfc", _special_erfc)
     g.special = special
+
+    from .quasirandom import SobolEngine
+    quasirandom_mod = registry.ensure("torch.quasirandom")
+    quasirandom_mod.SobolEngine = SobolEngine
+    quasirandom_mod.__all__ = ("SobolEngine",)
+    g.quasirandom = quasirandom_mod
 
     # torch.functional: re-export standard functional tensor ops from torch.
     functional_mod = registry.ensure("torch.functional")
@@ -1655,6 +1684,19 @@ def _special_entr(input):
     value = -input * jt.log(safe)
     value = jt.where(input == 0, jt.zeros_like(input), value)
     return jt.where(input < 0, jt.full_like(input, float("-inf")), value)
+
+
+def _special_logsumexp(input, dim, keepdim=False, *, out=None):
+    """torch.special.logsumexp: delegates to torch.logsumexp with optional out=."""
+    import jittor as jt
+    from ...context import get_install_context
+    target = get_install_context(jt).target_namespace
+    result = target.logsumexp(input, dim=dim, keepdim=keepdim)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
 
 
 def install_signal(ctx):

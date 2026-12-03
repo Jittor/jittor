@@ -323,6 +323,7 @@ def make_tensor_type(backend):
         "_frontend_precision_policy": classmethod(_frontend_precision_policy),
         "_make_subclass": staticmethod(tensor_make_subclass),
         "_make_wrapper_subclass": staticmethod(tensor_make_wrapper_subclass),
+        "as_subclass": tensor_as_subclass,
         "clone": clone,
         **tensor_object_properties(),
     })
@@ -368,6 +369,20 @@ def tensor_make_subclass(cls, data, requires_grad=False):
     with tensor_frontend(cls, like=data):
         value = backend.Var.detach(data)
     value.requires_grad = bool(requires_grad)
+    return value
+
+
+def tensor_as_subclass(self, cls):
+    """Return a view of ``self`` as an instance of ``cls``, preserving autograd."""
+    backend = getattr(cls, "_frontend_backend", None)
+    if backend is None or not isinstance(cls, type) or not issubclass(cls, backend.Var):
+        raise TypeError("as_subclass() argument 'cls' must be a Torch Tensor subclass")
+    with tensor_frontend(cls, like=self):
+        if self.requires_grad and not backend.flags.no_grad:
+            value = self.view(self.shape)
+        else:
+            value = backend.Var.detach(self)
+            value.requires_grad = bool(self.requires_grad)
     return value
 
 
