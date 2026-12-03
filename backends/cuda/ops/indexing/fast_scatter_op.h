@@ -11,19 +11,23 @@ namespace jittor {
 
 // Unified differentiable CUDA scatter op:
 // mode: 0=scatter(assign), 1=scatter_add, 2=index_add(alpha)
-// When zero_base=true, `x` only provides output shape/dtype and output is zero-initialized.
+// The 2-input overload (`idx`, `src`, `out_shape`) zero-initializes the output
+// without keeping a data dependency on a forward base tensor whose storage may
+// already have been released.
 struct FastScatterOp : Op {
     JT_DECLARE_NODE_POOL()
     Var* x;
     Var* idx;
     Var* src;
     Var* out;
+    NanoVector out_shape;
     int dim;
     double alpha;
     int mode;
     bool zero_base;
 
     FastScatterOp(Var* x, Var* idx, Var* src, int dim, double alpha=1.0, int mode=0, bool zero_base=false);
+    FastScatterOp(Var* idx, Var* src, NanoVector out_shape, int dim, double alpha=1.0, int mode=1);
 
     const char* name() const override { return "fast_scatter"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

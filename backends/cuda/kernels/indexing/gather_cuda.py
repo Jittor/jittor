@@ -663,6 +663,40 @@ __global__ __launch_bounds__(256) static void jt_fused_2gather_masked_softmax_ti
 """
 
 
+def _apply_scalar_cast(val, dst_dt):
+    import math
+    import numpy as np
+    if dst_dt == "float64":
+        out = float(val)
+    elif dst_dt == "float32":
+        out = float(np.float32(val))
+    elif dst_dt == "bool":
+        out = 1.0 if val != 0.0 else 0.0
+    elif dst_dt == "int32":
+        if not (-2147483648.0 <= val <= 2147483647.0):
+            return None
+        out = float(int(val))
+    elif dst_dt == "int64":
+        if not (-9007199254740992.0 <= val <= 9007199254740992.0):
+            return None
+        out = float(int(val))
+    elif dst_dt == "int16":
+        if not (-32768.0 <= val <= 32767.0):
+            return None
+        out = float(int(val))
+    elif dst_dt == "int8":
+        if not (-128.0 <= val <= 127.0):
+            return None
+        out = float(int(val))
+    elif dst_dt == "uint8":
+        if not (0.0 <= val <= 255.0):
+            return None
+        out = float(int(val))
+    else:
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _try_eval_const_scalar(v, depth=0):
     """Evaluate a pure input-independent host scalar expression without GPU sync."""
     if depth > 6 or not isinstance(v, jt.Var):
@@ -671,18 +705,17 @@ def _try_eval_const_scalar(v, depth=0):
     if val is not None:
         return float(val)
     if v.is_finished:
-        # Never trigger a GPU sync; only read finished CPU scalar if needed.
-        if v.placement_backend == 0 and v.numel() == 1:
-            try:
-                out = float(v._item_without_migration())
-                return out if (out == out and abs(out) != float("inf")) else None
-            except Exception:
-                return None
+        # Never freeze a finished mutable tensor into a host literal.
         return None
     op = v._producer_op()
     ins = v._inputs()
-    if op in ("broadcast_to", "clone", "reshape", "unary.cast") and len(ins) == 1:
+    if op in ("broadcast_to", "clone", "reshape") and len(ins) == 1:
         return _try_eval_const_scalar(ins[0], depth + 1)
+    if op == "unary.cast" and len(ins) == 1:
+        inner = _try_eval_const_scalar(ins[0], depth + 1)
+        if inner is None:
+            return None
+        return _apply_scalar_cast(inner, _dtype_name(v.dtype))
     if v.numel() != 1:
         return None
     if op == "unary.sqrt" and len(ins) == 1:
@@ -734,9 +767,17 @@ def _unwrap_mask_source(cond, target_shape, device_id):
             invert = not invert
             cur = _unwrap_single_op(ins[0], ("broadcast_to", "clone"))
             continue
-        if op == "unary.cast" and len(ins) == 1 and _dtype_name(ins[0].dtype) in ("bool", "int32", "int64"):
-            cur = _unwrap_single_op(ins[0], ("broadcast_to", "clone"))
-            continue
+        if op == "unary.cast" and len(ins) == 1:
+            src_dt = _dtype_name(ins[0].dtype)
+            dst_dt = _dtype_name(cur.dtype)
+            # Only peel casts that preserve zero vs non-zero truthiness
+            # (never peel narrowing int64 -> int32).
+            if (src_dt in ("bool", "int32", "int64")
+                    and (dst_dt == "bool" or src_dt == "bool"
+                         or src_dt == dst_dt
+                         or (src_dt == "int32" and dst_dt == "int64"))):
+                cur = _unwrap_single_op(ins[0], ("broadcast_to", "clone"))
+                continue
         break
     if (cur.placement_backend != 1 or cur.device_id != device_id
             or _dtype_name(cur.dtype) not in ("bool", "int32", "int64")
@@ -1091,6 +1132,7 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
         int H, int L, int D4, int S1, int S2,
         float s0_host, float s1_host, float s2_host,
         int s0_mode, int s1_mode, int s2_mode,
+        int s0_pre_scale, int add_order,
         int64_t ms0, int64_t ms1, int64_t ms2, int64_t ms3,
         float fill_val,
         bool invert_mask) {
@@ -1139,20 +1181,27 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
         float p1 = 0.0f;
         float p2 = 0.0f;
         if (valid_j && !is_masked && lane < D4) {
-            int k1 = (int)idx1_row[j];
+            int64_t k1 = static_cast<int64_t>(idx1_row[j]);
             if (k1 < 0) k1 += S1;
-            int k2 = (int)idx2_base[(int64_t)j * L + i];
+            int64_t k2 = static_cast<int64_t>(idx2_base[(int64_t)j * L + i]);
             if (k2 < 0) k2 += S2;
             const float4 a2_v = __ldg(A2_4 + (int64_t)j * D4 + lane);
             if constexpr (FUSE_C2C != 0) {
-                p0 = a1_v.x * a2_v.x + a1_v.y * a2_v.y + a1_v.z * a2_v.z + a1_v.w * a2_v.w;
+                if (s0_pre_scale) {
+                    const float4 a2_s = div0
+                        ? make_float4(a2_v.x / sc0, a2_v.y / sc0, a2_v.z / sc0, a2_v.w / sc0)
+                        : make_float4(a2_v.x * sc0, a2_v.y * sc0, a2_v.z * sc0, a2_v.w * sc0);
+                    p0 = a1_v.x * a2_s.x + a1_v.y * a2_s.y + a1_v.z * a2_s.z + a1_v.w * a2_s.w;
+                } else {
+                    p0 = a1_v.x * a2_v.x + a1_v.y * a2_v.y + a1_v.z * a2_v.z + a1_v.w * a2_v.w;
+                }
             }
             if (k1 >= 0 && k1 < S1) {
-                const float4 b1_v = __ldg(B1_4 + (int64_t)k1 * D4 + lane);
+                const float4 b1_v = __ldg(B1_4 + k1 * D4 + lane);
                 p1 = a1_v.x * b1_v.x + a1_v.y * b1_v.y + a1_v.z * b1_v.z + a1_v.w * b1_v.w;
             }
             if (k2 >= 0 && k2 < S2) {
-                const float4 b2_v = __ldg(B2_4 + (int64_t)k2 * D4 + lane);
+                const float4 b2_v = __ldg(B2_4 + k2 * D4 + lane);
                 p2 = a2_v.x * b2_v.x + a2_v.y * b2_v.y + a2_v.z * b2_v.z + a2_v.w * b2_v.w;
             }
         }
@@ -1169,11 +1218,13 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
                 s_scores[j] = fill_val;
             } else {
                 const float c2c = (FUSE_C2C != 0)
-                    ? (div0 ? (p0 / sc0) : (p0 * sc0))
+                    ? (s0_pre_scale ? p0 : (div0 ? (p0 / sc0) : (p0 * sc0)))
                     : base_row[j];
                 const float t1 = div1 ? (p1 / sc1) : (p1 * sc1);
                 const float t2 = div2 ? (p2 / sc2) : (p2 * sc2);
-                s_scores[j] = c2c + (t1 + t2);
+                s_scores[j] = (add_order == 0)
+                    ? ((c2c + t1) + t2)
+                    : ((add_order == 1) ? ((c2c + t2) + t1) : (c2c + (t1 + t2)));
             }
         }
     }
@@ -1257,11 +1308,11 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_bwd_ds_da1_k(
         for (int j = col_grp; j < L; j += COLS_PER_BLK) {
             const float w = s_ds[j];
             if (w != 0.0f) {
-                int k1 = (int)idx1_row[j];
+                int64_t k1 = static_cast<int64_t>(idx1_row[j]);
                 if (k1 < 0) k1 += S1;
                 if (k1 >= 0 && k1 < S1) {
                     const float w1 = w * eff_s1;
-                    const float4 b1_v = __ldg(B1_4 + (int64_t)k1 * D4 + lane);
+                    const float4 b1_v = __ldg(B1_4 + k1 * D4 + lane);
                     acc.x = fmaf(w1, b1_v.x, acc.x);
                     acc.y = fmaf(w1, b1_v.y, acc.y);
                     acc.z = fmaf(w1, b1_v.z, acc.z);
@@ -1331,11 +1382,11 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_bwd_da2_k(
         for (int i = row_grp; i < L; i += COLS_PER_BLK) {
             const float w = ds_bh[(int64_t)i * L + j];
             if (w != 0.0f) {
-                int k2 = (int)idx2_row[i];
+                int64_t k2 = static_cast<int64_t>(idx2_row[i]);
                 if (k2 < 0) k2 += S2;
                 if (k2 >= 0 && k2 < S2) {
                     const float w2 = w * eff_s2;
-                    const float4 b2_v = __ldg(B2_4 + (int64_t)k2 * D4 + lane);
+                    const float4 b2_v = __ldg(B2_4 + k2 * D4 + lane);
                     acc.x = fmaf(w2, b2_v.x, acc.x);
                     acc.y = fmaf(w2, b2_v.y, acc.y);
                     acc.z = fmaf(w2, b2_v.z, acc.z);
@@ -1386,9 +1437,9 @@ __global__ __launch_bounds__(256) static void jt_build_idx_csr_pair_k(
     __syncthreads();
     const int total = L * L;
     for (int p = tid; p < total; p += 256) {
-        int k = is_second ? (int)idx2[p] : (int)idx1[p];
+        int64_t k = is_second ? static_cast<int64_t>(idx2[p]) : static_cast<int64_t>(idx1[p]);
         if (k < 0) k += S;
-        if (k >= 0 && k < S) atomicAdd(&s_cnt[k], 1);
+        if (k >= 0 && k < S) atomicAdd(&s_cnt[(int)k], 1);
     }
     __syncthreads();
     const int base_k = tid * 8;
@@ -1429,10 +1480,10 @@ __global__ __launch_bounds__(256) static void jt_build_idx_csr_pair_k(
     if (tid == 0) offsets[S] = s_warp[7];
     __syncthreads();
     for (int p = tid; p < total; p += 256) {
-        int k = is_second ? (int)idx2[p] : (int)idx1[p];
+        int64_t k = is_second ? static_cast<int64_t>(idx2[p]) : static_cast<int64_t>(idx1[p]);
         if (k < 0) k += S;
         if (k >= 0 && k < S) {
-            const int pos = atomicAdd(&s_cnt[k], 1);
+            const int pos = atomicAdd(&s_cnt[(int)k], 1);
             const int i = p / L;
             const int j = p - i * L;
             pairs[pos] = ((uint32_t)i << 16) | (uint32_t)j;
@@ -1456,10 +1507,10 @@ __global__ __launch_bounds__(256) static void jt_build_idx_csr_k(
 
     const int total = L * L;
     for (int p = tid; p < total; p += 256) {
-        int k = (int)idx[p];
+        int64_t k = static_cast<int64_t>(idx[p]);
         if (k < 0) k += S;
         if (k >= 0 && k < S) {
-            atomicAdd(&s_cnt[k], 1);
+            atomicAdd(&s_cnt[(int)k], 1);
         }
     }
     __syncthreads();
@@ -1505,12 +1556,12 @@ __global__ __launch_bounds__(256) static void jt_build_idx_csr_k(
     __syncthreads();
 
     for (int p = tid; p < total; p += 256) {
-        int k = (int)idx[p];
+        int64_t k = static_cast<int64_t>(idx[p]);
         if (k < 0) k += S;
         if (k >= 0 && k < S) {
             const int r = p / L;
             const int c = p - r * L;
-            const int pos = atomicAdd(&s_cnt[k], 1);
+            const int pos = atomicAdd(&s_cnt[(int)k], 1);
             pairs[pos] = ((uint32_t)r << 16) | (uint32_t)c;
         }
     }
@@ -1590,10 +1641,10 @@ __global__ __launch_bounds__(128) static void jt_fused_2bmm_bwd_db_dense_idx_k(
     for (int c = 0; c < L; ++c) {
         const float w = (TRANSPOSED ? ds_bh[(int64_t)c * L + r] : ds_bh[(int64_t)r * L + c]) * eff_s;
         if (w != 0.0f) {
-            int k = (int)idx_row[c];
+            int64_t k = static_cast<int64_t>(idx_row[c]);
             if (k < 0) k += S;
             if (k >= 0 && k < S) {
-                atomicAdd(dB_b + (int64_t)k * D + d, w * a_val);
+                atomicAdd(dB_b + k * D + d, w * a_val);
             }
         }
     }
@@ -1700,7 +1751,7 @@ def _extract_scale_op_train(var, device_id):
     return var, 0, 1.0, None
 
 
-def _unwrap_repeat_batch_b_train(b_var, B, H, S, D, device_id):
+def _unwrap_repeat_batch_b_train(b_var, B, H, S, D, device_id, bypassed=None):
     """Unwrap ``pos_proj.repeat(B, 1, 1)`` from ``(B*H, S, D)`` back to ``(H, S, D)``."""
     if B == 1:
         cur = b_var
@@ -1711,6 +1762,8 @@ def _unwrap_repeat_batch_b_train(b_var, B, H, S, D, device_id):
                     and _dtype_name(ins[0].dtype) == "float32"
                     and ins[0]._storage_is_contiguous()
                     and (int(ins[0]._storage_offset()) & 3) == 0):
+                if bypassed is not None:
+                    bypassed.append(cur)
                 cur = ins[0]
         return cur, 1
 
@@ -1718,15 +1771,17 @@ def _unwrap_repeat_batch_b_train(b_var, B, H, S, D, device_id):
     #   clone/contiguous -> reshape(B*H,S,D) -> broadcast_to(B,H,S,D) -> reshape(1,H,S,D)
     #   reshape(B*H,S,D) -> contiguous(B,H,S,D) -> broadcast_to(B,H,S,D) -> reshape(1,H,S,D)
     cur = b_var
+    trail = []
     for _ in range(3):
         if not _is_bypassable_intermediate(cur):
             break
         op = cur._producer_op()
-        if op in ("clone", "contiguous", "reindex", "reshape"):
+        if op in ("clone", "contiguous", "reshape"):
             ins = cur._inputs()
             if len(ins) == 1:
                 if op == "reshape" and tuple(int(d) for d in ins[0].shape) not in ((B, H, S, D), (B * H, S, D)):
                     break
+                trail.append(cur)
                 cur = ins[0]
                 if tuple(int(d) for d in cur.shape) == (B, H, S, D) and cur._producer_op() == "broadcast_to":
                     break
@@ -1737,20 +1792,37 @@ def _unwrap_repeat_batch_b_train(b_var, B, H, S, D, device_id):
         b_ins = cur._inputs()
         if len(b_ins) == 1:
             src = b_ins[0]
-            if _is_bypassable_intermediate(src) and src._producer_op() == "reshape":
-                r_ins = src._inputs()
-                if len(r_ins) == 1 and tuple(int(d) for d in r_ins[0].shape) == (H, S, D):
-                    src = r_ins[0]
+            trail.append(cur)
+            if tuple(int(d) for d in src.shape) == (1, H, S, D):
+                if _is_bypassable_intermediate(src) and src._producer_op() == "reshape":
+                    r_ins = src._inputs()
+                    if len(r_ins) == 1 and tuple(int(d) for d in r_ins[0].shape) == (H, S, D):
+                        trail.append(src)
+                        src = r_ins[0]
             if (tuple(int(d) for d in src.shape) in ((H, S, D), (1, H, S, D))
                     and src.placement_backend == 1 and src.device_id == device_id
                     and _dtype_name(src.dtype) == "float32"
                     and src._storage_is_contiguous()
                     and (int(src._storage_offset()) & 3) == 0):
+                if bypassed is not None:
+                    bypassed.extend(trail)
                 return src, 1
     return b_var, 0
 
 
-def _unwrap_transpose_last2_train(var, expected_shape):
+def _is_last2_transpose_producer(var):
+    axes_fn = getattr(var, "_producer_transpose_axes", None)
+    if axes_fn is None:
+        return False
+    axes = tuple(int(d) for d in axes_fn())
+    ndim = var.ndim
+    if len(axes) != ndim or ndim < 2:
+        return False
+    expected = tuple(range(ndim - 2)) + (ndim - 1, ndim - 2)
+    return axes == expected
+
+
+def _unwrap_transpose_last2_train(var, expected_shape, bypassed=None):
     """Unwrap a last-2 transpose view or op back to its contiguous ``expected_shape`` source."""
     is_t_fn = getattr(var, "_is_last2_transpose_view", None)
     if is_t_fn is not None and is_t_fn():
@@ -1758,18 +1830,21 @@ def _unwrap_transpose_last2_train(var, expected_shape):
             return None
         base = var._transpose_view_base()
         if base is not None and tuple(int(d) for d in base.shape) == expected_shape:
+            if bypassed is not None:
+                bypassed.append(var)
             return base
         return None
     if _is_bypassable_intermediate(var) and var._producer_op() == "transpose":
         ins = var._inputs()
-        if len(ins) == 1 and tuple(int(d) for d in ins[0].shape) == expected_shape:
-            # Verify transpose actually swaps the last 2 axes when non-square (L != D) or view matches.
-            if expected_shape[-1] != expected_shape[-2]:
-                return ins[0]
+        if (len(ins) == 1 and tuple(int(d) for d in ins[0].shape) == expected_shape
+                and _is_last2_transpose_producer(var)):
+            if bypassed is not None:
+                bypassed.append(var)
+            return ins[0]
     return None
 
 
-def _try_match_c2c_base_train(base, A1, A2, device_id):
+def _try_match_c2c_base_train(base, A1, A2, device_id, bypassed=None):
     """Match ``base = bmm(A1, A2.T / s0)`` or ``bmm(A1, A2.T) / s0`` in training."""
     from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
         lookup_pending_bmm_nn,
@@ -1790,11 +1865,15 @@ def _try_match_c2c_base_train(base, A1, A2, device_id):
     if nt is not None:
         q_c, k_c = nt
         if q_c.var_ptr == A1.var_ptr and k_c.var_ptr == A2.var_ptr:
-            return s0_mode, float(s0_host), s0_var
+            if bypassed is not None:
+                bypassed.extend((base, b_core))
+            return s0_mode, float(s0_host), s0_var, 0
         if s0_mode == 0 and s0_host == 1.0 and q_c.var_ptr == A1.var_ptr:
             k_scaled = _extract_scale_op_train(k_c, device_id)
             if k_scaled is not None and k_scaled[0].var_ptr == A2.var_ptr:
-                return k_scaled[1], float(k_scaled[2]), k_scaled[3]
+                if bypassed is not None:
+                    bypassed.extend((base, b_core, k_c))
+                return k_scaled[1], float(k_scaled[2]), k_scaled[3], 1
 
     # Case 2: b_core = bmm_nn(A1, A2.transpose(-1, -2) / s0) (exact DeBERTa-v3 pattern)
     nn_bmm = lookup_pending_bmm_nn(b_core)
@@ -1805,14 +1884,56 @@ def _try_match_c2c_base_train(base, A1, A2, device_id):
                 kt_scaled = _extract_scale_op_train(kt_c, device_id)
                 if kt_scaled is not None:
                     kt_inner, is0_mode, is0_host, is0_var = kt_scaled
-                    k_orig = _unwrap_transpose_last2_train(kt_inner, a1_shape)
+                    local_bp = []
+                    k_orig = _unwrap_transpose_last2_train(kt_inner, a1_shape, local_bp)
                     if k_orig is not None and k_orig.var_ptr == A2.var_ptr:
-                        return is0_mode, float(is0_host), is0_var
+                        if bypassed is not None:
+                            bypassed.extend((base, b_core, kt_c))
+                            bypassed.extend(local_bp)
+                        return is0_mode, float(is0_host), is0_var, 1
             else:
-                k_orig = _unwrap_transpose_last2_train(kt_c, a1_shape)
+                local_bp = []
+                k_orig = _unwrap_transpose_last2_train(kt_c, a1_shape, local_bp)
                 if k_orig is not None and k_orig.var_ptr == A2.var_ptr:
-                    return s0_mode, float(s0_host), s0_var
+                    if bypassed is not None:
+                        bypassed.extend((base, b_core))
+                        bypassed.extend(local_bp)
+                    return s0_mode, float(s0_host), s0_var, 0
     return None
+
+
+def _collect_add_tree_train(v, bypassed, depth=0):
+    if depth <= 6 and _is_bypassable_intermediate(v):
+        op = v._producer_op()
+        ins = v._inputs()
+        if op == "binary.add" and len(ins) == 2:
+            bypassed.append(v)
+            left = _collect_add_tree_train(ins[0], bypassed, depth + 1)
+            right = _collect_add_tree_train(ins[1], bypassed, depth + 1)
+            return ("add", left, right)
+        if op == "write_back" and len(ins) == 2:
+            bypassed.append(v)
+            return _collect_add_tree_train(ins[1], bypassed, depth + 1)
+        if op in ("clone", "reshape") and len(ins) == 1:
+            bypassed.append(v)
+            return _collect_add_tree_train(ins[0], bypassed, depth + 1)
+    return ("leaf", v)
+
+
+def _prune_zero_leaves(node):
+    if node[0] == "leaf":
+        v = node[1]
+        s_const = _try_eval_const_scalar(v)
+        if s_const is not None and s_const == 0.0 and v.is_stop_grad():
+            return None
+        return node
+    l = _prune_zero_leaves(node[1])
+    r = _prune_zero_leaves(node[2])
+    if l is None:
+        return r
+    if r is None:
+        return l
+    return ("add", l, r)
 
 
 def match_fused_2bmm_gather_masked_softmax_train(a):
@@ -1832,6 +1953,8 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     if (jt.flags.no_grad or jt.flags.amp_reg or not _is_bypassable_intermediate(a)
             or a.placement_backend != 1 or _dtype_name(a.dtype) != "float32"
             or a.ndim != 4 or a._producer_op() != "ternary"):
+        return None
+    if jt.core.backend_deterministic_algorithms_enabled():
         return None
     if jt.core.float32_precision_state()[0] != "highest":
         return None
@@ -1863,27 +1986,49 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     # Unwrap clone / reshape / view from (BH, L, L) -> (B, H, L, L)
     if _has_grad_observer(false_val) or false_val.is_backward_leaf:
         return None
+    bypassed = [a, false_val]
     scores = _unwrap_single_op_train(false_val, ("clone", "reshape"))
+    if scores.var_ptr != false_val.var_ptr:
+        bypassed.append(scores)
     if (scores._is_view() and scores._storage_is_contiguous()
             and int(scores._storage_offset()) == 0
             and not _has_grad_observer(scores) and not scores.is_backward_leaf):
         vbase = scores._view_base_object()
         if vbase is not None and tuple(int(d) for d in vbase.shape) == (BH, L, L):
             scores = vbase
-    scores = _unwrap_single_op_train(scores, ("clone", "reshape"))
+            bypassed.append(scores)
+    scores_u = _unwrap_single_op_train(scores, ("clone", "reshape"))
+    if scores_u.var_ptr != scores.var_ptr:
+        scores = scores_u
+        bypassed.append(scores)
 
     if (not _PENDING_LAST_DIM_GATHER or tuple(int(d) for d in scores.shape) != (BH, L, L)
             or not _is_bypassable_intermediate(scores) or scores._producer_op() != "binary.add"):
         return None
 
-    leaves = []
-    _collect_add_leaves_train(scores, leaves)
+    pruned_tree = _prune_zero_leaves(_collect_add_tree_train(scores, bypassed))
+    if pruned_tree is None or pruned_tree[0] != "add":
+        return None
+    # A 3-leaf binary add tree is either ((x + y) + z) or (z + (x + y));
+    # record which leaf is the outer operand added last to preserve FP32 rounding.
+    if pruned_tree[1][0] == "add" and pruned_tree[2][0] == "leaf":
+        inner_l, inner_r = pruned_tree[1][1], pruned_tree[1][2]
+        if inner_l[0] != "leaf" or inner_r[0] != "leaf":
+            return None
+        leaves = [inner_l[1], inner_r[1], pruned_tree[2][1]]
+        outer_leaf_ptr = pruned_tree[2][1].var_ptr
+    elif pruned_tree[1][0] == "leaf" and pruned_tree[2][0] == "add":
+        inner_l, inner_r = pruned_tree[2][1], pruned_tree[2][2]
+        if inner_l[0] != "leaf" or inner_r[0] != "leaf":
+            return None
+        leaves = [pruned_tree[1][1], inner_l[1], inner_r[1]]
+        outer_leaf_ptr = pruned_tree[1][1].var_ptr
+    else:
+        return None
+
     gather_terms = []
     base_terms = []
     for leaf in leaves:
-        s_const = _try_eval_const_scalar(leaf)
-        if s_const is not None and s_const == 0.0 and leaf.is_stop_grad():
-            continue
         # Validate no bypassed node inside scaled gather has grad observers.
         if not _is_bypassable_intermediate(leaf):
             base_terms.append(leaf)
@@ -1893,7 +2038,13 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
             return None
         g_cur, s_mode, s_host, s_var = scaled
         transposed = False
-        g_cur = _unwrap_single_op_train(g_cur, ("clone",))
+        g_trail = [leaf]
+        if g_cur.var_ptr != leaf.var_ptr:
+            g_trail.append(g_cur)
+        g_u = _unwrap_single_op_train(g_cur, ("clone",))
+        if g_u.var_ptr != g_cur.var_ptr:
+            g_cur = g_u
+            g_trail.append(g_cur)
         is_t_fn = getattr(g_cur, "_is_last2_transpose_view", None)
         if is_t_fn is not None and is_t_fn():
             if _has_grad_observer(g_cur) or g_cur.is_backward_leaf:
@@ -1901,11 +2052,14 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
             base_g = g_cur._transpose_view_base()
             if base_g is not None:
                 g_cur = base_g
+                g_trail.append(g_cur)
                 transposed = True
-        elif _is_bypassable_intermediate(g_cur) and g_cur._producer_op() == "transpose":
+        elif (_is_bypassable_intermediate(g_cur) and g_cur._producer_op() == "transpose"
+              and _is_last2_transpose_producer(g_cur)):
             t_ins = g_cur._inputs()
             if len(t_ins) == 1 and lookup_pending_last_dim_gather(t_ins[0]) is not None:
                 g_cur = t_ins[0]
+                g_trail.append(g_cur)
                 transposed = True
 
         info = lookup_pending_last_dim_gather(g_cur) if _is_bypassable_intermediate(g_cur) else None
@@ -1926,19 +2080,29 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
             ib = 1
         else:
             return None
-        gather_terms.append((g_cur, raw, base_idx, ib, int(transposed), s_mode, float(s_host), s_var))
+        g_trail.append(raw)
+        gather_terms.append((leaf, g_cur, raw, base_idx, ib, int(transposed), s_mode, float(s_host), s_var, g_trail))
 
     if len(base_terms) != 1 or len(gather_terms) != 2:
         return None
 
-    (g1, raw1, idx1, ib1, t1, s1_mode, s1_host, s1_var), (g2, raw2, idx2, ib2, t2, s2_mode, s2_host, s2_var) = gather_terms
+    (leaf1, g1, raw1, idx1, ib1, t1, s1_mode, s1_host, s1_var, gt1), (leaf2, g2, raw2, idx2, ib2, t2, s2_mode, s2_host, s2_var, gt2) = gather_terms
     if t1 == 1 and t2 == 0:
-        (g1, raw1, idx1, ib1, t1, s1_mode, s1_host, s1_var), (g2, raw2, idx2, ib2, t2, s2_mode, s2_host, s2_var) = (
-            (g2, raw2, idx2, ib2, t2, s2_mode, s2_host, s2_var),
-            (g1, raw1, idx1, ib1, t1, s1_mode, s1_host, s1_var),
+        (leaf1, g1, raw1, idx1, ib1, t1, s1_mode, s1_host, s1_var, gt1), (leaf2, g2, raw2, idx2, ib2, t2, s2_mode, s2_host, s2_var, gt2) = (
+            (leaf2, g2, raw2, idx2, ib2, t2, s2_mode, s2_host, s2_var, gt2),
+            (leaf1, g1, raw1, idx1, ib1, t1, s1_mode, s1_host, s1_var, gt1),
         )
     if not (t1 == 0 and t2 == 1):
         return None
+    bypassed.extend(gt1)
+    bypassed.extend(gt2)
+
+    if outer_leaf_ptr == leaf2.var_ptr:
+        add_order = 0  # (c2c + t1) + t2
+    elif outer_leaf_ptr == leaf1.var_ptr:
+        add_order = 1  # (c2c + t2) + t1
+    else:
+        add_order = 2  # c2c + (t1 + t2)
 
     from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
         _PENDING_BMM_NT,
@@ -1969,14 +2133,14 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     if not (16 <= D <= 128 and (D & 3) == 0 and 1 <= S1 <= 2048 and 1 <= S2 <= 2048):
         return None
 
-    B1, b1_sh = _unwrap_repeat_batch_b_train(B1_raw, B, H, S1, D, device_id)
-    B2, b2_sh = _unwrap_repeat_batch_b_train(B2_raw, B, H, S2, D, device_id)
+    B1, b1_sh = _unwrap_repeat_batch_b_train(B1_raw, B, H, S1, D, device_id, bypassed)
+    B2, b2_sh = _unwrap_repeat_batch_b_train(B2_raw, B, H, S2, D, device_id, bypassed)
 
     base = base_terms[0]
-    c2c_match = _try_match_c2c_base_train(base, A1, A2, device_id)
+    c2c_match = _try_match_c2c_base_train(base, A1, A2, device_id, bypassed)
     if c2c_match is not None:
         fuse_c2c = True
-        s0_mode, s0_host, s0_var = c2c_match
+        s0_mode, s0_host, s0_var, s0_pre_scale = c2c_match
     else:
         if (base.placement_backend != 1 or base.device_id != device_id
                 or _dtype_name(base.dtype) != "float32"
@@ -1984,7 +2148,7 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
                 or not base._storage_is_contiguous()):
             return None
         fuse_c2c = False
-        s0_mode, s0_host, s0_var = 0, 1.0, None
+        s0_mode, s0_host, s0_var, s0_pre_scale = 0, 1.0, None, 0
 
     D4 = D // 4
     sub = 8 if D4 <= 8 else (16 if D4 <= 16 else 32)
@@ -1993,27 +2157,41 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     _PENDING_LAST_DIM_GATHER.pop(int(g2.var_ptr), None)
     _PENDING_BMM_NT.pop(int(raw1.var_ptr), None)
     _PENDING_BMM_NT.pop(int(raw2.var_ptr), None)
+    # Deduplicate bypassed intermediate pointers (raw ints only — never pin VarHolders
+    # so weak_sync does not materialize the bypassed unfused graph).
+    seen_bp = set()
+    uniq_bp_ptrs = []
+    for bv in bypassed:
+        p = int(bv.var_ptr)
+        if p not in seen_bp:
+            seen_bp.add(p)
+            uniq_bp_ptrs.append(p)
     spec = {
         "shape": shape,
         "B": B, "H": H, "BH": BH, "L": L, "D": D, "D4": D4, "sub": sub,
         "S1": S1, "S2": S2,
         "b1_sh": b1_sh, "b2_sh": b2_sh, "ib1": ib1, "ib2": ib2,
         "fuse_c2c": fuse_c2c,
-        "s0_mode": s0_mode, "s0_host": s0_host,
+        "s0_mode": s0_mode, "s0_host": s0_host, "s0_pre_scale": int(s0_pre_scale),
         "s1_mode": s1_mode, "s1_host": s1_host,
         "s2_mode": s2_mode, "s2_host": s2_host,
+        "add_order": int(add_order),
         "ms0": ms0, "ms1": ms1, "ms2": ms2, "ms3": ms3,
         "fill_val": float(fill_val),
         "invert_mask": int(bool(invert_mask)),
         "b1_shape": tuple(int(d) for d in B1.shape),
         "b2_shape": tuple(int(d) for d in B2.shape),
         "same_idx": int(ib1 == 1 and ib2 == 1 and S1 == S2 and idx1.var_ptr == idx2.var_ptr),
+        "bypassed_ptrs": tuple(uniq_bp_ptrs),
     }
-    # Positional args to CodeSoftmax: differentiable args first, then non-diff args.
+    # Positional args to CodeSoftmax: logical masked_logits input `a` first
+    # (lazy via Tapes _no_input_storage, never materialized in forward, only
+    # receives gradient if an intermediate is observed/targeted), followed by
+    # differentiable operands and non-diff inputs.
     if fuse_c2c:
-        args = (A1, A2, B1, B2, idx1, idx2, mask_var)
+        args = (a, A1, A2, B1, B2, idx1, idx2, mask_var)
     else:
-        args = (base, A1, A2, B1, B2, idx1, idx2, mask_var)
+        args = (a, base, A1, A2, B1, B2, idx1, idx2, mask_var)
     spec["s0_var"] = s0_var
     spec["s1_var"] = s1_var
     spec["s2_var"] = s2_var
@@ -2035,6 +2213,8 @@ def _fused_2bmm_train_fwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2):
     const int s0_mode = (int)data.at("s0_mode");
     const int s1_mode = (int)data.at("s1_mode");
     const int s2_mode = (int)data.at("s2_mode");
+    const int s0_pre_scale = (int)data.at("s0_pre_scale");
+    const int add_order = (int)data.at("add_order");
     const int64_t ms0 = (int64_t)data.at("ms0");
     const int64_t ms1 = (int64_t)data.at("ms1");
     const int64_t ms2 = (int64_t)data.at("ms2");
@@ -2048,6 +2228,7 @@ def _fused_2bmm_train_fwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2):
             in8_p, in9_p, in10_p, out0_p,
             H, L, D4, S1, S2,
             s0_host, s1_host, s2_host, s0_mode, s1_mode, s2_mode,
+            s0_pre_scale, add_order,
             ms0, ms1, ms2, ms3, fill_val, invert_mask);
     CHECK(0 == cudaGetLastError());
     """
@@ -2190,10 +2371,10 @@ def _fused_2bmm_train_bwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2, same_idx):
 def run_fused_2bmm_gather_masked_softmax_fwd(spec, args):
     fuse_c2c = spec["fuse_c2c"]
     if fuse_c2c:
-        A1, A2, B1, B2, idx1, idx2, mask_var = args
+        _logical_a, A1, A2, B1, B2, idx1, idx2, mask_var = args
         base_in = A1
     else:
-        base_in, A1, A2, B1, B2, idx1, idx2, mask_var = args
+        _logical_a, base_in, A1, A2, B1, B2, idx1, idx2, mask_var = args
     s0_in = spec["s0_var"] if spec["s0_var"] is not None else A1
     s1_in = spec["s1_var"] if spec["s1_var"] is not None else A1
     s2_in = spec["s2_var"] if spec["s2_var"] is not None else A1
@@ -2211,6 +2392,8 @@ def run_fused_2bmm_gather_masked_softmax_fwd(spec, args):
             "s0_mode": int(spec["s0_mode"]),
             "s1_mode": int(spec["s1_mode"]),
             "s2_mode": int(spec["s2_mode"]),
+            "s0_pre_scale": int(spec["s0_pre_scale"]),
+            "add_order": int(spec["add_order"]),
             "ms0": int(spec["ms0"]), "ms1": int(spec["ms1"]),
             "ms2": int(spec["ms2"]), "ms3": int(spec["ms3"]),
             "fill_val": float(spec["fill_val"]),
@@ -2226,6 +2409,19 @@ def run_fused_2bmm_gather_masked_softmax_fwd(spec, args):
 
 
 def run_fused_2bmm_gather_masked_softmax_bwd(spec, out, grad_out, saved_args):
+    # saved_args holds args[1:] (all fused inputs excluding logical masked_logits args[0]).
+    if grad_out is None:
+        return (None,) * (len(saved_args) + 1)
+    bypassed_ptrs = spec.get("bypassed_ptrs", ())
+    if bypassed_ptrs:
+        retained_ptrs = _get_retained_var_ptrs()
+        observed = jt.core._any_active_grad_target_ptrs(list(bypassed_ptrs))
+        if not observed and retained_ptrs:
+            observed = any(p in retained_ptrs for p in bypassed_ptrs)
+        if observed:
+            g = grad_out if _dtype_name(grad_out.dtype) == "float32" else grad_out.cast("float32")
+            d_a = out * (g - (out * g).sum(-1, keepdims=True))
+            return (d_a,) + (None,) * len(saved_args)
     fuse_c2c = spec["fuse_c2c"]
     if fuse_c2c:
         A1, A2, B1, B2, idx1, idx2, mask_var = saved_args
@@ -2273,6 +2469,6 @@ def run_fused_2bmm_gather_masked_softmax_bwd(spec, out, grad_out, saved_args):
     )
     if fuse_c2c:
         dA1, dA2, dB1, dB2 = grads
-        return (dA1, dA2, dB1, dB2, None, None, None)
+        return (None, dA1, dA2, dB1, dB2, None, None, None)
     dbase, dA1, dA2, dB1, dB2 = grads
-    return (dbase, dA1, dA2, dB1, dB2, None, None, None)
+    return (None, dbase, dA1, dA2, dB1, dB2, None, None, None)

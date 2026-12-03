@@ -93,7 +93,7 @@ VarPtr FastEmbeddingOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
     static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
-    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
+    static auto make_scatter_zero = op_constructor<VarPtr, Var*, Var*, NanoVector, int, double, int>("fast_scatter");
 
     VarPtr df_h;
     Var* df = dout;
@@ -121,7 +121,7 @@ VarPtr FastEmbeddingOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         VarPtr z = make_number(0.0f, dy2d.ptr);
         dy2d = make_ternary(keep2d.ptr, dy2d.ptr, z.ptr);
     }
-    return make_scatter(weight, idx1d.ptr, dy2d.ptr, 0, 1.0f, 2, true);
+    return make_scatter_zero(idx1d.ptr, dy2d.ptr, weight->shape, 0, 1.0, 2);
 }
 
 } // namespace jittor

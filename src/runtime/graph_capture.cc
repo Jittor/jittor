@@ -142,14 +142,16 @@ bool collect_cpu_prefix(Var* root, HostPrefix& prefix,
     return true;
 }
 
-// CUDA Where can forward to CUB for masks with more than one dimension
-// or many elements. Both coordinate producers resolve a data-dependent
-// extent and can run outside the recording under the same shape guard.
+// CUDA Where / fast_nonzero produce data-dependent coordinate extents and
+// synchronize the count back to the host, so they must run in the dynamic
+// host prefix outside CUDA Graph recording under the same shape guard.
 Var* dynamic_where_condition(Op* op) {
     if (auto* where = dynamic_cast<WhereOp*>(op)) return where->cond;
     if (op->executes_on_accelerator()) {
         const auto cub_where = op_registry().definition("cub_where", false);
         if (cub_where && op->is_op(cub_where->id)) return *op->inputs().begin();
+        const auto fast_nz = op_registry().definition("fast_nonzero", false);
+        if (fast_nz && op->is_op(fast_nz->id)) return *op->inputs().begin();
     }
     return nullptr;
 }
@@ -161,9 +163,11 @@ bool include_dynamic_where(HostPrefix& prefix, Op* op, Var* condition) {
         // Compaction allocates for the capacity of the mask. Retain nested
         // coordinate outputs too, so their extents are checked before replay
         // even when the outer selection returns the same number of entries.
+        int64 cols = (output->shape.size() == 2 && output->shape[1] > 1) ? output->shape[1] : 1;
+        int64 elem_bytes = cols * output->dsize();
         if (condition->num > (std::numeric_limits<int64>::max()
-                - prefix.bytes) / output->dsize()) return false;
-        prefix.bytes += condition->num * output->dsize();
+                - prefix.bytes) / elem_bytes) return false;
+        prefix.bytes += condition->num * elem_bytes;
         prefix.roots.push_back(output);
         prefix.dynamic_roots.push_back(output);
     }

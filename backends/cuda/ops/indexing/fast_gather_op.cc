@@ -98,7 +98,7 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     if (v_index != 0) return nullptr;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
-    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
+    static auto make_scatter_zero = op_constructor<VarPtr, Var*, Var*, NanoVector, int, double, int>("fast_scatter");
     static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 
     VarPtr df_h;
@@ -162,16 +162,15 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             df, ns_add, x->shape, move(indexes), vector<string>{}, vector<Var*>{idx_pos.ptr});
     }
     if (mode == 0) {
-        return make_scatter(x, idx, df, dim, 1.0, 1, true);
+        return make_scatter_zero(idx, df, x->shape, dim, 1.0, 1);
     }
     if (mode == 1) {
-        return make_scatter(x, idx, df, dim, 1.0, 2, true);
+        return make_scatter_zero(idx, df, x->shape, dim, 1.0, 2);
     }
     // mode == 2 (take): scatter_add into flat x->num then reshape to x->shape
-    VarPtr x_flat = make_reshape(x, NanoVector(x->num));
     VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
     VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
-    VarPtr dx_flat = make_scatter(x_flat.ptr, idx_flat.ptr, df_flat.ptr, 0, 1.0, 1, true);
+    VarPtr dx_flat = make_scatter_zero(idx_flat.ptr, df_flat.ptr, NanoVector(x->num), 0, 1.0, 1);
     return make_reshape(dx_flat.ptr, x->shape);
 }
 

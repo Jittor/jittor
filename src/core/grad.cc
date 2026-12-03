@@ -430,6 +430,65 @@ void warn_grad_break(int i, Var* v) {
                  "jt.flags.missing_grad_error=1 to raise instead.");
 }
 
+static thread_local const vector<Var*>* active_grad_gvars = nullptr;
+static thread_local const NodeIndex* active_grad_gvar_index = nullptr;
+static thread_local const vector<bool>* active_grad_is_target = nullptr;
+
+struct ActiveGradTargetScope {
+    const vector<Var*>* prev_gvars;
+    const NodeIndex* prev_index;
+    const vector<bool>* prev_target;
+    ActiveGradTargetScope(
+        const vector<Var*>* gvars,
+        const NodeIndex* idx,
+        const vector<bool>* tgt
+    )
+        : prev_gvars(active_grad_gvars),
+          prev_index(active_grad_gvar_index),
+          prev_target(active_grad_is_target) {
+        active_grad_gvars = gvars;
+        active_grad_gvar_index = idx;
+        active_grad_is_target = tgt;
+    }
+    ~ActiveGradTargetScope() {
+        active_grad_gvars = prev_gvars;
+        active_grad_gvar_index = prev_index;
+        active_grad_is_target = prev_target;
+    }
+};
+
+bool any_active_grad_target(const vector<VarHolder*>& vars) {
+    for (VarHolder* vh : vars) {
+        if (!vh || !vh->var) continue;
+        Var* v = vh->var;
+        if (v->grad_hook) return true;
+        if (active_grad_gvar_index && active_grad_is_target
+                && active_grad_gvar_index->has(v)) {
+            int idx = active_grad_gvar_index->get(v);
+            if (idx >= 0 && idx < (int)active_grad_is_target->size()
+                    && (*active_grad_is_target)[idx])
+                return true;
+        }
+    }
+    return false;
+}
+
+bool any_active_grad_target_ptrs(const vector<int64>& ptrs) {
+    if (ptrs.empty() || !active_grad_gvars || !active_grad_is_target)
+        return false;
+    const size_t n = active_grad_gvars->size();
+    for (size_t i = 0; i < n; ++i) {
+        Var* v = (*active_grad_gvars)[i];
+        if (!(*active_grad_is_target)[i] && !v->grad_hook)
+            continue;
+        int64 vp = static_cast<int64>(reinterpret_cast<uintptr_t>(v));
+        for (int64 p : ptrs) {
+            if (p == vp) return true;
+        }
+    }
+    return false;
+}
+
 vector<VarPtr> grad(
     Var* loss,
     vector<Var*> targets,
@@ -521,6 +580,8 @@ vector<VarPtr> grad(
             gvar_index.get(var) : -1;
         if (target_id[i] >= 0) is_target[target_id[i]] = true;
     }
+
+    ActiveGradTargetScope active_target_scope(&gvars, &gvar_index, &is_target);
 
     if (grads.size()) {
         grads[0] = make_number(1.f, loss);
@@ -917,13 +978,16 @@ vector<VarPtr> grad(
                 int n_i = snapshot.input_grad_ids.size();
                 STACK_ALLOC(Var*, douts, n_o);
                 STACK_ALLOC2(VarPtr, dins, n_i);
+                bool has_any_dout = false;
                 for (int i=0; i<n_o; i++) {
                     int id = snapshot.outputs[i].second;
                     if (id>=0) {
                         douts[i] = grads[id];
+                        if (douts[i]) has_any_dout = true;
                     } else
                         douts[i] = nullptr;
                 }
+                if (!has_any_dout) continue;
                 TraceGradGuard trace_guard(op);
                 {
                     AmpGradGuard agg(op);
@@ -938,11 +1002,15 @@ vector<VarPtr> grad(
                     int id = snapshot.input_grad_ids[i];
                     if (id>=0) {
                         auto din = normalize_recorded_gradient(gvars[id], move(dins[i]));
-                        auto& grad = grads[id];
-                        if (din && grad) {
-                            grad = make_binary(grad, din, ns_add);
-                        } else
-                            grad = move(din);
+                        if (din) {
+                            auto& grad = grads[id];
+                            if (grad) {
+                                grad = make_binary(grad, din, ns_add);
+                                assign_attrs(grad.ptr, gvars[id]);
+                            } else {
+                                grad = move(din);
+                            }
+                        }
                     }
                 }
             } else {

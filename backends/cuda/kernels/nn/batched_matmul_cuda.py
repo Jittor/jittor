@@ -322,41 +322,47 @@ def _record_pending_bmm(table, out, a, b):
     )
 
 
-def _unwrap_tape_bmm_nt(var):
-    """Unwrap a ``tape(cublas_batched_matmul, tapes(a, contiguous(transpose(b))))`` wrapper."""
-    if var.is_finished or var._producer_op() != "tape":
-        return None
-    ins = var._inputs()
-    if len(ins) < 1:
-        return None
-    inner = ins[0]
-    entry = _PENDING_BMM_NT.get(inner.var_ptr)
-    if entry is None:
-        return None
-    ver, ver_a, ver_b, a_fwd, b_fwd = entry
-    if (inner._saved_storage_version() != ver
-            or a_fwd._saved_storage_version() != ver_a
-            or b_fwd._saved_storage_version() != ver_b):
-        return None
-    if inner._producer_op() not in ("cublas_batched_matmul", "code", "tape"):
-        return None
-    a_out, b_out = a_fwd, b_fwd
-    # If _cublas_matmul_frontend wrapped `b` in a zero-copy getitem when peeling
-    # `.transpose(-1, -2)`, recover the original contiguous `b` verified via tapes.
-    if (not b_fwd.is_finished and b_fwd._producer_op() == "getitem"
-            and len(b_fwd._inputs()) == 1 and len(ins) >= 2
-            and not ins[1].is_finished and ins[1]._producer_op() == "tapes"):
-        t_ins = ins[1]._inputs()
-        if len(t_ins) == 2 and t_ins[0].var_ptr == a_fwd.var_ptr:
-            bt = t_ins[1]
-            if not bt.is_finished and bt._producer_op() in ("contiguous", "clone") and len(bt._inputs()) == 1:
-                bt = bt._inputs()[0]
-            if not bt.is_finished and bt._producer_op() == "transpose" and len(bt._inputs()) == 1:
-                b_cand = bt._inputs()[0]
-                if (b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
-                        and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
-                    b_out = b_cand
-    return a_out, b_out
+def record_wrapped_pending_bmm(wrapped, inner, a_call, b_call):
+    """Propagate BMM provenance specifically across Jittor's ``_ProductOfOperands`` wrapper."""
+    if wrapped is None or inner is None or wrapped.is_finished or inner.is_finished:
+        return
+    inner_ptr = inner.var_ptr
+    entry = _PENDING_BMM_NT.get(inner_ptr)
+    if entry is not None:
+        ver, ver_a, ver_b, a_fwd, b_fwd = entry
+        if (inner._saved_storage_version() == ver
+                and a_fwd._saved_storage_version() == ver_a
+                and b_fwd._saved_storage_version() == ver_b):
+            b_out = b_fwd
+            # If _keep_operand_grads peeled a last-2 transpose view/op into a
+            # zero-copy getitem, recover the original contiguous b_orig.
+            if (not b_fwd.is_finished and b_fwd._producer_op() == "getitem"
+                    and len(b_fwd._inputs()) == 1):
+                bt = b_call
+                if not bt.is_finished and bt._producer_op() in ("contiguous", "clone") and len(bt._inputs()) == 1:
+                    bt = bt._inputs()[0]
+                if not bt.is_finished and bt._producer_op() == "transpose" and len(bt._inputs()) == 1:
+                    b_cand = bt._inputs()[0]
+                    if (b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
+                            and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
+                        b_out = b_cand
+                else:
+                    is_t_fn = getattr(bt, "_is_last2_transpose_view", None)
+                    if is_t_fn is not None and is_t_fn():
+                        b_cand = bt._transpose_view_base()
+                        if (b_cand is not None
+                                and b_cand.var_ptr == b_fwd._inputs()[0].var_ptr
+                                and tuple(int(d) for d in b_cand.shape) == tuple(int(d) for d in b_fwd.shape)):
+                            b_out = b_cand
+            _record_pending_bmm(_PENDING_BMM_NT, wrapped, a_fwd, b_out)
+            return
+    entry = _PENDING_BMM_NN.get(inner_ptr)
+    if entry is not None:
+        ver, ver_a, ver_b, a_fwd, b_fwd = entry
+        if (inner._saved_storage_version() == ver
+                and a_fwd._saved_storage_version() == ver_a
+                and b_fwd._saved_storage_version() == ver_b):
+            _record_pending_bmm(_PENDING_BMM_NN, wrapped, a_fwd, b_fwd)
 
 
 def lookup_pending_bmm_nt(var):
@@ -365,7 +371,7 @@ def lookup_pending_bmm_nt(var):
         return None
     entry = _PENDING_BMM_NT.get(var.var_ptr)
     if entry is None:
-        return _unwrap_tape_bmm_nt(var)
+        return None
     ver, ver_a, ver_b, a, b = entry
     if (var._saved_storage_version() != ver
             or a._saved_storage_version() != ver_a
@@ -381,19 +387,6 @@ def lookup_pending_bmm_nn(var):
     if not _PENDING_BMM_NN or var.is_finished:
         return None
     entry = _PENDING_BMM_NN.get(var.var_ptr)
-    if entry is None and var._producer_op() == "tape":
-        ins = var._inputs()
-        if len(ins) >= 1 and not ins[0].is_finished:
-            inner = ins[0]
-            entry = _PENDING_BMM_NN.get(inner.var_ptr)
-            if entry is not None:
-                ver, ver_a, ver_b, a, b = entry
-                if (inner._saved_storage_version() == ver
-                        and a._saved_storage_version() == ver_a
-                        and b._saved_storage_version() == ver_b
-                        and inner._producer_op() in ("cublas_batched_matmul", "code", "tape")):
-                    return a, b
-        return None
     if entry is None:
         return None
     ver, ver_a, ver_b, a, b = entry
