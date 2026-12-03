@@ -292,9 +292,13 @@ def try_host_scalar_binary(op, left, right, fallback_builder=None):
         if op == "add":
             # Promote int32/int64/bool to match torch promotion rules.
             if left_is_var and right_is_var:
+                if dl == "bool" and dr == "bool":
+                    return _make_host_scalar_var(bool(vl or vr), "bool", ref_var)
                 out_dt = "int64" if (dl == "int64" or dr == "int64") else ("int32" if (dl == "int32" or dr == "int32") else "int64")
             else:
                 ref_dt = dl if left_is_var else dr
+                if ref_dt == "bool" and isinstance(vl if not left_is_var else vr, bool):
+                    return _make_host_scalar_var(bool(vl or vr), "bool", ref_var)
                 out_dt = "int64" if ref_dt == "bool" else ref_dt
             return _make_host_scalar_var(int(vl) + int(vr), out_dt, ref_var)
         if op == "sub":

@@ -72,6 +72,9 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         param = (param * (1 - lr * weight_decay)).cast(param.dtype)
     elif weight_decay != 0 or not torch_math and not decoupled_weight_decay:
         grad = grad + param * weight_decay
+    is_complex = dtype_name(grad.dtype).startswith("complex")
+    grad_sq = ((grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
+               if is_complex else grad * grad)
     stable_state = torch_math and dispatch_context(param).backend == "cpu"
     if stable_state:
         # Checkpointed states and a live state's views can give the CPU fuser
@@ -82,23 +85,24 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         old_m = (b0 * momentum).stop_fuse()
         new_m = ((1 - b0) * grad).stop_fuse()
         old_v = (b1 * value).stop_fuse()
-        new_v = ((1 - b1) * grad * grad).stop_fuse()
+        new_v = ((1 - b1) * grad_sq).stop_fuse()
         _update_preserve_dtype(momentum, old_m + new_m)
         _update_preserve_dtype(value, old_v + new_v)
         momentum.stop_fuse()
         value.stop_fuse()
     else:
         _update_preserve_dtype(momentum, b0 * momentum + (1 - b0) * grad)
-        _update_preserve_dtype(value, b1 * value + (1 - b1) * grad * grad)
+        _update_preserve_dtype(value, b1 * value + (1 - b1) * grad_sq)
+    v_for_sqrt = value.real if is_complex else value
     if torch_math or decoupled_weight_decay:
         correction = (1 - b1 ** float(step)) ** 0.5
-        scalar = (jt.array(correction, dtype="float32" if dtype_name(value.dtype) == "bfloat16"
-                           else value.dtype).cast(value.dtype).stop_grad()
+        scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
+                           else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
                   if torch_math else correction)
-        denom = jt.sqrt(value) / scalar + eps
+        denom = jt.sqrt(v_for_sqrt) / scalar + eps
         return param - momentum * (lr / (1 - b0 ** float(step))) / denom
     step_size = lr * ((1 - b1 ** float(step)) ** 0.5) / (1 - b0 ** float(step))
-    return param - momentum * step_size / (jt.sqrt(value) + eps)
+    return param - momentum * step_size / (jt.sqrt(v_for_sqrt) + eps)
 
 
 def _param_steps(pg):

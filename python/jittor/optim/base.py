@@ -271,18 +271,20 @@ class Optimizer(object):
 
         """
         if self.__zero_grad: return
+        _realign_state_buffers(self.param_groups)
         grads = []
         for pg in self.param_groups:
             for p, g in zip(pg["params"], pg["grads"]):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
-                grads.append(g.flatten())
+                grads.append(g)
         if len(grads) == 0: return
-        total_norm = jt.norm(jt.concat(grads), norm_type)
+        # Compute norm in float32 across possibly mixed-dtype gradients so
+        # concat never fails on dtype mismatch or overflows in FP16/BF16.
+        flat_grads = [g.flatten().float32() for g in grads]
+        total_norm = jt.norm(jt.concat(flat_grads), norm_type)
         clip_coef = jt.minimum(max_norm / (total_norm + 1e-6), 1.0)
-        for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
-                g.update(g*clip_coef)
+        for g in grads:
+            _update_preserve_dtype(g, g * clip_coef.cast(g.dtype))
 
     @property
     def defaults(self):

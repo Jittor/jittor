@@ -445,15 +445,20 @@ static void fail_mixed_placement(const Op* op, TensorPlacement expected, TensorP
 
 void Op::propagate_device() {
     TensorPlacement target;
-    for (Var* v : inputs()) {
+    for (auto& edge : _inputs) {
+        if (edge.is_control()) continue;
+        Var* v = edge.node->var();
         if (!v->placement.explicit_backend || is_pending_scalar(v)) continue;
         if (target.explicit_backend && target != v->placement)
             fail_mixed_placement(this, target, v->placement);
         target = v->placement;
     }
     if (!target.explicit_backend)
-        for (Var* v : inputs())
+        for (auto& edge : _inputs) {
+            if (edge.is_control()) continue;
+            Var* v = edge.node->var();
             if (v->placement.explicit_backend) { target = v->placement; break; }
+        }
     if (!target.explicit_backend) {
         // Reconcile an active explicit construction placement scope (stamped
         // onto outputs in Var::Var) with operand placements so output metadata,
@@ -465,7 +470,9 @@ void Op::propagate_device() {
         const int dev = target.device.backend == BackendId::Cpu ? -1 : target.device.index;
         vector<Var*> to_retarget;
         // Phase 1: validate every input atomically before mutating any node.
-        for (Var* v : inputs()) {
+        for (auto& edge : _inputs) {
+            if (edge.is_control()) continue;
+            Var* v = edge.node->var();
             if (v->placement == target) continue;
             if (!v->placement.explicit_backend) {
                 BackendId v_backend = effective_implicit_backend(v);
@@ -869,7 +876,6 @@ string Op::get_hash_name() {
 }
 
 bool Op::uses_int64_index() {
-    if (try_use_32bit_index) return false;
     for (Var* var : inputs()) {
         if (var->num >= std::numeric_limits<int32_t>::max()
                 || (var->storage_strides.size() && var->num

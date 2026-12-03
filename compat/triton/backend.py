@@ -1935,7 +1935,13 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
         lcoop = kw.pop("launch_cooperative_grid")
         if lcoop:
             options["launch_cooperative_grid"] = True
-    for m in ("warmup", "grid", "extern_libs", "stream",
+    if "stream" in kw and "stream" not in python_signature.parameters:
+        req_stream = kw.pop("stream")
+        if req_stream is not None:
+            # Explicit non-default streams must synchronize before launch;
+            # fall back to the eager bridge which honors stream ordering.
+            return False
+    for m in ("warmup", "grid", "extern_libs",
               "num_buffers_warp_spec", "num_consumer_groups",
               "reg_dec_producer", "reg_inc_consumer",
               "launch_pdl", "profile_scratch"):
@@ -1957,14 +1963,23 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
             _resolved["grid"] = grid
             _resolved["bound_arguments"] = dict(bound_arguments)
 
+    import operator as _operator
+    if isinstance(grid, bool):
+        return False
     if isinstance(grid, int):
         g = (grid, 1, 1)
     else:
         try:
-            gt = tuple(int(x) for x in grid)
-        except (TypeError, ValueError):
+            raw_grid = tuple(grid)
+        except TypeError:
             return False
-        if not 1 <= len(gt) <= 3:
+        if not 1 <= len(raw_grid) <= 3:
+            return False
+        try:
+            gt = tuple(_operator.index(x) for x in raw_grid)
+        except TypeError:
+            return False
+        if any(isinstance(x, bool) for x in raw_grid):
             return False
         g = (gt + (1, 1, 1))[:3]
     if g[0] < 0 or g[1] < 0 or g[2] < 0:
@@ -2019,7 +2034,8 @@ def _try_graph_node_launch(jitfn, args, kwargs, grid, _resolved=None):
             return False
         else:
             val = getattr(val, "value", val)
-            sig = _scalar_sig(val)
+            ann = getattr(p, "annotation_type", None)
+            sig = ann if (isinstance(ann, str) and ann) else _scalar_sig(val)
             signature[name] = sig
             runtime_vals.append((name, sig, val))
             if allow_align and type(val) is int and val % 16 == 0:
@@ -2260,10 +2276,13 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
             options["launch_cooperative_grid"] = True
     if "warmup" in kwargs and "warmup" not in python_signature.parameters:
         warmup = bool(warmup or kwargs.pop("warmup"))
+    requested_stream = None
+    if "stream" in kwargs and "stream" not in python_signature.parameters:
+        requested_stream = kwargs.pop("stream")
     # triton launch-only kwargs that are NOT kernel parameters: drop them so they
     # don't get bound to the @triton.jit signature. The set grew across triton
     # versions (3.2 added Hopper warp-specialisation knobs), so keep it broad.
-    for m in ("grid", "extern_libs", "stream",
+    for m in ("grid", "extern_libs",
               "num_buffers_warp_spec", "num_consumer_groups",
               "reg_dec_producer", "reg_inc_consumer",
               "launch_pdl", "profile_scratch"):
@@ -2272,11 +2291,15 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
 
     # -- which params are constexpr? (use triton's own param metadata if present)
     constexpr_names = set()
+    param_annotations = {}
     params = getattr(jitfn, "params", None)
     if params:
         for p in params:
             if getattr(p, "is_constexpr", False):
                 constexpr_names.add(p.name)
+            ann = getattr(p, "annotation_type", None)
+            if isinstance(ann, str) and ann:
+                param_annotations[p.name] = ann
     else:
         for n, p in python_signature.parameters.items():
             ann = p.annotation
@@ -2395,7 +2418,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
             out_vars.append(val)
         else:
             val = _unwrap_constexpr(val)
-            sig = _scalar_sig(val)
+            sig = param_annotations.get(name) or _scalar_sig(val)
             signature[name] = sig
             runtime_vals.append((name, sig, val))
 
@@ -2526,15 +2549,28 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
             info["scratch"]), file=_sys.stderr)
 
     # The callable case was resolved before materializing its operands.
+    import operator as _operator
     g = grid
+    if isinstance(g, bool):
+        raise JittorTritonError(
+            "invalid triton grid %r for kernel %r: bool is not a valid grid" % (grid, kname))
     if isinstance(g, int):
         g = (g,)
     else:
         try:
-            g = tuple(int(x) for x in g)
-        except (TypeError, ValueError) as e:
+            raw_g = tuple(g)
+        except TypeError as e:
             raise JittorTritonError(
                 "invalid triton grid %r for kernel %r: %s" % (grid, kname, e))
+        if any(isinstance(x, bool) for x in raw_g):
+            raise JittorTritonError(
+                "invalid triton grid %r for kernel %r: bool is not a valid grid" % (grid, kname))
+        try:
+            g = tuple(_operator.index(x) for x in raw_g)
+        except TypeError as e:
+            raise JittorTritonError(
+                "invalid triton grid %r for kernel %r: grid dimensions must be integers (%s)"
+                % (grid, kname, e))
     if not 1 <= len(g) <= 3:
         raise JittorTritonError(
             "triton grid for kernel %r must have 1 to 3 dimensions, got %r" % (kname, g))
@@ -2654,6 +2690,13 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
 
     block = (info["num_warps"] * 32, 1, 1)
     drv.ensure_ctx()
+    if requested_stream is not None:
+        stream_ptr = int(getattr(requested_stream, "cuda_stream", requested_stream))
+        if stream_ptr not in (0, _launch_stream()):
+            drv.check(
+                drv.lib.cuStreamSynchronize(ctypes.c_void_p(stream_ptr)),
+                "cuStreamSynchronize",
+            )
     func = drv.get_function(info["cubin"], info["name"])
     drv.ensure_dynamic_shared(func, info["shared"])  # flash-attn etc. need >48KB
     if os.environ.get("JT_TRITON_DEBUG"):

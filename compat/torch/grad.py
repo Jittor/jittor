@@ -13,7 +13,37 @@ import jittor as jt
 from .. import collectives as _collectives
 
 
+import collections.abc as _collections_abc
 import functools as _functools
+import inspect as _inspect
+
+
+class _ScopedGenerator(_collections_abc.Generator):
+    """Generator wrapper that activates ``scope_factory()`` on every resume/throw/close."""
+
+    def __init__(self, gen, scope_factory):
+        self._gen = gen
+        self._scope_factory = scope_factory
+
+    def __next__(self):
+        with self._scope_factory():
+            return next(self._gen)
+
+    def send(self, value):
+        with self._scope_factory():
+            return self._gen.send(value)
+
+    def throw(self, typ, val=None, tb=None):
+        with self._scope_factory():
+            if val is None and tb is None:
+                return self._gen.throw(typ)
+            if tb is None:
+                return self._gen.throw(typ, val)
+            return self._gen.throw(typ, val, tb)
+
+    def close(self):
+        with self._scope_factory():
+            return self._gen.close()
 
 
 class _GradDecoratorCtx:
@@ -24,17 +54,27 @@ class _GradDecoratorCtx:
         self._scope_factory = scope_factory
         self._func = func if callable(func) else None
 
+    def _wrap_func(self, func):
+        if _inspect.isgeneratorfunction(func):
+            scope_factory = self._scope_factory
+            @_functools.wraps(func)
+            def gen_wrapped(*a, **k):
+                return _ScopedGenerator(func(*a, **k), scope_factory)
+            return gen_wrapped
+        @_functools.wraps(func)
+        def wrapped(*a, **k):
+            with self._scope_factory():
+                return func(*a, **k)
+        return wrapped
+
     def __call__(self, *args, **kwargs):
         # used as @torch.no_grad() returning a decorator, then applied to a func
         if self._func is None and len(args) == 1 and callable(args[0]) and not kwargs:
-            func = args[0]
-            @_functools.wraps(func)
-            def wrapped(*a, **k):
-                with self._scope_factory():
-                    return func(*a, **k)
-            return wrapped
+            return self._wrap_func(args[0])
         # used as @torch.no_grad (bare): self._func was set at construction
         if self._func is not None:
+            if _inspect.isgeneratorfunction(self._func):
+                return self._wrap_func(self._func)(*args, **kwargs)
             with self._scope_factory():
                 return self._func(*args, **kwargs)
         raise TypeError("no_grad/enable_grad misuse")

@@ -201,11 +201,22 @@ class GradScaler:
         raise ValueError("outputs must be a Var or an iterable of Vars")
 
     def _grads(self, optimizer):
+        jt = _jittor()
         gs = []
+        seen = set()
         for pg in getattr(optimizer, "param_groups", []):
-            for g in (pg.get("grads", []) or []):
-                if g is not None:
-                    gs.append(g)
+            group_grads = pg.get("grads")
+            if group_grads:
+                for g in group_grads:
+                    if isinstance(g, jt.Var) and id(g) not in seen:
+                        seen.add(id(g))
+                        gs.append(g)
+            else:
+                for p in (pg.get("params", []) or []):
+                    g = getattr(p, "grad", None)
+                    if isinstance(g, jt.Var) and id(g) not in seen:
+                        seen.add(id(g))
+                        gs.append(g)
         return gs
 
     def unscale_(self, optimizer):

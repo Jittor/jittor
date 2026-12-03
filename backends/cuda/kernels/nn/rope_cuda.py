@@ -92,15 +92,16 @@ def _rotary_embedding_cuda(
                 if (dim >= %(rotary_dim)d) {
                     out_q[index] = q[index];
                 } else {
-                    int position = (int)positions[token];
+                    int64_t position = (int64_t)positions[token];
                     int half = %(rotary_dim)d / 2;
                     int other_dim = dim < half ? dim + half : dim - half;
                     int64_t other_index = index - dim + other_dim;
                     int frequency_dim = dim < half ? dim : dim - half;
+                    int64_t cache_base = position * (int64_t)%(cache_width)d;
                     float cos_value = static_cast<float>(
-                        cache[position * %(cache_width)d + frequency_dim]);
+                        cache[cache_base + frequency_dim]);
                     float sin_value = static_cast<float>(
-                        cache[position * %(cache_width)d + half + frequency_dim]);
+                        cache[cache_base + half + frequency_dim]);
                     out_q[index] = out0_type(rotate(static_cast<float>(q[index]),
                         static_cast<float>(q[other_index]), cos_value, sin_value, dim < half));
                 }
@@ -111,15 +112,16 @@ def _rotary_embedding_cuda(
                 if (dim >= %(rotary_dim)d) {
                     out_k[index] = k[index];
                 } else {
-                    int position = (int)positions[token];
+                    int64_t position = (int64_t)positions[token];
                     int half = %(rotary_dim)d / 2;
                     int other_dim = dim < half ? dim + half : dim - half;
                     int64_t other_index = index - dim + other_dim;
                     int frequency_dim = dim < half ? dim : dim - half;
+                    int64_t cache_base = position * (int64_t)%(cache_width)d;
                     float cos_value = static_cast<float>(
-                        cache[position * %(cache_width)d + frequency_dim]);
+                        cache[cache_base + frequency_dim]);
                     float sin_value = static_cast<float>(
-                        cache[position * %(cache_width)d + half + frequency_dim]);
+                        cache[cache_base + half + frequency_dim]);
                     out_k[index] = out1_type(rotate(static_cast<float>(k[index]),
                         static_cast<float>(k[other_index]), cos_value, sin_value, dim < half));
                 }

@@ -25,7 +25,8 @@ namespace jittor {
 struct Allocator {
     enum Flag {
         _cuda=1,
-        _aligned=2
+        _aligned=2,
+        _managed=4
     };
     int64 used_memory=0, unused_memory=0;
     inline virtual uint64 flags() const { return 0; };
@@ -36,6 +37,7 @@ struct Allocator {
     inline virtual int device() const { return -1; }
     inline bool is_cuda() const { return flags() & _cuda; }
     inline bool is_aligned() const { return flags() & _aligned; }
+    inline bool is_managed() const { return flags() & _managed; }
     virtual const char* name() const = 0;
     // On success write `allocation`, even when this allocator uses the pointer
     // as its token. Nonzero requests must return usable storage or throw;
