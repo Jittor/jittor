@@ -20,6 +20,7 @@ reported anything, and the launcher printed nothing until someone killed it by
 hand. Every extra rank makes this more likely, which is the wrong direction.
 """
 import ast
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -37,6 +38,7 @@ _RANK_0_SLEEPS = """
 import os, sys, time
 rank = int(os.environ["JT_NCCL_RANK"])
 print("rank %d up" % rank, flush=True)
+print("rank_start_monotonic_ns=%d" % time.monotonic_ns(), flush=True)
 if rank == 1:
     sys.exit(7)
 time.sleep(600)
@@ -89,11 +91,34 @@ def _launch(nproc, code, logdir, timeout):
     # The ranks need no GPU, and --backend nccl keeps _detect_backend (which
     # also imports jittor) out of the picture.
     start = time.time()
+    monotonic_start = time.monotonic_ns()
     done = run_python_child(
         [os.fspath(_LAUNCH), "-n", str(nproc), "--backend", "nccl",
          "--logdir", logdir, "--", PYTHON, "-c", code],
         cwd=_REPO_ROOT, merge_stderr=True, timeout=timeout)
-    return done, time.time() - start
+    elapsed = time.time() - start
+    monotonic_end = time.monotonic_ns()
+    # Diagnostic only: the original elapsed value and all assertions remain.
+    rank_starts = {}
+    for rank in range(nproc):
+        log = Path(logdir, "rank%d.log" % rank)
+        if log.is_file():
+            for line in log.read_text().splitlines():
+                if line.startswith("rank_start_monotonic_ns="):
+                    rank_starts[str(rank)] = int(line.split("=", 1)[1])
+    diagnostic = {
+        "elapsed_seconds": elapsed,
+        "monotonic_start_ns": monotonic_start,
+        "monotonic_end_ns": monotonic_end,
+        "rank_start_monotonic_ns": rank_starts,
+        "returncode": done.returncode,
+    }
+    # pytest retains this captured output on failure, after TemporaryDirectory
+    # cleanup. Do not truncate the import/lock messages to the last 3000 bytes.
+    print("launcher timing: " + json.dumps(diagnostic, sort_keys=True))
+    if done.returncode not in (0, 7) or elapsed >= 60:
+        print("launcher complete output:\n" + done.stdout)
+    return done, elapsed
 
 
 class TestLaunchFailurePropagation(unittest.TestCase):
