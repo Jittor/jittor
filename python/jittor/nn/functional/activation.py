@@ -151,7 +151,7 @@ def relu(x, inplace=False):
     return jt.unary(x, "relu")
 
 
-def leaky_relu(x, scale=0.01, negative_slope=None, inplace=False):
+def leaky_relu(x, scale=0.01, inplace=False, *, negative_slope=None):
     # torch spells the slope `negative_slope` (+ an `inplace` flag); accept both.
     if negative_slope is not None:
         scale = negative_slope

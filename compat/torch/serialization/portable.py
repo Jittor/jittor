@@ -516,10 +516,11 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
         _zip = False
     if _zip:
         source_devices = {}
+        view_specs = {}
         return _apply_map_location(
             _load_torch_pt(f, weights_only=weights_only, source_devices=source_devices,
-                           map_location=map_location),
-            map_location, source_devices=source_devices)
+                           map_location=map_location, view_specs=view_specs),
+            map_location, source_devices=source_devices, _view_specs=view_specs)
     if path is not None and path.lower().endswith((".pth", ".pt", ".bin")) and _is_legacy_torch_pickle(path):
         if weights_only:
             raise _pickle.UnpicklingError(
