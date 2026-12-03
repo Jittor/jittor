@@ -301,6 +301,36 @@ def _torch_setitem(self, slices, value):
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     self._check_inplace_autograd()
+    # PyTorch 0-D bool mask indexing selects shape (1, *self.shape) when True
+    # and (0, *self.shape) when False. Native setitem rejects data_dim > out_dim
+    # (setitem_op.cc:192) for both 0-D targets and empty (0, *self.shape) RHS.
+    if (isinstance(slices, _NativeVar)
+            and slices.ndim == 0
+            and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")):
+        selected = bool(slices.item())
+        if not selected:
+            if isinstance(value, _NativeVar):
+                vshape = tuple(int(d) for d in value.shape)
+                expected = (0,) + tuple(int(d) for d in self.shape)
+                if len(vshape) > len(expected):
+                    raise RuntimeError(
+                        f"shape mismatch: value tensor of shape {vshape} cannot be broadcast to indexing result of shape {expected}"
+                    )
+            return self
+        if isinstance(value, _NativeVar):
+            if _var_is_cpu_resident(value) and not _var_is_cpu_resident(self):
+                value = _make_cuda_resident(value)
+            elif not _var_is_cpu_resident(value) and _var_is_cpu_resident(self):
+                value = _make_cpu_resident(value)
+            if value.ndim > self.ndim:
+                value = _strip_assignment_leading_axes(value, self.ndim)
+            updated = value.cast(self.dtype)
+            if tuple(updated.shape) != tuple(self.shape):
+                updated = updated.broadcast(self.shape)
+            _ip(self, updated, preserve_storage=True)
+        else:
+            _ip(self, _owner.jt.full(self.shape, value, dtype=self.dtype), preserve_storage=True)
+        return self
     # Jittor's indexed-assignment backward exposes one gradient row per
     # selected position when a rank-1 parameter is assigned through a lower
     # rank boolean mask (for example Wav2Vec2 SpecAugment's
@@ -362,10 +392,17 @@ def _torch_setitem(self, slices, value):
             value = _make_cpu_resident(value)
         if value.ndim and value.shape[0] == 1:
             parts = slices if isinstance(slices, tuple) else (slices,)
-            if all(not isinstance(part, tuple) and _is_basic_index(part) for part in parts):
+            def _is_scalar_int_var(item):
+                return (isinstance(item, _NativeVar) and item.ndim == 0
+                        and _jittor_dtype_name(item.dtype).startswith(("int", "uint")))
+            if all(not isinstance(part, tuple) and (_is_basic_index(part) or _is_scalar_int_var(part))
+                   for part in parts):
                 # Integer indices remove axes and None inserts axes. Slices
                 # and Ellipsis preserve the rank of the axes they select.
-                removed = sum(isinstance(part, _owner.numbers.Integral) for part in parts)
+                removed = sum(
+                    isinstance(part, _owner.numbers.Integral) or _is_scalar_int_var(part)
+                    for part in parts
+                )
                 inserted = sum(part is None for part in parts)
                 region_rank = self.ndim - removed + inserted
                 if region_rank >= 0:
@@ -374,8 +411,8 @@ def _torch_setitem(self, slices, value):
         mask = slices
         if isinstance(mask, _NativeVar) and _jittor_dtype_name(mask.dtype) in ("bool", "uint8") \
                 and isinstance(value, _NativeVar) \
-                and len(mask.shape) < len(self.shape):
-            # Region selected by a lower-rank bool mask has shape
+                and 0 < len(mask.shape) <= len(self.shape):
+            # Region selected by a bool mask has shape
             # (N, *self.shape[mask.ndim:]). Drop only provably redundant
             # leading singleton axes from value until ranks agree.
             region_rank = 1 + (len(self.shape) - len(mask.shape))

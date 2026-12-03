@@ -853,6 +853,81 @@ def frombuffer(buffer, *, dtype, count=-1, offset=0, requires_grad=False):
         return v
 
 
+def from_file(filename, shared=False, size=0, *, dtype=None, layout=None,
+              device=None, pin_memory=False):
+    """Create a 1-D tensor backed by (or loaded from) a file, matching ``torch.from_file``."""
+    import os as _os
+    import numpy as _np
+
+    g = compatibility_owner(jt)
+    Var = g.Var
+    target_dtype = g.get_default_dtype() if dtype is None else dtype
+    ds = _dtype_to_str(target_dtype)
+    np_dtype = {
+        "bool": _np.bool_,
+        "uint8": _np.uint8,
+        "int8": _np.int8,
+        "uint16": _np.uint16,
+        "int16": _np.int16,
+        "uint32": _np.uint32,
+        "int32": _np.int32,
+        "uint64": _np.uint64,
+        "int64": _np.int64,
+        "float16": _np.float16,
+        "float32": _np.float32,
+        "float64": _np.float64,
+        "complex64": _np.complex64,
+        "complex128": _np.complex128,
+        "bfloat16": _np.uint16,
+    }.get(ds)
+    if np_dtype is None:
+        raise TypeError(f"torch.from_file unsupported dtype: {_jittor_dtype_name(target_dtype)}")
+    path = _os.fspath(filename)
+    itemsize = _np.dtype(np_dtype).itemsize
+    size = int(size)
+    if size < 0:
+        raise RuntimeError(f"from_file: size must be non-negative, got {size}")
+    exists = _os.path.exists(path)
+    if size == 0:
+        if not exists:
+            return g.empty((0,), dtype=target_dtype, device=device)
+        size = _os.path.getsize(path) // itemsize
+    if size == 0:
+        return g.empty((0,), dtype=target_dtype, device=device)
+    needed_bytes = size * itemsize
+    if shared:
+        if exists and _os.path.getsize(path) >= needed_bytes:
+            mode = "r+"
+        else:
+            parent = _os.path.dirname(path)
+            if parent:
+                _os.makedirs(parent, exist_ok=True)
+            with open(path, "r+b" if exists else "w+b") as fh:
+                fh.truncate(needed_bytes)
+            mode = "r+"
+        arr = _np.memmap(path, dtype=np_dtype, mode=mode, shape=(size,))
+    else:
+        if exists:
+            file_bytes = _os.path.getsize(path)
+            if file_bytes >= needed_bytes:
+                arr = _np.fromfile(path, dtype=np_dtype, count=size)
+            else:
+                raw = _np.fromfile(path, dtype=np_dtype, count=file_bytes // itemsize)
+                arr = _np.zeros((size,), dtype=np_dtype)
+                arr[: raw.size] = raw
+        else:
+            arr = _np.zeros((size,), dtype=np_dtype)
+    if ds == "bfloat16":
+        f32 = (arr.astype(_np.uint32) << 16).view(_np.float32)
+        with tensor_frontend(Var, device=device if device is not None else "cpu"):
+            v = from_numpy(_np.ascontiguousarray(f32)).to(dtype=target_dtype)
+    else:
+        v = from_numpy(arr, device=device)
+        if shared and _device_is_cpu(device if device is not None else "cpu"):
+            object.__setattr__(v, "_torch_from_file_memmap", arr)
+    return v
+
+
 class layout:
     """Tensor memory layout descriptor matching ``torch.layout``."""
     __slots__ = ("_name",)
@@ -1383,6 +1458,7 @@ def install(ctx):
     g.from_numpy = from_numpy
 
     g.frombuffer = frombuffer
+    g.from_file = from_file
 
     Size = _TorchSize
     g.Size = Size

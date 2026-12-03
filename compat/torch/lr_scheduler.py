@@ -24,6 +24,21 @@ def _set_lrs(opt, lrs):
     except (AttributeError, TypeError) as exc: swallowed("torch/lr_scheduler.py _set_lrs: opt.lr = lrs[0]", exc)
 
 
+class _enable_get_lr_call:
+    """Context manager matching ``torch.optim.lr_scheduler._enable_get_lr_call``."""
+
+    def __init__(self, o):
+        self.o = o
+
+    def __enter__(self):
+        self.o._get_lr_called_within_step = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.o._get_lr_called_within_step = False
+        return False
+
+
 class LRScheduler:
     _get_lr_called_within_step = False
     _is_initial = False
@@ -68,12 +83,9 @@ class LRScheduler:
         self.__dict__.update(sd)
     def step(self, epoch=None):
         self._step_count += 1
-        self._get_lr_called_within_step = True
-        try:
+        with _enable_get_lr_call(self):
             self.last_epoch = self.last_epoch + 1 if epoch is None else epoch
             lrs = self.get_lr()
-        finally:
-            self._get_lr_called_within_step = False
         _set_lrs(self.optimizer, lrs)
         self._last_lr = _base_lrs(self.optimizer)
 
@@ -595,12 +607,14 @@ def _install_lr_scheduler(g, registry=None):
     if getattr(_optim, "_torch_lr_installed", False):
         _modules.setdefault("torch.optim", _optim)
         if hasattr(_optim, "lr_scheduler"):
+            _optim.lr_scheduler._enable_get_lr_call = _enable_get_lr_call
             _modules.setdefault("torch.optim.lr_scheduler", _optim.lr_scheduler)
         if hasattr(_optim, "swa_utils"):
             _modules.setdefault("torch.optim.swa_utils", _optim.swa_utils)
         return
 
     ns = _types.ModuleType("torch.optim.lr_scheduler")
+    ns._enable_get_lr_call = _enable_get_lr_call
     for _name, _cls in [("LRScheduler", LRScheduler), ("_LRScheduler", LRScheduler),
                         ("LambdaLR", LambdaLR), ("MultiplicativeLR", MultiplicativeLR),
                         ("ConstantLR", ConstantLR), ("LinearLR", LinearLR),
