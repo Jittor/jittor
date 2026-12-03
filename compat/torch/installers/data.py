@@ -225,6 +225,17 @@ class _SequentialSampler(_Sampler):
         return len(self.data_source)
 
 
+class _InfiniteConstantSampler(_Sampler):
+    """Yields ``None`` indefinitely, matching ``torch.utils.data.dataloader._InfiniteConstantSampler``."""
+
+    def __init__(self):
+        super().__init__(None)
+
+    def __iter__(self):
+        while True:
+            yield None
+
+
 class _RandomSampler(_Sampler):
     def __init__(self, data_source, replacement=False, num_samples=None, generator=None):
         self.data_source = data_source
@@ -739,6 +750,10 @@ def _init_worker(loader, base_seed):
 
 
 class _DataLoader:
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
     def __init__(self, dataset, batch_size=1, shuffle=False, sampler=None,
                  batch_sampler=None, num_workers=0, collate_fn=None,
                  pin_memory=False, drop_last=False, timeout=0,
@@ -1283,6 +1298,7 @@ def install(ctx):
         _dataloader_mod.default_collate = _default_collate
         _dataloader_mod._collate_fn_t = _COLLATE_FN_T
         _dataloader_mod._DatasetKind = type("_DatasetKind", (), {"Iterable": 0, "Map": 1})
+        _dataloader_mod._InfiniteConstantSampler = _InfiniteConstantSampler
         _dataloader_mod._BaseDataLoaderIter = _BaseDataLoaderIter
         _dataloader_mod._SingleProcessDataLoaderIter = _SingleProcessDataLoaderIter
         _dataloader_mod._MultiProcessingDataLoaderIter = _MultiProcessingDataLoaderIter

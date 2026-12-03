@@ -811,6 +811,57 @@ class AlphaDropout(nn.Dropout):
         return f"p={self.p}, inplace={self.inplace}"
 
 
+def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
+    """Channel-wise 3D feature-map dropout (``torch.nn.functional.dropout3d``)."""
+    p = float(p)
+    if p < 0.0 or p > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+    if input.ndim not in (4, 5):
+        raise RuntimeError(
+            f"Expected 4D (unbatched) or 5D (batched) input to dropout3d, but got {input.ndim}D"
+        )
+    if not training or p == 0.0:
+        return input
+    if p == 1.0:
+        out = jt.zeros_like(input)
+        if inplace:
+            input.assign(out)
+            return input
+        return out
+    from jittor._core.var import device_scope_like
+    target = get_install_context(jt).target_namespace
+    keep_prob = 1.0 - p
+    mask_shape = tuple(input.shape[:-3]) + (1, 1, 1)
+    with device_scope_like(input):
+        with jt.no_grad():
+            mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
+        out = input * mask * (1.0 / keep_prob)
+    if inplace:
+        input.assign(out)
+        return input
+    return out
+
+
+class Dropout3d(nn.Dropout):
+    """Randomly zero out entire 3D channels (``torch.nn.Dropout3d``)."""
+
+    _torch_inplace_patched = True
+
+    def __init__(self, p=0.5, inplace=False):
+        nn.Module.__init__(self)
+        p = float(p)
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        self.p = p
+        self.inplace = bool(inplace)
+
+    def execute(self, input):
+        return _dropout3d_fn(input, self.p, self.is_training(), self.inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
+
 def _slice_batch_item(obj, idx, batch_dim):
     if isinstance(obj, jt.Var):
         sl = [slice(None)] * obj.ndim

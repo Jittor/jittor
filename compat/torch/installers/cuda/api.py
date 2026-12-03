@@ -1571,6 +1571,130 @@ def _api_mp_set_sharing_strategy(new_strategy):
     _mp_sharing_strategy = new_strategy
 
 
+class ProcessException(Exception):
+    """Base exception for errors raised in ``torch.multiprocessing.start_processes``."""
+
+    def __init__(self, msg, error_index, pid):
+        super().__init__(msg)
+        self.msg = msg
+        self.error_index = error_index
+        self.pid = pid
+
+
+class ProcessRaisedException(ProcessException, RuntimeError):
+    """Raised when a spawned worker process terminates with a Python exception."""
+
+    def __init__(self, msg, error_index, error_pid):
+        super().__init__(msg, error_index, error_pid)
+
+
+class ProcessExitedException(ProcessException, RuntimeError):
+    """Raised when a spawned worker process exits abnormally."""
+
+    def __init__(self, msg, error_index, error_pid, exit_code, signal_name=None):
+        super().__init__(msg, error_index, error_pid)
+        self.exit_code = exit_code
+        self.signal_name = signal_name
+
+
+def _mp_worker_entry(fn, rank, args, error_queue):
+    try:
+        fn(rank, *args)
+    except KeyboardInterrupt:
+        return
+    except Exception:
+        import sys
+        import traceback
+        error_queue.put(traceback.format_exc())
+        sys.exit(1)
+
+
+class ProcessContext:
+    """Handle returned by ``torch.multiprocessing.start_processes(..., join=False)``."""
+
+    def __init__(self, processes, error_queues):
+        self.processes = processes
+        self.error_queues = error_queues
+
+    def pids(self):
+        return [int(proc.pid) for proc in self.processes if proc.pid is not None]
+
+    def _terminate_remaining(self):
+        for proc in self.processes:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in self.processes:
+            proc.join(timeout=5.0)
+
+    def join(self, timeout=None, grace_period=None):
+        import time as _time
+
+        deadline = None if timeout is None else (_time.monotonic() + float(timeout))
+        for proc in self.processes:
+            if not proc.is_alive():
+                continue
+            if deadline is None:
+                proc.join()
+            else:
+                remaining = max(0.0, deadline - _time.monotonic())
+                proc.join(timeout=remaining)
+
+        for idx, (proc, eq) in enumerate(zip(self.processes, self.error_queues)):
+            err_msg = None if eq.empty() else eq.get()
+            if err_msg is not None:
+                self._terminate_remaining()
+                raise ProcessRaisedException(
+                    f"\n\n-- Process {idx} terminated with the following error:\n{err_msg}",
+                    idx,
+                    proc.pid,
+                )
+            if proc.exitcode is not None and proc.exitcode != 0:
+                self._terminate_remaining()
+                raise ProcessExitedException(
+                    f"process {idx} terminated with exit code {proc.exitcode}",
+                    idx,
+                    proc.pid,
+                    proc.exitcode,
+                )
+        return all(not proc.is_alive() for proc in self.processes)
+
+
+def _api_mp_start_processes(
+    fn, args=(), nprocs=1, join=True, daemon=False, start_method="spawn"
+):
+    import multiprocessing as _stdlib_mp
+
+    mp_ctx = _stdlib_mp.get_context(start_method)
+    error_queues = []
+    processes = []
+    for rank in range(int(nprocs)):
+        error_queue = mp_ctx.SimpleQueue()
+        proc = mp_ctx.Process(
+            target=_mp_worker_entry,
+            args=(fn, rank, tuple(args), error_queue),
+            daemon=daemon,
+        )
+        proc.start()
+        error_queues.append(error_queue)
+        processes.append(proc)
+    context = ProcessContext(processes, error_queues)
+    if not join:
+        return context
+    while not context.join():
+        continue
+    return None
+
+
+def _api_mp_spawn(fn, args=(), nprocs=1, join=True, daemon=False, start_method="spawn"):
+    return _api_mp_start_processes(
+        fn, args=args, nprocs=nprocs, join=join, daemon=daemon, start_method=start_method
+    )
+
+
+def _api_c_nn_linear(input, weight, bias=None):
+    return get_install_context(jt).target_namespace.nn.functional.linear(input, weight, bias)
+
+
 class StorageWeakRef:
     """Weak reference wrapper matching ``torch.multiprocessing.reductions.StorageWeakRef``."""
 

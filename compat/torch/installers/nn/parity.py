@@ -1,11 +1,77 @@
 import abc
+import contextlib
 from ...fidelity import Fidelity, register_fidelity
+from ..compiler import _func_resolve
 
 def _functional_call(target, parameters, args=(), kwargs=None):
     return target(*args, **(kwargs or {}))
 
 register_fidelity("torch.nn.utils.stateless.functional_call", _functional_call,
     Fidelity.UNIMPLEMENTED, "Calls the target with its existing parameters; supplied replacements are ignored")
+
+@contextlib.contextmanager
+def _reparametrize_module(
+    module,
+    parameters_and_buffers,
+    tie_weights=False,
+    strict=False,
+    stack_weights=False,
+):
+    """Temporarily rebind parameters and buffers on ``module`` and restore on exit."""
+    if isinstance(parameters_and_buffers, (list, tuple)):
+        merged = {}
+        for mapping in parameters_and_buffers:
+            merged.update(mapping)
+        parameters_and_buffers = merged
+    else:
+        parameters_and_buffers = dict(parameters_and_buffers)
+
+    tied_aliases = {}
+    if tie_weights:
+        for attr_map_name in ("named_parameters", "named_buffers"):
+            finder = getattr(module, attr_map_name, None)
+            if finder is None:
+                continue
+            try:
+                pairs = list(finder(remove_duplicate=False))
+            except TypeError:
+                pairs = list(finder())
+            for full_name, tensor in pairs:
+                if tensor is not None:
+                    tied_aliases.setdefault(id(tensor), []).append(full_name)
+
+    saved = []
+    seen_targets = set()
+    try:
+        for name, val in parameters_and_buffers.items():
+            owner, attr = _func_resolve(module, name)
+            has_attr = hasattr(owner, attr)
+            if strict and not has_attr:
+                raise RuntimeError(
+                    f"Unexpected key {name!r} in parameters_and_buffers for {type(module).__name__}"
+                )
+            orig = getattr(owner, attr, None)
+            key = (id(owner), attr)
+            if key not in seen_targets:
+                saved.append((owner, attr, orig, has_attr))
+                seen_targets.add(key)
+            setattr(owner, attr, val)
+            if tie_weights and orig is not None:
+                for alias_name in tied_aliases.get(id(orig), ()):
+                    alias_owner, alias_attr = _func_resolve(module, alias_name)
+                    alias_key = (id(alias_owner), alias_attr)
+                    if alias_key not in seen_targets:
+                        saved.append((alias_owner, alias_attr, getattr(alias_owner, alias_attr, None), True))
+                        seen_targets.add(alias_key)
+                        setattr(alias_owner, alias_attr, val)
+        yield
+    finally:
+        for owner, attr, orig, had_attr in reversed(saved):
+            if had_attr:
+                setattr(owner, attr, orig)
+            elif hasattr(owner, attr):
+                delattr(owner, attr)
+
 
 def abc_base(name, *concrete):
     base = abc.ABCMeta(name, (object,), {})
@@ -211,4 +277,22 @@ def install_parity(ctx):
         "functional_call",
         _functional_call,
     )
+    stateless._reparametrize_module = _reparametrize_module
     nn.utils.stateless = stateless
+
+    rnn_mod = registry.ensure("torch.nn.modules.rnn")
+    rnn_mod.RNNCellBase = getattr(
+        rnn_mod,
+        "RNNCellBase",
+        abc_base(
+            "RNNCellBase",
+            getattr(nn, "RNNCell", None),
+            getattr(nn, "LSTMCell", None),
+            getattr(nn, "GRUCell", None),
+        ),
+    )
+    for name in ("RNNBase", "RNN", "LSTM", "GRU", "RNNCell", "LSTMCell", "GRUCell"):
+        value = getattr(nn, name, None)
+        if value is not None:
+            setattr(rnn_mod, name, value)
+    modules.rnn = rnn_mod

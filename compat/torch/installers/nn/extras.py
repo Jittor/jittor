@@ -84,7 +84,7 @@ from .lazy import (
     make_lazy_linear, make_non_dynamically_quantizable_linear,
     make_uninitialized_parameter,
 )
-from ...frontend import make_buffer_type
+from ...frontend import _ParameterMeta, make_buffer_type
 from .extra_api import (
     _api_flex_mod_create_block_mask,
     _api_flex_mod_and_masks,
@@ -221,7 +221,8 @@ def _install_nn_extras(nn, registry=None):
     nn.UninitializedParameter = UninitializedParameter
     nn.UninitializedBuffer = UninitializedBuffer
     if param_mod is not None:
-        for _name, _value in (("Buffer", Buffer),
+        for _name, _value in (("_ParameterMeta", _ParameterMeta),
+                              ("Buffer", Buffer),
                               ("UninitializedTensorMixin", UninitializedTensorMixin),
                               ("UninitializedParameter", UninitializedParameter),
                               ("UninitializedBuffer", UninitializedBuffer),
@@ -250,6 +251,8 @@ def _install_nn_extras(nn, registry=None):
     _mk_nn_submod(_modules, modules_pkg, "lazy", LazyModuleMixin=LazyModuleMixin)
     if not hasattr(nn, "AlphaDropout"):
         nn.AlphaDropout = _adapt_extra(_extra_api.AlphaDropout, active_registry)
+    if not hasattr(nn, "Dropout3d"):
+        nn.Dropout3d = _adapt_extra(_extra_api.Dropout3d, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "dropout",
                   _DropoutNd=getattr(nn, "Dropout", None),
                   Dropout=getattr(nn, "Dropout", None),

@@ -883,6 +883,10 @@ def _api_fake_tensor_is_fake(tensor=None):
     return False
 
 
+def _api_fake_tensor_maybe_get_fake_mode(t):
+    return getattr(t, "fake_mode", None)
+
+
 def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
     return None
 
@@ -1201,6 +1205,7 @@ def install(ctx):
             _api_fake_tensor_unset_fake_temporarily
         )
         _fake_tensor.is_fake = _api_fake_tensor_is_fake
+        _fake_tensor.maybe_get_fake_mode = _api_fake_tensor_maybe_get_fake_mode
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor

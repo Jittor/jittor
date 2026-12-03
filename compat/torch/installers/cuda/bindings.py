@@ -7,6 +7,9 @@ from .api import (
     DisableTorchFunctionSubclass,
     EXPECTED,
     OutOfMemoryError,
+    ProcessContext,
+    ProcessExitedException,
+    ProcessRaisedException,
     StorageWeakRef,
     TensorType,
     TorchFunctionMode,
@@ -34,6 +37,7 @@ from .api import (
     _api_c_mod__cpu_is_amx_tile_supported,
     _api_c_mod__cpu_is_vnni_supported,
     _api_c_mod__log_api_usage_once,
+    _api_c_nn_linear,
     _api_cpu_get_cpu_capability,
     _api_cuda__is_in_bad_fork,
     _api_cuda_backend_enable_cudnn_sdp,
@@ -100,6 +104,8 @@ from .api import (
     _api_mp_reductions_rebuild_tensor,
     _api_mp_reductions_reduce_tensor,
     _api_mp_set_sharing_strategy,
+    _api_mp_spawn,
+    _api_mp_start_processes,
     _api_mps_current_allocated_memory,
     _api_mps_driver_allocated_memory,
     _api_mps_is_available,
@@ -338,9 +344,11 @@ def _install_cuda(g, registry=None):
     import importlib as _importlib
     _mp_spawn = _importlib.import_module("multiprocessing.spawn")
     _modules["torch.multiprocessing.spawn"] = _mp_spawn
-    for _spawn_exception in ("ProcessRaisedException", "ProcessExitedException"):
-        if not hasattr(_mp_spawn, _spawn_exception):
-            setattr(_mp_spawn, _spawn_exception, type(_spawn_exception, (RuntimeError,), {}))
+    _mp_spawn.ProcessRaisedException = ProcessRaisedException
+    _mp_spawn.ProcessExitedException = ProcessExitedException
+    _mp_spawn.ProcessContext = ProcessContext
+    _mp_spawn.start_processes = _api_mp_start_processes
+    _mp_spawn.spawn = _api_mp_spawn
     _mp_reductions = _types.ModuleType("torch.multiprocessing.reductions")
     _mp_reductions.reduce_tensor = _api_mp_reductions_reduce_tensor
     _mp_reductions.rebuild_cuda_tensor = _api_mp_reductions_rebuild_cuda_tensor
@@ -349,6 +357,11 @@ def _install_cuda(g, registry=None):
     _modules["torch.multiprocessing.reductions"] = _mp_reductions
     try:
         g.multiprocessing.reductions = _mp_reductions
+        g.multiprocessing.spawn = _api_mp_spawn
+        g.multiprocessing.start_processes = _api_mp_start_processes
+        g.multiprocessing.ProcessContext = ProcessContext
+        g.multiprocessing.ProcessRaisedException = ProcessRaisedException
+        g.multiprocessing.ProcessExitedException = ProcessExitedException
         if not hasattr(g.multiprocessing, "get_all_sharing_strategies"):
             g.multiprocessing.get_all_sharing_strategies = _api_mp_get_all_sharing_strategies
         if not hasattr(g.multiprocessing, "get_sharing_strategy"):
@@ -402,6 +415,7 @@ def _install_cuda(g, registry=None):
         c_mod._distributed_c10d = _types.SimpleNamespace(Reducer=type("Reducer", (), {}))
         nn_c = _types.ModuleType("torch._C._nn")
         nn_c._parse_to = _parse_to
+        nn_c.linear = _api_c_nn_linear
         c_mod._nn = nn_c
         cpu_c = _types.ModuleType("torch._C._cpu")
         cpu_c._is_amx_tile_supported = _api_c_mod__cpu_is_amx_tile_supported

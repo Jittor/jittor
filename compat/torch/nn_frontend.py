@@ -186,11 +186,85 @@ def _init_group_norm(native_init, module, num_groups, num_channels, eps=1e-5,
 
 
 def _init_instance_norm(native_init, module, num_features, eps=1e-5, momentum=0.1,
-                        affine=False, is_train=True, sync=True):
-    native_init(module, num_features, eps, momentum, affine, is_train, sync)
+                        affine=False, track_running_stats=False, device=None,
+                        dtype=None, *, is_train=True, sync=True):
+    native_init(module, num_features, eps, 0.1, affine, is_train, sync)
+    module.momentum = momentum
+    module.track_running_stats = bool(track_running_stats)
     if not affine:
         module.weight = None
         module.bias = None
+    if module.track_running_stats:
+        backend = module._nn_frontend_owner.backend
+        module.register_buffer(
+            "running_mean", backend.zeros((num_features,), dtype="float32").stop_grad()
+        )
+        module.register_buffer(
+            "running_var", backend.ones((num_features,), dtype="float32").stop_grad()
+        )
+        module.register_buffer(
+            "num_batches_tracked", backend.array(0, dtype="int64").stop_grad()
+        )
+    else:
+        module.register_buffer("running_mean", None)
+        module.register_buffer("running_var", None)
+        module.register_buffer("num_batches_tracked", None)
+
+
+def _instance_norm_execute(self, x):
+    backend = self._nn_frontend_owner.backend
+    if not getattr(self, "track_running_stats", False):
+        return backend.nn.instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
+    ndim = int(x.ndim)
+    c = int(self.num_features)
+    if ndim >= 3 and int(x.shape[1]) == c:
+        batched = True
+        spatial_dims = tuple(range(2, ndim))
+        bcast_shape = (1, c) + (1,) * (ndim - 2)
+    elif ndim >= 2 and int(x.shape[0]) == c:
+        batched = False
+        spatial_dims = tuple(range(1, ndim))
+        bcast_shape = (c,) + (1,) * (ndim - 1)
+    else:
+        return backend.nn.instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
+    if self.is_training() or self.running_mean is None or self.running_var is None:
+        mean = x.mean(dims=spatial_dims, keepdims=True)
+        diff = x - mean
+        var = (diff * diff).mean(dims=spatial_dims, keepdims=True)
+        out = diff / backend.sqrt(var + self.eps)
+        if self.is_training() and self.running_mean is not None and self.running_var is not None:
+            n_spatial = 1
+            for d in spatial_dims:
+                n_spatial *= int(x.shape[d])
+            with backend.no_grad():
+                if self.num_batches_tracked is not None:
+                    self.num_batches_tracked.assign(self.num_batches_tracked + 1)
+                if self.momentum is None:
+                    factor = 1.0 / float(self.num_batches_tracked.item())
+                else:
+                    factor = float(self.momentum)
+                var_unbiased = var * (float(n_spatial) / float(n_spatial - 1)) if n_spatial > 1 else var
+                if batched:
+                    stat_mean = mean.mean(dims=(0,)).reshape((c,))
+                    stat_var = var_unbiased.mean(dims=(0,)).reshape((c,))
+                else:
+                    stat_mean = mean.reshape((c,))
+                    stat_var = var_unbiased.reshape((c,))
+                self.running_mean.assign(
+                    (1.0 - factor) * self.running_mean + factor * stat_mean.cast(self.running_mean.dtype)
+                )
+                self.running_var.assign(
+                    (1.0 - factor) * self.running_var + factor * stat_var.cast(self.running_var.dtype)
+                )
+    else:
+        r_mean = self.running_mean.reshape(bcast_shape).cast(x.dtype)
+        r_var = self.running_var.reshape(bcast_shape).cast(x.dtype)
+        out = (x - r_mean) / backend.sqrt(r_var + self.eps)
+    if self.weight is not None:
+        out = out * self.weight.reshape(bcast_shape)
+    if self.bias is not None:
+        out = out + self.bias.reshape(bcast_shape)
+    return out
 
 
 class LayerInitializer:
@@ -358,6 +432,8 @@ class NNFrontendOwner:
             "__init__": LayerInitializer(self, native),
             "_torch_native_layer": native,
         }
+        if native is getattr(self.backend.nn, "InstanceNorm", None):
+            namespace["execute"] = _instance_norm_execute
         # `super(nn.Linear, self).__init__()` must reach `nn.Module.__init__`,
         # as it does in torch, where Linear's next base is Module. PEFT's VERA
         # and BoFT adapters write exactly that. The super lookup reads only
@@ -420,6 +496,7 @@ def prepare_nn_namespace(context):
     # Parameter's public module may not exist in the native tree yet.
     parameter_module = types.ModuleType("torch.nn.parameter")
     setattr(parameter_module, "Parameter", Parameter)
+    setattr(parameter_module, "_ParameterMeta", type(Parameter))
     setattr(parameter_module, "ParameterList", ParameterList)
     setattr(parameter_module, "ParameterDict", ParameterDict)
     source_parameter_module = getattr(backend.nn, "parameter", None)

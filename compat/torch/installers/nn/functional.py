@@ -736,6 +736,9 @@ def _install_functional(ctx):
     if not hasattr(F, "alpha_dropout"):
         from .extra_api import _alpha_dropout_fn
         F.alpha_dropout = _alpha_dropout_fn
+    if not hasattr(F, "dropout3d"):
+        from .extra_api import _dropout3d_fn
+        F.dropout3d = _dropout3d_fn
     if not hasattr(F, "triplet_margin_loss"):
         F.triplet_margin_loss = _triplet
     if not hasattr(F, "poisson_nll_loss"):

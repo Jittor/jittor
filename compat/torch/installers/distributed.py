@@ -1434,6 +1434,24 @@ def _api_rpc_shutdown(*a, **k):
     return None
 
 
+def _api_rpc_is_initialized():
+    return False
+
+
+def _api_rpc_require_initialized(func):
+    import functools
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if not _api_rpc_is_initialized():
+            raise RuntimeError(
+                "RPC has not been initialized. Call torch.distributed.rpc.init_rpc first."
+            )
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
 def _api_symmetric_memory_is_symm_mem_enabled_for_group(*a, **k):
     return False
 
@@ -1641,9 +1659,19 @@ def _install_distributed(g, registry=None):
     if rpc is None:
         rpc = _types.ModuleType("torch.distributed.rpc")
         _modules["torch.distributed.rpc"] = rpc
+    rpc.__path__ = getattr(rpc, "__path__", [])
     rpc.is_available = _api_rpc_is_available
     rpc.init_rpc = _api_rpc_init_rpc
     rpc.shutdown = _api_rpc_shutdown
+    rpc_api = _modules.get("torch.distributed.rpc.api")
+    if rpc_api is None:
+        rpc_api = _types.ModuleType("torch.distributed.rpc.api")
+        _modules["torch.distributed.rpc.api"] = rpc_api
+    rpc_api._require_initialized = _api_rpc_require_initialized
+    rpc_api._is_initialized = _api_rpc_is_initialized
+    rpc_api.init_rpc = _api_rpc_init_rpc
+    rpc_api.shutdown = _api_rpc_shutdown
+    rpc.api = rpc_api
     dist.rpc = rpc
 
     optim = _modules.get("torch.distributed.optim")
