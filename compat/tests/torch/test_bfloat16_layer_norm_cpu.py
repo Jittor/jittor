@@ -137,6 +137,26 @@ class TestBFloat16LayerNormCpu:
         finally:
             torch.set_num_threads(previous)
 
+    def test_zero_normalized_dimensions_keep_shapes_and_gradient_domains(self, device):
+        # Native Torch 2.13 accepts zero normalized dimensions, including
+        # nonempty outer dimensions. Both affine gradients are empty FP32.
+        with forbid_backend_fallbacks():
+            for shape, normalized in (((2, 0), (0,)), ((0, 0), (0,)),
+                                      ((2, 3, 0), (3, 0))):
+                for affine in (False, True):
+                    x = torch.empty(shape, dtype=torch.bfloat16, requires_grad=True)
+                    weight = torch.empty(normalized, dtype=torch.float32, requires_grad=True) if affine else None
+                    bias = torch.empty(normalized, dtype=torch.float32, requires_grad=True) if affine else None
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        out = torch.nn.functional.layer_norm(x, normalized, weight, bias)
+                    targets = (x, weight, bias) if affine else (x,)
+                    gradients = torch.autograd.grad(out.float().sum(), targets)
+                    assert tuple(out.shape) == shape and out.dtype == torch.bfloat16
+                    for gradient, target in zip(gradients, targets):
+                        assert tuple(gradient.shape) == tuple(target.shape)
+                        assert gradient.dtype == target.dtype
+                        assert _snapshot(gradient).size == 0
+
     def test_mixed_affine_reduction_remains_differentiable(self, device):
         i = np.arange(28).reshape(7, 4)
         values = ((i * i + 3 * i) % 37 - 18).astype(np.float32) / 8

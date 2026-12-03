@@ -344,15 +344,25 @@ class _LayerNormMixedAffineSum(jt.Function):
         # nested regions, rather than baking a configured thread count into JIT.
         return jt.code(
             [rows.shape[1]], "float32", [rows],
-            cpu_header='#include <omp.h>\n#include <vector>\n#include "type/fp16_compute.h"',
+            cpu_header='#ifdef _OPENMP\n#include <omp.h>\n#endif\n#include <vector>\n#include "type/fp16_compute.h"',
             cpu_src=r"""
                 const int64_t M = in0_shape0, N = in0_shape1;
+                #ifdef _OPENMP
                 const int capacity = omp_in_parallel() ? 1 : omp_get_max_threads();
+                #else
+                const int capacity = 1;
+                #endif
                 std::vector<float> partials(size_t(capacity) * N, 0.0f);
+                #ifdef _OPENMP
                 #pragma omp parallel if(M > 1 && !omp_in_parallel())
+                #endif
                 {
+                    #ifdef _OPENMP
                     const int tid = omp_get_thread_num();
                     const int team = omp_get_num_threads();
+                    #else
+                    const int tid = 0, team = 1;
+                    #endif
                     const int64_t tasks = std::min<int64_t>(team, M);
                     const int64_t chunk = tasks ? (M + tasks - 1) / tasks : 0;
                     const int64_t start = tid * chunk;
