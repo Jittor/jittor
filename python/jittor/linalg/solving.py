@@ -461,8 +461,14 @@ class _Slogdet(Function):
         det_s = xt.shape[:-2]
         if len(det_s) == 0:
             det_s.append(1)
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        dname = _dtype_name(xt.dtype)
+        logabs_dtype = (
+            "float64" if dname == "complex128"
+            else ("float32" if dname == "complex64" else xt.dtype)
+        )
         self.sign, self.logabs = jt.numpy_code(
-            [det_s, det_s], [xt.dtype, xt.dtype], [xt], _slogdet_forward)
+            [det_s, det_s], [xt.dtype, logabs_dtype], [xt], _slogdet_forward)
         return self.sign, self.logabs
 
     def grad(self, gsign, glogabs):

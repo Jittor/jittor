@@ -1317,6 +1317,12 @@ Returns a handle that removes both halves.
                         v = v[k]
                     elif k.isdigit() and (ori_int(k) in v.layers):
                         v = v[ori_int(k)]
+                    elif hasattr(v, k):
+                        v = getattr(v, k)
+                        if v is None:
+                            continue
+                        assert isinstance(v, (Module, Var)), \
+                            f"expect a jittor Module or Var, but got <{v.__class__.__name__}>, key: {key}"
                     else:
                         end=1
                         break

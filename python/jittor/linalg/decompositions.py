@@ -154,48 +154,7 @@ class _SVD(Function):
         return self.u, self.s, self.v
 
     def grad(self, gu, gs, gvh):
-        import jittor as jt
-        x = self.x
-        complex_input = _is_native_complex(x)
-        m, n = x.shape[-2:]
-        k = min(m, n)
-        u_live, s_live, vh_live = _svd_reduced(x)
-        u = _reconnect(self.u, u_live)
-        s = _reconnect(self.s, s_live)
-        vh = _reconnect(self.v, vh_live)
-        s = s.real if complex_input else s
-        v = _conj_T(vh)
-        tol = _resolution(x, u, s, vh)
-        f = _spectral_gaps(_differences(s) * (s.unsqueeze(-2) + s.unsqueeze(-1)), s, tol)
-        s_inv = _guarded_reciprocal(s, (s.detach() > tol).cast(s.dtype))
-        s_i = s.unsqueeze(-1)
-        s_j = s.unsqueeze(-2)
-        t = None
-        def add(term):
-            return term if t is None else t + term
-        if gu is not None:
-            utgu = jt.matmul(_conj_T(u), gu)
-            t = add((f * (utgu - _conj_T(utgu))) * s_j)
-            if complex_input:
-                t = t + _diag_embed(_diag_of(utgu).imag * s_inv / 2, k) * 1j
-        if gs is not None:
-            t = add(_diag_embed(gs.real if complex_input else gs, k)
-                    * ((1 + 0j) if complex_input else 1))
-        if gvh is not None:
-            vtgv = jt.matmul(_conj_T(v), _conj_T(gvh))
-            t = add(s_i * (f * (vtgv - _conj_T(vtgv))))
-            if complex_input:
-                t = t - _diag_embed(_diag_of(vtgv).imag * s_inv / 2, k) * 1j
-        if t is None:
-            return jt.zeros_like(x)
-        dA = jt.matmul(jt.matmul(u, t), vh)
-        if gu is not None and m > k:
-            projected = gu - jt.matmul(u, jt.matmul(_conj_T(u), gu))
-            dA = dA + jt.matmul(projected * s_inv.unsqueeze(-2), vh)
-        if gvh is not None and n > k:
-            projected = gvh - jt.matmul(jt.matmul(gvh, v), vh)
-            dA = dA + jt.matmul(u * s_inv.unsqueeze(-2), projected)
-        return dA
+        return _svd_reduced_backward(self.x, self.u, self.s, self.v, gu, gs, gvh)
 
 
 def _svd_reduced(x):
@@ -216,38 +175,95 @@ def _svd_reduced(x):
     return u, s, v
 
 
+def _svd_reduced_backward(x, u_saved, s_saved, vh_saved, gu, gs, gvh):
+    import jittor as jt
+    complex_input = _is_native_complex(x)
+    m, n = x.shape[-2:]
+    k = min(m, n)
+    u_live, s_live, vh_live = _svd_reduced(x)
+    u = _reconnect(u_saved, u_live)
+    s = _reconnect(s_saved, s_live)
+    vh = _reconnect(vh_saved, vh_live)
+    s = s.real if complex_input else s
+    v = _conj_T(vh)
+    tol = _resolution(x, u, s, vh)
+    f = _spectral_gaps(_differences(s) * (s.unsqueeze(-2) + s.unsqueeze(-1)), s, tol)
+    s_inv = _guarded_reciprocal(s, (s.detach() > tol).cast(s.dtype))
+    s_i = s.unsqueeze(-1)
+    s_j = s.unsqueeze(-2)
+    t = None
+    def add(term):
+        return term if t is None else t + term
+    if gu is not None:
+        utgu = jt.matmul(_conj_T(u), gu)
+        t = add((f * (utgu - _conj_T(utgu))) * s_j)
+        if complex_input:
+            t = t + _diag_embed(_diag_of(utgu).imag * s_inv / 2, k) * 1j
+    if gs is not None:
+        t = add(_diag_embed(gs.real if complex_input else gs, k)
+                * ((1 + 0j) if complex_input else 1))
+    if gvh is not None:
+        vtgv = jt.matmul(_conj_T(v), _conj_T(gvh))
+        t = add(s_i * (f * (vtgv - _conj_T(vtgv))))
+        if complex_input:
+            t = t - _diag_embed(_diag_of(vtgv).imag * s_inv / 2, k) * 1j
+    if t is None:
+        return jt.zeros_like(x)
+    dA = jt.matmul(jt.matmul(u, t), vh)
+    if gu is not None and m > k:
+        projected = gu - jt.matmul(u, jt.matmul(_conj_T(u), gu))
+        dA = dA + jt.matmul(projected * s_inv.unsqueeze(-2), vh)
+    if gvh is not None and n > k:
+        projected = gvh - jt.matmul(jt.matmul(gvh, v), vh)
+        dA = dA + jt.matmul(u * s_inv.unsqueeze(-2), projected)
+    return dA
+
+
+class _SVDFull(Function):
+    def __init__(self, x):
+        self.x = x
+
+    def execute(self, xt):
+        import jittor as jt
+        @_host_lapack
+        def forward_code(np, data):
+            a = data["inputs"][0]
+            u, s, v = data["outputs"]
+            tu, ts, tv = np.linalg.svd(a, full_matrices=1)
+            np.copyto(u, tu)
+            np.copyto(s, ts)
+            np.copyto(v, tv)
+
+        m, n = xt.shape[-2:]
+        k = min(m, n)
+        su = list(xt.shape[:-2]) + [m, m]
+        sv = list(xt.shape[:-2]) + [n, n]
+        ss = list(xt.shape[:-2]) + [k]
+        self.u, self.s, self.v = jt.numpy_code(
+            [su, ss, sv],
+            [xt.dtype, xt.dtype, xt.dtype],
+            [xt],
+            forward_code,
+        )
+        return self.u, self.s, self.v
+
+    def grad(self, gu, gs, gvh):
+        m, n = self.x.shape[-2:]
+        k = min(m, n)
+        u_red = self.u[..., :, :k]
+        vh_red = self.v[..., :k, :]
+        gu_red = None if gu is None else gu[..., :, :k]
+        gvh_red = None if gvh is None else gvh[..., :k, :]
+        return _svd_reduced_backward(self.x, u_red, self.s, vh_red, gu_red, gs, gvh_red)
+
+
 def _svd_full(x):
     r'''
     Full SVD: A = U @ diag(S) @ Vh with U:(...,M,M), S:(...,K), Vh:(...,N,N),
-    K=min(M,N). This is torch's ``full_matrices=True`` form for non-square A
-    (for square A the reduced form already has these shapes, so the caller uses
-    the differentiable reduced path instead). The extra (range-complement)
-    columns of U / rows of Vh have no well-defined gradient, so this path is a
-    numpy forward only (no backward) — matching the project's torch_shim, which
-    likewise falls back to numpy for full non-square SVD. Use ``full_matrices=
-    False`` (or :func:`svdvals`) when you need gradients.
+    K=min(M,N). Supports differentiation through S and the leading K singular
+    vectors via the reduced backward rule.
     '''
-    import jittor as jt
-    @_host_lapack
-    def forward_code(np, data):
-        a = data["inputs"][0]
-        u, s, v = data["outputs"]
-        tu, ts, tv = np.linalg.svd(a, full_matrices=1)
-        np.copyto(u, tu)
-        np.copyto(s, ts)
-        np.copyto(v, tv)
-
-    m, n = x.shape[-2:]
-    k = min(m, n)
-    su = list(x.shape[:-2]) + [m, m]
-    sv = list(x.shape[:-2]) + [n, n]
-    ss = list(x.shape[:-2]) + [k]
-    u, s, v = jt.numpy_code(
-        [su, ss, sv],
-        [x.dtype, x.dtype, x.dtype],
-        [x],
-        forward_code,
-    )
+    u, s, v = _SVDFull(x)(x)
     return u, s, v
 
 

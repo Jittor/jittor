@@ -342,7 +342,8 @@ def _cufft_2d(value, sizes, dims, inverse, norm=None):
 
 def _dft_mats(size, inverse, like):
     context = dispatch_context(like)
-    key = (int(size), bool(inverse), context.backend, context.device_id)
+    real_dtype = "float64" if _jittor_dtype_name(like.dtype) in ("float64", "complex128") else "float32"
+    key = (int(size), bool(inverse), real_dtype, context.backend, context.device_id)
     cached = _dft_mat_cache.get(key)
     if cached is not None:
         _dft_mat_cache.move_to_end(key)
@@ -352,8 +353,8 @@ def _dft_mats(size, inverse, like):
     if not inverse:
         angle = -angle
     matrices = (
-        jt.array(np.cos(angle).astype("float32")),
-        jt.array(np.sin(angle).astype("float32")),
+        jt.array(np.cos(angle).astype(real_dtype), dtype=real_dtype),
+        jt.array(np.sin(angle).astype(real_dtype), dtype=real_dtype),
     )
     if context.device_id >= 0:
         matrices = tuple(matrix.to_device(context.device_id) for matrix in matrices)

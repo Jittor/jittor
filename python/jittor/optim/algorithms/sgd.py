@@ -212,6 +212,7 @@ class SGD(Optimizer):
 
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
         values = group["values"] = []
         for p in group["params"]:
             values.append(_momentum_buffer(p))

@@ -1139,6 +1139,8 @@ def _dropout_init(self, p=0.5, inplace=False, *a, **k):
     initializers = get_install_context(jt).state["nn_extra_native"]["dropout_initializers"]
     for base in type(self).__mro__:
         if base in initializers:
+            if not a and "is_train" not in k:
+                k["is_train"] = True
             return initializers[base](self, p, *a, **k)
     raise RuntimeError("Dropout initializer has no native owner")
 
