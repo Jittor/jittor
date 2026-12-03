@@ -527,7 +527,7 @@ def _cross_entropy_cuda(output, target, weight=None, ignore_index=None, reductio
         return None
     if output.ndim not in (2, 4):
         return None
-    if weight is not None and weight.ndim != 1:
+    if weight is not None and (weight.ndim != 1 or (not jt.flags.no_grad and weight.requires_grad)):
         return None
 
     target_shape = target.shape
@@ -707,6 +707,8 @@ def _nll_loss_cuda(output, target, weight=None, ignore_index=-100, reduction="me
     if tname not in ("int32", "int64", "int16", "int8", "uint8"):
         return None
     if output.shape[0] == 0 or output.shape[1] == 0:
+        return None
+    if weight is not None and not jt.flags.no_grad and weight.requires_grad:
         return None
 
     ctx = dispatch_context(output)

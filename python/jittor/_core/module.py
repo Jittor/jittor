@@ -757,8 +757,13 @@ class Module:
             if id(value) in seen:
                 continue
             seen.add(id(value))
+            was_stopped = value.is_stop_grad()
             moved = fn(value)
             if moved is not value:
+                if was_stopped and not moved.is_stop_grad():
+                    moved = moved.stop_grad()
+                elif (not was_stopped) and moved.is_stop_grad():
+                    moved = moved.start_grad()
                 # Module moves and casts rebind each owned Var in place without
                 # writing through a registered view into its former base.
                 value._rebind_detached(moved)

@@ -82,7 +82,7 @@ VarPtr FastLayerNormOp::grad(Var*, Var*, Var*, int) {
 void FastLayerNormOp::infer_shape() {
     USER_CHECK(x->shape.size() >= 1) << "fast_layer_norm requires rank >= 1";
     int64 hidden = x->shape[x->shape.size() - 1];
-    USER_CHECK(hidden > 0) << "fast_layer_norm requires hidden > 0";
+    USER_CHECK(hidden >= 0) << "fast_layer_norm requires hidden >= 0";
     if (weight) {
         USER_CHECK(weight->shape.size() == 1 && weight->shape[0] == hidden)
             << "fast_layer_norm weight shape mismatch";

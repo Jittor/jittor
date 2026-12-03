@@ -520,9 +520,19 @@ def _init_process_group(*args, **kwargs):
     return None
 
 
-def _destroy_process_group(*args, **kwargs):
+def _destroy_process_group(group=None):
     _context = get_install_context(jt).state["distributed_api"]
     state = _context['state']
+    world_group = _context['world_group']
+    if group is not None and group is not world_group:
+        if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
+            destroy_fn = getattr(_process_group, "destroy_process_group", None)
+            if callable(destroy_fn):
+                import inspect as _inspect
+                if len(_inspect.signature(destroy_fn).parameters) >= 1:
+                    destroy_fn(group)
+        _context['pg_map'].pop(group, None)
+        return None
     if _process_group.is_initialized() and _process_group.get_backend() == "gloo":
         _process_group.destroy_process_group()
         state["store"] = None
@@ -903,7 +913,7 @@ def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *a, **k):
     world = _distributed_world_size()
     if world <= 1 or (len(groups) <= 1
                       and (not groups or len(groups[0]) == world)):
-        return ([dist.group.WORLD], dist.group.WORLD)
+        return (dist.group.WORLD, [dist.group.WORLD])
     try:
         process_groups = [_new_group(ranks) for ranks in groups]
     except NotImplementedError:
@@ -914,12 +924,12 @@ def _new_subgroups_by_enumeration(ranks_per_subgroup_list=None, *a, **k):
             "a subgroup collective silently reduces across all %d ranks"
             % world,
             "This runtime has no NCCL/HCCL process-group backend.",
-            stub_result=([dist.group.WORLD], dist.group.WORLD))
+            stub_result=(dist.group.WORLD, [dist.group.WORLD]))
     rank = _distributed_rank()
     current = next(
         (group for group in process_groups if rank in group.ranks), -100
     )
-    return process_groups, current
+    return current, process_groups
 
 
 class JoinHook:

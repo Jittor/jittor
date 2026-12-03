@@ -80,7 +80,10 @@ class ParameterList(jt.Module):
 
     def append(self, var):
         assert isinstance(var, jt.Var), f"argument <{type(var)}> is not jittor var"
-        self.params[len(self.params)] = var
+        key = len(self.params)
+        while key in self.params:
+            key += 1
+        self.params[key] = var
 
     def add_param(self, name, var):
         assert isinstance(var, jt.Var), f"argument <{type(var)}> is not jittor var"

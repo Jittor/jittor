@@ -141,7 +141,7 @@ MIGRATED_SETITEM_SHAPE_BOUNDARIES = {
 }
 
 MIGRATED_GETITEM_SHAPE_BOUNDARIES = {
-    "src/ops/composite/getitem_op.cc": 5,
+    "src/ops/composite/getitem_op.cc": 6,
 }
 
 MIGRATED_PY_CONVERTER_USER_BOUNDARIES = {
@@ -390,7 +390,7 @@ MIGRATED_CUDNN_CONV3D_BWD_W_X_RANK_USER_BOUNDARIES = {
 # caller input. (The same commit also turned the unmapped-backend `LOGf` in
 # `jit_run` into `USER_ERROR`, which this count does not see.)
 MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES = {
-    "src/ops/composite/fused_adamw_op.cc": 11,
+    "src/ops/composite/fused_adamw_op.cc": 13,
 }
 
 MIGRATED_TERNARY_SHAPE_BOUNDARIES = {

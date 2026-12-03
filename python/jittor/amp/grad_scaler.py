@@ -305,9 +305,8 @@ class GradScaler:
         opt_id = id(optimizer)
         opt_state = self._per_optimizer_states.get(opt_id)
         if opt_state is None or not opt_state["unscaled"]:
-            if not self._unscaled or opt_state is not None:
-                self.unscale_(optimizer)
-                opt_state = self._per_optimizer_states.get(opt_id)
+            self.unscale_(optimizer)
+            opt_state = self._per_optimizer_states.get(opt_id)
         if opt_state is not None:
             opt_state["unscaled"] = False
             found_inf = opt_state["found_inf"]

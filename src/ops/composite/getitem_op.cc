@@ -158,16 +158,31 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
                 i_to_o[i] = out_shape.size();
                 if (in_shape_i > 0) {
                     slice.fill(in_shape_i);
-                    if (std::abs(slice.step) <= 1)
-                        out_shape_j = (slice.stop - slice.start) * slice.step;
-                    else if (slice.step>0)
-                        out_shape_j = (slice.stop - slice.start - 1) / slice.step + 1;
-                    else
-                        out_shape_j = (slice.start - slice.stop - 1) / -slice.step + 1;
-                    out_shape_j = std::max((int64)0, out_shape_j);
+                    if (slice.step > 0) {
+                        if (slice.stop <= slice.start)
+                            out_shape_j = 0;
+                        else
+                            out_shape_j = (slice.stop - slice.start - 1) / slice.step + 1;
+                    } else {
+                        if (slice.start <= slice.stop)
+                            out_shape_j = 0;
+                        else
+                            out_shape_j = (slice.start - slice.stop - 1) / (-slice.step) + 1;
+                    }
                 }
                 out_shape.push_back(out_shape_j);
             }
+        }
+    }
+    if (first_oid_of_var >= 0) {
+        bool nonempty_var_selection = true;
+        for (int j = 0; j < var_dim; ++j)
+            if (out_shape[first_oid_of_var + j] == 0) nonempty_var_selection = false;
+        if (nonempty_var_selection) {
+            for (int i = 0; i < nin; ++i)
+                if (i_to_vs[i] >= 0 && vs.slices[i_to_vs[i]].is_var())
+                    USER_INDEX_CHECK(in_shape[i] != 0)
+                        << "index is out of bounds for dimension" << i << "with size 0";
         }
     }
     while (vid < vs.n) {
@@ -320,7 +335,7 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
         y = make_number(0, outputs().front());
     }
     if (y->dtype() != x->dtype()) y = make_unary(y, x->dtype());
-    dins[0] = make_setitem(x, VarSlices(vs, true), y, ns_void);
+    dins[0] = make_setitem(x, VarSlices(vs, true), y, dout[1] ? ns_add : ns_void);
 }
 
 bool GetitemOp::can_fast_cuda_gather() {
@@ -468,10 +483,8 @@ void GetitemOp::jit_run() {
                 VST@i* vp@i = vs.slices[IV@i].var->ptr<VST@i>();
                 // Scalar index tensors have no strides and use vp[0] below.
                 @if(VD>0,
-                    index_t vs@i@@s@{VD-1} = 1;
-                    @for(j,VD-2,-1,-1,index_t vs@i@@s@j = vs@i@@s@{j+1} *
-                        @if((VS@i>>(j+1))&1,oshape@{j+1+FOV},1);
-                    )
+                    index_t vs@i@@dim = vs.slices[IV@i].var->shape.size();
+                    @for(j,0,VD,index_t vs@i@@s@j = @if((VS@i>>j)&1, vs.slices[IV@i].var->storage_stride(@j - (VD - vs@i@@dim)), 0);)
                 )
             );
         )

@@ -134,6 +134,10 @@ FastScatterOp::FastScatterOp(Var* idx, Var* src, NanoVector shape, int d, double
 }
 
 void FastScatterOp::infer_shape() {
+    if (idx->num > 0) {
+        USER_INDEX_CHECK(out_shape[dim] > 0)
+            << "index is out of bounds for dimension" << dim << "with size 0";
+    }
     out->set_shape(out_shape);
 }
 

@@ -865,11 +865,12 @@ static int count_data_readers(Var* v) {
 
 static Var* unwrap_passthrough(Var* v) {
     static OpId clone_id = get_op_id("clone");
+    static OpId reshape_id = get_op_id("reshape");
     Var* cur = v;
     for (int depth = 0; depth < 4 && cur && !cur->is_finished(); ++depth) {
         Op* prod = cur->input();
         if (!prod) break;
-        if ((dynamic_cast<TapeOp*>(prod) || prod->is_storage_view() || prod->is_op(clone_id))
+        if ((dynamic_cast<TapeOp*>(prod) || prod->is_op(reshape_id) || prod->is_op(clone_id))
                 && prod->inputs().size() == 1) {
             Var* src = prod->input(0);
             if (src && !src->is_finished() && src->shape == cur->shape

@@ -22,7 +22,13 @@ FusedAdamwOp::FusedAdamwOp(
         << "fused_adamw step metadata must contain float32 or float64 scalars";
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
+    const auto param_dtype = parameters[0]->dtype();
+    USER_CHECK(param_dtype == ns_float32 || param_dtype == ns_float16
+               || param_dtype == ns_bfloat16 || param_dtype == ns_float64)
+        << "fused_adamw supports float32, float16, bfloat16, and float64 parameters, got" << param_dtype;
     for (uint i=0; i<parameters.size(); ++i) {
+        USER_CHECK(parameters[i]->dtype() == param_dtype)
+            << "fused_adamw requires all parameters to share dtype" << param_dtype << "at index" << i;
         USER_CHECK(parameters[i]->shape == moments[i]->shape) << "fused_adamw parameters and moments must have matching shape" << "at index" << i;
         USER_CHECK(parameters[i]->shape == variances[i]->shape) << "fused_adamw parameters and variances must have matching shape" << "at index" << i;
         USER_CHECK(parameters[i]->shape == gradients[i]->shape) << "fused_adamw parameters and gradients must have matching shape" << "at index" << i;
@@ -102,8 +108,10 @@ struct AdamwLaunch {
     int count;
 };
 
+using AccT = typename std::conditional<sizeof(T) == 8, double, float>::type;
+
 struct AdamwStep {
-    float step_size, correction, decay, beta1, beta2, one_minus_beta1, one_minus_beta2, eps;
+    AccT step_size, correction, decay, beta1, beta2, one_minus_beta1, one_minus_beta2, eps;
 };
 
 template <typename Vec>
@@ -127,14 +135,23 @@ __device__ __forceinline__ bool positive_zero(uint4 value) {
 
 // One element. The casts round through the parameter's type exactly where the
 // per-parameter path stores and reloads, so the two agree bit for bit.
-__device__ __forceinline__ void adamw_element(const AdamwStep& s, float grad, float& p,
-                                              float& m, float& v) {
-    const float param = float(T(p * s.decay));
-    const float moment = s.beta1 * m + s.one_minus_beta1 * grad;
-    const float variance = s.beta2 * v + s.one_minus_beta2 * grad * grad;
-    m = float(T(moment));
-    v = float(T(variance));
-    p = param - m * s.step_size / (sqrtf(v) / s.correction + s.eps);
+template <typename ElemT>
+__device__ __forceinline__ void adamw_element(const AdamwStep& s, ElemT grad, ElemT& p,
+                                              ElemT& m, ElemT& v) {
+    const AccT param = AccT(T(AccT(p) * s.decay));
+    const AccT moment = s.beta1 * AccT(m) + s.one_minus_beta1 * AccT(grad);
+    const AccT variance = s.beta2 * AccT(v) + s.one_minus_beta2 * AccT(grad) * AccT(grad);
+    const AccT m_r = AccT(T(moment));
+    const AccT v_r = AccT(T(variance));
+    m = ElemT(m_r);
+    v = ElemT(v_r);
+    AccT denom;
+    if constexpr (sizeof(AccT) == 8) {
+        denom = sqrt(v_r) / s.correction + s.eps;
+    } else {
+        denom = sqrtf(v_r) / s.correction + s.eps;
+    }
+    p = ElemT(param - m_r * s.step_size / denom);
 }
 
 __device__ __forceinline__ void adamw_element_half(const AdamwStep& s, T gt, T& pt, T& mt, T& vt) {
@@ -185,11 +202,12 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
         shared_scalars.beta2 = b2;
         shared_scalars.one_minus_beta1 = 1.0 - b1;
         shared_scalars.one_minus_beta2 = 1.0 - b2;
-        shared_zero_update = shared_scalars.beta1 >= 0.f && shared_scalars.beta1 <= 1.f
-            && shared_scalars.beta2 >= 0.f && shared_scalars.beta2 <= 1.f
+        constexpr AccT kMinPos = (sizeof(AccT) == 8) ? AccT(DBL_MIN) : AccT(FLT_MIN);
+        shared_zero_update = shared_scalars.beta1 >= AccT(0) && shared_scalars.beta1 <= AccT(1)
+            && shared_scalars.beta2 >= AccT(0) && shared_scalars.beta2 <= AccT(1)
             && isfinite(shared_scalars.step_size) && !signbit(shared_scalars.step_size)
-            && isfinite(shared_scalars.correction) && shared_scalars.correction >= FLT_MIN
-            && isfinite(shared_scalars.eps) && shared_scalars.eps >= FLT_MIN;
+            && isfinite(shared_scalars.correction) && shared_scalars.correction >= kMinPos
+            && isfinite(shared_scalars.eps) && shared_scalars.eps >= kMinPos;
     }
     __syncthreads();
     if (shared_skip) return;
@@ -214,101 +232,105 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
         T* m = launch.m[t];
         T* v = launch.v[t];
         const T* g = launch.g[t];
-        if (sizeof(T) == 4 && launch.vec_mode[t] == 1) {
-            // kPerThread is four: the block's elements as one float4 a thread.
-            // Stream gradients and optimizer states (m, v) with evict-first L2
-            // hints so hot gradients aren't evicted by m/v and updated params
-            // stay warm in L2 for the next forward pass.
-            const int64 i = base / 4 + threadIdx.x;
-            if (i * 4 >= launch.numel[t]) continue;
-            float4 gv = adamw_ld(reinterpret_cast<const float4*>(g) + i);
-            float4 mv = adamw_ld(reinterpret_cast<const float4*>(m) + i);
-            float4 vv = adamw_ld(reinterpret_cast<const float4*>(v) + i);
-            // A dense gradient can be zero over untouched regions. If both
-            // moments are also still +0, only the parameter decay is due.
-            if (launch.skip_zero_moments[t] && shared_zero_update &&
-                positive_zero(gv) && positive_zero(mv) && positive_zero(vv)) {
-                if (scalars.decay != 1.0f) {
-                    float4 pv = reinterpret_cast<const float4*>(p)[i];
-                    reinterpret_cast<float4*>(p)[i] = make_float4(
-                        pv.x * scalars.decay, pv.y * scalars.decay,
-                        pv.z * scalars.decay, pv.w * scalars.decay);
+        if constexpr (sizeof(T) == 4) {
+            if (launch.vec_mode[t] == 1) {
+                // kPerThread is four: the block's elements as one float4 a thread.
+                // Stream gradients and optimizer states (m, v) with evict-first L2
+                // hints so hot gradients aren't evicted by m/v and updated params
+                // stay warm in L2 for the next forward pass.
+                const int64 i = base / 4 + threadIdx.x;
+                if (i * 4 >= launch.numel[t]) continue;
+                float4 gv = adamw_ld(reinterpret_cast<const float4*>(g) + i);
+                float4 mv = adamw_ld(reinterpret_cast<const float4*>(m) + i);
+                float4 vv = adamw_ld(reinterpret_cast<const float4*>(v) + i);
+                // A dense gradient can be zero over untouched regions. If both
+                // moments are also still +0, only the parameter decay is due.
+                if (launch.skip_zero_moments[t] && shared_zero_update &&
+                    positive_zero(gv) && positive_zero(mv) && positive_zero(vv)) {
+                    if (scalars.decay != 1.0f) {
+                        float4 pv = reinterpret_cast<const float4*>(p)[i];
+                        reinterpret_cast<float4*>(p)[i] = make_float4(
+                            pv.x * scalars.decay, pv.y * scalars.decay,
+                            pv.z * scalars.decay, pv.w * scalars.decay);
+                    }
+                    continue;
                 }
+                float4 pv = reinterpret_cast<const float4*>(p)[i];
+                adamw_element(scalars, gv.x, pv.x, mv.x, vv.x);
+                adamw_element(scalars, gv.y, pv.y, mv.y, vv.y);
+                adamw_element(scalars, gv.z, pv.z, mv.z, vv.z);
+                adamw_element(scalars, gv.w, pv.w, mv.w, vv.w);
+                reinterpret_cast<float4*>(p)[i] = pv;
+                adamw_st(reinterpret_cast<float4*>(m) + i, mv);
+                adamw_st(reinterpret_cast<float4*>(v) + i, vv);
                 continue;
             }
-            float4 pv = reinterpret_cast<const float4*>(p)[i];
-            adamw_element(scalars, gv.x, pv.x, mv.x, vv.x);
-            adamw_element(scalars, gv.y, pv.y, mv.y, vv.y);
-            adamw_element(scalars, gv.z, pv.z, mv.z, vv.z);
-            adamw_element(scalars, gv.w, pv.w, mv.w, vv.w);
-            reinterpret_cast<float4*>(p)[i] = pv;
-            adamw_st(reinterpret_cast<float4*>(m) + i, mv);
-            adamw_st(reinterpret_cast<float4*>(v) + i, vv);
-            continue;
         }
-        if (sizeof(T) == 2 && launch.vec_mode[t] == 1) {
-            // Vectorize 16-bit (fp16/bf16) parameters as 8-element uint4 (128-bit) loads/stores.
-            const int64 i = base / 8 + threadIdx.x;
-            if (i * 8 >= launch.numel[t]) continue;
-            uint4 gr = adamw_ld(reinterpret_cast<const uint4*>(g) + i);
-            uint4 mr = adamw_ld(reinterpret_cast<const uint4*>(m) + i);
-            uint4 vr = adamw_ld(reinterpret_cast<const uint4*>(v) + i);
-            if (launch.skip_zero_moments[t] && shared_zero_update &&
-                positive_zero(gr) && positive_zero(mr) && positive_zero(vr)) {
-                if (scalars.decay != 1.0f) {
-                    uint4 pr = reinterpret_cast<const uint4*>(p)[i];
-                    T* pe = reinterpret_cast<T*>(&pr);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) pe[k] = T(float(pe[k]) * scalars.decay);
-                    reinterpret_cast<uint4*>(p)[i] = pr;
+        if constexpr (sizeof(T) == 2) {
+            if (launch.vec_mode[t] == 1) {
+                // Vectorize 16-bit (fp16/bf16) parameters as 8-element uint4 (128-bit) loads/stores.
+                const int64 i = base / 8 + threadIdx.x;
+                if (i * 8 >= launch.numel[t]) continue;
+                uint4 gr = adamw_ld(reinterpret_cast<const uint4*>(g) + i);
+                uint4 mr = adamw_ld(reinterpret_cast<const uint4*>(m) + i);
+                uint4 vr = adamw_ld(reinterpret_cast<const uint4*>(v) + i);
+                if (launch.skip_zero_moments[t] && shared_zero_update &&
+                    positive_zero(gr) && positive_zero(mr) && positive_zero(vr)) {
+                    if (scalars.decay != 1.0f) {
+                        uint4 pr = reinterpret_cast<const uint4*>(p)[i];
+                        T* pe = reinterpret_cast<T*>(&pr);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) pe[k] = T(float(pe[k]) * scalars.decay);
+                        reinterpret_cast<uint4*>(p)[i] = pr;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            uint4 pr = reinterpret_cast<const uint4*>(p)[i];
-            const T* ge = reinterpret_cast<const T*>(&gr);
-            T* pe = reinterpret_cast<T*>(&pr);
-            T* me = reinterpret_cast<T*>(&mr);
-            T* ve = reinterpret_cast<T*>(&vr);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                adamw_element_half(scalars, ge[k], pe[k], me[k], ve[k]);
-            }
-            reinterpret_cast<uint4*>(p)[i] = pr;
-            adamw_st(reinterpret_cast<uint4*>(m) + i, mr);
-            adamw_st(reinterpret_cast<uint4*>(v) + i, vr);
-            continue;
-        }
-        if (sizeof(T) == 2 && launch.vec_mode[t] == 2) {
-            // 8-byte aligned 16-bit tensors whose size is a multiple of 4 (not 8):
-            // two coalesced 64-bit uint2 passes cover the block's elements.
-            const int64 base4 = base / 4;
-            #pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                const int64 i = base4 + (int64)s * kThreads + threadIdx.x;
-                if (i * 4 >= launch.numel[t]) break;
-                uint2 gr = adamw_ld(reinterpret_cast<const uint2*>(g) + i);
-                uint2 pr = reinterpret_cast<const uint2*>(p)[i];
-                uint2 mr = adamw_ld(reinterpret_cast<const uint2*>(m) + i);
-                uint2 vr = adamw_ld(reinterpret_cast<const uint2*>(v) + i);
+                uint4 pr = reinterpret_cast<const uint4*>(p)[i];
                 const T* ge = reinterpret_cast<const T*>(&gr);
                 T* pe = reinterpret_cast<T*>(&pr);
                 T* me = reinterpret_cast<T*>(&mr);
                 T* ve = reinterpret_cast<T*>(&vr);
                 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < 8; ++k) {
                     adamw_element_half(scalars, ge[k], pe[k], me[k], ve[k]);
                 }
-                reinterpret_cast<uint2*>(p)[i] = pr;
-                adamw_st(reinterpret_cast<uint2*>(m) + i, mr);
-                adamw_st(reinterpret_cast<uint2*>(v) + i, vr);
+                reinterpret_cast<uint4*>(p)[i] = pr;
+                adamw_st(reinterpret_cast<uint4*>(m) + i, mr);
+                adamw_st(reinterpret_cast<uint4*>(v) + i, vr);
+                continue;
             }
-            continue;
+            if (launch.vec_mode[t] == 2) {
+                // 8-byte aligned 16-bit tensors whose size is a multiple of 4 (not 8):
+                // two coalesced 64-bit uint2 passes cover the block's elements.
+                const int64 base4 = base / 4;
+                #pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int64 i = base4 + (int64)s * kThreads + threadIdx.x;
+                    if (i * 4 >= launch.numel[t]) break;
+                    uint2 gr = adamw_ld(reinterpret_cast<const uint2*>(g) + i);
+                    uint2 pr = reinterpret_cast<const uint2*>(p)[i];
+                    uint2 mr = adamw_ld(reinterpret_cast<const uint2*>(m) + i);
+                    uint2 vr = adamw_ld(reinterpret_cast<const uint2*>(v) + i);
+                    const T* ge = reinterpret_cast<const T*>(&gr);
+                    T* pe = reinterpret_cast<T*>(&pr);
+                    T* me = reinterpret_cast<T*>(&mr);
+                    T* ve = reinterpret_cast<T*>(&vr);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        adamw_element_half(scalars, ge[k], pe[k], me[k], ve[k]);
+                    }
+                    reinterpret_cast<uint2*>(p)[i] = pr;
+                    adamw_st(reinterpret_cast<uint2*>(m) + i, mr);
+                    adamw_st(reinterpret_cast<uint2*>(v) + i, vr);
+                }
+                continue;
+            }
         }
         for (int k = 0; k < kPerThread; k++) {
             const int64 i = base + (int64)k * kThreads + threadIdx.x;
             if (i >= launch.numel[t]) break;
-            float param = float(p[i]), moment = float(m[i]), variance = float(v[i]);
-            adamw_element(scalars, float(g[i]), param, moment, variance);
+            AccT param = AccT(p[i]), moment = AccT(m[i]), variance = AccT(v[i]);
+            adamw_element(scalars, AccT(g[i]), param, moment, variance);
             m[i] = T(moment);
             v[i] = T(variance);
             p[i] = T(param);
