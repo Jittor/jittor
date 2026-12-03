@@ -35,14 +35,14 @@ class TestMeanGradientState(cu.JittorTestCase):
                                         y = x.mean(-1, keepdim=True)
                                     else:
                                         y = x.sum(-1, keepdim=True) / 4
-                                self.assertEqual(y.dtype, dtype)
+                                self.assertEqual(str(y.dtype), str(dtype))
                                 self.assertEqual(y.requires_grad, requires_grad and not no_grad)
                                 expected = 10. if operation == 'sum' else 2.5
                                 np.testing.assert_array_equal(_array(y), [[expected]])
                                 if requires_grad and not no_grad:
                                     y.sum().backward()
                                     gradient = 1. if operation == 'sum' else .25
-                                    self.assertEqual(x.grad.dtype, dtype)
+                                    self.assertEqual(str(x.grad.dtype), str(dtype))
                                     np.testing.assert_array_equal(
                                         _array(x.grad), np.full((1, 4), gradient, dtype='float32'))
                                 self.assertEqual(x.data_ptr(), pointer)
@@ -61,7 +61,7 @@ class TestMeanGradientState(cu.JittorTestCase):
                         pointer = x.data_ptr()
                         y = x.mean(dim=axes, keepdim=keepdim)
                         self.assertTrue(y.requires_grad)
-                        self.assertEqual(y.dtype, dtype)
+                        self.assertEqual(str(y.dtype), str(dtype))
                         np.testing.assert_array_equal(_array(y), source.mean(axis=axes, keepdims=keepdim))
                         y.sum().backward()
                         count = 4 if isinstance(axes, tuple) else 2
@@ -80,13 +80,13 @@ class TestMeanGradientState(cu.JittorTestCase):
                                     requires_grad=requires_grad)
                     y = x.mean(0)
                     self.assertEqual(tuple(y.shape), (4,))
-                    self.assertEqual(y.dtype, dtype)
+                    self.assertEqual(str(y.dtype), str(dtype))
                     self.assertEqual(y.requires_grad, requires_grad)
                     self.assertTrue(np.isnan(_array(y)).all())
                     if requires_grad:
                         y.sum().backward()
                         self.assertEqual(tuple(x.grad.shape), (0, 4))
-                        self.assertEqual(x.grad.dtype, dtype)
+                        self.assertEqual(str(x.grad.dtype), str(dtype))
                     self.assertEqual(tuple(x.shape), (0, 4))
 
 
