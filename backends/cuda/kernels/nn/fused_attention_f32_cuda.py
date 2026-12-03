@@ -333,28 +333,29 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS, 4) row_delta_fused(
     constexpr int ROWS_PER_BLOCK = FUSED_DELTA_THREADS / GROUP_LANES;
     const int group = HALF_WARP ? (threadIdx.x >> 4) : (threadIdx.x >> 5);
     const int lane = threadIdx.x & (GROUP_LANES - 1);
-    const int idx = blockIdx.x * ROWS_PER_BLOCK + group;
-    const int total_rows = bh_total * lq;
-    if (idx >= total_rows) return;
+    const int64_t total_rows = (int64_t)bh_total * (int64_t)lq;
     const unsigned group_mask = HALF_WARP
         ? ((threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu)
         : 0xffffffffu;
+    for (int64_t idx = (int64_t)blockIdx.x * ROWS_PER_BLOCK + group; idx < total_rows;
+         idx += (int64_t)gridDim.x * ROWS_PER_BLOCK) {
     int bh, row;
     if (ol.head == D && dol.head == D && ol.heads > 1) {
-        const int h = idx % ol.heads;
-        const int bl = idx / ol.heads;
-        const int b = bl / lq;
-        row = bl - b * lq;
-        bh = b * ol.heads + h;
+        const int64_t h = idx % ol.heads;
+        const int64_t bl = idx / ol.heads;
+        const int64_t b = bl / lq;
+        row = (int)(bl - b * lq);
+        bh = (int)(b * ol.heads + h);
     } else {
-        bh = idx / lq;
-        row = idx - bh * lq;
+        const int64_t bh64 = idx / lq;
+        bh = (int)bh64;
+        row = (int)(idx - bh64 * lq);
     }
     const size_t index = ((size_t)bh * lq + row) * 2;
     const float top = normalizer[index], inv = normalizer[index + 1];
     if (inv <= 0.f) {
         if (lane == 0) delta[(size_t)bh * lq + row] = 0.f;
-        return;
+        continue;
     }
     const RowPtr<const float> dob(dout, dol, bh);
     if (!(inv > recompute_inv)) {
@@ -383,12 +384,13 @@ __global__ void __launch_bounds__(FUSED_DELTA_THREADS, 4) row_delta_fused(
         for (int offset = GROUP_LANES >> 1; offset > 0; offset >>= 1)
             acc += __shfl_down_sync(group_mask, acc, offset, GROUP_LANES);
         if (lane == 0) delta[(size_t)bh * lq + row] = acc;
-        return;
+        continue;
     }
     const float res = row_delta_recompute_singular<D, CAUSAL, MASK, DROPOUT, GROUP_LANES>(
         q, k, v, dob[row], bh, row, lk, lane, group_mask, scale, top, inv,
         mask, ql, kl, vl, dropout);
     if (lane == 0) delta[(size_t)bh * lq + row] = res;
+    }
 }
 
 __device__ __forceinline__ int swiz64(int row, int col4) {
@@ -522,6 +524,7 @@ __global__ void __launch_bounds__(THREADS, (RPT * ((D + 15) / 16) <= 16) ? 2 : 1
     const bool q_al = ((D & 3) == 0) && ((reinterpret_cast<size_t>(qb.p) & 15u) == 0) && ((qb.stride & 3) == 0);
     const bool k_al = ((D & 3) == 0) && ((reinterpret_cast<size_t>(kb.p) & 15u) == 0) && ((kb.stride & 3) == 0);
     const bool v_al = ((D & 3) == 0) && ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
+    bool q_huge_local = false;
     if constexpr ((D & 3) == 0) {
         if (q_al) {
             constexpr int D4 = D / 4;
@@ -529,10 +532,15 @@ __global__ void __launch_bounds__(THREADS, (RPT * ((D + 15) / 16) <= 16) ? 2 : 1
                 const int r = i / D4, c4 = (i - r * D4) * 4;
                 if (q0 + r < lq) {
                     const float4 q4 = *reinterpret_cast<const float4*>(qb[q0 + r] + c4);
-                    sq[(c4 + 0) * QP + r] = q4.x * scale;
-                    sq[(c4 + 1) * QP + r] = q4.y * scale;
-                    sq[(c4 + 2) * QP + r] = q4.z * scale;
-                    sq[(c4 + 3) * QP + r] = q4.w * scale;
+                    const float sx = q4.x * scale, sy = q4.y * scale, sz = q4.z * scale, sw = q4.w * scale;
+                    if constexpr (MASK >= 2) {
+                        q_huge_local |= !(fabsf(sx) <= 1e14f) || !(fabsf(sy) <= 1e14f)
+                                     || !(fabsf(sz) <= 1e14f) || !(fabsf(sw) <= 1e14f);
+                    }
+                    sq[(c4 + 0) * QP + r] = sx;
+                    sq[(c4 + 1) * QP + r] = sy;
+                    sq[(c4 + 2) * QP + r] = sz;
+                    sq[(c4 + 3) * QP + r] = sw;
                 } else {
                     sq[(c4 + 0) * QP + r] = 0.f;
                     sq[(c4 + 1) * QP + r] = 0.f;
@@ -543,15 +551,20 @@ __global__ void __launch_bounds__(THREADS, (RPT * ((D + 15) / 16) <= 16) ? 2 : 1
         } else {
             for (int i = threadIdx.x; i < BQ * D; i += THREADS) {
                 const int r = i / D, c = i - r * D;
-                sq[c * QP + r] = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+                const float sv = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+                if constexpr (MASK >= 2) q_huge_local |= !(fabsf(sv) <= 1e14f);
+                sq[c * QP + r] = sv;
             }
         }
     } else {
         for (int i = threadIdx.x; i < BQ * D; i += THREADS) {
             const int r = i / D, c = i - r * D;
-            sq[c * QP + r] = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+            const float sv = q0 + r < lq ? qb[q0 + r][c] * scale : 0.f;
+            if constexpr (MASK >= 2) q_huge_local |= !(fabsf(sv) <= 1e14f);
+            sq[c * QP + r] = sv;
         }
     }
+    const bool q_safe_for_sentinel = (MASK >= 2) ? !__syncthreads_or(q_huge_local) : true;
 
     float m[RPT], l[RPT], acc[RPT][DPT];
     unsigned vis_bits = 0u;
@@ -591,7 +604,19 @@ __global__ void __launch_bounds__(THREADS, (RPT * ((D + 15) / 16) <= 16) ? 2 : 1
                     }
                 }
                 if (!__syncthreads_or(any_non_neginf)) shown = 0;
-                else if (!__syncthreads_or(any_non_sentinel)) shown = -1;
+                else if (!__syncthreads_or(any_non_sentinel)) {
+                    bool k_huge = !q_safe_for_sentinel;
+                    if (!k_huge) {
+                        for (int i = threadIdx.x; i < BK * D; i += THREADS) {
+                            const int r = i / D, c = i - r * D;
+                            if (k0 + r < lk && !(fabsf(kb[k0 + r][c]) <= 1e14f)) {
+                                k_huge = true;
+                                break;
+                            }
+                        }
+                    }
+                    shown = __syncthreads_or(k_huge) ? 1 : -1;
+                }
                 else shown = 1;
             } else if (MASK == 1) {
                 shown = tile_visibility<MASK, CAUSAL, BQ, BK>(
@@ -989,6 +1014,7 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
     const bool v_al = ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
     const bool o_al = ((reinterpret_cast<size_t>(obase.p) & 15u) == 0) && ((obase.stride & 3) == 0);
 
+    bool q_huge_local = false;
     for (int i = tid; i < 64 * D4; i += FWD64_THREADS) {
         const int r = i / D4, c4 = i - r * D4;
         float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1000,9 +1026,14 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
             q4.y = __fmul_rn(q4.y, scale);
             q4.z = __fmul_rn(q4.z, scale);
             q4.w = __fmul_rn(q4.w, scale);
+            if constexpr (MASK >= 2) {
+                q_huge_local |= !(fabsf(q4.x) <= 1e14f) || !(fabsf(q4.y) <= 1e14f)
+                             || !(fabsf(q4.z) <= 1e14f) || !(fabsf(q4.w) <= 1e14f);
+            }
         }
         *reinterpret_cast<float4*>(sq + mea::swiz64(r, c4)) = q4;
     }
+    const bool q_safe_for_sentinel = (MASK >= 2) ? !__syncthreads_or(q_huge_local) : true;
 
     float m[8], l[8], acc[8][4];
     unsigned vis_bits = 0u;
@@ -1062,7 +1093,23 @@ __global__ void __launch_bounds__(FWD64_THREADS, 2) forward_d64(
                     }
                 }
                 if (!__syncthreads_or(any_non_neginf)) shown = 0;
-                else if (!__syncthreads_or(any_non_sentinel)) shown = -1;
+                else if (!__syncthreads_or(any_non_sentinel)) {
+                    bool k_huge = !q_safe_for_sentinel;
+                    if (!k_huge) {
+                        for (int i = tid; i < k_lim * D4; i += FWD64_THREADS) {
+                            const int r = i / D4, c4 = i - r * D4;
+                            const float* src = kb[k0 + r] + c4 * 4;
+                            const float4 k4 = k_al ? *reinterpret_cast<const float4*>(src)
+                                                   : make_float4(src[0], src[1], src[2], src[3]);
+                            if (!(fabsf(k4.x) <= 1e14f) || !(fabsf(k4.y) <= 1e14f)
+                                    || !(fabsf(k4.z) <= 1e14f) || !(fabsf(k4.w) <= 1e14f)) {
+                                k_huge = true;
+                                break;
+                            }
+                        }
+                    }
+                    shown = __syncthreads_or(k_huge) ? 1 : -1;
+                }
                 else shown = __syncthreads_and(all_zero) ? 2 : 1;
             } else if constexpr (MASK == 1) {
                 bool any_shown = false, all_shown = true;
@@ -1369,6 +1416,7 @@ __global__ void __launch_bounds__(FWD64_THREADS, 3) forward_d64_r32(
     const bool v_al = ((reinterpret_cast<size_t>(vb.p) & 15u) == 0) && ((vb.stride & 3) == 0);
     const bool o_al = ((reinterpret_cast<size_t>(obase.p) & 15u) == 0) && ((obase.stride & 3) == 0);
 
+    bool q_huge_local = false;
     for (int i = tid; i < q_pad4 * D4; i += FWD64_THREADS) {
         const int r = i / D4, c4 = i - r * D4;
         float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1380,9 +1428,14 @@ __global__ void __launch_bounds__(FWD64_THREADS, 3) forward_d64_r32(
             q4.y = __fmul_rn(q4.y, scale);
             q4.z = __fmul_rn(q4.z, scale);
             q4.w = __fmul_rn(q4.w, scale);
+            if constexpr (MASK >= 2) {
+                q_huge_local |= !(fabsf(q4.x) <= 1e14f) || !(fabsf(q4.y) <= 1e14f)
+                             || !(fabsf(q4.z) <= 1e14f) || !(fabsf(q4.w) <= 1e14f);
+            }
         }
         *reinterpret_cast<float4*>(sq + mea::swiz64(r, c4)) = q4;
     }
+    const bool q_safe_for_sentinel = (MASK >= 2) ? !__syncthreads_or(q_huge_local) : true;
 
     float m[4], l[4], acc[4][4];
     unsigned vis_bits = 0u;
@@ -1442,7 +1495,23 @@ __global__ void __launch_bounds__(FWD64_THREADS, 3) forward_d64_r32(
                     }
                 }
                 if (!__syncthreads_or(any_non_neginf)) shown = 0;
-                else if (!__syncthreads_or(any_non_sentinel)) shown = -1;
+                else if (!__syncthreads_or(any_non_sentinel)) {
+                    bool k_huge = !q_safe_for_sentinel;
+                    if (!k_huge) {
+                        for (int i = tid; i < k_lim * D4; i += FWD64_THREADS) {
+                            const int r = i / D4, c4 = i - r * D4;
+                            const float* src = kb[k0 + r] + c4 * 4;
+                            const float4 k4 = k_al ? *reinterpret_cast<const float4*>(src)
+                                                   : make_float4(src[0], src[1], src[2], src[3]);
+                            if (!(fabsf(k4.x) <= 1e14f) || !(fabsf(k4.y) <= 1e14f)
+                                    || !(fabsf(k4.z) <= 1e14f) || !(fabsf(k4.w) <= 1e14f)) {
+                                k_huge = true;
+                                break;
+                            }
+                        }
+                    }
+                    shown = __syncthreads_or(k_huge) ? 1 : -1;
+                }
                 else shown = __syncthreads_and(all_zero) ? 2 : 1;
             } else if constexpr (MASK == 1) {
                 bool any_shown = false, all_shown = true;
@@ -1783,12 +1852,16 @@ __global__ void __launch_bounds__(THREADS) backward(
     const mea::RowPtr<float> dqb(dq, ql, bh), dkb(dk, dkl, bh), dvb(dv, dvl, bh);
     const int tid = threadIdx.x;
     const long long mask_base = MASK ? mask.base(bh) : 0;
+    bool k_huge_local = false;
     for (int i = tid; i < BK * D; i += THREADS) {
         const int r = i / D, c = i - r * D;
         const bool in = k0 + r < lk;
-        sk[c * KP + r] = in ? kb[k0 + r][c] : 0.f;
+        const float kv = in ? kb[k0 + r][c] : 0.f;
+        if constexpr (MASK == 2) k_huge_local |= !(fabsf(kv) <= 1e14f);
+        sk[c * KP + r] = kv;
         sv[c * KP + r] = in ? vb[k0 + r][c] : 0.f;
     }
+    const bool k_safe_for_sentinel = (MASK == 2) ? !__syncthreads_or(k_huge_local) : true;
     // Phase A: rows ay*2 +{0,1}, keys ax*4 +{0..3}.
     const int ay = tid >> 3, ax = tid & 7;
     // Phases B and C: a group of 4 keys (B) or 4 queries (C), and a lane
@@ -1807,12 +1880,22 @@ __global__ void __launch_bounds__(THREADS) backward(
             mask, mask_base, q0, k0, lq, lk) : 2;
         if (shown == 0) continue;
         if (MASK == 2 && shown < 0) {
-            bool any_sentinel_row = false;
-            if (tid < BQ && q0 + tid < lq) {
+            bool must_run = !k_safe_for_sentinel;
+            if (!must_run && tid < BQ && q0 + tid < lq) {
                 const size_t idx = ((size_t)bh * lq + (q0 + tid)) * 2;
-                if (!(normalizer[idx] > -1e30f)) any_sentinel_row = true;
+                if (!(normalizer[idx] > -1e30f)) must_run = true;
             }
-            if (!__syncthreads_or(any_sentinel_row)) continue;
+            if (!__syncthreads_or(must_run)) {
+                bool q_huge = false;
+                for (int i = tid; i < BQ * D; i += THREADS) {
+                    const int r = i / D, c = i - r * D;
+                    if (q0 + r < lq && !(fabsf(__fmul_rn(qb[q0 + r][c], scale)) <= 1e14f)) {
+                        q_huge = true;
+                        break;
+                    }
+                }
+                if (!__syncthreads_or(q_huge)) continue;
+            }
         }
         __syncthreads();
         for (int i = tid; i < BQ * D; i += THREADS) {
@@ -2073,6 +2156,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
     const bool warp_has_k = ((ty & ~1) * 4) < k_lim;
     const bool lane_has_k = (tx * 4) < k_lim;
 
+    bool k_huge_local = false;
     for (int i = tid; i < k_pad4 * D4; i += BWD64_THREADS) {
         const int r = i / D4, c4 = i - r * D4;
         float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -2084,11 +2168,16 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
             else k4 = make_float4(ksrc[0], ksrc[1], ksrc[2], ksrc[3]);
             if (v_al) v4 = *reinterpret_cast<const float4*>(vsrc);
             else v4 = make_float4(vsrc[0], vsrc[1], vsrc[2], vsrc[3]);
+            if constexpr (MASK == 2) {
+                k_huge_local |= !(fabsf(k4.x) <= 1e14f) || !(fabsf(k4.y) <= 1e14f)
+                             || !(fabsf(k4.z) <= 1e14f) || !(fabsf(k4.w) <= 1e14f);
+            }
         }
         const int sw = mea::swiz64(r, c4);
         *reinterpret_cast<float4*>(sk + sw) = k4;
         *reinterpret_cast<float4*>(sv + sw) = v4;
     }
+    const bool k_safe_for_sentinel = (MASK == 2) ? !__syncthreads_or(k_huge_local) : true;
 
     float gk[4][4], gv[4][4];
     #pragma unroll
@@ -2117,12 +2206,30 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
             mask, mask_base, q0, k0, min(lq, q0 + q_lim), min(lk, k0 + k_lim)) : 2;
         if (shown == 0) continue;
         if (MASK == 2 && shown < 0) {
-            bool any_sentinel_row = false;
-            if (tid < q_lim && q0 + tid < lq) {
+            bool must_run = !k_safe_for_sentinel;
+            if (!must_run && tid < q_lim && q0 + tid < lq) {
                 const size_t idx = ((size_t)bh * lq + (q0 + tid)) * 2;
-                if (!(normalizer[idx] > -1e30f)) any_sentinel_row = true;
+                if (!(normalizer[idx] > -1e30f)) must_run = true;
             }
-            if (!__syncthreads_or(any_sentinel_row)) continue;
+            if (!__syncthreads_or(must_run)) {
+                bool q_huge = false;
+                for (int i = tid; i < q_lim * D4; i += BWD64_THREADS) {
+                    const int r = i / D4, c4 = i - r * D4;
+                    if (q0 + r < lq) {
+                        const float* qsrc = qb[q0 + r] + c4 * 4;
+                        const float4 q4 = q_al ? *reinterpret_cast<const float4*>(qsrc)
+                                               : make_float4(qsrc[0], qsrc[1], qsrc[2], qsrc[3]);
+                        if (!(fabsf(__fmul_rn(q4.x, scale)) <= 1e14f)
+                                || !(fabsf(__fmul_rn(q4.y, scale)) <= 1e14f)
+                                || !(fabsf(__fmul_rn(q4.z, scale)) <= 1e14f)
+                                || !(fabsf(__fmul_rn(q4.w, scale)) <= 1e14f)) {
+                            q_huge = true;
+                            break;
+                        }
+                    }
+                }
+                if (!__syncthreads_or(q_huge)) continue;
+            }
         }
         __syncthreads();
         const int q_pad4 = q_i4 * 4;
@@ -2268,7 +2375,7 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
                 const float raw_inv_sum = row < lq ? normalizer[index + 1] : 0.f;
                 const bool singleton = raw_inv_sum < 0.f;
                 const float row_inv_sum = singleton ? -raw_inv_sum : raw_inv_sum;
-                const float row_delta = row < lq ? static_cast<float>(delta[(size_t)bh * lq + row]) : 0.f;
+                const DeltaT row_delta = row < lq ? delta[(size_t)bh * lq + row] : static_cast<DeltaT>(0);
                 float pr[4], dsr[4], z[4] = {1.f, 1.f, 1.f, 1.f};
                 if constexpr (DROPOUT) {
                     if (row < lq) dropout.mask(bh, row, (k0 >> 2) + tx, z);
@@ -2291,7 +2398,8 @@ __global__ void __launch_bounds__(BWD64_THREADS, 1) backward_d64(
                     const float p = dead || score == -INFINITY ? 0.f
                         : __expf(score - row_max) * row_inv_sum;
                     pr[c] = p * z[c];
-                    dsr[c] = singleton ? 0.f : p * (dp[r][c] * z[c] - row_delta);
+                    dsr[c] = singleton ? 0.f
+                        : static_cast<float>(static_cast<DeltaT>(p) * (static_cast<DeltaT>(dp[r][c] * z[c]) - row_delta));
                 }
                 const int sw = mea::swiz64(ty * 4 + r, tx);
                 *reinterpret_cast<float4*>(sp + sw) = make_float4(pr[0], pr[1], pr[2], pr[3]);
@@ -2528,6 +2636,7 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
     const bool single_k_block = (gridDim.x == 1);
     const bool warp_has_k = ((ty & ~1) * 4) < k_lim;
 
+    bool k_huge_local = false;
     for (int i = tid; i < k_pad4 * D4; i += BWD32_THREADS) {
         const int r = i / D4, c4 = i - r * D4;
         float4 k4 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -2539,11 +2648,16 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
                       : make_float4(ksrc[0], ksrc[1], ksrc[2], ksrc[3]);
             v4 = v_al ? *reinterpret_cast<const float4*>(vsrc)
                       : make_float4(vsrc[0], vsrc[1], vsrc[2], vsrc[3]);
+            if constexpr (MASK == 2) {
+                k_huge_local |= !(fabsf(k4.x) <= 1e14f) || !(fabsf(k4.y) <= 1e14f)
+                             || !(fabsf(k4.z) <= 1e14f) || !(fabsf(k4.w) <= 1e14f);
+            }
         }
         const int sw = mea::swiz64(r, c4);
         *reinterpret_cast<float4*>(sk + sw) = k4;
         *reinterpret_cast<float4*>(sv + sw) = v4;
     }
+    const bool k_safe_for_sentinel = (MASK == 2) ? !__syncthreads_or(k_huge_local) : true;
 
     float gk[4][4], gv[4][4];
     #pragma unroll
@@ -2592,12 +2706,30 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
                 mask, mask_base, q0, k0, min(lq, q0 + q_lim), min(lk, k0 + k_lim)) : 2);
         if (shown == 0) continue;
         if (MASK == 2 && shown < 0) {
-            bool any_sentinel_row = false;
-            if (tid < q_lim && q0 + tid < lq) {
+            bool must_run = !k_safe_for_sentinel;
+            if (!must_run && tid < q_lim && q0 + tid < lq) {
                 const size_t idx = ((size_t)bh * lq + (q0 + tid)) * 2;
-                if (!(normalizer[idx] > -1e30f)) any_sentinel_row = true;
+                if (!(normalizer[idx] > -1e30f)) must_run = true;
             }
-            if (!__syncthreads_or(any_sentinel_row)) continue;
+            if (!__syncthreads_or(must_run)) {
+                bool q_huge = false;
+                for (int i = tid; i < q_lim * D4; i += BWD32_THREADS) {
+                    const int r = i / D4, c4 = i - r * D4;
+                    if (q0 + r < lq) {
+                        const float* qsrc = qb[q0 + r] + c4 * 4;
+                        const float4 q4 = q_al ? *reinterpret_cast<const float4*>(qsrc)
+                                               : make_float4(qsrc[0], qsrc[1], qsrc[2], qsrc[3]);
+                        if (!(fabsf(__fmul_rn(q4.x, scale)) <= 1e14f)
+                                || !(fabsf(__fmul_rn(q4.y, scale)) <= 1e14f)
+                                || !(fabsf(__fmul_rn(q4.z, scale)) <= 1e14f)
+                                || !(fabsf(__fmul_rn(q4.w, scale)) <= 1e14f)) {
+                            q_huge = true;
+                            break;
+                        }
+                    }
+                }
+                if (!__syncthreads_or(q_huge)) continue;
+            }
         }
         __syncthreads();
         for (int i = tid; i < q_pad4 * D4; i += BWD32_THREADS) {
@@ -2729,7 +2861,7 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
                 const float raw_inv_sum = normalizer[index + 1];
                 const bool singleton = raw_inv_sum < 0.f;
                 const float row_inv_sum = singleton ? -raw_inv_sum : raw_inv_sum;
-                const float row_delta = static_cast<float>(delta[(size_t)bh * lq + row]);
+                const DeltaT row_delta = delta[(size_t)bh * lq + row];
                 float z[4] = {1.f, 1.f, 1.f, 1.f};
                 if constexpr (DROPOUT) {
                     dropout.mask_with_key(drop_key, bh, row, (k0 >> 2) + ecol4, z);
@@ -2751,7 +2883,8 @@ __global__ void __launch_bounds__(BWD32_THREADS, 2) backward_d64_r32(
                     const float p = dead || score == -INFINITY ? 0.f
                         : __expf(score - row_max) * row_inv_sum;
                     pr[c] = p * z[c];
-                    dsr[c] = singleton ? 0.f : p * (dp_arr[c] * z[c] - row_delta);
+                    dsr[c] = singleton ? 0.f
+                        : static_cast<float>(static_cast<DeltaT>(p) * (static_cast<DeltaT>(dp_arr[c] * z[c]) - row_delta));
                 }
                 *reinterpret_cast<float4*>(sp + sw) = make_float4(pr[0], pr[1], pr[2], pr[3]);
                 *reinterpret_cast<float4*>(sds + sw) = make_float4(dsr[0], dsr[1], dsr[2], dsr[3]);
@@ -2920,10 +3053,9 @@ __global__ void __launch_bounds__(256, 2) forward_short_tile(
     __shared__ __align__(16) float values[KeyPad][D];
     __shared__ float probabilities[Rows][KeyPad];
 
-    const float scale_log2e = scale * LOG2E;
     if (row < lq) {
-        query[warp][lane] = qb[row][lane] * scale_log2e;
-        query[warp][lane + 32] = qb[row][lane + 32] * scale_log2e;
+        query[warp][lane] = qb[row][lane] * scale;
+        query[warp][lane + 32] = qb[row][lane + 32] * scale;
     }
     const bool vector = ((reinterpret_cast<uintptr_t>(kb.p) | reinterpret_cast<uintptr_t>(vb.p)) & 15u) == 0
         && ((kb.stride | vb.stride) & 3) == 0;
@@ -2973,14 +3105,14 @@ __global__ void __launch_bounds__(256, 2) forward_short_tile(
         s0 = fmaf(qv, keys[dim][c0], s0);
         s1 = fmaf(qv, keys[dim][c1], s1);
     }
-    const float l0 = en0 ? (MASK == 2 ? s0 + bias0 * LOG2E : s0) : -INFINITY;
-    const float l1 = en1 ? (MASK == 2 ? s1 + bias1 * LOG2E : s1) : -INFINITY;
+    const float l0 = en0 ? (MASK == 2 ? s0 + bias0 : s0) : -INFINITY;
+    const float l1 = en1 ? (MASK == 2 ? s1 + bias1 : s1) : -INFINITY;
 
     float top = fmaxf(l0, l1);
     #pragma unroll
     for (int i = 16; i > 0; i >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, i));
-    const float p0 = (top != -INFINITY && l0 != -INFINITY) ? short_exp2f(l0 - top) : 0.f;
-    const float p1 = (top != -INFINITY && l1 != -INFINITY) ? short_exp2f(l1 - top) : 0.f;
+    const float p0 = (top != -INFINITY && l0 != -INFINITY) ? short_exp2f((l0 - top) * LOG2E) : 0.f;
+    const float p1 = (top != -INFINITY && l1 != -INFINITY) ? short_exp2f((l1 - top) * LOG2E) : 0.f;
     probabilities[warp][c0] = p0;
     probabilities[warp][c1] = p1;
     float denom = warp_sum(p0 + p1);
@@ -3034,9 +3166,8 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
 
     float qv[2];
     VecRow<64, 2>::load(qb[row], lane, q_al, qv);
-    const float scale_log2e = scale * LOG2E;
-    qv[0] *= scale_log2e;
-    qv[1] *= scale_log2e;
+    qv[0] *= scale;
+    qv[1] *= scale;
 
     const int kend = CAUSAL ? min(lk, row + 1) : lk;
     float kv0[2] = {0.f, 0.f}, kv1[2] = {0.f, 0.f}, kv2[2] = {0.f, 0.f}, kv3[2] = {0.f, 0.f};
@@ -3074,7 +3205,7 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
             if (!static_cast<const bool*>(mask.data)[mask_row + c * mask.col_stride]) s[c] = -INFINITY;
         } else if (MASK == 2) {
             const float mv = static_cast<const float*>(mask.data)[mask_row + c * mask.col_stride];
-            s[c] = (mv == -INFINITY) ? -INFINITY : (s[c] + mv * LOG2E);
+            s[c] = (mv == -INFINITY) ? -INFINITY : (s[c] + mv);
         }
     }
 
@@ -3082,10 +3213,10 @@ __global__ void __launch_bounds__(SHORT_THREADS) forward_short_ilp4(
     float acc[2] = {0.f, 0.f};
     float inv = 0.f;
     if (rmax > -INFINITY) {
-        const float p0 = (s[0] == -INFINITY) ? 0.f : short_exp2f(s[0] - rmax);
-        const float p1 = (s[1] == -INFINITY) ? 0.f : short_exp2f(s[1] - rmax);
-        const float p2 = (s[2] == -INFINITY) ? 0.f : short_exp2f(s[2] - rmax);
-        const float p3 = (s[3] == -INFINITY) ? 0.f : short_exp2f(s[3] - rmax);
+        const float p0 = (s[0] == -INFINITY) ? 0.f : short_exp2f((s[0] - rmax) * LOG2E);
+        const float p1 = (s[1] == -INFINITY) ? 0.f : short_exp2f((s[1] - rmax) * LOG2E);
+        const float p2 = (s[2] == -INFINITY) ? 0.f : short_exp2f((s[2] - rmax) * LOG2E);
+        const float p3 = (s[3] == -INFINITY) ? 0.f : short_exp2f((s[3] - rmax) * LOG2E);
         const float psum = (p0 + p1) + (p2 + p3);
         if (psum > 0.f) {
             inv = 1.f / psum;
@@ -3146,9 +3277,10 @@ def _row_delta_fused_launch(d, call, dout_seq=None):
                 f"{call.args(6, extra_rows=[ol_arg, dol_arg])}")
     return f"""
     {{
-        const int total_rows = (int)({heads}) * ({lq});
-        const int blocks = (total_rows + {rows_per_block - 1}) / {rows_per_block};
-        {kernel}<<<blocks, mea::FUSED_DELTA_THREADS>>>({args});
+        const int64_t total_rows = (int64_t)({heads}) * (int64_t)({lq});
+        const int64_t blocks64 = (total_rows + {rows_per_block - 1}) / {rows_per_block};
+        const unsigned int blocks = (unsigned int)(blocks64 > 2147483647LL ? 2147483647LL : blocks64);
+        if (blocks > 0u) {kernel}<<<blocks, mea::FUSED_DELTA_THREADS>>>({args});
     }}
     """
 

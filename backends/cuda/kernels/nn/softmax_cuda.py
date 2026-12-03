@@ -444,7 +444,9 @@ CHECK(0 == cudaGetLastError());
                     run_fused_2bmm_gather_masked_softmax_fwd,
                 )
                 out = run_fused_2bmm_gather_masked_softmax_fwd(self._fused_rel_spec, args)
-                self.save_vars = (out,) + args
+                # Do NOT save args[0] (logical masked_logits) so it stays unmaterialized
+                # on the fused forward path; Tapes preserves its backward edge.
+                self.save_vars = (out,) + args[1:]
                 return out
             x = args[0]
             self.save_vars = forward(x, False)

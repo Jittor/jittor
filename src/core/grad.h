@@ -112,6 +112,12 @@ vector<VarPtr> grad(
     bool materialize_grads
 );
 
+// @pyjt(_any_active_grad_target)
+bool any_active_grad_target(const vector<VarHolder*>& vars);
+
+// @pyjt(_any_active_grad_target_ptrs)
+bool any_active_grad_target_ptrs(const vector<int64>& ptrs);
+
 // @pyjt(tape_together)
 void tape_together(
     const vector<VarHolder*>& taped_inputs,

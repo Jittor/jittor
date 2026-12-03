@@ -39,12 +39,18 @@ PyObject* pending_host_scalar(VarHolder* value) {
     if (!value || !value->var) Py_RETURN_NONE;
     Var* v = value->var;
     static const auto clone_id = get_op_id("clone");
+    NanoString cast_chain[4];
+    int n_casts = 0;
     for (int hop = 0; hop < 4; ++hop) {
         if (v->is_finished()) break;
         Op* op = v->input();
         if (!op || op_has_control_deps(op)) Py_RETURN_NONE;
-        if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to())
-                || (op->is_op(op_ids::unary()) && op->ns == ns_cast))
+        if (op->is_op(op_ids::unary()) && op->ns == ns_cast && op->_inputs.size() == 1) {
+            cast_chain[n_casts++] = v->dtype();
+            v = op->input(0);
+            continue;
+        }
+        if ((op->is_op(clone_id) || op->is_op(op_ids::broadcast_to()))
                 && op->_inputs.size() == 1) {
             v = op->input(0);
             continue;
@@ -89,6 +95,34 @@ PyObject* pending_host_scalar(VarHolder* value) {
         Py_RETURN_NONE;
     }
     if (!std::isfinite(out)) Py_RETURN_NONE;
+    for (int ci = n_casts - 1; ci >= 0; --ci) {
+        const NanoString dst = cast_chain[ci];
+        if (dst == ns_float64) {
+            continue;
+        } else if (dst == ns_float32) {
+            out = static_cast<double>(static_cast<float>(out));
+        } else if (dst == ns_bool) {
+            out = (out != 0.0) ? 1.0 : 0.0;
+        } else if (dst == ns_int32) {
+            if (!(out >= -2147483648.0 && out <= 2147483647.0)) Py_RETURN_NONE;
+            out = static_cast<double>(static_cast<int32>(out));
+        } else if (dst == ns_int64) {
+            if (!(out >= -9007199254740992.0 && out <= 9007199254740992.0)) Py_RETURN_NONE;
+            out = static_cast<double>(static_cast<int64>(out));
+        } else if (dst == ns_int16) {
+            if (!(out >= -32768.0 && out <= 32767.0)) Py_RETURN_NONE;
+            out = static_cast<double>(static_cast<int16>(out));
+        } else if (dst == ns_int8) {
+            if (!(out >= -128.0 && out <= 127.0)) Py_RETURN_NONE;
+            out = static_cast<double>(static_cast<int8>(out));
+        } else if (dst == ns_uint8) {
+            if (!(out >= 0.0 && out <= 255.0)) Py_RETURN_NONE;
+            out = static_cast<double>(static_cast<uint8>(out));
+        } else {
+            Py_RETURN_NONE;
+        }
+        if (!std::isfinite(out)) Py_RETURN_NONE;
+    }
     return PyFloat_FromDouble(out);
 }
 

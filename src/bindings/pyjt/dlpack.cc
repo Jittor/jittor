@@ -820,6 +820,13 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
             vp->placement = TensorPlacement({accelerator_backend_id(), target_device_id});
             vp->device_id = target_device_id;
             vp->set_flag(VarFlags::_stop_fuse);
+        } else {
+            // kDLCPU imports back host RAM via ForeignAllocator: mark explicit
+            // CPU placement so wrapping in torch.Tensor(...) under use_cuda=1
+            // does not see an implicit-CUDA input inside a CPU frontend scope.
+            vp->placement = TensorPlacement({BackendId::Cpu, 0});
+            vp->device_id = -1;
+            vp->set_flag(VarFlags::_stop_fuse);
         }
         return new VarHolder(std::move(vp));
     } catch (...) {

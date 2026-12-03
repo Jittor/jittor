@@ -388,7 +388,15 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
         compiled_step = torch.compile(lambda x_in, target: step(cap_mod, cap_opt, x_in, target), mode="reduce-overhead")
 
         rng = np.random.default_rng(52)
-        for it in range(4):
+        for it in range(5):
+            if it == 3:
+                # Mutate mask and relative-position indices in place after
+                # capture to verify StepCapture replays against live buffers
+                # rather than freezing initial mask/index contents.
+                mask[:, :, :, :] = True
+                mask[:, :, :, :4] = False
+                idx1.copy_(torch.clamp(pos[:, None] - pos[None, :] + (S // 2) + 3, 0, S - 1).unsqueeze(0))
+                idx2.copy_(torch.clamp(pos[None, :] - pos[:, None] + (S // 2) - 2, 0, S - 1).unsqueeze(0))
             x_np = (rng.standard_normal((B, L, hidden)) * 0.3).astype(np.float32)
             t_np = (rng.standard_normal((B, L, hidden)) * 0.3).astype(np.float32)
             l_eager = step(eager_mod, eager_opt, torch.tensor(x_np, device="cuda"), torch.tensor(t_np, device="cuda"))
@@ -400,6 +408,10 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
                 err_msg=f"step {it} loss mismatch",
             )
 
+        self.assertGreater(
+            int(compiled_step.stats["replayed"]), 0,
+            msg=f"StepCapture never replayed: stats={compiled_step.stats} refused={compiled_step.refused}",
+        )
         for (n1, p1), (n2, p2) in zip(eager_mod.named_parameters(), cap_mod.named_parameters()):
             self.assertEqual(n1, n2)
             np.testing.assert_allclose(p2.detach().cpu().numpy(), p1.detach().cpu().numpy(), rtol=1e-3, atol=1e-4)
@@ -488,6 +500,477 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
                     bc2 = math.sqrt(1.0 - 0.999 ** step)
                     p_ref = p_ref - m_ref * ss / (np.sqrt(v_ref) / bc2 + 1e-8)
                 np.testing.assert_allclose(p_gpu.detach().cpu().numpy(), p_ref, rtol=1e-4, atol=1e-5)
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_sdpa_f32_finite_large_additive_bias_cancellation(self):
+        """A finite large negative bias (-1e38) cancelled by a large dot product (+1e38)
+        must not be skipped by sentinel-tile heuristics in forward or backward."""
+        D = 64
+        for lk in (64, 128):
+            half = lk // 2
+            q_np = np.zeros((1, 1, 1, D), dtype=np.float32)
+            q_np[0, 0, 0, 0] = 1.0
+            k_np = np.zeros((1, 1, lk, D), dtype=np.float32)
+            k_np[0, 0, half:, 0] = 1e38
+            v_np = np.zeros((1, 1, lk, D), dtype=np.float32)
+            v_np[0, 0, :half, 0] = 1.0
+            v_np[0, 0, half:, 0] = 3.0
+            bias_np = np.zeros((1, 1, 1, lk), dtype=np.float32)
+            bias_np[0, 0, 0, half:] = -1e38
+            dout_np = np.zeros((1, 1, 1, D), dtype=np.float32)
+            dout_np[0, 0, 0, 0] = 1.0
+
+            q = torch.tensor(q_np, device="cuda", requires_grad=True)
+            k = torch.tensor(k_np, device="cuda", requires_grad=True)
+            v = torch.tensor(v_np, device="cuda", requires_grad=True)
+            bias = torch.tensor(bias_np, device="cuda")
+            dout = torch.tensor(dout_np, device="cuda")
+
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, scale=1.0)
+            (out * dout).sum().backward()
+
+            # All lk keys have score 0.0 -> uniform weight 1/lk -> out[..., 0] == 2.0, dV[..., 0] == 1/lk.
+            np.testing.assert_allclose(out.detach().cpu().numpy()[0, 0, 0, 0], 2.0, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(
+                v.grad.cpu().numpy()[0, 0, :, 0],
+                np.full((lk,), 1.0 / lk, dtype=np.float32),
+                rtol=1e-4, atol=1e-5,
+                err_msg=f"dV mismatch for lk={lk}",
+            )
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_sdpa_f32_sharp_row_delta_precision(self):
+        """32-key and 64-key FP32 SDPA backward must preserve double-precision row_delta
+        through subtraction so sharp-row key gradients are not rounded to zero."""
+        D = 64
+        for lk in (32, 64):
+            q_np = np.zeros((1, 1, 1, D), dtype=np.float32)
+            q_np[0, 0, 0, 0] = 1.0
+            q_np[0, 0, 0, 1] = 1e8
+            k_np = np.zeros((1, 1, lk, D), dtype=np.float32)
+            k_np[0, 0, 1, 0] = -20.0
+            v_np = np.zeros((1, 1, lk, D), dtype=np.float32)
+            v_np[0, 0, 0, 0] = 1.0
+            bias_np = np.full((1, 1, 1, lk), -float("inf"), dtype=np.float32)
+            bias_np[0, 0, 0, 0] = 0.0
+            bias_np[0, 0, 0, 1] = 0.0
+            dout_np = np.zeros((1, 1, 1, D), dtype=np.float32)
+            dout_np[0, 0, 0, 0] = 1.0
+
+            q = torch.tensor(q_np, device="cuda", requires_grad=True)
+            k = torch.tensor(k_np, device="cuda", requires_grad=True)
+            v = torch.tensor(v_np, device="cuda", requires_grad=True)
+            bias = torch.tensor(bias_np, device="cuda")
+            dout = torch.tensor(dout_np, device="cuda")
+
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, scale=1.0)
+            (out * dout).sum().backward()
+
+            p0 = 1.0 / (1.0 + math.exp(-20.0))
+            p1 = math.exp(-20.0) / (1.0 + math.exp(-20.0))
+            expected_dk0_dim1 = p0 * (1.0 - p0) * 1e8
+            expected_dk1_dim1 = p1 * (0.0 - p0) * 1e8
+            dk = k.grad.cpu().numpy()
+            np.testing.assert_allclose(dk[0, 0, 0, 1], expected_dk0_dim1, rtol=1e-2, atol=1e-3, err_msg=f"lk={lk} dk0")
+            np.testing.assert_allclose(dk[0, 0, 1, 1], expected_dk1_dim1, rtol=1e-2, atol=1e-3, err_msg=f"lk={lk} dk1")
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_training_fusions_preserve_autograd_grad_and_post_forward_retain_grad(self):
+        """Relative-attention softmax and dropout+add+LayerNorm fusions must keep
+        gradients reachable for autograd.grad and post-forward retain_grad()."""
+        rng = np.random.default_rng(101)
+        B, H, L, D, S = 2, 2, 16, 32, 32
+        BH = B * H
+        q = torch.tensor((rng.standard_normal((BH, L, D)) * 0.2).astype(np.float32), device="cuda", requires_grad=True)
+        k = torch.tensor((rng.standard_normal((BH, L, D)) * 0.2).astype(np.float32), device="cuda", requires_grad=True)
+        pk = torch.tensor((rng.standard_normal((H, S, D)) * 0.2).astype(np.float32), device="cuda", requires_grad=True)
+        pq = torch.tensor((rng.standard_normal((H, S, D)) * 0.2).astype(np.float32), device="cuda", requires_grad=True)
+        pos = torch.arange(L, device="cuda")
+        idx = torch.clamp(pos[:, None] - pos[None, :] + (S // 2), 0, S - 1).unsqueeze(0)
+        mask = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
+        mask[:, :, :, -2:] = False
+
+        # Case 1: autograd.grad directly targeting masked_logits after F.softmax
+        scale = math.sqrt(float(D) * 3.0)
+        base = torch.bmm(q, k.transpose(-1, -2) / scale)
+        c2p = torch.gather(torch.bmm(q, pk.repeat(B, 1, 1).transpose(-1, -2)), -1, idx.expand(BH, L, L)) / scale
+        p2c = torch.gather(torch.bmm(k, pq.repeat(B, 1, 1).transpose(-1, -2)), -1, idx.expand(BH, L, L)).transpose(-1, -2) / scale
+        masked_logits = (base + c2p + p2c).view(B, H, L, L).masked_fill(~mask, -1e9)
+        p = F.softmax(masked_logits, dim=-1)
+        (g_ml,) = torch.autograd.grad(p[..., 0].sum(), (masked_logits,))
+        p_np = p.detach().cpu().numpy().astype(np.float64)
+        g_out = np.zeros_like(p_np)
+        g_out[..., 0] = 1.0
+        expected_ml = p_np * (g_out - (p_np * g_out).sum(axis=-1, keepdims=True))
+        np.testing.assert_allclose(g_ml.cpu().numpy(), expected_ml, rtol=1e-4, atol=1e-4)
+
+        # Case 2: retain_grad() called AFTER F.softmax
+        q2 = q.detach().clone().requires_grad_(True)
+        k2 = k.detach().clone().requires_grad_(True)
+        pk2 = pk.detach().clone().requires_grad_(True)
+        pq2 = pq.detach().clone().requires_grad_(True)
+        base2 = torch.bmm(q2, k2.transpose(-1, -2) / scale)
+        c2p2 = torch.gather(torch.bmm(q2, pk2.repeat(B, 1, 1).transpose(-1, -2)), -1, idx.expand(BH, L, L)) / scale
+        p2c2 = torch.gather(torch.bmm(k2, pq2.repeat(B, 1, 1).transpose(-1, -2)), -1, idx.expand(BH, L, L)).transpose(-1, -2) / scale
+        masked_logits2 = (base2 + c2p2 + p2c2).view(B, H, L, L).masked_fill(~mask, -1e9)
+        p2 = F.softmax(masked_logits2, dim=-1)
+        masked_logits2.retain_grad()
+        p2[..., 0].sum().backward()
+        self.assertIsNotNone(masked_logits2.grad)
+        np.testing.assert_allclose(masked_logits2.grad.cpu().numpy(), expected_ml, rtol=1e-4, atol=1e-4)
+
+        # Case 3: Dropout+Add+LayerNorm autograd.grad and post-forward retain_grad on dropout_out
+        rows_b, seq_l, hid = 2, 16, 512
+        a = torch.tensor((rng.standard_normal((rows_b, seq_l, hid)) * 0.3).astype(np.float32), device="cuda", requires_grad=True)
+        b = torch.tensor((rng.standard_normal((rows_b, seq_l, hid)) * 0.3).astype(np.float32), device="cuda", requires_grad=True)
+        w = torch.tensor((1.0 + rng.standard_normal((hid,)) * 0.1).astype(np.float32), device="cuda", requires_grad=True)
+        bi = torch.tensor((rng.standard_normal((hid,)) * 0.1).astype(np.float32), device="cuda", requires_grad=True)
+        m = torch.tensor(rng.random((rows_b, seq_l, hid)) > 0.2, device="cuda", dtype=torch.bool)
+        gy = torch.tensor((rng.standard_normal((rows_b, seq_l, hid)) * 0.3).astype(np.float32), device="cuda")
+        keep_scale = (m.float() * (1.0 / 0.8)).detach()
+        drop_out = a * keep_scale
+        y = F.layer_norm(drop_out + b, (hid,), w, bi, 1e-5)
+        (g_drop,) = torch.autograd.grad((y * gy).sum(), (drop_out,))
+        # Compare against explicit retain_grad post-forward as well
+        a_r = a.detach().clone().requires_grad_(True)
+        b_r = b.detach().clone().requires_grad_(True)
+        w_r = w.detach().clone().requires_grad_(True)
+        bi_r = bi.detach().clone().requires_grad_(True)
+        drop_out_r = a_r * keep_scale
+        y_r = F.layer_norm(drop_out_r + b_r, (hid,), w_r, bi_r, 1e-5)
+        drop_out_r.retain_grad()
+        (y_r * gy).sum().backward()
+        self.assertIsNotNone(drop_out_r.grad)
+        np.testing.assert_allclose(g_drop.cpu().numpy(), b_r.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(drop_out_r.grad.cpu().numpy(), b_r.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(
+            a_r.grad.cpu().numpy(),
+            (drop_out_r.grad * keep_scale).cpu().numpy(),
+            rtol=1e-4, atol=1e-4,
+        )
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_bmm_provenance_does_not_bypass_custom_function_backward(self):
+        """A custom autograd Function wrapping a BMM with custom backward must not be
+        unwrapped by BMM provenance lookup."""
+        class NegateBMM(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, a, b):
+                ctx.save_for_backward(a, b)
+                return torch.bmm(a, b.transpose(-1, -2))
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                a, b = ctx.saved_tensors
+                return -torch.bmm(grad_out, b), -torch.bmm(grad_out.transpose(-1, -2), a)
+
+        rng = np.random.default_rng(102)
+        B, H, L, D, S = 1, 2, 16, 32, 32
+        BH = B * H
+        q_np = (rng.standard_normal((BH, L, D)) * 0.2).astype(np.float32)
+        k_np = (rng.standard_normal((BH, L, D)) * 0.2).astype(np.float32)
+        pk_np = (rng.standard_normal((BH, S, D)) * 0.2).astype(np.float32)
+        pq_np = (rng.standard_normal((BH, S, D)) * 0.2).astype(np.float32)
+        g_np = (rng.standard_normal((B, H, L, L)) * 0.2).astype(np.float32)
+        pos = torch.arange(L, device="cuda")
+        idx = torch.clamp(pos[:, None] - pos[None, :] + (S // 2), 0, S - 1).unsqueeze(0).expand(BH, L, L)
+        mask = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
+
+        q = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pk = torch.tensor(pk_np, device="cuda", requires_grad=True)
+        pq = torch.tensor(pq_np, device="cuda", requires_grad=True)
+        g = torch.tensor(g_np, device="cuda")
+
+        base = torch.bmm(q, k.transpose(-1, -2))
+        c2p = torch.gather(NegateBMM.apply(q, pk), -1, idx)
+        p2c = torch.gather(torch.bmm(k, pq.transpose(-1, -2)), -1, idx).transpose(-1, -2)
+        p = F.softmax((base + c2p + p2c).view(B, H, L, L).masked_fill(~mask, -1e9), dim=-1)
+        (p * g).sum().backward()
+
+        # Compare against ordinary BMM (pk grad must have opposite sign!)
+        q2 = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k2 = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pk2 = torch.tensor(pk_np, device="cuda", requires_grad=True)
+        pq2 = torch.tensor(pq_np, device="cuda", requires_grad=True)
+        base2 = torch.bmm(q2, k2.transpose(-1, -2))
+        c2p2 = torch.gather(torch.bmm(q2, pk2.transpose(-1, -2)), -1, idx)
+        p2c2 = torch.gather(torch.bmm(k2, pq2.transpose(-1, -2)), -1, idx).transpose(-1, -2)
+        p2 = F.softmax((base2 + c2p2 + p2c2).view(B, H, L, L).masked_fill(~mask, -1e9), dim=-1)
+        (p2 * g).sum().backward()
+
+        np.testing.assert_allclose(pk.grad.cpu().numpy(), -pk2.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_relative_attention_rejects_non_last2_transpose_when_square(self):
+        """With BH == L == 16, swapping axes (0, 1) preserves shape [BH, L, L] and
+        must not be mistaken for a last-two-axis transpose."""
+        rng = np.random.default_rng(103)
+        B, H, L, D, S = 4, 4, 16, 32, 32
+        BH = B * H  # 16 == L
+        q_np = (rng.standard_normal((BH, L, D)) * 0.25).astype(np.float32)
+        k_np = (rng.standard_normal((BH, L, D)) * 0.25).astype(np.float32)
+        pk_np = (rng.standard_normal((BH, S, D)) * 0.25).astype(np.float32)
+        pq_np = (rng.standard_normal((BH, S, D)) * 0.25).astype(np.float32)
+        g_np = (rng.standard_normal((B, H, L, L)) * 0.25).astype(np.float32)
+        pos = torch.arange(L, device="cuda")
+        idx = torch.clamp(pos[:, None] - pos[None, :] + (S // 2), 0, S - 1).unsqueeze(0).expand(BH, L, L)
+        mask = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
+
+        q = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pk = torch.tensor(pk_np, device="cuda", requires_grad=True)
+        pq = torch.tensor(pq_np, device="cuda", requires_grad=True)
+        g = torch.tensor(g_np, device="cuda")
+
+        base = torch.bmm(q, k.transpose(-1, -2))
+        c2p = torch.gather(torch.bmm(q, pk.transpose(-1, -2)), -1, idx)
+        # Swap axes 0 and 1 instead of (-1, -2)!
+        p2c = torch.gather(torch.bmm(k, pq.transpose(-1, -2)), -1, idx).transpose(0, 1).contiguous()
+        p = F.softmax((base + c2p + p2c).view(B, H, L, L).masked_fill(~mask, -1e9), dim=-1)
+        (p * g).sum().backward()
+
+        # FP64 reference with axis (0, 1) swap
+        idx_np = idx.cpu().numpy()
+        s_ref = np.matmul(q_np.astype(np.float64), np.swapaxes(k_np.astype(np.float64), -1, -2))
+        c2p_ref = np.take_along_axis(
+            np.matmul(q_np.astype(np.float64), np.swapaxes(pk_np.astype(np.float64), -1, -2)), idx_np, axis=-1)
+        p2c_ref = np.swapaxes(np.take_along_axis(
+            np.matmul(k_np.astype(np.float64), np.swapaxes(pq_np.astype(np.float64), -1, -2)), idx_np, axis=-1), 0, 1)
+        logits = (s_ref + c2p_ref + p2c_ref).reshape(B, H, L, L)
+        logits -= logits.max(axis=-1, keepdims=True)
+        p_ref = np.exp(logits)
+        p_ref /= p_ref.sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(p.detach().cpu().numpy(), p_ref, rtol=1e-4, atol=1e-4)
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_relative_attention_batch_vs_head_pos_table_and_reindex(self):
+        """When B == H, pos.reshape(B, 1, S, D).expand(B, H, S, D) shares across heads
+        (not batches) and must not be confused with head-indexed pos tables."""
+        rng = np.random.default_rng(104)
+        B, H, L, D, S = 2, 2, 16, 32, 32
+        BH = B * H
+        q_np = (rng.standard_normal((BH, L, D)) * 0.25).astype(np.float32)
+        k_np = (rng.standard_normal((BH, L, D)) * 0.25).astype(np.float32)
+        pos_b_np = (rng.standard_normal((B, S, D)) * 0.25).astype(np.float32)
+        g_np = (rng.standard_normal((B, H, L, L)) * 0.25).astype(np.float32)
+        pos = torch.arange(L, device="cuda")
+        idx = torch.clamp(pos[:, None] - pos[None, :] + (S // 2), 0, S - 1).unsqueeze(0).expand(BH, L, L)
+        mask = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
+
+        q = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pos_b = torch.tensor(pos_b_np, device="cuda", requires_grad=True)
+        g = torch.tensor(g_np, device="cuda")
+
+        pos_exp = pos_b.reshape(B, 1, S, D).expand(B, H, S, D).reshape(BH, S, D)
+        base = torch.bmm(q, k.transpose(-1, -2))
+        c2p = torch.gather(torch.bmm(q, pos_exp.transpose(-1, -2)), -1, idx)
+        p2c = torch.gather(torch.bmm(k, pos_exp.transpose(-1, -2)), -1, idx).transpose(-1, -2)
+        p = F.softmax((base + c2p + p2c).view(B, H, L, L).masked_fill(~mask, -1e9), dim=-1)
+        (p * g).sum().backward()
+
+        # Reference: pos_exp[b*H + h] == pos_b[b]
+        pos_ref = np.broadcast_to(pos_b_np.astype(np.float64)[:, None, :, :], (B, H, S, D)).reshape(BH, S, D)
+        idx_np = idx.cpu().numpy()
+        s_ref = np.matmul(q_np.astype(np.float64), np.swapaxes(k_np.astype(np.float64), -1, -2))
+        c2p_ref = np.take_along_axis(np.matmul(q_np.astype(np.float64), np.swapaxes(pos_ref, -1, -2)), idx_np, axis=-1)
+        p2c_ref = np.swapaxes(np.take_along_axis(np.matmul(k_np.astype(np.float64), np.swapaxes(pos_ref, -1, -2)), idx_np, axis=-1), -1, -2)
+        logits = (s_ref + c2p_ref + p2c_ref).reshape(B, H, L, L)
+        logits -= logits.max(axis=-1, keepdims=True)
+        p_ref = np.exp(logits)
+        p_ref /= p_ref.sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(p.detach().cpu().numpy(), p_ref, rtol=1e-4, atol=1e-4)
+
+        # Also verify gradient via unfused control (with retain_grad forcing unfused)
+        q2 = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k2 = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pos_b2 = torch.tensor(pos_b_np, device="cuda", requires_grad=True)
+        pos_exp2 = pos_b2.reshape(B, 1, S, D).expand(B, H, S, D).reshape(BH, S, D)
+        scores2 = (torch.bmm(q2, k2.transpose(-1, -2))
+                   + torch.gather(torch.bmm(q2, pos_exp2.transpose(-1, -2)), -1, idx)
+                   + torch.gather(torch.bmm(k2, pos_exp2.transpose(-1, -2)), -1, idx).transpose(-1, -2))
+        scores2.retain_grad()
+        p2 = F.softmax(scores2.view(B, H, L, L).masked_fill(~mask, -1e9), dim=-1)
+        (p2 * g).sum().backward()
+        np.testing.assert_allclose(pos_b.grad.cpu().numpy(), pos_b2.grad.cpu().numpy(), rtol=1e-4, atol=1e-4)
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_dropout_add_layer_norm_uint8_mask_values_and_nan_zero(self):
+        """Dropout+Add+LayerNorm must multiply numerically by mask.float() * inv_keep
+        (so uint8 value 2 scales by 2 and NaN * 0 stays NaN)."""
+        rng = np.random.default_rng(105)
+        B, L, H = 2, 16, 512
+        a_np = (rng.standard_normal((B, L, H)) * 0.5).astype(np.float32)
+        b_np = (rng.standard_normal((B, L, H)) * 0.5).astype(np.float32)
+        w_np = (1.0 + rng.standard_normal((H,)) * 0.1).astype(np.float32)
+        bi_np = (rng.standard_normal((H,)) * 0.1).astype(np.float32)
+        gy_np = (rng.standard_normal((B, L, H)) * 0.3).astype(np.float32)
+        mask_u8 = rng.integers(0, 4, size=(B, L, H), dtype=np.uint8)
+        inv_keep = 1.25
+
+        a = torch.tensor(a_np, device="cuda", requires_grad=True)
+        b = torch.tensor(b_np, device="cuda", requires_grad=True)
+        w = torch.tensor(w_np, device="cuda", requires_grad=True)
+        bi = torch.tensor(bi_np, device="cuda", requires_grad=True)
+        m = torch.tensor(mask_u8, device="cuda", dtype=torch.uint8)
+        gy = torch.tensor(gy_np, device="cuda")
+
+        y = F.layer_norm(a * (m.float() * inv_keep).detach() + b, (H,), w, bi, 1e-5)
+        (y * gy).sum().backward()
+
+        # Reference
+        s64 = a_np.astype(np.float64) * (mask_u8.astype(np.float64) * inv_keep) + b_np.astype(np.float64)
+        mean = s64.mean(axis=-1, keepdims=True)
+        var = ((s64 - mean) ** 2).mean(axis=-1, keepdims=True)
+        rstd = 1.0 / np.sqrt(var + 1e-5)
+        xhat = (s64 - mean) * rstd
+        y_ref = xhat * w_np.astype(np.float64) + bi_np.astype(np.float64)
+        g64 = gy_np.astype(np.float64) * w_np.astype(np.float64)
+        ds_ref = rstd * (g64 - g64.mean(axis=-1, keepdims=True) - xhat * (g64 * xhat).mean(axis=-1, keepdims=True))
+        da_ref = ds_ref * (mask_u8.astype(np.float64) * inv_keep)
+        np.testing.assert_allclose(y.detach().cpu().numpy(), y_ref, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(a.grad.cpu().numpy(), da_ref, rtol=1e-3, atol=5e-4)
+
+        # NaN * 0 must stay NaN (not become 0.0)
+        a_nan = a_np.copy()
+        a_nan[0, 0, 0] = np.nan
+        m_bool = np.ones((B, L, H), dtype=np.bool_)
+        m_bool[0, 0, 0] = False
+        a2 = torch.tensor(a_nan, device="cuda", requires_grad=True)
+        b2 = torch.tensor(b_np, device="cuda", requires_grad=True)
+        w2 = torch.tensor(w_np, device="cuda", requires_grad=True)
+        bi2 = torch.tensor(bi_np, device="cuda", requires_grad=True)
+        m2 = torch.tensor(m_bool, device="cuda", dtype=torch.bool)
+        y2 = F.layer_norm(a2 * (m2.float() * inv_keep).detach() + b2, (H,), w2, bi2, 1e-5)
+        self.assertTrue(np.isnan(y2.detach().cpu().numpy()[0, 0, 0]))
+
+    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
+    def test_relative_attention_casts_mutable_scale_fp32_order_int64_and_deterministic(self):
+        """Regression suite for value-changing casts, mutable CPU scalar scale,
+        FP32 scale/addition order, int64 OOB indices, and deterministic mode."""
+        rng = np.random.default_rng(106)
+        B, H, L, D, S = 1, 2, 16, 32, 32
+        BH = B * H
+        q_np = (rng.standard_normal((BH, L, D)) * 0.25).astype(np.float32)
+        k_np = (rng.standard_normal((BH, L, D)) * 0.25).astype(np.float32)
+        pk_np = (rng.standard_normal((BH, S, D)) * 0.25).astype(np.float32)
+        pq_np = (rng.standard_normal((BH, S, D)) * 0.25).astype(np.float32)
+        pos = torch.arange(L, device="cuda")
+        idx = torch.clamp(pos[:, None] - pos[None, :] + (S // 2), 0, S - 1).unsqueeze(0).expand(BH, L, L)
+
+        # 1. Value-changing casts: scale 1.75 -> int32 -> float32 (== 1.0) and mask int64(2**32) -> int32 -> bool (== False)
+        q = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pk = torch.tensor(pk_np, device="cuda", requires_grad=True)
+        pq = torch.tensor(pq_np, device="cuda", requires_grad=True)
+        scale_cast = torch.tensor(1.75, device="cuda", dtype=torch.float32).to(torch.int32).to(torch.float32)
+        mask_i64 = torch.full((B, 1, 1, L), 1 << 32, device="cuda", dtype=torch.int64)
+        mask_i64[:, :, :, 0] = 1
+        mask_bool = mask_i64.to(torch.int32).to(torch.bool)
+        scores = (torch.bmm(q, k.transpose(-1, -2)) / scale_cast
+                  + torch.gather(torch.bmm(q, pk.transpose(-1, -2)), -1, idx) / scale_cast
+                  + torch.gather(torch.bmm(k, pq.transpose(-1, -2)), -1, idx).transpose(-1, -2) / scale_cast)
+        p = F.softmax(scores.view(B, H, L, L).masked_fill(~mask_bool, -1e9), dim=-1)
+        # Only column 0 is unmasked (all other columns were 2**32 -> int32 0 -> False -> -1e9)!
+        p_cpu = p.detach().cpu().numpy()
+        np.testing.assert_allclose(p_cpu[..., 0], 1.0, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(p_cpu[..., 1:], 0.0, rtol=1e-4, atol=1e-4)
+
+        # 2. Scale placement (Q @ (K.T / 4) with 2e19 must not overflow to NaN)
+        #    and add tree associativity ((base + c2p) + p2c with 1e8, -1e8, 1 -> 1 not 0).
+        q_big = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
+        k_big = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
+        with torch.no_grad():
+            q_big[:, :, 0] = 2e19
+            k_big[:, :, 0] = 2e19
+        pk_z = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
+        pq_z = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
+        mask_all = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
+        s_big = (torch.bmm(q_big, k_big.transpose(-1, -2) / 4.0)
+                 + torch.gather(torch.bmm(q_big, pk_z.transpose(-1, -2)), -1, idx)
+                 + torch.gather(torch.bmm(k_big, pq_z.transpose(-1, -2)), -1, idx).transpose(-1, -2))
+        p_big = F.softmax(s_big.view(B, H, L, L).masked_fill(~mask_all, -1e9), dim=-1)
+        self.assertTrue(np.all(np.isfinite(p_big.detach().cpu().numpy())))
+        np.testing.assert_allclose(p_big.detach().cpu().numpy(), np.full((B, H, L, L), 1.0 / L, dtype=np.float32), rtol=1e-4, atol=1e-4)
+
+        # Associativity: (1e8 + (-1e8)) + 1.0 == 1.0 vs 1e8 + (-1e8 + 1.0) == 0.0
+        q_a = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
+        k_a = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
+        pk_a = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
+        pq_a = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
+        with torch.no_grad():
+            q_a[:, :, 0] = 1e4
+            k_a[:, :, 0] = 1e4
+            k_a[:, :, 1] = 1.0
+            pk_a[:, :, 0] = -1e4
+            pq_a[:, 0, 1] = 1.0
+        idx_assoc = torch.zeros((BH, L, L), device="cuda", dtype=torch.int64)
+        idx_assoc[:, :, 1:] = 1  # col 0 gets p2c=+1, cols 1..L-1 get p2c=0
+        base_a = torch.bmm(q_a, k_a.transpose(-1, -2))
+        c2p_a = torch.gather(torch.bmm(q_a, pk_a.transpose(-1, -2)), -1, idx_assoc)
+        p2c_a = torch.gather(torch.bmm(k_a, pq_a.transpose(-1, -2)), -1, idx_assoc).transpose(-1, -2)
+        # Note: p2c_a[b, i, j] uses idx_assoc[b, j, i], so col j=0 has idx=0 -> +1 only if row i=0..L-1 has idx[j, i]==0
+        idx_p2c = torch.ones((BH, L, L), device="cuda", dtype=torch.int64)
+        idx_p2c[:, 0, :] = 0  # transposed: col 0 has index 0 -> +1, others have 0
+        p2c_a = torch.gather(torch.bmm(k_a, pq_a.transpose(-1, -2)), -1, idx_p2c).transpose(-1, -2)
+        p_assoc = F.softmax(((base_a + c2p_a) + p2c_a).view(B, H, L, L).masked_fill(~mask_all, -1e9), dim=-1)
+        expected_p0 = math.e / (math.e + (L - 1))
+        np.testing.assert_allclose(p_assoc.detach().cpu().numpy()[..., 0], expected_p0, rtol=1e-4, atol=1e-4)
+
+        # 3. int64 index 2**32 must NOT narrow to 0 inside the fused gather/CSR kernels,
+        #    and the bypassed unfused bmm/gather graph must NOT be materialized by weak_sync.
+        q_i = torch.tensor(q_np, device="cuda", requires_grad=True)
+        k_i = torch.tensor(k_np, device="cuda", requires_grad=True)
+        pk_i = torch.tensor(pk_np, device="cuda", requires_grad=True)
+        pq_i = torch.tensor(pq_np, device="cuda", requires_grad=True)
+        idx_oob = torch.tensor(np.full((1, L, L), 1 << 32, dtype=np.int64), device="cuda").expand(BH, L, L)
+        p_i = F.softmax(
+            (torch.bmm(q_i, k_i.transpose(-1, -2))
+             + torch.gather(torch.bmm(q_i, pk_i.transpose(-1, -2)), -1, idx_oob)
+             + torch.gather(torch.bmm(k_i, pq_i.transpose(-1, -2)), -1, idx_oob).transpose(-1, -2)
+             ).view(B, H, L, L).masked_fill(~mask_all, -1e9),
+            dim=-1,
+        )
+        (p_i * p_i).sum().backward()
+        np.testing.assert_allclose(pk_i.grad.cpu().numpy()[:, 0, :], 0.0, atol=0.0)
+        np.testing.assert_allclose(pq_i.grad.cpu().numpy()[:, 0, :], 0.0, atol=0.0)
+
+        # 4. Verify fused path matches by default, and deterministic mode declines it
+        from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+            match_fused_2bmm_gather_masked_softmax_train,
+        )
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        try:
+            torch.use_deterministic_algorithms(False)
+            q_m = torch.tensor(q_np, device="cuda", requires_grad=True)
+            k_m = torch.tensor(k_np, device="cuda", requires_grad=True)
+            pk_m = torch.tensor(pk_np, device="cuda", requires_grad=True)
+            pq_m = torch.tensor(pq_np, device="cuda", requires_grad=True)
+            ml_m = (torch.bmm(q_m, k_m.transpose(-1, -2))
+                    + torch.gather(torch.bmm(q_m, pk_m.transpose(-1, -2)), -1, idx)
+                    + torch.gather(torch.bmm(k_m, pq_m.transpose(-1, -2)), -1, idx).transpose(-1, -2)
+                    ).view(B, H, L, L).masked_fill(~mask_all, -1e9)
+            self.assertIsNotNone(match_fused_2bmm_gather_masked_softmax_train(ml_m))
+
+            torch.use_deterministic_algorithms(True)
+            q_d = torch.tensor(q_np, device="cuda", requires_grad=True)
+            k_d = torch.tensor(k_np, device="cuda", requires_grad=True)
+            pk_d = torch.tensor(pk_np, device="cuda", requires_grad=True)
+            pq_d = torch.tensor(pq_np, device="cuda", requires_grad=True)
+            ml_d = (torch.bmm(q_d, k_d.transpose(-1, -2))
+                    + torch.gather(torch.bmm(q_d, pk_d.transpose(-1, -2)), -1, idx)
+                    + torch.gather(torch.bmm(k_d, pq_d.transpose(-1, -2)), -1, idx).transpose(-1, -2)
+                    ).view(B, H, L, L).masked_fill(~mask_all, -1e9)
+            self.assertIsNone(match_fused_2bmm_gather_masked_softmax_train(ml_d))
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
+
+        # 5. Mutable finished CPU scalar divisor must not be folded as a constant
+        from jittor.backends.cuda.kernels.indexing.gather_cuda import _try_eval_const_scalar
+        cpu_div = jt.array(2.0, dtype="float32")
+        cpu_div.sync()
+        self.assertIsNone(_try_eval_const_scalar(cpu_div))
 
 
 if __name__ == "__main__":
