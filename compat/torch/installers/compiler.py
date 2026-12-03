@@ -608,6 +608,10 @@ def _api_eval_frame_is_dynamo_supported():
     return False
 
 
+def _api_dynamo_is_compile_supported(*args, **kwargs):
+    return False
+
+
 def _api_functorch_vmap__maybe_remove_batch_dim(x, *a, **k):
     return x
 
@@ -1146,6 +1150,7 @@ def install(ctx):
     _dynamo_utils = _types2.ModuleType("torch._dynamo.utils")
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
+    _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
     _twh = _types2.ModuleType("torch._dynamo._trace_wrapped_higher_order_op")

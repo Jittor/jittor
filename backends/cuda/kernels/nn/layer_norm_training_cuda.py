@@ -1583,10 +1583,10 @@ def _add_dropout_layer_norm_fwd_sources(hidden, fwd_wpb):
                     float4 bv = b4[v];
                     uchar4 mv = m4[v];
                     float4 sv = make_float4(
-                        (mv.x ? av.x * inv_keep : 0.0f) + bv.x,
-                        (mv.y ? av.y * inv_keep : 0.0f) + bv.y,
-                        (mv.z ? av.z * inv_keep : 0.0f) + bv.z,
-                        (mv.w ? av.w * inv_keep : 0.0f) + bv.w);
+                        av.x * (static_cast<float>(mv.x) * inv_keep) + bv.x,
+                        av.y * (static_cast<float>(mv.y) * inv_keep) + bv.y,
+                        av.z * (static_cast<float>(mv.z) * inv_keep) + bv.z,
+                        av.w * (static_cast<float>(mv.w) * inv_keep) + bv.w);
                     s4[v] = sv;
                     cache[i] = sv;
                     sum += sv.x + sv.y + sv.z + sv.w;
@@ -1630,7 +1630,7 @@ def _add_dropout_layer_norm_fwd_sources(hidden, fwd_wpb):
         for (int i = 0; i < {per}; i++) {{
             int j = lane + i * 32;
             if (j < {hidden}) {{
-                float sv = (mr[j] ? ar[j] * inv_keep : 0.0f) + br[j];
+                float sv = ar[j] * (static_cast<float>(mr[j]) * inv_keep) + br[j];
                 sr[j] = sv;
                 cache[i] = sv;
                 sum += sv;
@@ -1764,10 +1764,10 @@ def _add_dropout_layer_norm_bwd_sources(hidden, blocks, bwd_wpb, has_grad_s):
                     db4[v] = outv;
                     uchar4 mv = mr4[v];
                     da4[v] = make_float4(
-                        mv.x ? outv.x * inv_keep : 0.0f,
-                        mv.y ? outv.y * inv_keep : 0.0f,
-                        mv.z ? outv.z * inv_keep : 0.0f,
-                        mv.w ? outv.w * inv_keep : 0.0f);
+                        outv.x * (static_cast<float>(mv.x) * inv_keep),
+                        outv.y * (static_cast<float>(mv.y) * inv_keep),
+                        outv.z * (static_cast<float>(mv.z) * inv_keep),
+                        outv.w * (static_cast<float>(mv.w) * inv_keep));
                 }}
             }}
         }}
@@ -1835,7 +1835,7 @@ def _add_dropout_layer_norm_bwd_sources(hidden, blocks, bwd_wpb, has_grad_s):
                 if (j < {hidden}) {{
                     float dxv = r * (gv[i] - mean_g - xhat[i] * mean_gx){gs_sc_add};
                     db[j] = dxv;
-                    da[j] = mr[j] ? dxv * inv_keep : 0.0f;
+                    da[j] = dxv * (static_cast<float>(mr[j]) * inv_keep);
                 }}
             }}
         }}
@@ -1934,7 +1934,8 @@ def _match_dropout_mul_f32(var, shape, device_id):
         ks = ins[idx_ks]
         src = ins[1 - idx_ks]
         if (ks.is_finished or not ks.is_stop_grad()
-                or ks._producer_op() != "binary.multiply"):
+                or ks._producer_op() != "binary.multiply"
+                or _jittor_dtype_name(ks.dtype) != "float32"):
             continue
         if (tuple(src.shape) != shape or _jittor_dtype_name(src.dtype) != "float32"
                 or src.placement_backend != 1 or src.device_id != device_id
@@ -1946,7 +1947,8 @@ def _match_dropout_mul_f32(var, shape, device_id):
         for c_i in (0, 1):
             cast_v = k_ins[c_i]
             sc_v = k_ins[1 - c_i]
-            if cast_v.is_finished or cast_v._producer_op() != "unary.cast":
+            if (cast_v.is_finished or cast_v._producer_op() != "unary.cast"
+                    or _jittor_dtype_name(cast_v.dtype) != "float32"):
                 continue
             sc_cur = sc_v
             for _ in range(4):
@@ -1975,16 +1977,32 @@ def _match_dropout_mul_f32(var, shape, device_id):
     return None
 
 
+def _is_ptr_retained(ptr):
+    import sys
+    mod = sys.modules.get("jittor.compat.torch.tensor_state")
+    if mod is None:
+        return False
+    try:
+        state = mod.get_tensor_state(jt)
+        retained = getattr(state, "retained", None)
+        if retained:
+            return any(t.var_ptr == ptr for t in retained.values())
+    except Exception:
+        pass
+    return False
+
+
 @lru_cache(maxsize=256)
 def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, param_dtype, eps):
     split_ab = a_dtype != b_dtype
 
     class AddLayerNormTrainingCUDA(jt.Function):
-        def __init__(self, inv_keep=0.0):
+        def __init__(self, inv_keep=0.0, dropout_out_ptr=None):
             super().__init__()
             self._inv_keep = float(inv_keep)
+            self._dropout_out_ptr = dropout_out_ptr
 
-        def execute(self, a, b, weight, bias, drop_mask=None):
+        def execute(self, a, b, weight, bias, drop_mask=None, dropout_out=None):
             if not a._storage_is_contiguous():
                 a = a.contiguous()
             if not b._storage_is_contiguous():
@@ -2008,6 +2026,7 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
                     cuda_src=fwd_src,
                     data={"eps": eps, "inv_keep": self._inv_keep},
                 )
+                # Do NOT save dropout_out VarHolder so weak_sync never materializes it.
                 self.saved = (s_out, mean, rstd, weight, drop_mask)
                 return y, s_out
             header, fwd_src = _add_layer_norm_fwd_sources(hidden, self.warp, fwd_wpb)
@@ -2024,12 +2043,24 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
 
         def grad(self, grad_y, grad_s):
             s_out, mean, rstd, weight, drop_mask = self.saved
+            has_dropout_out = self._dropout_out_ptr is not None
             if grad_y is None and grad_s is None:
-                return (None, None, None, None, None) if drop_mask is not None else (None, None, None, None)
+                if drop_mask is not None:
+                    return (None, None, None, None, None, None) if has_dropout_out else (None, None, None, None, None)
+                return (None, None, None, None)
+            bypass_observed = (
+                drop_mask is not None and has_dropout_out
+                and (jt.core._any_active_grad_target_ptrs([self._dropout_out_ptr])
+                     or _is_ptr_retained(self._dropout_out_ptr))
+            )
             if grad_y is None:
                 if drop_mask is not None:
                     gs = grad_s if _jittor_dtype_name(grad_s.dtype) == "float32" else grad_s.cast("float32")
+                    if bypass_observed:
+                        return None, gs, None, None, None, gs
                     ga = gs * (drop_mask.cast("float32") * self._inv_keep)
+                    if has_dropout_out:
+                        return ga, gs, None, None, None, None
                     return ga, gs, None, None, None
                 ga = grad_s if _jittor_dtype_name(grad_s.dtype) == a_dtype else grad_s.cast(a_dtype)
                 gb = ga if not split_ab else (
@@ -2050,9 +2081,23 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
                         grad_s = grad_s.cast("float32")
                     if not grad_s._storage_is_contiguous():
                         grad_s = grad_s.contiguous()
-                    inputs = [grad_y, grad_s, s_out, mean, rstd, weight, drop_mask]
-                else:
-                    inputs = [grad_y, s_out, mean, rstd, weight, drop_mask]
+                if bypass_observed:
+                    inputs_ln = [grad_y, grad_s, s_out, mean, rstd, weight] if has_gs else [grad_y, s_out, mean, rstd, weight]
+                    header, bwd_src = _add_layer_norm_bwd_sources(
+                        hidden, self.warp, blocks, bwd_wpb, has_gs, False)
+                    grad_ab, grad_w, grad_bias = jt.code(
+                        [s_out.shape, weight.shape, weight.shape],
+                        ["float32", "float32", "float32"],
+                        inputs_ln,
+                        cuda_header=header,
+                        cuda_src=bwd_src,
+                    )
+                    return None, grad_ab, grad_w, grad_bias, None, grad_ab
+                inputs = (
+                    [grad_y, grad_s, s_out, mean, rstd, weight, drop_mask]
+                    if has_gs else
+                    [grad_y, s_out, mean, rstd, weight, drop_mask]
+                )
                 header, bwd_src = _add_dropout_layer_norm_bwd_sources(
                     hidden, blocks, bwd_wpb, has_gs)
                 grad_a, grad_w, grad_bias, grad_b = jt.code(
@@ -2063,6 +2108,8 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
                     cuda_src=bwd_src,
                     data={"inv_keep": self._inv_keep},
                 )
+                if has_dropout_out:
+                    return grad_a, grad_b, grad_w, grad_bias, None, None
                 return grad_a, grad_b, grad_w, grad_bias, None
             if has_gs:
                 if _jittor_dtype_name(grad_s.dtype) != s_dtype:
@@ -2141,7 +2188,7 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
             src, mask, inv_keep = dm
             y, s_new = _add_layer_norm_training_cls(
                 hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
-            )(inv_keep=inv_keep)(src, b, weight, bias, mask)
+            )(inv_keep=inv_keep, dropout_out_ptr=int(a.var_ptr))(src, b, weight, bias, mask, a)
             if jt.core._replace_pending_var_training(x, s_new):
                 return y
             return None
@@ -2150,7 +2197,7 @@ def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
             src, mask, inv_keep = dm
             y, s_new = _add_layer_norm_training_cls(
                 hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
-            )(inv_keep=inv_keep)(src, a, weight, bias, mask)
+            )(inv_keep=inv_keep, dropout_out_ptr=int(b.var_ptr))(src, a, weight, bias, mask, b)
             if jt.core._replace_pending_var_training(x, s_new):
                 return y
             return None

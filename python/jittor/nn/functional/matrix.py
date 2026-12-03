@@ -736,7 +736,16 @@ def _keep_operand_grads(a, b, aa, bb, product):
         return product
     if (aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad()):
         return product
-    return _ProductOfOperands(a, b, product)(a, b)
+    wrapped = _ProductOfOperands(a, b, product)(a, b)
+    if wrapped.placement_backend == 1 and wrapped.ndim == 3 and _jittor_dtype_name(product.dtype) == "float32":
+        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
+            _PENDING_BMM_NN,
+            _PENDING_BMM_NT,
+            record_wrapped_pending_bmm,
+        )
+        if _PENDING_BMM_NT or _PENDING_BMM_NN:
+            record_wrapped_pending_bmm(wrapped, product, a, b)
+    return wrapped
 
 
 def _mkl_batched_matmul_is_available(a, b):
