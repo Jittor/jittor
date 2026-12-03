@@ -54,6 +54,9 @@ def test_cpu_rms_transposed_input_and_weight_derivatives(dtype, round_before_wei
         g = upstream.astype("float64") * weights
         expected_dx = (g * inv - x * inv ** 3 * np.mean(g * x, axis=-1, keepdims=True)).transpose(0, 2, 1, 3)
         expected_dw = (upstream * x * inv).sum(axis=(0, 1, 2))
+        # FP32 uses the existing functional RMS analytic-derivative budget
+        # (test_functional_rms_norm.py). FP64 allows rounding from 64-term
+        # row sums and 24-row weight sums against the FP64 closed form.
         tolerance = {"rtol": 1e-12, "atol": 1e-12} if dtype == torch.float64 else {"rtol": 2e-5, "atol": 2e-6}
         np.testing.assert_allclose(_array(actual), x * inv * weights, **tolerance)
         np.testing.assert_allclose(_array(dx), expected_dx, **tolerance)
@@ -70,7 +73,10 @@ def test_cpu_rms_old_reader_survives_input_and_weight_alias_writes(materialized,
         base = torch.tensor(source, device="cpu", dtype=torch.float64)
         value = base.transpose(0, 1)
         weight = torch.tensor(weights, device="cpu", dtype=torch.float64)
+        pointers = (base.data_ptr(), value.data_ptr(), weight.data_ptr())
+        assert pointers[0] == pointers[1]
         old = jt.nn.rms_norm(value, weight, round_before_weight=round_before_weight)
+        assert (base.data_ptr(), value.data_ptr(), weight.data_ptr()) == pointers
         x = source.transpose(1, 0, 2)
         expected_old = x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6) * weights
         if materialized:
@@ -85,3 +91,4 @@ def test_cpu_rms_old_reader_survives_input_and_weight_alias_writes(materialized,
         np.testing.assert_array_equal(_array(value), changed)
         np.testing.assert_array_equal(_array(base), source + 1.)
         np.testing.assert_array_equal(_array(weight), weights * 2.)
+        assert (base.data_ptr(), value.data_ptr(), weight.data_ptr()) == pointers
