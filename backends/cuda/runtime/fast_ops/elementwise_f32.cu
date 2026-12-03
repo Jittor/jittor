@@ -575,8 +575,7 @@ __global__ void k_nll_fwd_f32(
 }
 
 __device__ __forceinline__ float bce_logits_one(float x, float t) {
-    if (x < -50.0f) x = -50.0f;
-    else if (x > 50.0f) x = 50.0f;
+    if (!::isfinite(x)) x = (x < 0.0f) ? -50.0f : 50.0f;
     float mv = (-x > 0.0f) ? -x : 0.0f;
     return (1.0f - t) * x + mv + ::log1pf(::expf(-::fabsf(x)));
 }

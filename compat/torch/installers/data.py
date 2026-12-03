@@ -318,9 +318,21 @@ class _DistributedSampler(_Sampler):
     def __init__(self, dataset, num_replicas=None, rank=None, shuffle=True,
                  seed=0, drop_last=False):
         import math as _math
+        from jittor import distributed as _dist
         self.dataset = dataset
-        self.num_replicas = 1 if num_replicas is None else int(num_replicas)
-        self.rank = 0 if rank is None else int(rank)
+        if num_replicas is None:
+            num_replicas = _dist.get_world_size() if _dist.is_initialized() else 1
+        if rank is None:
+            rank = _dist.get_rank() if _dist.is_initialized() else 0
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        if self.num_replicas <= 0:
+            raise ValueError(f"Invalid num_replicas {self.num_replicas}")
+        if self.rank < 0 or self.rank >= self.num_replicas:
+            raise ValueError(
+                f"Invalid rank {self.rank}, rank should be in the interval "
+                f"[0, {self.num_replicas - 1}]"
+            )
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self.drop_last = bool(drop_last)

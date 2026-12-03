@@ -46,6 +46,7 @@ static bool tune_wide_float32_projection(int64 rows, int64 inner, int64 columns)
 
 static auto make_cublas_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("cublas_matmul");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 static auto sum_axes = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
 
 CublasMatmulOp::CublasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool fp32_output)
@@ -126,14 +127,20 @@ VarPtr CublasMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         other_conj = make_unary(other, ns_conj);
         other = other_conj.ptr;
     }
+    VarPtr res;
     if (v_index == 0) {
         if (trans_a)
-            return make_cublas_matmul(other, dout, trans_b, 1, false);
-        return make_cublas_matmul(dout, other, 0, trans_b^1, false);
+            res = make_cublas_matmul(other, dout, trans_b, 1, false);
+        else
+            res = make_cublas_matmul(dout, other, 0, trans_b^1, false);
+    } else if (trans_b) {
+        res = make_cublas_matmul(dout, other, 1, trans_a, false);
+    } else {
+        res = make_cublas_matmul(other, dout, trans_a^1, 0, false);
     }
-    if (trans_b)
-        return make_cublas_matmul(dout, other, 1, trans_a, false);
-    return make_cublas_matmul(other, dout, trans_a^1, 0, false);
+    if (res && res->shape != v->shape)
+        res = make_reshape(res, v->shape);
+    return res;
 }
 
 // An operand of rank > 2 is the same buffer as its rank-2 flattening: a dense
@@ -493,7 +500,7 @@ void CublasMatmulOp::jit_run() {
         k = bn;
     }
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
-    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
+    if (!bias && '@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
             && a->dtype() == b->dtype() && a->dtype() == c->dtype()
             && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()) {
         if (a->dtype() == ns_bfloat16
@@ -505,7 +512,7 @@ void CublasMatmulOp::jit_run() {
                     nullptr, c->ptr<float16>(), m, k))
             return;
     }
-    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
+    if (!bias && '@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
             && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
             && float32_matmul_tier() == F32_HIGHEST
             && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()
@@ -557,7 +564,8 @@ void CublasMatmulOp::jit_run() {
             return;
         }
     }
-    if (a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
+    if (!bias && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
+        && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()
         && n >= 256 && m >= 1 && m <= 8 && k >= 1 && k <= 8) {
         cudaStream_t stream;
         checkCudaErrors(cublasGetStream(handle_, &stream));

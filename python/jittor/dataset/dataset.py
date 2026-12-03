@@ -804,7 +804,7 @@ Example::
             self.total_len = len(self)
         # maybe rewrite by sampler
         total_len = self.total_len
-        if self.sampler:
+        if self.sampler is not None:
             index_list = list(self.sampler.__iter__())
             total_len = len(index_list)
             # check is not batch sampler

@@ -27,8 +27,26 @@ def _wrapper_inner_dict(obj):
     return inner, None, False
 
 
-def _to_portable(obj, snapshots):
+def _storage_root(tensor):
+    cur = tensor
+    seen = set()
+    while isinstance(cur, jt.Var):
+        cid = id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        base_fn = getattr(cur, "_view_base_object", None)
+        base = base_fn() if callable(base_fn) else None
+        if base is None or base is cur:
+            break
+        cur = base
+    return cur
+
+
+def _to_portable(obj, snapshots, shared_storages=None):
     g = get_install_context(jt).target_namespace
+    if shared_storages is None:
+        shared_storages = {}
     # Tensor.shape is backed by jittor_core.NanoVector. PyTorch exposes the
     # equivalent value as the picklable torch.Size tuple subclass.
     if (type(obj).__name__ == "NanoVector"
@@ -41,8 +59,8 @@ def _to_portable(obj, snapshots):
             _WRAPPER_TAG: True,
             "cls": type(obj),
             "has_flatten": has_flatten,
-            "inner": {k: _to_portable(v, snapshots) for k, v in inner.items()},
-            "ctx": _to_portable(ctx, snapshots),
+            "inner": {k: _to_portable(v, snapshots, shared_storages) for k, v in inner.items()},
+            "ctx": _to_portable(ctx, snapshots, shared_storages),
             "outer_size": tuple(int(d) for d in obj.shape),
             "outer_stride": tuple(int(s) for s in obj.stride()),
             "dtype": _jittor_dtype_name(meta.dtype),
@@ -54,6 +72,20 @@ def _to_portable(obj, snapshots):
         # Batched fetch supplies a host copy without moving live tensors.
         # Persist the native name, not the frontend object's torch-prefixed
         # display string or an importable Python dtype class reference.
+        root = _storage_root(obj)
+        root_id = id(root)
+        if root_id in shared_storages:
+            return {
+                _VAR_TAG: True,
+                "storage": shared_storages[root_id],
+                "shape": tuple(int(d) for d in obj.shape),
+                "stride": tuple(int(s) for s in obj.stride()),
+                "storage_offset": int(obj.storage_offset()),
+                "dtype": _jittor_dtype_name(obj.dtype),
+                "requires_grad": bool(obj.requires_grad),
+                "parameter": isinstance(obj, g.nn.Parameter),
+                "device": str(getattr(obj, "device", "cpu")),
+            }
         return {_VAR_TAG: True, "data": snapshots[id(obj)],
                 "dtype": _jittor_dtype_name(obj.dtype),
                 "requires_grad": bool(obj.requires_grad),
@@ -66,9 +98,9 @@ def _to_portable(obj, snapshots):
     if isinstance(obj, (_t.FunctionType, _t.LambdaType, _t.MethodType, _t.BuiltinFunctionType)):
         return None
     if isinstance(obj, dict):
-        return {k: _to_portable(v, snapshots) for k, v in obj.items()}
+        return {k: _to_portable(v, snapshots, shared_storages) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        items = [_to_portable(v, snapshots) for v in obj]
+        items = [_to_portable(v, snapshots, shared_storages) for v in obj]
         # Coerce list/tuple SUBCLASSES (e.g. the shim's local _ParamList in
         # an optimizer state_dict) to plain list/tuple -- local classes are
         # not picklable. Preserve namedtuples.
@@ -84,13 +116,17 @@ def _to_portable(obj, snapshots):
     return obj
 
 
-def _from_portable(obj, source_devices):
+def _from_portable(obj, source_devices, _storage_memo=None, _view_specs=None):
     g = get_install_context(jt).target_namespace
+    if _storage_memo is None:
+        _storage_memo = {}
+    if _view_specs is None:
+        _view_specs = {}
     if isinstance(obj, dict):
         if obj.get(_WRAPPER_TAG):
             cls = obj["cls"]
-            inner = {k: _from_portable(v, source_devices) for k, v in obj["inner"].items()}
-            ctx = _from_portable(obj.get("ctx"), source_devices)
+            inner = {k: _from_portable(v, source_devices, _storage_memo, _view_specs) for k, v in obj["inner"].items()}
+            ctx = _from_portable(obj.get("ctx"), source_devices, _storage_memo, _view_specs)
             outer_size = g.Size(tuple(int(d) for d in obj["outer_size"]))
             outer_stride = tuple(int(s) for s in obj["outer_stride"])
             if obj.get("has_flatten", False) and hasattr(cls, "__tensor_unflatten__"):
@@ -110,6 +146,28 @@ def _from_portable(obj, source_devices):
             source_devices[id(value)] = obj.get("device", "cpu")
             return value
         if obj.get(_VAR_TAG):
+            if "storage" in obj:
+                st = obj["storage"]
+                sid = id(st)
+                base = _storage_memo.get(sid)
+                if base is None:
+                    base = g.tensor(st["data"], dtype=st.get("dtype"),
+                                    device="cpu", requires_grad=False).reshape((-1,))
+                    _storage_memo[sid] = base
+                    source_devices[id(base)] = st.get("device", "cpu")
+                shape = tuple(int(d) for d in obj["shape"])
+                stride = tuple(int(s) for s in obj["stride"])
+                offset = int(obj.get("storage_offset", 0))
+                req_grad = bool(obj.get("requires_grad", False))
+                is_param = bool(obj.get("parameter", False))
+                value = base.as_strided(shape, stride, offset)
+                if is_param:
+                    value = g.nn.Parameter(value, requires_grad=req_grad)
+                elif req_grad:
+                    value.start_grad()
+                source_devices[id(value)] = obj.get("device", "cpu")
+                _view_specs[id(value)] = (sid, base, shape, stride, offset, req_grad, is_param)
+                return value
             # from_numpy preserves wide dtypes (float64/int64); jt.array narrows
             # them to float32/int32 -> torch.save/load silently downcast checkpoints.
             value = g.tensor(obj["data"], dtype=obj.get("dtype"),
@@ -119,10 +177,10 @@ def _from_portable(obj, source_devices):
                 value = g.nn.Parameter(value, requires_grad=value.requires_grad)
             source_devices[id(value)] = obj.get("device", "cpu")
             return value
-        return {k: _from_portable(v, source_devices) for k, v in obj.items()}
+        return {k: _from_portable(v, source_devices, _storage_memo, _view_specs) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         t = type(obj)
-        values = [_from_portable(v, source_devices) for v in obj]
+        values = [_from_portable(v, source_devices, _storage_memo, _view_specs) for v in obj]
         return t(*values) if hasattr(obj, "_fields") else t(values)
     return obj
 
@@ -132,8 +190,15 @@ class _TensorSnapshots:
         self.tensors = []
         self.seen = set()
         self.values = {}
+        self.root_refs = {}
+        self.roots = {}
 
     def collect(self, value):
+        if isinstance(value, jt.Var) and not is_wrapper_subclass(value):
+            root = _storage_root(value)
+            rid = id(root)
+            self.root_refs[rid] = self.root_refs.get(rid, 0) + 1
+            self.roots[rid] = root
         if id(value) in self.seen:
             return
         self.seen.add(id(value))
@@ -151,6 +216,9 @@ class _TensorSnapshots:
             for item in value:
                 self.collect(item)
 
+    def shared_root_ids(self):
+        return {rid for rid, count in self.root_refs.items() if count > 1}
+
     def capture(self, *arrays):
         self.values.update((id(value), np.array(array, copy=True))
                            for value, array in zip(self.tensors, arrays))
@@ -160,6 +228,12 @@ def _snapshot_tensors(obj):
     """Host values for codecs without changing source tensor residency."""
     snapshot = _TensorSnapshots()
     snapshot.collect(obj)
+    shared_ids = snapshot.shared_root_ids()
+    for rid in shared_ids:
+        root = snapshot.roots[rid]
+        if rid not in snapshot.seen:
+            snapshot.seen.add(rid)
+            snapshot.tensors.append(root)
     if snapshot.tensors:
         # Saving an object must not execute unrelated live graphs. Materialize
         # only its tensors before submitting the host copies; a global sync
@@ -198,11 +272,20 @@ def _snapshot_tensors(obj):
         snapshot.capture(*captured_arrays)
     if len(snapshot.values) != len(snapshot.tensors):
         raise RuntimeError("checkpoint tensor fetch did not complete")
-    return snapshot.values
+    shared_storages = {}
+    for rid in shared_ids:
+        root = snapshot.roots[rid]
+        shared_storages[rid] = {
+            "data": snapshot.values[rid],
+            "dtype": _jittor_dtype_name(root.dtype),
+            "device": str(getattr(root, "device", "cpu")),
+        }
+    return snapshot.values, shared_storages
 
 
 def save(obj, f, *a, **k):
-    portable = _to_portable(obj, _snapshot_tensors(obj))
+    snapshots, shared_storages = _snapshot_tensors(obj)
+    portable = _to_portable(obj, snapshots, shared_storages)
     if hasattr(f, "write"):
         _pickle.dump(portable, f)
         return
@@ -220,7 +303,8 @@ def _preserve_parameter(obj, moved, g):
     return moved
 
 
-def _apply_map_location(obj, map_location, _depth=0, source_devices=None):
+def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
+                        _view_specs=None, _moved_storages=None):
     """Move every loaded Var to the requested device.
 
     `map_location` was documented as "(ignored)": a checkpoint saved from
@@ -229,13 +313,17 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None):
     checkpoint on a CPU-only box -- did nothing.
     """
     g = get_install_context(jt).target_namespace
+    if _moved_storages is None:
+        _moved_storages = {}
     if map_location is None and not source_devices:
         return obj
     if isinstance(obj, dict):
-        return {k: _apply_map_location(v, map_location, _depth + 1, source_devices)
+        return {k: _apply_map_location(v, map_location, _depth + 1, source_devices,
+                                       _view_specs, _moved_storages)
                 for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        built = [_apply_map_location(v, map_location, _depth + 1, source_devices) for v in obj]
+        built = [_apply_map_location(v, map_location, _depth + 1, source_devices,
+                                     _view_specs, _moved_storages) for v in obj]
         if isinstance(obj, tuple):
             if hasattr(obj, "_fields"):
                 return type(obj)(*built)
@@ -275,6 +363,24 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None):
         return obj
     if not isinstance(obj, jt.Var):
         return obj
+    if _view_specs and id(obj) in _view_specs:
+        sid, base, shape, stride, offset, req_grad, is_param = _view_specs[id(obj)]
+        source = (source_devices or {}).get(id(obj), "cpu")
+        target = map_location if map_location is not None else source
+        if isinstance(target, dict):
+            target = target.get(source, source)
+        cache_key = (sid, str(target) if not callable(target) else id(target))
+        moved_base = _moved_storages.get(cache_key)
+        if moved_base is None:
+            moved_base = _apply_map_location(
+                base, map_location, _depth + 1, source_devices, None, _moved_storages)
+            _moved_storages[cache_key] = moved_base
+        view = moved_base.as_strided(shape, stride, offset)
+        if is_param:
+            return g.nn.Parameter(view, requires_grad=req_grad)
+        if req_grad:
+            view.start_grad()
+        return view
     source = (source_devices or {}).get(id(obj), "cpu")
     target = map_location if map_location is not None else source
     if callable(target) and not isinstance(target, (str, dict)):
@@ -420,5 +526,7 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
             return _apply_map_location(native_load(path), map_location)
         raise
     source_devices = {}
-    restored = _from_portable(obj, source_devices)
-    return _apply_map_location(restored, map_location, source_devices=source_devices)
+    view_specs = {}
+    restored = _from_portable(obj, source_devices, _view_specs=view_specs)
+    return _apply_map_location(
+        restored, map_location, source_devices=source_devices, _view_specs=view_specs)

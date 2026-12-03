@@ -75,15 +75,23 @@ VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         VarPtr nz_vals = make_ternary(is_zero, ones, v);
         VarPtr nz_prod = mk_rr(nz_vals, ns_multiply);
         VarPtr zc_b = mk_reindex(zcount);
-        VarPtr dout_nz = mk_reindex(make_binary(dout, nz_prod, ns_multiply));
+        VarPtr dout_b = mk_reindex(dout);
+        VarPtr nz_prod_b = mk_reindex(nz_prod);
         VarPtr safe_v = make_ternary(is_zero, ones, v);
-        VarPtr no_zero_grad = make_binary(dout_nz, safe_v, ns_divide);
+        VarPtr other = make_binary(nz_prod_b, safe_v, ns_divide);
+        VarPtr other_at_zero = nz_prod_b;
+        if (v->dtype().is_complex()) {
+            other = make_unary(other, ns_conj);
+            other_at_zero = make_unary(other_at_zero, ns_conj);
+        }
+        VarPtr no_zero_grad = make_binary(dout_b, other, ns_multiply);
+        VarPtr at_zero_grad = make_binary(dout_b, other_at_zero, ns_multiply);
         VarPtr zero_i32 = make_number(0, zc_b);
         VarPtr one_i32 = make_number(1, zc_b);
         VarPtr zc_is_zero = make_binary(zc_b, zero_i32, ns_equal);
         VarPtr zc_is_one = make_binary(zc_b, one_i32, ns_equal);
         VarPtr single_zero_grad = make_ternary(
-            make_binary(zc_is_one, is_zero, ns_logical_and), dout_nz, zeros);
+            make_binary(zc_is_one, is_zero, ns_logical_and), at_zero_grad, zeros);
         return make_ternary(zc_is_zero, no_zero_grad, single_zero_grad);
     }
     if (ns == ns_maximum || ns == ns_minimum) {
@@ -91,17 +99,20 @@ VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         VarPtr a = mk_reindex(out);
         VarPtr cond = make_binary(v, a, ns_equal);
         // Split upstream gradient evenly across tied winners in each output
-        // bin, matching ReduceOp::grad.
-        VarPtr hit_dtype_f = make_unary(cond, ns_float32);
+        // bin, matching ReduceOp::grad. Keep float64 precision for float64 inputs.
+        NanoString acc_dtype = (v->dtype() == ns_float64) ? ns_float64 : ns_float32;
+        VarPtr hit_dtype_f = make_unary(cond, acc_dtype);
         VarPtr hit_count = mk_rr(hit_dtype_f, ns_add);
         VarPtr hits_b = mk_reindex(hit_count);
         VarPtr safe_hits = make_ternary(
             make_binary(hits_b, make_number(0, hits_b), ns_greater),
             hits_b, make_number(1, hits_b));
         VarPtr dv = mk_reindex(dout);
-        VarPtr split_dv = make_unary(
-            make_binary(make_unary(dv, ns_float32), safe_hits, ns_divide),
-            v->dtype());
+        VarPtr split_dv = (v->dtype() == ns_float64)
+            ? make_binary(dv, safe_hits, ns_divide)
+            : make_unary(
+                make_binary(make_unary(dv, ns_float32), safe_hits, ns_divide),
+                v->dtype());
         return make_ternary(cond, split_dv, zeros);
     }
     return nullptr;
@@ -160,14 +171,14 @@ void ReindexReduceOp::jit_run() {
 
     @if(@strcmp(@OP, void)==0,, 
     @for(d, 0, XDIM, for (index_t i@d=0; i@d < xshape@d; i@d++)) {
-        auto xid = @for(d, 0, XDIM, + i@d * xstride@d);
+        auto xid = index_t(0) @for(d, 0, XDIM, + i@d * xstride@d);
         xp[xid] = @expand_op(init_@OP, @Tx);
     }
     ) // end @if
     
     // generate d-for loop
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
-        auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
+        auto yid = index_t(0) @for(d, 0, YDIM, + i@d * ystride@d);
         @for(d, 0, XDIM, int64 xid_raw@d = int64(@expand_macro(INDEX@d));)
         @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda),
             @for(d, 0, XDIM, index_t xid@d = index_t(jittor::bounded_index(xid_raw@d, int64(xshape@d), @d, device_fault));)
@@ -175,7 +186,7 @@ void ReindexReduceOp::jit_run() {
             @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid_raw@d < 0) xid_raw@d += int64(xshape@d);))
             @for(d, 0, XDIM, index_t xid@d = index_t(xid_raw@d);)
         )
-        auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
+        auto xid = index_t(0) @for(d, 0, XDIM, + xid@d * xstride@d);
         @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda) && OSIZE==0,
             xp[xid] = @expand_op(@OP, @Tx, xp[xid], @Tx, yp[yid], @Tx);
         ,

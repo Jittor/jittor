@@ -73,6 +73,18 @@ def embedding(
         keep = (input != padding_idx).unsqueeze(-1)
         # Padding rows retain their stored values without contributing weight gradients.
         result = jt.ternary(keep, result, result.detach())
+    if scale_grad_by_freq and not jt.flags.no_grad and not weight.is_stop_grad():
+        flat_idx = input.reshape((-1,)).int32()
+        if int(flat_idx.shape[0]) > 0:
+            num_emb = int(weight.shape[0])
+            ones = jt.ones((int(flat_idx.shape[0]),), dtype="float32").stop_grad()
+            freq = ones.reindex_reduce("add", [num_emb], ["@e0(i0)"], extras=[flat_idx])
+            inv_freq = (1.0 / jt.maximum(freq[flat_idx], 1.0)).reshape(
+                tuple(input.shape) + (1,)
+            ).cast(result.dtype).stop_grad()
+            # Keep exact forward values while scaling each occurrence's backward gradient by 1/freq.
+            result_det = result.detach()
+            result = result_det + (result - result_det) * inv_freq
     return result
 
 

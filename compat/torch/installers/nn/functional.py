@@ -449,6 +449,11 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     C = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
     if not label_smoothing:
         ii = -100 if ignore_index is None else ignore_index
+        if input.ndim == 1:
+            target = _checked_class_target(target, C, ignore_index)
+            out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
+                         weight=weight, ignore_index=ii, reduction=reduction)
+            return out.reshape(()) if reduction == "none" else out
         return _jt_ce(input, target, weight=weight, ignore_index=ii,
                       reduction=reduction)
     target = _checked_class_target(target, C, ignore_index)

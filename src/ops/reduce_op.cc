@@ -332,7 +332,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
             reduce_mask |= 1u<<dim;
         }
     }
-    if (op == ns_mean && x->dtype() != ns_bool) {
+    if (op == ns_mean) {
+        if (x->dtype() == ns_bool) {
+            auto x_f32 = make_unary(x, ns_float32);
+            forward(make_reduce2(x_f32, ns_mean, reduce_mask, keepdims_mask));
+            return;
+        }
         if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
             forward(mean);
             return;
@@ -383,7 +388,12 @@ ReduceOp::ReduceOp(Var* x, NanoString op, uint dims_mask, uint keepdims_mask)
             "(bitwise and shift reductions are not defined for floating-point or complex types).";
     reduce_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
-    if (op == ns_mean && x->dtype() != ns_bool) {
+    if (op == ns_mean) {
+        if (x->dtype() == ns_bool) {
+            auto x_f32 = make_unary(x, ns_float32);
+            forward(make_reduce2(x_f32, ns_mean, reduce_mask, keepdims_mask));
+            return;
+        }
         if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
             forward(mean);
             return;
@@ -449,8 +459,14 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         VarPtr one_i = make_number(1, zc_b);
         VarPtr no_zeros = make_binary(zc_b, zero_i, ns_equal);
         VarPtr single_zero = make_binary(zc_b, one_i, ns_equal);
-        VarPtr normal = make_binary(make_binary(dout_b, out_b, ns_multiply), v_nonzero, ns_divide);
-        VarPtr at_zero = make_binary(dout_b, pnz_b, ns_multiply);
+        VarPtr other = make_binary(out_b, v_nonzero, ns_divide);
+        VarPtr other_at_zero = pnz_b;
+        if (v->dtype().is_complex()) {
+            other = make_unary(other, ns_conj);
+            other_at_zero = make_unary(other_at_zero, ns_conj);
+        }
+        VarPtr normal = make_binary(dout_b, other, ns_multiply);
+        VarPtr at_zero = make_binary(dout_b, other_at_zero, ns_multiply);
         VarPtr single_mask = make_binary(single_zero, is_zero, ns_logical_and);
         return make_ternary(no_zeros, normal, make_ternary(single_mask, at_zero, zero));
     }

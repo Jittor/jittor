@@ -67,6 +67,31 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
     int vid = 0;
     first_oid_of_var = -1;
     var_dim = 0;
+    // NumPy/PyTorch advanced indexing rule: when two tensor indices are
+    // separated by any basic index (slice, int, ellipsis, or None), the
+    // broadcast advanced dimensions are placed at the front (axis 0).
+    int first_var_slice = -1, last_var_slice = -1;
+    bool separated_var_slices = false;
+    for (int k = 0; k < vs.n; k++) {
+        if (vs.slices[k].is_var()) {
+            var_dim = std::max(var_dim, vs.slices[k].var->shape.size());
+            if (first_var_slice == -1) first_var_slice = k;
+            last_var_slice = k;
+        }
+    }
+    if (first_var_slice >= 0 && last_var_slice > first_var_slice) {
+        for (int k = first_var_slice + 1; k < last_var_slice; k++) {
+            if (!vs.slices[k].is_var()) {
+                separated_var_slices = true;
+                break;
+            }
+        }
+    }
+    if (separated_var_slices) {
+        first_oid_of_var = 0;
+        for (int j = 0; j < var_dim; j++)
+            out_shape.push_back(1);
+    }
     for (int i=0; i<nin; i++) {
         auto& s = vs.slices[vid];
         if (vid >= vs.n) {
@@ -244,6 +269,11 @@ void GetitemOp::infer_shape() {
     // optimized shape (each dim is a loop var)
     StackVector<> o_shape;
     int fov = -1;
+    if (first_oid_of_var == 0 && var_dim > 0) {
+        fov = 0;
+        for (int j = 0; j < var_dim; j++)
+            o_shape.push_back(out_shape[j]);
+    }
     for (int i=0; i<nin; i++) {
         auto& vid = i_to_vs[i];
         auto& oid = i_to_o[i];

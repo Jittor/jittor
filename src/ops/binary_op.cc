@@ -793,6 +793,40 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
     #endif
 
     if (!op.is_float() && x->dtype().is_int() && y->dtype().is_int()) {
+        if ((op == ns_less || op == ns_less_equal || op == ns_greater
+                || op == ns_greater_equal || op == ns_equal || op == ns_not_equal)
+                && (x->dtype().is_unsigned() != y->dtype().is_unsigned())) {
+            // Exact mixed signed/unsigned integer comparison without C++
+            // usual-arithmetic conversion wrapping negative signed values.
+            if (x->dtype().dsize() < 8 && y->dtype().dsize() < 8) {
+                auto xp = make_unary(x, ns_int64);
+                auto yp = make_unary(y, ns_int64);
+                forward(make_binary(xp, yp, op));
+                return;
+            }
+            bool x_signed = !x->dtype().is_unsigned();
+            VarPtr s = x_signed ? (x->dtype() == ns_int64 ? VarPtr(x) : make_unary(x, ns_int64))
+                                : (y->dtype() == ns_int64 ? VarPtr(y) : make_unary(y, ns_int64));
+            VarPtr u = x_signed ? (y->dtype() == ns_uint64 ? VarPtr(y) : make_unary(y, ns_uint64))
+                                : (x->dtype() == ns_uint64 ? VarPtr(x) : make_unary(x, ns_uint64));
+            NanoString eff_op = op;
+            if (!x_signed) {
+                if (op == ns_less) eff_op = ns_greater;
+                else if (op == ns_less_equal) eff_op = ns_greater_equal;
+                else if (op == ns_greater) eff_op = ns_less;
+                else if (op == ns_greater_equal) eff_op = ns_less_equal;
+            }
+            VarPtr s_neg = make_binary(s, make_number(0, s), ns_less);
+            VarPtr u_cmp = make_binary(make_unary(s, ns_uint64), u, eff_op);
+            VarPtr res;
+            if (eff_op == ns_less || eff_op == ns_less_equal || eff_op == ns_not_equal) {
+                res = make_binary(s_neg, u_cmp, ns_logical_or);
+            } else {
+                res = make_binary(make_unary(s_neg, ns_logical_not), u_cmp, ns_logical_and);
+            }
+            forward(res);
+            return;
+        }
         auto ztype = binary_dtype_infer(op, x->ns, y->ns,
             x->flag(VarFlags::_is_scalar), y->flag(VarFlags::_is_scalar));
         if (ztype.is_float()) {
@@ -929,24 +963,22 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             if (v_index == 0)
                 return make_binary(dout, y, ns_divide);
             else {
-                // dy = -dz*x / y^2
+                // dy = -dz * (x / y) / y = -dz * z / y, avoiding y^2 overflow.
                 auto ndz = make_unary(dout, ns_negative);
-                auto ndzx = make_binary(ndz, x, ns_multiply);
-                auto y2 = make_binary(y, y, ns_multiply);
-                return make_binary(ndzx, y2, ns_divide);
+                auto ndzz = make_binary(ndz, z, ns_multiply);
+                return make_binary(ndzz, y, ns_divide);
             }
         }
         // complex (verified vs real torch 2.12): grad_a = dout/conj(y),
-        //   grad_b = -dout*conj(x)/conj(y)^2
+        //   grad_b = -dout*conj(z)/conj(y)
         auto cy = make_unary(y, ns_conj);
         if (v_index == 0)
             return make_binary(dout, cy, ns_divide);
         else {
             auto ndz = make_unary(dout, ns_negative);
-            auto cx = make_unary(x, ns_conj);
-            auto ndzx = make_binary(ndz, cx, ns_multiply);
-            auto cy2 = make_binary(cy, cy, ns_multiply);
-            return make_binary(ndzx, cy2, ns_divide);
+            auto cz = make_unary(z, ns_conj);
+            auto ndzz = make_binary(ndz, cz, ns_multiply);
+            return make_binary(ndzz, cy, ns_divide);
         }
     }
     if (ns == ns_mod) {
@@ -1018,10 +1050,15 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             auto x_y_1 = make_binary(x, y_1, ns_pow);
             return make_binary(d, x_y_1, ns_multiply);
         } else {
-            // dout * x^y * log(x)
-            auto log_x = make_unary(x, ns_log);
+            // dout * x^y * log(x), with derivative 0 at x == 0, y >= 0 (avoiding 0 * -inf = NaN).
+            auto zeros = make_number(0, dout);
+            auto x_is_0 = make_binary(x, make_number(0, x), ns_equal);
+            auto y_nonneg = make_binary(y, make_number(0, y), ns_greater_equal);
+            auto zero_case = make_binary(x_is_0, y_nonneg, ns_logical_and);
+            auto safe_x = make_ternary(zero_case, make_number(1, x), x);
+            auto log_x = make_unary(safe_x, ns_log);
             auto x_y_log_x = make_binary(z, log_x, ns_multiply);
-            return make_binary(dout, x_y_log_x, ns_multiply);
+            return make_ternary(zero_case, zeros, make_binary(dout, x_y_log_x, ns_multiply));
         }
     }
     return nullptr;

@@ -744,17 +744,19 @@ def adam_init(self, params, lr=1e-3, *args, **kwargs):
     return _initialize_adam(self, params, lr, args, kwargs, 'Adam')
 
 
-
-
-
-
 def adamw_init(self, params, lr=1e-3, *args, **kwargs):
     if len(args) < 3: kwargs.setdefault('weight_decay', 0.01)  # torch's; native (eps, betas, wd): 0
     return _initialize_adam(self, params, lr, args, kwargs, 'AdamW')
 
 
-def rmsprop_init(self, params, lr=1e-3, *args, **kwargs):
-    return _initialize_default(self, params, lr, args, kwargs, 'RMSprop')
+def rmsprop_init(self, params, lr=1e-2, alpha=0.99, eps=1e-8,
+                 weight_decay=0, momentum=0, centered=False, **kwargs):
+    # Torch RMSprop defaults to lr=1e-2 and orders positional args (alpha, eps).
+    res = _initialize_default(self, params, lr, (), dict(kwargs, alpha=alpha, eps=eps, weight_decay=weight_decay), 'RMSprop')
+    for pg in getattr(self, "param_groups", ()):
+        for k, v in (("alpha", alpha), ("eps", eps), ("weight_decay", weight_decay), ("momentum", momentum), ("centered", centered)):
+            pg.setdefault(k, v)
+    return res
 
 
 def adan_init(self, params, lr=1e-3, *args, **kwargs):

@@ -61,8 +61,17 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     if any(s <= 0 for s in in_sizes):
         raise ValueError(f"{api} requires non-empty spatial dimensions, got {tuple(x.shape)}")
     spatial_dims = list(range(2, 2 + spatial_rank))
+    _is_stop_grad = getattr(x, "is_stop_grad", None)
+    needs_grad = not jt.flags.no_grad and not (_is_stop_grad() if callable(_is_stop_grad) else True)
     if all(o == 1 for o in out_sizes) and not return_indices:
-        y = x.reduce("maximum", spatial_dims, keepdims=True)
+        if not needs_grad:
+            y = x.reduce("maximum", spatial_dims, keepdims=True)
+            return y.squeeze(0) if unbatched else y
+        flat_spatial = x.reshape([x.shape[0], x.shape[1], -1])
+        win_idx, _ = flat_spatial.argmax(-1)
+        y = flat_spatial.gather(-1, win_idx.unsqueeze(-1)).reshape(
+            [x.shape[0], x.shape[1]] + [1] * spatial_rank
+        )
         return y.squeeze(0) if unbatched else y
 
     # Fast exact-stride path when every input dim is a positive multiple of output dim.
@@ -81,9 +90,15 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
         reindex_exprs = ["i0", "i1"] + [
             f"i{2 + a}*{strides[a]}+i{2 + spatial_rank + a}" for a in range(spatial_rank)
         ]
-        y = x.reindex(window_shape, reindex_exprs).reduce(
-            "maximum", list(range(2 + spatial_rank, 2 + 2 * spatial_rank))
-        )
+        windowed = x.reindex(window_shape, reindex_exprs)
+        if not needs_grad:
+            y = windowed.reduce(
+                "maximum", list(range(2 + spatial_rank, 2 + 2 * spatial_rank))
+            )
+            return y.squeeze(0) if unbatched else y
+        flat_win = windowed.reshape([N, C] + list(out_sizes) + [-1])
+        win_idx, _ = flat_win.argmax(-1)
+        y = flat_win.gather(-1, win_idx.unsqueeze(-1)).squeeze(-1)
         return y.squeeze(0) if unbatched else y
 
     # General PyTorch-compatible overlapping-window adaptive max pooling
@@ -116,7 +131,7 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
         overflow_conditions=overflow_conds,
         overflow_value=_max_overflow_value(x.dtype),
     )
-    if not return_indices:
+    if not return_indices and not needs_grad:
         y = windowed.reduce("maximum", list(range(2 + spatial_rank, 2 + 2 * spatial_rank)))
         return y.squeeze(0) if unbatched else y
 
@@ -124,7 +139,10 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     for k in max_ks:
         win_vol *= k
     flat_win = windowed.reshape([N, C] + list(out_sizes) + [win_vol])
-    local_idx, y = flat_win.argmax(-1)
+    local_idx, _ = flat_win.argmax(-1)
+    y = flat_win.gather(-1, local_idx.unsqueeze(-1)).squeeze(-1)
+    if not return_indices:
+        return y.squeeze(0) if unbatched else y
     # Decode local_idx into per-axis offsets and map to flat spatial index.
     rem = local_idx.int64()
     coords = []

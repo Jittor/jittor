@@ -98,13 +98,26 @@ class BatchNorm(Module):
         from jittor import distributed as dist
 
         sync = self.sync and dist.is_initialized()
-        norm_x, xmean, xvar = _batch_norm_train(
-            x, dims, self.weight, self.bias, self.eps, sync=sync
-        )
+        process_group = getattr(self, "process_group", None)
+        total_count = None
+        if sync:
+            from ..functional.normalization import (
+                _affine,
+                _batch_statistics_with_count,
+                _bn_normalize,
+            )
+            xmean, xvar, total_count = _batch_statistics_with_count(
+                x, dims, True, process_group=process_group
+            )
+            xhat = _bn_normalize(x, xmean, xvar, dims, self.eps)
+            norm_x = _affine(xhat, self.weight, self.bias, x.shape[1], x.ndim)
+        else:
+            norm_x, xmean, xvar = _batch_norm_train(
+                x, dims, self.weight, self.bias, self.eps, sync=False
+            )
         if self.is_train and self.track_running_stats:
             if self.num_batches_tracked is not None:
                 self.num_batches_tracked.update(self.num_batches_tracked + 1)
-            world_size = dist.get_world_size() if sync else 1
             if self.running_mean is not None:
                 self.running_mean.update(
                     self.running_mean
@@ -113,7 +126,7 @@ class BatchNorm(Module):
             if self.running_var is not None:
                 self.running_var.update(
                     self.running_var
-                    + (_unbiased(xvar, x, dims, world_size).reshape((-1,)) - self.running_var)
+                    + (_unbiased(xvar, x, dims, total_count=total_count).reshape((-1,)) - self.running_var)
                     * self.momentum
                 )
         return norm_x

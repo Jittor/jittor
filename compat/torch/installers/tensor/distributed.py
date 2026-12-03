@@ -9,7 +9,10 @@ _EAGER_BUCKETS = ContextVar("jittor_eager_ddp_buckets", default=False)
 def _has_cuda_ddp_gradients(leaves):
     for leaf in leaves:
         state = getattr(leaf, '_jittor_ddp_state', None)
-        if state is not None and state.sync_enabled and leaf.device.type == 'cuda':
+        if (state is not None and state.sync_enabled
+                and getattr(state, "process_group", None) is None
+                and not getattr(state, "find_unused_parameters", False)
+                and leaf.device.type == 'cuda'):
             return True
     return False
 
@@ -40,6 +43,85 @@ def _ddp_backward_bucket_scope(leaves, create_graph):
             _EAGER_BUCKETS.reset(token)
 
 
+def _ddp_zero_like_param(jt, param):
+    from jittor._runtime.dispatch import dispatch_context
+    ctx = dispatch_context(param)
+    if ctx.backend == "cpu":
+        with jt.flag_scope(use_cuda=0):
+            z = jt.zeros(param.shape, dtype=param.dtype).cpu()
+    else:
+        z = jt.zeros(param.shape, dtype=param.dtype)
+        if ctx.device_id >= 0 and getattr(z, "device_id", -1) != ctx.device_id:
+            z = z.to_device(ctx.device_id)
+    return z.stop_grad()
+
+
+def _ddp_all_reduce_one(owner, grad, state):
+    group = getattr(state, "process_group", None)
+    if group is not None:
+        from jittor import distributed as _dist
+        reduced = _dist.all_reduce(grad, op="mean", group=group)
+        return grad if reduced is None else reduced
+    return owner._collectives._all_reduce_mean(grad)
+
+
+def _ddp_all_reduce_unused_state(owner, state):
+    jt = owner.jt
+    from jittor import distributed as _dist
+    group = getattr(state, "process_group", None)
+    params = [
+        p for p in getattr(state, "parameters", ())
+        if isinstance(p, jt.Var) and getattr(p, "requires_grad", not p.is_stop_grad())
+    ]
+    if not params:
+        return
+    # Reduce a usage-count vector across the group so every rank agrees on
+    # which parameters were globally unused while still participating in all
+    # parameter collectives in registered order.
+    local_used = [
+        1.0 if isinstance(getattr(p, "_torch_grad", None), jt.Var) else 0.0
+        for p in params
+    ]
+    ref = params[0]
+    from jittor._runtime.dispatch import dispatch_context
+    ref_ctx = dispatch_context(ref)
+    if ref_ctx.backend == "cpu":
+        with jt.flag_scope(use_cuda=0):
+            mask_var = jt.array(local_used, dtype="float32").cpu().stop_grad()
+    else:
+        mask_var = jt.array(local_used, dtype="float32").stop_grad()
+        if ref_ctx.device_id >= 0 and getattr(mask_var, "device_id", -1) != ref_ctx.device_id:
+            mask_var = mask_var.to_device(ref_ctx.device_id)
+    reduced_mask = _dist.all_reduce(mask_var, op="sum", group=group)
+    if reduced_mask is None:
+        reduced_mask = mask_var
+    global_used = reduced_mask.numpy().reshape(-1)
+    dep = []
+    for idx, p in enumerate(params):
+        grad = getattr(p, "_torch_grad", None)
+        had_local = isinstance(grad, jt.Var)
+        contrib = grad if had_local else _ddp_zero_like_param(jt, p)
+        reduced = _ddp_all_reduce_one(owner, contrib, state)
+        try:
+            producer = reduced._input(0)
+        except owner.EXPECTED as exc:
+            owner.swallowed("torch/installers/tensor.py _ddp_all_reduce_unused_state: "
+                            "reduced._input(0) for the collective ordering chain", exc)
+        else:
+            producer._add_dependency(dep)
+            dep = [producer]
+        if float(global_used[idx]) > 0.0:
+            if had_local:
+                grad.assign(reduced)
+            else:
+                reduced_copy = reduced.stop_grad()
+                object.__setattr__(p, "_torch_grad", reduced_copy)
+        else:
+            # Globally unused: materialize collective synchronization cleanly
+            # while leaving p.grad unset on every rank.
+            reduced.sync()
+
+
 def _ddp_all_reduce_grads(leaves):
     """Average DDP-managed gradients across ranks, in a rank-stable order.
 
@@ -64,32 +146,47 @@ def _ddp_all_reduce_grads(leaves):
     _owner = _import_module(__package__)
     if _owner._collectives._world_size() <= 1:
         return
+    unused_states = []
+    seen_unused = set()
     pending = []
     cuda_parameters = True
+    has_custom_group = False
     for leaf in leaves:
         state = getattr(leaf, "_jittor_ddp_state", None)
         if state is None or not getattr(state, "sync_enabled", False):
+            continue
+        if getattr(state, "world_size", _owner._collectives._world_size()) <= 1:
+            continue
+        if getattr(state, "find_unused_parameters", False):
+            sid = id(state)
+            if sid not in seen_unused:
+                seen_unused.add(sid)
+                unused_states.append(state)
             continue
         order = getattr(leaf, "_jittor_ddp_order", None)
         grad = getattr(leaf, "_torch_grad", None)
         if order is None or not isinstance(grad, _owner.jt.Var):
             continue
+        if getattr(state, "process_group", None) is not None:
+            has_custom_group = True
         pending.append((order, grad, state))
         # A lazy native gradient may not yet have resident device storage.
         # The parameter's declared device is authoritative for DDP placement.
         cuda_parameters = cuda_parameters and (
             leaf.placement_backend == 1 or leaf.device.type == 'cuda')
+    for state in unused_states:
+        _ddp_all_reduce_unused_state(_owner, state)
     if not pending:
         return
     pending.sort(key=lambda item: item[0])
-    if cuda_parameters:
+    if cuda_parameters and not has_custom_group:
         ops = getattr(_owner.jt.compile_extern, 'nccl_ops', None)
         if ops is not None and callable(getattr(ops, 'nccl_all_reduce_many', None)):
             _ddp_all_reduce_grouped(pending)
             return
     dep = []
-    for _order, grad, _state in pending:
-        grad.assign(_owner._collectives._all_reduce_mean(grad))
+    for _order, grad, state in pending:
+        grad.assign(_ddp_all_reduce_one(_owner, grad, state))
         try:
             producer = grad._input(0)
         except _owner.EXPECTED as exc:

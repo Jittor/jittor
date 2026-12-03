@@ -35,8 +35,8 @@ static auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose
 
 ArgsortOp::ArgsortOp(Var* x, int dim, bool descending, NanoString dtype, bool stable)
     : x(x), dim(dim), descending(descending), stable(stable) {
-    if  (this->dim == -1)
-        this->dim = x->shape.size() - 1;
+    if (this->dim < 0)
+        this->dim += x->shape.size();
     dim = this->dim;
     #ifdef HAS_ACCELERATOR
     const auto backend = construction_target_backend(x);

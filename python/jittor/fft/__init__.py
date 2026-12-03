@@ -470,9 +470,15 @@ def ifft(input, n=None, dim=-1, norm=None):
 
 
 def _fftn(input, sizes=None, dims=(-2, -1), norm=None, inverse=False):
-    dimensions = list(dims)
-    lengths = list(sizes) if sizes is not None else [None] * len(dimensions)
     probe = input.real if isinstance(input, _ComplexNumber) else input
+    if dims is None:
+        if sizes is not None:
+            dimensions = list(range(-len(sizes), 0))
+        else:
+            dimensions = list(range(probe.ndim))
+    else:
+        dimensions = list(dims)
+    lengths = list(sizes) if sizes is not None else [None] * len(dimensions)
     if len(dimensions) == 2 and dispatch_context(probe).backend == "cuda":
         fast = _cufft_2d(input, lengths, dimensions, inverse, norm=norm)
         if fast is not None:
@@ -491,11 +497,11 @@ def ifft2(input, s=None, dim=(-2, -1), norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
-def fftn(input, s=None, dim=(-2, -1), norm=None):
+def fftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, False)
 
 
-def ifftn(input, s=None, dim=(-2, -1), norm=None):
+def ifftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
