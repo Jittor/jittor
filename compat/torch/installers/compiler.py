@@ -23,7 +23,7 @@ from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
     Argument, Attribute, Graph, GraphAppendingTracer, GraphModule, Node,
-    ParameterProxy, Proxy, PythonCode,
+    ParameterProxy, Proxy, PythonCode, _COPY_META_FIELDS, _Namespace,
     Interpreter, Target, Transformer, Tracer, TraceError, _legal_ops,
     _side_effectful_functions, has_side_effect, is_fx_tracing, map_aggregate,
     map_arg, set_public_graph_module_class, symbolic_trace, wrap,
@@ -844,6 +844,34 @@ def _prims_make_contiguous_strides_for(shape, memory_format=None):
         acc *= int(size)
     return tuple(reversed(strides))
 
+
+def _prims_compute_required_storage_length(shape, strides, storage_offset):
+    """Minimum storage length needed to index ``(shape, strides, storage_offset)``."""
+    shape = tuple(int(s) for s in shape)
+    strides = tuple(int(s) for s in strides)
+    if any(s == 0 for s in shape):
+        return 0
+    required = int(storage_offset) + 1
+    for size, stride in zip(shape, strides):
+        required += (size - 1) * stride
+    return required
+
+
+_PRIMS_INTEGER_DTYPE_NAMES = frozenset((
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+))
+
+
+def _prims_is_integer_dtype(dtype):
+    """Return True iff ``dtype`` is a signed or unsigned integer dtype (not bool)."""
+    if dtype is None:
+        return False
+    name = getattr(dtype, "_jittor_name", None)
+    if name is None:
+        name = str(dtype).replace("torch.", "")
+    return name in _PRIMS_INTEGER_DTYPE_NAMES
+
 def _prims_maybe_convert_to_dtype(value, dtype):
     current = getattr(value, "dtype", None)
     if current is not None and dtype is not None and current != dtype:
@@ -1181,6 +1209,8 @@ def install(ctx):
 
     _prims_common.suggest_memory_format = _prims_suggest_memory_format
     _prims_common.make_contiguous_strides_for = _prims_make_contiguous_strides_for
+    _prims_common.compute_required_storage_length = _prims_compute_required_storage_length
+    _prims_common.is_integer_dtype = _prims_is_integer_dtype
     _prims_wrappers = _types2.ModuleType("torch._prims_common.wrappers")
 
     _prims_wrappers._maybe_convert_to_dtype = _prims_maybe_convert_to_dtype
@@ -1358,6 +1388,7 @@ def install(ctx):
     _fx_graph.Graph = Graph
     _fx_graph.Node = Node
     _fx_graph.PythonCode = PythonCode
+    _fx_graph._Namespace = _Namespace
     _fx_proxy = _types2.ModuleType("torch.fx.proxy")
     _fx_proxy.Proxy = Proxy
     _fx_proxy.Attribute = Attribute
@@ -1365,6 +1396,7 @@ def install(ctx):
     _fx_proxy.Argument = Argument
     _fx_proxy.TraceError = TraceError
     _fx_proxy.GraphAppendingTracer = GraphAppendingTracer
+    _fx_proxy._COPY_META_FIELDS = _COPY_META_FIELDS
     _fx_graph_module = _types2.ModuleType("torch.fx.graph_module")
     _fx_graph_module.GraphModule = _public_graph_module
     _fx_interpreter = _types2.ModuleType("torch.fx.interpreter")
@@ -1376,6 +1408,7 @@ def install(ctx):
     _fx_symbolic.Tracer = Tracer
     _fx_symbolic.symbolic_trace = symbolic_trace
     _fx_symbolic.is_fx_tracing = is_fx_tracing
+    _fx_symbolic.is_fx_symbolic_tracing = is_fx_tracing
     _fx_symbolic.wrap = wrap
     _fx_symbolic.TraceError = TraceError
     _fx_symbolic.GraphAppendingTracer = GraphAppendingTracer

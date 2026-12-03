@@ -29,7 +29,8 @@ def _install_autograd(g, registry=None):
     registry.module_map["torch.autograd.functional"] = functional
     autograd.functional = functional
     profiler = registry.ensure("torch.autograd.profiler")
-    for name in ("EventList", "profile", "record_function", "emit_nvtx", "kineto_available"):
+    for name in ("EventList", "profile", "record_function", "emit_nvtx",
+                 "kineto_available", "_is_profiler_enabled"):
         setattr(profiler, name, getattr(api, name))
     autograd.profiler = profiler
     register_api_bindings(autograd, "torch.autograd", ("grad", "backward", "Function"),
@@ -47,7 +48,8 @@ def _install_autograd(g, registry=None):
     register_api_bindings(autograd, "torch.autograd", ("set_detect_anomaly", "detect_anomaly"),
                           Fidelity.UNIMPLEMENTED, "Annotation-only scope; no anomaly detection.")
     register_api_bindings(profiler, "torch.autograd.profiler",
-                          ("EventList", "profile", "record_function", "kineto_available"),
+                          ("EventList", "profile", "record_function",
+                           "kineto_available", "_is_profiler_enabled"),
                           Fidelity.APPROXIMATE,
                           "Backed by jittor.profiling: one event per launched jittor operator with "
                           "executor host time and CUPTI device time; no kineto.")

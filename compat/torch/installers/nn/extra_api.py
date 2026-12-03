@@ -1504,6 +1504,25 @@ class AdaptiveMaxPool1d(nn.Module):
         return _adaptive_max_pool1d_fn(input, self.output_size, self.return_indices)
 
 
+def _adaptive_avg_pool1d_fn(input, output_size):
+    """1-D adaptive average pooling matching ``torch.nn.functional.adaptive_avg_pool1d``."""
+    from jittor._core.var import device_scope_like
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 1:
+            raise ValueError(f"adaptive_avg_pool1d expects a single output size, got {output_size}")
+        out_l = int(output_size[0])
+    else:
+        out_l = int(output_size)
+    with device_scope_like(input):
+        if input.ndim == 2:
+            x4 = input.unsqueeze(0).unsqueeze(2)
+            return nn.AdaptiveAvgPool2d((1, out_l))(x4).squeeze(2).squeeze(0)
+        if input.ndim == 3:
+            x4 = input.unsqueeze(2)
+            return nn.AdaptiveAvgPool2d((1, out_l))(x4).squeeze(2)
+    raise RuntimeError(f"adaptive_avg_pool1d expects 2D or 3D input, got {input.ndim}D")
+
+
 def _norm_tuple(val, ndim, name):
     if isinstance(val, (tuple, list)):
         if len(val) != ndim:

@@ -5,6 +5,8 @@ from .api import (
     CUDAPluggableAllocator,
     CudaRuntimeState,
     DisableTorchFunctionSubclass,
+    _DisableAutocast,
+    _DisableTorchDispatch,
     EXPECTED,
     OutOfMemoryError,
     ProcessContext,
@@ -406,6 +408,8 @@ def _install_cuda(g, registry=None):
         c_mod._cuda_clearCublasWorkspaces = _api_c_mod__cuda_clearCublasWorkspaces
         c_mod._cuda_getCurrentRawStream = _api_c_mod__cuda_getCurrentRawStream
         c_mod.DisableTorchFunctionSubclass = DisableTorchFunctionSubclass
+        c_mod._DisableAutocast = _DisableAutocast
+        c_mod._DisableTorchDispatch = _DisableTorchDispatch
         c_mod._disabled_torch_function_impl = _api_c_mod__disabled_torch_function_impl
         functorch_c = _types.ModuleType("torch._C._functorch")
         functorch_c.get_unwrapped = _api_functorch_c_get_unwrapped
@@ -442,6 +446,10 @@ def _install_cuda(g, registry=None):
         g._C.ScriptFunction = _types.FunctionType
     if not hasattr(g._C, "DeviceObjType") and hasattr(g, "device"):
         g._C.DeviceObjType = g.device
+    if not hasattr(g._C, "_DisableAutocast"):
+        g._C._DisableAutocast = _DisableAutocast
+    if not hasattr(g._C, "_DisableTorchDispatch"):
+        g._C._DisableTorchDispatch = _DisableTorchDispatch
     if not hasattr(g._C, "_autograd"):
         g._C._autograd = _types.SimpleNamespace()
     g._C._autograd._push_saved_tensors_default_hooks = _api_g__C__autograd__push_saved_tensors_default_hooks
@@ -549,6 +557,7 @@ def _install_version(g, registry=None):
         swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
         version.cuda = None
     version.hip = None
+    version.xpu = None
     version.git_version = "jittor"
     _modules["torch.version"] = version
     g.version = version

@@ -1,5 +1,7 @@
 """Module-level utility APIs; installation only publishes their namespace."""
+import collections.abc as _collections_abc
 import operator as _operator
+import weakref as _weakref
 from collections import OrderedDict, defaultdict
 import json
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -143,6 +145,206 @@ class TorchDispatchMode:
 
 class FakeTensorMode(_PlaceholderContext):
     """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
+
+    def is_our_fake(self, t):
+        return isinstance(t, FakeTensor) and getattr(t, "fake_mode", None) is self
+
+
+def _api_is_fbcode():
+    """Return False: this runtime is not Meta's internal fbcode environment."""
+    return False
+
+
+class OrderedSet(_collections_abc.MutableSet):
+    """Insertion-ordered mutable set matching ``torch.utils._ordered_set.OrderedSet``."""
+
+    __slots__ = ("_dict",)
+
+    def __init__(self, iterable=None):
+        self._dict = dict.fromkeys(iterable) if iterable is not None else {}
+
+    def __contains__(self, elem):
+        return elem in self._dict
+
+    def __iter__(self):
+        return iter(self._dict)
+
+    def __len__(self):
+        return len(self._dict)
+
+    def __reversed__(self):
+        return reversed(self._dict)
+
+    def add(self, elem):
+        self._dict[elem] = None
+
+    def discard(self, elem):
+        self._dict.pop(elem, None)
+
+    def clear(self):
+        self._dict.clear()
+
+    def copy(self):
+        return OrderedSet(self._dict)
+
+    def update(self, *others):
+        for other in others:
+            for elem in other:
+                self._dict[elem] = None
+
+    def difference_update(self, *others):
+        for other in others:
+            for elem in other:
+                self._dict.pop(elem, None)
+
+    def intersection_update(self, *others):
+        for other in others:
+            other_set = other if isinstance(other, (set, frozenset, OrderedSet)) else set(other)
+            self._dict = {k: None for k in self._dict if k in other_set}
+
+    def union(self, *others):
+        res = self.copy()
+        res.update(*others)
+        return res
+
+    def intersection(self, *others):
+        res = self.copy()
+        res.intersection_update(*others)
+        return res
+
+    def difference(self, *others):
+        res = self.copy()
+        res.difference_update(*others)
+        return res
+
+    def __repr__(self):
+        if not self._dict:
+            return "OrderedSet()"
+        return "OrderedSet(%r)" % (list(self._dict.keys()),)
+
+    def __eq__(self, other):
+        if isinstance(other, OrderedSet):
+            return len(self._dict) == len(other._dict) and self._dict.keys() == other._dict.keys()
+        if isinstance(other, (set, frozenset, _collections_abc.Set)):
+            return self._dict.keys() == other
+        return NotImplemented
+
+
+class WeakIdRef(_weakref.ref):
+    """Weak reference hashed and compared by referent identity."""
+
+    __slots__ = ("_id",)
+
+    def __new__(cls, key, callback=None):
+        self = super().__new__(cls, key, callback)
+        self._id = id(key)
+        return self
+
+    def __init__(self, key, callback=None):
+        pass
+
+    def __call__(self):
+        return super().__call__()
+
+    def __hash__(self):
+        return self._id
+
+    def __eq__(self, other):
+        a = self()
+        b = other() if isinstance(other, WeakIdRef) else None
+        if a is not None and b is not None:
+            return a is b
+        return self is other
+
+
+class WeakIdKeyDictionary(_collections_abc.MutableMapping):
+    """Weak key dictionary keyed by object identity, matching ``torch.utils.weak.WeakIdKeyDictionary``."""
+
+    def __init__(self, dict=None, ref_type=WeakIdRef):
+        self.data = {}
+        self.ref_type = ref_type
+        self._remove = self._make_remove()
+        if dict is not None:
+            self.update(dict)
+
+    def _make_remove(self):
+        self_ref = _weakref.ref(self)
+
+        def remove(k):
+            d = self_ref()
+            if d is not None:
+                d.data.pop(k, None)
+
+        return remove
+
+    def __delitem__(self, key):
+        del self.data[self.ref_type(key)]
+
+    def __getitem__(self, key):
+        return self.data[self.ref_type(key)]
+
+    def __len__(self):
+        return len(self.data)
+
+    def __iter__(self):
+        for ref in list(self.data.keys()):
+            obj = ref()
+            if obj is not None:
+                yield obj
+
+    def __contains__(self, key):
+        try:
+            wr = self.ref_type(key)
+        except TypeError:
+            return False
+        return wr in self.data
+
+    def __setitem__(self, key, value):
+        self.data[self.ref_type(key, self._remove)] = value
+
+    def copy(self):
+        new = WeakIdKeyDictionary(ref_type=self.ref_type)
+        for key, value in self.items():
+            new[key] = value
+        return new
+
+    def keyrefs(self):
+        return list(self.data.keys())
+
+
+class Thunk:
+    """Lazy one-shot computation wrapper matching ``torch.utils._thunk.Thunk``."""
+
+    __slots__ = ("f", "r")
+
+    def __init__(self, f):
+        self.f = f
+        self.r = None
+
+    def force(self):
+        if self.f is not None:
+            self.r = self.f()
+            self.f = None
+        return self.r
+
+    def has_computed(self):
+        return self.f is None
+
+
+def _device_constructors():
+    """Return the frozenset of tensor-creation factory functions on ``torch``."""
+    target = _utilities_context().target_namespace
+    names = (
+        "empty", "empty_strided", "empty_quantized", "zeros", "ones", "full",
+        "rand", "randn", "randint", "randperm", "arange", "range",
+        "linspace", "logspace", "eye", "tensor", "as_tensor", "scalar_tensor",
+        "sparse_coo_tensor", "tril_indices", "triu_indices",
+        "bartlett_window", "blackman_window", "hamming_window",
+        "hann_window", "kaiser_window", "normal",
+    )
+    return frozenset(
+        getattr(target, name) for name in names if hasattr(target, name)
+    )
 
 
 
@@ -942,7 +1144,7 @@ _UTILITY_PLACEHOLDERS = frozenset((
 def _register_utility_fidelity(ctx):
     namespaces = [("torch", ctx.target_namespace)]
     namespaces.extend((name, module) for name, module in ctx.registry.module_map.items()
-                      if name in ("torch._utils", "torch.hub", "torch.profiler", "torch.testing")
+                      if name in ("torch._utils", "torch._environment", "torch.hub", "torch.profiler", "torch.testing")
                       or name.startswith(("torch.utils", "torch._subclasses")))
     for namespace, module in namespaces:
         for name, implementation in tuple(vars(module).items()):
@@ -1127,9 +1329,31 @@ def install(ctx):
         _device_mod = _types2.ModuleType("torch.utils._device")
         _device_mod.DeviceContext = DeviceContext
         _device_mod.device_decorator = device_decorator
+        _device_mod._device_constructors = _device_constructors
         _device_mod.CURRENT_DEVICE = None
         _modules["torch.utils._device"] = _device_mod
     g.utils._device = _modules["torch.utils._device"]
+    if "torch.utils._ordered_set" not in _modules:
+        _ordered_set_mod = _types2.ModuleType("torch.utils._ordered_set")
+        _ordered_set_mod.OrderedSet = OrderedSet
+        _modules["torch.utils._ordered_set"] = _ordered_set_mod
+    g.utils._ordered_set = _modules["torch.utils._ordered_set"]
+    if "torch.utils.weak" not in _modules:
+        _weak_mod = _types2.ModuleType("torch.utils.weak")
+        _weak_mod.WeakIdRef = WeakIdRef
+        _weak_mod.WeakIdKeyDictionary = WeakIdKeyDictionary
+        _modules["torch.utils.weak"] = _weak_mod
+    g.utils.weak = _modules["torch.utils.weak"]
+    if "torch.utils._thunk" not in _modules:
+        _thunk_mod = _types2.ModuleType("torch.utils._thunk")
+        _thunk_mod.Thunk = Thunk
+        _modules["torch.utils._thunk"] = _thunk_mod
+    g.utils._thunk = _modules["torch.utils._thunk"]
+    if "torch._environment" not in _modules:
+        _env_mod = _types2.ModuleType("torch._environment")
+        _env_mod.is_fbcode = _api_is_fbcode
+        _modules["torch._environment"] = _env_mod
+    g._environment = _modules["torch._environment"]
     if "torch.utils._pytree" not in _modules:
         _pytree = _types2.ModuleType("torch.utils._pytree")
         SUPPORTED_NODES = {

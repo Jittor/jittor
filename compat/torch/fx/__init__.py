@@ -28,7 +28,7 @@ from __future__ import absolute_import
 
 import jittor as jt
 
-from .graph import Graph, PythonCode
+from .graph import Graph, PythonCode, _Namespace
 from .interpreter import GraphModule, Interpreter, Transformer
 from .node import (
     Argument, Node, Target, TraceError, _legal_ops,
@@ -36,7 +36,7 @@ from .node import (
 )
 from .proxy import (
     Attribute, GraphAppendingTracer, ParameterProxy, Proxy, Tracer,
-    is_fx_tracing, wrap,
+    _COPY_META_FIELDS, is_fx_tracing, wrap,
 )
 
 

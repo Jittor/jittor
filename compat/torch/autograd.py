@@ -744,6 +744,9 @@ def kineto_available():
     return False
 
 
+_is_profiler_enabled = _profiler._is_profiler_enabled
+
+
 _callback_tasks = threading.local()
 
 

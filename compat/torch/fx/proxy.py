@@ -23,6 +23,14 @@ from .node import Node, TraceError
 
 _FX_TRACING_STATE = threading.local()
 
+_COPY_META_FIELDS = [
+    "stack_trace",
+    "nn_module_stack",
+    "source_fn_stack",
+    "original_aten",
+    "from_node",
+]
+
 
 def is_fx_tracing():
     """Return True if an FX ``Tracer.trace()`` is active on the current thread."""

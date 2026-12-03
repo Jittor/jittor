@@ -1009,6 +1009,11 @@ class TorchFunctionMode:
 
 #: Per-thread nesting of disabled subclass overrides.
 _TORCH_FUNCTION_STATE = threading.local()
+_TORCH_DISPATCH_DISABLED_STATE = threading.local()
+
+
+def _is_torch_dispatch_disabled():
+    return getattr(_TORCH_DISPATCH_DISABLED_STATE, "depth", 0) > 0
 
 
 class DisableTorchFunctionSubclass:
@@ -1020,6 +1025,42 @@ class DisableTorchFunctionSubclass:
 
     def __exit__(self, exc_type, exc_value, traceback):
         _TORCH_FUNCTION_STATE.depth -= 1
+
+
+class _DisableTorchDispatch:
+    """Context manager temporarily disabling ``__torch_dispatch__``."""
+
+    def __enter__(self):
+        state = _TORCH_DISPATCH_DISABLED_STATE
+        state.depth = getattr(state, "depth", 0) + 1
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        depth = getattr(_TORCH_DISPATCH_DISABLED_STATE, "depth", 0)
+        _TORCH_DISPATCH_DISABLED_STATE.depth = max(0, depth - 1)
+        return False
+
+
+class _DisableAutocast:
+    """Context manager temporarily disabling CPU and CUDA autocast."""
+
+    def __init__(self):
+        self._stack = None
+
+    def __enter__(self):
+        import contextlib
+        from ...amp import autocast
+        stack = contextlib.ExitStack()
+        stack.enter_context(autocast("cuda", enabled=False))
+        stack.enter_context(autocast("cpu", enabled=False))
+        self._stack = stack
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        stack, self._stack = self._stack, None
+        if stack is not None:
+            return stack.__exit__(exc_type, exc_value, traceback)
+        return False
 
 
 def _torch_function_override(tp):

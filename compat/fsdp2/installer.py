@@ -5,8 +5,8 @@ import types
 
 from .. import functional_collectives
 from . import (
-    _context_parallel, api, common, compat_types, config, dtensor, grad_sync,
-    optimizer, shard, public_helpers,
+    _context_parallel, activation_checkpoint, api, common, compat_types, config,
+    dtensor, grad_sync, optimizer, shard, public_helpers,
 )
 
 
@@ -319,6 +319,7 @@ def install_with_registry(dist, torch_module=None, registry=None):
     dist.is_available = public_helpers.is_available
 
     checkpoint_wrapper_mod.checkpoint_wrapper = compat_types._checkpoint_wrapper
+    checkpoint_wrapper_mod.CheckpointWrapper = activation_checkpoint._get_wrapper_type()
     checkpoint_wrapper_mod.apply_activation_checkpointing = (
         compat_types._apply_activation_checkpointing)
     checkpoint_wrapper_mod.offload_wrapper = public_helpers.offload_wrapper

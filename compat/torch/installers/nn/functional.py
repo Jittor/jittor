@@ -778,6 +778,8 @@ def _install_functional(ctx):
     ):
         setattr(F, _name, _fn)
     F.smooth_l1_loss = _smooth_l1_loss
+    if not hasattr(F, "poisson_nll_loss"):
+        F.poisson_nll_loss = _poisson_nll
     # CrossEntropyLoss needs Torch's constructor and functional arguments.
     nn.CrossEntropyLoss = _adapt_extra(CrossEntropyLoss, ctx.registry)
     nn.modules.loss.CrossEntropyLoss = nn.CrossEntropyLoss
@@ -788,6 +790,8 @@ def _install_functional(ctx):
         _loss_functions[template.functional_name] = getattr(F, template.functional_name)
         if not hasattr(nn, template.__name__):
             setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
+        if not hasattr(nn.modules.loss, template.__name__):
+            setattr(nn.modules.loss, template.__name__, getattr(nn, template.__name__))
     # pixel_shuffle / pixel_unshuffle (super-resolution, some VAE decoders): jittor's
     # functional lacks them. (N, C*r^2, H, W) <-> (N, C, H*r, W*r). Verified vs torch.
     if not hasattr(F, "pixel_shuffle"):
@@ -832,6 +836,9 @@ def _install_functional(ctx):
     if not hasattr(F, "adaptive_max_pool1d"):
         from .extra_api import _adaptive_max_pool1d_fn
         F.adaptive_max_pool1d = _adaptive_max_pool1d_fn
+    if not hasattr(F, "adaptive_avg_pool1d"):
+        from .extra_api import _adaptive_avg_pool1d_fn
+        F.adaptive_avg_pool1d = _adaptive_avg_pool1d_fn
     if not hasattr(F, "channel_shuffle"):
         from .extra_api import _channel_shuffle_fn
         F.channel_shuffle = _channel_shuffle_fn
@@ -882,7 +889,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('avg_pool1d', 'celu', 'cross_entropy', 'ctc_loss', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'interpolate', 'layer_norm', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'selu', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'avg_pool1d', 'celu', 'cross_entropy', 'ctc_loss', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'interpolate', 'layer_norm', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'selu', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",
