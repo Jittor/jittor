@@ -600,8 +600,44 @@ class RemovableHandle:
         return False
 
 
-def _dlpack_not_implemented(*args, **kwargs):
-    raise NotImplementedError("torch.utils.dlpack is not implemented by jittor torch_compat")
+class DLDeviceType:
+    """DLPack device type enum matching ``torch.utils.dlpack.DLDeviceType``."""
+    kDLCPU = 1
+    kDLCUDA = 2
+    kDLCUDAHost = 3
+    kDLOpenCL = 4
+    kDLVulkan = 7
+    kDLMetal = 8
+    kDLVPI = 9
+    kDLROCM = 10
+    kDLROCMHost = 11
+    kDLExtDev = 12
+    kDLCUDAManaged = 13
+    kDLOneAPI = 14
+    kDLWebGPU = 15
+    kDLHexagon = 16
+
+
+def to_dlpack(tensor):
+    """Export a tensor to a DLPack capsule via Jittor's native C++ DLPack owner."""
+    return jt.to_dlpack(tensor)
+
+
+def from_dlpack(ext_tensor, *, device=None, copy=None):
+    """Import a tensor from a DLPack capsule or ``__dlpack__`` producer."""
+    from ..frontend import tensor_frontend
+    from ..types import _make_cpu_resident
+    target = get_install_context(jt).target_namespace
+    with tensor_frontend(target.Tensor, default_placement=False):
+        result = jt.from_dlpack(ext_tensor, copy=copy)
+        if not isinstance(result, target.Tensor):
+            result = target.Tensor(result)
+            result.stop_grad()
+    if result.dlpack_device()[0] == DLDeviceType.kDLCPU:
+        result = _make_cpu_resident(result, inplace=True)
+    if device is not None:
+        result = result.to(device=device)
+    return result
 
 
 class FlopCounterMode:
@@ -622,12 +658,75 @@ class FlopCounterMode:
         return {}
 
 
-def assert_close(actual, expected, rtol=1e-5, atol=1e-8, **kwargs):
+def _to_numpy_for_compare(value):
     import numpy as np
+    if isinstance(value, jt.Var):
+        name = str(value.dtype)
+        if "bfloat16" in name:
+            return value.float().numpy()
+        return value.numpy()
+    if hasattr(value, "numpy") and callable(value.numpy):
+        return value.numpy()
+    return np.asarray(value)
 
-    actual = actual.numpy() if hasattr(actual, "numpy") else actual
-    expected = expected.numpy() if hasattr(expected, "numpy") else expected
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+
+def _default_close_tolerances(dtype, legacy=False):
+    import numpy as np
+    dt = np.dtype(dtype)
+    if dt == np.float16:
+        return (1e-3, 1e-3) if legacy else (1e-3, 1e-5)
+    if dt in (np.float32, np.complex64):
+        return (1e-4, 1e-5) if legacy else (1.3e-6, 1e-5)
+    if dt in (np.float64, np.complex128):
+        return (1e-5, 1e-8) if legacy else (1e-7, 1e-7)
+    return (0.0, 0.0)
+
+
+def assert_close(actual, expected, *, rtol=None, atol=None, equal_nan=False,
+                 check_device=True, check_dtype=True, check_layout=True,
+                 check_stride=False, msg=None, **kwargs):
+    import numpy as np
+    if isinstance(actual, jt.Var) and isinstance(expected, jt.Var):
+        if check_dtype and actual.dtype != expected.dtype:
+            raise AssertionError(
+                msg if isinstance(msg, str) and msg
+                else f"Tensor dtype mismatch: {actual.dtype} != {expected.dtype}"
+            )
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
+    if (rtol is None) != (atol is None):
+        raise ValueError("Both rtol and atol must be specified or both omitted")
+    if rtol is None:
+        is_bf16 = (
+            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
+            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
+        )
+        if is_bf16:
+            rtol, atol = 1.6e-2, 1e-5
+        else:
+            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=False)
+    err_msg = msg(a, b) if callable(msg) else (msg or "")
+    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=err_msg)
+
+
+def assert_allclose(actual, expected, rtol=None, atol=None, equal_nan=True, msg=""):
+    import numpy as np
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
+    if rtol is None and atol is None:
+        is_bf16 = (
+            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
+            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
+        )
+        if is_bf16:
+            rtol, atol = 1.6e-2, 1e-5
+        else:
+            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=True)
+    elif rtol is None:
+        rtol = 1e-5
+    elif atol is None:
+        atol = 1e-8
+    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=msg or "")
 
 
 load_url = _load_state_dict_from_url
@@ -758,7 +857,7 @@ _UTILITY_PLACEHOLDERS = frozenset((
     _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
     _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
-    _dlpack_not_implemented, load_url,
+    load_url,
 ))
 
 
@@ -1003,10 +1102,12 @@ def install(ctx):
     g.utils.hooks = _modules["torch.utils.hooks"]
     if "torch.utils.dlpack" not in _modules:
         _dlpack = _types2.ModuleType("torch.utils.dlpack")
-        _dlpack.from_dlpack = _dlpack_not_implemented
-        _dlpack.to_dlpack = _dlpack_not_implemented
+        _dlpack.DLDeviceType = DLDeviceType
+        _dlpack.from_dlpack = from_dlpack
+        _dlpack.to_dlpack = to_dlpack
         _modules["torch.utils.dlpack"] = _dlpack
     g.utils.dlpack = _modules["torch.utils.dlpack"]
+    g.from_dlpack = from_dlpack
     if "torch._subclasses.fake_tensor" not in _modules:
         _subclasses = _types2.ModuleType("torch._subclasses")
         _fake_tensor = _types2.ModuleType("torch._subclasses.fake_tensor")
@@ -1098,8 +1199,9 @@ def install_parity(ctx):
     module = registry.ensure
     testing = module("torch.testing")
     if not hasattr(testing, "assert_close"):
-
         testing.assert_close = assert_close
+    if not hasattr(testing, "assert_allclose"):
+        testing.assert_allclose = assert_allclose
     g.testing = testing
 
     model_zoo = module("torch.utils.model_zoo")

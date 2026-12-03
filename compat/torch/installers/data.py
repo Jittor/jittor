@@ -727,6 +727,98 @@ class _DataLoader:
     def __len__(self):
         return len(self.batch_sampler)
 
+    def check_worker_number_rationality(self):
+        return None
+
+
+class _BaseDatasetFetcher:
+    """Base dataset fetcher matching ``torch.utils.data._utils.fetch._BaseDatasetFetcher``."""
+
+    def __init__(self, dataset, auto_collation, collate_fn, drop_last):
+        self.dataset = dataset
+        self.auto_collation = auto_collation
+        self.collate_fn = collate_fn
+        self.drop_last = drop_last
+
+    def fetch(self, possibly_batched_index):
+        raise NotImplementedError()
+
+
+class _IterableDatasetFetcher(_BaseDatasetFetcher):
+    def __init__(self, dataset, auto_collation, collate_fn, drop_last):
+        super().__init__(dataset, auto_collation, collate_fn, drop_last)
+        self.dataset_iter = iter(dataset)
+        self.ended = False
+
+    def fetch(self, possibly_batched_index):
+        if self.ended:
+            raise StopIteration
+        if self.auto_collation:
+            data = []
+            for _ in possibly_batched_index:
+                try:
+                    data.append(next(self.dataset_iter))
+                except StopIteration:
+                    self.ended = True
+                    break
+            if len(data) == 0 or (self.drop_last and len(data) < len(possibly_batched_index)):
+                raise StopIteration
+        else:
+            data = next(self.dataset_iter)
+        return self.collate_fn(data)
+
+
+class _MapDatasetFetcher(_BaseDatasetFetcher):
+    def fetch(self, possibly_batched_index):
+        if self.auto_collation:
+            if hasattr(self.dataset, "__getitems__") and self.dataset.__getitems__:
+                data = self.dataset.__getitems__(possibly_batched_index)
+            else:
+                data = [self.dataset[idx] for idx in possibly_batched_index]
+        else:
+            data = self.dataset[possibly_batched_index]
+        return self.collate_fn(data)
+
+
+def _get_device_states(*args):
+    """Collect unique CUDA device indices and their RNG states from ``args``."""
+    from ..context import get_install_context
+    g = get_install_context(jt).target_namespace
+    cuda = getattr(g, "cuda", None)
+    seen = set()
+    devices = []
+
+    def _collect(item):
+        if isinstance(item, jt.Var):
+            dev = getattr(item, "device", None)
+            if getattr(dev, "type", None) == "cuda":
+                idx = dev.index if getattr(dev, "index", None) is not None else cuda.current_device()
+                if idx not in seen:
+                    seen.add(idx)
+                    devices.append(int(idx))
+        elif isinstance(item, (tuple, list)):
+            for sub in item:
+                _collect(sub)
+        elif isinstance(item, dict):
+            for sub in item.values():
+                _collect(sub)
+
+    for arg in args:
+        _collect(arg)
+    states = [cuda.get_rng_state(dev) for dev in devices] if (devices and cuda is not None) else []
+    return devices, states
+
+
+def _set_device_states(devices, states, *, device_type=None):
+    """Restore per-device RNG states captured by ``get_device_states``."""
+    from ..context import get_install_context
+    g = get_install_context(jt).target_namespace
+    cuda = getattr(g, "cuda", None)
+    if cuda is None:
+        return
+    for dev, state in zip(devices, states):
+        cuda.set_rng_state(state, dev)
+
 
 def _generate_state(base_seed, worker_id):
     import random as _random_worker
@@ -1095,15 +1187,22 @@ def install(ctx):
         _modules["torch.utils.data"] = _data
         g.utils.data = _data
         _du = _types2.ModuleType("torch.utils.data._utils")
+        _du.__path__ = []
         _duc = _types2.ModuleType("torch.utils.data._utils.collate")
         _duw = _types2.ModuleType("torch.utils.data._utils.worker")
+        _duf = _types2.ModuleType("torch.utils.data._utils.fetch")
         _duc.default_collate = _default_collate
         _du.collate = _duc
         _duw._generate_state = _generate_state
         _du.worker = _duw
+        _duf._BaseDatasetFetcher = _BaseDatasetFetcher
+        _duf._IterableDatasetFetcher = _IterableDatasetFetcher
+        _duf._MapDatasetFetcher = _MapDatasetFetcher
+        _du.fetch = _duf
         _modules["torch.utils.data._utils"] = _du
         _modules["torch.utils.data._utils.collate"] = _duc
         _modules["torch.utils.data._utils.worker"] = _duw
+        _modules["torch.utils.data._utils.fetch"] = _duf
         _data._utils = _du
         _dist_data = _types2.ModuleType("torch.utils.data.distributed")
         _dist_data.DistributedSampler = _DistributedSampler
@@ -1136,5 +1235,7 @@ def install(ctx):
     else:
         _ckpt = _modules["torch.utils.checkpoint"]
     _ckpt.checkpoint = _checkpoint
+    _ckpt.get_device_states = _get_device_states
+    _ckpt.set_device_states = _set_device_states
     g.utils.checkpoint = _ckpt
     _install_torchdata_stateful_dataloader(g, ctx.registry)
