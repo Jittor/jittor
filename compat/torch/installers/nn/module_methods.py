@@ -1239,6 +1239,22 @@ def _module_to_conversion(ds, dev, copy, v):
     return out
 
 
+def _module_apply_conversion(self, ds, dev, copy, recurse=True):
+    if dev is None and ds is None:
+        return self
+    if _device_type_name(dev) in ("cuda", "npu"):
+        from ...frontend import _placement_request
+        _placement_request(jt, dev)
+    # A write scope avoids a process-wide sync for every parameter rebind.
+    from jittor.compat.torch.installers.tensor.method_api import (
+        _optimizer_write_scope)
+    convert = _functools.partial(_module_to_conversion, ds, dev, copy)
+    with _optimizer_write_scope():
+        if recurse:
+            return self._apply(convert)
+        return self._apply(convert, recurse=False)
+
+
 def _module_to(self, *args, **kwargs):
     """Torch's ``Module.to``: cast floating/complex tensors, migrate residency."""
     # torch Module.to(device/dtype/...) casts floating/complex tensors and
@@ -1287,29 +1303,15 @@ def _module_to(self, *args, **kwargs):
         raise TypeError(
             "nn.Module.to only accepts floating point or complex dtypes, "
             "but got desired dtype=%s" % (ds,))
-    dev_kind = _device_type_name(dev)
-    if dev_kind in ("cuda", "npu"):
-        from ...frontend import _placement_request
-        _placement_request(jt, dev)
-    if dev is not None or ds is not None:
-        # `_apply` rebinds every parameter and buffer with ``.data = ...``;
-        # outside a write scope each of those resolves its destination's
-        # readers with a process-wide sync.  On the H3 video VAE (561
-        # storages, 10.4 GiB) that made one `module.to(device)` take 14 s
-        # where the copies alone are 0.9 s.
-        from jittor.compat.torch.installers.tensor.method_api import (
-            _optimizer_write_scope)
-        with _optimizer_write_scope():
-            return self._apply(
-                _functools.partial(_module_to_conversion, ds, dev, copy))
-    return self
+    return _module_apply_conversion(self, ds, dev, copy)
 
 
 def _module_to_empty(self, *, device, recurse=True):
-    """Torch's ``to_empty``; Jittor has no meta storage, so values survive."""
-    # Jittor does not expose meta storage. Models are already materialized,
-    # so preserve their values while honoring the requested residency.
-    return _module_to(self, device=device)
+    """Move this module's tensors and optionally its children's tensors."""
+    # Preserve the values of tensors that already have materialized storage.
+    if device is not None:
+        device = _normalize_device_arg(device, "torch.nn.Module.to_empty")
+    return _module_apply_conversion(self, None, device, False, recurse)
 
 
 def _module_accelerator_device(kind, dev):

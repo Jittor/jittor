@@ -74,6 +74,7 @@ def logsumexp(x, dim, keepdims=False, keepdim=False):
             if res is not None:
                 return res
     maximum = jt.max(x, dim, keepdims=True)
+    maximum = jt.where(jt.isinf(maximum), jt.zeros_like(maximum), maximum)
     result = (x - maximum).exp().sum(dim, keepdims=True).log() + maximum
     # The shift-exp-sum-log chain runs in float32 for a half input -- `exp` is
     # a white-list op, so it widens whatever it is handed -- and that is the

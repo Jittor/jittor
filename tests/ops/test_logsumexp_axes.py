@@ -51,3 +51,15 @@ def test_logsumexp_single_axis_still_takes_an_int():
     x = jt.random([2, 3, 4])
     got = jt.nn.logsumexp(x, 1)
     assert tuple(got.shape) == (2, 4), tuple(got.shape)
+
+
+@pytest.mark.parametrize("dim", [0, -1])
+def test_logsumexp_preserves_infinite_results(dim):
+    values = np.array([[-np.inf, -np.inf], [np.inf, 2.0],
+                       [1.0, 1.0], [np.nan, 0.0]], dtype="float32")
+    if dim == 0:
+        values = values.T.copy()
+    result = jt.nn.logsumexp(jt.array(values), dim)
+    np.testing.assert_allclose(
+        result.numpy(), [-np.inf, np.inf, 1.0 + np.log(2.0), np.nan], rtol=1e-6
+    )

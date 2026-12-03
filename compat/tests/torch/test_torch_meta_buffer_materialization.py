@@ -173,3 +173,17 @@ class TestMetaDeviceContextSemantics(unittest.TestCase):
             module.to_empty(device="cpu")
             self.assertFalse(module.w.is_meta)
             self.assertEqual(module.w.device.type, "cpu")
+
+    def test_module_to_empty_recurse_false_keeps_child_on_meta(self):
+        with jt.flag_scope(use_cuda=0):
+            module = nn.Module()
+            module.child = nn.Module()
+            module.register_buffer("w", torch.empty(2, device="meta"))
+            module.child.register_buffer("w", torch.empty(3, device="meta"))
+
+            self.assertIs(module.to_empty(device="cpu", recurse=False), module)
+            self.assertEqual(module.w.device.type, "cpu")
+            self.assertTrue(module.child.w.is_meta)
+
+            self.assertIs(module.to_empty(device="cpu"), module)
+            self.assertEqual(module.child.w.device.type, "cpu")

@@ -12,7 +12,7 @@
 import numpy as np
 from .base import Distribution
 from ._utils import (_norm_sample_shape, simple_presum, _bshape, _full_shape,
-                     _logsigmoid, _as_var, _lgamma)
+                     _broadcast_two, _logsigmoid, _as_var, _lgamma)
 
 
 class OneHotCategorical(Distribution):
@@ -43,8 +43,7 @@ class OneHotCategorical(Distribution):
         return Categorical.log_prob(self, idx)
 
     def entropy(self):
-        p_log_p = self.logits * self.probs
-        return -p_log_p.sum(-1)
+        return Categorical.entropy(self)
 
     @property
     def mode(self):
@@ -90,15 +89,27 @@ class Categorical(Distribution):
         return (one_hot * index).sum(-1)
 
     def log_prob(self, x):
-        a = self.logits.ndim
-        b = x.ndim
-        indexes = tuple( f'i{i}' for i in range(b-a+1, b) )
-        indexes = indexes + (x,)
-        return self.logits.getitem(indexes)
+        import jittor as jt
+        if not isinstance(x, jt.Var):
+            from jittor._core.var import placement_scope_like
+            with placement_scope_like(self.logits):
+                x = jt.array(x)
+        batch_shape = tuple(self.logits.shape[:-1])
+        value_shape = tuple(x.shape)
+        shape = _broadcast_two(batch_shape, value_shape)
+        if shape != value_shape:
+            x = x.broadcast(shape)
+        offset = len(shape) - len(batch_shape)
+        indexes = tuple(
+            "0" if size == 1 else f"i{offset + axis}"
+            for axis, size in enumerate(batch_shape)
+        )
+        return self.logits.getitem(indexes + (x,))
 
     def entropy(self):
-        p_log_p = self.logits * self.probs
-        return -p_log_p.sum(-1)
+        import jittor as jt
+        log_probs = jt.where(self.probs == 0, jt.zeros_like(self.logits), self.logits)
+        return -(log_probs * self.probs).sum(-1)
 
     @property
     def mode(self):

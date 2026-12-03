@@ -618,6 +618,38 @@ class TestDistributionCommonContract(unittest.TestCase):
 
 
 class TestDistributionsNumericEdgeCases(unittest.TestCase):
+    def test_categorical_log_prob_broadcasts_actions_and_logits(self):
+        probs = jt.array([[[0.8, 0.2], [0.3, 0.7]],
+                          [[0.4, 0.6], [0.1, 0.9]]], dtype="float32")
+        dist = jd.Categorical(probs=probs)
+        for actions, expected in (
+            ([0, 1], [[0.8, 0.7], [0.4, 0.9]]),
+            ([[0], [1]], [[0.8, 0.3], [0.6, 0.9]]),
+        ):
+            with self.subTest(actions=actions):
+                result = dist.log_prob(jt.array(actions, dtype="int64"))
+                self.assertEqual(tuple(result.shape), (2, 2))
+                np.testing.assert_allclose(result.numpy(), np.log(expected), rtol=1e-6)
+
+        singleton_batch = jd.Categorical(probs=probs[:, :1])
+        sample = jt.array([[[0, 1, 0]], [[1, 0, 1]], [[0, 0, 1]]], dtype="int64")
+        result = singleton_batch.log_prob(sample)
+        expected = [[[0.8, 0.2, 0.8], [0.4, 0.6, 0.4]],
+                    [[0.2, 0.8, 0.2], [0.6, 0.4, 0.6]],
+                    [[0.8, 0.8, 0.2], [0.4, 0.4, 0.6]]]
+        self.assertEqual(tuple(result.shape), (3, 2, 3))
+        np.testing.assert_allclose(result.numpy(), np.log(expected), rtol=1e-6)
+
+    def test_categorical_entropy_with_zero_probability(self):
+        logits = jt.array([[0.0, -float("inf")], [0.0, 0.0]], dtype="float32")
+        for distribution in (jd.Categorical, jd.OneHotCategorical):
+            with self.subTest(distribution=distribution.__name__):
+                entropy = distribution(logits=logits).entropy()
+                np.testing.assert_allclose(entropy.numpy(), [0.0, math.log(2)], atol=1e-6)
+                np.testing.assert_allclose(
+                    jt.grad(entropy.sum(), logits).numpy(), np.zeros((2, 2)), atol=1e-6
+                )
+
     def test_categorical_and_siblings_preserve_extreme_logits_in_log_prob(self):
         logits = jt.array([0.0, -100.0], dtype="float32")
         cat = jd.Categorical(logits=logits)
