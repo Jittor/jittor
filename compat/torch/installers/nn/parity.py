@@ -98,7 +98,77 @@ def install_parity(ctx):
             getattr(nn, "AdaptiveMaxPool3d", None),
         ),
     )
+    pooling._MaxUnpoolNd = getattr(
+        pooling,
+        "_MaxUnpoolNd",
+        abc_base(
+            "_MaxUnpoolNd",
+            getattr(nn, "MaxUnpool1d", None),
+            getattr(nn, "MaxUnpool2d", None),
+            getattr(nn, "MaxUnpool3d", None),
+        ),
+    )
+    for name in (
+        "AdaptiveMaxPool1d", "FractionalMaxPool2d", "FractionalMaxPool3d",
+        "MaxUnpool2d", "MaxUnpool3d",
+    ):
+        value = getattr(nn, name, None)
+        if value is not None and not hasattr(pooling, name):
+            setattr(pooling, name, value)
     modules.pooling = pooling
+
+    padding = registry.ensure("torch.nn.modules.padding")
+    padding._ConstantPadNd = getattr(
+        padding,
+        "_ConstantPadNd",
+        abc_base(
+            "_ConstantPadNd",
+            getattr(nn, "ConstantPad1d", None),
+            getattr(nn, "ConstantPad2d", None),
+            getattr(nn, "ConstantPad3d", None),
+            getattr(nn, "ZeroPad1d", None),
+            getattr(nn, "ZeroPad2d", None),
+            getattr(nn, "ZeroPad3d", None),
+        ),
+    )
+    padding._ReflectionPadNd = getattr(
+        padding,
+        "_ReflectionPadNd",
+        abc_base(
+            "_ReflectionPadNd",
+            getattr(nn, "ReflectionPad1d", None),
+            getattr(nn, "ReflectionPad2d", None),
+            getattr(nn, "ReflectionPad3d", None),
+        ),
+    )
+    padding._ReplicationPadNd = getattr(
+        padding,
+        "_ReplicationPadNd",
+        abc_base(
+            "_ReplicationPadNd",
+            getattr(nn, "ReplicationPad1d", None),
+            getattr(nn, "ReplicationPad2d", None),
+            getattr(nn, "ReplicationPad3d", None),
+        ),
+    )
+    padding._CircularPadNd = getattr(
+        padding,
+        "_CircularPadNd",
+        abc_base(
+            "_CircularPadNd",
+            getattr(nn, "CircularPad1d", None),
+            getattr(nn, "CircularPad2d", None),
+            getattr(nn, "CircularPad3d", None),
+        ),
+    )
+    for name in (
+        "ConstantPad1d", "ConstantPad2d", "ConstantPad3d", "ZeroPad2d",
+        "ReflectionPad1d", "ReflectionPad2d", "ReplicationPad2d",
+    ):
+        value = getattr(nn, name, None)
+        if value is not None and not hasattr(padding, name):
+            setattr(padding, name, value)
+    modules.padding = padding
 
     instancenorm = registry.ensure("torch.nn.modules.instancenorm")
     instancenorm._InstanceNorm = getattr(

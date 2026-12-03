@@ -264,6 +264,17 @@ def _install_nn_extras(nn, registry=None):
     _mk_nn_submod(_modules, modules_pkg, "flatten",
                   Flatten=getattr(nn, "Flatten", None),
                   Unflatten=getattr(nn, "Unflatten", None))
+    for _mod_name in (
+        "ChannelShuffle", "Softmin", "Softmax2d",
+        "AdaptiveMaxPool1d", "FractionalMaxPool2d", "FractionalMaxPool3d",
+    ):
+        if not hasattr(nn, _mod_name):
+            setattr(nn, _mod_name, _adapt_extra(getattr(_extra_api, _mod_name), active_registry))
+    _mk_nn_submod(_modules, modules_pkg, "channelshuffle",
+                  ChannelShuffle=getattr(nn, "ChannelShuffle", None))
+    _mk_nn_submod(_modules, modules_pkg, "activation",
+                  Softmin=getattr(nn, "Softmin", None),
+                  Softmax2d=getattr(nn, "Softmax2d", None))
     if not hasattr(nn, "LocalResponseNorm"):
         nn.LocalResponseNorm = _adapt_extra(_extra_api.LocalResponseNorm, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "normalization",
@@ -299,8 +310,31 @@ def _install_nn_extras(nn, registry=None):
         _modules["torch.nn.parallel.distributed"] = parallel_distributed_mod
     parallel_distributed_mod.DistributedDataParallel = parallel_mod.DistributedDataParallel
     parallel_mod.distributed = parallel_distributed_mod
+    parallel_sg_mod = _modules.get("torch.nn.parallel.scatter_gather")
+    if parallel_sg_mod is None:
+        parallel_sg_mod = _types_nn_private.ModuleType("torch.nn.parallel.scatter_gather")
+        _modules["torch.nn.parallel.scatter_gather"] = parallel_sg_mod
+    parallel_sg_mod.scatter = _extra_api._parallel_scatter
+    parallel_sg_mod.scatter_kwargs = _extra_api._parallel_scatter_kwargs
+    parallel_sg_mod.gather = _extra_api._parallel_gather
+    parallel_mod.scatter_gather = parallel_sg_mod
+    parallel_mod.scatter = _extra_api._parallel_scatter
+    parallel_mod.scatter_kwargs = _extra_api._parallel_scatter_kwargs
+    parallel_mod.gather = _extra_api._parallel_gather
     nn.DataParallel = parallel_mod.DataParallel
     nn.parallel = parallel_mod
+
+    grad_mod = _modules.get("torch.nn.grad")
+    if grad_mod is None:
+        grad_mod = _types_nn_private.ModuleType("torch.nn.grad")
+        _modules["torch.nn.grad"] = grad_mod
+    for _gname in (
+        "conv1d_input", "conv1d_weight",
+        "conv2d_input", "conv2d_weight",
+        "conv3d_input", "conv3d_weight",
+    ):
+        setattr(grad_mod, _gname, getattr(_extra_api, _gname))
+    nn.grad = grad_mod
 
     # transformers 4.56.x imports torch.nn.attention.flex_attention from
     # masking_utils when torch is reported available. TRELLIS does not execute

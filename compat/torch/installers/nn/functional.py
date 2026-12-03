@@ -727,6 +727,12 @@ def _install_functional(ctx):
         F.max_pool1d = _max_pool1d
     if not hasattr(F, "avg_pool1d"):
         F.avg_pool1d = _avg_pool1d
+    if not hasattr(F, "adaptive_max_pool1d"):
+        from .extra_api import _adaptive_max_pool1d_fn
+        F.adaptive_max_pool1d = _adaptive_max_pool1d_fn
+    if not hasattr(F, "channel_shuffle"):
+        from .extra_api import _channel_shuffle_fn
+        F.channel_shuffle = _channel_shuffle_fn
     if not hasattr(F, "triplet_margin_loss"):
         F.triplet_margin_loss = _triplet
     if not hasattr(F, "poisson_nll_loss"):
