@@ -3116,8 +3116,10 @@ def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(_inplace_saved_input(self, self), min, max, min_v, max_v),
-               preserve_storage=True)
+    value = _clamp(_inplace_saved_input(self, self), min, max, min_v, max_v)
+    if not _owner.jt.flags.no_grad and (self.requires_grad or value.requires_grad):
+        return _copy_(self, value)
+    return _ip(self, value, preserve_storage=True)
 
 
 def _api_ne(self, other):
@@ -3574,7 +3576,10 @@ def _api_reciprocal_(self):
 
 
 def _api_rsqrt_(self):
-    return _ip(self, _owner.jt.rsqrt(_inplace_saved_input(self, self)), preserve_storage=True)
+    value = _owner.jt.rsqrt(_inplace_saved_input(self, self))
+    if not _owner.jt.flags.no_grad and (self.requires_grad or value.requires_grad):
+        return _copy_(self, value)
+    return _ip(self, value, preserve_storage=True)
 
 
 _UNARY_INPLACE_APIS = {
