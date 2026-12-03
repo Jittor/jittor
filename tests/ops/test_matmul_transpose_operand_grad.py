@@ -327,3 +327,60 @@ def test_saved_transpose_operand_preserves_physical_operand_write_semantics(devi
     assert changed[2] > version[2]
     if pointer is not None:
         assert target._storage_address == pointer
+
+
+@pytest.mark.parametrize("explicit_forward", [False, True], ids=["native_forward", "explicit_forward"])
+def test_saved_transpose_operand_keeps_forward_autograd_policy(device, explicit_forward):
+    policy = jt.autograd
+    forward_policy = policy.EXPLICIT_REQUIRES_GRAD if explicit_forward else policy.NATIVE
+    backward_policy = policy.NATIVE if explicit_forward else policy.EXPLICIT_REQUIRES_GRAD
+    # A physical transpose shares the version just like the public Torch view.
+    # Keep layout fixed while changing only the ambient autograd policy.
+    with jt.flag_scope(transpose_storage_view=1):
+        with policy.policy_scope(forward_policy):
+            a = jt.array(np.arange(1, 7, dtype="float32").reshape(2, 3)).start_grad()
+            base = jt.array(np.arange(1, 13, dtype="float32").reshape(4, 3)).start_grad()
+            b = base.transpose(1, 0)
+            out = jt.matmul(a, b)
+            loss = out.sum()
+            out.sync(weak_sync=False)
+            with jt.no_grad():
+                base._copy_into(jt.zeros(base.shape, dtype=base.dtype))
+        with policy.policy_scope(backward_policy):
+            if explicit_forward:
+                with pytest.raises(RuntimeError, match="inplace operation"):
+                    jt.grad(loss, a)
+            else:
+                da = jt.grad(loss, a)
+                np.testing.assert_array_equal(da.numpy(), np.zeros((2, 3), dtype="float32"))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+@pytest.mark.parametrize("release", [False, True], ids=["delete", "release_then_delete"])
+def test_explicit_policy_saved_transpose_outlives_caller_holders(device, dtype, release):
+    import gc
+
+    # Existing Native holder tests cover Native assignment and deletion. This
+    # adds the new explicit-policy version snapshots to the same lifetime edge.
+    with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
+        with jt.flag_scope(transpose_storage_view=1):
+            a_np, b_np = _operands(dtype)
+            a = jt.array(a_np, dtype=dtype).start_grad()
+            base = jt.array(np.ascontiguousarray(b_np.T), dtype=dtype).start_grad()
+            b = base.transpose(1, 0)
+            target = a._alias()
+            out = jt.matmul(a, b)
+            loss = out.real.sum() if dtype == "complex64" else out.sum()
+            if release:
+                a.release_from_holders()
+                b.release_from_holders()
+                base.release_from_holders()
+            del a, b, base
+            gc.collect()
+            da = jt.grad(loss, target)
+            expected = np.ones(out.shape, dtype=dtype) @ b_np.conj().T
+            np.testing.assert_allclose(da.numpy(), expected, rtol=_TOL[dtype], atol=_TOL[dtype])
+            np.testing.assert_allclose(out.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+            del da, loss, out, target
+            gc.collect()
+            jt.graph_check()
