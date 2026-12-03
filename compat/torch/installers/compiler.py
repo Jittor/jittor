@@ -482,24 +482,32 @@ def _api_rsqrt(x):
     return 1.0 / jt.sqrt(x)
 
 
-def _api_gt(a, b):
-    return a > b
+def _cmp_out(result, out):
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
 
 
-def _api_lt(a, b):
-    return a < b
+def _api_gt(a, b, *, out=None):
+    return _cmp_out(a > b, out)
 
 
-def _api_ge(a, b):
-    return a >= b
+def _api_lt(a, b, *, out=None):
+    return _cmp_out(a < b, out)
 
 
-def _api_le(a, b):
-    return a <= b
+def _api_ge(a, b, *, out=None):
+    return _cmp_out(a >= b, out)
 
 
-def _api_eq(a, b):
-    return a == b
+def _api_le(a, b, *, out=None):
+    return _cmp_out(a <= b, out)
+
+
+def _api_eq(a, b, *, out=None):
+    return _cmp_out(a == b, out)
 
 
 def _api_cid(f=None, *a, **k):

@@ -687,3 +687,69 @@ def _tensor_div(self, other, *, rounding_mode=None):
     and ``true_divide`` takes no ``rounding_mode`` in torch either.
     """
     return div(self, other, rounding_mode=rounding_mode)
+
+
+def round(input, *, decimals=0, out=None):
+    """``torch.round`` supporting ``decimals`` and ``out=`` on CPU and CUDA."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+
+    dec = int(decimals)
+    name = dtype_name(input.dtype)
+    if dec == 0:
+        result = jt.ops.round(input)
+    elif dec > 0:
+        scale = float(10 ** dec)
+        if name.startswith(("int", "uint", "bool")):
+            result = input.clone()
+        else:
+            result = jt.ops.round(input * scale) / scale
+    else:
+        scale = float(10 ** (-dec))
+        if name.startswith(("int", "uint")):
+            result = (jt.ops.round(input.cast("float64") / scale) * scale).cast(name)
+        else:
+            result = jt.ops.round(input / scale) * scale
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def _tensor_round(self, *, decimals=0):
+    return round(self, decimals=decimals)
+
+
+def isreal(input):
+    """``torch.isreal`` / ``Tensor.isreal``: elementwise bool indicating real values."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        if dtype_name(input.dtype).startswith("complex"):
+            return input.imag == 0
+        return jt.ones(tuple(input.shape), dtype="bool")
+
+
+def conj_physical(input, *, out=None):
+    """``torch.conj_physical``: physical elementwise complex conjugate (copy for real)."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        if dtype_name(input.dtype).startswith("complex"):
+            result = input.conj().clone()
+        else:
+            result = input.clone()
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result

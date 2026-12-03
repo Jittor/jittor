@@ -151,3 +151,25 @@ def sparse_mm(left, right):
             # Preserve zero gradients for the empty operand and the dense input.
             output = output + coo.values.sum() + right[:0].sum()
         return output
+
+
+class SparseFloatTensor:
+    """Legacy ``torch.sparse.FloatTensor`` COO constructor."""
+
+    def __new__(cls, *args, **kwargs):
+        from . import jt
+        dtype = kwargs.pop("dtype", "float32")
+        device = kwargs.pop("device", None)
+        if len(args) == 0:
+            return sparse_coo_tensor(jt.empty((1, 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=(0,), dtype=dtype, device=device)
+        if len(args) == 1 and isinstance(args[0], (tuple, list)):
+            size = tuple(int(s) for s in args[0])
+            return sparse_coo_tensor(jt.empty((len(size), 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=size, dtype=dtype, device=device)
+        if all(isinstance(a, int) for a in args):
+            size = tuple(int(a) for a in args)
+            return sparse_coo_tensor(jt.empty((len(size), 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=size, dtype=dtype, device=device)
+        if len(args) == 2:
+            return sparse_coo_tensor(args[0], args[1], dtype=dtype, device=device, **kwargs)
+        if len(args) == 3:
+            return sparse_coo_tensor(args[0], args[1], size=args[2], dtype=dtype, device=device, **kwargs)
+        raise TypeError(f"sparse.FloatTensor expected 0-3 arguments, got {len(args)}")

@@ -33,6 +33,8 @@ from .method_api import (
     _api_bernoulli_out,
     _api_to_dense,
     _api_is_inference,
+    _api_array_wrap,
+    _api_reversed,
     _api_normal,
     _api_random,
     _api_uniform,
@@ -410,6 +412,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.bernoulli = _api_bernoulli_out
     Var.to_dense = _api_to_dense
     Var.is_inference = _api_is_inference
+    Var.__array_wrap__ = _api_array_wrap
+    Var.__reversed__ = _api_reversed
     Var.normal_ = _api_normal
     Var.random_ = _api_random
     Var.uniform_ = _api_uniform

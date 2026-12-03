@@ -5,6 +5,7 @@ from collections import namedtuple
 
 _QRFactors = namedtuple("linalg_qr", ("Q", "R"))
 _SlogdetResult = namedtuple("linalg_slogdet", ("sign", "logabsdet"))
+_LstsqResult = namedtuple("linalg_lstsq", ("solution", "residuals", "rank", "singular_values"))
 
 def eye(n, m=None, dtype=None, device=None, requires_grad=False, out=None, **kwargs):
     """Create a square or rectangular identity matrix, on ``device``.
@@ -463,6 +464,62 @@ def ger(input, vec2, *, out=None):
             out.resize_(result.shape)
         return out.copy_(result)
     return result
+
+
+dsmm = spmm
+
+
+def lstsq(A, B, rcond=None, *, driver=None):
+    """``torch.linalg.lstsq``: SVD-based minimum-norm least-squares solver."""
+    import numpy as np
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    if A.ndim < 2:
+        raise RuntimeError(f"linalg.lstsq: A must have at least 2 dimensions, got {A.ndim}")
+    target = compatibility_owner(jt)
+    m, n = int(A.shape[-2]), int(A.shape[-1])
+    k = min(m, n)
+    b_is_1d = B.ndim == A.ndim - 1
+    work_b = B.unsqueeze(-1) if b_is_1d else B
+    dt_name = dtype_name(A.dtype)
+    eps = float(np.finfo(np.float64 if dt_name in ("float64", "complex128") else np.float32).eps)
+    cutoff_scale = float(max(m, n)) * eps if rcond is None else float(rcond)
+    if cutoff_scale < 0:
+        cutoff_scale = eps
+
+    with tensor_frontend(target.Var, like=A):
+        u, s, vh = jt.linalg.svd(A)
+        # s has shape (*batch, k); compute rank and reciprocal singular values
+        s_max = jt.max(s, dim=-1, keepdims=True)
+        tol = s_max * cutoff_scale
+        valid = s > tol
+        rank = jt.sum(valid.cast("int64"), dim=-1)
+        if A.ndim == 2:
+            rank = rank.reshape(())
+        s_inv = jt.where(valid, 1.0 / jt.where(valid, s, jt.ones_like(s)), jt.zeros_like(s))
+        u_h = u.conj().transpose(-2, -1) if dt_name.startswith("complex") else u.transpose(-2, -1)
+        v = vh.conj().transpose(-2, -1) if dt_name.startswith("complex") else vh.transpose(-2, -1)
+        # solution = V @ diag(s_inv) @ U^H @ B
+        uh_b = jt.matmul(u_h, work_b)
+        scaled = s_inv.unsqueeze(-1) * uh_b
+        sol = jt.matmul(v, scaled)
+
+        # Compute residuals for overdetermined full-rank systems (m > n), matching PyTorch
+        batch_shape = tuple(A.shape[:-2])
+        if m > n:
+            diff = work_b - jt.matmul(A, sol)
+            sq = (diff.abs() ** 2) if dt_name.startswith("complex") else (diff * diff)
+            res = jt.sum(sq, dim=-2)
+            if b_is_1d:
+                res = res.squeeze(-1)
+        else:
+            res = jt.empty((0,), dtype=A.dtype)
+        if b_is_1d:
+            sol = sol.squeeze(-1)
+        return _LstsqResult(sol, res, rank, s)
 
 
 def solve(A, B, *, left=True, out=None):

@@ -1324,8 +1324,17 @@ def install(ctx):
         g.div = div
     if callable(_orig_divide):
         g.divide = divide
-    from .elementwise import true_divide, erfc, erfcx, log_ndtr
+    from .elementwise import (
+        true_divide, erfc, erfcx, log_ndtr, round as _torch_round,
+        _tensor_round, isreal, conj_physical,
+    )
     g.true_divide = true_divide
+    g.round = _torch_round
+    Var.round = _tensor_round
+    _bind_missing(g, "isreal", isreal)
+    Var.isreal = isreal
+    _bind_missing(g, "conj_physical", conj_physical)
+    Var.conj_physical = conj_physical
     # The method spellings take the same `rounding_mode` in torch, and jittor's
     # are auto-generated from the op name, so they need the adapter too.
     Var.div = _tensor_div
@@ -1335,6 +1344,10 @@ def install(ctx):
     _bind_missing(g, "allclose", allclose)
     Var.allclose = allclose
     _bind_missing(g, "erfc", erfc)
+    g.searchsorted = _compat_searchsorted
+    _bind_missing(g, "dropout", _top_level_dropout)
+    if not hasattr(Var, "lgamma"):
+        Var.lgamma = _tensor_lgamma
     _bind_missing(g, "cosine_similarity", cosine_similarity)
     _bind_missing(g, "pairwise_distance", pairwise_distance)
     # torch.take_along_dim(input, indices, dim): like gather, but torch BROADCASTS
@@ -1504,7 +1517,9 @@ def install(ctx):
         sparse_namespace = native_module_facade(_jt_sparse, "torch.sparse")
     ctx.registry.publish("torch.sparse", sparse_namespace)
     g.sparse = sparse_namespace
+    from .sparse import SparseFloatTensor
     sparse_namespace.mm = sparse_mm
+    sparse_namespace.FloatTensor = SparseFloatTensor
     if not hasattr(sparse_namespace, "sum"):
         sparse_namespace.sum = _sparse_sum
     # torch.sparse._triton_ops_meta: Triton BSR autotuning metadata. This layer
@@ -1583,7 +1598,7 @@ def install_parity(ctx):
     from .linalg import eig
     linalg.eig = eig
     from .linalg import (
-        cholesky_ex, cholesky_solve, cov, det, ger, slogdet, spmm, vecdot,
+        cholesky_ex, cholesky_solve, cov, det, dsmm, ger, lstsq, slogdet, spmm, vecdot,
         eigh, eigvalsh, qr, cross,
         dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
     )
@@ -1595,6 +1610,9 @@ def install_parity(ctx):
     linalg.qr = qr
     linalg.cross = cross
     linalg.vecdot = vecdot
+    linalg.lstsq = lstsq
+    register_fidelity("torch.linalg.lstsq", lstsq, Fidelity.APPROXIMATE,
+                      "SVD-based minimum-norm least-squares solver returning (solution, residuals, rank, singular_values).")
     register_fidelity("torch.linalg.vecdot", vecdot, Fidelity.APPROXIMATE,
                       "Conjugate-first vector dot product along dim with broadcasting and out=.")
     register_fidelity("torch.linalg.cholesky_ex", cholesky_ex, Fidelity.APPROXIMATE,
@@ -1612,6 +1630,7 @@ def install_parity(ctx):
         ("cholesky_solve", cholesky_solve),
         ("cov", cov),
         ("spmm", spmm),
+        ("dsmm", dsmm),
         ("ger", ger),
     ):
         _bind_missing(g, _pub_name, _pub_fn)
@@ -1622,6 +1641,8 @@ def install_parity(ctx):
     Var = ctx.state["Var"]
     if not hasattr(Var, "cholesky_solve"):
         Var.cholesky_solve = cholesky_solve
+    if not hasattr(Var, "dot"):
+        Var.dot = dot
     from ..nn.functional import _selu
     _bind_missing(g, "selu", _selu)
     registry.publish("torch.linalg", linalg)
@@ -1650,6 +1671,37 @@ def install_parity(ctx):
     quasirandom_mod.SobolEngine = SobolEngine
     quasirandom_mod.__all__ = ("SobolEngine",)
     g.quasirandom = quasirandom_mod
+
+    # torch.return_types: expose named-tuple return types matching PyTorch
+    from collections import namedtuple as _namedtuple
+    from ..tensor import _TopK, _Sort, _Median
+    from .linalg import _QRFactors, _SlogdetResult, _LstsqResult, _get_cholesky_ex_result
+    return_types_mod = registry.ensure("torch.return_types")
+    for _rt_name, _rt_cls in (
+        ("max", _namedtuple("max", ["values", "indices"])),
+        ("min", _namedtuple("min", ["values", "indices"])),
+        ("topk", _TopK),
+        ("sort", _Sort),
+        ("median", _Median),
+        ("mode", _namedtuple("mode", ["values", "indices"])),
+        ("kthvalue", _namedtuple("kthvalue", ["values", "indices"])),
+        ("cummax", _namedtuple("cummax", ["values", "indices"])),
+        ("cummin", _namedtuple("cummin", ["values", "indices"])),
+        ("aminmax", _namedtuple("aminmax", ["min", "max"])),
+        ("slogdet", _SlogdetResult),
+        ("linalg_slogdet", _SlogdetResult),
+        ("qr", _QRFactors),
+        ("linalg_qr", _QRFactors),
+        ("linalg_lstsq", _LstsqResult),
+        ("linalg_cholesky_ex", _get_cholesky_ex_result()),
+        ("svd", _namedtuple("svd", ["U", "S", "V"])),
+        ("linalg_svd", _namedtuple("linalg_svd", ["U", "S", "Vh"])),
+        ("eigh", _namedtuple("eigh", ["eigenvalues", "eigenvectors"])),
+        ("linalg_eigh", _namedtuple("linalg_eigh", ["eigenvalues", "eigenvectors"])),
+        ("frexp", _namedtuple("frexp", ["mantissa", "exponent"])),
+    ):
+        setattr(return_types_mod, _rt_name, _rt_cls)
+    g.return_types = return_types_mod
 
     # torch.functional: re-export standard functional tensor ops from torch.
     functional_mod = registry.ensure("torch.functional")
@@ -1697,6 +1749,41 @@ def _special_logsumexp(input, dim, keepdim=False, *, out=None):
             out.resize_(result.shape)
         return out.copy_(result)
     return result
+
+
+def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
+                         right=False, side=None, out=None, sorter=None, **kwargs):
+    """``torch.searchsorted`` accepting ``sorted_sequence`` and ``values``/``input`` keywords."""
+    import jittor as jt
+    from jittor.ops.search import searchsorted as _native_searchsorted
+    if sorted_sequence is None:
+        sorted_sequence = kwargs.pop("sorted", None)
+    if values is None:
+        values = kwargs.pop("input", None)
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(f"searchsorted() got an unexpected keyword argument {bad!r}")
+    if sorted_sequence is None or values is None:
+        raise TypeError("searchsorted() requires sorted_sequence and values/input")
+    return _native_searchsorted(
+        sorted_sequence, values, right=right, out_int32=out_int32,
+        side=side, sorter=sorter, out=out,
+    )
+
+
+def _top_level_dropout(input, p, train):
+    """``torch.dropout(input, p, train)`` delegating to ``F.dropout``."""
+    import jittor as jt
+    from ...context import get_install_context
+    F = get_install_context(jt).target_namespace.nn.functional
+    return F.dropout(input, p=p, training=bool(train))
+
+
+def _tensor_lgamma(self):
+    """``Tensor.lgamma()`` delegating to ``torch.lgamma``."""
+    import jittor as jt
+    from ...context import get_install_context
+    return get_install_context(jt).target_namespace.lgamma(self)
 
 
 def install_signal(ctx):

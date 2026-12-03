@@ -1139,7 +1139,28 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
     tensors = [t for t in tensors if t is not None]
     nonempty = [t for t in tensors if t.numel() > 0]
     if len(nonempty) == 0:
-        return _cat_result(tensors[0], out)
+        ref = next((t for t in tensors if tuple(t.shape) != (0,)), tensors[0])
+        ndim = ref.ndim
+        axis = int(dim)
+        if axis < 0:
+            axis += ndim
+        if ndim > 0 and (axis < 0 or axis >= ndim):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {dim})"
+            )
+        out_shape = list(ref.shape)
+        if ndim > 0:
+            out_shape[axis] = _builtins.sum(
+                int(t.shape[axis]) for t in tensors
+                if ndim == 1 or tuple(t.shape) != (0,)
+            )
+        out_dtype = tensors[0].dtype
+        for t in tensors[1:]:
+            if t.dtype != out_dtype:
+                out_dtype = g.result_type(out_dtype, t.dtype)
+        with tensor_frontend(g.Var, like=ref):
+            res = g.empty(tuple(out_shape), dtype=out_dtype, device=ref.device)
+        return _cat_result(_cat_grad_result(res, tensors), out)
     if len(nonempty) == 1:
         return _cat_result(nonempty[0], out)
     # torch requires all tensors to share ndim. jittor has no 0-d scalars, so
@@ -1451,6 +1472,7 @@ def install(ctx):
     g.index_select = _index_select
     Var.index_select = _tensor_index_select
     g.select = _select
+    Var.select = _select
     g._as_tensor_fullprec = _as_tensor_fullprec
     # torch.Tensor is both (a) the isinstance target and (b) a legacy constructor:
     # torch.Tensor(d0, d1, ...) makes an UNINITIALISED tensor of that shape (DETR's

@@ -3323,6 +3323,18 @@ def _api_is_inference(self):
     return bool(getattr(self, "_jittor_is_inference", False))
 
 
+def _api_array_wrap(self, array, context=None):
+    target = get_install_context(_owner.jt).target_namespace
+    arr = _owner.np.asarray(array)
+    return target.from_numpy(arr.copy() if not arr.flags["C_CONTIGUOUS"] else arr)
+
+
+def _api_reversed(self):
+    if self.ndim == 0:
+        raise TypeError("iteration over a 0-d tensor")
+    return _owner.jt.flip(self, 0)
+
+
 def _random_integer_values(tensor, low=None, high=None, generator=None):
     """Draw Torch random_ integers on the destination tensor's device."""
     dtype = _jittor_dtype_name(tensor.dtype)

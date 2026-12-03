@@ -15,11 +15,24 @@ def sort(input, dim=-1, descending=False, **kwargs):
     """Return Torch's ``(values, indices)`` pair for a sort along ``dim``."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
+    axis = int(dim) if input.ndim == 0 else (int(dim) if int(dim) >= 0 else int(dim) + input.ndim)
+    if input.ndim > 0 and (axis < 0 or axis >= input.ndim):
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[-{input.ndim}, {input.ndim - 1}], but got {dim})"
+        )
+    if int(input.numel()) == 0:
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        target = compatibility_owner(_owner.jt)
+        with tensor_frontend(target.Var, like=input):
+            idx = _owner.jt.empty(tuple(input.shape), dtype="int64")
+        return _owner._Sort(input.clone(), idx)
     if not kwargs.get("stable", False):
-        fast = _try_backend_order(_owner.jt, input, dim, 0, descending, 3, False)
+        fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
         if fast is not None:
             return _owner._Sort(fast[0], fast[1])
-    indices, values = _owner._NATIVE_ARGSORT(input, dim=dim, descending=descending)
+    indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
     return _owner._Sort(values, indices.int64())
 
 
@@ -27,11 +40,23 @@ def argsort(input, dim=-1, descending=False, **kwargs):
     """Return only the sorting indices, as Torch's ``argsort`` does."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
+    axis = int(dim) if input.ndim == 0 else (int(dim) if int(dim) >= 0 else int(dim) + input.ndim)
+    if input.ndim > 0 and (axis < 0 or axis >= input.ndim):
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[-{input.ndim}, {input.ndim - 1}], but got {dim})"
+        )
+    if int(input.numel()) == 0:
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
+        target = compatibility_owner(_owner.jt)
+        with tensor_frontend(target.Var, like=input):
+            return _owner.jt.empty(tuple(input.shape), dtype="int64")
     if not kwargs.get("stable", False):
-        fast = _try_backend_order(_owner.jt, input, dim, 0, descending, 4, False)
+        fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 4, False)
         if fast is not None:
             return fast[1]
-    return _owner._NATIVE_ARGSORT(input, dim=dim, descending=descending)[0].int64()
+    return _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)[0].int64()
 
 
 def topk(input, k, dim=-1, largest=True, sorted=True):
