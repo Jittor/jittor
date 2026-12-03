@@ -236,3 +236,33 @@ def test_saved_input_unary_no_grad_capture_preserves_alias_writes(device, name):
             assert step.stats["graph"] > 0
     finally:
         step.invalidate()
+
+
+@pytest.mark.parametrize("name", ["rsqrt", "clamp"])
+@pytest.mark.parametrize("dtype_name", ["float32", "float64", "float16", "bfloat16"])
+def test_saved_input_unary_dtype_alias_bits_and_gradient(device, name, dtype_name):
+    dtype = getattr(torch, dtype_name)
+    values = [.25, 1., 4.] if name == "rsqrt" else [.5, 2., 3.]
+    source = torch.tensor(values, dtype=dtype, device=device, requires_grad=True)
+    reference = torch.tensor(values, dtype=dtype, device=device, requires_grad=True)
+    value = source * torch.ones_like(source)
+    alias = value.detach()
+    pointer = value.data_ptr()
+    args = (1., 2.5) if name == "clamp" else ()
+    expected = getattr(reference, name)(*args)
+    assert getattr(value, name + "_")(*args) is value
+    assert value.data_ptr() == alias.data_ptr() == pointer
+    assert value.dtype == alias.dtype == expected.dtype == dtype
+    assert value.device.type == alias.device.type == expected.device.type == device
+
+    def bits(tensor):
+        return tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
+
+    # Compare storage bytes directly, including BF16 without a NumPy cast.
+    np.testing.assert_array_equal(bits(value), bits(expected))
+    np.testing.assert_array_equal(bits(alias), bits(expected))
+    gradient, = torch.autograd.grad(value.sum(), source)
+    expected_gradient, = torch.autograd.grad(expected.sum(), reference)
+    assert gradient.dtype == expected_gradient.dtype == dtype
+    assert gradient.device.type == expected_gradient.device.type == device
+    np.testing.assert_array_equal(bits(gradient), bits(expected_gradient))
