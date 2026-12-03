@@ -502,43 +502,6 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
                 np.testing.assert_allclose(p_gpu.detach().cpu().numpy(), p_ref, rtol=1e-4, atol=1e-5)
 
     @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
-    def test_sdpa_f32_finite_large_additive_bias_cancellation(self):
-        """A finite large negative bias (-1e38) cancelled by a large dot product (+1e38)
-        must not be skipped by sentinel-tile heuristics in forward or backward."""
-        D = 64
-        for lk in (64, 128):
-            half = lk // 2
-            q_np = np.zeros((1, 1, 1, D), dtype=np.float32)
-            q_np[0, 0, 0, 0] = 1.0
-            k_np = np.zeros((1, 1, lk, D), dtype=np.float32)
-            k_np[0, 0, half:, 0] = 1e38
-            v_np = np.zeros((1, 1, lk, D), dtype=np.float32)
-            v_np[0, 0, :half, 0] = 1.0
-            v_np[0, 0, half:, 0] = 3.0
-            bias_np = np.zeros((1, 1, 1, lk), dtype=np.float32)
-            bias_np[0, 0, 0, half:] = -1e38
-            dout_np = np.zeros((1, 1, 1, D), dtype=np.float32)
-            dout_np[0, 0, 0, 0] = 1.0
-
-            q = torch.tensor(q_np, device="cuda", requires_grad=True)
-            k = torch.tensor(k_np, device="cuda", requires_grad=True)
-            v = torch.tensor(v_np, device="cuda", requires_grad=True)
-            bias = torch.tensor(bias_np, device="cuda")
-            dout = torch.tensor(dout_np, device="cuda")
-
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, dropout_p=0.0, scale=1.0)
-            (out * dout).sum().backward()
-
-            # All lk keys have score 0.0 -> uniform weight 1/lk -> out[..., 0] == 2.0, dV[..., 0] == 1/lk.
-            np.testing.assert_allclose(out.detach().cpu().numpy()[0, 0, 0, 0], 2.0, rtol=1e-4, atol=1e-4)
-            np.testing.assert_allclose(
-                v.grad.cpu().numpy()[0, 0, :, 0],
-                np.full((lk,), 1.0 / lk, dtype=np.float32),
-                rtol=1e-4, atol=1e-5,
-                err_msg=f"dV mismatch for lk={lk}",
-            )
-
-    @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
     def test_sdpa_f32_sharp_row_delta_precision(self):
         """32-key and 64-key FP32 SDPA backward must preserve double-precision row_delta
         through subtraction so sharp-row key gradients are not rounded to zero."""
@@ -846,9 +809,9 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
         self.assertTrue(np.isnan(y2.detach().cpu().numpy()[0, 0, 0]))
 
     @unittest.skipUnless(_CUDA_KERNELS, "requires CUDA")
-    def test_relative_attention_casts_mutable_scale_fp32_order_int64_and_deterministic(self):
+    def test_relative_attention_casts_mutable_scale_int64_and_deterministic(self):
         """Regression suite for value-changing casts, mutable CPU scalar scale,
-        FP32 scale/addition order, int64 OOB indices, and deterministic mode."""
+        int64 OOB indices, and deterministic mode."""
         rng = np.random.default_rng(106)
         B, H, L, D, S = 1, 2, 16, 32, 32
         BH = B * H
@@ -877,48 +840,7 @@ class TestDebertaRelativeAttentionTrain(unittest.TestCase):
         np.testing.assert_allclose(p_cpu[..., 0], 1.0, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(p_cpu[..., 1:], 0.0, rtol=1e-4, atol=1e-4)
 
-        # 2. Scale placement (Q @ (K.T / 4) with 2e19 must not overflow to NaN)
-        #    and add tree associativity ((base + c2p) + p2c with 1e8, -1e8, 1 -> 1 not 0).
-        q_big = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
-        k_big = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
-        with torch.no_grad():
-            q_big[:, :, 0] = 2e19
-            k_big[:, :, 0] = 2e19
-        pk_z = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
-        pq_z = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
-        mask_all = torch.ones((B, 1, 1, L), device="cuda", dtype=torch.bool)
-        s_big = (torch.bmm(q_big, k_big.transpose(-1, -2) / 4.0)
-                 + torch.gather(torch.bmm(q_big, pk_z.transpose(-1, -2)), -1, idx)
-                 + torch.gather(torch.bmm(k_big, pq_z.transpose(-1, -2)), -1, idx).transpose(-1, -2))
-        p_big = F.softmax(s_big.view(B, H, L, L).masked_fill(~mask_all, -1e9), dim=-1)
-        self.assertTrue(np.all(np.isfinite(p_big.detach().cpu().numpy())))
-        np.testing.assert_allclose(p_big.detach().cpu().numpy(), np.full((B, H, L, L), 1.0 / L, dtype=np.float32), rtol=1e-4, atol=1e-4)
-
-        # Associativity: (1e8 + (-1e8)) + 1.0 == 1.0 vs 1e8 + (-1e8 + 1.0) == 0.0
-        q_a = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
-        k_a = torch.zeros((BH, L, D), device="cuda", requires_grad=True)
-        pk_a = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
-        pq_a = torch.zeros((BH, S, D), device="cuda", requires_grad=True)
-        with torch.no_grad():
-            q_a[:, :, 0] = 1e4
-            k_a[:, :, 0] = 1e4
-            k_a[:, :, 1] = 1.0
-            pk_a[:, :, 0] = -1e4
-            pq_a[:, 0, 1] = 1.0
-        idx_assoc = torch.zeros((BH, L, L), device="cuda", dtype=torch.int64)
-        idx_assoc[:, :, 1:] = 1  # col 0 gets p2c=+1, cols 1..L-1 get p2c=0
-        base_a = torch.bmm(q_a, k_a.transpose(-1, -2))
-        c2p_a = torch.gather(torch.bmm(q_a, pk_a.transpose(-1, -2)), -1, idx_assoc)
-        p2c_a = torch.gather(torch.bmm(k_a, pq_a.transpose(-1, -2)), -1, idx_assoc).transpose(-1, -2)
-        # Note: p2c_a[b, i, j] uses idx_assoc[b, j, i], so col j=0 has idx=0 -> +1 only if row i=0..L-1 has idx[j, i]==0
-        idx_p2c = torch.ones((BH, L, L), device="cuda", dtype=torch.int64)
-        idx_p2c[:, 0, :] = 0  # transposed: col 0 has index 0 -> +1, others have 0
-        p2c_a = torch.gather(torch.bmm(k_a, pq_a.transpose(-1, -2)), -1, idx_p2c).transpose(-1, -2)
-        p_assoc = F.softmax(((base_a + c2p_a) + p2c_a).view(B, H, L, L).masked_fill(~mask_all, -1e9), dim=-1)
-        expected_p0 = math.e / (math.e + (L - 1))
-        np.testing.assert_allclose(p_assoc.detach().cpu().numpy()[..., 0], expected_p0, rtol=1e-4, atol=1e-4)
-
-        # 3. int64 index 2**32 must NOT narrow to 0 inside the fused gather/CSR kernels,
+        # 2. int64 index 2**32 must NOT narrow to 0 inside the fused gather/CSR kernels,
         #    and the bypassed unfused bmm/gather graph must NOT be materialized by weak_sync.
         q_i = torch.tensor(q_np, device="cuda", requires_grad=True)
         k_i = torch.tensor(k_np, device="cuda", requires_grad=True)

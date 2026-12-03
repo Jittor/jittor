@@ -1132,7 +1132,6 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
         int H, int L, int D4, int S1, int S2,
         float s0_host, float s1_host, float s2_host,
         int s0_mode, int s1_mode, int s2_mode,
-        int s0_pre_scale, int add_order,
         int64_t ms0, int64_t ms1, int64_t ms2, int64_t ms3,
         float fill_val,
         bool invert_mask) {
@@ -1187,14 +1186,7 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
             if (k2 < 0) k2 += S2;
             const float4 a2_v = __ldg(A2_4 + (int64_t)j * D4 + lane);
             if constexpr (FUSE_C2C != 0) {
-                if (s0_pre_scale) {
-                    const float4 a2_s = div0
-                        ? make_float4(a2_v.x / sc0, a2_v.y / sc0, a2_v.z / sc0, a2_v.w / sc0)
-                        : make_float4(a2_v.x * sc0, a2_v.y * sc0, a2_v.z * sc0, a2_v.w * sc0);
-                    p0 = a1_v.x * a2_s.x + a1_v.y * a2_s.y + a1_v.z * a2_s.z + a1_v.w * a2_s.w;
-                } else {
-                    p0 = a1_v.x * a2_v.x + a1_v.y * a2_v.y + a1_v.z * a2_v.z + a1_v.w * a2_v.w;
-                }
+                p0 = a1_v.x * a2_v.x + a1_v.y * a2_v.y + a1_v.z * a2_v.z + a1_v.w * a2_v.w;
             }
             if (k1 >= 0 && k1 < S1) {
                 const float4 b1_v = __ldg(B1_4 + k1 * D4 + lane);
@@ -1218,13 +1210,11 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
                 s_scores[j] = fill_val;
             } else {
                 const float c2c = (FUSE_C2C != 0)
-                    ? (s0_pre_scale ? p0 : (div0 ? (p0 / sc0) : (p0 * sc0)))
+                    ? (div0 ? (p0 / sc0) : (p0 * sc0))
                     : base_row[j];
                 const float t1 = div1 ? (p1 / sc1) : (p1 * sc1);
                 const float t2 = div2 ? (p2 / sc2) : (p2 * sc2);
-                s_scores[j] = (add_order == 0)
-                    ? ((c2c + t1) + t2)
-                    : ((add_order == 1) ? ((c2c + t2) + t1) : (c2c + (t1 + t2)));
+                s_scores[j] = c2c + t1 + t2;
             }
         }
     }
@@ -1867,13 +1857,13 @@ def _try_match_c2c_base_train(base, A1, A2, device_id, bypassed=None):
         if q_c.var_ptr == A1.var_ptr and k_c.var_ptr == A2.var_ptr:
             if bypassed is not None:
                 bypassed.extend((base, b_core))
-            return s0_mode, float(s0_host), s0_var, 0
+            return s0_mode, float(s0_host), s0_var
         if s0_mode == 0 and s0_host == 1.0 and q_c.var_ptr == A1.var_ptr:
             k_scaled = _extract_scale_op_train(k_c, device_id)
             if k_scaled is not None and k_scaled[0].var_ptr == A2.var_ptr:
                 if bypassed is not None:
                     bypassed.extend((base, b_core, k_c))
-                return k_scaled[1], float(k_scaled[2]), k_scaled[3], 1
+                return k_scaled[1], float(k_scaled[2]), k_scaled[3]
 
     # Case 2: b_core = bmm_nn(A1, A2.transpose(-1, -2) / s0) (exact DeBERTa-v3 pattern)
     nn_bmm = lookup_pending_bmm_nn(b_core)
@@ -1890,7 +1880,7 @@ def _try_match_c2c_base_train(base, A1, A2, device_id, bypassed=None):
                         if bypassed is not None:
                             bypassed.extend((base, b_core, kt_c))
                             bypassed.extend(local_bp)
-                        return is0_mode, float(is0_host), is0_var, 1
+                        return is0_mode, float(is0_host), is0_var
             else:
                 local_bp = []
                 k_orig = _unwrap_transpose_last2_train(kt_c, a1_shape, local_bp)
@@ -1898,7 +1888,7 @@ def _try_match_c2c_base_train(base, A1, A2, device_id, bypassed=None):
                     if bypassed is not None:
                         bypassed.extend((base, b_core))
                         bypassed.extend(local_bp)
-                    return s0_mode, float(s0_host), s0_var, 0
+                    return s0_mode, float(s0_host), s0_var
     return None
 
 
@@ -2009,20 +1999,16 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     pruned_tree = _prune_zero_leaves(_collect_add_tree_train(scores, bypassed))
     if pruned_tree is None or pruned_tree[0] != "add":
         return None
-    # A 3-leaf binary add tree is either ((x + y) + z) or (z + (x + y));
-    # record which leaf is the outer operand added last to preserve FP32 rounding.
     if pruned_tree[1][0] == "add" and pruned_tree[2][0] == "leaf":
         inner_l, inner_r = pruned_tree[1][1], pruned_tree[1][2]
         if inner_l[0] != "leaf" or inner_r[0] != "leaf":
             return None
         leaves = [inner_l[1], inner_r[1], pruned_tree[2][1]]
-        outer_leaf_ptr = pruned_tree[2][1].var_ptr
     elif pruned_tree[1][0] == "leaf" and pruned_tree[2][0] == "add":
         inner_l, inner_r = pruned_tree[2][1], pruned_tree[2][2]
         if inner_l[0] != "leaf" or inner_r[0] != "leaf":
             return None
         leaves = [pruned_tree[1][1], inner_l[1], inner_r[1]]
-        outer_leaf_ptr = pruned_tree[1][1].var_ptr
     else:
         return None
 
@@ -2097,13 +2083,6 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     bypassed.extend(gt1)
     bypassed.extend(gt2)
 
-    if outer_leaf_ptr == leaf2.var_ptr:
-        add_order = 0  # (c2c + t1) + t2
-    elif outer_leaf_ptr == leaf1.var_ptr:
-        add_order = 1  # (c2c + t2) + t1
-    else:
-        add_order = 2  # c2c + (t1 + t2)
-
     from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
         _PENDING_BMM_NT,
         lookup_pending_bmm_nt,
@@ -2140,7 +2119,7 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     c2c_match = _try_match_c2c_base_train(base, A1, A2, device_id, bypassed)
     if c2c_match is not None:
         fuse_c2c = True
-        s0_mode, s0_host, s0_var, s0_pre_scale = c2c_match
+        s0_mode, s0_host, s0_var = c2c_match
     else:
         if (base.placement_backend != 1 or base.device_id != device_id
                 or _dtype_name(base.dtype) != "float32"
@@ -2148,7 +2127,7 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
                 or not base._storage_is_contiguous()):
             return None
         fuse_c2c = False
-        s0_mode, s0_host, s0_var, s0_pre_scale = 0, 1.0, None, 0
+        s0_mode, s0_host, s0_var = 0, 1.0, None
 
     D4 = D // 4
     sub = 8 if D4 <= 8 else (16 if D4 <= 16 else 32)
@@ -2172,10 +2151,9 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
         "S1": S1, "S2": S2,
         "b1_sh": b1_sh, "b2_sh": b2_sh, "ib1": ib1, "ib2": ib2,
         "fuse_c2c": fuse_c2c,
-        "s0_mode": s0_mode, "s0_host": s0_host, "s0_pre_scale": int(s0_pre_scale),
+        "s0_mode": s0_mode, "s0_host": s0_host,
         "s1_mode": s1_mode, "s1_host": s1_host,
         "s2_mode": s2_mode, "s2_host": s2_host,
-        "add_order": int(add_order),
         "ms0": ms0, "ms1": ms1, "ms2": ms2, "ms3": ms3,
         "fill_val": float(fill_val),
         "invert_mask": int(bool(invert_mask)),
@@ -2213,8 +2191,6 @@ def _fused_2bmm_train_fwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2):
     const int s0_mode = (int)data.at("s0_mode");
     const int s1_mode = (int)data.at("s1_mode");
     const int s2_mode = (int)data.at("s2_mode");
-    const int s0_pre_scale = (int)data.at("s0_pre_scale");
-    const int add_order = (int)data.at("add_order");
     const int64_t ms0 = (int64_t)data.at("ms0");
     const int64_t ms1 = (int64_t)data.at("ms1");
     const int64_t ms2 = (int64_t)data.at("ms2");
@@ -2228,7 +2204,6 @@ def _fused_2bmm_train_fwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2):
             in8_p, in9_p, in10_p, out0_p,
             H, L, D4, S1, S2,
             s0_host, s1_host, s2_host, s0_mode, s1_mode, s2_mode,
-            s0_pre_scale, add_order,
             ms0, ms1, ms2, ms3, fill_val, invert_mask);
     CHECK(0 == cudaGetLastError());
     """
@@ -2392,8 +2367,6 @@ def run_fused_2bmm_gather_masked_softmax_fwd(spec, args):
             "s0_mode": int(spec["s0_mode"]),
             "s1_mode": int(spec["s1_mode"]),
             "s2_mode": int(spec["s2_mode"]),
-            "s0_pre_scale": int(spec["s0_pre_scale"]),
-            "add_order": int(spec["add_order"]),
             "ms0": int(spec["ms0"]), "ms1": int(spec["ms1"]),
             "ms2": int(spec["ms2"]), "ms3": int(spec["ms3"]),
             "fill_val": float(spec["fill_val"]),
