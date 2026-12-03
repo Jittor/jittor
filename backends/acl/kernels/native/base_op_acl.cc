@@ -88,6 +88,27 @@ namespace jittor
                v->storage_span_bytes() == v->dsize();
     }
 
+    // A storage-view broadcast has already bypassed Expand. Recover the
+    // compact descriptor only if every non-broadcast axis is densely packed.
+    // A sliced or transposed base continues to use its real storage strides.
+    static bool compact_broadcast(Var *v, std::vector<int64_t> &shape)
+    {
+        int64_t stride = 1;
+        bool changed = false;
+        for (int axis = int(shape.size()) - 1; axis >= 0; --axis)
+        {
+            if (shape[axis] <= 1) continue;
+            const auto physical = v->storage_stride(axis);
+            if (physical == 0) changed = true;
+            else if (physical != stride) return false;
+            else stride *= shape[axis];
+        }
+        if (changed)
+            for (size_t axis = 0; axis < shape.size(); ++axis)
+                if (v->storage_stride(axis) == 0) shape[axis] = 1;
+        return changed;
+    }
+
     // Common functionality for adding input/output variables
     void BaseOpRunner::add(Var *v, bool is_input)
     {
@@ -119,19 +140,34 @@ namespace jittor
     {
         auto input_num = in_.size();
         const bool flattened = flattenDenseElementwise();
-        inputShapes.resize(input_num);
+        scratch->prepare(inputShapes, scratch->savedInputs, input_num);
         // CANN infers the result shape from the operands, so collapsing *every*
         // operand to one element would make it infer a one-element result and
         // reject the real output. At least one operand therefore keeps its full
         // shape; when they are all one-element expansions nothing is collapsed
         // and the launch is exactly what it was before.
         bool collapse = false;
-        if (collapsesScalarInputs())
+        bool compact[3] = {};
+        bool full_operand = false;
+        if (collapsesScalarInputs() && input_num >= 2 && input_num <= 3)
         {
-            size_t collapsible = 0;
-            for (size_t i = 0; i < input_num; i++)
-                if (is_scalar_expansion(in_[i])) collapsible++;
-            collapse = collapsible && collapsible < input_num;
+            size_t scalar_views = 0;
+            bool has_view = false, has_aligned = false;
+            for (size_t i = 0; i < input_num; ++i)
+            {
+                has_aligned |= scratch->aligned_shapes[i] != nullptr;
+                if (!in_[i]->is_contiguous())
+                {
+                    has_view = true;
+                    scalar_views += is_scalar_expansion(in_[i]);
+                }
+            }
+            collapse = !has_aligned && scalar_views && scalar_views < input_num;
+            if (has_view && out_[0]->num > 0 && out_[0]->shape.size() <= 8 &&
+                acl_910b_broadcast() && acl_foldable_dtype(out_[0]->dtype()))
+                for (size_t i = 0; i < input_num; ++i)
+                    if (!scratch->aligned_shapes[i] && in_[i]->is_contiguous() && in_[i]->shape == out_[0]->shape)
+                        full_operand = true;
         }
         for (size_t input_idx = 0; input_idx < input_num; input_idx++)
         {
@@ -147,7 +183,8 @@ namespace jittor
                 shape.assign(1, 1);
                 continue;
             }
-            const auto &var_shape = v->shape;
+            const auto *aligned = input_idx < 3 ? scratch->aligned_shapes[input_idx] : nullptr;
+            const auto &var_shape = aligned ? *aligned : v->shape;
             if (flattened)
             {
                 // Dense pointwise work (including scalar Expand in backward)
@@ -160,6 +197,8 @@ namespace jittor
             {
                 shape[j] = var_shape[j];
             }
+            if (full_operand && !aligned && !v->is_contiguous() && acl_foldable_dtype(v->dtype()))
+                compact[input_idx] = compact_broadcast(v, shape);
         }
 
         inputTensors.resize(input_num, nullptr);
@@ -171,7 +210,7 @@ namespace jittor
             // apply_storage_strides would put the stride-0 view back.
             const bool collapsed = inputShapes[idx].size() == 1 && inputShapes[idx][0] == 1
                                    && in_[idx]->num > 1;
-            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened) ? nullptr : in_[idx]);
+            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened || (idx < 3 && compact[idx])) ? nullptr : in_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
         }
     }
@@ -200,7 +239,7 @@ namespace jittor
         auto output_num = out_.size();
         const bool flattened = flattenDenseElementwise();
 
-        outputShapes.resize(output_num);
+        scratch->prepare(outputShapes, scratch->savedOutputs, output_num);
         for (size_t output_idx = 0; output_idx < output_num; output_idx++)
         {
             auto &shape = outputShapes[output_idx];

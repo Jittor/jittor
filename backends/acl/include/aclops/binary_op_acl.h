@@ -7,6 +7,11 @@ namespace jittor
     struct BinaryOpRunner : public BaseOpRunner
     {
         BinaryOpRunner();
+        // Set by the fused planner after checking dtype promotion, operand
+        // order, shape inference and the lifetime of the host constant.
+        aclScalar *scalar = nullptr;
+        NanoString scalar_op;
+        bool scalar_left = false;
 
     protected:
         bool allowsFlattenedElementwise() const override { return true; }

@@ -12,6 +12,7 @@ namespace jittor
 
     public:
         TransposeOpRunner();
+        void set_axes(const NanoVector &axes);
     };
 
 }

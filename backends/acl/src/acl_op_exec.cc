@@ -13,7 +13,7 @@
 #include <cstdio>
 #include <exception>
 #include <mutex>
-#include <queue>
+#include <cmath>
 #include <set>
 #include "core/common.h"
 #include "core/op.h"
@@ -180,7 +180,7 @@ namespace jittor
         scalar_host_cache().release_retired();
     }
 
-    unordered_map<uint32, string> opname_map = {
+    static const std::pair<NanoString, const char *> pointwise_names[] = {
         // unary op
         {ns_cast, "Cast"},
         {ns_negative, "Neg"},
@@ -313,6 +313,11 @@ namespace jittor
                 INTERNAL_ASSERT(entry != acl_op_registry().end())
                     << "ACL launcher disappeared after preflight:" << this->name;
             }
+            run(entry);
+        }
+
+        void run(AclOpRegistry::const_iterator entry)
+        {
             try
             {
                 this->setupInputDesc();
@@ -360,42 +365,77 @@ namespace jittor
         op->do_run();
     }
 
-    static string binary_acl_name(BinaryOp *op)
+    enum class Primitive { Binary, Unary, Reduce, Expand, Ternary, Contiguous, Transpose, Array, Unknown };
+
+    static Primitive primitive(Op *op)
     {
-        auto found = opname_map.find(op->ns);
-        if (found == opname_map.end()) return {};
-        if (op->x->dtype() == ns_bool && op->y->dtype() == ns_bool)
-        {
-            if (op->ns == ns_bitwise_or) return "LogicalOr";
-            if (op->ns == ns_bitwise_and) return "LogicalAnd";
-            if (op->ns == ns_bitwise_xor) return "LogicalXor";
-        }
-        return found->second;
+        const char *name = op->name();
+        if (!std::strcmp(name, "binary")) return Primitive::Binary;
+        if (!std::strcmp(name, "unary")) return Primitive::Unary;
+        if (!std::strcmp(name, "reduce")) return Primitive::Reduce;
+        if (!std::strcmp(name, "broadcast_to")) return Primitive::Expand;
+        if (!std::strcmp(name, "ternary")) return Primitive::Ternary;
+        if (!std::strcmp(name, "contiguous")) return Primitive::Contiguous;
+        if (!std::strcmp(name, "fuse_transpose")) return Primitive::Transpose;
+        if (!std::strcmp(name, "array")) return Primitive::Array;
+        return Primitive::Unknown;
     }
 
-    static string fused_acl_name(Op *op)
+    // The ACL registry is immutable. Index its entries once rather than
+    // hashing a variant and its spelling during every native dispatch.
+    struct PrimitiveLaunch
     {
-        const string name = op->name();
-        if (name == "contiguous") return "Cast";
-        if (name == "unary")
+        const char *name = nullptr;
+        AclOpRegistry::const_iterator entry;
+    };
+
+    struct PrimitiveLaunchers
+    {
+        PrimitiveLaunch pointwise[ns_max_size], reductions[ns_max_size];
+        PrimitiveLaunch fixed[int(Primitive::Unknown) + 1];
+        PrimitiveLaunch logical_and, logical_or, logical_xor, not_equal;
+
+        PrimitiveLaunchers()
         {
-            auto found = opname_map.find(op->ns);
-            return found == opname_map.end() ? string() : found->second;
+            auto lookup = [](const char *name) -> PrimitiveLaunch {
+                return {name, acl_op_registry().find(name)};
+            };
+            for (auto &item : pointwise_names)
+                pointwise[item.first.index()] = lookup(item.second);
+            reductions[ns_add.index()] = lookup("ReduceSum");
+            reductions[ns_mean.index()] = lookup("ReduceMean");
+            reductions[ns_maximum.index()] = lookup("ReduceMax");
+            reductions[ns_minimum.index()] = lookup("ReduceMin");
+            reductions[ns_multiply.index()] = lookup("ReduceProd");
+            fixed[int(Primitive::Contiguous)] = lookup("Cast");
+            fixed[int(Primitive::Ternary)] = lookup("Select");
+            fixed[int(Primitive::Expand)] = lookup("Expand");
+            fixed[int(Primitive::Transpose)] = lookup("Transpose");
+            logical_and = lookup("LogicalAnd");
+            logical_or = lookup("LogicalOr");
+            logical_xor = lookup("LogicalXor");
+            not_equal = lookup("NotEqual");
         }
-        if (name == "binary") return binary_acl_name(static_cast<BinaryOp *>(op));
-        if (name == "ternary") return "Select";
-        if (name == "broadcast_to") return "Expand";
-        if (name == "fuse_transpose") return "Transpose";
-        if (name == "reduce")
+
+        const PrimitiveLaunch &get(Op *op, Primitive kind) const
         {
-            if (op->ns == ns_add) return "ReduceSum";
-            if (op->ns == ns_mean) return "ReduceMean";
-            if (op->ns == ns_maximum) return "ReduceMax";
-            if (op->ns == ns_minimum) return "ReduceMin";
-            if (op->ns == ns_multiply) return "ReduceProd";
+            if (kind == Primitive::Binary)
+            {
+                auto *binary = static_cast<BinaryOp *>(op);
+                if (binary->x->dtype() == ns_bool && binary->y->dtype() == ns_bool)
+                {
+                    if (op->ns == ns_subtract) return not_equal;
+                    if (op->ns == ns_bitwise_or) return logical_or;
+                    if (op->ns == ns_bitwise_and) return logical_and;
+                    if (op->ns == ns_bitwise_xor) return logical_xor;
+                }
+            }
+            if (kind == Primitive::Binary || kind == Primitive::Unary)
+                return pointwise[op->ns.index()];
+            if (kind == Primitive::Reduce) return reductions[op->ns.index()];
+            return fixed[int(kind)];
         }
-        return {};
-    }
+    };
 
     static bool acl_has_dtype(NanoString dtype)
     {
@@ -405,292 +445,426 @@ namespace jittor
             || dtype == ns_uint32 || dtype == ns_bool || dtype == ns_complex64;
     }
 
-    static string fused_acl_unsupported(const vector<Op *> &ops)
+    struct SequenceNode
     {
-        for (auto *op : ops)
-        {
-            if (op->name() == string("array")) continue;
-            const auto name = fused_acl_name(op);
-            if (name.empty()) return string("unregistered fused operator variant: ") + op->name() + "/" + string(op->ns.to_cstring());
-            auto found = acl_op_registry().find(name);
-            if (found == acl_op_registry().end()) return "unregistered ACL launcher: " + name;
-            INTERNAL_ASSERT(found->second.launcher()) << "Empty registered ACL launcher:" << name;
-            if (op->name() == string("unary") || op->name() == string("contiguous"))
-                INTERNAL_ASSERT(found->second.supports(name == "Cast"
-                    ? AclOpFunctions::QueryKind::Cast : AclOpFunctions::QueryKind::Unary))
-                    << "Wrong registered unary launcher signature:" << name;
-            if (op->name() == string("binary"))
-                INTERNAL_ASSERT(found->second.supports(name == "Add" || name == "Sub"
-                    ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
-                    << "Wrong registered binary launcher signature:" << name;
-            for (auto *input : op->inputs())
-                if (!acl_has_dtype(input->dtype())) return name + " does not support input dtype " + string(input->dtype().to_cstring());
-            for (auto *output : op->outputs())
-                if (!acl_has_dtype(output->dtype())) return name + " does not support output dtype " + string(output->dtype().to_cstring());
-            if ((name == "Add" || name == "Sub") && op->input(0)->dtype() == ns_complex64)
-                return name + " has no complex alpha-scalar implementation";
-        }
+        Primitive kind;
+        AclOpRegistry::const_iterator entry;
+        Var *scalar_input = nullptr;
+        aclScalar *scalar = nullptr;
+        NanoString scalar_op;
+    };
+
+    static string prepare_node(Op *op, SequenceNode &node)
+    {
+        node.kind = primitive(op);
+        if (node.kind == Primitive::Array) return {};
+        static const PrimitiveLaunchers launchers;
+        const auto &launch = launchers.get(op, node.kind);
+        if (!launch.name) return string("unregistered fused operator variant: ") + op->name() + "/" + op->ns.to_cstring();
+        node.entry = launch.entry;
+        if (node.entry == acl_op_registry().end()) return string("unregistered ACL launcher: ") + launch.name;
+        const auto &name = node.entry->first;
+        using Query = AclOpFunctions::QueryKind;
+        if (node.kind == Primitive::Unary || node.kind == Primitive::Contiguous)
+            INTERNAL_ASSERT(node.entry->second.supports(name == "Cast" ? Query::Cast : Query::Unary));
+        if (node.kind == Primitive::Binary)
+            INTERNAL_ASSERT(node.entry->second.supports(name == "Add" || name == "Sub" ? Query::Add : Query::Binary));
+        for (auto *input : op->inputs())
+            if (!acl_has_dtype(input->dtype())) return name + " does not support input dtype " + input->dtype().to_cstring();
+        for (auto *output : op->outputs())
+            if (!acl_has_dtype(output->dtype())) return name + " does not support output dtype " + output->dtype().to_cstring();
+        if ((name == "Add" || name == "Sub") && op->input(0)->dtype() == ns_complex64)
+            return name + " has no complex alpha-scalar implementation";
         return {};
     }
 
-    static void exec_acl_sequence(Op *op, const vector<Op *> &ops)
+    static NanoVector aligned_shape(BroadcastToOp *op)
     {
-        std::set<Var *> new_alloced;
-        map<Op *, int> op_indeg;
-        map<Var *, int> var_outdeg;
-        std::queue<Op *> queue;
+        NanoVector shape;
+        for (size_t i = 0; i < op->z->shape.size(); ++i)
+            shape.push_back((op->bcast_mask & (1u << i)) ? 1 : op->z->shape[i]);
+        return shape;
+    }
 
-        for (Op *op : ops)
-            op_indeg[op] = 0;
+    struct SequenceValue
+    {
+        BroadcastToOp *broadcast = nullptr;
+        ArrayOp *constant = nullptr;
+        NanoVector shape;
+        int uses = 0;
+        bool allocated = false;
+        bool kept = false;
+    };
 
-        map<Op *, vector<Op *>> out_map;
-        map<Var *, vector<Op *>> from;
+    struct SequenceValues
+    {
+        FusedOp *fused;
+        SmallVector<SequenceValue, 32> values;
 
-        int len = 0;
-        for (Op *v : ops)
+        explicit SequenceValues(FusedOp *fused) : fused(fused) { values.resize(fused->vars.size()); }
+        SequenceValue &operator[](Var *v) { return values[fused->var_index.get(v)]; }
+        Var *storage(Var *v)
         {
-            for (auto in : v->inputs())
-                from[in].push_back(v);
-            ++len;
+            auto *broadcast = (*this)[v].broadcast;
+            return broadcast ? broadcast->x : v;
         }
-        for (Op *u : ops)
+    };
+
+    // Keep the join of the compact shapes equal to the declared output. Two
+    // constants explicitly expanded along the same axis cannot both lose it.
+    static bool can_broadcast(Op *op, Primitive kind, SequenceValues &values)
+    {
+        if (kind != Primitive::Binary && kind != Primitive::Ternary) return false;
+        auto *out = op->output(0);
+        if (!out->num || out->shape.size() > 8 || !acl_foldable_dtype(out->dtype())) return false;
+        unsigned covered = 0;
+        const int count = kind == Primitive::Binary ? 2 : 3;
+        for (int slot = 0; slot < count; ++slot)
         {
-            for (auto out : u->outputs())
+            auto *v = op->input(slot);
+            if (!acl_foldable_dtype(v->dtype())) return false;
+            const auto &state = values[v];
+            const auto &shape = state.broadcast ? state.shape : v->shape;
+            if (shape.size() > out->shape.size()) return false;
+            int lead = int(out->shape.size() - shape.size());
+            for (size_t i = 0; i < out->shape.size(); ++i)
+                if (out->shape[i] == 1 || (int(i) >= lead && shape[i-lead] == out->shape[i]))
+                    covered |= 1u << i;
+        }
+        return covered == (1u << out->shape.size()) - 1;
+    }
+
+    // Scalar arguments can outlive dispatch, including in recorded graphs.
+    // Keep a bounded set of immutable typed values. On saturation a new value
+    // takes the ordinary broadcast tensor path without evicting live scalars.
+    static aclScalar *constant_scalar(aclDataType dtype, uint64_t bits)
+    {
+        struct Cache {
+            std::mutex mutex;
+            struct Value { uint64_t bits; aclScalar *scalar; };
+            std::map<std::pair<aclDataType, uint64_t>, Value> entries;
+            ~Cache() { for (const auto &item : entries) aclDestroyScalar(item.second.scalar); }
+        };
+        static Cache cache;
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        auto key = std::make_pair(dtype, bits);
+        auto it = cache.entries.lower_bound(key);
+        if (it != cache.entries.end() && it->first == key) return it->second.scalar;
+        if (cache.entries.size() >= 256) return nullptr;
+        it = cache.entries.emplace_hint(it, key, Cache::Value{bits, nullptr});
+        it->second.scalar = aclCreateScalar(&it->second.bits, dtype);
+        if (!it->second.scalar)
+        {
+            cache.entries.erase(it);
+            LOGf << "Failed to create ACL scalar";
+        }
+        return it->second.scalar;
+    }
+
+    static void plan_scalar(BinaryOp *op, SequenceValues &values, SequenceNode &node)
+    {
+        if (!op->z->num || op->z->shape.size() > 8 || op->x == op->y) return;
+        // Scalar and tensor overloads have distinct promotion rules. Retain
+        // the tensor overload whenever the operands differ in dtype.
+        auto dtype = op->x->dtype();
+        if (dtype != op->y->dtype() || !acl_foldable_dtype(dtype)) return;
+        for (Var *input : {op->y, op->x})
+        {
+            auto *constant = values[values.storage(input)].constant;
+            if (!constant) continue;
+            auto *tensor = input == op->x ? op->y : op->x;
+            if (values[tensor].broadcast || tensor->shape != op->z->shape) continue;
+            NanoString ns = op->ns;
+            if (dtype == ns_bool && ns == ns_subtract) ns = ns_not_equal;
+            bool left = input == op->x;
+            if (ns == ns_divide && !dtype.is_float()) continue;
+            if (ns == ns_divide && left)
             {
-                if (from.find(out) != from.end())
+                // CANN has no scalar/tensor Div. Its FP32 reciprocal implements
+                // the exact 1/x adjoint used by mean cross entropy.
+                if (dtype != ns_float32 || *constant->ptr<float>() != 1.f) continue;
+                node.scalar_op = ns_divide;
+                node.scalar_input = input;
+                return;
+            }
+            if (left)
+            {
+                if (ns == ns_less) ns = ns_greater;
+                else if (ns == ns_greater) ns = ns_less;
+                else if (ns == ns_less_equal) ns = ns_greater_equal;
+                else if (ns == ns_greater_equal) ns = ns_less_equal;
+            }
+            if (!(ns == ns_add || ns == ns_subtract || ns == ns_multiply || ns == ns_divide ||
+                  ns == ns_less || ns == ns_greater || ns == ns_less_equal || ns == ns_greater_equal ||
+                  ns == ns_equal || ns == ns_not_equal)) continue;
+            uint64_t bits = 0;
+            std::memcpy(&bits, constant->ptr<void>(), constant->output->dsize());
+            if (ns == ns_divide && dtype == ns_float32)
+            {
+                float value;
+                std::memcpy(&value, &bits, sizeof(value));
+                int exponent;
+                if (std::frexp(value, &exponent) == 0.5f && exponent >= -125 && exponent <= 127)
                 {
-                    for (auto v : from[out])
-                    {
-                        ++op_indeg[v];
-                        ++var_outdeg[out];
-                        out_map[u].push_back(v);
-                    }
+                    float reciprocal = std::ldexp(1.f, 1-exponent);
+                    std::memcpy(&bits, &reciprocal, sizeof(reciprocal));
+                    ns = ns_multiply;
+                }
+            }
+            node.scalar = constant_scalar(get_dtype(dtype), bits);
+            if (node.scalar)
+            {
+                node.scalar_op = ns;
+                node.scalar_input = input;
+            }
+            return;
+        }
+    }
+
+    static void execute_node(Op *current_op, const SequenceNode &node, SequenceValues *values)
+    {
+        LOGvv << "ACL sequence launch" << current_op->name() << (node.scalar_input ? "scalar" : "tensor");
+        auto add_input = [&](BaseOpRunner &runner, Var *v) {
+            if (v == node.scalar_input) return;
+            if (values && (*values)[v].broadcast)
+                runner.add_broadcast_input((*values)[v].broadcast->x, (*values)[v].shape);
+            else
+                runner.add(v, true);
+        };
+        if (node.kind == Primitive::Contiguous)
+        {
+            AclExecutionRunner<UnaryOpRunner> runner;
+            runner.add(current_op->inputs().front(), true);
+            runner.add(current_op->outputs().front(), false);
+            runner.name = node.entry->first;
+            runner.jt_name = current_op->name();
+            runner.run(node.entry);
+        }
+        else if (node.kind == Primitive::Unary)
+        {
+            auto *uop = static_cast<UnaryOp *>(current_op);
+            AclExecutionRunner<UnaryOpRunner> op;
+            op.add(uop->x, true);
+            op.add(uop->y, false);
+            op.name = node.entry->first;
+            op.jt_name = uop->name();
+            op.run(node.entry);
+        }
+        else if (node.kind == Primitive::Binary)
+        {
+            auto *bop = static_cast<BinaryOp *>(current_op);
+            AclExecutionRunner<BinaryOpRunner> op;
+            op.scalar = node.scalar;
+            op.scalar_op = node.scalar_op;
+            op.scalar_left = node.scalar_input == bop->x;
+            add_input(op, bop->x);
+            add_input(op, bop->y);
+            op.add(bop->z, false);
+            op.name = node.entry->first;
+            op.jt_name = bop->name();
+            op.run(node.entry);
+        }
+        else if (node.kind == Primitive::Ternary)
+        {
+            auto *top = static_cast<TernaryOp *>(current_op);
+            AclExecutionRunner<TernaryOpRunner> op;
+            op.name = node.entry->first;
+            add_input(op, top->cond);
+            add_input(op, top->x);
+            add_input(op, top->y);
+            op.add(top->z, false);
+            op.run(node.entry);
+        }
+        else if (node.kind == Primitive::Array)
+        {
+            auto *aop = static_cast<ArrayOp *>(current_op);
+            // The fused allocator can reuse a consumed constant's
+            // buffer before earlier ACL kernels finish. Queue the H2D
+            // copy on aclstream so reuse stays ordered with consumers.
+            const void *source = aop->ptr<void>();
+            // ArrayOp force-fuses every one-element tensor, including
+            // rank-1 integer indices such as chunk's [i]. Their host
+            // allocation can be recycled before this queued copy runs.
+            if (aop->output->num == 1)
+                source = persistent_acl_scalar_data(
+                    source, aop->output->size);
+            auto ret = aclrtMemcpyAsync(
+                aop->output->mem_ptr, aop->output->size,
+                source, aop->output->size,
+                ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
+            if (ret != ACL_SUCCESS)
+                throw std::runtime_error(
+                    "aclrtMemcpyAsync failed: " +
+                    acl_error_to_string(ret));
+        }
+        else if (node.kind == Primitive::Reduce)
+        {
+            auto *rop = static_cast<ReduceOp *>(current_op);
+            AclExecutionRunner<ReduceOpRunner> op;
+            op.name = node.entry->first;
+            if (rop->ns == ns_add)
+                op.op_idx = 9;
+            else if (rop->ns == ns_multiply)
+                op.op_idx = 13;
+            else if (rop->ns == ns_maximum)
+                op.op_idx = 11;
+            else if (rop->ns == ns_minimum)
+                op.op_idx = 12;
+            else if (rop->ns == ns_mean)
+                op.op_idx = 10;
+            else
+                LOGf << "op " << rop->ns << " not supported";
+            op.add(rop->x, true);
+
+            op.reduce_mask = rop->reduce_mask;
+            op.keepdims = rop->x->shape.size() == rop->y->shape.size();
+            op.add(rop->y, false);
+            op.run(node.entry);
+        }
+        else if (node.kind == Primitive::Expand)
+        {
+            auto *bop = static_cast<BroadcastToOp *>(current_op);
+            AclExecutionRunner<ExpandOpRunner> op;
+            op.name = node.entry->first;
+            op.jt_name = "expand";
+            auto shape = aligned_shape(bop);
+            op.add_broadcast_input(bop->x, shape);
+            op.add(bop->z, false);
+            op.run(node.entry);
+        }
+        else if (node.kind == Primitive::Transpose)
+        {
+            auto *top = static_cast<TransposeOp *>(current_op);
+            AclExecutionRunner<TransposeOpRunner> op;
+            op.name = node.entry->first;
+            op.add(top->x, true);
+            op.add(top->y, false);
+            op.jt_name = "transpose";
+
+            op.set_axes(top->axes);
+            op.run(node.entry);
+        }
+        else
+        {
+            LOGf << "op " << current_op->name() << " not supported";
+        }
+    }
+
+    static void exec_single_node(Op *owner, Op *current_op)
+    {
+        SequenceNode node;
+        Var *allocated = nullptr;
+        dispatch_acl_checked(prepare_node(current_op, node), [&] {
+            for (auto *v : current_op->inputs())
+                ASSERT(v->mem_ptr) << "current fused operator input is not allocated:" << current_op->name() << v;
+            auto *out = current_op->output(0);
+            if (!out->mem_ptr)
+            {
+                INTERNAL_ASSERT(out->alloc(runtime_executor().allocator));
+                allocated = out;
+            }
+            execute_node(current_op, node, nullptr);
+        }, [&](const string &reason) { fallback_cpu(owner, reason); }, [&] {
+            aclrtSynchronizeStream(aclstream);
+            if (allocated && allocated->allocator) free_var_mem(allocated);
+        });
+    }
+
+    static void exec_acl_sequence(FusedOp *fused)
+    {
+        const auto &ops = fused->ops;
+        if (ops.size() == 1) return exec_single_node(fused, ops.front());
+        SmallVector<SequenceNode, 16> nodes;
+        nodes.resize(ops.size());
+        SequenceValues values(fused);
+        const bool fold = acl_910b_broadcast();
+        for (size_t i = 0; i < ops.size(); ++i)
+        {
+            auto *op = ops[i];
+            auto &node = nodes[i];
+            auto unsupported = prepare_node(op, node);
+            if (!unsupported.empty()) return fallback_cpu(fused, unsupported);
+            auto *out = op->output(0);
+            const int index = fused->var_index.get(out);
+            auto &state = values.values[index];
+            state.kept = fused->vars[index].type != 1;
+            if (!fold || state.kept || out->mem_ptr) continue;
+            if (node.kind == Primitive::Array && out->num == 1)
+            {
+                auto *array = static_cast<ArrayOp *>(op);
+                if (array->host_value_known()) state.constant = array;
+            }
+            if (node.kind == Primitive::Expand)
+            {
+                auto *bop = static_cast<BroadcastToOp *>(op);
+                if (bop->x->is_contiguous() && out->num && out->shape.size() <= 8)
+                {
+                    state.broadcast = bop;
+                    state.shape = aligned_shape(bop);
                 }
             }
         }
-        for (Op *op : ops)
+        for (size_t i = 0; i < ops.size(); ++i)
         {
-            if (op_indeg[op] == 0)
-                queue.push(op);
+            auto *op = ops[i];
+            for (auto *v : op->inputs())
+                if (values[v].broadcast && !can_broadcast(op, nodes[i].kind, values))
+                    values[v].broadcast = nullptr;
         }
-
-        int total = 0;
-        dispatch_acl_checked(fused_acl_unsupported(ops), [&]
+        // ExecPlan topologically sorts the shared prefix and the segment.
+        // Count physical reads after folding so a producer's buffer survives
+        // through every consumer of its folded broadcast.
+        for (size_t i = 0; i < ops.size(); ++i)
         {
-            while (!queue.empty())
+            auto *op = ops[i];
+            if (values[op->output(0)].broadcast) continue;
+            if (fold && nodes[i].kind == Primitive::Binary)
+                plan_scalar(static_cast<BinaryOp *>(op), values, nodes[i]);
+            for (auto *v : op->inputs())
+                if (v != nodes[i].scalar_input) ++values[values.storage(v)].uses;
+        }
+        dispatch_acl_checked({}, [&] {
+            for (size_t i = 0; i < ops.size(); ++i)
             {
-                total++;
-                auto *current_op = queue.front();
-                queue.pop();
-                for (auto in : current_op->inputs())
+                auto *current_op = ops[i];
+                auto *out = current_op->output(0);
+                auto &state = values[out];
+                auto &node = nodes[i];
+                if (state.broadcast || (state.constant && !state.uses)) continue;
+                for (auto *v : current_op->inputs())
+                    ASSERT(v == node.scalar_input || values.storage(v)->mem_ptr)
+                        << "current fused operator input is not allocated:" << current_op->name() << v;
+                if (!out->mem_ptr)
                 {
-                    ASSERT(in->mem_ptr)
-                        << "current fused operator input is not allocated:"
-                        << current_op->name() << in;
+                    INTERNAL_ASSERT(out->alloc(runtime_executor().allocator));
+                    state.allocated = true;
                 }
-                for (auto out : current_op->outputs())
+                execute_node(current_op, node, &values);
+                for (auto *v : current_op->inputs())
                 {
-                    if (out->mem_ptr)
-                        continue;
-                    new_alloced.insert(out);
-                    INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
-                        << "ACL fused output allocation returned no storage";
-                }
-                for (auto out : out_map[current_op])
-                {
-                    --op_indeg[out];
-                    if (op_indeg[out] == 0)
-                        queue.push(out);
-                }
-                if (current_op->name() == string("contiguous"))
-                {
-                    AclExecutionRunner<UnaryOpRunner> runner;
-                    runner.add(current_op->inputs().front(), true);
-                    runner.add(current_op->outputs().front(), false);
-                    runner.name = "Cast";
-                    runner.jt_name = current_op->name();
-                    runner.run();
-                }
-                else if (current_op->name() == string("unary"))
-                {
-                    auto uop = (UnaryOp *)current_op;
-                    AclExecutionRunner<UnaryOpRunner> op;
-                    op.add(uop->x, true);
-                    op.add(uop->y, false);
-                    op.name = fused_acl_name(current_op);
-                    op.jt_name = uop->name();
-                    op.run();
-                }
-                else if (current_op->name() == string("binary"))
-                {
-                    auto bop = (BinaryOp *)current_op;
-                    AclExecutionRunner<BinaryOpRunner> op;
-                    op.add(bop->x, true);
-                    op.add(bop->y, true);
-                    op.add(bop->z, false);
-                    op.name = fused_acl_name(current_op);
-                    op.jt_name = bop->name();
-                    op.run();
-                }
-                else if (current_op->name() == string("ternary"))
-                {
-                    auto top = (TernaryOp *)current_op;
-                    AclExecutionRunner<TernaryOpRunner> op;
-                    op.name = fused_acl_name(current_op);
-                    op.add(top->cond, true);
-                    op.add(top->x, true);
-                    op.add(top->y, true);
-                    op.add(top->z, false);
-                    op.run();
-                }
-                else if (current_op->name() == string("array"))
-                {
-                    auto aop = (ArrayOp *)current_op;
-                    // The fused allocator can reuse a consumed constant's
-                    // buffer before earlier ACL kernels finish. Queue the H2D
-                    // copy on aclstream so reuse stays ordered with consumers.
-                    const void *source = aop->ptr<void>();
-                    // ArrayOp force-fuses every one-element tensor, including
-                    // rank-1 integer indices such as chunk's [i]. Their host
-                    // allocation can be recycled before this queued copy runs.
-                    if (aop->output->num == 1)
-                        source = persistent_acl_scalar_data(
-                            source, aop->output->size);
-                    auto ret = aclrtMemcpyAsync(
-                        aop->output->mem_ptr, aop->output->size,
-                        source, aop->output->size,
-                        ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
-                    if (ret != ACL_SUCCESS)
-                        throw std::runtime_error(
-                            "aclrtMemcpyAsync failed: " +
-                            acl_error_to_string(ret));
-                }
-                else if (current_op->name() == string("reduce"))
-                {
-                    auto rop = (ReduceOp *)current_op;
-                    AclExecutionRunner<ReduceOpRunner> op;
-                    op.name = fused_acl_name(current_op);
-                    if (rop->ns == ns_add)
-                        op.op_idx = 9;
-                    else if (rop->ns == ns_multiply)
-                        op.op_idx = 13;
-                    else if (rop->ns == ns_maximum)
-                        op.op_idx = 11;
-                    else if (rop->ns == ns_minimum)
-                        op.op_idx = 12;
-                    else if (rop->ns == ns_mean)
-                        op.op_idx = 10;
-                    else
-                        LOGf << "op " << rop->ns << " not supported";
-                    op.add(rop->x, true);
-
-                    ReduceAttr *attr = new ReduceAttr();
-                    for (int i = 0; i < rop->x->shape.size(); i++)
-                        if (rop->reduce_mask & (1 << i))
-                            attr->axes.push_back(i);
-                    if (rop->x->shape.size() == rop->y->shape.size())
-                        attr->keepdims = true;
-                    else
-                        attr->keepdims = false;
-
-                    op.op_attr.reset(attr);
-                    op.add(rop->y, false);
-                    op.run();
-                    // sync removed: aclstream is in-order and the shared
-                    // workspace is guarded in mallocWorkSpace(). Draining here
-                    // stalled the pipeline on every reduce (LayerNorm/softmax
-                    // backward/Adam), which dominated NPU step time.
-                }
-                else if (current_op->name() == string("broadcast_to"))
-                {
-                    auto bop = (BroadcastToOp *)current_op;
-                    AclExecutionRunner<ExpandOpRunner> op;
-                    op.name = fused_acl_name(current_op);
-                    op.jt_name = "expand";
-                    NanoVector xshape, xshape_bk = bop->x->shape;
-                    NanoVector zshape = bop->z->shape;
-                    struct RestoreShape {
-                        Var *value;
-                        NanoVector shape;
-                        ~RestoreShape() { value->shape = shape; }
-                    } restore_shape{bop->x, xshape_bk};
-
-                    for (int i = 0; i < zshape.size(); i++)
+                    if (v == node.scalar_input) continue;
+                    auto *storage = values.storage(v);
+                    auto &input = values[storage];
+                    if (--input.uses == 0 && input.allocated && !input.kept)
                     {
-                        if (bop->bcast_mask & (1 << i))
-                        {
-                            xshape.push_back(1);
-                        }
-                        else
-                        {
-                            xshape.push_back(zshape[i]);
-                        }
-                    }
-                    bop->x->shape = xshape;
-                    op.add(bop->x, true);
-                    op.add(bop->z, false);
-                    op.run();
-                    // shape is copied into the aclTensor synchronously during
-                    // op.run() (CreateAclTensor), so restoring it right after
-                    // is safe without draining the stream. sync removed for the
-                    // same reason as the reduce case above.
-                    bop->x->shape = xshape_bk;
-                }
-                else if (current_op->name() == string("fuse_transpose"))
-                {
-                    // replace fuse_transpose with transpose
-                    auto top = (TransposeOp *)current_op;
-                    AclExecutionRunner<TransposeOpRunner> op;
-                    op.name = fused_acl_name(current_op);
-                    op.add(top->x, true);
-                    op.add(top->y, false);
-                    op.jt_name = "transpose";
-
-                    ReduceAttr *attr = new ReduceAttr();
-                    for (int i = 0; i < top->axes.size(); i++)
-                        attr->axes.push_back(top->axes[i]);
-                    op.op_attr.reset(attr);
-
-                    op.run();
-                }
-                else
-                {
-                    LOGf << "op " << current_op->name() << " not supported";
-                }
-
-                for (auto in : current_op->inputs())
-                {
-                    --var_outdeg[in];
-                    if (var_outdeg[in] == 0)
-                    {
-                        if (new_alloced.find(in) != new_alloced.end())
-                        {
-                            new_alloced.erase(in);
-                            free_var_mem(in);
-                        }
+                        free_var_mem(storage);
+                        input.allocated = false;
                     }
                 }
+                if (!state.uses && state.allocated && !state.kept)
+                {
+                    free_var_mem(out);
+                    state.allocated = false;
+                }
             }
-            INTERNAL_ASSERT(total == len) << "ACL fused graph has unresolved dependencies";
-            while (!new_alloced.empty())
-            {
-                auto *value = *new_alloced.begin();
-                new_alloced.erase(new_alloced.begin());
-                free_var_mem(value);
-            }
-        }, [&](const string &reason)
-        {
-            fallback_cpu(op, reason);
-        }, [&]
-        {
-            // Only an abandoned execution is drained. No SDK/kernel exception
-            // is interpreted as permission to run a different backend.
+        }, [&](const string &reason) { fallback_cpu(fused, reason); }, [&] {
             auto status = aclrtSynchronizeStream(aclstream);
             if (status != ACL_SUCCESS)
                 std::fprintf(stderr, "ACL failure cleanup drain returned %d\n", int(status));
-            for (auto *value : new_alloced)
+            for (auto &info : fused->vars)
             {
-                try { if (value->allocator) free_var_mem(value); }
+                if (!values[info.var].allocated || !info.var->allocator) continue;
+                try { free_var_mem(info.var); }
                 catch (...) { std::fprintf(stderr, "ACL temporary cleanup failed\n"); }
             }
         });
@@ -699,16 +873,13 @@ namespace jittor
     void exec_fused_acl(Op *op)
     {
         auto *fused = static_cast<FusedOp *>(op);
-        // One generated AscendC kernel for the whole group when it is a
-        // float32 elementwise chain this backend can reproduce exactly;
-        // otherwise the per-node launcher sequence below, unchanged.
         if (exec_fused_ascendc(fused)) return;
-        exec_acl_sequence(op, fused->ops);
+        exec_acl_sequence(fused);
     }
 
     static void exec_single_acl(Op *op)
     {
-        exec_acl_sequence(op, {op});
+        exec_single_node(op, op);
     }
 
     static void exec_acl_random(Op *op)
@@ -731,23 +902,12 @@ namespace jittor
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
         {"setitem", exec_native_acl_setitem},
-        // jittor's own transpose op is one aclnnPermute -- exactly what the ACL
-        // CodeOp override used to build, but through jt.code: several us of
-        // python plus a 26-entry string->double attribute map per node, against
-        // ~1 us here. TransposeOpRunner reads both extra fields of ReduceAttr,
-        // so both are set even though a permute uses neither.
         {"transpose", [](Op *op)
          {
-             auto *_op = (TransposeOp *)op;
+             auto *_op = static_cast<TransposeOp *>(op);
              AclExecutionRunner<TransposeOpRunner> runner;
-             ReduceAttr *attr = new ReduceAttr();
-             attr->axes.reserve(_op->axes.size());
-             for (int i = 0; i < _op->axes.size(); ++i)
-                 attr->axes.push_back(_op->axes[i]);
-             attr->prod_dim = 0;
-             attr->keepdims = false;
+             runner.set_axes(_op->axes);
              runner.jt_name = "transpose";
-             runner.op_attr.reset(attr);
              runner.add(_op->x, true);
              runner.add(_op->y, false);
              runner.run();

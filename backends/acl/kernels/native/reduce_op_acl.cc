@@ -44,94 +44,71 @@ namespace jittor
 
     void ReduceOpRunner::setupInputDesc()
     {
-        auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
-        {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
-            {
-                shape.push_back(in_[input_idx]->shape[j]);
-            }
-            // ACL reduce kernels (aclnnAmax/Amin/...) reject 1-D inputs with
-            // ERROR 161002. Pad a 1-D input to 2-D (1, N); axes are shifted by
-            // +1 in setupOutputDesc so the reduction result is unchanged.
-            if (input_idx == 0 && shape.size() == 1)
-            {
-                shape.insert(shape.begin(), 1);
-                input_padded_1d = true;
-            }
-            inputShapes.push_back(shape);
-        }
-
-        for (int idx = 0; idx < input_num; idx++)
-        {
-            inputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
-            if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
-        }
+        auto *x = in_[0];
+        input_padded_1d = x->shape.size() == 1;
+        scratch->prepare(inputShapes, scratch->savedInputs, 1);
+        auto &shape = inputShapes[0];
+        if (input_padded_1d) shape.push_back(1);
+        for (auto extent : x->shape) shape.push_back(extent);
+        inputTensors.resize(1, nullptr);
+        auto status = AcquireAclTensor(scratch->descriptors, shape, x->mem_ptr,
+            x->size, get_dtype(x->dtype()), &inputTensors[0], use_nchw, x);
+        if (status != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << status;
     }
 
     void ReduceOpRunner::setupOutputDesc()
     {
-        auto output_num = out_.size();
-
-        for (int output_idx = 0; output_idx < output_num; output_idx++)
-        {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < out_[output_idx]->shape.size(); j++)
-            {
-                shape.push_back(out_[output_idx]->shape[j]);
-            }
-            outputShapes.push_back(shape);
-        }
-
-        attr = dynamic_cast<ReduceAttr *>(op_attr.get());
-        keepdims = attr->keepdims;
-        // A 1-D reduce is always a full reduce producing a single element.
-        // When the input was padded to (1, N) we reduce over all padded axes
-        // and force a scalar output (keepdims off): ACL rejects the (1,)/keepdims
-        // combination with ERROR 161002 but accepts a true scalar.
-        shifted_axes_.assign(attr->axes.begin(), attr->axes.end());
+        // Pad the 1-D input to (1, N) and reduce both dimensions. CANN
+        // extrema reject the unpadded vector, but accept a scalar result.
         if (input_padded_1d)
         {
-            shifted_axes_.clear();
-            for (int64_t ax = 0; ax < (int64_t)inputShapes[0].size(); ax++)
-                shifted_axes_.push_back(ax);
+            shifted_axes_.push_back(0);
+            shifted_axes_.push_back(1);
             keepdims = false;
         }
-        dim = aclCreateIntArray(shifted_axes_.data(), shifted_axes_.size());
+        else if (op_attr)
+        {
+            // CodeOp callers can still supply the original attribute object.
+            auto *attr = dynamic_cast<ReduceAttr *>(op_attr.get());
+            INTERNAL_ASSERT(attr);
+            keepdims = attr->keepdims;
+            for (auto axis : attr->axes)
+            {
+                if (axis < 0) axis += int64_t(inputShapes[0].size());
+                INTERNAL_ASSERT(axis >= 0 && size_t(axis) < inputShapes[0].size());
+                shifted_axes_.push_back(axis);
+                reduce_mask |= 1u << axis;
+            }
+        }
+        else
+        {
+            for (size_t axis = 0; axis < inputShapes[0].size(); ++axis)
+                if (reduce_mask & (1u << axis)) shifted_axes_.push_back(axis);
+        }
+        dim = aclCreateIntArray(shifted_axes_.begin(), shifted_axes_.size());
 
         // Jittor's broadcast backward may keep only some reduced axes. CANN
         // accepts one keepdims boolean, so describe its canonical result over
         // the same flat output storage; retained singleton axes change no data.
-        outputShapes[0].clear();
+        scratch->prepare(outputShapes, scratch->savedOutputs, 1);
         for (size_t axis = 0; axis < inputShapes[0].size(); ++axis)
         {
-            const bool reduced = std::find(shifted_axes_.begin(),
-                shifted_axes_.end(), axis) != shifted_axes_.end();
+            const bool reduced = input_padded_1d || (reduce_mask & (1u << axis));
             if (!reduced)
                 outputShapes[0].push_back(inputShapes[0][axis]);
             else if (keepdims)
                 outputShapes[0].push_back(1);
         }
 
-        if (op_idx <= 13)
-        {
-            // Sum/mean/extrema require the retained singleton axes when
-            // keepdims is true. The full-product API has no keepdims argument
-            // and always consumes a scalar descriptor over the same storage.
-            if (input_padded_1d ||
-                (attr->axes.size() == in_[0]->shape.size() &&
-                 (!keepdims || op_idx == 13)))
-                outputShapes[0] = {};
-        }
+        // Full product has no keepdims argument and takes a scalar output.
+        if (input_padded_1d || (op_idx == 13 && shifted_axes_.size() == inputShapes[0].size()))
+            outputShapes[0].clear();
 
-        for (int idx = 0; idx < output_num; idx++)
-        {
-            outputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, out_[idx]);
-            if (ret != ACL_SUCCESS) LOGf << name << ": output tensor creation failed. ERROR:" << ret;
-        }
+        auto *out = out_[0];
+        outputTensors.resize(1, nullptr);
+        auto status = AcquireAclTensor(scratch->descriptors, outputShapes[0], out->mem_ptr,
+            out->size, get_dtype(out->dtype()), &outputTensors[0], use_nchw, out);
+        if (status != ACL_SUCCESS) LOGf << name << ": output tensor creation failed. ERROR:" << status;
     }
 
     void ReduceOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -164,7 +141,7 @@ namespace jittor
         }
         case 13:
         {
-            const bool reduce_all = attr->axes.size() == in_[0]->shape.size();
+            const bool reduce_all = shifted_axes_.size() == inputShapes[0].size();
             if (input_padded_1d || reduce_all)
             {
                 ret = aclnnProdGetWorkspaceSize(
@@ -182,7 +159,7 @@ namespace jittor
             }
             else
             {
-                std::vector<int64_t> axes = shifted_axes_;
+                std::vector<int64_t> axes(shifted_axes_.begin(), shifted_axes_.end());
                 if (!keepdims)
                     std::sort(axes.rbegin(), axes.rend());
 
@@ -215,7 +192,7 @@ namespace jittor
                         intermediate_buffers.push_back(buffer);
 
                         next_tensor = nullptr;
-                        ret = CreateAclTensor(
+                        ret = AcquireAclTensor(scratch->descriptors,
                             next_shape, buffer, buffer_size,
                             get_dtype(out_[0]->dtype()), &next_tensor, use_nchw);
                         if (ret != ACL_SUCCESS) LOGf << name << ": product intermediate tensor creation failed. ERROR:" << ret;
@@ -235,7 +212,7 @@ namespace jittor
                 ret = aclrtSynchronizeStream(aclstream);
                 if (ret != ACL_SUCCESS) LOGf << name << ": product intermediate synchronization failed. ERROR:" << ret;
                 for (aclTensor *tensor : intermediate_tensors)
-                    aclDestroyTensor(tensor);
+                    RecycleAclTensor(scratch->descriptors, tensor);
                 for (void *buffer : intermediate_buffers)
                     aclrtFree(buffer);
                 // The staged path already synchronised unconditionally above,

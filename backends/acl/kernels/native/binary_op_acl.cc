@@ -27,6 +27,14 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "binary_op_acl.h"
+#include <aclnnop/aclnn_reciprocal.h>
+#include <aclnnop/aclnn_rsub.h>
+#include <aclnnop/aclnn_lt_scalar.h>
+#include <aclnnop/aclnn_le_scalar.h>
+#include <aclnnop/aclnn_gt_scalar.h>
+#include <aclnnop/aclnn_ge_scalar.h>
+#include <aclnnop/aclnn_eq_scalar.h>
+#include <aclnnop/aclnn_ne_scalar.h>
 
 namespace jittor
 {
@@ -77,7 +85,7 @@ namespace jittor
     {
         aclScalar *alpha = nullptr;
 
-        if (name == string("Add") || name == string("Sub"))
+        if (name == "Add" || name == "Sub")
         {
             if (get_dtype(in_[0]->dtype()) == ACL_FLOAT)
             {
@@ -129,6 +137,34 @@ namespace jittor
             }
 
             if (!alpha) LOGf << name << ": failed to create binary scalar alpha";
+        }
+        if (scalar_left && scalar_op == ns_divide)
+        {
+            ret = aclnnReciprocalGetWorkspaceSize(inputTensors[0], outputTensors[0], &workspaceSize, &executor);
+            launch(ret, aclnnReciprocal, true);
+            return;
+        }
+        if (scalar)
+        {
+            auto *x = inputTensors[0];
+            auto *out = outputTensors[0];
+            auto run = [&](auto query, auto execute, auto... arguments) {
+                auto status = query(x, scalar, arguments..., out, &workspaceSize, &executor);
+                launch(status, execute, true);
+            };
+            if (scalar_op == ns_add) run(aclnnAddsGetWorkspaceSize, aclnnAdds, alpha);
+            else if (scalar_op == ns_subtract && scalar_left) run(aclnnRsubsGetWorkspaceSize, aclnnRsubs, alpha);
+            else if (scalar_op == ns_subtract) run(aclnnSubsGetWorkspaceSize, aclnnSubs, alpha);
+            else if (scalar_op == ns_multiply) run(aclnnMulsGetWorkspaceSize, aclnnMuls);
+            else if (scalar_op == ns_divide) run(aclnnDivsGetWorkspaceSize, aclnnDivs);
+            else if (scalar_op == ns_less) run(aclnnLtScalarGetWorkspaceSize, aclnnLtScalar);
+            else if (scalar_op == ns_less_equal) run(aclnnLeScalarGetWorkspaceSize, aclnnLeScalar);
+            else if (scalar_op == ns_greater) run(aclnnGtScalarGetWorkspaceSize, aclnnGtScalar);
+            else if (scalar_op == ns_greater_equal) run(aclnnGeScalarGetWorkspaceSize, aclnnGeScalar);
+            else if (scalar_op == ns_equal) run(aclnnEqScalarGetWorkspaceSize, aclnnEqScalar);
+            else if (scalar_op == ns_not_equal) run(aclnnNeScalarGetWorkspaceSize, aclnnNeScalar);
+            else LOGf << "Invalid ACL scalar operator" << scalar_op;
+            return;
         }
         AclWorkspaceArguments args;
         args.x = inputTensors[0];

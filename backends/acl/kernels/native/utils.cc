@@ -25,6 +25,18 @@ namespace jittor
         return name;
     }
 
+    bool acl_910b_broadcast()
+    {
+        static const bool enabled = std::strncmp(acl_soc_name(), "Ascend910B", 10) == 0;
+        return enabled;
+    }
+
+    bool acl_foldable_dtype(NanoString dtype)
+    {
+        return dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16
+            || dtype == ns_int32 || dtype == ns_int64 || dtype == ns_bool;
+    }
+
     bool acl_soc_supports_bfloat16()
     {
         static const bool value =
