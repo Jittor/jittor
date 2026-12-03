@@ -244,7 +244,10 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
     # [0, C), ignoreIndex included, so the label reaching it is masked to 0 and
     # the weighting is applied to the per-sample loss it returns.
     valid = jt.logical_and(target >= 0, target < classes)
-    if ignore_index is not None:
+    # Outside [0, classes), the range check already excludes the ignored
+    # integer. Keep dynamic indices on the device comparison path.
+    if ignore_index is not None and (not isinstance(ignore_index, Integral)
+                                     or 0 <= ignore_index < classes):
         valid = jt.logical_and(valid, target != ignore_index)
     # jittor's frontend accepts either label width, but aclnn's
     # CrossEntropyLoss takes DT_INT64 only: CANN 9.0.0 rejects a DT_INT32

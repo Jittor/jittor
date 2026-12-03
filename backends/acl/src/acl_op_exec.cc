@@ -177,7 +177,7 @@ namespace jittor
         return cache;
     }
 
-    static const void *persistent_acl_scalar_data(const void *data, size_t size)
+    const void *persistent_acl_scalar_data(const void *data, size_t size)
     {
         return scalar_host_cache().get(data, size);
     }
@@ -1113,6 +1113,7 @@ namespace jittor
              // recurrence into the zero buffer.
              attr->isFirstStep = _op->first_step;
              runner.jt_name = "fused_sgd";
+             if (!_op->rate.empty()) runner.rate = _op->rate[0];
              runner.op_attr.reset(attr);
              for (auto value : _op->parameters) runner.add(value, true);
              for (auto value : _op->velocities) runner.add(value, true);

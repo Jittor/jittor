@@ -81,6 +81,7 @@ include backends/acl/kernels/native/flashattention_op_acl.cc
 include backends/acl/kernels/native/flip_op_acl.cc
 include backends/acl/kernels/native/floor_op_acl.cc
 include backends/acl/kernels/native/foreach_op_acl.cc
+include backends/acl/kernels/native/fused_sgd_ascendc.h
 include backends/acl/kernels/native/fused_sgd_op_acl.cc
 include backends/acl/kernels/native/gather_scatter_op_acl.cc
 include backends/acl/kernels/native/gelu_op_acl.cc

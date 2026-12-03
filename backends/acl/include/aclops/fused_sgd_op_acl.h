@@ -18,9 +18,11 @@ namespace jittor
     {
 
     protected:
+        void stageRateCoefficients(const std::vector<float>& values, size_t rate_begin, bool add_one);
         void executeOp(AclOpRegistry::const_iterator &it) override;
 
     public:
+        Var* rate = nullptr;
         FusedSgdOpRunner();
     };
 }
