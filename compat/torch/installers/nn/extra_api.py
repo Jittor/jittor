@@ -720,6 +720,169 @@ class LocalResponseNorm(nn.Module):
         return f"{self.size}, alpha={self.alpha}, beta={self.beta}, k={self.k}"
 
 
+class CrossMapLRN2d(nn.Module):
+    """Cross-map 2D local response normalization matching ``torch.nn.CrossMapLRN2d``."""
+
+    def __init__(self, size, alpha=1e-4, beta=0.75, k=1):
+        super().__init__()
+        self.size = int(size)
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+        self.k = k
+
+    def execute(self, input):
+        if input.ndim != 4:
+            raise ValueError(f"CrossMapLRN2d expects 4D input (N, C, H, W), got {input.ndim}D")
+        return _local_response_norm(input, self.size, self.alpha, self.beta, float(self.k))
+
+    def extra_repr(self):
+        return f"{self.size}, alpha={self.alpha}, beta={self.beta}, k={self.k}"
+
+
+class PairwiseDistance(nn.Module):
+    """Computes the pairwise distance between input vectors (``torch.nn.PairwiseDistance``)."""
+
+    def __init__(self, p=2.0, eps=1e-6, keepdim=False):
+        super().__init__()
+        self.norm = float(p)
+        self.eps = float(eps)
+        self.keepdim = bool(keepdim)
+
+    def execute(self, x1, x2):
+        F = get_install_context(jt).target_namespace.nn.functional
+        return F.pairwise_distance(x1, x2, self.norm, self.eps, self.keepdim)
+
+    def extra_repr(self):
+        return f"p={self.norm}, eps={self.eps}, keepdim={self.keepdim}"
+
+
+_ALPHA_DROPOUT_ALPHA = -1.7580993408473766
+
+
+def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
+    """Self-normalizing alpha dropout (Klambauer et al. 2017) on CPU & CUDA."""
+    import math
+    from jittor._core.var import device_scope_like
+    p = float(p)
+    if p < 0.0 or p > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+    if not training or p == 0.0:
+        return input
+    target = get_install_context(jt).target_namespace
+    if p == 1.0:
+        out = jt.zeros_like(input)
+        if inplace:
+            input.assign(out)
+            return input
+        return out
+    keep_prob = 1.0 - p
+    alpha = _ALPHA_DROPOUT_ALPHA
+    a = math.pow(keep_prob + alpha * alpha * keep_prob * (1.0 - keep_prob), -0.5)
+    b = -a * (1.0 - keep_prob) * alpha
+    with device_scope_like(input):
+        with jt.no_grad():
+            noise = target.rand(tuple(input.shape), dtype="float32", device=input.device) < keep_prob
+        dtype = _dtype_to_str(input.dtype)
+        alpha_v = jt.array(alpha, dtype=dtype)
+        out = jt.where(noise, input, alpha_v) * a + b
+        if _dtype_to_str(out.dtype) != dtype:
+            out = out.cast(dtype)
+    if inplace:
+        input.assign(out)
+        return input
+    return out
+
+
+class AlphaDropout(nn.Dropout):
+    """Applies Alpha Dropout over the input (``torch.nn.AlphaDropout``)."""
+
+    def __init__(self, p=0.5, inplace=False):
+        nn.Module.__init__(self)
+        p = float(p)
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        self.p = p
+        self.inplace = bool(inplace)
+
+    def execute(self, input):
+        return _alpha_dropout_fn(input, self.p, self.is_training(), self.inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
+
+def _slice_batch_item(obj, idx, batch_dim):
+    if isinstance(obj, jt.Var):
+        sl = [slice(None)] * obj.ndim
+        sl[batch_dim] = slice(idx, idx + 1)
+        return obj[tuple(sl)]
+    if isinstance(obj, tuple):
+        return tuple(_slice_batch_item(x, idx, batch_dim) for x in obj)
+    if isinstance(obj, list):
+        return [_slice_batch_item(x, idx, batch_dim) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _slice_batch_item(v, idx, batch_dim) for k, v in obj.items()}
+    return obj
+
+
+def _concat_batch_outputs(items, batch_dim):
+    first = items[0]
+    if isinstance(first, jt.Var):
+        return jt.concat(items, dim=batch_dim)
+    if isinstance(first, tuple):
+        return tuple(_concat_batch_outputs([it[i] for it in items], batch_dim) for i in range(len(first)))
+    if isinstance(first, list):
+        return [_concat_batch_outputs([it[i] for it in items], batch_dim) for i in range(len(first))]
+    if isinstance(first, dict):
+        return {k: _concat_batch_outputs([it[k] for it in items], batch_dim) for k in first}
+    return first
+
+
+def _call_for_per_sample_grads(module, batch_size=None, loss_reduction="sum", batch_first=True):
+    """``torch.nn.utils._per_sample_grad.call_for_per_sample_grads``."""
+    from ..compiler import _functional_call
+
+    if not isinstance(module, nn.Module):
+        raise TypeError(f"Expected module to be nn.Module, got {type(module).__name__}")
+    if loss_reduction not in ("sum", "mean"):
+        raise ValueError(f"Expected loss_reduction to be 'sum' or 'mean', got {loss_reduction!r}")
+    batch_dim = 0 if batch_first else 1
+
+    def _wrapper(*args, **kwargs):
+        bsz = batch_size
+        if bsz is None:
+            for val in list(args) + list(kwargs.values()):
+                if isinstance(val, jt.Var) and val.ndim > batch_dim:
+                    bsz = int(val.shape[batch_dim])
+                    break
+        if bsz is None or bsz <= 0:
+            raise ValueError("Unable to infer positive batch_size for call_for_per_sample_grads")
+
+        named_params = [(n, p) for n, p in module.named_parameters() if p.requires_grad]
+        replicated = {}
+        for name, param in named_params:
+            rep = param.unsqueeze(0).repeat(bsz, *([1] * param.ndim))
+            scale = float(bsz) if loss_reduction == "mean" else 1.0
+
+            def _make_hook(target_param, factor):
+                def _hook(grad):
+                    target_param.grad_sample = grad * factor if factor != 1.0 else grad.clone()
+                return _hook
+
+            rep.register_hook(_make_hook(param, scale))
+            replicated[name] = rep
+
+        outputs = []
+        for i in range(bsz):
+            sample_params = {name: rep[i] for name, rep in replicated.items()}
+            sample_args = tuple(_slice_batch_item(a, i, batch_dim) for a in args)
+            sample_kwargs = {k: _slice_batch_item(v, i, batch_dim) for k, v in kwargs.items()}
+            outputs.append(_functional_call(module, sample_params, sample_args, sample_kwargs))
+        return _concat_batch_outputs(outputs, batch_dim)
+
+    return _wrapper
+
+
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)

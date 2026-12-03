@@ -248,14 +248,19 @@ def _install_nn_extras(nn, registry=None):
                   BatchNorm3d=getattr(nn, "BatchNorm3d", getattr(nn, "BatchNorm", None)),
                   SyncBatchNorm=getattr(nn, "SyncBatchNorm", getattr(nn, "BatchNorm", None)))
     _mk_nn_submod(_modules, modules_pkg, "lazy", LazyModuleMixin=LazyModuleMixin)
+    if not hasattr(nn, "AlphaDropout"):
+        nn.AlphaDropout = _adapt_extra(_extra_api.AlphaDropout, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "dropout",
                   _DropoutNd=getattr(nn, "Dropout", None),
                   Dropout=getattr(nn, "Dropout", None),
                   Dropout1d=getattr(nn, "Dropout1d", getattr(nn, "Dropout", None)),
                   Dropout2d=getattr(nn, "Dropout2d", None),
-                  Dropout3d=getattr(nn, "Dropout3d", None))
+                  Dropout3d=getattr(nn, "Dropout3d", None),
+                  AlphaDropout=getattr(nn, "AlphaDropout", None))
     if not hasattr(nn, "CosineSimilarity"):
         nn.CosineSimilarity = _adapt_extra(_extra_api.CosineSimilarity, active_registry)
+    if not hasattr(nn, "PairwiseDistance"):
+        nn.PairwiseDistance = _adapt_extra(_extra_api.PairwiseDistance, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "distance",
                   CosineSimilarity=getattr(nn, "CosineSimilarity", None),
                   PairwiseDistance=getattr(nn, "PairwiseDistance", None))
@@ -277,10 +282,13 @@ def _install_nn_extras(nn, registry=None):
                   Softmax2d=getattr(nn, "Softmax2d", None))
     if not hasattr(nn, "LocalResponseNorm"):
         nn.LocalResponseNorm = _adapt_extra(_extra_api.LocalResponseNorm, active_registry)
+    if not hasattr(nn, "CrossMapLRN2d"):
+        nn.CrossMapLRN2d = _adapt_extra(_extra_api.CrossMapLRN2d, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "normalization",
                   GroupNorm=getattr(nn, "GroupNorm", None),
                   LayerNorm=getattr(nn, "LayerNorm", None),
-                  LocalResponseNorm=getattr(nn, "LocalResponseNorm", None))
+                  LocalResponseNorm=getattr(nn, "LocalResponseNorm", None),
+                  CrossMapLRN2d=getattr(nn, "CrossMapLRN2d", None))
     _mk_nn_submod(_modules, modules_pkg, "instancenorm",
                   InstanceNorm1d=getattr(nn, "InstanceNorm1d", None),
                   InstanceNorm2d=getattr(nn, "InstanceNorm2d", None),
@@ -513,6 +521,11 @@ def _install_nn_extras(nn, registry=None):
         _named_accessor.swap_tensor = swap_tensor
         _modules["torch.nn.utils._named_member_accessor"] = _named_accessor
     _u._named_member_accessor = _modules["torch.nn.utils._named_member_accessor"]
+    if "torch.nn.utils._per_sample_grad" not in _modules:
+        _psg = _types_nn_utils.ModuleType("torch.nn.utils._per_sample_grad")
+        _psg.call_for_per_sample_grads = _extra_api._call_for_per_sample_grads
+        _modules["torch.nn.utils._per_sample_grad"] = _psg
+    _u._per_sample_grad = _modules["torch.nn.utils._per_sample_grad"]
 
     if not hasattr(nn, "Hardswish"):
         Hardswish = _adapt_extra(_extra_api.Hardswish, active_registry)
@@ -794,6 +807,28 @@ def _install_nn_extras(nn, registry=None):
     _TorchUpsample.__name__ = "Upsample"
     _TorchUpsample.__qualname__ = "Upsample"
     nn.Upsample = _TorchUpsample
+
+    # Populate torch.nn.modules.activation with all activation classes and __all__
+    _act_names = (
+        "CELU", "ELU", "GELU", "GLU", "Hardshrink", "Hardsigmoid", "Hardswish",
+        "Hardtanh", "LeakyReLU", "LogSigmoid", "LogSoftmax", "Mish",
+        "MultiheadAttention", "PReLU", "ReLU", "ReLU6", "RReLU", "SELU",
+        "SiLU", "Sigmoid", "Softmax", "Softmax2d", "Softmin", "Softplus",
+        "Softshrink", "Softsign", "Tanh", "Tanhshrink", "Threshold",
+    )
+    _act_kwargs = {name: getattr(nn, name) for name in _act_names if hasattr(nn, name)}
+    _act_mod = _mk_nn_submod(_modules, modules_pkg, "activation", **_act_kwargs)
+    _act_mod.__all__ = sorted(
+        k for k in vars(_act_mod) if k and k[0].isupper() and not k.startswith("_")
+    )
+
+    # Sync all nn layer classes installed after install_module_namespace onto torch.nn.modules
+    for _cls_name in dir(nn):
+        if _cls_name and _cls_name[0].isupper() and not hasattr(modules_pkg, _cls_name):
+            try:
+                setattr(modules_pkg, _cls_name, getattr(nn, _cls_name))
+            except (AttributeError, TypeError) as exc:
+                swallowed("torch/installers/nn/extras.py sync nn.modules", exc)
 
     get_install_context(_torch_target).state["nn_extra_native"] = MappingProxyType({
         "dropout_initializers": MappingProxyType(_dropout_initializers),

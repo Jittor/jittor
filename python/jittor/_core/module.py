@@ -706,6 +706,11 @@ class Module:
         """Register a hook that edits copied checkpoint state before loading."""
         return self._register_load_state_dict_pre_hook(hook, with_module=True)
 
+    def register_load_state_dict_post_hook(self, hook):
+        """Register a hook called after load_state_dict with (module, incompatible_keys)."""
+        from .state_dict_hooks import register
+        return register(self, "_load_state_dict_post_hooks", hook)
+
     @staticmethod
     def _state_dict_hook_scope(enabled):
         """Scope hook execution for internal namespace checks and native loads."""
