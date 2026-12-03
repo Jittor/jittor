@@ -41,11 +41,10 @@ class ConvACL:
 
 
 def _conv_transpose_program(biased, stride, padding, output_padding, dilation,
-                            groups, cube_math_type, backward=False):
+                            groups, cube_math_type):
     count = 3 if biased else 2
     return acl_program(
-        "Conv2dBackward" if backward else "Conv2d",
-        count + 1 if backward else count, count if backward else 1,
+        "Conv2d", count, 1,
         attributes={
             "convStrides": stride, "convPads": padding,
             "convDilations": dilation, "group": groups, "convOutPads": output_padding,
@@ -53,51 +52,15 @@ def _conv_transpose_program(biased, stride, padding, output_padding, dilation,
         })
 
 
-class _TransposeConv(jt.Function):
-    def __init__(self, geometry, shape):
-        self.geometry, self.shape = geometry, shape
-
-    def execute(self, x, weight, *bias):
-        self.inputs = (x, weight, *bias)
-        program = _conv_transpose_program(bool(bias), *self.geometry)
-        return acl_emit(program, self.inputs, [x.dtype], [self.shape])[0]
-
-    def grad(self, dout):
-        return _TransposeConvGrad(self.geometry, self.shape)(dout, *self.inputs)
-
-
-class _TransposeConvGrad(_TransposeConv):
-    def execute(self, dout, x, weight, *bias):
-        self.inputs = (dout, x, weight)
-        operands = (x, weight, *bias)
-        program = _conv_transpose_program(bool(bias), *self.geometry, backward=True)
-        return acl_emit(program, [dout, *operands], [v.dtype for v in operands],
-                        [v.shape for v in operands])
-
-    def grad(self, ux, uw, *ub):
-        # The transpose convolution is bilinear in x and weight. Differentiating
-        # its adjoint reuses the same convolution pair and precision policy.
-        dout, x, w = self.inputs
-        forward = _TransposeConv(self.geometry, self.shape)
-        adjoint = _TransposeConvGrad(self.geometry, self.shape)
-        terms = []
-        dx = dw = None
-        if ux is not None:
-            terms.append(forward(ux, w))
-            dw = adjoint(dout, ux, w)[1]
-        if uw is not None:
-            terms.append(forward(x, uw))
-            dx = adjoint(dout, x, uw)[0]
-        if ub and ub[0] is not None:
-            terms.append(ub[0].reshape(1, -1, 1, 1).broadcast(dout.shape))
-        ddout = sum(terms[1:], terms[0]) if terms else None
-        return (ddout, dx, dw, *(None for _ in ub))
-
-
 class ConvTranspose2dACL:
     def __call__(self, x, weight, bias, stride, padding, output_padding,
                  dilation, groups):
-        if not jt.flags.no_grad and not soc_name().startswith("Ascend910B"):
+        inputs = [x, weight] if bias is None else [x, weight, bias]
+        if soc_name().startswith("Ascend910B"):
+            return jt.core.ops.mapped_convolution(
+                inputs, stride, padding, dilation, groups, allow_reduced_precision(),
+                False, output_padding)[0]
+        if not jt.flags.no_grad:
             raise RuntimeError("ACL transpose convolution gradients require Ascend910B")
         output_shape = (x.shape[0], weight.shape[1] * groups) + tuple(
             (size - 1) * step - 2 * pad + dil * (kernel - 1) + out_pad + 1
@@ -106,6 +69,5 @@ class ConvTranspose2dACL:
         )
         geometry = (tuple(stride), tuple(padding), tuple(output_padding),
                     tuple(dilation), groups, int(allow_reduced_precision()))
-        func = _TransposeConv(geometry, output_shape)
-        inputs = (x, weight) if bias is None else (x, weight, bias)
-        return func(*inputs)
+        program = _conv_transpose_program(bias is not None, *geometry)
+        return acl_emit(program, inputs, [x.dtype], [output_shape])[0]

@@ -24,5 +24,6 @@ namespace jittor
     public:
         Var* rate = nullptr;
         FusedSgdOpRunner();
+        bool tryInplaceUpdate(const FusedSgdAttr& attr);
     };
 }

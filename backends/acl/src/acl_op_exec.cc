@@ -1099,6 +1099,9 @@ namespace jittor
                 attr->approximate = op->option;
                 runner.op_attr = move(attr);
             });
+        } else if (op->kind == "silu") {
+            if (!op->results[0]->num) return;
+            launch_neural_pair<SiLUOpRunner, SiLUBackwardOpRunner>(op, [](auto&) {});
         } else if (op->kind == "softmax") {
             launch_neural_pair<SoftmaxOpRunner, SoftmaxBackwardOpRunner>(op, [&](auto &runner) {
                 auto attr = std::make_unique<SoftmaxAttr>();
@@ -1188,13 +1191,26 @@ namespace jittor
     static void exec_mapped_convolution(Op *base)
     {
         auto *op = static_cast<MappedConvolutionOp *>(base);
+        if (op->output_padding.size() && !op->operands[op->backward ? 1 : 0]->num) {
+            // An empty batch contributes an empty sum to every weight and
+            // bias gradient. CANN convolution requires a nonempty batch.
+            for (auto* out : op->results) {
+                if (!out->size) continue;
+                auto ret = aclrtMemsetAsync(out->mem_ptr, out->size, 0, out->size, aclstream);
+                CHECK(ret == ACL_SUCCESS) << "empty convolution gradient fill failed" << ret;
+            }
+            if (runtime_device_state().sync_run) CHECK(aclrtSynchronizeStream(aclstream) == ACL_SUCCESS);
+            return;
+        }
         launch_neural_pair<Conv2dOpRunner, Conv2dBackwardOpRunner>(op, [&](auto &runner) {
             auto attr = std::make_unique<ConvAttr>();
             attr->group = op->groups;
             attr->convStrides = acl_dimensions(op->stride);
             attr->convPads = acl_dimensions(op->padding);
             attr->convDilations = acl_dimensions(op->dilation);
-            attr->convOutPads.assign(op->stride.size(), 0);
+            attr->is_transposed = op->output_padding.size() != 0;
+            if (attr->is_transposed) attr->convOutPads = acl_dimensions(op->output_padding);
+            else attr->convOutPads.assign(op->stride.size(), 0);
             runner.cube_math_type = op->hf32;
             runner.op_attr = move(attr);
         });
@@ -1411,7 +1427,7 @@ namespace jittor
              for (auto value : _op->gradients) runner.add(value, true);
              for (auto value : _op->new_parameters) runner.add(value, false);
              for (auto value : _op->new_velocities) runner.add(value, false);
-             runner.run();
+             if (!runner.tryInplaceUpdate(*attr)) runner.run();
          }},
         {"mapped_matmul", [](Op *op)
          {
@@ -1426,7 +1442,7 @@ namespace jittor
              // here as one node and leave as one launch. Both runners call
              // their aclnn entry point directly and never read the registry
              // iterator, hence UsesRegistry=false.
-             if (_op->a->shape.size() == 2)
+             if (_op->bias || _op->a->shape.size() == 2)
              {
                  AclExecutionRunner<MatMulOpRunner, false> runner;
                  runner.jt_name = "matmul";

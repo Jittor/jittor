@@ -73,7 +73,8 @@ def providers(monkeypatch):
     native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0),
                                   backend_device_name=lambda backend: "Ascend910B3")
     def linear_layout(x, w, b):
-        return (x.ndim >= 2 and w.ndim == 2 and b.ndim == 1 and x.numel() > 0
+        return (x.ndim >= 1 and w.ndim == 2 and b.ndim == 1
+                and (x.numel() > 0 or x.shape[-1] == 0)
                 and w.shape[0] > 0 and x.shape[-1] == w.shape[1] and b.shape[0] == w.shape[0]
                 and all(v.dtype == "float32" and v._storage_is_contiguous() for v in (x, w, b)))
     native.core._dense_fp32_linear_layout = linear_layout
@@ -192,6 +193,15 @@ def test_acl_rejection_does_not_reenter_native_dispatch(providers):
 def test_acl_silu_routes_supported_dtypes_with_and_without_grad(providers, dtype, runner, no_grad, monkeypatch):
     monkeypatch.setattr(providers.native.flags, "no_grad", no_grad)
     source = _Tensor(dtype=dtype)
+    def mapped(inputs, kind, *options):
+        providers.calls.append((kind, inputs))
+        return source
+
+    providers.native.core.ops = SimpleNamespace(mapped_activation=mapped)
+    assert providers.neural._silu_acl(source) is source
+    assert providers.calls == [("silu", [source])]
+    providers.calls.clear()
+    monkeypatch.setattr(providers.neural, "soc_name", lambda: "Ascend310P")
     result = providers.neural._silu_acl(source)
     assert result is not None
     assert providers.calls == [

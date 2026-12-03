@@ -71,7 +71,8 @@ def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
             or not _dtype_in(x, ("float16", "float32"))
             or str(weight.dtype) != str(x.dtype)
             or ((not x._storage_is_contiguous() or not weight._storage_is_contiguous()) and legacy)
-            or any(int(size) <= 0 for size in tuple(x.shape) + tuple(weight.shape))
+            or (legacy and not x.shape[0])
+            or any(int(size) <= 0 for size in tuple(x.shape[1:]) + tuple(weight.shape))
             or not isinstance(groups, Integral) or isinstance(groups, bool)
             or groups <= 0 or x.shape[1] != weight.shape[0] or x.shape[1] % groups):
         return False
@@ -261,6 +262,9 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
 
 
 def _silu_acl(x, inplace=False):
+    mapped = _pointwise_activation(x, "silu") if isinstance(x, jt.Var) else None
+    if mapped is not None:
+        return mapped
     if isinstance(x, jt.Var) and _dtype_in(x, _F16_F32_BF16):
         if _jittor_dtype_name(x.dtype) == "bfloat16":
             return SwishACL()(x)
@@ -380,6 +384,10 @@ def softmax_acl(x, log=False, zero_all_neg_inf=False, dim=None):
 
 
 def _pool_pair(value):
+    if type(value) is int:
+        return value, value
+    if type(value) is tuple and len(value) == 2 and type(value[0]) is int and type(value[1]) is int:
+        return value
     if isinstance(value, Integral):
         return int(value), int(value)
     if isinstance(value, (tuple, list)) and len(value) == 2:

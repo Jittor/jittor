@@ -15,8 +15,8 @@ inline DispatchContext dispatch_context(const vector<VarHolder*>& inputs) {
 inline bool dense_fp32_linear_layout(VarHolder* input, VarHolder* weight, VarHolder* bias) {
     auto *x = input->var, *w = weight->var, *b = bias->var;
     const auto rank = x->shape.size();
-    return rank >= 2 && w->shape.size() == 2 && b->shape.size() == 1
-        && x->num > 0 && w->shape[0] > 0 && x->shape[rank-1] == w->shape[1]
+    return rank >= 1 && w->shape.size() == 2 && b->shape.size() == 1
+        && (x->num > 0 || x->shape[rank-1] == 0) && w->shape[0] > 0 && x->shape[rank-1] == w->shape[1]
         && b->shape[0] == w->shape[0] && x->dtype() == ns_float32
         && w->dtype() == ns_float32 && b->dtype() == ns_float32
         && x->is_contiguous() && w->is_contiguous() && b->is_contiguous();

@@ -11,7 +11,7 @@ MappedActivationOp::MappedActivationOp(vector<Var*>&& tensors, string kind, int 
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_cpu, 0);
     USER_CHECK(kind == "gelu" || kind == "relu" || kind == "softmax" ||
-               kind == "log_softmax" || kind == "hardswish" ||
+               kind == "log_softmax" || kind == "silu" || kind == "hardswish" ||
                kind == "hardsigmoid" || kind == "hardtanh") << "unknown mapped activation";
     const size_t arity = !backward ? 1 : kind == "hardtanh" ? 4 : 2;
     USER_CHECK(tensors.size() == arity) << "invalid activation arity";
@@ -77,6 +77,24 @@ VarPtr MappedActivationOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         if (v_index == 0)
             return binary(dout, reduce(weighted, ns_add, {option}, true), ns_subtract);
         return binary(unary(weighted, ns_negative), reduce(g, ns_add, {option}, true), ns_multiply);
+    }
+    if (kind == "silu") {
+        // Differentiate g * s * (1 + x * (1-s)) in its original order.
+        // Factoring the Hessian changes signed zeros and narrow rounding.
+        auto s = unary(unary(unary(x, ns_float32), ns_sigmoid), x->dtype());
+        auto complement = binary(number(1, x), s, ns_subtract);
+        auto factor = binary(binary(x, complement, ns_multiply), number(1, x), ns_add);
+        auto df = binary(dout, factor, ns_multiply);
+        if (v_index == 0) return binary(df, s, ns_multiply);
+        auto ds = binary(dout, binary(g, s, ns_multiply), ns_multiply);
+        auto upstream = binary(unary(binary(ds, x, ns_multiply), ns_negative),
+                               binary(df, g, ns_multiply), ns_add);
+        // SigmoidBackward uses FP32 opmath, including for a narrow saved s.
+        auto wide_s = unary(s, ns_float32);
+        auto scaled = binary(unary(upstream, ns_float32),
+                             binary(number(1, wide_s), wide_s, ns_subtract), ns_multiply);
+        auto sigmoid_grad = unary(binary(scaled, wide_s, ns_multiply), x->dtype());
+        return binary(binary(ds, complement, ns_multiply), sigmoid_grad, ns_add);
     }
     if (v_index == 0)
         return make_mapped_activation({dout, x}, string(kind), option, true, first, second);

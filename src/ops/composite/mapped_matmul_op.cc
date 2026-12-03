@@ -42,8 +42,21 @@ VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // own gradient. Written back in the pre-transpose layout, so no transpose
     // node is introduced, and with the reduced-precision setting of the
     // forward rather than of whenever the backward is built.
+    static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, uint, uint>("reduce");
+    if (bias && a->shape.size() >= 1 && a->shape.size() != 2) {
+        static auto reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+        static auto contiguous = op_constructor<VarPtr, Var*>("contiguous");
+        const int64 rows = out->num / b->shape[0];
+        VarPtr dense;
+        if (!dout->is_contiguous()) dense = contiguous(dout);
+        auto g = reshape(dense ? dense.ptr : dout, {rows, b->shape[0]});
+        if (v_index == 2) return make_reduce(g, ns_add, 1u, 0u);
+        if (v_index == 0)
+            return reshape(make_mapped_matmul(g, b, false, false, allow_reduced_precision), a->shape);
+        auto x = reshape(a, {rows, a->shape[a->shape.size()-1]});
+        return make_mapped_matmul(g, x, true, false, allow_reduced_precision);
+    }
     if (v_index == 2) {
-        static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, uint, uint>("reduce");
         return make_reduce(dout, ns_add, 1u, 0u);
     }
     if (v_index == 0) {
@@ -57,6 +70,16 @@ VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 }
 
 void MappedMatmulOp::infer_shape() {
+    if (bias && a->shape.size() >= 1 && a->shape.size() != 2) {
+        USER_CHECK(a->is_contiguous() && b->shape.size() == 2
+                && b->shape[1] == a->shape[a->shape.size()-1] && b->shape[0] > 0
+                && bias->shape == NanoVector{b->shape[0]}) << "invalid stacked linear geometry";
+        NanoVector shape;
+        for (uint i = 0; i + 1 < a->shape.size(); ++i) shape.push_back_check_overflow(a->shape[i]);
+        shape.push_back_check_overflow(b->shape[0]);
+        c->set_shape(shape);
+        return;
+    }
     if (bias)
         USER_CHECK(a->shape.size() == 2 && b->shape.size() == 2 && bias->shape.size() == 1
                 && bias->shape[0] == b->shape[0]) << "mapped_matmul bias shape mismatch";

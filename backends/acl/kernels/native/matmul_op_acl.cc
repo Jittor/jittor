@@ -43,6 +43,11 @@ namespace jittor
         {
             auto &shape = inputShapes[i];
             const auto &dims = in_[i]->shape;
+            if (i == 0 && input_num == 3 && dims.size() != 2) {
+                CHECK(in_[i]->is_contiguous() && dims.size() && in_[1]->shape[0] > 0);
+                shape = {out_[0]->num / in_[1]->shape[0], dims[dims.size()-1]};
+                continue;
+            }
             shape.resize(dims.size());
             for (int j = 0; j < dims.size(); ++j) shape[j] = dims[j];
         }
@@ -62,6 +67,19 @@ namespace jittor
             }
         }
     }
+    void MatMulOpRunner::setupOutputDesc()
+    {
+        if (in_.size() != 3 || in_[0]->shape.size() == 2)
+            return BaseOpRunner::setupOutputDesc();
+        auto* y = out_[0];
+        CHECK(y->is_contiguous() && y->shape[y->shape.size()-1] > 0);
+        scratch->prepare(outputShapes, scratch->savedOutputs, 1);
+        outputShapes[0] = {y->num / y->shape[y->shape.size()-1], y->shape[y->shape.size()-1]};
+        outputTensors.resize(1, nullptr);
+        CHECK(AcquireAclTensor(scratch->descriptors, outputShapes[0], y->mem_ptr, y->size,
+                               get_dtype(y->dtype()), &outputTensors[0], use_nchw, y) == ACL_SUCCESS);
+    }
+
     void MatMulOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "MatMul");

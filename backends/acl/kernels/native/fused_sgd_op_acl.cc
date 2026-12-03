@@ -111,6 +111,21 @@ namespace jittor
     {
     }
 
+    bool FusedSgdOpRunner::tryInplaceUpdate(const FusedSgdAttr& attr)
+    {
+        const size_t count = attr.tensorCount;
+        CHECK(count && in_.size() == 3 * count && out_.size() == 2 * count);
+        for (size_t i = 0; i < out_.size(); ++i) {
+            CHECK(in_[i]->size == out_[i]->size);
+            if (in_[i]->mem_ptr != out_[i]->mem_ptr) return false;
+        }
+        // The AscendC launcher consumes raw buffers. Only the ACLNN path
+        // needs to construct tensor descriptors for the five lists.
+        if (!launch_sgd(attr, in_, out_, rate)) return false;
+        syncRun();
+        return true;
+    }
+
     void FusedSgdOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<FusedSgdAttr *>(op_attr.get());
