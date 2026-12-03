@@ -477,21 +477,38 @@ def _grad_compat(loss, targets, *a, **k):
 
 
 def _index_select(input, dim, index, *, out=None):
+    src = input
     d = int(dim)
-    if d < 0:
-        d += input.ndim
-    result = _native_index_select(input, d, index)
+    if src.ndim == 0 and d in (0, -1):
+        src = src.reshape((1,))
+        d = 0
+    elif d < 0:
+        d += src.ndim
+    idx = index
+    if isinstance(idx, jt.Var) and idx.ndim == 0:
+        idx = idx.reshape((1,))
+    result = _native_index_select(src, d, idx)
     if out is not None:
-        out[...] = result
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+        else:
+            out[...] = result
         return out
     return result
 
 
 def _tensor_index_select(self, dim, index):
+    src = self
     d = int(dim)
-    if d < 0:
-        d += self.ndim
-    return _native_index_select(self, d, index)
+    if src.ndim == 0 and d in (0, -1):
+        src = src.reshape((1,))
+        d = 0
+    elif d < 0:
+        d += src.ndim
+    idx = index
+    if isinstance(idx, jt.Var) and idx.ndim == 0:
+        idx = idx.reshape((1,))
+    return _native_index_select(src, d, idx)
 
 
 def _as_tensor_fullprec(t):
@@ -1141,6 +1158,11 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 return _tf(g.cat, _types, (_seq,), _kw)
     tensors = [t for t in tensors if t is not None]
     nonempty = [t for t in tensors if t.numel() > 0]
+    out_dtype = tensors[0].dtype
+    for t in tensors[1:]:
+        if t.dtype != out_dtype:
+            out_dtype = g.result_type(out_dtype, t.dtype)
+    target_dtype_name = _dtype_to_str(out_dtype)
     if len(nonempty) == 0:
         ref = next((t for t in tensors if tuple(t.shape) != (0,)), tensors[0])
         ndim = ref.ndim
@@ -1157,15 +1179,14 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 int(t.shape[axis]) for t in tensors
                 if ndim == 1 or tuple(t.shape) != (0,)
             )
-        out_dtype = tensors[0].dtype
-        for t in tensors[1:]:
-            if t.dtype != out_dtype:
-                out_dtype = g.result_type(out_dtype, t.dtype)
         with tensor_frontend(g.Var, like=ref):
             res = g.empty(tuple(out_shape), dtype=out_dtype, device=ref.device)
         return _cat_result(_cat_grad_result(res, tensors), out)
     if len(nonempty) == 1:
-        return _cat_result(nonempty[0], out)
+        single = nonempty[0]
+        if _jittor_dtype_name(single.dtype) != target_dtype_name:
+            single = single.cast(target_dtype_name)
+        return _cat_result(_cat_grad_result(single, tensors), out)
     # torch requires all tensors to share ndim. jittor has no 0-d scalars, so
     # a torch-scalar `s` (0-d) becomes a [1] Var and `s.unsqueeze(0)` yields
     # [1,1] instead of torch's [1] -- mixing 2-D and 1-D entries that torch
@@ -1179,17 +1200,13 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
     for t in nonempty:
         while t.ndim > min_nd and t.shape[0] == 1:
             t = t.squeeze(0)
+        if _jittor_dtype_name(t.dtype) != target_dtype_name:
+            t = t.cast(target_dtype_name)
         fixed.append(t)
     out_var = _jt_concat(fixed, dim)
-    # jittor's concat downcasts a uniform uint8 input to int8 (e.g. mask-rcnn-c4
-    # builds a uint8 pos_inds mask via torch.cat of uint8 ones/zeros). torch keeps
-    # the common input dtype; restore it so downstream byte-mask indexing works.
-    in_dtypes = {_jittor_dtype_name(t.dtype) for t in fixed}
-    if len(in_dtypes) == 1:
-        d = in_dtypes.pop()
-        if _jittor_dtype_name(out_var.dtype) != d:
-            out_var = out_var.cast(d)
-    return _cat_result(_cat_grad_result(out_var, fixed), out)
+    if _jittor_dtype_name(out_var.dtype) != target_dtype_name:
+        out_var = out_var.cast(target_dtype_name)
+    return _cat_result(_cat_grad_result(out_var, tensors), out)
 
 
 def _cat_grad_result(value, tensors):
@@ -1608,6 +1625,10 @@ from .shape_api import (
     _SHAPE_REDUCTION_APIS,
     _shape_relu,
     _shape_relu_,
+    _shape_absolute,
+    _shape_absolute_,
+    _shape_resize_,
+    _shape_dim_order,
     _shape_eq,
     _shape_ne,
     _shape_gt,
@@ -1756,7 +1777,11 @@ def install_methods(ctx):
     # (.relu 86x, .eq 11x, .gt 12x, .diff, .fliplr are exercised by mmdet; the rest
     #  are one-line torch standards added to reduce downstream surprises.)
     if not hasattr(Var, "relu"):        Var.relu = _shape_relu
-    if not hasattr(Var, "relu_"):       Var.relu_ = _shape_relu_
+    Var.relu_ = _shape_relu_
+    if not hasattr(Var, "absolute"):    Var.absolute = _shape_absolute
+    if not hasattr(Var, "absolute_"):   Var.absolute_ = _shape_absolute_
+    if not hasattr(Var, "resize_"):     Var.resize_ = _shape_resize_
+    if not hasattr(Var, "dim_order"):   Var.dim_order = _shape_dim_order
     if not hasattr(Var, "eq"):          Var.eq = _shape_eq
     if not hasattr(Var, "ne"):          Var.ne = _shape_ne
     if not hasattr(Var, "gt"):          Var.gt = _shape_gt
@@ -1804,5 +1829,5 @@ def install_methods(ctx):
     })
 
     register_api_bindings(Var, 'torch.Tensor',
-        ('bmm', 'clamp_max', 'clamp_min', 'diff', 'eq', 'expm1', 'fliplr', 'flipud', 'fmod', 'ge', 'gt', 'index_add_', 'le', 'log1p', 'lt', 'mm', 'mv', 'ne', 'neg', 'reciprocal', 'relu', 'relu_', 'remainder', 'reshape', 'size', 'softplus', 'square', 'square_', 'sum', 'trapezoid', 'trapz', 'view') + tuple(_SHAPE_REDUCTION_APIS.keys()),
+        ('absolute', 'absolute_', 'bmm', 'clamp_max', 'clamp_min', 'diff', 'dim_order', 'eq', 'expm1', 'fliplr', 'flipud', 'fmod', 'ge', 'gt', 'index_add_', 'le', 'log1p', 'lt', 'mm', 'mv', 'ne', 'neg', 'reciprocal', 'relu', 'relu_', 'remainder', 'reshape', 'resize_', 'size', 'softplus', 'square', 'square_', 'sum', 'trapezoid', 'trapz', 'view') + tuple(_SHAPE_REDUCTION_APIS.keys()),
         Fidelity.APPROXIMATE, 'Tensor operations share the native Var/Op graph and explicit frontend state; unsupported layouts, device capabilities, and retained compatibility approximations remain restricted')

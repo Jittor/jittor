@@ -209,7 +209,7 @@ register_fidelity(
 
 from .sparse import _SparseCOO
 
-from .sparse import sparse_coo_tensor, sparse_mm
+from .sparse import sparse_coo_tensor, sparse_csr_tensor, sparse_mm
 
 _SPARSE_COO_TENSOR_FIDELITY_DETAIL = (
     "keeps scalar 2-D COO sparse storage on the selected device, with a "
@@ -1307,6 +1307,21 @@ def install(ctx):
     _bind_missing(g, "softmax", softmax)
     _bind_missing(g, "log_softmax", log_softmax)
     _bind_missing(g, "relu", relu)
+    from .elementwise import (
+        relu_, selu_, ndtri as _special_ndtri, _standard_gamma, typename,
+        sym_int, sym_float, sym_min, sym_max, sym_sqrt, sym_not, sym_ite,
+    )
+    _bind_missing(g, "relu_", relu_)
+    _bind_missing(g, "selu_", selu_)
+    _bind_missing(g, "_standard_gamma", _standard_gamma)
+    _bind_missing(g, "typename", typename)
+    _bind_missing(g, "absolute", getattr(g, "abs"))
+    for _sym_name, _sym_fn in (
+        ("sym_int", sym_int), ("sym_float", sym_float),
+        ("sym_min", sym_min), ("sym_max", sym_max),
+        ("sym_sqrt", sym_sqrt), ("sym_not", sym_not), ("sym_ite", sym_ite),
+    ):
+        _bind_missing(g, _sym_name, _sym_fn)
     # elementwise / functional top-level forms missing from jittor's top level
     # Native log1p owns the computation; Torch owns integer promotion.
     g.log1p = log1p
@@ -1500,6 +1515,11 @@ def install(ctx):
     g.randint_like = randint_like
 
     _bind_missing(g, "sparse_coo_tensor", sparse_coo_tensor)
+    _bind_missing(g, "sparse_csr_tensor", sparse_csr_tensor)
+    register_fidelity(
+        "torch.sparse_csr_tensor", sparse_csr_tensor, Fidelity.APPROXIMATE,
+        "CSR sparse tensor wrapper exposing crow_indices/col_indices/values/to_dense.",
+    )
 
     # torch._has_compatible_shallow_copy_type: autograd and wrapper-subclass
     # code asks whether two tensors can be copied without changing meaning.
@@ -1615,9 +1635,13 @@ def install_parity(ctx):
         eigh, eigvalsh, qr, cross,
         dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
         _convert_weight_to_int4pack_for_cpu, _weight_int4pack_mm_for_cpu, _grouped_mm,
+        _weight_int8pack_mm, lu_factor, lu_factor_ex, lu_solve,
     )
     linalg.cholesky = cholesky
     linalg.cholesky_ex = cholesky_ex
+    linalg.lu_factor = lu_factor
+    linalg.lu_factor_ex = lu_factor_ex
+    linalg.lu_solve = lu_solve
     linalg.det = det
     linalg.slogdet = slogdet
     linalg.eigh = eigh
@@ -1639,6 +1663,12 @@ def install_parity(ctx):
                       "Backed by native jt.linalg.cholesky returning (L, info) with upper/check_errors/out.")
     register_fidelity("torch.linalg.qr", qr, Fidelity.APPROXIMATE,
                       "Native reduced, complete, and R-only QR with named factors.")
+    register_fidelity("torch.linalg.lu_factor", lu_factor, Fidelity.APPROXIMATE,
+                      "Batched partial-pivoting LU factorization with 1-based LAPACK pivots.")
+    register_fidelity("torch.linalg.lu_factor_ex", lu_factor_ex, Fidelity.APPROXIMATE,
+                      "Batched partial-pivoting LU factorization returning (LU, pivots, info).")
+    register_fidelity("torch.linalg.lu_solve", lu_solve, Fidelity.APPROXIMATE,
+                      "Batched linear solver from lu_factor outputs supporting left= and adjoint=.")
     register_fidelity("torch.linalg.cross", cross, Fidelity.APPROXIMATE,
                       "3-element vector cross product backed by native jt.cross.")
     for _pub_name, _pub_fn in (
@@ -1656,6 +1686,7 @@ def install_parity(ctx):
         ("ger", ger),
         ("_convert_weight_to_int4pack_for_cpu", _convert_weight_to_int4pack_for_cpu),
         ("_weight_int4pack_mm_for_cpu", _weight_int4pack_mm_for_cpu),
+        ("_weight_int8pack_mm", _weight_int8pack_mm),
         ("_grouped_mm", _grouped_mm),
     ):
         _bind_missing(g, _pub_name, _pub_fn)
@@ -1670,6 +1701,8 @@ def install_parity(ctx):
         Var.cholesky_inverse = cholesky_inverse
     if not hasattr(Var, "pinverse"):
         Var.pinverse = pinverse
+    if not hasattr(Var, "cov"):
+        Var.cov = cov
     if not hasattr(Var, "dot"):
         Var.dot = dot
     from ..nn.functional import _selu
@@ -1684,12 +1717,13 @@ def install_parity(ctx):
             setattr(special, name, value)
     special.expit = getattr(g, "sigmoid")
     special.entr = _special_entr
-    from .elementwise import erfc as _special_erfc, erfcx as _special_erfcx, i0, log_ndtr as _special_log_ndtr, logit
+    from .elementwise import erfc as _special_erfc, erfcx as _special_erfcx, i0, log_ndtr as _special_log_ndtr, logit, ndtri as _special_ndtri
     special.logit = logit
     special.i0 = i0
     special.erfc = _special_erfc
     special.erfcx = _special_erfcx
     special.log_ndtr = _special_log_ndtr
+    special.ndtri = _special_ndtri
     special.logsumexp = _special_logsumexp
     _bind_missing(g, "logit", logit)
     _bind_missing(g, "erfc", _special_erfc)

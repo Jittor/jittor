@@ -558,7 +558,52 @@ def _shape_relu(self):
 
 
 def _shape_relu_(self):
-    return nn.relu(self)
+    return _ip(self, nn.relu(self))
+
+
+def _shape_absolute(self):
+    return self.abs()
+
+
+def _shape_absolute_(self):
+    return _ip(self, self.abs())
+
+
+def _shape_resize_(self, *size, memory_format=None):
+    if len(size) == 1 and isinstance(size[0], (tuple, list, jt.NanoVector)):
+        target_shape = tuple(int(s) for s in size[0])
+    else:
+        target_shape = tuple(int(s) for s in size)
+    cur_shape = tuple(int(s) for s in self.shape)
+    if cur_shape == target_shape:
+        return self
+    old_n = int(self.numel())
+    new_n = 1
+    for s in target_shape:
+        if s < 0:
+            raise RuntimeError(f"Trying to resize storage to negative size {target_shape}")
+        new_n *= s
+    if new_n == old_n:
+        self.assign(self.reshape(target_shape))
+        return self
+    from jittor._core.var import device_scope_like
+    with device_scope_like(self):
+        buf = jt.empty((new_n,), dtype=self.dtype)
+        keep = min(old_n, new_n)
+        if keep > 0:
+            flat = self.contiguous().reshape((-1,))
+            buf[:keep] = flat[:keep]
+        self.assign(buf.reshape(target_shape))
+    return self
+
+
+def _shape_dim_order(self, *, ambiguity_check=False):
+    nd = int(self.ndim)
+    if nd <= 1:
+        return tuple(range(nd))
+    shape = tuple(int(s) for s in self.shape)
+    strides = tuple(int(s) for s in self.stride())
+    return tuple(sorted(range(nd), key=lambda d: (-strides[d], -shape[d], d)))
 
 
 def _shape_eq(self, other):

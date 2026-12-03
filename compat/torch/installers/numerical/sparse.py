@@ -94,7 +94,110 @@ class _SparseCOO:
 
 
 def _as_dense(value):
-    return value.to_dense() if isinstance(value, _SparseCOO) else value
+    return value.to_dense() if isinstance(value, (_SparseCOO, _SparseCSR)) else value
+
+
+class _SparseCSR:
+    is_sparse = False
+    is_sparse_csr = True
+
+    def __init__(self, crow_indices, col_indices, values, size):
+        self._crow_indices = crow_indices
+        self._col_indices = col_indices
+        self._values = values
+        self._size = tuple(int(s) for s in size)
+
+    @property
+    def shape(self):
+        return self._size
+
+    @property
+    def ndim(self):
+        return len(self._size)
+
+    def dim(self):
+        return len(self._size)
+
+    def size(self, dim=None):
+        return self._size if dim is None else self._size[dim]
+
+    @property
+    def dtype(self):
+        return self._values.dtype
+
+    @property
+    def device(self):
+        return self._values.device
+
+    @property
+    def layout(self):
+        from . import jt
+        from ...tensor_state import compatibility_owner
+        return compatibility_owner(jt).sparse_csr
+
+    def crow_indices(self):
+        return self._crow_indices
+
+    def col_indices(self):
+        return self._col_indices
+
+    def values(self):
+        return self._values
+
+    def _nnz(self):
+        return int(self._values.shape[-1]) if self._values.ndim > 0 else 0
+
+    def to_dense(self):
+        import numpy as np
+        from . import jt
+        from jittor._core.var import device_scope_like
+        crow = np.asarray(self._crow_indices.numpy(), dtype=np.int64)
+        col = np.asarray(self._col_indices.numpy(), dtype=np.int64)
+        vals = np.asarray(self._values.numpy())
+        nrows, ncols = self._size[-2], self._size[-1]
+        batch = self._size[:-2]
+        out = np.zeros(self._size, dtype=vals.dtype)
+        if not batch:
+            for r in range(nrows):
+                s, e = int(crow[r]), int(crow[r + 1])
+                for k in range(s, e):
+                    out[r, int(col[k])] += vals[k]
+        else:
+            out_flat = out.reshape((-1, nrows, ncols))
+            crow_f = crow.reshape((-1, nrows + 1))
+            col_f = col.reshape((out_flat.shape[0], -1))
+            val_f = vals.reshape((out_flat.shape[0], -1))
+            for b in range(out_flat.shape[0]):
+                for r in range(nrows):
+                    s, e = int(crow_f[b, r]), int(crow_f[b, r + 1])
+                    for k in range(s, e):
+                        out_flat[b, r, int(col_f[b, k])] += val_f[b, k]
+        with device_scope_like(self._values):
+            return jt.array(out, dtype=_jittor_dtype_name(self._values.dtype))
+
+
+def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=None,
+                      device=None, pin_memory=False, requires_grad=False,
+                      check_invariants=None):
+    """Construct a CSR sparse tensor matching ``torch.sparse_csr_tensor``."""
+    from . import jt
+    from ...types import _dtype_to_str
+    from ...tensor_state import compatibility_owner
+    owner = compatibility_owner(jt)
+    val_dt = _dtype_to_str(dtype)
+    val_t = owner.as_tensor(values, dtype=val_dt, device=device)
+    dev = device if device is not None else val_t.device
+    crow_t = owner.as_tensor(crow_indices, dtype=owner.int64, device=dev)
+    col_t = owner.as_tensor(col_indices, dtype=owner.int64, device=dev)
+    if requires_grad and not val_t.requires_grad:
+        val_t = val_t.detach().requires_grad_(True)
+    if size is None:
+        nrows = int(crow_t.shape[-1]) - 1
+        ncols = int(col_t.max().item()) + 1 if int(col_t.numel()) > 0 else 0
+        size = tuple(int(s) for s in crow_t.shape[:-1]) + (nrows, ncols)
+    else:
+        size = tuple(int(s) for s in size)
+    return _SparseCSR(crow_t, col_t, val_t, size)
 
 
 def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=None,

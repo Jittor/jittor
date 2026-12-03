@@ -725,6 +725,13 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         args = tuple(a.item() if isinstance(a, np.generic) else a for a in args)
     elif args and _takes_shape:
         args = tuple(_shape_arg(a) for a in args)
+        if name in ("zeros", "ones", "empty", "rand", "randn"):
+            args = tuple(
+                tuple(int(x) if isinstance(x, (bool, np.bool_)) else x for x in a)
+                if isinstance(a, tuple)
+                else (int(a) if isinstance(a, (bool, np.bool_)) else a)
+                for a in args
+            )
     # Jittor factories reject Size/NanoVector tuple subclasses.
     if _takes_shape and args and (isinstance(args[0], jt.NanoVector) or
                  (isinstance(args[0], tuple) and type(args[0]) is not tuple)):

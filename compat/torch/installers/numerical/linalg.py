@@ -1026,3 +1026,226 @@ def _grouped_mm(mat_a, mat_b, offs=None, bias=None, out_dtype=None):
     if target_dt is not None:
         out = out.cast(target_dt)
     return out
+
+
+def _weight_int8pack_mm(A, B, scales):
+    """``torch._weight_int8pack_mm(A, B, scales)``: ``(A @ B.T) * scales``."""
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    out_dt = dtype_name(A.dtype)
+    with device_scope_like(A):
+        a_f32 = A.float32()
+        b_f32 = B.float32()
+        s_f32 = scales.float32()
+        res = jt.matmul(a_f32, b_f32.transpose(0, 1)) * s_f32.reshape((1, -1))
+        if dtype_name(res.dtype) != out_dt:
+            res = res.cast(out_dt)
+        return res
+
+
+_LUFactorResult = None
+_LUFactorExResult = None
+
+
+def _get_lu_factor_types():
+    global _LUFactorResult, _LUFactorExResult
+    if _LUFactorResult is None:
+        from collections import namedtuple
+        _LUFactorResult = namedtuple("lu_factor", ["LU", "pivots"])
+        _LUFactorExResult = namedtuple("lu_factor_ex", ["LU", "pivots", "info"])
+    return _LUFactorResult, _LUFactorExResult
+
+
+def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
+    """Batched partial-pivoting LU factorization matching ``torch.linalg.lu_factor_ex``."""
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+
+    _, _ExResult = _get_lu_factor_types()
+    if A.ndim < 2:
+        raise RuntimeError(f"linalg.lu_factor_ex: expected at least 2D tensor, got {A.ndim}D")
+    a_np = np.asarray(A.numpy())
+    orig_dt = dtype_name(A.dtype)
+    work_dtype = np.complex128 if np.iscomplexobj(a_np) else np.float64
+    batch_shape = a_np.shape[:-2]
+    m, n = a_np.shape[-2], a_np.shape[-1]
+    k = min(m, n)
+    flat = a_np.astype(work_dtype, copy=True).reshape((-1, m, n))
+    nb = flat.shape[0]
+    pivs = np.empty((nb, k), dtype=np.int32)
+    infos = np.zeros((nb,), dtype=np.int32)
+    for b in range(nb):
+        mat = flat[b]
+        piv = pivs[b]
+        inf = 0
+        for i in range(k):
+            p = i + int(np.argmax(np.abs(mat[i:, i]))) if pivot else i
+            piv[i] = p + 1
+            if p != i:
+                mat[[i, p], :] = mat[[p, i], :]
+            diag = mat[i, i]
+            if diag == 0:
+                if inf == 0:
+                    inf = i + 1
+            elif i + 1 < m:
+                mat[i + 1:, i] /= diag
+                if i + 1 < n:
+                    mat[i + 1:, i + 1:] -= np.outer(mat[i + 1:, i], mat[i, i + 1:])
+        infos[b] = inf
+    if check_errors and np.any(infos != 0):
+        raise RuntimeError("linalg.lu_factor_ex: U is exactly singular (zero pivot encountered)")
+    lu_np = flat.reshape(batch_shape + (m, n)).astype(a_np.dtype, copy=False)
+    piv_np = pivs.reshape(batch_shape + (k,))
+    info_np = infos.reshape(batch_shape)
+    with device_scope_like(A):
+        lu_var = jt.array(lu_np, dtype=orig_dt)
+        piv_var = jt.array(piv_np, dtype="int32")
+        info_var = jt.array(info_np, dtype="int32")
+        if batch_shape == () and info_var.ndim != 0:
+            info_var = info_var.reshape(())
+    if out is not None:
+        out_lu, out_piv, out_info = out
+        for dst, src in ((out_lu, lu_var), (out_piv, piv_var), (out_info, info_var)):
+            if tuple(dst.shape) != tuple(src.shape):
+                dst.assign(src.cast(dst.dtype))
+            else:
+                dst.copy_(src)
+        return _ExResult(out_lu, out_piv, out_info)
+    return _ExResult(lu_var, piv_var, info_var)
+
+
+def lu_factor(A, *, pivot=True, out=None):
+    """Batched partial-pivoting LU factorization matching ``torch.linalg.lu_factor``."""
+    _Result, _ = _get_lu_factor_types()
+    lu_var, piv_var, _ = lu_factor_ex(A, pivot=pivot, check_errors=False)
+    if out is not None:
+        out_lu, out_piv = out
+        for dst, src in ((out_lu, lu_var), (out_piv, piv_var)):
+            if tuple(dst.shape) != tuple(src.shape):
+                dst.assign(src.cast(dst.dtype))
+            else:
+                dst.copy_(src)
+        return _Result(out_lu, out_piv)
+    return _Result(lu_var, piv_var)
+
+
+def _solve_lower_unit_np(L, rhs):
+    n = L.shape[0]
+    y = rhs.copy()
+    for i in range(n):
+        if i > 0:
+            y[i] -= L[i, :i] @ y[:i]
+    return y
+
+
+def _solve_upper_np(U, rhs):
+    n = U.shape[0]
+    x = rhs.copy()
+    for i in range(n - 1, -1, -1):
+        if i + 1 < n:
+            x[i] -= U[i, i + 1:] @ x[i + 1:]
+        x[i] /= U[i, i]
+    return x
+
+
+def _solve_lower_np(L, rhs):
+    n = L.shape[0]
+    x = rhs.copy()
+    for i in range(n):
+        if i > 0:
+            x[i] -= L[i, :i] @ x[:i]
+        x[i] /= L[i, i]
+    return x
+
+
+def _solve_upper_unit_np(U, rhs):
+    n = U.shape[0]
+    x = rhs.copy()
+    for i in range(n - 1, -1, -1):
+        if i + 1 < n:
+            x[i] -= U[i, i + 1:] @ x[i + 1:]
+    return x
+
+
+def lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):
+    """Solve ``A X = B`` (or ``X A = B``) from ``lu_factor`` outputs."""
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+
+    lu_np = np.asarray(LU.numpy())
+    piv_np = np.asarray(pivots.numpy(), dtype=np.int64)
+    b_np = np.asarray(B.numpy())
+    if lu_np.ndim < 2 or lu_np.shape[-2] != lu_np.shape[-1]:
+        raise RuntimeError(f"linalg.lu_solve: LU must be a batch of square matrices, got {lu_np.shape}")
+    n = lu_np.shape[-1]
+    res_np_dtype = np.result_type(lu_np.dtype, b_np.dtype)
+    work_dtype = np.complex128 if np.iscomplexobj(np.empty(0, dtype=res_np_dtype)) else np.float64
+    if not left:
+        # X A = B  <=>  A^H X^H = B^H
+        b_t = np.swapaxes(b_np, -1, -2)
+        if np.iscomplexobj(b_t):
+            b_t = np.conj(b_t)
+        lu_batch = lu_np.shape[:-2]
+        b_batch = b_t.shape[:-2]
+        batch = np.broadcast_shapes(lu_batch, piv_np.shape[:-1], b_batch)
+        lu_b = np.broadcast_to(lu_np, batch + (n, n)).astype(work_dtype, copy=False).reshape((-1, n, n))
+        piv_b = np.broadcast_to(piv_np, batch + (n,)).reshape((-1, n))
+        rhs_b = np.broadcast_to(b_t, batch + b_t.shape[-2:]).astype(work_dtype, copy=True).reshape((-1, n, b_t.shape[-1]))
+        eff_adj = not adjoint
+    else:
+        lu_batch = lu_np.shape[:-2]
+        b_batch = b_np.shape[:-2]
+        batch = np.broadcast_shapes(lu_batch, piv_np.shape[:-1], b_batch)
+        lu_b = np.broadcast_to(lu_np, batch + (n, n)).astype(work_dtype, copy=False).reshape((-1, n, n))
+        piv_b = np.broadcast_to(piv_np, batch + (n,)).reshape((-1, n))
+        rhs_b = np.broadcast_to(b_np, batch + b_np.shape[-2:]).astype(work_dtype, copy=True).reshape((-1, n, b_np.shape[-1]))
+        eff_adj = adjoint
+
+    sol = np.empty_like(rhs_b)
+    for idx in range(rhs_b.shape[0]):
+        mat = lu_b[idx]
+        piv = piv_b[idx]
+        rhs = rhs_b[idx].copy()
+        L = np.tril(mat, -1)
+        U = np.triu(mat)
+        if not eff_adj:
+            for i in range(n):
+                p = int(piv[i]) - 1
+                if p != i:
+                    rhs[[i, p], :] = rhs[[p, i], :]
+            y = _solve_lower_unit_np(L, rhs)
+            x = _solve_upper_np(U, y)
+        else:
+            Uh = np.conj(U.T)
+            Lh = np.conj(L.T)
+            z = _solve_lower_np(Uh, rhs)
+            x = _solve_upper_unit_np(Lh, z)
+            for i in range(n - 1, -1, -1):
+                p = int(piv[i]) - 1
+                if p != i:
+                    x[[i, p], :] = x[[p, i], :]
+        sol[idx] = x
+
+    if not left:
+        sol = sol.reshape(batch + (n, b_np.shape[-2]))
+        sol = np.swapaxes(sol, -1, -2)
+        if np.iscomplexobj(sol):
+            sol = np.conj(sol)
+    else:
+        sol = sol.reshape(batch + b_np.shape[-2:])
+
+    out_dt_str = str(res_np_dtype)
+    with device_scope_like(B):
+        result = jt.array(sol.astype(res_np_dtype, copy=False), dtype=out_dt_str)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+        else:
+            out.copy_(result)
+        return out
+    return result

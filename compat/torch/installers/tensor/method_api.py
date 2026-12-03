@@ -1200,6 +1200,52 @@ def _torch_getitem(self, slices):
         if isinstance(out, _NativeVar) and _owner._var_has_cpu_residency_hint(self):
             out = _owner._mark_cpu_like(out, self)
         return out
+    if (isinstance(slices, tuple)
+            and any(isinstance(item, _NativeVar) and item.ndim == 0
+                    and _jittor_dtype_name(item.dtype) == "bool"
+                    for item in slices)):
+        # In PyTorch, a 0-D bool tensor inside a tuple index consumes 0 dims
+        # of `self` and inserts a selection axis of size 1 (True) or 0 (False)
+        # at its position. Expand `self` with a size-1 axis at each 0-D bool
+        # position and replace the scalar bool with its 1-D nonzero index.
+        expanded = self
+        new_slices = []
+        axis = 0
+        # Count explicit non-None, non-0D-bool, non-Ellipsis dim consumers for Ellipsis expansion
+        def _is_0d_bool(obj):
+            return (isinstance(obj, _NativeVar) and obj.ndim == 0
+                    and _jittor_dtype_name(obj.dtype) == "bool")
+        non_ellipsis_consumed = 0
+        for item in slices:
+            if item is None or item is Ellipsis or _is_0d_bool(item):
+                continue
+            if isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) == "bool":
+                non_ellipsis_consumed += item.ndim
+            else:
+                non_ellipsis_consumed += 1
+        ellipsis_dims = max(0, self.ndim - non_ellipsis_consumed)
+        for item in slices:
+            if _is_0d_bool(item):
+                expanded = expanded.unsqueeze(axis)
+                new_slices.append(_nonzero(item, as_tuple=True)[0])
+                axis += 1
+            elif item is Ellipsis:
+                new_slices.extend([slice(None)] * ellipsis_dims)
+                axis += ellipsis_dims
+            elif item is None:
+                new_slices.append(None)
+            elif isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) == "bool":
+                new_slices.append(item)
+                axis += item.ndim
+            else:
+                new_slices.append(item)
+                axis += 1
+        context = get_install_context(_owner.jt)
+        native_getitem = context.state["tensor_native_api"]["_orig_getitem"]
+        out = native_getitem(expanded, tuple(new_slices))
+        if isinstance(out, _NativeVar) and _owner._var_has_cpu_residency_hint(self):
+            out = _owner._mark_cpu_like(out, self)
+        return out
     # A legacy indexing sequence can normalize to a basic tuple.
     if slices is not original:
         fast = fast_getitem(self, slices)

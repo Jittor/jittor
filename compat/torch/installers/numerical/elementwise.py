@@ -292,6 +292,125 @@ def relu(input, **kwargs):
     return jt.nn.relu(input)
 
 
+def relu_(input):
+    """In-place elementwise rectified linear activation matching ``torch.relu_``."""
+    from . import jt
+    from ..tensor.method_api import _ip
+    return _ip(input, jt.nn.relu(input))
+
+
+def selu_(input):
+    """In-place SELU activation matching ``torch.selu_`` / ``F.selu_``."""
+    from ..nn.functional import _selu
+    from ..tensor.method_api import _ip
+    return _ip(input, _selu(input))
+
+
+def ndtri(input, *, out=None):
+    """Inverse standard normal CDF matching ``torch.special.ndtri``."""
+    import math
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        x = input if isinstance(input, jt.Var) else jt.array(input)
+        name = dtype_name(x.dtype)
+        if not name.startswith(("float", "bfloat")):
+            x = x.cast("float32")
+            name = "float32"
+        calc = x.cast("float32") if name in ("float16", "bfloat16") else x
+        scaled = 2.0 * calc - 1.0
+        res = math.sqrt(2.0) * target.erfinv(scaled)
+        if dtype_name(res.dtype) != name:
+            res = res.cast(name)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.assign(res.cast(out.dtype))
+            return out
+        return out.copy_(res)
+    return res
+
+
+def _standard_gamma(concentration):
+    """Sample from Gamma(concentration, 1) matching ``torch._standard_gamma``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    from jittor.math_util.gamma import sample_gamma
+    c = concentration if isinstance(concentration, jt.Var) else jt.array(concentration)
+    dt = dtype_name(c.dtype)
+    with device_scope_like(c):
+        out = sample_gamma(c, tuple(int(s) for s in c.shape))
+        if dtype_name(out.dtype) != dt:
+            out = out.cast(dt)
+        return out
+
+
+_TENSOR_TYPENAME_MAP = {
+    "float32": "FloatTensor",
+    "float64": "DoubleTensor",
+    "float16": "HalfTensor",
+    "bfloat16": "BFloat16Tensor",
+    "int64": "LongTensor",
+    "int32": "IntTensor",
+    "int16": "ShortTensor",
+    "int8": "CharTensor",
+    "uint8": "ByteTensor",
+    "bool": "BoolTensor",
+    "complex64": "ComplexFloatTensor",
+    "complex128": "ComplexDoubleTensor",
+}
+
+
+def typename(o):
+    """String representation of the type of ``o`` matching ``torch.typename``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    if isinstance(o, jt.Var):
+        dt = dtype_name(o.dtype)
+        suffix = _TENSOR_TYPENAME_MAP.get(dt, "Tensor")
+        prefix = "torch.cuda." if getattr(o, "is_cuda", False) else "torch."
+        return prefix + suffix
+    cls = o if isinstance(o, type) else type(o)
+    mod = getattr(cls, "__module__", "")
+    qual = getattr(cls, "__qualname__", getattr(cls, "__name__", str(cls)))
+    if not mod or mod == "builtins":
+        return qual
+    return f"{mod}.{qual}"
+
+
+def sym_int(a):
+    return int(a)
+
+
+def sym_float(a):
+    return float(a)
+
+
+def sym_min(a, b):
+    return a if a < b else b
+
+
+def sym_max(a, b):
+    return a if a > b else b
+
+
+def sym_sqrt(a):
+    import math
+    return math.sqrt(a)
+
+
+def sym_not(a):
+    return not a
+
+
+def sym_ite(b, t, f):
+    return t if b else f
+
+
 def _shape_as_tensor(input):
     """Return the static tensor shape as an int64 Jittor array."""
     from . import (

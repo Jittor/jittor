@@ -652,3 +652,54 @@ def hessian(func, inputs, create_graph=False, strict=False, vectorize=False,
     res = jacobian(jac_func, inputs, create_graph=create_graph, strict=strict,
                    vectorize=vectorize, strategy=outer_jacobian_strategy)
     return _tuple_postprocess(res, (is_inputs_tuple, is_inputs_tuple))
+
+
+def hvp(func, inputs, v=None, create_graph=False, strict=False):
+    r"""Compute the dot product between a vector ``v`` and the Hessian of a scalar function."""
+    _reject_strict("jittor.autograd.functional.hvp", strict)
+    with jt.enable_grad():
+        is_inputs_tuple, inputs = _as_tuple(inputs, "inputs", "hvp")
+        inputs = _grad_preprocess(inputs, create_graph=create_graph, need_graph=True)
+
+        if v is not None:
+            _, v = _as_tuple(v, "v", "hvp")
+            v = _grad_preprocess(v, create_graph=create_graph, need_graph=False)
+            _validate_v(v, inputs, is_inputs_tuple)
+        else:
+            if len(inputs) != 1 or inputs[0].numel() != 1:
+                raise RuntimeError(
+                    "The vector v can only be None if the input to the user-provided "
+                    "function is a single Tensor with a single element."
+                )
+            v = (jt.ones_like(inputs[0]),)
+
+        outputs = func(*inputs)
+        is_outputs_tuple, outputs = _as_tuple(
+            outputs, "outputs of the user-provided function", "hvp"
+        )
+        _check_requires_grad(outputs, "outputs", strict=strict)
+        if is_outputs_tuple or len(outputs) != 1 or outputs[0].numel() != 1:
+            raise RuntimeError(
+                "The function given to hvp should return a single Tensor with a single element"
+            )
+        grad1 = _autograd_grad(outputs, inputs, create_graph=True)
+        grad1 = _fill_in_zeros(grad1, inputs, strict, True, "back")
+        dots = [
+            (g * vi).sum()
+            for g, vi in zip(grad1, v)
+            if g is not None
+        ]
+        if dots:
+            dot = dots[0]
+            for term in dots[1:]:
+                dot = dot + term
+            hvp_res = _autograd_grad((dot,), inputs, create_graph=create_graph)
+        else:
+            hvp_res = tuple(None for _ in inputs)
+        hvp_res = _fill_in_zeros(hvp_res, inputs, strict, create_graph, "back")
+
+    outputs = _grad_postprocess(outputs, create_graph)
+    hvp_res = _grad_postprocess(hvp_res, create_graph)
+    return _tuple_postprocess(outputs, is_outputs_tuple), _tuple_postprocess(
+        hvp_res, is_inputs_tuple
+    )
