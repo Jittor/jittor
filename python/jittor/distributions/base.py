@@ -27,13 +27,22 @@ class Distribution:
     '''
     has_rsample = False
     arg_constraints = {}
+    _validate_args = False
     _batch_shape = ()
     _event_shape = ()
+
+    @staticmethod
+    def set_default_validate_args(value: bool):
+        if value not in [True, False]:
+            raise ValueError("Expected bool, got %r" % (value,))
+        Distribution._validate_args = bool(value)
 
     def __init__(self, batch_shape=(), event_shape=(), validate_args=None):
         self._batch_shape = tuple(batch_shape)
         self._event_shape = tuple(event_shape)
-        self._validate_args = validate_args
+        self._validate_args = (
+            self.__class__._validate_args if validate_args is None else bool(validate_args)
+        )
 
     @property
     def batch_shape(self):

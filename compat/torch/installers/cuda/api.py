@@ -1549,6 +1549,68 @@ def _api_cuda_seed_all(*a, **k):
     _api_cuda_manual_seed_all(secrets.randbits(64))
 
 
+_MP_SHARING_STRATEGIES = frozenset(("file_descriptor", "file_system"))
+_mp_sharing_strategy = "file_descriptor"
+
+
+def _api_mp_get_all_sharing_strategies():
+    return set(_MP_SHARING_STRATEGIES)
+
+
+def _api_mp_get_sharing_strategy():
+    return _mp_sharing_strategy
+
+
+def _api_mp_set_sharing_strategy(new_strategy):
+    global _mp_sharing_strategy
+    if new_strategy not in _MP_SHARING_STRATEGIES:
+        raise ValueError(
+            "Unsupported sharing strategy %r; expected one of %s"
+            % (new_strategy, sorted(_MP_SHARING_STRATEGIES))
+        )
+    _mp_sharing_strategy = new_strategy
+
+
+class StorageWeakRef:
+    """Weak reference wrapper matching ``torch.multiprocessing.reductions.StorageWeakRef``."""
+
+    def __init__(self, storage):
+        self.cdata = storage._cdata if hasattr(storage, "_cdata") else id(storage)
+        self._storage_ref = None
+        if not isinstance(storage, int):
+            try:
+                import weakref
+                self._storage_ref = weakref.ref(storage)
+            except TypeError:
+                self._storage_ref = None
+
+    def expired(self):
+        return self._storage_ref is not None and self._storage_ref() is None
+
+    def __hash__(self):
+        return hash(self.cdata)
+
+    def __eq__(self, other):
+        if isinstance(other, StorageWeakRef):
+            return self.cdata == other.cdata
+        return False
+
+
+class TensorType:
+    """Type-annotation handle matching ``torch.TensorType`` / ``torch._C.TensorType``."""
+
+    _instance = None
+
+    @classmethod
+    def get(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def __repr__(self):
+        return "Tensor"
+
+
 def _api_mp_reductions_reduce_tensor(tensor):
     return (_identity, (tensor,))
 
@@ -1692,6 +1754,10 @@ def _api_mps_is_available():
     return False
 
 
+def _api_mps_is_built():
+    return False
+
+
 def _api_mps_current_allocated_memory(*a, **k):
     # Native torch raises this on builds without the MPS backend. Returning 0
     # instead would make DeepSpeed's MPS probe select accelerator_name="mps".
@@ -1780,6 +1846,10 @@ def _api_overrides_get_default_nowrap_functions():
 
 def _api_c_mod__get_tracing_state():
     return None
+
+
+def _api_c_mod__is_tracing():
+    return False
 
 
 def _api_c_mod__cpu_is_amx_tile_supported():

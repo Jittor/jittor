@@ -286,6 +286,12 @@ class _RegisteredOp:
                             if key.startswith(prefix))
         return names
 
+    @property
+    def overloadpacket(self):
+        ns = object.__getattribute__(self, "_namespace_obj")
+        base = object.__getattribute__(self, "name").split(".", 1)[0]
+        return object.__getattribute__(ns, "_ops").get(base, self) if ns is not None else self
+
     def __repr__(self):
         return "%s.%s" % (self.namespace, self.name)
 
@@ -293,10 +299,11 @@ class _RegisteredOp:
 class _AtenOpOverloadProxy:
     """Cached overload identity for ``torch.ops.aten.<name>.<overload>``."""
 
-    def __init__(self, name, overload, function):
+    def __init__(self, name, overload, function, packet=None):
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_overload", overload)
         object.__setattr__(self, "_function", function)
+        object.__setattr__(self, "overloadpacket", packet)
         object.__setattr__(self, "__name__", "%s.%s" % (name, overload))
         object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
         object.__setattr__(self, "__module__", "torch.ops.aten")
@@ -349,10 +356,8 @@ class _AtenOpProxy:
         proxy = overloads.get(overload)
         if proxy is None:
             proxy = _AtenOpOverloadProxy(
-                object.__getattribute__(self, "_name"),
-                overload,
-                object.__getattribute__(self, "_function"),
-            )
+                object.__getattribute__(self, "_name"), overload,
+                object.__getattribute__(self, "_function"), self)
             overloads[overload] = proxy
         return proxy
 
@@ -663,8 +668,6 @@ def register_autograd(op, backward, *, setup_context=None, lib=None):
     _set_attr(target, "_setup_context", setup_context)
     return None
 
-
-
 class HigherOrderOperator:
     """Metadata-only higher-order operator placeholder."""
 
@@ -672,14 +675,11 @@ class HigherOrderOperator:
 def _annotation_identity(function):
     return function
 
-
 def register_torch_dispatch(*args, **kwargs):
     return _annotation_identity
 
-
 def register_vmap(*args, **kwargs):
     return _annotation_identity
-
 
 def get_ctx():
     return None

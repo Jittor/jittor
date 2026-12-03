@@ -1022,15 +1022,69 @@ def _symmetric_memory_unavailable(*args, **kwargs):
 class Future:
     def __init__(self, devices=None):
         self._value = None
+        self._exception = None
+        self._done = False
+        self._callbacks = []
+
+    @classmethod
+    def __class_getitem__(cls, item):
+        import types as _types
+        return _types.GenericAlias(cls, item)
+
+    def done(self):
+        return self._done
+
     def set_result(self, value):
         self._value = value
+        self._done = True
+        callbacks, self._callbacks = self._callbacks, []
+        for cb in callbacks:
+            cb(self)
         return self
+
+    def set_exception(self, exception):
+        self._exception = exception
+        self._done = True
+        callbacks, self._callbacks = self._callbacks, []
+        for cb in callbacks:
+            cb(self)
+        return self
+
     def value(self):
+        if self._exception is not None:
+            raise self._exception
         return self._value
+
     def wait(self):
+        if self._exception is not None:
+            raise self._exception
         return self._value
+
+    def add_done_callback(self, callback):
+        if self._done:
+            callback(self)
+        else:
+            self._callbacks.append(callback)
+
     def then(self, callback):
-        return callback(self)
+        result_future = Future()
+        def _run(fut):
+            result_future.set_result(callback(fut))
+        self.add_done_callback(_run)
+        return result_future
+
+
+def _futures_collect_all(futures):
+    """Collect a list of ``Future``s into one ``Future`` holding that list."""
+    items = list(futures)
+    result = Future()
+    result.set_result(items)
+    return result
+
+
+def _futures_wait_all(futures):
+    """Wait on all ``Future``s in order and return their values."""
+    return [fut.wait() for fut in futures]
 
 
 class FileSystemReader:
@@ -1550,6 +1604,8 @@ def _install_distributed(g, registry=None):
         futures = _types.ModuleType("torch.futures")
         _modules["torch.futures"] = futures
     futures.Future = Future
+    futures.collect_all = _futures_collect_all
+    futures.wait_all = _futures_wait_all
     g.futures = futures
 
     checkpoint = dist.checkpoint

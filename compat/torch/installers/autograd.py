@@ -13,6 +13,9 @@ def _install_autograd(g, registry=None):
     autograd.Function = g.Function
     autograd.no_grad = g.no_grad
     autograd.enable_grad = g.enable_grad
+    from .core import is_grad_enabled, set_grad_enabled
+    autograd.set_grad_enabled = set_grad_enabled
+    autograd.is_grad_enabled = is_grad_enabled
     autograd.Variable = g.Tensor
     g.Tensor._execution_engine = api._Engine()
     for name in ("grad", "backward", "gradcheck", "set_detect_anomaly", "detect_anomaly"):

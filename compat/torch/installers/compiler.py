@@ -623,6 +623,14 @@ def _api_dynamo_mark_dynamic(*a, **k):
     return None
 
 
+def _api_dynamo_maybe_mark_dynamic(*a, **k):
+    return None
+
+
+def _api_dynamo_list_backends(exclude_tags=("debug", "experimental")):
+    return ["eager"]
+
+
 def _api_dynamo_mark_unbacked(t, index, hint_override=None, strict=False,
                              specialize_on=None, shape_id=None, min=None, max=None):
     """Retain eager dimension annotations without promising Dynamo constraints."""
@@ -1200,6 +1208,8 @@ def install(ctx):
     _dynamo.config = _types2.SimpleNamespace()
     _dynamo.mark_static_address = _api_dynamo_mark_static_address
     _dynamo.mark_dynamic = _api_dynamo_mark_dynamic
+    _dynamo.maybe_mark_dynamic = _api_dynamo_maybe_mark_dynamic
+    _dynamo.list_backends = _api_dynamo_list_backends
     _dynamo.graph_break = _api_dynamo_graph_break
     _dynamo.reset = _api_dynamo_reset
     _modules["torch._dynamo"] = _dynamo

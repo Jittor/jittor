@@ -1,10 +1,25 @@
 """Torch serialization composed from module-owned codecs and readers."""
+import os
 from .portable import load, save
 from .safetensors import _install_safetensors_shim as _install_safetensors_shim
 from ..fidelity import Fidelity, register_api_bindings
 from .security import add_safe_globals, get_safe_globals, clear_safe_globals, safe_globals
 
 DEFAULT_PROTOCOL = 2
+_ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
+
+
+def _is_zipfile(f) -> bool:
+    """Return True when ``f`` starts with the ZIP local file header magic."""
+    if isinstance(f, (str, os.PathLike)):
+        with open(f, "rb") as stream:
+            return stream.read(4) == _ZIP_LOCAL_HEADER_MAGIC
+    start = f.tell()
+    try:
+        header = f.read(4)
+    finally:
+        f.seek(start)
+    return header == _ZIP_LOCAL_HEADER_MAGIC
 
 
 def install(ctx):
@@ -19,6 +34,7 @@ def install(ctx):
     module.clear_safe_globals = clear_safe_globals
     module.safe_globals = safe_globals
     module.DEFAULT_PROTOCOL = DEFAULT_PROTOCOL
+    module._is_zipfile = _is_zipfile
     module.load = load
     module.save = save
     register_api_bindings(module, "torch.serialization",

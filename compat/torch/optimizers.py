@@ -19,6 +19,9 @@ def _unsupported_optimizer(name):
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from collections.abc import Mapping
+from typing import Any, Dict
+
+StateDict = Dict[str, Any]
 
 import jittor as jt
 import numpy as np
@@ -153,6 +156,7 @@ def _install_optimizers(g, registry=None):
             _modules["torch.optim.optimizer"] = _optim_sub
         _optim_sub.Optimizer = Base
         _optim_sub.ParamsT = object
+        _optim_sub.StateDict = StateDict
         _optim_sub.required = _OPTIMIZER_REQUIRED
         for _name in ("DeviceDict", "_default_to_fused_or_foreach",
                       "_disable_dynamo_if_unsupported",
@@ -247,6 +251,7 @@ def _install_optimizers(g, registry=None):
         _modules["torch.optim.optimizer"] = _optim_sub
     _optim_sub.Optimizer = Base
     _optim_sub.ParamsT = object
+    _optim_sub.StateDict = StateDict
     _optim_sub.required = _OPTIMIZER_REQUIRED
     for _name in ("DeviceDict", "_default_to_fused_or_foreach",
                   "_disable_dynamo_if_unsupported",
