@@ -301,14 +301,21 @@ class DeviceContext:
     def __enter__(self):
         target = get_install_context(jt).target_namespace
         self._prev_device = target.get_default_device() if hasattr(target, "get_default_device") else None
+        self._flag_scope = jt.flag_scope(use_cuda=int(getattr(jt.flags, "use_cuda", 0)))
+        self._flag_scope.__enter__()
         if hasattr(target, "set_default_device"):
             target.set_default_device(self.device)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         target = get_install_context(jt).target_namespace
-        if hasattr(target, "set_default_device"):
-            target.set_default_device(self._prev_device if self._prev_device is not None else "cpu")
+        try:
+            if hasattr(target, "set_default_device"):
+                target.set_default_device(self._prev_device if self._prev_device is not None else "cpu")
+        finally:
+            if getattr(self, "_flag_scope", None) is not None:
+                self._flag_scope.__exit__(exc_type, exc_val, exc_tb)
+                self._flag_scope = None
         return False
 
 
