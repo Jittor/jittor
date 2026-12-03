@@ -73,14 +73,17 @@ class TestAutogradAndIndexingRegressions(unittest.TestCase):
             with self.assertRaises(Exception):
                 (x[idx] + 1.0).numpy()
         if _HAS_CUDA:
-            import subprocess, sys
+            import subprocess
+            from _helpers.child_process import PYTHON, child_env
             code = (
                 "import jittor as jt; jt.flags.use_cuda = 1; "
                 "x = jt.array([10.0, 20.0], dtype='float32'); "
                 "idx = jt.array([1 << 32, 1], dtype='int64'); "
                 "(x[idx] + 1.0).numpy()"
             )
-            proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+            proc = subprocess.run(
+                [PYTHON, "-c", code], capture_output=True, text=True, env=child_env()
+            )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("4294967296", proc.stdout + proc.stderr)
 
