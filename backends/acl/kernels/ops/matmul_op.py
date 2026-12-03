@@ -39,6 +39,8 @@ def _allow_reduced_precision():
 
 def linear_bias(x, weight, bias):
     """Present a stack of rows to aclnnAddmm with one unexpanded bias."""
+    if x.ndim == 2:
+        return jt.core.ops.mapped_matmul(x, weight, bias, _allow_reduced_precision())
     matrix = x.reshape((-1, x.shape[-1]))
     result = jt.core.ops.mapped_matmul(matrix, weight, bias, _allow_reduced_precision())
     return result.reshape((*x.shape[:-1], weight.shape[0]))

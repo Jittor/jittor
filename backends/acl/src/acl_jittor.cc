@@ -14,6 +14,8 @@
 #include <aclnnop/level2/aclnn_sort.h>
 #include <aclnnop/level2/aclnn_multinomial.h>
 #include <aclnnop/aclnn_grid_sampler2d.h>
+#include <aclnnop/aclnn_grid_sampler2d_backward.h>
+#include <aclnnop/aclnn_upsample_bilinear_2d_backward.h>
 #include <aclnnop/aclnn_topk.h>
 #include <aclnnop/aclnn_linalg_vector_norm.h>
 
@@ -159,6 +161,8 @@ const AclOpRegistry& acl_op_registry() {
         {"UpsampleBicubic2d", AclOpFunctions::direct(aclnnUpsampleBicubic2d)},
         {"UpsampleBilinear2d", AclOpFunctions::direct(aclnnUpsampleBilinear2d)},
         {"GatherV2", AclOpFunctions::direct(aclnnGatherV2)},
+        {"GridSampler2DBackward", AclOpFunctions::direct(aclnnGridSampler2DBackward)},
+        {"UpsampleBilinear2dBackward", AclOpFunctions::direct(aclnnUpsampleBilinear2dBackward)},
         {"GridSampler2D", AclOpFunctions::direct(aclnnGridSampler2D)},
         {"Topk", AclOpFunctions::direct(aclnnTopk)},
         {"LinalgVectorNorm", AclOpFunctions::direct(aclnnLinalgVectorNorm)},

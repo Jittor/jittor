@@ -35,6 +35,7 @@ SCHEMAS = {
         "group": {"type": "int64"},
         "convOutPads": {"type": "int64[]"},
         "cube_math_type": {"type": "int64"},
+        "is_transposed": {"type": "bool", "default": False},
     },
     "BatchNorm": {
         "is_train": {"type": "bool"},
@@ -100,6 +101,10 @@ SCHEMAS = {
     "UpsampleNearest2d": {"outputSize": {"type": "int64[]"}, "inputSize": {"type": "int64[]"}},
     "UpsampleBicubic2d": {"outputSize": {"type": "int64[]"}, "inputSize": {"type": "int64[]"}},
     "UpsampleBilinear2d": {
+        "outputSize": {"type": "int64[]"}, "inputSize": {"type": "int64[]"},
+        "alignCorners": {"type": "bool"},
+    },
+    "UpsampleBilinear2dBackward": {
         "outputSize": {"type": "int64[]"}, "inputSize": {"type": "int64[]"},
         "alignCorners": {"type": "bool"},
     },

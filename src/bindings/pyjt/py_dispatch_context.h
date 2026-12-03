@@ -9,6 +9,19 @@ inline DispatchContext dispatch_context(const vector<VarHolder*>& inputs) {
     return query_dispatch_context(convert(inputs));
 }
 
+// Geometry accepted by the dense FP32 linear epilogue. The provider still
+// owns SoC and precision admission and the registry chooses the implementation.
+// @pyjt(_dense_fp32_linear_layout)
+inline bool dense_fp32_linear_layout(VarHolder* input, VarHolder* weight, VarHolder* bias) {
+    auto *x = input->var, *w = weight->var, *b = bias->var;
+    const auto rank = x->shape.size();
+    return rank >= 2 && w->shape.size() == 2 && b->shape.size() == 1
+        && x->num > 0 && w->shape[0] > 0 && x->shape[rank-1] == w->shape[1]
+        && b->shape[0] == w->shape[0] && x->dtype() == ns_float32
+        && w->dtype() == ns_float32 && b->dtype() == ns_float32
+        && x->is_contiguous() && w->is_contiguous() && b->is_contiguous();
+}
+
 // Inspect each triple in order before constructing a mutating op. The Python
 // entry point preserves its ValueError/TypeError contract, while dense groups
 // need no per-Var Python shape, dtype or storage calls.

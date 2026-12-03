@@ -6,11 +6,12 @@ import pytest
 import jittor as jt
 
 from _helpers import capability
+from _helpers.spatial_reference import conv_transpose2d
 from jittor._runtime.dispatch import select_kernel
 from jittor._runtime.fallback import forbid_backend_fallbacks
 from jittor.backends.acl.kernels import neural
 from jittor.backends.acl.kernels._soc import soc_name
-from jittor.backends.acl.kernels.ops.conv_op import _conv_program, _conv_transpose_program
+from jittor.backends.acl.kernels.ops.conv_op import _conv_transpose_program
 
 
 @pytest.fixture(autouse=True)
@@ -37,24 +38,6 @@ GEOMETRIES = (
 )
 
 
-def reference(source, weight, bias, stride, padding, output_padding, dilation, groups):
-    spatial = tuple((size - 1) * step - 2 * pad + dil * (kernel - 1) + op + 1
-                    for size, kernel, step, pad, op, dil in zip(
-                        source.shape[2:], weight.shape[2:], stride, padding, output_padding, dilation))
-    result = np.zeros((source.shape[0], weight.shape[1] * groups) + spatial, dtype=np.float64)
-    in_group, out_group = source.shape[1] // groups, weight.shape[1]
-    for row, col, kh, kw in np.ndindex(source.shape[2], source.shape[3], weight.shape[2], weight.shape[3]):
-        oy, ox = row * stride[0] - padding[0] + kh * dilation[0], col * stride[1] - padding[1] + kw * dilation[1]
-        if not (0 <= oy < spatial[0] and 0 <= ox < spatial[1]):
-            continue
-        for group in range(groups):
-            ci, co = slice(group * in_group, (group + 1) * in_group), slice(group * out_group, (group + 1) * out_group)
-            result[:, co, oy, ox] += source[:, ci, row, col].astype(np.float64) @ weight[ci, :, kh, kw].astype(np.float64)
-    if bias is not None:
-        result += bias.astype(np.float64)[None, :, None, None]
-    return result
-
-
 def check(actual, expected, dtype):
     actual.sync(True)
     assert actual.location() == "device" and str(actual.dtype) == dtype
@@ -69,7 +52,7 @@ def test_public_function_and_module(case, dtype, module):
     rng = np.random.RandomState(20261029)
     source, weight = rng.uniform(-.2, .2, shape).astype(dtype), rng.uniform(-.2, .2, weight_shape).astype(dtype)
     bias = rng.uniform(-.1, .1, weight_shape[1] * groups).astype(dtype) if biased else None
-    expected = reference(source, weight, bias, stride, padding, output_padding, dilation, groups)
+    expected = conv_transpose2d(source, weight, bias, stride, padding, output_padding, dilation, groups)
     with jt.no_grad():
         x, w, b = jt.array(source), jt.array(weight), None if bias is None else jt.array(bias)
         if module:
@@ -100,7 +83,7 @@ def test_admission_declines_grad_other_soc_mixed_dtypes_and_noncontiguous(monkey
     args = (x, w, None, (2, 2), (1, 1), (1, 1), (1, 1), 1)
     with jt.no_grad():
         assert select_kernel("conv_transpose2d", *args) is neural.conv_transpose2d_acl
-        for soc in ("Ascend910B3", "Ascend910", ""):
+        for soc in ("Ascend910", ""):
             monkeypatch.setattr(neural, "soc_name", lambda: soc)
             assert select_kernel("conv_transpose2d", *args) is None
         monkeypatch.setattr(neural, "soc_name", lambda: "Ascend310P3")
@@ -116,10 +99,9 @@ def test_admission_declines_grad_other_soc_mixed_dtypes_and_noncontiguous(monkey
 
 
 def test_programs_separate_transpose_geometry_and_normal_conv_backward():
-    normal = _conv_program(False, (1, 1), (0, 0), (1, 1), 1, 1)
     transposed = _conv_transpose_program(False, (1, 1), (0, 0), (0, 0), (1, 1), 1, 1)
     other_padding = _conv_transpose_program(False, (2, 2), (0, 0), (1, 0), (1, 1), 1, 1)
-    assert normal.data != transposed.data != other_padding.data
+    assert transposed.data != other_padding.data
     assert transposed is _conv_transpose_program(False, (1, 1), (0, 0), (0, 0), (1, 1), 1, 1)
     rng = np.random.RandomState(19)
     source, weight, seed = [rng.uniform(-.2, .2, shape).astype(np.float32)
@@ -140,5 +122,5 @@ def test_programs_separate_transpose_geometry_and_normal_conv_backward():
         # The same ordinary geometry still runs correctly after the transpose
         # program was materialized; attribute program caches cannot leak modes.
         check(jt.nn.conv_transpose2d(jt.array(seed), jt.array(weight)),
-              reference(seed, weight, None, (1, 1), (0, 0), (0, 0), (1, 1), 1), "float32")
+              conv_transpose2d(seed, weight, None, (1, 1), (0, 0), (0, 0), (1, 1), 1), "float32")
         check(jt.nn.conv2d(jt.array(source), jt.array(weight)), expected, "float32")

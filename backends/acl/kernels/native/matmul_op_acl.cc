@@ -38,14 +38,13 @@ namespace jittor
     void MatMulOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
+        scratch->prepare(inputShapes, scratch->savedInputs, input_num);
+        for (size_t i = 0; i < input_num; ++i)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
-            {
-                shape.push_back(in_[input_idx]->shape[j]);
-            }
-            inputShapes.push_back(shape);
+            auto &shape = inputShapes[i];
+            const auto &dims = in_[i]->shape;
+            shape.resize(dims.size());
+            for (int j = 0; j < dims.size(); ++j) shape[j] = dims[j];
         }
         for (int idx = 0; idx < input_num; idx++)
         {

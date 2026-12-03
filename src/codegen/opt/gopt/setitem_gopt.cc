@@ -42,7 +42,7 @@ static inline bool is_kept_op(Node* op) {
 // A full, private reshape or autograd tape has no storage of its own.
 // Redirect its materializing producer, keeping both the view and tape edges.
 static Var* acl_slab_writer(Var* data, SmallVector<Var*, 4>& views) {
-    if (construction_target_backend(data) != BackendId::Acl) return nullptr;
+    if (construction_target_backend(data) != BackendId::Acl || !data->is_contiguous()) return nullptr;
     static OpId reshape = get_op_id("reshape"), tape = get_op_id("tape");
     static OpId matmul = get_op_id("mapped_matmul");
     Var* cur = data;
@@ -50,16 +50,19 @@ static Var* acl_slab_writer(Var* data, SmallVector<Var*, 4>& views) {
         auto* producer = cur->input();
         if (!producer || producer->outputs().size() != 1 || cur->outputs().size() != 1
                 || cur->is_finished() || cur->allocator || cur->holder || cur->share_next
-                || cur->flag(VarFlags::_kept) || cur->flags.get(NodeFlags::_fetch)
-                || !cur->is_contiguous())
+                || cur->flag(VarFlags::_kept) || cur->flags.get(NodeFlags::_fetch))
             return nullptr;
         if (!cur->is_sharing()) {
-            if (producer->is_storage_view() || producer->flag(OpFlags::_custom_flag))
+            if (!cur->is_contiguous() || producer->is_storage_view() || producer->flag(OpFlags::_custom_flag))
                 return nullptr;
             return producer->is_op(matmul) || producer->is_op(op_ids::transpose()) ? cur : nullptr;
         }
         auto* base = cur->share_src;
-        if ((!producer->is_op(reshape) && !producer->is_op(tape))
+        // A whole-buffer permutation may have a strided intermediate even
+        // when the final slice value is dense (e.g. two inverse transposes).
+        // Rebase the allocation under these views without changing strides.
+        const bool permutation = producer->is_op(op_ids::transpose()) && producer->is_storage_view();
+        if ((!producer->is_op(reshape) && !producer->is_op(tape) && !permutation)
                 || !base || producer->inputs().front() != base || cur->share_offset
                 || cur->size != base->size || cur->dtype() != base->dtype())
             return nullptr;
@@ -469,7 +472,6 @@ static void getitem_contiguous_inplace(GetitemOp* op) {
 void SetitemOp::graph_optimize() {
     // LOGir << "hello graph_optimize";
     setitem_inplace(this);
-    (void*)setitem_inplace;
 }
 
 static bool all_fusable_consumers(Var* v) {
@@ -602,9 +604,7 @@ void GetitemOp::graph_optimize() {
     // setitem_grad_opt(this);
     // (void)getitem_inplace;
     getitem_inplace(this);
-    (void*)getitem_inplace;
     getitem_contiguous_inplace(this);
-    (void*)getitem_contiguous_inplace;
     getitem_to_fusable_reindex(this);
 }
 

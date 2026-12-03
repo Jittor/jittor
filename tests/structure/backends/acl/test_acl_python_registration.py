@@ -72,6 +72,11 @@ def providers(monkeypatch):
     native.compiler = SimpleNamespace(has_acl=True)
     native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0),
                                   backend_device_name=lambda backend: "Ascend910B3")
+    def linear_layout(x, w, b):
+        return (x.ndim >= 2 and w.ndim == 2 and b.ndim == 1 and x.numel() > 0
+                and w.shape[0] > 0 and x.shape[-1] == w.shape[1] and b.shape[0] == w.shape[0]
+                and all(v.dtype == "float32" and v._storage_is_contiguous() for v in (x, w, b)))
+    native.core._dense_fp32_linear_layout = linear_layout
     native.flags = SimpleNamespace(no_grad=1, amp_reg=0)
     native.runtime = SimpleNamespace(use_cuda=1)
     native.ops = SimpleNamespace(arg_reduce=lambda *args: ("indices", "values"))

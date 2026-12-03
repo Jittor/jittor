@@ -1049,7 +1049,7 @@ namespace jittor
         launch_neural_pair<CrossEntropyLossOpRunner, CrossEntropyLossBackwardOpRunner>(op, [](auto &) {});
     }
 
-    static unordered_map<string, std::function<void(Op *)>> acl_ops = {
+    static const unordered_map<string, jit_op_entry_t> acl_ops = {
         {"mapped_activation", exec_mapped_activation},
         {"mapped_layer_norm", exec_mapped_layer_norm},
         {"mapped_batch_norm", exec_mapped_batch_norm},
@@ -1272,14 +1272,10 @@ namespace jittor
          }},
     };
 
-    static bool is_acl_random(const string &name)
-    {
-        return name == string("random") || name == string("curand_random");
-    }
-
     static void exec_mapped_acl_ops(Op *op)
     {
-        auto iter = acl_ops.find(op->name());
+        const string name = op->name();
+        auto iter = acl_ops.find(name);
         string unsupported;
         if (iter == acl_ops.end())
             unsupported = string("no registered ACL implementation for ") + op->name();
@@ -1292,11 +1288,11 @@ namespace jittor
             for (auto *output : op->outputs())
                 if (!acl_has_dtype(output->dtype()))
                     unsupported = string(op->name()) + " does not support output dtype " + string(output->dtype().to_cstring());
-            if (unsupported.empty() && op->name() == string("getitem"))
+            if (unsupported.empty() && name == "getitem")
                 unsupported = acl_getitem_unsupported_reason(op);
-            if (unsupported.empty() && op->name() == string("setitem"))
+            if (unsupported.empty() && name == "setitem")
                 unsupported = acl_setitem_unsupported_reason(op);
-            if (op->name() == string("argsort"))
+            if (name == "argsort")
             {
                 auto *sort = static_cast<ArgsortOp *>(op);
                 const auto dtype = sort->x->dtype();
@@ -1307,13 +1303,13 @@ namespace jittor
                 if (sort->y->dtype() != ns_int64)
                     unsupported = "argsort ACL indices must be int64 before output cast";
             }
-            if (op->name() == string("arg_reduce"))
+            if (name == "arg_reduce")
             {
                 auto *reduce = static_cast<ArgReduceOp *>(op);
                 USER_CHECK(reduce->op == ns_maximum || reduce->op == ns_minimum)
                     << "arg_reduce requires min or max";
             }
-            if (is_acl_random(op->name()))
+            if (name == "random" || name == "curand_random")
             {
                 auto *random = static_cast<RandomOp *>(op);
                 USER_CHECK(random->type == ns_uniform || random->type == ns_normal)

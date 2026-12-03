@@ -3,7 +3,7 @@ from collections.abc import Iterable
 import jittor as jt
 
 from ._code import acl_emit, acl_program
-from .._soc import allow_reduced_precision
+from .._soc import allow_reduced_precision, soc_name
 
 
 def _spatial_tuple(value, dimensions):
@@ -40,45 +40,72 @@ class ConvACL:
             inputs, stride, padding, dilation, groups, allow_reduced_precision())[0]
 
 
-_CONV_TRANSPOSE_PROGRAMS = {}
-
-
 def _conv_transpose_program(biased, stride, padding, output_padding, dilation,
-                            groups, cube_math_type):
-    key = (biased, stride, padding, output_padding, dilation, groups, cube_math_type)
-    program = _CONV_TRANSPOSE_PROGRAMS.get(key)
-    if program is None:
-        program = acl_program(
-            "Conv2d", 3 if biased else 2, 1,
-            attributes={
-                "convStrides": list(stride),
-                "convPads": list(padding),
-                "convDilations": list(dilation),
-                "group": groups,
-                "convOutPads": list(output_padding),
-                "cube_math_type": cube_math_type,
-                "is_transposed": True,
-            },
-        )
-        _CONV_TRANSPOSE_PROGRAMS[key] = program
-    return program
+                            groups, cube_math_type, backward=False):
+    count = 3 if biased else 2
+    return acl_program(
+        "Conv2dBackward" if backward else "Conv2d",
+        count + 1 if backward else count, count if backward else 1,
+        attributes={
+            "convStrides": stride, "convPads": padding,
+            "convDilations": dilation, "group": groups, "convOutPads": output_padding,
+            "cube_math_type": cube_math_type, "is_transposed": True,
+        })
+
+
+class _TransposeConv(jt.Function):
+    def __init__(self, geometry, shape):
+        self.geometry, self.shape = geometry, shape
+
+    def execute(self, x, weight, *bias):
+        self.inputs = (x, weight, *bias)
+        program = _conv_transpose_program(bool(bias), *self.geometry)
+        return acl_emit(program, self.inputs, [x.dtype], [self.shape])[0]
+
+    def grad(self, dout):
+        return _TransposeConvGrad(self.geometry, self.shape)(dout, *self.inputs)
+
+
+class _TransposeConvGrad(_TransposeConv):
+    def execute(self, dout, x, weight, *bias):
+        self.inputs = (dout, x, weight)
+        operands = (x, weight, *bias)
+        program = _conv_transpose_program(bool(bias), *self.geometry, backward=True)
+        return acl_emit(program, [dout, *operands], [v.dtype for v in operands],
+                        [v.shape for v in operands])
+
+    def grad(self, ux, uw, *ub):
+        # The transpose convolution is bilinear in x and weight. Differentiating
+        # its adjoint reuses the same convolution pair and precision policy.
+        dout, x, w = self.inputs
+        forward = _TransposeConv(self.geometry, self.shape)
+        adjoint = _TransposeConvGrad(self.geometry, self.shape)
+        terms = []
+        dx = dw = None
+        if ux is not None:
+            terms.append(forward(ux, w))
+            dw = adjoint(dout, ux, w)[1]
+        if uw is not None:
+            terms.append(forward(x, uw))
+            dx = adjoint(dout, x, uw)[0]
+        if ub and ub[0] is not None:
+            terms.append(ub[0].reshape(1, -1, 1, 1).broadcast(dout.shape))
+        ddout = sum(terms[1:], terms[0]) if terms else None
+        return (ddout, dx, dw, *(None for _ in ub))
 
 
 class ConvTranspose2dACL:
-    """Inference-only transpose convolution; admission is owned by neural.py."""
-
     def __call__(self, x, weight, bias, stride, padding, output_padding,
                  dilation, groups):
-        if not jt.flags.no_grad:
-            raise RuntimeError("ACL ConvTranspose2d requires no_grad; gradients are not implemented")
+        if not jt.flags.no_grad and not soc_name().startswith("Ascend910B"):
+            raise RuntimeError("ACL transpose convolution gradients require Ascend910B")
         output_shape = (x.shape[0], weight.shape[1] * groups) + tuple(
             (size - 1) * step - 2 * pad + dil * (kernel - 1) + out_pad + 1
             for size, kernel, step, pad, out_pad, dil in zip(
                 x.shape[2:], weight.shape[2:], stride, padding, output_padding, dilation)
         )
-        program = _conv_transpose_program(
-            bias is not None, tuple(stride), tuple(padding), tuple(output_padding),
-            tuple(dilation), groups, 1 if allow_reduced_precision() else 0,
-        )
-        inputs = [x, weight] if bias is None else [x, weight, bias]
-        return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
+        geometry = (tuple(stride), tuple(padding), tuple(output_padding),
+                    tuple(dilation), groups, int(allow_reduced_precision()))
+        func = _TransposeConv(geometry, output_shape)
+        inputs = (x, weight) if bias is None else (x, weight, bias)
+        return func(*inputs)

@@ -9,4 +9,12 @@ public:
 protected:
     void executeOp(AclOpRegistry::const_iterator &it) override;
 };
+
+class GridSampler2DBackwardOpRunner : public BaseOpRunner {
+public:
+    GridSampler2DBackwardOpRunner();
+
+protected:
+    void executeOp(AclOpRegistry::const_iterator &it) override;
+};
 }

@@ -149,12 +149,11 @@ namespace jittor
             outputMask[2] = false;
         }
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
-        auto &biasShape = outputShapes.size() == 3
-            ? outputShapes[2] : inputShapes[2];
-        auto biasSizes = aclCreateIntArray(&biasShape[0], 1);
+        const int64_t bias_channels = inputShapes[0][1];  // dout is NCHW or NCDHW
+        auto biasSizes = aclCreateIntArray(&bias_channels, 1);
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(),
                             in_[1]->shape.size() == 5 ? "Conv3dBackward" : "Conv2dBackward");
-        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, false, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
+        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, attr->is_transposed, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnConvolutionBackward, true);
 

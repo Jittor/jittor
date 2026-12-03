@@ -1,6 +1,7 @@
 #include "grid_sample_op_acl.h"
 #include "core/var.h"
 #include <aclnnop/aclnn_grid_sampler2d.h>
+#include <aclnnop/aclnn_grid_sampler2d_backward.h>
 
 namespace jittor {
 GridSampler2DOpRunner::GridSampler2DOpRunner()
@@ -8,9 +9,9 @@ GridSampler2DOpRunner::GridSampler2DOpRunner()
 
 void GridSampler2DOpRunner::executeOp(AclOpRegistry::const_iterator &it) {
     // Keep both tensors in ND: the input is logical NCHW, but grid is NHW2.
-    // This owner is deliberately limited to the measured inference subset.
-    USER_CHECK(string(acl_soc_name()).find("Ascend310P") == 0)
-        << "ACL grid sampling inference is validated on Ascend310P only";
+    const string soc = acl_soc_name();
+    USER_CHECK(soc.find("Ascend310P") == 0 || soc.find("Ascend910B") == 0)
+        << "ACL grid sampling requires Ascend310P or Ascend910B";
     USER_CHECK(inputShapes.size() == 2 && outputShapes.size() == 1
             && inputShapes[0].size() == 4 && inputShapes[1].size() == 4)
         << "ACL grid sampling requires rank-four input and grid";
@@ -30,5 +31,19 @@ void GridSampler2DOpRunner::executeOp(AclOpRegistry::const_iterator &it) {
         inputTensors[0], inputTensors[1], 0, 0, false,
         outputTensors[0], &workspaceSize, &executor);
     launch(ret, aclnnGridSampler2D, true);
+}
+
+GridSampler2DBackwardOpRunner::GridSampler2DBackwardOpRunner()
+    : BaseOpRunner("GridSampler2DBackward") {}
+
+void GridSampler2DBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it) {
+    const bool requested[] = {true, true};
+    std::unique_ptr<aclBoolArray, decltype(&aclDestroyBoolArray)> mask(
+        aclCreateBoolArray(requested, 2), aclDestroyBoolArray);
+    CHECK(mask);
+    ret = aclnnGridSampler2DBackwardGetWorkspaceSize(
+        inputTensors[0], inputTensors[1], inputTensors[2], 0, 0, false,
+        mask.get(), outputTensors[0], outputTensors[1], &workspaceSize, &executor);
+    launch(ret, aclnnGridSampler2DBackward, true);
 }
 }
