@@ -64,8 +64,8 @@ __device__ __forceinline__ AccT _jt_gs_unnormalize_with_grad(
 template <typename AccT>
 __device__ __forceinline__ AccT _jt_gs_clip(AccT x, int64_t size, AccT& grad_mult) {
     AccT hi = (AccT)(size - 1);
-    if (x < (AccT)0) { grad_mult = (AccT)0; return (AccT)0; }
-    if (x > hi) { grad_mult = (AccT)0; return hi; }
+    if (x <= (AccT)0) { grad_mult = (AccT)0; return (AccT)0; }
+    if (x >= hi) { grad_mult = (AccT)0; return hi; }
     grad_mult = (AccT)1;
     return x;
 }

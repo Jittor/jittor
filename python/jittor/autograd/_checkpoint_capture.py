@@ -51,6 +51,18 @@ def structure(spec):
     return spec[:-1] + (tuple(structure(s) for s in spec[-1]),)
 
 
+def _is_user_helper_callable(value):
+    if not isinstance(value, (types.FunctionType, functools.partial, types.MethodType)):
+        return False
+    target = value.func if isinstance(value, functools.partial) else (
+        value.__func__ if isinstance(value, types.MethodType) else value
+    )
+    if not isinstance(target, types.FunctionType):
+        return False
+    mod = getattr(target, "__module__", None) or ""
+    return not mod.startswith(("builtins", "jittor.", "compat.", "numpy."))
+
+
 def _contains_tensor(value, replacements, seen):
     # Keep recursion at module scope: a local recursive function closes over
     # itself and replacements, retaining replay tensors until cyclic GC.
@@ -63,6 +75,23 @@ def _contains_tensor(value, replacements, seen):
         return any(_contains_tensor(v, replacements, seen) for v in value.values())
     if isinstance(value, (tuple, list)):
         return any(_contains_tensor(v, replacements, seen) for v in value)
+    if isinstance(value, functools.partial):
+        return (_contains_tensor(value.func, replacements, seen)
+                or _contains_tensor(value.args, replacements, seen)
+                or _contains_tensor(value.keywords, replacements, seen))
+    if isinstance(value, types.MethodType):
+        return _contains_tensor(value.__func__, replacements, seen)
+    if isinstance(value, types.FunctionType):
+        if (_contains_tensor(value.__defaults__, replacements, seen)
+                or _contains_tensor(value.__kwdefaults__, replacements, seen)):
+            return True
+        if any(_contains_tensor(c.cell_contents, replacements, seen) for c in value.__closure__ or ()):
+            return True
+        for name in value.__code__.co_names:
+            candidate = value.__globals__.get(name)
+            if isinstance(candidate, (Var, tuple, list, dict)) or _is_user_helper_callable(candidate):
+                if _contains_tensor(candidate, replacements, seen):
+                    return True
     return False
 
 
@@ -147,7 +176,7 @@ class Capture:
                 self._visit(cell.cell_contents)
             for name in value.__code__.co_names:
                 candidate = value.__globals__.get(name)
-                if isinstance(candidate, (Var, Module, tuple, list, dict)):
+                if isinstance(candidate, (Var, Module, tuple, list, dict)) or _is_user_helper_callable(candidate):
                     self._visit(candidate)
         elif isinstance(value, dict):
             for item in value.values():
@@ -186,12 +215,9 @@ class Capture:
                                      *self._rebind(value.args, replacements, memo),
                                      **self._rebind(value.keywords or {}, replacements, memo))
         if isinstance(value, types.FunctionType):
-            namespace = value.__globals__
-            changed = {name: self._rebind(namespace[name], replacements, memo)
-                       for name in value.__code__.co_names
-                       if name in namespace and isinstance(namespace[name], (Var, tuple, list, dict))}
-            if changed:
-                namespace = dict(namespace, **changed)
+            if not _contains_tensor(value, replacements, set()):
+                return value
+            namespace = dict(value.__globals__)
             def cell(item):
                 return (lambda: item).__closure__[0]
             closure = tuple(cell(self._rebind(c.cell_contents, replacements, memo))
@@ -200,6 +226,13 @@ class Capture:
                                         self._rebind(value.__defaults__, replacements, memo), closure)
             result.__kwdefaults__ = self._rebind(value.__kwdefaults__, replacements, memo)
             memo[id(value)] = result
+            for name in value.__code__.co_names:
+                if name in value.__globals__:
+                    orig = value.__globals__[name]
+                    if isinstance(orig, (Var, tuple, list, dict)) or _is_user_helper_callable(orig):
+                        rebound = self._rebind(orig, replacements, memo)
+                        if rebound is not orig:
+                            namespace[name] = rebound
             return result
         if isinstance(value, dict):
             result = type(value)()

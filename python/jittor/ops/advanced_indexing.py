@@ -287,9 +287,10 @@ def _segment_reduce(x, dim, index, src, jt_op):
     reindex_reduce (PULL-based, race-free) rather than scatter's setitem-reduce,
     because jittor's CUDA min/max setitem-reduce is buggy for multi-column index
     patterns (deterministically drops contributions; tracked core bug). '''
-    from .shape_ops import t
     d = dim if dim >= 0 else dim + x.ndim
-    nd = src.ndim
+    nd = index.ndim
+    if tuple(src.shape) != tuple(index.shape):
+        src = src[tuple(slice(0, int(s)) for s in index.shape)]
     coords = ",".join(f"i{t}" for t in range(nd))
     exprs = [("@e0(" + coords + ")") if k == d else f"i{k}" for k in range(nd)]
     return src.reindex_reduce(jt_op, list(x.shape), exprs, extras=[index])
@@ -303,20 +304,39 @@ def scatter_reduce(x, dim, index, src, reduce, include_self=True):
     import jittor as jt
     if reduce != 'mean' and reduce not in jt.misc._SCATTER_REDUCE_JT:
         raise NotImplementedError(f"scatter_reduce reduce='{reduce}' not supported (tracked)")
+    d = _indexing_dim("scatter_reduce", x, dim)
+    if index.ndim != x.ndim or src.ndim != x.ndim:
+        raise RuntimeError(
+            f"scatter_reduce expects self, index, and src to have the same number of dimensions, "
+            f"got {x.ndim}, {index.ndim}, and {src.ndim}"
+        )
+    for k in range(x.ndim):
+        if int(index.shape[k]) > int(src.shape[k]):
+            raise RuntimeError(
+                f"scatter_reduce expects index.size({k}) ({int(index.shape[k])}) <= "
+                f"src.size({k}) ({int(src.shape[k])})"
+            )
+        if k != d and int(index.shape[k]) > int(x.shape[k]):
+            raise RuntimeError(
+                f"scatter_reduce expects index.size({k}) ({int(index.shape[k])}) <= "
+                f"self.size({k}) ({int(x.shape[k])})"
+            )
+    if tuple(src.shape) != tuple(index.shape):
+        src = src[tuple(slice(0, int(s)) for s in index.shape)]
     # count of src elements landing in each output cell (race-free reindex_reduce)
-    ones_like_src = jt.ones(src.shape, x.dtype)
-    count = jt.misc._segment_reduce(x, dim, index, ones_like_src, "add")
+    ones_like_index = jt.ones(index.shape, x.dtype)
+    count = jt.misc._segment_reduce(x, d, index, ones_like_index, "add")
     hit = count > 0
     if reduce == 'mean':
         s = jt.misc._segment_reduce(
-            x, dim, index, src, "add",
+            x, d, index, src, "add",
         )                                                            # sum of src per cell
         if include_self:
             return (x + s) / (count + jt.ones(x.shape, x.dtype))
         return jt.ternary(hit, s / count.maximum(jt.ones(x.shape, x.dtype)), x)
     jr = jt.misc._SCATTER_REDUCE_JT[reduce]
     contrib = jt.misc._segment_reduce(
-        x, dim, index, src, jr,
+        x, d, index, src, jr,
     )                                                               # identity where unreceived
     if include_self:
         if jr == 'add':       return x + contrib

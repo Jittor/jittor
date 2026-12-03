@@ -8,6 +8,11 @@ from . import common, shard
 
 
 def _checkpoint_entries(module):
+    exported_keys = {}
+    for key, value in module.state_dict().items():
+        state, entry = shard._fsdp_param_entry(value)
+        if state is not None and entry is not None:
+            exported_keys.setdefault((id(state), id(entry)), key)
     module_names = {id(child): name for name, child in module.named_modules()}
     for child in shard._iter_fsdp_modules(module, recurse=True):
         state = getattr(child, "_fsdp_state", None)
@@ -15,7 +20,9 @@ def _checkpoint_entries(module):
             continue
         prefix = module_names.get(id(child), "")
         for entry in state.true_fsdp_params:
-            name = "{}.{}".format(prefix, entry.name) if prefix else entry.name
+            name = exported_keys.get((id(state), id(entry)))
+            if name is None:
+                name = "{}.{}".format(prefix, entry.name) if prefix else entry.name
             yield name, state, entry
 
 
