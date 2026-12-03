@@ -6,13 +6,22 @@ bridge. Mutable dispatch state belongs to the active installation context.
 
 from __future__ import absolute_import
 
-import enum
 import re
 from typing import Any, Optional, Tuple, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..transaction import InstallTransaction, current_transaction, _MISSING
-from .library_metadata import _infer_schema, _install_dispatch_key_surface
+from .library_metadata import (
+    Tag,
+    _CPU_DISPATCH_ORDER,
+    _CUDA_DISPATCH_ORDER,
+    _DEVICE_DISPATCH_KEYS,
+    _FAKE_ONLY_KEYS,
+    _argument_residency,
+    _dispatch_order,
+    _infer_schema,
+    _install_dispatch_key_surface,
+)
 
 
 def _set_item(mapping, key, value):
@@ -29,88 +38,6 @@ def _set_attr(target, key, value):
         transaction.mutate_attr(target, key, value)
     else:
         setattr(target, key, value)
-
-
-class Tag(enum.Enum):
-    """Operator metadata tags exposed by ``torch.Tag``."""
-
-    core = 0
-    cudagraph_unsafe = 1
-    data_dependent_output = 2
-    dynamic_output_shape = 3
-    flexible_layout = 4
-    generated = 5
-    inplace_view = 6
-    maybe_aliasing_or_mutating = 7
-    needs_contiguous_strides = 8
-    needs_exact_strides = 9
-    needs_fixed_stride_order = 10
-    nondeterministic_bitwise = 11
-    nondeterministic_seeded = 12
-    pointwise = 13
-    pt2_compliant_tag = 14
-    reduction = 15
-    view_copy = 16
-
-
-# Dispatch keys, in the order torch's dispatcher would consider them for a real
-# (non-meta) tensor of each residency.  "Meta" is deliberately absent from both
-# lists: a meta kernel returns a correctly-shaped tensor holding NOTHING, so
-# serving a real call from it produces fake numbers silently.
-_CUDA_DISPATCH_ORDER = (
-    "CUDA", "AutogradCUDA", "PrivateUse1", "AutogradPrivateUse1",
-    "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
-)
-_CPU_DISPATCH_ORDER = (
-    "CPU", "AutogradCPU",
-    "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
-)
-_FAKE_ONLY_KEYS = ("Meta", "FakeTensor", "SparseCPU", "SparseCUDA")
-_DEVICE_DISPATCH_KEYS = {
-    "cpu": "CPU",
-    "cuda": "CUDA",
-    "default": "CompositeExplicitAutograd",
-}
-
-
-def _dispatch_order(residency):
-    order = _CUDA_DISPATCH_ORDER if residency == "cuda" else _CPU_DISPATCH_ORDER
-
-    # Autocast is a thread-local dtype policy and its dispatch key outranks the
-    # ordinary backend key in torch.  Query the policy for the tensor's actual
-    # residency: a CPU autocast context must not affect a CUDA registration (or
-    # vice versa), and an enabled=False nested context returns None here.
-    from .amp import autocast_dtype
-
-    if autocast_dtype(residency) is None:
-        return order
-    key = "AutocastCUDA" if residency == "cuda" else "AutocastCPU"
-    return (key,) + order
-
-
-def _argument_residency(args, kwargs):
-    """"cuda" or "cpu", from the first tensor argument -- as torch dispatches."""
-    import jittor as jt
-
-    from .types import _var_is_cpu_resident
-
-    def walk(value):
-        if isinstance(value, jt.Var):
-            return "cpu" if _var_is_cpu_resident(value) else "cuda"
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                found = walk(item)
-                if found is not None:
-                    return found
-        return None
-
-    for value in list(args) + list((kwargs or {}).values()):
-        found = walk(value)
-        if found is not None:
-            return found
-    return "cuda" if getattr(jt.flags, "use_cuda", 0) else "cpu"
 
 
 class _AutogradContext:
