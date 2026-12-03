@@ -1917,6 +1917,15 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
         # accepts -inf and can preserve it exactly, including in float16.
         if replace_infinity:
             neg_inf = jt.isinf(bias) & (bias < 0)
+            has_neg_inf_row = neg_inf.any(dim=-1, keepdims=True)
+            # If a live row has a finite bias <= -1e8 alongside -inf, replacing
+            # -inf with -1e9 could let the masked key beat valid entries.
+            if bool((live & has_neg_inf_row & (top <= -1e8)).any().item()):
+                if cap is not None:
+                    cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
+                elif not tracing:
+                    _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
+                return None, None
             bias = jt.ternary(neg_inf, jt.array(-1e9).float32().broadcast(bias.shape), bias)
         bias = jt.ternary(live, bias, jt.zeros_like(bias))
     if cap is not None:

@@ -480,8 +480,8 @@ __device__ __forceinline__ float eval_pointwise_loss(float x, float t, float par
     } else if constexpr (KIND == 6) {
         return ::expf(t) * (t - x);
     } else {
-        // bce_with_logits (clamped +/-50 for +/-inf safety, matching loss.py)
-        float cx = x < -50.0f ? -50.0f : (x > 50.0f ? 50.0f : x);
+        // bce_with_logits (clamp only non-finite +/-inf for NaN safety, matching loss.py)
+        float cx = ::isfinite(x) ? x : (x < 0.0f ? -50.0f : 50.0f);
         float max_val = (-cx > 0.0f) ? -cx : 0.0f;
         return (1.0f - t) * cx + max_val + ::log1pf(::expf(-::fabsf(cx)));
     }

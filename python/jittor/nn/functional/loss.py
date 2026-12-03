@@ -212,6 +212,10 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
             % (output.shape[0], target.shape[0], list(target_shape)))
     target_weight = ((target >= 0) & (target < output.shape[1])).float32()
     if weight is not None:
+        if weight.ndim != 1 or int(weight.shape[0]) != int(output.shape[1]):
+            raise jt.JittorShapeError(
+                "cross_entropy_loss: weight must have shape (%d,), got %s"
+                % (int(output.shape[1]), list(weight.shape)))
         safe_target = target if ignore_index is None else jt.ternary(
             target == ignore_index, jt.zeros_like(target), target)
         target_weight = target_weight * weight[safe_target]
@@ -369,7 +373,10 @@ def cosine_embedding_loss(input1, input2, target, margin=0.0,
 
 
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
-    variance = jt.maximum(var, eps)
+    # Match PyTorch: clamp variance at eps in forward while preserving unit
+    # derivative with respect to `var` even where `var < eps`.
+    clamped = jt.maximum(var, eps)
+    variance = var + (clamped - var).detach()
     loss = 0.5 * (jt.log(variance) + (input - target) ** 2 / variance)
     if full:
         loss = loss + 0.5 * 1.8378770664093453
@@ -456,9 +463,10 @@ def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=Non
 
     # The stable formula below is exact for any FINITE logit, but literal +/-inf
     # (e.g. Grounding-DINO's ContrastiveEmbed masks padding logits with -inf) makes
-    # (1-target)*(-inf) and inf-inf produce NaN. Clamp to +/-50 — sigmoid is fully
-    # saturated there, so loss/grad for finite logits are unchanged; only inf is removed.
-    output = jt.minimum(jt.maximum(output, -50.0), 50.0)
+    # (1-target)*(-inf) and inf-inf produce NaN. Only clamp non-finite entries so
+    # large finite wrong-sign logits retain accurate loss and non-zero gradients.
+    clamped = jt.minimum(jt.maximum(output, -50.0), 50.0)
+    output = jt.ternary(jt.isfinite(output), output, clamped)
     max_val = jt.maximum(-output, 0.0)
     log_term = jt.log1p((-jt.abs(output)).exp())
     if pos_weight is not None:

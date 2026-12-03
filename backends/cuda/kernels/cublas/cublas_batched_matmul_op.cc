@@ -299,7 +299,9 @@ void CublasBatchedMatmulOp::jit_run() {
         || b->dtype() == ns_float64 || c->dtype() == ns_float64
         || c->dtype() == ns_complex128;
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32) {
+    if (alpha == 1.0f
+        && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
+        && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()) {
         const bool small_3x3 = (batch_size >= 64 && n <= 4 && m <= 4 && k <= 4);
         const bool tiny_k = (batch_size <= 65535 && m <= 4 && k >= 32
                              && ((k + 127) / 128) <= 65535 && ((n + 7) / 8) <= 65535);

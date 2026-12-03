@@ -374,6 +374,23 @@ template <> struct int_mapper<double> {
     inline static __device__ src from_int(target a) { return __longlong_as_double((long long)a); }
 };
 
+#ifdef JT_CPLX_HD
+template <> struct int_mapper<jittor::complex64> {
+    typedef jittor::complex64 src;
+    typedef unsigned long long int target;
+    inline static __device__ target to_int(src a) {
+        unsigned int r = __float_as_uint(a.real);
+        unsigned int i = __float_as_uint(a.imag);
+        return ((target)i << 32) | (target)r;
+    }
+    inline static __device__ target* to_intp(src* a) { return (target*)a; }
+    inline static __device__ src from_int(target a) {
+        return src(__uint_as_float((unsigned int)(a & 0xffffffffull)),
+                   __uint_as_float((unsigned int)(a >> 32)));
+    }
+};
+#endif
+
 template<class T> __device__
 T cuda_atomic_mul(T* a, T b) {
     auto old_f = *a;

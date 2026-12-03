@@ -284,7 +284,11 @@ class Optimizer(object):
         total_norm = jt.norm(jt.concat(flat_grads), norm_type)
         clip_coef = jt.minimum(max_norm / (total_norm + 1e-6), 1.0)
         for g in grads:
-            _update_preserve_dtype(g, g * clip_coef.cast(g.dtype))
+            dname = str(g.dtype)
+            if dname in ("float16", "bfloat16"):
+                _update_preserve_dtype(g, (g.float32() * clip_coef).cast(g.dtype))
+            else:
+                _update_preserve_dtype(g, g * clip_coef.cast(g.dtype))
 
     @property
     def defaults(self):

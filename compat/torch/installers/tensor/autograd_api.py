@@ -289,7 +289,11 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
             else:
                 grad_det = grad_cast.detach()
                 grad_det.stop_grad()
-                self = (self * grad_det).sum()
+                from jittor._core.dtypes import dtype_name as _dtype_name
+                if _dtype_name(self.dtype).startswith("complex"):
+                    self = (self * grad_det.conj()).real.sum()
+                else:
+                    self = (self * grad_det).sum()
     # Materialize the loss's FORWARD graph before computing gradients. A custom
     # CUDA-ext Function (3DGS rasterizer / fused-ssim) writes its outputs
     # out-of-band; if the forward is left lazy, jt.grad recomputes that

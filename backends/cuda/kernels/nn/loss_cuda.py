@@ -37,7 +37,10 @@ __device__ __forceinline__ void _jt_online_merge(
 ) {
     if (s_b == (AccT)0) return;
     if (s_a == (AccT)0) { m_a = m_b; s_a = s_b; return; }
-    if (m_a >= m_b) {
+    if (m_a == m_b) {
+        // Avoid (-inf) - (-inf) = NaN when merging two -inf partial maxima.
+        s_a = s_a + s_b;
+    } else if (m_a > m_b) {
         s_a = s_a + s_b * _jt_loss_exp(m_b - m_a);
     } else {
         s_a = s_b + s_a * _jt_loss_exp(m_a - m_b);
@@ -103,6 +106,8 @@ __global__ void _jt_ce_fwd_k(
             if (s == (AccT)0) {
                 m = v;
                 s = (AccT)1;
+            } else if (v == m) {
+                s += (AccT)1;
             } else if (v > m) {
                 s = s * _jt_loss_exp(m - v) + (AccT)1;
                 m = v;
@@ -298,8 +303,9 @@ __global__ void _jt_bce_logits_elem_k(
          i < n;
          i += (int64_t)gridDim.x * blockDim.x) {
         AccT x = (AccT)xp[i];
-        if (x < (AccT)(-50)) x = (AccT)(-50);
-        else if (x > (AccT)50) x = (AccT)50;
+        if (!::isfinite(x)) {
+            x = (x < (AccT)0) ? (AccT)(-50) : (AccT)50;
+        }
         AccT t = (AccT)tp[i];
         AccT max_v = (-x > (AccT)0) ? -x : (AccT)0;
         AccT loss = ((AccT)1 - t) * x + max_v + _jt_loss_log1p(_jt_loss_exp(-_jt_loss_fabs(x)));
@@ -323,8 +329,9 @@ __global__ void _jt_bce_logits_reduce_k(
          i < n;
          i += (int64_t)gridDim.x * blockDim.x) {
         AccT x = (AccT)xp[i];
-        if (x < (AccT)(-50)) x = (AccT)(-50);
-        else if (x > (AccT)50) x = (AccT)50;
+        if (!::isfinite(x)) {
+            x = (x < (AccT)0) ? (AccT)(-50) : (AccT)50;
+        }
         AccT t = (AccT)tp[i];
         AccT max_v = (-x > (AccT)0) ? -x : (AccT)0;
         acc += ((AccT)1 - t) * x + max_v + _jt_loss_log1p(_jt_loss_exp(-_jt_loss_fabs(x)));
@@ -384,11 +391,20 @@ __global__ void _jt_bce_logits_bwd_k(
         AccT raw_x = (AccT)xp[i];
         AccT x = raw_x;
         AccT clamp_mask = (AccT)1;
-        if (x < (AccT)(-50)) { x = (AccT)(-50); clamp_mask = (AccT)0; }
-        else if (x > (AccT)50) { x = (AccT)50; clamp_mask = (AccT)0; }
+        if (!::isfinite(x)) {
+            x = (x < (AccT)0) ? (AccT)(-50) : (AccT)50;
+            clamp_mask = (AccT)0;
+        }
         AccT t = (AccT)tp[i];
         AccT g = (red_mode == 0) ? dl_p[i] : g_scalar;
-        AccT sig = (AccT)1 / ((AccT)1 + _jt_loss_exp(-x));
+        AccT sig;
+        if (x >= (AccT)0) {
+            AccT e = _jt_loss_exp(-x);
+            sig = (AccT)1 / ((AccT)1 + e);
+        } else {
+            AccT e = _jt_loss_exp(x);
+            sig = e / ((AccT)1 + e);
+        }
         dxp[i] = (T)(g * (sig - t) * clamp_mask);
         dtp[i] = (T)(-g * x);
     }
@@ -544,6 +560,12 @@ def _cross_entropy_cuda(output, target, weight=None, ignore_index=None, reductio
         )
     if x.shape[0] == 0 or x.shape[1] == 0:
         return None
+    if weight is not None:
+        if weight.ndim != 1 or int(weight.shape[0]) != int(x.shape[1]):
+            raise jt.JittorShapeError(
+                "cross_entropy_loss: weight must have shape (%d,), got %s"
+                % (int(x.shape[1]), list(weight.shape))
+            )
 
     ctx = dispatch_context(x)
     if ctx.backend == "cuda":
@@ -708,6 +730,12 @@ def _nll_loss_cuda(output, target, weight=None, ignore_index=-100, reduction="me
         return None
     if output.shape[0] == 0 or output.shape[1] == 0:
         return None
+    if weight is not None:
+        if weight.ndim != 1 or int(weight.shape[0]) != int(output.shape[1]):
+            raise jt.JittorShapeError(
+                "nll_loss: weight must have shape (%d,), got %s"
+                % (int(output.shape[1]), list(weight.shape))
+            )
     if weight is not None and not jt.flags.no_grad and weight.requires_grad:
         return None
 

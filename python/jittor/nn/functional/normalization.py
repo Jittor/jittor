@@ -59,27 +59,55 @@ def _bn_normalize(x, mean, var, dims, eps):
     return cls.apply(x, mean, var)
 
 
-def _batch_statistics(x, dims, sync):
-    """Mean and variance over ``dims``, optionally reduced across ranks.
-
-    Two passes on purpose. ``E[x^2] - E[x]^2`` -- what the sync branch used --
-    cancels catastrophically as soon as the mean is large next to the standard
-    deviation, and it was used *only* for synchronized normalization, so the error appeared when the
-    job was distributed and nowhere else.
-
-    The variance is reduced after the mean, so the all-reduced value is the true
-    global two-pass variance and a world of one reproduces the single-process
-    numbers exactly. That is two collectives, the same count as the old
-    ``(mean, E[x^2])`` pair.
-    """
-    xmean = jt.mean(x, dims=dims)
-    if sync:
-        from jittor import distributed as dist
-        xmean = dist.all_reduce(xmean, op="mean")
+def _batch_statistics_with_count(x, dims, sync, process_group=None):
+    """Mean, variance, and total sample count over ``dims``, optionally synced."""
+    if not sync:
+        xmean = jt.mean(x, dims=dims)
+        deviation = x - xmean.broadcast(x, dims)
+        xvar = jt.mean(deviation * deviation, dims=dims)
+        count = 1
+        for dim in dims:
+            count *= int(x.shape[dim])
+        return xmean, xvar, count
+    from jittor import distributed as dist
+    local_count = 1
+    for dim in dims:
+        local_count *= int(x.shape[dim])
+    local_sum = jt.sum(x, dims=dims)
+    global_sum = dist.all_reduce(local_sum, op="sum", group=process_group)
+    if global_sum is None:
+        global_sum = local_sum
+    # Match device/dtype of local_sum for count reduction.
+    ctx = dispatch_context(local_sum)
+    cur = dispatch_context()
+    if ctx.backend == "cpu" and cur.backend != "cpu":
+        with jt.flag_scope(use_cuda=0):
+            count_val = jt.full((1,), float(local_count), dtype=local_sum.dtype).cpu()
+    else:
+        count_val = jt.full((1,), float(local_count), dtype=local_sum.dtype)
+        if ctx.backend == "cpu":
+            count_val = count_val.cpu()
+        elif ctx.device_id >= 0 and getattr(count_val, "device_id", -1) != ctx.device_id:
+            count_val = count_val.to_device(ctx.device_id)
+    count_val = count_val.stop_grad()
+    global_count = dist.all_reduce(count_val, op="sum", group=process_group)
+    if global_count is None:
+        global_count = count_val
+    denom = global_count.maximum(1.0)
+    xmean = global_sum / denom
     deviation = x - xmean.broadcast(x, dims)
-    xvar = jt.mean(deviation * deviation, dims=dims)
-    if sync:
-        xvar = dist.all_reduce(xvar, op="mean")
+    local_sq = jt.sum(deviation * deviation, dims=dims)
+    global_sq = dist.all_reduce(local_sq, op="sum", group=process_group)
+    if global_sq is None:
+        global_sq = local_sq
+    xvar = global_sq / denom
+    return xmean, xvar, global_count
+
+
+def _batch_statistics(x, dims, sync, process_group=None):
+    """Mean and variance over ``dims``, optionally reduced across ranks."""
+    xmean, xvar, _ = _batch_statistics_with_count(
+        x, dims, sync, process_group=process_group)
     return xmean, xvar
 
 
@@ -116,7 +144,7 @@ def _affine(xhat, weight, bias, num_features, ndim):
     return xhat * weight + bias
 
 
-def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
+def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None):
     """Training-mode batch norm. Returns ``(y, mean, var)``.
 
     The single body behind ``nn.BatchNorm.execute`` and
@@ -145,7 +173,7 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
                 return fast
         elif selected is not None:
             return (selected(x, weight, bias, eps),) + _batch_statistics(x, dims, sync)
-    xmean, xvar = _batch_statistics(x, dims, sync)
+    xmean, xvar = _batch_statistics(x, dims, sync, process_group=process_group)
     xhat = _bn_normalize(x, xmean, xvar, dims, eps)
     return _affine(xhat, weight, bias, x.shape[1], x.ndim), xmean, xvar
 
@@ -250,8 +278,14 @@ def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
     return scale, shift
 
 
-def _unbiased(var, x, dims, world_size=1):
+def _unbiased(var, x, dims, world_size=1, total_count=None):
     """Bessel-corrected variance for the running buffer, as torch stores it."""
+    if total_count is not None:
+        if isinstance(total_count, jt.Var):
+            safe_denom = (total_count - 1.0).maximum(1.0)
+            factor = jt.ternary(total_count > 1.0, total_count / safe_denom, jt.ones_like(total_count))
+            return var * factor
+        return var * (total_count / (total_count - 1)) if total_count > 1 else var
     count = world_size
     for dim in dims:
         count *= x.shape[dim]
