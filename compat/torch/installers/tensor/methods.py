@@ -357,7 +357,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.__itruediv__ = _api_div
     # in-place unary math ops (recurrent_gemma uses x.log_(); common torch idioms)
     for name, implementation in _UNARY_INPLACE_APIS.items():
-        if name in ("abs_", "erf_") or not hasattr(Var, name):
+        if name in ("abs_", "erf_", "rsqrt_") or not hasattr(Var, name):
             setattr(Var, name, implementation)
     # torch.clamp(input, min=None, max=None) and Tensor.clamp(min=, max=)
     # accept min/max as keyword args, either of which may be None. jittor's
