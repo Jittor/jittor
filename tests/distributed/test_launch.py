@@ -27,7 +27,9 @@ import tempfile
 import time
 import unittest
 
-from _helpers.child_process import PYTHON, run_python_child
+import pytest
+
+from _helpers.child_process import DEFAULT_TIMEOUT, PYTHON, run_python_child
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LAUNCH = _REPO_ROOT / "python" / "jittor" / "distributed" / "launch.py"
@@ -84,7 +86,7 @@ print("ranks=" + repr({k: os.environ.get(k) for k in keys}), flush=True)
 """
 
 
-def _launch(nproc, code, logdir, timeout):
+def _launch(nproc, code, logdir, timeout, *, env=None):
     # Through _helpers.child_process: the launcher itself imports jittor (for
     # the peer-access probe) and passes its environment down to every rank, so
     # an unpinned PYTHONPATH here would put another checkout in all of them.
@@ -95,7 +97,7 @@ def _launch(nproc, code, logdir, timeout):
     done = run_python_child(
         [os.fspath(_LAUNCH), "-n", str(nproc), "--backend", "nccl",
          "--logdir", logdir, "--", PYTHON, "-c", code],
-        cwd=_REPO_ROOT, merge_stderr=True, timeout=timeout)
+        cwd=_REPO_ROOT, merge_stderr=True, timeout=timeout, env=env)
     elapsed = time.time() - start
     monotonic_end = time.monotonic_ns()
     # Diagnostic only: the original elapsed value and all assertions remain.
@@ -121,7 +123,40 @@ def _launch(nproc, code, logdir, timeout):
     return done, elapsed
 
 
+# Keep one class fixture under loadgroup. The private warm cache isolates
+# launcher timing from unrelated tests; cold compilation is explicit setup.
+@pytest.mark.xdist_group(name="launch_failure_propagation")
 class TestLaunchFailurePropagation(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._launch_cache = tempfile.TemporaryDirectory(prefix="jittor-launch-")
+        cls._launch_env = {
+            "JITTOR_HOME": os.fspath(Path(cls._launch_cache.name, "home")),
+            "JITTOR_SHARED_CACHE": "",
+        }
+        try:
+            # Real backend/device discovery and peer-access probe, unchanged.
+            done, _ = _launch(
+                1, "pass", os.fspath(Path(cls._launch_cache.name, "warmup")),
+                timeout=DEFAULT_TIMEOUT, env=cls._launch_env)
+            if done.returncode != 0:
+                raise AssertionError("launcher cache warmup failed:\n" + done.stdout)
+        except BaseException:
+            # The child helper reaps on return and kills the owned process
+            # group before raising on timeout/interruption.
+            cls._launch_cache.cleanup()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            # Calls are synchronous: launcher main stops/reaps ranks, then
+            # run_python_child drains/reaps the launcher before returning.
+            cls._launch_cache.cleanup()
+        finally:
+            super().tearDownClass()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -135,7 +170,7 @@ class TestLaunchFailurePropagation(unittest.TestCase):
         gave up -- which is why the subprocess timeout here is 120s and not the
         600s rank 0 would otherwise take.
         """
-        done, elapsed = _launch(4, _RANK_0_SLEEPS, self.tmp.name, timeout=120)
+        done, elapsed = _launch(4, _RANK_0_SLEEPS, self.tmp.name, timeout=120, env=self._launch_env)
         self.assertEqual(done.returncode, 7, done.stdout[-3000:])
         self.assertLess(elapsed, 60,
                         "launcher took %.0fs: it is still waiting in rank "
@@ -155,7 +190,7 @@ class TestLaunchFailurePropagation(unittest.TestCase):
         started on the same path see a peer that is not there.
         """
         Path(self.tmp.name).mkdir(exist_ok=True)
-        _launch(2, _RANK_0_SLEEPS, self.tmp.name, timeout=120)
+        _launch(2, _RANK_0_SLEEPS, self.tmp.name, timeout=120, env=self._launch_env)
         left = sorted(p for p in os.listdir(self.tmp.name)
                       if "rootinfo" in p or ".hb" in p)
         self.assertEqual(left, [], "left behind: %s" % left)
@@ -168,7 +203,7 @@ class TestLaunchFailurePropagation(unittest.TestCase):
         gigabytes per extra card, for nothing. One cache is what the mpirun
         path has always used; jittor.lock serializes the builds.
         """
-        done, _ = _launch(3, _PRINT_CACHE_NAME, self.tmp.name, timeout=120)
+        done, _ = _launch(3, _PRINT_CACHE_NAME, self.tmp.name, timeout=120, env=self._launch_env)
         self.assertEqual(done.returncode, 0, done.stdout[-3000:])
         names = set()
         for rank in range(3):
@@ -186,7 +221,7 @@ class TestLaunchFailurePropagation(unittest.TestCase):
         the launcher contract; these aliases make the launcher a drop-in
         replacement for torchrun.
         """
-        done, _ = _launch(2, _PRINT_TORCHRUN_RANKS, self.tmp.name, timeout=120)
+        done, _ = _launch(2, _PRINT_TORCHRUN_RANKS, self.tmp.name, timeout=120, env=self._launch_env)
         self.assertEqual(done.returncode, 0, done.stdout[-3000:])
         for rank in range(2):
             text = Path(self.tmp.name, "rank%d.log" % rank).read_text()
@@ -203,7 +238,7 @@ class TestLaunchFailurePropagation(unittest.TestCase):
 
     def test_ranks_get_torchrun_variables(self):
         """RANK/WORLD_SIZE/LOCAL_RANK and one MASTER_ADDR/MASTER_PORT for all."""
-        done, _ = _launch(2, _PRINT_TORCH_ENV, self.tmp.name, timeout=120)
+        done, _ = _launch(2, _PRINT_TORCH_ENV, self.tmp.name, timeout=120, env=self._launch_env)
         self.assertEqual(done.returncode, 0, done.stdout[-3000:])
         masters = set()
         for rank in range(2):
@@ -218,7 +253,7 @@ class TestLaunchFailurePropagation(unittest.TestCase):
     def test_env_rendezvous_reaches_every_rank(self):
         store = _REPO_ROOT / "python" / "jittor" / "distributed" / "store.py"
         done, _ = _launch(2, _ENV_RENDEZVOUS.replace("STORE_PATH", repr(os.fspath(store))),
-                          self.tmp.name, timeout=120)
+                          self.tmp.name, timeout=120, env=self._launch_env)
         self.assertEqual(done.returncode, 0, done.stdout[-3000:])
         for rank in range(2):
             text = Path(self.tmp.name, "rank%d.log" % rank).read_text()
