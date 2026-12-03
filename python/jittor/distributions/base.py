@@ -104,6 +104,10 @@ class Distribution:
     def entropy(self):
         raise NotImplementedError
 
+    @property
+    def stddev(self):
+        return self.variance.sqrt()
+
 class Independent(Distribution):
     ''' torch.distributions.Independent: reinterpret the last
     `reinterpreted_batch_ndims` batch dims of `base_distribution` as event dims, i.e.

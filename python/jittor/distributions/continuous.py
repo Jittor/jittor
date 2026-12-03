@@ -68,6 +68,14 @@ class Normal(Distribution):
     def mean(self):
         return self.mu
 
+    @property
+    def variance(self):
+        return self.sigma ** 2
+
+    @property
+    def stddev(self):
+        return self.sigma
+
 class Uniform(Distribution):
     def __init__(self,low,high):
         import jittor as jt

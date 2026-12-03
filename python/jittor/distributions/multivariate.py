@@ -101,20 +101,51 @@ class LogisticNormal(Distribution):
         return x
 
 class MultivariateNormal(Distribution):
-    ''' torch.distributions.MultivariateNormal(loc, covariance_matrix). Supports a full
-    (k,k) covariance shared across an optional leading batch of loc/value (the common
-    case: e.g. a continuous policy with fixed covariance). '''
-    def __init__(self, loc, covariance_matrix):
+    ''' torch.distributions.MultivariateNormal(loc, covariance_matrix=None,
+    precision_matrix=None, scale_tril=None). Supports full (k,k) covariance
+    shared across an optional leading batch of loc/value. '''
+    def __init__(self, loc, covariance_matrix=None, precision_matrix=None,
+                 scale_tril=None, validate_args=None):
         import jittor as jt
+        provided = (covariance_matrix is not None) + (precision_matrix is not None) + (scale_tril is not None)
+        if provided != 1:
+            raise ValueError(
+                "Exactly one of covariance_matrix or precision_matrix or scale_tril may be specified."
+            )
         self.loc = _as_var(loc)
-        self.covariance_matrix = _as_var(covariance_matrix)
-        self._L = jt.linalg.cholesky(self.covariance_matrix)        # lower-tri (k,k)
+        self._covariance_matrix = None
+        self._precision_matrix = None
+        if scale_tril is not None:
+            self._L = _as_var(scale_tril)
+        elif covariance_matrix is not None:
+            self._covariance_matrix = _as_var(covariance_matrix)
+            self._L = jt.linalg.cholesky(self._covariance_matrix)
+        else:
+            self._precision_matrix = _as_var(precision_matrix)
+            self._covariance_matrix = jt.linalg.inv(self._precision_matrix)
+            self._L = jt.linalg.cholesky(self._covariance_matrix)
         self._Linv = jt.linalg.inv(self._L)
         self._half_logdet = jt.log(jt.diag(self._L)).sum()          # 0.5*log|cov|
         # torch parity: last dim of loc is the event; batch_shape = loc.shape[:-1],
         # event_shape = (k,)
         self.batch_shape = tuple(self.loc.shape[:-1])
         self.event_shape = (int(self.loc.shape[-1]),)
+
+    @property
+    def scale_tril(self):
+        return self._L
+
+    @property
+    def covariance_matrix(self):
+        if self._covariance_matrix is None:
+            self._covariance_matrix = self._L.matmul(self._L.transpose(-2, -1))
+        return self._covariance_matrix
+
+    @property
+    def precision_matrix(self):
+        if self._precision_matrix is None:
+            self._precision_matrix = self._Linv.transpose(-2, -1).matmul(self._Linv)
+        return self._precision_matrix
 
     def rsample(self, sample_shape=None):
         # torch parity: sample_shape + batch_shape + event_shape. eps of the FULL

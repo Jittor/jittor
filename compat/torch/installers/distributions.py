@@ -1,13 +1,102 @@
 """Distribution installation binds stable implementation owners and module paths."""
 import types as _types_dist
 from ..distribution_api import (
-    CONSTRAINTS, _Constraint, AffineTransform, Binomial, ComposeTransform, Gumbel,
-    LKJCholesky, NegativeBinomial, RelaxedBernoulli, RelaxedOneHotCategorical, StudentT,
-    Transform, TransformedDistribution, unsupported_register_kl,
+    CONSTRAINTS, _Constraint, _InverseTransform, AffineTransform, Binomial,
+    ComposeTransform, Gumbel, LKJCholesky, NegativeBinomial, RelaxedBernoulli,
+    RelaxedOneHotCategorical, StudentT, Transform, TransformedDistribution,
+    unsupported_register_kl,
 )
 from ..distribution_extra import EXTRA_DISTRIBUTIONS
 from ..distribution_extra_mv import EXTRA_DISTRIBUTIONS_MV
 from ..fidelity import Fidelity, register_api_bindings
+
+
+def _sum_rightmost(value, dim):
+    """Sum out ``dim`` many rightmost dimensions of a given tensor."""
+    if dim == 0:
+        return value
+    required_shape = tuple(value.shape[:-dim]) + (-1,)
+    return value.reshape(required_shape).sum(-1)
+
+
+def _clipped_sigmoid(x):
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    dt = dtype_name(x.dtype)
+    eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
+    return jt.clamp(jt.sigmoid(x), min_v=eps, max_v=1.0 - eps)
+
+
+class ExpTransform(Transform):
+    """Transform via the mapping ``y = exp(x)``."""
+    domain = CONSTRAINTS["real"]
+    codomain = CONSTRAINTS["positive"]
+    bijective = True
+    sign = +1
+
+    def _call(self, x):
+        import jittor as jt
+        return jt.exp(x)
+
+    def _inverse(self, y):
+        import jittor as jt
+        return jt.log(y)
+
+    def log_abs_det_jacobian(self, x, y):
+        return x
+
+
+class PowerTransform(Transform):
+    """Transform via the mapping ``y = x ** exponent``."""
+    domain = CONSTRAINTS["positive"]
+    codomain = CONSTRAINTS["positive"]
+    bijective = True
+
+    def __init__(self, exponent, cache_size=0):
+        super().__init__(cache_size=cache_size)
+        self.exponent = exponent
+
+    @property
+    def sign(self):
+        import jittor as jt
+        if isinstance(self.exponent, jt.Var):
+            return jt.sign(self.exponent)
+        return 1 if self.exponent >= 0 else -1
+
+    def _call(self, x):
+        return x ** self.exponent
+
+    def _inverse(self, y):
+        return y ** (1.0 / self.exponent)
+
+    def log_abs_det_jacobian(self, x, y):
+        import jittor as jt
+        return jt.log(jt.abs(self.exponent * y / x))
+
+
+class SigmoidTransform(Transform):
+    """Transform via the mapping ``y = 1 / (1 + exp(-x))``."""
+    domain = CONSTRAINTS["real"]
+    codomain = CONSTRAINTS["unit_interval"]
+    bijective = True
+    sign = +1
+
+    def _call(self, x):
+        return _clipped_sigmoid(x)
+
+    def _inverse(self, y):
+        import jittor as jt
+        import numpy as np
+        from jittor._core.dtypes import dtype_name
+        dt = dtype_name(y.dtype)
+        eps = float(np.finfo(np.float64 if dt == "float64" else np.float32).eps)
+        y_c = jt.clamp(y, min_v=eps, max_v=1.0 - eps)
+        return jt.log(y_c) - jt.log1p(-y_c)
+
+    def log_abs_det_jacobian(self, x, y):
+        import jittor as jt
+        return -jt.nn.softplus(-x) - jt.nn.softplus(x)
 
 
 def install(ctx):
@@ -36,6 +125,7 @@ def _install_distribution_surface(ctx):
     g.distributions = _dist
     _dist_utils = _types_dist.ModuleType("torch.distributions.utils")
     _dist_utils.broadcast_all = getattr(_dist, "broadcast_all")
+    _dist_utils._sum_rightmost = _sum_rightmost
     _modules["torch.distributions.utils"] = _dist_utils
     _dist.utils = _dist_utils
     for _cls_name, _mod_suffix in (
@@ -106,6 +196,9 @@ def _install_distribution_surface(ctx):
     _dist.Transform = getattr(_dist, "Transform", Transform)
     _dist.AffineTransform = getattr(_dist, "AffineTransform", AffineTransform)
     _dist.ComposeTransform = getattr(_dist, "ComposeTransform", ComposeTransform)
+    _dist.ExpTransform = getattr(_dist, "ExpTransform", ExpTransform)
+    _dist.PowerTransform = getattr(_dist, "PowerTransform", PowerTransform)
+    _dist.SigmoidTransform = getattr(_dist, "SigmoidTransform", SigmoidTransform)
     _dist.TransformedDistribution = getattr(_dist, "TransformedDistribution", TransformedDistribution)
     for _cls_name, _mod_suffix in (
         ("StudentT", "studentT"),
@@ -119,8 +212,13 @@ def _install_distribution_surface(ctx):
         setattr(_dist, _mod_suffix, _sub)
     _transforms = _types_dist.ModuleType("torch.distributions.transforms")
     _transforms.Transform = _dist.Transform
+    _transforms._InverseTransform = _InverseTransform
     _transforms.AffineTransform = _dist.AffineTransform
     _transforms.ComposeTransform = _dist.ComposeTransform
+    _transforms.ExpTransform = _dist.ExpTransform
+    _transforms.PowerTransform = _dist.PowerTransform
+    _transforms.SigmoidTransform = _dist.SigmoidTransform
+    _transforms._clipped_sigmoid = _clipped_sigmoid
     _modules["torch.distributions.transforms"] = _transforms
     _dist.transforms = _transforms
     _transformed = _types_dist.ModuleType("torch.distributions.transformed_distribution")
@@ -149,7 +247,7 @@ def _install_distribution_surface(ctx):
         Fidelity.APPROXIMATE,
         "Native distributions retain their backend limits; sampling fallbacks clamp random values and have limited validation")
     register_api_bindings(_dist.transforms, "torch.distributions.transforms",
-        ("Transform", "AffineTransform", "ComposeTransform"),
+        ("Transform", "AffineTransform", "ComposeTransform", "ExpTransform", "PowerTransform", "SigmoidTransform"),
         Fidelity.APPROXIMATE, "Bijective transform surface over native tensor arithmetic")
     register_api_bindings(_dist.transformed_distribution, "torch.distributions.transformed_distribution",
         ("TransformedDistribution",),

@@ -221,6 +221,54 @@ class CosineAnnealingLR(LRScheduler):
                 for b in self.base_lrs]
 
 
+class CosineAnnealingWarmRestarts(LRScheduler):
+    def __init__(self, optimizer, T_0, T_mult=1, eta_min=0.0, last_epoch=-1, verbose=False):
+        if T_0 <= 0 or not isinstance(T_0, int):
+            raise ValueError(f"Expected positive integer T_0, but got {T_0}")
+        if T_mult < 1 or not isinstance(T_mult, int):
+            raise ValueError(f"Expected integer T_mult >= 1, but got {T_mult}")
+        self.T_0 = T_0
+        self.T_i = T_0
+        self.T_mult = T_mult
+        self.eta_min = float(eta_min)
+        self.T_cur = last_epoch
+        self.base_lrs = _base_lrs(optimizer)
+        super().__init__(optimizer, last_epoch, verbose)
+
+    def get_lr(self):
+        return [
+            self.eta_min + (b - self.eta_min) * (1.0 + _math.cos(_math.pi * self.T_cur / self.T_i)) / 2.0
+            for b in self.base_lrs
+        ]
+
+    def step(self, epoch=None):
+        if epoch is None and self.last_epoch < 0:
+            epoch = 0
+        if epoch is None:
+            epoch = self.last_epoch + 1
+            self.T_cur = self.T_cur + 1
+            if self.T_cur >= self.T_i:
+                self.T_cur = self.T_cur - self.T_i
+                self.T_i = self.T_i * self.T_mult
+        else:
+            if epoch < 0:
+                raise ValueError(f"Expected non-negative epoch, but got {epoch}")
+            if epoch >= self.T_0:
+                if self.T_mult == 1:
+                    self.T_cur = epoch % self.T_0
+                    self.T_i = self.T_0
+                else:
+                    n = int(_math.log((epoch / self.T_0 * (self.T_mult - 1) + 1), self.T_mult))
+                    self.T_cur = epoch - self.T_0 * (self.T_mult ** n - 1) / (self.T_mult - 1)
+                    self.T_i = self.T_0 * (self.T_mult ** n)
+            else:
+                self.T_i = self.T_0
+                self.T_cur = epoch
+        self.last_epoch = _math.floor(epoch)
+        self._last_lr = self.get_lr()
+        _set_lrs(self.optimizer, self._last_lr)
+
+
 class PolynomialLR(LRScheduler):
     def __init__(self, optimizer, total_iters=5, power=1.0, last_epoch=-1, verbose=False):
         self.total_iters = total_iters; self.power = power
@@ -608,6 +656,8 @@ def _install_lr_scheduler(g, registry=None):
         _modules.setdefault("torch.optim", _optim)
         if hasattr(_optim, "lr_scheduler"):
             _optim.lr_scheduler._enable_get_lr_call = _enable_get_lr_call
+            if not hasattr(_optim.lr_scheduler, "CosineAnnealingWarmRestarts"):
+                _optim.lr_scheduler.CosineAnnealingWarmRestarts = CosineAnnealingWarmRestarts
             _modules.setdefault("torch.optim.lr_scheduler", _optim.lr_scheduler)
         if hasattr(_optim, "swa_utils"):
             _modules.setdefault("torch.optim.swa_utils", _optim.swa_utils)
@@ -620,6 +670,7 @@ def _install_lr_scheduler(g, registry=None):
                         ("ConstantLR", ConstantLR), ("LinearLR", LinearLR),
                         ("StepLR", StepLR), ("MultiStepLR", MultiStepLR),
                         ("ExponentialLR", ExponentialLR), ("CosineAnnealingLR", CosineAnnealingLR),
+                        ("CosineAnnealingWarmRestarts", CosineAnnealingWarmRestarts),
                         ("PolynomialLR", PolynomialLR), ("OneCycleLR", OneCycleLR),
                         ("SequentialLR", SequentialLR),
                         ("ChainedScheduler", ChainedScheduler), ("ReduceLROnPlateau", ReduceLROnPlateau)]:
