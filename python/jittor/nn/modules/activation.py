@@ -128,9 +128,10 @@ Relu = ReLU
 class LeakyReLU(_FunctionModule):
     _function_name = "leaky_relu"
 
-    def __init__(self, scale=0.01, negative_slope=None, inplace=False):
-        super().__init__(scale=scale, negative_slope=negative_slope, inplace=inplace)
-        self.negative_slope = scale if negative_slope is None else negative_slope
+    def __init__(self, scale=0.01, inplace=False, *, negative_slope=None):
+        slope = scale if negative_slope is None else negative_slope
+        super().__init__(scale=slope, inplace=inplace)
+        self.negative_slope = slope
         self.inplace = bool(inplace)
 
 

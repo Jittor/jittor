@@ -195,11 +195,34 @@ class OptimizedModule(jt.nn.Module):
     def forward(self, *args, **kwargs):
         return self.execute(*args, **kwargs)
 
+    _WRAPPER_OWNED_ATTRS = frozenset({
+        "_orig_mod", "_replay", "_training_replay", "_auto_graph_replay",
+        "_promoted_eval_step", "is_train", "training",
+        "_modules", "_parameters", "_buffers",
+        "_forward_hooks", "_forward_pre_hooks", "_backward_hooks",
+        "_full_backward_hooks", "_state_dict_hooks",
+        "_load_state_dict_pre_hooks", "_load_state_dict_post_hooks",
+        "_non_persistent_buffers_set",
+    })
+
     def __getattr__(self, name):
         orig = self.__dict__.get("_orig_mod")
         if orig is None or name.startswith("__"):
             raise AttributeError(name)
         return getattr(orig, name)
+
+    def __setattr__(self, name, value):
+        orig = self.__dict__.get("_orig_mod")
+        if (orig is not None and not name.startswith("__")
+                and name not in self._WRAPPER_OWNED_ATTRS):
+            setattr(orig, name, value)
+            for key in ("_replay", "_training_replay"):
+                replay = self.__dict__.get(key)
+                invalidate = getattr(replay, "invalidate", None)
+                if callable(invalidate):
+                    invalidate()
+            return
+        super().__setattr__(name, value)
 
 
 class QuantStub(jt.nn.Module):

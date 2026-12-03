@@ -191,18 +191,18 @@ class _NestedTensor:
 
     def to_padded_tensor(self, padding=0, output_size=None):
         cat_dim = self._ragged_idx - 1
-        arrays = [np.asarray(t.numpy()) for t in self._tensors]
-        max_len = max(arr.shape[cat_dim] for arr in arrays)
-        sample_shape = list(arrays[0].shape)
+        rows = self._rows()
+        max_len = max(int(row.shape[cat_dim]) for row in rows)
+        sample_shape = [int(s) for s in rows[0].shape]
         if output_size is not None:
             output_size = tuple(int(x) for x in output_size)
             if len(output_size) != 1 + len(sample_shape):
                 raise ValueError(
                     f"output_size length {len(output_size)} does not match nested tensor dim {1 + len(sample_shape)}"
                 )
-            if output_size[0] != len(arrays):
+            if output_size[0] != len(rows):
                 raise ValueError(
-                    f"output_size batch {output_size[0]} does not match nested tensor batch {len(arrays)}"
+                    f"output_size batch {output_size[0]} does not match nested tensor batch {len(rows)}"
                 )
             sample_shape = list(output_size[1:])
             if sample_shape[cat_dim] < max_len:
@@ -211,12 +211,18 @@ class _NestedTensor:
                 )
         else:
             sample_shape[cat_dim] = max_len
-        out = np.full((len(arrays), *sample_shape), padding, dtype=_jittor_dtype_name(arrays[0].dtype))
-        for i, arr in enumerate(arrays):
-            sl = [i] + [slice(None)] * len(sample_shape)
-            sl[1 + cat_dim] = slice(0, arr.shape[cat_dim])
-            out[tuple(sl)] = arr
-        return jt.array(np.ascontiguousarray(out)).cast(_jittor_dtype_name(self.dtype))
+        target_len = sample_shape[cat_dim]
+        owner = compatibility_owner(jt)
+        padded_rows = []
+        for row in rows:
+            cur_len = int(row.shape[cat_dim])
+            if cur_len < target_len:
+                pad_shape = [int(s) for s in row.shape]
+                pad_shape[cat_dim] = target_len - cur_len
+                pad_chunk = owner.full(pad_shape, padding, dtype=self.dtype, device=row.device)
+                row = owner.cat([row, pad_chunk], dim=cat_dim)
+            padded_rows.append(row)
+        return owner.stack(padded_rows, dim=0)
 
     def __len__(self):
         return len(self._tensors)

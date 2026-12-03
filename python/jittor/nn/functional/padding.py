@@ -178,15 +178,18 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
                 )
             )
         else:
-            out_dims.append(
-                "i{0}<({1}) ? ({2})+i{0} : i{0} > ({3}) ? i{0}-({4}) : i{0}-({1})".format(
-                    index,
-                    before,
-                    size - before,
-                    size + before - 1,
-                    size + before,
+            c0 = max(0, -int(before))
+            c1 = int(size) - max(0, -int(after))
+            span = c1 - c0
+            p_left = max(0, int(before))
+            if span <= 0:
+                out_dims.append("0")
+            else:
+                out_dims.append(
+                    "({0})+((((i{1}-({2}))%({3}))+({3}))%({3}))".format(
+                        c0, index, p_left, span
+                    )
                 )
-            )
 
     result = x.reindex(out_shape, out_dims, overflow_value=float(value))
     return channels_last_view(result) if source is not None else result

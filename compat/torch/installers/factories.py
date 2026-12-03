@@ -750,6 +750,19 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     # to int32. Distributed peers may allocate torch.long receive buffers.
     if name == "randint" and kwargs.get("dtype") is None:
         kwargs["dtype"] = "int64"
+    if name == "full" and kwargs.get("dtype") is None and len(args) >= 2:
+        fill_val = args[1]
+        if isinstance(fill_val, (bool, np.bool_)):
+            kwargs["dtype"] = "bool"
+        elif isinstance(fill_val, (int, np.integer)):
+            kwargs["dtype"] = "int64"
+        elif isinstance(fill_val, (complex, np.complexfloating)):
+            default_f = _jittor_dtype_name(_dtype_to_str(g.get_default_dtype()))
+            kwargs["dtype"] = "complex128" if default_f == "float64" else "complex64"
+        elif isinstance(fill_val, jt.Var):
+            kwargs["dtype"] = _dtype_to_str(fill_val.dtype)
+        else:
+            kwargs["dtype"] = _dtype_to_str(g.get_default_dtype())
     if "dtype" not in kwargs and name in _DEFAULT_FLOAT_FACTORIES:
         default_dtype = _dtype_to_str(g.get_default_dtype())
         if _jittor_dtype_name(default_dtype) != "float32":
