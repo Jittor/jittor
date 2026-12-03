@@ -187,7 +187,10 @@ def _adaptive_avg_pool3d_general(x, output_size):
         * lengths[1].reshape((1, 1, 1, oh, 1))
         * lengths[2].reshape((1, 1, 1, 1, ow))
     )
-    y = windowed.reduce("sum", [5, 6, 7]) / counts.cast(x.dtype)
+    if str(x.dtype) in ("float16", "bfloat16"):
+        y = (windowed.float32().reduce("sum", [5, 6, 7]) / counts.float32()).cast(x.dtype)
+    else:
+        y = windowed.reduce("sum", [5, 6, 7]) / counts.cast(x.dtype)
     return y.squeeze(0) if unbatched else y
 
 

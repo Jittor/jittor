@@ -34,6 +34,34 @@ def _attention_bias(scores, attn_mask, is_causal):
 _EXACT_CAUSAL = [None, False]
 
 
+def _make_on_device(ref, factory):
+    """Construct a helper tensor via ``factory()`` on ``ref``'s backend/device."""
+    ctx = dispatch_context(ref)
+    cur = dispatch_context()
+    if cur.backend == ctx.backend and (ctx.device_id < 0 or cur.device_id == ctx.device_id):
+        return factory()
+    flag_scope = getattr(jt, "flag_scope", None)
+    if ctx.backend == "cpu":
+        if flag_scope is not None:
+            with flag_scope(use_cuda=0):
+                out = factory()
+                cpu_fn = getattr(out, "cpu", None)
+                return cpu_fn() if cpu_fn is not None else out
+        return factory()
+    if ctx.backend == "cuda" and flag_scope is not None:
+        with flag_scope(use_cuda=1):
+            out = factory()
+            to_device = getattr(out, "to_device", None)
+            if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+                out = to_device(ctx.device_id)
+            return out
+    out = factory()
+    to_device = getattr(out, "to_device", None)
+    if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+        out = to_device(ctx.device_id)
+    return out
+
+
 def _exactly_causal(mask, query_length, source_length, batch=1):
     """Whether `mask` is literally the causal keep-mask.
 
@@ -57,13 +85,17 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
     try:
         base = mask._view_base_id() if mask._is_view() else -1
         key = (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-               mask._storage_offset(), tuple(mask._storage_strides()))
+               mask._storage_offset(), tuple(mask._storage_strides()),
+               mask._saved_storage_version())
     except Exception:
         key = None
     if key is not None and _EXACT_CAUSAL[0] == key:
         return _EXACT_CAUSAL[1]
     with jt.no_grad():
-        expected = jt.tril(jt.ones((query_length, source_length), dtype="bool"))
+        expected = _make_on_device(
+            mask,
+            lambda: jt.tril(jt.ones((query_length, source_length), dtype="bool")),
+        )
         blocks_value = mask.reshape((blocks, query_length, source_length))
         if blocks == 1:
             verdict = bool(
@@ -91,7 +123,10 @@ def _exactly_causal_traced(mask, query_length, source_length, batch=1, *, pure_c
         return False
     from jittor._runtime.step_capture import guarded_predicate
     with jt.no_grad():
-        expected = jt.tril(jt.ones((query_length, source_length), dtype="bool"))
+        expected = _make_on_device(
+            mask,
+            lambda: jt.tril(jt.ones((query_length, source_length), dtype="bool")),
+        )
         blocks_value = mask.reshape((blocks, query_length, source_length))
         if blocks == 1:
             expr = (blocks_value.reshape((query_length, source_length)) == expected).all()
@@ -723,15 +758,20 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
             scores = scores * scale_factor
     softmax_options = dict(log=False, zero_all_neg_inf=attn_mask is not None, dim=-1)
     fast_softmax = select_kernel("nn.softmax", scores, **softmax_options)
-    zero_fully_masked = fast_softmax is not None and attn_mask is not None
     skip_row_valid = fast_softmax is not None and (is_causal or attn_mask is not None)
-    negative = jt.array(float("-inf") if zero_fully_masked else -1e30).cast(scores.dtype)
+    negative = _make_on_device(
+        scores,
+        lambda: jt.array(float("-inf")).cast(scores.dtype),
+    )
     valid_positions = None
 
     if is_causal:
-        causal = jt.triu(
-            jt.ones((query_length, source_length), dtype="bool"),
-            diagonal=1,
+        causal = _make_on_device(
+            scores,
+            lambda: jt.triu(
+                jt.ones((query_length, source_length), dtype="bool"),
+                diagonal=1,
+            ),
         )
         scores = jt.ternary(
             causal,

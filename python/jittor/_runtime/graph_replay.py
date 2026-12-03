@@ -113,6 +113,7 @@ import weakref
 
 import jittor as jt
 import jittor_core as _core
+from . import amp_context as _amp_context
 
 from .. import flags
 
@@ -184,7 +185,7 @@ class _no_auto:
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
-                 "training", "signature")
+                 "training", "amp_state", "signature")
 
 
 class _Unreplayable(Exception):
@@ -580,13 +581,14 @@ class _ModuleBindings:
             child_ref = weakref.ref(child)
             attrs = getattr(child, "__dict__", None)
             if attrs is None:
-                entries.append((child_ref, False, _training(child), None, (), (), ()))
+                entries.append((child_ref, False, _training(child), None, (), (), (), ()))
                 continue
             fast_mode = type(child).is_training is default_is_training
             mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
             var_slots = []
             mod_slots = []
             none_slots = []
+            other_keys = []
             for key, value in attrs.items():
                 if isinstance(value, jt.Var):
                     var_slots.append((key, value))
@@ -594,6 +596,8 @@ class _ModuleBindings:
                     mod_slots.append((key, weakref.ref(value)))
                 elif value is None:
                     none_slots.append(key)
+                else:
+                    other_keys.append(key)
             entries.append((
                 child_ref,
                 fast_mode,
@@ -602,6 +606,7 @@ class _ModuleBindings:
                 tuple(var_slots),
                 tuple(mod_slots),
                 tuple(none_slots),
+                tuple(other_keys),
             ))
             layers = attrs.get("layers")
             if isinstance(layers, dict):
@@ -647,7 +652,7 @@ class _ModuleBindings:
 
     def valid(self):
         for (child_ref, fast_mode, mode, expected_keys,
-             var_slots, mod_slots, none_slots) in self.entries:
+             var_slots, mod_slots, none_slots, other_keys) in self.entries:
             child = child_ref()
             if child is None:
                 return False
@@ -668,6 +673,9 @@ class _ModuleBindings:
                     return False
             for key in none_slots:
                 if attrs.get(key, _MISSING) is not None:
+                    return False
+            for key in other_keys:
+                if isinstance(attrs.get(key), (jt.Var, jt.Module)):
                     return False
             if attrs.keys() != expected_keys:
                 for key, value in attrs.items():
@@ -976,6 +984,7 @@ class GraphReplay:
         cap.params = [(p, p.var_ptr, p._saved_storage_version()) for p in params]
         cap.bindings = _ModuleBindings(self._module)
         cap.training = _training(self._module)
+        cap.amp_state = (int(jt.flags.amp_reg), _amp_context.torch_autocast_active())
         cap.signature = _signature(args, kwargs)
         return cap
 
@@ -992,6 +1001,8 @@ class GraphReplay:
                 return "the captured graph was finished, most likely by a read"
         if _signature(args, kwargs) != cap.signature:
             return "the inputs changed shape or dtype"
+        if (int(jt.flags.amp_reg), _amp_context.torch_autocast_active()) != cap.amp_state:
+            return "the AMP or autocast state changed since the graph was captured"
         if _training(self._module) != cap.training:
             return "the module changed training mode"
         if not cap.bindings.valid():
@@ -1766,8 +1777,14 @@ def _walk_host_state(value, out, seen, vars_out):
         out.append(key)
         return
     attrs = getattr(value, "__dict__", None)
-    slots = [name for cls in kind.__mro__ for name in getattr(cls, "__slots__", ())
-             if name not in ("__dict__", "__weakref__")]
+    slots = []
+    for cls in kind.__mro__:
+        raw_slots = getattr(cls, "__slots__", ())
+        if isinstance(raw_slots, str):
+            raw_slots = (raw_slots,)
+        for name in raw_slots:
+            if name not in ("__dict__", "__weakref__"):
+                slots.append(name)
     if attrs is None and not slots:
         # Opaque: a number type, a dtype, a device. Identity is all there is.
         out.append(key)

@@ -610,7 +610,8 @@ def _step_with_closure(self, loss, retain_graph, closure, kwargs, native_kind):
         closure = loss
         loss = None
     if closure is not None:
-        loss = closure()
+        with jt.enable_grad():
+            loss = closure()
         called_closure = True
     _fsdp2_step = _load_fsdp2_for_optimizer(self)
     if _fsdp2_step is not None and _fsdp2_step.optimizer_has_fsdp_params(self):

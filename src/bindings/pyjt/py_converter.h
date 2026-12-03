@@ -27,6 +27,8 @@
 
 namespace jittor {
 
+DECLARE_FLAG(int, auto_convert_64_to_32);
+
 template<class T>
 struct vector_to_tuple {
     typedef T value_type;
@@ -594,6 +596,7 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
     }
     // PyArray_Type (including ndarray subclasses), list, or numpy number scalar
     const bool is_ndarray = PyObject_TypeCheck(obj, PyArray_Type);
+    const bool is_numpy_scalar = !is_ndarray && PyObject_TypeCheck(obj, PyNumberArrType_Type);
     PyObjHolder holder;
     PyObject* src_obj = obj;
     if (!is_ndarray) {
@@ -634,7 +637,8 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
             ));
             ASSERT(0 == PyArray_CopyInto(dst.obj, src_obj));
         }
-        if (!is_ndarray && args.dtype.dsize()==8 && !args.dtype.is_complex()) {
+        if (!is_ndarray && !(is_numpy_scalar && !auto_convert_64_to_32)
+                && args.dtype.dsize()==8 && !args.dtype.is_complex()) {
             // convert to 32bit
             auto num = size/8;
             if (args.dtype.is_int()) {

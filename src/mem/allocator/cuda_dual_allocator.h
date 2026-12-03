@@ -117,13 +117,14 @@ struct DelayFree final : Allocator {
         auto pre_allocation = allocation;
         auto offset = (int64)mem_ptr - (int64)da.device_ptr;
 
-        mem_ptr = allocator->alloc(size, allocation);
-
-        backend_copy(mem_ptr, allocation_device(allocator),
+        Allocation tmp(allocator, size);
+        backend_copy(tmp.ptr, allocation_device(allocator),
             (void*)((int64)da.device_ptr+offset),
             {accelerator_backend_id(), device()}, size);
-        // std::memcpy(mem_ptr, (void*)((int64)da.host_ptr+offset), size);
         free(da.device_ptr, size, pre_allocation);
+        mem_ptr = tmp.ptr;
+        allocation = tmp.allocation;
+        tmp.ptr = nullptr;
     }
 };
 

@@ -454,6 +454,22 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
                 << "allocator" << old_allocator->name()
                 << "cannot pin a share group for migration";
         }
+        struct OldBlockPin {
+            Allocator* alloc;
+            void* ptr;
+            size_t span;
+            size_t token;
+            bool active = true;
+            ~OldBlockPin() {
+                if (active) alloc->free(ptr, span, token);
+            }
+            void release() {
+                if (active) {
+                    active = false;
+                    alloc->free(ptr, span, token);
+                }
+            }
+        } pin{old_allocator, base, var->storage_span_bytes(), old_allocation, true};
 
         // The blocking copy, outside the ring lock. `backend_copy` releases the
         // GIL while it waits for the device, and a writer that holds the GIL on
@@ -502,7 +518,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
         if (!alive || !valid || members.size() < 2) {
             // Drop the pin and, unless the group is simply gone, let the next
             // iteration collect whatever the ring is now.
-            old_allocator->free(base, var->storage_span_bytes(), old_allocation);
+            pin.release();
             if (!alive) return false;
             if (!valid) continue;
             // Only one span is left: nothing is aliased any more.
@@ -531,7 +547,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
         for (size_t i=0; i<members.size(); i++)
             old_allocator->free(base + offsets[i], members[i]->storage_span_bytes(), old_allocation);
         // Drop the copy's pin on the old block.
-        old_allocator->free(base, var->storage_span_bytes(), old_allocation);
+        pin.release();
         a.ptr = nullptr;
         return true;
     }
@@ -540,7 +556,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
 
 void migrate_to_cpu(Var* var, Allocator* allocator) {
     #ifdef HAS_ACCELERATOR
-    if (!use_cuda_managed_allocator)
+    if (!var->allocator || !var->allocator->is_managed())
         allocator = cpu_allocator;
     #endif
     if (var->storage_span_bytes() == 0) {
@@ -564,16 +580,16 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
     // plain path below runs instead (see migrate_group).
     if (PREDICT_BRANCH_NOT_TAKEN(var->share_next != nullptr)
         && var->mem_ptr && var->allocator->is_cuda()
-        && (var->allocator == &delay_free || !use_cuda_managed_allocator)
+        && (var->allocator == &delay_free || !var->allocator->is_managed())
         && migrate_group(var, allocator, false))
         return;
     if (var->allocator == &delay_free) {
-        var->allocator = allocator;
         delay_free.migrate_to_cpu(
-            var->mem_ptr, var->allocation, var->storage_span_bytes(), var->allocator
+            var->mem_ptr, var->allocation, var->storage_span_bytes(), allocator
         );
+        var->allocator = allocator;
     } else
-    if (!use_cuda_managed_allocator) {
+    if (!var->allocator->is_managed()) {
         if (!var->allocator->is_cuda()) return;
         // must be a device allocator. Issue the copy with the var's own
         // device current, so it is ordered after the kernels that produced it

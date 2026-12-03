@@ -18,7 +18,9 @@ namespace jittor {
 
 #ifndef JIT
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 
@@ -53,19 +55,54 @@ VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         if (check_bounds) rop->check_bounds = true;
         return r;
     };
+    auto mk_rr = [&](Var* src, NanoString rr_op) {
+        VarPtr r = make_reindex_reduce(src, rr_op, shape, clone(indexes), clone(overflow_conditions), clone(extras));
+        auto* rop = static_cast<ReindexReduceOp*>(r->input());
+        if (wrap_neg) rop->wrap_neg = true;
+        if (check_bounds) rop->check_bounds = true;
+        return r;
+    };
     if (ns == ns_add)
         return mk_reindex(dout);
     if (ns == ns_multiply) {
-        VarPtr a = make_binary(dout, out, ns_multiply);
-        VarPtr b = mk_reindex(a);
-        return make_binary(b, v, ns_divide);
+        // Handle zero-valued contributors without 0/0 = NaN: count zeros per
+        // output bin and multiply only nonzero contributors, routing the
+        // single-zero derivative to that zero and zeroing excluded inputs.
+        VarPtr zeros = make_number(0, v);
+        VarPtr ones = make_number(1, v);
+        VarPtr is_zero = make_binary(v, zeros, ns_equal);
+        VarPtr zcount = mk_rr(make_unary(is_zero, ns_int32), ns_add);
+        VarPtr nz_vals = make_ternary(is_zero, ones, v);
+        VarPtr nz_prod = mk_rr(nz_vals, ns_multiply);
+        VarPtr zc_b = mk_reindex(zcount);
+        VarPtr dout_nz = mk_reindex(make_binary(dout, nz_prod, ns_multiply));
+        VarPtr safe_v = make_ternary(is_zero, ones, v);
+        VarPtr no_zero_grad = make_binary(dout_nz, safe_v, ns_divide);
+        VarPtr zero_i32 = make_number(0, zc_b);
+        VarPtr one_i32 = make_number(1, zc_b);
+        VarPtr zc_is_zero = make_binary(zc_b, zero_i32, ns_equal);
+        VarPtr zc_is_one = make_binary(zc_b, one_i32, ns_equal);
+        VarPtr single_zero_grad = make_ternary(
+            make_binary(zc_is_one, is_zero, ns_logical_and), dout_nz, zeros);
+        return make_ternary(zc_is_zero, no_zero_grad, single_zero_grad);
     }
     if (ns == ns_maximum || ns == ns_minimum) {
         VarPtr zeros = make_number(0, v);
         VarPtr a = mk_reindex(out);
         VarPtr cond = make_binary(v, a, ns_equal);
+        // Split upstream gradient evenly across tied winners in each output
+        // bin, matching ReduceOp::grad.
+        VarPtr hit_dtype_f = make_unary(cond, ns_float32);
+        VarPtr hit_count = mk_rr(hit_dtype_f, ns_add);
+        VarPtr hits_b = mk_reindex(hit_count);
+        VarPtr safe_hits = make_ternary(
+            make_binary(hits_b, make_number(0, hits_b), ns_greater),
+            hits_b, make_number(1, hits_b));
         VarPtr dv = mk_reindex(dout);
-        return make_ternary(cond, dv, zeros);
+        VarPtr split_dv = make_unary(
+            make_binary(make_unary(dv, ns_float32), safe_hits, ns_divide),
+            v->dtype());
+        return make_ternary(cond, split_dv, zeros);
     }
     return nullptr;
 }

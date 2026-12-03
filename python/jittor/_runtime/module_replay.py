@@ -184,12 +184,24 @@ class _ModuleState:
                 weakref.ref(child), cls, tuple(attrs), tuple(map(id, attrs.values())),
                 getattr(cls, "forward", None), cls.execute,
             ))
-            for value in attrs.values():
+            def _record_container(value, depth):
+                if depth > 4:
+                    return
                 vt = type(value)
                 if vt is list:
                     self.list_containers.append((value, tuple(map(id, value))))
+                    for item in value:
+                        if type(item) in (list, dict):
+                            _record_container(item, depth + 1)
                 elif vt is dict:
                     self.dict_containers.append((value, tuple(value), tuple(map(id, value.values()))))
+                    for item in value.values():
+                        if type(item) in (list, dict):
+                            _record_container(item, depth + 1)
+
+            for value in attrs.values():
+                if type(value) in (list, dict):
+                    _record_container(value, 0)
         self.parameters = _module_vars(module)
         self.pointers = [value.var_ptr for value in self.parameters]
         self.grads = [bool(value.requires_grad) for value in self.parameters]

@@ -387,15 +387,21 @@ class _Det(Function):
             # adj(A)^H = conj(det(U @ Vh)) * U @ diag(prod_{j != i} s_j) @ Vh
             # from the full square SVD without dividing by zero singular values.
             u, s, vh = jt.linalg.svd(x)
-            ones = jt.ones(list(s.shape[:-1]) + [1], dtype=s.dtype)
+            # Compute cofactor singular-value products in float64 and short-circuit
+            # rows with >= 2 zero singular values so large finite singular values
+            # cannot overflow to inf and produce inf * 0 = NaN.
+            s64 = s.float64()
+            zero_counts = (s64 == 0).int32().sum(-1, keepdims=True)
+            s_safe = jt.ternary(zero_counts >= 2, jt.zeros_like(s64), s64)
+            ones = jt.ones(list(s64.shape[:-1]) + [1], dtype="float64")
             prefix = [ones]
             for i in range(n - 1):
-                prefix.append(prefix[-1] * s[..., i:i + 1])
+                prefix.append(prefix[-1] * s_safe[..., i:i + 1])
             suffix = [ones]
             for i in range(n - 1, 0, -1):
-                suffix.append(suffix[-1] * s[..., i:i + 1])
+                suffix.append(suffix[-1] * s_safe[..., i:i + 1])
             suffix.reverse()
-            cof_s = jt.concat(prefix, dim=-1) * jt.concat(suffix, dim=-1)
+            cof_s = (jt.concat(prefix, dim=-1) * jt.concat(suffix, dim=-1)).cast(s.dtype)
             sign = det(jt.matmul(u, vh)).reshape(list(x.shape[:-2]) + [1, 1]).conj()
             n_d = dout.reshape(list(x.shape[:-2]) + [1, 1])
             return (n_d * sign * jt.matmul(u * cof_s.unsqueeze(-2), vh)).reshape(x.shape)

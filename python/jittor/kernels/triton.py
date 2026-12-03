@@ -848,12 +848,19 @@ def _autotuned_triton_call(autotuner, args, grid, kwargs):
     best_pre_hook = getattr(best_cfg, "pre_hook", None)
     if best_pre_hook is not None:
         real_args = list(args)
+        cuda_operands = [
+            _unwrap_hook_arg(a) for a in real_args
+            if isinstance(_unwrap_hook_arg(a), _VAR_TYPE)
+        ]
+        target_dev = _resolve_cuda_device(cuda_operands) if cuda_operands else jt.current_device()
         spec_buffers = {}
         real_nargs = {}
         for idx, (name, arg) in enumerate(zip(autotuner.arg_names, real_args)):
             if isinstance(arg, _TensorSpec):
                 with jt.flag_scope(use_cuda=1):
                     buf = jt.empty(arg.shape, arg.dtype)
+                    if target_dev is not None and int(target_dev) >= 0:
+                        buf = buf.to_device(int(target_dev))
                 spec_buffers[idx] = (name, buf)
                 real_nargs[name] = buf
             else:
@@ -865,6 +872,8 @@ def _autotuned_triton_call(autotuner, args, grid, kwargs):
             if jt.flags.no_grad and not jt.core.graph_capture_active() and not jt.core._state_capture_active():
                 real_args[idx] = _BoundOutput(updated)
             else:
+                if isinstance(updated, _VAR_TYPE) and not updated._storage_is_contiguous():
+                    updated = updated.contiguous()
                 real_args[idx] = _InitializedOutput(updated)
         call_args = tuple(real_args)
 

@@ -415,9 +415,15 @@ def _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, g
         w_g = (w_g.reshape((1, groups * splits, opg, cpg_s * kw))
                .broadcast((n, groups * splits, opg, cpg_s * kw))
                .reshape((n * groups * splits, opg, cpg_s * kw)))
-    y = jt.nn.matmul(w_g, col)
-    if splits > 1:
-        y = y.reshape((n, groups, splits, opg, l_out)).sum(2)
+    if dtype == "float16" and splits > 1:
+        # Keep split-K partial sums in FP32 so opposing chunks cannot overflow
+        # FP16 to +/-inf and cancel to NaN during the split reduction.
+        y = jt.nn.matmul(w_g.float32(), col.float32())
+        y = y.reshape((n, groups, splits, opg, l_out)).sum(2).cast(dtype)
+    else:
+        y = jt.nn.matmul(w_g, col)
+        if splits > 1:
+            y = y.reshape((n, groups, splits, opg, l_out)).sum(2)
     y = y.reshape((n, c_out, l_out))
     if bias is not None:
         y = y + bias_for_compute_dtype(y, bias).reshape((1, c_out, 1))
