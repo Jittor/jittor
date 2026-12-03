@@ -1,6 +1,6 @@
 """Torch numerical factories operations."""
 
-def randint_like(input, low, high=None, dtype=None, device=None,
+def randint_like(input, low=None, high=None, dtype=None, device=None,
                  requires_grad=False, **kwargs):
     """Sample integer values with the shape, dtype and **device** of ``input``.
 
@@ -24,7 +24,11 @@ def randint_like(input, low, high=None, dtype=None, device=None,
     from ...context import get_install_context
     from ...frontend import tensor_frontend
     from ...nested import _torch_register_leaf
-    if high is None:
+    if low is None:
+        if high is None:
+            raise TypeError("randint_like() missing required argument 'high'")
+        low = 0
+    elif high is None:
         low, high = 0, low
     context = get_install_context(jt)
     with tensor_frontend(context.target_namespace.Var, device=device,

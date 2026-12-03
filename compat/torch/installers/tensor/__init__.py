@@ -143,6 +143,8 @@ _Sort = _collections.namedtuple("sort", ["values", "indices"])
 
 _Median = _collections.namedtuple("median", ["values", "indices"])
 
+_NanMedian = _collections.namedtuple("nanmedian", ["values", "indices"])
+
 _ORDERING_FIDELITY_DETAIL = (
     "matches Torch sorted values, the lower-median position, and the int64 "
     "index dtype for supported real tensors, and CPU and CUDA agree exactly on "
@@ -158,9 +160,9 @@ from .ordering import argsort
 
 from .ordering import topk
 
-from .ordering import median
+from .ordering import median, nanmedian
 
-for _ordering_impl in (sort, argsort, topk, median):
+for _ordering_impl in (sort, argsort, topk, median, nanmedian):
     register_fidelity(
         "torch." + _ordering_impl.__name__,
         _ordering_impl,
@@ -380,6 +382,7 @@ def _install_reductions(g):
     g.sort = Var.sort = sort
     g.argsort = Var.argsort = argsort
     g.median = Var.median = median
+    g.nanmedian = Var.nanmedian = nanmedian
     g.mode = Var.mode = mode
 
     # Owned elsewhere: bind the one existing owner rather than a second copy.

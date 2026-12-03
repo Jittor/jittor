@@ -478,8 +478,22 @@ class _BroadcastingList:
         return typing.List
 
 
-def _api_rsqrt(x):
-    return 1.0 / jt.sqrt(x)
+def _api_rsqrt(input, *, out=None):
+    res = 1.0 / jt.sqrt(input)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
+
+
+def _api_mul(input, other, *, out=None):
+    res = input * other
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
 def _cmp_out(result, out):
@@ -907,7 +921,8 @@ def install(ctx):
     g = ctx.jittor_module
     transaction = active_transaction(ctx)
     # ---- elementwise / reduction helpers that may be missing ----
-    _bind_missing(g, "rsqrt", _api_rsqrt)
+    g.rsqrt = _api_rsqrt
+    g.mul = _api_mul
     _install_empty_like(g)
     # module-level comparison ops (torch.gt(a,b) etc.); .gt methods already exist.
     _bind_missing(g, "gt", _api_gt)

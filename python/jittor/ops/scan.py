@@ -306,12 +306,22 @@ def _cummax_min(x, dim, is_max):
         if res is not None:
             return res[0], res[1]
     from jittor._core.var import device_scope_like
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    import math as _math
+    import numpy as _np
+    dt_name = _dtype_name(x.dtype)
     perm = [k for k in range(x.ndim) if k != d] + [d]      # move dim d to last
     xt = x.permute(perm)
     L = xt.shape[-1]
     tgt = list(xt.shape[:-1]) + [L, L]
     xe = xt.unsqueeze(-2).broadcast(tgt)                   # [...,i,j] = xt[...,j]
-    sentinel = -3.4e38 if is_max else 3.4e38
+    if dt_name in ("float16", "bfloat16", "float32", "float64"):
+        sentinel = -_math.inf if is_max else _math.inf
+    elif dt_name == "bool":
+        sentinel = False if is_max else True
+    else:
+        info = _np.iinfo(getattr(_np, dt_name))
+        sentinel = int(info.min if is_max else info.max)
     backend = getattr(xt, "placement_backend", -1)
     placement_token = None
     if backend >= 0:
@@ -322,7 +332,7 @@ def _cummax_min(x, dim, is_max):
             ii = jt.index((L, L), dim=0)
             jj = jt.index((L, L), dim=1)
             mask = (jj <= ii).broadcast(tgt)                   # valid where j<=i
-            sval = jt.array(sentinel).cast(xt.dtype).broadcast(tgt)
+            sval = jt.array(sentinel, dtype=dt_name).broadcast(tgt)
             masked = jt.ternary(mask, xe, sval)
             # NB: native jt.argmax returns (indices, values); the torch_compat layer overrides
             # it to indices-only, and overrides Var.max/min to return a (values, indices)
@@ -336,6 +346,16 @@ def _cummax_min(x, dim, is_max):
                 vals = _vals(masked.max(dim=-1)); idxs = _argidx(jt.argmax(masked, -1))
             else:
                 vals = _vals(masked.min(dim=-1)); idxs = _argidx(jt.argmin(masked, -1))
+            # For floating-point inputs, propagate NaNs (matching PyTorch cummax/cummin).
+            if dt_name in ("float16", "bfloat16", "float32", "float64"):
+                nan_mask = jt.isnan(xe) & mask
+                has_nan = nan_mask.any(dim=-1)
+                nan_val = jt.full_like(vals, float("nan"))
+                vals = jt.ternary(has_nan, nan_val, vals)
+                # First NaN index along j <= i
+                nan_pos = jt.ternary(nan_mask, jj.broadcast(tgt), jt.full(tgt, L, dtype="int32"))
+                first_nan = _vals(nan_pos.min(dim=-1))
+                idxs = jt.ternary(has_nan, first_nan.cast(idxs.dtype), idxs)
             inv = [0] * x.ndim
             for newpos, oldpos in enumerate(perm):
                 inv[oldpos] = newpos

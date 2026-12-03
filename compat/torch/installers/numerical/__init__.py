@@ -1598,10 +1598,13 @@ def install_parity(ctx):
     from .linalg import eig
     linalg.eig = eig
     from .linalg import (
-        cholesky_ex, cholesky_solve, cov, det, dsmm, ger, lstsq, slogdet, spmm, vecdot,
+        cholesky, cholesky_ex, cholesky_inverse, cholesky_solve, cov, det, dsmm, ger,
+        lstsq, pinv, pinverse, slogdet, spmm, vecdot,
         eigh, eigvalsh, qr, cross,
         dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
+        _convert_weight_to_int4pack_for_cpu, _weight_int4pack_mm_for_cpu, _grouped_mm,
     )
+    linalg.cholesky = cholesky
     linalg.cholesky_ex = cholesky_ex
     linalg.det = det
     linalg.slogdet = slogdet
@@ -1611,6 +1614,11 @@ def install_parity(ctx):
     linalg.cross = cross
     linalg.vecdot = vecdot
     linalg.lstsq = lstsq
+    linalg.pinv = pinv
+    register_fidelity("torch.linalg.pinv", pinv, Fidelity.APPROXIMATE,
+                      "SVD/eigh-backed pseudoinverse with atol, rtol/rcond, hermitian, and out=.")
+    register_fidelity("torch.linalg.cholesky", cholesky, Fidelity.APPROXIMATE,
+                      "Backed by native jt.linalg.cholesky with upper= and out=.")
     register_fidelity("torch.linalg.lstsq", lstsq, Fidelity.APPROXIMATE,
                       "SVD-based minimum-norm least-squares solver returning (solution, residuals, rank, singular_values).")
     register_fidelity("torch.linalg.vecdot", vecdot, Fidelity.APPROXIMATE,
@@ -1628,10 +1636,15 @@ def install_parity(ctx):
         ("bitwise_left_shift", bitwise_left_shift),
         ("bitwise_right_shift", bitwise_right_shift),
         ("cholesky_solve", cholesky_solve),
+        ("cholesky_inverse", cholesky_inverse),
+        ("pinverse", pinverse),
         ("cov", cov),
         ("spmm", spmm),
         ("dsmm", dsmm),
         ("ger", ger),
+        ("_convert_weight_to_int4pack_for_cpu", _convert_weight_to_int4pack_for_cpu),
+        ("_weight_int4pack_mm_for_cpu", _weight_int4pack_mm_for_cpu),
+        ("_grouped_mm", _grouped_mm),
     ):
         _bind_missing(g, _pub_name, _pub_fn)
         register_fidelity(
@@ -1641,6 +1654,10 @@ def install_parity(ctx):
     Var = ctx.state["Var"]
     if not hasattr(Var, "cholesky_solve"):
         Var.cholesky_solve = cholesky_solve
+    if not hasattr(Var, "cholesky_inverse"):
+        Var.cholesky_inverse = cholesky_inverse
+    if not hasattr(Var, "pinverse"):
+        Var.pinverse = pinverse
     if not hasattr(Var, "dot"):
         Var.dot = dot
     from ..nn.functional import _selu

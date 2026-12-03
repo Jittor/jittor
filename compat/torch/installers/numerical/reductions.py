@@ -107,14 +107,31 @@ def _quantile_impl(input, q, dim=None, keepdim=False,
     )
     values = input.numpy()
     quantile = q.numpy() if isinstance(q, jt.Var) else q
-    result = np.quantile(
-        values, quantile, axis=dim, keepdims=keepdim)
-    return jt.array(result.astype("float32"))
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    out = kwargs.get("out", None)
+    dt = dtype_name(input.dtype)
+    try:
+        result = np.quantile(
+            values, quantile, axis=dim, keepdims=keepdim, method=interpolation)
+    except TypeError:
+        result = np.quantile(
+            values, quantile, axis=dim, keepdims=keepdim, interpolation=interpolation)
+    np_dt = np.float64 if dt == "float64" else np.float32
+    with device_scope_like(input):
+        res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
+        if dtype_name(res.dtype) != dt:
+            res = res.cast(dt)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
 def quantile(input, q, dim=None, keepdim=False,
              interpolation="linear", **kwargs):
-    """Return a NumPy-backed quantile result for CPU-compatible tensors."""
+    """Return a NumPy-backed quantile result honoring ``interpolation`` and dtype/device."""
     from . import (
         _quantile_impl,
     )
@@ -129,11 +146,28 @@ def _nanquantile_impl(input, q, dim=None, keepdim=False,
         jt,
         np,
     )
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    out = kwargs.get("out", None)
     values = input.numpy()
     quantile = q.numpy() if isinstance(q, jt.Var) else q
-    result = np.nanquantile(
-        values, quantile, axis=dim, keepdims=keepdim)
-    return jt.array(result.astype("float32"))
+    dt = dtype_name(input.dtype)
+    try:
+        result = np.nanquantile(
+            values, quantile, axis=dim, keepdims=keepdim, method=interpolation)
+    except TypeError:
+        result = np.nanquantile(
+            values, quantile, axis=dim, keepdims=keepdim, interpolation=interpolation)
+    np_dt = np.float64 if dt == "float64" else np.float32
+    with device_scope_like(input):
+        res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
+        if dtype_name(res.dtype) != dt:
+            res = res.cast(dt)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
 def nanquantile(input, q, dim=None, keepdim=False,

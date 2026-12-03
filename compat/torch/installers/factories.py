@@ -286,6 +286,9 @@ def linspace(*args, **kwargs):
 
 
 def multinomial(*args, **kwargs):
+    if "input" in kwargs and not args:
+        kwargs = dict(kwargs)
+        args = (kwargs.pop("input"),)
     return _invoke_factory("multinomial", args, kwargs)
 
 

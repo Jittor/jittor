@@ -50,14 +50,37 @@ def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
 
 def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative product along ``dim`` with Torch's dtype promotion."""
+    import numpy as np
+    from jittor._core.var import device_scope_like
     _owner = _get_owner()
     if _owner._NATIVE_CUMPROD is None:
         raise RuntimeError("torch.cumprod has no native Jittor owner here")
-    # Keep cumprod's existing implementation separate: its native scan is a
-    # floating approximation and requires its own exact-integer implementation.
-    if isinstance(input, _owner.jt.Var) and _jittor_dtype_name(input.dtype) in ("bool", "uint8"):
-        input = input.cast("int64")
-    result = _owner._NATIVE_CUMPROD(input, dim if axis is None else axis)
-    if dtype is not None:
-        result = result.cast(_owner._dtype_to_str(dtype))
+    d = dim if axis is None else axis
+    if d < 0:
+        d = d + input.ndim
+    in_dt = _jittor_dtype_name(input.dtype)
+    target_dt = _owner._dtype_to_str(dtype) if dtype is not None else None
+    int_dtypes = ("bool", "uint8", "int8", "int16", "int32", "int64")
+    # Exact integer cumprod (Torch promotes bool/narrow ints to int64 and preserves int64).
+    if in_dt in int_dtypes and (target_dt is None or target_dt in int_dtypes):
+        out_dt = target_dt or "int64"
+        np_dt = np.int64 if out_dt == "int64" else getattr(np, out_dt)
+        arr = np.asarray(input.numpy()).astype(np.int64)
+        res_np = np.cumprod(arr, axis=d).astype(np_dt)
+        with device_scope_like(input):
+            result = _owner.jt.array(res_np).cast(out_dt)
+        return _owner._assign_out(out, result) if out is not None else result
+    if in_dt == "float64" and target_dt in (None, "float64"):
+        result = _owner._NATIVE_CUMPROD(input, d)
+        if _jittor_dtype_name(result.dtype) != "float64":
+            # Native exp/log cumprod can narrow float64 -> float32; preserve float64 precision.
+            arr = np.asarray(input.numpy(), dtype=np.float64)
+            with device_scope_like(input):
+                result = _owner.jt.array(np.cumprod(arr, axis=d))
+        return _owner._assign_out(out, result) if out is not None else result
+    if isinstance(input, _owner.jt.Var) and in_dt in int_dtypes:
+        input = input.cast(target_dt or "float32")
+    result = _owner._NATIVE_CUMPROD(input, d)
+    if target_dt is not None:
+        result = result.cast(target_dt)
     return _owner._assign_out(out, result) if out is not None else result

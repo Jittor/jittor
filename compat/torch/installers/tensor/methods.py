@@ -111,7 +111,16 @@ from .method_api import (
     _is_basic_data_index,
     _is_basic_index,
     _is_cuda,
+    _mH,
     _mT,
+    _api_gt_,
+    _api_lt_,
+    _api_ge_,
+    _api_le_,
+    _api_eq_,
+    _api_ne_,
+    _api_true_divide_,
+    _api_log1p_,
     _narrow,
     _new,
     _new_empty,
@@ -382,9 +391,18 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.clamp = _api_clamp
     Var.clip = Var.clamp
     Var.clamp_ = _api_clamp_alias
+    g.clamp_ = _api_clamp_alias
     Var.clip_ = Var.clamp_
     Var.clamp_min_ = _api_clamp_min_
     Var.clamp_max_ = _api_clamp_max_
+    Var.gt_ = _api_gt_
+    Var.lt_ = _api_lt_
+    Var.ge_ = _api_ge_
+    Var.le_ = _api_le_
+    Var.eq_ = _api_eq_
+    Var.ne_ = _api_ne_
+    Var.true_divide_ = _api_true_divide_
+    Var.log1p_ = _api_log1p_
 
 
     g.eq = _torch_eq
@@ -784,6 +802,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # requires ndim >= 2. Used by modern attention code (q.mT @ k etc.).
     if not isinstance(getattr(Var, "mT", None), property):
         Var.mT = property(_mT)
+    if not isinstance(getattr(Var, "mH", None), property):
+        Var.mH = property(_mH)
 
     # torch's Tensor.norm(p='fro', dim=None, keepdim=False, dtype=None):
     # default (dim=None) reduces over ALL dims to a 0-dim scalar -- but jittor's

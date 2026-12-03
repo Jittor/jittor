@@ -97,7 +97,7 @@ def _as_dense(value):
     return value.to_dense() if isinstance(value, _SparseCOO) else value
 
 
-def sparse_coo_tensor(indices, values, size=None, dtype=None, device=None,
+def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=None,
                       requires_grad=False, is_coalesced=None, **kwargs):
     """Construct a COO compatibility tensor, retaining scalar 2-D sparse storage."""
     from . import (
@@ -107,6 +107,22 @@ def sparse_coo_tensor(indices, values, size=None, dtype=None, device=None,
     )
     from ...types import _dtype_to_str
     selected = _dtype_to_str(dtype)
+    # Support PyTorch's empty-constructor forms:
+    #   torch.sparse_coo_tensor(size=(2, 3), ...)
+    #   torch.sparse_coo_tensor((2, 3), ...)
+    if values is None:
+        if size is None and indices is not None and isinstance(indices, (tuple, list)):
+            size = tuple(int(s) for s in indices)
+            indices = None
+        if indices is None:
+            size = tuple(int(s) for s in size) if size is not None else (0,)
+            from ...tensor_state import compatibility_owner
+            owner = compatibility_owner(jt)
+            val_dt = selected or _jittor_dtype_name(owner.get_default_dtype())
+            indices = owner.empty((len(size), 0), dtype=owner.int64, device=device)
+            values = owner.empty((0,), dtype=val_dt, device=device)
+        else:
+            raise TypeError("sparse_coo_tensor() missing required argument 'values'")
     if not isinstance(indices, jt.Var):
         indices = jt.array(indices)
     if not isinstance(values, jt.Var):

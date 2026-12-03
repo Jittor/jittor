@@ -67,18 +67,24 @@ def unfold(input, dimension, size, step):
     return input.reindex(out_shape, source)
 
 
-def addcmul(input, tensor1, tensor2, value=1):
+def addcmul(input, tensor1, tensor2, *, value=1, out=None):
     """Return ``input + value * (tensor1 * tensor2)``."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
-    return input + value * (tensor1 * tensor2)
+    res = input + value * (tensor1 * tensor2)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
-def addcdiv(input, tensor1, tensor2, value=1):
+def addcdiv(input, tensor1, tensor2, *, value=1, out=None):
     """Return ``input + value * (tensor1 / tensor2)``."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
-    return input + value * (tensor1 / tensor2)
+    res = input + value * (tensor1 / tensor2)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
 def broadcast_to(input, shape):

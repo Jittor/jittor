@@ -816,10 +816,213 @@ def eigvalsh(input, UPLO="L", *, out=None):
 
 def eigh(input, UPLO="L", *, out=None):
     """torch.linalg.eigh: (real eigenvalues, eigenvectors)."""
+    import jittor as jt
     import jittor.linalg as native_linalg
+    from jittor._core.dtypes import dtype_name
+    uplo = str(UPLO).upper()
+    if uplo not in ("L", "U"):
+        raise ValueError(f"torch.linalg.eigh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
+    mat = input
+    if uplo == "U":
+        upper_strict = jt.triu(mat, diagonal=1).transpose(-2, -1)
+        if dtype_name(mat.dtype) in ("complex64", "complex128"):
+            upper_strict = upper_strict.conj()
+        mat = jt.triu(mat, diagonal=0) + upper_strict
+    w, v = native_linalg.eigh(mat)
+    w = _real_eigenvalues(w)
     if out is not None:
-        raise NotImplementedError("torch.linalg.eigh(out=...) is not supported")
-    if UPLO != "L":
-        raise NotImplementedError("torch.linalg.eigh supports UPLO='L' only")
-    w, v = native_linalg.eigh(input)
-    return _real_eigenvalues(w), v
+        out_w, out_v = out
+        if tuple(out_w.shape) != tuple(w.shape):
+            out_w.resize_(w.shape)
+        if tuple(out_v.shape) != tuple(v.shape):
+            out_v.resize_(v.shape)
+        out_w.copy_(w)
+        out_v.copy_(v)
+        return out_w, out_v
+    return w, v
+
+
+def cholesky(input, *, upper=False, out=None):
+    """``torch.linalg.cholesky(input, *, upper=False, out=None)``."""
+    import jittor.linalg as native_linalg
+    from jittor._core.dtypes import dtype_name
+    L = native_linalg.cholesky(input)
+    res = L.transpose(-2, -1) if upper else L
+    if upper and dtype_name(res.dtype) in ("complex64", "complex128"):
+        res = res.conj()
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
+
+
+def cholesky_inverse(input, upper=False, *, out=None):
+    """``torch.cholesky_inverse(input, upper=False, *, out=None)``."""
+    import jittor as jt
+    from jittor._core.var import device_scope_like
+    n = int(input.shape[-1])
+    batch_shape = tuple(input.shape[:-2])
+    with device_scope_like(input):
+        eye = jt.init.eye(n, dtype=input.dtype)
+        if batch_shape:
+            eye = eye.reshape((1,) * len(batch_shape) + (n, n)).broadcast(batch_shape + (n, n))
+    res = cholesky_solve(eye, input, upper=upper)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
+
+
+def pinv(input, *, atol=None, rtol=None, hermitian=False, out=None, rcond=None):
+    """``torch.linalg.pinv`` with ``atol``, ``rtol``/``rcond``, ``hermitian``, and ``out``."""
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    if rcond is not None and rtol is not None:
+        raise RuntimeError("torch.linalg.pinv: cannot specify both rcond and rtol")
+    dt = dtype_name(input.dtype)
+    eps = float(np.finfo(np.float64 if dt in ("float64", "complex128") else np.float32).eps)
+    m, n = int(input.shape[-2]), int(input.shape[-1])
+    if rtol is None:
+        if rcond is not None:
+            rtol = rcond
+        elif atol is None:
+            rtol = max(m, n) * eps
+        else:
+            rtol = 0.0
+    atol_val = 0.0 if atol is None else atol
+    with device_scope_like(input):
+        if hermitian:
+            w, v = eigh(input, UPLO="L")
+            abs_w = jt.abs(w)
+            max_w = abs_w.max(dim=-1, keepdims=True)
+            tol = atol_val + rtol * max_w
+            w_inv = jt.ternary(abs_w > tol, 1.0 / jt.ternary(abs_w > tol, w, jt.ones_like(w)), jt.zeros_like(w))
+            vh = v.transpose(-2, -1)
+            if dt in ("complex64", "complex128"):
+                vh = vh.conj()
+            res = jt.matmul(v * w_inv.unsqueeze(-2), vh)
+        else:
+            u, s, vh = jt.linalg.svd(input, full_matrices=False)
+            max_s = s.max(dim=-1, keepdims=True) if int(s.shape[-1]) > 0 else jt.zeros_like(s)
+            tol = atol_val + rtol * max_s
+            safe_s = jt.ternary(s > tol, s, jt.ones_like(s))
+            s_inv = jt.ternary(s > tol, 1.0 / safe_s, jt.zeros_like(s))
+            uh = u.transpose(-2, -1)
+            v = vh.transpose(-2, -1)
+            if dt in ("complex64", "complex128"):
+                uh = uh.conj()
+                v = v.conj()
+            res = jt.matmul(v * s_inv.unsqueeze(-2), uh)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
+
+
+def pinverse(input, rcond=1e-15):
+    """Legacy ``torch.pinverse(input, rcond=1e-15)``."""
+    return pinv(input, rtol=rcond)
+
+
+def _convert_weight_to_int4pack_for_cpu(in_tensor, inner_k_tiles=None):
+    """Pack int32 weights with values in ``[0, 15]`` of shape ``(N, K)`` into uint8 ``(N, K // 2)``."""
+    import jittor as jt
+    import numpy as np
+    from jittor._core.var import device_scope_like
+    if in_tensor.ndim != 2:
+        raise ValueError(f"_convert_weight_to_int4pack_for_cpu expects 2D tensor, got {in_tensor.ndim}D")
+    n, k = int(in_tensor.shape[0]), int(in_tensor.shape[1])
+    if k % 2 != 0:
+        raise ValueError(f"_convert_weight_to_int4pack_for_cpu requires even K, got {k}")
+    arr = np.asarray(in_tensor.numpy(), dtype=np.int32)
+    even = (arr[:, 0::2] & 0xF).astype(np.uint8)
+    odd = (arr[:, 1::2] & 0xF).astype(np.uint8)
+    packed = even | (odd << 4)
+    with device_scope_like(in_tensor):
+        return jt.array(packed)
+
+
+def _weight_int4pack_mm_for_cpu(A, B, qGroupSize, qScaleAndZeros):
+    """Dequantize int4-packed weights ``B`` and compute ``A @ W.T``."""
+    import jittor as jt
+    import numpy as np
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    group_size = int(qGroupSize)
+    packed = np.asarray(B.numpy(), dtype=np.uint8)
+    n, half_k = packed.shape
+    k = half_k * 2
+    low = (packed & 0xF).astype(np.float32)
+    high = ((packed >> 4) & 0xF).astype(np.float32)
+    unpacked = np.empty((n, k), dtype=np.float32)
+    unpacked[:, 0::2] = low
+    unpacked[:, 1::2] = high
+    num_groups = k // group_size
+    sz = np.asarray(qScaleAndZeros.float32().numpy(), dtype=np.float32)
+    # qScaleAndZeros has shape (K // qGroupSize, N, 2) -> transpose to (N, num_groups, 2)
+    sz_t = np.transpose(sz, (1, 0, 2))
+    scales = sz_t[:, :, 0:1]
+    zeros = sz_t[:, :, 1:2]
+    w_deq = (unpacked.reshape(n, num_groups, group_size) - 8.0) * scales + zeros
+    w_deq = w_deq.reshape(n, k)
+    out_dt = dtype_name(A.dtype)
+    with device_scope_like(A):
+        w_t = jt.array(w_deq)
+        a_f32 = A.float32() if out_dt in ("bfloat16", "float16") else A
+        if out_dt not in ("bfloat16", "float16"):
+            w_t = w_t.cast(out_dt)
+        res = jt.matmul(a_f32, w_t.transpose(0, 1))
+        if dtype_name(res.dtype) != out_dt:
+            res = res.cast(out_dt)
+        return res
+
+
+def _grouped_mm(mat_a, mat_b, offs=None, bias=None, out_dtype=None):
+    """``torch._grouped_mm`` supporting 3D batched and 2D jagged ``offs`` forms."""
+    import jittor as jt
+    from ...types import _dtype_to_str
+    target_dt = _dtype_to_str(out_dtype) if out_dtype is not None else None
+    a_ndim, b_ndim = int(mat_a.ndim), int(mat_b.ndim)
+    if a_ndim == 3 and b_ndim == 3 and offs is None:
+        out = jt.matmul(mat_a, mat_b)
+        if bias is not None:
+            out = out + bias.unsqueeze(1)
+    elif offs is not None:
+        ends = [int(v) for v in offs.numpy().reshape(-1).tolist()]
+        starts = [0] + ends[:-1]
+        if a_ndim == 2 and b_ndim == 3:
+            parts = []
+            for g, (s, e) in enumerate(zip(starts, ends)):
+                chunk = jt.matmul(mat_a[s:e], mat_b[g])
+                if bias is not None:
+                    chunk = chunk + bias[g]
+                parts.append(chunk)
+            out = jt.concat(parts, dim=0) if parts else jt.empty((0, int(mat_b.shape[-1])), dtype=mat_a.dtype)
+        elif a_ndim == 3 and b_ndim == 2:
+            parts = []
+            for g, (s, e) in enumerate(zip(starts, ends)):
+                chunk = jt.matmul(mat_a[g], mat_b[:, s:e])
+                if bias is not None:
+                    chunk = chunk + bias[g]
+                parts.append(chunk)
+            out = jt.concat(parts, dim=-1) if parts else jt.empty((int(mat_a.shape[1]), 0), dtype=mat_a.dtype)
+        elif a_ndim == 2 and b_ndim == 2:
+            parts = []
+            for g, (s, e) in enumerate(zip(starts, ends)):
+                chunk = jt.matmul(mat_a[:, s:e], mat_b[s:e, :])
+                if bias is not None:
+                    chunk = chunk + bias[g]
+                parts.append(chunk)
+            out = jt.stack(parts, dim=0) if parts else jt.empty((0, int(mat_a.shape[0]), int(mat_b.shape[1])), dtype=mat_a.dtype)
+        else:
+            raise ValueError(f"_grouped_mm unsupported ranks {a_ndim} and {b_ndim}")
+    else:
+        raise ValueError(f"_grouped_mm requires 3D inputs or offs, got {a_ndim}D and {b_ndim}D")
+    if target_dt is not None:
+        out = out.cast(target_dt)
+    return out

@@ -2144,6 +2144,46 @@ def _mT(self):
     return self.transpose(-1, -2)
 
 
+def _mH(self):
+    t = self.transpose(-1, -2)
+    if _jittor_dtype_name(t.dtype) in ("complex64", "complex128"):
+        return t.conj()
+    return t
+
+
+def _api_gt_(self, other):
+    return _ip(self, (self > other).cast(self.dtype))
+
+
+def _api_lt_(self, other):
+    return _ip(self, (self < other).cast(self.dtype))
+
+
+def _api_ge_(self, other):
+    return _ip(self, (self >= other).cast(self.dtype))
+
+
+def _api_le_(self, other):
+    return _ip(self, (self <= other).cast(self.dtype))
+
+
+def _api_eq_(self, other):
+    return _ip(self, _torch_eq(self, other).cast(self.dtype))
+
+
+def _api_ne_(self, other):
+    return _ip(self, _torch_ne(self, other).cast(self.dtype))
+
+
+def _api_true_divide_(self, other):
+    res = self.float32() / other if _jittor_dtype_name(self.dtype) not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128") else self / other
+    return _ip(self, res.cast(self.dtype))
+
+
+def _api_log1p_(self):
+    return _ip(self, _owner.jt.log1p(self).cast(self.dtype))
+
+
 def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
               keepdim=False, dtype=None, eps=None, **kw):
     # jittor's internal convention is norm(p, dim, keepdims, eps): when a
