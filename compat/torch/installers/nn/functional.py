@@ -548,6 +548,14 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
     return (out / tl).mean()
 
 
+def _api_F_tanh(input):
+    return input.tanh()
+
+
+def _api_F_sigmoid(input):
+    return input.sigmoid()
+
+
 def _api_F_logsigmoid(input):
     # The piecewise min/abs form has a zero subgradient at x=0. Preference
     # losses start at exactly zero log-ratio and require d/dx logsigmoid(0)=1/2.
@@ -690,6 +698,10 @@ def _install_functional(ctx):
         if not hasattr(nn, template.__name__):
             setattr(nn, template.__name__, _adapt_extra(template, ctx.registry))
     # F.logsigmoid (DPO/preference losses), F.gumbel_softmax (discrete/MoE sampling).
+    if not hasattr(F, "tanh"):
+        F.tanh = _api_F_tanh
+    if not hasattr(F, "sigmoid"):
+        F.sigmoid = _api_F_sigmoid
     if not hasattr(F, "logsigmoid"):
         # stable: log(sigmoid(x)) = min(x,0) - log(1+exp(-|x|))
         F.logsigmoid = _api_F_logsigmoid

@@ -1114,8 +1114,13 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
     native_embedding_init = _context.state["nn_extra_native"]['native_embedding_init']
-    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
     needs_initialization = _weight is None
+    if dtype is not None:
+        target_dtype = dtype
+    elif not needs_initialization and isinstance(_weight, jt.Var):
+        target_dtype = _weight.dtype
+    else:
+        target_dtype = _torch_target.get_default_dtype()
     if needs_initialization:
         # The Torch constructor dispatches initialization through the module
         # hook once the weight exists. A subclass can defer the initialization.
@@ -1128,10 +1133,41 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         _dtype_to_str(target_dtype), max_norm, norm_type,
         scale_grad_by_freq, sparse, _weight, _freeze, device,
     )
-    self.to(device=device, dtype=target_dtype)
+    if device is not None or dtype is not None or needs_initialization:
+        self.to(device=device, dtype=target_dtype)
+    if not needs_initialization:
+        self.weight = _torch_target.nn.Parameter(self.weight, requires_grad=not _freeze)
     if needs_initialization:
         with device_scope_like(self.weight):
             self.reset_parameters()
+
+
+class CosineSimilarity(nn.Module):
+    """Cosine similarity module matching ``torch.nn.CosineSimilarity``."""
+
+    def __init__(self, dim=1, eps=1e-8):
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+
+    def execute(self, x1, x2):
+        return jt.nn.cosine_similarity(x1, x2, dim=self.dim, eps=self.eps)
+
+
+class Unflatten(nn.Module):
+    """Expand one dimension into multiple dimensions, matching ``torch.nn.Unflatten``."""
+
+    def __init__(self, dim, unflattened_size):
+        super().__init__()
+        if not isinstance(dim, int):
+            raise TypeError("dim must be an integer")
+        if not isinstance(unflattened_size, (tuple, list)):
+            raise TypeError("unflattened_size must be a tuple or list of ints")
+        self.dim = dim
+        self.unflattened_size = tuple(int(s) for s in unflattened_size)
+
+    def execute(self, input):
+        return input.unflatten(self.dim, self.unflattened_size)
 
 
 

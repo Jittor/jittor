@@ -24,6 +24,9 @@ def module_setattr(module, name, value):
         # Sequential's registry, traversal and forward all read this mapping.
         layers[name] = value
         return
+    if getattr(type(value), "_torch_is_buffer", False) and not name.startswith("_"):
+        module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
+        return
     if isinstance(value, owner.backend.Var) and not name.startswith("_"):
         parameters = attributes.setdefault("_parameter_names", set())
         non_parameters = attributes.setdefault("_non_parameter_names", set())
@@ -54,6 +57,7 @@ def module_setattr(module, name, value):
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
 _NATIVE_CALL = None
+_GLOBAL_HOOKS_ACTIVE = False
 _region_scope_lock = Lock()
 _region_scope_count = 0
 _region_dispatch = None
@@ -61,7 +65,7 @@ _region_dispatch = None
 
 def module_call(module, *args, **kwargs):
     native = _NATIVE_CALL
-    if native is not None:
+    if native is not None and not _GLOBAL_HOOKS_ACTIVE:
         return native(module, args, kwargs)
     return python_module_call(module, *args, **kwargs)
 

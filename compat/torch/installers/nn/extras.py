@@ -80,10 +80,11 @@ def _ddp_world_size():
 
 from . import extra_api as _extra_api
 from .lazy import (
-    UninitializedBuffer, UninitializedTensorMixin, is_lazy, make_lazy_linear,
-    make_non_dynamically_quantizable_linear,
+    LazyModuleMixin, UninitializedBuffer, UninitializedTensorMixin, is_lazy,
+    make_lazy_linear, make_non_dynamically_quantizable_linear,
     make_uninitialized_parameter,
 )
+from ...frontend import make_buffer_type
 from .extra_api import (
     _api_flex_mod_create_block_mask,
     _api_flex_mod_and_masks,
@@ -210,13 +211,18 @@ def _install_nn_extras(nn, registry=None):
         nn.parameter = param_mod
 
     param_mod = getattr(nn, "parameter", None)
+    Buffer = getattr(nn, "Buffer", None)
+    if getattr(Buffer, "_frontend_result_type", None) is not _torch_target.Tensor:
+        Buffer = make_buffer_type(jt, _torch_target.Tensor)
+    nn.Buffer = Buffer
     UninitializedParameter = getattr(nn, "UninitializedParameter", None)
     if getattr(UninitializedParameter, "cls_to_become", None) is not nn.Parameter:
         UninitializedParameter = make_uninitialized_parameter(_torch_target)
     nn.UninitializedParameter = UninitializedParameter
     nn.UninitializedBuffer = UninitializedBuffer
     if param_mod is not None:
-        for _name, _value in (("UninitializedTensorMixin", UninitializedTensorMixin),
+        for _name, _value in (("Buffer", Buffer),
+                              ("UninitializedTensorMixin", UninitializedTensorMixin),
                               ("UninitializedParameter", UninitializedParameter),
                               ("UninitializedBuffer", UninitializedBuffer),
                               ("is_lazy", is_lazy)):
@@ -234,12 +240,30 @@ def _install_nn_extras(nn, registry=None):
                   consume_prefix_in_state_dict_if_present=(
                       _consume_prefix_in_state_dict_if_present))
     _mk_nn_submod(_modules, modules_pkg, "batchnorm",
+                  _NormBase=getattr(nn, "BatchNorm", None),
                   _BatchNorm=getattr(nn, "BatchNorm", None),
                   BatchNorm=getattr(nn, "BatchNorm", None),
                   BatchNorm1d=getattr(nn, "BatchNorm1d", getattr(nn, "BatchNorm", None)),
                   BatchNorm2d=getattr(nn, "BatchNorm2d", getattr(nn, "BatchNorm", None)),
                   BatchNorm3d=getattr(nn, "BatchNorm3d", getattr(nn, "BatchNorm", None)),
                   SyncBatchNorm=getattr(nn, "SyncBatchNorm", getattr(nn, "BatchNorm", None)))
+    _mk_nn_submod(_modules, modules_pkg, "lazy", LazyModuleMixin=LazyModuleMixin)
+    _mk_nn_submod(_modules, modules_pkg, "dropout",
+                  _DropoutNd=getattr(nn, "Dropout", None),
+                  Dropout=getattr(nn, "Dropout", None),
+                  Dropout1d=getattr(nn, "Dropout1d", getattr(nn, "Dropout", None)),
+                  Dropout2d=getattr(nn, "Dropout2d", None),
+                  Dropout3d=getattr(nn, "Dropout3d", None))
+    if not hasattr(nn, "CosineSimilarity"):
+        nn.CosineSimilarity = _adapt_extra(_extra_api.CosineSimilarity, active_registry)
+    _mk_nn_submod(_modules, modules_pkg, "distance",
+                  CosineSimilarity=getattr(nn, "CosineSimilarity", None),
+                  PairwiseDistance=getattr(nn, "PairwiseDistance", None))
+    if not hasattr(nn, "Unflatten"):
+        nn.Unflatten = _adapt_extra(_extra_api.Unflatten, active_registry)
+    _mk_nn_submod(_modules, modules_pkg, "flatten",
+                  Flatten=getattr(nn, "Flatten", None),
+                  Unflatten=getattr(nn, "Unflatten", None))
     if not hasattr(nn, "LocalResponseNorm"):
         nn.LocalResponseNorm = _adapt_extra(_extra_api.LocalResponseNorm, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "normalization",

@@ -418,6 +418,21 @@ def parameter_init(self, *args, **kwargs):
     return None
 
 
+def buffer_new(cls, data=None, *, persistent=True):
+    backend = cls._parameter_backend
+    with tensor_frontend(cls, like=data):
+        if data is None:
+            value = backend.empty((0,), dtype=_default_tensor_dtype(backend))
+            value.requires_grad = False
+        else:
+            source = data if isinstance(data, backend.Var) else backend.array(data)
+            req_grad = bool(getattr(source, "requires_grad", False))
+            value = backend.Var.detach(source)
+            value.requires_grad = req_grad
+    object.__setattr__(value, "persistent", bool(persistent))
+    return value
+
+
 def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
     return _ParameterMeta("Parameter", (tensor_type,), {
@@ -425,6 +440,16 @@ def make_parameter_type(backend, tensor_type):
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
         "_torch_compat_type": True, "_torch_is_base_parameter": True,
         "__new__": parameter_new, "__init__": parameter_init,
+    })
+
+
+def make_buffer_type(backend, tensor_type):
+    """Bind the native backend and Tensor subtype to stable buffer methods."""
+    return type("Buffer", (tensor_type,), {
+        "__module__": "torch.nn.parameter", "__slots__": (),
+        "_parameter_backend": backend, "_frontend_result_type": tensor_type,
+        "_torch_compat_type": True, "_torch_is_buffer": True,
+        "__new__": buffer_new, "__init__": parameter_init,
     })
 
 
