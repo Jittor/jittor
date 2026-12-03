@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import jittor as jt
 
@@ -165,6 +166,7 @@ class TestHostCopyDestination(unittest.TestCase):
         self._scope.__exit__(None, None, None)
         jt.clean()
 
+    @pytest.mark.cuda
     def test_a_tensor_past_half_the_card_still_moves_to_host(self):
         total = jt.get_mem_info().total_cuda_ram
         # 60% of the card: one copy fits, two do not.
