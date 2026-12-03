@@ -623,6 +623,11 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         vector<int>& sharegraph_q = scratch.sharegraph_q;
         sharegraph_q.reserve(16);
         vector<int>& shared_id = refill(scratch.shared_id, op_num, -1);
+        vector<uint8_t> var_has_control_consumer(var_num, 0);
+        for (int i = 0; i < op_num; ++i)
+            for (int k = in_begin[i]; k < in_begin[i + 1]; ++k)
+                if (plan.op_inputs[k].second < 0 && in_var[k] >= 0)
+                    var_has_control_consumer[in_var[k]] = 1;
 
         // for fused op in reversed order
         for (uint rid=0; rid<queue.size(); rid++) {
@@ -667,6 +672,13 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                     if (vi < 0 || plan.op_inputs[k].second < 0) continue;
                     if (var_fused[vi] == 1)
                         continue;
+                    // Never transitively recompute a control-ordered var in a
+                    // later segment: its inputs may have been mutated in place
+                    // by the waiting op after the original group ran.
+                    if (var_has_control_consumer[vi]) {
+                        var_fused[vi] = 1;
+                        continue;
+                    }
                     // if weak share, cut off
                     //
                     // Extending this cutoff to strong shares was tried for the

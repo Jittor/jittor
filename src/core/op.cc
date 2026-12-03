@@ -666,6 +666,8 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
                 member = member->share_next;
             if (member != value) index_pending(true);
         }
+        if (value->share_src)
+            visit(value->share_src);
         if (value->share_next && (!marks || !marks->expanded(value))) {
             for (Var* member=value->share_next; member!=value; member=member->share_next)
                 visit(member, true);
@@ -740,6 +742,8 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
         for (Var* value : written) alias(value);
         for (size_t k = 0; k < aliases.size(); ++k) {
             Var* v = aliases[k];
+            if (v->share_src)
+                alias(v->share_src);
             if (v->share_next && !marks.expanded(v)) {
                 // Every member leads to the same ring. Queue it only once,
                 // then visit each member's readers in the original order.
@@ -816,10 +820,13 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
     if (after.empty()) return;
     op->add_inputs(after);
     // Control edges: they order the two ops and carry no data.
-    auto edge = op->_inputs.end();
-    for (size_t i = 0; i < after.size(); i++) {
-        edge = std::prev(edge);
-        edge->reverse().index = -1;
+    {
+        std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+        auto edge = op->_inputs.end();
+        for (size_t i = 0; i < after.size(); i++) {
+            edge = std::prev(edge);
+            edge->mark_control();
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 #include "ops/composite/write_back_op.h"
 #include "core/var.h"
+#include "mem/allocator.h"
 #include <algorithm>
 
 namespace jittor {
@@ -89,11 +90,39 @@ void WriteBackOp::jit_run() {
     for (uint i = 0; i < targets.size(); ++i) {
         const int64 bytes = targets[i]->size;
         if (!bytes || written[i]->mem_ptr == values[i]->mem_ptr) continue;
+        char* dst_ptr = (char*)written[i]->mem_ptr;
+        const char* src_ptr = (const char*)values[i]->mem_ptr;
+        bool overlaps = (dst_ptr < src_ptr + bytes && src_ptr < dst_ptr + bytes);
+        if (!overlaps && launch.count > 0) {
+            for (int j = 0; j < launch.count; ++j) {
+                const char* prev_dst = launch.dst[j];
+                const char* prev_src = launch.src[j];
+                const int64 prev_bytes = launch.bytes[j];
+                if ((dst_ptr < prev_dst + prev_bytes && prev_dst < dst_ptr + bytes) ||
+                    (dst_ptr < prev_src + prev_bytes && prev_src < dst_ptr + bytes) ||
+                    (src_ptr < prev_dst + prev_bytes && prev_dst < src_ptr + bytes)) {
+                    overlaps = true;
+                    break;
+                }
+            }
+        }
+        if (overlaps) {
+            flush();
+            if (dst_ptr < src_ptr + bytes && src_ptr < dst_ptr + bytes) {
+                auto* alloc = written[i]->allocator;
+                size_t aid = 0;
+                void* tmp = alloc->alloc(bytes, aid);
+                CHECK(cudaMemcpyAsync(tmp, src_ptr, bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess);
+                CHECK(cudaMemcpyAsync(dst_ptr, tmp, bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess);
+                alloc->free(tmp, bytes, aid);
+                continue;
+            }
+        }
         const int64 need = (bytes + kPerBlock - 1) / kPerBlock;
         if (launch.count == kEntries || blocks + need > (int64)(1 << 30)) flush();
         int c = launch.count++;
-        launch.dst[c] = (char*)written[i]->mem_ptr;
-        launch.src[c] = (const char*)values[i]->mem_ptr;
+        launch.dst[c] = dst_ptr;
+        launch.src[c] = src_ptr;
         launch.bytes[c] = bytes;
         launch.first_block[c] = blocks;
         blocks += (int)need;

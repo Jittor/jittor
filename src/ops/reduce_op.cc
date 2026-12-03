@@ -436,9 +436,25 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return ret;
     }
     if (ns == ns_multiply) {
-        VarPtr a = make_binary(dout, out, ns_multiply);
-        VarPtr b = make_broadcast_to(a, v, reduce_mask, keepdims_mask);
-        return make_binary(b, v, ns_divide);
+        VarPtr zero = make_number(0, v);
+        VarPtr one = make_number(1, v);
+        VarPtr is_zero = make_binary(v, zero, ns_equal);
+        VarPtr is_zero_i = make_unary(is_zero, ns_int32);
+        VarPtr zero_count = make_reduce2(is_zero_i, ns_add, reduce_mask, keepdims_mask);
+        VarPtr zc_b = make_broadcast_to(zero_count, v, reduce_mask, keepdims_mask);
+        VarPtr v_nonzero = make_ternary(is_zero, one, v);
+        VarPtr prod_nonzero = make_reduce2(v_nonzero, ns_multiply, reduce_mask, keepdims_mask);
+        VarPtr pnz_b = make_broadcast_to(prod_nonzero, v, reduce_mask, keepdims_mask);
+        VarPtr dout_b = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
+        VarPtr out_b = make_broadcast_to(out, v, reduce_mask, keepdims_mask);
+        VarPtr zero_i = make_number(0, zc_b);
+        VarPtr one_i = make_number(1, zc_b);
+        VarPtr no_zeros = make_binary(zc_b, zero_i, ns_equal);
+        VarPtr single_zero = make_binary(zc_b, one_i, ns_equal);
+        VarPtr normal = make_binary(make_binary(dout_b, out_b, ns_multiply), v_nonzero, ns_divide);
+        VarPtr at_zero = make_binary(dout_b, pnz_b, ns_multiply);
+        VarPtr single_mask = make_binary(single_zero, is_zero, ns_logical_and);
+        return make_ternary(no_zeros, normal, make_ternary(single_mask, at_zero, zero));
     }
     if (ns == ns_mean) {
         VarPtr a = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
@@ -467,14 +483,24 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         // which is the common case and the reason the cost is acceptable here:
         // this is the backward, which already broadcasts twice.
         VarPtr zeros = make_number(0, v);
-        VarPtr ones = make_number(1, v);
         VarPtr a = make_broadcast_to(out, v, reduce_mask, keepdims_mask);
         VarPtr cond = make_binary(v, a, ns_equal);
-        VarPtr hits = make_ternary(cond, ones, zeros);
-        VarPtr n = make_reduce2(hits, ns_add, reduce_mask, keepdims_mask);
-        VarPtr nb = make_broadcast_to(n, v, reduce_mask, keepdims_mask);
         VarPtr dv = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
-        VarPtr share = make_binary(dv, nb, ns_divide);
+        VarPtr share;
+        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) {
+            // Avoid fp16 tie-count overflow at >= 65536 equal elements.
+            VarPtr hits = make_unary(cond, ns_float32);
+            VarPtr n = make_reduce2(hits, ns_add, reduce_mask, keepdims_mask);
+            VarPtr nb = make_broadcast_to(n, v, reduce_mask, keepdims_mask);
+            VarPtr dv32 = make_unary(dv, ns_float32);
+            share = make_unary(make_binary(dv32, nb, ns_divide), v->dtype());
+        } else {
+            VarPtr ones = make_number(1, v);
+            VarPtr hits = make_ternary(cond, ones, zeros);
+            VarPtr n = make_reduce2(hits, ns_add, reduce_mask, keepdims_mask);
+            VarPtr nb = make_broadcast_to(n, v, reduce_mask, keepdims_mask);
+            share = make_binary(dv, nb, ns_divide);
+        }
         return make_ternary(cond, share, zeros);
     }
     return nullptr;

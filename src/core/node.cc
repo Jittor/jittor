@@ -695,10 +695,12 @@ void Node::release_inputs() {
         if (!in.node->is_stop_grad() && in.node->liveness.forward.active())
             enqueue_liveness(this, LivenessStep::release_forward);
         in.node->erase_output(in.back_index);
-        if (liveness.backward.active()) {
+        bool backward_already_released = is_finished() && (is_var() || is_stop_grad())
+            && (!in.node->liveness.forward.active() || is_stop_grad());
+        if (liveness.backward.active() && !backward_already_released) {
             enqueue_liveness(in.node, LivenessStep::release_backward);
         }
-        if (liveness.pending.active() && propagates_pending_to_inputs(this))
+        if (!is_finished() && liveness.pending.active() && propagates_pending_to_inputs(this))
             enqueue_liveness(in.node, LivenessStep::release_pending);
     }
     _inputs.clear();

@@ -140,17 +140,18 @@ void ReindexOp::jit_run() {
     // generate d-for loop
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
         auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
-        @for(d, 0, XDIM, index_t xid@d = @expand_macro(INDEX@d);)
+        @for(d, 0, XDIM, int64 xid_raw@d = int64(@expand_macro(INDEX@d));)
         @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda),
-            @for(d, 0, XDIM, xid@d = index_t(jittor::bounded_index(int64(xid@d), int64(xshape@d), @d, device_fault));)
+            @for(d, 0, XDIM, index_t xid@d = index_t(jittor::bounded_index(xid_raw@d, int64(xshape@d), @d, device_fault));)
         ,
-            @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid@d < 0) xid@d += xshape@d;))
+            @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid_raw@d < 0) xid_raw@d += int64(xshape@d);))
+            @for(d, 0, XDIM, index_t xid@d = index_t(xid_raw@d);)
         )
         auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
         @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda) && OSIZE==0,
             yp[yid] = xp[xid];
         ,
-            bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
+            bool check_overflow = 0 @for(d, 0, XDIM, || xid_raw@d<0 || xid_raw@d>=int64(xshape@d)) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
             yp[yid] = check_overflow ? Tx(@OVERFLOW) : xp[xid];
         )
     }

@@ -1810,12 +1810,12 @@ static void jt_bf16_mma_fa2_d{head_dim}(
 def _bf16_mma_fa2_supports(
         query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         scale=None, enable_gqa=False, **kwargs):
-    del scale, enable_gqa, kwargs
+    del scale, kwargs
     if float(dropout_p or 0.0) != 0.0:
         return False
     if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
         return False
-    if _output_requires_grad(query, key, value):
+    if _output_requires_grad(query, key, value, attn_mask):
         return False
     if (_jittor_dtype_name(query.dtype) != "bfloat16"
             or _jittor_dtype_name(key.dtype) != "bfloat16"
@@ -1826,7 +1826,9 @@ def _bf16_mma_fa2_supports(
     vb, vh, lv, vd = (int(s) for s in value.shape)
     if d not in (64, 128, 256, 512) or kd != d or vd != d:
         return False
-    if kb != b or vb != b or kh <= 0 or vh != kh or (h % kh) != 0 or lv != lk:
+    if kb != b or vb != b or kh <= 0 or vh != kh or lv != lk:
+        return False
+    if kh != h and not (enable_gqa and (h % kh) == 0):
         return False
     if b <= 0 or h <= 0 or lq < 128 or lk < 128:
         return False
@@ -2103,11 +2105,27 @@ def _bf16_mma_fa2_cuda(
 
 _bf16_mma_fa2_d64_cuda = _bf16_mma_fa2_cuda
 
+def _bf16_mma_fa2_gqa_supports(
+        query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
+        scale=None, enable_gqa=True, **kwargs):
+    return _bf16_mma_fa2_supports(
+        query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+        is_causal=is_causal, scale=scale, enable_gqa=True, **kwargs)
+
+
+def _bf16_mma_fa2_gqa_cuda(
+        query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
+        scale=None, enable_gqa=True, **kwargs):
+    return _bf16_mma_fa2_cuda(
+        query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
+        is_causal=is_causal, scale=scale, enable_gqa=True, **kwargs)
+
+
 register_kernel("nn.fused_attention", "cuda",
                 _bf16_mma_fa2_cuda,
                 supports=_bf16_mma_fa2_supports,
                 priority=11)
 register_kernel("nn.fused_attention_gqa", "cuda",
-                _bf16_mma_fa2_cuda,
-                supports=_bf16_mma_fa2_supports,
+                _bf16_mma_fa2_gqa_cuda,
+                supports=_bf16_mma_fa2_gqa_supports,
                 priority=11)

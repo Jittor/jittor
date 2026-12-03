@@ -1003,6 +1003,9 @@ vector<VarPtr> grad(
                     if (id>=0) {
                         auto din = normalize_recorded_gradient(gvars[id], move(dins[i]));
                         if (din) {
+                            if (din->num>=0 && gvars[id]->num>0 && !gvars[id]->recorded_gradient_shape)
+                                ASSERT(din->shape == gvars[id]->shape)
+                                << "dvar" << din << "var" << gvars[id];
                             auto& grad = grads[id];
                             if (grad) {
                                 grad = make_binary(grad, din, ns_add);
@@ -1046,7 +1049,7 @@ vector<VarPtr> grad(
                     dvar = normalize_recorded_gradient(var, move(dvar));
                     if (dvar && dvar->num>=0 && var->num>0 && !var->recorded_gradient_shape)
                         // var->num == 0 represents a any match var
-                        ASSERT(dvar->num==var->num && dvar->shape.size()==var->shape.size())
+                        ASSERT(dvar->shape == var->shape)
                         << "dvar" << dvar << "var" << var;
                     if (!grad)
                         grad = move(dvar);
@@ -1090,9 +1093,9 @@ vector<VarPtr> grad(
         if (id>=0) {
             auto observed = observed_target_grads.find(var);
             if (observed == observed_target_grads.end() || observed->second.ptr == grads[id].ptr)
-                grad = move(grads[id]);
+                grad = VarPtr(grads[id].ptr);
             else
-                grad = move(observed->second);
+                grad = VarPtr(observed->second.ptr);
         }
         if (!grad && materialize_grads) {
             // TODO: better warning message
@@ -1114,9 +1117,11 @@ vector<VarPtr> grad(
     }
     if (!retain_graph) {
         unordered_set<Var*> held_vars;
-        held_vars.reserve(runtime_holder_state().holders().size());
+        held_vars.reserve(runtime_holder_state().holders().size() + results.size());
         for (auto& vh : runtime_holder_state().holders())
             held_vars.insert(vh->var);
+        for (auto& r : results)
+            if (r) held_vars.insert(r.ptr);
         SetupFreeBuffer setup_free_buffer;
         // Mark before releasing: set_stop_grad drops backward liveness and can
         // queue the node for free. The mark records *why* this var stopped
@@ -1135,7 +1140,7 @@ vector<VarPtr> grad(
                 gvars[i]->set_stop_grad();
             }
         for (int i=0; i<grads.size(); i++)
-            if (grads[i]) {
+            if (grads[i] && !held_vars.count(grads[i].ptr)) {
                 grads[i]->set_flag(VarFlags::_graph_freed);
                 grads[i]->set_stop_grad();
             }

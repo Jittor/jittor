@@ -55,6 +55,11 @@ FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
 }
 
 void FastGatherOp::infer_shape() {
+    if (idx->num > 0) {
+        int64 extent = (mode == 2) ? x->num : x->shape[dim];
+        USER_INDEX_CHECK(extent > 0)
+            << "index is out of bounds for dimension" << (mode == 2 ? 0 : dim) << "with size 0";
+    }
     if (mode == 0 || mode == 2) {
         out->set_shape(idx->shape);
     } else {

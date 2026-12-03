@@ -229,13 +229,14 @@ def _avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False,
 
 
 def _threshold(input, threshold, value, inplace=False):
-    m = (input > threshold).float32()
-    return m * input + (1 - m) * value
+    out = jt.ternary(input > threshold, input, jt.full_like(input, value))
+    return _activation_result(input, out, inplace)
 
 def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
              swap=False, size_average=None, reduce=None, reduction="mean"):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     def _d(a, b):
-        return ((jt.abs(a - b) ** p).sum(-1) + eps) ** (1.0 / p)
+        return (jt.abs(a - b + eps) ** p).sum(-1) ** (1.0 / p)
     dp, dn = _d(anchor, positive), _d(anchor, negative)
     if swap:
         dn = jt.minimum(dn, _d(positive, negative))
@@ -244,6 +245,7 @@ def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
 
 def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
                  eps=1e-8, reduce=None, reduction="mean"):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     loss = (jt.exp(input) - target * input) if log_input else (input - target * jt.log(input + eps))
     if full:
         import math as _mp
@@ -364,6 +366,7 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     _context = get_install_context(jt)
     nn = _context.target_namespace.nn
     _jt_ce = _context.state["nn_functional_native"]['_jt_ce']
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     if (isinstance(target, jt.Var) and target.ndim == input.ndim
             and "int" not in _jittor_dtype_name(target.dtype)):
         Cc = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
@@ -407,8 +410,9 @@ def _cross_entropy(input, target, weight=None, size_average=None,
         smooth = -logp.sum(dim=-1)
     loss = (1.0 - label_smoothing) * nll + (label_smoothing / C) * smooth
     if ig is not None:
-        keep = (t != ig).float32()
-        loss = loss * keep
+        keep_mask = (t != ig)
+        keep = keep_mask.float32()
+        loss = jt.ternary(keep_mask, loss, jt.zeros_like(loss))
         norm = (wt * keep).sum() if wt is not None else keep.sum()
     else:
         norm = wt.sum() if wt is not None else jt.array(float(t.shape[0]))

@@ -2459,7 +2459,7 @@ def _fast_encoder_attention_supports(
     if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
         return False
     from jittor._core.flags import _output_requires_grad
-    if _output_requires_grad(query, key, value):
+    if _output_requires_grad(query, key, value, attn_mask):
         return False
     qd = dtype_name(query.dtype)
     if qd not in ("float32", "float16") or dtype_name(key.dtype) != qd or dtype_name(value.dtype) != qd:

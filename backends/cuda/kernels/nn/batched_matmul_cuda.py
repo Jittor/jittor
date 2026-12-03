@@ -1409,14 +1409,11 @@ def try_scaled_or_tuned_bmm_cuda(a, b):
             base = cur._transpose_view_base()
             if base is not None and base._storage_is_contiguous():
                 return base, True
-        if not cur.is_finished and cur._producer_op() == "transpose":
+        if (not cur.is_finished and cur._producer_op() == "transpose"
+                and tuple(int(d) for d in cur._producer_transpose_axes()) == (0, 2, 1)):
             ins = cur._inputs()
             if len(ins) == 1 and ins[0].ndim == 3 and ins[0]._storage_is_contiguous():
-                s_in = tuple(int(d) for d in ins[0].shape)
-                s_out = tuple(int(d) for d in cur.shape)
-                # Verify unambiguous (0, 2, 1) swap when last two dims are distinct.
-                if s_in[0] == s_out[0] and s_in[1] == s_out[2] and s_in[2] == s_out[1] and s_in[1] != s_in[2]:
-                    return ins[0], True
+                return ins[0], True
         if cur._storage_is_contiguous():
             return cur, False
         return None, False
