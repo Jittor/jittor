@@ -115,7 +115,7 @@ def _ddp_all_reduce_unused_state(owner, state):
                 grad.assign(reduced)
             else:
                 reduced_copy = reduced.stop_grad()
-                object.__setattr__(p, "_torch_grad", reduced_copy)
+                p.grad = reduced_copy
         else:
             # Globally unused: materialize collective synchronization cleanly
             # while leaving p.grad unset on every rank.

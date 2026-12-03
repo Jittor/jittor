@@ -873,15 +873,18 @@ def _fp32_tiled_header(mask_kind, is_causal, seq_major_out, aligned_qkv=True):
                 const int kc0 = k0 + tx * 4;
                 if (msk == 1 && kc0 + 4 <= Lk && ((reinterpret_cast<uintptr_t>(mask + mbase + kc0) & 15u) == 0)) {
                     float4 mv = *reinterpret_cast<const float4*>(mask + mbase + kc0);
-                    s[r][0] += mv.x * LOG2E;
-                    s[r][1] += mv.y * LOG2E;
-                    s[r][2] += mv.z * LOG2E;
-                    s[r][3] += mv.w * LOG2E;
+                    s[r][0] = (mv.x == -INFINITY) ? -INFINITY : (s[r][0] + mv.x);
+                    s[r][1] = (mv.y == -INFINITY) ? -INFINITY : (s[r][1] + mv.y);
+                    s[r][2] = (mv.z == -INFINITY) ? -INFINITY : (s[r][2] + mv.z);
+                    s[r][3] = (mv.w == -INFINITY) ? -INFINITY : (s[r][3] + mv.w);
                 } else {
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         int kc = kc0 + c;
-                        if (kc < Lk) s[r][c] += mask[mbase + kc * msk] * LOG2E;
+                        if (kc < Lk) {
+                            float mv = mask[mbase + kc * msk];
+                            s[r][c] = (mv == -INFINITY) ? -INFINITY : (s[r][c] + mv);
+                        }
                     }
                 }
             }"""
@@ -1016,7 +1019,7 @@ static void jt_fp32_tiled_attn_d64(
             rmax = fmaxf(rmax, __shfl_xor_sync(submask, rmax, 1, 8));
             float new_max = fmaxf(m_max[r], rmax);
             if (new_max > -INFINITY) {{
-                float alpha = (m_max[r] > -INFINITY) ? jt_fa_exp2f(m_max[r] - new_max) : 0.0f;
+                float alpha = (m_max[r] > -INFINITY) ? jt_fa_exp2f((m_max[r] - new_max){" * LOG2E" if mask_kind == 2 else ""}) : 0.0f;
                 m_max[r] = new_max;
                 l_sum[r] *= alpha;
                 #pragma unroll
@@ -1024,7 +1027,7 @@ static void jt_fp32_tiled_attn_d64(
                 float psum = 0.0f;
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {{
-                    float p = jt_fa_exp2f(s[r][c] - new_max);
+                    float p = jt_fa_exp2f((s[r][c] - new_max){" * LOG2E" if mask_kind == 2 else ""});
                     s[r][c] = p;
                     psum += p;
                 }}
@@ -2331,11 +2334,11 @@ def _fp16_short_d64_header(is_causal, seq_major_out, mask_kind=0):
     elif mask_kind == 2:
         mask_param = ", const float* __restrict__ mask, long long msb, long long msh, long long msq, long long msk"
         mask_base = "const long long mbase = (long long)b * msb + (long long)h * msh + (long long)row * msq;"
-        mask_apply = "float mv = mask[mbase + (long long)(k0 + c) * msk]; dot = (mv == -INFINITY) ? -INFINITY : (dot + mv * 1.4426950408889634f);"
+        mask_apply = "float mv = mask[mbase + (long long)(k0 + c) * msk]; dot = (mv == -INFINITY) ? -INFINITY : (dot + mv);"
     elif mask_kind == 3:
         mask_param = ", const __half* __restrict__ mask, long long msb, long long msh, long long msq, long long msk"
         mask_base = "const long long mbase = (long long)b * msb + (long long)h * msh + (long long)row * msq;"
-        mask_apply = "float mv = __half2float(mask[mbase + (long long)(k0 + c) * msk]); dot = (mv == -INFINITY) ? -INFINITY : (dot + mv * 1.4426950408889634f);"
+        mask_apply = "float mv = __half2float(mask[mbase + (long long)(k0 + c) * msk]); dot = (mv == -INFINITY) ? -INFINITY : (dot + mv);"
     else:
         mask_param = ""
         mask_base = ""
@@ -2394,14 +2397,14 @@ static void jt_fp16_short_d64(
         float tmax = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
         if (tmax == -INFINITY) continue;
         float nm = fmaxf(m, tmax);
-        float keep = (m > -INFINITY) ? jt_fs16_exp2f(m - nm) : 0.0f;
+        float keep = (m > -INFINITY) ? jt_fs16_exp2f((m - nm){" * 1.4426950408889634f" if mask_kind in (2, 3) else ""}) : 0.0f;
         m = nm;
         acc.x *= keep; acc.y *= keep;
         float psum = 0.0f;
         float p[4];
         #pragma unroll
         for (int c = 0; c < 4; ++c) {{
-            p[c] = (s[c] > -INFINITY) ? jt_fs16_exp2f(s[c] - nm) : 0.0f;
+            p[c] = (s[c] > -INFINITY) ? jt_fs16_exp2f((s[c] - nm){" * 1.4426950408889634f" if mask_kind in (2, 3) else ""}) : 0.0f;
             psum += p[c];
         }}
         l = l * keep + psum;
@@ -2642,12 +2645,13 @@ def _fast_encoder_attention_cuda(
             mask_launch = "" if mask_var is None else (
                 f", in3_p, {mstrides[0]}LL, {mstrides[1]}LL, {mstrides[2]}LL, {mstrides[3]}LL"
             )
+            short_scale = scale_val if mask_kind in (2, 3) else scale_log2e
             src = (
                 f"jittor::jt_fp16_short_d64<<<dim3({(lq + 3) // 4}, {b * h}), 128>>>("
                 f"in0_p + {qo}, {qs[0]}LL, {qs[1]}LL, {qs[2]}LL, "
                 f"in1_p + {ko}, {ks[0]}LL, {ks[1]}LL, {ks[2]}LL, "
                 f"in2_p + {vo}, {vs[0]}LL, {vs[1]}LL, {vs[2]}LL, "
-                f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f{mask_launch});\n"
+                f"out0_p, {h}, {lq}, {lk}, {short_scale!r}f{mask_launch});\n"
                 f"CHECK(cudaGetLastError() == cudaSuccess);\n"
             )
             out = jt.code(out_shape, "float16", inputs, cuda_header=header, cuda_src=src).stop_grad()
@@ -2721,12 +2725,13 @@ def _fast_encoder_attention_cuda(
     mask_launch = "" if mask_var is None else (
         f", in3_p, {mstrides[0]}, {mstrides[1]}, {mstrides[2]}, {mstrides[3]}"
     )
+    tiled_scale = scale_val if mask_kind == 2 else scale_log2e
     src = (
         f"jittor::jt_fp32_tiled_attn_d64<<<dim3({(lq + 63) // 64}, {b * h}), 128>>>("
         f"in0_p + {qo}, {qs[0]}, {qs[1]}, {qs[2]}, "
         f"in1_p + {ko}, {ks[0]}, {ks[1]}, {ks[2]}, "
         f"in2_p + {vo}, {vs[0]}, {vs[1]}, {vs[2]}, "
-        f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f{mask_launch});\n"
+        f"out0_p, {h}, {lq}, {lk}, {tiled_scale!r}f{mask_launch});\n"
         f"CHECK(cudaGetLastError() == cudaSuccess);\n"
     )
     out = jt.code(out_shape, "float32", inputs, cuda_header=header, cuda_src=src).stop_grad()

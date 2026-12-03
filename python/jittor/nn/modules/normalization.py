@@ -183,13 +183,26 @@ class InstanceNorm(Module):
         self.weight = _constant_parameter((num_features,), "float32", 1.0) if affine else 1.0
         self.bias = _constant_parameter((num_features,), "float32", 0.0) if affine else 0.0
 
+    _spatial_dims = None
+
     def execute(self, x):
+        if self._spatial_dims is not None and x.ndim == self._spatial_dims + 1:
+            return jt.nn.instance_norm(
+                x.unsqueeze(0), weight=self.weight, bias=self.bias, eps=self.eps
+            ).squeeze(0)
         return jt.nn.instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
 
 
-InstanceNorm1d = InstanceNorm
-InstanceNorm2d = InstanceNorm
-InstanceNorm3d = InstanceNorm
+class InstanceNorm1d(InstanceNorm):
+    _spatial_dims = 1
+
+
+class InstanceNorm2d(InstanceNorm):
+    _spatial_dims = 2
+
+
+class InstanceNorm3d(InstanceNorm):
+    _spatial_dims = 3
 
 
 class LayerNorm(Module):

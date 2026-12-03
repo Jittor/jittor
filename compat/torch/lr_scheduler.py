@@ -362,8 +362,15 @@ class ChainedScheduler:
         for s in self._scheds: s.step()
     def get_last_lr(self):
         return self._scheds[-1].get_last_lr()
-    def state_dict(self): return {}
-    def load_state_dict(self, sd): pass
+    def state_dict(self):
+        return {"_schedulers": [s.state_dict() for s in self._scheds]}
+    def load_state_dict(self, sd):
+        children = sd.get("_schedulers")
+        if children is not None:
+            if len(children) != len(self._scheds):
+                raise ValueError("ChainedScheduler checkpoint has a different number of schedulers")
+            for scheduler, child in zip(self._scheds, children):
+                scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
 
 
 class ReduceLROnPlateau:
