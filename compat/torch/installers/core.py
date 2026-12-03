@@ -1412,7 +1412,7 @@ def install_misc(ctx):
     if not isinstance(random, _RandomModule):
         random = modules["torch.random"] = _RandomModule("torch.random")
     for name in ("manual_seed", "initial_seed", "get_rng_state",
-                 "set_rng_state", "fork_rng"):
+                 "set_rng_state", "fork_rng", "default_generator"):
         setattr(random, name, _MISC_BINDINGS[name])
     random.seed = _torch_seed
     owner.random = random

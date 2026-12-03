@@ -385,6 +385,7 @@ class SummaryWriter:
     def add_graph(self, *a, **k): return None
     def add_histogram(self, *a, **k): return None
     def add_text(self, *a, **k): return None
+    def add_embedding(self, *a, **k): return None
     def flush(self): return None
     def close(self): return None
     def __enter__(self): return self

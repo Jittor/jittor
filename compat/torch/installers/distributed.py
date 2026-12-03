@@ -830,6 +830,11 @@ class Backend(str):
     MPI = "mpi"
     UCC = "ucc"
     UNDEFINED = "undefined"
+    default_device_backend_map = {"cpu": "gloo", "cuda": "nccl"}
+
+
+class HashStore(Store):
+    """Thread-safe in-memory key-value store matching ``torch.distributed.HashStore``."""
 
 
 class P2POp:
@@ -1775,10 +1780,11 @@ def _install_distributed(g, registry=None):
         _modules[_m.__name__] = _m
 
     dist.Store = Store
+    dist.HashStore = HashStore
     dist.TCPStore = TCPStore
     dist.FileStore = FileStore
     dist.PrefixStore = PrefixStore
-    for name in ("Store", "TCPStore", "FileStore", "PrefixStore"):
+    for name in ("Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"):
         setattr(c10d, name, getattr(dist, name))
         setattr(g._C._distributed_c10d, name, getattr(dist, name))
 
@@ -1821,7 +1827,7 @@ def _install_distributed(g, registry=None):
          "broadcast_object_list", "gather_object", "new_group",
          "new_subgroups_by_enumeration", "get_global_rank", "get_process_group_ranks",
          "get_node_local_rank",
-         "Store", "TCPStore", "FileStore", "PrefixStore"),
+         "Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"),
         Fidelity.APPROXIMATE,
         "Reuses native ProcessGroup, store and collective owners; group, reduction "
         "and backend capability limits and existing Work semantics apply")

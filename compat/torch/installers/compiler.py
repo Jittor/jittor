@@ -916,6 +916,111 @@ def _dynamo_call_size(x, i=None):
     return x.size(i)
 
 
+def _dynamo_object_setattr_ignore_descriptor(obj, name, value):
+    object.__setattr__(obj, name, value)
+
+
+def _dynamo_dict_keys_getitem(d, key):
+    return list(d)[key]
+
+
+def _api_jit_isinstance(obj, target_type):
+    """Runtime ``torch.jit.isinstance`` supporting typing generics and plain types."""
+    origin = typing.get_origin(target_type)
+    args = typing.get_args(target_type)
+    if origin is None:
+        if target_type is typing.Any:
+            return True
+        if isinstance(target_type, type):
+            return isinstance(obj, target_type)
+        return isinstance(obj, target_type)
+    if origin is typing.Union:
+        return any(_api_jit_isinstance(obj, arg) for arg in args)
+    if origin in (list, typing.List):
+        if not isinstance(obj, list):
+            return False
+        if not args:
+            return True
+        return all(_api_jit_isinstance(item, args[0]) for item in obj)
+    if origin in (dict, typing.Dict):
+        if not isinstance(obj, dict):
+            return False
+        if len(args) != 2:
+            return True
+        return all(
+            _api_jit_isinstance(k, args[0]) and _api_jit_isinstance(v, args[1])
+            for k, v in obj.items()
+        )
+    if origin in (tuple, typing.Tuple):
+        if not isinstance(obj, tuple):
+            return False
+        if not args:
+            return True
+        if len(args) == 2 and args[1] is Ellipsis:
+            return all(_api_jit_isinstance(item, args[0]) for item in obj)
+        if len(obj) != len(args):
+            return False
+        return all(_api_jit_isinstance(item, t) for item, t in zip(obj, args))
+    return isinstance(obj, origin)
+
+
+def _func_jvp(func, primals, tangents, *, strict=False, has_aux=False):
+    """Exact Jacobian-vector product via double-VJP (``torch.func.jvp``)."""
+    from jittor._core.var import device_scope_like
+
+    if not isinstance(primals, tuple):
+        primals = tuple(primals)
+    if not isinstance(tangents, tuple):
+        tangents = tuple(tangents)
+    if len(primals) != len(tangents):
+        raise RuntimeError(
+            f"Expected primals and tangents to have the same length, got {len(primals)} and {len(tangents)}"
+        )
+
+    primal_vars = []
+    for p in primals:
+        if isinstance(p, jt.Var):
+            pv = p.detach().clone().start_grad()
+            primal_vars.append(pv)
+        else:
+            primal_vars.append(p)
+
+    out = func(*primal_vars)
+    aux = None
+    if has_aux:
+        out, aux = out
+
+    single_out = isinstance(out, jt.Var)
+    out_list = [out] if single_out else list(out)
+
+    jvp_results = []
+    var_primals = [p for p in primal_vars if isinstance(p, jt.Var)]
+    var_tangents = [t for p, t in zip(primal_vars, tangents) if isinstance(p, jt.Var)]
+
+    for y in out_list:
+        if not isinstance(y, jt.Var):
+            jvp_results.append(None)
+            continue
+        with device_scope_like(y):
+            u = jt.zeros_like(y).start_grad()
+            s = (y * u).sum()
+            vjps = jt.grad(s, var_primals)
+            dot = None
+            for g_i, t_i in zip(vjps, var_tangents):
+                term = (g_i * t_i).sum()
+                dot = term if dot is None else (dot + term)
+            if dot is None:
+                jvp_y = jt.zeros_like(y)
+            else:
+                jvp_y = jt.grad(dot, u)
+            jvp_results.append(jvp_y)
+
+    tangents_out = jvp_results[0] if single_out else tuple(jvp_results)
+    if has_aux:
+        return out, tangents_out, aux
+    return out, tangents_out
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
@@ -1134,6 +1239,7 @@ def install(ctx):
     _jit.export = _api_jit_export
     _jit.is_scripting = _api_jit_is_scripting
     _jit.is_tracing = _api_jit_is_tracing
+    _jit.isinstance = _api_jit_isinstance
     _jit.ScriptModule = g.nn.Module
     # Eager ``script`` returns the original Python callable; expose the
     # callable type so libraries using ``isinstance(fn, torch.jit.ScriptFunction)``
@@ -1342,6 +1448,8 @@ def install(ctx):
     _dynamo_utils.record_pregraph_bytecode_enter = _dynamo_record_pregraph_bytecode_enter
     _dynamo_utils.record_pregraph_bytecode_exit = lambda start_ns: _dynamo_record_pregraph_bytecode_exit(start_ns, _dynamo_utils.counters)
     _dynamo_utils.call_size = _dynamo_call_size
+    _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
+    _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
     _dynamo_exc = _types2.ModuleType("torch._dynamo.exc")
@@ -1386,6 +1494,7 @@ def install(ctx):
     _func_ns.vmap = _api_func_ns_vmap   # _vmap is defined later in this fn
     _func_ns.jacrev = _jacrev
     _func_ns.jacfwd = _jacrev          # same numerics; forward-mode falls back to reverse
+    _func_ns.jvp = _func_jvp
     _func_ns.stack_module_state = _stack_module_state
     _func_ns.functionalize = _api_func_ns_functionalize
     _modules["torch.func"] = _func_ns

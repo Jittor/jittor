@@ -208,6 +208,33 @@ class _Subset(_TorchDataset):
         return self.dataset[self.indices[idx]]
 
 
+class _StackDataset(_TorchDataset):
+    """Stack multiple datasets of equal length into tuple or dict samples."""
+
+    def __init__(self, *args, **kwargs):
+        if args and kwargs:
+            raise ValueError("StackDataset accepts either positional or keyword datasets, not both")
+        if args:
+            self.datasets = tuple(args)
+            lengths = [len(d) for d in self.datasets]
+        elif kwargs:
+            self.datasets = dict(kwargs)
+            lengths = [len(d) for d in self.datasets.values()]
+        else:
+            raise ValueError("StackDataset requires at least one dataset")
+        if len(set(lengths)) != 1:
+            raise ValueError("Size mismatch between datasets in StackDataset")
+        self._length = lengths[0]
+
+    def __len__(self):
+        return self._length
+
+    def __getitem__(self, idx):
+        if isinstance(self.datasets, dict):
+            return {k: d[idx] for k, d in self.datasets.items()}
+        return tuple(d[idx] for d in self.datasets)
+
+
 _SamplerT = _typing_data.TypeVar("_SamplerT", covariant=True)
 
 
@@ -428,22 +455,47 @@ class _DistributedSampler(_Sampler):
         self.epoch = int(epoch)
 
 
+def _collate_tensor_fn(batch, *, collate_fn_map=None):
+    from ..tensor_state import compatibility_owner
+    from ..frontend import tensor_frontend
+    g = compatibility_owner(jt)
+    with tensor_frontend(g.Var, default_placement=False):
+        result = jt.stack(list(batch), dim=0)
+        if not any(value.requires_grad for value in batch):
+            result.requires_grad_(False)
+        return result
+
+
+_DEFAULT_COLLATE_FN_MAP = {jt.Var: _collate_tensor_fn}
+
+
+_SIGNAL_WORKER_PIDS_LOCK = _threading_data.Lock()
+_SIGNAL_WORKER_PIDS = {}
+_SIGCHLD_HANDLER_SET = False
+
+
+def _signal_set_worker_pids(key, child_pids):
+    with _SIGNAL_WORKER_PIDS_LOCK:
+        _SIGNAL_WORKER_PIDS[key] = tuple(int(pid) for pid in child_pids)
+
+
+def _signal_remove_worker_pids(loader_id):
+    with _SIGNAL_WORKER_PIDS_LOCK:
+        _SIGNAL_WORKER_PIDS.pop(loader_id, None)
+
+
+def _signal_set_SIGCHLD_handler():
+    global _SIGCHLD_HANDLER_SET
+    _SIGCHLD_HANDLER_SET = True
+
+
 def _default_collate(batch):
     from ..tensor_state import compatibility_owner
     g = compatibility_owner(jt)
     import numpy as _np
     elem = batch[0]
     if isinstance(elem, jt.Var):
-        from ..frontend import tensor_frontend
-        # Collation executes an op, not a tensor factory: the result must
-        # follow the batch elements' placement.  An ambient default-device
-        # placement here put concat's destination on the host while the
-        # inputs were on the GPU and the first setitem failed.
-        with tensor_frontend(g.Var, default_placement=False):
-            result = jt.stack(list(batch), dim=0)
-            if not any(value.requires_grad for value in batch):
-                result.requires_grad_(False)
-            return result
+        return _collate_tensor_fn(batch)
     if isinstance(elem, (_np.ndarray, _np.generic)):
         values = _np.stack(batch)
         from ..types import _DEVICE_CTX_STACK
@@ -754,6 +806,26 @@ class _DataLoader:
     def __class_getitem__(cls, item):
         return cls
 
+    @property
+    def multiprocessing_context(self):
+        return self._multiprocessing_context
+
+    @multiprocessing_context.setter
+    def multiprocessing_context(self, multiprocessing_context):
+        import multiprocessing as _mp
+        from multiprocessing.context import BaseContext
+        if multiprocessing_context is None:
+            self._multiprocessing_context = None
+        elif isinstance(multiprocessing_context, str):
+            self._multiprocessing_context = _mp.get_context(multiprocessing_context)
+        elif isinstance(multiprocessing_context, BaseContext):
+            self._multiprocessing_context = multiprocessing_context
+        else:
+            raise TypeError(
+                "multiprocessing_context option should be a string, a multiprocessing "
+                f"context, or None, got {type(multiprocessing_context).__name__}"
+            )
+
     def __init__(self, dataset, batch_size=1, shuffle=False, sampler=None,
                  batch_sampler=None, num_workers=0, collate_fn=None,
                  pin_memory=False, drop_last=False, timeout=0,
@@ -769,6 +841,7 @@ class _DataLoader:
         self.timeout = timeout
         self.prefetch_factor = prefetch_factor
         self.persistent_workers = persistent_workers
+        self._multiprocessing_context = None
         self.multiprocessing_context = kwargs.get("multiprocessing_context", None)
         self.shuffle = shuffle
         self.collate_fn = (collate_fn if collate_fn is not None else
@@ -1215,7 +1288,7 @@ def _stateful_loader_type(base_loader, context):
 _DATA_APIS = {
     "Dataset": _TorchDataset, "IterableDataset": _IterableDataset,
     "TensorDataset": _TensorDataset, "ConcatDataset": _ConcatDataset,
-    "Subset": _Subset, "Sampler": _Sampler,
+    "Subset": _Subset, "StackDataset": _StackDataset, "Sampler": _Sampler,
     "SequentialSampler": _SequentialSampler, "RandomSampler": _RandomSampler,
     "SubsetRandomSampler": _SubsetRandomSampler, "WeightedRandomSampler": _WeightedRandomSampler,
     "BatchSampler": _BatchSampler,
@@ -1266,6 +1339,11 @@ def install(ctx):
         _duw = _types2.ModuleType("torch.utils.data._utils.worker")
         _duf = _types2.ModuleType("torch.utils.data._utils.fetch")
         _duc.default_collate = _default_collate
+        _duc.collate_tensor_fn = _collate_tensor_fn
+        _collate_map = dict(_DEFAULT_COLLATE_FN_MAP)
+        if hasattr(g, "Tensor"):
+            _collate_map[g.Tensor] = _collate_tensor_fn
+        _duc.default_collate_fn_map = _collate_map
         _duc.np_str_obj_array_pattern = _NP_STR_OBJ_ARRAY_PATTERN
         _du.collate = _duc
         _duw._generate_state = _generate_state
@@ -1274,17 +1352,31 @@ def install(ctx):
         _duf._IterableDatasetFetcher = _IterableDatasetFetcher
         _duf._MapDatasetFetcher = _MapDatasetFetcher
         _du.fetch = _duf
+        _du_exit = _types2.ModuleType("torch.utils.data._utils.python_exit_status")
+        _du_exit.python_exit_status = False
+        import atexit as _atexit
+        def _mark_python_exit(_mod=_du_exit):
+            _mod.python_exit_status = True
+        _atexit.register(_mark_python_exit)
+        _du.python_exit_status = _du_exit
+        _du_sig = _types2.ModuleType("torch.utils.data._utils.signal_handling")
+        _du_sig._set_worker_pids = _signal_set_worker_pids
+        _du_sig._remove_worker_pids = _signal_remove_worker_pids
+        _du_sig._set_SIGCHLD_handler = _signal_set_SIGCHLD_handler
+        _du.signal_handling = _du_sig
         _modules["torch.utils.data._utils"] = _du
         _modules["torch.utils.data._utils.collate"] = _duc
         _modules["torch.utils.data._utils.worker"] = _duw
         _modules["torch.utils.data._utils.fetch"] = _duf
+        _modules["torch.utils.data._utils.python_exit_status"] = _du_exit
+        _modules["torch.utils.data._utils.signal_handling"] = _du_sig
         _data._utils = _du
         _dist_data = _types2.ModuleType("torch.utils.data.distributed")
         _dist_data.DistributedSampler = _DistributedSampler
         _modules["torch.utils.data.distributed"] = _dist_data
         _data.distributed = _dist_data
         _dataset_mod = _types2.ModuleType("torch.utils.data.dataset")
-        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset"):
+        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset", "StackDataset"):
             setattr(_dataset_mod, _name, getattr(_data, _name))
         _modules["torch.utils.data.dataset"] = _dataset_mod
         _data.dataset = _dataset_mod

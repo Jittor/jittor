@@ -60,6 +60,9 @@ def unsupported_register_kl(*args, **kwargs):
 
 
 class _Constraint:
+    is_discrete = False
+    event_dim = 0
+
     def __init__(self, *a, **k): pass
     def check(self, x):
         try:

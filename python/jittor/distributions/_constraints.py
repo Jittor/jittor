@@ -13,6 +13,9 @@ import types
 
 
 class _Constraint:
+    is_discrete = False
+    event_dim = 0
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -77,10 +80,15 @@ class _ConstraintsModule(types.ModuleType):
     positive_integer = _GreaterThan(0)
     unit_interval = _Interval(0, 1)
     simplex = _Constraint()
+    simplex.event_dim = 1
     lower_cholesky = _Constraint()
+    lower_cholesky.event_dim = 2
     positive_definite = _Constraint()
+    positive_definite.event_dim = 2
     boolean = _Constraint()
+    boolean.is_discrete = True
     real_vector = _Constraint()
+    real_vector.event_dim = 1
     dependent = _Constraint()
     independent = _Constraint()
     dependent_property = staticmethod(_dependent_property)
