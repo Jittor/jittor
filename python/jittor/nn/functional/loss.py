@@ -384,17 +384,29 @@ def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"
 
 
 def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
+    _check_reduction(reduction)
+    if output.ndim >= 3:
+        expected_target = (int(output.shape[0]),) + tuple(int(s) for s in output.shape[2:])
+        if tuple(int(s) for s in target.shape) != expected_target:
+            raise jt.JittorShapeError(
+                f"nll_loss expects target shape {expected_target} for output shape {tuple(output.shape)}, "
+                f"got {tuple(target.shape)}"
+            )
+        n_classes = int(output.shape[1])
+        perm = [0] + list(range(2, output.ndim)) + [1]
+        flat_out = output.permute(*perm).reshape((-1, n_classes))
+        flat_tgt = target.reshape((-1,))
+        res = nll_loss(flat_out, flat_tgt, weight=weight, ignore_index=ignore_index, reduction=reduction)
+        if reduction == "none":
+            return res.reshape(target.shape)
+        return res
     assert output.ndim<=2 and output.ndim>0 and target.ndim==1, (
-        f"nll_loss expects a 1-D or 2-D output and a 1-D target, "
+        f"nll_loss expects a 1-D, 2-D, or N-D output with matching target, "
         f"output.shape:{output.shape}, target.shape:{target.shape}")
     n_classes = output.shape[-1]
     assert weight is None or weight.numel()==n_classes, (
         f"nll_loss weight must have one entry per class, "
         f"got {weight.numel()} for {n_classes} classes")
-    assert ignore_index<0 or ignore_index<n_classes, (
-        f"nll_loss ignore_index {ignore_index} is out of range for "
-        f"{n_classes} classes")
-    _check_reduction(reduction)
     if output.ndim == 2 and output.shape[0] > 0 and output.shape[1] > 0:
         if weight is None:
             res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])

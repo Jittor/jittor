@@ -208,8 +208,17 @@ class Optimizer(object):
         self._absent_grads = set()
         self.__input_params = []
 
+    def _apply_group_defaults(self, group):
+        if hasattr(self, "lr"):
+            group.setdefault("lr", self.lr)
+        defaults = getattr(self, "defaults", None)
+        if isinstance(defaults, dict):
+            for key, value in defaults.items():
+                group.setdefault(key, value)
+
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
         self.param_groups.append(group)
 
     def _advance_step_count(self, pg):
