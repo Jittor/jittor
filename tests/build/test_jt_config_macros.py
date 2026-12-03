@@ -45,6 +45,8 @@ BUILD_PROVIDED = frozenset((
     "JT_NODE_POOL_ASAN", "JT_NODE_POOL_ENABLED",
     # py_var_tracer.cc derives this from the Python ABI, not the environment.
     "JT_HAVE_CPYTHON_311_FRAME",
+    # nvrtc_compiler.cc derives this device-source macro from the JIT index_t.
+    "JT_NVRTC_INDEX_I32",
 ))
 
 
@@ -75,6 +77,16 @@ class TestJtConfigMacros(unittest.TestCase):
             declared - used, set(),
             "JT_CONFIG_MACROS names a macro no source tests any more; "
             "remove it")
+
+    def test_nvrtc_index_width_macro_is_derived_from_the_jit_key(self):
+        path = os.path.join(_source_roots()[0], "codegen", "nvrtc_compiler.cc")
+        with open(path, encoding="utf8") as handle:
+            source = handle.read()
+        self.assertIn('static const char* kNvrtcRawPrelude = R"CUDA(', source)
+        self.assertIn('#ifdef JT_NVRTC_INDEX_I32\ntypedef int index_t;\n#else\ntypedef long long index_t;', source)
+        self.assertIn('if (kv.first == "index_t") {\n            use_int64 = (kv.second == "int64");', source)
+        self.assertIn('if (!use_int64) {\n        opts.push_back("-DJT_NVRTC_INDEX_I32");\n    }', source)
+        self.assertNotIn("JT_NVRTC_INDEX_I32", compiler.JT_CONFIG_MACROS)
 
     def test_an_unset_macro_adds_no_flag(self):
         self.assertEqual(compiler.jt_config_macro_flags({}), "")

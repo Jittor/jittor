@@ -60,6 +60,11 @@ def definitions(relative, names=None, **namespace):
                 if isinstance(node, ast.FunctionDef)} == names, (path, names)
     # Local imports must use the same injected host stand-ins as former globals.
     class InjectedImports(ast.NodeTransformer):
+        def visit_ImportFrom(self, node):
+            node.names = [alias for alias in node.names
+                          if (alias.asname or alias.name) not in namespace]
+            return node if node.names else None
+
         def visit_Import(self, node):
             node.names = [alias for alias in node.names
                           if (alias.asname or alias.name) not in namespace]
@@ -288,6 +293,9 @@ class DomainRouting(unittest.TestCase):
             shape = [2, 2]
             dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
 
+            def numel(self):
+                return 4
+
         jt = SimpleNamespace(Var=Var, core=SimpleNamespace(),
                              misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
         owners = {
@@ -299,10 +307,21 @@ class DomainRouting(unittest.TestCase):
         }
         owner = SimpleNamespace()
         ensure_cuda_indexing = mock.Mock()
+        backend_calls = []
+        def backend_op(slot):
+            def decline(*args):
+                backend_calls.append((slot, args))
+                return None
+            return decline
         for module, names in owners.items():
             domain = definitions("ops/" + module + ".py", names,
-                                 jt=jt, Var=Var, try_dispatch=dispatch,
-                                 _ensure_cuda_indexing=ensure_cuda_indexing)
+                                 jt=jt, Var=Var, try_dispatch=dispatch, backend_op=backend_op,
+                                 _ensure_cuda_indexing=ensure_cuda_indexing,
+                                 _repeat_interleave_dim0_cuda=mock.Mock(),
+                                 _stack_no_grad_cuda_fast=mock.Mock(),
+                                 _unbind_no_grad_cuda_fast=mock.Mock(),
+                                 _unique_code_cuda=mock.Mock(),
+                                 _scan_2d_cuda=mock.Mock())
             for name in names:
                 setattr(owner, name, getattr(domain, name))
         x = Var()
@@ -316,6 +335,10 @@ class DomainRouting(unittest.TestCase):
             self.assertIs(getattr(owner, name)(*args), result)
             self.assertEqual(calls[-1][0], "tensor." + key)
         ensure_cuda_indexing.assert_called_once_with()
+        self.assertEqual([slot for slot, args in backend_calls], ["scan"])
+        for slot, args in backend_calls:
+            self.assertIs(args[0], x)
+            self.assertEqual(args[1:], (1, False))
 
     def test_builtin_adapters_keep_overloads_and_native_misses(self):
         calls, native = [], []
