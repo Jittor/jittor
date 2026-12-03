@@ -294,6 +294,7 @@ def _torch_setitem(self, slices, value):
     if _try_scalar_slice_fill(self, slices, value):
         return self
     slices = _normalize_index_sequence(slices)
+    slices = _normalize_getitem_index(self, slices)
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _orig_setitem = _native['_orig_setitem']
@@ -1080,7 +1081,8 @@ def _normalize_getitem_index(data, index):
     if isinstance(index, _owner.np.ndarray) and index.ndim:
         if index.dtype.kind not in ("b", "i", "u"):
             return index
-        return _owner.jt.array(index, dtype=str(index.dtype))
+        torch = get_install_context(_owner.jt).target_namespace
+        return torch.as_tensor(index, device=data.device)
     if isinstance(index, tuple):
         return tuple(_normalize_getitem_index(data, item) for item in index)
     return index
@@ -1487,11 +1489,12 @@ def _var_detach_inplace(self):
     return self
 
 
-def _var_numpy(self, *args, **kwargs):
+def _var_numpy(self, *, force=False):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_numpy = _native['_native_numpy']
-    out = _native_numpy(self, *args, **kwargs)
+    src = self.detach() if force else self
+    out = _native_numpy(src)
     if getattr(self, "_torch_0d", False) and getattr(out, "size", 0) == 1:
         return out.reshape(())
     return out
@@ -3115,16 +3118,46 @@ def _api_lerp_(self, end, weight):
     return _ip(self, source + weight * (end - source), preserve_storage=True)
 
 
-def _api_addcmul_(self, tensor1, tensor2, *, value=1):
+def _unpack_addc_args(op_name, args, value, kwargs):
+    if len(args) == 3:
+        value, tensor1, tensor2 = args
+    elif len(args) == 2:
+        tensor1, tensor2 = args
+    elif len(args) == 1 and "tensor2" in kwargs:
+        tensor1 = args[0]
+        tensor2 = kwargs.pop("tensor2")
+    elif len(args) == 0 and "tensor1" in kwargs and "tensor2" in kwargs:
+        tensor1 = kwargs.pop("tensor1")
+        tensor2 = kwargs.pop("tensor2")
+    else:
+        raise TypeError(
+            "%s() expected (tensor1, tensor2, *, value=1) or (value, tensor1, tensor2)"
+            % op_name
+        )
+    if kwargs:
+        raise TypeError(
+            "%s() got unexpected keyword arguments: %s" % (op_name, ", ".join(sorted(kwargs)))
+        )
+    return tensor1, tensor2, value
+
+
+def _api_addcmul_(self, *args, value=1, **kwargs):
+    tensor1, tensor2, value = _unpack_addc_args("addcmul_", args, value, kwargs)
     return _ip(
         self, self + value * (tensor1 * tensor2), preserve_storage=True
     )
 
 
-def _api_addcdiv_(self, tensor1, tensor2, *, value=1):
+def _api_addcdiv_(self, *args, value=1, **kwargs):
+    tensor1, tensor2, value = _unpack_addc_args("addcdiv_", args, value, kwargs)
     return _ip(
         self, self + value * (tensor1 / tensor2), preserve_storage=True
     )
+
+
+def _api_cumsum_(self, dim, *, dtype=None):
+    res = _owner.cumsum(self, dim, dtype=dtype)
+    return _ip(self, res, preserve_storage=True)
 
 
 def _api_clamp_min(input, v):

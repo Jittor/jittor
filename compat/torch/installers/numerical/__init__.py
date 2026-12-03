@@ -1417,6 +1417,18 @@ def install(ctx):
     _bind_missing(g, "hstack", hstack)
     _bind_missing(g, "dstack", dstack)
     _bind_missing(g, "column_stack", column_stack)
+    from .shape import broadcast_tensors, fliplr, flipud, rot90
+    _bind_missing(g, "broadcast_tensors", broadcast_tensors)
+    _bind_missing(g, "flipud", flipud)
+    _bind_missing(g, "rot90", rot90)
+    _bind_missing(Var, "fliplr", fliplr)
+    _bind_missing(Var, "flipud", flipud)
+    _bind_missing(Var, "rot90", rot90)
+    register_api_bindings(
+        g, "torch", ("broadcast_tensors", "flipud", "rot90"),
+        Fidelity.APPROXIMATE,
+        "Native tensor view/flip/transpose shape operations on CPU and CUDA.",
+    )
     # element-wise ops: copysign / xlogy / heaviside / float_power / signbit.
     _bind_missing(g, "copysign", copysign); Var.copysign = _copysign_impl
     _bind_missing(g, "xlogy", xlogy); Var.xlogy = _xlogy_impl
@@ -1511,11 +1523,25 @@ def install(ctx):
     sparse_namespace.SparseSemiStructuredTensorCUSPARSELT = _SemiStructuredSparseTensorUnavailable
     sparse_namespace.SparseSemiStructuredTensorCUTLASS = _SemiStructuredSparseTensorUnavailable
 
-    # det/inverse on (batched) square matrices (mmrotate GWD/KLD/KFIoU Gaussian losses)
+    # det/inverse/logdet on (batched) square matrices (mmrotate GWD/KLD/KFIoU Gaussian losses)
+    from .linalg import logdet
     if not hasattr(Var, "det"):       Var.det = _vdet
     if not hasattr(Var, "inverse"):   Var.inverse = _vinv
+    if not hasattr(Var, "logdet"):    Var.logdet = logdet
     g.det = det
     g.inverse = inverse
+    g.logdet = logdet
+    register_fidelity(
+        "torch.logdet", logdet, Fidelity.APPROXIMATE,
+        "Backed by native slogdet with PyTorch sign handling (>0 -> logabsdet, 0 -> -inf, <0 -> nan).",
+    )
+    from .elementwise import i0, sqrt
+    g.sqrt = sqrt
+    g.i0 = i0
+    register_api_bindings(
+        g, "torch", ("sqrt", "i0"), Fidelity.APPROXIMATE,
+        "Native elementwise ops with PyTorch integer promotion and out= support.",
+    )
 
     # ---- linalg (peft / lora init need svd_lowrank, svd) ----
     _bind_missing(g, "svd", svd)
@@ -1552,15 +1578,18 @@ def install_parity(ctx):
     from .linalg import eig
     linalg.eig = eig
     from .linalg import (
-        det, slogdet, eigh, eigvalsh, qr, cross,
+        cholesky_ex, det, slogdet, eigh, eigvalsh, qr, cross,
         dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
     )
+    linalg.cholesky_ex = cholesky_ex
     linalg.det = det
     linalg.slogdet = slogdet
     linalg.eigh = eigh
     linalg.eigvalsh = eigvalsh
     linalg.qr = qr
     linalg.cross = cross
+    register_fidelity("torch.linalg.cholesky_ex", cholesky_ex, Fidelity.APPROXIMATE,
+                      "Backed by native jt.linalg.cholesky returning (L, info) with upper/check_errors/out.")
     register_fidelity("torch.linalg.qr", qr, Fidelity.APPROXIMATE,
                       "Native reduced, complete, and R-only QR with named factors.")
     register_fidelity("torch.linalg.cross", cross, Fidelity.APPROXIMATE,
@@ -1587,10 +1616,24 @@ def install_parity(ctx):
             setattr(special, name, value)
     special.expit = getattr(g, "sigmoid")
     special.entr = _special_entr
-    from .elementwise import logit
+    from .elementwise import i0, logit
     special.logit = logit
+    special.i0 = i0
     _bind_missing(g, "logit", logit)
     g.special = special
+
+    # torch.functional: re-export standard functional tensor ops from torch.
+    functional_mod = registry.ensure("torch.functional")
+    for name in (
+        "atleast_1d", "atleast_2d", "atleast_3d", "block_diag",
+        "broadcast_tensors", "cartesian_prod", "cdist", "chain_matmul",
+        "einsum", "istft", "meshgrid", "norm", "pca_lowrank", "split",
+        "stft", "svd_lowrank", "tensordot", "unique", "unique_consecutive",
+    ):
+        value = getattr(g, name, None)
+        if value is not None:
+            setattr(functional_mod, name, value)
+    g.functional = functional_mod
 
 def _special_logit(input, eps=None, *, out=None):
     """torch.logit / torch.special.logit: log(x / (1 - x)), optional clamp [eps, 1-eps]."""

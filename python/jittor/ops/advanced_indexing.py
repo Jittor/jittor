@@ -200,7 +200,7 @@ def _scatter_into(x, dim, index, src, reduce='void'):
     return x.setitem(tuple(indexes), src, reduce)
 
 
-def scatter(x:Var, dim:int, index:Var, src:Var, reduce='void'):
+def scatter(x:Var, dim:int, index:Var, src=None, reduce='void', *, value=None):
     ''' Out-of-place scatter, matching ``torch.Tensor.scatter``: ``x`` is left
     unchanged and a new array is returned. Use :func:`scatter_` for the in-place
     form.
@@ -246,6 +246,14 @@ Example::
         [2.0000, 2.0000, 2.0000, 3.2300]])
 
     '''
+    if src is None:
+        if value is None:
+            raise TypeError("scatter() missing required argument 'src' or 'value'")
+        src = value
+    elif value is not None:
+        raise TypeError("scatter() received both 'src' and 'value'")
+    if reduce is None:
+        reduce = 'void'
     # Clone first: the write below goes through setitem, which mutates its
     # target. Without the clone `y = x.scatter(...)` silently rewrote x -- the
     # opposite of torch, and the reason scatter_add had to clone by hand.
@@ -260,9 +268,17 @@ Example::
     return _scatter_into(x.clone(), dim, index, src, reduce)
 
 
-def scatter_(x, dim, index, src, reduce='void'):
+def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
     ''' In-place scatter, matching ``torch.Tensor.scatter_``: writes into ``x``
     and returns it. '''
+    if src is None:
+        if value is None:
+            raise TypeError("scatter_() missing required argument 'src' or 'value'")
+        src = value
+    elif value is not None:
+        raise TypeError("scatter_() received both 'src' and 'value'")
+    if reduce is None:
+        reduce = 'void'
     return x.assign(_scatter_into(x, dim, index, src, reduce))
 
 

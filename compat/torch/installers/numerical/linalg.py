@@ -135,6 +135,58 @@ def slogdet(input):
     return _SlogdetResult(sign.reshape(shape), logabsdet.reshape(shape))
 
 
+def logdet(input):
+    """torch.logdet: log determinant for positive-det matrices, -inf for 0, nan for <0."""
+    from . import jt
+    sign, logabsdet = slogdet(input)
+    neg_inf = jt.full_like(logabsdet, float("-inf"))
+    nan_val = jt.full_like(logabsdet, float("nan"))
+    return jt.where(sign > 0, logabsdet, jt.where(sign == 0, neg_inf, nan_val))
+
+
+_CholeskyExResult = None
+
+
+def _get_cholesky_ex_result():
+    global _CholeskyExResult
+    if _CholeskyExResult is None:
+        from collections import namedtuple
+        _CholeskyExResult = namedtuple("linalg_cholesky_ex", ["L", "info"])
+    return _CholeskyExResult
+
+
+def cholesky_ex(input, *, upper=False, check_errors=False, out=None):
+    """torch.linalg.cholesky_ex: return ``(L, info)`` with optional error suppression."""
+    import jittor as jt
+    import jittor.linalg as native_linalg
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    _CholeskyEx = _get_cholesky_ex_result()
+    target = compatibility_owner(jt)
+    batch_shape = tuple(input.shape[:-2])
+    with tensor_frontend(target.Var, like=input):
+        try:
+            factor = native_linalg.cholesky(input)
+            if upper:
+                factor = factor.transpose(-2, -1)
+            info = jt.zeros(batch_shape, dtype="int32")
+        except (RuntimeError, ValueError):
+            if check_errors:
+                raise
+            factor = jt.full_like(input, float("nan"))
+            info = jt.ones(batch_shape, dtype="int32")
+    if out is not None:
+        out_l, out_info = out
+        if out_l.shape != factor.shape:
+            out_l.resize_(factor.shape)
+        out_l.copy_(factor)
+        if out_info.shape != info.shape:
+            out_info.resize_(info.shape)
+        out_info.copy_(info)
+        return _CholeskyEx(out_l, out_info)
+    return _CholeskyEx(factor, info)
+
+
 def _run_in_frontend(fn, *args, **kwargs):
     from . import jt
     from ...frontend import tensor_frontend

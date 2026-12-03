@@ -58,6 +58,92 @@ def pow(input, exponent):
         raise TypeError('pow expects at least one Tensor argument')
 
 
+def sqrt(input, *, out=None):
+    """Elementwise square root with Torch integer promotion and ``out=`` support."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    x = input
+    name = dtype_name(x.dtype)
+    if name == "bool" or name.startswith(("int", "uint")):
+        default = get_install_context(jt).target_namespace.get_default_dtype()
+        x = x.cast(_dtype_to_str(default))
+    result = jt.ops.sqrt(x)
+    if out is not None:
+        if out.shape != result.shape:
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def _i0_series_coeffs(n_terms):
+    coeffs = []
+    denom = 1.0
+    for k in range(n_terms):
+        if k > 0:
+            denom *= float(k * k)
+        coeffs.append(1.0 / denom)
+    return tuple(coeffs)
+
+
+def _i0_asymp_coeffs(n_terms):
+    coeffs = [1.0]
+    acc = 1.0
+    for k in range(1, n_terms):
+        acc *= ((2 * k - 1) ** 2) / (8.0 * k)
+        coeffs.append(acc)
+    return tuple(coeffs)
+
+
+_I0_MACLAURIN_COEFFS = _i0_series_coeffs(33)
+_I0_ASYMP_COEFFS = _i0_asymp_coeffs(15)
+
+
+def i0(input, *, out=None):
+    """Modified Bessel function of the first kind of order 0, ``I_0(x)``."""
+    import math
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    name = dtype_name(input.dtype)
+    if name.startswith("complex"):
+        raise RuntimeError("i0 is not implemented for complex tensors")
+    if name == "bool" or name.startswith(("int", "uint")):
+        default = get_install_context(jt).target_namespace.get_default_dtype()
+        name = _dtype_to_str(default)
+    compute = "float64" if name == "float64" else "float32"
+    ax = jt.abs(input.cast(compute))
+
+    # Maclaurin series for |x| <= 18: sum_{k=0}^{32} ((x/2)^2)^k / (k!)^2
+    ax_lo = jt.minimum(ax, 18.0)
+    u = (ax_lo * 0.5) * (ax_lo * 0.5)
+    mac = jt.full_like(u, _I0_MACLAURIN_COEFFS[-1])
+    for c in reversed(_I0_MACLAURIN_COEFFS[:-1]):
+        mac = mac * u + c
+
+    # Asymptotic expansion for |x| > 18: exp(|x|) / sqrt(2*pi*|x|) * P(1/|x|)
+    ax_hi = jt.maximum(ax, 18.0)
+    inv_ax = 1.0 / ax_hi
+    asym = jt.full_like(inv_ax, _I0_ASYMP_COEFFS[-1])
+    for c in reversed(_I0_ASYMP_COEFFS[:-1]):
+        asym = asym * inv_ax + c
+    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    asym_val = jt.exp(ax_hi) * (inv_sqrt_2pi / jt.ops.sqrt(ax_hi)) * asym
+
+    result = jt.where(ax <= 18.0, mac, asym_val)
+    if compute != name:
+        result = result.cast(name)
+    if out is not None:
+        if out.shape != result.shape:
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
 def log1p(x):
     """Compute ``log(1 + x)`` elementwise."""
     if not _CE_PROBED:

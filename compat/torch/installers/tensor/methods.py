@@ -16,6 +16,7 @@ from .method_api import (
     _api_lerp_,
     _api_addcmul_,
     _api_addcdiv_,
+    _api_cumsum_,
     _api_div,
     _api_clamp_min,
     _api_clamp_max,
@@ -458,6 +459,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
 
     g.cumsum = _owner.cumsum
     Var.cumsum = _owner.cumsum
+    Var.cumsum_ = _api_cumsum_
     # cumprod has the same ACL fragility; keep the presence guard.
     if _owner._NATIVE_CUMPROD is not None:
         g.cumprod = _owner.cumprod

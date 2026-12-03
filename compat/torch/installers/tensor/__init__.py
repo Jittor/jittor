@@ -752,6 +752,57 @@ def as_tensor(data, dtype=None, device=None):
         return tensor(data, dtype=dtype, device=device)
 
 
+def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
+    """Convert ``obj`` to a tensor with NumPy/PyTorch ``asarray`` copy semantics."""
+    g = compatibility_owner(jt)
+    Var = g.Var
+    target_dtype = _dtype_to_str(dtype) if dtype is not None else None
+    if copy is True:
+        if isinstance(obj, jt.Var):
+            with tensor_frontend(Var, device=device, like=obj):
+                r = obj.clone()
+                if target_dtype is not None and _jittor_dtype_name(r.dtype) != target_dtype:
+                    r = r.cast(target_dtype)
+                if device is not None:
+                    r = r.to(device=device)
+                r = r.detach()
+                if requires_grad:
+                    r.requires_grad_(True)
+                    _torch_register_leaf(r)
+                return r
+        return tensor(obj, dtype=dtype, device=device, requires_grad=requires_grad)
+    if copy is False:
+        if isinstance(obj, jt.Var):
+            if target_dtype is not None and _jittor_dtype_name(obj.dtype) != target_dtype:
+                raise ValueError("Unable to avoid copy while creating an array as requested")
+            if device is not None and g.device(device) != obj.device:
+                raise ValueError("Unable to avoid copy while creating an array as requested")
+            r = obj if isinstance(obj, Var) else g.Tensor(obj)
+            if requires_grad:
+                r.requires_grad_(True)
+                _torch_register_leaf(r)
+            return r
+        if isinstance(obj, _numpy.ndarray):
+            arr_dtype = _jittor_dtype_name(obj.dtype)
+            if target_dtype is not None and arr_dtype != target_dtype:
+                raise ValueError("Unable to avoid copy while creating an array as requested")
+            if device is not None and not _device_is_cpu(device):
+                raise ValueError("Unable to avoid copy while creating an array as requested")
+            r = from_numpy(obj)
+            if requires_grad:
+                r.requires_grad_(True)
+                _torch_register_leaf(r)
+            return r
+        raise ValueError("Unable to avoid copy while creating an array as requested")
+    r = as_tensor(obj, dtype=dtype, device=device)
+    if requires_grad:
+        if not r.requires_grad:
+            r = r.clone().detach()
+            r.requires_grad_(True)
+            _torch_register_leaf(r)
+    return r
+
+
 def from_numpy(arr, *, device=None):
     g = compatibility_owner(jt)
     Var = g.Var
@@ -802,8 +853,40 @@ def frombuffer(buffer, *, dtype, count=-1, offset=0, requires_grad=False):
         return v
 
 
-class layout:  # torch.layout placeholder
-    pass
+class layout:
+    """Tensor memory layout descriptor matching ``torch.layout``."""
+    __slots__ = ("_name",)
+
+    def __init__(self, name="strided"):
+        self._name = str(name)
+
+    def __repr__(self):
+        return "torch." + self._name
+
+    def __str__(self):
+        return "torch." + self._name
+
+    def __eq__(self, other):
+        if isinstance(other, layout):
+            return self._name == other._name
+        if isinstance(other, str):
+            return other == self._name or other == ("torch." + self._name)
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(("torch.layout", self._name))
+
+    def __reduce__(self):
+        return (layout, (self._name,))
+
+
+_STRIDED_LAYOUT = layout("strided")
+_SPARSE_COO_LAYOUT = layout("sparse_coo")
+_SPARSE_CSR_LAYOUT = layout("sparse_csr")
+_SPARSE_CSC_LAYOUT = layout("sparse_csc")
+_SPARSE_BSR_LAYOUT = layout("sparse_bsr")
+_SPARSE_BSC_LAYOUT = layout("sparse_bsc")
+_JAGGED_LAYOUT = layout("jagged")
 
 
 class memory_format:
@@ -1295,6 +1378,7 @@ def install(ctx):
     )
 
     g.as_tensor = as_tensor
+    g.asarray = asarray
 
     g.from_numpy = from_numpy
 
@@ -1316,13 +1400,13 @@ def install(ctx):
     g.nan = _math.nan
     g.pi = _math.pi
     g.e = _math.e
-    g.strided = "strided"
-    g.sparse_coo = "sparse_coo"
-    g.sparse_csr = "sparse_csr"
-    g.sparse_csc = "sparse_csc"
-    g.sparse_bsr = "sparse_bsr"
-    g.sparse_bsc = "sparse_bsc"
-    g.jagged = "jagged"
+    g.strided = _STRIDED_LAYOUT
+    g.sparse_coo = _SPARSE_COO_LAYOUT
+    g.sparse_csr = _SPARSE_CSR_LAYOUT
+    g.sparse_csc = _SPARSE_CSC_LAYOUT
+    g.sparse_bsr = _SPARSE_BSR_LAYOUT
+    g.sparse_bsc = _SPARSE_BSC_LAYOUT
+    g.jagged = _JAGGED_LAYOUT
     g.contiguous_format = "contiguous_format"
     g.preserve_format = "preserve_format"
     g.channels_last = "channels_last"
