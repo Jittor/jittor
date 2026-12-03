@@ -684,19 +684,25 @@ def fill_(input, value):
 
 
 def bincount(input, weights=None, minlength=0):
+    from jittor._core.var import device_scope_like
     x = input.reshape(-1).int64()
     ml = max(int(minlength), 0)
-    if x.numel() == 0:
-        wdtype = weights.dtype if weights is not None else jt.int64
-        return jt.zeros((ml,), dtype=wdtype)
-    n = max(int(x.max().item()) + 1, ml)
-    if weights is not None:
-        out = jt.zeros((n,), dtype=weights.dtype)
-        src = weights.reshape(-1).cast(_jittor_dtype_name(weights.dtype))
-    else:
-        out = jt.zeros((n,), dtype=jt.int64)
-        src = jt.ones((x.shape[0],), dtype=jt.int64)
-    return out.scatter_add(0, x, src)
+    with device_scope_like(input):
+        if weights is not None:
+            wname = _jittor_dtype_name(weights.dtype)
+            acc_dtype = "float32" if wname == "float32" else "float64"
+        else:
+            acc_dtype = jt.int64
+        if x.numel() == 0:
+            return jt.zeros((ml,), dtype=acc_dtype)
+        n = max(int(x.max().item()) + 1, ml)
+        if weights is not None:
+            out = jt.zeros((n,), dtype=acc_dtype)
+            src = weights.reshape(-1).cast(acc_dtype)
+        else:
+            out = jt.zeros((n,), dtype=jt.int64)
+            src = jt.ones((x.shape[0],), dtype=jt.int64)
+        return out.scatter_add(0, x, src)
 
 
 def segment_reduce(data, reduce="sum", *, lengths=None, **kw):

@@ -1359,9 +1359,15 @@ Returns a handle that removes both halves.
         return ", ".join(ss)
 
     def apply(self, func):
-        ''' Applies a function to all sub-modules recursively. '''
-        for m in self.modules():
+        ''' Applies a function to all sub-modules recursively (children first) and returns self. '''
+        ms = []
+        def callback_leave(parents, k, v, n):
+            if isinstance(v, Module):
+                ms.append(v)
+        self.dfs([], None, lambda parents, k, v, n: None, callback_leave)
+        for m in _uniq(ms):
             func(m)
+        return self
 
     def load_parameters(self, params):
         ''' loads parameters to the Module.

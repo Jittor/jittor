@@ -126,6 +126,24 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
             res = _BACKEND_COSINE_SIM(x1, x2, int(norm_dim), float(eps))
             if res is not None:
                 return res
+    if isinstance(x1, jt.Var) and isinstance(x2, jt.Var) and tuple(x1.shape) != tuple(x2.shape):
+        s1 = tuple(int(d) for d in x1.shape)
+        s2 = tuple(int(d) for d in x2.shape)
+        bshape = []
+        for i in range(1, max(len(s1), len(s2)) + 1):
+            d1 = s1[-i] if i <= len(s1) else 1
+            d2 = s2[-i] if i <= len(s2) else 1
+            if d1 == d2 or d2 == 1:
+                bshape.append(d1)
+            elif d1 == 1:
+                bshape.append(d2)
+            else:
+                raise jt.JittorShapeError(f"cosine_similarity: shapes {s1} and {s2} cannot broadcast")
+        bshape = tuple(reversed(bshape))
+        if s1 != bshape:
+            x1 = x1.broadcast(bshape)
+        if s2 != bshape:
+            x2 = x2.broadcast(bshape)
     w12 = (x1 * x2).sum(dim)
     w1 = (x1 * x1).sum(dim)
     w2 = (x2 * x2).sum(dim)

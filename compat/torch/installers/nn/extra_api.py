@@ -372,6 +372,7 @@ def _l2_normalize(x, eps):
 
 
 def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=None):
+    from ...frontend import tensor_frontend
     w = getattr(module, name)
     sdim = 0 if dim is None else dim
     def _to_mat(W):
@@ -383,18 +384,34 @@ def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=No
     h, wd = int(wmat.shape[0]), int(wmat.shape[1])
     try: delattr(module, name)
     except (AttributeError, TypeError) as exc: swallowed("torch/installers/nn.py spectral_norm: delattr(module, name)", exc)
-    setattr(module, name + "_orig", w.clone())
-    module.register_buffer(name + "_u", _l2_normalize(_jt.randn(h), eps))
-    module.register_buffer(name + "_v", _l2_normalize(_jt.randn(wd), eps))
+    w_orig = w.clone().detach()
+    if bool(getattr(w, "requires_grad", True)):
+        w_orig.start_grad()
+    else:
+        w_orig.stop_grad()
+    module.register_parameter(name + "_orig", w_orig)
+    with tensor_frontend(type(w), device=w.device):
+        u_init = _l2_normalize(_jt.randn(h, dtype=w.dtype), eps)
+        v_init = _l2_normalize(_jt.randn(wd, dtype=w.dtype), eps)
+    module.register_buffer(name + "_u", u_init)
+    module.register_buffer(name + "_v", v_init)
     def _recompute(mod):
         W = getattr(mod, name + "_orig"); Wm = _to_mat(W)
-        uu = getattr(mod, name + "_u"); vv = getattr(mod, name + "_v")
-        for _ in range(max(1, n_power_iterations)):
-            vv = _l2_normalize(_jt.matmul(Wm.transpose(0, 1), uu), eps)
-            uu = _l2_normalize(_jt.matmul(Wm, vv), eps)
-        getattr(mod, name + "_u").update(uu)     # warm-start next forward
-        getattr(mod, name + "_v").update(vv)
-        sigma = _jt.matmul(uu.reshape(1, -1), _jt.matmul(Wm, vv.reshape(-1, 1)))
+        u_buf = getattr(mod, name + "_u"); v_buf = getattr(mod, name + "_v")
+        with _jt.no_grad():
+            Wm_det = Wm.detach()
+            uu = u_buf.detach()
+            vv = v_buf.detach()
+            for _ in range(max(1, n_power_iterations)):
+                vv = _l2_normalize(_jt.matmul(Wm_det.transpose(0, 1), uu), eps)
+                uu = _l2_normalize(_jt.matmul(Wm_det, vv), eps)
+            uu_snap = uu.clone().detach()
+            vv_snap = vv.clone().detach()
+            uu_snap.stop_grad()
+            vv_snap.stop_grad()
+            u_buf.update(uu_snap)                 # warm-start next forward
+            v_buf.update(vv_snap)
+        sigma = _jt.matmul(uu_snap.reshape(1, -1), _jt.matmul(Wm, vv_snap.reshape(-1, 1)))
         neww = W / sigma                          # sigma is 1-element -> scalar divide
         neww.persistent = False
         setattr(mod, name, neww)

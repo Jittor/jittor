@@ -56,13 +56,21 @@ class Sequential(jt.Module):
         self.add_module(key, module)
 
     def __delitem__(self, idx):
+        numeric_contiguous = all(
+            k == str(i) for i, k in enumerate(self.layers.keys())
+        )
         if isinstance(idx, slice):
             keys = list(self.layers.keys())[idx]
             for key in keys:
                 del self.layers[key]
-            return
-        key = self._resolve_key(idx)
-        del self.layers[key]
+        else:
+            key = self._resolve_key(idx)
+            del self.layers[key]
+        if numeric_contiguous:
+            self.layers = collections.OrderedDict(
+                (str(i), v) for i, v in enumerate(self.layers.values())
+            )
+            self.__dict__["_modules"] = self.layers
 
     def __iter__(self):
         return self.layers.values().__iter__()
@@ -98,12 +106,16 @@ class Sequential(jt.Module):
         # torch's ModuleList stores None children (e.g. HRNet's _make_fuse_layers
         # appends None for the identity/same-resolution path and checks `is not None`
         # in forward). Accept None as a placeholder instead of asserting.
+        idx = len(self.layers)
+        while str(idx) in self.layers:
+            idx += 1
+        key = str(idx)
         if mod is None:
-            self.layers[str(len(self.layers))] = None
+            self.layers[key] = None
             return self
         assert callable(mod), f"Module <{type(mod)}> is not callable"
         assert not isinstance(mod, type), "Module is not a type"
-        self.layers[str(len(self.layers))] = mod
+        self.layers[key] = mod
         return self
 
     def extend(self, mods):

@@ -350,6 +350,15 @@ class _WeightedRandomSampler(_Sampler):
         self.generator = generator
     def __iter__(self):
         import numpy as _np
+        if self.generator is not None:
+            torch_ns = _torch_ns()
+            w_tensor = torch_ns.tensor(self.weights, dtype=torch_ns.float64, device="cpu")
+            idx = torch_ns.multinomial(
+                w_tensor, self.num_samples,
+                replacement=self.replacement,
+                generator=self.generator,
+            )
+            return iter(int(i) for i in idx.tolist())
         total = float(self.weights.sum())
         probs = self.weights / total if total > 0 else _np.full_like(self.weights, 1.0 / max(len(self.weights), 1))
         rng = _np.random.default_rng()

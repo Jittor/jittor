@@ -29,15 +29,12 @@ def _prod(shape):
 
 def _bshape(*params):
     ''' Broadcast the parameter shapes to obtain batch_shape (torch semantics).
-    A single-element parameter (python number, or a length-1 Var that jittor uses
-    to stand in for a 0-d scalar) contributes () -- see the module note: jittor has
-    no 0-d Var so a scalar and a 1-element batch are indistinguishable, and we pick
-    the scalar reading so Normal(jt.array(0.5), ...).sample((n,)) is (n,), not (n,1).'''
+    0-D scalar Vars and Python numbers contribute (); 1-element dimensioned
+    batches like shape (1,) preserve their batch axis. '''
     shapes = []
     for p in params:
         if hasattr(p, "shape"):
-            s = tuple(p.shape)
-            shapes.append(() if _prod(s) == 1 else s)   # length-1 Var == scalar
+            shapes.append(tuple(int(d) for d in p.shape))
         else:
             shapes.append(())                            # python number == scalar
     out = ()

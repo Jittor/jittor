@@ -367,20 +367,74 @@ def svdvals(x, *, driver=None):
     return _svd_reduced(x)[1]
 
 
+@_host_lapack
+def _eig_forward(np, data):
+    a = data["inputs"][0]
+    w, v = data["outputs"]
+    tw, tv = np.linalg.eig(a)
+    np.copyto(w, tw)
+    np.copyto(v, tv)
+
+
+class _Eig(Function):
+    def __init__(self, x):
+        self.x = x
+
+    def execute(self, xt):
+        import jittor as jt
+        sw = xt.shape[:-2] + xt.shape[-1:]
+        self.w, self.v = jt.numpy_code(
+            [sw, xt.shape], [xt.dtype, xt.dtype], [xt], _eig_forward)
+        return self.w, self.v
+
+    def grad(self, gw, gv):
+        import jittor as jt
+        x = self.x
+        k = x.shape[-1]
+        w_live, v_live = eig(x)
+        w = _reconnect(self.w, w_live)
+        v = _reconnect(self.v, v_live)
+        vH = _conj_T(v)
+        m_grad = None
+        if gw is not None:
+            m_grad = _diag_embed(gw, k)
+        if gv is not None:
+            g = jt.matmul(vH, gv)
+            vHv = jt.matmul(vH, v)
+            diag_g_real = _diag_of(g).real.cast(x.dtype)
+            g_adj = g - vHv * diag_g_real.unsqueeze(-2)
+            wc = w.conj()
+            diff = wc.unsqueeze(-2) - wc.unsqueeze(-1)
+            from .._core.var import device_scope_like
+            with device_scope_like(x):
+                eye_mask = jt.init.eye(k).bool()
+            abs_diff = jt.abs(diff)
+            tol = 1e-12 if _jittor_dtype_name(x.dtype) == "complex128" else 1e-6
+            safe = jt.logical_and(jt.logical_not(eye_mask), abs_diff > tol)
+            denom = jt.ternary(safe, diff, jt.ones_like(diff))
+            k_term = jt.ternary(safe, g_adj / denom, jt.zeros_like(g_adj))
+            m_grad = k_term if m_grad is None else m_grad + k_term
+        if m_grad is None:
+            return jt.zeros_like(x)
+        rhs = jt.matmul(m_grad, vH)
+        return jt.linalg.solve(vH, rhs)
+
+
 def eig(x):
     r"""
     calculate the eigenvalues and eigenvectors of x.
     :param x (...,M,M):
-    :return (ComplexNumber):w, v.
+    :return: w, v (native complex when x is native complex, else ComplexNumber).
     w (...,M) : the eigenvalues.
     v (...,M,M) : normalized eigenvectors.
     """
     from ..nn import ComplexNumber
     from .complex import complex_eig
     if _is_native_complex(x):
-        # native complex64 -> bridge to the ComplexNumber path, return native.
-        w, v = complex_eig(_native_to_cn(x))
-        return _cn_to_native(w), _cn_to_native(v)
+        if x.shape[-2] != x.shape[-1]:
+            raise ValueError("only square matrix is supported for eig")
+        w, v = _Eig(x)(x)
+        return w, v
     if isinstance(x, ComplexNumber):
         return complex_eig(x)
     return complex_eig(ComplexNumber(x))

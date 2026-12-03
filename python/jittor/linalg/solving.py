@@ -248,7 +248,8 @@ def pinv(x):
     def forward_code(np, data):
         a = data["inputs"][0]
         m_a = data["outputs"][0]
-        t_a = np.linalg.pinv(a)
+        rcond = max(a.shape[-2], a.shape[-1]) * float(np.finfo(a.dtype).eps)
+        t_a = np.linalg.pinv(a, rcond=rcond)
         np.copyto(m_a, t_a)
 
     def backward_code(np, data):

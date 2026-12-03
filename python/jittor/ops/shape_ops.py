@@ -121,21 +121,23 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
                 len(rep_list), n
             )
         )
+    from .._core.var import device_scope_like
     idx = []
     for i, c in enumerate(rep_list):
         idx.extend([i] * c)
-    index = jt.array(idx).int64()
-    if index.shape[0] == 0:
-        new_shape = list(x.shape); new_shape[dim] = 0
-        return jt.zeros(new_shape, x.dtype)
-    if dim == 0 and n == 1 and x.ndim == 1 and _jittor_dtype_name(x.dtype) in (
-        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
-    ):
-        value = int(x.item())
-        out = jt.full((index.shape[0],), value, x.dtype)
-        out._jittor_constant_index_value = value
-        return out
-    return x.getitem(tuple(slice(None) if d != dim else index for d in range(x.ndim)))
+    with device_scope_like(x):
+        index = jt.array(idx).int64()
+        if index.shape[0] == 0:
+            new_shape = list(x.shape); new_shape[dim] = 0
+            return jt.zeros(new_shape, x.dtype)
+        if dim == 0 and n == 1 and x.ndim == 1 and _jittor_dtype_name(x.dtype) in (
+            "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
+        ):
+            value = int(x.item())
+            out = jt.full((index.shape[0],), value, x.dtype)
+            out._jittor_constant_index_value = value
+            return out
+        return x.getitem(tuple(slice(None) if d != dim else index for d in range(x.ndim)))
 
 
 def t(x):

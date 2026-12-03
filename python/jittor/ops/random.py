@@ -204,48 +204,45 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
 
     '''
     import jittor as jt
-    if replacement:
-        cum_probs = jt.cumsum(weights)[..., None, :]
-        cum_probs_l = cum_probs[..., :-1]
-        cum_probs_r = cum_probs[..., 1:]
-        shape = weights.shape[:-1] + (num_samples, 1)
-        rand = jt.random(shape, generator=generator) * cum_probs[..., :1, -1:]
-        one_hot = jt.logical_and(cum_probs_l < rand, rand <= cum_probs_r)
-        index = one_hot.index(one_hot.ndim - 1) + 1
-        return (one_hot * index).sum(-1)
-    else:
-        # A backend's own sampler for a single draw -- CANN's on ACL, which
-        # keeps the device generator's stream as torch_npu does; None leaves
-        # it to the A-Res sampler below.
-        if num_samples == 1 and generator is None:
-            from .._runtime.dispatch import try_dispatch
-            drawn = try_dispatch("random.multinomial", weights, num_samples, replacement)
-            if drawn is not None:
-                return drawn
-        # A-Res algorithm
-        # Pavlos S. Efraimidis and Paul G. Spirakis, 2006, Weighted random sampling with a reservoir
-        if num_samples > weights.shape[-1]:
-            raise ValueError("multinomial: num_samples larger than the input")
-        # Use a strictly positive denominator and mask zero-probability entries
-        # after the exponentiation.  The old ``1 / weights`` expression made
-        # zero weights produce ``0 ** inf``/NaN keys, allowing an impossible
-        # category to win ``topk``.  Positive keys are in (0, 1), so -1 is a
-        # stable sentinel for masked entries.
-        # Gumbel-top-k (log-space A-Res): ranking log(w) - log(-log(U)) is
-        # mathematically equivalent to U ** (1 / w) without underflowing small
-        # positive weights (e.g. 1e-12) to zero ties.
-        use_f64 = str(weights.dtype) == "float64"
-        u_dtype = "float64" if use_f64 else "float32"
-        eps = 1e-12 if use_f64 else 1e-7
-        u = jt.random(weights.shape, generator=generator, dtype=u_dtype).clamp(eps, 1.0 - eps)
-        exp1 = -jt.log(u)
-        log_w = jt.log(weights.cast(u_dtype).maximum(1e-38))
-        rand = log_w - jt.log(exp1)
-        finite_flag = (rand == rand).cast(rand.dtype)
-        neg_inf = (finite_flag - finite_flag) - float("inf")
-        rand = jt.ternary(weights > 0, rand, neg_inf)
-        _, indices = jt.topk(rand, num_samples)
-        return indices
+    from .._core.var import device_scope_like
+    with device_scope_like(weights):
+        if replacement:
+            cum_probs = jt.cumsum(weights)[..., None, :]
+            cum_probs_l = cum_probs[..., :-1]
+            cum_probs_r = cum_probs[..., 1:]
+            shape = weights.shape[:-1] + (num_samples, 1)
+            rand = jt.random(shape, generator=generator) * cum_probs[..., :1, -1:]
+            one_hot = jt.logical_and(cum_probs_l < rand, rand <= cum_probs_r)
+            index = one_hot.index(one_hot.ndim - 1) + 1
+            return (one_hot * index).sum(-1)
+        else:
+            # A backend's own sampler for a single draw -- CANN's on ACL, which
+            # keeps the device generator's stream as torch_npu does; None leaves
+            # it to the A-Res sampler below.
+            if num_samples == 1 and generator is None:
+                from .._runtime.dispatch import try_dispatch
+                drawn = try_dispatch("random.multinomial", weights, num_samples, replacement)
+                if drawn is not None:
+                    return drawn
+            # A-Res algorithm
+            # Pavlos S. Efraimidis and Paul G. Spirakis, 2006, Weighted random sampling with a reservoir
+            if num_samples > weights.shape[-1]:
+                raise ValueError("multinomial: num_samples larger than the input")
+            # Gumbel-top-k (log-space A-Res): ranking log(w) - log(-log(U)) is
+            # mathematically equivalent to U ** (1 / w) without underflowing small
+            # positive weights (e.g. 1e-12) to zero ties.
+            use_f64 = str(weights.dtype) == "float64"
+            u_dtype = "float64" if use_f64 else "float32"
+            eps = 1e-12 if use_f64 else 1e-7
+            u = jt.random(weights.shape, generator=generator, dtype=u_dtype).clamp(eps, 1.0 - eps)
+            exp1 = -jt.log(u)
+            log_w = jt.log(weights.cast(u_dtype).maximum(1e-38))
+            rand = log_w - jt.log(exp1)
+            finite_flag = (rand == rand).cast(rand.dtype)
+            neg_inf = (finite_flag - finite_flag) - float("inf")
+            rand = jt.ternary(weights > 0, rand, neg_inf)
+            _, indices = jt.topk(rand, num_samples)
+            return indices
 
 
 _CUDA_EAGER_HISTC = None
@@ -284,16 +281,23 @@ def histc(input, bins, min=0., max=0.):
         eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
         if eager is not None:
             return eager
+    from .._core.var import device_scope_like
     if min == 0 and max == 0:
-        min, max = input.min(), input.max()
+        if input.numel() == 0:
+            min, max = 0.0, 1.0
+        else:
+            lo = float(input.min().item())
+            hi = float(input.max().item())
+            if lo == hi:
+                min, max = lo - 1.0, hi + 1.0
+            else:
+                min, max = lo, hi
     if min >= max:
         raise ValueError("histc: min must be less than max")
-    bin_length = (max - min) / bins
-    histc = jt.floor((input[jt.logical_and(input >= min, input < max)] - min) / bin_length).int().reshape(-1)
-    # Build the unit weights from ``histc`` itself so they always share
-    # ``input``'s backend and device (avoiding a CPU/CUDA mismatch under
-    # Torch frontend placement scopes).
-    ones = histc.float32() * 0.0 + 1.0
-    hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
-    hist[-1] += input[input == max].shape[0]
-    return hist
+    with device_scope_like(input):
+        bin_length = (max - min) / bins
+        histc = jt.floor((input[jt.logical_and(input >= min, input < max)] - min) / bin_length).int().reshape(-1)
+        ones = histc.cast(input.dtype) * 0.0 + 1.0
+        hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
+        hist[-1] += input[input == max].shape[0]
+        return hist

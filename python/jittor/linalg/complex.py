@@ -56,26 +56,8 @@ def complex_eig(x:ComplexNumber):
                          "(complex64) or both jt.float64 (complex128)")
     if x.shape[-2] != x.shape[-1]:
         raise ValueError("only square matrix is supported for complex_eig")
-    def forward_code(np, data):
-        a = _stack_to_complex(data["inputs"][0])
-        w, v = data["outputs"]
-        tw, tv = np.linalg.eig(a)
-        np.copyto(w, _complex_to_stack(tw))
-        np.copyto(v, _complex_to_stack(tv))
-
-    def backward_code(np, data):
-        raise NotImplementedError
-
-    sw = x.shape[:-2] + x.shape[-1:] + (2,)
-    sv = x.value.shape
-    w, v = jt.numpy_code(
-        [sw, sv],
-        [x.value.dtype, x.value.dtype],
-        [x.value],
-        forward_code,
-        [backward_code],
-    )
-    return ComplexNumber(w, is_concat_value=True), ComplexNumber(v, is_concat_value=True)
+    w, v = jt.linalg.eig(_cn_to_native(x))
+    return _native_to_cn(w), _native_to_cn(v)
 
 
 def complex_eigh(x:ComplexNumber):
@@ -176,7 +158,8 @@ def complex_pinv(x:ComplexNumber):
     def forward_code(np, data):
         a = _stack_to_complex(data["inputs"][0])
         m_a = data["outputs"][0]
-        t_a = np.linalg.pinv(a)
+        rcond = max(a.shape[-2], a.shape[-1]) * float(np.finfo(a.dtype).eps)
+        t_a = np.linalg.pinv(a, rcond=rcond)
         np.copyto(m_a, _complex_to_stack(t_a))
 
     def backward_code(np, data):

@@ -336,8 +336,22 @@ class TransformedDistribution:
             self.transforms = [transforms]
         else:
             self.transforms = list(transforms)
-        self.batch_shape = getattr(base_distribution, "batch_shape", ())
-        self.event_shape = getattr(base_distribution, "event_shape", ())
+        base_batch = tuple(getattr(base_distribution, "batch_shape", ()))
+        base_event = tuple(getattr(base_distribution, "event_shape", ()))
+        base_shape = base_batch + base_event
+        t_event_dim = max(
+            (int(getattr(t, "_event_dim", getattr(t, "event_dim", 0))) for t in self.transforms),
+            default=0,
+        )
+        event_dim = max(len(base_event), t_event_dim)
+        if event_dim > len(base_shape):
+            raise ValueError(
+                f"base_distribution shape {base_shape} has fewer dims than transform event_dim={event_dim}"
+            )
+        self._event_dim = event_dim
+        self._extra_event_dim = event_dim - len(base_event)
+        self.batch_shape = base_shape[: len(base_shape) - event_dim]
+        self.event_shape = base_shape[len(base_shape) - event_dim :]
 
     def sample(self, sample_shape=()):
         x = self.base_dist.sample(sample_shape)
@@ -353,12 +367,20 @@ class TransformedDistribution:
 
     def log_prob(self, value):
         y = value
-        log_det = 0
+        event_dim = self._event_dim
+        log_det = None
         for transform in reversed(self.transforms):
             x = transform._inverse(y)
-            log_det = log_det + transform.log_abs_det_jacobian(x, y)
+            t_edim = int(getattr(transform, "_event_dim", getattr(transform, "event_dim", 0)))
+            term = transform.log_abs_det_jacobian(x, y)
+            for _ in range(event_dim - t_edim):
+                term = term.sum(-1)
+            log_det = term if log_det is None else log_det + term
             y = x
-        return self.base_dist.log_prob(y) - log_det
+        lp = self.base_dist.log_prob(y)
+        for _ in range(self._extra_event_dim):
+            lp = lp.sum(-1)
+        return lp if log_det is None else lp - log_det
 
     @property
     def mean(self):
@@ -385,10 +407,16 @@ class StudentT(jt.distributions.Distribution):
     has_rsample = True
 
     def __init__(self, df, loc=0.0, scale=1.0, validate_args=None):
+        from jittor._core.var import device_scope_like
         self._frontend_type = _tensor_type()
-        self.df = df if isinstance(df, jt.Var) else jt.array(df).float32()
-        self.loc = loc if isinstance(loc, jt.Var) else jt.array(loc).float32()
-        self.scale = scale if isinstance(scale, jt.Var) else jt.array(scale).float32()
+        ref = next((t for t in (df, loc, scale) if isinstance(t, jt.Var)), None)
+        ctx = (tensor_frontend(self._frontend_type, device=ref.device)
+               if (ref is not None and self._frontend_type is not None)
+               else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
+        with ctx:
+            self.df = df if isinstance(df, jt.Var) else jt.array(df).float32()
+            self.loc = loc if isinstance(loc, jt.Var) else jt.array(loc).float32()
+            self.scale = scale if isinstance(scale, jt.Var) else jt.array(scale).float32()
         super().__init__(
             batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale),
             event_shape=(),
@@ -427,9 +455,19 @@ class StudentT(jt.distributions.Distribution):
 
     @_sampling_scope
     def rsample(self, sample_shape=()):
+        from jittor.contrib.math_util.gamma import sample_gamma
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        from jittor._core.var import device_scope_like
         shape = Gumbel._sample_shape(sample_shape, self.batch_shape)
-        normal = jt.randn(shape)
-        return self.loc + self.scale * normal
+        dt = _dtype_name(self.df.dtype)
+        target = getattr(self, "_frontend_type", None)
+        ctx = (tensor_frontend(target, device=self.df.device)
+               if target is not None else device_scope_like(self.df, prefer_reference=True))
+        with ctx:
+            normal = jt.randn(shape, dtype=dt)
+            half_df = 0.5 * self.df
+            chi2_over_df = sample_gamma(half_df, shape, dtype=dt) / half_df
+            return self.loc + self.scale * normal * jt.rsqrt(chi2_over_df)
 
     @_sampling_scope
     def sample(self, sample_shape=()):

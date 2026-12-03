@@ -93,7 +93,9 @@ def _pack_flat_collective_cuda(parts):
 
 @optional_kernel("misc.repeat_interleave_dim0", _CUDA_CODE_BACKENDS,
                  supports=lambda x, repeats, dim, output_size, cpu_source=None: (
-                     isinstance(repeats, jt.Var) and dim == 0 and output_size is not None))
+                     isinstance(repeats, jt.Var) and dim == 0
+                     and output_size is not None
+                     and not _output_requires_grad((x,))))
 def _repeat_interleave_dim0_cuda(x, repeats, dim, output_size, cpu_source=None):
     # int64 throughout. This used to cast the counts to int32, prefix-sum
     # them in int32 and index the output with an `int`, and cover that with

@@ -13,13 +13,30 @@ def masked_scatter(input, mask, source):
     """
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
-    broadcast_mask = mask
-    if tuple(broadcast_mask.shape) != tuple(input.shape):
-        broadcast_mask = broadcast_mask.broadcast(input.shape)
+    s_in = tuple(int(d) for d in input.shape)
+    s_mask = tuple(int(d) for d in mask.shape)
+    if s_in == s_mask:
+        out_shape = s_in
+    else:
+        res = []
+        for i in range(1, max(len(s_in), len(s_mask)) + 1):
+            d1 = s_in[-i] if i <= len(s_in) else 1
+            d2 = s_mask[-i] if i <= len(s_mask) else 1
+            if d1 == d2 or d2 == 1:
+                res.append(d1)
+            elif d1 == 1:
+                res.append(d2)
+            else:
+                raise RuntimeError(
+                    f"masked_scatter: mask shape {s_mask} cannot broadcast with input shape {s_in}"
+                )
+        out_shape = tuple(reversed(res))
+    b_input = input if s_in == out_shape else input.broadcast(out_shape)
+    broadcast_mask = mask if s_mask == out_shape else mask.broadcast(out_shape)
     broadcast_mask = broadcast_mask.bool()
     mask_numel = int(broadcast_mask.numel())
     if mask_numel == 0:
-        return input.clone()
+        return b_input.clone()
     src_numel = int(source.numel())
     flat_mask = broadcast_mask.reshape(-1)
     if src_numel < mask_numel:
@@ -29,15 +46,15 @@ def masked_scatter(input, mask, source):
                 "number of elements of source (%d) < number of ones in mask (%d)"
                 % (src_numel, selected))
         if selected == 0:
-            return input.clone()
+            return b_input.clone()
     # index into source.flatten() for each position = (#True strictly before it)
     picked = flat_mask.int32().cumsum(0) - 1
     # clamp: the out-of-range entries sit where the mask is False and are dropped
     picked = picked.maximum(0).minimum(src_numel - 1)
-    gathered = source.reshape(-1)[picked].reshape(input.shape)
+    gathered = source.reshape(-1)[picked].reshape(out_shape)
     if _jittor_dtype_name(gathered.dtype) != _jittor_dtype_name(input.dtype):
         gathered = gathered.cast(_jittor_dtype_name(input.dtype))
-    return _owner.jt.ternary(broadcast_mask, gathered, input)
+    return _owner.jt.ternary(broadcast_mask, gathered, b_input)
 
 
 def masked_scatter_(input, mask, source):
@@ -45,7 +62,12 @@ def masked_scatter_(input, mask, source):
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
     from .method_api import _ip
-    return _ip(input, _owner.masked_scatter(input, mask, source), preserve_storage=True)
+    res = _owner.masked_scatter(input, mask, source)
+    if tuple(int(d) for d in res.shape) != tuple(int(d) for d in input.shape):
+        raise RuntimeError(
+            f"masked_scatter_: expanded size {tuple(res.shape)} does not match input shape {tuple(input.shape)}"
+        )
+    return _ip(input, res, preserve_storage=True)
 
 
 def unfold(input, dimension, size, step):

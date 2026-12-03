@@ -722,8 +722,7 @@ def _install_nn_extras(nn, registry=None):
     if not hasattr(F, "upsample_bilinear"):
         # deprecated torch alias == interpolate(mode='bilinear', align_corners=True)
         F.upsample_bilinear = _upsample_bilinear
-    if not hasattr(F, "upsample"):
-        F.upsample = _upsample
+    F.upsample = _upsample
 
     # torch's nn.Conv2d exposes .transposed / .output_padding (torchvision &
     # mmcv's ConvModule read them to introspect the layer); jittor's Conv lacks

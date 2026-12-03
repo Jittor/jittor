@@ -208,13 +208,20 @@ def _call_record_inputs(self, *args, **kw):
         ctx._saved_versions = tuple(
             (rebinds.get(v[0], v[0]), *v[1:]) if v is not None else None
             for v in versions)
-    # Capture each forward OUTPUT's (shape, dtype) so the grad bridge can
-    # materialize a zeros grad for outputs that don't reach the backward'd
-    # scalar (torch's materialize_grads=True; see grad() below).
+    non_diff_ids = getattr(ctx, "_non_differentiable_ids", None)
+    if non_diff_ids:
+        def _stop_if_marked(v):
+            if isinstance(v, jt.Var) and (id(v) in non_diff_ids or v.is_stop_grad()):
+                v = v.detach()
+                v.stop_grad()
+            return v
+        out = (type(out)(_stop_if_marked(o) for o in out)
+               if isinstance(out, (tuple, list)) else _stop_if_marked(out))
     try:
         outs = out if isinstance(out, (tuple, list)) else (out,)
         ctx._fwd_outputs = [
-            (tuple(o.shape), _jittor_dtype_name(o.dtype)) if isinstance(o, jt.Var) else None
+            (tuple(o.shape), _jittor_dtype_name(o.dtype), bool(o.is_stop_grad()))
+            if isinstance(o, jt.Var) else None
             for o in outs]
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: outs = out if isinstance(out, (tuple, list)) else (out,)", exc)
@@ -244,8 +251,8 @@ def function_grad(self, *grad_outputs):
             go = list(grad_outputs)
             for i in range(min(len(go), len(outs))):
                 if go[i] is None and outs[i] is not None:
-                    shp, dt = outs[i]
-                    if not any(t in dt for t in ("int", "bool", "uint")):
+                    shp, dt, is_non_diff = outs[i]
+                    if not is_non_diff and not any(t in dt for t in ("int", "bool", "uint")):
                         go[i] = jt.zeros(shp, dtype=dt)
             grad_outputs = tuple(go)
     requested = _backward_create_graph.get()
@@ -456,14 +463,11 @@ def _gradcheck_numpy(tensor):
 
 
 def _gradcheck_var(array, like):
-    # jt.array infers and, without an explicit dtype, converts float64 data to
-    # float32; pass the target dtype so central differences keep the input's
-    # precision (a float32 round-trip makes eps=1e-6 meaningless).
+    from .frontend import tensor_frontend
     name = _jittor_dtype_name(like.dtype)
-    out = jt.array(array, dtype=name)
-    if _jittor_dtype_name(out.dtype) != name:
-        out = out.cast(name)
-    return out
+    with tensor_frontend(type(like), device=like.device):
+        out = jt.array(array, dtype=name)
+        return out if _jittor_dtype_name(out.dtype) == name else out.cast(name)
 
 
 def _gradcheck_perturbed(inputs, positions, column, element, delta):
@@ -475,30 +479,18 @@ def _gradcheck_perturbed(inputs, positions, column, element, delta):
     return tuple(perturbed)
 
 
-def _gradcheck_evaluate(func, inputs):
+def _gradcheck_evaluate(func, inputs, diff_indices=None):
     with jt.no_grad():
-        output = func(*inputs)
-    arrays = [_gradcheck_numpy(item).reshape(-1) for item in _gradcheck_outputs(output)]
-    return np.concatenate(arrays)
+        all_outputs = _gradcheck_outputs(func(*inputs))
+    selected = all_outputs if diff_indices is None else [all_outputs[i] for i in diff_indices]
+    return np.concatenate([_gradcheck_numpy(item).reshape(-1) for item in selected])
 
 
 def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True,
               check_undefined_grad=True, nondet_tol=0.0, check_grad_dtypes=False,
               check_batched_grad=False, check_forward_ad=False, check_backward_ad=True,
               fast_mode=False, masked=None):
-    """Finite-difference gradient check against torch.autograd.grad.
-
-    Supported surface: real floating-point CPU inputs, a ``func`` returning one
-    Tensor or a tuple of Tensors, central differences with the given ``eps``,
-    analytic Jacobians from :func:`torch.autograd.grad`, ``atol + rtol *
-    |numeric|`` comparison, ``RuntimeError`` on mismatch (``False`` when
-    ``raise_exception=False``) and ``True`` otherwise.  Only inputs that are
-    floating point and require grad are checked; other inputs are constants.
-
-    Not implemented (raises ``NotImplementedError`` when requested): complex
-    inputs, forward-mode AD, batched gradients, sparse outputs and ``masked``.
-    ``nondet_tol`` treats differences at or below it as equal.
-    """
+    """Finite-difference gradient check against torch.autograd.grad."""
     if masked is not None:
         raise NotImplementedError("gradcheck(masked=...) is not implemented")
     if check_forward_ad:
@@ -517,21 +509,29 @@ def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True
                  and "float" in _jittor_dtype_name(tensor.dtype)]
     if not positions:
         raise RuntimeError("gradcheck expects at least one floating-point input that requires grad")
-    outputs = _gradcheck_outputs(func(*inputs))
+    from jittor._core.var import device_scope_like
+    all_outputs = _gradcheck_outputs(func(*inputs))
+    diff_indices = [
+        i for i, output in enumerate(all_outputs)
+        if _jittor_dtype_name(output.dtype).startswith(("float", "bfloat", "complex"))
+        and output._has_gradient_edge()
+    ]
+    outputs = [all_outputs[i] for i in diff_indices]
     total = sum(int(output.numel()) for output in outputs)
     if total == 0:
         raise RuntimeError("gradcheck requires a non-empty output")
     checked = tuple(inputs[index] for index in positions)
     analytic = []
     for output in outputs:
-        if int(output.numel()) == 1:
-            weights = [jt.ones(output.shape, _jittor_dtype_name(output.dtype))]
-        else:
-            weights = []
-            for flat_index in range(int(output.numel())):
-                flat = jt.zeros(int(output.numel()), dtype=_jittor_dtype_name(output.dtype))
-                flat[flat_index] = 1.0
-                weights.append(flat.reshape(tuple(output.shape)))
+        with device_scope_like(output):
+            if int(output.numel()) == 1:
+                weights = [jt.ones(output.shape, _jittor_dtype_name(output.dtype))]
+            else:
+                weights = []
+                for flat_index in range(int(output.numel())):
+                    flat = jt.zeros(int(output.numel()), dtype=_jittor_dtype_name(output.dtype))
+                    flat[flat_index] = 1.0
+                    weights.append(flat.reshape(tuple(output.shape)))
         for weight in weights:
             grads = grad(output, checked, grad_outputs=weight,
                          retain_graph=True, allow_unused=True)
@@ -547,9 +547,11 @@ def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True
         size = int(inputs[index].numel())
         for element in range(size):
             plus = _gradcheck_evaluate(
-                func, _gradcheck_perturbed(inputs, positions, column, element, eps))
+                func, _gradcheck_perturbed(inputs, positions, column, element, eps),
+                diff_indices=diff_indices)
             minus = _gradcheck_evaluate(
-                func, _gradcheck_perturbed(inputs, positions, column, element, -eps))
+                func, _gradcheck_perturbed(inputs, positions, column, element, -eps),
+                diff_indices=diff_indices)
             difference = (plus - minus) / (2.0 * eps)
             for row in range(total):
                 numeric[row][column][element] = difference[row]

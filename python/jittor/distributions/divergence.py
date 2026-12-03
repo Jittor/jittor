@@ -31,10 +31,19 @@ def kl_divergence(cur_dist, old_dist):
         return t.sum(-1)
     if isinstance(cur_dist, Uniform):
         res = jt.safe_log((old_dist.high - old_dist.low) / (cur_dist.high - cur_dist.low))
-        out_of_support = (old_dist.low > cur_dist.low).logical_or(old_dist.high < cur_dist.high)
-        finite_flag = (res == res).cast(res.dtype)
-        inf_val = (finite_flag - finite_flag) + math.inf
-        return jt.ternary(out_of_support, inf_val, res)
+        low_oob = old_dist.low > cur_dist.low
+        high_oob = old_dist.high < cur_dist.high
+        if isinstance(low_oob, jt.Var) or isinstance(high_oob, jt.Var):
+            out_of_support = jt.logical_or(low_oob, high_oob)
+            finite_flag = (res == res).cast(res.dtype)
+            inf_val = (finite_flag - finite_flag) + math.inf
+            return jt.ternary(out_of_support, inf_val, res)
+        if low_oob or high_oob:
+            if isinstance(res, jt.Var):
+                finite_flag = (res == res).cast(res.dtype)
+                return (finite_flag - finite_flag) + math.inf
+            return math.inf
+        return res
     if isinstance(cur_dist, Geometric):
         return -cur_dist.entropy() - jt.safe_log(-old_dist.prob+1) / cur_dist.prob - old_dist.logits
     if isinstance(cur_dist, Bernoulli):

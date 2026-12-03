@@ -50,9 +50,10 @@ def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
 def fold(X, output_size, kernel_size, dilation=1, padding=0, stride=1):
     if X.ndim != 3:
         raise jt.JittorShapeError(f"fold expects a 3-D input, got shape {list(X.shape)}")
+    _pair = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)  # noqa: E731
+    output_size = _pair(output_size)
     if not (output_size[0] > 0 and output_size[1] > 0):
         raise jt.JittorValueError(f"fold: output_size must be positive, got {output_size}")
-    _pair = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)  # noqa: E731
     kernel_size = _pair(kernel_size)
     if not (kernel_size[0] > 0 and kernel_size[1] > 0):
         raise jt.JittorValueError(f"fold: kernel_size must be positive, got {kernel_size}")

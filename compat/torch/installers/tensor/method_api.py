@@ -1683,16 +1683,21 @@ def _var_type(self, dst_type=None, non_blocking=False, **kw):
     _context = get_install_context(_owner.jt)
     if dst_type is None:
         return _DTYPE_TO_TYPENAME.get(_jittor_dtype_name(self.dtype), "torch.FloatTensor")
-    if isinstance(dst_type, str) and dst_type in _jittor_dtype_name(_TYPENAME_TO_DTYPE):
-        return _cast_if_needed(self, _TYPENAME_TO_DTYPE[dst_type])
+    target = self
+    if isinstance(dst_type, str) and dst_type in _TYPENAME_TO_DTYPE:
+        if dst_type.startswith("torch.cuda."):
+            target = target.cuda()
+        return _cast_if_needed(target, _TYPENAME_TO_DTYPE[dst_type])
     # Typed tensor classes (torch.BoolTensor, torch.LongTensor, ...) carry the
     # native dtype on ``_jdtype``; they are not dtype objects for
     # ``_dtype_to_str``, which would otherwise route through ``str()``.
     typed_dtype = getattr(dst_type, "_jdtype", None)
     if typed_dtype is not None:
-        return _cast_if_needed(self, typed_dtype)
+        if getattr(dst_type, "__module__", "").startswith("torch.cuda"):
+            target = target.cuda()
+        return _cast_if_needed(target, typed_dtype)
     ds = _owner._dtype_to_str(dst_type)
-    return _cast_if_needed(self, ds) if ds is not None else self
+    return _cast_if_needed(target, ds) if ds is not None else target
 
 
 def _complex_scalar_var(value, like=None):
@@ -3089,8 +3094,11 @@ def _api_fill(self, val):
     if _fill_captured_state(self, val):
         return self
     jt = _owner.jt
+    own_dtype = _jittor_dtype_name(self.dtype)
+    if own_dtype == "bool":
+        val = bool(val)
     direct_bool = (
-        type(val) is bool and _jittor_dtype_name(self.dtype) == "bool"
+        type(val) is bool and own_dtype == "bool"
         and not jt.flags.auto_graph_replay and not jt.core._state_capture_active()
         and not jt.core.graph_capture_active()
     )
@@ -3106,6 +3114,8 @@ def _api_fill(self, val):
             value = jt.full(self.shape, val, self.dtype)
         else:
             value = jt.ones(self.shape, self.dtype).stop_grad() * val
+            if _jittor_dtype_name(value.dtype) != own_dtype:
+                value = value.cast(own_dtype)
     return _ip(self, value, preserve_storage=True)
 
 
@@ -3217,7 +3227,13 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
             raise OverflowError("alpha is outside the integer scalar range")
         value = self + (other if alpha else False)
     else:
-        value = self - other * alpha if subtract else self + other * alpha
+        scaled_other = other
+        if isinstance(other, _NativeVar):
+            namespace = get_install_context(_owner.jt).target_namespace
+            common = _owner._dtype_to_str(namespace.result_type(self, other))
+            if common is not None and _jittor_dtype_name(other.dtype) != common:
+                scaled_other = other.cast(common)
+        value = self - scaled_other * alpha if subtract else self + scaled_other * alpha
     return _write_inplace_arithmetic_result(self, value)
 
 

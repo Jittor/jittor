@@ -102,22 +102,23 @@ def index_fill(x, dim, index, val):
     ''' Out-of-place torch.index_fill: fill x along `dim` at the given `index`
     positions with scalar `val`. '''
     import jittor as jt
+    from .._core.var import device_scope_like
     d = dim % x.ndim
     size = x.shape[d]
-    idx = index.reshape((-1,)) if isinstance(index, Var) else jt.array(index).reshape((-1,))
-    ar = jt.arange(size).cast(idx.dtype)
-    mask1d = (ar.reshape((-1, 1)) == idx.reshape((1, -1))).any(1)      # (size,) bool
-    shp = [1] * x.ndim; shp[d] = size
-    mask = mask1d.reshape(shp).broadcast(x.shape)
-    # Selection must not convert untouched integers through floating point or
-    # multiply overwritten NaN/Inf values by zero. The fill shares x's dtype
-    # and placement, so both branches preserve their exact stored values.
-    from .._core.var import device_scope_like
     with device_scope_like(x):
+        idx = index.reshape((-1,)) if isinstance(index, Var) else jt.array(index).reshape((-1,))
+        idx = jt.ternary(idx < 0, idx + size, idx)
+        ar = jt.arange(size).cast(idx.dtype)
+        mask1d = (ar.reshape((-1, 1)) == idx.reshape((1, -1))).any(1)      # (size,) bool
+        shp = [1] * x.ndim; shp[d] = size
+        mask = mask1d.reshape(shp).broadcast(x.shape)
+        # Selection must not convert untouched integers through floating point or
+        # multiply overwritten NaN/Inf values by zero. The fill shares x's dtype
+        # and placement, so both branches preserve their exact stored values.
         # Supply dtype at construction: full_like's scalar fast path can
         # first narrow a Python int to int32 before casting it to int64.
         fill = jt.array(val, dtype=x.dtype).broadcast(x.shape)
-    return jt.ternary(mask, fill, x)
+        return jt.ternary(mask, fill, x)
 
 
 def _indexing_dim(op, x, dim):
