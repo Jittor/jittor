@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 4ce7ae3bfa5525958de05b7daa013c65e2097db4c31c90510b40c6b6883f3051
+# source-wheel-sha256: 0ebd803543d58f5fac24bf8c47fe67dabb55cae03cb1b725469ff5db0ff30688
 # entries: 1403
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-e11902c01c83596d7cef604cbe22c680e14d44565a7717973026aa2df45c1e75  jittor-2.0.2.dist-info/RECORD
+dcd549612ca2dab055de7ba8313805160d24c28b1bf00ccef835138fd9c8cd92  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -976,7 +976,7 @@ bee3ae6e63e11d2ebff142473b564141ff48bc4abc8af7facb8b481b842935ea  jittor/src/bin
 6ecb6c5fcdef8e23506467bd308ae1738f97c14f871b8ad3ad751338a30ded13  jittor/src/codegen/jit_compiler.h
 666ca40593b824a9d1a4701c86a389ecf275d9e493cf83ce607582ea899ad715  jittor/src/codegen/jit_key.cc
 e448451cd8557788e1c5248ef680ed4e4bf22c36af4edf0aaafa3dbdf17e7559  jittor/src/codegen/jit_key.h
-2c46c5c57dac3d5a0f447125e3fd482b7e8e00131602e6c34ee8b15c2ebebc75  jittor/src/codegen/nvrtc_compiler.cc
+5be6578a00df3528739b27c30a7c9abe75b3242d7630cd293c5e3d127a813f60  jittor/src/codegen/nvrtc_compiler.cc
 c724feec61ab3a7cb784f08cde8174af9318cbbea7350e29af89ea523893d78c  jittor/src/codegen/nvrtc_compiler.h
 67ad55990963a11bd12932f064cfcf7c9963eeee3ac94d517d176df26bb16a07  jittor/src/codegen/op_compiler.cc
 7e879645ff8f4d50cc4d30a975d1dbbf2c140582535d4ac80a17a3792c99ec25  jittor/src/codegen/op_compiler.h
