@@ -1,10 +1,24 @@
 """Stable FSDP spelling adapters; sharding and collective math stay in owners."""
 import contextlib
 import enum
+import threading
 
 from . import api, common, compat_types, shard
 from ..functional_collectives import AsyncCollectiveTensor
 from ..torch.fidelity import Fidelity, register_fidelity
+
+_IMPLICIT_REPLICATION_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def implicit_replication():
+    """Enable implicit replication of non-DTensor operands inside the scope."""
+    prev = getattr(_IMPLICIT_REPLICATION_STATE, "enabled", False)
+    _IMPLICIT_REPLICATION_STATE.enabled = True
+    try:
+        yield
+    finally:
+        _IMPLICIT_REPLICATION_STATE.enabled = prev
 
 
 @contextlib.contextmanager

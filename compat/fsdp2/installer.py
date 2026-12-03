@@ -91,6 +91,8 @@ def install_with_registry(dist, torch_module=None, registry=None):
     tensor_utils_mod = module("torch.distributed.tensor._utils")
     tensor_experimental_mod = module(
         "torch.distributed.tensor.experimental", tensor_mod, "experimental")
+    tensor_legacy_experimental_mod = module(
+        "torch.distributed._tensor.experimental", tensor_legacy_mod, "experimental")
     tensor_experimental_attention_mod = module(
         "torch.distributed.tensor.experimental._attention")
     tensor_experimental_cp_mod = module(
@@ -268,6 +270,13 @@ def install_with_registry(dist, torch_module=None, registry=None):
         _context_parallel.context_parallel)
     tensor_experimental_mod.register_sharding = public_helpers.register_sharding
     tensor_experimental_mod.local_map = public_helpers.local_map
+    tensor_experimental_mod.implicit_replication = public_helpers.implicit_replication
+    tensor_legacy_mod.experimental = tensor_legacy_experimental_mod
+    for _exp_attr in (
+        "_attention", "_context_parallel", "context_parallel",
+        "register_sharding", "local_map", "implicit_replication",
+    ):
+        setattr(tensor_legacy_experimental_mod, _exp_attr, getattr(tensor_experimental_mod, _exp_attr))
     for context_parallel_mod in (tensor_experimental_attention_mod,
                                  tensor_experimental_cp_mod):
         context_parallel_mod.context_parallel = (

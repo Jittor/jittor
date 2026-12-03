@@ -384,6 +384,9 @@ def _install_cuda(g, registry=None):
         c_mod.Graph = type("Graph", (), {})
         c_mod.Value = type("Value", (), {})
         c_mod.TensorType = TensorType
+        c_mod.ScriptFunction = _types.FunctionType
+        if hasattr(g, "device"):
+            c_mod.DeviceObjType = g.device
         c_mod._get_tracing_state = _api_c_mod__get_tracing_state
         c_mod._is_tracing = _api_c_mod__is_tracing
         c_mod._log_api_usage_once = _api_c_mod__log_api_usage_once
@@ -419,6 +422,12 @@ def _install_cuda(g, registry=None):
     g._C = _modules["torch._C"]
     if not hasattr(g, "TensorType"):
         g.TensorType = TensorType
+    if not hasattr(g, "DeviceObjType") and hasattr(g, "device"):
+        g.DeviceObjType = g.device
+    if not hasattr(g._C, "ScriptFunction"):
+        g._C.ScriptFunction = _types.FunctionType
+    if not hasattr(g._C, "DeviceObjType") and hasattr(g, "device"):
+        g._C.DeviceObjType = g.device
     if not hasattr(g._C, "_autograd"):
         g._C._autograd = _types.SimpleNamespace()
     g._C._autograd._push_saved_tensors_default_hooks = _api_g__C__autograd__push_saved_tensors_default_hooks

@@ -257,6 +257,72 @@ def _load_state_dict_from_url(url, model_dir=None, map_location=None, progress=T
     return _utilities_context().target_namespace.load(cached_file, map_location=map_location, weights_only=weights_only)
 
 
+class _HParamSummary:
+    """Structured fallback summary container when tensorboardX/tensorboard is absent."""
+
+    def __init__(self, tag, data):
+        self.tag = tag
+        self.data = data
+
+    def __repr__(self):
+        return f"_HParamSummary(tag={self.tag!r}, data={self.data!r})"
+
+
+def _tensorboard_summary_hparams(hparam_dict=None, metric_dict=None, hparam_domain_discrete=None, run_name=None):
+    """``torch.utils.tensorboard.summary.hparams``."""
+    try:
+        from tensorboardX.summary import hparams as _real_hparams
+        return _real_hparams(
+            hparam_dict=hparam_dict,
+            metric_dict=metric_dict,
+            hparam_domain_discrete=hparam_domain_discrete,
+            run_name=run_name,
+        )
+    except EXPECTED as exc:
+        swallowed("torch/installers/utilities.py _tensorboard_summary_hparams: from tensorboardX.summary import hparams", exc)
+    if hparam_dict is None or not isinstance(hparam_dict, dict):
+        raise TypeError("hparam_dict should be a dictionary")
+    if metric_dict is None or not isinstance(metric_dict, dict):
+        raise TypeError("metric_dict should be a dictionary")
+    exp = _HParamSummary("experiment", {"hparams": dict(hparam_dict), "metrics": dict(metric_dict), "domain_discrete": hparam_domain_discrete})
+    ssi = _HParamSummary("session_start_info", {"hparams": dict(hparam_dict), "run_name": run_name})
+    sei = _HParamSummary("session_end_info", {"status": "STATUS_SUCCESS"})
+    return exp, ssi, sei
+
+
+class DeviceContext:
+    """``torch.utils._device.DeviceContext``: scoped default device override."""
+
+    def __init__(self, device):
+        target = get_install_context(jt).target_namespace
+        self.device = target.device(device)
+        self._prev_device = None
+
+    def __enter__(self):
+        target = get_install_context(jt).target_namespace
+        self._prev_device = target.get_default_device() if hasattr(target, "get_default_device") else None
+        if hasattr(target, "set_default_device"):
+            target.set_default_device(self.device)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        target = get_install_context(jt).target_namespace
+        if hasattr(target, "set_default_device"):
+            target.set_default_device(self._prev_device if self._prev_device is not None else "cpu")
+        return False
+
+
+def device_decorator(device, func):
+    import functools
+
+    @functools.wraps(func)
+    def _wrapped(*args, **kwargs):
+        with DeviceContext(device):
+            return func(*args, **kwargs)
+
+    return _wrapped
+
+
 def _real_summary_writer():
     """The genuine tensorboard writer, if one is installed.
 
@@ -1015,10 +1081,13 @@ def install(ctx):
 
     if "torch.utils.tensorboard" not in _modules:
         _tb = _types2.ModuleType("torch.utils.tensorboard")
-
-
+        _tb.__path__ = []
         _tb.SummaryWriter = SummaryWriter
+        _tb_summary = _types2.ModuleType("torch.utils.tensorboard.summary")
+        _tb_summary.hparams = _tensorboard_summary_hparams
+        _tb.summary = _tb_summary
         _modules["torch.utils.tensorboard"] = _tb
+        _modules["torch.utils.tensorboard.summary"] = _tb_summary
 
     _install_amp_namespace(g, _modules)
 
@@ -1042,6 +1111,13 @@ def install(ctx):
     g.utils._triton = _modules["torch.utils._triton"]
     if "torch.utils.tensorboard" in _modules:
         g.utils.tensorboard = _modules["torch.utils.tensorboard"]
+    if "torch.utils._device" not in _modules:
+        _device_mod = _types2.ModuleType("torch.utils._device")
+        _device_mod.DeviceContext = DeviceContext
+        _device_mod.device_decorator = device_decorator
+        _device_mod.CURRENT_DEVICE = None
+        _modules["torch.utils._device"] = _device_mod
+    g.utils._device = _modules["torch.utils._device"]
     if "torch.utils._pytree" not in _modules:
         _pytree = _types2.ModuleType("torch.utils._pytree")
         SUPPORTED_NODES = {

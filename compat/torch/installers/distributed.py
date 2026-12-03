@@ -349,6 +349,14 @@ def _reduce_name(op, reduce_op):
         return "min"
     if op == reduce_op.PRODUCT:
         return "product"
+    if op == reduce_op.BAND:
+        return "band"
+    if op == reduce_op.BOR:
+        return "bor"
+    if op == reduce_op.BXOR:
+        return "bxor"
+    if op == reduce_op.PREMUL_SUM:
+        return "sum"
     raise NotImplementedError(
         "unsupported Jittor torch.distributed all_reduce operation"
     )
@@ -583,6 +591,10 @@ class _ReduceOp:
     MAX = 2
     MIN = 3
     PRODUCT = 4
+    BAND = 5
+    BOR = 6
+    BXOR = 7
+    PREMUL_SUM = 8
 
 
 _ReduceOp.RedOpType = _ReduceOp
@@ -618,6 +630,12 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
                     result = jt.maximum(result, gathered[rank])
                 elif reduce_name == "min":
                     result = jt.minimum(result, gathered[rank])
+                elif reduce_name == "band":
+                    result = result & gathered[rank]
+                elif reduce_name == "bor":
+                    result = result | gathered[rank]
+                elif reduce_name == "bxor":
+                    result = result ^ gathered[rank]
                 else:
                     result = result * gathered[rank]
         _copy_tensor(tensor, result)
@@ -1085,6 +1103,57 @@ def _futures_collect_all(futures):
 def _futures_wait_all(futures):
     """Wait on all ``Future``s in order and return their values."""
     return [fut.wait() for fut in futures]
+
+
+class ZeroRedundancyOptimizer:
+    """``torch.distributed.optim.ZeroRedundancyOptimizer`` wrapper over a base optimizer."""
+
+    def __init__(
+        self,
+        params,
+        optimizer_class,
+        process_group=None,
+        parameters_as_bucket_view=False,
+        overlap_with_ddp=False,
+        **defaults,
+    ):
+        self.process_group = process_group
+        self.parameters_as_bucket_view = bool(parameters_as_bucket_view)
+        self.overlap_with_ddp = bool(overlap_with_ddp)
+        self._optimizer_class = optimizer_class
+        self._defaults = dict(defaults)
+        self.optim = optimizer_class(params, **defaults)
+        self.param_groups = self.optim.param_groups
+        self.defaults = getattr(self.optim, "defaults", self._defaults)
+
+    @property
+    def state(self):
+        return getattr(self.optim, "state", {})
+
+    def zero_grad(self, set_to_none=True):
+        return self.optim.zero_grad(set_to_none=set_to_none)
+
+    def step(self, closure=None, **kwargs):
+        result = self.optim.step(closure=closure, **kwargs) if closure is not None else self.optim.step(**kwargs)
+        if _group_size(self.process_group) > 1:
+            for group in self.param_groups:
+                for p in group.get("params", ()):
+                    if isinstance(p, jt.Var):
+                        _broadcast(p, src=0, group=self.process_group)
+        return result
+
+    def add_param_group(self, param_group):
+        self.optim.add_param_group(param_group)
+        self.param_groups = self.optim.param_groups
+
+    def consolidate_state_dict(self, to=0):
+        self._consolidated_state = self.optim.state_dict()
+
+    def state_dict(self):
+        return self.optim.state_dict()
+
+    def load_state_dict(self, state_dict):
+        return self.optim.load_state_dict(state_dict)
 
 
 class FileSystemReader:
@@ -1581,6 +1650,7 @@ def _install_distributed(g, registry=None):
     if optim is None:
         optim = _types.ModuleType("torch.distributed.optim")
         _modules["torch.distributed.optim"] = optim
+    optim.ZeroRedundancyOptimizer = ZeroRedundancyOptimizer
     dist.optim = optim
 
 
@@ -1607,6 +1677,8 @@ def _install_distributed(g, registry=None):
     futures.collect_all = _futures_collect_all
     futures.wait_all = _futures_wait_all
     g.futures = futures
+    if not hasattr(g, "Future"):
+        g.Future = Future
 
     checkpoint = dist.checkpoint
     checkpoint.__path__ = getattr(checkpoint, "__path__", [])

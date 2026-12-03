@@ -34,13 +34,17 @@ from .node import (
     Argument, Node, Target, TraceError, _legal_ops,
     _side_effectful_functions, has_side_effect, map_aggregate, map_arg,
 )
-from .proxy import Attribute, GraphAppendingTracer, Proxy, Tracer, wrap
+from .proxy import (
+    Attribute, GraphAppendingTracer, ParameterProxy, Proxy, Tracer,
+    is_fx_tracing, wrap,
+)
 
 
 __all__ = [
     "Argument", "Attribute", "Graph", "GraphAppendingTracer", "GraphModule",
-    "Interpreter", "Node", "Proxy", "TraceError", "Tracer", "Transformer",
-    "has_side_effect", "map_aggregate", "map_arg", "symbolic_trace", "wrap",
+    "Interpreter", "Node", "ParameterProxy", "Proxy", "PythonCode",
+    "TraceError", "Tracer", "Transformer", "has_side_effect", "is_fx_tracing",
+    "map_aggregate", "map_arg", "symbolic_trace", "wrap",
 ]
 
 

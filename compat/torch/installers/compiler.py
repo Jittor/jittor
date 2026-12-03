@@ -22,10 +22,11 @@ from ..quantization import (
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
-    Argument, Attribute, Graph, GraphAppendingTracer, GraphModule, Node, Proxy,
+    Argument, Attribute, Graph, GraphAppendingTracer, GraphModule, Node,
+    ParameterProxy, Proxy, PythonCode,
     Interpreter, Target, Transformer, Tracer, TraceError, _legal_ops,
-    _side_effectful_functions, has_side_effect, map_aggregate, map_arg,
-    set_public_graph_module_class, symbolic_trace, wrap,
+    _side_effectful_functions, has_side_effect, is_fx_tracing, map_aggregate,
+    map_arg, set_public_graph_module_class, symbolic_trace, wrap,
 )
 from .factories import _install_empty_like
 
@@ -831,6 +832,68 @@ def _api_jit_overload(fn):
     return fn
 
 
+def _fx_compatibility(is_backward_compatible):
+    def _mark(fn):
+        if not hasattr(fn, "__doc__") or fn.__doc__ is None:
+            fn.__doc__ = ""
+        setattr(fn, "_is_backward_compatible", bool(is_backward_compatible))
+        return fn
+    return _mark
+
+
+class TorchDynamoException(RuntimeError):
+    pass
+
+
+class Unsupported(TorchDynamoException):
+    pass
+
+
+class InternalTorchDynamoError(TorchDynamoException):
+    pass
+
+
+class BackendCompilerFailed(TorchDynamoException):
+    def __init__(self, backend_fn, inner_exception, explanation=None):
+        self.backend_name = getattr(backend_fn, "__name__", repr(backend_fn))
+        self.inner_exception = inner_exception
+        msg = f"backend={self.backend_name!r} raised:\n{type(inner_exception).__name__}: {inner_exception}"
+        if explanation:
+            msg += f"\n{explanation}"
+        super().__init__(msg)
+
+
+class TorchRuntimeError(TorchDynamoException):
+    pass
+
+
+class _JitEnabledProxy:
+    def __init__(self):
+        self.enabled = True
+
+    def __bool__(self):
+        return bool(self.enabled)
+
+
+def _dynamo_record_pregraph_bytecode_enter():
+    import time
+    return time.time_ns()
+
+
+def _dynamo_record_pregraph_bytecode_exit(start_ns, counters=None):
+    import time
+    elapsed = max(0, time.time_ns() - int(start_ns))
+    if counters is not None:
+        counters["pregraph_bytecode"]["time_ns"] += elapsed
+    return elapsed
+
+
+def _dynamo_call_size(x, i=None):
+    if i is None:
+        return x.size()
+    return x.size(i)
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
@@ -1064,8 +1127,25 @@ def install(ctx):
         pass
     class TracingCheckError(Exception):
         pass
+    class Error(Exception):
+        pass
     _jit.TracerWarning = TracerWarning
     _jit.TracingCheckError = TracingCheckError
+    _jit.Error = Error
+    _jit_state = _types2.ModuleType("torch.jit._state")
+    _jit_state._enabled = _JitEnabledProxy()
+    _jit_state._python_cu = None
+
+    def _jit_state_enable():
+        _jit_state._enabled.enabled = True
+
+    def _jit_state_disable():
+        _jit_state._enabled.enabled = False
+
+    _jit_state.enable = _jit_state_enable
+    _jit_state.disable = _jit_state_disable
+    _jit._state = _jit_state
+    _modules["torch.jit._state"] = _jit_state
     _bind_missing(g, "jit", _jit)
     _bind_missing(g, "ScriptModule", _jit.ScriptModule)
     _modules.setdefault("torch.jit", _jit)
@@ -1148,9 +1228,12 @@ def install(ctx):
     _fx_graph = _types2.ModuleType("torch.fx.graph")
     _fx_graph.Graph = Graph
     _fx_graph.Node = Node
+    _fx_graph.PythonCode = PythonCode
     _fx_proxy = _types2.ModuleType("torch.fx.proxy")
     _fx_proxy.Proxy = Proxy
     _fx_proxy.Attribute = Attribute
+    _fx_proxy.ParameterProxy = ParameterProxy
+    _fx_proxy.Argument = Argument
     _fx_proxy.TraceError = TraceError
     _fx_proxy.GraphAppendingTracer = GraphAppendingTracer
     _fx_graph_module = _types2.ModuleType("torch.fx.graph_module")
@@ -1163,15 +1246,19 @@ def install(ctx):
     _fx_symbolic = _types2.ModuleType("torch.fx._symbolic_trace")
     _fx_symbolic.Tracer = Tracer
     _fx_symbolic.symbolic_trace = symbolic_trace
+    _fx_symbolic.is_fx_tracing = is_fx_tracing
     _fx_symbolic.wrap = wrap
     _fx_symbolic.TraceError = TraceError
     _fx_symbolic.GraphAppendingTracer = GraphAppendingTracer
+    _fx_compat = _types2.ModuleType("torch.fx._compatibility")
+    _fx_compat.compatibility = _fx_compatibility
     _fx.node = _fx_node
     _fx.graph = _fx_graph
     _fx.proxy = _fx_proxy
     _fx.graph_module = _fx_graph_module
     _fx.interpreter = _fx_interpreter
     _fx._symbolic_trace = _fx_symbolic
+    _fx._compatibility = _fx_compat
     _modules["torch.fx"] = _fx
     _modules["torch.fx.node"] = _fx_node
     _modules["torch.fx.graph"] = _fx_graph
@@ -1179,6 +1266,7 @@ def install(ctx):
     _modules["torch.fx.graph_module"] = _fx_graph_module
     _modules["torch.fx.interpreter"] = _fx_interpreter
     _modules["torch.fx._symbolic_trace"] = _fx_symbolic
+    _modules["torch.fx._compatibility"] = _fx_compat
     g.fx = _fx
     _register_fx_fidelity(_public_graph_module)
     # transformers.cache_utils registers an FX flatten spec for DynamicCache
@@ -1228,8 +1316,19 @@ def install(ctx):
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
+    _dynamo_utils.record_pregraph_bytecode_enter = _dynamo_record_pregraph_bytecode_enter
+    _dynamo_utils.record_pregraph_bytecode_exit = lambda start_ns: _dynamo_record_pregraph_bytecode_exit(start_ns, _dynamo_utils.counters)
+    _dynamo_utils.call_size = _dynamo_call_size
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
+    _dynamo_exc = _types2.ModuleType("torch._dynamo.exc")
+    _dynamo_exc.TorchDynamoException = TorchDynamoException
+    _dynamo_exc.Unsupported = Unsupported
+    _dynamo_exc.InternalTorchDynamoError = InternalTorchDynamoError
+    _dynamo_exc.BackendCompilerFailed = BackendCompilerFailed
+    _dynamo_exc.TorchRuntimeError = TorchRuntimeError
+    _dynamo.exc = _dynamo_exc
+    _modules["torch._dynamo.exc"] = _dynamo_exc
     _twh = _types2.ModuleType("torch._dynamo._trace_wrapped_higher_order_op")
 
     _twh.TransformGetItemToIndex = TransformGetItemToIndex
@@ -1320,5 +1419,15 @@ def install_parity(ctx):
         "OperatorExportTypes",
         OperatorExportTypes,
     )
+    onnx_constants = module("torch.onnx._constants")
+    onnx_constants.ONNX_ARCHIVE_MODEL_PROTO_NAME = "__MODEL_PROTO"
+    onnx_constants.ONNX_MIN_OPSET = 7
+    onnx_constants.ONNX_MAX_OPSET = 20
+    onnx_constants.ONNX_DEFAULT_OPSET = 18
+    onnx_constants.ONNX_CONSTANT_FOLDING_MIN_OPSET = 9
+    onnx_constants.ONNX_BASE_OPSET = 9
+    onnx_constants.ONNX_TORCHSCRIPT_EXPORTER_MAX_OPSET = 20
+    onnx_constants.PYTORCH_GITHUB_ISSUES_URL = "https://github.com/pytorch/pytorch/issues"
+    onnx._constants = onnx_constants
     g.onnx = onnx
     _register_compiler_fidelity(ctx)

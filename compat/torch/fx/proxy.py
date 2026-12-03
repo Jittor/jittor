@@ -12,6 +12,7 @@ import functools
 import inspect
 import math
 import operator
+import threading
 from collections import OrderedDict
 
 import jittor as jt
@@ -19,6 +20,13 @@ import jittor as jt
 from ...diagnostics import EXPECTED, swallowed
 from .graph import Graph
 from .node import Node, TraceError
+
+_FX_TRACING_STATE = threading.local()
+
+
+def is_fx_tracing():
+    """Return True if an FX ``Tracer.trace()`` is active on the current thread."""
+    return getattr(_FX_TRACING_STATE, "depth", 0) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +119,46 @@ class Attribute(Proxy):
     def __call__(self, *args, **kwargs):
         return self.tracer.create_proxy(
             "call_method", self.attr, (self.root,) + args, kwargs)
+
+
+class ParameterProxy(Proxy):
+    """A special ``Proxy`` representing a module parameter during FX tracing."""
+
+    def __init__(self, tracer, node, name, param):
+        super().__init__(node, tracer)
+        self.name = name
+        self.param = param
+
+    def __repr__(self):
+        return f"ParameterProxy({self.node.name})"
+
+    @property
+    def shape(self):
+        return self.param.shape
+
+    def size(self, dim=None):
+        return self.param.size() if dim is None else self.param.size(dim)
+
+    def dim(self):
+        return self.param.dim()
+
+    @property
+    def ndim(self):
+        return self.param.ndim
+
+    def numel(self):
+        return self.param.numel()
+
+    def nelement(self):
+        return self.param.nelement()
+
+    @property
+    def dtype(self):
+        return self.param.dtype
+
+    @property
+    def device(self):
+        return self.param.device
 
 
 def _proxy_magic(method):
@@ -467,9 +515,11 @@ class Tracer(object):
             self._remove_hooks()
             raise
         self._tracing = True
+        _FX_TRACING_STATE.depth = getattr(_FX_TRACING_STATE, "depth", 0) + 1
         try:
             output = fn(*call_args)
         finally:
+            _FX_TRACING_STATE.depth = max(getattr(_FX_TRACING_STATE, "depth", 1) - 1, 0)
             self._tracing = False
             self._remove_hooks()
         self.create_node("output", "output", (output,), {})

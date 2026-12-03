@@ -10,8 +10,13 @@ import concurrent.futures as _futures_data
 import copy as _copy_data
 import itertools as _itertools_data
 import numbers as _numbers_data
+import random as _random_data
+import re as _re_data
 import threading as _threading_data
 import typing as _typing_data
+
+_NP_STR_OBJ_ARRAY_PATTERN = _re_data.compile(r"[SaUO]")
+_COLLATE_FN_T = _typing_data.Callable[[_typing_data.List[_typing_data.Any]], _typing_data.Any]
 
 import jittor as jt
 
@@ -71,6 +76,57 @@ class _TorchDataset:
 class _IterableDataset(_TorchDataset):
     def __iter__(self):
         raise NotImplementedError
+
+
+class IterDataPipe(_IterableDataset):
+    """Base iterable DataPipe (``torch.utils.data.IterDataPipe``)."""
+
+
+class MapDataPipe(_TorchDataset):
+    """Base map-style DataPipe (``torch.utils.data.MapDataPipe``)."""
+
+
+class ShufflerIterDataPipe(IterDataPipe):
+    """Buffered reservoir shuffler (``torch.utils.data.datapipes.iter.combinatorics.ShufflerIterDataPipe``)."""
+
+    def __init__(self, datapipe, *, buffer_size=10000, unbatch_level=0):
+        super().__init__()
+        if buffer_size <= 0:
+            raise ValueError("'buffer_size' is required to be a positive integer.")
+        self.datapipe = datapipe
+        self.buffer_size = int(buffer_size)
+        self.unbatch_level = int(unbatch_level)
+        self._enabled = True
+        self._seed = None
+        self._rng = _random_data.Random()
+
+    def set_shuffle(self, shuffle=True):
+        self._enabled = bool(shuffle)
+        return self
+
+    def set_seed(self, seed):
+        self._seed = seed
+        return self
+
+    def __iter__(self):
+        if not self._enabled:
+            yield from self.datapipe
+            return
+        rng = _random_data.Random(self._seed) if self._seed is not None else self._rng
+        buf = []
+        for item in self.datapipe:
+            if len(buf) == self.buffer_size:
+                idx = rng.randrange(len(buf))
+                yield buf[idx]
+                buf[idx] = item
+            else:
+                buf.append(item)
+        rng.shuffle(buf)
+        while buf:
+            yield buf.pop()
+
+    def __len__(self):
+        return len(self.datapipe)
 
 
 class _TensorDataset(_TorchDataset):
@@ -1181,9 +1237,12 @@ def install(ctx):
     import types as _types2
     if "torch.utils.data" not in _modules:
         _data = _types2.ModuleType("torch.utils.data")
+        _data.__path__ = []
 
         for _name, _value in _DATA_APIS.items():
             setattr(_data, _name, _value)
+        _data.IterDataPipe = IterDataPipe
+        _data.MapDataPipe = MapDataPipe
         _modules["torch.utils.data"] = _data
         g.utils.data = _data
         _du = _types2.ModuleType("torch.utils.data._utils")
@@ -1192,6 +1251,7 @@ def install(ctx):
         _duw = _types2.ModuleType("torch.utils.data._utils.worker")
         _duf = _types2.ModuleType("torch.utils.data._utils.fetch")
         _duc.default_collate = _default_collate
+        _duc.np_str_obj_array_pattern = _NP_STR_OBJ_ARRAY_PATTERN
         _du.collate = _duc
         _duw._generate_state = _generate_state
         _du.worker = _duw
@@ -1221,12 +1281,30 @@ def install(ctx):
         _dataloader_mod = _types2.ModuleType("torch.utils.data.dataloader")
         _dataloader_mod.DataLoader = _DataLoader
         _dataloader_mod.default_collate = _default_collate
+        _dataloader_mod._collate_fn_t = _COLLATE_FN_T
         _dataloader_mod._DatasetKind = type("_DatasetKind", (), {"Iterable": 0, "Map": 1})
         _dataloader_mod._BaseDataLoaderIter = _BaseDataLoaderIter
         _dataloader_mod._SingleProcessDataLoaderIter = _SingleProcessDataLoaderIter
         _dataloader_mod._MultiProcessingDataLoaderIter = _MultiProcessingDataLoaderIter
         _modules["torch.utils.data.dataloader"] = _dataloader_mod
         _data.dataloader = _dataloader_mod
+        _dp = _types2.ModuleType("torch.utils.data.datapipes")
+        _dp.__path__ = []
+        _dp.IterDataPipe = IterDataPipe
+        _dp.MapDataPipe = MapDataPipe
+        _dp_iter = _types2.ModuleType("torch.utils.data.datapipes.iter")
+        _dp_iter.__path__ = []
+        _dp_comb = _types2.ModuleType("torch.utils.data.datapipes.iter.combinatorics")
+        _dp_comb.ShufflerIterDataPipe = ShufflerIterDataPipe
+        _dp_comb.Shuffler = ShufflerIterDataPipe
+        _dp_iter.combinatorics = _dp_comb
+        _dp_iter.Shuffler = ShufflerIterDataPipe
+        _dp_iter.ShufflerIterDataPipe = ShufflerIterDataPipe
+        _dp.iter = _dp_iter
+        _modules["torch.utils.data.datapipes"] = _dp
+        _modules["torch.utils.data.datapipes.iter"] = _dp_iter
+        _modules["torch.utils.data.datapipes.iter.combinatorics"] = _dp_comb
+        _data.datapipes = _dp
     else:
         g.utils.data = _modules["torch.utils.data"]
     if "torch.utils.checkpoint" not in _modules:
