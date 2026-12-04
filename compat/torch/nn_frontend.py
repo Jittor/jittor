@@ -213,20 +213,19 @@ def _init_instance_norm(native_init, module, num_features, eps=1e-5, momentum=0.
 
 def _instance_norm_execute(self, x):
     backend = self._nn_frontend_owner.backend
-    if not getattr(self, "track_running_stats", False):
-        return backend.nn.instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
-    ndim = int(x.ndim)
+    if not self.track_running_stats:
+        return self._torch_native_layer.execute(self, x)
+    ndim = x.ndim
+    spatial_rank = self._spatial_dims
+    if spatial_rank is not None and ndim not in (spatial_rank + 1, spatial_rank + 2):
+        raise ValueError(f"expected {spatial_rank + 1}D or {spatial_rank + 2}D input (got {ndim}D input)")
+    batched = spatial_rank is None or ndim == spatial_rank + 2
+    channel_axis = 1 if batched else 0
     c = int(self.num_features)
-    if ndim >= 3 and int(x.shape[1]) == c:
-        batched = True
-        spatial_dims = tuple(range(2, ndim))
-        bcast_shape = (1, c) + (1,) * (ndim - 2)
-    elif ndim >= 2 and int(x.shape[0]) == c:
-        batched = False
-        spatial_dims = tuple(range(1, ndim))
-        bcast_shape = (c,) + (1,) * (ndim - 1)
-    else:
-        return backend.nn.instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
+    if x.shape[channel_axis] != c:
+        raise ValueError(f"expected {c} channels, got {x.shape[channel_axis]}")
+    spatial_dims = tuple(range(channel_axis + 1, ndim))
+    bcast_shape = (1,) * channel_axis + (c,) + (1,) * len(spatial_dims)
     if self.is_training() or self.running_mean is None or self.running_var is None:
         mean = x.mean(dims=spatial_dims, keepdims=True)
         diff = x - mean
@@ -237,12 +236,7 @@ def _instance_norm_execute(self, x):
             for d in spatial_dims:
                 n_spatial *= int(x.shape[d])
             with backend.no_grad():
-                if self.num_batches_tracked is not None:
-                    self.num_batches_tracked.assign(self.num_batches_tracked + 1)
-                if self.momentum is None:
-                    factor = 1.0 / float(self.num_batches_tracked.item())
-                else:
-                    factor = float(self.momentum)
+                factor = 0.0 if self.momentum is None else float(self.momentum)
                 var_unbiased = var * (float(n_spatial) / float(n_spatial - 1)) if n_spatial > 1 else var
                 if batched:
                     stat_mean = mean.mean(dims=(0,)).reshape((c,))

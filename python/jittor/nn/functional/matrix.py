@@ -521,9 +521,7 @@ def _cpu_has_onednn_bf16():
 def _bfloat16_matmul_accumulator(a, b):
     """CPU BF16 operands with a FP32 result, before Linear's bias rounding."""
     if 0 in a.shape or 0 in b.shape:
-        from jittor._core.var import device_scope_like
-        with device_scope_like(a):
-            return jt.zeros((int(a.shape[0]), int(b.shape[0])), dtype="float32")
+        return _BFloat16MatmulAccumulator.apply(a, b)
     ops = get_library_ops("mkl", load=True)
     if ops is not None and _cpu_has_onednn_bf16():
         return ops.mkl_matmul(a, b, False, True, True)

@@ -168,3 +168,31 @@ def test_sobol_balance_and_reset():
         engine.draw_base2(1)
     assert torch.equal(initial, engine.reset().draw(4))
     assert engine.draw_base2(2).shape == (4, 3)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_unbatched_instance_norm_spatial_axes(device):
+    x = torch.arange(8, dtype=torch.float32, device=device).reshape(2, 2, 2)
+    for track in (False, True):
+        norm = torch.nn.InstanceNorm2d(2, track_running_stats=track, momentum=0.5, device=device)
+        y = norm(x)
+        _assert_placement(device, y)
+        expected = (np.arange(4) - 1.5) / np.sqrt(1.25 + 1.e-5)
+        np.testing.assert_allclose(y.cpu().tolist(), np.tile(expected, 2).reshape(2, 2, 2), atol=1e-5)
+        if track:
+            np.testing.assert_allclose(norm.running_mean.cpu().tolist(), [0.75, 2.75])
+            np.testing.assert_allclose(norm.running_var.cpu().tolist(), [4 / 3, 4 / 3], rtol=1e-6)
+            assert norm.num_batches_tracked.item() == 0
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_empty_bfloat16_linear_gradients(device):
+    x = torch.empty((2, 0), device=device, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.empty((3, 0), device=device, dtype=torch.bfloat16, requires_grad=True)
+    b = torch.tensor([1., 2., 3.], device=device, dtype=torch.bfloat16, requires_grad=True)
+    y = torch.nn.functional.linear(x, w, b)
+    dx, dw, db = torch.autograd.grad(y.float().sum(), (x, w, b))
+    _assert_placement(device, y, dx, dw, db)
+    assert dx.shape == x.shape and dw.shape == w.shape
+    assert y.float().cpu().tolist() == [[1., 2., 3.], [1., 2., 3.]]
+    assert db.float().cpu().tolist() == [2., 2., 2.]

@@ -280,7 +280,7 @@ def test_batch4c_nn_modules_and_c_linear(device):
         device=device,
     )
     _ = in_yes(x_fixed)
-    assert int(in_yes.num_batches_tracked.item()) == 1
+    assert int(in_yes.num_batches_tracked.item()) == 0
     assert np.allclose(in_yes.running_mean.detach().cpu().numpy(), [2.0, 1.5, 0.75], atol=1e-4)
     in_yes.eval()
     y_eval = in_yes(x_fixed)
