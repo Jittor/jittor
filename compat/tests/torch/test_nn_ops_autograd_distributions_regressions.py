@@ -30,13 +30,16 @@ _NUMPY_CODE_DEVICES = ("cpu", "cuda") if (jt.has_cuda and cuda_numpy_code_availa
 def _cuda_eig_supported():
     if not (jt.has_cuda and cuda_numpy_code_available()):
         return False
-    try:
-        probe = torch.eye(2, dtype=torch.float64, device="cuda")
-        w, v = torch.linalg.eig(probe)
-        _ = w.cpu().tolist(), v.cpu().tolist()
-        return True
-    except Exception:
+    import cupy
+    if not hasattr(cupy.linalg, "eig"):
         return False
+    try:
+        cupy.linalg.eig(cupy.eye(2, dtype=cupy.float64))
+        return True
+    except (AttributeError, NotImplementedError) as exc:
+        if "eig" in str(exc).lower() or "geev" in str(exc).lower() or "not" in str(exc).lower():
+            return False
+        raise
 
 
 class TestNnModulesContainersAndInitRegressions(unittest.TestCase):
@@ -302,10 +305,11 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 counts = torch.tensor([1, 2], device=dev)
                 if dev == "cuda":
                     # Training-mode CUDA repeat_interleave with output_size must stay
-                    # on device without a host `.tolist()` roundtrip.
-                    with mock.patch.object(
-                        type(counts), "tolist",
-                        side_effect=AssertionError("unexpected host .tolist() sync on CUDA"),
+                    # lazy at Python call time (no host .tolist()/.numpy()/.item() sync).
+                    with (
+                        mock.patch.object(type(counts), "tolist", side_effect=AssertionError("unexpected host .tolist()")),
+                        mock.patch.object(type(counts), "numpy", side_effect=AssertionError("unexpected host .numpy()")),
+                        mock.patch.object(type(counts), "item", side_effect=AssertionError("unexpected host .item()")),
                     ):
                         y = torch.repeat_interleave(x, counts, dim=0, output_size=3)
                 else:
@@ -313,6 +317,16 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 self.assertEqual(y.tolist(), [2.0, 3.0, 3.0])
                 g, = torch.autograd.grad(y.sum(), x)
                 self.assertEqual(g.tolist(), [1.0, 2.0])
+
+                # Captured step and replay validate repeat_interleave counts on execution.
+                if dev == "cuda":
+                    cap_x = torch.tensor([2.0, 3.0], device="cuda")
+                    cap_c = torch.tensor([1, 2], device="cuda")
+                    cap_fn = jt.capture_step(lambda a, c: torch.repeat_interleave(a, c, dim=0, output_size=3))
+                    self.assertEqual(cap_fn(cap_x, cap_c).tolist(), [2.0, 3.0, 3.0])
+                    cap_c_bad = torch.tensor([1, 1], device="cuda")
+                    with self.assertRaises(RuntimeError):
+                        _ = cap_fn(cap_x, cap_c_bad).tolist()
 
                 # Non-zero dim with output_size on CUDA/CPU.
                 x2 = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev, requires_grad=True)
@@ -336,13 +350,13 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                     torch.repeat_interleave(x, counts, dim=0, output_size=-1)
                 for bad_size in (0, 2, 5):
                     with self.assertRaises(RuntimeError):
-                        torch.repeat_interleave(x, counts, dim=0, output_size=bad_size)
+                        _ = torch.repeat_interleave(x, counts, dim=0, output_size=bad_size).tolist()
                     with self.assertRaises(RuntimeError):
-                        torch.repeat_interleave(x.detach(), counts, dim=0, output_size=bad_size)
+                        _ = torch.repeat_interleave(x.detach(), counts, dim=0, output_size=bad_size).tolist()
                 with self.assertRaises(RuntimeError):
-                    torch.repeat_interleave(x.detach(), torch.tensor([-1, 2], device=dev), dim=0, output_size=1)
+                    _ = torch.repeat_interleave(x.detach(), torch.tensor([-1, 2], device=dev), dim=0, output_size=1).tolist()
                 with self.assertRaises(RuntimeError):
-                    torch.repeat_interleave(x, torch.tensor([-1, 2], device=dev), dim=0, output_size=1)
+                    _ = torch.repeat_interleave(x, torch.tensor([-1, 2], device=dev), dim=0, output_size=1).tolist()
 
         # Mismatched output_size is rejected for scalar int repeats too.
         x_cpu = torch.tensor([2.0, 3.0], device="cpu")
@@ -727,14 +741,20 @@ class TestAutogradAndLinalgRegressions(unittest.TestCase):
                 (v_rot2[0, 0].abs() ** 2).backward()
                 self.assertTrue(torch.all(torch.isfinite(a_rot2.grad)).item())
 
-                # Batched phase check must be per-item/column so a large phase-invariant sample
-                # cannot mask a unit-scale phase-dependent error in another batch item.
+                # Batched phase check must be elementwise against absolute tolerance so neither
+                # another batch item nor a large term in the SAME column can hide a phase error.
                 rot = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64, device=dev)
                 a_batch = torch.stack([rot, rot]).clone().detach().requires_grad_(True)
                 _, v_batch = torch.linalg.eig(a_batch)
                 loss_mixed = 2e8 * (v_batch[0, 0, 0].abs() ** 2) + v_batch[1].imag.sum()
                 with self.assertRaises(RuntimeError):
                     loss_mixed.backward()
+
+                a_diag = torch.diag(torch.tensor([1.0, 2.0], dtype=torch.complex128, device=dev)).clone().detach().requires_grad_(True)
+                _, v_diag = torch.linalg.eig(a_diag)
+                loss_same_col = 2e8 * (v_diag[1, 0] * v_diag[0, 0].conj()).real + v_diag[0, 0].imag
+                with self.assertRaises(RuntimeError):
+                    loss_same_col.backward()
 
 
 class TestDistributionsAndSamplerRegressions(unittest.TestCase):
@@ -769,7 +789,7 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                     gn, = torch.autograd.grad(samp.float().pow(2).mean(), df_n)
                     self.assertTrue(math.isfinite(float(gn.float().item())))
 
-        # Mixed-dtype StudentT promotes result dtype instead of narrowing to df.dtype.
+        # Mixed-dtype StudentT promotes deterministically (float16 + int64 -> float16; float32 + float64 -> float64).
         for dev in _DEVICES:
             with self.subTest(device=dev, case="mixed_dtype_promotion"):
                 s64 = StudentT(
@@ -779,6 +799,13 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 ).rsample((8,))
                 self.assertEqual(s64.dtype, torch.float64)
                 self.assertEqual(s64.device.type, dev)
+
+                s16_i64 = StudentT(
+                    torch.tensor(4.0, dtype=torch.float16, device=dev),
+                    loc=torch.tensor(1, dtype=torch.int64, device=dev),
+                ).rsample((8,))
+                self.assertEqual(s16_i64.dtype, torch.float16)
+                self.assertEqual(s16_i64.device.type, dev)
 
     def test_normal_preserves_singleton_batch_axis(self):
         for dev in _DEVICES:
@@ -895,7 +922,7 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 expected_corr_lp = base_corr.log_prob(x_corr) - corr_t.log_abs_det_jacobian(x_corr, y_corr)
                 self.assertAlmostEqual(td_corr.log_prob(y_corr).item(), expected_corr_lp.item(), places=4)
 
-                # Transform broadcasting expands scalar base_dist so batch lanes draw independently.
+                # Transform broadcasting expands scalar base_dist (including StudentT) so batch lanes draw independently.
                 td_exp = TransformedDistribution(
                     Normal(torch.tensor(0.0, device=dev), torch.tensor(1.0, device=dev)),
                     AffineTransform(torch.zeros(2, device=dev), torch.ones(2, device=dev), event_dim=0),
@@ -905,6 +932,18 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 exp_draws = td_exp.sample((32,))
                 self.assertEqual(tuple(exp_draws.shape), (32, 2))
                 self.assertFalse(torch.allclose(exp_draws[:, 0], exp_draws[:, 1]))
+
+                td_st = TransformedDistribution(
+                    StudentT(torch.tensor(4.0, device=dev)),
+                    AffineTransform(torch.zeros(2, device=dev), torch.ones(2, device=dev), event_dim=0),
+                )
+                self.assertEqual(tuple(td_st.batch_shape), (2,))
+                self.assertEqual(tuple(td_st.rsample((3,)).shape), (3, 2))
+                with self.assertRaises(ValueError):
+                    TransformedDistribution(
+                        Normal(torch.tensor(0.0, device=dev), torch.tensor(1.0, device=dev)),
+                        CorrCholeskyTransform(),
+                    )
 
     def test_poisson_log_prob_zero_at_zero_rate(self):
         for dev in _DEVICES:

@@ -441,19 +441,20 @@ class TransformedDistribution:
             in_d, out_d = _transform_event_dims(t)
             req_in = in_d + max(req_in - out_d, 0)
         in_event_dim = max(len(base_event), req_in)
+        if in_event_dim > len(base_shape):
+            raise ValueError(f"base_distribution shape {base_shape} has fewer dims than transform event_dim={in_event_dim}")
         out_event_dim, out_shape = in_event_dim, base_shape
         for t in self.transforms:
             in_d, out_d = _transform_event_dims(t)
             out_event_dim = out_d + max(out_event_dim - in_d, 0)
             out_shape = t.forward_shape(out_shape)
-        if out_event_dim > len(out_shape):
-            raise ValueError(f"base_distribution shape {base_shape} has fewer dims than transform event_dim={in_event_dim}")
         in_shape = out_shape
         for t in reversed(self.transforms): in_shape = t.inverse_shape(in_shape)
         exp_batch = in_shape[: len(in_shape) - len(base_event)]
-        if exp_batch != base_batch and hasattr(base_distribution, "expand"):
-            try: base_distribution = base_distribution.expand(exp_batch)
-            except NotImplementedError as exc: swallowed("TransformedDistribution.expand", exc)
+        if exp_batch != base_batch:
+            if not hasattr(base_distribution, "expand"):
+                raise NotImplementedError(f"{type(base_distribution).__name__} does not support expand() to {exp_batch}")
+            base_distribution = base_distribution.expand(exp_batch)
         self.base_dist = base_distribution
         self._event_dim = out_event_dim
         self._extra_event_dim = in_event_dim - len(base_event)
@@ -519,9 +520,11 @@ class StudentT(jt.distributions.Distribution):
         self._frontend_type = _tensor_type()
         t_args = [t for t in (df, loc, scale) if isinstance(t, jt.Var)]
         ref = t_args[0] if t_args else None
-        dts = {_dn(t.dtype) for t in t_args}
-        prom_dt = ("float64" if "float64" in dts else
-                   "float32" if (not dts or "float32" in dts or {"float16", "bfloat16"} <= dts) else next(iter(dts)))
+        float_dts = [_dn(t.dtype) for t in t_args if _dn(t.dtype) in ("float64", "float32", "bfloat16", "float16")]
+        if "float64" in float_dts: prom_dt = "float64"
+        elif not float_dts or "float32" in float_dts or ("float16" in float_dts and "bfloat16" in float_dts): prom_dt = "float32"
+        elif "bfloat16" in float_dts: prom_dt = "bfloat16"
+        else: prom_dt = "float16"
         ctx = (tensor_frontend(self._frontend_type, device=ref.device)
                if (ref is not None and self._frontend_type is not None)
                else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
@@ -530,27 +533,24 @@ class StudentT(jt.distributions.Distribution):
             self.loc = (loc.cast(prom_dt) if _dn(loc.dtype) != prom_dt else loc) if isinstance(loc, jt.Var) else jt.array(loc, dtype=prom_dt)
             self.scale = (scale.cast(prom_dt) if _dn(scale.dtype) != prom_dt else scale) if isinstance(scale, jt.Var) else jt.array(scale, dtype=prom_dt)
         self._result_dtype = prom_dt
-        super().__init__(
-            batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale),
-            event_shape=(),
-            validate_args=validate_args,
-        )
+        super().__init__(batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale), event_shape=(), validate_args=validate_args)
+
+    def expand(self, batch_shape, _instance=None):
+        bs = tuple(int(s) for s in batch_shape)
+        new = self._get_checked_instance(StudentT, _instance) if hasattr(self, "_get_checked_instance") else StudentT.__new__(StudentT)
+        new._frontend_type, new._result_dtype = self._frontend_type, self._result_dtype
+        new.df, new.loc, new.scale = _broadcast_var(self.df, bs), _broadcast_var(self.loc, bs), _broadcast_var(self.scale, bs)
+        jt.distributions.Distribution.__init__(new, batch_shape=bs, event_shape=(), validate_args=False)
+        return new
 
     @property
-    def mode(self):
-        return self.loc
-
+    def mode(self): return self.loc
     @property
-    def mean(self):
-        return self.loc
-
+    def mean(self): return self.loc
     @property
-    def variance(self):
-        return self.scale * self.scale * self.df / jt.clamp(self.df - 2.0, min_v=1e-6)
-
+    def variance(self): return self.scale * self.scale * self.df / jt.clamp(self.df - 2.0, min_v=1e-6)
     @property
-    def stddev(self):
-        return self.variance.sqrt()
+    def stddev(self): return self.variance.sqrt()
 
     @_sampling_scope
     def log_prob(self, value):
