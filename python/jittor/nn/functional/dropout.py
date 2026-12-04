@@ -37,11 +37,15 @@ def dropout(x, p=0.5, is_train=False, training=None):
     output = x
     if p > 0 and is_train:
         if p == 1:
-            output = output * jt.zeros(x.shape)
+            output = (x * 0).cast(x.dtype)
         elif not x.is_stop_grad() and not jt.flags.no_grad:
-            output = x * _keep_scale(x.shape, p, x.dtype)
+            from jittor._core.var import device_scope_like
+            with device_scope_like(x, prefer_reference=True):
+                output = x * _keep_scale(x.shape, p, x.dtype)
         else:
-            noise = jt.random(x.shape) > p
+            from jittor._core.var import device_scope_like
+            with device_scope_like(x, prefer_reference=True):
+                noise = jt.random(x.shape) > p
             output = output * noise / (1.0 - p)
     return output.to(x.dtype)
 
@@ -56,10 +60,12 @@ def dropout2d(x, p=0.5, is_train=False):
     output = x
     if p > 0 and is_train:
         if p == 1:
-            output = jt.zeros(x.shape)
+            output = (x * 0).cast(x.dtype)
         else:
-            noise = (jt.random(x.shape[:-2]) > p).int()
-            output = output * noise.broadcast(x.shape, dims=[-2, -1]) / (1.0 - p)
+            from jittor._core.var import device_scope_like
+            with device_scope_like(x, prefer_reference=True):
+                noise = (jt.random(x.shape[:-2]) > p).cast(x.dtype).stop_grad()
+            output = (output * noise.broadcast(x.shape, dims=[-2, -1]) * (1.0 / (1.0 - p))).cast(x.dtype)
     return output
 
 

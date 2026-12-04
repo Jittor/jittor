@@ -81,7 +81,7 @@ def _tuple_bool_coordinates(x, slices):
             if dtype in _MASK_DTYPES:
                 masks[position] = item != 0 if dtype == "uint8" else item
     if not masks:
-        return slices
+        return x, slices
 
     widths = [
         0 if item is None or item is Ellipsis else 1 for item in slices
@@ -91,27 +91,38 @@ def _tuple_bool_coordinates(x, slices):
     remaining = x.ndim - sum(widths)
     if remaining < 0:
         raise IndexError("too many indices for tensor of dimension %d" % x.ndim)
-    shape = tuple(x.shape)
     normalized = []
     axis = 0
     for position, (item, width) in enumerate(zip(slices, widths)):
         if position in masks:
             mask = masks[position]
-            if tuple(mask.shape) != shape[axis:axis + width]:
-                raise IndexError("boolean mask shape does not match indexed dimensions")
-            normalized.extend(mask.where())
+            if mask.ndim == 0:
+                # Scalar bool mask inserts a size-1 axis and selects 0 or 1 rows.
+                x = x.unsqueeze(axis)
+                normalized.extend(mask.reshape((1,)).where())
+                axis += 1
+            else:
+                if tuple(mask.shape) != tuple(x.shape)[axis:axis + width]:
+                    raise IndexError("boolean mask shape does not match indexed dimensions")
+                normalized.extend(mask.where())
+                axis += width
+        elif item is Ellipsis:
+            normalized.extend([slice(None)] * remaining)
+            axis += remaining
         else:
             normalized.append(item)
-        axis += remaining if item is Ellipsis else width
-    return tuple(normalized)
+            axis += width
+    return x, tuple(normalized)
 
 
 def _native_bool_coordinates(x, slices):
     if isinstance(slices, Var) and _jittor_dtype_name(slices.dtype) == "bool":
-        return tuple(slices.where())
+        if slices.ndim == 0:
+            return x.unsqueeze(0), tuple(slices.reshape((1,)).where())
+        return x, tuple(slices.where())
     if isinstance(slices, tuple):
         return _tuple_bool_coordinates(x, slices)
-    return slices
+    return x, slices
 
 
 def var_getitem(x, slices, return_x=None):
@@ -122,7 +133,7 @@ def var_getitem(x, slices, return_x=None):
         result = try_dispatch("tensor.getitem", x, slices, return_x)
         if result is not None:
             return result
-    slices = _native_bool_coordinates(x, slices)
+    x, slices = _native_bool_coordinates(x, slices)
     if return_x is None:
         return _native_var_getitem(x, slices)
     return _native_var_getitem(x, slices, return_x)
@@ -135,10 +146,15 @@ def var_setitem(x, slices, value, reduce=None):
         result = try_dispatch("tensor.setitem", x, slices, value, reduce)
         if result is not None:
             return result
-    slices = _native_bool_coordinates(x, slices)
+    orig_shape = x.shape
+    x_target, slices = _native_bool_coordinates(x, slices)
     if reduce is None:
-        return _native_var_setitem(x, slices, value)
-    return _native_var_setitem(x, slices, value, reduce)
+        out = _native_var_setitem(x_target, slices, value)
+    else:
+        out = _native_var_setitem(x_target, slices, value, reduce)
+    if x_target is not x:
+        out = out.reshape(orig_shape)
+    return out
 
 
 def _assignment_backend(x):
@@ -323,7 +339,7 @@ def _getitem_result(x, slices):
         return constant_gather
 
     if isinstance(slices, tuple):
-        slices = _tuple_bool_coordinates(x, slices)
+        x, slices = _tuple_bool_coordinates(x, slices)
     return x.getitem(slices)
 
 
@@ -447,8 +463,13 @@ def setitem(x, slices, value):
     if result is not None:
         # assign handles recorded views as well as ordinary tensor holders.
         return x.assign(result)
+    orig_shape = x.shape
+    x_target = x
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "bool":
-        if slices.shape == x.shape:
+        if slices.ndim == 0:
+            x_target = x.unsqueeze(0)
+            slices = slices.reshape((1,)).where()
+        elif slices.shape == x.shape:
             if isinstance(value, (int, float)):
                 from .._core.var import placement_scope_like as _factory_scope_like
                 with _factory_scope_like(x):
@@ -457,10 +478,14 @@ def setitem(x, slices, value):
             if isinstance(value, jt.Var) and value.shape == [1]:
                 value = jt.broadcast(value, x.shape)
                 return x.assign(slices.ternary(value, x))
-        slices = slices.where()
+            slices = slices.where()
+        else:
+            slices = slices.where()
     elif isinstance(slices, tuple):
-        slices = _tuple_bool_coordinates(x, slices)
-    result = x.setitem(slices, value)
+        x_target, slices = _tuple_bool_coordinates(x, slices)
+    result = x_target.setitem(slices, value)
+    if x_target is not x:
+        result = result.reshape(orig_shape)
     return x.assign(result)
 
 

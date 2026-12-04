@@ -63,6 +63,20 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
         return avg_pool3d(
             x, kernel_size, stride, padding,
             ceil_mode, count_include_pad)
+    if len(x.shape) == 4:
+        res = _pool3d(
+            x.unsqueeze(0),
+            ceil_mode=ceil_mode,
+            count_include_pad=count_include_pad,
+            kernel_size=kernel_size,
+            op=op,
+            padding=padding,
+            return_indices=return_indices,
+            stride=stride,
+        )
+        if return_indices and isinstance(res, tuple):
+            return res[0].squeeze(0), res[1].squeeze(0)
+        return res.squeeze(0)
     expect_rank(x, 5, "max_pool3d" if op == "maximum" else "min_pool3d")
     N,C,D,H,W = x.shape
     d, h, w = (

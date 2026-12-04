@@ -104,9 +104,16 @@ def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     if dim is None:
         flat = input.reshape(-1)
         fast = _try_fast_arg_reduce(_owner.jt, flat, 0, False, False)
-        if fast is not None:
-            return fast[1]
-        return _owner._reduce_index(_owner._NATIVE_ARGMAX(flat, 0))
+        out = fast[1] if fast is not None else _owner._reduce_index(_owner._NATIVE_ARGMAX(flat, 0))
+        if keepdim and input.ndim > 0:
+            out = out.reshape((1,) * input.ndim)
+        return out
+    if input.ndim == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected [-1, 0], got {dim})")
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input):
+            return _owner.jt.zeros((), dtype="int64")
     if isinstance(dim, int):
         fast = _try_fast_arg_reduce(_owner.jt, input, dim, keepdim, False)
         if fast is not None:
@@ -129,9 +136,16 @@ def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
     if dim is None:
         flat = input.reshape(-1)
         fast = _try_fast_arg_reduce(_owner.jt, flat, 0, False, True)
-        if fast is not None:
-            return fast[1]
-        return _owner._reduce_index(_owner._NATIVE_ARGMIN(flat, 0))
+        out = fast[1] if fast is not None else _owner._reduce_index(_owner._NATIVE_ARGMIN(flat, 0))
+        if keepdim and input.ndim > 0:
+            out = out.reshape((1,) * input.ndim)
+        return out
+    if input.ndim == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected [-1, 0], got {dim})")
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input):
+            return _owner.jt.zeros((), dtype="int64")
     if isinstance(dim, int):
         fast = _try_fast_arg_reduce(_owner.jt, input, dim, keepdim, True)
         if fast is not None:
@@ -176,6 +190,13 @@ def _maxmin(which, x, *args, **kwargs):
         if which == "max":
             return _owner._NATIVE_MAX_METHOD(x)
         return _owner._NATIVE_MIN_METHOD(x)
+    if x.ndim == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected [-1, 0], got {dim})")
+        from jittor._core.var import device_scope_like
+        with device_scope_like(x):
+            idx = _owner.jt.zeros((), dtype="int64")
+        return _owner._MinMax(x.clone(), idx)
     if getattr(_owner.jt.compiler, "has_acl", 0):
         index_of = _owner.argmax if which == "max" else _owner.argmin
         idx = index_of(x, dim=dim, keepdim=keepdim)

@@ -144,7 +144,7 @@ class MultiplicativeLR(LRScheduler):
         _load_lambda_state_dict(self, sd)
     def get_lr(self):
         current_lrs = _base_lrs(self.optimizer)
-        if self._is_initial:
+        if self._is_initial or self.last_epoch == 0:
             return current_lrs
         return [lr * fn(self.last_epoch) for lr, fn in zip(current_lrs, self.lr_lambdas)]
 
@@ -377,10 +377,30 @@ class OneCycleLR(LRScheduler):
 
 class SequentialLR(LRScheduler):
     def __init__(self, optimizer, schedulers, milestones, last_epoch=-1, verbose=False):
-        self.optimizer = optimizer; self._scheds = list(schedulers)
-        self._milestones = list(milestones); self.last_epoch = last_epoch + 1
-        # torch resets each sub-scheduler's epoch-0; apply the first one's lr
-        self._scheds[0].step(0)
+        self.optimizer = optimizer
+        self._scheds = list(schedulers)
+        self._milestones = list(milestones)
+        self.last_epoch = last_epoch + 1
+        # Reset optimizer LRs back to initial_lr and reset all child schedulers
+        # before activating the first child's initial step, matching PyTorch's
+        # composition contract (later children may have overwritten optimizer LRs).
+        initial_lrs = []
+        for group in getattr(optimizer, "param_groups", []) or []:
+            if "initial_lr" in group:
+                init_lr = group["initial_lr"]
+                group["lr"] = init_lr.clone() if isinstance(init_lr, jt.Var) else init_lr
+            initial_lrs.append(group.get("lr", getattr(optimizer, "lr", 0.0)))
+        if initial_lrs:
+            _set_lrs(optimizer, initial_lrs)
+        for scheduler in self._scheds:
+            scheduler.last_epoch = -1
+            if hasattr(scheduler, "_step_count"):
+                scheduler._step_count = 0
+        if hasattr(self._scheds[0], "_initial_step"):
+            self._scheds[0]._initial_step()
+        else:
+            self._scheds[0].step(0)
+        self._last_lr = list(self._scheds[0].get_last_lr())
     def step(self, epoch=None):
         self.last_epoch += 1
         idx = sum(1 for m in self._milestones if m <= self.last_epoch)

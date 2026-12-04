@@ -113,7 +113,16 @@ _SIZE_CLS = None
 
 def _torch_size(self, dim=None):
     if dim is not None:
-        return self.shape[dim]
+        nd = len(self.shape)
+        idx = int(dim)
+        if idx < 0:
+            idx += nd
+        if idx < 0 or idx >= nd:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+                if nd > 0 else f"Dimension specified as {dim} but tensor has no dimensions"
+            )
+        return self.shape[idx]
     size_cls = _SIZE_CLS
     if size_cls is not None:
         return size_cls(self.shape)
@@ -310,17 +319,14 @@ def _torch_var_sum(self, *a, **k):
         # reduce rejects every dim on a 0-D Var. torchmetrics reduces 0-D
         # statistics this way.
         requested = k.get("dim", k.get("dims"))
-        dims = (requested if isinstance(requested, (tuple, list))
-                else (requested,))
-        if all(int(dim) in (0, -1) for dim in dims):
-            result = self.reshape((1,)) if k.get("keepdims") else self
-            if out is not None:
-                out.assign(result)
+        _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
                 return out
-            return result
-        raise IndexError(
-            "Dimension out of range (expected to be in range of [-1, 0], "
-            "but got %d)" % int(dims[0]))
+            return out.copy_(result)
+        return result
     if out is None and dt is None and self.ndim == 4 and jt.flags.no_grad:
         if (a == (-1,) and not k) or (not a and k == {"dim": -1}):
             from jittor.backends.cuda.kernels.nn.grid_sample_cuda import try_reduce_sampled_grids
@@ -369,6 +375,20 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
     # dropped out of the graph whenever the target did not already require grad.
     return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
+
+
+def _validate_scalar_reduce_dims(requested):
+    dims = requested if isinstance(requested, (tuple, list)) else (requested,)
+    seen = False
+    for dim in dims:
+        d = int(dim)
+        if d not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                "but got %d)" % d)
+        if seen:
+            raise RuntimeError("dim 0 appears multiple times in the list of dims")
+        seen = True
 
 
 def _plain_reduce(name, self, *a, **k):
@@ -425,11 +445,7 @@ def _method_mean(self, *a, **k):
         _, k_norm = _norm_reduce_kw(a, dict(k))
         if 'dim' in k_norm or 'dims' in k_norm:
             requested = k_norm.get('dim', k_norm.get('dims'))
-            dims = requested if isinstance(requested, (tuple, list)) else (requested,)
-            if not all(int(dim) in (0, -1) for dim in dims):
-                raise IndexError(
-                    "Dimension out of range (expected to be in range of [-1, 0], "
-                    "but got %d)" % int(dims[0]))
+            _validate_scalar_reduce_dims(requested)
         result = self.clone()
         if out is not None:
             if tuple(out.shape) != tuple(result.shape):
@@ -458,14 +474,40 @@ def _method_mean(self, *a, **k):
 
 
 def _method_prod(self, *a, **k):
+    out = k.pop('out', None)
     reduce_dtype = k.pop('dtype', None)
+    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
+        reduce_dtype = a[0]
+        a = a[1:]
+    if out is not None:
+        if reduce_dtype is not None and _reduction_dtype('prod', reduce_dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("prod(): dtype must match the dtype of out")
+        if reduce_dtype is None:
+            reduce_dtype = out.dtype
+    if reduce_dtype is None and _jittor_dtype_name(self.dtype) in (
+            "bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64"):
+        reduce_dtype = "int64"
     if reduce_dtype is not None:
-        reduce_dtype = _reduction_dtype('prod', reduce_dtype)
+        reduce_dtype = reduce_dtype if isinstance(reduce_dtype, str) else _reduction_dtype('prod', reduce_dtype)
         self = self.cast(reduce_dtype)
+    if self.ndim == 0:
+        a_norm, k_norm = _norm_reduce_kw(a, dict(k))
+        requested = k_norm.get('dim', k_norm.get('dims'))
+        if requested is None and a_norm:
+            requested = a_norm[0]
+        if requested is not None:
+            _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
+                return out
+            return out.copy_(result)
+        return result
     # Fast warp-per-row CUDA path for single last-dim prod reductions
     dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
     keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
-    if isinstance(dim, int) and len(a) <= 2:
+    if out is None and isinstance(dim, int) and len(a) <= 2:
         eager_fn = getattr(jt.core, "_cuda_eager_prod", None)
         if eager_fn is not None:
             eager = eager_fn(self, dim, bool(keepdim))
@@ -485,6 +527,11 @@ def _method_prod(self, *a, **k):
     # result dtype as well as the input cast.
     if reduce_dtype is not None and _jittor_dtype_name(result.dtype) != reduce_dtype:
         result = result.cast(reduce_dtype)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
     return result
 
 

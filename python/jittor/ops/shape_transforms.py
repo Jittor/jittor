@@ -122,6 +122,10 @@ def chunk(x, chunks, dim=0):
         )
     l = x.shape[dim]
     res = []
+    if l == 0:
+        for _ in range(chunks):
+            res.append(x[(slice(None,),) * dim + (slice(0, 0),)])
+        return res
     if l <= chunks:
         for i in range(l):
             res.append(x[(slice(None,),)*dim+(slice(i, i+1),)])

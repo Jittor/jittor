@@ -314,19 +314,22 @@ def meshgrid(*tensors, indexing=None):
     if len(tensors)==1 and isinstance(tensors[0], list):
         tensors = tensors[0]
     size = len(tensors)
+    norm_tensors = []
     shape = []
     for i in range(size):
-        if not isinstance(tensors[i], Var) or tensors[i].ndim != 1:
+        if not isinstance(tensors[i], Var) or tensors[i].ndim > 1:
             raise TypeError(
-                "meshgrid: tensor {} must be a one-dimensional Var".format(i)
+                "meshgrid: tensor {} must be a 0-D or 1-D Var".format(i)
             )
-        shape.append(tensors[i].shape[0])
+        ti = tensors[i].reshape((1,)) if tensors[i].ndim == 0 else tensors[i]
+        norm_tensors.append(ti)
+        shape.append(ti.shape[0])
     grids = []
     view_shape = [1]*size
     for i in range(size):
         vs = view_shape[:]
         vs[i]=-1
-        grids.append(tensors[i].reshape(vs).expand(shape))
+        grids.append(norm_tensors[i].reshape(vs).expand(shape))
 
     if indexing == "xy" and size >= 2:
         grids = [g.transpose(0, 1) for g in grids]
@@ -369,16 +372,22 @@ def split(d, split_size, dim=0):
     result = try_dispatch("tensor.split", d, split_size, dim)
     if result is not None:
         return result
-    if isinstance(split_size,int):
-        shape = d.shape[dim]
-        if shape % split_size == 0:
-            split_size = [split_size]*(shape//split_size)
-        else:
-            split_size = [split_size]*(shape//split_size)+[shape%split_size]
     if dim<0:
         dim+=d.ndim
     if dim < 0 or dim >= d.ndim:
         raise ValueError("split: dim {} out of range for tensor with {} dimensions".format(dim, d.ndim))
+    if isinstance(split_size,int):
+        shape = d.shape[dim]
+        if split_size < 0:
+            raise ValueError("split: split_size must be non-negative, got {}".format(split_size))
+        if shape == 0:
+            return [d[(slice(None),) * dim + (slice(0, 0),)]]
+        if split_size == 0:
+            raise ValueError("split: split_size can only be 0 when dimension size is 0")
+        if shape % split_size == 0:
+            split_size = [split_size]*(shape//split_size)
+        else:
+            split_size = [split_size]*(shape//split_size)+[shape%split_size]
     if isinstance(split_size, Iterable):
         if sum(split_size) != d.shape[dim]:
             raise ValueError(
@@ -399,10 +408,7 @@ def split(d, split_size, dim=0):
             return result
     for j, i in enumerate(split_size):
         if i==0:
-            shape = list(d.shape)
-            shape[dim]=0
-            new_d = jt.zeros(tuple(shape),dtype=d.dtype)
-            ans.append(new_d)
+            ans.append(d[(slice(None),) * dim + (slice(last, last),)])
             continue
 
         ss = (slice(None),)*dim+(slice(last,last+i),)

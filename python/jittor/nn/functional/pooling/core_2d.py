@@ -190,9 +190,23 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             ceil_mode, count_include_pad)
     # Spelled out rather than `_checks.expect_rank`: the ACL routing test runs
     # this function's source alone, without the module's imports.
+    if len(x.shape) == 3:
+        res = _pool2d(
+            x.unsqueeze(0),
+            ceil_mode=ceil_mode,
+            count_include_pad=count_include_pad,
+            kernel_size=kernel_size,
+            op=op,
+            padding=padding,
+            return_indices=return_indices,
+            stride=stride,
+        )
+        if return_indices and isinstance(res, tuple):
+            return res[0].squeeze(0), res[1].squeeze(0)
+        return res.squeeze(0)
     if len(x.shape) != 4:
         raise jt.JittorShapeError(
-            "%s expected a 4-D input (N, C, H, W), but got a %d-D input of shape %s."
+            "%s expected a 3-D or 4-D input, but got a %d-D input of shape %s."
             % ("max_pool2d" if op == "maximum" else "min_pool2d", len(x.shape), list(x.shape)))
     N,C,H,W = x.shape
     # torch only requires the *padded* input to be at least the kernel size

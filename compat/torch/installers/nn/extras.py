@@ -752,13 +752,14 @@ def _install_nn_extras(nn, registry=None):
         _ct2d._torch_nhwc_peel_patched = True
 
     # torch's nn.Dropout/Dropout2d/Dropout3d take an `inplace` kwarg that jittor's
-    # don't (DETR-family configs pass dropout=dict(..., inplace=...)). Make the
-    # constructors tolerate (and ignore) it.
+    # native classes historically lacked. Wire the Torch initializer and inplace
+    # execution path so inplace checks and storage writebacks follow Torch semantics.
     for _dn in ("Dropout", "Dropout2d", "Dropout3d"):
         _dc = getattr(nn, _dn, None)
         if _dc is not None and not getattr(_dc, "_torch_inplace_patched", False):
             _dropout_initializers[_dc] = _dc.__init__
             _dc.__init__ = _extra_api._dropout_init
+            _dc.execute = _extra_api._dropout_execute
             _dc._torch_inplace_patched = True
 
     # jittor names several activation/layer classes lowercase or snake_case

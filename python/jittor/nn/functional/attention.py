@@ -238,6 +238,8 @@ def _attention_probabilities(query, key, attn_mask, is_causal, scale):
     scores = _product(query * query_scale,
                       key if key_scale == 1.0 else key * key_scale, trans_b=True)
     scores = _attention_bias(_softmax_precision(scores), attn_mask, is_causal)
+    if scores.numel() == 0:
+        return scores
     top = scores.max([-1], keepdims=True)
     top = jt.ternary(jt.isinf(top), jt.zeros_like(top), top)
     weights = (scores - top).exp()
@@ -484,6 +486,8 @@ def _scaled_dot_product_attention(
     """
     if type(allow_reduced_precision) is not bool:
         raise TypeError("allow_reduced_precision must be bool")
+    if query.numel() == 0 or key.numel() == 0 or value.numel() == 0:
+        use_fused = False
     if use_fused and len(query.shape) == 4 and int(query.shape[2]) == 1:
         decoded = try_dispatch(
             "nn.sdpa_decode",
