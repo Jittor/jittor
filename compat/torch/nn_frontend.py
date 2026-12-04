@@ -195,15 +195,16 @@ class LayerInitializer:
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
+        native_init: Callable[..., Any] = getattr(native, "__init__")
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
         if self._group_norm:
-            self.original = partial(_init_group_norm, native.__init__)
+            self.original = partial(_init_group_norm, native_init)
         elif (isinstance(native, type)
               and isinstance(getattr(owner.backend.nn, "InstanceNorm", None), type)
               and issubclass(native, owner.backend.nn.InstanceNorm)):
-            self.original = partial(_init_instance_norm, native.__init__)
+            self.original = partial(_init_instance_norm, native_init)
         else:
-            self.original = native.__init__
+            self.original = native_init
         self.signature = inspect.signature(self.original)
         self.__wrapped__ = self.original
         self.__name__ = "__init__"

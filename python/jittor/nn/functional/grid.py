@@ -388,9 +388,7 @@ def grid_sample(
     align_corners=False,
 ):
     if mode not in ("bilinear", "nearest"):
-        raise jt.JittorValueError(
-            f"grid_sample mode must be 'bilinear' or 'nearest', got {mode!r}"
-        )
+        raise jt.JittorValueError(f"grid_sample mode must be 'bilinear' or 'nearest', got {mode!r}")
     if padding_mode not in ("zeros", "border", "reflection"):
         raise jt.JittorValueError(
             f"grid_sample padding_mode must be 'zeros', 'border' or 'reflection', got {padding_mode!r}"

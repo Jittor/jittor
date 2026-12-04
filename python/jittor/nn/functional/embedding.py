@@ -103,7 +103,9 @@ def embedding_bag(
     per_sample_weights=None,
 ):
     if mode not in ("sum", "mean", "max"):
-        raise jt.JittorValueError(f"embedding_bag: unsupported mode {mode!r}; expected one of 'sum', 'mean', 'max'")
+        raise jt.JittorValueError(
+            f"embedding_bag: unsupported mode {mode!r}; expected one of 'sum', 'mean', 'max'"
+        )
     input = input if isinstance(input, jt.Var) else jt.array(input)
     if input.ndim == 1:
         if offsets is None:
@@ -131,6 +133,7 @@ def embedding_bag(
                 bag = values.sum(dim=0)
             elif mode == "max":
                 from jittor_core import ops as _native_ops
+
                 bag = _native_ops.reduce_maximum(values, 0)
             elif mode == "mean":
                 bag = values.mean(dim=0)
@@ -153,6 +156,7 @@ def embedding_bag(
         values = values * sample_weights.reshape(sample_weights.shape + (1,))
     if mode == "max":
         from jittor_core import ops as _native_ops
+
         return _native_ops.reduce_maximum(values, 1)
     if mode == "mean":
         return values.mean(dim=1)

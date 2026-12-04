@@ -7,13 +7,13 @@
 
 import os
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 
 import numpy as np
 
 import jittor as jt
+from _helpers.child_process import run_python_child
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -189,9 +189,9 @@ class TestBatch3ColorAndBackendContracts(unittest.TestCase):
         env["NO_COLOR"] = "1"
         env.pop("FORCE_COLOR", None)
         env.pop("CLICOLOR_FORCE", None)
-        proc = subprocess.run(
+        proc = run_python_child(
             [
-                sys.executable, "-c",
+                "-c",
                 "import jittor as jt; jt.flags.use_cuda=0; "
                 "jt.core.LOGi if hasattr(jt.core, 'LOGi') else None; "
                 "print('COLOR_OK')",

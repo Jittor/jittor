@@ -406,3 +406,64 @@ def test_explicit_frozen_transpose_keeps_second_derivative(device):
             np.testing.assert_array_equal(out.numpy(), expected)
             np.testing.assert_array_equal(da.numpy(), 2 * expected @ base_np)
             np.testing.assert_array_equal(dda.numpy(), 2 * np.ones_like(a_np) @ base_np.T @ base_np)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("storage_view", [0, 1])
+def test_explicit_generic_saved_value_tracks_actual_transpose_storage(device, dtype, storage_view):
+    with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
+        with jt.flag_scope(transpose_storage_view=storage_view):
+            a = jt.array([[1, 2, 3], [4, 5, 6]], dtype=dtype).start_grad()
+            base = jt.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=dtype).stop_grad()
+            b = base.transpose(1, 0)
+            b.sync(weak_sync=False)
+            out = jt.matmul(a, b)
+            out.sync(weak_sync=False)
+            pointers = base._storage_address, b._storage_address
+            assert (pointers[0] == pointers[1]) == bool(storage_view)
+            with jt.no_grad():
+                base._copy_into(jt.zeros(base.shape, dtype=dtype))
+            if storage_view:
+                with pytest.raises(RuntimeError, match="inplace operation"):
+                    jt.grad(out.sum(), a)
+            else:
+                da = jt.grad(out.sum(), a)
+                np.testing.assert_array_equal(da.float32().numpy(), [[22, 26, 30], [22, 26, 30]])
+            assert (base._storage_address, b._storage_address) == pointers
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_explicit_generic_saved_values_keep_policy_and_holder_lifetime(device, dtype):
+    import gc
+
+    policy = jt.autograd
+    with jt.flag_scope(transpose_storage_view=1):
+        with policy.policy_scope(policy.EXPLICIT_REQUIRES_GRAD):
+            a_np = np.arange(6, dtype="float32").reshape(2, 3) % 3 - 1
+            base_np = np.arange(12, dtype="float32").reshape(4, 3) % 3 - 1
+            a = jt.array(a_np, dtype=dtype).start_grad()
+            base = jt.array(base_np, dtype=dtype).stop_grad()
+            b = base.transpose(1, 0)
+            out = jt.matmul(a, b)
+            target = a._alias()
+            b.release_from_holders()
+            base.release_from_holders()
+            del a, b, base
+            gc.collect()
+        with policy.policy_scope(policy.NATIVE):
+            da = jt.grad((out * out).sum(), target)
+            dda = jt.grad(da.sum(), target)
+            expected = a_np @ base_np.T
+            np.testing.assert_array_equal(da.float32().numpy(), 2 * expected @ base_np)
+            np.testing.assert_array_equal(dda.float32().numpy(), 2 * np.ones_like(a_np) @ base_np.T @ base_np)
+        with policy.policy_scope(policy.EXPLICIT_REQUIRES_GRAD):
+            a = jt.array(a_np, dtype=dtype).start_grad()
+            base = jt.array(base_np, dtype=dtype).start_grad()
+            out = jt.matmul(a, base.transpose(1, 0))
+            loss = out.sum()
+            out.sync(weak_sync=False)
+            with jt.no_grad():
+                a._copy_into(jt.zeros(a.shape, dtype=dtype))
+        with policy.policy_scope(policy.NATIVE):
+            with pytest.raises(RuntimeError, match="inplace operation"):
+                jt.grad(loss, a)

@@ -777,9 +777,8 @@ class _MatmulSavedVersionGuard(jt.Function):
         for operand, needed in ((a, needs_b), (b, needs_a)):
             if needed:
                 self.saved.append(operand._alias())
-                base = _transpose_base_last2(operand)
-                if base is not None:
-                    self.saved.append(base._alias())
+                # The generic product reads this operand, not its transpose
+                # base. A materialized transpose can own independent storage.
         self.versions = [tuple(value._saved_storage_version()) for value in self.saved]
 
     def execute(self, product):
