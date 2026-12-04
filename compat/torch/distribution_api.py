@@ -520,25 +520,25 @@ class StudentT(jt.distributions.Distribution):
         self._frontend_type = _tensor_type()
         t_args = [t for t in (df, loc, scale) if isinstance(t, jt.Var)]
         ref = t_args[0] if t_args else None
-        float_dts = [_dn(t.dtype) for t in t_args if _dn(t.dtype) in ("float64", "float32", "bfloat16", "float16")]
-        if "float64" in float_dts: prom_dt = "float64"
-        elif not float_dts or "float32" in float_dts or ("float16" in float_dts and "bfloat16" in float_dts): prom_dt = "float32"
-        elif "bfloat16" in float_dts: prom_dt = "bfloat16"
-        else: prom_dt = "float16"
+        df_dt = _dn(df.dtype) if isinstance(df, jt.Var) else None
+        samp_dt = df_dt if df_dt in ("float64", "float32", "bfloat16", "float16") else "float32"
         ctx = (tensor_frontend(self._frontend_type, device=ref.device)
                if (ref is not None and self._frontend_type is not None)
                else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
         with ctx:
-            self.df = (df.cast(prom_dt) if _dn(df.dtype) != prom_dt else df) if isinstance(df, jt.Var) else jt.array(df, dtype=prom_dt)
-            self.loc = (loc.cast(prom_dt) if _dn(loc.dtype) != prom_dt else loc) if isinstance(loc, jt.Var) else jt.array(loc, dtype=prom_dt)
-            self.scale = (scale.cast(prom_dt) if _dn(scale.dtype) != prom_dt else scale) if isinstance(scale, jt.Var) else jt.array(scale, dtype=prom_dt)
-        self._result_dtype = prom_dt
+            self.df = (df.cast(samp_dt) if _dn(df.dtype) != samp_dt else df) if isinstance(df, jt.Var) else jt.array(df, dtype=samp_dt)
+            self.loc = loc if isinstance(loc, jt.Var) else jt.array(loc, dtype=samp_dt)
+            self.scale = scale if isinstance(scale, jt.Var) else jt.array(scale, dtype=samp_dt)
+        self._sample_dtype = samp_dt
         super().__init__(batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale), event_shape=(), validate_args=validate_args)
 
     def expand(self, batch_shape, _instance=None):
         bs = tuple(int(s) for s in batch_shape)
+        cur = tuple(self.batch_shape)
+        if len(bs) < len(cur) or any(c != 1 and c != t for c, t in zip(cur, bs[len(bs) - len(cur):])):
+            raise ValueError(f"Cannot expand StudentT batch_shape {cur} to {bs}")
         new = self._get_checked_instance(StudentT, _instance) if hasattr(self, "_get_checked_instance") else StudentT.__new__(StudentT)
-        new._frontend_type, new._result_dtype = self._frontend_type, self._result_dtype
+        new._frontend_type, new._sample_dtype = self._frontend_type, self._sample_dtype
         new.df, new.loc, new.scale = _broadcast_var(self.df, bs), _broadcast_var(self.loc, bs), _broadcast_var(self.scale, bs)
         jt.distributions.Distribution.__init__(new, batch_shape=bs, event_shape=(), validate_args=False)
         return new
@@ -569,23 +569,22 @@ class StudentT(jt.distributions.Distribution):
     @_sampling_scope
     def rsample(self, sample_shape=()):
         from jittor.contrib.math_util.gamma import sample_gamma
-        from jittor._core.dtypes import dtype_name as _dtype_name
+        from jittor._core.dtypes import dtype_name as _dn
         from jittor._core.var import device_scope_like
         shape = Gumbel._sample_shape(sample_shape, self.batch_shape)
-        dt = getattr(self, "_result_dtype", _dtype_name(self.df.dtype))
+        dt = getattr(self, "_sample_dtype", _dn(self.df.dtype))
         work_dt = "float32" if dt in ("float16", "bfloat16") else dt
         target = getattr(self, "_frontend_type", None)
         ctx = (tensor_frontend(target, device=self.df.device)
                if target is not None else device_scope_like(self.df, prefer_reference=True))
         with ctx:
-            df_w = self.df.cast(work_dt) if dt != work_dt else self.df
-            loc_w = self.loc.cast(work_dt) if _dtype_name(self.loc.dtype) != work_dt else self.loc
-            scale_w = self.scale.cast(work_dt) if _dtype_name(self.scale.dtype) != work_dt else self.scale
+            df_w = self.df.cast(work_dt) if _dn(self.df.dtype) != work_dt else self.df
             normal = jt.randn(shape, dtype=work_dt)
             half_df = 0.5 * df_w
-            chi2_over_df = sample_gamma(half_df, shape, dtype=work_dt) / half_df
-            out = loc_w + scale_w * normal * jt.rsqrt(chi2_over_df)
-            return out.cast(dt) if work_dt != dt else out
+            std_t = normal * jt.rsqrt(sample_gamma(half_df, shape, dtype=work_dt) / half_df)
+            if work_dt != dt:
+                std_t = std_t.cast(dt)
+            return self.loc + self.scale * std_t
 
     @_sampling_scope
     def sample(self, sample_shape=()):

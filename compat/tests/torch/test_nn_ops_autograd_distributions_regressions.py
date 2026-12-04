@@ -34,10 +34,11 @@ def _cuda_eig_supported():
     if not hasattr(cupy.linalg, "eig"):
         return False
     try:
-        cupy.linalg.eig(cupy.eye(2, dtype=cupy.float64))
+        cupy.linalg.eig(cupy.eye(2, dtype=cupy.complex128))
         return True
     except (AttributeError, NotImplementedError) as exc:
-        if "eig" in str(exc).lower() or "geev" in str(exc).lower() or "not" in str(exc).lower():
+        msg = str(exc).lower()
+        if "geev" in msg or "eig" in msg:
             return False
         raise
 
@@ -318,15 +319,41 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 g, = torch.autograd.grad(y.sum(), x)
                 self.assertEqual(g.tolist(), [1.0, 2.0])
 
-                # Captured step and replay validate repeat_interleave counts on execution.
+                # Captured step and actual replay validate repeat_interleave across all 3 CUDA paths
+                # (direct dim0 kernel, index kernel with grad, and zero-length anchor).
                 if dev == "cuda":
                     cap_x = torch.tensor([2.0, 3.0], device="cuda")
                     cap_c = torch.tensor([1, 2], device="cuda")
                     cap_fn = jt.capture_step(lambda a, c: torch.repeat_interleave(a, c, dim=0, output_size=3))
-                    self.assertEqual(cap_fn(cap_x, cap_c).tolist(), [2.0, 3.0, 3.0])
-                    cap_c_bad = torch.tensor([1, 1], device="cuda")
+                    for _ in range(5):
+                        self.assertEqual(cap_fn(cap_x, cap_c).tolist(), [2.0, 3.0, 3.0])
+                    self.assertGreaterEqual(cap_fn.stats["captured"], 1)
+                    self.assertGreaterEqual(cap_fn.stats["replayed"], 3)
+                    self.assertIn("repeat_interleave", cap_fn._graph_refused or "")
                     with self.assertRaises(RuntimeError):
-                        _ = cap_fn(cap_x, cap_c_bad).tolist()
+                        _ = cap_fn(cap_x, torch.tensor([1, 1], device="cuda")).tolist()
+
+                    # Index kernel path (requires_grad=True) capture + replay validation
+                    cap_xg = torch.tensor([2.0, 3.0], device="cuda", requires_grad=True)
+                    cap_idx_fn = jt.capture_step(lambda a, c: torch.repeat_interleave(a, c, dim=0, output_size=3))
+                    for _ in range(5):
+                        self.assertEqual(cap_idx_fn(cap_xg, cap_c).tolist(), [2.0, 3.0, 3.0])
+                    self.assertGreaterEqual(cap_idx_fn.stats["captured"], 1)
+                    self.assertGreaterEqual(cap_idx_fn.stats["replayed"], 3)
+                    self.assertIn("repeat_interleave", cap_idx_fn._graph_refused or "")
+                    with self.assertRaises(RuntimeError):
+                        _ = cap_idx_fn(cap_xg, torch.tensor([1, 1], device="cuda")).tolist()
+
+                    # Zero-length anchor path capture + replay validation
+                    cap_z_ok = torch.tensor([0, 0], device="cuda")
+                    cap_z_fn = jt.capture_step(lambda a, c: torch.repeat_interleave(a, c, dim=0, output_size=0))
+                    for _ in range(5):
+                        self.assertEqual(cap_z_fn(cap_x, cap_z_ok).tolist(), [])
+                    self.assertGreaterEqual(cap_z_fn.stats["captured"], 1)
+                    self.assertGreaterEqual(cap_z_fn.stats["replayed"], 3)
+                    self.assertIn("repeat_interleave", cap_z_fn._graph_refused or "")
+                    with self.assertRaises(RuntimeError):
+                        _ = cap_z_fn(cap_x, torch.tensor([1, 0], device="cuda")).tolist()
 
                 # Non-zero dim with output_size on CUDA/CPU.
                 x2 = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev, requires_grad=True)
@@ -789,16 +816,25 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                     gn, = torch.autograd.grad(samp.float().pow(2).mean(), df_n)
                     self.assertTrue(math.isfinite(float(gn.float().item())))
 
-        # Mixed-dtype StudentT promotes deterministically (float16 + int64 -> float16; float32 + float64 -> float64).
+        # Mixed-dtype StudentT follows PyTorch's df-driven sampling + loc/scale tensor promotion:
+        # 0-D float64 loc/scale with 1-D float32 sample stays float32; 1-D float64 promotes to float64.
         for dev in _DEVICES:
             with self.subTest(device=dev, case="mixed_dtype_promotion"):
-                s64 = StudentT(
+                s_scalar64 = StudentT(
                     torch.tensor(4.0, dtype=torch.float32, device=dev),
                     loc=torch.tensor(1.0, dtype=torch.float64, device=dev),
                     scale=torch.tensor(2.0, dtype=torch.float64, device=dev),
                 ).rsample((8,))
-                self.assertEqual(s64.dtype, torch.float64)
-                self.assertEqual(s64.device.type, dev)
+                self.assertEqual(s_scalar64.dtype, torch.float32)
+                self.assertEqual(s_scalar64.device.type, dev)
+
+                s_vec64 = StudentT(
+                    torch.tensor(4.0, dtype=torch.float32, device=dev),
+                    loc=torch.tensor([1.0], dtype=torch.float64, device=dev),
+                    scale=torch.tensor([2.0], dtype=torch.float64, device=dev),
+                ).rsample((8,))
+                self.assertEqual(s_vec64.dtype, torch.float64)
+                self.assertEqual(s_vec64.device.type, dev)
 
                 s16_i64 = StudentT(
                     torch.tensor(4.0, dtype=torch.float16, device=dev),
@@ -939,6 +975,8 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 )
                 self.assertEqual(tuple(td_st.batch_shape), (2,))
                 self.assertEqual(tuple(td_st.rsample((3,)).shape), (3, 2))
+                with self.assertRaises(ValueError):
+                    StudentT(torch.tensor([4.0, 5.0], device=dev)).expand((1,))
                 with self.assertRaises(ValueError):
                     TransformedDistribution(
                         Normal(torch.tensor(0.0, device=dev), torch.tensor(1.0, device=dev)),
