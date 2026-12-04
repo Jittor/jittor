@@ -238,3 +238,41 @@ def test_module_construction_honors_real_reset_parameter_hooks():
     calls.clear()
     DeferredEmbedding(5, 3, _weight=supplied)
     assert calls == []
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_linear_initializes_live_module_views_before_reset(device):
+    calls = []
+
+    class InspectLinear(torch.nn.Linear):
+        def reset_parameters(self):
+            attributes = self.__dict__
+            # Read __dict__ first: accessing a property can hide late creation.
+            for name in ("_parameters", "_buffers", "_modules"):
+                assert name in attributes
+                assert attributes[name] is getattr(self, name)
+            assert attributes["_parameters"]["weight"] is self.weight
+            assert attributes["_parameters"]["bias"] is self.bias
+            assert isinstance(self.weight, torch.nn.Parameter)
+            calls.append(self.weight)
+            super().reset_parameters()
+
+    layer = InspectLinear(3, 2, device=device)
+    assert len(calls) == 1 and calls[0] is layer.weight
+    assert layer.weight.device.type == device
+    parameters = layer.__dict__["_parameters"]
+    weight = parameters.pop("weight")
+    assert "weight" not in dict(layer.named_parameters())
+    parameters["weight"] = weight
+    assert layer.weight is weight
+    assert dict(layer.named_parameters())["weight"] is weight
+    if device == "meta":
+        assert weight.is_meta and weight.data_ptr() == 0
+    else:
+        alias = weight.detach()
+        before = weight.clone()
+        layer.reset_parameters()
+        assert layer.weight is weight
+        assert alias.data_ptr() == weight.data_ptr()
+        assert torch.equal(alias, weight)
+        assert not torch.equal(before, weight)

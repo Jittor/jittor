@@ -1435,6 +1435,7 @@ def linear_init(self, in_features, out_features, bias=True,
                 device=None, dtype=None):
     from ...frontend import tensor_frontend
     target = get_install_context(jt).target_namespace
+    target.nn.Module.__init__(self)
     target_dtype = dtype if dtype is not None else target.get_default_dtype()
     # Allocate first, then use the public reset hook, as Torch does. This
     # preserves subclass hooks and the Tensorizer no-initialization context.
