@@ -230,15 +230,17 @@ def test_received_payload_survives_ring_reuse(as_var):
 def _send_shapes_after_fork(buffer):
     # Match Dataset workers: the child performs CPU IPC, even when its parent
     # already initialized CUDA. A fork does not provide a usable CUDA runtime.
-    jt.flags.use_cuda_host_allocator = 0
     jt.jt_init_subprocess()
-    assert jt.flags.use_cuda == 0
-    assert jt.flags.use_cuda_host_allocator == 0
-    # Both the shape heap and payload are allocated after the fork.
-    for rank in (11, 32):
-        value = np.arange(6, dtype=np.float32).reshape((1,) * (rank-2) + (2, 3))
-        buffer.push(value)
-        buffer.push(jt.array(value))
+    # Reset device state first; this allocator-only scope never flushes an
+    # inherited CUDA graph and restores the allocator policy on every exit.
+    with jt.flag_scope(use_cuda_host_allocator=0):
+        assert jt.flags.use_cuda == 0
+        assert jt.flags.use_cuda_host_allocator == 0
+        # Both the shape heap and payload are allocated after the fork.
+        for rank in (11, 32):
+            value = np.arange(6, dtype=np.float32).reshape((1,) * (rank-2) + (2, 3))
+            buffer.push(value)
+            buffer.push(jt.array(value))
 
 
 @pytest.mark.skipif(__import__("sys").platform == "win32", reason="requires fork shared mmap")
