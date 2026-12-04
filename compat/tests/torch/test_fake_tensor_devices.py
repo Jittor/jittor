@@ -90,3 +90,24 @@ def test_real_cpu_conversion_unchanged_and_logical_npu_not_real_aot_input():
     fake = mode.empty_strided((3,), (1,), device="npu:2")
     with pytest.raises(NotImplementedError): _check_tensor(fake, torch)
     assert real.tolist() == [1., 1., 1.]
+
+
+def test_custom_device_keyword_cannot_bypass_mixed_ordinal_check():
+    import uuid
+    lib = torch.library.Library("fake_npu_kwarg_" + uuid.uuid4().hex, "DEF")
+    lib.define("f(Tensor x, Tensor y, str device) -> Tensor")
+    calls = []
+    lib.impl("f", lambda x, y, device: calls.append("real") or x, "CPU")
+    op = getattr(getattr(torch.ops, lib.ns), "f").default
+    torch.library.register_fake(op, lambda x, y, device: calls.append("fake") or torch.empty_like(x))
+    with FakeTensorMode():
+        x = torch.empty(2, device="npu:0")
+        y = torch.empty(2, device="npu:1")
+        with pytest.raises(NotImplementedError, match="common logical device"):
+            op(x, y, device="npu:0")
+        # An actual allocation factory may explicitly choose a new logical
+        # device; it produces independent metadata storage, never a migration.
+        other = torch.empty_like(x, device="npu:1")
+    assert_meta(other, "npu:1")
+    assert other.untyped_storage()._cdata != x.untyped_storage()._cdata
+    assert calls == []

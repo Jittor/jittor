@@ -410,11 +410,16 @@ class FakeTensorMode(TorchDispatchMode):
                                 if isinstance(x, torch.Tensor) else x)
             values = [x for x in _leaves((args, kwargs)) if isinstance(x, FakeTensor)]
         logical = _logical_device(kwargs.get("device") or (values[0].device if values else "cpu"))
-        if any(x.device != logical for x in values) and "device" not in kwargs:
+        from .installers.factories import _DISPATCH_FACTORY_NAMES
+        is_factory = (func.namespace == "aten" and
+                      func.name.split(".")[0] in _DISPATCH_FACTORY_NAMES)
+        # Only owned factories allocate a new logical placement. A custom
+        # schema argument merely named device cannot waive input consistency.
+        if any(x.device != logical for x in values) and not (is_factory and "device" in kwargs):
+            if func.namespace != "aten":
+                raise NotImplementedError("FakeTensor custom operators require a common logical device")
             raise RuntimeError("FakeTensor inputs must have a common logical device")
         if func.namespace == "aten":
-            from .installers.factories import _DISPATCH_FACTORY_NAMES
-            is_factory = func.name.split(".")[0] in _DISPATCH_FACTORY_NAMES
             meta_kwargs = dict(kwargs, device="meta") if is_factory else kwargs
             with self._native_meta():
                 result = func(*args, **meta_kwargs)

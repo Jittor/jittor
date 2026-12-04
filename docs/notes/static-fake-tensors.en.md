@@ -141,3 +141,8 @@ require actual CPU samples; accepting logical metadata does not authorize real
 ACL execution. Host tests exercise genuine Meta storage only. Native's
 Meta-backing/logical-device separation informs the mechanism; Native NPU
 execution and the official ACL tests have not been run here.
+
+This bounded custom-op provider requires one common logical input device even
+when a schema contains an argument called `device`. Cross-device custom fake
+kernels that Native Torch may support remain `NotImplementedError` here. Only
+owned allocation factories may explicitly choose a new logical output device.

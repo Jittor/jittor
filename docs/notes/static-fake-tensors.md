@@ -107,3 +107,7 @@ ordinal 仅为元数据，不证明物理设备存在。`from_tensor`、真实 m
 及 inference AOT 仍要求真实 CPU 样本；逻辑元数据支持不授权实际 ACL 执行。
 Host 测试仅验证真实 Meta 存储。Native 的 Meta backing 与逻辑设备分离实现
 作为机制参考；此处未运行 Native NPU 或官方 ACL 验收。
+
+当前有界 custom-op provider 要求输入逻辑设备一致，即使 schema 包含名为
+`device` 的参数也不例外。Native Torch 可能支持的跨设备 custom fake kernel
+在此仍明确报 `NotImplementedError`；仅已有分配工厂允许显式指定新的输出逻辑设备。
