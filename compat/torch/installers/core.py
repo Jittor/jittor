@@ -843,13 +843,7 @@ def as_strided(input, size, stride, storage_offset=None):
 
 def empty_strided(size, stride, *, dtype=None, layout=None, device=None,
                   requires_grad=False, pin_memory=False):
-    """torch.empty_strided -- a tensor with the requested size and strides.
-
-    jittor tensors are contiguous, so `stride` cannot be honored: the result
-    has `size` with contiguous strides. vLLM-Omni's offload calls this only to
-    get an independent buffer and then `copy_`s into it, so the values are
-    exact. A non-strided `layout` is refused rather than silently ignored.
-    """
+    """Allocate an independent buffer with an exact supported strided layout."""
     from ..python_dispatch import _get_current_dispatch_mode
     from ..fake_tensor import FakeTensorMode
     mode = _get_current_dispatch_mode()
@@ -857,13 +851,10 @@ def empty_strided(size, stride, *, dtype=None, layout=None, device=None,
         return mode.empty_strided(size, stride, dtype=dtype, layout=layout,
                                   device=device, requires_grad=requires_grad,
                                   pin_memory=pin_memory)
-    if layout is not None and "strided" not in str(layout):
-        raise NotImplementedError(
-            "torch.empty_strided(layout=%r): only the strided layout exists"
-            % (layout,))
-    g = _misc_context().target_namespace
-    return g.empty(tuple(size), dtype=dtype, device=device,
-                   requires_grad=requires_grad, pin_memory=pin_memory)
+    from ..strided_allocation import empty_strided as allocate
+    return allocate(_misc_context().target_namespace, size, stride, dtype=dtype,
+                    layout=layout, device=device, requires_grad=requires_grad,
+                    pin_memory=pin_memory)
 
 
 def _restore_default_device_index(ctx):
@@ -1297,7 +1288,7 @@ _MISC_DETAILS = {
     "is_autocast_available": "answers for the backends this build can run -- cpu and cuda always, npu when ACL is built -- so it is False for the xpu/mps/xla/ipu/mtia device types torch answers True for",
     "are_deterministic_algorithms_enabled": "reads the accelerator runtime's own deterministic option",
     "as_strided": "gather-based view; reads are exact but the result does not alias the input storage",
-    "empty_strided": "contiguous allocation; the requested strides are not honored",
+    "empty_strided": "exact independent padded/permuted allocation; overlapping and unsupported real layouts explicitly refused",
 }
 for _name, _implementation in _MISC_BINDINGS.items():
     _level = (

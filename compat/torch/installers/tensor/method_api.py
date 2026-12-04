@@ -674,6 +674,16 @@ def _new_empty(self, *size, dtype=None, device=None, requires_grad=False, **kw):
         return _new_finish(_owner.jt.empty(_norm_size(_resolve_size(size, kw)), dt), device, requires_grad)
 
 
+def _new_empty_strided(self, size, stride, *, dtype=None, device=None,
+                       requires_grad=False, layout=None, pin_memory=False):
+    target = get_install_context(_owner.jt).target_namespace
+    return target.empty_strided(size, stride,
+                                dtype=self.dtype if dtype is None else dtype,
+                                device=self.device if device is None else device,
+                                requires_grad=requires_grad, layout=layout,
+                                pin_memory=pin_memory)
+
+
 def _new_tensor(self, data, dtype=None, device=None, requires_grad=False, **kw):
     dt = _owner._dtype_to_str(dtype) if dtype is not None else _jittor_dtype_name(self.dtype)
     # torch's new_tensor accepts a python list whose elements are 0-d tensors

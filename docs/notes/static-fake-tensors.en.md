@@ -173,3 +173,18 @@ CPU execution and genuine Meta/refusal tests cover this branch's Host contract.
 Actual ACL execution is NOT_RUN: it requires a reviewed, matching Framework/Core
 cohort and real device validation. The new admission checks do not establish
 SDK physical mapping, accelerator kernel coverage or official RMSNorm passage.
+
+
+## Independent strided allocation
+
+`torch.empty_strided` and `Tensor.new_empty_strided` allocate independent real
+storage for nonoverlapping layouts expressible through basic slices and
+permutations with divisible positive strides. Requested shape, stride and zero
+offset are checked; the rectangular backing can include trailing padding beyond
+Native's minimal storage span. No data copy or gather substitutes for a view.
+The method inherits its receiver's dtype/device, independently of the global
+default device; `requires_grad` defaults to false and explicit true creates a
+leaf. Meta layouts use `meta_strided_view` without bytes. Real overlapping,
+zero-stride, nonrepresentable and noncanonical empty layouts, pinned memory and
+non-strided layouts explicitly fail. Native supports some of these rejected
+layouts; this is a bounded allocation contract, not general `as_strided`.

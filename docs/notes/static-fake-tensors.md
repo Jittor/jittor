@@ -132,3 +132,15 @@ Fake 构造在创建子类前后均验证原生 Meta backing。
 CPU 执行、真实 Meta 与拒绝用例验证 Host 合同。实际 ACL 执行为 NOT_RUN，
 仍需要经过整合审查且源码匹配的 Framework/Core cohort 和真实设备验收。
 新增准入不证明 SDK 物理映射、设备算子覆盖或官方 RMSNorm 节点通过。
+
+
+## 独立 strided 分配
+
+`torch.empty_strided` 与 `Tensor.new_empty_strided` 为可由 basic slice 和
+permute 表达、正 stride 逐级整除的非重叠布局分配独立真实存储。结果检查精确
+shape、stride 与零 offset；矩形 backing 可含超过 Native 最小 storage span 的
+末尾 padding，不以数据复制或 gather 冒充 view。方法继承接收者 dtype/device，
+不受全局默认设备变更影响；`requires_grad` 默认 False，显式 True 创建 leaf。
+Meta 布局使用无 bytes 的 `meta_strided_view`。真实重叠、零 stride、无法表达及
+非规范空布局、pinned memory 和非 strided layout 明确拒绝。Native 支持其中部分
+被拒绝布局；本实现是有界分配合同，不是一般 `as_strided` 改写。
