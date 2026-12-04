@@ -99,9 +99,9 @@ def test_fake_receiver_keeps_mode_outside_active_scope(device):
 
 
 def test_fake_receiver_does_not_ignore_unsupported_options():
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.fake_tensor import FakeTensorMode, UnsupportedFakeTensorException
     source = FakeTensorMode().empty_strided((2, 3), (3, 1), device="cpu")
     with pytest.raises(TypeError):
         source.new_empty_strided((3, 5), (10, 1), unsupported_option=True)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(UnsupportedFakeTensorException):
         source.new_empty_strided((3, 5), (10, 1), pin_memory=True)
