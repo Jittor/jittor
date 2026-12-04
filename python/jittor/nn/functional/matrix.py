@@ -735,6 +735,16 @@ class _ProductOfOperands(jt.Function):
         self.b_version = tuple(b._saved_storage_version())
         self.a_base_version = tuple(aa._saved_storage_version())
         self.b_base_version = tuple(bb._saved_storage_version())
+        # A ready transpose can own a materialized copy. Its base may then
+        # change without changing the value saved by this forward. Pending
+        # transposes still rely on the resolved base; shared views carry the
+        # same token. These are metadata queries, never pending readers.
+        self.a_independent_value = bool(a.is_finished) and (
+            self.a_version[1] != self.a_base_version[1]
+        )
+        self.b_independent_value = bool(b.is_finished) and (
+            self.b_version[1] != self.b_base_version[1]
+        )
         self.product = product
 
     def execute(self, a, b):
@@ -744,21 +754,25 @@ class _ProductOfOperands(jt.Function):
         a, b = self.a, self.b
         g = g.cast(self.product.dtype)
         a_base, b_base = self.a_base, self.b_base
-        a_changed = tuple(a._saved_storage_version()) != self.a_version or (
+        a_value_changed = tuple(a._saved_storage_version()) != self.a_version
+        b_value_changed = tuple(b._saved_storage_version()) != self.b_version
+        a_base_changed = (
             a_base is not None and tuple(a_base._saved_storage_version()) != self.a_base_version
         )
-        b_changed = tuple(b._saved_storage_version()) != self.b_version or (
+        b_base_changed = (
             b_base is not None and tuple(b_base._saved_storage_version()) != self.b_base_version
         )
+        a_invalid = a_value_changed or (a_base_changed and not self.a_independent_value)
+        b_invalid = b_value_changed or (b_base_changed and not self.b_independent_value)
         needs_a, needs_b = self.forward_needs_grad if self.check_saved_values else (True, True)
-        if self.check_saved_values and ((needs_a and b_changed) or (needs_b and a_changed)):
+        if self.check_saved_values and ((needs_a and b_invalid) or (needs_b and a_invalid)):
             raise RuntimeError(
                 "one of the variables needed for gradient computation has been "
                 "modified by an inplace operation"
             )
-        if a_changed:
+        if a_value_changed or a_base_changed:
             a_base = None
-        if b_changed:
+        if b_value_changed or b_base_changed:
             b_base = None
         da = db = None
         if needs_a:

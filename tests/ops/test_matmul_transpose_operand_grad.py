@@ -467,3 +467,58 @@ def test_explicit_generic_saved_values_keep_policy_and_holder_lifetime(device, d
         with policy.policy_scope(policy.NATIVE):
             with pytest.raises(RuntimeError, match="inplace operation"):
                 jt.grad(loss, a)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("transposed_side", ["left", "right"])
+@pytest.mark.parametrize("materialized", [False, True])
+@pytest.mark.parametrize("write_target", ["base", "operand"])
+def test_explicit_accelerated_saved_values_distinguish_pending_and_materialized(
+    device, dtype, transposed_side, materialized, write_target
+):
+    with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
+        with jt.flag_scope(transpose_storage_view=0):
+            if transposed_side == "right":
+                a_np = np.arange(1, 7, dtype="float32").reshape(2, 3)
+                base_np = np.arange(1, 13, dtype="float32").reshape(4, 3)
+                a = jt.array(a_np, dtype=dtype).start_grad()
+                base = jt.array(base_np, dtype=dtype).stop_grad()
+                operand = base.transpose(1, 0)
+                b = operand
+                target = a
+                expected_grad = np.ones((2, 4), dtype="float32") @ base_np
+                expected_out = a_np @ base_np.T
+            else:
+                base_np = np.arange(1, 7, dtype="float32").reshape(3, 2)
+                b_np = np.arange(1, 13, dtype="float32").reshape(3, 4)
+                base = jt.array(base_np, dtype=dtype).stop_grad()
+                operand = base.transpose(1, 0)
+                a = operand
+                b = jt.array(b_np, dtype=dtype).start_grad()
+                target = b
+                expected_grad = base_np @ np.ones((2, 4), dtype="float32")
+                expected_out = base_np.T @ b_np
+            if materialized:
+                operand.sync(weak_sync=False)
+            out = jt.matmul(a, b)
+            out.sync(weak_sync=False)
+            finished = bool(operand.is_finished)
+            base_pointer = base._storage_address
+            operand_pointer = operand._storage_address if finished else None
+            if finished:
+                assert base_pointer != operand_pointer
+            own_version = tuple(operand._saved_storage_version())
+            written = base if write_target == "base" else operand
+            with jt.no_grad():
+                written._copy_into(jt.zeros(written.shape, dtype=dtype))
+            if write_target == "operand" or not finished:
+                with pytest.raises(RuntimeError, match="inplace operation"):
+                    jt.grad(out.sum(), target)
+            else:
+                assert tuple(operand._saved_storage_version()) == own_version
+                gradient = jt.grad(out.sum(), target)
+                np.testing.assert_array_equal(gradient.float32().numpy(), expected_grad)
+            np.testing.assert_array_equal(out.float32().numpy(), expected_out)
+            assert base._storage_address == base_pointer
+            if operand_pointer is not None:
+                assert operand._storage_address == operand_pointer
