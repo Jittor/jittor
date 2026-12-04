@@ -832,10 +832,16 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
             for t in range(1, Tn):
                 a2 = jt.ternary(skip_mask, _shift(alpha, 2), neg_inf_vec)
                 alpha = lp_n[t][ext_idx] + _lse([alpha, _shift(alpha, 1), a2])
-            losses.append(-(_lse([alpha[L - 1], alpha[L - 2]]) if L > 1 else alpha[L - 1]))
+            nll = -(_lse([alpha[L - 1], alpha[L - 2]]) if L > 1 else alpha[L - 1])
+            # Match PyTorch LossCTC backward: dL/d(log_probs) = exp(log_probs) - posterior.
+            # Adding (exp(lp) - stop_grad(exp(lp))).sum() contributes 0 in forward and
+            # +exp(lp) in backward.
+            exp_lp = jt.exp(lp_n)
+            norm_corr = (exp_lp - exp_lp.detach()).sum()
+            losses.append(nll + norm_corr)
         out = jt.stack(losses).reshape((N,))
         if zero_infinity:
-            out = jt.ternary(jt.isfinite(out), out, jt.zeros_like(out))
+            out = jt.ternary(out == float("inf"), jt.zeros_like(out), out)
         if reduction == "none":
             return out.reshape(()) if unbatched else out
         if reduction == "sum":

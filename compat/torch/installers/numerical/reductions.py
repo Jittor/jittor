@@ -321,12 +321,22 @@ def _aminmax_impl(input, dim=None, keepdim=False):
     )
 
 
-def aminmax(input, dim=None, keepdim=False):
+def aminmax(input, dim=None, keepdim=False, *, out=None):
     """Return named minimum and maximum reductions."""
     from . import (
         _aminmax_impl,
     )
-    return _aminmax_impl(input, dim=dim, keepdim=keepdim)
+    res = _aminmax_impl(input, dim=dim, keepdim=keepdim)
+    if out is not None:
+        out_min, out_max = out
+        if tuple(out_min.shape) != tuple(res.min.shape):
+            out_min.resize_(tuple(res.min.shape))
+        if tuple(out_max.shape) != tuple(res.max.shape):
+            out_max.resize_(tuple(res.max.shape))
+        out_min.copy_(res.min)
+        out_max.copy_(res.max)
+        return type(res)(out_min, out_max)
+    return res
 
 
 def _logcumsumexp_impl(input, dim):
@@ -429,13 +439,19 @@ def logsumexp(input, dim, keepdim=False):
         "bool", "uint8", "int8", "int16", "int32", "int64",
         "uint16", "uint32", "uint64",
     ):
-        input = input.cast("float32")
-        name = "float32"
+        from ...tensor_state import compatibility_owner
+        target = compatibility_owner(jt)
+        default_dt = str(target.get_default_dtype()).replace("torch.", "")
+        input = input.cast(default_dt)
+        name = default_dt
     else:
         name = orig_name
 
     if nd == 0:
-        return input.clone()
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            m = input.detach()
+            m = jt.where(jt.isinf(m), jt.zeros_like(m), m)
+            return m + jt.log(jt.exp(input - m))
 
     # Large FP32 last-axis CUDA reductions are used by TRL's selective
     # log-softmax. The generated reduction can use unordered atomics; select

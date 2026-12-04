@@ -269,6 +269,8 @@ def _fast_getitem(x, slices):
     elif isinstance(slices, Var):
         name = _jittor_dtype_name(slices.dtype)
         if name == "bool":
+            if slices.ndim == 0:
+                return _SLOW
             return _native_var_getitem(x, slices.where())
         if name == "uint8" or (slices.ndim == 1 and x.ndim >= 1 and getattr(
                 slices, "_jittor_constant_index_value", None) is not None):
@@ -296,7 +298,9 @@ def getitem(x, slices):
         # `where()` coordinates). It declines (NotImplemented) for anything
         # else, including a subclass, which may own `getitem` itself.
         native = getattr(try_dispatch, "_native_basic_getitem", None)
-        if native is not None and x.__class__ is Var:
+        if (native is not None and x.__class__ is Var
+                and not (isinstance(slices, Var) and slices.ndim == 0
+                         and _jittor_dtype_name(slices.dtype) == "bool")):
             out = native(x, slices, Var.getitem is var_getitem)
             if out is not NotImplemented:
                 return out
@@ -332,6 +336,9 @@ def _getitem_result(x, slices):
             # a declining provider, including any callback side effects.
             return _native_var_getitem(x, slices)
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "bool":
+        if slices.ndim == 0:
+            x, coords = _tuple_bool_coordinates(x, (slices,))
+            return x.getitem(coords)
         return getitem(x, slices.where())
 
     constant_gather = _maybe_constant_index_gather(x, slices)

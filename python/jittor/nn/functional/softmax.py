@@ -24,7 +24,7 @@ def softmax(x, dim=None, log=False):
         dim = _get_softmax_dim(x.ndim)
     if isinstance(dim, int) and not -max(x.ndim, 1) <= dim < max(x.ndim, 1):
         raise IndexError("softmax dimension out of range for input rank {}".format(x.ndim))
-    if x.numel() == 0:
+    if 0 in x.shape:
         return x.clone()
     # ``jittor.backends.cuda.kernels.nn.softmax_cuda`` owns the dispatch entry
     # for every backend's fused softmax, ACL's included, so it cannot be

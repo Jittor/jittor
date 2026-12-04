@@ -2016,14 +2016,20 @@ class _ParametrizationList(nn.Module):
                     origs = first.right_inverse(original)
             if isinstance(origs, jt.Var):
                 self.is_tensor = True
-                if (
-                    isinstance(original, jt.Var)
-                    and tuple(origs.shape) == tuple(original.shape)
-                    and _dtype_to_str(origs.dtype) == _dtype_to_str(original.dtype)
-                    and getattr(origs, "is_cuda", False) == getattr(original, "is_cuda", False)
-                ):
-                    with jt.no_grad():
-                        original.copy_(origs)
+                if isinstance(original, jt.Var):
+                    if (
+                        tuple(origs.shape) == tuple(original.shape)
+                        and _dtype_to_str(origs.dtype) == _dtype_to_str(original.dtype)
+                        and getattr(origs, "is_cuda", False) == getattr(original, "is_cuda", False)
+                    ):
+                        with jt.no_grad():
+                            original.copy_(origs)
+                    else:
+                        req_grad = bool(getattr(original, "requires_grad", False))
+                        with jt.no_grad():
+                            original.assign(origs.detach().clone())
+                        if not is_buffer:
+                            original.requires_grad_(req_grad)
                     if is_buffer:
                         self.register_buffer("original", original, persistent=self._is_persistent)
                     else:
@@ -2101,19 +2107,10 @@ def _api_parametrize_register_parametrization(module, tensor_name, parametrizati
             parametrization.train()
         else:
             parametrization.eval()
-        with jt.no_grad():
-            current = getattr(module, tensor_name)
         if not unsafe:
-            inv = _validate_parametrization_module(parametrization, current, is_first=False)
-        elif hasattr(parametrization, "right_inverse"):
             with jt.no_grad():
-                inv = parametrization.right_inverse(current)
-            if not isinstance(inv, jt.Var):
-                raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
-        else:
-            inv = None
-        if inv is not None:
-            plist.right_inverse(inv)
+                current = getattr(module, tensor_name)
+            _validate_parametrization_module(parametrization, current, is_first=False)
         plist.append(parametrization)
         return module
     params_map = getattr(module, "_parameters", {})
@@ -2201,13 +2198,19 @@ def _api_parametrize_remove_parametrizations(module, tensor_name, leave_parametr
         with jt.no_grad():
             computed = parameters()
         orig = getattr(parameters, "original", None) if getattr(parameters, "is_tensor", False) else None
-        if (
-            isinstance(orig, jt.Var)
-            and tuple(orig.shape) == tuple(computed.shape)
-            and _dtype_to_str(orig.dtype) == _dtype_to_str(computed.dtype)
-        ):
-            with jt.no_grad():
-                orig.copy_(computed)
+        if isinstance(orig, jt.Var):
+            if (
+                tuple(orig.shape) == tuple(computed.shape)
+                and _dtype_to_str(orig.dtype) == _dtype_to_str(computed.dtype)
+            ):
+                with jt.no_grad():
+                    orig.copy_(computed)
+            else:
+                req_grad = bool(getattr(orig, "requires_grad", False))
+                with jt.no_grad():
+                    orig.assign(computed.detach().clone())
+                if not is_buffer:
+                    orig.requires_grad_(req_grad)
             restored = orig
         else:
             req_grad = (

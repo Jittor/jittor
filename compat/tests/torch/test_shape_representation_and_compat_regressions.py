@@ -359,12 +359,12 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 self.assertEqual(tuple(ctc.shape), ())
                 self.assertAlmostEqual(ctc.item(), -math.log(0.75), places=5)
                 g_lp, = torch.autograd.grad(ctc, lp)
-                # For uniform probs across the 3 equal paths: blank appears in 1/3 at t=0 and 1/3 at t=1;
-                # label 1 appears in 2/3 at t=0 and 2/3 at t=1. d(-log P)/d(lp) = -expected_count.
-                self.assertAlmostEqual(g_lp[0, 0].item(), -1.0 / 3.0, places=5)
-                self.assertAlmostEqual(g_lp[0, 1].item(), -2.0 / 3.0, places=5)
-                self.assertAlmostEqual(g_lp[1, 0].item(), -1.0 / 3.0, places=5)
-                self.assertAlmostEqual(g_lp[1, 1].item(), -2.0 / 3.0, places=5)
+                # PyTorch LossCTC backward: dL/d(lp) = exp(lp) - posterior
+                # = [0.5 - 1/3, 0.5 - 2/3] = [1/6, -1/6].
+                self.assertAlmostEqual(g_lp[0, 0].item(), 1.0 / 6.0, places=5)
+                self.assertAlmostEqual(g_lp[0, 1].item(), -1.0 / 6.0, places=5)
+                self.assertAlmostEqual(g_lp[1, 0].item(), 1.0 / 6.0, places=5)
+                self.assertAlmostEqual(g_lp[1, 1].item(), -1.0 / 6.0, places=5)
 
                 # Unreachable target (T=1 < S=2): +inf without zero_infinity, 0 + zero grad with zero_infinity.
                 lp_short = torch.full((1, 3), -math.log(3.0), device=dev, requires_grad=True)
@@ -745,19 +745,83 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parametrize.register_parametrization(lin_p, "weight", BadShape())
                 self.assertEqual(len(lin_p.parametrizations.weight), 1)
-                # Append valid parametrization with right_inverse keeps composite output equal
+                # Append valid parametrization without rewriting existing original:
+                # original stays [3.0, 4.0] -> TimesTwo -> [6.0, 8.0] -> AddOne -> [7.0, 9.0] -> 7*1+9*2 = 25.0
                 parametrize.register_parametrization(lin_p, "weight", AddOne())
                 self.assertEqual(len(lin_p.parametrizations.weight), 2)
-                self.assertAlmostEqual(lin_p(x64).item(), 22.0, places=6)
+                self.assertAlmostEqual(lin_p(x64).item(), 25.0, places=6)
                 # Remove with leave_parametrized=True preserves exact Parameter identity for optimizer
                 parametrize.remove_parametrizations(lin_p, "weight", leave_parametrized=True)
                 self.assertFalse(parametrize.is_parametrized(lin_p))
                 self.assertIs(lin_p.weight, p_orig)
-                self.assertEqual(lin_p.weight.tolist(), [[6.0, 8.0]])
+                self.assertEqual(lin_p.weight.tolist(), [[7.0, 9.0]])
                 loss = lin_p(x64).sum()
                 loss.backward()
                 opt.step()
-                self.assertAlmostEqual(lin_p.weight[0, 0].item(), 6.0 - 0.125, places=6)
+                self.assertAlmostEqual(lin_p.weight[0, 0].item(), 7.0 - 0.125, places=6)
+
+                # Shape-changing right_inverse keeps single Parameter identity across register & remove
+                class ReshapeParam(nn.Module):
+                    def forward(self, z):
+                        return z.reshape(1, 2)
+                    def right_inverse(self, w):
+                        return w.reshape(2)
+
+                lin_s = nn.Linear(2, 1, bias=False, device=dev, dtype=torch.float64).to(dev)
+                with torch.no_grad():
+                    lin_s.weight.copy_(torch.tensor([[2.0, 5.0]], device=dev, dtype=torch.float64))
+                p_shape = lin_s.weight
+                parametrize.register_parametrization(lin_s, "weight", ReshapeParam())
+                self.assertIs(lin_s.parametrizations.weight.original, p_shape)
+                self.assertEqual(tuple(p_shape.shape), (2,))
+                parametrize.remove_parametrizations(lin_s, "weight", leave_parametrized=True)
+                self.assertIs(lin_s.weight, p_shape)
+                self.assertEqual(tuple(lin_s.weight.shape), (1, 2))
+                self.assertEqual(lin_s.weight.tolist(), [[2.0, 5.0]])
+
+                # Additional re-review edge cases:
+                # 1. aminmax(out=...) writes into provided pair and returns them
+                lo_out = torch.empty((), device=dev)
+                hi_out = torch.empty((), device=dev)
+                res_mm = torch.aminmax(torch.tensor(3.5, device=dev), dim=0, out=(lo_out, hi_out))
+                self.assertIs(res_mm.min, lo_out)
+                self.assertIs(res_mm.max, hi_out)
+                self.assertAlmostEqual(lo_out.item(), 3.5, places=5)
+                self.assertAlmostEqual(hi_out.item(), 3.5, places=5)
+
+                # 2. trapezoid single-point inf -> 0.0; mismatched singleton x raises
+                y_inf = torch.tensor([float("inf")], device=dev)
+                x_one = torch.tensor([0.0], device=dev)
+                self.assertEqual(torch.trapezoid(y_inf, x=x_one).item(), 0.0)
+                with self.assertRaises(Exception):
+                    torch.trapezoid(torch.ones((3, 2, 3), device=dev), x=torch.ones((2, 3), device=dev), dim=0)
+
+                # 3. logsumexp respects default dtype float64 on int input, scalar inf grad is NaN
+                prev_dt = torch.get_default_dtype()
+                try:
+                    torch.set_default_dtype(torch.float64)
+                    lse_i = torch.logsumexp(torch.tensor([1, 2], dtype=torch.int64, device=dev), dim=0)
+                    self.assertEqual(lse_i.dtype, torch.float64)
+                finally:
+                    torch.set_default_dtype(prev_dt)
+                s_inf = torch.tensor(float("inf"), device=dev, requires_grad=True)
+                g_inf, = torch.autograd.grad(torch.logsumexp(s_inf, dim=0), s_inf)
+                self.assertTrue(math.isnan(g_inf.item()))
+
+                # 4. SequentialLR preserves resumed child scheduler progress
+                p_lr = torch.nn.Parameter(torch.ones(1, device=dev))
+                opt_lr = torch.optim.SGD([p_lr], lr=1.0)
+                opt_lr.param_groups[0]["initial_lr"] = 1.0
+                s1 = torch.optim.lr_scheduler.LambdaLR(opt_lr, lr_lambda=lambda e: 0.5 ** e, last_epoch=4)
+                s2 = torch.optim.lr_scheduler.ConstantLR(opt_lr, factor=1.0, total_iters=2)
+                seq = torch.optim.lr_scheduler.SequentialLR(opt_lr, [s1, s2], milestones=[10])
+                self.assertEqual(s1.last_epoch, 5)
+                self.assertAlmostEqual(seq.get_last_lr()[0], 0.03125, places=6)
+
+                # 5. Native bare 0-D bool indexing adds selection axis
+                jv = jt.array([1.0, 2.0, 3.0])
+                self.assertEqual(tuple(jv[jt.array(True)].shape), (1, 3))
+                self.assertEqual(tuple(jv[jt.array(False)].shape), (0, 3))
 
                 # Buffer persistence preservation on parametrize + remove
                 class BufHolder(nn.Module):

@@ -381,9 +381,9 @@ class SequentialLR(LRScheduler):
         self._scheds = list(schedulers)
         self._milestones = list(milestones)
         self.last_epoch = last_epoch + 1
-        # Reset optimizer LRs back to initial_lr and reset all child schedulers
-        # before activating the first child's initial step, matching PyTorch's
-        # composition contract (later children may have overwritten optimizer LRs).
+        # Restore optimizer LRs to initial_lr, undo each child scheduler's
+        # initial step (preserving any resumed last_epoch progress), and
+        # re-activate the first child scheduler, matching PyTorch's SequentialLR.
         initial_lrs = []
         for group in getattr(optimizer, "param_groups", []) or []:
             if "initial_lr" in group:
@@ -392,10 +392,17 @@ class SequentialLR(LRScheduler):
             initial_lrs.append(group.get("lr", getattr(optimizer, "lr", 0.0)))
         if initial_lrs:
             _set_lrs(optimizer, initial_lrs)
+
+        def _undo_initial_step(sched):
+            if hasattr(sched, "last_epoch"):
+                sched.last_epoch -= 1
+            if hasattr(sched, "_step_count"):
+                sched._step_count = max(0, int(sched._step_count) - 1)
+            for sub in getattr(sched, "_scheds", ()):
+                _undo_initial_step(sub)
+
         for scheduler in self._scheds:
-            scheduler.last_epoch = -1
-            if hasattr(scheduler, "_step_count"):
-                scheduler._step_count = 0
+            _undo_initial_step(scheduler)
         if hasattr(self._scheds[0], "_initial_step"):
             self._scheds[0]._initial_step()
         else:
