@@ -1,15 +1,15 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 3b23d1274e1e770b0527472caaa32721f4654552661bedb02fe31ac04fdea1df
+# source-wheel-sha256: d1df0fe6663d8d0e38f39bc152485b8cc3f2863b9de995333b654f9b62b0522f
 # entries: 1403
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-64a7430f956efef2b8fe2299a48d59ff60bf96ff0110bbacc91efab599efd772  jittor-2.0.2.dist-info/RECORD
+00a6d5927e1ebc018d6752bda767e5a53387e29fe12ccab7403f9dde6c798386  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
 7e8724346aff887e703653602699fce80650b3ffe54d00413cb099f582082901  jittor-2.0.2.dist-info/top_level.txt
-9188bb5c14329af38dfb1c6ad2261ee16aa4ebbeff0db8262ba931cbc9d2f361  jittor/__init__.py
+b6acdab72c16e4f9ea13ad6e1268e31a5caac1e5038f1e0735dd10379e112102  jittor/__init__.py
 d7fce64f0c5c08cadb28e93f700c92bdbfdb721e52aebd7724296cab86fe1c17  jittor/__init__.pyi
 e7de86490f18f72fe18d7a4489e213655b925ae6d8deb9c0fad2a7675ab5c127  jittor/_core/__init__.py
 7e55648e1375e10ad1c1d9a317090a5f62d314292457fc40e2c2eaf2ede6cba7  jittor/_core/api.py
@@ -962,7 +962,7 @@ ac24af780c56ad4a8756b6fbb04e9367b153571953eda66569686faf70d1529b  jittor/src/bin
 8de435e9c96bb301c2e1ee67209fc5ff7916a620542443d852c4141c01559844  jittor/src/bindings/pyjt/py_module_call.cc
 f6b0677ac245fc8dcace9628c6306fc04dd6d13822344a69d0757e0199a88c6f  jittor/src/bindings/pyjt/py_module_call.h
 bdb8a0e82469e622f7a9ecd263b75f97e06692dfaf6c19e502e4ad6ca64cdefb  jittor/src/bindings/pyjt/py_obj_holder.h
-f2f59d118ff4852978df9adf23bb127e394c0ec36cf71dc093f10e661f9b622f  jittor/src/bindings/pyjt/py_ring_buffer.cc
+6c366307044e29e986c3b3a24e52de71f9156fa44a73c1aa1ea6ee2c080c1b87  jittor/src/bindings/pyjt/py_ring_buffer.cc
 92f5aa25f79f67cc3d7bb22433d2bad8d1d2fa965217dc2eadeb5f74faf5a307  jittor/src/bindings/pyjt/py_ring_buffer.h
 d391b8a85a63bd7dadf15363c2796edecac945e7be976321a3616c130f39d9d4  jittor/src/bindings/pyjt/py_serving_ops.cc
 f403b0b56c5d7b7d345cbe19028fddee4ada12ae24637cf930510496079c454d  jittor/src/bindings/pyjt/py_serving_ops.h
@@ -1367,7 +1367,7 @@ fe48e099d098029c0845fda2c14e116547eebec1f9546fbb35cef0445edfaa8d  jittor/src/typ
 4809f29ec6701616ccfdf68f9e3b8461b954e0a7d306e342fefeac18a07c9934  jittor/src/type/fp_class_compute.h
 517b2a3760a475010c40b7d0cf35d55435960b3d2a8eaee4b04555723f5f6762  jittor/src/type/intrin.h
 828282d74192462be33fef495feb4b05c362e066d4d3bb7a9cb8cc29616c7fc7  jittor/src/type/minmax_compute.h
-0e94fbc37c3f7821cd4ff396f9552b1541ae508433dc9f1e29da95e398accee4  jittor/src/type/nano_string.cc
+0f770a034072fc8b41d8622e86ef822859743514e88d7146786f1e313c8446db  jittor/src/type/nano_string.cc
 30a6ac5e6baa72ff8a6894a233c560bbb9d2b7521ccaacd741fae0e5a98d4d2a  jittor/src/type/nano_string.h
 b7118a68a62ebbc4c1e4d15f280d718856c4a73a0359b275cba0a6a8b7288e29  jittor/src/type/nano_vector.h
 f41b4972f203130d67975577e0809a864f3b97dcadf47f455f73caa699f396bc  jittor/src/type/pow_compute.h
