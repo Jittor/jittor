@@ -1,9 +1,10 @@
 """Executable, bounded operator-registration checks.
 
-Schema checking currently accepts dense, nonempty, nonoverlapping strided
-Tensors and scalar/optional schema arguments. Unsupported schemas and the
-Static CPU FakeTensor checks execute real metadata dispatch. Inference AOT checks capture and execute a bounded CPU FX graph; unsupported training and schemas fail explicitly. Storage observations use Tensor.data_ptr,
-not the compatibility storage wrapper's Python object identity.
+Schema checking accepts nonempty, nonoverlapping supported strided Tensors and
+scalar/optional schema arguments. Fake checks execute real metadata dispatch;
+inference AOT checks capture, functionalize and execute a guarded FX artifact.
+Unsupported training, layouts and effects fail explicitly. Storage observations
+use Tensor.data_ptr, not a compatibility wrapper's Python object identity.
 """
 import itertools
 from .library_schema import _parse_schema, _validate_value
@@ -79,8 +80,8 @@ def _copy_inputs(args, kwargs, torch):
         _storage(value)
         with torch.no_grad():
             sizes, strides = tuple(value.shape), tuple(value.stride())
-            # Build a real padded/permuted allocation using storage-sharing
-            # slice views. Compat empty_strided currently drops the strides.
+            # Preserve this checker's supported padded/permuted geometry with
+            # actual allocation and storage-sharing slice views.
             order = sorted(range(len(sizes)), key=lambda axis: -strides[axis])
             ordered_strides = [strides[axis] for axis in order]
             if not sizes:
@@ -284,6 +285,24 @@ def _test_faketensor(op, args, kwargs, torch):
             raise AssertionError("FakeTensor mismatch in " + name)
 
 
+def _execute_check(name, check, op, args, kwargs, torch, atol, rtol):
+    """Transport arbitrary kernel failures without discarding their cause.
+
+    A custom kernel may raise its own Exception subtype. Always chain it at the
+    check boundary; the public caller either raises this error or receives the
+    original failure object. Process-control BaseExceptions are never caught.
+    """
+    try:
+        if name in ("test_aot_dispatch_static", "test_aot_dispatch_dynamic"):
+            from .aot_opcheck import check as check_aot
+            check_aot(op, args, kwargs, torch,
+                      dynamic=name == "test_aot_dispatch_dynamic", atol=atol, rtol=rtol)
+        else:
+            check(op, args, kwargs, torch)
+    except Exception as exc:
+        raise OpCheckError("opcheck: %s failed with %s" % (name, exc)) from exc
+
+
 def opcheck(op, args, kwargs=None, *, test_utils=_DEFAULT_CHECKS,
             raise_exception=True, atol=None, rtol=None):
     """Run supported checks; report each unsupported requested check as failure."""
@@ -308,16 +327,11 @@ def opcheck(op, args, kwargs=None, *, test_utils=_DEFAULT_CHECKS,
     results = {}
     for name in test_utils:
         try:
-            if name in ("test_aot_dispatch_static", "test_aot_dispatch_dynamic"):
-                from .aot_opcheck import check as check_aot
-                check_aot(op, args, kwargs, torch,
-                          dynamic=name == "test_aot_dispatch_dynamic", atol=atol, rtol=rtol)
-            else:
-                tests[name](op, args, kwargs, torch)
-        except Exception as exc:
+            _execute_check(name, tests.get(name), op, args, kwargs, torch, atol, rtol)
+        except OpCheckError as failure:
             if raise_exception:
-                raise OpCheckError("opcheck: %s failed with %s" % (name, exc)) from exc
-            results[name] = exc
+                raise
+            results[name] = failure.__cause__
         else:
             results[name] = "SUCCESS"
     return results
