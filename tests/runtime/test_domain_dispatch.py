@@ -90,7 +90,14 @@ def test_fft_cache_uses_tensor_device_and_reuses_matrices():
         second = fft._dft_mats(4, False, x)
         assert first is second
         context = dispatch_context(x)
-        assert (4, False, context.backend, context.device_id) in fft._dft_mat_cache
+        assert (4, False, str(x.dtype), context.backend, context.device_id) in fft._dft_mat_cache
+        double = jt.array([1.0, 2.0, 3.0, 4.0], dtype="float64")
+        double_first = fft._dft_mats(4, False, double)
+        assert double_first is fft._dft_mats(4, False, double)
+        assert double_first is not first
+        assert (4, False, str(double.dtype), context.backend, context.device_id) in fft._dft_mat_cache
+        assert fft._dft_mats(4, False, x) is first
+        assert all(str(value.dtype) == "float64" for value in double_first)
         actual = fft.fft(x)
         np.testing.assert_allclose(actual.real.numpy(), np.fft.fft([1, 2, 3, 4]).real,
                                    atol=1e-5)
