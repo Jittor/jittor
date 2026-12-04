@@ -92,6 +92,10 @@ def linspace(start, end, steps):
     import jittor as jt
     if isinstance(steps, Var):
         steps = int(steps.item())
+    if steps <= 0:
+        if steps < 0:
+            raise RuntimeError(f"number of steps must be non-negative, got {steps}")
+        return jt.zeros((0,), dtype="float32")
     if steps > 1:
         indices = jt.index((steps,), 0)
         res = indices * float((end - start) / (steps - 1)) + start

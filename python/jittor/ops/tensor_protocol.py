@@ -17,6 +17,8 @@ def __deepcopy__(x,memo):
 
 
 def __len__(x):
+    if len(x.shape) == 0:
+        raise TypeError("len() of a 0-d tensor")
     return x.shape[0]
 
 

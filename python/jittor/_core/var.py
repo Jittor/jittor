@@ -1140,15 +1140,31 @@ def squeeze(x, dim=None):
         # shape leaves nothing, which is the 0-d value torch returns -- this
         # used to collapse to [1] because jittor had no 0-d Var.
         return x.reshape([s for s in shape if s != 1])
-    else:
-        if dim < 0: dim += len(shape)
-        if dim < 0 or dim >= len(shape):
-            raise IndexError("squeeze: dimension {} out of range".format(dim))
-        # torch (and numpy): squeeze(dim) is a no-op when that dim's size != 1,
-        # not an error (canine's _downsample_attention_mask relies on this).
-        if shape[dim] != 1:
-            return x
-        return x.reshape(shape[:dim] + shape[dim+1:])
+    dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+    nd = len(shape)
+    if nd == 0:
+        seen_0d = False
+        for d in dims:
+            if ori_int(d) not in (0, -1):
+                raise IndexError("squeeze: dimension {} out of range".format(d))
+            if seen_0d:
+                raise RuntimeError("dim 0 appears multiple times in the list of dims")
+            seen_0d = True
+        return x
+    norm = set()
+    for d in dims:
+        d = ori_int(d)
+        if d < 0:
+            d += nd
+        if d < 0 or d >= nd:
+            raise IndexError("squeeze: dimension {} out of range".format(d))
+        if d in norm:
+            raise RuntimeError("dim {} appears multiple times in the list of dims".format(d))
+        norm.add(d)
+    new_shape = [s for i, s in enumerate(shape) if not (i in norm and s == 1)]
+    if len(new_shape) == nd:
+        return x
+    return x.reshape(new_shape)
 
 Var.squeeze = squeeze
 
@@ -1916,6 +1932,8 @@ def format(v, spec):
 Var.__format__ = format
 
 def get_len(var):
+    if len(var.shape) == 0:
+        raise TypeError("len() of a 0-d tensor")
     return var.shape[0]
 
 Var.__len__ = get_len

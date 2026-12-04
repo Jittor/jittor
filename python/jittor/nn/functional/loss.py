@@ -353,7 +353,7 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
         safe_target = jt.ternary(positive, target, jt.ones_like(target))
         loss = jt.ternary(positive, target * (jt.log(safe_target) - input), jt.zeros_like(input))
     if reduction == "batchmean":
-        return loss.sum() / input.shape[0]
+        return loss.sum() if input.ndim == 0 else loss.sum() / input.shape[0]
     return _reduce(loss, reduction, allowed)
 
 
@@ -366,7 +366,8 @@ def margin_ranking_loss(input1, input2, target, margin=0.0,
 
 def cosine_embedding_loss(input1, input2, target, margin=0.0,
                           size_average=None, reduce=None, reduction="mean"):
-    cosine = cosine_similarity(input1, input2)
+    dim = 0 if (isinstance(input1, jt.Var) and input1.ndim == 1) else 1
+    cosine = cosine_similarity(input1, input2, dim=dim)
     loss = jt.ternary(target == 1, 1.0 - cosine, jt.maximum(cosine - margin, 0.0))
     reduction = _legacy_reduction(reduction, size_average, reduce)
     return _reduce(loss, reduction)

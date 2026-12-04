@@ -102,11 +102,7 @@ class Gumbel(jt.distributions.Distribution):
         shapes = []
         for p in params:
             if hasattr(p, "shape"):
-                shape = tuple(p.shape)
-                n = 1
-                for s in shape:
-                    n *= int(s)
-                shapes.append(() if n == 1 else shape)
+                shapes.append(tuple(int(s) for s in p.shape))
             else:
                 shapes.append(())
         out = ()
@@ -126,16 +122,20 @@ class Gumbel(jt.distributions.Distribution):
             sample_shape = (sample_shape,)
         else:
             sample_shape = tuple(int(s) for s in sample_shape)
-        out = sample_shape + tuple(batch_shape)
-        return out if out else (1,)
+        return sample_shape + tuple(batch_shape)
     @_sampling_scope
     def rsample(self, sample_shape=None):
-        u = cast(Any, jt.random(self._sample_shape(sample_shape, self.batch_shape)))
-        eps = 1e-6
-        u = jt.clamp(u, eps, 1.0 - eps)
-        loc = self.loc if isinstance(self.loc, jt.Var) else jt.array(self.loc)
-        scale = self.scale if isinstance(self.scale, jt.Var) else jt.array(self.scale)
-        return cast(Any, loc - cast(Any, scale) * cast(Any, jt.log(-cast(Any, jt.log(u)))))
+        from jittor._core.var import device_scope_like
+        ref = (self.loc if isinstance(self.loc, jt.Var)
+               else self.scale if isinstance(self.scale, jt.Var) else None)
+        dev_scope = device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()
+        with dev_scope:
+            u = cast(Any, jt.random(self._sample_shape(sample_shape, self.batch_shape)))
+            eps = 1e-6
+            u = jt.clamp(u, eps, 1.0 - eps)
+            loc = self.loc if isinstance(self.loc, jt.Var) else jt.array(self.loc)
+            scale = self.scale if isinstance(self.scale, jt.Var) else jt.array(self.scale)
+            return cast(Any, loc - cast(Any, scale) * cast(Any, jt.log(-cast(Any, jt.log(u)))))
     @_sampling_scope
     def sample(self, sample_shape=None):
         return self.rsample(sample_shape).stop_grad()

@@ -171,7 +171,12 @@ class ParameterDictAdapter:
         return self._values.get(key, default)
 
     def update(self, values):
-        entries = values.items() if isinstance(values, (Mapping, ParameterDictAdapter)) else values
+        if isinstance(values, Mapping) and not isinstance(values, (OrderedDict, ParameterDictAdapter)):
+            entries = sorted(values.items())
+        elif isinstance(values, (Mapping, ParameterDictAdapter)):
+            entries = values.items()
+        else:
+            entries = values
         for key, value in entries:
             self[key] = value
 

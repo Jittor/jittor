@@ -62,10 +62,20 @@ def column_stack(tensors):
 
 def _movedim_impl(x, source, destination):
     nd = x.ndim
-    src = [s % nd for s in (
-        source if isinstance(source, (list, tuple)) else [source])]
-    dst = [d % nd for d in (
-        destination if isinstance(destination, (list, tuple)) else [destination])]
+    src_in = source if isinstance(source, (list, tuple)) else [source]
+    dst_in = destination if isinstance(destination, (list, tuple)) else [destination]
+    if nd == 0:
+        if len(src_in) != len(dst_in):
+            raise RuntimeError("movedim: source and destination must have the same length")
+        for s in src_in:
+            if int(s) not in (0, -1):
+                raise IndexError(f"Dimension out of range for 0-D tensor: {s}")
+        for d in dst_in:
+            if int(d) not in (0, -1):
+                raise IndexError(f"Dimension out of range for 0-D tensor: {d}")
+        return x
+    src = [s % nd for s in src_in]
+    dst = [d % nd for d in dst_in]
     order = [d for d in range(nd) if d not in src]
     for d, s in sorted(zip(dst, src)):
         order.insert(d, s)
@@ -89,9 +99,47 @@ def moveaxis(x, source, destination):
 
 
 def _unflatten_impl(input, dim, sizes):
-    d = dim % input.ndim
+    nd = input.ndim
+    if nd == 0:
+        raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})")
+    d = int(dim)
+    if d < 0:
+        d += nd
+    if d < 0 or d >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+        )
+    target_dim_size = int(input.shape[d])
+    resolved = [int(s) for s in sizes]
+    if not resolved:
+        raise RuntimeError("unflatten: sizes must be non-empty")
+    neg_idx = [i for i, s in enumerate(resolved) if s == -1]
+    if len(neg_idx) > 1:
+        raise RuntimeError("unflatten: only one dimension can be inferred (-1)")
+    for s in resolved:
+        if s < -1:
+            raise RuntimeError(f"unflatten: invalid size {s}")
+    known = 1
+    for s in resolved:
+        if s != -1:
+            known *= s
+    if len(neg_idx) == 1:
+        if known == 0:
+            raise RuntimeError(
+                f"unflatten: cannot infer size for -1 when another size is 0 in {resolved}"
+            )
+        if target_dim_size % known != 0:
+            raise RuntimeError(
+                f"unflatten: Provided sizes {resolved} don't multiply up to the size of dim {d} ({target_dim_size}) in the input tensor"
+            )
+        resolved[neg_idx[0]] = target_dim_size // known
+    else:
+        if known != target_dim_size:
+            raise RuntimeError(
+                f"unflatten: Provided sizes {resolved} don't multiply up to the size of dim {d} ({target_dim_size}) in the input tensor"
+            )
     return input.reshape(
-        list(input.shape[:d]) + list(sizes) + list(input.shape[d + 1:]))
+        list(input.shape[:d]) + resolved + list(input.shape[d + 1:]))
 
 
 def unflatten(input, dim, sizes):
@@ -103,8 +151,13 @@ def unflatten(input, dim, sizes):
 
 
 def _swapaxes_impl(input, axis0, axis1):
-    perm = list(range(input.ndim))
-    a, b = axis0 % input.ndim, axis1 % input.ndim
+    nd = input.ndim
+    if nd == 0:
+        if int(axis0) not in (0, -1) or int(axis1) not in (0, -1):
+            raise IndexError(f"Dimension out of range for 0-D tensor: ({axis0}, {axis1})")
+        return input
+    perm = list(range(nd))
+    a, b = axis0 % nd, axis1 % nd
     perm[a], perm[b] = perm[b], perm[a]
     return input.permute(perm)
 

@@ -91,4 +91,4 @@ def broadcast_to(input, shape):
     """Expand ``input`` to ``shape`` without copying, as Torch does."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
-    return input.broadcast(shape)
+    return input.expand(shape)

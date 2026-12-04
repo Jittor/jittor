@@ -198,7 +198,7 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
         flat = x.reshape([-1])
         ax = 0
         out = _vector_norm_reduce(flat, ord, ax)
-        return out
+        return out.reshape((1,) * x.ndim) if (keepdim and x.ndim > 0) else out
     if isinstance(dim, int):
         dims = [dim]
     else:

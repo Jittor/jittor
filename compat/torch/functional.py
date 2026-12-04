@@ -55,7 +55,7 @@ def _torch_norm_impl(input, p="fro", dim=None, keepdim=False, dtype=None):
             r = _sqrt_norm(x.sqr().sum())
         else:
             r = (x.abs() ** pv).sum() ** (1.0 / pv)
-        return r
+        return r.reshape((1,) * input.ndim) if (keepdim and input.ndim > 0) else r
     # Native value reductions accept all axes at once. Combining real L2
     # reductions also keeps negative axes relative to the original rank.
     if isinstance(dim, (tuple, list)):
@@ -229,39 +229,73 @@ def _trapz(y, x=None, dx=1, dim=-1, *, out=None):
     # torch.trapz / torch.trapezoid: composite trapezoidal integration along
     # `dim`. Torch accepts a 1-D coordinate vector or a coordinate tensor
     # broadcastable to the pairwise y slices.
+    from jittor._core.var import device_scope_like
     y = y if isinstance(y, jt.Var) else jt.array(y)
     ndim = y.ndim
-    dim = int(dim)
+    orig_dim = int(dim)
+    dim = orig_dim
     if dim < 0:
         dim += ndim
-    if y.shape[dim] <= 1:
-        out_shape = list(y.shape)
-        out_shape.pop(dim)
-        if not out_shape:
-            out_shape = [1]
-        return jt.zeros(tuple(out_shape), dtype=y.dtype)
-    sl0 = [slice(None)] * ndim
-    sl1 = [slice(None)] * ndim
-    sl0[dim] = slice(0, -1)
-    sl1[dim] = slice(1, None)
-    y0 = y[tuple(sl0)]
-    y1 = y[tuple(sl1)]
-    area = (y0 + y1) * 0.5
-    if x is None:
-        area = area * dx
-    else:
-        x = x if isinstance(x, jt.Var) else jt.array(x)
-        d = _diff(x, n=1, dim=dim if x.ndim > 1 else 0)
-        if x.ndim == 1 and y.ndim > 1:
-            shape = [1] * y.ndim
-            shape[dim] = d.shape[0]
-            d = d.reshape(shape)
-        area = area * d
-    res = area.sum(dim=dim)
-    if out is not None:
-        out.assign(res)
-        return out
-    return res
+    if ndim == 0 or dim < 0 or dim >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
+        )
+
+    def _finish(res):
+        if out is not None:
+            if tuple(out.shape) != tuple(res.shape):
+                out.assign(res.cast(out.dtype))
+                return out
+            return out.copy_(res)
+        return res
+
+    with device_scope_like(y, prefer_reference=True):
+        if x is not None:
+            x = x if isinstance(x, jt.Var) else jt.array(x)
+            if x.ndim == 1:
+                if int(x.shape[0]) != int(y.shape[dim]):
+                    raise RuntimeError(
+                        "trapezoid: There must be one `x` value for each sample point"
+                    )
+                shape = [1] * ndim
+                shape[dim] = int(x.shape[0])
+                x = x.reshape(shape)
+            elif x.ndim < ndim:
+                x = x.reshape((1,) * (ndim - x.ndim) + tuple(x.shape))
+
+        y_len = int(y.shape[dim])
+        if y_len <= 1:
+            sl0 = [slice(None)] * ndim
+            sl0[dim] = slice(0, 0)
+            y_empty = y[tuple(sl0)]
+            if x is None:
+                prod = (y_empty + y_empty) * dx
+            elif int(x.shape[dim]) <= 1:
+                prod = (y_empty + y_empty) * x[tuple(sl0)]
+            else:
+                prod = (y_empty + y_empty) * _diff(x, n=1, dim=dim)
+            if y_len == 0:
+                res = prod.sum(dim=dim)
+                y_dt = _jittor_dtype_name(y.dtype)
+                if _jittor_dtype_name(res.dtype) != y_dt:
+                    res = res.cast(y_dt)
+            else:
+                res = (prod * 0.5).sum(dim=dim)
+            return _finish(res)
+
+        sl0 = [slice(None)] * ndim
+        sl1 = [slice(None)] * ndim
+        sl0[dim] = slice(0, -1)
+        sl1[dim] = slice(1, None)
+        y0 = y[tuple(sl0)]
+        y1 = y[tuple(sl1)]
+        if x is None:
+            area = (y0 + y1) * 0.5 * dx
+        else:
+            d = _diff(x, n=1, dim=dim)
+            area = (y0 + y1) * d * 0.5
+        res = area.sum(dim=dim)
+    return _finish(res)
 
 
 def _repeat_interleave(x, repeats, dim=None, *, output_size=None):

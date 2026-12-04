@@ -24,6 +24,28 @@ class _TorchSize(tuple):
             n *= d
         return n
 
+    def __getitem__(self, key):
+        res = super().__getitem__(key)
+        return _TorchSize(res) if isinstance(key, slice) else res
+
+    def __add__(self, other):
+        if isinstance(other, tuple):
+            return _TorchSize(super().__add__(other))
+        return NotImplemented
+
+    def __radd__(self, other):
+        if isinstance(other, tuple):
+            return _TorchSize(other + tuple(self))
+        return NotImplemented
+
+    def __mul__(self, count):
+        res = super().__mul__(count)
+        return _TorchSize(res) if res is not NotImplemented else NotImplemented
+
+    def __rmul__(self, count):
+        res = super().__rmul__(count)
+        return _TorchSize(res) if res is not NotImplemented else NotImplemented
+
 
 class _NestedTensor:
     """Small jagged nested-tensor stand-in for torch.nested paths used by verl."""

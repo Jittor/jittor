@@ -53,7 +53,9 @@ def stft(
     if width > n_fft:
         raise RuntimeError("stft: win_length must not exceed n_fft")
     if window is None:
-        window = jt.ones([width], dtype=input.dtype)
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input, prefer_reference=True):
+            window = jt.ones([width], dtype=input.dtype)
     elif not isinstance(window, jt.Var):
         raise TypeError("stft: window must be a tensor")
     elif window.ndim != 1 or window.shape[0] != width:
@@ -146,7 +148,9 @@ def istft(
         )
 
     if window is None:
-        window = jt.ones([width], dtype="float32")
+        from jittor._core.var import device_scope_like
+        with device_scope_like(spec, prefer_reference=True):
+            window = jt.ones([width], dtype="float32")
     elif not isinstance(window, jt.Var):
         raise TypeError("istft: window must be a tensor")
     elif window.ndim != 1 or window.shape[0] != width:

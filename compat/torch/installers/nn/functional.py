@@ -762,57 +762,107 @@ def _wrap_conv_input_kw(fn):
 
 def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
               reduction="mean", zero_infinity=False):
-    _context = get_install_context(jt)
     import numpy as _np_ctc
-    _CNEG = _context.state["nn_functional_native"]['_CNEG']
+    from jittor._core.var import device_scope_like
+    lp_dtype = _dtype_to_str(log_probs.dtype)
     def _ints(v):
         return [int(x) for x in (v.numpy().reshape(-1) if isinstance(v, jt.Var) else _np_ctc.asarray(v).reshape(-1))]
     in_lens, tgt_lens = _ints(input_lengths), _ints(target_lengths)
     tnp = targets.numpy() if isinstance(targets, jt.Var) else _np_ctc.asarray(targets)
     flat = (tnp.ndim == 1)
     def _shift(v, k):
-        return jt.concat([jt.full((k,), _CNEG), v[:int(v.shape[0]) - k]]) if k > 0 else v
+        if k <= 0:
+            return v
+        pad = jt.full((k,), float("-inf"), dtype=lp_dtype).stop_grad()
+        return jt.concat([pad, v[:int(v.shape[0]) - k]])
     def _lse(mats):
         m = mats[0]
         for x in mats[1:]:
             m = jt.maximum(m, x)
-        return m + jt.safe_log(sum(jt.exp(x - m) for x in mats))
+        all_neg_inf = jt.isinf(m) & (m < 0)
+        safe_m = jt.ternary(all_neg_inf, jt.zeros_like(m), m)
+        terms = []
+        for x in mats:
+            x_neg_inf = jt.isinf(x) & (x < 0)
+            safe_x = jt.ternary(x_neg_inf, safe_m, x)
+            terms.append(jt.ternary(x_neg_inf, jt.zeros_like(x), jt.exp(safe_x - safe_m)))
+        total = sum(terms)
+        safe_total = jt.ternary(all_neg_inf, jt.ones_like(total), total)
+        neg_inf = jt.full_like(m, float("-inf")).stop_grad()
+        return jt.ternary(all_neg_inf, neg_inf, safe_m + jt.log(safe_total))
+    unbatched = (log_probs.ndim == 2)
+    if unbatched:
+        log_probs = log_probs.unsqueeze(1)
     N = log_probs.shape[1]
     losses, offset = [], 0
-    for n in range(N):
-        Tn, Sn = in_lens[n], tgt_lens[n]
-        if flat:
-            seq = [int(x) for x in tnp[offset:offset + Sn]]; offset += Sn
-        else:
-            seq = [int(x) for x in tnp[n, :Sn]]
-        ext = [blank]
-        for lab in seq:
-            ext += [lab, blank]
-        L = len(ext)
-        ext_idx = jt.array(_np_ctc.array(ext, dtype="int64"))
-        skip = _np_ctc.zeros(L, dtype="float32")
-        for s in range(2, L):
-            if ext[s] != blank and ext[s] != ext[s - 2]:
-                skip[s] = 1.0
-        skip_v = jt.array(skip)
-        start = _np_ctc.full(L, _CNEG, dtype="float32"); start[0] = 0.0
-        if L > 1:
-            start[1] = 0.0
-        lp_n = log_probs[:Tn, n, :]
-        alpha = lp_n[0][ext_idx] + jt.array(start)
-        for t in range(1, Tn):
-            a2 = _shift(alpha, 2) * skip_v + (1 - skip_v) * _CNEG
-            alpha = lp_n[t][ext_idx] + _lse([alpha, _shift(alpha, 1), a2])
-        losses.append(-(_lse([alpha[L - 1], alpha[L - 2]]) if L > 1 else alpha[L - 1]))
-    out = jt.stack(losses).reshape((N,))   # (N,1)->(N,): jittor has no 0-d scalar
-    if zero_infinity:
-        out = jt.ternary(jt.isfinite(out), out, jt.zeros_like(out))
-    if reduction == "none":
-        return out
-    if reduction == "sum":
-        return out.sum()
-    tl = jt.array(_np_ctc.array([max(s, 1) for s in tgt_lens], dtype="float32"))
-    return (out / tl).mean()
+    with device_scope_like(log_probs, prefer_reference=True):
+        for n in range(N):
+            Tn, Sn = in_lens[n], tgt_lens[n]
+            if flat:
+                seq = [int(x) for x in tnp[offset:offset + Sn]]; offset += Sn
+            else:
+                seq = [int(x) for x in tnp[n, :Sn]]
+            if Tn == 0:
+                zero_grad_anchor = (log_probs[:0, n, :].sum() * 0.0).reshape(())
+                if Sn == 0:
+                    losses.append(zero_grad_anchor)
+                else:
+                    losses.append(
+                        jt.full((), float("inf"), dtype=lp_dtype).stop_grad() + zero_grad_anchor
+                    )
+                continue
+            ext = [blank]
+            for lab in seq:
+                ext += [lab, blank]
+            L = len(ext)
+            ext_idx = jt.array(_np_ctc.array(ext, dtype="int64"))
+            skip = _np_ctc.zeros(L, dtype="bool")
+            for s in range(2, L):
+                if ext[s] != blank and ext[s] != ext[s - 2]:
+                    skip[s] = True
+            skip_mask = jt.array(skip)
+            neg_inf_vec = jt.full((L,), float("-inf"), dtype=lp_dtype).stop_grad()
+            reachable0 = _np_ctc.zeros(L, dtype="bool")
+            reachable0[0] = True
+            if L > 1:
+                reachable0[1] = True
+            reachable0_v = jt.array(reachable0)
+            lp_n = log_probs[:Tn, n, :]
+            alpha = jt.ternary(reachable0_v, lp_n[0][ext_idx], neg_inf_vec)
+            for t in range(1, Tn):
+                a2 = jt.ternary(skip_mask, _shift(alpha, 2), neg_inf_vec)
+                alpha = lp_n[t][ext_idx] + _lse([alpha, _shift(alpha, 1), a2])
+            nll = -(_lse([alpha[L - 1], alpha[L - 2]]) if L > 1 else alpha[L - 1])
+            # Match PyTorch LossCTC backward without modifying forward nll:
+            # finite samples get grad_out * (exp(lp) - posterior); unreachable
+            # (+inf) samples get 0 when zero_infinity=True else NaN.
+            class _CTCNormCorr(jt.Function):
+                def execute(self, lp_sample, nll_sample):
+                    self.lp = lp_sample
+                    self.nll = nll_sample
+                    return nll_sample
+
+                def grad(self, grad_out):
+                    is_pos_inf = jt.isinf(self.nll) & (self.nll > 0)
+                    exp_lp = jt.exp(self.lp)
+                    if zero_infinity:
+                        g_lp = jt.ternary(is_pos_inf, jt.zeros_like(exp_lp), grad_out * exp_lp)
+                    else:
+                        nan_lp = jt.full_like(exp_lp, float("nan"))
+                        g_lp = jt.ternary(is_pos_inf, nan_lp, grad_out * exp_lp)
+                    g_nll = jt.ternary(is_pos_inf, jt.zeros_like(grad_out), grad_out)
+                    return g_lp, g_nll
+
+            losses.append(_CTCNormCorr()(lp_n, nll))
+        out = jt.stack(losses).reshape((N,))
+        if zero_infinity:
+            out = jt.ternary(out == float("inf"), jt.zeros_like(out), out)
+        if reduction == "none":
+            return out.reshape(()) if unbatched else out
+        if reduction == "sum":
+            return out.sum()
+        tl = jt.array(_np_ctc.array([max(s, 1) for s in tgt_lens], dtype="float64" if lp_dtype == "float64" else "float32"), dtype=lp_dtype)
+        return (out / tl).mean()
 
 
 def _api_F_tanh(input):

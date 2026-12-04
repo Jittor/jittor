@@ -123,9 +123,14 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     # Clear, torch-grade errors for the two most common Conv2d misuses, instead
     # of an empty `AssertionError:` (channel mismatch) or a cryptic "not enough
     # values to unpack" (wrong ndim). These used to live only in the module.
+    if x.ndim == 3:
+        return conv2d(
+            x.unsqueeze(0), weight, bias, stride, padding, dilation, groups,
+            _depthwise_fast_path=_depthwise_fast_path,
+        ).squeeze(0)
     if x.ndim != 4:
         raise jt.JittorShapeError(
-            f"Conv2d expected a 4-D input (N, C, H, W), but got a {x.ndim}-D input "
+            f"Conv2d expected a 3-D or 4-D input, but got a {x.ndim}-D input "
             f"of shape {list(x.shape)}.")
     in_channels = weight.shape[1] * groups
     if x.shape[1] != in_channels:
@@ -282,6 +287,8 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     >>> w = jt.randn(32, 24, 3, 3, 3)
     >>> y = nn.conv2d(x, w)
     '''
+    if x.ndim == 4:
+        return conv3d(x.unsqueeze(0), weight, bias, stride, padding, dilation, groups).squeeze(0)
     stride = tuple(map(index, _triple(stride)))
     dilation = tuple(map(index, _triple(dilation)))
     if isinstance(padding, str):
@@ -466,8 +473,10 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         >>> w = jt.randn(16, 8, 3)
         >>> y = nn.conv1d(x, w, stride=2, padding=1)
     '''
+    if input.dim() == 2:
+        return conv1d(input.unsqueeze(0), weight, bias, stride, padding, dilation, groups).squeeze(0)
     if input.dim() != 3:
-        raise jt.JittorShapeError(f'Expected 3D input to conv1d, but got input of size: {list(input.shape)}')
+        raise jt.JittorShapeError(f'Expected 2D or 3D input to conv1d, but got input of size: {list(input.shape)}')
     if weight.dim() != 3:
         raise jt.JittorShapeError(f'Expected 3D weight to conv1d, but got weight of size: {list(weight.shape)}')
     stride = stride[0] if isinstance(stride, (tuple, list)) else stride
