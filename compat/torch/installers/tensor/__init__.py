@@ -100,11 +100,9 @@ del _reduction_extra
 _FLOAT32_MAX = 3.4028234663852886e38
 
 _NAN_TO_NUM_FIDELITY_DETAIL = (
-    "matches Torch NaN and +-inf replacement exactly for the default "
-    "float32-max bounds; it is a clamp rather than an isinf ternary because "
-    "the latter segfaults in JIT codegen over a tensor holding inf/nan, so a "
-    "narrow custom posinf/neginf also clamps finite values past that bound, "
-    "and device, layout, dtype, and out keyword semantics are not implemented"
+    "matches Torch NaN and +-inf replacement for real and complex floating "
+    "tensors without clamping finite values; device, layout, dtype, and out "
+    "keyword semantics are not implemented"
 )
 
 _LOGADDEXP_FIDELITY_DETAIL = (

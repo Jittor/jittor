@@ -11,37 +11,95 @@ def _try_backend_order(jt, x, dim, k, largest, mode, keepdim):
     return backend_op("order")(x, int(k), bool(largest), int(mode), bool(keepdim))
 
 
+def _scalar_zero_index(jt, x):
+    from jittor._core.var import _zeros_with_frontend
+    return _zeros_with_frontend(x, (), "int64")
+
+
+def _write_ordering_out(out, vals, idxs, wrapper_cls, op_name):
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    out_v, out_i = out
+    if _dtype_name(out_v.dtype) != _dtype_name(vals.dtype):
+        raise RuntimeError(
+            f"{op_name}(): expected out values dtype {vals.dtype}, got {out_v.dtype}"
+        )
+    if _dtype_name(out_i.dtype) != "int64":
+        raise RuntimeError(
+            f"{op_name}(): expected out indices dtype int64, got {out_i.dtype}"
+        )
+    v_dev = getattr(vals, "device", None)
+    if v_dev is not None:
+        if getattr(out_v, "device", None) != v_dev:
+            raise RuntimeError(
+                f"{op_name}(): expected out values on device {v_dev}, got {getattr(out_v, 'device', None)}"
+            )
+        if getattr(out_i, "device", None) != v_dev:
+            raise RuntimeError(
+                f"{op_name}(): expected out indices on device {v_dev}, got {getattr(out_i, 'device', None)}"
+            )
+    if tuple(out_v.shape) != tuple(vals.shape):
+        out_v.resize_(vals.shape)
+    if tuple(out_i.shape) != tuple(idxs.shape):
+        out_i.resize_(idxs.shape)
+    out_v.copy_(vals)
+    out_i.copy_(idxs)
+    return wrapper_cls(out_v, out_i)
+
+
 def sort(input, dim=-1, descending=False, **kwargs):
     """Return Torch's ``(values, indices)`` pair for a sort along ``dim``."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
-    axis = int(dim) if input.ndim == 0 else (int(dim) if int(dim) >= 0 else int(dim) + input.ndim)
-    if input.ndim > 0 and (axis < 0 or axis >= input.ndim):
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of "
-            f"[-{input.ndim}, {input.ndim - 1}], but got {dim})"
-        )
-    if int(input.numel()) == 0:
-        from ...frontend import tensor_frontend
-        from ...tensor_state import compatibility_owner
-        target = compatibility_owner(_owner.jt)
-        with tensor_frontend(target.Var, like=input):
-            idx = _owner.jt.empty(tuple(input.shape), dtype="int64")
-        return _owner._Sort(input.clone(), idx)
-    if not kwargs.get("stable", False):
-        fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
-        if fast is not None:
-            return _owner._Sort(fast[0], fast[1])
-    indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
-    return _owner._Sort(values, indices.int64())
+    out = kwargs.get("out")
+    if isinstance(input, _owner.jt.Var) and input.ndim == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-1, 0], but got {dim})"
+            )
+        res = _owner._Sort(input.clone(), _scalar_zero_index(_owner.jt, input))
+    else:
+        axis = int(dim) if int(dim) >= 0 else int(dim) + input.ndim
+        if axis < 0 or axis >= input.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-{input.ndim}, {input.ndim - 1}], but got {dim})"
+            )
+        if int(input.numel()) == 0:
+            from ...frontend import tensor_frontend
+            from ...tensor_state import compatibility_owner
+            target = compatibility_owner(_owner.jt)
+            with tensor_frontend(target.Var, like=input):
+                idx = _owner.jt.empty(tuple(input.shape), dtype="int64")
+            res = _owner._Sort(input.clone(), idx)
+        elif not kwargs.get("stable", False):
+            fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 3, False)
+            if fast is not None:
+                res = _owner._Sort(fast[0], fast[1])
+            else:
+                indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
+                res = _owner._Sort(values, indices.int64())
+        else:
+            indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
+            res = _owner._Sort(values, indices.int64())
+    if out is not None:
+        return _write_ordering_out(out, res.values, res.indices, _owner._Sort, "sort")
+    return res
 
 
 def argsort(input, dim=-1, descending=False, **kwargs):
     """Return only the sorting indices, as Torch's ``argsort`` does."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
-    axis = int(dim) if input.ndim == 0 else (int(dim) if int(dim) >= 0 else int(dim) + input.ndim)
-    if input.ndim > 0 and (axis < 0 or axis >= input.ndim):
+    if isinstance(input, _owner.jt.Var) and input.ndim == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-1, 0], but got {dim})"
+            )
+        return _scalar_zero_index(_owner.jt, input)
+    axis = int(dim) if int(dim) >= 0 else int(dim) + input.ndim
+    if axis < 0 or axis >= input.ndim:
         raise IndexError(
             f"Dimension out of range (expected to be in range of "
             f"[-{input.ndim}, {input.ndim - 1}], but got {dim})"
@@ -70,31 +128,43 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
     _owner = _import_module(__package__)
     rank = input.ndim
     if rank == 0:
-        if k == 0:
-            vals = _owner.jt.empty((0,), dtype=input.dtype)
-            idxs = _owner.jt.empty((0,), dtype="int64")
-            return _owner._TopK(vals, idxs)
-        vals = input
-        idxs = _owner.jt.zeros((), dtype="int64")
-        return _owner._TopK(vals, idxs)
-    axis = dim if dim >= 0 else dim + rank
-    if axis < 0 or axis >= rank:
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of "
-            f"[{-rank}, {rank - 1}], but got {dim})"
-        )
-    if k == 0 or input.numel() == 0:
-        out_shape = list(input.shape)
-        out_shape[axis] = int(k)
-        from jittor._core.var import device_scope_like
-        with device_scope_like(input):
-            vals = _owner.jt.empty(tuple(out_shape), dtype=input.dtype)
-            idxs = _owner.jt.empty(tuple(out_shape), dtype="int64")
-        res = _owner._TopK(vals, idxs)
-    elif k > 0 and isinstance(input, _owner.jt.Var) and k <= int(input.shape[axis]):
-        fast = _try_backend_order(_owner.jt, input, axis, k, largest, 0, False)
-        if fast is not None:
-            res = _owner._TopK(fast[0], fast[1])
+        if int(dim) not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-1, 0], but got {dim})"
+            )
+        if int(k) < 0 or int(k) > 1:
+            raise RuntimeError(f"selected index k out of range (k={k} for scalar input)")
+        res = _owner._TopK(input.clone(), _scalar_zero_index(_owner.jt, input))
+    else:
+        axis = dim if dim >= 0 else dim + rank
+        if axis < 0 or axis >= rank:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-rank}, {rank - 1}], but got {dim})"
+            )
+        if k == 0 or input.numel() == 0:
+            out_shape = list(input.shape)
+            out_shape[axis] = int(k)
+            from jittor._core.var import device_scope_like
+            with device_scope_like(input):
+                vals = _owner.jt.empty(tuple(out_shape), dtype=input.dtype)
+                idxs = _owner.jt.empty(tuple(out_shape), dtype="int64")
+            res = _owner._TopK(vals, idxs)
+        elif k > 0 and isinstance(input, _owner.jt.Var) and k <= int(input.shape[axis]):
+            fast = _try_backend_order(_owner.jt, input, axis, k, largest, 0, False)
+            if fast is not None:
+                res = _owner._TopK(fast[0], fast[1])
+            else:
+                kernel = _select_topk_kernel(input, k, dim, largest, sorted)
+                if kernel is not None:
+                    res = _owner._TopK(*kernel(input, k, dim, largest, sorted))
+                else:
+                    indices, _ = _owner._NATIVE_ARGSORT(input, dim=axis, descending=largest)
+                    window = [slice(None)] * rank
+                    window[axis] = slice(0, k)
+                    indices = indices[tuple(window)]
+                    res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
         else:
             kernel = _select_topk_kernel(input, k, dim, largest, sorted)
             if kernel is not None:
@@ -105,25 +175,8 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                 window[axis] = slice(0, k)
                 indices = indices[tuple(window)]
                 res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
-    else:
-        kernel = _select_topk_kernel(input, k, dim, largest, sorted)
-        if kernel is not None:
-            res = _owner._TopK(*kernel(input, k, dim, largest, sorted))
-        else:
-            indices, _ = _owner._NATIVE_ARGSORT(input, dim=axis, descending=largest)
-            window = [slice(None)] * rank
-            window[axis] = slice(0, k)
-            indices = indices[tuple(window)]
-            res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
     if out is not None:
-        out_v, out_i = out
-        if tuple(out_v.shape) != tuple(res.values.shape):
-            out_v.resize_(res.values.shape)
-        if tuple(out_i.shape) != tuple(res.indices.shape):
-            out_i.resize_(res.indices.shape)
-        out_v.copy_(res.values)
-        out_i.copy_(res.indices)
-        return _owner._TopK(out_v, out_i)
+        return _write_ordering_out(out, res.values, res.indices, _owner._TopK, "topk")
     return res
 
 
@@ -136,36 +189,45 @@ def median(input, dim=None, keepdim=False, *, keepdims=None, out=None):
     if dim is None:
         res = _owner._NATIVE_MEDIAN(input, keepdim=keepdim)
         if out is not None:
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            if _dtype_name(out.dtype) != _dtype_name(res.dtype):
+                raise RuntimeError(f"median(): expected out dtype {res.dtype}, got {out.dtype}")
+            r_dev = getattr(res, "device", None)
+            if r_dev is not None and getattr(out, "device", None) != r_dev:
+                raise RuntimeError(
+                    f"median(): expected out on device {r_dev}, got {getattr(out, 'device', None)}"
+                )
             if tuple(out.shape) != tuple(res.shape):
                 out.resize_(res.shape)
             return out.copy_(res)
         return res
-    axis = dim if dim >= 0 else dim + input.ndim
-    if axis < 0 or axis >= input.ndim:
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of "
-            f"[-{input.ndim}, {input.ndim - 1}], but got {dim})")
-    fast = _try_backend_order(_owner.jt, input, axis, 0, False, 2, keepdim)
-    if fast is not None:
-        v, idx = fast
-        if input.ndim == 1 and not keepdim:
-            v, idx = v.reshape(()), idx.reshape(())
+    if isinstance(input, _owner.jt.Var) and input.ndim == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-1, 0], but got {dim})"
+            )
+        v, idx = input.clone(), _scalar_zero_index(_owner.jt, input)
     else:
-        indices, values = _owner._NATIVE_ARGSORT(input, dim=axis)
-        lower = (input.shape[axis] - 1) // 2
-        window = [slice(None)] * input.ndim
-        window[axis] = slice(lower, lower + 1) if keepdim else lower
-        window = tuple(window)
-        v, idx = values[window], indices[window].int64()
+        axis = dim if dim >= 0 else dim + input.ndim
+        if axis < 0 or axis >= input.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[-{input.ndim}, {input.ndim - 1}], but got {dim})")
+        fast = _try_backend_order(_owner.jt, input, axis, 0, False, 2, keepdim)
+        if fast is not None:
+            v, idx = fast
+            if input.ndim == 1 and not keepdim:
+                v, idx = v.reshape(()), idx.reshape(())
+        else:
+            indices, values = _owner._NATIVE_ARGSORT(input, dim=axis)
+            lower = (input.shape[axis] - 1) // 2
+            window = [slice(None)] * input.ndim
+            window[axis] = slice(lower, lower + 1) if keepdim else lower
+            window = tuple(window)
+            v, idx = values[window], indices[window].int64()
     if out is not None:
-        out_v, out_i = out
-        if tuple(out_v.shape) != tuple(v.shape):
-            out_v.resize_(v.shape)
-        out_v.copy_(v)
-        if tuple(out_i.shape) != tuple(idx.shape):
-            out_i.resize_(idx.shape)
-        out_i.copy_(idx)
-        return _owner._Median(out_v, out_i)
+        return _write_ordering_out(out, v, idx, _owner._Median, "median")
     return _owner._Median(v, idx)
 
 

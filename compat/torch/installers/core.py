@@ -809,6 +809,32 @@ def _category(name):
     return 2
 
 
+def _result_type_many(*operands):
+    """Torch c10 ResultTypeState across 1+ tensors/scalars; returns dtype name string."""
+    tiers = [None, None, None]
+    for op in operands:
+        name, tier = _result_type_info(op)
+        tiers[tier] = name if tiers[tier] is None else _promote_pair(tiers[tier], name)
+    res = None
+    for name in tiers:
+        if name is None:
+            continue
+        if res is None:
+            res = name
+        elif _category(name) > _category(res):
+            res = _promote_pair(res, name)
+    return res or "float32"
+
+
+def _promote_to_float_dtype(*operands):
+    """Promote operands via Torch result_type, mapping int/bool to Torch default float dtype."""
+    dn = _result_type_many(*operands)
+    if dn in ("float16", "bfloat16", "float32", "float64"):
+        return dn
+    ctx = _misc_context()
+    return _dtype_to_str(ctx.jittor_module.get_default_dtype()) or "float32"
+
+
 def result_type(a, b):
     """torch's ``result_type`` for two operands.
 
@@ -849,6 +875,38 @@ def can_cast(from_dtype, to_dtype):
     if source == 2 and target == 1:
         return False
     return not (source != 0 and target == 0)
+
+
+def _write_tensor_out(out, result, op_name, inputs=()):
+    """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
+    ctx = _misc_context()
+    jt = ctx.native_backend
+    if not isinstance(out, jt.Var):
+        raise TypeError(f"{op_name}(): argument 'out' must be Tensor, not {type(out).__name__}")
+    if not jt.flags.no_grad and any(
+        bool(getattr(t, "requires_grad", False)) for t in (out, result, *inputs)
+    ):
+        raise RuntimeError(
+            f"{op_name}(): functions with out=... arguments don't support "
+            "automatic differentiation, but one of the arguments requires grad."
+        )
+    check_inplace = getattr(out, "_check_inplace_autograd", None)
+    if callable(check_inplace):
+        check_inplace()
+    res_dev = getattr(result, "device", None)
+    out_dev = getattr(out, "device", None)
+    if res_dev is not None and out_dev is not None and out_dev != res_dev:
+        raise RuntimeError(
+            f"{op_name}(): expected out on device {res_dev}, got {out_dev}"
+        )
+    if not can_cast(result.dtype, out.dtype):
+        raise RuntimeError(
+            f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
+        )
+    if tuple(out.shape) != tuple(result.shape):
+        out.resize_(result.shape)
+    out.copy_(result)
+    return out
 
 
 def set_default_dtype(d):

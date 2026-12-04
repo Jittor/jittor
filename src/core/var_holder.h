@@ -155,6 +155,14 @@ struct VarHolder {
     void clear_collectable_view_base();
     // @pyjt(_view_base_object)
     PyObject* view_base_object();
+    // Live native writeback/storage carrier (`view->base`), never a stale
+    // provenance grandparent after `.data` replacement.
+    // @pyjt(_storage_view_base_object)
+    PyObject* storage_view_base_object();
+    // Flat 1-D view starting at allocation byte offset 0 through this var's
+    // storage reach (`storage_offset_bytes + storage_span_bytes()`).
+    // @pyjt(_storage_flat_view)
+    VarHolder* storage_flat_view();
     HolderLink holder_link;
     HolderLink pending_link;
     // Set when this holder is a view of another one; see VarView.

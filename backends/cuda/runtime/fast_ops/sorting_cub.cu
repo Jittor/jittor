@@ -419,7 +419,7 @@ __global__ void k_searchsorted_t(
             while (l < r) {
                 int64_t m = (l + r) >> 1;
                 float sm = load_elem_f32<DTYPE>(sorted, s_base + m);
-                if (RIGHT ? (sm <= v) : (sm < v)) l = m + 1;
+                if (RIGHT ? !(sm > v) : !(sm >= v)) l = m + 1;
                 else r = m;
             }
         } else if constexpr (DTYPE == 3) {

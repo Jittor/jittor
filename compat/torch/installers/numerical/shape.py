@@ -28,13 +28,59 @@ def row_stack(tensors):
 def hstack(tensors):
     """Stack one-dimensional tensors along 0 and higher-rank tensors along 1."""
     from . import (
-        _py_all,
         jt,
     )
+    from ..core import _result_type_many
+    tensors = list(tensors)
+    if not tensors:
+        raise RuntimeError("hstack expects a non-empty TensorList")
     # Torch applies atleast_1d first: 0-dim scalars join as one-element rows.
     tensors = [t.reshape((1,)) if t.ndim == 0 else t for t in tensors]
-    dim = 0 if _py_all(t.ndim == 1 for t in tensors) else 1
-    return jt.concat(tensors, dim=dim)
+    ref_dev = getattr(tensors[0], "device", None)
+    for t in tensors[1:]:
+        t_dev = getattr(t, "device", None)
+        if ref_dev is not None and t_dev is not None and t_dev != ref_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, "
+                f"{ref_dev} and {t_dev}!"
+            )
+    out_dn = _result_type_many(*tensors)
+    # Match torch._refs.hstack: axis is determined by the first tensor's rank.
+    dim = 0 if tensors[0].ndim == 1 else 1
+    non_empty = [t for t in tensors if not (t.ndim == 1 and int(t.shape[0]) == 0)]
+    skipped = [t for t in tensors if (t.ndim == 1 and int(t.shape[0]) == 0)]
+    from ...frontend import tensor_frontend
+    with tensor_frontend(type(tensors[0]), like=tensors[0]):
+        if not non_empty:
+            casted = [t.cast(out_dn) if str(t.dtype).replace("torch.", "") != out_dn else t for t in tensors]
+            res = jt.concat(casted, dim=0)
+            zero_grad_inputs = list(tensors)
+        else:
+            casted = [t.cast(out_dn) if str(t.dtype).replace("torch.", "") != out_dn else t for t in non_empty]
+            res = jt.concat(casted, dim=dim)
+            zero_grad_inputs = list(skipped) + [
+                t for t in non_empty if t.ndim > dim and int(t.shape[dim]) == 0
+            ]
+        grad_skipped = [s for s in zero_grad_inputs if not s.is_stop_grad()]
+        if grad_skipped and not jt.flags.no_grad:
+            class _HstackEmptyAnchor(jt.Function):
+                def execute(self, out, *empties):
+                    self._empties = empties
+                    self._out_needs_grad = not out.is_stop_grad()
+                    out = out.clone()
+                    out.start_grad()
+                    return out
+
+                def grad(self, grad_output):
+                    from jittor._core.var import _zeros_with_frontend
+                    out_grad = grad_output if self._out_needs_grad else None
+                    return (out_grad,) + tuple(
+                        _zeros_with_frontend(e, tuple(int(d) for d in e.shape), e.dtype)
+                        for e in self._empties
+                    )
+
+            res = _HstackEmptyAnchor.apply(res, *grad_skipped)
+    return res
 
 
 def dstack(tensors):

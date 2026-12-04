@@ -648,11 +648,11 @@ def _scope_like(target, reference):
 
 def _as_float_var(value, reference=None):
     if isinstance(value, jt.Var):
-        if str(value.dtype) in ("float32", "float64", "float16", "bfloat16"):
+        if str(value.dtype).replace("torch.", "") in ("float32", "float64", "float16", "bfloat16"):
             return value
         return value.float32()
-    dtype = reference.dtype if isinstance(reference, jt.Var) else "float32"
-    if str(dtype) not in ("float32", "float64", "float16", "bfloat16"):
+    dtype = str(reference.dtype).replace("torch.", "") if isinstance(reference, jt.Var) else "float32"
+    if dtype not in ("float32", "float64", "float16", "bfloat16"):
         dtype = "float32"
     return jt.array(value).cast(dtype)
 
@@ -697,7 +697,9 @@ class Binomial(jt.distributions.Distribution):
                 total_v, probs_v = _broadcast_vars(total_count, probs)
                 self.total_count = total_v
                 self.probs = probs_v
-                eps = 1.1920929e-7 if str(probs_v.dtype) == "float32" else 1e-6
+                dname = str(probs_v.dtype).replace("torch.", "")
+                eps = {"float64": 2.220446049250313e-16, "float32": 1.1920929e-7,
+                       "float16": 9.765625e-4, "bfloat16": 7.8125e-3}.get(dname, 1.1920929e-7)
                 clamped = jt.clamp(probs_v, min_v=eps, max_v=1.0 - eps)
                 self.logits = jt.log(clamped) - jt.log1p(-clamped)
             else:

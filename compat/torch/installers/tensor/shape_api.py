@@ -143,7 +143,8 @@ def _bitcast(self, dt):
     import numpy as _np
     if True:
         _np_view_of = {"bool": _np.bool_, "uint8": _np.uint8, "int8": _np.int8, "uint16": _np.uint16,
-                       "int16": _np.int16, "int32": _np.int32, "int64": _np.int64,
+                       "int16": _np.int16, "uint32": _np.uint32, "int32": _np.int32,
+                       "uint64": _np.uint64, "int64": _np.int64,
                        "float16": _np.float16, "bfloat16": _np.uint16,
                        "float32": _np.float32, "float64": _np.float64}
     ds = getattr(dt, "name", str(dt)).replace("torch.", "")
@@ -630,17 +631,57 @@ def _shape_resize_(self, *size, memory_format=None):
         if s < 0:
             raise RuntimeError(f"Trying to resize storage to negative size {target_shape}")
         new_n *= s
-    if new_n == old_n:
+    from jittor._core.var import device_scope_like
+    base_fn = getattr(self, "_storage_view_base_object", None)
+    root = base_fn() if callable(base_fn) else None
+    base_id = int(getattr(self, "_view_base_id", lambda: -1)())
+    is_view = (root is not None and root is not self) or bool(
+        getattr(self, "_has_view_provenance", lambda: False)()
+    )
+    if root is not None and root is not self and base_id >= 0:
+        root_id = int(getattr(root, "id", -2))
+        is_phys = bool(getattr(self, "_storage_view_is_physical", lambda: False)())
+        same_dtype = _jittor_dtype_name(root.dtype) == _jittor_dtype_name(self.dtype)
+        same_dev = getattr(root, "device", None) == getattr(self, "device", None)
+        if root_id == base_id and is_phys and same_dtype and same_dev and bool(root.is_contiguous()):
+            if old_n > 0:
+                self_ptr = int(self.untyped_storage().data_ptr())
+                root_ptr = int(root.untyped_storage().data_ptr())
+                same_alloc = self_ptr != 0 and self_ptr == root_ptr
+            else:
+                same_alloc = True
+            if same_alloc:
+                rel_offset = int(self.storage_offset()) - int(root.storage_offset())
+                if rel_offset >= 0 and rel_offset + new_n <= int(root.numel()):
+                    with device_scope_like(self, prefer_reference=True):
+                        flat_root = root if root.ndim == 1 else root.reshape((-1,))
+                        sliced = flat_root[rel_offset : rel_offset + new_n]
+                        new_view = (
+                            sliced
+                            if tuple(int(d) for d in sliced.shape) == target_shape
+                            else sliced.reshape(target_shape)
+                        )
+                    self._rebind_detached(new_view)
+                    self._set_storage_view_of(sliced, False)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+    if not is_view and new_n == old_n:
         self.assign(self.reshape(target_shape))
         return self
-    from jittor._core.var import device_scope_like
-    with device_scope_like(self):
-        buf = jt.empty((new_n,), dtype=self.dtype)
+    with device_scope_like(self, prefer_reference=True):
+        buf = jt.empty((new_n,), dtype=self.dtype).stop_grad()
         keep = min(old_n, new_n)
         if keep > 0:
             flat = self.contiguous().reshape((-1,))
             buf[:keep] = flat[:keep]
-        self.assign(buf.reshape(target_shape))
+        new_val = buf.reshape(target_shape)
+    if is_view:
+        self._rebind_detached(new_val)
+    else:
+        self.assign(new_val)
+    if hasattr(self, "_jittor_torch_meta_layout"):
+        del self._jittor_torch_meta_layout
     return self
 
 

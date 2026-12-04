@@ -1821,6 +1821,7 @@ def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
     """``torch.searchsorted`` accepting ``sorted_sequence`` and ``values``/``input`` keywords."""
     import jittor as jt
     from jittor.ops.search import searchsorted as _native_searchsorted
+    from .distance import _promote_search_operands
     if sorted_sequence is None:
         sorted_sequence = kwargs.pop("sorted", None)
     if values is None:
@@ -1830,6 +1831,7 @@ def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
         raise TypeError(f"searchsorted() got an unexpected keyword argument {bad!r}")
     if sorted_sequence is None or values is None:
         raise TypeError("searchsorted() requires sorted_sequence and values/input")
+    sorted_sequence, values = _promote_search_operands(sorted_sequence, values)
     return _native_searchsorted(
         sorted_sequence, values, right=right, out_int32=out_int32,
         side=side, sorter=sorter, out=out,

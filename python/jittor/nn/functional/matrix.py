@@ -1447,22 +1447,26 @@ def _matmul_impl(a, b):
 
 
 def bilinear(in1, in2, weight, bias):
-    if weight.shape[1] != in1.shape[1]:
+    if in1.ndim < 1 or in2.ndim < 1 or tuple(in1.shape[:-1]) != tuple(in2.shape[:-1]):
         raise jt.JittorShapeError(
-            f"bilinear(): input1 size does not match weight size: got {in1.shape[1]} but expected {weight.shape[1]}"
+            f"bilinear(): input1 shape {list(in1.shape)} and input2 shape {list(in2.shape)} must share leading batch dimensions"
         )
-    if weight.shape[2] != in2.shape[1]:
+    if weight.shape[1] != in1.shape[-1]:
         raise jt.JittorShapeError(
-            f"bilinear(): input2 size does not match weight size: got {in2.shape[1]} but expected {weight.shape[2]}"
+            f"bilinear(): input1 size does not match weight size: got {in1.shape[-1]} but expected {weight.shape[1]}"
+        )
+    if weight.shape[2] != in2.shape[-1]:
+        raise jt.JittorShapeError(
+            f"bilinear(): input2 size does not match weight size: got {in2.shape[-1]} but expected {weight.shape[2]}"
         )
     w = weight.transpose((1, 0, 2))
     w = w.reshape((w.shape[0], -1))
     x = jt.nn.matmul(in1, w)
-    x = x.reshape(x.shape[:-1] + [weight.shape[0], weight.shape[2]])
-    y = in2.broadcast(x, (-2,))
+    x = x.reshape(list(x.shape[:-1]) + [weight.shape[0], weight.shape[2]])
+    y = in2.unsqueeze(-2)
     z = (x * y).sum(-1)
     if bias is not None:
-        z += bias
+        z = z + bias
     return z
 
 

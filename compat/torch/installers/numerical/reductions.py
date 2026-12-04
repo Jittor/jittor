@@ -360,8 +360,37 @@ def _logcumsumexp_impl(input, dim):
     from . import (
         jt,
     )
-    maximum = input.max(dim, keepdims=True)
-    return maximum + jt.log(jt.cumsum(jt.exp(input - maximum), dim))
+    from ..tensor.arithmetic import logaddexp as _logaddexp
+    nd = input.ndim
+    if nd == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})")
+        return input.clone()
+    d = int(dim) + nd if int(dim) < 0 else int(dim)
+    if d < 0 or d >= nd:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})")
+    in_dn = str(input.dtype).replace("torch.", "")
+    out_dn = in_dn if in_dn in ("float16", "bfloat16", "float32", "float64") else "float32"
+    length = int(input.shape[d])
+    if length <= 1 or input.numel() == 0:
+        return input.cast(out_dn) if out_dn != in_dn else input.clone()
+    # Hillis-Steele O(log L) parallel prefix scan with overflow/underflow-safe logaddexp.
+    compute_dn = "float32" if out_dn in ("float16", "bfloat16") else out_dn
+    out = input.cast(compute_dn) if in_dn != compute_dn else input
+    step = 1
+    while step < length:
+        prefix = [slice(None)] * nd
+        suffix = [slice(None)] * nd
+        head = [slice(None)] * nd
+        prefix[d] = slice(0, length - step)
+        suffix[d] = slice(step, length)
+        head[d] = slice(0, step)
+        combined = _logaddexp(out[tuple(suffix)], out[tuple(prefix)])
+        out = jt.concat([out[tuple(head)], combined], dim=d)
+        step <<= 1
+    if str(out.dtype).replace("torch.", "") != out_dn:
+        out = out.cast(out_dn)
+    return out
 
 
 def logcumsumexp(input, dim):

@@ -122,12 +122,138 @@ def normalize(input, p=2, dim=1, eps=1e-12):
     return _normalize(input, p=p, dim=dim, eps=eps)
 
 
+def _broadcast_shapes_num(a_shape, b_shape):
+    sa = [int(s) for s in a_shape]
+    sb = [int(s) for s in b_shape]
+    nd = max(len(sa), len(sb))
+    out = []
+    for k in range(nd):
+        da = sa[len(sa) - nd + k] if k >= nd - len(sa) else 1
+        db = sb[len(sb) - nd + k] if k >= nd - len(sb) else 1
+        if da == db:
+            out.append(da)
+        elif da == 1:
+            out.append(db)
+        elif db == 1:
+            out.append(da)
+        else:
+            raise RuntimeError(f"Shapes {sa} and {sb} are not broadcastable")
+    return tuple(out)
+
+
+def _reduce_broadcast_num(grad, target_shape):
+    target_shape = tuple(int(s) for s in target_shape)
+    gshape = tuple(int(s) for s in grad.shape)
+    if gshape == target_shape:
+        return grad
+    ndim_diff = len(gshape) - len(target_shape)
+    axes = list(range(ndim_diff))
+    for i, (ts, gs) in enumerate(zip(target_shape, gshape[ndim_diff:])):
+        if ts == 1 and gs != 1:
+            axes.append(i + ndim_diff)
+    if axes:
+        grad = grad.sum(dims=axes, keepdims=True)
+    if tuple(int(s) for s in grad.shape) != target_shape:
+        grad = grad.reshape(target_shape)
+    return grad
+
+
+_BINARY_IEEE_SOURCES = {}
+
+
+def _binary_ieee_for(a, b, func):
+    import jittor as jt
+    src = _BINARY_IEEE_SOURCES.get(func)
+    if src is None:
+        if len(_BINARY_IEEE_SOURCES) >= 64:
+            _BINARY_IEEE_SOURCES.clear()
+        src = _BINARY_IEEE_SOURCES[func] = f'''
+        __inline_static__
+        @python.jittor.auto_parallel(1)
+        void kernel(int n0, int i0, in0_type* _a, in1_type* _b, out0_type* y) {{
+            using namespace std;
+            auto a = _a[i0];
+            auto b = _b[i0];
+            y[i0] = {func};
+        }}
+        kernel(in0->num, 0, in0_p, in1_p, out0_p);
+        '''
+    flags = jt.flags
+    previous = flags.compile_options
+    options = dict(previous)
+    options["FLAGS: -O2 "] = 1
+    flags.compile_options = options
+    try:
+        return jt.code(a.shape, a.dtype, [a, b], cpu_src=src, cuda_src=src)
+    finally:
+        flags.compile_options = previous
+
+
+def _xlogy_safe(x, y):
+    import jittor as jt
+    from jittor._core.var import device_scope_like
+    if not isinstance(x, Var) and not isinstance(y, Var):
+        x = jt.array(x)
+        y = jt.array(y)
+    elif not isinstance(x, Var):
+        with device_scope_like(y, prefer_reference=True):
+            x = jt.array(x)
+    elif not isinstance(y, Var):
+        with device_scope_like(x, prefer_reference=True):
+            y = jt.array(y)
+    common = jt.binary_dtype_infer("add", x.dtype, y.dtype)
+    common_dn = str(common).replace("torch.", "")
+    if common_dn not in ("float16", "bfloat16", "float32", "float64"):
+        common_dn = "float32"
+    if str(x.dtype).replace("torch.", "") != common_dn:
+        x = x.cast(common_dn)
+    if str(y.dtype).replace("torch.", "") != common_dn:
+        y = y.cast(common_dn)
+
+    class _XLogY(jt.Function):
+        def execute(self, a, b):
+            self.a = a
+            self.b = b
+            with device_scope_like(a, prefer_reference=True):
+                prod = a * jt.log(b)
+                zero_cond = (a == 0) & jt.logical_not(jt.isnan(b))
+                out = jt.ternary(zero_cond, jt.zeros_like(prod).stop_grad(), prod)
+            if not a.is_stop_grad() or not b.is_stop_grad():
+                out.start_grad()
+            return out
+
+        def grad(self, grad_output):
+            a, b = self.a, self.b
+            with device_scope_like(a, prefer_reference=True):
+                log_b = jt.log(b)
+                dx_factor = jt.ternary((a == 0) & (b == 0), jt.zeros_like(log_b), log_b)
+                da = grad_output * dx_factor
+                db = grad_output * (a / b)
+            return _reduce_broadcast_num(da, a.shape), _reduce_broadcast_num(db, b.shape)
+
+    return _XLogY.apply(x, y)
+
+
 def hypot(a,b):
     import jittor as jt
+    from jittor._core.var import device_scope_like
     res = _BACKEND_BINARY_EXT(a, b, 8)
     if res is not None:
         return res
-    return jt.sqrt(a.sqr()+b.sqr())
+    with device_scope_like(a, prefer_reference=True):
+        aa = jt.abs(a)
+        bb = jt.abs(b)
+        any_inf = jt.isinf(a) | jt.isinf(b)
+        safe_aa = jt.ternary(any_inf, jt.ones_like(aa).stop_grad(), aa)
+        safe_bb = jt.ternary(any_inf, jt.ones_like(bb).stop_grad(), bb)
+        mx = jt.maximum(safe_aa, safe_bb)
+        mn = jt.minimum(safe_aa, safe_bb)
+        is_zero = (mx == 0)
+        safe_mx = jt.ternary(is_zero, jt.ones_like(mx).stop_grad(), mx)
+        r = mn / safe_mx
+        finite_h = jt.ternary(is_zero, mx, mx * jt.sqrt(1.0 + r * r))
+        inf_val = jt.full_like(finite_h, float("inf")).stop_grad()
+        return jt.ternary(any_inf, inf_val, finite_h)
 
 
 _DEGREES_PER_RADIAN = 180.0 / np.pi
@@ -157,18 +283,48 @@ def arctan2(y,x):
     fast = try_dispatch("math.atan2", y, x)
     if fast is not None:
         return fast
-    x = (x!=0.0).ternary(x, 1e-30)
-    angle = (y/x).arctan()
-    mask = (x<0)&(y<0)
-    # mask is bool; `bool * python-float` promotes to float16 under the torch
-    # dtype lattice, rounding pi to 3.14 (3.140625 after upcast) and breaking
-    # the atol=1e-6 contract. Cast the mask to the angle's float dtype first so
-    # pi keeps full precision (float32 -> 3.1415927) while still honoring a
-    # genuinely float16/float64 input.
-    angle = angle - mask.cast(angle.dtype)*np.pi
-    mask = (x<0)&(y>=0)
-    angle = angle + mask.cast(angle.dtype)*np.pi
-    return angle
+    import jittor as jt
+    from jittor._core.var import device_scope_like
+    if not isinstance(y, Var):
+        with device_scope_like(x, prefer_reference=True):
+            y = jt.array(y)
+    if not isinstance(x, Var):
+        with device_scope_like(y, prefer_reference=True):
+            x = jt.array(x)
+    common = jt.binary_dtype_infer("add", y.dtype, x.dtype)
+    out_dn = str(common).replace("torch.", "")
+    if out_dn not in ("float16", "bfloat16", "float32", "float64"):
+        out_dn = "float32"
+    if str(y.dtype).replace("torch.", "") != out_dn:
+        y = y.cast(out_dn)
+    if str(x.dtype).replace("torch.", "") != out_dn:
+        x = x.cast(out_dn)
+    out_shape = _broadcast_shapes_num(y.shape, x.shape)
+
+    class _Atan2(jt.Function):
+        def execute(self, y_in, x_in):
+            self.y = y_in
+            self.x = x_in
+            yb = jt.broadcast(y_in, out_shape) if tuple(int(s) for s in y_in.shape) != out_shape else y_in
+            xb = jt.broadcast(x_in, out_shape) if tuple(int(s) for s in x_in.shape) != out_shape else x_in
+            if yb.numel() == 0:
+                return yb + xb
+            if out_dn in ("float16", "bfloat16"):
+                out = _binary_ieee_for(yb.cast("float32"), xb.cast("float32"), "atan2(a, b)").cast(out_dn)
+            else:
+                out = _binary_ieee_for(yb, xb, "atan2(a, b)")
+            if not y_in.is_stop_grad() or not x_in.is_stop_grad():
+                out.start_grad()
+            return out
+
+        def grad(self, grad_output):
+            y_in, x_in = self.y, self.x
+            denom = x_in * x_in + y_in * y_in
+            dy = grad_output * (x_in / denom)
+            dx = -grad_output * (y_in / denom)
+            return _reduce_broadcast_num(dy, y_in.shape), _reduce_broadcast_num(dx, x_in.shape)
+
+    return _Atan2.apply(y, x)
 
 
 atan2 = arctan2

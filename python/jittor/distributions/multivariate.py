@@ -34,11 +34,11 @@ class Dirichlet(Distribution):
         return g / g.sum(-1, keepdims=True)
 
     def log_prob(self, value):
-        import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         value = _as_var(value)
         a = self.concentration
         a0 = a.sum(-1)
-        return ((a - 1) * jt.log(value)).sum(-1) + _lgamma(a0) - _lgamma(a).sum(-1)
+        return _xlogy_safe(a - 1, value).sum(-1) + _lgamma(a0) - _lgamma(a).sum(-1)
 
     def entropy(self):
         a = self.concentration
