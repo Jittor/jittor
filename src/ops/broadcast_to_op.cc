@@ -33,8 +33,11 @@ BroadcastToOp::BroadcastToOp(Var* x, Var* y, NanoVector dims) : x(x), y(y) {
     keepdims_mask = 0;
     auto ydim = std::max(x->shape.size(), y->shape.size()-count)+count;
     for (auto dim : dims) {
+        auto raw_dim = dim;
         if (dim<0) dim += ydim;
-        USER_CHECK(dim>=0 && dim<ydim) << "Wrong dims number:" << dims;
+        USER_INDEX_CHECK(dim>=0 && dim<ydim) << "Broadcast dim " >> raw_dim
+            << "is out of range for target rank " >> ydim << "(valid range: ["
+            >> -(int64)ydim >> ", " >> ((int64)ydim - 1) >> "], requested dims: " >> dims >> ").";
         bcast_mask |= 1u << dim; 
     }
 }
@@ -78,16 +81,22 @@ BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, NanoVector dims) : x(x), 
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_type(OpType::broadcast);
-    USER_CHECKop(shape.size(),>,0u) << "Number of shape should greater than 0.";
-    for (auto v : shape)
-        USER_CHECKop(v,>=,0u) << "Shape should greater than 0.";
+    USER_VALUE_CHECKop(shape.size(),>,0u) << "Number of shape should greater than 0 for broadcast_to (got empty shape).";
+    for (size_t i = 0; i < shape.size(); ++i) {
+        auto v = shape[i];
+        USER_VALUE_CHECKop(v,>=,0) << "Broadcast target shape dimensions must be non-negative, got "
+            >> v << "at dim " >> i << "in shape" << shape >> ".";
+    }
     z = create_output(nullptr, x->dtype());
     bcast_mask = 0;
     keepdims_mask = 0;
     auto ydim = std::max(x->shape.size(), shape.size()-count)+count;
     for (auto dim : dims) {
+        auto raw_dim = dim;
         if (dim<0) dim += ydim;
-        USER_CHECK(dim>=0 && dim<ydim) << "Wrong dims number:" << dims;
+        USER_INDEX_CHECK(dim>=0 && dim<ydim) << "Broadcast dim " >> raw_dim
+            << "is out of range for target rank " >> ydim << "(valid range: ["
+            >> -(int64)ydim >> ", " >> ((int64)ydim - 1) >> "], requested dims: " >> dims >> ").";
         bcast_mask |= 1u << dim;
     }
 }
@@ -150,7 +159,7 @@ void BroadcastToOp::infer_shape() {
         if ((xshape == 1 || yshape == 1) && (xshape != yshape)) {
             zs = xshape * yshape;
         } else {
-            USER_CHECKop(xshape,==,yshape) << "Shape not match in broadcast_to at output dim " >> i
+            USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match in broadcast_to at output dim " >> i
                 >> ": cannot broadcast x" << x->shape << "to" << yshapes
                 << "(conflicting sizes " >> xshape >> " vs " >> yshape >> ").";
             zs = xshape;

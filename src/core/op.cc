@@ -431,16 +431,39 @@ static bool collect_retarget_pending(
     return true;
 }
 
+static const char* format_backend_title(BackendId backend) {
+    switch (backend) {
+        case BackendId::Cpu: return "CPU";
+        case BackendId::Cuda: return "CUDA";
+        case BackendId::Acl: return "ACL";
+        case BackendId::Rocm: return "ROCm";
+        case BackendId::Corex: return "CoreX";
+        default: return "accelerator";
+    }
+}
+
+static string format_device_label(BackendId backend, int index) {
+    if (backend == BackendId::Cpu) return "cpu";
+    const char* name = backend_ops(backend).name;
+    string label = (name && name[0]) ? string(name) : string("accelerator");
+    if (index >= 0) label += ":" + S(index);
+    return label;
+}
+
 static void fail_mixed_placement(const Op* op, TensorPlacement expected, TensorPlacement found) {
+    string expected_label = format_device_label(expected.device.backend, expected.device.index);
+    string found_label = format_device_label(found.device.backend, found.device.index);
     if (expected.device.backend == found.device.backend
             && expected.device.backend != BackendId::Cpu) {
-        USER_ERROR << "Expected all tensor inputs on the same backend and device "
-            << "(expected all inputs to be on the same CUDA device, but found cuda:"
-            >> expected.device.index << "and cuda:" >> found.device.index << ") for op" << op->name() >> "."
-            << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+        USER_ERROR << "Expected all inputs to be on the same" << format_backend_title(expected.device.backend)
+            << "device for op '" >> op->name() >> "', but found " >> expected_label
+            << "and " >> found_label >> "."
+            >> "\nMove one side with .to(\"" >> expected_label >> "\") / .to_device() first.";
     }
-    USER_ERROR << "Expected all tensor inputs on the same backend and device for" << op->name()
-        << "; use an explicit device copy before mixing CPU and accelerator tensors";
+    USER_ERROR << "Expected all inputs to be on the same device for op '" >> op->name()
+        >> "', but found " >> expected_label << "and " >> found_label
+        << "(mixing CPU and accelerator tensors requires an explicit device copy, e.g. .to(\""
+        >> expected_label >> "\") or .cpu()).";
 }
 
 void Op::propagate_device() {
@@ -478,14 +501,21 @@ void Op::propagate_device() {
                 BackendId v_backend = effective_implicit_backend(v);
                 if (v_backend != target.device.backend) {
                     if (is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)) continue;
-                    USER_ERROR << "Expected all tensor inputs on the same backend and device for" << name()
-                        << "; use an explicit device copy before mixing CPU and accelerator tensors";
+                    string expected_label = format_device_label(target.device.backend, dev);
+                    string found_label = format_device_label(v_backend, v->device_id);
+                    USER_ERROR << "Expected all inputs to be on the same device for op '" >> name()
+                        >> "', but found " >> expected_label << "and " >> found_label
+                        << "(mixing CPU and accelerator tensors requires an explicit device copy, e.g. .to(\""
+                        >> expected_label >> "\") or .cpu()).";
                 }
                 if (dev < 0 || v->device_id < 0 || v->device_id == dev) continue;
                 if (is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)) continue;
-                USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
-                    << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
-                    << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+                string expected_label = format_device_label(target.device.backend, dev);
+                string found_label = format_device_label(target.device.backend, v->device_id);
+                USER_ERROR << "Expected all inputs to be on the same" << format_backend_title(target.device.backend)
+                    << "device for op '" >> name() >> "', but found " >> expected_label
+                    << "and " >> found_label >> "."
+                    >> "\nMove one side with .to(\"" >> expected_label >> "\") / .to_device() first.";
             }
             if (!(is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)))
                 fail_mixed_placement(this, target, v->placement);
@@ -509,10 +539,15 @@ void Op::propagate_device() {
     for (Var* v : inputs()) {
         if (v->device_id < 0 || is_pending_scalar(v)) continue;
         if (dev < 0) dev = v->device_id;
-        else if (dev != v->device_id)
-            USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
-                << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
-                << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+        else if (dev != v->device_id) {
+            BackendId b = accelerator_backend_id();
+            string expected_label = format_device_label(b, dev);
+            string found_label = format_device_label(b, v->device_id);
+            USER_ERROR << "Expected all inputs to be on the same" << format_backend_title(b)
+                << "device for op '" >> name() >> "', but found " >> expected_label
+                << "and " >> found_label >> "."
+                >> "\nMove one side with .to(\"" >> expected_label >> "\") / .to_device() first.";
+        }
     }
     if (dev < 0)
         // Every input is a pending scalar (or device-less): the first one

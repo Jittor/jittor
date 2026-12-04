@@ -72,10 +72,15 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
     # ``padding``. Keep both spellings on the canonical function.
     if padding is None:
         padding = pad
-    assert mode in ("constant", "replicate", "reflect", "circular"), (
-        "only support constant,replicate,reflect,circular pad"
-    )
-    assert len(padding) % 2 == 0 and len(padding) // 2 <= x.ndim
+    if mode not in ("constant", "replicate", "reflect", "circular"):
+        raise jt.JittorValueError(
+            f"pad: unsupported mode {mode!r}; expected one of 'constant', 'replicate', 'reflect', 'circular'"
+        )
+    if len(padding) % 2 != 0 or len(padding) // 2 > x.ndim:
+        raise jt.JittorValueError(
+            f"pad: padding length ({len(padding)}) must be even and at most 2 * input.ndim ({2 * x.ndim}), "
+            f"got padding={padding} for input shape {list(x.shape)}"
+        )
 
     # Widths are shape metadata. Normalize before either backend dispatch or
     # reindex expression construction; formatting a Var is not an index, and
@@ -178,15 +183,18 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
                 )
             )
         else:
-            out_dims.append(
-                "i{0}<({1}) ? ({2})+i{0} : i{0} > ({3}) ? i{0}-({4}) : i{0}-({1})".format(
-                    index,
-                    before,
-                    size - before,
-                    size + before - 1,
-                    size + before,
+            c0 = max(0, -int(before))
+            c1 = int(size) - max(0, -int(after))
+            span = c1 - c0
+            p_left = max(0, int(before))
+            if span <= 0:
+                out_dims.append("0")
+            else:
+                out_dims.append(
+                    "({0})+((((i{1}-({2}))%({3}))+({3}))%({3}))".format(
+                        c0, index, p_left, span
+                    )
                 )
-            )
 
     result = x.reindex(out_shape, out_dims, overflow_value=float(value))
     return channels_last_view(result) if source is not None else result

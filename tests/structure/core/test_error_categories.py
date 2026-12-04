@@ -17,7 +17,9 @@ def _count_user_check_sites(source):
     """
     code = "\n".join(_LINE_COMMENT.sub("", line) for line in source.splitlines())
     return (code.count("USER_CHECK(") + code.count("USER_CHECKop(")
-            + code.count("USER_INDEX_CHECK("))
+            + code.count("USER_INDEX_CHECK(") + code.count("USER_INDEX_CHECKop(")
+            + code.count("USER_SHAPE_CHECK(") + code.count("USER_SHAPE_CHECKop(")
+            + code.count("USER_VALUE_CHECK(") + code.count("USER_VALUE_CHECKop("))
 # 2026-09-11, two changes landing together. `0f5eab25e` had reclassified
 # `ASSERT(ns.is_binary())` to `USER_CHECK` in both `ReduceOp` constructors;
 # that is right for the public `ReduceOp(x, op, dims, keepdims)`, where `op` is
@@ -460,12 +462,11 @@ def test_public_dimension_boundary_migration_is_explicit_and_bounded():
         # ``MIGRATED_BROADCAST_SHAPE_BOUNDARIES``.  Count its two dimension
         # checks by their diagnostic so the independent ledgers do not overlap.
         if relative == "src/ops/broadcast_to_op.cc":
-            actual = source.count('USER_CHECK(dim>=0 && dim<ydim)')
+            actual = source.count('USER_INDEX_CHECK(dim>=0 && dim<ydim)')
         else:
-            # USER_INDEX_CHECK is the same migration, typed as IndexError
-            # (reduce_op.cc's out-of-range dim).
-            actual = (source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-                      + source.count("USER_INDEX_CHECK("))
+            # USER_INDEX_CHECK / USER_INDEX_CHECKop are the same migration,
+            # typed as IndexError (reduce_op.cc and arg_reduce_op.cc out-of-range dim).
+            actual = _count_user_check_sites(source)
         if relative == "src/ops/composite/argsort_op.cc":
             # Stable-sort backend support is not a dimension boundary. Pin
             # that guard separately instead of enlarging the dimension ledger.
@@ -549,7 +550,7 @@ def test_public_view_shape_migration_is_explicit_and_bounded():
 
 def test_broadcast_shape_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/broadcast_to_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
+    actual = _count_user_check_sites(source)
     assert actual == MIGRATED_BROADCAST_SHAPE_BOUNDARIES[
         "src/ops/broadcast_to_op.cc"]
 
@@ -565,11 +566,11 @@ def test_reinterpret_view_migration_is_explicit_and_bounded():
 
 def test_binary_shape_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/binary_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
+    actual = _count_user_check_sites(source)
     assert actual == MIGRATED_BINARY_SHAPE_BOUNDARIES[
         "src/ops/binary_op.cc"]
     # Named, so the count above cannot drift into meaning something else.
-    assert source.count("USER_CHECKop(xshape,==,yshape)") == 1
+    assert source.count("USER_SHAPE_CHECKop(xshape,==,yshape)") == 1
     assert source.count("USER_CHECK(ns.is_binary())") == 1
     assert "ASSERT(ns.is_binary())" not in source
     assert source.count("USER_CHECK(x_ok && y_ok)") == 1

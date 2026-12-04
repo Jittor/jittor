@@ -399,12 +399,16 @@ static string oom_size(int64 size) {
 }
 
 string device_out_of_memory_message(int device, int64 requested, int64 free_bytes,
-                                    int64 total_bytes, int64 process_bytes) {
+                                    int64 total_bytes, int64 process_bytes,
+                                    const char* backend_name,
+                                    const char* device_kind) {
     const char* fw = "Jittor";
+    const char* bname = (backend_name && backend_name[0]) ? backend_name : "CUDA";
+    const char* dkind = (device_kind && device_kind[0]) ? device_kind : "GPU";
     std::ostringstream os;
-    os << "CUDA out of memory. Tried to allocate " << oom_size(requested) << ".";
+    os << bname << " out of memory. Tried to allocate " << oom_size(requested) << ".";
     if (total_bytes >= 0)
-        os << " GPU " << device << " has a total capacity of " << oom_size(total_bytes)
+        os << " " << dkind << " " << device << " has a total capacity of " << oom_size(total_bytes)
            << " of which " << oom_size(free_bytes) << " is free.";
     if (process_bytes >= 0)
         os << " Including non-" << fw << " memory, this process has " << oom_size(process_bytes)

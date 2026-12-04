@@ -198,7 +198,9 @@ class LayerInitializer:
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
         if self._group_norm:
             self.original = partial(_init_group_norm, native.__init__)
-        elif native is getattr(owner.backend.nn, "InstanceNorm", None):
+        elif (isinstance(native, type)
+              and isinstance(getattr(owner.backend.nn, "InstanceNorm", None), type)
+              and issubclass(native, owner.backend.nn.InstanceNorm)):
             self.original = partial(_init_instance_norm, native.__init__)
         else:
             self.original = native.__init__

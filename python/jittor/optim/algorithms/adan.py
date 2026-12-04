@@ -54,6 +54,7 @@ class Adan(Optimizer):
 
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
         group["m"] = []
         group["v"] = []
         group["d"] = []

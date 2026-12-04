@@ -85,12 +85,20 @@ CublasMatmulOp::CublasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b,
         << "FP32 accumulator output requires BF16 compute operands, got" << dtype;
     auto at = cast_operand_to_compute_dtype(a, dtype);
     auto bt = cast_operand_to_compute_dtype(b, dtype);
-    if (at || bt) {
+    if (!at && !a->is_contiguous())
+        at = contiguous_storage(a);
+    if (!bt && !b->is_contiguous())
+        bt = contiguous_storage(b);
+    VarPtr biast;
+    if (bias && !bias->is_contiguous())
+        biast = contiguous_storage(bias);
+    if (at || bt || biast) {
         VarPtr cp;
         if (bias) {
             static auto make_biased = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>(
                 "cublas_matmul");
-            cp = make_biased(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, fp32_output, bias);
+            cp = make_biased(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, fp32_output,
+                             biast ? biast.ptr : bias);
         } else {
             cp = make_cublas_matmul(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, fp32_output);
         }

@@ -1915,12 +1915,30 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
         numel *= s
     order = sorted(range(rank), key=lambda d: -stride[d])
     permuted = [size[d] for d in order]
-    if [stride[d] for d in order] != _dense_strides(permuted):
-        return None
-    window = flat[storage_offset:storage_offset + numel]
-    if int(window.shape[0]) != numel:
-        return None
-    view = window.reshape(permuted)
+    p_strides = [stride[d] for d in order]
+    if p_strides == _dense_strides(permuted):
+        window = flat[storage_offset:storage_offset + numel]
+        if int(window.shape[0]) != numel:
+            return None
+        view = window.reshape(permuted)
+    elif rank == 1:
+        stop = storage_offset + (permuted[0] - 1) * p_strides[0] + 1
+        return flat[storage_offset:stop:p_strides[0]]
+    else:
+        outer_step = p_strides[-1]
+        if any(p_strides[k] % p_strides[k + 1] != 0 for k in range(rank - 1)):
+            return None
+        grid_dims = [permuted[0]] + [p_strides[k] // p_strides[k + 1] for k in range(rank - 1)]
+        if any(permuted[k] > grid_dims[k] for k in range(rank)):
+            return None
+        grid_numel = 1
+        for gdim in grid_dims:
+            grid_numel *= gdim
+        stop = storage_offset + (grid_numel - 1) * outer_step + 1
+        if stop > int(flat.shape[0]):
+            return None
+        window = flat[storage_offset:stop:outer_step].reshape(grid_dims)
+        view = window[tuple(slice(0, p) for p in permuted)]
     if order == list(range(rank)):
         return view
     inverse = [0] * rank
@@ -1980,9 +1998,10 @@ def _as_strided(self, size, stride, storage_offset=0):
     view = _as_strided_as_view(flat, size, stride, int(storage_offset))
     if view is not None:
         return view
+    g = get_install_context(_owner.jt).target_namespace
     idx = None
     for d in range(len(size)):
-        ar = _owner.jt.arange(size[d], dtype="int64") * stride[d]
+        ar = g.arange(size[d], dtype=g.int64, device=flat.device) * stride[d]
         shp = [1] * len(size)
         shp[d] = size[d]
         ar = ar.reshape(shp)

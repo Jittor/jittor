@@ -151,7 +151,7 @@ def relu(x, inplace=False):
     return jt.unary(x, "relu")
 
 
-def leaky_relu(x, scale=0.01, negative_slope=None, inplace=False):
+def leaky_relu(x, scale=0.01, inplace=False, *, negative_slope=None):
     # torch spells the slope `negative_slope` (+ an `inplace` flag); accept both.
     if negative_slope is not None:
         scale = negative_slope
@@ -618,8 +618,11 @@ def prelu(x, weight):
                 f"prelu: weight with {weight.numel()} parameters cannot be applied to a 0-D input"
             )
         ch_dim = 0 if x.ndim == 1 else 1
-        assert weight.numel() == x.size(ch_dim), \
-            "weight (number of parameters) does not match input channels in prelu"
+        if weight.numel() != x.size(ch_dim):
+            raise jt.JittorShapeError(
+                f"prelu: weight has {weight.numel()} parameters, but expected 1 or {x.size(ch_dim)} "
+                f"to match input shape {list(x.shape)}"
+            )
         dims = [i for i in range(x.ndim) if i != ch_dim]
         w = weight.broadcast(x, dims) if dims else weight
     else:

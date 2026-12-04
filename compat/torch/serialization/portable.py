@@ -1,6 +1,7 @@
 """Public Torch save/load and portable tensor payload conversion."""
 import os as _os_pickle
 import pickle as _pickle
+from collections import OrderedDict as _OrderedDict
 from threading import Event as _Event
 import numpy as np
 import jittor as jt
@@ -98,7 +99,11 @@ def _to_portable(obj, snapshots, shared_storages=None):
     if isinstance(obj, (_t.FunctionType, _t.LambdaType, _t.MethodType, _t.BuiltinFunctionType)):
         return None
     if isinstance(obj, dict):
-        return {k: _to_portable(v, snapshots, shared_storages) for k, v in obj.items()}
+        cls = _OrderedDict if isinstance(obj, _OrderedDict) else dict
+        out = cls((k, _to_portable(v, snapshots, shared_storages)) for k, v in obj.items())
+        if isinstance(out, _OrderedDict) and hasattr(obj, "_metadata"):
+            out._metadata = _to_portable(obj._metadata, snapshots, shared_storages)
+        return out
     if isinstance(obj, (list, tuple)):
         items = [_to_portable(v, snapshots, shared_storages) for v in obj]
         # Coerce list/tuple SUBCLASSES (e.g. the shim's local _ParamList in
@@ -177,7 +182,11 @@ def _from_portable(obj, source_devices, _storage_memo=None, _view_specs=None):
                 value = g.nn.Parameter(value, requires_grad=value.requires_grad)
             source_devices[id(value)] = obj.get("device", "cpu")
             return value
-        return {k: _from_portable(v, source_devices, _storage_memo, _view_specs) for k, v in obj.items()}
+        cls = _OrderedDict if isinstance(obj, _OrderedDict) else dict
+        out = cls((k, _from_portable(v, source_devices, _storage_memo, _view_specs)) for k, v in obj.items())
+        if isinstance(out, _OrderedDict) and hasattr(obj, "_metadata"):
+            out._metadata = _from_portable(obj._metadata, source_devices, _storage_memo, _view_specs)
+        return out
     if isinstance(obj, (list, tuple)):
         t = type(obj)
         values = [_from_portable(v, source_devices, _storage_memo, _view_specs) for v in obj]
@@ -318,9 +327,18 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
     if map_location is None and not source_devices:
         return obj
     if isinstance(obj, dict):
-        return {k: _apply_map_location(v, map_location, _depth + 1, source_devices,
-                                       _view_specs, _moved_storages)
-                for k, v in obj.items()}
+        cls = _OrderedDict if isinstance(obj, _OrderedDict) else dict
+        out = cls(
+            (k, _apply_map_location(v, map_location, _depth + 1, source_devices,
+                                    _view_specs, _moved_storages))
+            for k, v in obj.items()
+        )
+        if isinstance(out, _OrderedDict) and hasattr(obj, "_metadata"):
+            out._metadata = _apply_map_location(
+                obj._metadata, map_location, _depth + 1, source_devices,
+                _view_specs, _moved_storages,
+            )
+        return out
     if isinstance(obj, (list, tuple)):
         built = [_apply_map_location(v, map_location, _depth + 1, source_devices,
                                      _view_specs, _moved_storages) for v in obj]
@@ -498,10 +516,11 @@ def load(f, map_location=None, pickle_module=None, *, weights_only=None,
         _zip = False
     if _zip:
         source_devices = {}
+        view_specs = {}
         return _apply_map_location(
             _load_torch_pt(f, weights_only=weights_only, source_devices=source_devices,
-                           map_location=map_location),
-            map_location, source_devices=source_devices)
+                           map_location=map_location, view_specs=view_specs),
+            map_location, source_devices=source_devices, _view_specs=view_specs)
     if path is not None and path.lower().endswith((".pth", ".pt", ".bin")) and _is_legacy_torch_pickle(path):
         if weights_only:
             raise _pickle.UnpicklingError(

@@ -164,6 +164,23 @@ void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& ow
             return value->placement.device.backend == BackendId::Cpu;
         return value->flag(VarFlags::_host_resident) || !runtime_use_cuda();
     };
+    auto format_placement = [](TensorPlacement p) -> string {
+        if (p.device.backend == BackendId::Cpu) return "cpu";
+        const char* name = backend_ops(p.device.backend).name;
+        string label = (name && name[0]) ? string(name) : string("accelerator");
+        if (p.device.index >= 0) label += ":" + S(p.device.index);
+        return label;
+    };
+    auto backend_title = [](BackendId b) -> const char* {
+        switch (b) {
+            case BackendId::Cpu: return "CPU";
+            case BackendId::Cuda: return "CUDA";
+            case BackendId::Acl: return "ACL";
+            case BackendId::Rocm: return "ROCm";
+            case BackendId::Corex: return "CoreX";
+            default: return "accelerator";
+        }
+    };
     TensorPlacement target;
     for (auto* slot : inputs) {
         auto* value = *slot;
@@ -173,10 +190,16 @@ void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& ow
                     || value->flag(VarFlags::_is_constant))) continue;
         if (is_cpu_zero_dim_scalar(value)) continue;
         USER_CHECK(!target.explicit_backend || target == value->placement)
-            << "Expected all tensor inputs on the same backend and device"
-            << ((target.device.backend == value->placement.device.backend
+            << "Expected all tensor inputs on the same backend and device, but found "
+            >> format_placement(target) << "and " >> format_placement(value->placement)
+            >> ((target.device.backend == value->placement.device.backend
                     && target.device.backend != BackendId::Cpu)
-                ? " (expected all inputs to be on the same CUDA device)" : "");
+                ? (string(" (expected all inputs to be on the same ")
+                   + backend_title(target.device.backend)
+                   + " device). Move one side with .to(\""
+                   + format_placement(target) + "\") / .to_device() first.")
+                : (string(" (mixing CPU and accelerator tensors requires an explicit device copy, e.g. .to(\"")
+                   + format_placement(target) + "\") or .cpu())."));
         target = value->placement;
     }
     if (!target.explicit_backend || target.device.backend == BackendId::Cpu) return;

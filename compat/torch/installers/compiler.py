@@ -203,11 +203,34 @@ class OptimizedModule(jt.nn.Module):
     def forward(self, *args, **kwargs):
         return self.execute(*args, **kwargs)
 
+    _WRAPPER_OWNED_ATTRS = frozenset({
+        "_orig_mod", "_replay", "_training_replay", "_auto_graph_replay",
+        "_promoted_eval_step", "is_train", "training",
+        "_modules", "_parameters", "_buffers",
+        "_forward_hooks", "_forward_pre_hooks", "_backward_hooks",
+        "_full_backward_hooks", "_state_dict_hooks",
+        "_load_state_dict_pre_hooks", "_load_state_dict_post_hooks",
+        "_non_persistent_buffers_set",
+    })
+
     def __getattr__(self, name):
         orig = self.__dict__.get("_orig_mod")
         if orig is None or name.startswith("__"):
             raise AttributeError(name)
         return getattr(orig, name)
+
+    def __setattr__(self, name, value):
+        orig = self.__dict__.get("_orig_mod")
+        if (orig is not None and not name.startswith("__")
+                and name not in self._WRAPPER_OWNED_ATTRS):
+            setattr(orig, name, value)
+            for key in ("_replay", "_training_replay"):
+                replay = self.__dict__.get(key)
+                invalidate = getattr(replay, "invalidate", None)
+                if callable(invalidate):
+                    invalidate()
+            return
+        super().__setattr__(name, value)
 
 
 class QuantStub(jt.nn.Module):
@@ -348,11 +371,42 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
         for d in parameters_and_buffers:
             merged.update(d)
         parameters_and_buffers = merged
+    alias_groups = {}
+    if tie_weights:
+        for iter_fn in (getattr(module, "named_parameters", None),
+                        getattr(module, "named_buffers", None)):
+            if not callable(iter_fn):
+                continue
+            try:
+                pairs = list(iter_fn(remove_duplicate=False))
+            except TypeError:
+                pairs = list(iter_fn())
+            for full_name, tensor in pairs:
+                if isinstance(tensor, jt.Var):
+                    alias_groups.setdefault(id(tensor), []).append(full_name)
+    resolved_targets = []
+    seen_targets = {}
+    for name, val in parameters_and_buffers.items():
+        owner, attr = _func_resolve(module, name)
+        orig = getattr(owner, attr, None)
+        names_to_set = [name]
+        if tie_weights and isinstance(orig, jt.Var) and id(orig) in alias_groups:
+            names_to_set = alias_groups[id(orig)]
+        for target_name in names_to_set:
+            t_owner, t_attr = _func_resolve(module, target_name)
+            key = (id(t_owner), t_attr)
+            if key in seen_targets:
+                if seen_targets[key] is not val:
+                    raise ValueError(
+                        f"functional_call received conflicting replacements for tied tensor {target_name!r}"
+                    )
+                continue
+            seen_targets[key] = val
+            resolved_targets.append((t_owner, t_attr, getattr(t_owner, t_attr, None), val))
     saved = []
     try:
-        for name, val in parameters_and_buffers.items():
-            owner, attr = _func_resolve(module, name)
-            saved.append((owner, attr, getattr(owner, attr, None)))
+        for owner, attr, orig, val in resolved_targets:
+            saved.append((owner, attr, orig))
             setattr(owner, attr, val)
         return module(*args, **kwargs)
     finally:
@@ -360,16 +414,30 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
             setattr(owner, attr, orig)
 
 
+def _prepare_diff_input(value):
+    if isinstance(value, jt.Var) and value.is_stop_grad():
+        alias = value.clone()
+        alias.start_grad()
+        return alias
+    return value
+
+
 def _func_grad_core(f, argnums, has_aux, want_value):
     def wrapped(*args, **kwargs):
         single = isinstance(argnums, int)
         nums = (argnums,) if single else tuple(argnums)
-        inputs = [args[i] for i in nums]
-        out = f(*args, **kwargs)
-        aux = None
-        if has_aux:
-            out, aux = out
-        grads = jt.grad(out, inputs)            # list, aligned with inputs
+        call_args = list(args)
+        with jt.enable_grad():
+            inputs = []
+            for idx in nums:
+                diff_arg = _prepare_diff_input(call_args[idx])
+                call_args[idx] = diff_arg
+                inputs.append(diff_arg)
+            out = f(*call_args, **kwargs)
+            aux = None
+            if has_aux:
+                out, aux = out
+            grads = jt.grad(out, inputs)            # list, aligned with inputs
         g0 = grads[0] if single else tuple(grads)
         if want_value:
             val = (out, aux) if has_aux else out
@@ -389,12 +457,15 @@ def _func_grad_and_value(f, argnums=0, has_aux=False):
 def _jacrev(f, argnums=0):
     # reverse-mode Jacobian: one backward pass per scalar output component.
     def wrapped(*args, **kwargs):
-        x = args[argnums]
-        out = f(*args, **kwargs)
-        flat = out.reshape(-1)
-        rows = [jt.grad(flat[i], [x])[0].reshape(-1) for i in range(int(flat.shape[0]))]
-        J = jt.stack(rows, dim=0)
-        return J.reshape(list(out.shape) + list(x.shape))
+        call_args = list(args)
+        with jt.enable_grad():
+            x = _prepare_diff_input(call_args[argnums])
+            call_args[argnums] = x
+            out = f(*call_args, **kwargs)
+            flat = out.reshape(-1)
+            rows = [jt.grad(flat[i], [x])[0].reshape(-1) for i in range(int(flat.shape[0]))]
+            J = jt.stack(rows, dim=0)
+            return J.reshape(list(out.shape) + list(x.shape))
     return wrapped
 
 

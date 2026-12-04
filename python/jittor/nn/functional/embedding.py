@@ -102,10 +102,12 @@ def embedding_bag(
     mode="mean",
     per_sample_weights=None,
 ):
-    assert mode in ("sum", "mean", "max"), "unsupported mode {} in embedding_bag".format(mode)
+    if mode not in ("sum", "mean", "max"):
+        raise jt.JittorValueError(f"embedding_bag: unsupported mode {mode!r}; expected one of 'sum', 'mean', 'max'")
     input = input if isinstance(input, jt.Var) else jt.array(input)
     if input.ndim == 1:
-        assert offsets is not None, "offsets has to be provided when input is 1-D in embedding_bag"
+        if offsets is None:
+            raise jt.JittorValueError("embedding_bag: offsets has to be provided when input is 1-D")
         offsets = offsets if isinstance(offsets, jt.Var) else jt.array(offsets)
         ends = jt.concat(
             [offsets[1:], jt.array([input.shape[0]]).cast(offsets.dtype)],
@@ -125,8 +127,11 @@ def embedding_bag(
             values = weight[input[start:end]]
             if sample_weights is not None and mode == "sum":
                 values = values * sample_weights[start:end].reshape((-1, 1))
-            if mode == "max":
-                bag = values.max(dim=0)
+            if start == end:
+                bag = values.sum(dim=0)
+            elif mode == "max":
+                from jittor_core import ops as _native_ops
+                bag = _native_ops.reduce_maximum(values, 0)
             elif mode == "mean":
                 bag = values.mean(dim=0)
             else:
@@ -134,7 +139,10 @@ def embedding_bag(
             bags.append(bag.reshape((1, -1)))
         return jt.concat(bags, dim=0)
 
-    assert input.ndim == 2, "input must be 1-D or 2-D in embedding_bag"
+    if input.ndim != 2:
+        raise jt.JittorShapeError(
+            f"embedding_bag: input must be 1-D or 2-D, got shape {list(input.shape)}"
+        )
     values = weight[input]
     if per_sample_weights is not None and mode == "sum":
         sample_weights = (
@@ -144,7 +152,8 @@ def embedding_bag(
         )
         values = values * sample_weights.reshape(sample_weights.shape + (1,))
     if mode == "max":
-        return values.max(dim=1)
+        from jittor_core import ops as _native_ops
+        return _native_ops.reduce_maximum(values, 1)
     if mode == "mean":
         return values.mean(dim=1)
     return values.sum(dim=1)

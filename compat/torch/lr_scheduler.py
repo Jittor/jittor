@@ -362,15 +362,30 @@ class ChainedScheduler:
         for s in self._scheds: s.step()
     def get_last_lr(self):
         return self._scheds[-1].get_last_lr()
-    def state_dict(self): return {}
-    def load_state_dict(self, sd): pass
+    def state_dict(self):
+        return {"_schedulers": [s.state_dict() for s in self._scheds]}
+    def load_state_dict(self, sd):
+        children = sd.get("_schedulers")
+        if children is not None:
+            if len(children) != len(self._scheds):
+                raise ValueError("ChainedScheduler checkpoint has a different number of schedulers")
+            for scheduler, child in zip(self._scheds, children):
+                scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
 
 
 class ReduceLROnPlateau:
     def __init__(self, optimizer, mode="min", factor=0.1, patience=10, threshold=1e-4,
-                 min_lr=0.0, **k):
+                 threshold_mode="rel", cooldown=0, min_lr=0.0, eps=1e-8, **k):
+        if mode not in ("min", "max"):
+            raise ValueError(f"mode {mode!r} is unknown; expected 'min' or 'max'")
+        if threshold_mode not in ("rel", "abs"):
+            raise ValueError(f"threshold_mode {threshold_mode!r} is unknown; expected 'rel' or 'abs'")
         self.optimizer = optimizer; self.mode = mode; self.factor = factor
         self.patience = patience; self.threshold = threshold
+        self.threshold_mode = threshold_mode
+        self.cooldown = int(cooldown)
+        self.cooldown_counter = 0
+        self.eps = float(eps)
         n_groups = max(1, len(getattr(optimizer, "param_groups", ())))
         if isinstance(min_lr, (list, tuple)):
             if len(min_lr) != n_groups:
@@ -389,26 +404,41 @@ class ReduceLROnPlateau:
             return [float(pg.get("lr", default_lr)) for pg in pgs]
         return [float(getattr(self.optimizer, "lr", 0.0))]
 
+    def _is_better(self, current, best):
+        if self.mode == "min" and self.threshold_mode == "rel":
+            return current < best * (1.0 - self.threshold)
+        if self.mode == "min" and self.threshold_mode == "abs":
+            return current < best - self.threshold
+        if self.mode == "max" and self.threshold_mode == "rel":
+            return current > best * (1.0 + self.threshold)
+        return current > best + self.threshold
+
     def step(self, metric=None, epoch=None):
         if metric is None: return
         m = float(metric)
-        better = (self.best is None or
-                  (m < self.best - self.threshold if self.mode == "min"
-                   else m > self.best + self.threshold))
+        better = self.best is None or self._is_better(m, self.best)
         if better:
-            self.best = m; self.num_bad = 0
+            self.best = m
+            self.num_bad = 0
         else:
             self.num_bad += 1
-            if self.num_bad > self.patience:
-                cur_lrs = self._current_lrs()
-                min_lrs = self.min_lrs
-                if len(min_lrs) < len(cur_lrs):
-                    min_lrs = list(min_lrs) + [min_lrs[-1] if min_lrs else 0.0] * (len(cur_lrs) - len(min_lrs))
-                new_lrs = [max(floor, lr * self.factor) for lr, floor in zip(cur_lrs, min_lrs)]
-                _set_lrs(self.optimizer, new_lrs)
-                self._last_lr = list(new_lrs)
-                self.num_bad = 0
-                return
+        if self.cooldown_counter > 0:
+            self.cooldown_counter -= 1
+            self.num_bad = 0
+        if self.num_bad > self.patience:
+            cur_lrs = self._current_lrs()
+            min_lrs = self.min_lrs
+            if len(min_lrs) < len(cur_lrs):
+                min_lrs = list(min_lrs) + [min_lrs[-1] if min_lrs else 0.0] * (len(cur_lrs) - len(min_lrs))
+            new_lrs = [
+                max(floor, lr * self.factor) if (lr - max(floor, lr * self.factor)) > self.eps else lr
+                for lr, floor in zip(cur_lrs, min_lrs)
+            ]
+            _set_lrs(self.optimizer, new_lrs)
+            self._last_lr = list(new_lrs)
+            self.cooldown_counter = self.cooldown
+            self.num_bad = 0
+            return
         self._last_lr = self._current_lrs()
 
     def get_last_lr(self):

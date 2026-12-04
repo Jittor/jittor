@@ -31,13 +31,15 @@ class _NestedTensor:
     is_nested = True
 
     def __init__(self, tensors, ragged_idx=None):
-        assert len(tensors) > 0, "nested tensor requires at least one tensor"
+        if len(tensors) == 0:
+            raise ValueError("nested tensor requires at least one tensor")
         self._tensors = [t if isinstance(t, jt.Var) else jt.array(t) for t in tensors]
         sample_dim = int(self._tensors[0].ndim)
         self._ragged_idx = 1 if ragged_idx is None else int(ragged_idx)
-        assert 1 <= self._ragged_idx <= sample_dim, (
-            f"ragged_idx must be in [1, {sample_dim}], got {self._ragged_idx}"
-        )
+        if not (1 <= self._ragged_idx <= sample_dim):
+            raise ValueError(
+                f"ragged_idx must be in [1, {sample_dim}], got {self._ragged_idx}"
+            )
         cat_dim = self._ragged_idx - 1
         self._values = jt.concat(self._tensors, dim=cat_dim)
         lengths = [int(t.shape[cat_dim]) for t in self._tensors]
@@ -189,27 +191,38 @@ class _NestedTensor:
 
     def to_padded_tensor(self, padding=0, output_size=None):
         cat_dim = self._ragged_idx - 1
-        arrays = [np.asarray(t.numpy()) for t in self._tensors]
-        max_len = max(arr.shape[cat_dim] for arr in arrays)
-        sample_shape = list(arrays[0].shape)
+        rows = self._rows()
+        max_len = max(int(row.shape[cat_dim]) for row in rows)
+        sample_shape = [int(s) for s in rows[0].shape]
         if output_size is not None:
             output_size = tuple(int(x) for x in output_size)
-            assert len(output_size) == 1 + len(sample_shape), (
-                f"output_size length {len(output_size)} does not match nested tensor dim {1 + len(sample_shape)}"
-            )
-            assert output_size[0] == len(arrays), (
-                f"output_size batch {output_size[0]} does not match nested tensor batch {len(arrays)}"
-            )
+            if len(output_size) != 1 + len(sample_shape):
+                raise ValueError(
+                    f"output_size length {len(output_size)} does not match nested tensor dim {1 + len(sample_shape)}"
+                )
+            if output_size[0] != len(rows):
+                raise ValueError(
+                    f"output_size batch {output_size[0]} does not match nested tensor batch {len(rows)}"
+                )
             sample_shape = list(output_size[1:])
-            assert sample_shape[cat_dim] >= max_len, "output_size is smaller than the longest nested sample"
+            if sample_shape[cat_dim] < max_len:
+                raise ValueError(
+                    f"output_size[{1 + cat_dim}]={sample_shape[cat_dim]} is smaller than the longest nested sample ({max_len})"
+                )
         else:
             sample_shape[cat_dim] = max_len
-        out = np.full((len(arrays), *sample_shape), padding, dtype=_jittor_dtype_name(arrays[0].dtype))
-        for i, arr in enumerate(arrays):
-            sl = [i] + [slice(None)] * len(sample_shape)
-            sl[1 + cat_dim] = slice(0, arr.shape[cat_dim])
-            out[tuple(sl)] = arr
-        return jt.array(np.ascontiguousarray(out)).cast(_jittor_dtype_name(self.dtype))
+        target_len = sample_shape[cat_dim]
+        owner = compatibility_owner(jt)
+        padded_rows = []
+        for row in rows:
+            cur_len = int(row.shape[cat_dim])
+            if cur_len < target_len:
+                pad_shape = [int(s) for s in row.shape]
+                pad_shape[cat_dim] = target_len - cur_len
+                pad_chunk = owner.full(pad_shape, padding, dtype=self.dtype, device=row.device)
+                row = owner.cat([row, pad_chunk], dim=cat_dim)
+            padded_rows.append(row)
+        return owner.stack(padded_rows, dim=0)
 
     def __len__(self):
         return len(self._tensors)

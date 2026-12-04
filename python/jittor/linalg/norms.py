@@ -111,7 +111,11 @@ def matrix_norm(x, ord='fro', dim=(-2, -1), keepdim=False):
         return out
 
     if ord == 'fro':
-        res = jt.sqrt((x * x).sum(dims=[d0, d1]))
+        if _jittor_dtype_name(x.dtype).startswith("complex"):
+            absx = jt.abs(x)
+            res = jt.sqrt((absx * absx).sum(dims=[d0, d1]))
+        else:
+            res = jt.sqrt((x * x).sum(dims=[d0, d1]))
         return _restore(res, [d0, d1])
     if ord == 'nuc':
         # move matrix dims to the end, take sum of singular values

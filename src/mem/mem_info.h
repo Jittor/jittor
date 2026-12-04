@@ -98,7 +98,9 @@ void reset_device_memory_accumulated(int device);
  * allocated and how much reserved but unallocated.
  */
 string device_out_of_memory_message(int device, int64 requested, int64 free_bytes,
-                                    int64 total_bytes, int64 process_bytes);
+                                    int64 total_bytes, int64 process_bytes,
+                                    const char* backend_name = "CUDA",
+                                    const char* device_kind = "GPU");
 
 /**
  * Every byte the pools have handed out for Vars on one device since the

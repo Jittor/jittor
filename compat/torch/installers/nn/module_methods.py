@@ -433,6 +433,8 @@ def _find_state_owner(root, key):
                 obj = obj.layers[part]
             elif str(part).isdigit() and int(part) in obj.layers:
                 obj = obj.layers[int(part)]
+            elif hasattr(obj, part):
+                obj = getattr(obj, part)
             else:
                 return None, None
         elif hasattr(obj, part):
@@ -451,6 +453,8 @@ def _find_state_target(root, key):
                 obj = obj.layers[part]
             elif str(part).isdigit() and int(part) in obj.layers:
                 obj = obj.layers[int(part)]
+            elif hasattr(obj, part):
+                obj = getattr(obj, part)
             else:
                 return None
         elif hasattr(obj, part):

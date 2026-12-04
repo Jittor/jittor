@@ -231,6 +231,7 @@ JittorInternalError = jittor_utils.cc.JittorInternalError
 JittorIndexError = jittor_utils.cc.JittorIndexError
 JittorTypeError = jittor_utils.cc.JittorTypeError
 JittorShapeError = jittor_utils.cc.JittorShapeError
+JittorValueError = jittor_utils.cc.JittorValueError
 JittorOutOfMemoryError = jittor_utils.cc.JittorOutOfMemoryError
 
 _ran_post_process = False
