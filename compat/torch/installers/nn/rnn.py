@@ -22,6 +22,7 @@ def _rnn_index_tensor(x, order, batch_first):
     return _jt.stack([x[:, i] for i in order], dim=1)
 
 def _rnn_pad_sequence(sequences, batch_first=False, padding_value=0.0):
+    from jittor._core.var import device_scope_like
     seqs = list(sequences)
     if not seqs:
         raise ValueError("pad_sequence expects a non-empty sequence list")
@@ -31,7 +32,8 @@ def _rnn_pad_sequence(sequences, batch_first=False, padding_value=0.0):
     for s in seqs:
         pad_len = max_len - _builtins_rnn.int(s.shape[0])
         if pad_len > 0:
-            pad = _jt.ones((pad_len,) + trailing, dtype=s.dtype) * padding_value
+            with device_scope_like(s, prefer_reference=True):
+                pad = _jt.full((pad_len,) + trailing, padding_value, dtype=s.dtype)
             s = _jt.concat([s, pad], dim=0)
         padded.append(s)
     out = _jt.stack(padded, dim=0)

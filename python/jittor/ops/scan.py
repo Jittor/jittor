@@ -213,6 +213,8 @@ def cumsum(x, dim=None):
     if result is not None:
         return result
     shape = list(x.shape)
+    if len(shape) == 0:
+        return x.clone()
     last = max(len(shape) - 1, 0)
     order = None
     if dim != last:
@@ -249,7 +251,7 @@ def cumprod(x,dim=None):
         _ensure_scan_bindings()
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
-    if x.numel() == 0:
+    if x.ndim == 0 or x.numel() == 0:
         return x.clone()
     can_scan = isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0
     if can_scan and (x.is_finished or str(x.dtype) not in ("float32", "torch.float32")):

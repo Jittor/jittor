@@ -713,36 +713,8 @@ def _cross_entropy(input, target, weight=None, size_average=None,
 
 def _pdist(input, p=2.0):
     """Computes the p-norm distance between every pair of row vectors in ``input`` (2D)."""
-    if input.ndim != 2:
-        raise RuntimeError(f"pdist only supports 2D tensors, got: {input.ndim}D")
-    p = float(p)
-    if p < 0:
-        raise ValueError(f"pdist requires non-negative p, got {p}")
-    n = int(input.shape[0])
-    from jittor._core.var import device_scope_like
-    with device_scope_like(input):
-        if n <= 1:
-            return jt.empty((0,), dtype=input.dtype)
-        # Build upper-triangular pair indices (i < j)
-        rows = []
-        cols = []
-        for i in range(n):
-            for j in range(i + 1, n):
-                rows.append(i)
-                cols.append(j)
-        idx_i = jt.array(rows, dtype="int64")
-        idx_j = jt.array(cols, dtype="int64")
-        diff = jt.abs(input[idx_i] - input[idx_j])
-        if p == 0.0:
-            return (diff != 0).cast(input.dtype).sum(dim=-1)
-        if p == 1.0:
-            return diff.sum(dim=-1)
-        if p == float("inf"):
-            m = diff.max(dim=-1)
-            return m.values if hasattr(m, "values") else m
-        if p == 2.0:
-            return jt.sqrt((diff * diff).sum(dim=-1))
-        return (diff ** p).sum(dim=-1) ** (1.0 / p)
+    from ..numerical.distance import _pdist_impl
+    return _pdist_impl(input, p=p)
 
 
 def _wrap_conv_input_kw(fn):

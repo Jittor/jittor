@@ -1080,6 +1080,64 @@ PyObject* VarHolder::view_base_object() {
     return owner;
 }
 
+PyObject* VarHolder::storage_view_base_object() {
+    PyObject* owner = (view && view->base && view->base->python_owner)
+        ? view->base->python_owner : Py_None;
+    Py_INCREF(owner);
+    return owner;
+}
+
+VarHolder* VarHolder::storage_flat_view() {
+    if (!var->is_finished() || (!var->mem_ptr && var->size)) {
+        ExecutorEntryScope entry;
+        runtime_executor().run_sync({var}, false, false);
+    }
+    if (!var->mem_ptr || !var->allocator) {
+        NanoVector flat_shape;
+        flat_shape.push_back(var->num);
+        return new VarHolder(make_storage_reshape(var, flat_shape));
+    }
+    size_t dsize = var->dsize();
+    size_t span = (size_t)var->storage_span_bytes();
+    size_t total_bytes = var->storage_offset_bytes + span;
+    if (total_bytes == 0) {
+        NanoVector flat_shape;
+        flat_shape.push_back(0);
+        return new VarHolder(make_storage_reshape(var, flat_shape));
+    }
+    if (var->storage_offset_bytes == 0 && var->is_contiguous() && var->shape.size() == 1) {
+        return new VarHolder(ready_storage_alias(this));
+    }
+    NanoVector flat_shape;
+    NanoString dt = var->dtype();
+    if (dsize > 0 && total_bytes % dsize == 0) {
+        flat_shape.push_back((int64)(total_bytes / dsize));
+    } else {
+        dt = ns_uint8;
+        flat_shape.push_back((int64)total_bytes);
+    }
+    if (var->allocator->can_share()
+            && var->allocator->share_with(total_bytes, var->allocation, 0)) {
+        VarPtr flat(flat_shape, dt);
+        flat->device_id = var->device_id;
+        flat->placement = var->placement;
+        flat->set_flag(VarFlags::_host_resident, var->flag(VarFlags::_host_resident));
+        flat->set_stop_grad();
+        flat->set_storage_version(var->storage_version_token());
+        flat->mem_ptr = ((char*)var->mem_ptr) - var->storage_offset_bytes;
+        flat->storage_offset_bytes = 0;
+        flat->allocation = var->allocation;
+        flat->allocator = var->allocator;
+        share_group_link(var, flat.ptr);
+        flat->autograd_alias = std::make_shared<AutogradAliasState>();
+        flat->autograd_alias->version = ensure_autograd_alias()->version;
+        flat->autograd_alias->creation_version = *flat->autograd_alias->version;
+        flat->finish_pending_liveness();
+        return new VarHolder(move(flat));
+    }
+    return new VarHolder(ready_storage_alias(this));
+}
+
 void VarHolder::drop_view() {
     if (!view) return;
     auto* previous = view;

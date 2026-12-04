@@ -401,7 +401,7 @@ class TestTorchNumericalFidelity(unittest.TestCase):
                 self.assertIn("device", record.detail)
                 self.assertIn("out", record.detail)
         self.assertIn(
-            "clamp", fidelity.fidelity_of("torch.nan_to_num").detail)
+            "finite", fidelity.fidelity_of("torch.nan_to_num").detail)
 
     def test_type_accepts_typed_tensor_class(self):
         with _native_jittor.flag_scope(use_cuda=0):
@@ -418,14 +418,13 @@ class TestTorchNumericalFidelity(unittest.TestCase):
         np.testing.assert_array_equal(actual, np.nan_to_num(values))
         np.testing.assert_array_equal(method, np.nan_to_num(values, nan=7.0))
 
-    def test_nan_to_num_custom_bounds_clamp_as_the_detail_records(self):
-        # The documented deviation: a narrow posinf also pulls finite values
-        # down to it, because the implementation is a clamp.
+    def test_nan_to_num_custom_bounds_preserve_finite_values(self):
+        # Custom posinf/neginf only replace +-inf without clamping finite values.
         values = np.array([np.inf, 500.0, 1.0], dtype="float32")
         with _native_jittor.flag_scope(use_cuda=0):
             actual = torch.nan_to_num(torch.tensor(values), posinf=100.0).numpy()
         np.testing.assert_array_equal(
-            actual, np.array([100.0, 100.0, 1.0], dtype="float32"))
+            actual, np.array([100.0, 500.0, 1.0], dtype="float32"))
 
     def test_logaddexp_matches_numpy_and_survives_overflow(self):
         left = np.array([-3.0, 0.0, 700.0], dtype="float32")

@@ -467,28 +467,54 @@ def nan_to_num_(input, nan=0.0, posinf=None, neginf=None):
         return result
 
 
-def _copysign_impl(input, other):
+def _copysign_impl(input, other, *, out=None):
     from . import (
         jt,
     )
-    sign = (other >= 0).float32() * 2 - 1
-    return jt.abs(input) * sign
+    from ..core import _promote_to_float_dtype, _write_tensor_out
+    from jittor._core.var import device_scope_like
+    from jittor.ops.numerical import _simple_for
+    orig_inputs = (input, other)
+    other_is_var = isinstance(other, jt.Var)
+    if not isinstance(input, jt.Var):
+        if other_is_var:
+            with device_scope_like(other, prefer_reference=True):
+                input = jt.array(input)
+        else:
+            input = jt.array(input)
+    out_dn = _promote_to_float_dtype(input, other)
+    if str(input.dtype).replace("torch.", "") != out_dn:
+        input = input.cast(out_dn)
+    mag = jt.abs(input)
+    if other_is_var:
+        other_dn = str(other.dtype).replace("torch.", "")
+        if other_dn in ("float16", "bfloat16"):
+            neg = _simple_for(other.cast("float32"), "signbit(x)")
+        elif other_dn in ("float32", "float64"):
+            neg = _simple_for(other, "signbit(x)")
+        else:
+            neg = other < 0
+        result = jt.ternary(neg, -mag, mag)
+    else:
+        import math as _math
+        neg = _math.copysign(1.0, float(other)) < 0
+        result = -mag if neg else mag
+    if out is not None:
+        return _write_tensor_out(out, result, "copysign", inputs=orig_inputs)
+    return result
 
 
-def copysign(input, other):
+def copysign(input, other, *, out=None):
     """Copy the sign of ``other`` onto the magnitude of ``input``."""
     from . import (
         _copysign_impl,
     )
-    return _copysign_impl(input, other)
+    return _copysign_impl(input, other, out=out)
 
 
 def _xlogy_impl(input, other):
-    from . import (
-        jt,
-    )
-    return jt.ternary(
-        input == 0, jt.zeros_like(input), input * jt.log(other))
+    from jittor.ops.numerical import _xlogy_safe
+    return _xlogy_safe(input, other)
 
 
 def xlogy(input, other):
@@ -500,7 +526,26 @@ def xlogy(input, other):
 
 
 def _heaviside_impl(input, values):
-    return (input > 0).float32() + (input == 0).float32() * values
+    from . import (
+        jt,
+    )
+    from jittor._core.var import device_scope_like
+    if isinstance(values, jt.Var):
+        in_dn = str(input.dtype).replace("torch.", "")
+        val_dn = str(values.dtype).replace("torch.", "")
+        if in_dn != val_dn:
+            raise RuntimeError(
+                f"heaviside is not yet implemented for tensors with different dtypes "
+                f"(got {input.dtype} and {values.dtype})."
+            )
+        vals = values
+    else:
+        with device_scope_like(input, prefer_reference=True):
+            vals = jt.full_like(input, values).stop_grad()
+    with device_scope_like(input, prefer_reference=True):
+        zeros = jt.zeros_like(input).stop_grad()
+        ones = jt.ones_like(input).stop_grad()
+        return jt.ternary(input > 0, ones, jt.ternary(input == 0, vals, zeros))
 
 
 def heaviside(input, values):
@@ -544,7 +589,9 @@ def _isclose_impl(a, b, rtol=1e-5, atol=1e-8, equal_nan=False, **kwargs):
     from . import (
         jt,
     )
-    out = jt.abs(a - b) <= (atol + rtol * jt.abs(b))
+    finite = jt.isfinite(a) & jt.isfinite(b)
+    close_finite = jt.abs(a - b) <= (atol + rtol * jt.abs(b))
+    out = jt.ternary(finite, close_finite, a == b)
     if equal_nan:
         out = out | (jt.isnan(a) & jt.isnan(b))
     return out

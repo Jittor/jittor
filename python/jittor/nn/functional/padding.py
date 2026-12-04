@@ -191,7 +191,8 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
                     )
                 )
 
-    result = x.reindex(out_shape, out_dims, overflow_value=float(value))
+    overflow_val = 0.0 if value is None else float(value)
+    result = x.reindex(out_shape, out_dims, overflow_value=overflow_val)
     return channels_last_view(result) if source is not None else result
 
 

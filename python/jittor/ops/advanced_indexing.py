@@ -439,9 +439,16 @@ Example::
 def isin(elements, test_elements, assume_unique=False, invert=False):
 
     import jittor as jt
-    elements = elements.unsqueeze(-1)
-    test_elements = test_elements.unsqueeze(0)
-    comparison = elements == test_elements
+    if not isinstance(elements, Var):
+        elements = jt.array(elements)
+    if not isinstance(test_elements, Var):
+        test_elements = jt.array(test_elements)
+    flat_test = test_elements.reshape((-1,))
+    if flat_test.numel() == 0:
+        from .._core.var import _zeros_with_frontend
+        res = _zeros_with_frontend(elements, elements.shape, "bool")
+        return jt.logical_not(res) if invert else res
+    comparison = elements.unsqueeze(-1) == flat_test
     result = comparison.any(dim=-1)
 
     if invert:

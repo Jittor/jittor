@@ -71,7 +71,15 @@ class RelaxedBernoulli(Bernoulli):
 
     def rsample(self, sample_shape=None):
         import jittor as jt
-        return jt.sigmoid(self.base_dist.rsample(sample_shape))
+        probs = jt.sigmoid(self.base_dist.rsample(sample_shape))
+        dname = str(probs.dtype).replace("torch.", "")
+        tiny, eps = {
+            "float64": (2.2250738585072014e-308, 2.220446049250313e-16),
+            "float32": (1.1754943508222875e-38, 1.1920928955078125e-07),
+            "float16": (6.103515625e-05, 9.765625e-04),
+            "bfloat16": (1.1754943508222875e-38, 7.8125e-03),
+        }.get(dname, (1.1754943508222875e-38, 1.1920928955078125e-07))
+        return jt.clamp(probs, min_v=tiny, max_v=1.0 - eps)
 
     def _sample_impl(self, sample_shape=None):
         # Must be spelled out: this class derives from the DISCRETE Bernoulli,

@@ -818,8 +818,23 @@ def _clamp(input, min=None, max=None, min_v=None, max_v=None):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_clamp = _native['_native_clamp']
-    return _native_clamp(input, min if min is not None else min_v,
-                         max if max is not None else max_v)
+    lo = min if min is not None else min_v
+    hi = max if max is not None else max_v
+    if isinstance(input, _NativeVar) and (lo is not None or hi is not None):
+        from ..core import _result_type_many
+        ops = [input]
+        if lo is not None:
+            ops.append(lo)
+        if hi is not None:
+            ops.append(hi)
+        target_dn = _result_type_many(*ops)
+        if _jittor_dtype_name(input.dtype) != target_dn:
+            input = input.cast(target_dn)
+        if isinstance(lo, _NativeVar) and _jittor_dtype_name(lo.dtype) != target_dn:
+            lo = lo.cast(target_dn)
+        if isinstance(hi, _NativeVar) and _jittor_dtype_name(hi.dtype) != target_dn:
+            hi = hi.cast(target_dn)
+    return _native_clamp(input, lo, hi)
 
 
 def _comparison_operand(other):
@@ -993,6 +1008,37 @@ class _Storage:
         bytes put that placement past the end of the buffer it was given.
         """
         return _storage_reach_elements(self._var) * _storage_dsize(self._var)
+    def _root_var(self):
+        cur = self._var
+        seen = set()
+        while isinstance(cur, _NativeVar) and id(cur) not in seen:
+            seen.add(id(cur))
+            phys_fn = getattr(cur, "_storage_view_is_physical", None)
+            if callable(phys_fn) and not bool(phys_fn()):
+                break
+            base_fn = getattr(cur, "_storage_view_base_object", None) or getattr(cur, "_view_base_object", None)
+            base = base_fn() if callable(base_fn) else None
+            if base is None or base is cur:
+                break
+            cur = base
+        return cur
+    def _flat_var(self):
+        cur = self._root_var()
+        flat_fn = getattr(cur, "_storage_flat_view", None)
+        if callable(flat_fn):
+            from ...frontend import tensor_frontend
+            with tensor_frontend(type(cur), like=cur):
+                return flat_fn()
+        return cur
+    @property
+    def device(self):
+        return self._var.device
+    def cpu(self):
+        return _Storage(self._flat_var().cpu())
+    def cuda(self, device=None, non_blocking=False):
+        return _Storage(self._flat_var().cuda(device=device, non_blocking=non_blocking))
+    def to(self, *args, **kwargs):
+        return _Storage(self._flat_var().to(*args, **kwargs))
 
 
 def _dense_arithmetic_operand(other):
@@ -2003,6 +2049,134 @@ def _dense_strides(size):
     return strides
 
 
+def _positive_divisors(n, lo=1, hi=None):
+    if hi is None or hi > n:
+        hi = n
+    if n <= 0 or lo > hi:
+        return []
+    factors = []
+    rem = int(n)
+    exp = 0
+    while (rem & 1) == 0:
+        rem >>= 1
+        exp += 1
+    if exp:
+        factors.append((2, exp))
+    f = 3
+    while f * f <= rem:
+        if rem % f == 0:
+            exp = 0
+            while rem % f == 0:
+                rem //= f
+                exp += 1
+            factors.append((f, exp))
+        f += 2
+    if rem > 1:
+        factors.append((rem, 1))
+    divs = [1]
+    for p, exp in factors:
+        cur = []
+        mul = 1
+        for _ in range(exp + 1):
+            for d in divs:
+                val = d * mul
+                if val <= hi:
+                    cur.append(val)
+            mul *= p
+        divs = cur
+    return sorted((d for d in divs if d >= lo), reverse=True)
+
+
+def _find_view_grid(permuted, p_strides, storage_offset, flat_len):
+    import math as _math
+    rank = len(permuted)
+    suffix_span = [0] * (rank + 1)
+    for k in range(rank - 1, -1, -1):
+        suffix_span[k] = suffix_span[k + 1] + (permuted[k] - 1) * p_strides[k]
+    suffix_gcd = [0] * (rank + 1)
+    suffix_gcd[rank - 1] = p_strides[rank - 1]
+    for k in range(rank - 2, -1, -1):
+        suffix_gcd[k] = _math.gcd(p_strides[k], suffix_gcd[k + 1])
+    span0_stride = (permuted[0] - 1) * p_strides[0]
+
+    def _build_result(g):
+        steps = [p_strides[k] // g[k] for k in range(rank)]
+        spans = [(permuted[k] - 1) * steps[k] + 1 for k in range(rank)]
+        grid_dims = [spans[0]] + [g[k - 1] // g[k] for k in range(1, rank)]
+        outer_step = g[-1]
+        base_offset = storage_offset
+        starts = [0] * rank
+        stop = base_offset + span0_stride + g[0] - outer_step + 1
+        if stop > flat_len:
+            for k in range(1, rank):
+                slack = grid_dims[k] - spans[k]
+                if slack <= 0:
+                    continue
+                pull = min(slack, base_offset // g[k])
+                if pull > 0:
+                    starts[k] = pull
+                    base_offset -= pull * g[k]
+            stop = base_offset + span0_stride + g[0] - outer_step + 1
+            if stop > flat_len:
+                return None
+        return base_offset, stop, outer_step, grid_dims, starts, steps
+
+    min_g0 = suffix_span[1] + 1
+    max_g0 = flat_len - span0_stride + p_strides[-1] - 1
+    for g0 in _positive_divisors(p_strides[0], lo=min_g0, hi=max_g0):
+        min_outer = max(1, span0_stride + g0 + 1 - flat_len)
+        if _math.gcd(g0, suffix_gcd[1]) < min_outer:
+            continue
+        failed = set()
+        chosen = [g0]
+
+        def _search(k, prev, rem_offset):
+            state = (k, prev, rem_offset)
+            if state in failed:
+                return None
+            d = _math.gcd(prev, p_strides[k])
+            min_gk = max(suffix_span[k + 1] + 1, min_outer)
+            max_gk = prev - (permuted[k] - 1) * p_strides[k]
+            cands = _positive_divisors(d, lo=min_gk, hi=max_gk)
+            if k == rank - 1:
+                if 1 in cands:
+                    cands.remove(1)
+                    cands.insert(0, 1)
+                for cand in cands:
+                    slack = (prev // cand) - ((permuted[k] - 1) * (p_strides[k] // cand) + 1)
+                    pull = min(slack, rem_offset // cand) if slack > 0 else 0
+                    final_base = rem_offset - pull * cand
+                    if final_base + span0_stride + g0 - cand + 1 <= flat_len:
+                        chosen.append(cand)
+                        res = _build_result(chosen)
+                        chosen.pop()
+                        if res is not None:
+                            return res
+                failed.add(state)
+                return None
+            common = _math.gcd(prev, suffix_gcd[k])
+            if common in cands:
+                cands.remove(common)
+                cands.insert(0, common)
+            for cand in cands:
+                if _math.gcd(cand, suffix_gcd[k + 1]) < min_outer:
+                    continue
+                slack = (prev // cand) - ((permuted[k] - 1) * (p_strides[k] // cand) + 1)
+                pull = min(slack, rem_offset // cand) if slack > 0 else 0
+                chosen.append(cand)
+                found = _search(k + 1, cand, rem_offset - pull * cand)
+                chosen.pop()
+                if found is not None:
+                    return found
+            failed.add(state)
+            return None
+
+        found = _search(1, g0, storage_offset)
+        if found is not None:
+            return found
+    return None
+
+
 def _as_strided_as_view(flat, size, stride, storage_offset):
     """`as_strided` as a real view, or None when it cannot be expressed as one.
 
@@ -2025,8 +2199,24 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
     being a copy rather than pretending to alias.
     """
     rank = len(size)
-    if rank == 0 or any(st <= 0 for st in stride):
+    if rank == 0:
+        return flat[storage_offset : storage_offset + 1].reshape(())
+    if any(st < 0 for st in stride):
         return None
+    zero_axes = [d for d in range(rank) if stride[d] == 0]
+    if zero_axes:
+        nz = [d for d in range(rank) if stride[d] > 0]
+        if not nz:
+            sub = flat[storage_offset : storage_offset + 1].reshape([1] * rank)
+        else:
+            sub = _as_strided_as_view(
+                flat, [size[d] for d in nz], [stride[d] for d in nz], storage_offset
+            )
+            if sub is None:
+                return None
+            for d in zero_axes:
+                sub = sub.unsqueeze(d)
+        return sub.expand(*size)
     numel = 1
     for s in size:
         numel *= s
@@ -2042,20 +2232,15 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
         stop = storage_offset + (permuted[0] - 1) * p_strides[0] + 1
         return flat[storage_offset:stop:p_strides[0]]
     else:
-        outer_step = p_strides[-1]
-        if any(p_strides[k] % p_strides[k + 1] != 0 for k in range(rank - 1)):
+        found = _find_view_grid(permuted, p_strides, storage_offset, int(flat.shape[0]))
+        if found is None:
             return None
-        grid_dims = [permuted[0]] + [p_strides[k] // p_strides[k + 1] for k in range(rank - 1)]
-        if any(permuted[k] > grid_dims[k] for k in range(rank)):
-            return None
-        grid_numel = 1
-        for gdim in grid_dims:
-            grid_numel *= gdim
-        stop = storage_offset + (grid_numel - 1) * outer_step + 1
-        if stop > int(flat.shape[0]):
-            return None
-        window = flat[storage_offset:stop:outer_step].reshape(grid_dims)
-        view = window[tuple(slice(0, p) for p in permuted)]
+        base_offset, stop, outer_step, grid_dims, starts, steps = found
+        window = flat[base_offset:stop:outer_step].reshape(grid_dims)
+        view = window[tuple(
+            slice(starts[k], starts[k] + (permuted[k] - 1) * steps[k] + 1, steps[k])
+            for k in range(rank)
+        )]
     if order == list(range(rank)):
         return view
     inverse = [0] * rank
@@ -2111,7 +2296,9 @@ def _as_strided(self, size, stride, storage_offset=0):
             "for the %d element(s) this tensor can address (the view would span "
             "[%d, %d])" % (tuple(size), tuple(stride), int(storage_offset), n, lo, hi))
     if empty:
-        return flat[:0].reshape(size)
+        view = flat[:0].reshape(size)
+        view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
+        return view
     view = _as_strided_as_view(flat, size, stride, int(storage_offset))
     if view is not None:
         return view

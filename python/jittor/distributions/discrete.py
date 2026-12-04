@@ -182,7 +182,9 @@ class Geometric(Distribution):
     def entropy(self):
         import jittor as jt
         from jittor.nn import binary_cross_entropy_with_logits
-        return binary_cross_entropy_with_logits(jt.array(self.logits),jt.array(self.prob)) / self.prob
+        logits = self.logits if isinstance(self.logits, jt.Var) else jt.array(self.logits)
+        probs = self.prob if isinstance(self.prob, jt.Var) else jt.array(self.prob)
+        return binary_cross_entropy_with_logits(logits, probs, reduction="none") / probs
 
 class Bernoulli(Distribution):
     ''' torch.distributions.Bernoulli. NB: for Bernoulli the logits->probs map IS

@@ -100,6 +100,18 @@ class NativeOperation:
 
     def __call__(self, *args, **kwargs):
         global _JITTOR_MOD, _CUDA_EAGER_UNARY, _CUDA_EAGER_BINARY, _BACKEND_UNARY_EXT_OP, _BACKEND_BINARY_EXT_OP, _CUDA_EAGER_PROBED
+        out_target = None
+        if self._operation_key in ("atan2", "arctan2", "hypot") and kwargs:
+            kwargs = dict(kwargs)
+            out_target = kwargs.pop("out", None)
+            native_names = ("y", "x") if self._operation_key != "hypot" else ("a", "b")
+            for position, (torch_name, native_name) in enumerate(zip(("input", "other"), native_names)):
+                for kname in (torch_name, native_name):
+                    if kname in kwargs:
+                        if len(args) > position:
+                            raise TypeError("%s received %s more than once" % (self._operation_key, kname))
+                        if len(args) == position:
+                            args += (kwargs.pop(kname),)
         if not kwargs:
             if not _CUDA_EAGER_PROBED:
                 jittor_mod = _JITTOR_MOD
@@ -112,28 +124,45 @@ class NativeOperation:
                 _BACKEND_UNARY_EXT_OP = backend_op("unary_ext")
                 _BACKEND_BINARY_EXT_OP = backend_op("binary_ext")
                 _CUDA_EAGER_PROBED = True
+            if self._operation_key in ("atan2", "arctan2", "hypot") and len(args) == 2:
+                a0, a1 = args
+                if (not getattr(a0, "_torch_wrapper_meta", None)
+                        and not getattr(a1, "_torch_wrapper_meta", None)
+                        and (hasattr(a0, "dtype") or hasattr(a1, "dtype"))):
+                    from jittor._core.dtypes import dtype_name as _dt_name
+                    d0 = _dt_name(a0.dtype) if hasattr(a0, "dtype") else None
+                    d1 = _dt_name(a1.dtype) if hasattr(a1, "dtype") else None
+                    if d0 != d1 or d0 not in ("float16", "bfloat16", "float32", "float64"):
+                        from .installers.core import _promote_to_float_dtype
+                        target_dn = _promote_to_float_dtype(a0, a1)
+                        if d0 is not None and d0 != target_dn:
+                            a0 = a0.cast(target_dn)
+                        if d1 is not None and d1 != target_dn:
+                            a1 = a1.cast(target_dn)
+                        args = (a0, a1)
             if self._operation_key == "lgamma" and len(args) == 1:
                 x0 = args[0]
                 if hasattr(x0, "dtype"):
                     from jittor._core.dtypes import dtype_name as _dt_name
                     if not _dt_name(x0.dtype).startswith(("float", "bfloat", "complex")):
                         args = (x0.cast("float32"),)
-            if self._fast_unary_ext_id >= 0 and len(args) == 1 and _BACKEND_UNARY_EXT_OP is not None:
-                res = _BACKEND_UNARY_EXT_OP(args[0], self._fast_unary_ext_id, 0.0, 0.0, 0)
-                if res is not None:
-                    return res
-            elif self._fast_binary_ext_id >= 0 and len(args) == 2 and _BACKEND_BINARY_EXT_OP is not None:
-                res = _BACKEND_BINARY_EXT_OP(args[0], args[1], self._fast_binary_ext_id)
-                if res is not None:
-                    return res
-            if self._eager_unary_id >= 0 and len(args) == 1 and _CUDA_EAGER_UNARY is not None:
-                res = _CUDA_EAGER_UNARY(args[0], self._eager_unary_id)
-                if res is not None:
-                    return res
-            elif self._eager_binary_id >= 0 and len(args) == 2 and _CUDA_EAGER_BINARY is not None:
-                res = _CUDA_EAGER_BINARY(args[0], args[1], self._eager_binary_id)
-                if res is not None:
-                    return res
+            if out_target is None:
+                if self._fast_unary_ext_id >= 0 and len(args) == 1 and _BACKEND_UNARY_EXT_OP is not None:
+                    res = _BACKEND_UNARY_EXT_OP(args[0], self._fast_unary_ext_id, 0.0, 0.0, 0)
+                    if res is not None:
+                        return res
+                elif self._fast_binary_ext_id >= 0 and len(args) == 2 and _BACKEND_BINARY_EXT_OP is not None:
+                    res = _BACKEND_BINARY_EXT_OP(args[0], args[1], self._fast_binary_ext_id)
+                    if res is not None:
+                        return res
+                if self._eager_unary_id >= 0 and len(args) == 1 and _CUDA_EAGER_UNARY is not None:
+                    res = _CUDA_EAGER_UNARY(args[0], self._eager_unary_id)
+                    if res is not None:
+                        return res
+                elif self._eager_binary_id >= 0 and len(args) == 2 and _CUDA_EAGER_BINARY is not None:
+                    res = _CUDA_EAGER_BINARY(args[0], args[1], self._eager_binary_id)
+                    if res is not None:
+                        return res
         jittor_mod = _JITTOR_MOD
         if jittor_mod is None:
             import jittor as jittor_mod
@@ -154,7 +183,7 @@ class NativeOperation:
                 if handled:
                     return res
         implementation = context.state["native_torch_operations"][self._operation_key]
-        if self._is_plain and not kwargs:
+        if self._is_plain and not kwargs and out_target is None:
             if self._operation_key == "matmul" and len(args) == 2:
                 direct = getattr(implementation, "_frontend_batched_matmul", None)
                 if direct is not None:
@@ -165,7 +194,6 @@ class NativeOperation:
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
-        out_target = None
         if self._operation_key in ("pow", "rsqrt", "sqrt") and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
@@ -309,6 +337,9 @@ class NativeOperation:
                 return result
             result = implementation(*args, **kwargs)
             if out_target is not None:
+                if self._operation_key in ("atan2", "arctan2", "hypot"):
+                    from .installers.core import _write_tensor_out
+                    return _write_tensor_out(out_target, result, self._operation_key, inputs=args)
                 if tuple(out_target.shape) != tuple(result.shape):
                     out_target.assign(result.cast(out_target.dtype))
                 else:
@@ -322,6 +353,16 @@ class NativeOperation:
 
 def tensor_rsqrt(input):
     return operation("rsqrt")(input)
+
+
+def tensor_unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    return operation("unique")(
+        input,
+        sorted=sorted,
+        return_inverse=return_inverse,
+        return_counts=return_counts,
+        dim=dim,
+    )
 
 
 _OPERATIONS = {name: NativeOperation(name) for name in _NATIVE_NAMES}

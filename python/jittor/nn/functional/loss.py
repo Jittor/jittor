@@ -367,7 +367,10 @@ def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
 
 def margin_ranking_loss(input1, input2, target, margin=0.0,
                         size_average=None, reduce=None, reduction="mean"):
-    loss = jt.maximum(-target * (input1 - input2) + margin, 0.0)
+    from ..._core.var import device_scope_like
+    raw = -target * (input1 - input2) + margin
+    with device_scope_like(raw, prefer_reference=True):
+        loss = jt.ternary(raw < 0.0, jt.zeros_like(raw).stop_grad(), raw)
     reduction = _legacy_reduction(reduction, size_average, reduce)
     return _reduce(loss, reduction)
 
@@ -415,6 +418,12 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
         if reduction == "none":
             return res.reshape(target.shape)
         return res
+    if output.ndim == 1 and target.ndim == 0:
+        res = nll_loss(
+            output.unsqueeze(0), target.unsqueeze(0),
+            weight=weight, ignore_index=ignore_index, reduction=reduction,
+        )
+        return res.reshape(()) if reduction == "none" else res
     assert output.ndim<=2 and output.ndim>0 and target.ndim==1, (
         f"nll_loss expects a 1-D, 2-D, or N-D output with matching target, "
         f"output.shape:{output.shape}, target.shape:{target.shape}")
