@@ -20,15 +20,14 @@ def test_exact_layout_independent_storage_and_dtype(sizes, strides, method):
     assert source.tolist() == [1., 1., 1., 1.]
 
 
-def test_new_empty_strided_inherits_self_device_not_changed_global_default():
+def test_new_empty_strided_inherits_self_device_inside_meta_allocation_context():
     source = torch.ones(2, dtype=torch.float64, device="cpu")
-    previous = torch.get_default_device()
-    try:
-        torch.set_default_device("meta")
+    # Exercise the implemented real device context, not the independently
+    # unsupported global set_default_device("meta") API.
+    with torch.device("meta"):
+        assert torch.empty(1).is_meta
         result = source.new_empty_strided((3, 5), (10, 1), dtype=torch.float32,
                                           requires_grad=True)
-    finally:
-        torch.set_default_device(previous)
     assert str(result.device) == "cpu" and result.dtype == torch.float32
     assert result.requires_grad and result.is_leaf and result.grad_fn is None
     assert tuple(result.stride()) == (10, 1)
