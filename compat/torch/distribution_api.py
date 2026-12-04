@@ -60,6 +60,9 @@ def unsupported_register_kl(*args, **kwargs):
 
 
 class _Constraint:
+    is_discrete = False
+    event_dim = 0
+
     def __init__(self, *a, **k): pass
     def check(self, x):
         try:
@@ -71,7 +74,8 @@ class _Constraint:
 
 CONSTRAINTS = MappingProxyType({name: _Constraint() for name in (
     "positive", "real", "nonnegative", "nonnegative_integer", "positive_integer",
-    "unit_interval", "simplex", "lower_cholesky", "positive_definite", "boolean",
+    "unit_interval", "simplex", "lower_triangular", "lower_cholesky", "corr_cholesky",
+    "positive_definite", "positive_semidefinite", "square", "symmetric", "boolean",
     "real_vector", "dependent", "independent",
 )})
 

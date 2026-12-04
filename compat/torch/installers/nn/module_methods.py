@@ -1,7 +1,7 @@
 from ...fidelity import register_api_bindings
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.module import _walk
-from jittor._core.state_dict_hooks import apply_load_pre
+from jittor._core.state_dict_hooks import apply_load_post, apply_load_pre, has_load_post_hooks
 import collections as _collections
 from collections.abc import MutableMapping as _MutableMapping
 import functools as _functools
@@ -634,6 +634,12 @@ def _load_state_dict(self, state_dict, strict=True, assign=False):
                    "size mismatch for %s: copying a param with shape %s "
                    "from checkpoint, the shape in current model is %s."
                    % (k, list(a), list(b)) for k, a, b in mismatched)))
+    if has_load_post_hooks(self):
+        load_state = {k: v for k, v in state_dict.items() if str(k) not in set(unexpected)} if unexpected else state_dict
+        _apply_loaded_parameters(self, load_state, assign)
+        incompatible = _IncompatibleKeys(missing, unexpected)
+        apply_load_post(self, incompatible)
+        return _load_incompatible_keys(self, strict, incompatible.missing_keys, incompatible.unexpected_keys, [])
     result = _load_incompatible_keys(self, strict, missing, unexpected, [])
     if unexpected:
         # The native loader warns about unknown keys even for strict=False.
@@ -763,6 +769,10 @@ def _load_state_dict_with_overrides(root, state_dict, strict, assign):
         # child sees its portion of the state. Each child validates its own keys.
         _checkpoint_local_loader(module)(
             stack[-1][1], prefix, local_metadata, True, missing, unexpected, errors)
+    if has_load_post_hooks(root):
+        incompatible = _IncompatibleKeys(missing, unexpected)
+        apply_load_post(root, incompatible)
+        missing, unexpected = incompatible.missing_keys, incompatible.unexpected_keys
     return _load_incompatible_keys(root, strict, missing, unexpected, errors)
 
 
@@ -1868,5 +1878,6 @@ def _install_module_methods(nn, registry=None):
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')
     register_api_bindings(M, 'torch.nn.Module',
-        ('register_state_dict_post_hook', 'register_load_state_dict_pre_hook'),
-        Fidelity.APPROXIMATE, 'State export hooks and load pre-hooks over native module traversal; metadata is limited to available module versions')
+        ('register_state_dict_post_hook', 'register_load_state_dict_pre_hook',
+         'register_load_state_dict_post_hook'),
+        Fidelity.APPROXIMATE, 'State export hooks and load pre/post-hooks over native module traversal; metadata is limited to available module versions')

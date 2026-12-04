@@ -50,14 +50,34 @@ def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
 
 def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative product along ``dim`` with Torch's dtype promotion."""
-    _owner = _get_owner()
-    if _owner._NATIVE_CUMPROD is None:
-        raise RuntimeError("torch.cumprod has no native Jittor owner here")
-    # Keep cumprod's existing implementation separate: its native scan is a
-    # floating approximation and requires its own exact-integer implementation.
-    if isinstance(input, _owner.jt.Var) and _jittor_dtype_name(input.dtype) in ("bool", "uint8"):
-        input = input.cast("int64")
-    result = _owner._NATIVE_CUMPROD(input, dim if axis is None else axis)
-    if dtype is not None:
-        result = result.cast(_owner._dtype_to_str(dtype))
-    return _owner._assign_out(out, result) if out is not None else result
+    from jittor._core.var import device_scope_like
+    owner = _get_owner()
+    dim = dim if axis is None else axis
+    if not -max(input.ndim, 1) <= dim < max(input.ndim, 1):
+        raise IndexError("cumprod dimension out of range")
+    target = dtype if dtype is not None else (out.dtype if out is not None else None)
+    if dtype is not None and out is not None and dtype != out.dtype:
+        raise RuntimeError("cumprod: dtype must match the out tensor dtype")
+    name = _jittor_dtype_name(input.dtype)
+    if target is None and (name == "bool" or name.startswith(("int", "uint"))):
+        target = "int64"
+    result = input if target is None else input.cast(owner._dtype_to_str(target))
+    name = _jittor_dtype_name(result.dtype)
+    with device_scope_like(input):
+        if result.ndim == 0 or result.numel() == 0:
+            result = result.clone()
+        elif name == "float64" or name.startswith(("int", "uint")):
+            # Inclusive doubling scan keeps integer products exact, including
+            # wraparound, and keeps double products in the autograd graph.
+            dim %= result.ndim
+            width = int(result.shape[dim])
+            stride = 1
+            while stride < width:
+                prefix = result.narrow(dim, 0, stride)
+                tail = result.narrow(dim, stride, width - stride)
+                earlier = result.narrow(dim, 0, width - stride)
+                result = owner.jt.concat((prefix, earlier * tail), dim=dim)
+                stride *= 2
+        else:
+            result = owner._NATIVE_CUMPROD(result, dim)
+    return owner._assign_out(out, result) if out is not None else result

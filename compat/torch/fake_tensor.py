@@ -271,6 +271,9 @@ class FakeTensorMode(TorchDispatchMode):
         self.native_memo = weakref.WeakValueDictionary()
         self._contexts = threading.local()
 
+    def is_our_fake(self, tensor):
+        return isinstance(tensor, FakeTensor) and tensor.fake_mode is self
+
     def __enter__(self):
         active = _get_current_dispatch_mode()
         if active is not None and active is not self:

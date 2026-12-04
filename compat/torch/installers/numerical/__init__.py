@@ -209,7 +209,7 @@ register_fidelity(
 
 from .sparse import _SparseCOO
 
-from .sparse import sparse_coo_tensor, sparse_mm
+from .sparse import sparse_coo_tensor, sparse_csr_tensor, sparse_mm
 
 _SPARSE_COO_TENSOR_FIDELITY_DETAIL = (
     "keeps scalar 2-D COO sparse storage on the selected device, with a "
@@ -1307,6 +1307,21 @@ def install(ctx):
     _bind_missing(g, "softmax", softmax)
     _bind_missing(g, "log_softmax", log_softmax)
     _bind_missing(g, "relu", relu)
+    from .elementwise import (
+        relu_, selu_, ndtri as _special_ndtri, _standard_gamma, typename,
+        sym_int, sym_float, sym_min, sym_max, sym_sqrt, sym_not, sym_ite,
+    )
+    _bind_missing(g, "relu_", relu_)
+    _bind_missing(g, "selu_", selu_)
+    _bind_missing(g, "_standard_gamma", _standard_gamma)
+    _bind_missing(g, "typename", typename)
+    _bind_missing(g, "absolute", getattr(g, "abs"))
+    for _sym_name, _sym_fn in (
+        ("sym_int", sym_int), ("sym_float", sym_float),
+        ("sym_min", sym_min), ("sym_max", sym_max),
+        ("sym_sqrt", sym_sqrt), ("sym_not", sym_not), ("sym_ite", sym_ite),
+    ):
+        _bind_missing(g, _sym_name, _sym_fn)
     # elementwise / functional top-level forms missing from jittor's top level
     # Native log1p owns the computation; Torch owns integer promotion.
     g.log1p = log1p
@@ -1324,12 +1339,42 @@ def install(ctx):
         g.div = div
     if callable(_orig_divide):
         g.divide = divide
+    from .elementwise import (
+        true_divide, erfc, erfcx, log_ndtr, round as _torch_round,
+        _tensor_round, isreal, conj_physical, fmax, fmin,
+    )
+    g.true_divide = true_divide
+    g.round = _torch_round
+    Var.round = _tensor_round
+    _bind_missing(g, "isreal", isreal)
+    Var.isreal = isreal
+    _bind_missing(g, "conj_physical", conj_physical)
+    Var.conj_physical = conj_physical
+    _bind_missing(g, "fmax", fmax)
+    Var.fmax = fmax
+    _bind_missing(g, "fmin", fmin)
+    Var.fmin = fmin
+    register_fidelity(
+        "torch.fmax", fmax, Fidelity.APPROXIMATE,
+        "NaN-ignoring elementwise maximum matching PyTorch semantics with broadcasting and out=.",
+    )
+    register_fidelity(
+        "torch.fmin", fmin, Fidelity.APPROXIMATE,
+        "NaN-ignoring elementwise minimum matching PyTorch semantics with broadcasting and out=.",
+    )
     # The method spellings take the same `rounding_mode` in torch, and jittor's
     # are auto-generated from the op name, so they need the adapter too.
     Var.div = _tensor_div
     Var.divide = _tensor_div
+    Var.true_divide = true_divide
     _bind_missing(g, "isclose", isclose)
     _bind_missing(g, "allclose", allclose)
+    Var.allclose = allclose
+    _bind_missing(g, "erfc", erfc)
+    g.searchsorted = _compat_searchsorted
+    _bind_missing(g, "dropout", _top_level_dropout)
+    if not hasattr(Var, "lgamma"):
+        Var.lgamma = _tensor_lgamma
     _bind_missing(g, "cosine_similarity", cosine_similarity)
     _bind_missing(g, "pairwise_distance", pairwise_distance)
     # torch.take_along_dim(input, indices, dim): like gather, but torch BROADCASTS
@@ -1417,6 +1462,18 @@ def install(ctx):
     _bind_missing(g, "hstack", hstack)
     _bind_missing(g, "dstack", dstack)
     _bind_missing(g, "column_stack", column_stack)
+    from .shape import broadcast_tensors, fliplr, flipud, rot90
+    _bind_missing(g, "broadcast_tensors", broadcast_tensors)
+    _bind_missing(g, "flipud", flipud)
+    _bind_missing(g, "rot90", rot90)
+    _bind_missing(Var, "fliplr", fliplr)
+    _bind_missing(Var, "flipud", flipud)
+    _bind_missing(Var, "rot90", rot90)
+    register_api_bindings(
+        g, "torch", ("broadcast_tensors", "flipud", "rot90"),
+        Fidelity.APPROXIMATE,
+        "Native tensor view/flip/transpose shape operations on CPU and CUDA.",
+    )
     # element-wise ops: copysign / xlogy / heaviside / float_power / signbit.
     _bind_missing(g, "copysign", copysign); Var.copysign = _copysign_impl
     _bind_missing(g, "xlogy", xlogy); Var.xlogy = _xlogy_impl
@@ -1458,6 +1515,11 @@ def install(ctx):
     g.randint_like = randint_like
 
     _bind_missing(g, "sparse_coo_tensor", sparse_coo_tensor)
+    _bind_missing(g, "sparse_csr_tensor", sparse_csr_tensor)
+    register_fidelity(
+        "torch.sparse_csr_tensor", sparse_csr_tensor, Fidelity.APPROXIMATE,
+        "CSR sparse tensor wrapper exposing crow_indices/col_indices/values/to_dense.",
+    )
 
     # torch._has_compatible_shallow_copy_type: autograd and wrapper-subclass
     # code asks whether two tensors can be copied without changing meaning.
@@ -1487,7 +1549,9 @@ def install(ctx):
         sparse_namespace = native_module_facade(_jt_sparse, "torch.sparse")
     ctx.registry.publish("torch.sparse", sparse_namespace)
     g.sparse = sparse_namespace
+    from .sparse import SparseFloatTensor
     sparse_namespace.mm = sparse_mm
+    sparse_namespace.FloatTensor = SparseFloatTensor
     if not hasattr(sparse_namespace, "sum"):
         sparse_namespace.sum = _sparse_sum
     # torch.sparse._triton_ops_meta: Triton BSR autotuning metadata. This layer
@@ -1511,11 +1575,25 @@ def install(ctx):
     sparse_namespace.SparseSemiStructuredTensorCUSPARSELT = _SemiStructuredSparseTensorUnavailable
     sparse_namespace.SparseSemiStructuredTensorCUTLASS = _SemiStructuredSparseTensorUnavailable
 
-    # det/inverse on (batched) square matrices (mmrotate GWD/KLD/KFIoU Gaussian losses)
+    # det/inverse/logdet on (batched) square matrices (mmrotate GWD/KLD/KFIoU Gaussian losses)
+    from .linalg import logdet
     if not hasattr(Var, "det"):       Var.det = _vdet
     if not hasattr(Var, "inverse"):   Var.inverse = _vinv
+    if not hasattr(Var, "logdet"):    Var.logdet = logdet
     g.det = det
     g.inverse = inverse
+    g.logdet = logdet
+    register_fidelity(
+        "torch.logdet", logdet, Fidelity.APPROXIMATE,
+        "Backed by native slogdet with PyTorch sign handling (>0 -> logabsdet, 0 -> -inf, <0 -> nan).",
+    )
+    from .elementwise import i0, sqrt
+    g.sqrt = sqrt
+    g.i0 = i0
+    register_api_bindings(
+        g, "torch", ("sqrt", "i0"), Fidelity.APPROXIMATE,
+        "Native elementwise ops with PyTorch integer promotion and out= support.",
+    )
 
     # ---- linalg (peft / lora init need svd_lowrank, svd) ----
     _bind_missing(g, "svd", svd)
@@ -1552,17 +1630,45 @@ def install_parity(ctx):
     from .linalg import eig
     linalg.eig = eig
     from .linalg import (
-        det, slogdet, eigh, eigvalsh, qr, cross,
+        cholesky, cholesky_ex, cholesky_inverse, cholesky_solve, cov, det, dsmm, ger,
+        lstsq, pinv, pinverse, slogdet, spmm, vecdot,
+        eigh, eigvalsh, qr, cross,
         dot, inner, neg, bitwise_left_shift, bitwise_right_shift,
+        _convert_weight_to_int4pack_for_cpu, _weight_int4pack_mm_for_cpu, _grouped_mm,
+        _weight_int8pack_mm, lu_factor, lu_factor_ex, lu_solve,
     )
+    linalg.cholesky = cholesky
+    linalg.cholesky_ex = cholesky_ex
+    linalg.lu_factor = lu_factor
+    linalg.lu_factor_ex = lu_factor_ex
+    linalg.lu_solve = lu_solve
     linalg.det = det
     linalg.slogdet = slogdet
     linalg.eigh = eigh
     linalg.eigvalsh = eigvalsh
     linalg.qr = qr
     linalg.cross = cross
+    linalg.vecdot = vecdot
+    linalg.lstsq = lstsq
+    linalg.pinv = pinv
+    register_fidelity("torch.linalg.pinv", pinv, Fidelity.APPROXIMATE,
+                      "SVD/eigh-backed pseudoinverse with atol, rtol/rcond, hermitian, and out=.")
+    register_fidelity("torch.linalg.cholesky", cholesky, Fidelity.APPROXIMATE,
+                      "Backed by native jt.linalg.cholesky with upper= and out=.")
+    register_fidelity("torch.linalg.lstsq", lstsq, Fidelity.APPROXIMATE,
+                      "SVD-based minimum-norm least-squares solver returning (solution, residuals, rank, singular_values).")
+    register_fidelity("torch.linalg.vecdot", vecdot, Fidelity.APPROXIMATE,
+                      "Conjugate-first vector dot product along dim with broadcasting and out=.")
+    register_fidelity("torch.linalg.cholesky_ex", cholesky_ex, Fidelity.APPROXIMATE,
+                      "Backed by native jt.linalg.cholesky returning (L, info) with upper/check_errors/out.")
     register_fidelity("torch.linalg.qr", qr, Fidelity.APPROXIMATE,
                       "Native reduced, complete, and R-only QR with named factors.")
+    register_fidelity("torch.linalg.lu_factor", lu_factor, Fidelity.APPROXIMATE,
+                      "Batched partial-pivoting LU factorization with 1-based LAPACK pivots.")
+    register_fidelity("torch.linalg.lu_factor_ex", lu_factor_ex, Fidelity.APPROXIMATE,
+                      "Batched partial-pivoting LU factorization returning (LU, pivots, info).")
+    register_fidelity("torch.linalg.lu_solve", lu_solve, Fidelity.APPROXIMATE,
+                      "Batched linear solver from lu_factor outputs supporting left= and adjoint=.")
     register_fidelity("torch.linalg.cross", cross, Fidelity.APPROXIMATE,
                       "3-element vector cross product backed by native jt.cross.")
     for _pub_name, _pub_fn in (
@@ -1571,26 +1677,109 @@ def install_parity(ctx):
         ("neg", neg),
         ("bitwise_left_shift", bitwise_left_shift),
         ("bitwise_right_shift", bitwise_right_shift),
+        ("cholesky_solve", cholesky_solve),
+        ("cholesky_inverse", cholesky_inverse),
+        ("pinverse", pinverse),
+        ("cov", cov),
+        ("spmm", spmm),
+        ("dsmm", dsmm),
+        ("ger", ger),
+        ("_convert_weight_to_int4pack_for_cpu", _convert_weight_to_int4pack_for_cpu),
+        ("_weight_int4pack_mm_for_cpu", _weight_int4pack_mm_for_cpu),
+        ("_weight_int8pack_mm", _weight_int8pack_mm),
+        ("_grouped_mm", _grouped_mm),
     ):
         _bind_missing(g, _pub_name, _pub_fn)
         register_fidelity(
             "torch." + _pub_name, _pub_fn, Fidelity.APPROXIMATE,
             "Native-backed Torch operator with frontend result types.",
         )
+    Var = ctx.state["Var"]
+    if not hasattr(Var, "cholesky_solve"):
+        Var.cholesky_solve = cholesky_solve
+    if not hasattr(Var, "cholesky_inverse"):
+        Var.cholesky_inverse = cholesky_inverse
+    if not hasattr(Var, "pinverse"):
+        Var.pinverse = pinverse
+    if not hasattr(Var, "cov"):
+        Var.cov = cov
+    if not hasattr(Var, "dot"):
+        Var.dot = dot
+    from ..nn.functional import _selu
+    _bind_missing(g, "selu", _selu)
     registry.publish("torch.linalg", linalg)
     g.linalg = linalg
 
     special = registry.ensure("torch.special")
-    for name in ("erf", "erfc", "exp", "expm1", "log1p", "sinc"):
+    for name in ("erf", "erfc", "erfinv", "exp", "expm1", "log1p", "sinc"):
         value = getattr(g, name, None)
         if value is not None:
             setattr(special, name, value)
     special.expit = getattr(g, "sigmoid")
     special.entr = _special_entr
-    from .elementwise import logit
+    from .elementwise import erfc as _special_erfc, erfcx as _special_erfcx, i0, log_ndtr as _special_log_ndtr, logit, ndtri as _special_ndtri
     special.logit = logit
+    special.i0 = i0
+    special.erfc = _special_erfc
+    special.erfcx = _special_erfcx
+    special.log_ndtr = _special_log_ndtr
+    special.ndtri = _special_ndtri
+    special.logsumexp = _special_logsumexp
     _bind_missing(g, "logit", logit)
+    _bind_missing(g, "erfc", _special_erfc)
     g.special = special
+
+    from .quasirandom import SobolEngine
+    quasirandom_mod = registry.ensure("torch.quasirandom")
+    quasirandom_mod.SobolEngine = SobolEngine
+    quasirandom_mod.__all__ = ("SobolEngine",)
+    g.quasirandom = quasirandom_mod
+
+    # torch.return_types: expose named-tuple return types matching PyTorch
+    from collections import namedtuple as _namedtuple
+    from ..tensor import _TopK, _Sort, _Median
+    from .linalg import _QRFactors, _SlogdetResult, _LstsqResult, _get_cholesky_ex_result
+    return_types_mod = registry.ensure("torch.return_types")
+    for _rt_name, _rt_cls in (
+        ("max", _namedtuple("max", ["values", "indices"])),
+        ("min", _namedtuple("min", ["values", "indices"])),
+        ("topk", _TopK),
+        ("sort", _Sort),
+        ("median", _Median),
+        ("mode", _namedtuple("mode", ["values", "indices"])),
+        ("kthvalue", _namedtuple("kthvalue", ["values", "indices"])),
+        ("cummax", _namedtuple("cummax", ["values", "indices"])),
+        ("cummin", _namedtuple("cummin", ["values", "indices"])),
+        ("aminmax", _namedtuple("aminmax", ["min", "max"])),
+        ("slogdet", _SlogdetResult),
+        ("linalg_slogdet", _SlogdetResult),
+        ("qr", _QRFactors),
+        ("linalg_qr", _QRFactors),
+        ("linalg_lstsq", _LstsqResult),
+        ("linalg_cholesky_ex", _get_cholesky_ex_result()),
+        ("svd", _namedtuple("svd", ["U", "S", "V"])),
+        ("linalg_svd", _namedtuple("linalg_svd", ["U", "S", "Vh"])),
+        ("eigh", _namedtuple("eigh", ["eigenvalues", "eigenvectors"])),
+        ("linalg_eigh", _namedtuple("linalg_eigh", ["eigenvalues", "eigenvectors"])),
+        ("frexp", _namedtuple("frexp", ["mantissa", "exponent"])),
+    ):
+        setattr(return_types_mod, _rt_name, _rt_cls)
+    g.return_types = return_types_mod
+
+    # torch.functional: re-export standard functional tensor ops from torch.
+    functional_mod = registry.ensure("torch.functional")
+    for name in (
+        "atleast_1d", "atleast_2d", "atleast_3d", "block_diag",
+        "broadcast_tensors", "cartesian_prod", "cdist", "chain_matmul",
+        "einsum", "istft", "meshgrid", "norm", "pca_lowrank", "split",
+        "stft", "svd_lowrank", "tensordot", "unique", "unique_consecutive",
+    ):
+        value = getattr(g, name, None)
+        if value is not None:
+            setattr(functional_mod, name, value)
+    if hasattr(g, "nn") and hasattr(g.nn, "functional"):
+        functional_mod.F = g.nn.functional
+    g.functional = functional_mod
 
 def _special_logit(input, eps=None, *, out=None):
     """torch.logit / torch.special.logit: log(x / (1 - x)), optional clamp [eps, 1-eps]."""
@@ -1612,6 +1801,54 @@ def _special_entr(input):
     value = -input * jt.log(safe)
     value = jt.where(input == 0, jt.zeros_like(input), value)
     return jt.where(input < 0, jt.full_like(input, float("-inf")), value)
+
+
+def _special_logsumexp(input, dim, keepdim=False, *, out=None):
+    """torch.special.logsumexp: delegates to torch.logsumexp with optional out=."""
+    import jittor as jt
+    from ...context import get_install_context
+    target = get_install_context(jt).target_namespace
+    result = target.logsumexp(input, dim=dim, keepdim=keepdim)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
+                         right=False, side=None, out=None, sorter=None, **kwargs):
+    """``torch.searchsorted`` accepting ``sorted_sequence`` and ``values``/``input`` keywords."""
+    import jittor as jt
+    from jittor.ops.search import searchsorted as _native_searchsorted
+    if sorted_sequence is None:
+        sorted_sequence = kwargs.pop("sorted", None)
+    if values is None:
+        values = kwargs.pop("input", None)
+    if kwargs:
+        bad = next(iter(kwargs))
+        raise TypeError(f"searchsorted() got an unexpected keyword argument {bad!r}")
+    if sorted_sequence is None or values is None:
+        raise TypeError("searchsorted() requires sorted_sequence and values/input")
+    return _native_searchsorted(
+        sorted_sequence, values, right=right, out_int32=out_int32,
+        side=side, sorter=sorter, out=out,
+    )
+
+
+def _top_level_dropout(input, p, train):
+    """``torch.dropout(input, p, train)`` delegating to ``F.dropout``."""
+    import jittor as jt
+    from ...context import get_install_context
+    F = get_install_context(jt).target_namespace.nn.functional
+    return F.dropout(input, p=p, training=bool(train))
+
+
+def _tensor_lgamma(self):
+    """``Tensor.lgamma()`` delegating to ``torch.lgamma``."""
+    import jittor as jt
+    from ...context import get_install_context
+    return get_install_context(jt).target_namespace.lgamma(self)
 
 
 def install_signal(ctx):

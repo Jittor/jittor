@@ -352,12 +352,13 @@ def _dft_mats(size, inverse, like):
     angle = (2.0 * np.pi / size) * np.outer(indices, indices)
     if not inverse:
         angle = -angle
-    matrices = (
-        jt.array(np.cos(angle).astype(real_dtype), dtype=real_dtype),
-        jt.array(np.sin(angle).astype(real_dtype), dtype=real_dtype),
-    )
-    if context.device_id >= 0:
-        matrices = tuple(matrix.to_device(context.device_id) for matrix in matrices)
+    with device_scope_like(like):
+        matrices = (
+            jt.array(np.cos(angle).astype(real_dtype), dtype=real_dtype),
+            jt.array(np.sin(angle).astype(real_dtype), dtype=real_dtype),
+        )
+        if context.device_id >= 0:
+            matrices = tuple(matrix.to_device(context.device_id) for matrix in matrices)
     _dft_mat_cache[key] = matrices
     if len(_dft_mat_cache) > _dft_mat_cache_limit:
         _dft_mat_cache.popitem(last=False)
@@ -659,6 +660,53 @@ def irfft(input, n=None, dim=-1, norm=None):
         return _fft_core(_make_complex(real, imag), None, dim, True, norm).real
 
 
+def _resolve_nd_dims(ndim, s, dim):
+    if dim is None:
+        if s is None:
+            dims = list(range(ndim))
+        else:
+            dims = list(range(ndim - len(s), ndim))
+    elif isinstance(dim, int):
+        dims = [dim]
+    else:
+        dims = list(dim)
+    if s is not None:
+        sizes = list(s)
+        if len(sizes) != len(dims):
+            raise RuntimeError("When given, dim and s arguments must have the same length")
+    else:
+        sizes = [None] * len(dims)
+    return dims, sizes
+
+
+def rfftn(input, s=None, dim=None, norm=None):
+    dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
+    if not dims:
+        return _fft_core(input, None, -1, False, norm) if input.ndim > 0 else input
+    out = rfft(input, n=sizes[-1], dim=dims[-1], norm=norm)
+    for d, sz in zip(dims[:-1], sizes[:-1]):
+        out = fft(out, n=sz, dim=d, norm=norm)
+    return out
+
+
+def irfftn(input, s=None, dim=None, norm=None):
+    dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
+    if not dims:
+        return input.real if hasattr(input, "real") else input
+    out = input
+    for d, sz in zip(dims[:-1], sizes[:-1]):
+        out = ifft(out, n=sz, dim=d, norm=norm)
+    return irfft(out, n=sizes[-1], dim=dims[-1], norm=norm)
+
+
+def rfft2(input, s=None, dim=(-2, -1), norm=None):
+    return rfftn(input, s=s, dim=dim, norm=norm)
+
+
+def irfft2(input, s=None, dim=(-2, -1), norm=None):
+    return irfftn(input, s=s, dim=dim, norm=norm)
+
+
 def _shift_dims(value, dim, inverse):
     dims = list(range(value.ndim)) if dim is None else (
         [dim] if isinstance(dim, int) else list(dim)
@@ -766,6 +814,10 @@ __all__ = [
     "ifftn",
     "rfft",
     "irfft",
+    "rfft2",
+    "irfft2",
+    "rfftn",
+    "irfftn",
     "fftshift",
     "ifftshift",
     "fftfreq",

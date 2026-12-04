@@ -105,3 +105,19 @@ def apply_load_pre(module, state, prefix, metadata, strict, missing, unexpected,
             hook(module, *args)
         else:
             hook(*args)
+
+
+def has_load_post_hooks(root):
+    if not _enabled.get():
+        return False
+    from .module import _walk
+    return any(bool(module.__dict__.get("_load_state_dict_post_hooks")) for _, module in _walk(root))
+
+
+def apply_load_post(root, incompatible_keys):
+    if not _enabled.get():
+        return
+    from .module import _walk
+    for _, module in _walk(root):
+        for hook, _options in _hooks(module, "_load_state_dict_post_hooks"):
+            hook(module, incompatible_keys)

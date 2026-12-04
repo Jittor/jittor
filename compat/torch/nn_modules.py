@@ -10,8 +10,24 @@ import jittor as jt
 from .context import registry_for, get_install_context
 from .api_delegates import bind_delegates
 from .fidelity import Fidelity, register_fidelity
+from . import nn_frontend as _nn_frontend
 from ..transaction import set_attr
 from ..diagnostics import EXPECTED, swallowed
+from jittor._core.module import (
+    _GLOBAL_FORWARD_HOOKS,
+    _GLOBAL_FORWARD_PRE_HOOKS,
+    _GLOBAL_HOOK_LISTENERS,
+    register_module_forward_hook,
+    register_module_forward_pre_hook,
+)
+
+
+def _on_global_hook_state_change(active):
+    _nn_frontend._GLOBAL_HOOKS_ACTIVE = active
+
+
+if _on_global_hook_state_change not in _GLOBAL_HOOK_LISTENERS:
+    _GLOBAL_HOOK_LISTENERS.append(_on_global_hook_state_change)
 
 
 class _ModuleRegistrationHandle:
@@ -85,8 +101,10 @@ def install_module_namespace(nn, registry=None):
     module_mod.Module = nn.Module
     module_mod._EXTRA_STATE_KEY_SUFFIX = "_extra_state"
     module_mod._global_backward_hooks = getattr(module_mod, "_global_backward_hooks", {})
-    module_mod._global_forward_hooks = getattr(module_mod, "_global_forward_hooks", {})
-    module_mod._global_forward_pre_hooks = getattr(module_mod, "_global_forward_pre_hooks", {})
+    module_mod._global_forward_hooks = _GLOBAL_FORWARD_HOOKS
+    module_mod._global_forward_pre_hooks = _GLOBAL_FORWARD_PRE_HOOKS
+    module_mod.register_module_forward_hook = register_module_forward_hook
+    module_mod.register_module_forward_pre_hook = register_module_forward_pre_hook
 
     registration_hooks = getattr(nn.Module, "_torch_global_module_registration_hooks", None)
     if registration_hooks is None:
@@ -111,6 +129,12 @@ def install_module_namespace(nn, registry=None):
     register_fidelity("torch.nn.modules.module.register_module_module_registration_hook",
                       register_module_module_registration_hook, Fidelity.APPROXIMATE,
                       "Ordered module replacement hooks; ownership follows the active frontend context")
+    register_fidelity("torch.nn.modules.module.register_module_forward_hook",
+                      register_module_forward_hook, Fidelity.APPROXIMATE,
+                      "Global forward hooks invoked on every Module call with prepend, with_kwargs, and always_call")
+    register_fidelity("torch.nn.modules.module.register_module_forward_pre_hook",
+                      register_module_forward_pre_hook, Fidelity.APPROXIMATE,
+                      "Global forward pre-hooks invoked before every Module call with prepend and with_kwargs")
     setattr(modules_pkg, "Module", nn.Module)
     setattr(modules_pkg, "module", module_mod)
     for class_name in dir(nn):

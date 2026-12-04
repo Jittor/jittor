@@ -199,3 +199,52 @@ def fliplr(input):
     if input.ndim < 2:
         raise RuntimeError("Input must be >= 2-d.")
     return jt.flip(input, 1)
+
+
+def flipud(input):
+    """Reverse the order of elements along axis 0 of a dense tensor."""
+    from . import jt
+    if input.ndim < 1:
+        raise RuntimeError("Input must be >= 1-d.")
+    return jt.flip(input, 0)
+
+
+def rot90(input, k=1, dims=(0, 1)):
+    """Rotate a tensor by 90 degrees ``k`` times in the plane specified by ``dims``."""
+    from . import jt
+    if len(dims) != 2:
+        raise RuntimeError("expected total rotation dims == 2, but got dims = %d" % len(dims))
+    nd = input.ndim
+    if nd < 2:
+        raise RuntimeError("Input must be >= 2-d.")
+    d0 = int(dims[0])
+    d1 = int(dims[1])
+    if d0 < 0:
+        d0 += nd
+    if d1 < 0:
+        d1 += nd
+    if d0 < 0 or d0 >= nd or d1 < 0 or d1 >= nd:
+        raise IndexError("Dimension out of range (expected to be in range of [%d, %d])" % (-nd, nd - 1))
+    if d0 == d1:
+        raise RuntimeError("expected rotation dims to be different, but got dim0 = %d and dim1 = %d" % (d0, d1))
+    k = int(k) % 4
+    if k == 0:
+        return input.clone()
+    if k == 1:
+        return jt.flip(input, d1).transpose(d0, d1)
+    if k == 2:
+        return jt.flip(input, (d0, d1))
+    return jt.flip(input, d0).transpose(d0, d1)
+
+
+def broadcast_tensors(*tensors):
+    """Broadcast tensors to a common shape, matching ``torch.broadcast_tensors``."""
+    from . import jt
+    from ...context import get_install_context
+    if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
+        tensors = tuple(tensors[0])
+    if not tensors:
+        raise RuntimeError("broadcast_tensors requires at least one tensor")
+    g = get_install_context(jt).target_namespace
+    shape = tuple(g.broadcast_shapes(*(t.shape for t in tensors)))
+    return [t if tuple(t.shape) == shape else t.expand(shape) for t in tensors]

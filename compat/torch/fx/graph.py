@@ -12,6 +12,52 @@ from collections import OrderedDict, namedtuple
 from .node import Node, _legal_ops, _safe_identifier, _target_to_str, map_arg
 
 
+class _Namespace:
+    """Unique identifier generator matching ``torch.fx.graph._Namespace``."""
+
+    def __init__(self):
+        self._obj_to_name = {}
+        self._unassociated_names = set()
+        self._used_names = set()
+        self._base_count = {}
+        self._illegal_char_regex = None
+        self._illegal_names = set(keyword.kwlist)
+
+    def create_name(self, candidate, obj):
+        if obj is not None and obj in self._obj_to_name:
+            return self._obj_to_name[obj]
+        candidate = _safe_identifier(candidate)
+        if not candidate:
+            candidate = "_unnamed"
+        if candidate in self._illegal_names or keyword.iskeyword(candidate):
+            candidate = candidate + "_"
+        if candidate not in self._used_names:
+            name = candidate
+        else:
+            count = self._base_count.get(candidate, 0) + 1
+            while f"{candidate}_{count}" in self._used_names:
+                count += 1
+            self._base_count[candidate] = count
+            name = f"{candidate}_{count}"
+        self._used_names.add(name)
+        if obj is None:
+            self._unassociated_names.add(name)
+        else:
+            self._obj_to_name[obj] = name
+        return name
+
+    def associate_name_with_obj(self, name, obj):
+        self._obj_to_name[obj] = name
+        self._used_names.add(name)
+
+    def unassociate_name_with_obj(self, obj):
+        self._obj_to_name.pop(obj, None)
+
+    def _rename_object(self, obj, name):
+        self._obj_to_name[obj] = name
+        self._used_names.add(name)
+
+
 # ---------------------------------------------------------------------------
 # Graph
 # ---------------------------------------------------------------------------
@@ -66,6 +112,23 @@ class _InsertPoint(object):
         return False
 
 
+class CodeGen(object):
+    """Minimal FX graph code generator matching ``torch.fx.graph.CodeGen``."""
+
+    def __init__(self):
+        self._in_spec = None
+        self._out_spec = None
+
+    def process_inputs(self, *args):
+        return args
+
+    def process_outputs(self, out):
+        return out
+
+    def gen_python_code(self, nodes, root_module, namespace, verbose=False):
+        return None
+
+
 class Graph(object):
     """An ordered list of :class:`Node` forming one Python function."""
 
@@ -79,6 +142,12 @@ class Graph(object):
         self._owning_module = owning_module
         self._tracer_cls = tracer_cls
         self._tracer_extras = tracer_extras
+        self._codegen = CodeGen()
+
+    def set_codegen(self, codegen):
+        if not isinstance(codegen, CodeGen):
+            raise TypeError(f"Expected CodeGen instance, got {type(codegen).__name__}")
+        self._codegen = codegen
 
     @property
     def owning_module(self):
@@ -133,10 +202,10 @@ class Graph(object):
         return node
 
     def process_inputs(self, *args):
-        return args
+        return self._codegen.process_inputs(*args)
 
     def process_outputs(self, out):
-        return out
+        return self._codegen.process_outputs(out)
 
     # -- context managers -------------------------------------------------
     def inserting_before(self, n=None):

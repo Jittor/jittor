@@ -1009,6 +1009,11 @@ class TorchFunctionMode:
 
 #: Per-thread nesting of disabled subclass overrides.
 _TORCH_FUNCTION_STATE = threading.local()
+_TORCH_DISPATCH_DISABLED_STATE = threading.local()
+
+
+def _is_torch_dispatch_disabled():
+    return getattr(_TORCH_DISPATCH_DISABLED_STATE, "depth", 0) > 0
 
 
 class DisableTorchFunctionSubclass:
@@ -1020,6 +1025,54 @@ class DisableTorchFunctionSubclass:
 
     def __exit__(self, exc_type, exc_value, traceback):
         _TORCH_FUNCTION_STATE.depth -= 1
+
+
+class _EnableTorchFunction:
+    """Temporarily re-enable __torch_function__ dispatch."""
+
+    def __enter__(self):
+        state = _TORCH_FUNCTION_STATE
+        self._prev = getattr(state, "depth", 0)
+        state.depth = 0
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _TORCH_FUNCTION_STATE.depth = self._prev
+
+
+class _DisableTorchDispatch:
+    """Context manager temporarily disabling ``__torch_dispatch__``."""
+
+    def __enter__(self):
+        state = _TORCH_DISPATCH_DISABLED_STATE
+        state.depth = getattr(state, "depth", 0) + 1
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        depth = getattr(_TORCH_DISPATCH_DISABLED_STATE, "depth", 0)
+        _TORCH_DISPATCH_DISABLED_STATE.depth = max(0, depth - 1)
+        return False
+
+
+class _DisableAutocast:
+    """Context manager temporarily disabling CPU and CUDA autocast."""
+
+    def __init__(self):
+        self._stack = None
+
+    def __enter__(self):
+        import contextlib
+        from ...amp import autocast
+        stack = contextlib.ExitStack()
+        stack.enter_context(autocast("cuda", enabled=False))
+        stack.enter_context(autocast("cpu", enabled=False))
+        self._stack = stack
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        stack, self._stack = self._stack, None
+        if stack is not None:
+            return stack.__exit__(exc_type, exc_value, traceback)
+        return False
 
 
 def _torch_function_override(tp):
@@ -1549,6 +1602,215 @@ def _api_cuda_seed_all(*a, **k):
     _api_cuda_manual_seed_all(secrets.randbits(64))
 
 
+_MP_SHARING_STRATEGIES = frozenset(("file_descriptor", "file_system"))
+_mp_sharing_strategy = "file_descriptor"
+
+
+def _api_mp_get_all_sharing_strategies():
+    return set(_MP_SHARING_STRATEGIES)
+
+
+def _api_mp_get_sharing_strategy():
+    return _mp_sharing_strategy
+
+
+def _api_mp_set_sharing_strategy(new_strategy):
+    global _mp_sharing_strategy
+    if new_strategy not in _MP_SHARING_STRATEGIES:
+        raise ValueError(
+            "Unsupported sharing strategy %r; expected one of %s"
+            % (new_strategy, sorted(_MP_SHARING_STRATEGIES))
+        )
+    _mp_sharing_strategy = new_strategy
+
+
+class ProcessException(Exception):
+    """Base exception for errors raised in ``torch.multiprocessing.start_processes``."""
+
+    def __init__(self, msg, error_index, pid):
+        super().__init__(msg)
+        self.msg = msg
+        self.error_index = error_index
+        self.pid = pid
+
+
+class ProcessRaisedException(ProcessException, RuntimeError):
+    """Raised when a spawned worker process terminates with a Python exception."""
+
+    def __init__(self, msg, error_index, error_pid):
+        super().__init__(msg, error_index, error_pid)
+
+
+class ProcessExitedException(ProcessException, RuntimeError):
+    """Raised when a spawned worker process exits abnormally."""
+
+    def __init__(self, msg, error_index, error_pid, exit_code, signal_name=None):
+        super().__init__(msg, error_index, error_pid)
+        self.exit_code = exit_code
+        self.signal_name = signal_name
+
+
+def _mp_worker_entry(fn, rank, args, error_queue):
+    try:
+        fn(rank, *args)
+    except KeyboardInterrupt:
+        return
+    except Exception:
+        import traceback
+        error_queue.put(traceback.format_exc())
+        raise
+
+
+class ProcessContext:
+    """Handle returned by ``torch.multiprocessing.start_processes(..., join=False)``."""
+
+    def __init__(self, processes, error_queues):
+        self.processes = processes
+        self.error_queues = error_queues
+
+    def pids(self):
+        return [int(proc.pid) for proc in self.processes if proc.pid is not None]
+
+    def _terminate_remaining(self):
+        for proc in self.processes:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in self.processes:
+            proc.join(timeout=5.0)
+
+    def join(self, timeout=None, grace_period=None):
+        import time as _time
+
+        deadline = None if timeout is None else (_time.monotonic() + float(timeout))
+        for proc in self.processes:
+            if not proc.is_alive():
+                continue
+            if deadline is None:
+                proc.join()
+            else:
+                remaining = max(0.0, deadline - _time.monotonic())
+                proc.join(timeout=remaining)
+
+        for idx, (proc, eq) in enumerate(zip(self.processes, self.error_queues)):
+            err_msg = None if eq.empty() else eq.get()
+            if err_msg is not None:
+                self._terminate_remaining()
+                raise ProcessRaisedException(
+                    f"\n\n-- Process {idx} terminated with the following error:\n{err_msg}",
+                    idx,
+                    proc.pid,
+                )
+            if proc.exitcode is not None and proc.exitcode != 0:
+                self._terminate_remaining()
+                raise ProcessExitedException(
+                    f"process {idx} terminated with exit code {proc.exitcode}",
+                    idx,
+                    proc.pid,
+                    proc.exitcode,
+                )
+        return all(not proc.is_alive() for proc in self.processes)
+
+
+def _api_mp_start_processes(
+    fn, args=(), nprocs=1, join=True, daemon=False, start_method="spawn"
+):
+    import multiprocessing as _stdlib_mp
+
+    mp_ctx = _stdlib_mp.get_context(start_method)
+    error_queues = []
+    processes = []
+    for rank in range(int(nprocs)):
+        error_queue = mp_ctx.SimpleQueue()
+        proc = mp_ctx.Process(
+            target=_mp_worker_entry,
+            args=(fn, rank, tuple(args), error_queue),
+            daemon=daemon,
+        )
+        proc.start()
+        error_queues.append(error_queue)
+        processes.append(proc)
+    context = ProcessContext(processes, error_queues)
+    if not join:
+        return context
+    while not context.join():
+        continue
+    return None
+
+
+def _api_mp_spawn(fn, args=(), nprocs=1, join=True, daemon=False, start_method="spawn"):
+    return _api_mp_start_processes(
+        fn, args=args, nprocs=nprocs, join=join, daemon=daemon, start_method=start_method
+    )
+
+
+def _api_c_nn_linear(input, weight, bias=None):
+    return get_install_context(jt).target_namespace.nn.functional.linear(input, weight, bias)
+
+
+def _api_c_nn_avg_pool2d(input, kernel_size, stride=(), padding=0, ceil_mode=False,
+                         count_include_pad=True, divisor_override=None):
+    F = get_install_context(jt).target_namespace.nn.functional
+    st = None if stride == () else stride
+    out = F.avg_pool2d(input, kernel_size, stride=st, padding=padding,
+                       ceil_mode=ceil_mode, count_include_pad=count_include_pad)
+    if divisor_override is not None:
+        ks = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
+        out = out * (float(ks[0] * ks[1]) / float(divisor_override))
+    return out
+
+
+def _api_c_nn_avg_pool3d(input, kernel_size, stride=(), padding=0, ceil_mode=False,
+                         count_include_pad=True, divisor_override=None):
+    F = get_install_context(jt).target_namespace.nn.functional
+    st = None if stride == () else stride
+    out = F.avg_pool3d(input, kernel_size, stride=st, padding=padding,
+                       ceil_mode=ceil_mode, count_include_pad=count_include_pad)
+    if divisor_override is not None:
+        ks = (kernel_size,) * 3 if isinstance(kernel_size, int) else tuple(kernel_size)
+        out = out * (float(ks[0] * ks[1] * ks[2]) / float(divisor_override))
+    return out
+
+
+class StorageWeakRef:
+    """Weak reference wrapper matching ``torch.multiprocessing.reductions.StorageWeakRef``."""
+
+    def __init__(self, storage):
+        self.cdata = storage._cdata if hasattr(storage, "_cdata") else id(storage)
+        self._storage_ref = None
+        if not isinstance(storage, int):
+            try:
+                import weakref
+                self._storage_ref = weakref.ref(storage)
+            except TypeError:
+                self._storage_ref = None
+
+    def expired(self):
+        return self._storage_ref is not None and self._storage_ref() is None
+
+    def __hash__(self):
+        return hash(self.cdata)
+
+    def __eq__(self, other):
+        if isinstance(other, StorageWeakRef):
+            return self.cdata == other.cdata
+        return False
+
+
+class TensorType:
+    """Type-annotation handle matching ``torch.TensorType`` / ``torch._C.TensorType``."""
+
+    _instance = None
+
+    @classmethod
+    def get(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def __repr__(self):
+        return "Tensor"
+
+
 def _api_mp_reductions_reduce_tensor(tensor):
     return (_identity, (tensor,))
 
@@ -1692,6 +1954,10 @@ def _api_mps_is_available():
     return False
 
 
+def _api_mps_is_built():
+    return False
+
+
 def _api_mps_current_allocated_memory(*a, **k):
     # Native torch raises this on builds without the MPS backend. Returning 0
     # instead would make DeepSpeed's MPS probe select accelerator_name="mps".
@@ -1782,6 +2048,10 @@ def _api_c_mod__get_tracing_state():
     return None
 
 
+def _api_c_mod__is_tracing():
+    return False
+
+
 def _api_c_mod__cpu_is_amx_tile_supported():
     return False
 
@@ -1835,6 +2105,10 @@ def _api_functorch_c_get_unwrapped(x):
 
 
 def _api_functorch_c_is_batchedtensor(*a, **k):
+    return False
+
+
+def _api_functorch_c_is_functionaltensor(*a, **k):
     return False
 
 

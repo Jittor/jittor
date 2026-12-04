@@ -24,6 +24,21 @@ def _set_lrs(opt, lrs):
     except (AttributeError, TypeError) as exc: swallowed("torch/lr_scheduler.py _set_lrs: opt.lr = lrs[0]", exc)
 
 
+class _enable_get_lr_call:
+    """Context manager matching ``torch.optim.lr_scheduler._enable_get_lr_call``."""
+
+    def __init__(self, o):
+        self.o = o
+
+    def __enter__(self):
+        self.o._get_lr_called_within_step = True
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.o._get_lr_called_within_step = False
+        return False
+
+
 class LRScheduler:
     _get_lr_called_within_step = False
     _is_initial = False
@@ -68,12 +83,9 @@ class LRScheduler:
         self.__dict__.update(sd)
     def step(self, epoch=None):
         self._step_count += 1
-        self._get_lr_called_within_step = True
-        try:
+        with _enable_get_lr_call(self):
             self.last_epoch = self.last_epoch + 1 if epoch is None else epoch
             lrs = self.get_lr()
-        finally:
-            self._get_lr_called_within_step = False
         _set_lrs(self.optimizer, lrs)
         self._last_lr = _base_lrs(self.optimizer)
 
@@ -207,6 +219,54 @@ class CosineAnnealingLR(LRScheduler):
         e = max(self.last_epoch, 0)
         return [self.eta_min + (b - self.eta_min) * (1 + _math.cos(_math.pi * e / self.T_max)) / 2
                 for b in self.base_lrs]
+
+
+class CosineAnnealingWarmRestarts(LRScheduler):
+    def __init__(self, optimizer, T_0, T_mult=1, eta_min=0.0, last_epoch=-1, verbose=False):
+        if T_0 <= 0 or not isinstance(T_0, int):
+            raise ValueError(f"Expected positive integer T_0, but got {T_0}")
+        if T_mult < 1 or not isinstance(T_mult, int):
+            raise ValueError(f"Expected integer T_mult >= 1, but got {T_mult}")
+        self.T_0 = T_0
+        self.T_i = T_0
+        self.T_mult = T_mult
+        self.eta_min = float(eta_min)
+        self.T_cur = last_epoch
+        self.base_lrs = _base_lrs(optimizer)
+        super().__init__(optimizer, last_epoch, verbose)
+
+    def get_lr(self):
+        return [
+            self.eta_min + (b - self.eta_min) * (1.0 + _math.cos(_math.pi * self.T_cur / self.T_i)) / 2.0
+            for b in self.base_lrs
+        ]
+
+    def step(self, epoch=None):
+        if epoch is None and self.last_epoch < 0:
+            epoch = 0
+        if epoch is None:
+            epoch = self.last_epoch + 1
+            self.T_cur = self.T_cur + 1
+            if self.T_cur >= self.T_i:
+                self.T_cur = self.T_cur - self.T_i
+                self.T_i = self.T_i * self.T_mult
+        else:
+            if epoch < 0:
+                raise ValueError(f"Expected non-negative epoch, but got {epoch}")
+            if epoch >= self.T_0:
+                if self.T_mult == 1:
+                    self.T_cur = epoch % self.T_0
+                    self.T_i = self.T_0
+                else:
+                    n = int(_math.log((epoch / self.T_0 * (self.T_mult - 1) + 1), self.T_mult))
+                    self.T_cur = epoch - self.T_0 * (self.T_mult ** n - 1) / (self.T_mult - 1)
+                    self.T_i = self.T_0 * (self.T_mult ** n)
+            else:
+                self.T_i = self.T_0
+                self.T_cur = epoch
+        self.last_epoch = _math.floor(epoch)
+        self._last_lr = self.get_lr()
+        _set_lrs(self.optimizer, self._last_lr)
 
 
 class PolynomialLR(LRScheduler):
@@ -595,17 +655,22 @@ def _install_lr_scheduler(g, registry=None):
     if getattr(_optim, "_torch_lr_installed", False):
         _modules.setdefault("torch.optim", _optim)
         if hasattr(_optim, "lr_scheduler"):
+            _optim.lr_scheduler._enable_get_lr_call = _enable_get_lr_call
+            if not hasattr(_optim.lr_scheduler, "CosineAnnealingWarmRestarts"):
+                _optim.lr_scheduler.CosineAnnealingWarmRestarts = CosineAnnealingWarmRestarts
             _modules.setdefault("torch.optim.lr_scheduler", _optim.lr_scheduler)
         if hasattr(_optim, "swa_utils"):
             _modules.setdefault("torch.optim.swa_utils", _optim.swa_utils)
         return
 
     ns = _types.ModuleType("torch.optim.lr_scheduler")
+    ns._enable_get_lr_call = _enable_get_lr_call
     for _name, _cls in [("LRScheduler", LRScheduler), ("_LRScheduler", LRScheduler),
                         ("LambdaLR", LambdaLR), ("MultiplicativeLR", MultiplicativeLR),
                         ("ConstantLR", ConstantLR), ("LinearLR", LinearLR),
                         ("StepLR", StepLR), ("MultiStepLR", MultiStepLR),
                         ("ExponentialLR", ExponentialLR), ("CosineAnnealingLR", CosineAnnealingLR),
+                        ("CosineAnnealingWarmRestarts", CosineAnnealingWarmRestarts),
                         ("PolynomialLR", PolynomialLR), ("OneCycleLR", OneCycleLR),
                         ("SequentialLR", SequentialLR),
                         ("ChainedScheduler", ChainedScheduler), ("ReduceLROnPlateau", ReduceLROnPlateau)]:

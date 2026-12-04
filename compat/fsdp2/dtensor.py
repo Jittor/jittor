@@ -218,6 +218,22 @@ class Shard(Placement):
         return "Shard(dim=%s)" % self.dim
 
 
+class _StridedShard(Shard):
+    """Strided sharding placement matching PyTorch's ``_StridedShard``."""
+
+    def __init__(self, dim=0, *, split_factor=1):
+        super().__init__(dim)
+        split_factor = int(split_factor)
+        if split_factor < 1:
+            raise ValueError(
+                "_StridedShard split_factor must be >= 1, got %d" % split_factor
+            )
+        self.split_factor = split_factor
+
+    def __repr__(self):
+        return "_StridedShard(dim=%s, sf=%s)" % (self.dim, self.split_factor)
+
+
 class Partial(Placement):
     def __init__(self, reduce_op="sum"):
         self.reduce_op = reduce_op

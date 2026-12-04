@@ -22,10 +22,11 @@ from ..quantization import (
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
-    Argument, Attribute, Graph, GraphAppendingTracer, GraphModule, Node, Proxy,
-    Interpreter, Target, Transformer, Tracer, TraceError, _legal_ops,
-    _side_effectful_functions, has_side_effect, map_aggregate, map_arg,
-    set_public_graph_module_class, symbolic_trace, wrap,
+    Argument, Attribute, CodeGen, Graph, GraphAppendingTracer, GraphModule, Node,
+    ParameterProxy, Proxy, PythonCode, _COPY_META_FIELDS, _Namespace,
+    Interpreter, Target, Transformer, Tracer, TraceError, _get_qualified_name, _legal_ops,
+    _side_effectful_functions, has_side_effect, is_fx_tracing, map_aggregate,
+    map_arg, set_public_graph_module_class, symbolic_trace, wrap,
 )
 from .factories import _install_empty_like
 
@@ -477,28 +478,50 @@ class _BroadcastingList:
         return typing.List
 
 
-def _api_rsqrt(x):
-    return 1.0 / jt.sqrt(x)
+def _api_rsqrt(input, *, out=None):
+    res = 1.0 / jt.sqrt(input)
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
-def _api_gt(a, b):
-    return a > b
+def _api_mul(input, other, *, out=None):
+    res = input * other
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.resize_(res.shape)
+        return out.copy_(res)
+    return res
 
 
-def _api_lt(a, b):
-    return a < b
+def _cmp_out(result, out):
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
 
 
-def _api_ge(a, b):
-    return a >= b
+def _api_gt(a, b, *, out=None):
+    return _cmp_out(a > b, out)
 
 
-def _api_le(a, b):
-    return a <= b
+def _api_lt(a, b, *, out=None):
+    return _cmp_out(a < b, out)
 
 
-def _api_eq(a, b):
-    return a == b
+def _api_ge(a, b, *, out=None):
+    return _cmp_out(a >= b, out)
+
+
+def _api_le(a, b, *, out=None):
+    return _cmp_out(a <= b, out)
+
+
+def _api_eq(a, b, *, out=None):
+    return _cmp_out(a == b, out)
 
 
 def _api_cid(f=None, *a, **k):
@@ -587,8 +610,8 @@ def _api_fx_dict_flatten_spec(d, spec):
     return [d[key] for key in spec.context]
 
 
-def _api_dynamo_disable(f=None, **k):
-    return f if f is not None else _identity
+def _api_dynamo_disable(f=None, *args, **k):
+    return f if callable(f) else _identity
 
 
 def _api_dynamo_allow_in_graph(f=None, **k):
@@ -621,6 +644,14 @@ def _api_dynamo_mark_static_address(*a, **k):
 
 def _api_dynamo_mark_dynamic(*a, **k):
     return None
+
+
+def _api_dynamo_maybe_mark_dynamic(*a, **k):
+    return None
+
+
+def _api_dynamo_list_backends(exclude_tags=("debug", "experimental")):
+    return ["eager"]
 
 
 def _api_dynamo_mark_unbacked(t, index, hint_override=None, strict=False,
@@ -815,6 +846,80 @@ def _prims_make_contiguous_strides_for(shape, memory_format=None):
         acc *= int(size)
     return tuple(reversed(strides))
 
+
+def _prims_compute_required_storage_length(shape, strides, storage_offset):
+    """Minimum storage length needed to index ``(shape, strides, storage_offset)``."""
+    shape = tuple(int(s) for s in shape)
+    strides = tuple(int(s) for s in strides)
+    if any(s == 0 for s in shape):
+        return 0
+    required = int(storage_offset) + 1
+    for size, stride in zip(shape, strides):
+        required += (size - 1) * stride
+    return required
+
+
+_PRIMS_INTEGER_DTYPE_NAMES = frozenset((
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+))
+
+
+def _prims_is_integer_dtype(dtype):
+    """Return True iff ``dtype`` is a signed or unsigned integer dtype (not bool)."""
+    if dtype is None:
+        return False
+    name = getattr(dtype, "_jittor_name", None)
+    if name is None:
+        name = str(dtype).replace("torch.", "")
+    return name in _PRIMS_INTEGER_DTYPE_NAMES
+
+
+import enum as _enum_prims
+
+
+class ELEMENTWISE_TYPE_PROMOTION_KIND(_enum_prims.Enum):
+    DEFAULT = (0,)
+    NO_OPMATH = (1,)
+    INT_TO_FLOAT = (2,)
+    ALWAYS_BOOL = (3,)
+    COMPLEX_TO_FLOAT = (4,)
+    BOOL_TO_LONG = (5,)
+
+
+def _prims_elementwise_dtypes(*args, type_promotion_kind):
+    """Return ``(computation_dtype, result_dtype)`` matching ``torch._prims_common.elementwise_dtypes``."""
+    target = get_install_context(jt).target_namespace
+    vals = [a for a in args if a is not None]
+    if not vals:
+        dt = target.get_default_dtype()
+        return dt, dt
+    result_dtype = vals[0].dtype if isinstance(vals[0], jt.Var) else target.result_type(vals[0], vals[0])
+    for v in vals[1:]:
+        result_dtype = target.result_type(result_dtype, v)
+    name = getattr(result_dtype, "_jittor_name", str(result_dtype).replace("torch.", ""))
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT:
+        if name in _PRIMS_INTEGER_DTYPE_NAMES or name == "bool":
+            result_dtype = target.get_default_dtype()
+            name = getattr(result_dtype, "_jittor_name", str(result_dtype).replace("torch.", ""))
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.BOOL_TO_LONG:
+        if name == "bool":
+            result_dtype = target.int64
+            name = "int64"
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.COMPLEX_TO_FLOAT:
+        if name == "complex64":
+            result_dtype = target.float32
+        elif name == "complex128":
+            result_dtype = target.float64
+    computation_dtype = result_dtype
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT and name in ("float16", "bfloat16"):
+        computation_dtype = target.float32
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT and name in ("float16", "bfloat16"):
+        computation_dtype = target.float32
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL:
+        result_dtype = target.bool
+    return computation_dtype, result_dtype
+
 def _prims_maybe_convert_to_dtype(value, dtype):
     current = getattr(value, "dtype", None)
     if current is not None and dtype is not None and current != dtype:
@@ -823,6 +928,193 @@ def _prims_maybe_convert_to_dtype(value, dtype):
 
 def _api_jit_overload(fn):
     return fn
+
+
+def _fx_compatibility(is_backward_compatible):
+    def _mark(fn):
+        if not hasattr(fn, "__doc__") or fn.__doc__ is None:
+            fn.__doc__ = ""
+        setattr(fn, "_is_backward_compatible", bool(is_backward_compatible))
+        return fn
+    return _mark
+
+
+class TorchDynamoException(RuntimeError):
+    pass
+
+
+class Unsupported(TorchDynamoException):
+    pass
+
+
+class InternalTorchDynamoError(TorchDynamoException):
+    pass
+
+
+class BackendCompilerFailed(TorchDynamoException):
+    def __init__(self, backend_fn, inner_exception, explanation=None):
+        self.backend_name = getattr(backend_fn, "__name__", repr(backend_fn))
+        self.inner_exception = inner_exception
+        msg = f"backend={self.backend_name!r} raised:\n{type(inner_exception).__name__}: {inner_exception}"
+        if explanation:
+            msg += f"\n{explanation}"
+        super().__init__(msg)
+
+
+class TorchRuntimeError(TorchDynamoException):
+    pass
+
+
+class _JitEnabledProxy:
+    def __init__(self):
+        self.enabled = True
+
+    def __bool__(self):
+        return bool(self.enabled)
+
+
+def _dynamo_record_pregraph_bytecode_enter():
+    import time
+    return time.time_ns()
+
+
+def _dynamo_record_pregraph_bytecode_exit(start_ns, counters=None):
+    import time
+    elapsed = max(0, time.time_ns() - int(start_ns))
+    if counters is not None:
+        counters["pregraph_bytecode"]["time_ns"] += elapsed
+    return elapsed
+
+
+def _dynamo_call_size(x, i=None):
+    if i is None:
+        return x.size()
+    return x.size(i)
+
+
+def _dynamo_object_setattr_ignore_descriptor(obj, name, value):
+    object.__setattr__(obj, name, value)
+
+
+def _dynamo_dict_keys_getitem(d, key):
+    return list(d)[key]
+
+
+def _api_jit_isinstance(obj, target_type):
+    """Runtime ``torch.jit.isinstance`` supporting typing generics and plain types."""
+    origin = typing.get_origin(target_type)
+    args = typing.get_args(target_type)
+    if origin is None:
+        if target_type is typing.Any:
+            return True
+        if isinstance(target_type, type):
+            return isinstance(obj, target_type)
+        return isinstance(obj, target_type)
+    if origin is typing.Union:
+        return any(_api_jit_isinstance(obj, arg) for arg in args)
+    if origin in (list, typing.List):
+        if not isinstance(obj, list):
+            return False
+        if not args:
+            return True
+        return all(_api_jit_isinstance(item, args[0]) for item in obj)
+    if origin in (dict, typing.Dict):
+        if not isinstance(obj, dict):
+            return False
+        if len(args) != 2:
+            return True
+        return all(
+            _api_jit_isinstance(k, args[0]) and _api_jit_isinstance(v, args[1])
+            for k, v in obj.items()
+        )
+    if origin in (tuple, typing.Tuple):
+        if not isinstance(obj, tuple):
+            return False
+        if not args:
+            return True
+        if len(args) == 2 and args[1] is Ellipsis:
+            return all(_api_jit_isinstance(item, args[0]) for item in obj)
+        if len(obj) != len(args):
+            return False
+        return all(_api_jit_isinstance(item, t) for item, t in zip(obj, args))
+    return isinstance(obj, origin)
+
+
+def _func_jvp(func, primals, tangents, *, strict=False, has_aux=False):
+    """Exact Jacobian-vector product via double-VJP (``torch.func.jvp``)."""
+    from jittor._core.var import device_scope_like
+
+    if not isinstance(primals, tuple):
+        primals = tuple(primals)
+    if not isinstance(tangents, tuple):
+        tangents = tuple(tangents)
+    if len(primals) != len(tangents):
+        raise RuntimeError(
+            f"Expected primals and tangents to have the same length, got {len(primals)} and {len(tangents)}"
+        )
+
+    primal_vars = []
+    for p in primals:
+        if isinstance(p, jt.Var):
+            pv = p.detach().clone().start_grad()
+            primal_vars.append(pv)
+        else:
+            primal_vars.append(p)
+
+    out = func(*primal_vars)
+    aux = None
+    if has_aux:
+        out, aux = out
+
+    single_out = isinstance(out, jt.Var)
+    out_list = [out] if single_out else list(out)
+
+    jvp_results = []
+    var_primals = [p for p in primal_vars if isinstance(p, jt.Var)]
+    var_tangents = [t for p, t in zip(primal_vars, tangents) if isinstance(p, jt.Var)]
+
+    for y in out_list:
+        if not isinstance(y, jt.Var):
+            jvp_results.append(None)
+            continue
+        with device_scope_like(y):
+            u = jt.zeros_like(y).start_grad()
+            s = (y * u).sum()
+            vjps = jt.grad(s, var_primals)
+            dot = None
+            for g_i, t_i in zip(vjps, var_tangents):
+                term = (g_i * t_i).sum()
+                dot = term if dot is None else (dot + term)
+            if dot is None:
+                jvp_y = jt.zeros_like(y)
+            else:
+                jvp_y = jt.grad(dot, u)
+            jvp_results.append(jvp_y)
+
+    tangents_out = jvp_results[0] if single_out else tuple(jvp_results)
+    if has_aux:
+        return out, tangents_out, aux
+    return out, tangents_out
+
+
+class TracerWarning(UserWarning):
+    pass
+
+
+class TracingCheckError(Exception):
+    pass
+
+
+class Error(Exception):
+    pass
+
+
+def _jit_state_enable(proxy):
+    proxy.enabled = True
+
+
+def _jit_state_disable(proxy):
+    proxy.enabled = False
 
 
 def install(ctx):
@@ -852,6 +1144,7 @@ def install(ctx):
     _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
 
     _bind_missing(g, "compile", compile)
+    _bind_missing(g, "_disable_dynamo", _api_dynamo_disable)
     # torch.jit: jittor has no TorchScript; the script/trace decorators are pass-throughs
     # (the eager fn already runs), and is_scripting/is_tracing report False.
     import types as _types2
@@ -986,6 +1279,10 @@ def install(ctx):
     _prims_common.TensorLikeType = g.Tensor
     _prims_common.suggest_memory_format = _prims_suggest_memory_format
     _prims_common.make_contiguous_strides_for = _prims_make_contiguous_strides_for
+    _prims_common.compute_required_storage_length = _prims_compute_required_storage_length
+    _prims_common.is_integer_dtype = _prims_is_integer_dtype
+    _prims_common.ELEMENTWISE_TYPE_PROMOTION_KIND = ELEMENTWISE_TYPE_PROMOTION_KIND
+    _prims_common.elementwise_dtypes = _prims_elementwise_dtypes
     _prims_wrappers = _types2.ModuleType("torch._prims_common.wrappers")
 
     _prims_wrappers._maybe_convert_to_dtype = _prims_maybe_convert_to_dtype
@@ -1044,6 +1341,7 @@ def install(ctx):
     _jit.export = _api_jit_export
     _jit.is_scripting = _api_jit_is_scripting
     _jit.is_tracing = _api_jit_is_tracing
+    _jit.isinstance = _api_jit_isinstance
     _jit.ScriptModule = g.nn.Module
     # Eager ``script`` returns the original Python callable; expose the
     # callable type so libraries using ``isinstance(fn, torch.jit.ScriptFunction)``
@@ -1056,12 +1354,17 @@ def install(ctx):
     except ImportError:  # Python 3.7
         from typing_extensions import Final as _Final
     _jit.Final = _Final
-    class TracerWarning(UserWarning):
-        pass
-    class TracingCheckError(Exception):
-        pass
     _jit.TracerWarning = TracerWarning
     _jit.TracingCheckError = TracingCheckError
+    _jit.Error = Error
+    _jit_state = _types2.ModuleType("torch.jit._state")
+    _jit_state._enabled = _JitEnabledProxy()
+    _jit_state._python_cu = None
+    import functools as _functools
+    _jit_state.enable = _functools.partial(_jit_state_enable, _jit_state._enabled)
+    _jit_state.disable = _functools.partial(_jit_state_disable, _jit_state._enabled)
+    _jit._state = _jit_state
+    _modules["torch.jit._state"] = _jit_state
     _bind_missing(g, "jit", _jit)
     _bind_missing(g, "ScriptModule", _jit.ScriptModule)
     _modules.setdefault("torch.jit", _jit)
@@ -1137,18 +1440,25 @@ def install(ctx):
     _fx_node.Argument = Argument
     _fx_node.Target = Target
     _fx_node.has_side_effect = has_side_effect
+    _fx_node._get_qualified_name = _get_qualified_name
     # DeepSpeed's deepcompile passes register effectful overloads here; the
     # interpreter's elimination honours the same set.
     _fx_node._side_effectful_functions = _side_effectful_functions
     _fx_node._legal_ops = _legal_ops
     _fx_graph = _types2.ModuleType("torch.fx.graph")
+    _fx_graph.CodeGen = CodeGen
     _fx_graph.Graph = Graph
     _fx_graph.Node = Node
+    _fx_graph.PythonCode = PythonCode
+    _fx_graph._Namespace = _Namespace
     _fx_proxy = _types2.ModuleType("torch.fx.proxy")
     _fx_proxy.Proxy = Proxy
     _fx_proxy.Attribute = Attribute
+    _fx_proxy.ParameterProxy = ParameterProxy
+    _fx_proxy.Argument = Argument
     _fx_proxy.TraceError = TraceError
     _fx_proxy.GraphAppendingTracer = GraphAppendingTracer
+    _fx_proxy._COPY_META_FIELDS = _COPY_META_FIELDS
     _fx_graph_module = _types2.ModuleType("torch.fx.graph_module")
     _fx_graph_module.GraphModule = _public_graph_module
     _fx_interpreter = _types2.ModuleType("torch.fx.interpreter")
@@ -1159,15 +1469,20 @@ def install(ctx):
     _fx_symbolic = _types2.ModuleType("torch.fx._symbolic_trace")
     _fx_symbolic.Tracer = Tracer
     _fx_symbolic.symbolic_trace = symbolic_trace
+    _fx_symbolic.is_fx_tracing = is_fx_tracing
+    _fx_symbolic.is_fx_symbolic_tracing = is_fx_tracing
     _fx_symbolic.wrap = wrap
     _fx_symbolic.TraceError = TraceError
     _fx_symbolic.GraphAppendingTracer = GraphAppendingTracer
+    _fx_compat = _types2.ModuleType("torch.fx._compatibility")
+    _fx_compat.compatibility = _fx_compatibility
     _fx.node = _fx_node
     _fx.graph = _fx_graph
     _fx.proxy = _fx_proxy
     _fx.graph_module = _fx_graph_module
     _fx.interpreter = _fx_interpreter
     _fx._symbolic_trace = _fx_symbolic
+    _fx._compatibility = _fx_compat
     _modules["torch.fx"] = _fx
     _modules["torch.fx.node"] = _fx_node
     _modules["torch.fx.graph"] = _fx_graph
@@ -1175,6 +1490,7 @@ def install(ctx):
     _modules["torch.fx.graph_module"] = _fx_graph_module
     _modules["torch.fx.interpreter"] = _fx_interpreter
     _modules["torch.fx._symbolic_trace"] = _fx_symbolic
+    _modules["torch.fx._compatibility"] = _fx_compat
     g.fx = _fx
     _register_fx_fidelity(_public_graph_module)
     # transformers.cache_utils registers an FX flatten spec for DynamicCache
@@ -1204,6 +1520,8 @@ def install(ctx):
     _dynamo.config = _types2.SimpleNamespace()
     _dynamo.mark_static_address = _api_dynamo_mark_static_address
     _dynamo.mark_dynamic = _api_dynamo_mark_dynamic
+    _dynamo.maybe_mark_dynamic = _api_dynamo_maybe_mark_dynamic
+    _dynamo.list_backends = _api_dynamo_list_backends
     _dynamo.graph_break = _api_dynamo_graph_break
     _dynamo.reset = _api_dynamo_reset
     _modules["torch._dynamo"] = _dynamo
@@ -1222,8 +1540,23 @@ def install(ctx):
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
+    _dynamo_utils.record_pregraph_bytecode_enter = _dynamo_record_pregraph_bytecode_enter
+    _dynamo_utils.record_pregraph_bytecode_exit = _functools.partial(
+        _dynamo_record_pregraph_bytecode_exit, counters=_dynamo_utils.counters
+    )
+    _dynamo_utils.call_size = _dynamo_call_size
+    _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
+    _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
+    _dynamo_exc = _types2.ModuleType("torch._dynamo.exc")
+    _dynamo_exc.TorchDynamoException = TorchDynamoException
+    _dynamo_exc.Unsupported = Unsupported
+    _dynamo_exc.InternalTorchDynamoError = InternalTorchDynamoError
+    _dynamo_exc.BackendCompilerFailed = BackendCompilerFailed
+    _dynamo_exc.TorchRuntimeError = TorchRuntimeError
+    _dynamo.exc = _dynamo_exc
+    _modules["torch._dynamo.exc"] = _dynamo_exc
     _twh = _types2.ModuleType("torch._dynamo._trace_wrapped_higher_order_op")
 
     _twh.TransformGetItemToIndex = TransformGetItemToIndex
@@ -1258,6 +1591,7 @@ def install(ctx):
     _func_ns.vmap = _api_func_ns_vmap   # _vmap is defined later in this fn
     _func_ns.jacrev = _jacrev
     _func_ns.jacfwd = _jacrev          # same numerics; forward-mode falls back to reverse
+    _func_ns.jvp = _func_jvp
     _func_ns.stack_module_state = _stack_module_state
     _func_ns.functionalize = _api_func_ns_functionalize
     from ..auto_functionalize import install as _install_mutation_lowering
@@ -1316,5 +1650,15 @@ def install_parity(ctx):
         "OperatorExportTypes",
         OperatorExportTypes,
     )
+    onnx_constants = module("torch.onnx._constants")
+    onnx_constants.ONNX_ARCHIVE_MODEL_PROTO_NAME = "__MODEL_PROTO"
+    onnx_constants.ONNX_MIN_OPSET = 7
+    onnx_constants.ONNX_MAX_OPSET = 20
+    onnx_constants.ONNX_DEFAULT_OPSET = 18
+    onnx_constants.ONNX_CONSTANT_FOLDING_MIN_OPSET = 9
+    onnx_constants.ONNX_BASE_OPSET = 9
+    onnx_constants.ONNX_TORCHSCRIPT_EXPORTER_MAX_OPSET = 20
+    onnx_constants.PYTORCH_GITHUB_ISSUES_URL = "https://github.com/pytorch/pytorch/issues"
+    onnx._constants = onnx_constants
     g.onnx = onnx
     _register_compiler_fidelity(ctx)
