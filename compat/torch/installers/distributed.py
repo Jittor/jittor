@@ -5,6 +5,8 @@ changing the compatibility semantics.
 """
 
 import atexit
+import concurrent.futures
+import threading
 from dataclasses import dataclass
 import glob
 import os
@@ -1044,10 +1046,7 @@ def _symmetric_memory_unavailable(*args, **kwargs):
 
 class Future:
     def __init__(self, devices=None):
-        self._value = None
-        self._exception = None
-        self._done = False
-        self._callbacks = []
+        self._future = concurrent.futures.Future()
 
     @classmethod
     def __class_getitem__(cls, item):
@@ -1055,53 +1054,65 @@ class Future:
         return _types.GenericAlias(cls, item)
 
     def done(self):
-        return self._done
+        return self._future.done()
 
     def set_result(self, value):
-        self._value = value
-        self._done = True
-        callbacks, self._callbacks = self._callbacks, []
-        for cb in callbacks:
-            cb(self)
-        return self
+        self._future.set_result(value)
 
     def set_exception(self, exception):
-        self._exception = exception
-        self._done = True
-        callbacks, self._callbacks = self._callbacks, []
-        for cb in callbacks:
-            cb(self)
-        return self
+        self._future.set_exception(exception)
 
     def value(self):
-        if self._exception is not None:
-            raise self._exception
-        return self._value
+        if not self.done():
+            raise RuntimeError("Future doesn't have a value")
+        return self._future.result()
 
     def wait(self):
-        if self._exception is not None:
-            raise self._exception
-        return self._value
+        return self._future.result()
 
     def add_done_callback(self, callback):
-        if self._done:
-            callback(self)
-        else:
-            self._callbacks.append(callback)
+        self._future.add_done_callback(lambda _: callback(self))
 
     def then(self, callback):
         result_future = Future()
-        def _run(fut):
-            result_future.set_result(callback(fut))
-        self.add_done_callback(_run)
+
+        def complete(source):
+            try:
+                value = callback(source)
+            except Exception as error:
+                result_future.set_exception(error)
+            else:
+                result_future.set_result(value)
+
+        self.add_done_callback(complete)
         return result_future
 
 
 def _futures_collect_all(futures):
-    """Collect a list of ``Future``s into one ``Future`` holding that list."""
+    """Complete after every input, preserving their original order."""
     items = list(futures)
     result = Future()
-    result.set_result(items)
+    remaining = len(items)
+    lock = threading.Lock()
+
+    def completed(_):
+        nonlocal remaining
+        with lock:
+            remaining -= 1
+            last = remaining == 0
+        if last:
+            for child in items:
+                error = child._future.exception()
+                if error is not None:
+                    result.set_exception(error)
+                    return
+            result.set_result(items)
+
+    if items:
+        for item in items:
+            item.add_done_callback(completed)
+    else:
+        result.set_result(items)
     return result
 
 

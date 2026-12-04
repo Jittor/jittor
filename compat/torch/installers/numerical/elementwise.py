@@ -306,32 +306,52 @@ def selu_(input):
     return _ip(input, _selu(input))
 
 
+# Tail polynomials from Wichura's Algorithm AS 241 (1988), in descending
+# order. Working in log(p) keeps tiny representable probabilities distinct.
+_NDTRI_TAIL = (
+    ((0.0007745450142783414, 0.022723844989269185, 0.2417807251774506,
+      1.2704582524523684, 3.6478483247632045, 5.769497221460691,
+      4.630337846156546, 1.4234371107496835),
+     (1.0507500716444168e-9, 0.0005475938084995345, 0.015198666563616457,
+      0.14810397642748008, 0.6897673349851, 1.6763848301838039,
+      2.053191626637759, 1.0)),
+    ((2.010334399292288e-7, 2.7115555687434876e-5, 0.0012426609473880784,
+      0.026532189526576124, 0.2965605718285049, 1.7848265399172913,
+      5.463784911164114, 6.657904643501104),
+     (2.0442631033899398e-15, 1.4215117583164459e-7, 1.8463183175100548e-5,
+      0.0007868691311456133, 0.014875361290850615, 0.1369298809227358,
+      0.599832206555888, 1.0)),
+)
+
+
+def _polynomial(x, coefficients):
+    value = coefficients[0]
+    for coefficient in coefficients[1:]:
+        value = value * x + coefficient
+    return value
+
+
 def ndtri(input, *, out=None):
-    """Inverse standard normal CDF matching ``torch.special.ndtri``."""
+    """Inverse standard normal CDF, including the lower and upper tails."""
     import math
     from . import jt
-    from jittor._core.dtypes import dtype_name
-    from ...frontend import tensor_frontend
-    from ...tensor_state import compatibility_owner
+    from jittor._core.var import device_scope_like
 
-    target = compatibility_owner(jt)
-    with tensor_frontend(target.Var, like=input):
-        x = input if isinstance(input, jt.Var) else jt.array(input)
-        name = dtype_name(x.dtype)
-        if not name.startswith(("float", "bfloat")):
-            x = x.cast("float32")
-            name = "float32"
-        calc = x.cast("float32") if name in ("float16", "bfloat16") else x
-        scaled = 2.0 * calc - 1.0
-        res = math.sqrt(2.0) * target.erfinv(scaled)
-        if dtype_name(res.dtype) != name:
-            res = res.cast(name)
-    if out is not None:
-        if tuple(out.shape) != tuple(res.shape):
-            out.assign(res.cast(out.dtype))
-            return out
-        return out.copy_(res)
-    return res
+    with device_scope_like(input):
+        x, dtype, compute = _promote_special_real(input, "ndtri")
+        p = jt.minimum(x, 1.0 - x)
+        tail = (p > 0) & (p < 0.075)
+        r = jt.sqrt(-jt.log(jt.where(tail, p, 0.05)))
+        near, far = _NDTRI_TAIL
+        u, v = r - 1.6, r - 5.0
+        magnitude = jt.where(r <= 5,
+                             _polynomial(u, near[0]) / _polynomial(u, near[1]),
+                             _polynomial(v, far[0]) / _polynomial(v, far[1]))
+        central = jt.erfinv(2.0 * jt.where(p >= 0.075, x, 0.5) - 1.0) * math.sqrt(2.0)
+        result = jt.where(tail, jt.where(x < 0.5, -magnitude, magnitude), central)
+        result = jt.where(p == 0, jt.where(x == 0, -float("inf"), float("inf")), result)
+        result = jt.where((x >= 0) & (x <= 1), result, float("nan"))
+    return _finalize_special(result, dtype, compute, out)
 
 
 def _standard_gamma(concentration):

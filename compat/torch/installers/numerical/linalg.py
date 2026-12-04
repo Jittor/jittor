@@ -470,7 +470,7 @@ dsmm = spmm
 
 
 def lstsq(A, B, rcond=None, *, driver=None):
-    """``torch.linalg.lstsq``: SVD-based minimum-norm least-squares solver."""
+    """``torch.linalg.lstsq``: least-squares solution and driver-specific diagnostics."""
     import numpy as np
     from . import jt
     from jittor._core.dtypes import dtype_name
@@ -481,45 +481,56 @@ def lstsq(A, B, rcond=None, *, driver=None):
         raise RuntimeError(f"linalg.lstsq: A must have at least 2 dimensions, got {A.ndim}")
     target = compatibility_owner(jt)
     m, n = int(A.shape[-2]), int(A.shape[-1])
-    k = min(m, n)
+    cuda = A.device.type == "cuda"
+    if driver is None:
+        driver = "gels" if cuda else "gelsy"
+    if driver not in (("gels",) if cuda else ("gels", "gelsy", "gelsd", "gelss")):
+        raise RuntimeError(f"linalg.lstsq: unsupported driver {driver!r} for {A.device}")
     b_is_1d = B.ndim == A.ndim - 1
     work_b = B.unsqueeze(-1) if b_is_1d else B
     dt_name = dtype_name(A.dtype)
-    eps = float(np.finfo(np.float64 if dt_name in ("float64", "complex128") else np.float32).eps)
-    cutoff_scale = float(max(m, n)) * eps if rcond is None else float(rcond)
-    if cutoff_scale < 0:
-        cutoff_scale = eps
+    if dt_name not in ("float32", "float64", "complex64", "complex128") or B.dtype != A.dtype:
+        raise RuntimeError("linalg.lstsq requires matching floating point or complex inputs")
+    if B.device != A.device or work_b.ndim < 2 or work_b.shape[-2] != m:
+        raise RuntimeError("linalg.lstsq: incompatible right hand side")
 
     with tensor_frontend(target.Var, like=A):
-        u, s, vh = jt.linalg.svd(A)
-        # s has shape (*batch, k); compute rank and reciprocal singular values
-        s_max = jt.max(s, dim=-1, keepdims=True)
-        tol = s_max * cutoff_scale
-        valid = s > tol
-        rank = jt.sum(valid.cast("int64"), dim=-1)
-        if A.ndim == 2:
-            rank = rank.reshape(())
-        s_inv = jt.where(valid, 1.0 / jt.where(valid, s, jt.ones_like(s)), jt.zeros_like(s))
-        u_h = u.conj().transpose(-2, -1) if dt_name.startswith("complex") else u.transpose(-2, -1)
-        v = vh.conj().transpose(-2, -1) if dt_name.startswith("complex") else vh.transpose(-2, -1)
-        # solution = V @ diag(s_inv) @ U^H @ B
-        uh_b = jt.matmul(u_h, work_b)
-        scaled = s_inv.unsqueeze(-1) * uh_b
-        sol = jt.matmul(v, scaled)
-
-        # Compute residuals for overdetermined full-rank systems (m > n), matching PyTorch
-        batch_shape = tuple(A.shape[:-2])
-        if m > n:
-            diff = work_b - jt.matmul(A, sol)
-            sq = (diff.abs() ** 2) if dt_name.startswith("complex") else (diff * diff)
-            res = jt.sum(sq, dim=-2)
-            if b_is_1d:
-                res = res.squeeze(-1)
+        real_dtype = "float64" if dt_name in ("float64", "complex128") else "float32"
+        if driver == "gels":
+            # GELS assumes full rank. QR (or QR of A^H for the minimum-norm
+            # wide system) does not discard small singular values via rcond.
+            if m >= n:
+                q, r = jt.linalg.qr(A)
+                rhs = jt.matmul(q.transpose(-2, -1).conj(), work_b)
+                sol = jt.linalg.solve_triangular(r, rhs, upper=True)
+            else:
+                q, r = jt.linalg.qr(A.transpose(-2, -1).conj())
+                rhs = jt.linalg.solve_triangular(r.transpose(-2, -1).conj(), work_b, upper=False)
+                sol = jt.matmul(q, rhs)
+            rank = jt.empty((0,), dtype="int64")
+            singular = jt.empty((0,), dtype=real_dtype)
         else:
-            res = jt.empty((0,), dtype=A.dtype)
+            u, singular, vh = jt.linalg.svd(A)
+            eps = np.finfo(real_dtype).eps
+            cutoff = max(m, n) * eps if rcond is None else float(rcond)
+            valid = singular > jt.max(singular, dim=-1, keepdims=True) * (eps if cutoff < 0 else cutoff)
+            rank = jt.sum(valid.int64(), dim=-1).int64().reshape(tuple(A.shape[:-2]))
+            safe_s = jt.where(valid, singular, jt.ones_like(singular))
+            s_inv = jt.where(valid, 1.0 / safe_s, jt.zeros_like(singular))
+            rhs = jt.matmul(u.transpose(-2, -1).conj(), work_b)
+            sol = jt.matmul(vh.transpose(-2, -1).conj(), s_inv.unsqueeze(-1) * rhs)
+            if driver == "gelsy":
+                singular = jt.empty((0,), dtype=real_dtype)
+
+        if m > n and driver != "gelsy" and (driver == "gels" or bool((rank == n).all().item())):
+            diff = work_b - jt.matmul(A, sol)
+            sq = diff.abs() ** 2 if dt_name.startswith("complex") else diff * diff
+            res = jt.sum(sq, dim=-2)
+        else:
+            res = jt.empty((0,), dtype=real_dtype)
         if b_is_1d:
             sol = sol.squeeze(-1)
-        return _LstsqResult(sol, res, rank, s)
+        return _LstsqResult(sol, res, rank, singular)
 
 
 def solve(A, B, *, left=True, out=None):
@@ -1057,55 +1068,67 @@ def _get_lu_factor_types():
     return _LUFactorResult, _LUFactorExResult
 
 
+def _swap_lu_rows(matrix, row, pivots):
+    # Each batch has its own permutation. Reindex keeps the pivot lookup on
+    # the input device and scatters gradients back through the inverse swap.
+    return matrix.reindex(matrix.shape, [
+        "i0", f"i1 == {row} ? @e0(i0) : (i1 == @e0(i0) ? {row} : i1)", "i2",
+    ], extras=[pivots])
+
+
 def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
-    """Batched partial-pivoting LU factorization matching ``torch.linalg.lu_factor_ex``."""
-    import jittor as jt
-    import numpy as np
-    from jittor._core.dtypes import dtype_name
+    """Batched Gaussian elimination with one-based LAPACK pivots."""
+    from math import prod
+    from . import jt
     from jittor._core.var import device_scope_like
+    from ...tensor_state import compatibility_owner
 
     _, _ExResult = _get_lu_factor_types()
     if A.ndim < 2:
-        raise RuntimeError(f"linalg.lu_factor_ex: expected at least 2D tensor, got {A.ndim}D")
-    a_np = np.asarray(A.numpy())
-    orig_dt = dtype_name(A.dtype)
-    work_dtype = np.complex128 if np.iscomplexobj(a_np) else np.float64
-    batch_shape = a_np.shape[:-2]
-    m, n = a_np.shape[-2], a_np.shape[-1]
-    k = min(m, n)
-    flat = a_np.astype(work_dtype, copy=True).reshape((-1, m, n))
-    nb = flat.shape[0]
-    pivs = np.empty((nb, k), dtype=np.int32)
-    infos = np.zeros((nb,), dtype=np.int32)
-    for b in range(nb):
-        mat = flat[b]
-        piv = pivs[b]
-        inf = 0
-        for i in range(k):
-            p = i + int(np.argmax(np.abs(mat[i:, i]))) if pivot else i
-            piv[i] = p + 1
-            if p != i:
-                mat[[i, p], :] = mat[[p, i], :]
-            diag = mat[i, i]
-            if diag == 0:
-                if inf == 0:
-                    inf = i + 1
-            elif i + 1 < m:
-                mat[i + 1:, i] /= diag
-                if i + 1 < n:
-                    mat[i + 1:, i + 1:] -= np.outer(mat[i + 1:, i], mat[i, i + 1:])
-        infos[b] = inf
-    if check_errors and np.any(infos != 0):
-        raise RuntimeError("linalg.lu_factor_ex: U is exactly singular (zero pivot encountered)")
-    lu_np = flat.reshape(batch_shape + (m, n)).astype(a_np.dtype, copy=False)
-    piv_np = pivs.reshape(batch_shape + (k,))
-    info_np = infos.reshape(batch_shape)
+        raise RuntimeError("linalg.lu_factor_ex: expected a matrix or batch of matrices")
+    if not (A.dtype.is_floating_point or A.dtype.is_complex):
+        raise RuntimeError("linalg.lu_factor_ex requires floating point or complex inputs")
+    if not pivot and A.device.type == "cpu":
+        raise RuntimeError("linalg.lu_factor_ex: LU without pivoting is not implemented on CPU")
+    batch = tuple(A.shape[:-2])
+    m, n = A.shape[-2:]
+    count, steps = prod(batch), min(m, n)
+    torch = compatibility_owner(jt)
     with device_scope_like(A):
-        lu_var = jt.array(lu_np, dtype=orig_dt)
-        piv_var = jt.array(piv_np, dtype="int32")
-        info_var = jt.array(info_np, dtype="int32")
-        if batch_shape == () and info_var.ndim != 0:
-            info_var = info_var.reshape(())
+        mat = A.reshape((count, m, n))
+        info = jt.zeros((count,), dtype="int32")
+        pivots = []
+        for i in range(steps if count else 0):
+            if pivot:
+                column = mat[:, i:, i]
+                p = torch.argmax(column.abs(), dim=-1).int32().reshape((count,)) + i
+                pivots.append(p + 1)
+                mat = _swap_lu_rows(mat, i, p)
+            diag = mat[:, i:i+1, i:i+1]
+            zero = diag == 0
+            info = jt.ternary((info == 0) & zero.reshape((count,)), i + 1, info)
+            if i + 1 < m:
+                factors = mat[:, i+1:, i:i+1] / jt.ternary(zero, jt.ones_like(diag), diag)
+                pieces = []
+                if i:
+                    pieces.append(mat[:, i+1:, :i])
+                pieces.append(factors)
+                if i + 1 < n:
+                    trailing = mat[:, i+1:, i+1:] - factors * mat[:, i:i+1, i+1:]
+                    pieces.append(trailing)
+                lower = jt.concat(pieces, dim=-1) if len(pieces) > 1 else factors
+                mat = jt.concat((mat[:, :i+1], lower), dim=1)
+        lu_var = mat.reshape(A.shape)
+        pivot_shape = batch + (steps,)
+        if not pivot:
+            piv_var = (jt.arange(steps, dtype="int32") + 1).broadcast(pivot_shape)
+        elif pivots:
+            piv_var = jt.stack(pivots, dim=-1).reshape(pivot_shape)
+        else:
+            piv_var = jt.empty(pivot_shape, dtype="int32")
+        info_var = info.reshape(batch)
+        if check_errors and count and bool((info != 0).any().item()):
+            raise RuntimeError("linalg.lu_factor_ex: U is exactly singular")
     if out is not None:
         out_lu, out_piv, out_info = out
         for dst, src in ((out_lu, lu_var), (out_piv, piv_var), (out_info, info_var)):
@@ -1120,7 +1143,7 @@ def lu_factor_ex(A, *, pivot=True, check_errors=False, out=None):
 def lu_factor(A, *, pivot=True, out=None):
     """Batched partial-pivoting LU factorization matching ``torch.linalg.lu_factor``."""
     _Result, _ = _get_lu_factor_types()
-    lu_var, piv_var, _ = lu_factor_ex(A, pivot=pivot, check_errors=False)
+    lu_var, piv_var, _ = lu_factor_ex(A, pivot=pivot, check_errors=True)
     if out is not None:
         out_lu, out_piv = out
         for dst, src in ((out_lu, lu_var), (out_piv, piv_var)):
@@ -1132,120 +1155,45 @@ def lu_factor(A, *, pivot=True, out=None):
     return _Result(lu_var, piv_var)
 
 
-def _solve_lower_unit_np(L, rhs):
-    n = L.shape[0]
-    y = rhs.copy()
-    for i in range(n):
-        if i > 0:
-            y[i] -= L[i, :i] @ y[:i]
-    return y
-
-
-def _solve_upper_np(U, rhs):
-    n = U.shape[0]
-    x = rhs.copy()
-    for i in range(n - 1, -1, -1):
-        if i + 1 < n:
-            x[i] -= U[i, i + 1:] @ x[i + 1:]
-        x[i] /= U[i, i]
-    return x
-
-
-def _solve_lower_np(L, rhs):
-    n = L.shape[0]
-    x = rhs.copy()
-    for i in range(n):
-        if i > 0:
-            x[i] -= L[i, :i] @ x[:i]
-        x[i] /= L[i, i]
-    return x
-
-
-def _solve_upper_unit_np(U, rhs):
-    n = U.shape[0]
-    x = rhs.copy()
-    for i in range(n - 1, -1, -1):
-        if i + 1 < n:
-            x[i] -= U[i, i + 1:] @ x[i + 1:]
-    return x
-
-
 def lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):
-    """Solve ``A X = B`` (or ``X A = B``) from ``lu_factor`` outputs."""
-    import jittor as jt
+    """Solve using the packed triangular factors and their row permutation."""
+    import math
     import numpy as np
-    from jittor._core.dtypes import dtype_name
+    from . import jt
     from jittor._core.var import device_scope_like
 
-    lu_np = np.asarray(LU.numpy())
-    piv_np = np.asarray(pivots.numpy(), dtype=np.int64)
-    b_np = np.asarray(B.numpy())
-    if lu_np.ndim < 2 or lu_np.shape[-2] != lu_np.shape[-1]:
-        raise RuntimeError(f"linalg.lu_solve: LU must be a batch of square matrices, got {lu_np.shape}")
-    n = lu_np.shape[-1]
-    res_np_dtype = np.result_type(lu_np.dtype, b_np.dtype)
-    work_dtype = np.complex128 if np.iscomplexobj(np.empty(0, dtype=res_np_dtype)) else np.float64
-    if not left:
-        # X A = B  <=>  A^H X^H = B^H
-        b_t = np.swapaxes(b_np, -1, -2)
-        if np.iscomplexobj(b_t):
-            b_t = np.conj(b_t)
-        lu_batch = lu_np.shape[:-2]
-        b_batch = b_t.shape[:-2]
-        batch = np.broadcast_shapes(lu_batch, piv_np.shape[:-1], b_batch)
-        lu_b = np.broadcast_to(lu_np, batch + (n, n)).astype(work_dtype, copy=False).reshape((-1, n, n))
-        piv_b = np.broadcast_to(piv_np, batch + (n,)).reshape((-1, n))
-        rhs_b = np.broadcast_to(b_t, batch + b_t.shape[-2:]).astype(work_dtype, copy=True).reshape((-1, n, b_t.shape[-1]))
-        eff_adj = not adjoint
-    else:
-        lu_batch = lu_np.shape[:-2]
-        b_batch = b_np.shape[:-2]
-        batch = np.broadcast_shapes(lu_batch, piv_np.shape[:-1], b_batch)
-        lu_b = np.broadcast_to(lu_np, batch + (n, n)).astype(work_dtype, copy=False).reshape((-1, n, n))
-        piv_b = np.broadcast_to(piv_np, batch + (n,)).reshape((-1, n))
-        rhs_b = np.broadcast_to(b_np, batch + b_np.shape[-2:]).astype(work_dtype, copy=True).reshape((-1, n, b_np.shape[-1]))
-        eff_adj = adjoint
-
-    sol = np.empty_like(rhs_b)
-    for idx in range(rhs_b.shape[0]):
-        mat = lu_b[idx]
-        piv = piv_b[idx]
-        rhs = rhs_b[idx].copy()
-        L = np.tril(mat, -1)
-        U = np.triu(mat)
-        if not eff_adj:
-            for i in range(n):
-                p = int(piv[i]) - 1
-                if p != i:
-                    rhs[[i, p], :] = rhs[[p, i], :]
-            y = _solve_lower_unit_np(L, rhs)
-            x = _solve_upper_np(U, y)
-        else:
-            Uh = np.conj(U.T)
-            Lh = np.conj(L.T)
-            z = _solve_lower_np(Uh, rhs)
-            x = _solve_upper_unit_np(Lh, z)
-            for i in range(n - 1, -1, -1):
-                p = int(piv[i]) - 1
-                if p != i:
-                    x[[i, p], :] = x[[p, i], :]
-        sol[idx] = x
-
-    if not left:
-        sol = sol.reshape(batch + (n, b_np.shape[-2]))
-        sol = np.swapaxes(sol, -1, -2)
-        if np.iscomplexobj(sol):
-            sol = np.conj(sol)
-    else:
-        sol = sol.reshape(batch + b_np.shape[-2:])
-
-    out_dt_str = str(res_np_dtype)
+    if LU.ndim < 2 or LU.shape[-1] != LU.shape[-2] or B.ndim < 2:
+        raise RuntimeError("linalg.lu_solve expects square LU factors and a matrix RHS")
+    n = LU.shape[-1]
+    if B.shape[-2 if left else -1] != n or tuple(pivots.shape) != tuple(LU.shape[:-1]):
+        raise RuntimeError("linalg.lu_solve: incompatible RHS or pivots")
+    if LU.dtype != B.dtype or LU.device != B.device or pivots.device != LU.device:
+        raise RuntimeError("linalg.lu_solve: incompatible operand dtypes or devices")
+    batch = tuple(np.broadcast_shapes(tuple(LU.shape[:-2]), tuple(B.shape[:-2])))
+    count = math.prod(batch)
     with device_scope_like(B):
-        result = jt.array(sol.astype(res_np_dtype, copy=False), dtype=out_dt_str)
+        # X A = B is A^H X^H = B^H. Handle both forms as left solves.
+        rhs = B if left else B.transpose(-1, -2).conj()
+        k = rhs.shape[-1]
+        rhs = rhs.broadcast(batch + (n, k)).reshape((count, n, k))
+        lu = LU.broadcast(batch + (n, n)).reshape((count, n, n))
+        piv = pivots.broadcast(batch + (n,)).reshape((count, n)) - 1
+        if n and count and k:
+            if (left and not adjoint) or (not left and adjoint):
+                for i in range(n):
+                    rhs = _swap_lu_rows(rhs, i, piv[:, i])
+                rhs = jt.linalg.solve_triangular(lu, rhs, upper=False, unitriangular=True)
+                rhs = jt.linalg.solve_triangular(lu, rhs, upper=True)
+            else:
+                transposed = lu.transpose(-1, -2).conj()
+                rhs = jt.linalg.solve_triangular(transposed, rhs, upper=False)
+                rhs = jt.linalg.solve_triangular(transposed, rhs, upper=True, unitriangular=True)
+                for i in reversed(range(n)):
+                    rhs = _swap_lu_rows(rhs, i, piv[:, i])
+        result = rhs.reshape(batch + (n, k))
+        if not left:
+            result = result.transpose(-1, -2).conj()
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.assign(result.cast(out.dtype))
-        else:
-            out.copy_(result)
+        out.assign(result)
         return out
     return result

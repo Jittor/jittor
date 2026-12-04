@@ -78,8 +78,9 @@ def test_from_file_shared_and_non_shared(tmp_path):
     data = np.array([1.25, -2.5, 3.75, 4.0], dtype=np.float32)
     data.tofile(raw_path)
 
-    # Non-shared read (infer size=0)
-    t_ro = torch.from_file(str(raw_path), shared=False, dtype=torch.float32)
+    # A zero-size mapping stays empty even when the file contains data.
+    assert torch.from_file(str(raw_path), dtype=torch.float32).numel() == 0
+    t_ro = torch.from_file(str(raw_path), shared=False, size=data.size, dtype=torch.float32)
     assert t_ro.dtype == torch.float32 and tuple(t_ro.shape) == (4,)
     np.testing.assert_allclose(t_ro.numpy(), data)
 

@@ -50,37 +50,34 @@ def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
 
 def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative product along ``dim`` with Torch's dtype promotion."""
-    import numpy as np
     from jittor._core.var import device_scope_like
-    _owner = _get_owner()
-    if _owner._NATIVE_CUMPROD is None:
-        raise RuntimeError("torch.cumprod has no native Jittor owner here")
-    d = dim if axis is None else axis
-    if d < 0:
-        d = d + input.ndim
-    in_dt = _jittor_dtype_name(input.dtype)
-    target_dt = _owner._dtype_to_str(dtype) if dtype is not None else None
-    int_dtypes = ("bool", "uint8", "int8", "int16", "int32", "int64")
-    # Exact integer cumprod (Torch promotes bool/narrow ints to int64 and preserves int64).
-    if in_dt in int_dtypes and (target_dt is None or target_dt in int_dtypes):
-        out_dt = target_dt or "int64"
-        np_dt = np.int64 if out_dt == "int64" else getattr(np, out_dt)
-        arr = np.asarray(input.numpy()).astype(np.int64)
-        res_np = np.cumprod(arr, axis=d).astype(np_dt)
-        with device_scope_like(input):
-            result = _owner.jt.array(res_np).cast(out_dt)
-        return _owner._assign_out(out, result) if out is not None else result
-    if in_dt == "float64" and target_dt in (None, "float64"):
-        result = _owner._NATIVE_CUMPROD(input, d)
-        if _jittor_dtype_name(result.dtype) != "float64":
-            # Native exp/log cumprod can narrow float64 -> float32; preserve float64 precision.
-            arr = np.asarray(input.numpy(), dtype=np.float64)
-            with device_scope_like(input):
-                result = _owner.jt.array(np.cumprod(arr, axis=d))
-        return _owner._assign_out(out, result) if out is not None else result
-    if isinstance(input, _owner.jt.Var) and in_dt in int_dtypes:
-        input = input.cast(target_dt or "float32")
-    result = _owner._NATIVE_CUMPROD(input, d)
-    if target_dt is not None:
-        result = result.cast(target_dt)
-    return _owner._assign_out(out, result) if out is not None else result
+    owner = _get_owner()
+    dim = dim if axis is None else axis
+    if not -max(input.ndim, 1) <= dim < max(input.ndim, 1):
+        raise IndexError("cumprod dimension out of range")
+    target = dtype if dtype is not None else (out.dtype if out is not None else None)
+    if dtype is not None and out is not None and dtype != out.dtype:
+        raise RuntimeError("cumprod: dtype must match the out tensor dtype")
+    name = _jittor_dtype_name(input.dtype)
+    if target is None and (name == "bool" or name.startswith(("int", "uint"))):
+        target = "int64"
+    result = input if target is None else input.cast(owner._dtype_to_str(target))
+    name = _jittor_dtype_name(result.dtype)
+    with device_scope_like(input):
+        if result.ndim == 0 or result.numel() == 0:
+            result = result.clone()
+        elif name == "float64" or name.startswith(("int", "uint")):
+            # Inclusive doubling scan keeps integer products exact, including
+            # wraparound, and keeps double products in the autograd graph.
+            dim %= result.ndim
+            width = int(result.shape[dim])
+            stride = 1
+            while stride < width:
+                prefix = result.narrow(dim, 0, stride)
+                tail = result.narrow(dim, stride, width - stride)
+                earlier = result.narrow(dim, 0, width - stride)
+                result = owner.jt.concat((prefix, earlier * tail), dim=dim)
+                stride *= 2
+        else:
+            result = owner._NATIVE_CUMPROD(result, dim)
+    return owner._assign_out(out, result) if out is not None else result

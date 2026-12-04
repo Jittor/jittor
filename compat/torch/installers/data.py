@@ -1093,19 +1093,23 @@ def _checkpoint_without_reentrant_generator(
     context_fn=noop_context_fn,
     determinism_check=_DEFAULT_DETERMINISM_MODE,
     debug=False,
+    early_stop=True,
     *args,
     **kwargs,
 ):
-    """Generator matching ``torch.utils.checkpoint._checkpoint_without_reentrant_generator``."""
-    fwd_ctx, _ = context_fn() if callable(context_fn) else noop_context_fn()
-    yield
-    with fwd_ctx:
-        if context_fn is noop_context_fn and not debug and determinism_check == _DEFAULT_DETERMINISM_MODE:
-            return _checkpoint(
-                function, *args, use_reentrant=False,
-                preserve_rng_state=preserve_rng_state, **kwargs,
-            )
-        return function(*args, **kwargs)
+    """Scope the caller's forward graph for native activation rematerialization."""
+    if determinism_check not in ("default", "none"):
+        raise ValueError(f"unknown determinism_check: {determinism_check}")
+    if debug and context_fn is not noop_context_fn:
+        raise ValueError("debug=True is incompatible with a non-default context_fn")
+    forward_context, _ = context_fn()
+    lease = jt.core._RematerializationLease(preserve_rng_state)
+    try:
+        with forward_context:
+            yield
+    finally:
+        lease.close()
+        lease.release()
 
 
 class CheckpointFunction:

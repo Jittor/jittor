@@ -148,32 +148,21 @@ class _SparseCSR:
         return int(self._values.shape[-1]) if self._values.ndim > 0 else 0
 
     def to_dense(self):
-        import numpy as np
         from . import jt
         from jittor._core.var import device_scope_like
-        crow = np.asarray(self._crow_indices.numpy(), dtype=np.int64)
-        col = np.asarray(self._col_indices.numpy(), dtype=np.int64)
-        vals = np.asarray(self._values.numpy())
-        nrows, ncols = self._size[-2], self._size[-1]
+        from jittor.ops.search import searchsorted
+
+        values = self._values
         batch = self._size[:-2]
-        out = np.zeros(self._size, dtype=vals.dtype)
-        if not batch:
-            for r in range(nrows):
-                s, e = int(crow[r]), int(crow[r + 1])
-                for k in range(s, e):
-                    out[r, int(col[k])] += vals[k]
-        else:
-            out_flat = out.reshape((-1, nrows, ncols))
-            crow_f = crow.reshape((-1, nrows + 1))
-            col_f = col.reshape((out_flat.shape[0], -1))
-            val_f = vals.reshape((out_flat.shape[0], -1))
-            for b in range(out_flat.shape[0]):
-                for r in range(nrows):
-                    s, e = int(crow_f[b, r]), int(crow_f[b, r + 1])
-                    for k in range(s, e):
-                        out_flat[b, r, int(col_f[b, k])] += val_f[b, k]
-        with device_scope_like(self._values):
-            return jt.array(out, dtype=_jittor_dtype_name(self._values.dtype))
+        nrows, ncols = self._size[-2:]
+        with device_scope_like(values):
+            dense = jt.zeros(batch + (nrows * ncols,), dtype=values.dtype)
+            if values.numel() == 0:
+                return (dense + values.sum()).reshape(self._size)
+            positions = jt.arange(values.shape[-1], dtype="int64").broadcast(values.shape)
+            rows = searchsorted(self._crow_indices[..., 1:], positions, right=True)
+            indices = rows * ncols + self._col_indices
+            return dense.scatter_add(-1, indices, values).reshape(self._size)
 
 
 def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=None,

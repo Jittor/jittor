@@ -934,42 +934,31 @@ def from_file(filename, shared=False, size=0, *, dtype=None, layout=None,
     size = int(size)
     if size < 0:
         raise RuntimeError(f"from_file: size must be non-negative, got {size}")
-    exists = _os.path.exists(path)
+    if device is not None and not _device_is_cpu(device):
+        raise RuntimeError("from_file only supports CPU storage")
+    if pin_memory:
+        raise RuntimeError("from_file does not support pinned memory")
     if size == 0:
-        if not exists:
-            return g.empty((0,), dtype=target_dtype, device=device)
-        size = _os.path.getsize(path) // itemsize
-    if size == 0:
-        return g.empty((0,), dtype=target_dtype, device=device)
+        return g.empty((0,), dtype=target_dtype, device="cpu")
     needed_bytes = size * itemsize
-    if shared:
-        if exists and _os.path.getsize(path) >= needed_bytes:
-            mode = "r+"
-        else:
-            parent = _os.path.dirname(path)
-            if parent:
-                _os.makedirs(parent, exist_ok=True)
-            with open(path, "r+b" if exists else "w+b") as fh:
+    try:
+        # Opening with O_CREAT avoids truncating an existing shared mapping.
+        flags = (_os.O_RDWR | _os.O_CREAT) if shared else _os.O_RDONLY
+        with _os.fdopen(_os.open(path, flags, 0o666), "r+b" if shared else "rb") as fh:
+            file_bytes = _os.fstat(fh.fileno()).st_size
+            if file_bytes < needed_bytes:
+                if not shared:
+                    raise RuntimeError(f"file {path} size {file_bytes} is smaller than the required mapping size {needed_bytes}")
                 fh.truncate(needed_bytes)
-            mode = "r+"
-        arr = _np.memmap(path, dtype=np_dtype, mode=mode, shape=(size,))
-    else:
-        if exists:
-            file_bytes = _os.path.getsize(path)
-            if file_bytes >= needed_bytes:
-                arr = _np.fromfile(path, dtype=np_dtype, count=size)
-            else:
-                raw = _np.fromfile(path, dtype=np_dtype, count=file_bytes // itemsize)
-                arr = _np.zeros((size,), dtype=np_dtype)
-                arr[: raw.size] = raw
-        else:
-            arr = _np.zeros((size,), dtype=np_dtype)
+            arr = _np.memmap(fh, dtype=np_dtype, mode="r+" if shared else "c", shape=(size,))
+    except OSError as error:
+        raise RuntimeError(f"unable to map file {path}: {error}") from error
     if ds == "bfloat16":
         f32 = (arr.astype(_np.uint32) << 16).view(_np.float32)
         with tensor_frontend(Var, device=device if device is not None else "cpu"):
             v = from_numpy(_np.ascontiguousarray(f32)).to(dtype=target_dtype)
     else:
-        v = from_numpy(arr, device=device)
+        v = from_numpy(_np.asarray(arr), device="cpu")
         if shared and _device_is_cpu(device if device is not None else "cpu"):
             object.__setattr__(v, "_torch_from_file_memmap", arr)
     return v

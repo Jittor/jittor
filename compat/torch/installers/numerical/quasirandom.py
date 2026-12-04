@@ -166,6 +166,11 @@ class SobolEngine:
         self.scramble = bool(scramble)
         self.seed = seed
         self._base_v = _build_direction_numbers(self.dimension, self.MAXBIT)
+        if self.scramble:
+            self._scramble()
+        else:
+            self._v = self._base_v
+            self._shift = np.zeros(self.dimension, dtype=np.uint32)
         self.reset()
 
     def _init_rng(self):
@@ -203,11 +208,6 @@ class SobolEngine:
     def reset(self):
         self.num_generated = 0
         self._state = np.zeros((self.dimension,), dtype=np.uint32)
-        if self.scramble:
-            self._scramble()
-        else:
-            self._v = self._base_v.copy()
-            self._shift = np.zeros((self.dimension,), dtype=np.uint32)
         return self
 
     def fast_forward(self, n: int):
@@ -270,7 +270,7 @@ class SobolEngine:
     def draw_base2(self, m: int, out=None, dtype=None):
         n = 1 << int(m)
         total = self.num_generated
-        if total != 0 and (total & (n - 1)) != 0:
+        if (total + n) & (total + n - 1):
             raise ValueError(
                 f"The balance properties of Sobol' points require n to be a power of 2. "
                 f"{total} points have been previously generated, then: n={total}+2**{m}={total + n}. "
