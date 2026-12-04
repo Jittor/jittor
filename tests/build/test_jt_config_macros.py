@@ -47,6 +47,8 @@ BUILD_PROVIDED = frozenset((
     "JT_HAVE_CPYTHON_311_FRAME",
     # nvrtc_compiler.cc derives this device-source macro from the JIT index_t.
     "JT_NVRTC_INDEX_I32",
+    # complex_compute.h derives host/device annotations from the backend build flags.
+    "JT_CPLX_HD",
 ))
 
 
@@ -87,6 +89,15 @@ class TestJtConfigMacros(unittest.TestCase):
         self.assertIn('if (kv.first == "index_t") {\n            use_int64 = (kv.second == "int64");', source)
         self.assertIn('if (!use_int64) {\n        opts.push_back("-DJT_NVRTC_INDEX_I32");\n    }', source)
         self.assertNotIn("JT_NVRTC_INDEX_I32", compiler.JT_CONFIG_MACROS)
+
+    def test_complex_host_device_macro_is_derived_from_the_compiler(self):
+        path = os.path.join(_source_roots()[0], "type", "complex_compute.h")
+        with open(path, encoding="utf8") as handle:
+            source = handle.read()
+        self.assertIn("#if defined(JIT_cuda) && !defined(IS_ACL)", source)
+        self.assertIn("#define JT_CPLX_HD __host__ __device__", source)
+        self.assertIn("#define JT_CPLX_HD\n", source)
+        self.assertNotIn("JT_CPLX_HD", compiler.JT_CONFIG_MACROS)
 
     def test_an_unset_macro_adds_no_flag(self):
         self.assertEqual(compiler.jt_config_macro_flags({}), "")
