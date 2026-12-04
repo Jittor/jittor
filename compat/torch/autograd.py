@@ -48,6 +48,20 @@ def save_for_backward(self, *tensors):
         for t in self._saved_tensors)
 
 
+def save_for_forward(self, *tensors):
+    """Save tensors for forward-mode AD (``jvp``) on the Function context."""
+    self._saved_for_forward = tuple(tensors)
+
+
+def mark_non_differentiable(self, *args):
+    """Mark output tensors as non-differentiable so they receive no gradient."""
+    existing = getattr(self, "_non_differentiable", ())
+    self._non_differentiable = existing + tuple(args)
+    for tensor in args:
+        if isinstance(tensor, jt.Var):
+            tensor.stop_grad()
+
+
 def _saved_tensors(self):
     saved = getattr(self, "_saved_tensors", ())
     versions = getattr(self, "_saved_versions", None)
@@ -168,9 +182,11 @@ def _call_record_inputs(self, *args, **kw):
         def execute_with_grad(*forward_args, **forward_kw):
             result = execute(*forward_args, **forward_kw)
             values = result if isinstance(result, (tuple, list)) else (result,)
+            non_diff = {id(v) for v in getattr(ctx, "_non_differentiable", ())}
             for value in values:
-                if isinstance(value, jt.Var) and _jittor_dtype_name(
-                        value.dtype).startswith(("float", "bfloat", "complex")):
+                if (isinstance(value, jt.Var)
+                        and id(value) not in non_diff
+                        and _jittor_dtype_name(value.dtype).startswith(("float", "bfloat", "complex"))):
                     value.start_grad()
             return result
 
@@ -686,6 +702,8 @@ class Function(jt.Function):
 
     __call__ = _call_record_inputs
     save_for_backward = save_for_backward
+    save_for_forward = save_for_forward
+    mark_non_differentiable = mark_non_differentiable
     saved_tensors = property(_saved_tensors)
     set_materialize_grads = set_materialize_grads
     grad = function_grad
@@ -693,6 +711,8 @@ class Function(jt.Function):
 
 class FunctionCtx:
     save_for_backward = save_for_backward
+    save_for_forward = save_for_forward
+    mark_non_differentiable = mark_non_differentiable
     saved_tensors = property(_saved_tensors)
     set_materialize_grads = set_materialize_grads
 
@@ -723,6 +743,9 @@ def emit_nvtx(*args, **kwargs):
 
 def kineto_available():
     return False
+
+
+_is_profiler_enabled = _profiler._is_profiler_enabled
 
 
 _callback_tasks = threading.local()

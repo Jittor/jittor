@@ -2,7 +2,7 @@
 import operator
 import weakref
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 import jittor as jt
 from .context import get_install_context
@@ -14,13 +14,25 @@ from ..transaction import set_attr
 
 
 class _TorchVersion(str):
-    """Keep the reported version string comparable to release tuples."""
+    """Keep the reported version string comparable to release tuples and strings."""
 
     def _compare(self, other, compare, compare_str):
         if isinstance(other, tuple):
             release = Version(".".join(map(str, other)))
             return compare(Version(self), release)
+        if isinstance(other, str):
+            try:
+                return compare(Version(self), Version(other))
+            except InvalidVersion:
+                return compare_str(self, other)
         return compare_str(self, other)
+
+    @property
+    def base_version(self):
+        try:
+            return Version(self).base_version
+        except InvalidVersion:
+            return str(self)
 
     def __lt__(self, other):
         return self._compare(other, operator.lt, str.__lt__)
@@ -33,6 +45,9 @@ class _TorchVersion(str):
 
     def __ge__(self, other):
         return self._compare(other, operator.ge, str.__ge__)
+
+
+TorchVersion = _TorchVersion
 
 
 def compat_allow_stub(value=None):

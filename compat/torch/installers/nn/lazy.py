@@ -16,6 +16,44 @@ def is_lazy(parameter):
     return isinstance(parameter, UninitializedTensorMixin)
 
 
+class LazyModuleMixin:
+    """Mixin for modules with lazily initialized parameters, matching ``torch.nn.modules.lazy.LazyModuleMixin``."""
+
+    cls_to_become = None
+
+    def has_uninitialized_params(self):
+        for param in self._parameters.values():
+            if is_lazy(param):
+                return True
+        for buf in self._buffers.values():
+            if is_lazy(buf):
+                return True
+        return False
+
+    def initialize_parameters(self, *args, **kwargs):
+        raise NotImplementedError(
+            f"initialize_parameters is not implemented for {type(self).__name__}"
+        )
+
+    def _infer_parameters(self, module, args, kwargs=None):
+        if kwargs:
+            self.initialize_parameters(*args, **kwargs)
+        else:
+            self.initialize_parameters(*args)
+        if self.has_uninitialized_params():
+            raise RuntimeError(
+                f"module {type(self).__name__} has not been fully initialized"
+            )
+        if hasattr(self, "_initialize_hook"):
+            self._initialize_hook.remove()
+            delattr(self, "_initialize_hook")
+        if hasattr(self, "_load_hook"):
+            self._load_hook.remove()
+            delattr(self, "_load_hook")
+        if self.cls_to_become is not None:
+            self.__class__ = self.cls_to_become
+
+
 def make_uninitialized_parameter(torch):
     parameter = torch.nn.Parameter
 
@@ -63,7 +101,7 @@ def make_lazy_linear(torch, uninitialized_parameter):
     linear = torch.nn.Linear
     module = torch.nn.Module
 
-    class LazyLinear(linear):
+    class LazyLinear(LazyModuleMixin, linear):
         __slots__ = ()
         cls_to_become = linear
 

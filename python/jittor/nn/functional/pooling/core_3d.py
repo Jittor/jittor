@@ -65,14 +65,17 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             ceil_mode, count_include_pad)
     expect_rank(x, 5, "max_pool3d" if op == "maximum" else "min_pool3d")
     N,C,D,H,W = x.shape
-    if D <= kernel_size[0] or H <= kernel_size[1] or W <= kernel_size[2]:
-        raise RuntimeError(f"size of var should be larger than kernel_size")
     d, h, w = (
         _pool_output_size(size, kernel, stride, padding, ceil_mode)
         for size, kernel, stride, padding in zip(
             (D, H, W), kernel_size, stride, padding
         )
     )
+    if d <= 0 or h <= 0 or w <= 0:
+        raise RuntimeError(
+            f"max_pool3d: output size is non-positive ({(d, h, w)}): input {tuple(x.shape)} "
+            f"is too small for kernel {kernel_size}, stride {stride}, padding {padding}."
+        )
     use_code_op = op in ['maximum', 'minimum']
 
     if use_code_op and _state.pool_use_code_op:

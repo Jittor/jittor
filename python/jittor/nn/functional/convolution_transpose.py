@@ -53,13 +53,13 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
             raise jt.JittorShapeError(
                 f"conv_transpose: expected input with {i} channels (matching weight shape {list(weight.shape)}), but got {C} channels (input shape {list(x.shape)})"
             )
-        stride = stride if isinstance(stride, tuple) else (stride, stride)
+        stride = tuple(stride) if isinstance(stride, (tuple, list)) else (stride, stride)
         if stride[0] <= 0 or stride[1] <= 0:
             raise jt.JittorValueError(f"conv_transpose: non-positive stride is not supported, got stride={stride}")
-        dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+        dilation = tuple(dilation) if isinstance(dilation, (tuple, list)) else (dilation, dilation)
         # added
-        padding = padding if isinstance(padding, tuple) else (padding, padding)
-        output_padding = output_padding if isinstance (output_padding, tuple) else (output_padding, output_padding)
+        padding = tuple(padding) if isinstance(padding, (tuple, list)) else (padding, padding)
+        output_padding = tuple(output_padding) if isinstance(output_padding, (tuple, list)) else (output_padding, output_padding)
         if not (output_padding[0] < max(stride[0], dilation[0]) and output_padding[1] < max(stride[1], dilation[1])):
             raise jt.JittorValueError(
                 f"conv_transpose: output_padding {output_padding} must be smaller than max(stride, dilation) "
@@ -142,13 +142,13 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
             raise jt.JittorShapeError(
                 f"conv_transpose: expected input with {i} channels (matching weight shape {list(weight.shape)}), but got {C} channels (input shape {list(input.shape)})"
             )
-        stride = stride if isinstance(stride, tuple) else (stride, stride)
+        stride = tuple(stride) if isinstance(stride, (tuple, list)) else (stride, stride)
         if stride[0] <= 0 or stride[1] <= 0:
             raise jt.JittorValueError(f"conv_transpose: non-positive stride is not supported, got stride={stride}")
-        dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+        dilation = tuple(dilation) if isinstance(dilation, (tuple, list)) else (dilation, dilation)
         # added
-        padding = padding if isinstance(padding, tuple) else (padding, padding)
-        output_padding = output_padding if isinstance (output_padding, tuple) else (output_padding, output_padding)
+        padding = tuple(padding) if isinstance(padding, (tuple, list)) else (padding, padding)
+        output_padding = tuple(output_padding) if isinstance(output_padding, (tuple, list)) else (output_padding, output_padding)
         if not (output_padding[0] < max(stride[0], dilation[0]) and output_padding[1] < max(stride[1], dilation[1])):
             raise jt.JittorValueError(
                 f"conv_transpose: output_padding {output_padding} must be smaller than max(stride, dilation) "
@@ -225,13 +225,13 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
         )
     if C % groups != 0:
         raise jt.JittorValueError(f"conv_transpose3d: in_channels ({C}) must be divisible by groups ({groups})")
-    stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
+    stride = tuple(stride) if isinstance(stride, (tuple, list)) else (stride, stride, stride)
     if stride[0] <= 0 or stride[1] <= 0 or stride[2] <= 0:
         raise jt.JittorValueError(f"conv_transpose3d: non-positive stride is not supported, got stride={stride}")
-    dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation, dilation)
+    dilation = tuple(dilation) if isinstance(dilation, (tuple, list)) else (dilation, dilation, dilation)
     # added
-    padding = padding if isinstance(padding, tuple) else (padding, padding, padding)
-    output_padding = output_padding if isinstance (output_padding, tuple) else (output_padding, output_padding, output_padding)
+    padding = tuple(padding) if isinstance(padding, (tuple, list)) else (padding, padding, padding)
+    output_padding = tuple(output_padding) if isinstance(output_padding, (tuple, list)) else (output_padding, output_padding, output_padding)
     if not (output_padding[0] < max(stride[0], dilation[0])
             and output_padding[1] < max(stride[1], dilation[1])
             and output_padding[2] < max(stride[2], dilation[2])):

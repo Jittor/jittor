@@ -26,8 +26,9 @@ class Hardsigmoid(jt.Module):
 
 
 class ELU(jt.Module):
-    def __init__(self, alpha=1.0):
+    def __init__(self, alpha=1.0, inplace=False):
         self.alpha = alpha
+        self.inplace = inplace
 
     def execute(self, x):
         return jt.nn.elu(x, self.alpha)

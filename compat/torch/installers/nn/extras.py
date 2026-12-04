@@ -80,10 +80,11 @@ def _ddp_world_size():
 
 from . import extra_api as _extra_api
 from .lazy import (
-    UninitializedBuffer, UninitializedTensorMixin, is_lazy, make_lazy_linear,
-    make_non_dynamically_quantizable_linear,
+    LazyModuleMixin, UninitializedBuffer, UninitializedTensorMixin, is_lazy,
+    make_lazy_linear, make_non_dynamically_quantizable_linear,
     make_uninitialized_parameter,
 )
+from ...frontend import _ParameterMeta, make_buffer_type
 from .extra_api import (
     _api_flex_mod_create_block_mask,
     _api_flex_mod_and_masks,
@@ -260,13 +261,19 @@ def _install_nn_extras(nn, registry=None):
         nn.parameter = param_mod
 
     param_mod = getattr(nn, "parameter", None)
+    Buffer = getattr(nn, "Buffer", None)
+    if getattr(Buffer, "_frontend_result_type", None) is not _torch_target.Tensor:
+        Buffer = make_buffer_type(jt, _torch_target.Tensor)
+    nn.Buffer = Buffer
     UninitializedParameter = getattr(nn, "UninitializedParameter", None)
     if getattr(UninitializedParameter, "cls_to_become", None) is not nn.Parameter:
         UninitializedParameter = make_uninitialized_parameter(_torch_target)
     nn.UninitializedParameter = UninitializedParameter
     nn.UninitializedBuffer = UninitializedBuffer
     if param_mod is not None:
-        for _name, _value in (("UninitializedTensorMixin", UninitializedTensorMixin),
+        for _name, _value in (("_ParameterMeta", _ParameterMeta),
+                              ("Buffer", Buffer),
+                              ("UninitializedTensorMixin", UninitializedTensorMixin),
                               ("UninitializedParameter", UninitializedParameter),
                               ("UninitializedBuffer", UninitializedBuffer),
                               ("is_lazy", is_lazy)):
@@ -284,18 +291,62 @@ def _install_nn_extras(nn, registry=None):
                   consume_prefix_in_state_dict_if_present=(
                       _consume_prefix_in_state_dict_if_present))
     _mk_nn_submod(_modules, modules_pkg, "batchnorm",
+                  _NormBase=getattr(nn, "BatchNorm", None),
                   _BatchNorm=getattr(nn, "BatchNorm", None),
                   BatchNorm=getattr(nn, "BatchNorm", None),
                   BatchNorm1d=getattr(nn, "BatchNorm1d", getattr(nn, "BatchNorm", None)),
                   BatchNorm2d=getattr(nn, "BatchNorm2d", getattr(nn, "BatchNorm", None)),
                   BatchNorm3d=getattr(nn, "BatchNorm3d", getattr(nn, "BatchNorm", None)),
                   SyncBatchNorm=getattr(nn, "SyncBatchNorm", getattr(nn, "BatchNorm", None)))
+    _mk_nn_submod(_modules, modules_pkg, "lazy", LazyModuleMixin=LazyModuleMixin)
+    if not hasattr(nn, "AlphaDropout"):
+        nn.AlphaDropout = _adapt_extra(_extra_api.AlphaDropout, active_registry)
+    if not hasattr(nn, "Dropout1d"):
+        nn.Dropout1d = _adapt_extra(_extra_api.Dropout1d, active_registry)
+    if not hasattr(nn, "Dropout3d"):
+        nn.Dropout3d = _adapt_extra(_extra_api.Dropout3d, active_registry)
+    if not hasattr(nn, "LogSigmoid"):
+        nn.LogSigmoid = _adapt_extra(_extra_api.LogSigmoid, active_registry)
+    _mk_nn_submod(_modules, modules_pkg, "dropout",
+                  _DropoutNd=getattr(nn, "Dropout", None),
+                  Dropout=getattr(nn, "Dropout", None),
+                  Dropout1d=getattr(nn, "Dropout1d", getattr(nn, "Dropout", None)),
+                  Dropout2d=getattr(nn, "Dropout2d", None),
+                  Dropout3d=getattr(nn, "Dropout3d", None),
+                  AlphaDropout=getattr(nn, "AlphaDropout", None))
+    if not hasattr(nn, "CosineSimilarity"):
+        nn.CosineSimilarity = _adapt_extra(_extra_api.CosineSimilarity, active_registry)
+    if not hasattr(nn, "PairwiseDistance"):
+        nn.PairwiseDistance = _adapt_extra(_extra_api.PairwiseDistance, active_registry)
+    _mk_nn_submod(_modules, modules_pkg, "distance",
+                  CosineSimilarity=getattr(nn, "CosineSimilarity", None),
+                  PairwiseDistance=getattr(nn, "PairwiseDistance", None))
+    if not hasattr(nn, "Unflatten"):
+        nn.Unflatten = _adapt_extra(_extra_api.Unflatten, active_registry)
+    _mk_nn_submod(_modules, modules_pkg, "flatten",
+                  Flatten=getattr(nn, "Flatten", None),
+                  Unflatten=getattr(nn, "Unflatten", None))
+    for _mod_name in (
+        "ChannelShuffle", "Softmin", "Softmax2d",
+        "AdaptiveMaxPool1d", "FractionalMaxPool2d", "FractionalMaxPool3d",
+        "ReplicationPad1d",
+    ):
+        if not hasattr(nn, _mod_name):
+            setattr(nn, _mod_name, _adapt_extra(getattr(_extra_api, _mod_name), active_registry))
+    _mk_nn_submod(_modules, modules_pkg, "channelshuffle",
+                  ChannelShuffle=getattr(nn, "ChannelShuffle", None))
+    _mk_nn_submod(_modules, modules_pkg, "activation",
+                  Softmin=getattr(nn, "Softmin", None),
+                  Softmax2d=getattr(nn, "Softmax2d", None))
     if not hasattr(nn, "LocalResponseNorm"):
         nn.LocalResponseNorm = _adapt_extra(_extra_api.LocalResponseNorm, active_registry)
+    if not hasattr(nn, "CrossMapLRN2d"):
+        nn.CrossMapLRN2d = _adapt_extra(_extra_api.CrossMapLRN2d, active_registry)
     _mk_nn_submod(_modules, modules_pkg, "normalization",
                   GroupNorm=getattr(nn, "GroupNorm", None),
                   LayerNorm=getattr(nn, "LayerNorm", None),
-                  LocalResponseNorm=getattr(nn, "LocalResponseNorm", None))
+                  LocalResponseNorm=getattr(nn, "LocalResponseNorm", None),
+                  CrossMapLRN2d=getattr(nn, "CrossMapLRN2d", None))
     _mk_nn_submod(_modules, modules_pkg, "instancenorm",
                   InstanceNorm1d=getattr(nn, "InstanceNorm1d", None),
                   InstanceNorm2d=getattr(nn, "InstanceNorm2d", None),
@@ -325,8 +376,33 @@ def _install_nn_extras(nn, registry=None):
         _modules["torch.nn.parallel.distributed"] = parallel_distributed_mod
     parallel_distributed_mod.DistributedDataParallel = parallel_mod.DistributedDataParallel
     parallel_mod.distributed = parallel_distributed_mod
+    parallel_sg_mod = _modules.get("torch.nn.parallel.scatter_gather")
+    if parallel_sg_mod is None:
+        parallel_sg_mod = _types_nn_private.ModuleType("torch.nn.parallel.scatter_gather")
+        _modules["torch.nn.parallel.scatter_gather"] = parallel_sg_mod
+    parallel_sg_mod.scatter = _extra_api._parallel_scatter
+    parallel_sg_mod.scatter_kwargs = _extra_api._parallel_scatter_kwargs
+    parallel_sg_mod.gather = _extra_api._parallel_gather
+    parallel_mod.scatter_gather = parallel_sg_mod
+    parallel_mod.scatter = _extra_api._parallel_scatter
+    parallel_mod.scatter_kwargs = _extra_api._parallel_scatter_kwargs
+    parallel_mod.gather = _extra_api._parallel_gather
     nn.DataParallel = parallel_mod.DataParallel
     nn.parallel = parallel_mod
+
+    grad_mod = _modules.get("torch.nn.grad")
+    if grad_mod is None:
+        grad_mod = _types_nn_private.ModuleType("torch.nn.grad")
+        _modules["torch.nn.grad"] = grad_mod
+    for _gname in (
+        "conv1d_input", "conv1d_weight",
+        "conv2d_input", "conv2d_weight",
+        "conv3d_input", "conv3d_weight",
+    ):
+        setattr(grad_mod, _gname, getattr(_extra_api, _gname))
+    nn.grad = grad_mod
+    if hasattr(nn, "functional") and not hasattr(nn.functional, "grad"):
+        nn.functional.grad = grad_mod
 
     # transformers 4.56.x imports torch.nn.attention.flex_attention from
     # masking_utils when torch is reported available. TRELLIS does not execute
@@ -406,13 +482,18 @@ def _install_nn_extras(nn, registry=None):
     _fusion = _types_nn_utils.ModuleType("torch.nn.utils.fusion")
     _fusion.fuse_conv_bn_weights = _extra_api.fuse_conv_bn_weights
     _fusion.fuse_conv_bn_eval = _extra_api.fuse_conv_bn_eval
+    _fusion.fuse_linear_bn_weights = _extra_api.fuse_linear_bn_weights
+    _fusion.fuse_linear_bn_eval = _extra_api.fuse_linear_bn_eval
     _modules["torch.nn.utils.fusion"] = _fusion
     _u.fusion = _fusion
     _u.fuse_conv_bn_weights = _fusion.fuse_conv_bn_weights
     _u.fuse_conv_bn_eval = _fusion.fuse_conv_bn_eval
+    _u.fuse_linear_bn_weights = _fusion.fuse_linear_bn_weights
+    _u.fuse_linear_bn_eval = _fusion.fuse_linear_bn_eval
     register_api_bindings(_fusion, "torch.nn.utils.fusion",
-        ("fuse_conv_bn_weights", "fuse_conv_bn_eval"), Fidelity.APPROXIMATE,
-        "Inference-only fusion of convolution and BatchNorm parameters.")
+        ("fuse_conv_bn_weights", "fuse_conv_bn_eval", "fuse_linear_bn_weights", "fuse_linear_bn_eval"),
+        Fidelity.APPROXIMATE,
+        "Inference-only fusion of convolution/linear and BatchNorm parameters.")
     _clip_grad = _types_nn_utils.ModuleType("torch.nn.utils.clip_grad")
 
     _clip_grad._get_total_norm = _get_total_norm
@@ -431,6 +512,41 @@ def _install_nn_extras(nn, registry=None):
         _modules["torch.nn.utils.parametrize"] = _parametrize
     else:
         _modules.setdefault("torch.nn.utils.parametrize", _u.parametrize)
+    if not hasattr(_u.parametrize, "_cache_enabled"):
+        _u.parametrize._cache_enabled = 0
+    if not hasattr(_u.parametrize, "_cache"):
+        _u.parametrize._cache = {}
+    if not hasattr(_u.parametrize, "cached"):
+        _u.parametrize.cached = _extra_api._make_parametrize_cached(_u.parametrize)
+    if "torch.nn.common_types" not in _modules:
+        import typing as _typing_ct
+        _ct = _types_nn_utils.ModuleType("torch.nn.common_types")
+        _T = _typing_ct.TypeVar("T")
+        _ct.T = _T
+        _ct._scalar_or_tuple_any_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, ...]]
+        _ct._scalar_or_tuple_1_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T]]
+        _ct._scalar_or_tuple_2_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T]]
+        _ct._scalar_or_tuple_3_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T]]
+        _ct._scalar_or_tuple_4_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T, _T]]
+        _ct._scalar_or_tuple_5_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T, _T, _T]]
+        _ct._scalar_or_tuple_6_t = _typing_ct.Union[_T, _typing_ct.Tuple[_T, _T, _T, _T, _T, _T]]
+        _ct._size_any_t = _ct._scalar_or_tuple_any_t[int]
+        _ct._size_1_t = _ct._scalar_or_tuple_1_t[int]
+        _ct._size_2_t = _ct._scalar_or_tuple_2_t[int]
+        _ct._size_3_t = _ct._scalar_or_tuple_3_t[int]
+        _ct._size_4_t = _ct._scalar_or_tuple_4_t[int]
+        _ct._size_5_t = _ct._scalar_or_tuple_5_t[int]
+        _ct._size_6_t = _ct._scalar_or_tuple_6_t[int]
+        _ct._size_any_opt_t = _ct._scalar_or_tuple_any_t[_typing_ct.Optional[int]]
+        _ct._size_2_opt_t = _ct._scalar_or_tuple_2_t[_typing_ct.Optional[int]]
+        _ct._size_3_opt_t = _ct._scalar_or_tuple_3_t[_typing_ct.Optional[int]]
+        _ct._ratio_2_t = _ct._scalar_or_tuple_2_t[float]
+        _ct._ratio_3_t = _ct._scalar_or_tuple_3_t[float]
+        _ct._ratio_any_t = _ct._scalar_or_tuple_any_t[float]
+        _ct._tensor_list_t = _ct._scalar_or_tuple_any_t[jt.Var]
+        _ct._maybe_indices_t = _ct._scalar_or_tuple_2_t[jt.Var]
+        _modules["torch.nn.common_types"] = _ct
+        nn.common_types = _ct
     if not hasattr(_u, "fusion"):
         _fusion = _types_nn_utils.ModuleType("torch.nn.utils.fusion")
         _fusion.fuse_conv_bn_eval = _api_fuse_conv_bn_eval
@@ -505,6 +621,11 @@ def _install_nn_extras(nn, registry=None):
         _named_accessor.swap_tensor = swap_tensor
         _modules["torch.nn.utils._named_member_accessor"] = _named_accessor
     _u._named_member_accessor = _modules["torch.nn.utils._named_member_accessor"]
+    if "torch.nn.utils._per_sample_grad" not in _modules:
+        _psg = _types_nn_utils.ModuleType("torch.nn.utils._per_sample_grad")
+        _psg.call_for_per_sample_grads = _extra_api._call_for_per_sample_grads
+        _modules["torch.nn.utils._per_sample_grad"] = _psg
+    _u._per_sample_grad = _modules["torch.nn.utils._per_sample_grad"]
 
     if not hasattr(nn, "Hardswish"):
         Hardswish = _adapt_extra(_extra_api.Hardswish, active_registry)
@@ -723,6 +844,28 @@ def _install_nn_extras(nn, registry=None):
         embedding_cls._torch_dtype_patched = True
 
     _extra_api._bind_upsample(nn, active_registry)
+
+    # Populate torch.nn.modules.activation with all activation classes and __all__
+    _act_names = (
+        "CELU", "ELU", "GELU", "GLU", "Hardshrink", "Hardsigmoid", "Hardswish",
+        "Hardtanh", "LeakyReLU", "LogSigmoid", "LogSoftmax", "Mish",
+        "MultiheadAttention", "PReLU", "ReLU", "ReLU6", "RReLU", "SELU",
+        "SiLU", "Sigmoid", "Softmax", "Softmax2d", "Softmin", "Softplus",
+        "Softshrink", "Softsign", "Tanh", "Tanhshrink", "Threshold",
+    )
+    _act_kwargs = {name: getattr(nn, name) for name in _act_names if hasattr(nn, name)}
+    _act_mod = _mk_nn_submod(_modules, modules_pkg, "activation", **_act_kwargs)
+    _act_mod.__all__ = sorted(
+        k for k in vars(_act_mod) if k and k[0].isupper() and not k.startswith("_")
+    )
+
+    # Sync all nn layer classes installed after install_module_namespace onto torch.nn.modules
+    for _cls_name in dir(nn):
+        if _cls_name and _cls_name[0].isupper() and not hasattr(modules_pkg, _cls_name):
+            try:
+                setattr(modules_pkg, _cls_name, getattr(nn, _cls_name))
+            except (AttributeError, TypeError) as exc:
+                swallowed("torch/installers/nn/extras.py sync nn.modules", exc)
 
     get_install_context(_torch_target).state["nn_extra_native"] = MappingProxyType({
         "dropout_initializers": MappingProxyType(_dropout_initializers),

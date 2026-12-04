@@ -193,13 +193,27 @@ def one_hot(x: jt.Var, num_classes: int = -1) -> jt.Var:
         "uint32",
         "uint64",
     ), f"one_hot expects an integer or bool input, got {dtype_name(x.dtype)}"
+    if isinstance(num_classes, jt.Var):
+        num_classes = int(num_classes.item())
+    else:
+        num_classes = int(num_classes)
     if num_classes == -1:
-        num_classes = x.max().item() + 1
+        num_classes = int(x.max().item()) + 1
 
     N = len(x.shape)
+    if N == 0:
+        x_1d = x.reshape((1,))
+        y = jt.ones_like(x_1d).reindex(
+            [1, num_classes],
+            ["i0"],
+            extras=[x_1d],
+            overflow_conditions=["i1 != @e0(i0)"],
+            overflow_value=0,
+        )
+        return y.reshape((num_classes,))
     indices = ["i" + str(i) for i in range(N)]
     y = jt.ones_like(x).reindex(
-        x.shape + [num_classes],
+        list(x.shape) + [num_classes],
         indices,
         extras=[x],
         overflow_conditions=[f"i{N} != @e0({','.join(indices)})"],

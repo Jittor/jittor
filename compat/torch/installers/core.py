@@ -491,10 +491,80 @@ def _set_rng_state(state):
 
 
 class PyTorchFileReader:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "torch.PyTorchFileReader is not implemented by the jittor torch shim; use torch.load instead"
-        )
+    """ZIP-backed reader matching ``torch.PyTorchFileReader``."""
+
+    def __init__(self, file_or_buffer):
+        import zipfile
+        self._zip = zipfile.ZipFile(file_or_buffer, "r")
+        names = self._zip.namelist()
+        self._all_records = list(names)
+        self._prefix = ""
+        if names:
+            first_parts = names[0].split("/", 1)
+            if len(first_parts) == 2 and all(n.startswith(first_parts[0] + "/") for n in names):
+                self._prefix = first_parts[0] + "/"
+
+    def _resolve_name(self, name):
+        name = str(name)
+        if name in self._zip.namelist():
+            return name
+        if self._prefix and (self._prefix + name) in self._zip.namelist():
+            return self._prefix + name
+        raise RuntimeError(f"PyTorchFileReader: record {name!r} not found in archive")
+
+    def has_record(self, name):
+        name = str(name)
+        names = self._zip.namelist()
+        return name in names or (bool(self._prefix) and (self._prefix + name) in names)
+
+    def get_all_records(self):
+        if self._prefix:
+            plen = len(self._prefix)
+            return [n[plen:] for n in self._all_records]
+        return list(self._all_records)
+
+    def get_record(self, name):
+        return self._zip.read(self._resolve_name(name))
+
+    def get_storage_from_record(self, name, numel, dtype):
+        import numpy as np
+        raw = self.get_record(name)
+        dt_str = _dtype_to_str(dtype) if not isinstance(dtype, str) else dtype
+        np_map = {
+            "float32": np.float32, "float64": np.float64, "float16": np.float16,
+            "bfloat16": np.uint16, "int64": np.int64, "int32": np.int32,
+            "int16": np.int16, "int8": np.int8, "uint8": np.uint8,
+            "bool": np.bool_, "complex64": np.complex64, "complex128": np.complex128,
+        }
+        np_dt = np_map.get(dt_str, np.uint8)
+        n = int(numel)
+        arr = np.frombuffer(raw, dtype=np_dt, count=n).copy()
+        if dt_str == "bfloat16":
+            u32 = arr.astype(np.uint32) << 16
+            t = jt.array(u32.view(np.float32)).cast("bfloat16")
+        else:
+            t = jt.array(arr)
+        return t.untyped_storage() if hasattr(t, "untyped_storage") else t
+
+    def version(self):
+        if self.has_record("version"):
+            return int(self.get_record("version").decode("utf-8").strip())
+        return 3
+
+    def serialization_id(self):
+        if self.has_record(".data/serialization_id"):
+            return self.get_record(".data/serialization_id").decode("utf-8").strip()
+        return ""
+
+    def close(self):
+        self._zip.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 def norm(input, p="fro", dim=None, keepdim=False, dtype=None, out=None, **kw):
@@ -1312,7 +1382,7 @@ _MISC_BINDINGS = {
     "set_printoptions": set_printoptions,
 }
 _MISC_DETAILS = {
-    "PyTorchFileReader": "raises NotImplementedError; use torch.load instead",
+    "PyTorchFileReader": "ZIP-backed archive reader supporting get_record, has_record, get_all_records, and get_storage_from_record",
     "is_autocast_enabled": "per-device-type autocast flag; the no-argument form answers for cuda as torch's does",
     "set_autocast_enabled": "moves the same per-device autocast state torch.autocast moves; one amp register serves every device type",
     "get_autocast_dtype": "the configured per-device fast dtype, answered whether or not a region is open",
@@ -1348,7 +1418,7 @@ _MISC_DETAILS = {
 for _name, _implementation in _MISC_BINDINGS.items():
     _level = (
         Fidelity.UNIMPLEMENTED
-        if _name in ("PyTorchFileReader", "use_deterministic_algorithms")
+        if _name == "use_deterministic_algorithms"
         else Fidelity.APPROXIMATE
     )
     register_fidelity(
@@ -1402,8 +1472,12 @@ class _PrintOptions:
     sci_mode = None
 
 
-def _tensor_str(tensor, indent=0):
+def _default_tensor_str(tensor, indent=0):
     return str(tensor)
+
+
+# Preserve the existing importable owner alias for installation clients.
+_tensor_str = _default_tensor_str
 
 
 def install_misc(ctx):
@@ -1424,7 +1498,7 @@ def install_misc(ctx):
     if not isinstance(random, _RandomModule):
         random = modules["torch.random"] = _RandomModule("torch.random")
     for name in ("manual_seed", "initial_seed", "get_rng_state",
-                 "set_rng_state", "fork_rng"):
+                 "set_rng_state", "fork_rng", "default_generator"):
         setattr(random, name, _MISC_BINDINGS[name])
     random.seed = _torch_seed
     owner.random = random
@@ -1445,5 +1519,5 @@ def install_misc(ctx):
     if tensor_str is None:
         tensor_str = modules["torch._tensor_str"] = _types_misc.ModuleType("torch._tensor_str")
         tensor_str.PRINT_OPTS = _PrintOptions()
-        tensor_str._tensor_str = _tensor_str
+        tensor_str._tensor_str = _default_tensor_str
     owner._tensor_str = tensor_str

@@ -68,28 +68,6 @@ def fuse_conv_bn_eval(conv, bn, transpose=False):
     return fused
 
 
-class Upsample(nn.Module):
-    def __init__(self, size=None, scale_factor=None, mode="nearest",
-                 align_corners=None, recompute_scale_factor=None):
-        super().__init__()
-        self.size = size
-        self.scale_factor = scale_factor
-        self.mode = mode
-        self.align_corners = align_corners
-        self.recompute_scale_factor = recompute_scale_factor
-
-    def forward(self, input):
-        functional = type(self)._torch_upsample_functional
-        return functional.interpolate(
-            input,
-            size=self.size,
-            scale_factor=self.scale_factor,
-            mode=self.mode,
-            align_corners=self.align_corners,
-            recompute_scale_factor=self.recompute_scale_factor,
-        )
-
-
 def _bind_upsample(namespace, registry):
     # The adapted type belongs to this installation, as does its live F module.
     upsample = _adapt_extra(Upsample, registry)
@@ -97,6 +75,36 @@ def _bind_upsample(namespace, registry):
     upsample.__init__ = Upsample.__init__
     upsample._torch_upsample_functional = namespace.functional
     namespace.Upsample = upsample
+
+
+def fuse_linear_bn_weights(linear_w, linear_b, bn_rm, bn_rv, bn_eps, bn_w, bn_b):
+    """Fuse inference BatchNorm statistics into Linear layer parameters."""
+    w_dtype = linear_w.dtype
+    b_dtype = linear_b.dtype if linear_b is not None else w_dtype
+    bias_requires_grad = linear_b.requires_grad if linear_b is not None else False
+    if linear_b is None:
+        linear_b = bn_rm.new_zeros(bn_rm.shape, requires_grad=False)
+    if bn_w is None:
+        bn_w = bn_rm.new_ones(bn_rm.shape)
+    if bn_b is None:
+        bn_b = bn_rm.new_zeros(bn_rm.shape)
+    bn_scale = bn_w * (bn_rv + bn_eps).rsqrt()
+    fused_w = (linear_w * bn_scale.unsqueeze(-1)).to(dtype=w_dtype)
+    fused_b = ((linear_b - bn_rm) * bn_scale + bn_b).to(dtype=b_dtype)
+    parameter = get_install_context(jt).target_namespace.nn.Parameter
+    return parameter(fused_w, linear_w.requires_grad), parameter(fused_b, bias_requires_grad)
+
+
+def fuse_linear_bn_eval(linear, bn):
+    if linear.training or bn.training:
+        raise AssertionError("Fusion only for eval!")
+    if bn.running_mean is None or bn.running_var is None:
+        raise AssertionError("BatchNorm running statistics are required")
+    fused = _copy.deepcopy(linear)
+    fused.weight, fused.bias = fuse_linear_bn_weights(
+        fused.weight, fused.bias, bn.running_mean, bn.running_var,
+        bn.eps, bn.weight, bn.bias)
+    return fused
 
 
 class _DataParallel(nn.Module):
@@ -751,6 +759,312 @@ class LocalResponseNorm(nn.Module):
         return f"{self.size}, alpha={self.alpha}, beta={self.beta}, k={self.k}"
 
 
+class CrossMapLRN2d(nn.Module):
+    """Cross-map 2D local response normalization matching ``torch.nn.CrossMapLRN2d``."""
+
+    def __init__(self, size, alpha=1e-4, beta=0.75, k=1):
+        super().__init__()
+        self.size = int(size)
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+        self.k = k
+
+    def execute(self, input):
+        if input.ndim != 4:
+            raise ValueError(f"CrossMapLRN2d expects 4D input (N, C, H, W), got {input.ndim}D")
+        return _local_response_norm(input, self.size, self.alpha, self.beta, float(self.k))
+
+    def extra_repr(self):
+        return f"{self.size}, alpha={self.alpha}, beta={self.beta}, k={self.k}"
+
+
+class PairwiseDistance(nn.Module):
+    """Computes the pairwise distance between input vectors (``torch.nn.PairwiseDistance``)."""
+
+    def __init__(self, p=2.0, eps=1e-6, keepdim=False):
+        super().__init__()
+        self.norm = float(p)
+        self.eps = float(eps)
+        self.keepdim = bool(keepdim)
+
+    def execute(self, x1, x2):
+        F = get_install_context(jt).target_namespace.nn.functional
+        return F.pairwise_distance(x1, x2, self.norm, self.eps, self.keepdim)
+
+    def extra_repr(self):
+        return f"p={self.norm}, eps={self.eps}, keepdim={self.keepdim}"
+
+
+_ALPHA_DROPOUT_ALPHA = -1.7580993408473766
+
+
+def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
+    """Self-normalizing alpha dropout (Klambauer et al. 2017) on CPU & CUDA."""
+    import math
+    from jittor._core.var import device_scope_like
+    p = float(p)
+    if p < 0.0 or p > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+    if not training or p == 0.0:
+        return input
+    target = get_install_context(jt).target_namespace
+    if p == 1.0:
+        out = jt.zeros_like(input)
+        if inplace:
+            input.assign(out)
+            return input
+        return out
+    keep_prob = 1.0 - p
+    alpha = _ALPHA_DROPOUT_ALPHA
+    a = math.pow(keep_prob + alpha * alpha * keep_prob * (1.0 - keep_prob), -0.5)
+    b = -a * (1.0 - keep_prob) * alpha
+    with device_scope_like(input):
+        with jt.no_grad():
+            noise = target.rand(tuple(input.shape), dtype="float32", device=input.device) < keep_prob
+        dtype = _dtype_to_str(input.dtype)
+        alpha_v = jt.array(alpha, dtype=dtype)
+        out = jt.where(noise, input, alpha_v) * a + b
+        if _dtype_to_str(out.dtype) != dtype:
+            out = out.cast(dtype)
+    if inplace:
+        input.assign(out)
+        return input
+    return out
+
+
+class AlphaDropout(nn.Dropout):
+    """Applies Alpha Dropout over the input (``torch.nn.AlphaDropout``)."""
+
+    def __init__(self, p=0.5, inplace=False):
+        nn.Module.__init__(self)
+        p = float(p)
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        self.p = p
+        self.inplace = bool(inplace)
+
+    def execute(self, input):
+        return _alpha_dropout_fn(input, self.p, self.is_training(), self.inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
+
+def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
+    """Channel-wise 3D feature-map dropout (``torch.nn.functional.dropout3d``)."""
+    p = float(p)
+    if p < 0.0 or p > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+    if input.ndim not in (4, 5):
+        raise RuntimeError(
+            f"Expected 4D (unbatched) or 5D (batched) input to dropout3d, but got {input.ndim}D"
+        )
+    if not training or p == 0.0:
+        return input
+    if p == 1.0:
+        out = jt.zeros_like(input)
+        if inplace:
+            input.assign(out)
+            return input
+        return out
+    from jittor._core.var import device_scope_like
+    target = get_install_context(jt).target_namespace
+    keep_prob = 1.0 - p
+    mask_shape = tuple(input.shape[:-3]) + (1, 1, 1)
+    with device_scope_like(input):
+        with jt.no_grad():
+            mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
+        out = input * mask * (1.0 / keep_prob)
+    if inplace:
+        input.assign(out)
+        return input
+    return out
+
+
+def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
+    """Channel-wise 1D feature-map dropout (``torch.nn.functional.dropout1d``)."""
+    p = float(p)
+    if p < 0.0 or p > 1.0:
+        raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+    if input.ndim not in (2, 3):
+        raise RuntimeError(
+            f"Expected 2D (unbatched) or 3D (batched) input to dropout1d, but got {input.ndim}D"
+        )
+    if not training or p == 0.0:
+        return input
+    if p == 1.0:
+        out = jt.zeros_like(input)
+        if inplace:
+            input.assign(out)
+            return input
+        return out
+    from jittor._core.var import device_scope_like
+    target = get_install_context(jt).target_namespace
+    keep_prob = 1.0 - p
+    mask_shape = tuple(input.shape[:-1]) + (1,)
+    with device_scope_like(input):
+        with jt.no_grad():
+            mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
+        out = input * mask * (1.0 / keep_prob)
+    if inplace:
+        input.assign(out)
+        return input
+    return out
+
+
+class Dropout1d(nn.Dropout):
+    """Randomly zero out entire 1D channels (``torch.nn.Dropout1d``)."""
+
+    _torch_inplace_patched = True
+
+    def __init__(self, p=0.5, inplace=False):
+        nn.Module.__init__(self)
+        p = float(p)
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        self.p = p
+        self.inplace = bool(inplace)
+
+    def execute(self, input):
+        return _dropout1d_fn(input, self.p, self.is_training(), self.inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
+
+class LogSigmoid(nn.Module):
+    """Applies elementwise ``log(sigmoid(x))`` (``torch.nn.LogSigmoid``)."""
+
+    def execute(self, input):
+        from .functional import _api_F_logsigmoid
+        return _api_F_logsigmoid(input)
+
+
+class Dropout3d(nn.Dropout):
+    """Randomly zero out entire 3D channels (``torch.nn.Dropout3d``)."""
+
+    _torch_inplace_patched = True
+
+    def __init__(self, p=0.5, inplace=False):
+        nn.Module.__init__(self)
+        p = float(p)
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        self.p = p
+        self.inplace = bool(inplace)
+
+    def execute(self, input):
+        return _dropout3d_fn(input, self.p, self.is_training(), self.inplace)
+
+    def extra_repr(self):
+        return f"p={self.p}, inplace={self.inplace}"
+
+
+class ReplicationPad1d(nn.Module):
+    """Pads the input tensor using replication of the input boundary (``torch.nn.ReplicationPad1d``)."""
+
+    def __init__(self, padding):
+        super().__init__()
+        if isinstance(padding, int):
+            self.padding = (padding, padding)
+        elif isinstance(padding, (tuple, list)) and len(padding) == 2:
+            self.padding = (int(padding[0]), int(padding[1]))
+        else:
+            raise TypeError(f"ReplicationPad1d padding must be an int or 2-tuple, got {padding!r}")
+        if self.padding[0] < 0 or self.padding[1] < 0:
+            raise ValueError(f"padding must be non-negative, got {self.padding}")
+
+    def execute(self, input):
+        if input.ndim not in (2, 3):
+            raise RuntimeError(
+                f"Expected 2D or 3D input to ReplicationPad1d, but got {input.ndim}D"
+            )
+        pl, pr = self.padding
+        L = int(input.shape[-1])
+        out_len = L + pl + pr
+        r = pl + L - 1
+        out_shape = list(input.shape[:-1]) + [out_len]
+        dims = [f"i{k}" for k in range(input.ndim - 1)] + [
+            f"i{input.ndim - 1}<{pl} ? 0 : i{input.ndim - 1} > {r} ? {L - 1} : i{input.ndim - 1}-{pl}"
+        ]
+        return input.reindex(out_shape, dims)
+
+    def extra_repr(self):
+        return f"{self.padding}"
+
+
+def _slice_batch_item(obj, idx, batch_dim):
+    if isinstance(obj, jt.Var):
+        sl = [slice(None)] * obj.ndim
+        sl[batch_dim] = slice(idx, idx + 1)
+        return obj[tuple(sl)]
+    if isinstance(obj, tuple):
+        return tuple(_slice_batch_item(x, idx, batch_dim) for x in obj)
+    if isinstance(obj, list):
+        return [_slice_batch_item(x, idx, batch_dim) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _slice_batch_item(v, idx, batch_dim) for k, v in obj.items()}
+    return obj
+
+
+def _concat_batch_outputs(items, batch_dim):
+    first = items[0]
+    if isinstance(first, jt.Var):
+        return jt.concat(items, dim=batch_dim)
+    if isinstance(first, tuple):
+        return tuple(_concat_batch_outputs([it[i] for it in items], batch_dim) for i in range(len(first)))
+    if isinstance(first, list):
+        return [_concat_batch_outputs([it[i] for it in items], batch_dim) for i in range(len(first))]
+    if isinstance(first, dict):
+        return {k: _concat_batch_outputs([it[k] for it in items], batch_dim) for k in first}
+    return first
+
+
+def _call_for_per_sample_grads(module, batch_size=None, loss_reduction="sum", batch_first=True):
+    """``torch.nn.utils._per_sample_grad.call_for_per_sample_grads``."""
+    from ..compiler import _functional_call
+
+    if not isinstance(module, nn.Module):
+        raise TypeError(f"Expected module to be nn.Module, got {type(module).__name__}")
+    if loss_reduction not in ("sum", "mean"):
+        raise ValueError(f"Expected loss_reduction to be 'sum' or 'mean', got {loss_reduction!r}")
+    batch_dim = 0 if batch_first else 1
+
+    def _wrapper(*args, **kwargs):
+        bsz = batch_size
+        if bsz is None:
+            for val in list(args) + list(kwargs.values()):
+                if isinstance(val, jt.Var) and val.ndim > batch_dim:
+                    bsz = int(val.shape[batch_dim])
+                    break
+        if bsz is None or bsz <= 0:
+            raise ValueError("Unable to infer positive batch_size for call_for_per_sample_grads")
+
+        named_params = [(n, p) for n, p in module.named_parameters() if p.requires_grad]
+        replicated = {}
+        for name, param in named_params:
+            rep = param.unsqueeze(0).repeat(bsz, *([1] * param.ndim))
+            scale = float(bsz) if loss_reduction == "mean" else 1.0
+
+            def _make_hook(target_param, factor):
+                def _hook(grad):
+                    target_param.grad_sample = grad * factor if factor != 1.0 else grad.clone()
+                return _hook
+
+            rep.register_hook(_make_hook(param, scale))
+            replicated[name] = rep
+
+        outputs = []
+        for i in range(bsz):
+            sample_params = {name: rep[i] for name, rep in replicated.items()}
+            sample_args = tuple(_slice_batch_item(a, i, batch_dim) for a in args)
+            sample_kwargs = {k: _slice_batch_item(v, i, batch_dim) for k, v in kwargs.items()}
+            outputs.append(_functional_call(module, sample_params, sample_args, sample_kwargs))
+        return _concat_batch_outputs(outputs, batch_dim)
+
+    return _wrapper
+
+
 def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
     """Fuse CUDA normalization over a trailing row (inference and training)."""
     name = _dtype_to_str(x.dtype)
@@ -1145,8 +1459,13 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
     native_embedding_init = _context.state["nn_extra_native"]['native_embedding_init']
-    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
     needs_initialization = _weight is None
+    if dtype is not None:
+        target_dtype = dtype
+    elif not needs_initialization and isinstance(_weight, jt.Var):
+        target_dtype = _weight.dtype
+    else:
+        target_dtype = _torch_target.get_default_dtype()
     if needs_initialization:
         # The Torch constructor dispatches initialization through the module
         # hook once the weight exists. A subclass can defer the initialization.
@@ -1159,10 +1478,438 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         _dtype_to_str(target_dtype), max_norm, norm_type,
         scale_grad_by_freq, sparse, _weight, _freeze, device,
     )
-    self.to(device=device, dtype=target_dtype)
+    if device is not None or dtype is not None or needs_initialization:
+        self.to(device=device, dtype=target_dtype)
+    if not needs_initialization:
+        self.weight = _torch_target.nn.Parameter(self.weight, requires_grad=not _freeze)
     if needs_initialization:
         with device_scope_like(self.weight):
             self.reset_parameters()
+
+
+class CosineSimilarity(nn.Module):
+    """Cosine similarity module matching ``torch.nn.CosineSimilarity``."""
+
+    def __init__(self, dim=1, eps=1e-8):
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+
+    def execute(self, x1, x2):
+        return jt.nn.cosine_similarity(x1, x2, dim=self.dim, eps=self.eps)
+
+
+class Unflatten(nn.Module):
+    """Expand one dimension into multiple dimensions, matching ``torch.nn.Unflatten``."""
+
+    def __init__(self, dim, unflattened_size):
+        super().__init__()
+        if not isinstance(dim, int):
+            raise TypeError("dim must be an integer")
+        if not isinstance(unflattened_size, (tuple, list)):
+            raise TypeError("unflattened_size must be a tuple or list of ints")
+        self.dim = dim
+        self.unflattened_size = tuple(int(s) for s in unflattened_size)
+
+    def execute(self, input):
+        return input.unflatten(self.dim, self.unflattened_size)
+
+
+def _channel_shuffle_fn(input, groups):
+    groups = int(groups)
+    if groups <= 0:
+        raise ValueError(f"Number of groups to divide channels in must be positive, got {groups}")
+    if input.ndim < 3:
+        raise RuntimeError(f"channel_shuffle expects input with at least 3 dimensions, got {input.ndim}D")
+    n, c = int(input.shape[0]), int(input.shape[1])
+    if c % groups != 0:
+        raise ValueError(f"Number of channels ({c}) must be divisible by groups ({groups})")
+    spatial = tuple(int(s) for s in input.shape[2:])
+    x = input.reshape((n, groups, c // groups) + spatial)
+    x = x.transpose(1, 2).contiguous()
+    return x.reshape((n, c) + spatial)
+
+
+class ChannelShuffle(nn.Module):
+    """Divide channels into groups and transpose, matching ``torch.nn.ChannelShuffle``."""
+
+    def __init__(self, groups):
+        super().__init__()
+        self.groups = int(groups)
+
+    def execute(self, input):
+        return _channel_shuffle_fn(input, self.groups)
+
+
+class Softmin(nn.Module):
+    """Applies Softmin along ``dim``, matching ``torch.nn.Softmin``."""
+
+    def __init__(self, dim=None):
+        super().__init__()
+        self.dim = dim
+
+    def execute(self, input):
+        target = get_install_context(jt).target_namespace
+        return target.nn.functional.softmin(input, dim=self.dim)
+
+
+class Softmax2d(nn.Module):
+    """Applies Softmax over channels for 3-D/4-D spatial inputs, matching ``torch.nn.Softmax2d``."""
+
+    def __init__(self):
+        super().__init__()
+
+    def execute(self, input):
+        if input.ndim not in (3, 4):
+            raise RuntimeError(f"Softmax2d expects 3D or 4D input, got {input.ndim}D")
+        target = get_install_context(jt).target_namespace
+        return target.nn.functional.softmax(input, dim=-3)
+
+
+def _adaptive_max_pool1d_fn(input, output_size, return_indices=False):
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 1:
+            raise ValueError(f"adaptive_max_pool1d expects a single output size, got {output_size}")
+        out_l = int(output_size[0])
+    else:
+        out_l = int(output_size)
+    if input.ndim == 2:
+        x4 = input.unsqueeze(0).unsqueeze(2)
+        res = nn.AdaptiveMaxPool2d((1, out_l), return_indices=return_indices)(x4)
+        if return_indices:
+            val, idx = res
+            return val.squeeze(2).squeeze(0), idx.squeeze(2).squeeze(0).cast("int64")
+        return res.squeeze(2).squeeze(0)
+    if input.ndim == 3:
+        x4 = input.unsqueeze(2)
+        res = nn.AdaptiveMaxPool2d((1, out_l), return_indices=return_indices)(x4)
+        if return_indices:
+            val, idx = res
+            return val.squeeze(2), idx.squeeze(2).cast("int64")
+        return res.squeeze(2)
+    raise RuntimeError(f"adaptive_max_pool1d expects 2D or 3D input, got {input.ndim}D")
+
+
+class AdaptiveMaxPool1d(nn.Module):
+    """1-D adaptive max pooling matching ``torch.nn.AdaptiveMaxPool1d``."""
+
+    def __init__(self, output_size, return_indices=False):
+        super().__init__()
+        self.output_size = output_size
+        self.return_indices = bool(return_indices)
+
+    def execute(self, input):
+        return _adaptive_max_pool1d_fn(input, self.output_size, self.return_indices)
+
+
+def _adaptive_avg_pool1d_fn(input, output_size):
+    """1-D adaptive average pooling matching ``torch.nn.functional.adaptive_avg_pool1d``."""
+    from jittor._core.var import device_scope_like
+    if isinstance(output_size, (tuple, list)):
+        if len(output_size) != 1:
+            raise ValueError(f"adaptive_avg_pool1d expects a single output size, got {output_size}")
+        out_l = int(output_size[0])
+    else:
+        out_l = int(output_size)
+    with device_scope_like(input):
+        if input.ndim == 2:
+            x4 = input.unsqueeze(0).unsqueeze(2)
+            return nn.AdaptiveAvgPool2d((1, out_l))(x4).squeeze(2).squeeze(0)
+        if input.ndim == 3:
+            x4 = input.unsqueeze(2)
+            return nn.AdaptiveAvgPool2d((1, out_l))(x4).squeeze(2)
+    raise RuntimeError(f"adaptive_avg_pool1d expects 2D or 3D input, got {input.ndim}D")
+
+
+def _norm_tuple(val, ndim, name):
+    if isinstance(val, (tuple, list)):
+        if len(val) != ndim:
+            raise ValueError(f"{name} must have length {ndim}, got {len(val)}")
+        return tuple(val)
+    return (val,) * ndim
+
+
+def _fractional_starts_1d(in_size, out_size, k, u_col, device):
+    """Compute Graham fractional pooling window starts of shape ``(N, C, out_size)``."""
+    target = get_install_context(jt).target_namespace
+    max_start = in_size - k
+    if max_start < 0:
+        raise RuntimeError(
+            f"kernel size ({k}) cannot be larger than input spatial size ({in_size})"
+        )
+    if out_size == 1:
+        return target.zeros((u_col.shape[0], u_col.shape[1], 1), dtype=target.int64, device=device)
+    alpha = float(max_start) / float(out_size - 1)
+    idx = target.arange(out_size, dtype=target.float64, device=device).reshape((1, 1, out_size))
+    u = u_col.to(dtype=target.float64, device=device).unsqueeze(-1)
+    starts = jt.floor((idx + u) * alpha) - jt.floor(u * alpha)
+    starts = starts.cast("int64")
+    starts = jt.clamp(starts, 0, max_start)
+    if out_size > 1:
+        last_mask = target.arange(out_size, dtype=target.int64, device=device).reshape((1, 1, out_size)) == (out_size - 1)
+        starts = jt.where(last_mask, jt.full_like(starts, max_start), starts)
+    return starts
+
+
+def _fractional_max_pool_nd(input, ndim, kernel_size, output_size, output_ratio,
+                            return_indices, random_samples):
+    target = get_install_context(jt).target_namespace
+    squeezed = False
+    if input.ndim == ndim + 1:
+        x = input.unsqueeze(0)
+        squeezed = True
+    elif input.ndim == ndim + 2:
+        x = input
+    else:
+        raise RuntimeError(
+            f"FractionalMaxPool{ndim}d expects {ndim + 1}D or {ndim + 2}D input, got {input.ndim}D"
+        )
+    n, c = int(x.shape[0]), int(x.shape[1])
+    in_spatial = tuple(int(s) for s in x.shape[2:])
+    ks = tuple(int(v) for v in _norm_tuple(kernel_size, ndim, "kernel_size"))
+    if output_size is not None:
+        out_spatial = tuple(int(v) for v in _norm_tuple(output_size, ndim, "output_size"))
+    else:
+        ratios = tuple(float(v) for v in _norm_tuple(output_ratio, ndim, "output_ratio"))
+        out_spatial = tuple(int(s * r) for s, r in zip(in_spatial, ratios))
+    for i, (ins, outs, k) in enumerate(zip(in_spatial, out_spatial, ks)):
+        if outs <= 0 or outs + k - 1 > ins:
+            raise RuntimeError(
+                f"FractionalMaxPool{ndim}d invalid output_size={out_spatial} for input_size={in_spatial}, kernel_size={ks}"
+            )
+    if random_samples is None:
+        samples = target.rand((n, c, ndim), dtype=target.float64, device=x.device)
+    else:
+        samples = random_samples.to(device=x.device)
+        if samples.ndim == 2 and squeezed:
+            samples = samples.unsqueeze(0)
+    starts = [
+        _fractional_starts_1d(in_spatial[i], out_spatial[i], ks[i], samples[:, :, i], x.device)
+        for i in range(ndim)
+    ]
+    # Build flat spatial coordinates of shape (N, C, prod(out_spatial), prod(ks)).
+    flat_idx = None
+    stride = 1
+    out_prod = 1
+    k_prod = 1
+    for s in out_spatial:
+        out_prod *= s
+    for k in ks:
+        k_prod *= k
+    for i in reversed(range(ndim)):
+        k_off = target.arange(ks[i], dtype=target.int64, device=x.device)
+        # coords_i: (N, C, out_i, k_i)
+        coords_i = starts[i].unsqueeze(-1) + k_off.reshape((1, 1, 1, ks[i]))
+        out_shape = [n, c] + [out_spatial[j] if j == i else 1 for j in range(ndim)]
+        k_shape = [ks[j] if j == i else 1 for j in range(ndim)]
+        term = coords_i.reshape(tuple(out_shape + k_shape)) * stride
+        flat_idx = term if flat_idx is None else (flat_idx + term)
+        stride *= in_spatial[i]
+    flat_idx = flat_idx.broadcast((n, c) + out_spatial + ks).reshape((n, c, out_prod, k_prod))
+    in_flat_len = 1
+    for s in in_spatial:
+        in_flat_len *= s
+    x_flat = x.reshape((n, c, in_flat_len))
+    gathered = jt.gather(x_flat, 2, flat_idx.reshape((n, c, out_prod * k_prod)))
+    gathered = gathered.reshape((n, c, out_prod, k_prod))
+    if return_indices:
+        vals, rel_idx = gathered.max(dim=-1)
+        abs_idx = jt.gather(flat_idx, 3, rel_idx.unsqueeze(-1)).squeeze(-1)
+        out = vals.reshape((n, c) + out_spatial)
+        indices = abs_idx.reshape((n, c) + out_spatial).cast("int64")
+        if squeezed:
+            return out.squeeze(0), indices.squeeze(0)
+        return out, indices
+    vals = gathered.amax(dim=-1)
+    out = vals.reshape((n, c) + out_spatial)
+    return out.squeeze(0) if squeezed else out
+
+
+class FractionalMaxPool2d(nn.Module):
+    """2-D fractional max pooling matching ``torch.nn.FractionalMaxPool2d``."""
+
+    def __init__(self, kernel_size, output_size=None, output_ratio=None,
+                 return_indices=False, _random_samples=None):
+        super().__init__()
+        if (output_size is None) == (output_ratio is None):
+            raise ValueError("FractionalMaxPool2d requires specifying either output_size or output_ratio")
+        self.kernel_size = _norm_tuple(kernel_size, 2, "kernel_size")
+        self.output_size = _norm_tuple(output_size, 2, "output_size") if output_size is not None else None
+        self.output_ratio = _norm_tuple(output_ratio, 2, "output_ratio") if output_ratio is not None else None
+        if self.output_ratio is not None:
+            for r in self.output_ratio:
+                if not (0.0 < float(r) < 1.0):
+                    raise ValueError(f"output_ratio must be in (0, 1), got {self.output_ratio}")
+        self.return_indices = bool(return_indices)
+        self._random_samples = _random_samples
+
+    def execute(self, input):
+        return _fractional_max_pool_nd(
+            input, 2, self.kernel_size, self.output_size, self.output_ratio,
+            self.return_indices, self._random_samples,
+        )
+
+
+class FractionalMaxPool3d(nn.Module):
+    """3-D fractional max pooling matching ``torch.nn.FractionalMaxPool3d``."""
+
+    def __init__(self, kernel_size, output_size=None, output_ratio=None,
+                 return_indices=False, _random_samples=None):
+        super().__init__()
+        if (output_size is None) == (output_ratio is None):
+            raise ValueError("FractionalMaxPool3d requires specifying either output_size or output_ratio")
+        self.kernel_size = _norm_tuple(kernel_size, 3, "kernel_size")
+        self.output_size = _norm_tuple(output_size, 3, "output_size") if output_size is not None else None
+        self.output_ratio = _norm_tuple(output_ratio, 3, "output_ratio") if output_ratio is not None else None
+        if self.output_ratio is not None:
+            for r in self.output_ratio:
+                if not (0.0 < float(r) < 1.0):
+                    raise ValueError(f"output_ratio must be in (0, 1), got {self.output_ratio}")
+        self.return_indices = bool(return_indices)
+        self._random_samples = _random_samples
+
+    def execute(self, input):
+        return _fractional_max_pool_nd(
+            input, 3, self.kernel_size, self.output_size, self.output_ratio,
+            self.return_indices, self._random_samples,
+        )
+
+
+def _resolve_parallel_device(dev, target):
+    if isinstance(dev, int):
+        return target.device("cpu") if dev < 0 else target.device(f"cuda:{dev}")
+    return target.device(dev)
+
+
+def _parallel_scatter(inputs, target_gpus, dim=0):
+    """Scatter tensors across ``target_gpus`` along ``dim``."""
+    target = get_install_context(jt).target_namespace
+    devices = [_resolve_parallel_device(d, target) for d in target_gpus]
+    if not devices:
+        raise ValueError("target_gpus must be non-empty")
+
+    def scatter_map(obj):
+        if isinstance(obj, jt.Var):
+            if len(devices) == 1:
+                return [obj.to(devices[0])]
+            chunks = target.chunk(obj, len(devices), dim=dim)
+            return [chunk.to(dev) for chunk, dev in zip(chunks, devices)]
+        if isinstance(obj, tuple) and len(obj) > 0:
+            return list(zip(*map(scatter_map, obj)))
+        if isinstance(obj, list) and len(obj) > 0:
+            return [list(i) for i in zip(*map(scatter_map, obj))]
+        if isinstance(obj, dict) and len(obj) > 0:
+            return [type(obj)(i) for i in zip(*map(scatter_map, obj.items()))]
+        return [obj for _ in devices]
+
+    return tuple(scatter_map(inputs))
+
+
+def _parallel_scatter_kwargs(inputs, kwargs, target_gpus, dim=0):
+    inputs = _parallel_scatter(inputs, target_gpus, dim) if inputs else ()
+    kwargs = _parallel_scatter(kwargs, target_gpus, dim) if kwargs else ()
+    if len(inputs) < len(kwargs):
+        inputs = inputs + (() for _ in range(len(kwargs) - len(inputs)))
+    elif len(kwargs) < len(inputs):
+        kwargs = kwargs + ({} for _ in range(len(inputs) - len(kwargs)))
+    return tuple(inputs), tuple(kwargs)
+
+
+def _parallel_gather(outputs, target_device, dim=0):
+    """Gather scattered tensors onto ``target_device`` along ``dim``."""
+    target = get_install_context(jt).target_namespace
+    dev = _resolve_parallel_device(target_device, target)
+
+    def gather_map(items):
+        out = items[0]
+        if isinstance(out, jt.Var):
+            moved = [o.to(dev) for o in items]
+            if out.ndim == 0:
+                return target.stack(moved, dim=0)
+            return target.cat(moved, dim=dim)
+        if out is None:
+            return None
+        if isinstance(out, dict):
+            return type(out)((k, gather_map([d[k] for d in items])) for k in out)
+        if isinstance(out, (tuple, list)):
+            return type(out)(map(gather_map, zip(*items)))
+        return items
+
+    return gather_map(outputs)
+
+
+def _conv_nd_input_grad(ndim, input_size, weight, grad_output,
+                        stride=1, padding=0, dilation=1, groups=1):
+    target = get_install_context(jt).target_namespace
+    stride_t = tuple(int(v) for v in _norm_tuple(stride, ndim, "stride"))
+    padding_t = tuple(int(v) for v in _norm_tuple(padding, ndim, "padding"))
+    dilation_t = tuple(int(v) for v in _norm_tuple(dilation, ndim, "dilation"))
+    conv_fn = getattr(target.nn.functional, f"conv{ndim}d")
+    with target.enable_grad():
+        x = target.zeros(
+            tuple(int(s) for s in input_size),
+            dtype=grad_output.dtype,
+            device=grad_output.device,
+            requires_grad=True,
+        )
+        y = conv_fn(
+            x, weight.detach(), None,
+            stride=stride_t, padding=padding_t, dilation=dilation_t, groups=groups,
+        )
+        if tuple(int(s) for s in y.shape) != tuple(int(s) for s in grad_output.shape):
+            raise ValueError(
+                f"invalid input_size {tuple(input_size)} for grad_output {tuple(grad_output.shape)}"
+            )
+        loss = (y * grad_output.detach()).sum()
+        (grad_x,) = target.autograd.grad(loss, (x,))
+    return grad_x
+
+
+def _conv_nd_weight_grad(ndim, input, weight_size, grad_output,
+                         stride=1, padding=0, dilation=1, groups=1):
+    target = get_install_context(jt).target_namespace
+    stride_t = tuple(int(v) for v in _norm_tuple(stride, ndim, "stride"))
+    padding_t = tuple(int(v) for v in _norm_tuple(padding, ndim, "padding"))
+    dilation_t = tuple(int(v) for v in _norm_tuple(dilation, ndim, "dilation"))
+    conv_fn = getattr(target.nn.functional, f"conv{ndim}d")
+    with target.enable_grad():
+        w = target.zeros(
+            tuple(int(s) for s in weight_size),
+            dtype=input.dtype,
+            device=input.device,
+            requires_grad=True,
+        )
+        y = conv_fn(
+            input.detach(), w, None,
+            stride=stride_t, padding=padding_t, dilation=dilation_t, groups=groups,
+        )
+        loss = (y * grad_output.detach()).sum()
+        (grad_w,) = target.autograd.grad(loss, (w,))
+    return grad_w
+
+
+def conv1d_input(input_size, weight, grad_output, stride=1, padding=0, dilation=1, groups=1):
+    return _conv_nd_input_grad(1, input_size, weight, grad_output, stride, padding, dilation, groups)
+
+
+def conv1d_weight(input, weight_size, grad_output, stride=1, padding=0, dilation=1, groups=1):
+    return _conv_nd_weight_grad(1, input, weight_size, grad_output, stride, padding, dilation, groups)
+
+
+def conv2d_input(input_size, weight, grad_output, stride=1, padding=0, dilation=1, groups=1):
+    return _conv_nd_input_grad(2, input_size, weight, grad_output, stride, padding, dilation, groups)
+
+
+def conv2d_weight(input, weight_size, grad_output, stride=1, padding=0, dilation=1, groups=1):
+    return _conv_nd_weight_grad(2, input, weight_size, grad_output, stride, padding, dilation, groups)
+
+
+def conv3d_input(input_size, weight, grad_output, stride=1, padding=0, dilation=1, groups=1):
+    return _conv_nd_input_grad(3, input_size, weight, grad_output, stride, padding, dilation, groups)
+
+
+def conv3d_weight(input, weight_size, grad_output, stride=1, padding=0, dilation=1, groups=1):
+    return _conv_nd_weight_grad(3, input, weight_size, grad_output, stride, padding, dilation, groups)
 
 
 
@@ -1228,6 +1975,22 @@ def _api_parametrize_type_before_parametrizations(module):
     return vars(type(module)).get("_jittor_weight_norm_base", type(module))
 
 
+def _make_parametrize_cached(mod):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def cached():
+        mod._cache_enabled += 1
+        try:
+            yield
+        finally:
+            mod._cache_enabled -= 1
+            if not mod._cache_enabled:
+                mod._cache = {}
+
+    return cached
+
+
 def _api_parametrizations_orthogonal(module, *a, **k):
     return module
 
@@ -1237,8 +2000,9 @@ def _api_prune_is_pruned(module):
 
 
 def _api_F_relu_(input):
+    from ..tensor.method_api import _ip
     nn = get_install_context(jt).target_namespace.nn
-    return nn.relu(input)
+    return _ip(input, nn.relu(input), preserve_storage=True)
 
 
 class _WeightNorm(nn.Module):
@@ -1319,3 +2083,29 @@ def _api_parametrizations_weight_norm(module, name="weight", dim=0):
 
 def _api_parametrizations_spectral_norm(module, *a, **k):
     return module
+
+
+class Upsample(nn.Module):
+    """Upsample module matching ``torch.nn.Upsample``."""
+
+    def __init__(self, size=None, scale_factor=None, mode="nearest",
+                 align_corners=None, recompute_scale_factor=None):
+        super().__init__()
+        self.size = size
+        self.scale_factor = scale_factor
+        self.mode = mode
+        self.align_corners = align_corners
+        self.recompute_scale_factor = recompute_scale_factor
+
+    def execute(self, input):
+        F = type(self)._torch_upsample_functional
+        return F.interpolate(
+            input,
+            size=self.size,
+            scale_factor=self.scale_factor,
+            mode=self.mode,
+            align_corners=self.align_corners,
+            recompute_scale_factor=self.recompute_scale_factor,
+        )
+
+    forward = execute

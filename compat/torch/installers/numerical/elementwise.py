@@ -58,6 +58,92 @@ def pow(input, exponent):
         raise TypeError('pow expects at least one Tensor argument')
 
 
+def sqrt(input, *, out=None):
+    """Elementwise square root with Torch integer promotion and ``out=`` support."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    x = input
+    name = dtype_name(x.dtype)
+    if name == "bool" or name.startswith(("int", "uint")):
+        default = get_install_context(jt).target_namespace.get_default_dtype()
+        x = x.cast(_dtype_to_str(default))
+    result = jt.ops.sqrt(x)
+    if out is not None:
+        if out.shape != result.shape:
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def _i0_series_coeffs(n_terms):
+    coeffs = []
+    denom = 1.0
+    for k in range(n_terms):
+        if k > 0:
+            denom *= float(k * k)
+        coeffs.append(1.0 / denom)
+    return tuple(coeffs)
+
+
+def _i0_asymp_coeffs(n_terms):
+    coeffs = [1.0]
+    acc = 1.0
+    for k in range(1, n_terms):
+        acc *= ((2 * k - 1) ** 2) / (8.0 * k)
+        coeffs.append(acc)
+    return tuple(coeffs)
+
+
+_I0_MACLAURIN_COEFFS = _i0_series_coeffs(33)
+_I0_ASYMP_COEFFS = _i0_asymp_coeffs(15)
+
+
+def i0(input, *, out=None):
+    """Modified Bessel function of the first kind of order 0, ``I_0(x)``."""
+    import math
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    name = dtype_name(input.dtype)
+    if name.startswith("complex"):
+        raise RuntimeError("i0 is not implemented for complex tensors")
+    if name == "bool" or name.startswith(("int", "uint")):
+        default = get_install_context(jt).target_namespace.get_default_dtype()
+        name = _dtype_to_str(default)
+    compute = "float64" if name == "float64" else "float32"
+    ax = jt.abs(input.cast(compute))
+
+    # Maclaurin series for |x| <= 18: sum_{k=0}^{32} ((x/2)^2)^k / (k!)^2
+    ax_lo = jt.minimum(ax, 18.0)
+    u = (ax_lo * 0.5) * (ax_lo * 0.5)
+    mac = jt.full_like(u, _I0_MACLAURIN_COEFFS[-1])
+    for c in reversed(_I0_MACLAURIN_COEFFS[:-1]):
+        mac = mac * u + c
+
+    # Asymptotic expansion for |x| > 18: exp(|x|) / sqrt(2*pi*|x|) * P(1/|x|)
+    ax_hi = jt.maximum(ax, 18.0)
+    inv_ax = 1.0 / ax_hi
+    asym = jt.full_like(inv_ax, _I0_ASYMP_COEFFS[-1])
+    for c in reversed(_I0_ASYMP_COEFFS[:-1]):
+        asym = asym * inv_ax + c
+    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    asym_val = jt.exp(ax_hi) * (inv_sqrt_2pi / jt.ops.sqrt(ax_hi)) * asym
+
+    result = jt.where(ax <= 18.0, mac, asym_val)
+    if compute != name:
+        result = result.cast(name)
+    if out is not None:
+        if out.shape != result.shape:
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
 def log1p(x):
     """Compute ``log(1 + x)`` elementwise."""
     if not _CE_PROBED:
@@ -128,17 +214,26 @@ def logit(input, eps=None, *, out=None):
     return result
 
 
-def reciprocal(x):
+def reciprocal(input, *, out=None):
     """Compute the elementwise multiplicative reciprocal."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import backend_op, try_dispatch
-    res = backend_op("unary_ext")(x, 8, 0.0, 0.0, 0)
-    if res is not None:
-        return res
-    from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-    fast = try_dispatch("math.reciprocal", x)
-    if fast is not None:
-        return fast
-    return 1.0 / x
+    val = input
+    if isinstance(val, jt.Var) and not dtype_name(val.dtype).startswith(("float", "bfloat", "complex")):
+        val = val.cast("float32")
+    res = backend_op("unary_ext")(val, 8, 0.0, 0.0, 0)
+    if res is None:
+        from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
+        res = try_dispatch("math.reciprocal", val)
+    if res is None:
+        res = 1.0 / val
+    if out is not None:
+        if tuple(out.shape) != tuple(res.shape):
+            out.assign(res.cast(out.dtype))
+            return out
+        return out.copy_(res)
+    return res
 
 
 def remainder(input, other):
@@ -195,6 +290,145 @@ def relu(input, **kwargs):
         jt,
     )
     return jt.nn.relu(input)
+
+
+def relu_(input):
+    """In-place elementwise rectified linear activation matching ``torch.relu_``."""
+    from . import jt
+    from ..tensor.method_api import _ip
+    return _ip(input, jt.nn.relu(input))
+
+
+def selu_(input):
+    """In-place SELU activation matching ``torch.selu_`` / ``F.selu_``."""
+    from ..nn.functional import _selu
+    from ..tensor.method_api import _ip
+    return _ip(input, _selu(input))
+
+
+# Tail polynomials from Wichura's Algorithm AS 241 (1988), in descending
+# order. Working in log(p) keeps tiny representable probabilities distinct.
+_NDTRI_TAIL = (
+    ((0.0007745450142783414, 0.022723844989269185, 0.2417807251774506,
+      1.2704582524523684, 3.6478483247632045, 5.769497221460691,
+      4.630337846156546, 1.4234371107496835),
+     (1.0507500716444168e-9, 0.0005475938084995345, 0.015198666563616457,
+      0.14810397642748008, 0.6897673349851, 1.6763848301838039,
+      2.053191626637759, 1.0)),
+    ((2.010334399292288e-7, 2.7115555687434876e-5, 0.0012426609473880784,
+      0.026532189526576124, 0.2965605718285049, 1.7848265399172913,
+      5.463784911164114, 6.657904643501104),
+     (2.0442631033899398e-15, 1.4215117583164459e-7, 1.8463183175100548e-5,
+      0.0007868691311456133, 0.014875361290850615, 0.1369298809227358,
+      0.599832206555888, 1.0)),
+)
+
+
+def _polynomial(x, coefficients):
+    value = coefficients[0]
+    for coefficient in coefficients[1:]:
+        value = value * x + coefficient
+    return value
+
+
+def ndtri(input, *, out=None):
+    """Inverse standard normal CDF, including the lower and upper tails."""
+    import math
+    from . import jt
+    from jittor._core.var import device_scope_like
+
+    with device_scope_like(input):
+        x, dtype, compute = _promote_special_real(input, "ndtri")
+        p = jt.minimum(x, 1.0 - x)
+        tail = (p > 0) & (p < 0.075)
+        r = jt.sqrt(-jt.log(jt.where(tail, p, 0.05)))
+        near, far = _NDTRI_TAIL
+        u, v = r - 1.6, r - 5.0
+        magnitude = jt.where(r <= 5,
+                             _polynomial(u, near[0]) / _polynomial(u, near[1]),
+                             _polynomial(v, far[0]) / _polynomial(v, far[1]))
+        central = jt.erfinv(2.0 * jt.where(p >= 0.075, x, 0.5) - 1.0) * math.sqrt(2.0)
+        result = jt.where(tail, jt.where(x < 0.5, -magnitude, magnitude), central)
+        result = jt.where(p == 0, jt.where(x == 0, -float("inf"), float("inf")), result)
+        result = jt.where((x >= 0) & (x <= 1), result, float("nan"))
+    return _finalize_special(result, dtype, compute, out)
+
+
+def _standard_gamma(concentration):
+    """Sample from Gamma(concentration, 1) matching ``torch._standard_gamma``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from jittor._core.var import device_scope_like
+    from jittor.math_util.gamma import sample_gamma
+    c = concentration if isinstance(concentration, jt.Var) else jt.array(concentration)
+    dt = dtype_name(c.dtype)
+    with device_scope_like(c):
+        out = sample_gamma(c, tuple(int(s) for s in c.shape))
+        if dtype_name(out.dtype) != dt:
+            out = out.cast(dt)
+        return out
+
+
+_TENSOR_TYPENAME_MAP = {
+    "float32": "FloatTensor",
+    "float64": "DoubleTensor",
+    "float16": "HalfTensor",
+    "bfloat16": "BFloat16Tensor",
+    "int64": "LongTensor",
+    "int32": "IntTensor",
+    "int16": "ShortTensor",
+    "int8": "CharTensor",
+    "uint8": "ByteTensor",
+    "bool": "BoolTensor",
+    "complex64": "ComplexFloatTensor",
+    "complex128": "ComplexDoubleTensor",
+}
+
+
+def typename(o):
+    """String representation of the type of ``o`` matching ``torch.typename``."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    if isinstance(o, jt.Var):
+        dt = dtype_name(o.dtype)
+        suffix = _TENSOR_TYPENAME_MAP.get(dt, "Tensor")
+        prefix = "torch.cuda." if getattr(o, "is_cuda", False) else "torch."
+        return prefix + suffix
+    cls = o if isinstance(o, type) else type(o)
+    mod = getattr(cls, "__module__", "")
+    qual = getattr(cls, "__qualname__", getattr(cls, "__name__", str(cls)))
+    if not mod or mod == "builtins":
+        return qual
+    return f"{mod}.{qual}"
+
+
+def sym_int(a):
+    return int(a)
+
+
+def sym_float(a):
+    return float(a)
+
+
+def sym_min(a, b):
+    return a if a < b else b
+
+
+def sym_max(a, b):
+    return a if a > b else b
+
+
+def sym_sqrt(a):
+    import math
+    return math.sqrt(a)
+
+
+def sym_not(a):
+    return not a
+
+
+def sym_ite(b, t, f):
+    return t if b else f
 
 
 def _shape_as_tensor(input):
@@ -432,6 +666,164 @@ def div(input, other, *, rounding_mode=None, out=None):
 divide = div
 
 
+def true_divide(dividend, divisor, *, out=None):
+    """``torch.true_divide``: alias for true division with optional ``out=``."""
+    result = div(dividend, divisor, rounding_mode=None)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+# Cody (1969) Chebyshev rational approximations for erfcx(x) = exp(x^2) * erfc(x)
+_ERFCX_C = (
+    5.64188496988670089e-1,
+    8.88314979438837594e0,
+    6.61191906371416295e1,
+    2.98635138197400131e2,
+    8.81952221241769090e2,
+    1.71204761263407058e3,
+    2.05107837782607147e3,
+    1.23033935479799725e3,
+    2.15311535474403846e-8,
+)
+_ERFCX_D = (
+    1.57449261107098347e1,
+    1.17693950891312499e2,
+    5.37181101862009858e2,
+    1.62138957456669019e3,
+    3.29079923573345963e3,
+    4.36261909014324716e3,
+    3.43936767414372164e3,
+    1.23033935480374942e3,
+)
+_ERFCX_P = (
+    3.05326634961232344e-1,
+    3.60344899949804439e-1,
+    1.25781726111229246e-1,
+    1.60837851487422766e-2,
+    6.58749161529837803e-4,
+    1.63153871373020978e-2,
+)
+_ERFCX_Q = (
+    2.56852019228982242e0,
+    1.87295284992346047e0,
+    5.27905102951428412e-1,
+    6.05183413124413191e-2,
+    2.33520497626869185e-3,
+)
+
+
+def _promote_special_real(input, op_name):
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...context import get_install_context
+    from ...types import _dtype_to_str
+
+    name = dtype_name(input.dtype)
+    if name.startswith("complex"):
+        raise RuntimeError(f"{op_name} is not implemented for complex tensors")
+    if name == "bool" or name.startswith(("int", "uint")):
+        default = get_install_context(jt).target_namespace.get_default_dtype()
+        name = _dtype_to_str(default)
+    compute = "float64" if name == "float64" else "float32"
+    return input.cast(compute), name, compute
+
+
+def _erfcx_nonneg(a):
+    """Differentiable high-precision erfcx(a) for a >= 0 on CPU and CUDA."""
+    import math
+    from . import jt
+
+    # Region 1: 0 <= a <= 0.46875
+    a_lo = jt.minimum(a, 0.46875)
+    r_lo = jt.exp(a_lo * a_lo) * (1.0 - jt.erf(a_lo))
+
+    # Region 2: 0.46875 < a <= 4.0
+    a_mid = jt.clamp(a, min_v=0.46875, max_v=4.0)
+    xnum = _ERFCX_C[8] * a_mid
+    xden = a_mid
+    for i in range(7):
+        xnum = (xnum + _ERFCX_C[i]) * a_mid
+        xden = (xden + _ERFCX_D[i]) * a_mid
+    r_mid = (xnum + _ERFCX_C[7]) / (xden + _ERFCX_D[7])
+
+    # Region 3: a > 4.0
+    a_hi = jt.maximum(a, 4.0)
+    y = 1.0 / (a_hi * a_hi)
+    pnum = _ERFCX_P[5] * y
+    pden = y
+    for i in range(4):
+        pnum = (pnum + _ERFCX_P[i]) * y
+        pden = (pden + _ERFCX_Q[i]) * y
+    r_hi = (1.0 / math.sqrt(math.pi) - y * (pnum + _ERFCX_P[4]) / (pden + _ERFCX_Q[4])) / a_hi
+
+    return jt.where(a <= 0.46875, r_lo, jt.where(a <= 4.0, r_mid, r_hi))
+
+
+def _finalize_special(result, out_dtype, compute_dtype, out):
+    if compute_dtype != out_dtype:
+        result = result.cast(out_dtype)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def erfcx(input, *, out=None):
+    """Scaled complementary error function ``exp(x^2) * erfc(x)``."""
+    from . import jt
+
+    x, out_dtype, compute = _promote_special_real(input, "erfcx")
+    pos = _erfcx_nonneg(jt.abs(x))
+    x_neg = jt.minimum(x, 0.0)
+    neg_val = 2.0 * jt.exp(x_neg * x_neg) - pos
+    result = jt.where(x >= 0.0, pos, neg_val)
+    return _finalize_special(result, out_dtype, compute, out)
+
+
+def erfc(input, *, out=None):
+    """Complementary error function ``1 - erf(x)`` without tail cancellation."""
+    from . import jt
+
+    x, out_dtype, compute = _promote_special_real(input, "erfc")
+    x_le = jt.minimum(x, 0.5)
+    r_le = 1.0 - jt.erf(x_le)
+    x_gt = jt.maximum(x, 0.5)
+    r_gt = jt.exp(-(x_gt * x_gt)) * _erfcx_nonneg(x_gt)
+    result = jt.where(x <= 0.5, r_le, r_gt)
+    return _finalize_special(result, out_dtype, compute, out)
+
+
+def log_ndtr(input, *, out=None):
+    """Log of the standard normal CDF ``log(Phi(x))``, accurate on all reals."""
+    import math
+    from . import jt
+
+    x, out_dtype, compute = _promote_special_real(input, "log_ndtr")
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+
+    # x >= 0: log1p(-0.5 * erfc(x / sqrt(2))) avoids catastrophic cancellation near 1
+    x_pos = jt.maximum(x, 0.0)
+    t_pos = x_pos * inv_sqrt2
+    erfc_pos = jt.where(
+        t_pos <= 0.5,
+        1.0 - jt.erf(jt.minimum(t_pos, 0.5)),
+        jt.exp(-(jt.maximum(t_pos, 0.5) * jt.maximum(t_pos, 0.5)))
+        * _erfcx_nonneg(jt.maximum(t_pos, 0.5)),
+    )
+    r_pos = jt.ops.log1p(-0.5 * erfc_pos)
+
+    # x < 0: -(t^2) + log(0.5 * erfcx(t)) with t = -x / sqrt(2) > 0, never underflows
+    t_neg = -jt.minimum(x, 0.0) * inv_sqrt2
+    r_neg = -(t_neg * t_neg) + jt.log(0.5 * _erfcx_nonneg(t_neg))
+
+    result = jt.where(x >= 0.0, r_pos, r_neg)
+    return _finalize_special(result, out_dtype, compute, out)
+
+
 def _tensor_div(self, other, *, rounding_mode=None):
     """``Tensor.div`` -- the method spelling of the same operation.
 
@@ -443,3 +835,137 @@ def _tensor_div(self, other, *, rounding_mode=None):
     and ``true_divide`` takes no ``rounding_mode`` in torch either.
     """
     return div(self, other, rounding_mode=rounding_mode)
+
+
+def round(input, *, decimals=0, out=None):
+    """``torch.round`` supporting ``decimals`` and ``out=`` on CPU and CUDA."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+
+    dec = int(decimals)
+    name = dtype_name(input.dtype)
+    if dec == 0:
+        result = jt.ops.round(input)
+    elif dec > 0:
+        scale = float(10 ** dec)
+        if name.startswith(("int", "uint", "bool")):
+            result = input.clone()
+        else:
+            result = jt.ops.round(input * scale) / scale
+    else:
+        scale = float(10 ** (-dec))
+        if name.startswith(("int", "uint")):
+            result = (jt.ops.round(input.cast("float64") / scale) * scale).cast(name)
+        else:
+            result = jt.ops.round(input / scale) * scale
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def _tensor_round(self, *, decimals=0):
+    return round(self, decimals=decimals)
+
+
+def isreal(input):
+    """``torch.isreal`` / ``Tensor.isreal``: elementwise bool indicating real values."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        if dtype_name(input.dtype).startswith("complex"):
+            return input.imag == 0
+        return jt.ones(tuple(input.shape), dtype="bool")
+
+
+def conj_physical(input, *, out=None):
+    """``torch.conj_physical``: physical elementwise complex conjugate (copy for real)."""
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=input):
+        if dtype_name(input.dtype).startswith("complex"):
+            result = input.conj().clone()
+        else:
+            result = input.clone()
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        return out.copy_(result)
+    return result
+
+
+def _fminmax_impl(input, other, is_max, *, out=None):
+    from . import jt, _dtype_to_str
+    from jittor._core.dtypes import dtype_name
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+
+    target = compatibility_owner(jt)
+    ref = input if isinstance(input, jt.Var) else (other if isinstance(other, jt.Var) else None)
+    with tensor_frontend(target.Var, like=ref):
+        a = input if isinstance(input, jt.Var) else jt.array(input)
+        b = other if isinstance(other, jt.Var) else jt.array(other)
+        if not isinstance(input, jt.Var) and a.ndim == 1 and int(a.shape[0]) == 1:
+            a = a.reshape(())
+        if not isinstance(other, jt.Var) and b.ndim == 1 and int(b.shape[0]) == 1:
+            b = b.reshape(())
+        promo = target.result_type(a, b)
+        p_name = _dtype_to_str(promo)
+        if dtype_name(a.dtype) != p_name:
+            a = a.cast(p_name)
+        if dtype_name(b.dtype) != p_name:
+            b = b.cast(p_name)
+        shapes = (tuple(int(d) for d in a.shape), tuple(int(d) for d in b.shape))
+        out_shape = ()
+        for shape in shapes:
+            res_dims = []
+            for i in range(1, max(len(out_shape), len(shape)) + 1):
+                da = out_shape[-i] if i <= len(out_shape) else 1
+                db = shape[-i] if i <= len(shape) else 1
+                if da == 1:
+                    res_dims.append(db)
+                elif db == 1 or da == db:
+                    res_dims.append(da)
+                else:
+                    raise RuntimeError(f"fmax/fmin operands could not be broadcast: {shapes}")
+            out_shape = tuple(reversed(res_dims))
+        is_scalar = (len(out_shape) == 0)
+        bshape = (1,) if is_scalar else out_shape
+        aa = a.reshape(bshape) if tuple(int(d) for d in a.shape) == () else (
+            a if tuple(int(d) for d in a.shape) == bshape else a.broadcast(bshape)
+        )
+        bb = b.reshape(bshape) if tuple(int(d) for d in b.shape) == () else (
+            b if tuple(int(d) for d in b.shape) == bshape else b.broadcast(bshape)
+        )
+        base = jt.maximum(aa, bb) if is_max else jt.minimum(aa, bb)
+        if p_name.startswith(("float", "bfloat")):
+            result = jt.ternary(jt.isnan(aa), bb, jt.ternary(jt.isnan(bb), aa, base))
+        else:
+            result = base
+        if is_scalar and result.ndim != 0:
+            result = result.reshape(())
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
+    return result
+
+
+def fmax(input, other, *, out=None):
+    """Elementwise maximum ignoring NaNs, matching ``torch.fmax``."""
+    return _fminmax_impl(input, other, True, out=out)
+
+
+def fmin(input, other, *, out=None):
+    """Elementwise minimum ignoring NaNs, matching ``torch.fmin``."""
+    return _fminmax_impl(input, other, False, out=out)

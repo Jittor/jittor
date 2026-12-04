@@ -76,6 +76,7 @@ class NativeOperation:
 
     _SPECIAL_OPS = frozenset((
         "pow", "prod", "rsqrt", "sqrt", "mul", "multiply", "sub", "subtract",
+        "bmm", "maximum", "minimum", "lgamma", "index_select",
         "linalg.svd", "fft.fftfreq", "fft.rfftfreq", "unique", "unique_consecutive",
     ))
 
@@ -111,6 +112,12 @@ class NativeOperation:
                 _BACKEND_UNARY_EXT_OP = backend_op("unary_ext")
                 _BACKEND_BINARY_EXT_OP = backend_op("binary_ext")
                 _CUDA_EAGER_PROBED = True
+            if self._operation_key == "lgamma" and len(args) == 1:
+                x0 = args[0]
+                if hasattr(x0, "dtype"):
+                    from jittor._core.dtypes import dtype_name as _dt_name
+                    if not _dt_name(x0.dtype).startswith(("float", "bfloat", "complex")):
+                        args = (x0.cast("float32"),)
             if self._fast_unary_ext_id >= 0 and len(args) == 1 and _BACKEND_UNARY_EXT_OP is not None:
                 res = _BACKEND_UNARY_EXT_OP(args[0], self._fast_unary_ext_id, 0.0, 0.0, 0)
                 if res is not None:
@@ -158,11 +165,14 @@ class NativeOperation:
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
-        if self._operation_key in ("pow", "rsqrt", "sqrt") and "input" in kwargs:
-            if args or "x" in kwargs:
-                raise TypeError("%s received input more than once" % self._operation_key)
+        out_target = None
+        if self._operation_key in ("pow", "rsqrt", "sqrt") and kwargs:
             kwargs = dict(kwargs)
-            args = (kwargs.pop("input"),)
+            out_target = kwargs.pop("out", None)
+            if "input" in kwargs:
+                if args or "x" in kwargs:
+                    raise TypeError("%s received input more than once" % self._operation_key)
+                args = (kwargs.pop("input"),)
         if self._operation_key == "pow" and "exponent" in kwargs:
             if len(args) > 1 or "y" in kwargs:
                 raise TypeError("pow received exponent more than once")
@@ -173,6 +183,7 @@ class NativeOperation:
                 kwargs["y"] = kwargs.pop("exponent")
         if self._operation_key in ("mul", "multiply"):
             kwargs = dict(kwargs)
+            out_target = kwargs.pop("out", None)
             for position, name in enumerate(("input", "other")):
                 if name in kwargs:
                     if len(args) > position:
@@ -182,10 +193,19 @@ class NativeOperation:
             if len(args) == 2 and not kwargs:
                 from .installers.tensor.method_api import _tensor_mul
                 left, right = args
+                res = None
                 if isinstance(left, context.state["Var"]):
-                    return _tensor_mul(left, right)
-                if isinstance(right, context.state["Var"]):
-                    return _tensor_mul(right, left)
+                    res = _tensor_mul(left, right)
+                elif isinstance(right, context.state["Var"]):
+                    res = _tensor_mul(right, left)
+                if res is not None:
+                    if out_target is not None:
+                        if tuple(out_target.shape) != tuple(res.shape):
+                            out_target.assign(res.cast(out_target.dtype))
+                        else:
+                            out_target.copy_(res)
+                        return out_target
+                    return res
         if "input" in kwargs and not args:
             # torch names the first operand ``input`` and accepts it by keyword
             # (``torch.prod(input=x, dim=0)``); the native
@@ -196,11 +216,47 @@ class NativeOperation:
             from .installers.tensor.shape_api import _method_prod
             with tensor_frontend(context.state["Var"]):
                 return _method_prod(args[0], *args[1:], **kwargs)
-        out_target = None
         if self._operation_key == "gather" and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
             kwargs.pop("sparse_grad", None)
+        elif self._operation_key == "bmm" and kwargs:
+            kwargs = dict(kwargs)
+            out_target = kwargs.pop("out", None)
+            for position, name in enumerate(("input", "mat2")):
+                if name in kwargs:
+                    if len(args) > position:
+                        raise TypeError("bmm received %s more than once" % name)
+                    if len(args) == position:
+                        args += (kwargs.pop(name),)
+        elif self._operation_key in ("maximum", "minimum") and kwargs:
+            kwargs = dict(kwargs)
+            out_target = kwargs.pop("out", None)
+            for position, name in enumerate(("input", "other")):
+                if name in kwargs:
+                    if len(args) > position:
+                        raise TypeError("%s received %s more than once" % (self._operation_key, name))
+                    if len(args) == position:
+                        args += (kwargs.pop(name),)
+        elif self._operation_key == "lgamma":
+            if kwargs:
+                kwargs = dict(kwargs)
+                out_target = kwargs.pop("out", None)
+            if args and hasattr(args[0], "dtype"):
+                from jittor._core.dtypes import dtype_name as _dt_name
+                if not _dt_name(args[0].dtype).startswith(("float", "bfloat", "complex")):
+                    args = (args[0].cast("float32"),) + args[1:]
+        elif self._operation_key == "index_select":
+            if kwargs:
+                kwargs = dict(kwargs)
+                out_target = kwargs.pop("out", None)
+                if "index" in kwargs and "indices" not in kwargs:
+                    kwargs["indices"] = kwargs.pop("index")
+                for position, name in enumerate(("input", "dim", "indices")):
+                    if name in kwargs and len(args) == position:
+                        args += (kwargs.pop(name),)
+            if len(args) >= 3 and hasattr(args[2], "ndim") and args[2].ndim == 0:
+                args = (args[0], args[1], args[2].reshape((1,))) + args[3:]
         defaults = self._TORCH_DEFAULTS.get(self._operation_key)
         if defaults:
             kwargs = dict(kwargs)
@@ -220,7 +276,14 @@ class NativeOperation:
                     args = tuple(_cuda_autocast_fp32_input(value) for value in args)
                     kwargs = {name: _cuda_autocast_fp32_input(value) for name, value in kwargs.items()}
                 with jittor_mod.flag_scope(amp_reg=jittor_mod.amp_flags.disabled):
-                    return implementation(*args, **kwargs)
+                    result = implementation(*args, **kwargs)
+                if out_target is not None:
+                    if tuple(out_target.shape) != tuple(result.shape):
+                        out_target.assign(result.cast(out_target.dtype))
+                    else:
+                        out_target.copy_(result)
+                    return out_target
+                return result
             if unique_operation:
                 if self._operation_key == "unique_consecutive" and args:
                     # The native implementation builds its run mask with
@@ -246,7 +309,10 @@ class NativeOperation:
                 return result
             result = implementation(*args, **kwargs)
             if out_target is not None:
-                out_target.copy_(result)
+                if tuple(out_target.shape) != tuple(result.shape):
+                    out_target.assign(result.cast(out_target.dtype))
+                else:
+                    out_target.copy_(result)
                 return out_target
             return result
 
@@ -277,11 +343,12 @@ def install(context):
         return
     delegates = dict(context.state.get("native_torch_operations", {}))
     for name in _NATIVE_NAMES:
-        if name in vars(target):
-            continue
         implementation = getattr(context.native_backend, name, None)
         if callable(implementation):
             delegates[name] = implementation
+        if name in vars(target):
+            continue
+        if callable(implementation):
             api = _OPERATIONS[name]
             setattr(target, name, api)
             register_fidelity("torch." + name, api, Fidelity.APPROXIMATE,

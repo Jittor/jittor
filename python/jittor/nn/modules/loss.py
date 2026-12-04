@@ -28,20 +28,38 @@ class MSELoss(jt.Module):
 
 
 class BCELoss(jt.Module):
-    def __init__(self, weight=None, size_average=True):
+    def __init__(self, weight=None, size_average=None, reduce=None, reduction="mean"):
         self.weight = weight
         self.size_average = size_average
+        self.reduce = reduce
+        self.reduction = reduction
 
     def execute(self, output, target):
-        return jt.nn.bce_loss(output, target, self.weight, self.size_average)
+        return jt.nn.binary_cross_entropy(
+            output,
+            target,
+            weight=self.weight,
+            size_average=self.size_average,
+            reduce=self.reduce,
+            reduction=self.reduction,
+        )
 
 
 class L1Loss(jt.Module):
-    def __init__(self):
-        pass
+    def __init__(self, size_average=None, reduce=None, reduction="mean"):
+        if size_average is not None or reduce is not None:
+            if reduce is False:
+                reduction = "none"
+            elif size_average is False:
+                reduction = "sum"
+            else:
+                reduction = "mean"
+        self.size_average = size_average
+        self.reduce = reduce
+        self.reduction = reduction
 
     def execute(self, output, target):
-        return jt.nn.l1_loss(output, target)
+        return jt.nn.l1_loss(output, target, reduction=self.reduction)
 
 
 class BCEWithLogitsLoss(jt.Module):

@@ -53,9 +53,15 @@ def _antialias_size(input_size, size, scale_factor, recompute_scale_factor):
     return size, (None, None) if recompute_scale_factor else factors
 
 
+def _sinc(x):
+    px = x * math.pi
+    safe = jt.ternary(px == 0, jt.ones_like(px), px)
+    return jt.ternary(px == 0, jt.ones_like(px), jt.sin(safe) / safe)
+
+
 def _antialias_weights(in_size, out_size, ratio, mode, dtype):
     width = max(ratio, 1.0)
-    support = width * (2 if mode == "bicubic" else 1)
+    support = width * (3 if mode == "lanczos" else (2 if mode == "bicubic" else 1))
     taps = min(in_size, 2 * math.ceil(support) + 1)
     output_index, tap = jt.index((out_size, taps))
     center = (output_index.cast(dtype) + 0.5) * jt.array(ratio, dtype=dtype)
@@ -64,7 +70,9 @@ def _antialias_weights(in_size, out_size, ratio, mode, dtype):
     end = (center + radius + 0.5).floor_int().minimum(in_size)
     index = start + tap
     distance = (index.cast(dtype) + 0.5 - center).abs() / jt.array(width, dtype=dtype)
-    if mode == "bicubic":
+    if mode == "lanczos":
+        weights = jt.ternary(distance < 3, _sinc(distance) * _sinc(distance / 3.0), 0)
+    elif mode == "bicubic":
         weights = jt.ternary(
             distance < 1,
             _bicubic(distance, -0.5, 1),
@@ -115,8 +123,10 @@ class _AntialiasOutput(jt.Function):
 def _interpolate_antialiased(
     image, size, scale_factor, mode, align_corners, recompute_scale_factor
 ):
-    if image.ndim != 4 or mode not in ("bilinear", "bicubic"):
-        raise ValueError("antialias=True requires a 4-D input and bilinear or bicubic mode")
+    if image.ndim != 4 or mode not in ("bilinear", "bicubic", "lanczos"):
+        raise ValueError(
+            "antialias=True requires a 4-D input and bilinear or bicubic (or lanczos) mode"
+        )
     backend = dispatch_context(image).backend
     if backend not in ("cpu", "cuda"):
         raise NotImplementedError(f"antialias=True is not implemented for {backend}")

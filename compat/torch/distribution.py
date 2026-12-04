@@ -63,6 +63,7 @@ DISTRIBUTION_MODULES = (
     "torch.distributed.algorithms.ddp_comm_hooks",
     "torch.distributed.algorithms.ddp_comm_hooks.default_hooks",
     "torch.distributed.algorithms.ddp_comm_hooks.powerSGD_hook",
+    "torch.distributed.algorithms.ddp_comm_hooks.post_localSGD_hook",
     "torch.distributed.algorithms._checkpoint",
     "torch.distributed.algorithms._checkpoint.checkpoint_wrapper",
 )

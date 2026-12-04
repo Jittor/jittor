@@ -341,6 +341,9 @@ def linspace(*args, **kwargs):
 
 
 def multinomial(*args, **kwargs):
+    if "input" in kwargs and not args:
+        kwargs = dict(kwargs)
+        args = (kwargs.pop("input"),)
     return _invoke_factory("multinomial", args, kwargs)
 
 
@@ -777,6 +780,13 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         args = tuple(a.item() if isinstance(a, np.generic) else a for a in args)
     elif args and _takes_shape:
         args = tuple(_shape_arg(a) for a in args)
+        if name in ("zeros", "ones", "empty", "rand", "randn"):
+            args = tuple(
+                tuple(int(x) if isinstance(x, (bool, np.bool_)) else x for x in a)
+                if isinstance(a, tuple)
+                else (int(a) if isinstance(a, (bool, np.bool_)) else a)
+                for a in args
+            )
     # Jittor factories reject Size/NanoVector tuple subclasses.
     if _takes_shape and args and (isinstance(args[0], jt.NanoVector) or
                  (isinstance(args[0], tuple) and type(args[0]) is not tuple)):
@@ -801,6 +811,21 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     if "fill_value" in kwargs:
         args = tuple(args) + (kwargs.pop("fill_value"),)
     _cast_to = None  # cast after construction when needed for torch dtype semantics
+    # PyTorch's torch.full infers dtype from fill_value when dtype is omitted/None:
+    # bool -> bool, int -> int64, complex -> complex64/128, float -> default dtype.
+    if name == "full" and kwargs.get("dtype") is None and len(args) >= 2:
+        _fv = args[1]
+        if isinstance(_fv, jt.Var):
+            kwargs["dtype"] = _jittor_dtype_name(_fv.dtype)
+        elif isinstance(_fv, (bool, np.bool_)):
+            kwargs["dtype"] = "bool"
+        elif isinstance(_fv, (int, np.integer)):
+            kwargs["dtype"] = "int64"
+        elif isinstance(_fv, (complex, np.complexfloating)):
+            _def = _dtype_to_str(g.get_default_dtype())
+            kwargs["dtype"] = "complex128" if _jittor_dtype_name(_def) == "float64" else "complex64"
+        else:
+            kwargs["dtype"] = _dtype_to_str(g.get_default_dtype())
     # PyTorch's integer sampler defaults to long, while jt.randint defaults
     # to int32. Distributed peers may allocate torch.long receive buffers.
     if name == "randint" and kwargs.get("dtype") is None:

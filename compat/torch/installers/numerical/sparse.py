@@ -2,6 +2,8 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 class _SparseCOO:
+    is_sparse = True
+
     def __init__(self, dense=None, *, coo=None, coalesced=False):
         self._dense = dense
         self._coo = coo
@@ -15,6 +17,16 @@ class _SparseCOO:
     @property
     def shape(self):
         return (self._coo if self._coo is not None else self._dense).shape
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def dim(self):
+        return len(self.shape)
+
+    def size(self, dim=None):
+        return self.shape if dim is None else self.shape[dim]
 
     @property
     def dtype(self):
@@ -82,10 +94,102 @@ class _SparseCOO:
 
 
 def _as_dense(value):
-    return value.to_dense() if isinstance(value, _SparseCOO) else value
+    return value.to_dense() if isinstance(value, (_SparseCOO, _SparseCSR)) else value
 
 
-def sparse_coo_tensor(indices, values, size=None, dtype=None, device=None,
+class _SparseCSR:
+    is_sparse = False
+    is_sparse_csr = True
+
+    def __init__(self, crow_indices, col_indices, values, size):
+        self._crow_indices = crow_indices
+        self._col_indices = col_indices
+        self._values = values
+        self._size = tuple(int(s) for s in size)
+
+    @property
+    def shape(self):
+        return self._size
+
+    @property
+    def ndim(self):
+        return len(self._size)
+
+    def dim(self):
+        return len(self._size)
+
+    def size(self, dim=None):
+        return self._size if dim is None else self._size[dim]
+
+    @property
+    def dtype(self):
+        return self._values.dtype
+
+    @property
+    def device(self):
+        return self._values.device
+
+    @property
+    def layout(self):
+        from . import jt
+        from ...tensor_state import compatibility_owner
+        return compatibility_owner(jt).sparse_csr
+
+    def crow_indices(self):
+        return self._crow_indices
+
+    def col_indices(self):
+        return self._col_indices
+
+    def values(self):
+        return self._values
+
+    def _nnz(self):
+        return int(self._values.shape[-1]) if self._values.ndim > 0 else 0
+
+    def to_dense(self):
+        from . import jt
+        from jittor._core.var import device_scope_like
+        from jittor.ops.search import searchsorted
+
+        values = self._values
+        batch = self._size[:-2]
+        nrows, ncols = self._size[-2:]
+        with device_scope_like(values):
+            dense = jt.zeros(batch + (nrows * ncols,), dtype=values.dtype)
+            if values.numel() == 0:
+                return (dense + values.sum()).reshape(self._size)
+            positions = jt.arange(values.shape[-1], dtype="int64").broadcast(values.shape)
+            rows = searchsorted(self._crow_indices[..., 1:], positions, right=True)
+            indices = rows * ncols + self._col_indices
+            return dense.scatter_add(-1, indices, values).reshape(self._size)
+
+
+def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=None,
+                      device=None, pin_memory=False, requires_grad=False,
+                      check_invariants=None):
+    """Construct a CSR sparse tensor matching ``torch.sparse_csr_tensor``."""
+    from . import jt
+    from ...types import _dtype_to_str
+    from ...tensor_state import compatibility_owner
+    owner = compatibility_owner(jt)
+    val_dt = _dtype_to_str(dtype)
+    val_t = owner.as_tensor(values, dtype=val_dt, device=device)
+    dev = device if device is not None else val_t.device
+    crow_t = owner.as_tensor(crow_indices, dtype=owner.int64, device=dev)
+    col_t = owner.as_tensor(col_indices, dtype=owner.int64, device=dev)
+    if requires_grad and not val_t.requires_grad:
+        val_t = val_t.detach().requires_grad_(True)
+    if size is None:
+        nrows = int(crow_t.shape[-1]) - 1
+        ncols = int(col_t.max().item()) + 1 if int(col_t.numel()) > 0 else 0
+        size = tuple(int(s) for s in crow_t.shape[:-1]) + (nrows, ncols)
+    else:
+        size = tuple(int(s) for s in size)
+    return _SparseCSR(crow_t, col_t, val_t, size)
+
+
+def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=None,
                       requires_grad=False, is_coalesced=None, **kwargs):
     """Construct a COO compatibility tensor, retaining scalar 2-D sparse storage."""
     from . import (
@@ -95,6 +199,22 @@ def sparse_coo_tensor(indices, values, size=None, dtype=None, device=None,
     )
     from ...types import _dtype_to_str
     selected = _dtype_to_str(dtype)
+    # Support PyTorch's empty-constructor forms:
+    #   torch.sparse_coo_tensor(size=(2, 3), ...)
+    #   torch.sparse_coo_tensor((2, 3), ...)
+    if values is None:
+        if size is None and indices is not None and isinstance(indices, (tuple, list)):
+            size = tuple(int(s) for s in indices)
+            indices = None
+        if indices is None:
+            size = tuple(int(s) for s in size) if size is not None else (0,)
+            from ...tensor_state import compatibility_owner
+            owner = compatibility_owner(jt)
+            val_dt = selected or _jittor_dtype_name(owner.get_default_dtype())
+            indices = owner.empty((len(size), 0), dtype=owner.int64, device=device)
+            values = owner.empty((0,), dtype=val_dt, device=device)
+        else:
+            raise TypeError("sparse_coo_tensor() missing required argument 'values'")
     if not isinstance(indices, jt.Var):
         indices = jt.array(indices)
     if not isinstance(values, jt.Var):
@@ -151,3 +271,25 @@ def sparse_mm(left, right):
             # Preserve zero gradients for the empty operand and the dense input.
             output = output + coo.values.sum() + right[:0].sum()
         return output
+
+
+class SparseFloatTensor:
+    """Legacy ``torch.sparse.FloatTensor`` COO constructor."""
+
+    def __new__(cls, *args, **kwargs):
+        from . import jt
+        dtype = kwargs.pop("dtype", "float32")
+        device = kwargs.pop("device", None)
+        if len(args) == 0:
+            return sparse_coo_tensor(jt.empty((1, 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=(0,), dtype=dtype, device=device)
+        if len(args) == 1 and isinstance(args[0], (tuple, list)):
+            size = tuple(int(s) for s in args[0])
+            return sparse_coo_tensor(jt.empty((len(size), 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=size, dtype=dtype, device=device)
+        if all(isinstance(a, int) for a in args):
+            size = tuple(int(a) for a in args)
+            return sparse_coo_tensor(jt.empty((len(size), 0), dtype="int64"), jt.empty((0,), dtype="float32"), size=size, dtype=dtype, device=device)
+        if len(args) == 2:
+            return sparse_coo_tensor(args[0], args[1], dtype=dtype, device=device, **kwargs)
+        if len(args) == 3:
+            return sparse_coo_tensor(args[0], args[1], size=args[2], dtype=dtype, device=device, **kwargs)
+        raise TypeError(f"sparse.FloatTensor expected 0-3 arguments, got {len(args)}")
