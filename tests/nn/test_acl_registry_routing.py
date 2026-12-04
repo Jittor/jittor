@@ -60,6 +60,8 @@ def _definitions(relative, names, namespace, constants=()):
 
 @pytest.fixture
 def routing(monkeypatch):
+    from jittor import JittorValueError
+
     def contraction_call(body, fallback, a, b):
         # This fixture tests registry ownership with shape-only tensors; the
         # real native callback's arithmetic and AMP policy have device tests.
@@ -73,6 +75,7 @@ def routing(monkeypatch):
         amp_flags=SimpleNamespace(keep_reduce=1, reduce16_no_fp32_acc=2,
                                   prefer16=4, prefer32=8),
         JittorShapeError=type("JittorShapeError", (RuntimeError, ValueError), {}),
+        JittorValueError=JittorValueError,
     )
     # `dispatch.py` imports `jittor._core.dtypes` at module scope. A
     # SimpleNamespace is not a package, so once "jittor" is replaced below the
@@ -316,7 +319,7 @@ def test_dropout_keeps_the_native_probability_and_training_owner(routing):
     assert layer.execute(x) is x
     assert type(layer) is cls
     assert layer.p == 0.3 and layer.is_train is False
-    with pytest.raises(AssertionError, match="probability"):
+    with pytest.raises(routing.jt.JittorValueError, match="probability"):
         cls(p=2)
 
 
