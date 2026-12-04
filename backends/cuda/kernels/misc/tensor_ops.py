@@ -91,6 +91,43 @@ def _pack_flat_collective_cuda(parts):
                    cuda_header=header, cuda_src=_COLLECTIVE_PACK_SOURCE)
 
 
+def _prepare_cuda_repeat_offsets(x, repeats, dim, output_size):
+    """Validate and prefix-sum CUDA repeat counts without a full `.tolist()` sync."""
+    from jittor._core.var import device_scope_like
+    from jittor._runtime import step_capture
+    out0 = int(output_size)
+    if out0 < 0:
+        raise RuntimeError(f"repeat_interleave: output_size ({out0}) must be non-negative")
+    n = int(x.shape[dim])
+    rep = repeats.reshape(-1).int64()
+    if int(rep.shape[0]) == 1 and n != 1:
+        rep = rep.broadcast((n,))
+    if int(rep.shape[0]) != n:
+        raise ValueError(
+            f"repeat_interleave: repeats length {int(rep.shape[0])} != dim size {n}"
+        )
+    if n == 0:
+        if out0 != 0:
+            raise RuntimeError(
+                f"repeat_interleave: output_size ({out0}) does not match expected size (0)"
+            )
+        return None
+    if rep.device_id != x.device_id:
+        rep = rep.to_device(x.device_id)
+    with device_scope_like(x):
+        offsets = rep.cumsum(0)
+        if not step_capture.active():
+            stats = jt.stack([rep.min(), offsets[-1]]).numpy()
+            min_rep, total = int(stats[0]), int(stats[1])
+            if min_rep < 0:
+                raise RuntimeError("repeat_interleave: repeats must be nonnegative")
+            if total != out0:
+                raise RuntimeError(
+                    f"repeat_interleave: output_size ({out0}) does not match expected size ({total})"
+                )
+        return offsets
+
+
 @optional_kernel("misc.repeat_interleave_dim0", _CUDA_CODE_BACKENDS,
                  supports=lambda x, repeats, dim, output_size, cpu_source=None: (
                      isinstance(repeats, jt.Var) and dim == 0
@@ -103,22 +140,8 @@ def _repeat_interleave_dim0_cuda(x, repeats, dim, output_size, cpu_source=None):
     # `assert output_size <= 2147483647` -- so the one case the fast path
     # could not do was refused rather than computed. Counting in int64
     # costs a wider prefix sum over one small vector and removes the limit.
-    repeats = repeats.reshape(-1).int64()
-    n = int(x.shape[0])
     out0 = int(output_size)
-    if int(repeats.shape[0]) == 1 and n != 1:
-        repeats = repeats.broadcast((n,))
-    if int(repeats.shape[0]) != n:
-        raise ValueError(
-            f"repeat_interleave: repeats length {int(repeats.shape[0])} != dim size {n}"
-        )
-    if n == 0:
-        raise RuntimeError(
-            f"repeat_interleave: output_size ({out0}) does not match expected size (0)"
-        )
-    if repeats.device_id != x.device_id:
-        repeats = repeats.to_device(x.device_id)
-    offsets = repeats.cumsum(0)
+    offsets = _prepare_cuda_repeat_offsets(x, repeats, 0, out0)
     inner = int(np.prod(x.shape[1:])) if x.ndim > 1 else 1
     out_shape = list(x.shape)
     out_shape[0] = out0
@@ -178,22 +201,8 @@ def _repeat_interleave_indices_cuda(x, repeats, dim, output_size):
     """Build 1-D int64 gather indices on-device without a host `.tolist()` sync."""
     from jittor._core.var import device_scope_like
     out0 = int(output_size)
-    n = int(x.shape[dim])
-    rep = repeats.reshape(-1).int64()
-    if int(rep.shape[0]) == 1 and n != 1:
-        rep = rep.broadcast((n,))
-    if int(rep.shape[0]) != n:
-        raise ValueError(
-            f"repeat_interleave: repeats length {int(rep.shape[0])} != dim size {n}"
-        )
-    if n == 0:
-        raise RuntimeError(
-            f"repeat_interleave: output_size ({out0}) does not match expected size (0)"
-        )
-    if rep.device_id != x.device_id:
-        rep = rep.to_device(x.device_id)
+    offsets = _prepare_cuda_repeat_offsets(x, repeats, dim, out0)
     with device_scope_like(x):
-        offsets = rep.cumsum(0)
         return jt.code(
             [out0],
             "int64",

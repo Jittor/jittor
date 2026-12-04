@@ -684,11 +684,12 @@ def fill_(input, value):
 
 
 def bincount(input, weights=None, minlength=0):
+    import operator
     from ..frontend import tensor_frontend
     if input.ndim != 1 or _jittor_dtype_name(input.dtype) not in (
             "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
         raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
-    ml = int(minlength)
+    ml = operator.index(minlength)
     if ml < 0:
         raise RuntimeError("minlength should be >= 0")
     if weights is not None and (weights.ndim != 1 or int(weights.shape[0]) != int(input.shape[0])):

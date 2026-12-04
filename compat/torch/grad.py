@@ -340,10 +340,15 @@ def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True
     if not positions:
         raise RuntimeError("gradcheck expects at least one floating-point input that requires grad")
     all_outputs = _gradcheck_outputs(func(*inputs))
-    checked_indices = [
+    float_indices = [
         i for i, output in enumerate(all_outputs)
         if _jittor_dtype_name(output.dtype).startswith(("float", "bfloat", "complex"))
     ]
+    diff_indices = [i for i in float_indices if all_outputs[i]._has_gradient_edge()]
+    # Match PyTorch gradcheck: when any output is differentiable, compare only
+    # those outputs' Jacobians; only when NO output has a gradient edge do we
+    # verify numerical derivatives are zero across all floating/complex outputs.
+    checked_indices = diff_indices if diff_indices else float_indices
     outputs = [all_outputs[i] for i in checked_indices]
     zero_row = lambda: [np.zeros(int(inputs[index].numel())) for index in positions]
     checked = tuple(inputs[index] for index in positions)

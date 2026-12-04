@@ -3,7 +3,9 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 def _validate_masked_scatter(input, mask, source, op_name, inplace=False):
     mask_dt = _jittor_dtype_name(mask.dtype)
-    if mask_dt not in ("bool", "uint8"):
+    is_cuda = bool(getattr(input, "is_cuda", False)) or bool(getattr(mask, "is_cuda", False))
+    allowed = ("bool",) if is_cuda else ("bool", "uint8")
+    if mask_dt not in allowed:
         raise RuntimeError(
             f"{op_name}: expected mask dtype to be bool, got {mask_dt}"
         )

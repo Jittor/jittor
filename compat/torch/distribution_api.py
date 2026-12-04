@@ -60,10 +60,8 @@ def unsupported_register_kl(*args, **kwargs):
 
 
 class _Constraint:
-    is_discrete = False
-    event_dim = 0
-
-    def __init__(self, *a, **k): pass
+    def __init__(self, event_dim=0, is_discrete=False):
+        self.event_dim, self.is_discrete = int(event_dim), bool(is_discrete)
     def check(self, x):
         try:
             return jt.ones_like(x).bool()
@@ -72,7 +70,12 @@ class _Constraint:
             return True
 
 
-CONSTRAINTS = MappingProxyType({name: _Constraint() for name in (
+_ED1 = ("simplex", "real_vector")
+_ED2 = ("lower_triangular", "lower_cholesky", "corr_cholesky",
+        "positive_definite", "positive_semidefinite", "square", "symmetric")
+_DISC = ("nonnegative_integer", "positive_integer", "boolean")
+CONSTRAINTS = MappingProxyType({
+    n: _Constraint(2 if n in _ED2 else (1 if n in _ED1 else 0), n in _DISC) for n in (
     "positive", "real", "nonnegative", "nonnegative_integer", "positive_integer",
     "unit_interval", "simplex", "lower_triangular", "lower_cholesky", "corr_cholesky",
     "positive_definite", "positive_semidefinite", "square", "symmetric", "boolean",
@@ -235,12 +238,11 @@ class Transform:
     def _inverse(self, y):
         raise NotImplementedError
 
-    def log_abs_det_jacobian(self, x, y):
-        raise NotImplementedError
-
+    def log_abs_det_jacobian(self, x, y): raise NotImplementedError
+    def forward_shape(self, shape): return tuple(shape)
+    def inverse_shape(self, shape): return tuple(shape)
     @property
-    def inv(self):
-        return _InverseTransform(self)
+    def inv(self): return _InverseTransform(self)
 
 
 def _broadcast_shapes(*shapes):
@@ -318,12 +320,11 @@ class _InverseTransform(Transform):
     def _inverse(self, y):
         return self._inv._call(y)
 
-    def log_abs_det_jacobian(self, x, y):
-        return -self._inv.log_abs_det_jacobian(y, x)
-
+    def log_abs_det_jacobian(self, x, y): return -self._inv.log_abs_det_jacobian(y, x)
+    def forward_shape(self, shape): return self._inv.inverse_shape(shape)
+    def inverse_shape(self, shape): return self._inv.forward_shape(shape)
     @property
-    def inv(self):
-        return self._inv
+    def inv(self): return self._inv
 
 
 class AffineTransform(Transform):
@@ -349,9 +350,13 @@ class AffineTransform(Transform):
     def _call(self, x):
         return self.loc + self.scale * x
 
-    def _inverse(self, y):
-        return (y - self.loc) / self.scale
-
+    def _inverse(self, y): return (y - self.loc) / self.scale
+    def _param_shape(self):
+        s1 = tuple(int(d) for d in self.loc.shape) if isinstance(self.loc, jt.Var) else ()
+        s2 = tuple(int(d) for d in self.scale.shape) if isinstance(self.scale, jt.Var) else ()
+        return _broadcast_shapes(s1, s2)
+    def forward_shape(self, shape): return _broadcast_shapes(tuple(shape), self._param_shape())
+    def inverse_shape(self, shape): return _broadcast_shapes(tuple(shape), self._param_shape())
     def log_abs_det_jacobian(self, x, y):
         from jittor._core.var import device_scope_like
         with device_scope_like(x):
@@ -398,7 +403,12 @@ class ComposeTransform(Transform):
         for part in reversed(self.parts):
             y = part._inverse(y)
         return y
-
+    def forward_shape(self, shape):
+        for part in self.parts: shape = part.forward_shape(shape)
+        return tuple(shape)
+    def inverse_shape(self, shape):
+        for part in reversed(self.parts): shape = part.inverse_shape(shape)
+        return tuple(shape)
     def log_abs_det_jacobian(self, x, y):
         if not self.parts:
             return jt.zeros_like(x)
@@ -422,7 +432,6 @@ class TransformedDistribution:
     """Distribution obtained by applying one or more transforms to a base distribution."""
 
     def __init__(self, base_distribution, transforms, validate_args=None):
-        self.base_dist = base_distribution
         self.transforms = [transforms] if isinstance(transforms, Transform) else list(transforms)
         base_batch = tuple(getattr(base_distribution, "batch_shape", ()))
         base_event = tuple(getattr(base_distribution, "event_shape", ()))
@@ -432,18 +441,24 @@ class TransformedDistribution:
             in_d, out_d = _transform_event_dims(t)
             req_in = in_d + max(req_in - out_d, 0)
         in_event_dim = max(len(base_event), req_in)
-        if in_event_dim > len(base_shape):
-            raise ValueError(
-                f"base_distribution shape {base_shape} has fewer dims than transform event_dim={in_event_dim}"
-            )
-        out_event_dim = in_event_dim
+        out_event_dim, out_shape = in_event_dim, base_shape
         for t in self.transforms:
             in_d, out_d = _transform_event_dims(t)
             out_event_dim = out_d + max(out_event_dim - in_d, 0)
+            out_shape = t.forward_shape(out_shape)
+        if out_event_dim > len(out_shape):
+            raise ValueError(f"base_distribution shape {base_shape} has fewer dims than transform event_dim={in_event_dim}")
+        in_shape = out_shape
+        for t in reversed(self.transforms): in_shape = t.inverse_shape(in_shape)
+        exp_batch = in_shape[: len(in_shape) - len(base_event)]
+        if exp_batch != base_batch and hasattr(base_distribution, "expand"):
+            try: base_distribution = base_distribution.expand(exp_batch)
+            except NotImplementedError as exc: swallowed("TransformedDistribution.expand", exc)
+        self.base_dist = base_distribution
         self._event_dim = out_event_dim
         self._extra_event_dim = in_event_dim - len(base_event)
-        self.batch_shape = base_shape[: len(base_shape) - in_event_dim]
-        self.event_shape = base_shape[len(base_shape) - in_event_dim :]
+        self.batch_shape = out_shape[: len(out_shape) - out_event_dim]
+        self.event_shape = out_shape[len(out_shape) - out_event_dim :]
 
     def sample(self, sample_shape=()):
         x = self.base_dist.sample(sample_shape)
@@ -499,16 +514,22 @@ class StudentT(jt.distributions.Distribution):
     has_rsample = True
 
     def __init__(self, df, loc=0.0, scale=1.0, validate_args=None):
+        from jittor._core.dtypes import dtype_name as _dn
         from jittor._core.var import device_scope_like
         self._frontend_type = _tensor_type()
-        ref = next((t for t in (df, loc, scale) if isinstance(t, jt.Var)), None)
+        t_args = [t for t in (df, loc, scale) if isinstance(t, jt.Var)]
+        ref = t_args[0] if t_args else None
+        dts = {_dn(t.dtype) for t in t_args}
+        prom_dt = ("float64" if "float64" in dts else
+                   "float32" if (not dts or "float32" in dts or {"float16", "bfloat16"} <= dts) else next(iter(dts)))
         ctx = (tensor_frontend(self._frontend_type, device=ref.device)
                if (ref is not None and self._frontend_type is not None)
                else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
         with ctx:
-            self.df = df if isinstance(df, jt.Var) else jt.array(df).float32()
-            self.loc = loc if isinstance(loc, jt.Var) else jt.array(loc).float32()
-            self.scale = scale if isinstance(scale, jt.Var) else jt.array(scale).float32()
+            self.df = (df.cast(prom_dt) if _dn(df.dtype) != prom_dt else df) if isinstance(df, jt.Var) else jt.array(df, dtype=prom_dt)
+            self.loc = (loc.cast(prom_dt) if _dn(loc.dtype) != prom_dt else loc) if isinstance(loc, jt.Var) else jt.array(loc, dtype=prom_dt)
+            self.scale = (scale.cast(prom_dt) if _dn(scale.dtype) != prom_dt else scale) if isinstance(scale, jt.Var) else jt.array(scale, dtype=prom_dt)
+        self._result_dtype = prom_dt
         super().__init__(
             batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale),
             event_shape=(),
@@ -551,7 +572,7 @@ class StudentT(jt.distributions.Distribution):
         from jittor._core.dtypes import dtype_name as _dtype_name
         from jittor._core.var import device_scope_like
         shape = Gumbel._sample_shape(sample_shape, self.batch_shape)
-        dt = _dtype_name(self.df.dtype)
+        dt = getattr(self, "_result_dtype", _dtype_name(self.df.dtype))
         work_dt = "float32" if dt in ("float16", "bfloat16") else dt
         target = getattr(self, "_frontend_type", None)
         ctx = (tensor_frontend(target, device=self.df.device)
@@ -777,6 +798,3 @@ class Binomial(jt.distributions.Distribution):
                 raise NotImplementedError("Inhomogeneous total count not supported by `entropy`.")
             lp = self.log_prob(self.enumerate_support(expand=False))
             return -(jt.exp(lp) * lp).sum(dim=0)
-
-
-from .distribution_extra import LKJCholesky, _mvlgamma  # noqa: E402, F401

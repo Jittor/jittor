@@ -1686,7 +1686,8 @@ def _var_type(self, dst_type=None, non_blocking=False, **kw):
     target = self
     if isinstance(dst_type, str) and dst_type in _TYPENAME_TO_DTYPE:
         if dst_type.startswith("torch.cuda."):
-            target = target.cuda()
+            if not bool(getattr(target, "is_cuda", False)):
+                target = target.cuda()
         elif bool(getattr(target, "is_cuda", False)):
             target = target.cpu()
         return _cast_if_needed(target, _TYPENAME_TO_DTYPE[dst_type])
@@ -1700,7 +1701,8 @@ def _var_type(self, dst_type=None, non_blocking=False, **kw):
         typed_dtype = _TYPENAME_TO_DTYPE.get(full_name)
     if typed_dtype is not None:
         if getattr(dst_type, "__module__", "").startswith("torch.cuda"):
-            target = target.cuda()
+            if not bool(getattr(target, "is_cuda", False)):
+                target = target.cuda()
         elif bool(getattr(target, "is_cuda", False)):
             target = target.cpu()
         return _cast_if_needed(target, typed_dtype)

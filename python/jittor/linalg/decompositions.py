@@ -404,13 +404,14 @@ class _Eig(Function):
                 g = jt.matmul(vH, gv)
                 diag_g = _diag_of(g)
                 # Complex eigenvectors are defined up to a per-column phase e^{i phi};
-                # first-order phase invariance requires Im(diag(V^H @ gV)) == 0.
+                # first-order phase invariance requires Im(diag(V^H @ gV)) == 0
+                # independently for every batch item and eigenvector column.
                 dt_name = _jittor_dtype_name(x.dtype)
                 rtol = 1e-6 if dt_name == "complex128" else 1e-4
                 atol = 1e-10 if dt_name == "complex128" else 1e-5
-                imag_err = float(jt.abs(diag_g.imag.detach()).max().item())
-                g_scale = float(jt.abs(g.detach()).max().item())
-                if imag_err > atol + rtol * g_scale:
+                imag_err = jt.abs(diag_g.imag.detach())
+                col_scale = jt.reduce(jt.abs(g.detach()), "maximum", g.ndim - 2)
+                if bool(jt.any(imag_err > (atol + rtol * col_scale)).item()):
                     raise RuntimeError(
                         "linalg.eig backward: eigenvectors are defined up to a complex phase; "
                         "the loss depends on eigenvector phase and its gradient is ill-defined"

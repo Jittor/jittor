@@ -230,17 +230,21 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
                 raise ValueError("multinomial: num_samples larger than the input")
             # Gumbel-top-k (log-space A-Res): ranking log(w) - log(-log(U)) is
             # mathematically equivalent to U ** (1 / w) without underflowing small
-            # positive weights (e.g. 1e-12) to zero ties.
-            use_f64 = str(weights.dtype) == "float64"
+            # positive weights (e.g. 1e-40 vs 1e-300 in float64) to ties.
+            from .._core.dtypes import dtype_name as _dtype_name
+            use_f64 = _dtype_name(weights.dtype) == "float64"
             u_dtype = "float64" if use_f64 else "float32"
             eps = 1e-12 if use_f64 else 1e-7
             u = jt.random(weights.shape, generator=generator, dtype=u_dtype).clamp(eps, 1.0 - eps)
             exp1 = -jt.log(u)
-            log_w = jt.log(weights.cast(u_dtype).maximum(1e-38))
+            pos = weights > 0
+            w_cast = weights.cast(u_dtype)
+            safe_w = jt.ternary(pos, w_cast, jt.ones_like(w_cast))
+            log_w = jt.log(safe_w)
             rand = log_w - jt.log(exp1)
             finite_flag = (rand == rand).cast(rand.dtype)
             neg_inf = (finite_flag - finite_flag) - float("inf")
-            rand = jt.ternary(weights > 0, rand, neg_inf)
+            rand = jt.ternary(pos, rand, neg_inf)
             _, indices = jt.topk(rand, num_samples)
             return indices
 

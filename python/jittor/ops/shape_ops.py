@@ -136,6 +136,8 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
                 f"repeat_interleave: repeats length {rep_len} != dim size {n}"
             )
         if output_size == 0 and dispatch_context(x).backend in ("cuda", "rocm_legacy", "corex_legacy"):
+            from ..backends.cuda.kernels.misc.tensor_ops import _prepare_cuda_repeat_offsets
+            _prepare_cuda_repeat_offsets(x, repeats, dim, 0)
             return _empty_like_along_dim()
         index = _repeat_interleave_indices_cuda(x, repeats, dim, output_size)
         if index is not None:

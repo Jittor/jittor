@@ -240,11 +240,9 @@ def function_grad(self, *grad_outputs):
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute 'grad'")
     # materialize_grads (torch default True): jittor hands None for a taped
-    # output that doesn't reach the backward'd scalar, but torch passes
-    # zeros_like(output) for FLOATING-point outputs (int/bool ones stay
-    # None — non-differentiable). 3DGS's rasterizer returns (color, radii,
-    # depth); a colour-only loss leaves depth's grad None, yet the C++
-    # backward requires a real zero tensor for it.
+    # output that doesn't reach the backward'd scalar, whereas PyTorch passes
+    # zeros_like(output) for every Tensor output slot (including non-differentiable
+    # int/bool outputs) unless set_materialize_grads(False) was called.
     if getattr(self, "_materialize_grads", True) and any(
             g is None for g in grad_outputs):
         outs = getattr(self, "_fwd_outputs", None)
@@ -254,12 +252,11 @@ def function_grad(self, *grad_outputs):
             for i in range(min(len(go), len(outs))):
                 if go[i] is None and outs[i] is not None:
                     shp, dt, dev, otype = outs[i]
-                    if not any(t in dt for t in ("int", "bool", "uint")):
-                        if dev is not None:
-                            with tensor_frontend(otype, device=dev):
-                                go[i] = jt.zeros(shp, dtype=dt)
-                        else:
+                    if dev is not None:
+                        with tensor_frontend(otype, device=dev):
                             go[i] = jt.zeros(shp, dtype=dt)
+                    else:
+                        go[i] = jt.zeros(shp, dtype=dt)
             grad_outputs = tuple(go)
     requested = _backward_create_graph.get()
     grad_scope = (contextlib.nullcontext() if requested is None else
