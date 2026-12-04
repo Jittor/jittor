@@ -96,9 +96,9 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
         if fast is not None:
             res = _owner._TopK(fast[0], fast[1])
         else:
-            kernel = _select_topk_kernel(input, k, axis, largest, sorted)
+            kernel = _select_topk_kernel(input, k, dim, largest, sorted)
             if kernel is not None:
-                res = _owner._TopK(*kernel(input, k, axis, largest, sorted))
+                res = _owner._TopK(*kernel(input, k, dim, largest, sorted))
             else:
                 indices, _ = _owner._NATIVE_ARGSORT(input, dim=axis, descending=largest)
                 window = [slice(None)] * rank
@@ -106,9 +106,9 @@ def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
                 indices = indices[tuple(window)]
                 res = _owner._TopK(_owner._NATIVE_GATHER(input, axis, indices), indices.int64())
     else:
-        kernel = _select_topk_kernel(input, k, axis, largest, sorted)
+        kernel = _select_topk_kernel(input, k, dim, largest, sorted)
         if kernel is not None:
-            res = _owner._TopK(*kernel(input, k, axis, largest, sorted))
+            res = _owner._TopK(*kernel(input, k, dim, largest, sorted))
         else:
             indices, _ = _owner._NATIVE_ARGSORT(input, dim=axis, descending=largest)
             window = [slice(None)] * rank

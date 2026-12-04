@@ -432,7 +432,9 @@ class NNFrontendOwner:
             "__init__": LayerInitializer(self, native),
             "_torch_native_layer": native,
         }
-        if native is getattr(self.backend.nn, "InstanceNorm", None):
+        if (isinstance(native, type)
+                and isinstance(getattr(self.backend.nn, "InstanceNorm", None), type)
+                and issubclass(native, self.backend.nn.InstanceNorm)):
             namespace["execute"] = _instance_norm_execute
         # `super(nn.Linear, self).__init__()` must reach `nn.Module.__init__`,
         # as it does in torch, where Linear's next base is Module. PEFT's VERA

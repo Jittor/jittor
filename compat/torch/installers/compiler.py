@@ -1095,13 +1095,32 @@ def _func_jvp(func, primals, tangents, *, strict=False, has_aux=False):
     return out, tangents_out
 
 
+class TracerWarning(UserWarning):
+    pass
+
+
+class TracingCheckError(Exception):
+    pass
+
+
+class Error(Exception):
+    pass
+
+
+def _jit_state_enable(proxy):
+    proxy.enabled = True
+
+
+def _jit_state_disable(proxy):
+    proxy.enabled = False
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
     transaction = active_transaction(ctx)
     # ---- elementwise / reduction helpers that may be missing ----
-    g.rsqrt = _api_rsqrt
-    g.mul = _api_mul
+    _bind_missing(g, "rsqrt", _api_rsqrt)
     _install_empty_like(g)
     # module-level comparison ops (torch.gt(a,b) etc.); .gt methods already exist.
     _bind_missing(g, "gt", _api_gt)
@@ -1331,27 +1350,15 @@ def install(ctx):
     except ImportError:  # Python 3.7
         from typing_extensions import Final as _Final
     _jit.Final = _Final
-    class TracerWarning(UserWarning):
-        pass
-    class TracingCheckError(Exception):
-        pass
-    class Error(Exception):
-        pass
     _jit.TracerWarning = TracerWarning
     _jit.TracingCheckError = TracingCheckError
     _jit.Error = Error
     _jit_state = _types2.ModuleType("torch.jit._state")
     _jit_state._enabled = _JitEnabledProxy()
     _jit_state._python_cu = None
-
-    def _jit_state_enable():
-        _jit_state._enabled.enabled = True
-
-    def _jit_state_disable():
-        _jit_state._enabled.enabled = False
-
-    _jit_state.enable = _jit_state_enable
-    _jit_state.disable = _jit_state_disable
+    import functools as _functools
+    _jit_state.enable = _functools.partial(_jit_state_enable, _jit_state._enabled)
+    _jit_state.disable = _functools.partial(_jit_state_disable, _jit_state._enabled)
     _jit._state = _jit_state
     _modules["torch.jit._state"] = _jit_state
     _bind_missing(g, "jit", _jit)
@@ -1530,7 +1537,9 @@ def install(ctx):
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
     _dynamo_utils.record_pregraph_bytecode_enter = _dynamo_record_pregraph_bytecode_enter
-    _dynamo_utils.record_pregraph_bytecode_exit = lambda start_ns: _dynamo_record_pregraph_bytecode_exit(start_ns, _dynamo_utils.counters)
+    _dynamo_utils.record_pregraph_bytecode_exit = _functools.partial(
+        _dynamo_record_pregraph_bytecode_exit, counters=_dynamo_utils.counters
+    )
     _dynamo_utils.call_size = _dynamo_call_size
     _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
     _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem

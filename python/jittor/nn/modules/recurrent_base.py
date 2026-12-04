@@ -27,10 +27,6 @@ class RNNBase(jt.Module):
         self.proj_size = proj_size
         self.nonlinearity = nonlinearity
 
-    def flatten_parameters(self):
-        """Compact parameter layout for cuDNN; Jittor packs weights on demand."""
-        return None
-
         if mode == 'LSTM':
             gate_size = 4 * hidden_size
         elif mode == 'GRU':
@@ -70,6 +66,10 @@ class RNNBase(jt.Module):
             if bias:
                 build_unit(f'bias_ih_l{layer}', gate_size)
                 build_unit(f'bias_hh_l{layer}', gate_size)
+
+    def flatten_parameters(self):
+        """Compact parameter layout for cuDNN; Jittor packs weights on demand."""
+        return None
 
     def _cudnn_flatten_weights(self, cudnn_mode):
         def copy_gates(param, offsets):

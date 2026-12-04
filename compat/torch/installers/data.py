@@ -1481,6 +1481,10 @@ register_fidelity(
 )
 
 
+def _mark_python_exit(mod):
+    mod.python_exit_status = True
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
@@ -1518,9 +1522,8 @@ def install(ctx):
         _du_exit = _types2.ModuleType("torch.utils.data._utils.python_exit_status")
         _du_exit.python_exit_status = False
         import atexit as _atexit
-        def _mark_python_exit(_mod=_du_exit):
-            _mod.python_exit_status = True
-        _atexit.register(_mark_python_exit)
+        import functools as _functools
+        _atexit.register(_functools.partial(_mark_python_exit, _du_exit))
         _du.python_exit_status = _du_exit
         _du_sig = _types2.ModuleType("torch.utils.data._utils.signal_handling")
         _du_sig._set_worker_pids = _signal_set_worker_pids

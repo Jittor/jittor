@@ -2074,3 +2074,27 @@ def _api_parametrizations_weight_norm(module, name="weight", dim=0):
 
 def _api_parametrizations_spectral_norm(module, *a, **k):
     return module
+
+
+class Upsample(nn.Module):
+    """Upsample module matching ``torch.nn.Upsample``."""
+
+    def __init__(self, size=None, scale_factor=None, mode="nearest",
+                 align_corners=None, recompute_scale_factor=None):
+        super().__init__()
+        self.size = size
+        self.scale_factor = scale_factor
+        self.mode = mode
+        self.align_corners = align_corners
+        self.recompute_scale_factor = recompute_scale_factor
+
+    def execute(self, input):
+        F = get_install_context(jt).target_namespace.nn.functional
+        return F.interpolate(
+            input,
+            size=self.size,
+            scale_factor=self.scale_factor,
+            mode=self.mode,
+            align_corners=self.align_corners,
+            recompute_scale_factor=self.recompute_scale_factor,
+        )

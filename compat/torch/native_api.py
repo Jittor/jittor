@@ -165,11 +165,14 @@ class NativeOperation:
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
-        if self._operation_key in ("pow", "rsqrt", "sqrt") and "input" in kwargs:
-            if args or "x" in kwargs:
-                raise TypeError("%s received input more than once" % self._operation_key)
+        out_target = None
+        if self._operation_key in ("pow", "rsqrt", "sqrt") and kwargs:
             kwargs = dict(kwargs)
-            args = (kwargs.pop("input"),)
+            out_target = kwargs.pop("out", None)
+            if "input" in kwargs:
+                if args or "x" in kwargs:
+                    raise TypeError("%s received input more than once" % self._operation_key)
+                args = (kwargs.pop("input"),)
         if self._operation_key == "pow" and "exponent" in kwargs:
             if len(args) > 1 or "y" in kwargs:
                 raise TypeError("pow received exponent more than once")
@@ -180,6 +183,7 @@ class NativeOperation:
                 kwargs["y"] = kwargs.pop("exponent")
         if self._operation_key in ("mul", "multiply"):
             kwargs = dict(kwargs)
+            out_target = kwargs.pop("out", None)
             for position, name in enumerate(("input", "other")):
                 if name in kwargs:
                     if len(args) > position:
@@ -189,10 +193,19 @@ class NativeOperation:
             if len(args) == 2 and not kwargs:
                 from .installers.tensor.method_api import _tensor_mul
                 left, right = args
+                res = None
                 if isinstance(left, context.state["Var"]):
-                    return _tensor_mul(left, right)
-                if isinstance(right, context.state["Var"]):
-                    return _tensor_mul(right, left)
+                    res = _tensor_mul(left, right)
+                elif isinstance(right, context.state["Var"]):
+                    res = _tensor_mul(right, left)
+                if res is not None:
+                    if out_target is not None:
+                        if tuple(out_target.shape) != tuple(res.shape):
+                            out_target.assign(res.cast(out_target.dtype))
+                        else:
+                            out_target.copy_(res)
+                        return out_target
+                    return res
         if "input" in kwargs and not args:
             # torch names the first operand ``input`` and accepts it by keyword
             # (``torch.prod(input=x, dim=0)``); the native
@@ -203,7 +216,6 @@ class NativeOperation:
             from .installers.tensor.shape_api import _method_prod
             with tensor_frontend(context.state["Var"]):
                 return _method_prod(args[0], *args[1:], **kwargs)
-        out_target = None
         if self._operation_key == "gather" and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
@@ -264,7 +276,14 @@ class NativeOperation:
                     args = tuple(_cuda_autocast_fp32_input(value) for value in args)
                     kwargs = {name: _cuda_autocast_fp32_input(value) for name, value in kwargs.items()}
                 with jittor_mod.flag_scope(amp_reg=jittor_mod.amp_flags.disabled):
-                    return implementation(*args, **kwargs)
+                    result = implementation(*args, **kwargs)
+                if out_target is not None:
+                    if tuple(out_target.shape) != tuple(result.shape):
+                        out_target.assign(result.cast(out_target.dtype))
+                    else:
+                        out_target.copy_(result)
+                    return out_target
+                return result
             if unique_operation:
                 if self._operation_key == "unique_consecutive" and args:
                     # The native implementation builds its run mask with

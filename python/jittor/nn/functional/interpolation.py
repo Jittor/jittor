@@ -118,7 +118,7 @@ class _AntialiasOutput(jt.Function):
 def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
                             recompute_scale_factor):
     if image.ndim != 4 or mode not in ("bilinear", "bicubic", "lanczos"):
-        raise ValueError("antialias=True requires a 4-D input and bilinear, bicubic, or lanczos mode")
+        raise ValueError("antialias=True requires a 4-D input and bilinear or bicubic (or lanczos) mode")
     backend = dispatch_context(image).backend
     if backend not in ("cpu", "cuda"):
         raise NotImplementedError(f"antialias=True is not implemented for {backend}")

@@ -1267,7 +1267,7 @@ class TestTorchNumericalFidelity(unittest.TestCase):
         np.testing.assert_allclose(
             mean_dim.numpy(), np.mean(values, axis=1), rtol=1e-6)
         np.testing.assert_allclose(
-            std_dim.numpy(), np.std(values, axis=1, ddof=1), rtol=1e-6)
+            std_dim.numpy(), np.std(values, axis=1, ddof=1, keepdims=True), rtol=1e-6)
         np.testing.assert_allclose(
             mean_keep.numpy(), np.mean(values, axis=1, keepdims=True), rtol=1e-6)
 

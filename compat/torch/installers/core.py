@@ -1464,6 +1464,18 @@ register_fidelity(
 del _name, _implementation, _level, _storage
 
 
+class _PrintOptions:
+    precision = 4
+    threshold = 1000
+    edgeitems = 3
+    linewidth = 80
+    sci_mode = None
+
+
+def _default_tensor_str(tensor, indent=0):
+    return str(tensor)
+
+
 def install_misc(ctx):
     """Bind stable misc objects and initialize their per-installation state."""
     modules = ctx.registry.module_map
@@ -1502,12 +1514,6 @@ def install_misc(ctx):
     tensor_str = modules.get("torch._tensor_str")
     if tensor_str is None:
         tensor_str = modules["torch._tensor_str"] = _types_misc.ModuleType("torch._tensor_str")
-        class _PrintOptions:
-            precision = 4
-            threshold = 1000
-            edgeitems = 3
-            linewidth = 80
-            sci_mode = None
         tensor_str.PRINT_OPTS = _PrintOptions()
-        tensor_str._tensor_str = lambda tensor, indent=0: str(tensor)
+        tensor_str._tensor_str = _default_tensor_str
     owner._tensor_str = tensor_str

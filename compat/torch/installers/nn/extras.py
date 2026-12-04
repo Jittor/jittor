@@ -170,6 +170,28 @@ def _plain_layer_norm_execute(self, x):
     )
 
 
+def _conv_transpose2d_execute(self, x):
+    if (jt.flags.no_grad and not jt.flags.amp_reg
+            and self.groups == 1 and self.stride == self.kernel_size
+            and self.padding == (0, 0) and self.output_padding == (0, 0)
+            and self.dilation == (1, 1)
+            and isinstance(x, jt.Var) and x._is_pending_contiguous()):
+        return jt.nn.conv_transpose(
+            x, self.weight, self.bias,
+            self.stride, self.padding, self.output_padding,
+            self.groups, self.dilation,
+        )
+    return type(self)._orig_ct2d_fn(self, x)
+
+
+def _layer_norm_init(self, *args, **kwargs):
+    type(self)._orig_ln_init(self, *args, **kwargs)
+    if not self.elementwise_affine and self.weight is None and self.bias is None:
+        from jittor._runtime.graph_replay import release_auto_replay
+        self.execute = self._plain_layer_norm_execute
+        release_auto_replay(self)
+
+
 def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
     renamed_keys = []
     for key in state_dict:
@@ -725,21 +747,7 @@ def _install_nn_extras(nn, registry=None):
             _c.reset_parameters = _conv_reset_parameters
     _ct2d = getattr(nn, "ConvTranspose2d", None)
     if _ct2d is not None and not getattr(_ct2d, "_torch_nhwc_peel_patched", False):
-        _orig_ct2d_fn = _ct2d.execute
-
-        def _conv_transpose2d_execute(self, x):
-            if (jt.flags.no_grad and not jt.flags.amp_reg
-                    and self.groups == 1 and self.stride == self.kernel_size
-                    and self.padding == (0, 0) and self.output_padding == (0, 0)
-                    and self.dilation == (1, 1)
-                    and isinstance(x, jt.Var) and x._is_pending_contiguous()):
-                return jt.nn.conv_transpose(
-                    x, self.weight, self.bias,
-                    self.stride, self.padding, self.output_padding,
-                    self.groups, self.dilation,
-                )
-            return _orig_ct2d_fn(self, x)
-
+        _ct2d._orig_ct2d_fn = _ct2d.execute
         _ct2d.execute = _conv_transpose2d_execute
         _ct2d._torch_nhwc_peel_patched = True
 
@@ -801,25 +809,8 @@ def _install_nn_extras(nn, registry=None):
 
     ln_cls = getattr(nn, "LayerNorm", None)
     if ln_cls is not None and not getattr(ln_cls, "_torch_plain_ln_patched", False):
-        import functools as _functools_ln
-        _orig_ln_init = ln_cls.__init__
-
+        ln_cls._orig_ln_init = ln_cls.__init__
         ln_cls._plain_layer_norm_execute = _plain_layer_norm_execute
-
-        @_functools_ln.wraps(_orig_ln_init)
-        def _layer_norm_init(self, *args, **kwargs):
-            _orig_ln_init(self, *args, **kwargs)
-            if not self.elementwise_affine and self.weight is None and self.bias is None:
-                # Route non-affine LayerNorm through `layer_norm_cuda` so
-                # `_jt_plain_ln` is attached for downstream AdaLN / modulated
-                # LayerNorm (+ gated residual) fusion while keeping affine
-                # LayerNorm on the C++ FastExecuteKind::LayerNorm path.
-                # Opt out of leaf auto_graph_replay so repeated top-level calls
-                # stay lazy and keep `_jt_plain_ln` intact for modulation fusion.
-                from jittor._runtime.graph_replay import release_auto_replay
-                self.execute = self._plain_layer_norm_execute
-                release_auto_replay(self)
-
         ln_cls.__init__ = _layer_norm_init
         ln_cls.reset_parameters = _layer_norm_reset_parameters
         ln_cls._torch_plain_ln_patched = True
@@ -834,29 +825,7 @@ def _install_nn_extras(nn, registry=None):
         embedding_cls.reset_parameters = _embedding_reset_parameters
         embedding_cls._torch_dtype_patched = True
 
-    class _TorchUpsample(nn.Module):
-        def __init__(self, size=None, scale_factor=None, mode="nearest",
-                     align_corners=None, recompute_scale_factor=None):
-            super().__init__()
-            self.size = size
-            self.scale_factor = scale_factor
-            self.mode = mode
-            self.align_corners = align_corners
-            self.recompute_scale_factor = recompute_scale_factor
-
-        def forward(self, input):
-            return F.interpolate(
-                input,
-                size=self.size,
-                scale_factor=self.scale_factor,
-                mode=self.mode,
-                align_corners=self.align_corners,
-                recompute_scale_factor=self.recompute_scale_factor,
-            )
-
-    _TorchUpsample.__name__ = "Upsample"
-    _TorchUpsample.__qualname__ = "Upsample"
-    nn.Upsample = _TorchUpsample
+    nn.Upsample = _adapt_extra(_extra_api.Upsample, active_registry)
 
     # Populate torch.nn.modules.activation with all activation classes and __all__
     _act_names = (
