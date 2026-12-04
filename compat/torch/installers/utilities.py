@@ -1047,9 +1047,10 @@ def install(ctx):
         for _name in ("FakeTensor", "FakeTensorMode", "unset_fake_temporarily"):
             register_fidelity("torch._subclasses.fake_tensor." + _name,
                               getattr(_fake_tensor, _name), Fidelity.APPROXIMATE,
-                              "Static CPU logical FakeTensor backed by genuine native meta storage. "
-                              "Per-mode storage/view identity and registered fake dispatch; "
-                              "symbolic shapes, accelerators and AOT are not implemented.")
+                              "Genuine native meta backing with per-mode storage/view identity and "
+                              "registered fake dispatch for CPU or explicit logical NPU metadata. "
+                              "Bounded inference AOT is separate; general symbolic shapes and "
+                              "training compilation are unsupported.")
         _fake_tensor.is_fake = _api_fake_tensor_is_fake
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor

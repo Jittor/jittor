@@ -79,4 +79,3 @@ def test_subset_concat_and_iterable_keep_data_behavior():
         def __iter__(self):
             return iter((3, 4, 5))
     assert [batch.tolist() for batch in DataLoader(Stream(), batch_size=2)] == [[3, 4], [5]]
-
