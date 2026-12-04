@@ -377,9 +377,21 @@ def _to_last(value, dim):
     return value.permute(*permutation), inverse
 
 
+def _validate_1d_fft_n(n):
+    if n is not None:
+        n_val = int(n)
+        if n_val <= 0:
+            raise RuntimeError(f"Invalid number of data points ({n_val}) specified")
+        return n_val
+    return None
+
+
 def _resize_last(value, size):
     if size is None:
         return value
+    size = int(size)
+    if size <= 0:
+        raise RuntimeError(f"Invalid number of data points ({size}) specified")
     length = value.shape[-1]
     if length == size:
         return value
@@ -432,6 +444,7 @@ def _fft_core(value, size, dim, inverse, norm=None):
 
 
 def fft(input, n=None, dim=-1, norm=None):
+    n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -452,6 +465,7 @@ def fft(input, n=None, dim=-1, norm=None):
 
 
 def ifft(input, n=None, dim=-1, norm=None):
+    n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -480,7 +494,18 @@ def _fftn(input, sizes=None, dims=(-2, -1), norm=None, inverse=False):
             dimensions = list(range(probe.ndim))
     else:
         dimensions = list(dims)
-    lengths = list(sizes) if sizes is not None else [None] * len(dimensions)
+    if sizes is not None:
+        lengths = []
+        for sz in sizes:
+            if sz is None or int(sz) == -1:
+                lengths.append(None)
+            else:
+                sz_val = int(sz)
+                if sz_val <= 0:
+                    raise RuntimeError(f"Invalid number of data points ({sz_val}) specified")
+                lengths.append(sz_val)
+    else:
+        lengths = [None] * len(dimensions)
     if len(dimensions) == 2 and dispatch_context(probe).backend == "cuda":
         fast = _cufft_2d(input, lengths, dimensions, inverse, norm=norm)
         if fast is not None:
@@ -508,6 +533,7 @@ def ifftn(input, s=None, dim=None, norm=None):
 
 
 def rfft(input, n=None, dim=-1, norm=None):
+    n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -535,6 +561,11 @@ def rfft(input, n=None, dim=-1, norm=None):
 
 def _resize_at(value, dim, size):
     """Truncate or zero-pad ``value`` along ``dim`` to exactly ``size``."""
+    if size is None:
+        return value
+    size = int(size)
+    if size <= 0:
+        raise RuntimeError(f"Invalid number of data points ({size}) specified")
     length = value.shape[dim]
     if length == size:
         return value
@@ -671,7 +702,15 @@ def _resolve_nd_dims(ndim, s, dim):
     else:
         dims = list(dim)
     if s is not None:
-        sizes = list(s)
+        sizes = []
+        for sz in s:
+            if sz is None or int(sz) == -1:
+                sizes.append(None)
+            else:
+                sz_val = int(sz)
+                if sz_val <= 0:
+                    raise RuntimeError(f"Invalid number of data points ({sz_val}) specified")
+                sizes.append(sz_val)
         if len(sizes) != len(dims):
             raise RuntimeError("When given, dim and s arguments must have the same length")
     else:

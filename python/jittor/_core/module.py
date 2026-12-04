@@ -655,7 +655,8 @@ class Module:
         # A tied weight is written under EVERY name it is registered as, like
         # torch. De-duplicating by id kept only whichever name ``__dict__`` order
         # happened to reach first, so the checkpoint silently lost the other key.
-        ps = dict(self._named_vars("state", recurse, remove_duplicate=False))
+        from collections import OrderedDict as _OrderedDict
+        ps = _OrderedDict(self._named_vars("state", recurse, remove_duplicate=False))
         if keep_vars is False:
             for k, v in ps.items():
                 if isinstance(v, Var) and not getattr(type(v), "_torch_uninitialized", False):
@@ -679,10 +680,18 @@ class Module:
                     # storage costs nothing.
                     ps[k] = torch.from_numpy(v.numpy())
         if prefix:
-            ps = {prefix + k: v for k, v in ps.items()}
+            ps = _OrderedDict((prefix + k, v) for k, v in ps.items())
         if destination is not None:
             destination.update(ps)
             ps = destination
+        if isinstance(ps, _OrderedDict):
+            meta = getattr(ps, "_metadata", None)
+            if not isinstance(meta, _OrderedDict):
+                meta = _OrderedDict()
+                ps._metadata = meta
+            for mod_name, mod in _walk(self, recurse):
+                meta_key = (prefix + mod_name) if mod_name else prefix[:-1]
+                meta[meta_key] = {"version": getattr(mod, "_version", 1)}
         from .state_dict_hooks import apply_post
         return apply_post(self, ps, prefix, recurse)
 
@@ -1085,13 +1094,15 @@ class Module:
                 ret = res
         return ret
 
-    def _run_always_call_forward_hooks(self, hooks, args, kw, exc):
+    def _run_always_call_forward_hooks(self, hooks, args, kw, exc, ret=None):
         for func, info in hooks:
             try:
                 if info.get("with_kwargs"):
-                    func(self, args, kw, None)
+                    res = func(self, args, kw, ret)
                 else:
-                    func(self, args, None)
+                    res = func(self, args, ret)
+                if res is not None:
+                    ret = res
             except Exception as hook_exc:
                 message = (
                     f"always_call forward hook {func!r} failed during exception "
@@ -1102,103 +1113,141 @@ class Module:
                 if callable(add_note):
                     add_note(message)
 
+    def _current_forward_hooks(self):
+        meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+        hooks = []
+        if _GLOBAL_FORWARD_HOOKS:
+            for k, e in list(_GLOBAL_FORWARD_HOOKS.items()):
+                func, info = self._unpack_hook(k, e, _GLOBAL_HOOK_META)
+                hooks.append((("global", k), func, info))
+        fhooks_table = self._hooks("_forward_hooks")
+        if fhooks_table:
+            for k, e in list(fhooks_table.items()):
+                func, info = self._unpack_hook(k, e, meta)
+                hooks.append((("local", k), func, info))
+        return hooks
+
     def __hooked_call__(self, *args, **kw):
         from jittor.compiler import LOG
-        meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
-        pre = self._hooks("_forward_pre_hooks")
-        pre_entries = (
-            [(k, e, _GLOBAL_HOOK_META) for k, e in list(_GLOBAL_FORWARD_PRE_HOOKS.items())]
-            if _GLOBAL_FORWARD_PRE_HOOKS else []
-        )
-        if pre:
-            pre_entries.extend((k, e, meta) for k, e in list(pre.items()))
-        for key, entry, entry_meta in pre_entries:
-            func, info = self._unpack_hook(key, entry, entry_meta)
-            # torch's forward_pre_hook convention:
-            #   default:          hook(module, args) -> None | new_args
-            #   with_kwargs=True: hook(module, args, kwargs) -> None | (new_args, new_kwargs)
-            # Torch's default pre-hook gets only (module, args), even when
-            # the forward has kwargs. The native register_pre_forward_hook
-            # keeps its older convention of receiving present kwargs.
-            if info.get("with_kwargs") or (info.get("native_kwargs") and len(kw)):
-                args_kw_result = func(self, args, kw)
-            else:
-                args_kw_result = func(self, args)
-            if args_kw_result is None:
-                continue
-            if info.get("with_kwargs"):
-                # with_kwargs: torch requires a (new_args, new_kwargs) pair.
-                if isinstance(args_kw_result, tuple) and len(args_kw_result) == 2:
-                    args, kw = args_kw_result
-                else:
-                    raise RuntimeError(
-                        "forward pre-hook with kwargs must return None or a tuple "
-                        f"of (new_args, new_kwargs), but got {args_kw_result}."
-                    )
-            else:
-                # no kwargs: torch replaces args with the return value, wrapping a
-                # single non-tuple return in a 1-tuple.
-                if not isinstance(args_kw_result, tuple):
-                    args_kw_result = (args_kw_result,)
-                args = args_kw_result
-        bihooks = self._hooks("_input_backward_hooks")
-        if bihooks:
-            if len(kw):
-                LOG.w("backward hook not support kw")
-            for key, entry in list(bihooks.items()):
-                func, _info = self._unpack_hook(key, entry, meta)
-                args = grad_hooker(args, func)
+        called_always_call_hooks = set()
         full = None
-        full_hooks = self._hooks("_full_backward_hooks")
-        if full_hooks:
-            from .flags import flags
-            if not flags.no_grad:
-                full = _ModuleBackwardHooks(
-                    self,
-                    tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
-                )
-                args = full.wrap_inputs(args)
-        # NB: do NOT wrap the forward in no_grad when `_requires_grad` is False.
-        # torch's requires_grad_(False) freezes parameters, it does not stop the
-        # forward from building the autograd graph; gating here severs grad for
-        # re-enabled sub-params (LoRA adapters) and upstream trainables. Freezing is
-        # enforced at the parameter level (see Module.requires_grad_).
-        fhooks_table = self._hooks("_forward_hooks")
-        fhooks = (
-            [self._unpack_hook(k, e, _GLOBAL_HOOK_META) for k, e in list(_GLOBAL_FORWARD_HOOKS.items())]
-            if _GLOBAL_FORWARD_HOOKS else []
-        )
-        if fhooks_table:
-            fhooks.extend(self._unpack_hook(k, e, meta) for k, e in list(fhooks_table.items()))
+        ret = None
         try:
-            ret = self._dispatch_call(*args, **kw)
-        except BaseException as exc:
-            # torch's always_call=True: the hook runs even when the forward
-            # raised. It gets None for the output there -- there is none.
-            # accelerate's offload hooks use this to move weights back off the
-            # GPU, so skipping it leaks device memory on every failed step.
-            always = [(f, i) for f, i in fhooks if i.get("always_call")]
-            if always:
-                self._run_always_call_forward_hooks(always, args, kw, exc)
-            raise
-        bohooks = self._hooks("_output_backward_hooks")
-        if bohooks:
-            if len(kw):
-                LOG.w("backward hook not support kw")
-            for key, entry in list(bohooks.items()):
-                func, _info = self._unpack_hook(key, entry, meta)
-                if isinstance(ret, Var):
-                    ret = grad_hooker((ret,), func)[0]
+            if _GLOBAL_FORWARD_PRE_HOOKS:
+                for key, entry in list(_GLOBAL_FORWARD_PRE_HOOKS.items()):
+                    func, info = self._unpack_hook(key, entry, _GLOBAL_HOOK_META)
+                    if info.get("with_kwargs") or (info.get("native_kwargs") and len(kw)):
+                        args_kw_result = func(self, args, kw)
+                    else:
+                        args_kw_result = func(self, args)
+                    if args_kw_result is None:
+                        continue
+                    if info.get("with_kwargs"):
+                        if isinstance(args_kw_result, tuple) and len(args_kw_result) == 2:
+                            args, kw = args_kw_result
+                        else:
+                            raise RuntimeError(
+                                "forward pre-hook with kwargs must return None or a tuple "
+                                f"of (new_args, new_kwargs), but got {args_kw_result}."
+                            )
+                    else:
+                        if not isinstance(args_kw_result, tuple):
+                            args_kw_result = (args_kw_result,)
+                        args = args_kw_result
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            pre = self._hooks("_forward_pre_hooks")
+            for key, entry in list(pre.items()) if pre else ():
+                func, info = self._unpack_hook(key, entry, meta)
+                # torch's forward_pre_hook convention:
+                #   default:          hook(module, args) -> None | new_args
+                #   with_kwargs=True: hook(module, args, kwargs) -> None | (new_args, new_kwargs)
+                # Torch's default pre-hook gets only (module, args), even when
+                # the forward has kwargs. The native register_pre_forward_hook
+                # keeps its older convention of receiving present kwargs.
+                if info.get("with_kwargs") or (info.get("native_kwargs") and len(kw)):
+                    args_kw_result = func(self, args, kw)
                 else:
-                    ret = grad_hooker(ret, func)
-        # Match torch's forward-hook calling convention:
-        #   default:            hook(module, args, output)
-        #   with_kwargs=True:   hook(module, args, kwargs, output)
-        # (torch passes kwargs *before* output). Older jittor code called
-        # the hook with 4 positional args whenever kwargs were present,
-        # which breaks every plain 3-arg torch hook -- e.g. transformers'
-        # output_hidden_states / output_attentions paths.
-        ret = self._run_forward_hooks(fhooks, args, kw, ret)
+                    args_kw_result = func(self, args)
+                if args_kw_result is None:
+                    continue
+                if info.get("with_kwargs"):
+                    # with_kwargs: torch requires a (new_args, new_kwargs) pair.
+                    if isinstance(args_kw_result, tuple) and len(args_kw_result) == 2:
+                        args, kw = args_kw_result
+                    else:
+                        raise RuntimeError(
+                            "forward pre-hook with kwargs must return None or a tuple "
+                            f"of (new_args, new_kwargs), but got {args_kw_result}."
+                        )
+                else:
+                    # no kwargs: torch replaces args with the return value, wrapping a
+                    # single non-tuple return in a 1-tuple.
+                    if not isinstance(args_kw_result, tuple):
+                        args_kw_result = (args_kw_result,)
+                    args = args_kw_result
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            bihooks = self._hooks("_input_backward_hooks")
+            if bihooks:
+                if len(kw):
+                    LOG.w("backward hook not support kw")
+                for key, entry in list(bihooks.items()):
+                    func, _info = self._unpack_hook(key, entry, meta)
+                    args = grad_hooker(args, func)
+            full_hooks = self._hooks("_full_backward_hooks")
+            if full_hooks:
+                from .flags import flags
+                if not flags.no_grad:
+                    full = _ModuleBackwardHooks(
+                        self,
+                        tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
+                    )
+                    args = full.wrap_inputs(args)
+            # NB: do NOT wrap the forward in no_grad when `_requires_grad` is False.
+            # torch's requires_grad_(False) freezes parameters, it does not stop the
+            # forward from building the autograd graph; gating here severs grad for
+            # re-enabled sub-params (LoRA adapters) and upstream trainables. Freezing is
+            # enforced at the parameter level (see Module.requires_grad_).
+            ret = self._dispatch_call(*args, **kw)
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            bohooks = self._hooks("_output_backward_hooks")
+            if bohooks:
+                if len(kw):
+                    LOG.w("backward hook not support kw")
+                for key, entry in list(bohooks.items()):
+                    func, _info = self._unpack_hook(key, entry, meta)
+                    if isinstance(ret, Var):
+                        ret = grad_hooker((ret,), func)[0]
+                    else:
+                        ret = grad_hooker(ret, func)
+            # Match torch's forward-hook calling convention:
+            #   default:            hook(module, args, output)
+            #   with_kwargs=True:   hook(module, args, kwargs, output)
+            # (torch passes kwargs *before* output). Older jittor code called
+            # the hook with 4 positional args whenever kwargs were present,
+            # which breaks every plain 3-arg torch hook -- e.g. transformers'
+            # output_hidden_states / output_attentions paths.
+            for hook_id, func, info in self._current_forward_hooks():
+                if info.get("always_call"):
+                    called_always_call_hooks.add(hook_id)
+                if info.get("with_kwargs"):
+                    res = func(self, args, kw, ret)
+                else:
+                    res = func(self, args, ret)
+                if res is not None:
+                    ret = res
+        except BaseException as exc:
+            # torch's always_call=True: the hook runs even when a pre-hook,
+            # forward, or another forward hook raised. It gets None for the
+            # output there -- there is none. Track executed hook IDs so an
+            # always_call hook never runs twice on the same invocation.
+            always = [
+                (func, info)
+                for hook_id, func, info in self._current_forward_hooks()
+                if info.get("always_call") and hook_id not in called_always_call_hooks
+            ]
+            if always:
+                self._run_always_call_forward_hooks(always, args, kw, exc, ret)
+            raise
         return full.wrap_outputs(ret) if full is not None else ret
 
     def register_forward_hook(self, func, *, prepend=False, with_kwargs=False, always_call=False):

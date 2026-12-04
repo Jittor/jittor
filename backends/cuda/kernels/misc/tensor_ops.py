@@ -134,6 +134,12 @@ def _prepare_cuda_repeat_offsets(x, repeats, dim, output_size):
     out0 = int(output_size)
     if out0 < 0:
         raise RuntimeError(f"repeat_interleave: output_size ({out0}) must be non-negative")
+    if _jittor_dtype_name(repeats.dtype) not in (
+        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
+    ):
+        raise RuntimeError(
+            f"repeat_interleave: repeats must be an integer tensor, got {repeats.dtype}"
+        )
     n = int(x.shape[dim])
     rep = repeats.reshape(-1).int64()
     if int(rep.shape[0]) == 1 and n != 1:
@@ -245,13 +251,16 @@ def _repeat_interleave_dim0_cuda(x, repeats, dim, output_size, cpu_source=None):
         @alias(out, out0)
         const int64_t total = out->num;
         const int n = x_shape0;
+        const int64_t out_rows = out_shape0;
         const int64_t inner = {inner};
-        jt_validate_repeat_counts(offsets_p, min_rep_p, n, {out0}LL);
-        int threads = 256;
-        int blocks = (int)((total + threads - 1) / threads);
-        if (blocks > 4096) blocks = 4096;
-        repeat_interleave_dim0_kernel<x_type, offsets_type, out_type>
-            <<<blocks, threads>>>(x_p, offsets_p, out_p, total, n, inner);
+        jt_validate_repeat_counts(offsets_p, min_rep_p, n, out_rows);
+        if (total > 0) {{
+            int threads = 256;
+            int blocks = (int)((total + threads - 1) / threads);
+            if (blocks > 4096) blocks = 4096;
+            repeat_interleave_dim0_kernel<x_type, offsets_type, out_type>
+                <<<blocks, threads, 0, cudaStreamPerThread>>>(x_p, offsets_p, out_p, total, n, inner);
+        }}
         ''',
         cpu_src=cpu_source() if cpu_source is not None else ""
     )

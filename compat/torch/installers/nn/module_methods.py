@@ -689,7 +689,8 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         param_cls = getattr(getattr(get_install_context(jt).target_namespace, "nn", None), "Parameter", None)
         for key, value in load_state.items():
             target = _find_state_target(self, key)
-            if is_wrapper_subclass(value) or is_wrapper_subclass(target):
+            if (is_wrapper_subclass(value) or is_wrapper_subclass(target)
+                    or (isinstance(value, jt.Var) and isinstance(target, jt.Var))):
                 owner, leaf = _find_state_owner(self, key)
                 if owner is not None and leaf is not None:
                     assigned = value

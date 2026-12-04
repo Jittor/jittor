@@ -601,6 +601,10 @@ def _interpolate(input=None, size=None, scale_factor=None,
                  **_kw):
     if input is None:
         input = _kw.pop("X")
+    if size is not None and recompute_scale_factor:
+        raise ValueError(
+            "recompute_scale_factor is not meaningful with an explicit size."
+        )
     ac = False if align_corners is None else align_corners
     if antialias:
         return _interpolate_antialiased(input, size, scale_factor, mode, ac, recompute_scale_factor)
@@ -616,6 +620,9 @@ def _interpolate(input=None, size=None, scale_factor=None,
             return _interpolate_2d_scale_factor(
                 input, scale_factor, mode, ac, recompute_scale_factor, _jt_interpolate,
             )
+        if input.ndim == 3 and mode == "nearest":
+            from jittor.nn.functional.interpolation import _nearest_interpolate_1d
+            return _nearest_interpolate_1d(input, size, scale_factor, recompute_scale_factor=recompute_scale_factor)
         return _jt_interpolate(input, size=size,
                                scale_factor=scale_factor, mode=mode,
                                align_corners=ac)

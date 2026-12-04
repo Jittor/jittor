@@ -17,10 +17,18 @@ static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, uint, uint>("
 static auto make_broadcast = op_constructor<VarPtr, Var*, Var*, uint, uint>("broadcast_to");
 static auto make_broadcast2 = op_constructor<VarPtr, Var*, NanoVector, uint, uint>("broadcast_to");
     
+static bool broadcast_shape_known(const Var* v) {
+    if (v->num < 0) return false;
+    for (size_t i = 0; i < v->shape.size(); ++i) {
+        if (v->shape[i] < 0) return false;
+    }
+    return true;
+}
+
 BroadcastToOp::BroadcastToOp(Var* x, Var* y, NanoVector dims) : x(x), y(y) {
     auto count = dims.size();
     // forward x if don't need broadcast
-    if (y->num>=0 && !count && !need_broadcast(x, y->shape)) {
+    if (broadcast_shape_known(x) && broadcast_shape_known(y) && !count && !need_broadcast(x, y->shape)) {
         forward(x);
         return;
     }
@@ -40,12 +48,14 @@ BroadcastToOp::BroadcastToOp(Var* x, Var* y, NanoVector dims) : x(x), y(y) {
             >> -(int64)ydim >> ", " >> ((int64)ydim - 1) >> "], requested dims: " >> dims >> ").";
         bcast_mask |= 1u << dim; 
     }
+    explicit_bcast_mask = bcast_mask;
+    explicit_keepdims_mask = keepdims_mask;
 }
 
 BroadcastToOp::BroadcastToOp(Var* x, Var* y, uint dims_mask, uint keepdims_mask) : x(x), y(y) {
     auto count = __builtin_popcount(dims_mask);
     // forward x if don't need broadcast
-    if (y->num>=0 && !count && !need_broadcast(x, y->shape)) {
+    if (broadcast_shape_known(x) && broadcast_shape_known(y) && !count && !need_broadcast(x, y->shape)) {
         forward(x);
         return;
     }
@@ -55,6 +65,8 @@ BroadcastToOp::BroadcastToOp(Var* x, Var* y, uint dims_mask, uint keepdims_mask)
     z = create_output(NanoVector(), x->dtype());
     bcast_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
+    explicit_bcast_mask = bcast_mask;
+    explicit_keepdims_mask = this->keepdims_mask;
 }
 
 BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, uint dims_mask, uint keepdims_mask) : x(x), y(nullptr), shape(shape) {
@@ -69,12 +81,14 @@ BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, uint dims_mask, uint keep
     z = create_output(NanoVector(), x->dtype());
     bcast_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
+    explicit_bcast_mask = bcast_mask;
+    explicit_keepdims_mask = this->keepdims_mask;
 }
 
 BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, NanoVector dims) : x(x), y(nullptr), shape(shape) {
     auto count = dims.size();
     // forward x if don't need broadcast
-    if (!count && !need_broadcast(x, shape)) {
+    if (broadcast_shape_known(x) && !count && !need_broadcast(x, shape)) {
         forward(x);
         return;
     }
@@ -99,6 +113,8 @@ BroadcastToOp::BroadcastToOp(Var* x, NanoVector shape, NanoVector dims) : x(x), 
             >> -(int64)ydim >> ", " >> ((int64)ydim - 1) >> "], requested dims: " >> dims >> ").";
         bcast_mask |= 1u << dim;
     }
+    explicit_bcast_mask = bcast_mask;
+    explicit_keepdims_mask = keepdims_mask;
 }
 
 bool BroadcastToOp::need_broadcast(const Var* x, const NanoVector& shape) {
@@ -123,7 +139,11 @@ VarPtr BroadcastToOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 }
 
 void BroadcastToOp::infer_shape() {
-    if (y && y->num>=0) {
+    bcast_mask = explicit_bcast_mask;
+    keepdims_mask = explicit_keepdims_mask;
+    bool dynamic_infer = !broadcast_shape_known(x) || (y && !broadcast_shape_known(y));
+    pending_dynamic_infer = true;
+    if (y && broadcast_shape_known(y)) {
         // shape of y is already solved, we can remove deps
         LOGvvvv << "Remove broadcast y deps" << y;
         shape = y->shape;
@@ -152,17 +172,39 @@ void BroadcastToOp::infer_shape() {
             zz[i] = yshape;
             continue;
         }
-        auto mask = ((xshape==1 && (yshape!=1 || !bx))&1) << i;
-        bcast_mask |= mask;
-        if (bx) keepdims_mask |= mask;
         int64 zs;
-        if ((xshape == 1 || yshape == 1) && (xshape != yshape)) {
-            zs = xshape * yshape;
+        if (xshape >= 0 && yshape >= 0) {
+            auto mask = ((xshape==1 && (yshape!=1 || !bx))&1) << i;
+            bcast_mask |= mask;
+            if (bx) keepdims_mask |= mask;
+            if ((xshape == 1 || yshape == 1) && (xshape != yshape)) {
+                zs = xshape * yshape;
+            } else {
+                USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match in broadcast_to at output dim " >> i
+                    >> ": cannot broadcast x" << x->shape << "to" << yshapes
+                    << "(conflicting sizes " >> xshape >> " vs " >> yshape >> ").";
+                zs = xshape;
+            }
         } else {
-            USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match in broadcast_to at output dim " >> i
-                >> ": cannot broadcast x" << x->shape << "to" << yshapes
-                << "(conflicting sizes " >> xshape >> " vs " >> yshape >> ").";
-            zs = xshape;
+            // Unresolved dynamic placeholder dimension (< 0): defer strict
+            // equality checks until dynamic producers resolve, keeping a
+            // negative placeholder bound unless the axis is statically empty.
+            if (xshape == 1 && !bx) {
+                bcast_mask |= 1u << i;
+                zs = yshape;
+            } else if (xshape == 1) {
+                bcast_mask |= 1u << i;
+                keepdims_mask |= 1u << i;
+                zs = yshape;
+            } else if (yshape == 1) {
+                zs = xshape;
+            } else if (xshape == 0 || yshape == 0) {
+                zs = 0;
+            } else {
+                int64 ax = xshape < 0 ? -xshape : xshape;
+                int64 ay = yshape < 0 ? -yshape : yshape;
+                zs = -std::max(ax, ay);
+            }
         }
         zz[i] = zs;
         xi--, yi--;
@@ -171,6 +213,7 @@ void BroadcastToOp::infer_shape() {
     NanoVector zshape;
     for (int i=0; i<zdim; i++) zshape.push_back(zz[i]);
     z->set_shape(zshape);
+    pending_dynamic_infer = dynamic_infer;
     // A one-element source is the one case the storage descriptor loses on.
     //
     // Describing an expand as strides over shared storage is what keeps a real
@@ -187,7 +230,7 @@ void BroadcastToOp::infer_shape() {
     // There is nothing to save by sharing four bytes, so a one-element source
     // keeps the computed form, whose output the fuser folds into the consumer
     // (`var_fused = 3` for a broadcast producer) instead of materializing.
-    expand_is_view = x->num != 1;
+    expand_is_view = !pending_dynamic_infer && broadcast_shape_known(x) && broadcast_shape_known(z) && x->num != 1;
     if (expand_is_view) {
         vector<int64> strides(zdim);
         for (int i=int(zdim)-1, xi=int(xdim)-1; i>=0; --i) {

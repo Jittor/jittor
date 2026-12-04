@@ -357,6 +357,16 @@ def grid_sampler(X, grid, mode, padding_mode, align_corners):
             f"grid_sample expects matching batch size and grid last dim {X.ndim - 2}, got "
             f"input {list(X.shape)} and grid {list(grid.shape)}"
         )
+    if any(int(s) <= 0 for s in X.shape[2:]):
+        raise RuntimeError(
+            f"grid_sampler(): expected input to have non-empty spatial dimensions, "
+            f"but input has sizes {list(X.shape)}"
+        )
+    if X.shape[0] == 0 or X.shape[1] == 0 or any(int(s) == 0 for s in grid.shape[1:-1]):
+        out_shape = (int(X.shape[0]), int(X.shape[1])) + tuple(int(s) for s in grid.shape[1:-1])
+        zero_x = X.reshape((-1,))[:0].sum().cast(X.dtype)
+        zero_g = grid.reshape((-1,))[:0].sum().cast(X.dtype)
+        return (zero_x + zero_g).broadcast(out_shape)
     if X.numel() <= 0:
         raise jt.JittorShapeError(
             f"grid_sample expects non-empty input, got input shape {list(X.shape)}"

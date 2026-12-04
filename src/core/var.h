@@ -107,7 +107,7 @@ struct Var final : Node {
     // Var, and no caller could ask "is this var sharing?" without knowing that
     // unwritten rule.
     Var* share_src = nullptr;
-    size_t share_offset = 0;
+    int64 share_offset = 0;
     AtomicStorageVersionPtr storage_mutation_version;
     inline StorageVersionPtr peek_storage_version() const {
         return storage_mutation_version.load();
@@ -188,12 +188,14 @@ struct Var final : Node {
     int64 numel();
     void set_shape(NanoVector shape);
     bool alloc(Allocator* allocator);
-    inline void share_with(Var* x, size_t offset = 0) {
+    inline void share_with(Var* x, int64 offset = 0) {
         CHECK_EXIST;
+        int64 new_offset = static_cast<int64>(x->storage_offset_bytes) + offset;
+        CHECK(new_offset >= 0) << "share_with negative storage offset" << new_offset;
         set_storage_version(x->storage_version_token());
         share_src = x;
         share_offset = offset;
-        storage_offset_bytes = x->storage_offset_bytes + offset;
+        storage_offset_bytes = static_cast<size_t>(new_offset);
     }
     // Whether alloc() still owes this var an aliased buffer.
     inline bool is_sharing() const { CHECK_EXIST; return share_src != nullptr; }

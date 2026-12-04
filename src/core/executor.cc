@@ -217,14 +217,21 @@ void Executor::flush_at_module_boundary() {
     }
 }
 
+static bool has_dynamic_shape(const Var* v) {
+    if (v->num < 0) return true;
+    for (size_t i = 0; i < v->shape.size(); ++i)
+        if (v->shape[i] < 0) return true;
+    return false;
+}
+
 void Executor::submit_pending(Var* target, bool force) {
     auto& pipeline = runtime_submission_pipeline();
     if (!target || pipeline.flush_active || target->is_finished()) return;
 
-    if (force || target->num < 0) {
+    if (force || has_dynamic_shape(target)) {
         PendingSubmissionScope scope(pipeline);
         run_sync({target}, false, false);
-        CHECK(target->num >= 0) << target << "has an unresolved dynamic shape";
+        CHECK(!has_dynamic_shape(target)) << target << "has an unresolved dynamic shape";
         return;
     }
 
@@ -386,8 +393,9 @@ static bool has_dynamic_inputs(const vector<Var*>& roots) {
         Op* op = stack.back();
         stack.pop_back();
         if (op->flag(OpFlags::_no_input_storage)) continue;
+        if (op->needs_shape_reinfer()) return true;
         for (auto* input : op->inputs()) {
-            if (input->num < 0) return true;
+            if (has_dynamic_shape(input)) return true;
             if (!input->is_finished() && !step_readout_ready(input)
                     && input->input() && !epoch.marked(input->input())) {
                 epoch.mark(input->input());
@@ -424,16 +432,35 @@ static void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots
             if (!input->is_finished() && !step_readout_ready(input) && input->input())
                 pending.emplace_back(input->input(), false);
     }
-    bool changed = false;
+    unordered_set<Var*> initially_dynamic;
     for (auto* op : ordered) {
         if (op->flag(OpFlags::_no_input_storage)) continue;
+        for (auto* input : op->inputs())
+            if (has_dynamic_shape(input))
+                initially_dynamic.insert(input);
+    }
+    unordered_set<Var*> dirty_vars;
+    for (auto* op : ordered) {
+        if (op->is_finished() || op->flag(OpFlags::_no_input_storage)) continue;
+        bool op_dirty = op->needs_shape_reinfer();
         for (auto* input : op->inputs()) {
-            if (input->num >= 0) continue;
-            executor.run_sync({input}, false, false);
-            CHECK(input->num >= 0) << "Dynamic input shape was not resolved";
-            changed = true;
+            if (dirty_vars.count(input)) op_dirty = true;
+            if (has_dynamic_shape(input)) {
+                executor.run_sync({input}, false, false);
+                CHECK(!has_dynamic_shape(input)) << "Dynamic input shape was not resolved";
+                dirty_vars.insert(input);
+                op_dirty = true;
+            } else if (initially_dynamic.count(input)) {
+                // Resolved as a side effect of an earlier recursive run_sync
+                // (e.g., another output of a multi-output producer like 2-D WhereOp).
+                dirty_vars.insert(input);
+                op_dirty = true;
+            }
         }
-        if (changed) op->infer_shape();
+        if (op_dirty) {
+            op->infer_shape();
+            for (auto* out : op->outputs()) dirty_vars.insert(out);
+        }
     }
 }
 
@@ -580,7 +607,7 @@ static bool may_run_async(const ExecPlan& plan) {
                 || op->is_op(external_kernel))
             return false;
         for (Var* out : op->outputs())
-            if (out->num < 0) return false;
+            if (has_dynamic_shape(out)) return false;
     }
     return plan.ops.size() > 0 && async_exec_single_thread() && async_exec_placed();
 }

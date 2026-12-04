@@ -178,7 +178,7 @@ def _indexing_index(op, x, dim, index, bounded):
             "%s: index must have the same number of dims as the input, but "
             "index is %d-D with shape %s and the input is %d-D with shape %s"
             % (op, index.ndim, list(index.shape), x.ndim, list(x.shape)))
-    if not bounded:
+    if not bounded or index.numel() == 0:
         return
     for axis in range(x.ndim):
         if axis != dim and index.shape[axis] > x.shape[axis]:
@@ -420,6 +420,11 @@ Example::
 
     '''
     dim = _indexing_dim("gather", x, dim)
+    if not isinstance(index, Var):
+        raise TypeError("gather: index must be a jt.Var, got %s"
+                        % type(index).__name__)
+    if index.numel() == 0:
+        return x.reshape((-1,))[:0].reshape(index.shape)
     _indexing_index("gather", x, dim, index, bounded=True)
     _ensure_cuda_indexing()
     result = try_dispatch("tensor.gather", x, dim, index)

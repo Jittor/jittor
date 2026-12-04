@@ -30,6 +30,7 @@
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/reshape_op.h"
 #include "ops/composite/clone_op.h"
+#include "ops/composite/strided_view_op.h"
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
@@ -508,16 +509,15 @@ static StorageCopy validate_storage_copy(Var* var, Var* source) {
         std::sort(dimensions.begin(), dimensions.end());
         return dimensions;
     };
-    int64 span = 1;
     bool target_dense = true;
-    if (!var->is_contiguous())
-        for (auto dimension : ordered_dimensions(var)) {
-            USER_CHECK(dimension.first >= span)
-                << "_copy_into needs non-overlapping storage; got strides"
-                << var->storage_strides << "for shape" << var->shape;
-            target_dense = target_dense && dimension.first == span;
-            span += (dimension.second-1) * dimension.first;
-        }
+    if (!var->is_contiguous()) {
+        vector<int64> var_strides(var->shape.size());
+        for (size_t d = 0; d < var->shape.size(); ++d)
+            var_strides[d] = var->storage_stride(d);
+        USER_CHECK(strides_are_non_overlapping(var->shape, var_strides, var->num, target_dense))
+            << "_copy_into needs non-overlapping storage; got strides"
+            << var->storage_strides << "for shape" << var->shape;
+    }
     bool overlap = false;
     if (source->allocator == var->allocator
             && source->allocation == var->allocation) {
@@ -605,6 +605,25 @@ void VarHolder::validate_copy_from(VarHolder* src) {
     src->sync(false, false);
     validate_logical_copy_alias(this, src);
     (void)validate_storage_copy(var, src->var);
+    if (view && view->base) {
+        for (const auto& step : view->steps) {
+            if (step.kind != VarViewStep::Strided) continue;
+            USER_CHECK(step.axes.size() == step.strides.size() && step.storage_offset >= 0)
+                << "Invalid strided view step";
+            int64 numel = 1;
+            vector<int64> st_vec(step.strides.size());
+            for (size_t d = 0; d < step.axes.size(); ++d) {
+                numel *= step.axes[d];
+                st_vec[d] = step.strides[d];
+            }
+            if (numel > 0) {
+                bool dense_unused = true;
+                USER_CHECK(strides_are_non_overlapping(step.axes, st_vec, numel, dense_unused))
+                    << "Cannot copy into an overlapping strided view; got strides"
+                    << step.strides << "for shape" << step.axes;
+            }
+        }
+    }
 }
 
 void materialize_step_values(const vector<Var*>& roots, bool device_sync) {
@@ -1005,8 +1024,13 @@ static auto make_transpose_view = op_constructor<VarPtr, Var*, NanoVector>("tran
 static auto make_storage_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 static auto make_storage_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
 static auto make_dtype_view = op_constructor<VarPtr, Var*, NanoVector, NanoString>("reinterpret_view");
+static auto make_strided_view = op_constructor<VarPtr, Var*, NanoVector, NanoVector, int64, int64>("strided_view");
+static auto make_strided_view_grad = op_constructor<VarPtr, Var*, Var*, NanoVector, NanoVector, int64, NanoVector, int64, int64>("strided_view");
 static VarPtr apply_view_step(Var* value, const VarViewStep& step,
                              bool physical = false) {
+    if (step.kind == VarViewStep::Strided)
+        return make_strided_view(value, NanoVector(step.axes), NanoVector(step.strides),
+                                 step.storage_offset, -1);
     if (step.kind == VarViewStep::Expand)
         return make_storage_broadcast(value, NanoVector(step.axes), NanoVector());
     if (step.kind == VarViewStep::Reshape)
@@ -1220,6 +1244,7 @@ bool VarHolder::view_base_is_trainable_leaf() {
                         || producer->is_op(op_ids::transpose())
                         || dynamic_cast<FuseTransposeOp*>(producer)
                         || producer->is_op(op_ids::broadcast_to())
+                        || producer->is_storage_view()
                         || constructor_view)
                     || producer->_inputs.empty())
                 break;
@@ -1314,7 +1339,19 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step) {
         }
     }
     steps.push_back(move(final_step));
-    view = new VarView{root, this, move(steps), nullptr, root->views, physical};
+    size_t phys_step_off = 0;
+    int64 phys_root_bytes = -1;
+    if (!physical) {
+        if (base->view && shares_physical_storage(var, base->var)) {
+            phys_step_off = base->view->physical_step_offset;
+            phys_root_bytes = base->view->physical_root_bytes;
+        } else {
+            phys_step_off = steps.size();
+            phys_root_bytes = var->num * static_cast<int64>(var->dsize());
+        }
+    }
+    view = new VarView{root, this, move(steps), nullptr, root->views, physical,
+                       phys_step_off, phys_root_bytes};
     if (root->views) root->views->prev = view;
     root->views = view;
     retain_python_view_base();
@@ -1444,6 +1481,19 @@ VarHolder* VarHolder::transpose_view_source() {
 // size [x_items(0) == y_items(1152)]"). Slices are left alone: they were
 // already only ever recorded against a compatible shape.
 static bool view_step_fits(Var* value, const VarViewStep& step) {
+    if (step.kind == VarViewStep::Strided) {
+        if (step.axes.size() != step.strides.size() || step.storage_offset < 0)
+            return false;
+        bool empty = false;
+        int64 hi = step.storage_offset;
+        for (int i = 0; i < (int)step.axes.size(); ++i) {
+            if (step.axes[i] == 0) empty = true;
+            if (step.axes[i] > 1) hi += (step.axes[i] - 1) * step.strides[i];
+        }
+        if (empty) return true;
+        int64 max_elems = static_cast<int64>(value->storage_span_bytes() / value->dsize());
+        return hi < max_elems;
+    }
     if (step.kind == VarViewStep::Reinterpret) {
         int64 target = 1;
         for (int i=0; i<(int)step.axes.size(); ++i) target *= step.axes[i];
@@ -1588,6 +1638,35 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
             for (int j=0; j<axes.size(); ++j) inverse_values[axes[j]] = j;
             NanoVector inverse = NanoVector::make(inverse_values.data(), inverse_values.size());
             updated = make_transpose_view(value, move(inverse));
+        } else if (steps[i].kind == VarViewStep::Strided) {
+            const auto& step = steps[i];
+            USER_CHECK(step.axes.size() == step.strides.size() && step.storage_offset >= 0)
+                << "Invalid strided view writeback step";
+            if (value->num == 0) {
+                updated = target;
+            } else {
+                vector<int64> st_vec(step.strides.size());
+                for (size_t d = 0; d < step.strides.size(); ++d) st_vec[d] = step.strides[d];
+                bool dense_unused = true;
+                USER_CHECK(strides_are_non_overlapping(step.axes, st_vec, value->num, dense_unused))
+                    << "Cannot write to a strided view with overlapping storage; got strides"
+                    << step.strides << "for shape" << step.axes;
+                int64 hi = step.storage_offset;
+                for (size_t d = 0; d < step.axes.size(); ++d)
+                    if (step.axes[d] > 1) hi += (step.axes[d] - 1) * step.strides[d];
+                USER_CHECK(hi < target->num)
+                    << "Strided view writeback offset" << hi << "exceeds target size" << target->num;
+                auto out_pos = strided_flat_offsets(
+                    step.axes, step.strides, step.storage_offset, target);
+                auto flat_target = make_storage_reshape(
+                    contiguous_storage(target).ptr, NanoVector({target->num}));
+                auto flat_value = make_storage_reshape(
+                    contiguous_storage(value).ptr, NanoVector({value->num}));
+                VarSlices vs(1);
+                vs.slices[0].set_var(out_pos.ptr);
+                auto flat_updated = make_setitem(flat_target.ptr, move(vs), flat_value.ptr, ns_void);
+                updated = make_storage_reshape(flat_updated.ptr, NanoVector(target->shape));
+            }
         } else if (steps[i].kind == VarViewStep::Reinterpret) {
             // Invert the byte interpretation, never a numeric cast. This
             // lets a later slice assignment write through the dtype view and
@@ -1611,6 +1690,7 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
 bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy) {
     if (!view || !view->base) return false;
     auto updated = view_assignment_value(view->base->var, view->steps, value);
+    record_inplace_write();
     view->base->rebind_view_result(move(updated), preserve_grad_policy);
     return true;
 }
@@ -1664,16 +1744,79 @@ bool VarHolder::copy_view_into(VarHolder* src) {
     vector<VarHolder*> destinations;
     vector<unique_ptr<VarHolder>> unique_destinations;
     vector<unique_ptr<VarHolder>> values;
+    // Prioritize contiguous / shorter-step-chain owners of materialized buffers
+    // so sibling views sharing the same physical allocation are covered once.
+    std::stable_sort(records.begin(), records.end(),
+        [](const auto& a, const auto& b) {
+            bool a_contig = a.first->var->is_contiguous();
+            bool b_contig = b.first->var->is_contiguous();
+            if (a_contig != b_contig) return a_contig;
+            return a.second.size() < b.second.size();
+        });
     for (auto& record : records) {
+        auto* destination = record.first;
+        // Skip siblings whose physical byte span is already completely covered
+        // by an earlier contiguous destination sharing the same allocation.
+        if (destination->var->mem_ptr && destination->var->allocator) {
+            auto dst_lo = reinterpret_cast<uintptr_t>(destination->var->mem_ptr);
+            auto dst_hi = dst_lo + static_cast<uintptr_t>(destination->var->storage_span_bytes());
+            bool already_covered = false;
+            for (VarHolder* prev : destinations) {
+                if (prev->var->allocator == destination->var->allocator
+                        && prev->var->allocation == destination->var->allocation
+                        && prev->var->is_contiguous() && prev->var->mem_ptr) {
+                    auto prev_lo = reinterpret_cast<uintptr_t>(prev->var->mem_ptr);
+                    auto prev_hi = prev_lo + static_cast<uintptr_t>(prev->var->size);
+                    if (prev_lo <= dst_lo && dst_hi <= prev_hi) {
+                        already_covered = true;
+                        break;
+                    }
+                }
+            }
+            if (already_covered) continue;
+        }
         VarPtr value(updated->var);
-        for (const auto& step : record.second) {
+        VarPtr prefix_value;
+        for (size_t s_idx = 0; s_idx < record.second.size(); ++s_idx) {
+            const auto& step = record.second[s_idx];
+            if (s_idx + 1 == record.second.size() && step.kind == VarViewStep::Strided)
+                prefix_value = VarPtr(value.ptr);
             USER_CHECK(view_step_fits(value.ptr, step))
                 << "_copy_view_into cannot refresh an incompatible retained view";
             value = apply_view_step(value.ptr, step);
         }
         unique_ptr<VarHolder> prepared(new VarHolder(move(value)));
         prepared->sync(false, false);
-        auto* destination = record.first;
+        // If this sibling is a read-only overlapping strided view whose owner
+        // allocation was not already covered above (e.g. parent transpose expired),
+        // refresh its contiguous physical backing span directly from `prefix_value`.
+        bool dense_unused = true;
+        vector<int64> dst_strides(destination->var->shape.size());
+        for (size_t d = 0; d < destination->var->shape.size(); ++d)
+            dst_strides[d] = destination->var->storage_stride(d);
+        if (!destination->var->is_contiguous()
+                && !strides_are_non_overlapping(
+                    destination->var->shape, dst_strides, destination->var->num, dense_unused)
+                && prefix_value.ptr && !record.second.empty()
+                && record.second.back().kind == VarViewStep::Strided) {
+            int64 span_elems = static_cast<int64>(
+                destination->var->storage_span_bytes() / destination->var->dsize());
+            int64 off_elems = record.second.back().storage_offset;
+            unique_ptr<VarHolder> backing(new VarHolder(
+                make_strided_view(destination->var, NanoVector({span_elems}), NanoVector({1}), 0, -1)));
+            backing->sync(false, false);
+            auto flat_prefix = make_storage_reshape(
+                contiguous_storage(prefix_value.ptr).ptr, NanoVector({prefix_value->num}));
+            prepared.reset(new VarHolder(
+                make_strided_view(flat_prefix.ptr, NanoVector({span_elems}), NanoVector({1}), off_elems, -1)));
+            prepared->sync(false, false);
+            destination = backing.get();
+            unique_destinations.push_back(move(backing));
+            validate_storage_copy(destination->var, prepared->var);
+            destinations.push_back(destination);
+            values.push_back(move(prepared));
+            continue;
+        }
         // A read-only expanded sibling repeats the same backing elements;
         // refreshing that backing storage is valid even though writing an
         // arbitrary expanded destination above is refused. Select each
@@ -1943,6 +2086,146 @@ VarHolder* VarHolder::storage_data_alias() {
     return alias;
 }
 
+VarHolder* VarHolder::strided_view(
+        NanoVector shape, NanoVector strides, int64 storage_offset) {
+    auto* out = new VarHolder(make_strided_view(
+        grad_input(), NanoVector(shape), NanoVector(strides), storage_offset, -1));
+    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset));
+    return out;
+}
+
+VarHolder* VarHolder::strided_view_from(
+        VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset) {
+    USER_CHECK(grad_src) << "strided_view_from requires a source tensor";
+    bool grad_enabled = !no_grad && grad_src->get_requires_grad();
+    VarPtr out_var;
+    if (grad_enabled) {
+        out_var = make_strided_view_grad(
+            grad_input(), grad_src->grad_input(),
+            NanoVector(shape), NanoVector(strides), storage_offset,
+            move(self_strides), self_offset, -1);
+    } else {
+        // Non-differentiable grad_src (e.g. dtype view `x.view(torch.float32)`
+        // or no_grad): share storage and version with `this`, never reconnect
+        // gradient tracking to `this`.
+        bool prev_no_grad = no_grad;
+        no_grad = true;
+        out_var = make_strided_view(
+            var, NanoVector(shape), NanoVector(strides), storage_offset, -1);
+        no_grad = prev_no_grad;
+    }
+    auto* out = new VarHolder(move(out_var));
+    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset));
+    if (!grad_enabled) {
+        bool is_detached_source = grad_src->var->is_stop_grad()
+            && (!grad_src->var->autograd_alias || !grad_src->var->autograd_alias->inherit_requires_grad);
+        if (is_detached_source) {
+            if (out->var->autograd_alias) {
+                auto state = out->var->autograd_alias;
+                state->source.reset();
+                state->inherit_requires_grad = false;
+                state->own_requires_grad = false;
+                state->created_without_grad = false;
+                state->recorded_view_history = false;
+                state->source_edge_enabled = false;
+            }
+            out->var->set_flag(VarFlags::_unrecorded_view, 0);
+            out->stop_grad();
+        } else if (!no_grad && !grad_src->get_requires_grad()) {
+            out->var->set_flag(VarFlags::_requires_grad_disabled, 1);
+        }
+    }
+    return out;
+}
+
+int64 VarHolder::physical_storage_numel() {
+    size_t elem_bytes = var->dsize();
+    if (view && !view->physical_storage && view->physical_root_bytes >= 0)
+        return elem_bytes > 0
+            ? view->physical_root_bytes / static_cast<int64>(elem_bytes)
+            : var->num;
+    if (view && view->physical_storage && view->base) {
+        int64 base_bytes = view->base->var->num
+            * static_cast<int64>(view->base->var->dsize());
+        return elem_bytes > 0
+            ? base_bytes / static_cast<int64>(elem_bytes)
+            : view->base->var->num;
+    }
+    if (elem_bytes > 0 && var->storage_offset_bytes > 0) {
+        size_t reach_bytes = var->storage_offset_bytes
+            + static_cast<size_t>(var->storage_span_bytes());
+        return std::max(var->num, static_cast<int64>(reach_bytes / elem_bytes));
+    }
+    return var->num;
+}
+
+VarHolder* VarHolder::strided_view_in_allocation(
+        NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset, int64 allocation_numel) {
+    bool grad_enabled = !no_grad && get_requires_grad();
+    VarPtr out_var;
+    if (grad_enabled) {
+        Var* src = grad_input();
+        out_var = make_strided_view_grad(
+            src, src, NanoVector(shape), NanoVector(strides), storage_offset,
+            move(self_strides), self_offset, allocation_numel);
+    } else {
+        bool prev_no_grad = no_grad;
+        no_grad = true;
+        out_var = make_strided_view(
+            var, NanoVector(shape), NanoVector(strides), storage_offset, allocation_numel);
+        no_grad = prev_no_grad;
+    }
+    auto* out = new VarHolder(move(out_var));
+    if (view && view->base) {
+        // Attach onto the logical writeback root using only the prefix steps
+        // up to the materialized allocation, followed by the new Strided step.
+        VarHolder* root = view->base;
+        vector<VarViewStep> steps;
+        size_t prefix_len = std::min(view->physical_step_offset, view->steps.size());
+        steps.reserve(prefix_len + 1);
+        for (size_t i = 0; i < prefix_len; ++i)
+            steps.push_back(view->steps[i]);
+        steps.emplace_back(move(shape), move(strides), storage_offset);
+        if (autograd_policy.stop_outputs_when_inputs_stopped) {
+            auto source = ensure_autograd_alias();
+            auto state = std::make_shared<AutogradAliasState>();
+            state->source = source;
+            state->version = source->version;
+            state->custom_backward_view = source->custom_backward_view;
+            state->creation_version = source->custom_backward_view
+                ? source->creation_version : *state->version;
+            state->created_without_grad = no_grad;
+            state->recorded_view_history = !no_grad && backward_grad_fn(out->var);
+            state->source_edge_enabled = get_requires_grad();
+            state->inherit_requires_grad = no_grad || !get_requires_grad();
+            state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
+            out->var->autograd_alias = move(state);
+            if (out->var->autograd_alias->inherit_requires_grad) {
+                if (out->var->is_stop_grad()
+                        && (out->var->dtype().is_float() || out->var->dtype().is_complex())) {
+                    auto st = out->var->autograd_alias;
+                    bool own_rg = st->own_requires_grad;
+                    out->start_grad();
+                    st->own_requires_grad = own_rg;
+                    out->var->autograd_alias = move(st);
+                }
+                out->var->set_flag(VarFlags::_unrecorded_view);
+                out->var->refresh_alias_requires_grad();
+            }
+        }
+        out->view = new VarView{root, out, move(steps), nullptr, root->views, false,
+                                prefix_len, allocation_numel * static_cast<int64>(var->dsize())};
+        if (root->views) root->views->prev = out->view;
+        root->views = out->view;
+        out->retain_python_view_base();
+    } else {
+        out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset));
+    }
+    return out;
+}
+
 bool VarHolder::has_leaf_accumulator() {
     if (!get_requires_grad() || var->flag(VarFlags::_unrecorded_view)) return false;
     auto state = var->autograd_alias;
@@ -2119,14 +2402,13 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool 
         replacement.set_stop_grad(false);
     }
     if (!detached) {
-        record_inplace_write();
         // `assign` is the in-place primitive every `x.foo_()` funnels through, so
         // this is the one place that has to know that an in-place write to a view
         // is a write to the thing it is a view of.
-        // Rebinding the base already refreshes this holder from the updated base.
-        // Keep that graph: replacing it again by the bare RHS would drop the old
-        // base's zero-gradient edge for a slice copy (Torch's CopySlices rule).
+        // Validate and build the view writeback BEFORE advancing the version
+        // counter so a rejected overlapping write does not poison saved tensors.
         if (write_through_view(replacement.ptr, preserve_grad_policy)) return this;
+        record_inplace_write();
     }
     note_rebind(this);
     drop_capture_record(this);

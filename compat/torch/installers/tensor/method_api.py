@@ -597,6 +597,18 @@ def _optimizer_update(self, value):
         return _ip(self, value, preserve_storage=True)
 
 
+class _CopyGradAnchor(_owner.jt.Function):
+    """Attach a zero-gradient edge to a overwritten differentiable view without mutating bytes."""
+
+    def execute(self, destination, source):
+        out = source.copy()
+        out.start_grad()
+        return out
+
+    def grad(self, gradient):
+        return _owner.jt.zeros_like(gradient), gradient
+
+
 class _DataAliasCopy(_owner.jt.Function):
     """Write shared data bytes while giving only the returned alias an edge."""
 
@@ -689,8 +701,12 @@ def _copy_(self, other, non_blocking=False):
     # the source receives the real incoming gradient, including broadcasting.
     if not _owner.jt.flags.no_grad and (self.requires_grad or src.requires_grad):
         self._validate_copy_from(src)
-        result = _DataAliasCopy()(self, src.clone())
-        self._update_copy_result(result)
+        if self._is_view():
+            staged = _CopyGradAnchor()(self, src.clone()) if (self.requires_grad and not src.requires_grad) else src.clone()
+            self._update_copy_result(staged)
+        else:
+            result = _DataAliasCopy()(self, src.clone())
+            self._update_copy_result(result)
         return self
     return _ip(self, src, preserve_storage=True)
 
@@ -2249,57 +2265,26 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
     return view.permute(*inverse)
 
 
-def _as_strided(self, size, stride, storage_offset=0):
-    size = [int(s) for s in size]
-    stride = [int(s) for s in stride]
-    flat = self.reshape(-1)
-    # The gather below can only reach `flat`'s own elements, so a view that
-    # reaches past them reads outside this tensor: on a device tensor that is an
-    # `cudaErrorIllegalAddress` at whatever CUDA call comes next, with nothing
-    # naming this one. torch validates the same thing and raises
-    # ("setStorage: sizes ..., strides ..., storage_offset ... are too large").
-    #
-    # Measured on the H3 TP2 request, whose failure was a `getitem` with a
-    # full-length int64 index: `388956160 // 64 * 65 + 1` was the top index
-    # against a 388956160-element buffer -- a view described one sixty-fourth
-    # too large. Nothing else in the failure pointed at `as_strided`.
-    #
-    # A caller whose view really does fit a *larger* allocation has to go
-    # through the storage (`Tensor.set_(storage, offset, size, stride)`), which
-    # is byte-addressed from the allocation origin and can serve a shard at a
-    # nonzero offset. Called on a *tensor*, `flat` below is that tensor's own
-    # elements and the request genuinely cannot be served from them: rejecting
-    # it is the honest answer, serving it by reading past them is not.
-    n = int(flat.shape[0]) if len(flat.shape) else 1
-    # A zero-length axis addresses nothing, so no tensor is too small for it.
-    # torch requires `storage_offset + sum((size - 1) * stride) + 1` elements
-    # only when the view *has* elements and otherwise checks nothing but the
-    # sign of the offset: `arange(10).as_strided((0,), (1,), 10)`, a `(3, 0, 2)`
-    # shape and every view of an empty tensor come back empty. The span below
-    # drops `s <= 0` axes but keeps `storage_offset`, so an empty view read as
-    # one starting past the end and was refused -- and with it `x.set_(y)` for
-    # an empty `y`, which is how layerwise offload swaps a parameter for a
-    # zero-element placeholder.
-    empty = any(s == 0 for s in size)
-    lo = hi = int(storage_offset)
-    for s, st in zip(size, stride):
-        if s <= 0:
-            continue
-        span = (s - 1) * st
-        if span >= 0:
-            hi += span
-        else:
-            lo += span
-    if int(storage_offset) < 0 or (not empty and (lo < 0 or hi >= n)):
-        raise ValueError(
-            "as_strided: sizes %s, strides %s, storage_offset %d are too large "
-            "for the %d element(s) this tensor can address (the view would span "
-            "[%d, %d])" % (tuple(size), tuple(stride), int(storage_offset), n, lo, hi))
-    if empty:
-        view = flat[:0].reshape(size)
-        view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
-        return view
-    view = _as_strided_as_view(flat, size, stride, int(storage_offset))
+def _as_strided_storage_base(tensor):
+    cur = tensor
+    seen = set()
+    while isinstance(cur, _NativeVar):
+        cid = id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        base_fn = getattr(cur, "_storage_view_base_object", None) or getattr(cur, "_view_base_object", None)
+        nxt = base_fn() if callable(base_fn) else None
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _as_strided_from_flat(flat, size, stride, offset):
+    if len(size) == 0:
+        return flat[offset : offset + 1].reshape(())
+    view = _as_strided_as_view(flat, size, stride, offset)
     if view is not None:
         return view
     g = get_install_context(_owner.jt).target_namespace
@@ -2310,9 +2295,73 @@ def _as_strided(self, size, stride, storage_offset=0):
         shp[d] = size[d]
         ar = ar.reshape(shp)
         idx = ar if idx is None else idx + ar
-    if storage_offset:
-        idx = idx + int(storage_offset)
+    if offset:
+        idx = idx + offset
     return flat[idx.reshape(-1)].reshape(size)
+
+
+def _as_strided(self, size, stride, storage_offset=None):
+    size = [int(s) for s in size]
+    stride = [int(s) for s in stride]
+    base = _as_strided_storage_base(self)
+    use_base = (
+        base is not self
+        and self._storage_view_is_physical()
+        and _jittor_dtype_name(base.dtype) == _jittor_dtype_name(self.dtype)
+        and int(base._storage_offset()) == 0
+        and base._storage_is_contiguous()
+    )
+    self_offset = int(self.storage_offset())
+    storage_offset = self_offset if storage_offset is None else int(storage_offset)
+    phys_numel = int(self._physical_storage_numel())
+    n = int(base.numel()) if use_base else phys_numel
+    empty = any(s == 0 for s in size)
+    lo = hi = storage_offset
+    for s, st in zip(size, stride):
+        if s <= 0:
+            continue
+        span = (s - 1) * st
+        if span >= 0:
+            hi += span
+        else:
+            lo += span
+    if storage_offset < 0 or (not empty and (lo < 0 or hi >= n)):
+        raise ValueError(
+            "as_strided: sizes %s, strides %s, storage_offset %d are too large "
+            "for the %d element(s) this tensor can address (the view would span "
+            "[%d, %d])" % (tuple(size), tuple(stride), storage_offset, n, lo, hi))
+    if empty:
+        empty_src = base if (use_base and not self.requires_grad) else self
+        view = empty_src.reshape(-1)[:0].reshape(size)
+        view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
+        return view
+    # Native zero-copy strided storage view over the underlying contiguous root
+    # for all non-negative strides (including non-divisible and 3-D+ strides),
+    # preserving standard differentiable view history, shared version counters,
+    # and write-through aliasing.
+    if all(st >= 0 for st in stride):
+        if use_base:
+            return base._strided_view_from(
+                self,
+                size,
+                stride,
+                storage_offset,
+                [int(st) for st in self.stride()],
+                self_offset,
+            )
+        if int(self._storage_offset()) == 0 and self._storage_is_contiguous():
+            return self._strided_view(size, stride, storage_offset)
+        if self._has_view_provenance() and not self._storage_view_is_physical():
+            return self._strided_view_in_allocation(
+                size,
+                stride,
+                storage_offset,
+                [int(st) for st in self.stride()],
+                self_offset,
+                phys_numel,
+            )
+    flat = self.reshape(-1)
+    return _as_strided_from_flat(flat, size, stride, storage_offset - self_offset)
 
 
 def _torch_where(self, *args):
