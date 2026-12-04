@@ -38,7 +38,7 @@ namespace jittor
         const vector<Var *> &vars,
         vector<vector<int64_t>> &shapes,
         vector<aclTensor *> &tensors,
-        int nchwPrefix)
+        int nchwPrefix, std::vector<aclTensor *> &pool)
     {
         for (auto *var : vars)
         {
@@ -50,8 +50,8 @@ namespace jittor
         for (int idx = 0; idx < vars.size(); idx++)
         {
             tensors.push_back(nullptr);
-            auto ret = CreateAclTensor(
-                shapes[idx], vars[idx]->mem_ptr, vars[idx]->size,
+            auto ret = AcquireAclTensor(
+                pool, shapes[idx], vars[idx]->mem_ptr, vars[idx]->size,
                 get_dtype(vars[idx]->dtype()), &tensors[idx],
                 idx < nchwPrefix);
             if (ret != ACL_SUCCESS) LOGf << name << ": normalization input tensor creation failed. ERROR:" << ret;
@@ -64,12 +64,12 @@ namespace jittor
 
     void BatchNormOpRunner::setupInputDesc()
     {
-        setupNormTensorDescs(name, in_, inputShapes, inputTensors, 1);
+        setupNormTensorDescs(name, in_, inputShapes, inputTensors, 1, scratch->descriptors);
     }
 
     void BatchNormOpRunner::setupOutputDesc()
     {
-        setupNormTensorDescs(name, out_, outputShapes, outputTensors, 1);
+        setupNormTensorDescs(name, out_, outputShapes, outputTensors, 1, scratch->descriptors);
     }
 
     void BatchNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
@@ -88,12 +88,12 @@ namespace jittor
 
     void BatchNormBackwardOpRunner::setupInputDesc()
     {
-        setupNormTensorDescs(name, in_, inputShapes, inputTensors, 2);
+        setupNormTensorDescs(name, in_, inputShapes, inputTensors, 2, scratch->descriptors);
     }
 
     void BatchNormBackwardOpRunner::setupOutputDesc()
     {
-        setupNormTensorDescs(name, out_, outputShapes, outputTensors, 1);
+        setupNormTensorDescs(name, out_, outputShapes, outputTensors, 1, scratch->descriptors);
     }
 
     void BatchNormBackwardOpRunner::executeOp(AclOpRegistry::const_iterator &it)

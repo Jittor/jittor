@@ -14,6 +14,7 @@ EXTERN_LIB void shutdown_acl_backend() noexcept;
 // kept instead of freed, and no stream is waited on for it (the stream may be
 // the one being recorded). Kept blocks go when the last graph does.
 EXTERN_LIB int acl_live_graphs();
+EXTERN_LIB const void* persistent_acl_scalar_data(const void* data, size_t size);
 EXTERN_LIB void acl_scalar_cache_release_retired();
 
 } // namespace jittor

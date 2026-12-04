@@ -31,9 +31,8 @@ namespace jittor {
 struct MappedMatmulOp : Op {
     static constexpr uint32 backend_mask = OpBackendAccelerator;
     Var* a, * b, * c;
+    Var* bias;
     // c = op(a) @ op(b), where op transposes the last two axes of an operand.
-    // At most one of the two: the descriptors these backends build present a
-    // single operand transposed, and the gradient below never asks for both.
     bool trans_a, trans_b;
     // Whether the backend may accumulate this float32 product at reduced
     // precision -- ACL's cubeMathType ALLOW_FP32_DOWN_PRECISION (HF32), which
@@ -44,6 +43,8 @@ struct MappedMatmulOp : Op {
     bool allow_reduced_precision;
 
     MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision);
+
+    MappedMatmulOp(Var* a, Var* b, Var* bias, bool allow_reduced_precision);
 
     const char* name() const override { return "mapped_matmul"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

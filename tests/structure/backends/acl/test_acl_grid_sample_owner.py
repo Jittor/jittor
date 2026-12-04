@@ -37,6 +37,18 @@ aclnnStatus aclnnGridSampler2DGetWorkspaceSize(const aclTensor*, const aclTensor
     bool, aclTensor*, uint64_t*, aclOpExecutor**);
 aclnnStatus aclnnGridSampler2D(void*, uint64_t, aclOpExecutor*, aclrtStream);
 ''')
+    (tmp_path / "aclnnop/aclnn_grid_sampler2d_backward.h").write_text(r'''
+#pragma once
+#include "aclnn_grid_sampler2d.h"
+#include <memory>
+struct aclBoolArray {};
+inline aclBoolArray* aclCreateBoolArray(const bool*, uint64_t) { return new aclBoolArray; }
+inline int aclDestroyBoolArray(const aclBoolArray* p) { delete p; return 0; }
+inline int aclnnGridSampler2DBackwardGetWorkspaceSize(const aclTensor*, const aclTensor*,
+        const aclTensor*, int64_t, int64_t, bool, const aclBoolArray*, aclTensor*, aclTensor*,
+        uint64_t*, aclOpExecutor**) { return 0; }
+inline int aclnnGridSampler2DBackward(void*, uint64_t, aclOpExecutor*, aclrtStream) { return 0; }
+''')
     (tmp_path / "grid_sample_op_acl.h").write_text(r'''
 #pragma once
 #include "aclnnop/aclnn_grid_sampler2d.h"
@@ -53,6 +65,7 @@ struct Var { Dtype type; Dtype dtype() const { return type; } };
 struct Check { bool ok; template<class T> Check& operator<<(const T&) { return *this; }
     ~Check() noexcept(false) { if (!ok) throw std::runtime_error("guard"); } };
 #define USER_CHECK(value) Check{bool(value)}
+#define CHECK(value) USER_CHECK(value)
 extern string soc;
 inline const char* acl_soc_name() { return soc.c_str(); }
 using AclOpRegistry = std::unordered_map<string, int>;
@@ -72,6 +85,10 @@ struct BaseOpRunner {
         assert(status == 0 && synchronize); launches++;
         assert(function(nullptr, workspaceSize, executor, nullptr) == 0);
     }
+};
+struct GridSampler2DBackwardOpRunner : BaseOpRunner {
+    GridSampler2DBackwardOpRunner();
+    void executeOp(AclOpRegistry::const_iterator&) override;
 };
 struct GridSampler2DOpRunner : BaseOpRunner {
     GridSampler2DOpRunner();
@@ -107,7 +124,7 @@ int main() {
     AclOpRegistry registry; auto it = registry.cbegin();
     runner.executeOp(it); assert(queries == 1 && launches == 1);
     for (int failure = 0; failure < 4; failure++) {
-        if (failure == 0) soc = "Ascend910B3";
+        if (failure == 0) soc = "Ascend910";
         if (failure == 1) { soc = "Ascend310P3"; b.type = ns_float32; }
         if (failure == 2) { b.type = ns_float16; runner.inputShapes[1][3] = 3; }
         if (failure == 3) { runner.inputShapes[1][3] = 2; runner.outputShapes[0][1] = 31; }

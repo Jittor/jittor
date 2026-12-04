@@ -38,6 +38,40 @@ static inline bool is_kept_op(Node* op) {
     return false;
 }
 
+#ifdef IS_ACL
+// A full, private reshape or autograd tape has no storage of its own.
+// Redirect its materializing producer, keeping both the view and tape edges.
+static Var* acl_slab_writer(Var* data, SmallVector<Var*, 4>& views) {
+    if (construction_target_backend(data) != BackendId::Acl || !data->is_contiguous()) return nullptr;
+    static OpId reshape = get_op_id("reshape"), tape = get_op_id("tape");
+    static OpId matmul = get_op_id("mapped_matmul");
+    Var* cur = data;
+    for (;;) {
+        auto* producer = cur->input();
+        if (!producer || producer->outputs().size() != 1 || cur->outputs().size() != 1
+                || cur->is_finished() || cur->allocator || cur->holder || cur->share_next
+                || cur->flag(VarFlags::_kept) || cur->flags.get(NodeFlags::_fetch))
+            return nullptr;
+        if (!cur->is_sharing()) {
+            if (!cur->is_contiguous() || producer->is_storage_view() || producer->flag(OpFlags::_custom_flag))
+                return nullptr;
+            return producer->is_op(matmul) || producer->is_op(op_ids::transpose()) ? cur : nullptr;
+        }
+        auto* base = cur->share_src;
+        // A whole-buffer permutation may have a strided intermediate even
+        // when the final slice value is dense (e.g. two inverse transposes).
+        // Rebase the allocation under these views without changing strides.
+        const bool permutation = producer->is_op(op_ids::transpose()) && producer->is_storage_view();
+        if ((!producer->is_op(reshape) && !producer->is_op(tape) && !permutation)
+                || !base || producer->inputs().front() != base || cur->share_offset
+                || cur->size != base->size || cur->dtype() != base->dtype())
+            return nullptr;
+        views.push_back(cur);
+        cur = base;
+    }
+}
+#endif
+
 static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
     root = v;
     offset = 0;
@@ -165,11 +199,22 @@ static void setitem_inplace(SetitemOp* op) {
            (!input_op 
             || input_op->inputs().size() == 0))))
         return;
-    if (data->allocator || data->is_sharing())
-        return;
-    auto data_op = data->input();
-    if (data_op->flag(OpFlags::_custom_flag))
-        return;
+    Var* writer = data;
+#ifdef IS_ACL
+    SmallVector<Var*, 4> views;
+    if (data->is_sharing()) {
+        if (!data->num || op->vs.n != 1 || !op->vs.slices[0].is_int()) return;
+        writer = acl_slab_writer(data, views);
+        if (!writer) return;
+    }
+#else
+    if (data->is_sharing()) return;
+#endif
+    auto* producer = writer->input();
+    // The destination can depend on a sibling output (e.g. another QKV
+    // gradient). Ordering their shared producer after it would create a cycle.
+    if (writer->allocator || !producer || producer->outputs().size() != 1
+            || producer->flag(OpFlags::_custom_flag)) return;
 
     // The value is computed straight into the region it is written to, and
     // the setitem itself then writes nothing -- so this is only right when the
@@ -259,9 +304,17 @@ static void setitem_inplace(SetitemOp* op) {
         if (!(cur_hi <= prev_lo || prev_hi <= cur_lo)) break;
         dep_input = prev_in;
     }
-    add_dependency(data->input(), dep_input->node());
-    data->share_with(dep_input, size);
-    rebase_saved_storage_versions(data);
+    add_dependency(producer, dep_input->node());
+    writer->share_with(dep_input, size);
+    rebase_saved_storage_versions(writer);
+#ifdef IS_ACL
+    // Propagate the owner's new storage token out through each unchanged view.
+    for (int i = (int)views.size() - 1; i >= 0; --i) {
+        auto* view = views[i];
+        view->share_with(view->share_src);
+        rebase_saved_storage_versions(view);
+    }
+#endif
     op->ns.set(GetitemOp::_inplace);
     // LOGir << input->shape << input->dtype() << data->shape << data->dtype() << vs << data->input();
     // LOGir << output;
@@ -419,7 +472,6 @@ static void getitem_contiguous_inplace(GetitemOp* op) {
 void SetitemOp::graph_optimize() {
     // LOGir << "hello graph_optimize";
     setitem_inplace(this);
-    (void*)setitem_inplace;
 }
 
 static bool all_fusable_consumers(Var* v) {
@@ -552,9 +604,7 @@ void GetitemOp::graph_optimize() {
     // setitem_grad_opt(this);
     // (void)getitem_inplace;
     getitem_inplace(this);
-    (void*)getitem_inplace;
     getitem_contiguous_inplace(this);
-    (void*)getitem_contiguous_inplace;
     getitem_to_fusable_reindex(this);
 }
 

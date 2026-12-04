@@ -322,3 +322,28 @@ def test_low_level_prefix_launch_checks_boundaries_without_bind_leaves():
             jt.core.graph_release(handle)
         replay.invalidate()
         blockers.clear()
+
+
+@pytest.mark.npu
+def test_device_graph_output_snapshots_survive_later_launches_and_release():
+    require_accelerator("acl")
+
+    class Pair(jt.nn.Module):
+        def execute(self, x):
+            return (x + x).reshape((4, 4)), x * x
+
+    feeds = [np.arange(16, dtype=np.float32) + offset for offset in range(10)]
+    replay = GraphReplay(Pair())
+    snapshots = []
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0), forbid_backend_fallbacks():
+        try:
+            for data in feeds:
+                snapshots.append(replay(_array(data, 2)))
+            assert replay.stats["graph"] > 0, replay._graph_refused
+            for src, pinned in zip(replay._capture.outputs, replay._graph_out):
+                assert pinned.is_finished and pinned._mem_ptr_now == src._mem_ptr_now
+        finally:
+            replay.invalidate()
+        for (first, second), data in zip(snapshots, feeds):
+            np.testing.assert_array_equal(first.numpy(), (2 * data).reshape((4, 4)))
+            np.testing.assert_array_equal(second.numpy(), data * data)

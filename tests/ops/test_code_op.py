@@ -12,6 +12,22 @@ import numpy as np
 from jittor import Function
 
 class TestCodeOp(unittest.TestCase):
+    def test_sibling_outputs_assigned_to_overlapping_slices(self):
+        with jt.flag_scope(use_cuda=0, lazy_execution=1, gopt_disable=0):
+            source = jt.array([1, 2, 3])
+            first, second = jt.code(
+                [source.shape, source.shape], [source.dtype, source.dtype], [source],
+                cpu_src="""
+                    for (int i = 0; i < in0_shape0; ++i) {
+                        @out0(i) = @in0(i) + 10;
+                        @out1(i) = @in0(i) + 20;
+                    }
+                """,
+            )
+            result = jt.setitem(jt.zeros((4,), source.dtype), slice(0, 3), first)
+            result = jt.setitem(result, slice(1, 4), second)
+            np.testing.assert_array_equal(result.numpy(), [11, 21, 22, 23])
+
     def test_repeated_source_can_use_distinct_headers_and_inputs(self):
         source = "for (int i=0; i<out_shape0; ++i) @out(i) = @in0(i) + OFFSET;"
         with jt.flag_scope(use_cuda=0), jt.no_grad():

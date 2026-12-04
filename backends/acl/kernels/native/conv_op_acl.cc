@@ -107,7 +107,7 @@ namespace jittor
         for (int idx = 0; idx < 2; idx++)
         {
             outputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, out_[idx]);
+            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, out_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": convolution gradient tensor creation failed. ERROR:" << ret;
         }
         // biasgrad nd format; no-bias joint gradients only request dx and dw.
@@ -118,7 +118,7 @@ namespace jittor
         }
         {
             outputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(outputShapes[2], out_[2]->mem_ptr, out_[2]->size, get_dtype(out_[2]->dtype()), &outputTensors[2], false);
+            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[2], out_[2]->mem_ptr, out_[2]->size, get_dtype(out_[2]->dtype()), &outputTensors[2], false);
             if (ret != ACL_SUCCESS) LOGf << name << ": bias gradient tensor creation failed. ERROR:" << ret;
         }
     }
@@ -149,12 +149,11 @@ namespace jittor
             outputMask[2] = false;
         }
         aclBoolArray *outMask = aclCreateBoolArray(outputMask, 3);
-        auto &biasShape = outputShapes.size() == 3
-            ? outputShapes[2] : inputShapes[2];
-        auto biasSizes = aclCreateIntArray(&biasShape[0], 1);
+        const int64_t bias_channels = inputShapes[0][1];  // dout is NCHW or NCDHW
+        auto biasSizes = aclCreateIntArray(&bias_channels, 1);
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(),
                             in_[1]->shape.size() == 5 ? "Conv3dBackward" : "Conv2dBackward");
-        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, false, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
+        ret = aclnnConvolutionBackwardGetWorkspaceSize(inputTensors[0], inputTensors[1], inputTensors[2], biasSizes, strides, pads, dilations, attr->is_transposed, outPads, attr->group, outMask, cube_math_type, outputTensors[0], outputTensors[1], outputTensors[2], &workspaceSize, &executor);
 
         launch(ret, aclnnConvolutionBackward, true);
 

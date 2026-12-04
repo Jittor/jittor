@@ -27,6 +27,9 @@ class _Tensor:
             result *= size
         return result
 
+    def _storage_is_contiguous(self):
+        return True
+
     def is_stop_grad(self):
         return True
 
@@ -66,8 +69,16 @@ def providers(monkeypatch):
         monkeypatch.setitem(sys.modules, name, package)
     native = sys.modules["jittor"]
     native.Var = _Tensor
-    native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0))
-    native.flags = SimpleNamespace(no_grad=1)
+    native.compiler = SimpleNamespace(has_acl=True)
+    native.core = SimpleNamespace(Var=_Tensor, dispatch_context=lambda tensors: ("acl", 0),
+                                  backend_device_name=lambda backend: "Ascend910B3")
+    def linear_layout(x, w, b):
+        return (x.ndim >= 1 and w.ndim == 2 and b.ndim == 1
+                and (x.numel() > 0 or x.shape[-1] == 0)
+                and w.shape[0] > 0 and x.shape[-1] == w.shape[1] and b.shape[0] == w.shape[0]
+                and all(v.dtype == "float32" and v._storage_is_contiguous() for v in (x, w, b)))
+    native.core._dense_fp32_linear_layout = linear_layout
+    native.flags = SimpleNamespace(no_grad=1, amp_reg=0)
     native.runtime = SimpleNamespace(use_cuda=1)
     native.ops = SimpleNamespace(arg_reduce=lambda *args: ("indices", "values"))
     # The real module, not a stub. `dispatch.py` gained
@@ -144,8 +155,8 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # A literal count is the canary that a new registration was deliberate.
     # The duplicate check above catches a name registered twice, but not a
     # kernel that appears because an import side effect grew the table.
-    # 51: Adds the measured 310P last-axis Euclidean inference subset.
-    assert len(operations) == 51, "ACL kernel count changed; update deliberately"
+    # Includes the 910B tensor, pooling and activation providers.
+    assert len(operations) == 64, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl
@@ -182,6 +193,15 @@ def test_acl_rejection_does_not_reenter_native_dispatch(providers):
 def test_acl_silu_routes_supported_dtypes_with_and_without_grad(providers, dtype, runner, no_grad, monkeypatch):
     monkeypatch.setattr(providers.native.flags, "no_grad", no_grad)
     source = _Tensor(dtype=dtype)
+    def mapped(inputs, kind, *options):
+        providers.calls.append((kind, inputs))
+        return source
+
+    providers.native.core.ops = SimpleNamespace(mapped_activation=mapped)
+    assert providers.neural._silu_acl(source) is source
+    assert providers.calls == [("silu", [source])]
+    providers.calls.clear()
+    monkeypatch.setattr(providers.neural, "soc_name", lambda: "Ascend310P")
     result = providers.neural._silu_acl(source)
     assert result is not None
     assert providers.calls == [
@@ -207,18 +227,39 @@ def test_acl_registered_call_preserves_operator_error(providers, monkeypatch):
     def failed(*args):
         raise RuntimeError("recorded ACL allocation failure")
 
-    monkeypatch.setattr(providers.tensor, "TriuACL", failed)
+    monkeypatch.setattr(providers.native.core, "ops", SimpleNamespace(mapped_triangular=failed), raising=False)
     with pytest.raises(RuntimeError, match="recorded ACL allocation failure"):
         providers.dispatch.try_dispatch("tensor.triu", _Tensor(), 0)
 
 
+def test_acl_linear_bias_dispatch_requires_dense_910b_fp32(providers, monkeypatch):
+    x, weight, bias = _Tensor((3, 2, 4)), _Tensor((6, 4)), _Tensor((6,))
+    supported = providers.neural.linear_bias_supported
+    assert supported(x, weight, bias)
+    assert not supported(x, weight, None)
+    assert not supported(x, weight, _Tensor((6,), dtype="float16"))
+    assert not supported(_Tensor((0, 4)), weight, bias)
+    assert not supported(x, _Tensor((6, 8)), bias)
+    with monkeypatch.context() as m:
+        m.setattr(weight, "_storage_is_contiguous", lambda: False)
+        assert not supported(x, weight, bias)
+    with monkeypatch.context() as m:
+        m.setattr(providers.native.flags, "amp_reg", 1)
+        assert not supported(x, weight, bias)
+    with monkeypatch.context() as m:
+        m.setattr(providers.native.flags, "no_grad", 0)
+        assert supported(x, weight, bias)
+    monkeypatch.setattr(providers.neural, "soc_name", lambda: "Ascend310P")
+    assert not supported(x, weight, bias)
+
+
 def test_acl_matrix_transpose_flags_reach_the_shared_provider(providers):
     x = _Tensor((2, 4, 4))
-    providers.neural.bmm_acl(x, x, trans_a=False, trans_b=True)
-    assert providers.calls[0] == ("BmmACL", "construct", (True,), {})
+    providers.neural.bmm_acl(x, x, trans_a=True, trans_b=True)
+    assert providers.calls[0] == ("BmmACL", "construct", (True, True), {})
     providers.calls.clear()
-    providers.neural.matmul_acl(x, x, trans_b=True)
-    assert providers.calls[0] == ("MatmulACL", "construct", (True,), {})
+    providers.neural.matmul_acl(x, x, trans_a=True, trans_b=True)
+    assert providers.calls[0] == ("MatmulACL", "construct", (True, True), {})
 
 
 @pytest.mark.parametrize(
@@ -284,27 +325,17 @@ def test_acl_pool_uses_canonical_output_geometry(
     providers.native.Function = Function
     launches = []
 
-    def record_pool(name, inputs, output_dtypes, output_shapes, attributes):
-        launches.append((name, output_shapes, attributes))
-        return [_Tensor(shape, dtype) for shape, dtype in zip(output_shapes, output_dtypes)]
-
+    def record_pool(inputs, kernel_size, stride, pads, shape, maximum, ceil, include_pad):
+        launches.append((maximum, include_pad))
+        return [_Tensor(shape, inputs[0].dtype)]
+    providers.native.core = SimpleNamespace(ops=SimpleNamespace(mapped_pool=record_pool))
     pool_source = (KERNELS / "ops/pool_op.py").read_text(encoding="utf-8")
     pool_tree = ast.parse(pool_source)
     pool_tree.body = [node for node in pool_tree.body
                       if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-                      and node.name in {"PoolACL", "_output_size_fn", "_pool_program"}]
-
-    def record_program(name, input_count, output_count, attributes):
-        return name, attributes
-
-    def record_emit(program, inputs, output_dtypes, output_shapes):
-        return record_pool(program[0], inputs, output_dtypes, output_shapes, program[1])
-
-    namespace = {"jt": providers.native, "acl_program": record_program,
-                 "acl_emit": record_emit, "_POOL_PROGRAMS": {}, "_pool_output_size": None,
-                 # The stripped AST keeps only PoolACL's geometry path; the
-                 # SoC gate stays open so the canonical launch is what runs.
-                 "kernel_available": lambda *_args, **_kwargs: True}
+                      and node.name in {"PoolACL", "_output_size_fn"}]
+    namespace = {"jt": providers.native, "_pool_output_size": None,
+                 "kernel_available": lambda *_: True}
     exec(compile(pool_tree, "<actual_pool_acl>", "exec"), namespace)
     monkeypatch.setattr(providers.neural, "PoolACL", namespace["PoolACL"])
     value = _Tensor((1, 2, size, size))
@@ -313,8 +344,7 @@ def test_acl_pool_uses_canonical_output_geometry(
     )
     assert result.shape == (1, 2, expected, expected)
     assert geometry_calls == [(size, kernel, stride, padding, ceil_mode)] * 2
-    assert launches[0][0] == ("Maxpool" if op == "maximum" else "Avgpool")
-    assert launches[0][2]["countIncludePad"] is False
+    assert launches == [(op == "maximum", False)]
 
 
 @pytest.mark.parametrize(

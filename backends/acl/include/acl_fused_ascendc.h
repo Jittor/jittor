@@ -19,6 +19,10 @@ namespace jittor
 {
     struct FusedOp;
 
+    using AclAscendLaunch = void (*)(void**, uint32_t, uint32_t, void*);
+    AclAscendLaunch acl_ascendc_kernel(const char* source);
+    int acl_vector_cores();
+
     // Runs `fop` as a single generated AscendC kernel. Returns false without
     // any side effect when the group is not eligible or the feature is off,
     // in which case the caller must run its normal per-node path.

@@ -145,6 +145,10 @@ def cross(input, other, dim=-1):
         res = backend_op("linalg_pair")(input, other, int(dim), 3)
         if res is not None:
             return res
+    from jittor._runtime.dispatch import try_dispatch
+    native = try_dispatch("tensor.cross", input, other, dim)
+    if native is not None:
+        return native
     a1 = input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(2,)]-input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(1,)]
     a2 = input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(0,)]-input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(2,)]
     a3 = input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(1,)]-input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(0,)]

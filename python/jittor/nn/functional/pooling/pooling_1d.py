@@ -2,7 +2,7 @@
 
 import math
 import jittor as jt
-from jittor._runtime.dispatch import backend_op
+from jittor._runtime.dispatch import backend_op, try_dispatch
 
 _BACKEND_AVG_POOL = backend_op("avg_pool")
 _BACKEND_MAX_POOL = backend_op("max_pool")
@@ -13,7 +13,10 @@ def _with_batch_dim(x, operation):
     if x.ndim == 3:
         return operation(x)
     if x.ndim == 2:
-        return operation(x.unsqueeze(0)).squeeze(0)
+        result = operation(x.unsqueeze(0))
+        if isinstance(result, tuple):
+            return tuple(v.squeeze(0) for v in result)
+        return result.squeeze(0)
     raise jt.JittorShapeError(
         "pool1d expected a 2-D (C, L) or 3-D (N, C, L) input, but got a %d-D "
         "input of shape %s." % (x.ndim, list(x.shape)))
@@ -48,11 +51,19 @@ def _adaptive_avg_pool1d_batched(x, *, output_size):
     return xx.reduce("mean", [3])
 
 
+def _one(value):
+    if isinstance(value, (tuple, list)):
+        if len(value) != 1:
+            raise ValueError("pool1d requires one spatial parameter")
+        return value[0]
+    return value
+
+
 def _max_pool1d_parameters(kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):
-    assert dilation == 1, "MaxPool1d: dilation>1 not supported"
-    p_kernel_size = kernel_size
-    p_stride = stride if stride else kernel_size
-    p_padding = padding
+    assert _one(dilation) == 1, "MaxPool1d: dilation>1 not supported"
+    p_kernel_size = _one(kernel_size)
+    p_stride = p_kernel_size if stride is None else _one(stride)
+    p_padding = _one(padding)
     p_ceil_mode = ceil_mode
     p_return_indices = return_indices
     return {
@@ -72,6 +83,9 @@ def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
 
 
 def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
+    native = try_dispatch("nn.max_pool1d", x, kernel_size, stride, padding, ceil_mode, return_indices)
+    if native is not None:
+        return native
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
     if ceil_mode:
@@ -91,9 +105,9 @@ def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, s
 
 
 def _avg_pool1d_parameters(kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True):
-    p_kernel_size = kernel_size
-    p_stride = stride if stride else kernel_size
-    p_padding = padding
+    p_kernel_size = _one(kernel_size)
+    p_stride = p_kernel_size if stride is None else _one(stride)
+    p_padding = _one(padding)
     p_ceil_mode = ceil_mode
     p_count_include_pad = count_include_pad
     return {
@@ -114,6 +128,9 @@ def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride
 
 
 def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
+    native = try_dispatch("nn.avg_pool1d", x, kernel_size, stride, padding, ceil_mode, count_include_pad)
+    if native is not None:
+        return native
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
     if ceil_mode:

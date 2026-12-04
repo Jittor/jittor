@@ -644,6 +644,8 @@ namespace jittor
             for (int i = 0; triples[i]; i++)
             {
                 string t = "/usr/include/" + string(triples[i]) + "/c++/" + chosen;
+                if (access((t + "/bits/c++config.h").c_str(), R_OK) != 0)
+                    t = best + "/" + triples[i];
                 if (access((t + "/bits/c++config.h").c_str(), R_OK) == 0)
                     out += " -I" + t;
             }
@@ -813,7 +815,7 @@ namespace jittor
             }
             if (!reusable)
             {
-                string cc_tmp = cc + ".tmp" + S((int)getpid());
+                string cc_tmp = base + ".tmp" + S((int)getpid()) + ".cc";
                 string so_tmp = so + ".tmp" + S((int)getpid());
                 jit_compiler::write(cc_tmp, src);
                 string log = base + ".log";
@@ -1213,6 +1215,9 @@ namespace jittor
         std::unordered_map<const void *, std::shared_ptr<const Plan>> plan_cache;
 
     } // namespace
+
+    AclAscendLaunch acl_ascendc_kernel(const char* source) { return build_or_get(source); }
+    int acl_vector_cores() { return vector_cores(); }
 
     int64 acl_ascendc_fused_count() { return fused_count; }
     int64 acl_ascendc_fused_node_count() { return fused_node_count; }

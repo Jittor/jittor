@@ -369,6 +369,10 @@ def logsumexp(input, dim, keepdim=False):
     from . import (
         jt,
     )
+    from jittor._runtime.dispatch import try_dispatch
+    native = try_dispatch("nn.logsumexp", input, dim, keepdim)
+    if native is not None:
+        return native
     # Large FP32 last-axis CUDA reductions are used by TRL's selective
     # log-softmax. The generated reduction can use unordered atomics; select
     # the fixed-order backend only when its placement and layout contract holds.

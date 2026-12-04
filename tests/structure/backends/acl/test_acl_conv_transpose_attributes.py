@@ -14,6 +14,6 @@ def test_omitted_transpose_mode_matches_false_and_true_has_distinct_data(monkeyp
     omitted = data("Conv2d", original)
     assert omitted == data("Conv2d", dict(original, is_transposed=False))
     assert omitted != data("Conv2d", dict(original, is_transposed=True))
-    # Transpose is an inference-only extension of the forward schema. Existing
-    # backward programs keep their original schema and cannot silently opt in.
-    assert "is_transposed" not in attributes.SCHEMAS["Conv2dBackward"]
+    backward = data("Conv2dBackward", original)
+    assert backward == data("Conv2dBackward", dict(original, is_transposed=False))
+    assert backward != data("Conv2dBackward", dict(original, is_transposed=True))

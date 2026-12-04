@@ -165,15 +165,16 @@ def test_no_execute_op_owner_keeps_a_hand_rolled_launch_tail():
     assert len(owners) >= 60, owners
 
 
-def test_the_two_owners_that_keep_their_own_sync_are_the_documented_ones():
+def test_caller_side_syncs_belong_to_documented_multi_launch_paths():
     """``syncRun()`` at a call site is allowed but has to be accounted for.
 
     The AdamW loop synchronises once after its last step instead of once per
-    tensor, and the staged product path after freeing its intermediates. Any
-    third owner is a tail growing back.
+    tensor. The staged product synchronises after freeing its intermediates.
+    The direct AscendC SGD launch honours diagnostic sync after its last batch.
     """
     assert acl_launch_tails.caller_side_syncs(ROOT) == {
         "adamw_op_acl.cc:AdamWListOpRunner": 1,
+        "fused_sgd_op_acl.cc:FusedSgdOpRunner": 1,
         "reduce_op_acl.cc:ReduceOpRunner": 1,
     }
 
@@ -931,7 +932,7 @@ int acl_result = ACL_SUCCESS;
 aclTensor descriptor;
 std::ostringstream diagnostic;
 #define LOGf diagnostic
-int CreateAclTensor(const vector<int64_t>& shape, void* data, int64_t size,
+int AcquireAclTensor(vector<aclTensor*>& pool, const vector<int64_t>& shape, void* data, int64_t size,
                     int dtype, aclTensor** tensor, bool nchw) {
     assert(shape == vector<int64_t>({2, 3}));
     assert(data != nullptr && size == 24 && dtype == 7);
@@ -940,6 +941,8 @@ int CreateAclTensor(const vector<int64_t>& shape, void* data, int64_t size,
     return acl_result;
 }
 struct BatchNormOpRunner {
+    struct Scratch { vector<aclTensor*> descriptors; } storage;
+    Scratch* scratch = &storage;
     string name = "BatchNorm";
     vector<Var*> in_, out_;
     vector<vector<int64_t>> inputShapes, outputShapes;

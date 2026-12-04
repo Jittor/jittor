@@ -56,23 +56,42 @@ class UpsampleNearest2dACL:
 
 
 
+class _BilinearResize(jt.Function):
+    def __init__(self, geometry, transpose=False):
+        self.geometry, self.transpose = geometry, transpose
+
+    def execute(self, x):
+        name = "UpsampleBilinear2dBackward" if self.transpose else "UpsampleBilinear2d"
+        shape = tuple(self.geometry["inputSize"])
+        if not self.transpose:
+            shape = shape[:2] + tuple(self.geometry["outputSize"])
+        return _upsample_cmd(name, [x], x.dtype, shape, attribute_program(name, self.geometry))
+
+    def grad(self, dout):
+        return _BilinearResize(self.geometry, not self.transpose)(dout)
+
+
 class UpsampleBilinear2dACL:
-    """Size-based bilinear inference with either corner alignment."""
+    """Size-based bilinear sampling with either corner alignment."""
 
     def __call__(self, input, output_size, align_corners=False):
-        if not getattr(jt.flags, "no_grad", 0):
-            raise RuntimeError("ACL bilinear resize currently requires no_grad")
         if input.ndim != 4:
             raise ValueError("bilinear 2-D upsample expects a 4-D input")
         output_size = tuple(int(size) for size in output_size)
         if len(output_size) != 2 or any(size <= 0 for size in output_size):
             raise ValueError("output_size must contain two positive dimensions")
-        attr_code = attribute_program("UpsampleBilinear2d", {
+        geometry = {
             "outputSize": list(output_size), "inputSize": list(input.shape),
             "alignCorners": bool(align_corners),
-        })
-        return _upsample_cmd("UpsampleBilinear2d", [input], input.dtype,
-                             tuple(input.shape[:2]) + output_size, attr_code)
+        }
+        if jt.flags.no_grad:
+            return _upsample_cmd("UpsampleBilinear2d", [input], input.dtype,
+                                 tuple(input.shape[:2]) + output_size,
+                                 attribute_program("UpsampleBilinear2d", geometry))
+        from .._soc import soc_name
+        if not soc_name().startswith("Ascend910B"):
+            raise RuntimeError("ACL bilinear resize gradients require Ascend910B")
+        return _BilinearResize(geometry)(input)
 
 
 class UpsampleBicubic2dACL(UpsampleNearest2dACL):

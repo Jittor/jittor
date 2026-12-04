@@ -57,7 +57,7 @@ def test_grid_sample_declines_other_soc_grad_and_unverified_semantics(monkeypatc
     supports = neural.grid_sample_supported
     with jt.no_grad():
         assert supports(x, grid)
-        for name in ("Ascend910B3", "Ascend910", ""):
+        for name in ("Ascend910", ""):
             monkeypatch.setattr(neural, "soc_name", lambda: name)
             assert not supports(x, grid)
         monkeypatch.setattr(neural, "soc_name", lambda: "Ascend310P3")

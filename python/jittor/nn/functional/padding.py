@@ -3,7 +3,7 @@
 import operator
 
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.dispatch import backend_op, dispatch_context
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
 
 _BACKEND_PAD4D = backend_op("pad4d")
 
@@ -104,6 +104,10 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
         # Avoid emitting a scalar multi-axis ReindexOp with overflow checks
         # for a no-op pad while preserving PyTorch's non-aliasing copy contract.
         return jt.core.ops.copy(x)
+
+    native = try_dispatch("nn.pad", x, padding, mode, value)
+    if native is not None:
+        return native
 
     if mode == "constant":
         acl_pad = _backend_hooks.acl_constant_pad

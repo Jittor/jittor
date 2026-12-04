@@ -2,7 +2,7 @@
 
 import math
 import jittor as jt
-from jittor._runtime.dispatch import backend_op
+from jittor._runtime.dispatch import backend_op, try_dispatch
 
 _BACKEND_MAX_POOL = backend_op("max_pool")
 from ._checks import expect_rank
@@ -64,6 +64,10 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             x, kernel_size, stride, padding,
             ceil_mode, count_include_pad)
     expect_rank(x, 5, "max_pool3d" if op == "maximum" else "min_pool3d")
+    if op == "maximum":
+        native = try_dispatch("nn.max_pool3d", x, kernel_size, stride, padding, ceil_mode, return_indices)
+        if native is not None:
+            return native
     N,C,D,H,W = x.shape
     d, h, w = (
         _pool_output_size(size, kernel, stride, padding, ceil_mode)

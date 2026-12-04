@@ -15,6 +15,7 @@ gradients never leak into the zeros a reader sees.
 """
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -64,6 +65,27 @@ class TestZeroGradReuse(unittest.TestCase):
             hand = [h - 0.1 * g for h, g in zip(hand, grads)]
             for got, want in zip(model.parameters(), hand):
                 np.testing.assert_allclose(got.numpy(), want, rtol=1e-4, atol=1e-5)
+
+    def test_gradient_and_cached_zero_have_different_dtype_requirements(self):
+        from jittor.optim.base import _grad_matches_param, _zero_matches_grad
+
+        parameter = jt.ones((2, 3), dtype="float32")
+        gradient = jt.ones((2, 3), dtype="float16")
+        self.assertTrue(_grad_matches_param(parameter, gradient))
+        self.assertFalse(_zero_matches_grad(parameter, gradient))
+        self.assertFalse(_grad_matches_param(parameter, gradient.reshape((3, 2))))
+
+    def test_pending_host_copy_uses_the_effective_device_check(self):
+        from jittor.optim import base
+
+        gradient = jt.ones((3,))
+        zero = jt.zeros_like(gradient)
+        zero._pending_host_copy = True
+        with mock.patch.object(base, "_effective_device", wraps=base._effective_device) as device:
+            expected = base._effective_device(zero) == base._effective_device(gradient)
+            device.reset_mock()
+            self.assertEqual(base._zero_matches_grad(zero, gradient), expected)
+            self.assertEqual(device.call_count, 2)
 
     def test_two_optimizers_do_not_share_the_cache(self):
         # The cache is per instance; a class attribute would be shared by every

@@ -27,6 +27,8 @@ struct TransposeOp : Op {
     // that wants dense memory. Flip it with `transpose_storage_view=1` and
     // benchmark before making it the default.
     bool storage_view = false;
+    bool acl_matrix = false;
+    bool is_last_two() const;
     bool is_storage_view() const override { return storage_view; }
 
     const char* name() const override { return "transpose"; }

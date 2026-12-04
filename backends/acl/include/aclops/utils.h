@@ -18,6 +18,8 @@ namespace jittor
     // cube unit that cannot run FP32 with KEEP_DTYPE.
     const char* acl_soc_name();
     bool acl_soc_supports_bfloat16();
+    bool acl_910b_broadcast();
+    bool acl_foldable_dtype(NanoString dtype);
     bool acl_soc_supports_fp32_cube();
     // Fails unless FP32 cube math can run on this SoC or the caller opted
     // into down-conversion, so matmul/bmm/conv report the opt-in identically.
@@ -26,7 +28,8 @@ namespace jittor
     aclError CreateAclTensor(const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                              aclDataType dataType, aclTensor **tensor, bool use_nchw = false, const Var* storage = nullptr);
 
-    aclError CreateFakeTransAclTensor(std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+    aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
+                                      std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
                                       aclDataType dataType, aclTensor **tensor, bool use_nchw = false, const Var* storage = nullptr);
 
     // Descriptor recycling for the per-operator launch path.

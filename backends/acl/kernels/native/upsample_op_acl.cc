@@ -1,3 +1,4 @@
+#include <aclnnop/aclnn_upsample_bilinear_2d_backward.h>
 #include "upsample_op_acl.h"
 #include <aclnnop/aclnn_upsample_bicubic_2d.h>
 
@@ -65,6 +66,31 @@ namespace jittor
             inputTensors[0], outputSize.get(), attr->alignCorners, 0.0, 0.0,
             outputTensors[0], &workspaceSize, &executor);
         launch(ret, aclnnUpsampleBilinear2d, true);
+    }
+
+    UpsampleBilinear2dBackwardOpRunner::UpsampleBilinear2dBackwardOpRunner()
+        : BaseOpRunner("UpsampleBilinear2dBackward")
+    {
+        use_nchw = true;
+    }
+
+    void UpsampleBilinear2dBackwardOpRunner::executeOp(
+        AclOpRegistry::const_iterator &it)
+    {
+        auto attr = dynamic_cast<UpsampleBilinear2dAttr *>(op_attr.get());
+        USER_CHECK(attr && attr->inputSize.size() == 4 && attr->outputSize.size() == 2)
+            << "ACL bilinear resize gradient requires NCHW geometry";
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> outputSize(
+            aclCreateIntArray(attr->outputSize.data(), attr->outputSize.size()),
+            aclDestroyIntArray);
+        std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)> inputSize(
+            aclCreateIntArray(attr->inputSize.data(), attr->inputSize.size()),
+            aclDestroyIntArray);
+        if (!outputSize || !inputSize) LOGf << name << ": aclCreateIntArray failed";
+        ret = aclnnUpsampleBilinear2dBackwardGetWorkspaceSize(
+            inputTensors[0], outputSize.get(), inputSize.get(), attr->alignCorners, 0.0, 0.0,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnUpsampleBilinear2dBackward, true);
     }
 
     UpsampleNearest2dBackwardOpRunner::UpsampleNearest2dBackwardOpRunner()

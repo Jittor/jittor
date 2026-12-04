@@ -35,14 +35,17 @@ namespace jittor
     {
     }
 
+    void TransposeOpRunner::set_axes(const NanoVector &axes)
+    {
+        for (size_t i = 0; i < axes.size(); ++i) scratch->transpose_axes.push_back(axes[i]);
+    }
+
     void TransposeOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<ReduceAttr *>(op_attr.get());
 
-        aclIntArray *dim = nullptr;
-
-        dim = aclCreateIntArray(attr->axes.data(), attr->axes.size());
-        bool keepdims = attr->keepdims;
+        const auto &axes = attr ? attr->axes : scratch->transpose_axes;
+        aclIntArray *dim = aclCreateIntArray(axes.data(), axes.size());
 
         ret = aclnnPermuteGetWorkspaceSize(inputTensors[0], dim, outputTensors[0], &workspaceSize, &executor);
 

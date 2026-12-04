@@ -25,6 +25,18 @@ namespace jittor
         return name;
     }
 
+    bool acl_910b_broadcast()
+    {
+        static const bool enabled = std::strncmp(acl_soc_name(), "Ascend910B", 10) == 0;
+        return enabled;
+    }
+
+    bool acl_foldable_dtype(NanoString dtype)
+    {
+        return dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16
+            || dtype == ns_int32 || dtype == ns_int64 || dtype == ns_bool;
+    }
+
     bool acl_soc_supports_bfloat16()
     {
         static const bool value =
@@ -161,34 +173,11 @@ namespace jittor
         return *tensor == nullptr ? ACL_ERROR_FAILURE : ACL_SUCCESS;
     }
 
-    aclError CreateFakeTransAclTensor(std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
-                                      aclDataType dataType, aclTensor **tensor, bool use_nchw, const Var* storage)
+    static aclError acquire_descriptor(std::vector<aclTensor *> &pool,
+                                       const std::vector<int64_t> &shape, void *deviceAddr,
+                                       aclDataType dataType, aclTensor **tensor,
+                                       const AclTensorLayout &layout)
     {
-        // strides and the storage view follow the original shape; the last two
-        // axes are only swapped afterwards, exactly as before.
-        AclTensorLayout layout;
-        describe_tensor(shape.data(), shape.size(), use_nchw, storage, layout);
-        int n = shape.size();
-        if (n > 1)
-        {
-            std::swap(shape[n - 1], shape[n - 2]);
-            std::swap(layout.strides[n - 1], layout.strides[n - 2]);
-            // storage_dims aliases shape unless the storage was packed above,
-            // so the swap is already reflected in the storage view.
-        }
-        // 调用aclCreateTensor接口创建aclTensor
-        *tensor = nullptr;
-        *tensor = aclCreateTensor(shape.data(), shape.size(), dataType, layout.strides, 0,
-                                  layout.format, layout.storage_dims, layout.storage_rank, deviceAddr);
-        return *tensor == nullptr ? ACL_ERROR_FAILURE : ACL_SUCCESS;
-    }
-
-    aclError AcquireAclTensor(std::vector<aclTensor *> &pool,
-                              const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
-                              aclDataType dataType, aclTensor **tensor, bool use_nchw, const Var* storage)
-    {
-        AclTensorLayout layout;
-        describe_tensor(shape.data(), shape.size(), use_nchw, storage, layout);
         *tensor = nullptr;
         // Measured on CANN 9.1.1: aclInitTensor treats viewDimsNum == 0 as
         // "leave the view alone" and returns ACL_SUCCESS, so a recycled
@@ -215,6 +204,35 @@ namespace jittor
         *tensor = aclCreateTensor(shape.data(), shape.size(), dataType, layout.strides, 0,
                                   layout.format, layout.storage_dims, layout.storage_rank, deviceAddr);
         return *tensor == nullptr ? ACL_ERROR_FAILURE : ACL_SUCCESS;
+    }
+
+    aclError AcquireAclTensor(std::vector<aclTensor *> &pool,
+                              const std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+                              aclDataType dataType, aclTensor **tensor, bool use_nchw, const Var* storage)
+    {
+        AclTensorLayout layout;
+        describe_tensor(shape.data(), shape.size(), use_nchw, storage, layout);
+        return acquire_descriptor(pool, shape, deviceAddr, dataType, tensor, layout);
+    }
+
+    aclError AcquireFakeTransAclTensor(std::vector<aclTensor *> &pool,
+                                       std::vector<int64_t> &shape, void *deviceAddr, int64_t size,
+                                       aclDataType dataType, aclTensor **tensor, bool use_nchw, const Var* storage)
+    {
+        AclTensorLayout layout;
+        const size_t rank = shape.size();
+        CHECK(rank >= 2);
+        describe_tensor(shape.data(), rank, use_nchw, storage, layout);
+        // View dimensions and strides transpose together. Storage dimensions
+        // still describe the underlying matrix, including a folded batch.
+        int64_t physical[kMaxAclRank];
+        if (layout.storage_dims == shape.data()) {
+            std::copy(shape.begin(), shape.end(), physical);
+            layout.storage_dims = physical;
+        }
+        std::swap(shape[rank - 2], shape[rank - 1]);
+        std::swap(layout.strides[rank - 2], layout.strides[rank - 1]);
+        return acquire_descriptor(pool, shape, deviceAddr, dataType, tensor, layout);
     }
 
     void RecycleAclTensor(std::vector<aclTensor *> &pool, aclTensor *tensor)

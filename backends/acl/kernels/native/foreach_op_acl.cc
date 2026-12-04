@@ -30,7 +30,7 @@ namespace jittor
                                        coefficients.data());
     }
 
-    const aclTensor *ForeachOpRunner::coefficient(size_t index) const
+    aclTensor *ForeachOpRunner::coefficient(size_t index) const
     {
         if (index >= coefficients.size())
             LOGf << name << ": foreach coefficient" << index

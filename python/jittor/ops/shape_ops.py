@@ -620,6 +620,9 @@ def tril(input: Var, diagonal:int=0) -> Var:
         res = _BACKEND_SHAPE(input, 0, int(diagonal), 3)
         if res is not None:
             return res
+    result = try_dispatch("tensor.tril", input, diagonal)
+    if result is not None:
+        return result
     nd = input.ndim
     if nd >= 2:
         d = int(diagonal)

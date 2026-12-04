@@ -401,10 +401,10 @@ def _real_imag(value):
     return value, None
 
 
-def _fft_core(value, size, dim, inverse, norm=None):
+def _fft_core(value, size, dim, inverse, norm=None, keep=None):
     probe = value.real if isinstance(value, _ComplexNumber) else value
     if dispatch_context(probe).backend == "cuda":
-        fast = _cufft_1d(value, size, dim, inverse, norm=norm)
+        fast = _cufft_1d(value, size, dim, inverse, norm=norm, keep=keep)
         if fast is not None:
             return fast
     value, restore = _to_last(value, dim)
@@ -413,6 +413,10 @@ def _fft_core(value, size, dim, inverse, norm=None):
     imag = _resize_last(imag0, size) if imag0 is not None else None
     length = real.shape[-1]
     cosine, sine = _dft_mats(length, inverse, real)
+    if keep is not None and keep < length:
+        # Each row is one output frequency. A real FFT needs only this
+        # prefix, including the Nyquist bin for an even-length input.
+        cosine, sine = cosine[:keep], sine[:keep]
 
     out_real = jt.matmul(real, cosine.transpose(1, 0))
     out_imag = jt.matmul(real, sine.transpose(1, 0))
@@ -520,17 +524,7 @@ def rfft(input, n=None, dim=-1, norm=None):
                 return res
     length = input.shape[dim] if n is None else n
     keep = length // 2 + 1
-    probe = input.real if isinstance(input, _ComplexNumber) else input
-    if dispatch_context(probe).backend == "cuda":
-        fast = _cufft_1d(input, n, dim, False, norm=norm, keep=keep)
-        if fast is not None:
-            return fast
-    full = _fft_core(input, n, dim, False, norm)
-    real, imag = full.real, full.imag
-    slices = [slice(None)] * real.ndim
-    slices[dim if dim >= 0 else dim + real.ndim] = slice(0, keep)
-    selection = tuple(slices)
-    return _make_complex(real[selection], imag[selection])
+    return _fft_core(input, n, dim, False, norm, keep=keep)
 
 
 def _resize_at(value, dim, size):

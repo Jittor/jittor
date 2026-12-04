@@ -1,10 +1,13 @@
 #pragma once
+#include <algorithm>
 #include "utils.h"
 #include "acl_jittor.h"
 #include "runtime/device_state.h"
 
 namespace jittor
 {
+    struct NanoVector;
+
     using AclExecuteLauncher = std::function<aclnnStatus(
         void *, uint64_t, aclOpExecutor *, aclrtStream)>;
 
@@ -25,11 +28,30 @@ namespace jittor
         // per-operator state.
         std::vector<aclTensor *> descriptors;
 
+        // Optional descriptor-only input shapes for a folded BroadcastToOp.
+        const NanoVector *aligned_shapes[3] = {};
+
+        // Keep the inner dimension buffers across leases too. Custom runners
+        // still see empty inputShapes/outputShapes on construction.
+        using Shapes = std::vector<std::vector<int64_t>>;
+        Shapes savedInputs, savedOutputs;
+        std::vector<int64_t> transpose_axes;
+        static void prepare(Shapes &shapes, Shapes &saved, size_t count)
+        {
+            shapes.swap(saved);
+            shapes.resize(count);
+            for (auto &shape : shapes) shape.clear();
+        }
+
         void reset()
         {
+            std::fill_n(aligned_shapes, 3, nullptr);
+            transpose_axes.clear();
             in_.clear();
             out_.clear();
+            inputShapes.swap(savedInputs);
             inputShapes.clear();
+            outputShapes.swap(savedOutputs);
             outputShapes.clear();
             inputTensors.clear();
             outputTensors.clear();
@@ -75,6 +97,13 @@ namespace jittor
 
         // Common functionality for adding input/output variables
         void add(Var *v, bool is_input);
+
+        void add_broadcast_input(Var *v, const NanoVector &shape)
+        {
+            INTERNAL_ASSERT(in_.size() < 3);
+            scratch->aligned_shapes[in_.size()] = &shape;
+            add(v, true);
+        }
 
         virtual void setupInputDesc();
 

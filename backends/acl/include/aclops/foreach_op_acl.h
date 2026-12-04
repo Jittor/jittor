@@ -32,7 +32,7 @@ namespace jittor
         // One stream-ordered upload for every coefficient the launch sequence
         // needs, read back in the order they were staged.
         void stageCoefficients(const std::vector<float> &values);
-        const aclTensor *coefficient(size_t index) const;
+        aclTensor *coefficient(size_t index) const;
 
         // Tensor lists over a contiguous run of the runner's descriptors. The
         // list takes those descriptors over, so a run can be listed once.

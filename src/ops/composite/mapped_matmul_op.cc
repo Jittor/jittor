@@ -14,7 +14,7 @@ namespace jittor {
 static auto make_mapped_matmul =
     op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("mapped_matmul");
 
-MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision) : a(a), b(b), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
+MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool allow_reduced_precision) : a(a), b(b), bias(nullptr), trans_a(trans_a), trans_b(trans_b), allow_reduced_precision(allow_reduced_precision) {
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
@@ -26,14 +26,14 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
     USER_CHECK(a->dtype() == b->dtype())
         << "mapped_matmul operands must have the same dtype, but got a:"
         << a->dtype() << "b:" << b->dtype();
-    // Both transposed is unreachable, not merely unsupported: a forward is
-    // built with at most one transpose and the gradient below preserves that.
-    // Saying so here keeps a backend descriptor -- which can present exactly
-    // one operand transposed -- from having to invent an answer.
-    USER_CHECK(!(trans_a && trans_b))
-        << "mapped_matmul transposes at most one operand; transpose the other"
-        << "one in the graph instead";
     c = create_output(nullptr, a->dtype());
+}
+
+MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, Var* bias, bool allow_reduced_precision)
+    : MappedMatmulOp(a, b, false, true, allow_reduced_precision) {
+    USER_CHECK(bias->dtype() == ns_float32 && a->dtype() == bias->dtype())
+        << "biased mapped_matmul requires two float32 matrices and a matching bias vector";
+    this->bias = bias;
 }
 
 VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
@@ -42,6 +42,23 @@ VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // own gradient. Written back in the pre-transpose layout, so no transpose
     // node is introduced, and with the reduced-precision setting of the
     // forward rather than of whenever the backward is built.
+    static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, uint, uint>("reduce");
+    if (bias && a->shape.size() >= 1 && a->shape.size() != 2) {
+        static auto reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+        static auto contiguous = op_constructor<VarPtr, Var*>("contiguous");
+        const int64 rows = out->num / b->shape[0];
+        VarPtr dense;
+        if (!dout->is_contiguous()) dense = contiguous(dout);
+        auto g = reshape(dense ? dense.ptr : dout, {rows, b->shape[0]});
+        if (v_index == 2) return make_reduce(g, ns_add, 1u, 0u);
+        if (v_index == 0)
+            return reshape(make_mapped_matmul(g, b, false, false, allow_reduced_precision), a->shape);
+        auto x = reshape(a, {rows, a->shape[a->shape.size()-1]});
+        return make_mapped_matmul(g, x, true, false, allow_reduced_precision);
+    }
+    if (v_index == 2) {
+        return make_reduce(dout, ns_add, 1u, 0u);
+    }
     if (v_index == 0) {
         if (trans_a)
             return make_mapped_matmul(b, dout, trans_b, 1, allow_reduced_precision);
@@ -53,6 +70,19 @@ VarPtr MappedMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 }
 
 void MappedMatmulOp::infer_shape() {
+    if (bias && a->shape.size() >= 1 && a->shape.size() != 2) {
+        USER_CHECK(a->is_contiguous() && b->shape.size() == 2
+                && b->shape[1] == a->shape[a->shape.size()-1] && b->shape[0] > 0
+                && bias->shape == NanoVector{b->shape[0]}) << "invalid stacked linear geometry";
+        NanoVector shape;
+        for (uint i = 0; i + 1 < a->shape.size(); ++i) shape.push_back_check_overflow(a->shape[i]);
+        shape.push_back_check_overflow(b->shape[0]);
+        c->set_shape(shape);
+        return;
+    }
+    if (bias)
+        USER_CHECK(a->shape.size() == 2 && b->shape.size() == 2 && bias->shape.size() == 1
+                && bias->shape[0] == b->shape[0]) << "mapped_matmul bias shape mismatch";
     auto adim = a->shape.size();
     auto bdim = b->shape.size();
     USER_CHECKop(adim,>=,2) << "mapped_matmul operands are matrices; a is" << a->shape;
@@ -93,6 +123,7 @@ void MappedMatmulOp::jit_prepare(JK& jk) {
     // path. Measured back to back against the keyless variant on Ascend950PR,
     // the difference was inside the noise of a shared device (12.8 vs 13.0
     // us/launch for a 32x32 product), so the launch census is free.
+    if (bias) jk << "«B:1";
     jk << "«T:" << a->dtype() << "«R:" << a->shape.size()
        << "«Ta:" << (trans_a ? 'T' : 'N') << "«Tb:" << (trans_b ? 'T' : 'N');
 }

@@ -181,7 +181,8 @@ struct Check {
 };
 #define INTERNAL_ASSERT(value) Check{bool(value)}
 using aclTensor = int;
-const std::map<std::string, int>& acl_op_registry() {
+using AclOpRegistry = std::map<std::string, int>;
+const AclOpRegistry& acl_op_registry() {
     static const std::map<std::string, int> entries{{"registered", 1}};
     return entries;
 }
@@ -213,12 +214,14 @@ ADAPTER
 int main() {
     AclExecutionRunner<Runner, false>("direct", 0).run();
     AclExecutionRunner<Runner>("registered", 0).run();
-    assert(setups == 4 && executes == 2 && destroys == 4 && drains == 0);
+    // The fused planner supplies its validated iterator directly.
+    AclExecutionRunner<Runner>("preflight-entry", 0).run(acl_op_registry().cbegin());
+    assert(setups == 6 && executes == 3 && destroys == 6 && drains == 0);
     for (int failure : {1, 2}) {
         try { AclExecutionRunner<Runner, false>("direct", failure).run(); assert(false); }
         catch (int value) { assert(value == failure); }
     }
-    assert(setups == 7 && executes == 3 && destroys == 7 && drains == 2);
+    assert(setups == 9 && executes == 4 && destroys == 9 && drains == 2);
 }
 '''
     result = _compile_and_run(tmp_path, "runner", harness.replace("ADAPTER", runner))
@@ -232,11 +235,17 @@ def test_preflight_and_execution_share_launcher_keys_before_any_fallback_migrati
     assert fallback.index("AclCpuFallbackScope restore") < fallback.index("migrate_to_cpu(")
     assert "try_exec_and_fallback_cpu" not in source
     assert 'LOGir << "fallback cpu"' not in source
-    assert "dispatch_acl_checked(fused_acl_unsupported(ops)" in source
-    assert source.count("op.name = fused_acl_name(current_op);") == 6
+    sequence = _declaration(source, "static void exec_acl_sequence(")
+    assert sequence.index("prepare_node(op, node)") < sequence.index("execute_node(current_op")
+    assert sequence.index("return fallback_cpu(fused, unsupported)") < sequence.index("out->alloc(")
+    single = _declaration(source, "static void exec_single_node(")
+    assert single.index("dispatch_acl_checked(prepare_node(") < single.index("execute_node(")
+    execute = _declaration(source, "static void execute_node(")
+    assert execute.count("op.run(node.entry)") == 6
+    assert "runner.run(node.entry)" in execute
     assert "AclExecutionRunner<ArgReduceOpRunner, false>" in source
     assert "AclExecutionRunner<AdamWListOpRunner, false>" in source
     for variant in ("ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin", "ReduceProd", "Select", "Expand"):
-        assert 'return "' + variant + '"' in source
+        assert 'lookup("' + variant + '")' in source
     registration = (ROOT / "backends/acl/src/acl_jittor.cc").read_text()
     assert '{"ReduceProd", AclOpFunctions::direct(aclnnProd)}' in registration

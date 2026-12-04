@@ -28,6 +28,7 @@
 #include "utils/str_utils.h"
 #include "aclnn/aclnn.h"
 #include "matmul_op_acl.h"
+#include <aclnnop/aclnn_addmm.h>
 
 namespace jittor
 {
@@ -37,33 +38,63 @@ namespace jittor
     void MatMulOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
+        scratch->prepare(inputShapes, scratch->savedInputs, input_num);
+        for (size_t i = 0; i < input_num; ++i)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
-            {
-                shape.push_back(in_[input_idx]->shape[j]);
+            auto &shape = inputShapes[i];
+            const auto &dims = in_[i]->shape;
+            if (i == 0 && input_num == 3 && dims.size() != 2) {
+                CHECK(in_[i]->is_contiguous() && dims.size() && in_[1]->shape[0] > 0);
+                shape = {out_[0]->num / in_[1]->shape[0], dims[dims.size()-1]};
+                continue;
             }
-            inputShapes.push_back(shape);
+            shape.resize(dims.size());
+            for (int j = 0; j < dims.size(); ++j) shape[j] = dims[j];
         }
         for (int idx = 0; idx < input_num; idx++)
         {
             inputTensors.push_back(nullptr);
-            if ((jt_name == "matmul_trans_1" && idx == 1) || (jt_name == "matmul_trans_0" && idx == 0))
+            if ((idx == 0 && (trans_a || jt_name == "matmul_trans_0"))
+                    || (idx == 1 && (trans_b || jt_name == "matmul_trans_1")))
             {
-                auto ret = CreateFakeTransAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireFakeTransAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": transposed input tensor creation failed. ERROR:" << ret;
             }
             else
             {
-                auto ret = CreateAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
             }
         }
     }
+    void MatMulOpRunner::setupOutputDesc()
+    {
+        if (in_.size() != 3 || in_[0]->shape.size() == 2)
+            return BaseOpRunner::setupOutputDesc();
+        auto* y = out_[0];
+        CHECK(y->is_contiguous() && y->shape[y->shape.size()-1] > 0);
+        scratch->prepare(outputShapes, scratch->savedOutputs, 1);
+        outputShapes[0] = {y->num / y->shape[y->shape.size()-1], y->shape[y->shape.size()-1]};
+        outputTensors.resize(1, nullptr);
+        CHECK(AcquireAclTensor(scratch->descriptors, outputShapes[0], y->mem_ptr, y->size,
+                               get_dtype(y->dtype()), &outputTensors[0], use_nchw, y) == ACL_SUCCESS);
+    }
+
     void MatMulOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         acl_check_fp32_cube(cube_math_type, in_[0]->dtype(), "MatMul");
+        // Linear supplies the optional bias in its original [out_features] shape.
+        if (inputTensors.size() == 3) {
+            static float one = 1.0f;
+            static const std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> unit(
+                aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+            CHECK(unit != nullptr);
+            ret = aclnnAddmmGetWorkspaceSize(inputTensors[2], inputTensors[0],
+                inputTensors[1], unit.get(), unit.get(), outputTensors[0],
+                cube_math_type, &workspaceSize, &executor);
+            launch(ret, aclnnAddmm, true);
+            return;
+        }
         ret = aclnnMatmulGetWorkspaceSize(inputTensors[0], inputTensors[1], outputTensors[0], cube_math_type, &workspaceSize, &executor);
         launch(ret, aclnnMatmul, true);
     }

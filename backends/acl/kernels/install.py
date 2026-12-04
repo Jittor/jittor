@@ -8,6 +8,11 @@ from .ops.flashattention_op import scaled_dot_product_attention_acl
 KERNELS = (
     ("linalg.vector_norm", normalization.vector_norm_acl),
     ("clamp.scalar", tensor._clamp_acl),
+    ("math.atan2", tensor.atan2_acl),
+    ("nn.logsumexp", tensor.logsumexp_acl),
+    ("tensor.cross", tensor.cross_acl),
+    ("tensor.tril", tensor.tril_acl),
+    ("nn.pad", tensor.pad_acl),
     ("tensor.triu", tensor.triu_acl),
     ("tensor.flip", tensor.flip_acl),
     ("tensor.concat", tensor.concat),
@@ -29,12 +34,20 @@ KERNELS = (
     ("conv2d", neural.conv_acl),
     ("conv3d", neural.conv3d_acl),
     ("conv_transpose2d", neural.conv_transpose2d_acl),
+    ("linear_bias_accumulator", neural.linear_bias_acl),
     ("matmul", neural.matmul_acl),
     ("batched_matmul", neural.bmm_acl),
     ("nn.resize", neural.resize_acl),
     ("nn.grid_sample", neural.grid_sample_acl),
     ("nn.pool2d", neural.pool_acl),
     ("nn.adaptive_avg_pool2d", neural.adaptive_avg_pool2d_acl),
+    ("nn.max_pool1d", neural.max_pool1d_acl),
+    ("nn.max_pool3d", neural.max_pool3d_acl),
+    ("nn.avg_pool1d", neural.avg_pool1d_acl),
+    ("nn.avg_pool3d", neural.avg_pool3d_acl),
+    ("nn.hardswish", neural.hardswish_acl),
+    ("nn.hardsigmoid", neural.hardsigmoid_acl),
+    ("nn.hardtanh", neural.hardtanh_acl),
     ("nn.relu", neural.relu),
     ("nn.leaky_relu", neural.leaky_relu),
     ("nn.silu", neural._silu_acl),
@@ -66,6 +79,8 @@ def install():
             operation, "acl", implementation,
             supports=(neural.softmax_supported
                       if implementation is neural.softmax_acl else
+                      neural.linear_bias_supported
+                      if implementation is neural.linear_bias_acl else
                       neural.conv_transpose2d_supported
                       if implementation is neural.conv_transpose2d_acl else
                       neural.grid_sample_supported

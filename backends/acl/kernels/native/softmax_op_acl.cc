@@ -38,7 +38,7 @@ namespace jittor
     void SoftmaxOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<SoftmaxAttr *>(op_attr.get());
-        ret = aclnnSoftmaxGetWorkspaceSize(inputTensors[0], aclDataType(attr->dim), outputTensors[0], &workspaceSize, &executor);
+        ret = aclnnSoftmaxGetWorkspaceSize(inputTensors[0], attr->dim, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnSoftmax, true);
 

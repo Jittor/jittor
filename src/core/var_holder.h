@@ -1026,6 +1026,11 @@ public:
     // @pyjt(_is_last2_transpose_view)
     bool is_last2_transpose_view();
 
+    // Dense opposite layout for a pending matrix transpose. Its native VJP
+    // routes gradients through this logical Var even if its wrapper is gone.
+    // @pyjt(_matmul_transpose_operand)
+    Maybe<VarHolder> matmul_transpose_operand();
+
     // @pyjt(_transpose_view_base)
     VarHolder* transpose_view_base();
 

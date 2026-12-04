@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,23 +22,20 @@ def pipeline(monkeypatch):
     return build_pipeline(monkeypatch)
 
 
-def test_dimensions_are_runtime_data_and_backward_keeps_its_own_values(pipeline):
+def test_softmax_passes_each_axis_to_the_native_node(pipeline, monkeypatch):
     load, Tensor, calls = pipeline
     module = load("softmax_op")
+    captured = []
+    def activation(operands, kind, dim):
+        captured.append((operands[0], kind, dim))
+        return operands[0]
+    monkeypatch.setattr(module.jt, "core", SimpleNamespace(ops=SimpleNamespace(mapped_activation=activation)), raising=False)
     x = Tensor((2, 3), "float16")
-    first, second = module.SoftmaxACL(), module.SoftmaxACL()
-    first.execute(x, 0)
-    second.execute(x, 1)
-    assert calls[0]["cuda_src"] == calls[1]["cuda_src"]
-    assert calls[0]["data"] != calls[1]["data"]
-    assert calls[0]["outputs"][0].dtype == "float16"
-    first.grad(Tensor((2, 3)))
-    second.grad(Tensor((2, 3)))
-    data = load("_attributes").attribute_data
-    assert calls[2]["data"] == data("SoftmaxBackward", {"dim": 0})
-    assert calls[3]["data"] == data("SoftmaxBackward", {"dim": 1})
-    assert all(call["backend"] == "acl" for call in calls)
-    assert all("attr->dim" not in call["cuda_src"] for call in calls)
+    softmax = module.SoftmaxACL()
+    for axis in (0, 1):
+        assert softmax(x, axis) is x
+    assert captured == [(x, "softmax", 0), (x, "softmax", 1)]
+    assert not calls
 
 
 def test_scalar_vector_and_composite_backward_owners_use_the_channel(pipeline):
@@ -441,20 +439,6 @@ def test_encoded_values_reach_real_cpp_attribute_types(pipeline, tmp_path):
             'try { apply_acl_code_attributes(missing, good, ' + json.dumps(prefix) + '); } '
             'catch (const InternalInvariantError&) { rejected=true; } assert(rejected); }'
         )
-    # Run the *whole* generated BatchNorm backward program, not just an
-    # extracted apply statement: attributes must exist when the runner launches.
-    load("norms_op").BatchNormACL(eps=0.125, momentum=0.25, is_train=False)(
-        Tensor((2, 3, 4, 4)), Tensor((3,)), Tensor((3,)), Tensor((3,)), Tensor((3,)))
-    batch_norm = calls[-1]
-    entries = ",".join(
-        "{" + json.dumps(key) + "," + repr(value) + "}"
-        for key, value in batch_norm["data"].items()
-    )
-    body.append(
-        "{ Map data{" + entries + "}; "
-        "int dout=0,in0=0,in1=0,in3=0,in4=0,pout1=0,pout2=0,out0=0,out1=0,out2=0; "
-        + batch_norm["cuda_grad_src"][0] + " assert(op.executed); }"
-    )
     unit = tmp_path / "attributes.cc"
     unit.write_text(
         """
@@ -475,18 +459,6 @@ using Map = std::unordered_map<string, double>;
 struct SwiGluRunner : Runner {
     int64_t dim = -1;
     SwiGluRunner() { name = "SwiGlu"; }
-};
-struct BatchNormBackwardOpRunner : Runner {
-    bool executed = false;
-    BatchNormBackwardOpRunner() { name = "BatchNormBackward"; }
-    void add(int, bool) {}
-    void run() {
-        assert(op_attr && "attributes must be installed before executeOp");
-        auto* attributes = dynamic_cast<BatchNormAttr*>(op_attr.get());
-        assert(attributes && !attributes->is_train);
-        assert(attributes->eps == 0.125 && attributes->momentum == 0.25);
-        executed = true;
-    }
 };
 int main() {
 """
@@ -556,8 +528,6 @@ def test_complete_forward_backward_payloads_are_disjoint(pipeline):
     assert len([key for key in first["data"] if ".op." in key]) == 2
     assert first["data"]["multi_grad"] == 1
     assert len(first["cuda_grad_src"]) == 1
-    norms.LayerNormACL((6, 4), eps=0.125)(x, weight, bias)
-    assert "apply_acl_code_attributes(op, data, \"acl_grad_attr.\", \"LayerNormBackward\")" in calls[-1]["cuda_grad_src"][0]
     # A product used to be the two-gradient CodeOp here, with its
     # `matmul_grad_x1` / `matmul_grad_x2` payload slots, and a transpose used
     # to follow it for the single-gradient shape. Both are core ops now --

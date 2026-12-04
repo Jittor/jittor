@@ -83,20 +83,15 @@ def test_no_family_drives_the_aclnn_execute_call_itself():
     assert "return;" not in launch
 
 
-def test_acl_fused_queue_checks_the_current_op_without_shadowing():
+def test_acl_fused_sequence_checks_current_node_and_resolved_input_storage():
     source = EXEC.read_text(encoding="utf-8")
-    loop = _block_body(source, "while (!queue.empty())")
-    assert "auto *current_op = queue.front();" in loop
-    assert "auto op = queue.front();" not in loop
-    assert loop.index("auto *current_op = queue.front();") < loop.index(
-        "current_op->inputs()")
-    # Allocation checks, contiguous handling and liveness release may each
-    # inspect inputs. What matters is their owner, not a frozen access count.
-    owners = re.findall(r"\b(\w+)->(?:inputs|outputs)\(", loop)
-    assert owners and set(owners) == {"current_op"}
-    assert "current_op->outputs()" in loop
-    assert "current_op->name()" in loop
+    sequence = _block_body(source, "static void exec_acl_sequence(")
+    loop = sequence[sequence.index("auto *current_op = ops[i]"):]
+    assert loop.index("current_op->output(0)") < loop.index("out->alloc(")
+    assert loop.index("current_op->inputs()") < loop.index("execute_node(current_op")
+    assert "v == node.scalar_input || values.storage(v)->mem_ptr" in loop
     assert "current fused operator input is not allocated" in loop
+    assert loop.index("execute_node(current_op") < loop.index("free_var_mem(storage)")
 
 
 def test_ascend_guide_records_runner_failure_attribution():
@@ -162,7 +157,9 @@ def test_registry_owners_and_custom_copy_cleanup_compile_and_execute(tmp_path):
         opening = source.index('{', start)
         constructors.append(source[start:opening + 1] + _block_body(source, marker) + '}')
     preamble = r'''
+#include <algorithm>
 #include <cassert>
+#define INTERNAL_ASSERT assert
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -342,7 +339,7 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
                 # before run; these constructor labels are placeholders.
                 assert re.search(
                     r"AclExecutionRunner<" + owner + r"> op;\s*"
-                    r"op.name = fused_acl_name\(current_op\);", dispatch)
+                    r"op.name = node.entry->first;", dispatch)
                 continue
             names = re.findall(r'"([^"]+)"', arguments)
             assert set(names) <= registered, (owner, set(names) - registered)

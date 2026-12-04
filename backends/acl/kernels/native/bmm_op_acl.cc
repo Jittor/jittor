@@ -44,34 +44,37 @@ namespace jittor
         if (shape.size() <= 3) return;
         int64_t batch = 1;
         for (size_t i = 0; i + 2 < shape.size(); i++) batch *= shape[i];
-        std::vector<int64_t> folded{batch, shape[shape.size() - 2], shape[shape.size() - 1]};
-        shape.swap(folded);
+        const auto rows = shape[shape.size() - 2], cols = shape.back();
+        shape.resize(3);
+        shape[0] = batch;
+        shape[1] = rows;
+        shape[2] = cols;
     }
 
     void BatchMatMulOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
+        scratch->prepare(inputShapes, scratch->savedInputs, input_num);
+        for (size_t i = 0; i < input_num; ++i)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
-            {
-                shape.push_back(in_[input_idx]->shape[j]);
-            }
+            auto &shape = inputShapes[i];
+            const auto &dims = in_[i]->shape;
+            shape.resize(dims.size());
+            for (int j = 0; j < dims.size(); ++j) shape[j] = dims[j];
             collapse_batch_dims(shape);
-            inputShapes.push_back(shape);
         }
         for (int idx = 0; idx < input_num; idx++)
         {
             inputTensors.push_back(nullptr);
-            if ((jt_name == "bmm_trans_1" && idx == 1) || (jt_name == "bmm_trans_0" && idx == 0))
+            if ((idx == 0 && (trans_a || jt_name == "bmm_trans_0"))
+                    || (idx == 1 && (trans_b || jt_name == "bmm_trans_1")))
             {
-                auto ret = CreateFakeTransAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireFakeTransAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": transposed input tensor creation failed. ERROR:" << ret;
             }
             else
             {
-                auto ret = CreateAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+                auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
                 if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
             }
         }
@@ -79,20 +82,19 @@ namespace jittor
     void BatchMatMulOpRunner::setupOutputDesc()
     {
         auto output_num = out_.size();
-        for (int output_idx = 0; output_idx < output_num; output_idx++)
+        scratch->prepare(outputShapes, scratch->savedOutputs, output_num);
+        for (size_t i = 0; i < output_num; ++i)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < out_[output_idx]->shape.size(); j++)
-            {
-                shape.push_back(out_[output_idx]->shape[j]);
-            }
+            auto &shape = outputShapes[i];
+            const auto &dims = out_[i]->shape;
+            shape.resize(dims.size());
+            for (int j = 0; j < dims.size(); ++j) shape[j] = dims[j];
             collapse_batch_dims(shape);
-            outputShapes.push_back(shape);
         }
         for (int idx = 0; idx < output_num; idx++)
         {
             outputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size,
+            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size,
                                        get_dtype(out_[idx]->dtype()), &outputTensors[idx],
                                        use_nchw, out_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": output tensor creation failed. ERROR:" << ret;

@@ -2,6 +2,7 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from collections.abc import Iterable
+from math import prod
 from numbers import Integral
 from typing import Union
 import numpy as np
@@ -57,7 +58,152 @@ def _clamp_acl(input, min_value, max_value):
     return None
 
 
+_REAL_FLOATS = ("float16", "bfloat16", "float32")
+_INTEGRAL_DTYPES = ("bool", "uint8", "int8", "int16", "int32", "int64")
+
+
+def atan2_acl(y, x):
+    if (not soc_name().startswith("Ascend910B") or not isinstance(y, jt.Var)
+            or not isinstance(x, jt.Var)):
+        return None
+    left, right = _jittor_dtype_name(y.dtype), _jittor_dtype_name(x.dtype)
+    if left not in _REAL_FLOATS + _INTEGRAL_DTYPES or right not in _REAL_FLOATS + _INTEGRAL_DTYPES:
+        return None
+    if left != right or left in _INTEGRAL_DTYPES:
+        if left in _INTEGRAL_DTYPES and right in _INTEGRAL_DTYPES:
+            dtype = "float32"
+        elif left in _INTEGRAL_DTYPES:
+            dtype = right
+        elif right in _INTEGRAL_DTYPES:
+            dtype = left
+        elif bool(x.ndim) != bool(y.ndim):
+            dtype = left if y.ndim else right
+        else:
+            dtype = "float32"  # Includes the float16/bfloat16 pair.
+        y, x = y.cast(dtype), x.cast(dtype)
+    if y.shape != x.shape:
+        shape = np.broadcast_shapes(tuple(y.shape), tuple(x.shape))
+        y, x = y.broadcast(shape), x.broadcast(shape)
+    if x.ndim > 8:
+        return jt.core.ops.mapped_atan2(y.reshape((y.numel(),)), x.reshape((x.numel(),))).reshape(x.shape)
+    return jt.core.ops.mapped_atan2(y, x)
+
+
+def logsumexp_acl(x, dim, keepdim):
+    if not soc_name().startswith("Ascend910B"):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype in _INTEGRAL_DTYPES:
+        x = x.float32()
+    elif dtype not in _REAL_FLOATS:
+        return None
+    if not x.ndim:
+        axes = (dim,) if isinstance(dim, Integral) else tuple(dim)
+        if axes not in ((), (0,), (-1,)):
+            raise IndexError("invalid scalar logsumexp dimensions")
+        return jt.core.ops.mapped_logsumexp(x.reshape((1,)), (0,)).reshape(())
+    axes = (dim,) if isinstance(dim, Integral) else tuple(dim)
+    if not axes:
+        return None
+    if any(not -x.ndim <= axis < x.ndim for axis in axes):
+        raise IndexError("logsumexp dimension out of range")
+    axes = tuple(axis % x.ndim for axis in axes)
+    if len(set(axes)) != len(axes):
+        raise RuntimeError("repeated logsumexp dimension")
+    if x.ndim > 8:
+        # Pack reduction axes after the kept axes without a high-rank ACL
+        # transpose. Each rotation only exchanges two contiguous axis groups.
+        order = list(range(x.ndim))
+        packed = x
+        for axis in axes:
+            pos = order.index(axis)
+            outer = prod(x.shape[d] for d in order[:pos])
+            inner = prod(x.shape[d] for d in order[pos+1:])
+            packed = packed.reshape((outer, x.shape[axis], inner)).transpose(0, 2, 1)
+            order.append(order.pop(pos))
+        kept = tuple(x.shape[d] for d in order[:-len(axes)])
+        matrix = packed.reshape((prod(kept), prod(x.shape[d] for d in axes)))
+        result = jt.core.ops.mapped_logsumexp(matrix, (1,))
+        return result.reshape(tuple(1 if i in axes else n for i, n in enumerate(x.shape)) if keepdim else kept)
+    result = jt.core.ops.mapped_logsumexp(x, axes)
+    if keepdim:
+        return result
+    return result.reshape(tuple(size for i, size in enumerate(x.shape) if i not in axes))
+
+
+def cross_acl(a, b, dim):
+    if (soc_name().startswith("Ascend910B") and a.dtype == b.dtype and
+            _jittor_dtype_name(a.dtype) in ("float32", "float16", "bfloat16", "int64", "int32", "int16", "int8", "uint8")):
+        if a.ndim > 8:
+            shape = (prod(a.shape[:dim]), 3, prod(a.shape[dim+1:]))
+            return jt.core.ops.mapped_cross(a.reshape(shape), b.reshape(shape), 1).reshape(a.shape)
+        return jt.core.ops.mapped_cross(a, b, dim)
+
+
+def _mapped_triangle(x, diagonal, upper):
+    if (soc_name().startswith("Ascend910B") and x.ndim >= 2 and
+            _jittor_dtype_name(x.dtype) in ("bool", "uint8", "int8", "int16", "int32", "int64",
+                                            "float16", "bfloat16", "float32")):
+        if x.ndim > 8:
+            matrix = x.reshape((prod(x.shape[:-2]), *x.shape[-2:]))
+            return jt.core.ops.mapped_triangular(matrix, int(diagonal), upper).reshape(x.shape)
+        return jt.core.ops.mapped_triangular(x, int(diagonal), upper)
+
+
+def tril_acl(x, diagonal=0):
+    return _mapped_triangle(x, diagonal, False)
+
+
+def pad_acl(x, widths, mode, value):
+    if not soc_name().startswith("Ascend910B") or mode not in ("constant", "replicate", "reflect"):
+        return None
+    if value is None:
+        value = 0
+    elif mode != "constant" and value != 0:
+        raise RuntimeError("only constant padding accepts a fill value")
+    dims = len(widths) // 2
+    if mode != "constant" and (dims not in (1, 2, 3) or x.ndim not in (dims + 1, dims + 2)):
+        return None
+    dtype = _jittor_dtype_name(x.dtype)
+    if dtype not in ("float16", "bfloat16", "float32", "int32", "int64"):
+        return None
+    if mode == "constant" and x.ndim > 8:
+        shape = list(x.shape)
+        for pair in range(dims):
+            left, right = widths[2*pair:2*pair+2]
+            if not (left or right):
+                continue
+            axis = x.ndim - 1 - pair
+            view = x.reshape((prod(shape[:axis]), shape[axis], prod(shape[axis+1:])))
+            x = pad_acl(view, (0, 0, left, right), mode, value)
+            shape[axis] += left + right
+            x = x.reshape(shape)
+        return x
+    if mode != "constant" and any(width < 0 for width in widths):
+        output_sizes = [x.shape[-1-i] + widths[2*i] + widths[2*i+1] for i in range(dims)]
+        if min(output_sizes) < 0 or max(output_sizes) == 0:
+            raise RuntimeError("spatial padding produced an invalid output size")
+        # CANN spatial kernels require nonnegative widths. Pad first so a
+        # reflected element can still read from the subsequently cropped side.
+        positive = [max(0, width) for width in widths]
+        if any(positive):
+            x = jt.core.ops.mapped_pad([x], positive, mode, 0., False)
+        widths = [min(0, width) for width in widths]
+        mode = "constant"
+        value = 0.
+    integer_value = 0
+    if dtype in ("int32", "int64") and mode == "constant":
+        integer_value = int(value)
+        limits = np.iinfo(dtype)
+        if not limits.min <= integer_value <= limits.max:
+            raise RuntimeError("constant pad value overflows input dtype")
+    return jt.core.ops.mapped_pad([x], widths, mode, float(value), False, integer_value)
+
+
 def triu_acl(x, diagonal=0):
+    mapped = _mapped_triangle(x, diagonal, True)
+    if mapped is not None:
+        return mapped
     return TriuACL()(x, diagonal)
 
 
