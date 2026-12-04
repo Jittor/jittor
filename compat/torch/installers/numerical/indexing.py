@@ -1,23 +1,52 @@
 """Torch numerical indexing operations."""
 
 def take_along_dim(input, indices, dim=None):
-    """Gather values after broadcasting indices outside the gather dimension."""
+    """Gather values after broadcasting input and indices outside ``dim``."""
     from . import (
         jt,
     )
     if dim is None:
         return jt.gather(input.reshape(-1), 0, indices.reshape(-1))
     d = dim % input.ndim
-    target = list(input.shape)
-    target[d] = indices.shape[d]
-    if list(indices.shape) != target:
-        indices = jt.broadcast(indices, target)
+    if indices.ndim != input.ndim:
+        raise RuntimeError(
+            f"take_along_dim expects input and indices to have the same number of dimensions, "
+            f"got {input.ndim} and {indices.ndim}"
+        )
+    in_target = list(input.shape)
+    idx_target = list(indices.shape)
+    for axis in range(input.ndim):
+        if axis == d:
+            continue
+        a_sz, b_sz = int(input.shape[axis]), int(indices.shape[axis])
+        if a_sz == b_sz:
+            out_sz = a_sz
+        elif a_sz == 1:
+            out_sz = b_sz
+        elif b_sz == 1:
+            out_sz = a_sz
+        else:
+            raise RuntimeError(
+                f"take_along_dim cannot broadcast axis {axis} with sizes {a_sz} and {b_sz}"
+            )
+        in_target[axis] = out_sz
+        idx_target[axis] = out_sz
+    if list(input.shape) != in_target:
+        input = jt.broadcast(input, in_target)
+    if list(indices.shape) != idx_target:
+        indices = jt.broadcast(indices, idx_target)
     return jt.gather(input, d, indices)
 
 
 def _masked_select_impl(input, mask, out=None):
     # Keep the compatibility boundary: ``out`` is accepted for API shape
     # compatibility but is not populated by this approximate fallback.
+    from . import jt
+    from jittor._runtime.dispatch import backend_op
+    if isinstance(input, jt.Var) and 0 <= input.numel() <= 2147483647:
+        res = backend_op("masked_select")(input, mask)
+        if res is not None:
+            return res
     return input[mask]
 
 
@@ -85,6 +114,13 @@ def tensor_split(input, indices_or_sections, dim=0):
 
 def take(input, index):
     """Select flattened elements using Torch's ``take`` semantics."""
+    from . import jt
+    from jittor._runtime.dispatch import backend_op
+    if (isinstance(input, jt.Var) and isinstance(index, jt.Var)
+            and input.numel() > 0 and index.numel() > 0):
+        res = backend_op("gather")(input, index, 0, 2)
+        if res is not None:
+            return res
     return input.reshape((-1,))[index]
 
 
@@ -106,8 +142,10 @@ def index_copy(input, dim, index, source):
 
 
 def index_copy_(input, dim, index, source):
-    """Reuse native index update and storage-preserving copy for true aliases."""
-    from . import jt
+    """Copy rows/slices in place along ``dim`` (Torch inplace form)."""
+    from . import (
+        jt,
+    )
     if (jt.flags.no_grad
             and isinstance(input, jt.Var)
             and isinstance(source, jt.Var)
@@ -122,26 +160,31 @@ def index_copy_(input, dim, index, source):
         src = source if source.is_contiguous() else source.contiguous()
         if input._try_indexed_storage_write(src, [idx], [d]):
             return input
+    if jt.flags.no_grad or not (
+        getattr(input, "requires_grad", False)
+        or getattr(source, "requires_grad", False)
+    ):
+        d = dim % input.ndim
+        idx = index if isinstance(index, jt.Var) else jt.array(index)
+        if d == 0:
+            input[idx] = source
+        else:
+            slices = [slice(None)] * input.ndim
+            slices[d] = idx
+            input[tuple(slices)] = source
+        return input
     return input.copy_(index_copy(input, dim, index, source))
+
+
+def _wrap_axis_index(jt, ind, axis_size):
+    coord = (ind if isinstance(ind, jt.Var) else jt.array(ind)).int64().reshape((-1,))
+    return jt.ternary(coord < 0, coord + int(axis_size), coord)
 
 
 def index_put(input, indices, values, accumulate=False):
     """Return a clone with indexed values assigned using Torch semantics."""
-    from . import (
-        jt,
-    )
     result = input.clone()
-    idx = tuple(indices) if isinstance(indices, (tuple, list)) else (indices,)
-    if not accumulate:
-        result[idx if len(idx) > 1 else idx[0]] = values
-        return result
-    vals = values if isinstance(values, jt.Var) else jt.array(values)
-    if len(idx) == 1:
-        index = idx[0] if isinstance(idx[0], jt.Var) else jt.array(idx[0])
-        result.assign(result.index_add(0, index.int64().reshape((-1,)), vals))
-        return result
-    raise NotImplementedError(
-        "index_put(accumulate=True) with a partial multi-dim index")
+    return index_put_(result, indices, values, accumulate=accumulate)
 
 
 def index_put_(input, indices, values, accumulate=False):
@@ -161,7 +204,7 @@ def index_put_(input, indices, values, accumulate=False):
             strides[k] = strides[k + 1] * int(shape[k + 1])
         linear = None
         for k, ind in enumerate(idx):
-            term = (ind if isinstance(ind, jt.Var) else jt.array(ind)).int64().reshape((-1,)) * strides[k]
+            term = _wrap_axis_index(jt, ind, shape[k]) * strides[k]
             linear = term if linear is None else linear + term
         flat_values = vals.reshape((-1,))
         if int(flat_values.shape[0]) == 1 and int(linear.shape[0]) > 1:
@@ -169,7 +212,7 @@ def index_put_(input, indices, values, accumulate=False):
         input.assign(input.reshape((-1,)).index_add(0, linear, flat_values).reshape(shape))
         return input
     if len(idx) == 1:
-        index = idx[0] if isinstance(idx[0], jt.Var) else jt.array(idx[0])
-        input.assign(input.index_add(0, index.int64().reshape((-1,)), vals))
+        index = _wrap_axis_index(jt, idx[0], input.shape[0])
+        input.assign(input.index_add(0, index, vals))
         return input
     raise NotImplementedError("index_put_(accumulate=True) with a partial multi-dim index")

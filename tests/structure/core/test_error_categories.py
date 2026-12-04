@@ -17,7 +17,9 @@ def _count_user_check_sites(source):
     """
     code = "\n".join(_LINE_COMMENT.sub("", line) for line in source.splitlines())
     return (code.count("USER_CHECK(") + code.count("USER_CHECKop(")
-            + code.count("USER_INDEX_CHECK("))
+            + code.count("USER_INDEX_CHECK(") + code.count("USER_INDEX_CHECKop(")
+            + code.count("USER_SHAPE_CHECK(") + code.count("USER_SHAPE_CHECKop(")
+            + code.count("USER_VALUE_CHECK(") + code.count("USER_VALUE_CHECKop("))
 # 2026-09-11, two changes landing together. `0f5eab25e` had reclassified
 # `ASSERT(ns.is_binary())` to `USER_CHECK` in both `ReduceOp` constructors;
 # that is right for the public `ReduceOp(x, op, dims, keepdims)`, where `op` is
@@ -108,10 +110,10 @@ MIGRATED_BROADCAST_SHAPE_BOUNDARIES = {
 # boundaries on the same caller-supplied `(x, shape, dtype)` triple, not
 # internal invariants.
 MIGRATED_REINTERPRET_VIEW_BOUNDARIES = {
-    # Replace the blanket contiguous-only rejection with three precise guards:
-    # last stride 1 for itemsize changes, byte-stride divisibility, and refusal
-    # to reinterpret an arbitrary non-contiguous reshape (net two boundaries).
-    "src/ops/composite/reinterpret_view_op.cc": 12,
+    # Equal-rank dtype views check the last stride and byte-stride divisibility.
+    # Complex pair views also check the component stride when merging a pair
+    # and the byte-stride divisibility of the remaining axes.
+    "src/ops/composite/reinterpret_view_op.cc": 14,
 }
 
 # 2026-09-11: 1 -> 3. Besides the shape check this entry was named for,
@@ -141,7 +143,7 @@ MIGRATED_SETITEM_SHAPE_BOUNDARIES = {
 }
 
 MIGRATED_GETITEM_SHAPE_BOUNDARIES = {
-    "src/ops/composite/getitem_op.cc": 5,
+    "src/ops/composite/getitem_op.cc": 6,
 }
 
 MIGRATED_PY_CONVERTER_USER_BOUNDARIES = {
@@ -177,7 +179,9 @@ MIGRATED_SET_DATA_USER_BOUNDARIES = {
 }
 
 MIGRATED_PY_ARRAY_USER_BOUNDARIES = {
-    "src/bindings/pyjt/py_array_op.cc": 2,
+    # 3 since 2026-12-01: reuse_np_array also rejects read-only NumPy arrays
+    # (NPY_ARRAY_WRITEABLE) before aliasing their backing memory.
+    "src/bindings/pyjt/py_array_op.cc": 3,
 }
 
 MIGRATED_RANDOM_TYPE_USER_BOUNDARIES = {
@@ -388,7 +392,7 @@ MIGRATED_CUDNN_CONV3D_BWD_W_X_RANK_USER_BOUNDARIES = {
 # caller input. (The same commit also turned the unmapped-backend `LOGf` in
 # `jit_run` into `USER_ERROR`, which this count does not see.)
 MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES = {
-    "src/ops/composite/fused_adamw_op.cc": 10,
+    "src/ops/composite/fused_adamw_op.cc": 13,
 }
 
 MIGRATED_TERNARY_SHAPE_BOUNDARIES = {
@@ -458,12 +462,11 @@ def test_public_dimension_boundary_migration_is_explicit_and_bounded():
         # ``MIGRATED_BROADCAST_SHAPE_BOUNDARIES``.  Count its two dimension
         # checks by their diagnostic so the independent ledgers do not overlap.
         if relative == "src/ops/broadcast_to_op.cc":
-            actual = source.count('USER_CHECK(dim>=0 && dim<ydim)')
+            actual = source.count('USER_INDEX_CHECK(dim>=0 && dim<ydim)')
         else:
-            # USER_INDEX_CHECK is the same migration, typed as IndexError
-            # (reduce_op.cc's out-of-range dim).
-            actual = (source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-                      + source.count("USER_INDEX_CHECK("))
+            # USER_INDEX_CHECK / USER_INDEX_CHECKop are the same migration,
+            # typed as IndexError (reduce_op.cc and arg_reduce_op.cc out-of-range dim).
+            actual = _count_user_check_sites(source)
         if relative == "src/ops/composite/argsort_op.cc":
             # Stable-sort backend support is not a dimension boundary. Pin
             # that guard separately instead of enlarging the dimension ledger.
@@ -547,7 +550,7 @@ def test_public_view_shape_migration_is_explicit_and_bounded():
 
 def test_broadcast_shape_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/broadcast_to_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
+    actual = _count_user_check_sites(source)
     assert actual == MIGRATED_BROADCAST_SHAPE_BOUNDARIES[
         "src/ops/broadcast_to_op.cc"]
 
@@ -557,15 +560,17 @@ def test_reinterpret_view_migration_is_explicit_and_bounded():
     actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
     assert actual == MIGRATED_REINTERPRET_VIEW_BOUNDARIES[
         "src/ops/composite/reinterpret_view_op.cc"]
+    assert source.count("USER_CHECK(x->storage_stride(prefix_rank) == 1)") == 1
+    assert source.count("USER_CHECK(byte_stride % ydsize == 0)") == 2
 
 
 def test_binary_shape_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/binary_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
+    actual = _count_user_check_sites(source)
     assert actual == MIGRATED_BINARY_SHAPE_BOUNDARIES[
         "src/ops/binary_op.cc"]
     # Named, so the count above cannot drift into meaning something else.
-    assert source.count("USER_CHECKop(xshape,==,yshape)") == 1
+    assert source.count("USER_SHAPE_CHECKop(xshape,==,yshape)") == 1
     assert source.count("USER_CHECK(ns.is_binary())") == 1
     assert "ASSERT(ns.is_binary())" not in source
     assert source.count("USER_CHECK(x_ok && y_ok)") == 1
@@ -755,9 +760,9 @@ def test_cutt_transpose_scalar_rank_is_a_catchable_user_error():
 
 def test_cublas_matmul_dtype_user_boundary_migration_is_explicit_and_bounded():
     source = (ROOT / "backends/cuda/kernels/cublas/cublas_matmul_op.cc").read_text()
-    # Keep the new b-rank cohort independent from the existing dtype/rank/inner
-    # ledger represented by this historical count.
+    # The b-rank and fused bias checks have their own contracts below.
     actual = source.count("USER_CHECK(")
+    actual -= source.count("USER_CHECK(!bias ||")
     actual += source.count("USER_CHECKop(a->shape.size(),>=,2)")
     actual += source.count("USER_CHECKop(m,==,m_)")
     assert actual == MIGRATED_CUBLAS_MATMUL_DTYPE_USER_BOUNDARIES[
@@ -768,6 +773,15 @@ def test_cublas_matmul_dtype_user_boundary_migration_is_explicit_and_bounded():
     accumulator_negative = (
         ROOT / "tests/backends/cuda/test_cublas_matmul_amp_dtype.py").read_text()
     assert "test_fp32_accumulator_option_rejects_other_compute_dtypes" in accumulator_negative
+
+
+def test_cublas_matmul_bias_has_explicit_dtype_and_shape_boundaries():
+    source = (ROOT / "backends/cuda/kernels/cublas/cublas_matmul_op.cc").read_text()
+    assert source.count("USER_CHECK(!bias ||") == 2
+    assert '<< "cuBLAS fused bias requires a float32 linear product"' in source
+    assert '<< "cuBLAS bias must match the product\'s output columns"' in source
+    negative = (ROOT / "tests/backends/cuda/test_cublas_matmul_grad.py").read_text()
+    assert "test_short_batch_dense_linear_rejects_invalid_bias" in negative
 
 
 def test_cublas_matmul_b_rank_is_a_catchable_user_error():
@@ -1050,9 +1064,9 @@ def test_fused_adamw_cardinality_migration_is_explicit_and_bounded():
     actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
     assert actual == MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES[
         "src/ops/composite/fused_adamw_op.cc"]
-    # Four cardinality checks, then six per-index ones; naming the split
-    # keeps the single number above from hiding a swap between the cohorts.
+    # Keep the list, header and per-index contracts visible independently.
     assert source.count("USER_CHECKop(parameters.size(),") == 4
+    assert source.count("USER_CHECK(step->num >= 1 &&") == 1
     for other in ("moments", "variances", "gradients"):
         assert source.count("USER_CHECK(parameters[i]->shape == %s[i]->shape)" % other) == 1
         assert source.count("USER_CHECK(parameters[i]->dtype() == %s[i]->dtype())" % other) == 1

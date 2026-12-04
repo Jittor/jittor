@@ -50,7 +50,11 @@ def _unwrap_repeated_heads(tensor):
     if (len(u_shape) != 5 or u_shape[0] != b or u_shape[1] != heads
             or u_shape[2] != 1 or u_shape[3] != length or u_shape[4] != dim):
         return None
-    if not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem":
+    if (not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem"
+            and unsqueezed._producer_is_view()
+            and len(unsqueezed._inputs()) == 1
+            and unsqueezed._storage_is_contiguous()
+            and unsqueezed._storage_offset() == 0):
         src = _skip_clones(unsqueezed._input(0))
         s_shape = src.shape
         if len(s_shape) == 4 and s_shape[0] == b and s_shape[1] == heads and s_shape[2] == length and s_shape[3] == dim:
@@ -68,8 +72,8 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
         import jittor as jt
         _JT_FLAGS = jt.flags
         _SDPA_DECODE_OP = getattr(jt.core.ops, "sdpa_decode", None)
-        _ALLOWED_DTYPES_SET = {jt.bfloat16, jt.float16, jt.float32}
-        _ALLOWED_MASK_DTYPES_SET = {jt.bool, jt.float32, jt.float16, jt.bfloat16}
+        _ALLOWED_DTYPES_SET = (jt.bfloat16, jt.float16, jt.float32)
+        _ALLOWED_MASK_DTYPES_SET = (jt.bool, jt.float32, jt.float16, jt.bfloat16)
         _SDPA_DECODE_PROBED = True
     if not _JT_FLAGS.no_grad or dropout_p:
         return None

@@ -2,6 +2,7 @@
 from importlib import import_module
 from ...context import get_install_context
 from ...tensor_object_state import _GRAD_PUBLICATION_PROTOCOL
+from .distributed import _ddp_backward_bucket_scope
 from jittor._runtime import step_capture as _step_capture
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -126,12 +127,15 @@ def _register_post_accumulate_grad_hook(self, hook):
     return _RemovableHandle(lambda: hooks.pop(key, None))
 
 
-def _run_post_accumulate_hooks(leaves, grad_by_id):
+def _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=False):
     # Differentiate once with the native engine, then notify observers of the
     # accumulated storage. Optimizer slots are already published, so a hook's
     # p.grad mutation/clearing writes through the existing gradient owner.
+    if not any(parameter.__dict__.get("_torch_post_accumulate_hooks") for parameter in leaves):
+        return
     from ...gradient_task import _participation_scope
-    with _owner.jt.no_grad(), _participation_scope(leaves, grad_by_id):
+    grad_scope = _owner.jt.enable_grad() if create_graph else _owner.jt.no_grad()
+    with grad_scope, _participation_scope(leaves, grad_by_id):
         for parameter in leaves:
             if id(parameter) not in grad_by_id:
                 continue
@@ -163,29 +167,28 @@ def _get_autograd_mod():
     return _CACHED_AUTOGRAD_MOD
 
 
-def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None):
+def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # Replicate the grad-storage half of jittor's Optimizer.backward() but
     # from an already-computed {id(param): grad} map (so a SINGLE jt.grad
     # pass feeds every optimizer + every leaf — no N-times-repeated backward).
-    # Honors the per-optimizer __zero_grad flag (post_step zeros it, so the
-    # next backward overwrites rather than accumulates) and tolerates a param
-    # whose shape changed (3DGS densify replaces params) by replacing — not
-    # .update()-ing — the stored grad Var.
-    zero = getattr(opt, "_Optimizer__zero_grad", True)
+    # Tolerates a param whose shape changed (3DGS densify replaces params) by
+    # replacing — not .update()-ing — the stored grad Var.
     if filled_param_ids is None:
         filled_param_ids = set()
     # The common zero_grad()/backward() cycle publishes into empty slots.
     # A native batch validates current accessors and every slot first. Shared
-    # parameters, accumulation and custom Python protocols keep the loop below.
-    frontend = get_install_context(_owner.jt).target_namespace
-    published = _owner.jt.core._try_publish_fresh_gradients(
-        opt.param_groups, grad_by_id, filled_param_ids,
-        (_NativeVar, frontend.Tensor, frontend.nn.Parameter),
-        _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
-    )
-    if published:
-        _finish_opt_gradient_publication(opt)
-        return
+    # parameters, accumulation, create_graph and custom Python protocols keep
+    # the loop below.
+    if not create_graph:
+        frontend = get_install_context(_owner.jt).target_namespace
+        published = _owner.jt.core._try_publish_fresh_gradients(
+            opt.param_groups, grad_by_id, filled_param_ids,
+            (_NativeVar, frontend.Tensor, frontend.nn.Parameter),
+            _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
+        )
+        if published:
+            _finish_opt_gradient_publication(opt)
+            return
     for pg in opt.param_groups:
         grads_list = pg.get("grads")
         if grads_list is None:
@@ -201,15 +204,21 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None):
                     grads_list.append(None)
                 grads_list[i] = getattr(p, "_torch_grad", None)
                 continue
-            g = g.stop_grad()
+            if not create_graph:
+                g = g.stop_grad()
             existing = grads_list[i] if i < len(grads_list) else None
             if not isinstance(existing, _NativeVar):
                 existing = getattr(p, "_torch_grad", None)
             if isinstance(existing, _NativeVar) and existing.shape == g.shape:
-                if not zero:
-                    g = g + existing
-                existing.update(g)
-                stored = existing
+                if create_graph:
+                    stored = existing + g
+                else:
+                    # zero_grad(set_to_none=False) already zeroes existing in
+                    # place; accumulating here preserves any manual .grad edits
+                    # performed after zero_grad(set_to_none=False).
+                    g = existing + g
+                    existing.update(g)
+                    stored = existing
             else:
                 stored = g
             while len(grads_list) <= i:
@@ -240,12 +249,12 @@ def _optimizer_maybe_has_fsdp_params(opt):
     return False
 
 
-def _backward(self, gradient=None, retain_graph=None, create_graph=False, **kw):
+def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None, **kw):
     with _get_autograd_mod()._backward_callbacks():
-        return _backward_impl(self, gradient, retain_graph, create_graph, **kw)
+        return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs, **kw)
 
 
-def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, **kw):
+def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None, **kw):
     # torch's signature is (gradient=None, retain_graph=None,
     # create_graph=False, inputs=None) and retain_graph defaults to
     # create_graph. The default here was False, not None, so the line below
@@ -273,7 +282,18 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, *
                     "Tensor.backward(gradient=...) expects a gradient with "
                     "the same shape as the tensor, got %s for a tensor of "
                     "shape %s" % (tuple(grad_var.shape), tuple(self.shape)))
-        self = (self * grad_var.cast(self.dtype)).sum()
+        with _owner.jt.enable_grad():
+            grad_cast = grad_var.cast(self.dtype)
+            if create_graph and getattr(grad_cast, "requires_grad", False):
+                self = _get_autograd_mod()._VJPSeed()(self, grad_cast)
+            else:
+                grad_det = grad_cast.detach()
+                grad_det.stop_grad()
+                from jittor._core.dtypes import dtype_name as _dtype_name
+                if _dtype_name(self.dtype).startswith("complex"):
+                    self = (self * grad_det.conj()).real.sum()
+                else:
+                    self = (self * grad_det).sum()
     # Materialize the loss's FORWARD graph before computing gradients. A custom
     # CUDA-ext Function (3DGS rasterizer / fused-ssim) writes its outputs
     # out-of-band; if the forward is left lazy, jt.grad recomputes that
@@ -289,7 +309,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, *
     # capture replay an extension that writes out of band anyway.
     if not _step_capture.active():
         try:
-            self.sync()
+            self.sync(weak_sync=False)
         except _owner.EXPECTED as exc:
             _owner.swallowed("torch/installers/tensor.py _backward: self.sync()", exc)
     # Collect EVERY live optimizer (torch allows several at once — 3DGS uses a
@@ -314,13 +334,14 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, *
     # torch code such as 3DGS replaces parameters during densification, and
     # stale strong refs in the registry would otherwise keep old params and
     # their Jittor graphs alive until OOM.
-    fsdp_opts = [o for o in opts if _optimizer_maybe_has_fsdp_params(o)]
     # Ask the seam rather than importing fsdp2: this file is *below* fsdp2
-    # in the dependency order (see jittor/compat/fsdp_hooks.py). The guard
-    # above already proves the answer cannot be None when it matters --
-    # `_optimizer_maybe_has_fsdp_params` looks for `_jittor_fsdp2_state`,
-    # a marker only fsdp2 sets, and fsdp2 registers when it is imported.
-    _fsdp2_backward = _owner._fsdp_hooks.provider() if fsdp_opts else None
+    # in the dependency order. A process without the provider has no
+    # FSDP-managed parameters to check.
+    _fsdp2_backward = _owner._fsdp_hooks.provider()
+    fsdp_opts = [o for o in opts if _optimizer_maybe_has_fsdp_params(o)] \
+        if _fsdp2_backward is not None else []
+    if not fsdp_opts:
+        _fsdp2_backward = None
     fsdp_opt_ids = {id(o) for o in fsdp_opts} if _fsdp2_backward is not None else set()
     leaf_map = {}
     opt_ids = set()
@@ -356,18 +377,24 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, *
             opt_ids | retained_ids if retained_ids else opt_ids,
             keep_non_parameters=True,
         )
-        for v in list(tensor_state.leaf_params.values()):
-            vid = id(v)
-            if vid in leaf_map:
-                continue
-            if isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
-                leaf_map[vid] = v
     else:
         _owner._torch_prune_leaf_registry()
-        for v in list(tensor_state.leaf_params.values()):
-            vid = id(v)
-            if vid in leaf_map:
-                continue
+    if inputs is not None:
+        req_inputs = [inputs] if isinstance(inputs, _NativeVar) else list(inputs)
+        if not req_inputs:
+            raise RuntimeError("grad inputs cannot be empty")
+        leaf_map = {}
+        for target in req_inputs:
+            if not isinstance(target, _NativeVar):
+                raise TypeError("backward inputs must be Tensors")
+            if not target.requires_grad:
+                raise RuntimeError(
+                    "One of the differentiated Tensors does not require grad")
+            leaf_map.setdefault(id(target), target)
+        opt_ids &= set(leaf_map)
+        retained_ids &= set(leaf_map)
+    else:
+        for vid, v in tensor_state.leaf_params.items(exclude=leaf_map):
             if isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
                 leaf_map[vid] = v
     if not leaf_map:
@@ -376,75 +403,85 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, *
     # torch leaves a disconnected target at grad=None. Keep jt.grad's
     # historical zero-materialization untouched and use the compatibility
     # core entry point that preserves missing gradients explicitly.
-    with _get_autograd_mod()._create_graph_scope(create_graph):
-        if _step_capture.active() or _step_capture.tracing():
-            grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
-            prepared = False
-        else:
-            grads, prepared = _owner.jt.core._grad_optional_prepare(
-                self, leaves, retain_graph, create_graph)
-    grad_by_id = {}
-    for p, gr in zip(leaves, grads):
-        if gr is None:
-            if (id(p) not in opt_ids and id(p) not in retained_ids
-                    and not tensor_state.leaf_params.is_weak(id(p))):
-                tensor_state.leaf_params.pop(id(p), None)
-            continue
-        # torch's AccumulateGrad gives a leaf a grad of the leaf's own dtype.
-        # jt.grad does not: under autocast a float32 weight read by a
-        # float16 op comes back with a float16 grad, and AdamW's
-        # (1 - beta2) * g * g then underflows in float16 -- an lr / eps step,
-        # NaN on the next forward (test_torch_amp_training_loop.py).
-        if not prepared:
-            if gr.dtype != p.dtype:
-                gr = gr.cast(p.dtype)
-            if not create_graph:
-                gr = gr.detach()
-        grad_by_id[id(p)] = gr
-        if id(p) not in opt_ids:
-            # non-optimizer leaf (retain_grad screenspace etc.): accumulate
-            # onto .grad like torch (zeroed externally / per render).
-            #
-            # In place, the way torch's AccumulateGrad does it: when .grad
-            # already exists, torch adds into that very tensor. Rebuilding it
-            # with ``prev + gr`` is numerically identical but hands back a new
-            # object, and a caller that already holds the previous ``.grad``
-            # (a training loop keeping ``[p.grad for p in model.parameters()]``,
-            # for instance) then keeps a full gradient set alive per step. That
-            # is a memory regression against torch, not a rounding detail.
-            prev = getattr(p, "_torch_grad", None)
-            if prev is None:
-                object.__setattr__(p, "_torch_grad", _initial_leaf_gradient(p, gr))
+    with _ddp_backward_bucket_scope(leaves, create_graph):
+        with _owner.jt.enable_grad(), _get_autograd_mod()._create_graph_scope(create_graph):
+            if _step_capture.active() or _step_capture.tracing():
+                grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
+                prepared = False
             else:
-                if create_graph:
-                    prev.add_(gr)
-                else:
-                    # AccumulateGrad writes without recording another graph.
-                    # Besides accepting a trainable existing .grad, this lets
-                    # ordinary stopped gradients use ordered native writes.
-                    with _owner.jt.no_grad():
-                        prev.add_(gr)
-    # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
-    if _fsdp2_backward is not None and fsdp_opts:
-        _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
-    for o in opts:
-        if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
-                and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
-            continue
-        _fill_opt_grads(o, grad_by_id, filled_param_ids)
-    # DDP's synchronisation point, deliberately here rather than next to
-    # grad_optional above: it has to average the *accumulated* gradient.
-    # `no_sync()` exists so several micro-batches accumulate locally and
-    # only the closing backward pays for one collective -- averaging each
-    # backward's own contribution instead would leave everything gathered
-    # under no_sync() unsynchronised for good. By this line `p._torch_grad`
-    # is the accumulated Var and, for optimizer parameters, is the very Var
-    # in `pg["grads"]`, so one in-place assign updates `p.grad` and what
-    # step() consumes together. Still before backward() returns, which is
-    # what torch's autograd hooks guarantee: clipping and norm logging in
-    # between must see the synchronised gradient.
-    _run_post_accumulate_hooks(leaves, grad_by_id)
-    _owner._ddp_all_reduce_grads(leaves)
+                grads, prepared = _owner.jt.core._grad_optional_prepare(
+                    self, leaves, retain_graph, create_graph)
+        if prepared and _fsdp2_backward is None and len(opt_ids) == len(leaves):
+            grad_by_id = {id(p): gr for p, gr in zip(leaves, grads) if gr is not None}
+        else:
+            grad_by_id = {}
+            for p, gr in zip(leaves, grads):
+                if gr is None:
+                    if (id(p) not in opt_ids and id(p) not in retained_ids
+                            and not tensor_state.leaf_params.is_weak(id(p))):
+                        tensor_state.leaf_params.pop(id(p), None)
+                    continue
+                # torch's AccumulateGrad gives a leaf a grad of the leaf's own dtype.
+                # jt.grad does not: under autocast a float32 weight read by a
+                # float16 op comes back with a float16 grad, and AdamW's
+                # (1 - beta2) * g * g then underflows in float16 -- an lr / eps step,
+                # NaN on the next forward (test_torch_amp_training_loop.py).
+                if not prepared:
+                    if gr.dtype != p.dtype:
+                        gr = gr.cast(p.dtype)
+                    if not create_graph:
+                        gr = gr.detach()
+                grad_by_id[id(p)] = gr
+                if id(p) not in opt_ids:
+                    # non-optimizer leaf (retain_grad screenspace etc.): accumulate
+                    # onto .grad like torch (zeroed externally / per render).
+                    #
+                    # In place, the way torch's AccumulateGrad does it: when .grad
+                    # already exists, torch adds into that very tensor. Rebuilding it
+                    # with ``prev + gr`` is numerically identical but hands back a new
+                    # object, and a caller that already holds the previous ``.grad``
+                    # (a training loop keeping ``[p.grad for p in model.parameters()]``,
+                    # for instance) then keeps a full gradient set alive per step. That
+                    # is a memory regression against torch, not a rounding detail.
+                    prev = getattr(p, "_torch_grad", None)
+                    if prev is None:
+                        object.__setattr__(p, "_torch_grad", _initial_leaf_gradient(p, gr))
+                    else:
+                        if create_graph:
+                            object.__setattr__(p, "_torch_grad", prev + gr)
+                        else:
+                            # AccumulateGrad writes without recording another graph.
+                            # Besides accepting a trainable existing .grad, this lets
+                            # ordinary stopped gradients use ordered native writes.
+                            with _owner.jt.no_grad():
+                                prev.add_(gr)
+        # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
+        if _fsdp2_backward is not None and fsdp_opts:
+            _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
+        for o in opts:
+            if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
+                    and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
+                continue
+            if inputs is not None and not any(
+                id(p) in grad_by_id
+                for pg in getattr(o, "param_groups", ())
+                for p in pg.get("params", ())
+            ):
+                continue
+            _fill_opt_grads(o, grad_by_id, filled_param_ids, create_graph=bool(create_graph))
+        # DDP's synchronisation point, deliberately here rather than next to
+        # grad_optional above: it has to average the *accumulated* gradient.
+        # `no_sync()` exists so several micro-batches accumulate locally and
+        # only the closing backward pays for one collective -- averaging each
+        # backward's own contribution instead would leave everything gathered
+        # under no_sync() unsynchronised for good. By this line `p._torch_grad`
+        # is the accumulated Var and, for optimizer parameters, is the very Var
+        # in `pg["grads"]`, so one in-place assign updates `p.grad` and what
+        # step() consumes together. Still before backward() returns, which is
+        # what torch's autograd hooks guarantee: clipping and norm logging in
+        # between must see the synchronised gradient.
+        _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=bool(create_graph))
+        _owner._ddp_all_reduce_grads(leaves)
     _step_capture.publish_gradients(
         parameter for parameter in leaves if id(parameter) in grad_by_id)
     # Independent retain_grad lasts as long as its weakly indexed holder.

@@ -418,7 +418,10 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
 
     // Pass 2: reverse topological walk. The fuse_level of a producer is the
     // worst fuse_level among its consumers, plus one for every edge that
-    // cannot fuse.
+    // cannot fuse. Control edges order ops without fusing, so they must also
+    // cut a level: skipping them leaves a producer at or below its control
+    // consumer, letting pass 3 union it with ops downstream of that consumer
+    // into a cycle.
     uint head = 0;
     while (head < queue.size()) {
         int oi = queue[head++];
@@ -427,8 +430,7 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             int other_id = other->batch_index_at(tt);
             int cut = 0;
             if (!--unvisited_consumers[other_id]) queue.push_back(other_id);
-            if (is_control_dep) return;
-            if (relation && !edge_fusable(var, op, other, 1)) cut = 1;
+            if (is_control_dep || (relation && !edge_fusable(var, op, other, 1))) cut = 1;
             if (fuse_level[oi] + cut > fuse_level[other_id])
                 fuse_level[other_id] = fuse_level[oi] + cut;
         });
@@ -545,38 +547,45 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         int seen_stamp = 0;
         vector<int> stack;
         // Pass 2's queue lists consumers before producers, so an op's position
-        // in it decreases along every edge. A path into `dst` can only pass
-        // through groups holding an op ranked at least as high as dst's lowest
-        // member: from anything lower it can only go lower. Groups are joined
-        // edge by edge below, and each walk is pruned by that bound -- a
-        // component of four hundred gates' worth of tiny ops, linked by the
-        // constants they share, spent 130 ms a step in unpruned walks.
-        vector<int> rank_lo(ops.size(), 0), rank_hi(ops.size(), 0);
-        {
-            vector<int> rank(ops.size(), (int)ops.size());
-            for (uint p = 0; p < queue.size(); p++) rank[queue[p]] = p;
-            for (uint i = 0; i < ops.size(); i++) rank_lo[i] = rank_hi[i] = rank[i];
-            for (uint i = 0; i < ops.size(); i++) {
-                if (bounded[i]) continue;
-                // Groups outside the split keep their members' extremes.
-                int r = find_father(i);
-                rank_lo[r] = std::min(rank_lo[r], rank[i]);
-                rank_hi[r] = std::max(rank_hi[r], rank[i]);
+        // in it strictly decreases along every edge. Each group in a bounded
+        // component maintains an exact group-level topological rank `topo[g]`
+        // (strictly decreasing along every inter-group edge in the component),
+        // updated incrementally (Pearce-Kelly) on each merge. Unlike static op
+        // ranks -- which a merged group can jump upward across when entered at
+        // a low-ranked member and left from a high-ranked one -- `topo` stays
+        // sound on the current quotient DAG, prunes tightly, and only needs to
+        // search the high->low direction.
+        ASSERTop(queue.size(), ==, ops.size());
+        vector<int> topo(ops.size(), 0);
+        for (uint p = 0; p < queue.size(); p++) topo[queue[p]] = (int)p;
+        auto for_each_producer = [&](Op* op, auto&& func) {
+            for (auto e : op->_inputs) {
+                auto var = e.node->var();
+                if (!var || var->tflag != tt) continue;
+                Op* other = var->input();
+                if (other && other->tflag == tt) func(other->batch_index_at(tt));
             }
-        }
-        // Past this many consumer edges a walk gives up and the merge is
-        // refused: refusing is always safe, it only leaves one more kernel.
-        // (Counted in edges, not groups: a group's members can read vars that
-        // hundreds of ops read.)
+        };
+        // Past this many edges a walk gives up and the merge is refused:
+        // refusing is always safe, it only leaves one more kernel. (Counted in
+        // edges, not groups: a group's members can read vars that hundreds of
+        // ops read.)
         constexpr int walk_budget = 1024;
-        // Does a group path src -> (a third group) -> ... -> dst exist? A
-        // direct src -> dst edge is fine: it becomes internal.
-        auto reaches_through_third = [&](int src, int dst) -> bool {
+        vector<int> fwd_groups, bwd_groups, merged_vals;
+        // Does a group path `hi -> (a third group) -> ... -> lo` exist (given
+        // `topo[hi] > topo[lo]`), or does either walk exceed `walk_budget`? A
+        // direct `hi -> lo` edge is fine: it becomes internal. On false,
+        // `fwd_groups` and `bwd_groups` hold the exact affected regions in
+        // `(topo[lo], topo[hi])` needed to keep `topo` valid after the merge.
+        auto would_cycle_or_overflow = [&](int hi, int lo) -> bool {
+            int comp = component[hi];
+            int lo_rank = topo[lo];
+            int hi_rank = topo[hi];
+            fwd_groups.clear();
+            bwd_groups.clear();
             seen_stamp++;
-            stack.assign(1, src);
-            seen[src] = seen_stamp;
-            int comp = component[src];
-            int floor = rank_lo[dst];
+            stack.assign(1, hi);
+            seen[hi] = seen_stamp;
             int visited = 0;
             while (stack.size()) {
                 int g = stack.back();
@@ -588,13 +597,38 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                         if (++visited > walk_budget) { found = true; return; }
                         if (component[y] != comp) return;
                         int r = find_father(y);
-                        if (r == dst) { found = g != src; return; }
+                        if (r == lo) { found = g != hi; return; }
                         if (seen[r] == seen_stamp) return;
                         seen[r] = seen_stamp;
-                        if (rank_hi[r] < floor) return;
+                        if (topo[r] <= lo_rank) return;
+                        fwd_groups.push_back(r);
                         stack.push_back(r);
                     });
                     if (found) return true;
+                }
+            }
+            seen_stamp++;
+            stack.assign(1, lo);
+            seen[lo] = seen_stamp;
+            visited = 0;
+            while (stack.size()) {
+                int g = stack.back();
+                stack.pop_back();
+                for (int m : members[g]) {
+                    bool overflow = false;
+                    for_each_producer(ops[m], [&](int y) {
+                        if (overflow) return;
+                        if (++visited > walk_budget) { overflow = true; return; }
+                        if (component[y] != comp) return;
+                        int r = find_father(y);
+                        if (r == hi || r == lo) return;
+                        if (seen[r] == seen_stamp) return;
+                        seen[r] = seen_stamp;
+                        if (topo[r] >= hi_rank) return;
+                        bwd_groups.push_back(r);
+                        stack.push_back(r);
+                    });
+                    if (overflow) return true;
                 }
             }
             return false;
@@ -619,8 +653,9 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                 // kernel. One read by sixteen or more ops is no longer forced
                 // (pass 2), which bounds what forced edges can join.
                 if (relation == 1 && var->flag(VarFlags::_force_fuse)) refuse = false;
-                refuse = refuse || reaches_through_third(root, other_root) ||
-                    reaches_through_third(other_root, root);
+                int hi = topo[root] > topo[other_root] ? root : other_root;
+                int lo = hi == root ? other_root : root;
+                if (!refuse) refuse = would_cycle_or_overflow(hi, lo);
                 if (refuse) {
                     // Producer/consumer only, and the restriction is
                     // load-bearing twice over.
@@ -655,10 +690,23 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                         forced_material[var->batch_index_at(tt)] = 1;
                     return;
                 }
+                auto by_topo = [&](int a, int b) { return topo[a] < topo[b]; };
+                std::sort(fwd_groups.begin(), fwd_groups.end(), by_topo);
+                std::sort(bwd_groups.begin(), bwd_groups.end(), by_topo);
+                merged_vals.clear();
+                merged_vals.reserve(fwd_groups.size() + bwd_groups.size() + 2);
+                merged_vals.push_back(topo[lo]);
+                for (int g : fwd_groups) merged_vals.push_back(topo[g]);
+                for (int g : bwd_groups) merged_vals.push_back(topo[g]);
+                merged_vals.push_back(topo[hi]);
+                std::sort(merged_vals.begin(), merged_vals.end());
+                size_t k = 0;
+                for (int g : fwd_groups) topo[g] = merged_vals[k++];
+                topo[root] = merged_vals[k++];
+                k++; // freed slot from merging `hi` and `lo`
+                for (int g : bwd_groups) topo[g] = merged_vals[k++];
                 father[other_root] = root;
                 group_size[root] += group_size[other_root];
-                rank_lo[root] = std::min(rank_lo[root], rank_lo[other_root]);
-                rank_hi[root] = std::max(rank_hi[root], rank_hi[other_root]);
                 auto& into = members[root];
                 into.insert(into.end(), members[other_root].begin(), members[other_root].end());
                 vector<int>().swap(members[other_root]);
@@ -765,6 +813,14 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                             || o->outputs().size() != 1) { shares_loop = false; break; }
                     Var* out = o->outputs().front();
                     if (out->num != 1 && out->shape != var->shape) { shares_loop = false; break; }
+                    for (auto oe : out->_outputs) {
+                        if (oe.index < 0 && oe.node->op()->tflag == tt
+                                && find_father(oe.node->op()->batch_index_at(tt)) == gr) {
+                            shares_loop = false;
+                            break;
+                        }
+                    }
+                    if (!shares_loop) break;
                 }
                 if (!shares_loop) continue;
                 if (reaches_via_third(gp, gr) || reaches_via_third(gr, gp)) continue;
@@ -838,11 +894,13 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                     var_fused[i] = 1;
             }
         }
-        // A var the in-place op waits on is materialized unless it is a mere
-        // intermediate of this batch: fused away, it would be recomputed
-        // when read later -- from the inputs the op is about to overwrite.
+        // A var an op waits on through a control edge is materialized unless
+        // every data consumer of it runs inside the producer's own group (so
+        // the whole group runs before the waiting op) and nothing outside the
+        // batch will read it: recomputed inside a later group or read later,
+        // it would read inputs the waiting in-place op may have overwritten.
         if (all_consumers_fusable == 0 || var->flag(VarFlags::_out_hint)
-                || (ordered_before && (!read_here || read_later))) {
+                || (ordered_before && (var_fused[i] || !read_here || read_later))) {
             var_fused[i] = 1;
         } else if (var_fused[i]) {
             // The var crosses a kernel boundary but every individual edge is

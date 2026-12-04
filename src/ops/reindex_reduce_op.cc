@@ -9,12 +9,18 @@
 #include "core/var.h"
 #include "ops/reindex_reduce_op.h"
 #include "ops/op_register.h"
+#include "ops/composite/index_bounds.h"
+#ifndef JIT
+#include "ops/reindex_op.h"
+#endif
 
 namespace jittor {
 
 #ifndef JIT
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 
@@ -42,19 +48,72 @@ ReindexReduceOp::ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector
 VarPtr ReindexReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
+    auto mk_reindex = [&](Var* src) {
+        VarPtr r = make_reindex(src, v->shape, clone(indexes), 0, clone(overflow_conditions), clone(extras));
+        auto* rop = static_cast<ReindexOp*>(r->input());
+        if (wrap_neg) rop->wrap_neg = true;
+        if (check_bounds) rop->check_bounds = true;
+        return r;
+    };
+    auto mk_rr = [&](Var* src, NanoString rr_op) {
+        VarPtr r = make_reindex_reduce(src, rr_op, shape, clone(indexes), clone(overflow_conditions), clone(extras));
+        auto* rop = static_cast<ReindexReduceOp*>(r->input());
+        if (wrap_neg) rop->wrap_neg = true;
+        if (check_bounds) rop->check_bounds = true;
+        return r;
+    };
     if (ns == ns_add)
-        return make_reindex(dout, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
+        return mk_reindex(dout);
     if (ns == ns_multiply) {
-        VarPtr a = make_binary(dout, out, ns_multiply);
-        VarPtr b = make_reindex(a, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
-        return make_binary(b, v, ns_divide);
+        // Handle zero-valued contributors without 0/0 = NaN: count zeros per
+        // output bin and multiply only nonzero contributors, routing the
+        // single-zero derivative to that zero and zeroing excluded inputs.
+        VarPtr zeros = make_number(0, v);
+        VarPtr ones = make_number(1, v);
+        VarPtr is_zero = make_binary(v, zeros, ns_equal);
+        VarPtr zcount = mk_rr(make_unary(is_zero, ns_int32), ns_add);
+        VarPtr nz_vals = make_ternary(is_zero, ones, v);
+        VarPtr nz_prod = mk_rr(nz_vals, ns_multiply);
+        VarPtr zc_b = mk_reindex(zcount);
+        VarPtr dout_b = mk_reindex(dout);
+        VarPtr nz_prod_b = mk_reindex(nz_prod);
+        VarPtr safe_v = make_ternary(is_zero, ones, v);
+        VarPtr other = make_binary(nz_prod_b, safe_v, ns_divide);
+        VarPtr other_at_zero = nz_prod_b;
+        if (v->dtype().is_complex()) {
+            other = make_unary(other, ns_conj);
+            other_at_zero = make_unary(other_at_zero, ns_conj);
+        }
+        VarPtr no_zero_grad = make_binary(dout_b, other, ns_multiply);
+        VarPtr at_zero_grad = make_binary(dout_b, other_at_zero, ns_multiply);
+        VarPtr zero_i32 = make_number(0, zc_b);
+        VarPtr one_i32 = make_number(1, zc_b);
+        VarPtr zc_is_zero = make_binary(zc_b, zero_i32, ns_equal);
+        VarPtr zc_is_one = make_binary(zc_b, one_i32, ns_equal);
+        VarPtr single_zero_grad = make_ternary(
+            make_binary(zc_is_one, is_zero, ns_logical_and), at_zero_grad, zeros);
+        return make_ternary(zc_is_zero, no_zero_grad, single_zero_grad);
     }
     if (ns == ns_maximum || ns == ns_minimum) {
         VarPtr zeros = make_number(0, v);
-        VarPtr a = make_reindex(out, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
+        VarPtr a = mk_reindex(out);
         VarPtr cond = make_binary(v, a, ns_equal);
-        VarPtr dv = make_reindex(dout, v->shape, clone(indexes), 0, clone(overflow_conditions), move(extras));
-        return make_ternary(cond, dv, zeros);
+        // Split upstream gradient evenly across tied winners in each output
+        // bin, matching ReduceOp::grad. Keep float64 precision for float64 inputs.
+        NanoString acc_dtype = (v->dtype() == ns_float64) ? ns_float64 : ns_float32;
+        VarPtr hit_dtype_f = make_unary(cond, acc_dtype);
+        VarPtr hit_count = mk_rr(hit_dtype_f, ns_add);
+        VarPtr hits_b = mk_reindex(hit_count);
+        VarPtr safe_hits = make_ternary(
+            make_binary(hits_b, make_number(0, hits_b), ns_greater),
+            hits_b, make_number(1, hits_b));
+        VarPtr dv = mk_reindex(dout);
+        VarPtr split_dv = (v->dtype() == ns_float64)
+            ? make_binary(dv, safe_hits, ns_divide)
+            : make_unary(
+                make_binary(make_unary(dv, ns_float32), safe_hits, ns_divide),
+                v->dtype());
+        return make_ternary(cond, split_dv, zeros);
     }
     return nullptr;
 }
@@ -84,11 +143,14 @@ void ReindexReduceOp::jit_prepare(JK& jk) {
         jk << "«EDIM" << JK::dec(i) << '=' << JK::hex(extras[i]->shape.size());
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
+    if (wrap_neg) jk << "«WRAP_NEG=1";
+    if (check_bounds) jk << "«CHECK_BOUNDS=1";
 }
 
 #else // JIT
 void ReindexReduceOp::jit_run() {
     auto* __restrict__ yp = y->ptr<Tx>();
+    @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda), jittor::IndexFault* device_fault = jittor::device_index_fault();)
     // define extra
     @for(i, 0, ESIZE,
         auto* __restrict__ extras@i@@p = extras[@i]->ptr<Te@i>();
@@ -109,19 +171,29 @@ void ReindexReduceOp::jit_run() {
 
     @if(@strcmp(@OP, void)==0,, 
     @for(d, 0, XDIM, for (index_t i@d=0; i@d < xshape@d; i@d++)) {
-        auto xid = @for(d, 0, XDIM, + i@d * xstride@d);
+        auto xid = index_t(0) @for(d, 0, XDIM, + i@d * xstride@d);
         xp[xid] = @expand_op(init_@OP, @Tx);
     }
     ) // end @if
     
     // generate d-for loop
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
-        auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
-        @for(d, 0, XDIM, index_t xid@d = @expand_macro(INDEX@d);)
-        auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
-        bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
-        if (!check_overflow)
+        auto yid = index_t(0) @for(d, 0, YDIM, + i@d * ystride@d);
+        @for(d, 0, XDIM, int64 xid_raw@d = int64(@expand_macro(INDEX@d));)
+        @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda),
+            @for(d, 0, XDIM, index_t xid@d = index_t(jittor::bounded_index(xid_raw@d, int64(xshape@d), @d, device_fault));)
+        ,
+            @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid_raw@d < 0) xid_raw@d += int64(xshape@d);))
+            @for(d, 0, XDIM, index_t xid@d = index_t(xid_raw@d);)
+        )
+        auto xid = index_t(0) @for(d, 0, XDIM, + xid@d * xstride@d);
+        @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda) && OSIZE==0,
             xp[xid] = @expand_op(@OP, @Tx, xp[xid], @Tx, yp[yid], @Tx);
+        ,
+            bool check_overflow = 0 @for(d, 0, XDIM, || xid_raw@d<0 || xid_raw@d>=int64(xshape@d)) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
+            if (!check_overflow)
+                xp[xid] = @expand_op(@OP, @Tx, xp[xid], @Tx, yp[yid], @Tx);
+        )
     }
 }
 #endif // JIT

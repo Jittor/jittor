@@ -128,6 +128,7 @@ static void update_ops_impl(FusedOp& fop, bool build_edges) {
             // merge loop_options_origin into loop_options_merged
             for (auto& kv : *fop.loop_options_origin)
                 fop.loop_options_merged.emplace(kv);
+            fop.loop_options_origin = &fop.loop_options_merged;
         }
     } else {
         fop.loop_options_origin = &fop.loop_options_merged;
@@ -238,8 +239,19 @@ FusedOp::FusedOp(const FusedOp& other) {
     vars = other.vars;
     loop_options_merged = other.loop_options_merged;
     loop_options_tuned = other.loop_options_tuned;
-    loop_options = other.loop_options;
-    loop_options_origin = other.loop_options_origin;
+    // Rebind internal option pointers to this copy's own maps. In parallel
+    // compilation the caller reuses one stack FusedOp across segments; shallow
+    // copying raw pointers left every queued copy reading the caller's
+    // loop_options_merged, so a later segment enabling compile_shapes silently
+    // hardcoded shapes into an earlier segment compiled under a shape-agnostic
+    // key.
+    auto rebind_options = [&](loop_options_t* ptr) -> loop_options_t* {
+        if (ptr == &other.loop_options_merged) return &loop_options_merged;
+        if (ptr == &other.loop_options_tuned) return &loop_options_tuned;
+        return ptr;
+    };
+    loop_options_origin = rebind_options(other.loop_options_origin);
+    loop_options = rebind_options(other.loop_options);
     context = other.context;
     context_owner = other.context_owner;
     // Deliberately not copied: it borrows a vector owned by the run_sync frame
@@ -363,9 +375,9 @@ void FusedOp::prepare_fused_key(JK& jk) {
     for (auto& vi : vars) {
         // Rank can exceed one hex digit, so each entry is delimited.
         jk << JK::hex(vi.type) << JK::hex(vi.var->shape.size()) << ',';
-        if (vi.type != 1 && (vi.var->num >= std::numeric_limits<int32_t>::max()
-                || (vi.var->storage_strides.size() && vi.var->num
-                    && vi.var->storage_span_bytes() / vi.var->dsize() >= std::numeric_limits<int32_t>::max())))
+        if (vi.var->num >= std::numeric_limits<int32_t>::max()
+                || (vi.type != 1 && vi.var->storage_strides.size() && vi.var->num
+                    && vi.var->storage_span_bytes() / vi.var->dsize() >= std::numeric_limits<int32_t>::max()))
             use_int64_t = true;
     }
     if (use_int64_t)
@@ -439,6 +451,13 @@ void FusedOp::execute_fused_prepared(JK& jk) {
     string prev_jit_key = jit_key;
     context->entry = OpCompiler::do_compile(this);
     string new_jit_key = get_jit_key(jk);
+    // A shape-specialized kernel must never be indexed under a shape-agnostic
+    // key, or any later call with a different shape will reuse the hardcoded
+    // bounds and read/write out of bounds.
+    const bool new_compiled_shapes = get_loop_option("compile_shapes") != 0;
+    const bool prev_had_shapes = prev_jit_key.find("«shapes:") != string::npos;
+    CHECK(!new_compiled_shapes || prev_had_shapes)
+        << "Shape-specialized fused kernel cannot be cached under a shape-agnostic key";
     // Thread-safe locked writes (background Tier-1 promotion may insert concurrently).
     jit_fused_ops.set(prev_jit_key, context_owner);
     jit_fused_ops.set(new_jit_key, context_owner);

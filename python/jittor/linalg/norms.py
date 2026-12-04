@@ -111,7 +111,11 @@ def matrix_norm(x, ord='fro', dim=(-2, -1), keepdim=False):
         return out
 
     if ord == 'fro':
-        res = jt.sqrt((x * x).sum(dims=[d0, d1]))
+        if _jittor_dtype_name(x.dtype).startswith("complex"):
+            absx = jt.abs(x)
+            res = jt.sqrt((absx * absx).sum(dims=[d0, d1]))
+        else:
+            res = jt.sqrt((x * x).sum(dims=[d0, d1]))
         return _restore(res, [d0, d1])
     if ord == 'nuc':
         # move matrix dims to the end, take sum of singular values
@@ -161,6 +165,8 @@ def _try_vector_norm(x, ord, dim, keepdim):
     their different epsilon and argument conventions remain with each owner.
     """
     from jittor._runtime.dispatch import select_kernel
+    from jittor.backends.cuda.kernels.math.vector_norm_cuda import vector_norm_columns_cuda  # noqa: F401
+
     kernel = select_kernel("linalg.vector_norm", x, ord, dim, keepdim)
     return None if kernel is None else kernel(x, ord, dim, keepdim)
 
@@ -203,6 +209,21 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
 def _vector_norm_reduce(x, ord, dims, keepdim=False):
     import jittor as jt
     import math
+    from jittor._runtime.dispatch import backend_op
+    if ord == 2 and isinstance(x, jt.Var) and x.ndim >= 1:
+        single_dim = None
+        if isinstance(dims, int):
+            single_dim = dims
+        elif isinstance(dims, (list, tuple)) and len(dims) == 1:
+            single_dim = int(dims[0])
+        if single_dim is not None:
+            nd = single_dim + x.ndim if single_dim < 0 else single_dim
+            if nd == x.ndim - 1 and x.shape[nd] > 0:
+                rows = x.numel() // x.shape[nd]
+                if rows >= 16 or x.shape[nd] <= 65536:
+                    res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
+                    if res is not None:
+                        return res
     result = _try_vector_norm(x, ord, dims, keepdim)
     if result is not None:
         return result

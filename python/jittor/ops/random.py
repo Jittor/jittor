@@ -90,11 +90,13 @@ def linspace(start, end, steps):
     happened to round that point to exactly 0.
     """
     import jittor as jt
+    if isinstance(steps, Var):
+        steps = int(steps.item())
     if steps > 1:
-        res = jt.index((steps,))[0]
-        res = res*float((end-start)/(steps-1))+start
-        # Pin the endpoint instead of trusting the accumulated rounding.
-        res = jt.cat([res[:-1], jt.array([end], dtype=res.dtype)])
+        indices = jt.index((steps,), 0)
+        res = indices * float((end - start) / (steps - 1)) + start
+        # Pin the endpoint in the same elementwise graph.
+        res = jt.ternary(indices == steps - 1, jt.array(end, dtype=res.dtype), res)
     else:
         res = jt.array([start])
     return res
@@ -225,10 +227,19 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
         # zero weights produce ``0 ** inf``/NaN keys, allowing an impossible
         # category to win ``topk``.  Positive keys are in (0, 1), so -1 is a
         # stable sentinel for masked entries.
-        safe_weights = weights.maximum(1e-20)
-        a = jt.random(weights.shape, generator=generator).minimum(0.999999).maximum(1e-7)
-        rand = a ** (1 / safe_weights)
-        rand = jt.ternary(weights > 0, rand, jt.full_like(rand, -1.0))
+        # Gumbel-top-k (log-space A-Res): ranking log(w) - log(-log(U)) is
+        # mathematically equivalent to U ** (1 / w) without underflowing small
+        # positive weights (e.g. 1e-12) to zero ties.
+        use_f64 = str(weights.dtype) == "float64"
+        u_dtype = "float64" if use_f64 else "float32"
+        eps = 1e-12 if use_f64 else 1e-7
+        u = jt.random(weights.shape, generator=generator, dtype=u_dtype).clamp(eps, 1.0 - eps)
+        exp1 = -jt.log(u)
+        log_w = jt.log(weights.cast(u_dtype).maximum(1e-38))
+        rand = log_w - jt.log(exp1)
+        finite_flag = (rand == rand).cast(rand.dtype)
+        neg_inf = (finite_flag - finite_flag) - float("inf")
+        rand = jt.ternary(weights > 0, rand, neg_inf)
         _, indices = jt.topk(rand, num_samples)
         return indices
 

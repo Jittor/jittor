@@ -2,11 +2,47 @@
 
 import math
 import jittor as jt
-from jittor._runtime.dispatch import try_dispatch
+from jittor._core.dtypes import dtype_name
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
+
+_BACKEND_MAX_POOL = backend_op("max_pool")
 from jittor.backends.cuda.kernels.pooling.pool2d import pool2d_cuda_options
 from .average import avg_pool2d
 from . import _state
 from .._layout import channels_last_source, channels_last_view
+
+
+def _affine_relu_inputs(x, source):
+    """Recognize a pending channelwise affine map followed by ReLU."""
+    if tuple(x._producer_transpose_axes()) == (0, 3, 1, 2):
+        source = x._input(0)
+    if source._producer_op() != "unary.relu":
+        return None
+    operands = source._inputs()
+    if len(operands) != 1:
+        return None
+    affine = operands[0]
+    if affine._producer_op() != "binary.add":
+        return None
+    operands = affine._inputs()
+    if len(operands) != 2:
+        return None
+    product, bias = operands
+    if product._producer_op() != "binary.multiply":
+        return None
+    operands = product._inputs()
+    if len(operands) != 2:
+        return None
+    value, scale = operands
+    if (value.shape != source.shape or not value._storage_is_contiguous()
+            or any(v.dtype != source.dtype for v in (affine, product, value, scale, bias))):
+        return None
+    for coefficient in (scale, bias):
+        if (coefficient.shape != source.shape or coefficient._storage_strides()[-1] != 1
+                or any(size > 1 and stride for size, stride in
+                       zip(coefficient.shape[:-1], coefficient._storage_strides()[:-1]))):
+            return None
+    return value, scale[0, 0, 0], bias[0, 0, 0]
 
 
 def _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w):
@@ -67,6 +103,41 @@ def _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w):
     return channels_last_view(out)
 
 
+def _max_pool2d_affine_relu_nhwc(inputs, kernel_size, stride, padding, h, w):
+    x, _, _ = inputs
+    n, height, width, channels = x.shape
+    kh, kw = kernel_size
+    sh, sw = stride
+    ph, pw = padding
+    body = f'''
+        const auto scale = @in1(i3);
+        const auto bias = @in2(i3);
+        const int first_h = i1 * {sh} - {ph};
+        const int first_w = i2 * {sw} - {pw};
+        auto result = @expand_op(init_maximum, @out_type);
+        #pragma unroll
+        for (int row = 0; row < {kh}; ++row) {{
+            const int r = first_h + row;
+            if ((unsigned)r >= {height}) continue;
+            #pragma unroll
+            for (int column = 0; column < {kw}; ++column) {{
+                const int c = first_w + column;
+                if ((unsigned)c >= {width}) continue;
+                // Preserve the rounding of each materialized elementwise op.
+                const auto scaled = static_cast<out0_type>(float(@in0(i0, r, c, i3)) * float(scale));
+                const auto shifted = static_cast<out0_type>(float(scaled) + float(bias));
+                const auto active = @expand_op(relu, @out_type, shifted, @out_type);
+                result = @expand_op(maximum, @out_type, result, @out_type, active, @out_type);
+            }}
+        }}
+        @out(i0, i1, i2, i3) = result;
+    '''
+    options = pool2d_cuda_options(body, "")
+    return channels_last_view(jt.code(
+        [n, h, w, channels], x.dtype, list(inputs),
+        cuda_header=options["cuda_header"], cuda_src=options["cuda_src"]))
+
+
 def _pool2d_parameters(kernel_size, stride=None, padding=0, dilation=None, return_indices=None, ceil_mode=False, count_include_pad=True, op='maximum'):
     assert dilation == None
     assert return_indices == None or op == "maximum"
@@ -91,9 +162,13 @@ def _pool2d_parameters(kernel_size, stride=None, padding=0, dilation=None, retur
     for item in p_stride:
         if item <= 0:
             raise RuntimeError(f"stride must be greater than zero, but got {item}")
-    for item in p_padding:
+    for item, k in zip(p_padding, p_kernel_size):
         if item < 0:
             raise RuntimeError(f"padding must be non-negative, but got {item}")
+        if item * 2 > k:
+            raise RuntimeError(
+                f"padding should be at most half of kernel size, but got padding={padding} and kernel_size={kernel_size}"
+            )
     return {
         "ceil_mode": p_ceil_mode,
         "count_include_pad": p_count_include_pad,
@@ -136,6 +211,13 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     else:
         h = (H+padding[0]*2-kernel_size[0] + stride[0] - 1)//stride[0]+1
         w = (W+padding[1]*2-kernel_size[1] + stride[1] - 1)//stride[1]+1
+        # Match PyTorch pooling_output_shape_pad_lr: drop trailing windows
+        # starting completely inside the right/bottom padding so max pooling
+        # never emits uninitialized -FLT_MAX entries.
+        if (h - 1) * stride[0] >= H + padding[0]:
+            h -= 1
+        if (w - 1) * stride[1] >= W + padding[1]:
+            w -= 1
         use_code_op = op in ['maximum', 'minimum']
 
     fast = try_dispatch(
@@ -146,8 +228,28 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     if use_code_op and _state.pool_use_code_op and not return_indices:
         source = channels_last_source(x)
         if source is not None:
+            if (jt.flags.no_grad and not jt.flags.amp_reg and op == "maximum"
+                    and dtype_name(x.dtype) == "float16" and x.numel() >= (1 << 20)
+                    and kernel_size[0] * kernel_size[1] <= 16
+                    and dispatch_context(x).backend == "cuda"):
+                inputs = _affine_relu_inputs(x, source)
+                if inputs is not None:
+                    return _max_pool2d_affine_relu_nhwc(inputs, kernel_size, stride, padding, h, w)
             return _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w)
     if use_code_op and _state.pool_use_code_op:
+        if (
+            op == "maximum"
+            and h > 0 and w > 0
+            and (h - 1) * stride[0] < H + padding[0]
+            and (w - 1) * stride[1] < W + padding[1]
+        ):
+            res = _BACKEND_MAX_POOL(
+                x, list(kernel_size), list(stride), list(padding),
+                [int(h), int(w)], bool(return_indices), False,
+            )
+            if res is not None:
+                out_val, out_idx = res
+                return (out_val, out_idx) if return_indices else out_val
         forward_body = f'''
                 int k3 = i3*{stride[1]}-{padding[1]};
                 int k2 = i2*{stride[0]}-{padding[0]};

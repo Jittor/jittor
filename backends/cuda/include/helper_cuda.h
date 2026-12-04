@@ -75,6 +75,31 @@ inline const char *cuda_error_note(cudaError_t error) {
              "\nThis error is sticky: the CUDA context of this process can no "
              "longer be used, and every later CUDA call fails with it. Restart "
              "the process.";
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 10000
+    case cudaErrorStreamCaptureUnsupported:
+    case cudaErrorStreamCaptureInvalidated:
+    case cudaErrorStreamCaptureMerge:
+    case cudaErrorStreamCaptureUnmatched:
+    case cudaErrorStreamCaptureUnjoined:
+    case cudaErrorStreamCaptureIsolation:
+    case cudaErrorStreamCaptureImplicit:
+      return "\nCUDA stream/graph capture failed. Operations that synchronize "
+             "with the host (.item(), .numpy(), .sync(), host print), allocate "
+             "synchronously, or touch the legacy default stream cannot run "
+             "inside a graph capture; move host reads outside jt.graph_replay "
+             "or disable capture for dynamic control flow.";
+#endif
+    case cudaErrorNoDevice:
+      return "\nNo CUDA-capable GPU was detected. Check `nvidia-smi` and "
+             "`CUDA_VISIBLE_DEVICES`, or run on CPU with `jt.flags.use_cuda = 0`.";
+    case cudaErrorInsufficientDriver:
+      return "\nThe installed NVIDIA driver is older than the CUDA runtime "
+             "used to build Jittor. Upgrade the driver or rebuild Jittor "
+             "against a matching CUDA toolkit.";
+    case cudaErrorUnsupportedPtxVersion:
+      return "\nThe kernel PTX was compiled with a newer CUDA toolkit than the "
+             "installed driver supports. Clear the Jittor cache or match "
+             "nvcc/CUDA runtime with your driver version.";
     default:
       return cuda_error_is_sticky(error)
           ? "\nThis error is sticky: the CUDA context of this process can no "

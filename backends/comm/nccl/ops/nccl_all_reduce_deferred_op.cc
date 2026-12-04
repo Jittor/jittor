@@ -8,17 +8,47 @@
 
 namespace jittor {
 #ifndef JIT
-NcclAllReduceDeferredOp::NcclAllReduceDeferredOp(Var* x, int group_id, bool mean)
-    : group_id(group_id), mean(mean) {
-    USER_CHECK(!mean || x->dtype() == ns_float32)
-        << "deferred native mean requires float32";
+static bool deferred_can_share_private(Var* x) {
+    if (!x || x->is_finished() || !x->is_contiguous()) return false;
+    if (x->storage_offset_bytes != 0 || x->share_next) return false;
+    if (x->outputs().size() != 1) return false;
+    Var* cur = x;
+    while (cur) {
+        if (cur->is_finished() || !cur->is_contiguous()
+                || cur->storage_offset_bytes != 0 || cur->share_next)
+            return false;
+        Op* prod = cur->input();
+        if (!prod || prod->is_op(op_ids::array())) return false;
+        if (prod->is_storage_view() || cur->is_sharing()) {
+            if (prod->inputs().size() != 1) return false;
+            Var* src = prod->inputs().front();
+            if (!src || src->size != cur->size || src->outputs().size() != 1)
+                return false;
+            cur = src;
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+NcclAllReduceDeferredOp::NcclAllReduceDeferredOp(Var* x, int group_id, bool mean, bool inplace, bool check_private)
+    : group_id(group_id), mean(mean), inplace(inplace), check_private(check_private) {
+    USER_CHECK(!mean || x->dtype() == ns_float32 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float16)
+        << "deferred native mean requires float32, bfloat16, or float16";
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_must_stay_pending);
+    if (inplace) set_flag(OpFlags::_manual_set_vnbb);
     create_output(nullptr, x->dtype());
 }
 
 void NcclAllReduceDeferredOp::infer_shape() {
-    output(0)->set_shape(input(0)->shape);
+    auto* x = input(0);
+    auto* y = output(0);
+    y->set_shape(x->shape);
+    if (inplace && x->is_contiguous() && (!check_private || deferred_can_share_private(x)))
+        y->share_with(x);
 }
 
 void NcclAllReduceDeferredOp::jit_prepare(JK& jk) {
@@ -36,33 +66,7 @@ VarPtr NcclAllReduceDeferredOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 #ifdef JIT_cuda
 void NcclAllReduceDeferredOp::jit_run() {
     // Always use the current Op edges: IR replay can replace the inputs.
-    auto* x = input(0);
-    auto* y = output(0);
-    auto dtype = nccl_dtype(x->dtype());
-    if (!x->num) return;
-    int device = current_device();
-    bool share = x->allocator && y->allocator
-        && x->allocator->can_share() && y->allocator->can_share();
-    if (share) {
-        // A lazy graph may release either Var before the consumer-side join.
-        // Keep both allocations reserved, including graph-pool scratch.
-        for (auto* value : {x, y}) {
-            value->allocator->share_with(value->size, value->allocation);
-            CHECK(cuda_side_stream_hold_block(CUDA_COMMUNICATION_STREAM, device,
-                value->mem_ptr, value->allocation, value->size, value->allocator));
-        }
-    }
-    auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
-        mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
-    if (share) {
-        // No host group is left open. Subsequent buckets use the same ordered
-        // stream and append their pins until nccl_wait_many joins all of them.
-        cuda_side_stream_defer_join(CUDA_COMMUNICATION_STREAM, device);
-    } else {
-        nccl_stream_end(x, y);
-        nccl_comm_wait();
-    }
+    nccl_deferred_all_reduce(input(0), output(0), group_id, mean, completion.get());
 }
 #endif
 #endif

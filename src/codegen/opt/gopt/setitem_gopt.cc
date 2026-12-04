@@ -5,12 +5,17 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <cstring>
 #include "core/var.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/reindex_op.h"
 #include "ops/op_register.h"
+#include "runtime/backend.h"
 
 namespace jittor {
+
+static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 
 // add dependency b -> a
 static inline void add_dependency(Node* a, Node* b) {
@@ -20,7 +25,10 @@ static inline void add_dependency(Node* a, Node* b) {
     }
     a->add_inputs({b});
     // set -1 mean this is a control dependency edge
-    a->_inputs.back().reverse().index = -1;
+    {
+        std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+        a->_inputs.back().mark_control();
+    }
 }
 
 // Whether `op` belongs to a graph someone keeps to run again.
@@ -30,9 +38,44 @@ static inline bool is_kept_op(Node* op) {
     return false;
 }
 
+static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
+    root = v;
+    offset = 0;
+    int guard = 0;
+    while (root && root->share_src && guard++ < 512) {
+        offset += root->share_offset;
+        root = root->share_src;
+    }
+}
+
 static void setitem_inplace(SetitemOp* op) {
     // LOGir << "in setitem_inplace";
     auto input = op->inputs().front();
+    // Reverse-BFS planning visits the tail of a chained slice-write sequence
+    // (e.g. per-expert gradients writing slices 0..E-1 into one tensor) before
+    // earlier links. Optimize earlier pending SetitemOps in the chain first so
+    // disjoint-slice dependency lifting below sees them already inplaced.
+    {
+        vector<SetitemOp*> chain;
+        for (Var* cur = input; cur && chain.size() < 256; ) {
+            Op* cur_op = cur->input();
+            if (!cur_op || !cur_op->is_op(op_ids::setitem())
+                    || !cur_op->flag(OpFlags::_has_gopt)
+                    || cur_op->flags.get(NodeFlags::_queued_for_free))
+                break;
+            auto* si = static_cast<SetitemOp*>(cur_op);
+            chain.push_back(si);
+            if (si->inputs().size() == 0) break;
+            cur = si->inputs().front();
+        }
+        for (int ci = (int)chain.size() - 1; ci >= 0; --ci) {
+            if (!chain[ci]->flag(OpFlags::_has_gopt)
+                    || chain[ci]->flags.get(NodeFlags::_queued_for_free))
+                continue;
+            chain[ci]->set_flag(OpFlags::_has_gopt, 0);
+            chain[ci]->graph_optimize();
+        }
+    }
     int owners = input->liveness.forward.count();
     int consumers = input->outputs().size();
     // State a step capture replays is owned by the capture's record too, and
@@ -47,26 +90,54 @@ static void setitem_inplace(SetitemOp* op) {
         for (auto* consumer : input->outputs())
             if (consumer != op && is_kept_op(consumer)) consumers--;
     }
+    auto input_op = input->input();
+    if (!input->is_finished() && !input->holder && input_op
+            && !input->flag(VarFlags::_kept)) {
+        // `build_exec_plan` temporarily holds every pending Var in the batch
+        // via `planning_hold` (+1 forward liveness), and a forward-live
+        // non-stop-grad producer also propagates +1 forward liveness onto
+        // `input`. When no external holder or VarPtr retains `input`, it is
+        // safe to share its buffer in place (e.g. chained slice/split backward).
+        int internal_owners = 1;
+        if (!input_op->is_stop_grad() && input_op->liveness.forward.active())
+            internal_owners += 1;
+        if (owners == internal_owners)
+            owners = 0;
+    }
     if (!(consumers == 1 &&
         owners<=1 &&
         (op->op == ns_void || op->op == ns_add || op->op == ns_subtract))) {
         return;
     }
-    auto input_op = input->input();
     if (input_op) {
         // make sure input op will not use input
-        if (!(input_op->type() == OpType::broadcast || 
-            input_op->inputs().size() == 0 ||
-            input_op->is_op(op_ids::setitem()) ||
-            input_op->is_op(op_ids::getitem())))
-            // TODO: inplace getitem maybe risky, getitem maybe inplace too
-        return;
+        bool known_safe = input_op->type() == OpType::broadcast
+            || input_op->inputs().size() == 0
+            || input_op->is_op(op_ids::setitem())
+            || input_op->is_op(op_ids::getitem());
+        if (!known_safe) {
+            // A single-output non-view producer owning its own contiguous
+            // buffer (e.g. matmul or elementwise gradient accumulation feeding
+            // embedding grad_into / scatter-add) can safely share storage with
+            // this SetitemOp when no other consumer or backward edge reads it.
+            if (input_op->outputs().size() != 1
+                    || input_op->is_storage_view()
+                    || input_op->is_op(get_op_id("clone"))
+                    || input_op->is_op(get_op_id("tape"))
+                    || input->is_sharing()
+                    || input->storage_offset_bytes != 0
+                    || !input->is_contiguous()
+                    || input->flag(VarFlags::_needed_by_backward)
+                    || !input_op->saved_storage_versions.empty())
+                return;
+        }
     }
     auto output = op->outputs().front();
     // return if output is all ready shared
     if (output->allocator || output->is_sharing()) return;
     output->share_with(input);
     rebase_saved_storage_versions(output);
+    if (op->has_const_val) return;
     
     auto data = op->input(1);
     // if setitem requires type conversion, don't inplace
@@ -150,8 +221,46 @@ static void setitem_inplace(SetitemOp* op) {
         // A value broadcast into the region does not cover it.
         return;
     }
-    add_dependency(data->input(), input->node());
-    data->share_with(input, size);
+    // Walk back past earlier inplace SetitemOps on the same root buffer whose
+    // written byte ranges are strictly disjoint from [size, size + data->size).
+    // That removes false serialization between disjoint slice producers (e.g.
+    // per-expert weight gradients writing disjoint rows of a 3D grad tensor),
+    // letting each producer run while its activations are still hot in L2.
+    // `op` itself still takes `input` as input(0), so readers of the final
+    // tensor still wait for every slice write.
+    Var* dep_input = input;
+    const size_t cur_lo = static_cast<size_t>(size);
+    const size_t cur_hi = cur_lo + static_cast<size_t>(data->size);
+    for (int hop = 0; hop < 256; ++hop) {
+        Op* prev_op = dep_input->input();
+        if (!prev_op || !prev_op->is_op(op_ids::setitem())) break;
+        auto* prev_si = static_cast<SetitemOp*>(prev_op);
+        if (prev_si->op != ns_void || prev_si->has_const_val
+                || !prev_si->ns.get(GetitemOp::_inplace)
+                || prev_si->inputs().size() < 2
+                || prev_si->outputs().size() != 1
+                || prev_si->outputs().front() != dep_input)
+            break;
+        Var* prev_in = prev_si->input(0);
+        Var* prev_data = prev_si->input(1);
+        if (!prev_in || !prev_data || prev_in == data
+                || prev_in->size != input->size
+                || prev_in->dtype() != input->dtype()
+                || dep_input->share_src != prev_in
+                || dep_input->share_offset != 0)
+            break;
+        Var *prev_in_root = nullptr, *prev_data_root = nullptr;
+        size_t prev_in_off = 0, prev_data_off = 0;
+        share_root_and_offset(prev_in, prev_in_root, prev_in_off);
+        share_root_and_offset(prev_data, prev_data_root, prev_data_off);
+        if (prev_data_root != prev_in_root || prev_data_off < prev_in_off) break;
+        const size_t prev_lo = prev_data_off - prev_in_off;
+        const size_t prev_hi = prev_lo + static_cast<size_t>(prev_data->size);
+        if (!(cur_hi <= prev_lo || prev_hi <= cur_lo)) break;
+        dep_input = prev_in;
+    }
+    add_dependency(data->input(), dep_input->node());
+    data->share_with(dep_input, size);
     rebase_saved_storage_versions(data);
     op->ns.set(GetitemOp::_inplace);
     // LOGir << input->shape << input->dtype() << data->shape << data->dtype() << vs << data->input();
@@ -313,6 +422,130 @@ void SetitemOp::graph_optimize() {
     (void*)setitem_inplace;
 }
 
+static bool all_fusable_consumers(Var* v) {
+    if (v->_outputs.empty()) return false;
+    for (Op* c : v->outputs()) {
+        if (c->is_finished() || c->flags.get(NodeFlags::_queued_for_free) || is_kept_op(c))
+            return false;
+        auto t = c->type();
+        if (t != OpType::element && t != OpType::reduce && t != OpType::broadcast)
+            return false;
+    }
+    return true;
+}
+
+static void getitem_to_fusable_reindex(GetitemOp* op) {
+    if (op->execution_backend() != BackendId::Cuda)
+        return;
+    if (op->storage_view || op->outputs().size() != 1 || op->ns.get(GetitemOp::_inplace)
+            || op->flag(OpFlags::_custom_flag) || is_kept_op(op))
+        return;
+    // Only lower to unchecked ReindexOp on CUDA: CPU getitem enforces exact
+    // host-side out-of-bounds IndexError checks (e.g. cross_entropy targets).
+    if (op->execution_backend() != BackendId::Cuda)
+        return;
+    Var* in = op->inputs().front();
+    Var* out = op->outputs().front();
+    int nin = (int)in->shape.size();
+    if (nin <= 0 || nin > 5 || !in->is_contiguous() || in->shape[0] <= 0 || out->num <= 0)
+        return;
+    if ((int)op->i_to_vs.size() != nin || op->i_to_vs[0] < 0 || op->i_to_o[0] != -1)
+        return;
+    const auto& s0 = op->vs.slices[op->i_to_vs[0]];
+    if (!s0.is_var()) return;
+    Var* idx = s0.var;
+    if (!idx || !idx->is_contiguous() || idx->num <= 0 || idx->shape.size() != 1)
+        return;
+    if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64)
+        return;
+    if (op->first_oid_of_var != 0 || op->var_dim != 1 || (int)out->shape.size() != nin)
+        return;
+    for (int i = 1; i < nin; ++i) {
+        if (op->i_to_vs[i] != -1 || op->i_to_o[i] < 0) return;
+    }
+    if (out->is_finished() || out->is_sharing() || out->allocator || out->mem_ptr
+            || out->holder || out->flag(VarFlags::_kept) || out->flags.get(NodeFlags::_fetch)
+            || out->_outputs.empty())
+        return;
+
+    Var* target_var = nullptr;
+    int target_lead = 1;
+    SmallVector<Op*, 3> folded_reshapes;
+    if (all_fusable_consumers(out)) {
+        target_var = out;
+        target_lead = 1;
+    } else {
+        static OpId reshape_id = get_op_id("reshape");
+        static OpId clone_id = get_op_id("clone");
+        Var* cur = out;
+        for (int hop = 0; hop < 3; ++hop) {
+            if (cur->_outputs.size() != 1) break;
+            Op* rop = cur->outputs().front();
+            if ((!rop->is_op(reshape_id) && !rop->is_op(clone_id)) || rop->outputs().size() != 1
+                    || rop->is_finished() || is_kept_op(rop)
+                    || rop->flags.get(NodeFlags::_queued_for_free))
+                break;
+            Var* r = rop->outputs().front();
+            if (r->is_finished() || r->allocator || r->mem_ptr || r->holder
+                    || r->flag(VarFlags::_kept) || r->flags.get(NodeFlags::_fetch)
+                    || r->share_src != cur || r->share_offset != 0 || r->share_next)
+                break;
+            folded_reshapes.push_back(rop);
+            cur = r;
+            int nr = (int)cur->shape.size();
+            int lead = nr - (nin - 1);
+            if (lead < 1 || nr > 6) continue;
+            bool shape_ok = true;
+            for (int d = 1; d < nin; ++d) {
+                if (cur->shape[lead + d - 1] != in->shape[d]) {
+                    shape_ok = false;
+                    break;
+                }
+            }
+            if (!shape_ok) continue;
+            int64 lead_prod = 1;
+            for (int d = 0; d < lead; ++d) lead_prod *= cur->shape[d];
+            if (lead_prod == idx->num && all_fusable_consumers(cur)) {
+                target_var = cur;
+                target_lead = lead;
+                break;
+            }
+        }
+    }
+    if (!target_var) return;
+
+    string flat = "i0";
+    for (int d = 1; d < target_lead; ++d) {
+        flat = "(" + flat + ")*yshape" + S(d) + "+i" + S(d);
+    }
+    vector<string> indexes;
+    indexes.reserve(nin);
+    indexes.push_back("@e0(" + flat + ")");
+    for (int d = 1; d < nin; ++d) {
+        indexes.push_back("i" + S(target_lead + d - 1));
+    }
+
+    VarPtr rv = make_reindex(in, target_var->shape, move(indexes), 0.0, {}, {idx});
+    auto* rop_new = static_cast<ReindexOp*>(rv->input());
+    rop_new->wrap_neg = true;
+    rop_new->check_bounds = true;
+    if (target_var != out) {
+        target_var->share_src = nullptr;
+        target_var->share_offset = 0;
+        target_var->storage_offset_bytes = 0;
+    }
+    rop_new->y = target_var;
+    target_var->set_inputs({rop_new});
+    rv->release_inputs();
+    rop_new->_outputs[0].index = 0;
+    // Detach the replaced GetitemOp (and any folded ReshapeOps) from their inputs
+    // so weak_sync cannot pull the dead gather back into the execution batch.
+    for (int i = (int)folded_reshapes.size() - 1; i >= 0; --i) {
+        folded_reshapes[i]->release_inputs();
+    }
+    op->release_inputs();
+}
+
 void GetitemOp::graph_optimize() {
     // This optimize is still WIP
     // LOGir << "hello getitem graph_optimize";
@@ -322,6 +555,7 @@ void GetitemOp::graph_optimize() {
     (void*)getitem_inplace;
     getitem_contiguous_inplace(this);
     (void*)getitem_contiguous_inplace;
+    getitem_to_fusable_reindex(this);
 }
 
 }

@@ -232,6 +232,34 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
     jt.flags.node_order = 1
     flat_updates = {}
     flat_public_grads = {}
+    flat_inplace_states = set()
+    flat_ready_states = set()
+    pending_flat_writes = []
+    pending_flat_numel = 0
+    _FLAT_WRITE_CHUNK_NUMEL = 16 * 1024 * 1024
+
+    def _flush_pending_flat_writes():
+        nonlocal pending_flat_numel
+        if not pending_flat_writes:
+            return
+        to_sync = []
+        for _, _, _, new_param, new_value, new_momentum in pending_flat_writes:
+            to_sync.append(new_param)
+            if isinstance(new_value, jt.Var):
+                to_sync.append(new_value)
+            if isinstance(new_momentum, jt.Var):
+                to_sync.append(new_momentum)
+        jt.sync(to_sync)
+        for state, local_start, local_len, new_param, _, _ in pending_flat_writes:
+            with common._frontend_scope(state), jt.no_grad():
+                target = common._slice_flat(
+                    state.true_fsdp_flat_shard, local_start, local_len)
+                target.sync()
+                target._copy_into(common._flatten_var(new_param).stop_grad())
+            flat_inplace_states.add(id(state))
+        pending_flat_writes.clear()
+        pending_flat_numel = 0
+
     entry_trainable = {
         (id(state), id(entry)): not entry.shard.is_stop_grad()
         for state in states for entry in state.true_fsdp_params
@@ -240,6 +268,11 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         id(state): not state.true_fsdp_flat_shard.is_stop_grad()
         for state in states if getattr(state, "true_fsdp_flat", False)
     }
+    for state in states:
+        if getattr(state, "true_fsdp_flat", False):
+            state.true_fsdp_flat_shard.sync()
+            if state.true_fsdp_flat_shard._storage_is_contiguous():
+                flat_ready_states.add(id(state))
     for pg in getattr(opt, "param_groups", []):
         grads = pg.get("grads") or []
         param_steps = _optimizer_param_steps(pg)
@@ -269,17 +302,33 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
                     opt, pg, state, entry, entry.shard, grad, values[i],
                     index=i)
                 values[i] = new_value
+                new_momentum = None
             else:
+                decoupled = (
+                    kind == "adamw"
+                    or bool(pg.get("decoupled_weight_decay",
+                                   getattr(opt, "decoupled_weight_decay", False)))
+                )
                 new_param, new_value, new_momentum = _adam_update_for_param(
                     opt, pg, entry.shard, grad, values[i], momentums[i],
-                    decoupled_weight_decay=(kind == "adamw"),
+                    decoupled_weight_decay=decoupled,
                     n_step=param_steps[i])
                 values[i] = new_value
                 momentums[i] = new_momentum
             if getattr(state, "true_fsdp_flat", False):
                 key = (id(state), id(entry))
-                flat_updates[key] = new_param
                 flat_public_grads[key] = grad
+                local_start, local_len = shard._flat_local_overlap(state, entry)
+                if (id(state) in flat_ready_states and local_len > 0
+                        and str(new_param.dtype) == str(state.true_fsdp_flat_shard.dtype)
+                        and common._param_numel(new_param) == local_len):
+                    pending_flat_writes.append(
+                        (state, local_start, local_len, new_param, new_value, new_momentum))
+                    pending_flat_numel += local_len
+                    if pending_flat_numel >= _FLAT_WRITE_CHUNK_NUMEL:
+                        _flush_pending_flat_writes()
+                else:
+                    flat_updates[key] = new_param
             else:
                 _assign_preserve_trainability(
                     entry.shard, new_param,
@@ -287,29 +336,38 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
                 object.__setattr__(entry.shard, "_torch_grad", grad)
                 object.__setattr__(entry.owner, entry.attr, entry.shard)
                 entry.full_param = None
+    _flush_pending_flat_writes()
 
     for state in states:
         if not getattr(state, "true_fsdp_flat", False):
             continue
-        parts = []
-        real_numel = 0
-        for entry in state.true_fsdp_params:
-            key = (id(state), id(entry))
-            part = flat_updates.get(key, entry.shard)
-            part_numel = common._param_numel(part)
-            if part_numel:
-                parts.append(common._flatten_var(part))
-                real_numel += part_numel
-        if real_numel < int(state.true_fsdp_flat_shard_numel):
-            parts.append(state.true_fsdp_flat_shard[real_numel:])
-        if parts and flat_updates:
-            new_flat = parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
-            _assign_preserve_trainability(
-                state.true_fsdp_flat_shard, new_flat.stop_grad(),
-                flat_trainable[id(state)])
-            # Public parameters are refreshed as views of the flat shard below.
-            # Materialize the update first so a following model.cpu() does not
-            # execute the whole optimizer graph while migrating the first view.
+        state_updates = {
+            k: v for k, v in flat_updates.items() if k[0] == id(state)
+        }
+        if state_updates:
+            parts = []
+            real_numel = 0
+            for entry in state.true_fsdp_params:
+                key = (id(state), id(entry))
+                part = state_updates.get(key, entry.shard)
+                part_numel = common._param_numel(part)
+                if part_numel:
+                    parts.append(common._flatten_var(part))
+                    real_numel += part_numel
+            if real_numel < int(state.true_fsdp_flat_shard_numel):
+                parts.append(state.true_fsdp_flat_shard[real_numel:])
+            if parts:
+                new_flat = parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
+                _assign_preserve_trainability(
+                    state.true_fsdp_flat_shard, new_flat.stop_grad(),
+                    flat_trainable[id(state)])
+                state.true_fsdp_flat_shard.sync()
+                shard._refresh_flat_entry_shards(state)
+        elif id(state) in flat_inplace_states:
+            if flat_trainable[id(state)] and state.true_fsdp_flat_shard.is_stop_grad():
+                state.true_fsdp_flat_shard.start_grad()
+            elif not flat_trainable[id(state)] and not state.true_fsdp_flat_shard.is_stop_grad():
+                state.true_fsdp_flat_shard.stop_grad()
             state.true_fsdp_flat_shard.sync()
             shard._refresh_flat_entry_shards(state)
         for entry in state.true_fsdp_params:

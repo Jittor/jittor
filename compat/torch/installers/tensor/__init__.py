@@ -481,6 +481,30 @@ def _index_select(input, dim, index, *, out=None):
     return result
 
 
+def _select(input, dim, index):
+    ndim = len(input.shape)
+    if ndim == 0:
+        raise IndexError("select() cannot be applied to a 0-dim tensor.")
+    d = int(dim)
+    if d < 0:
+        d += ndim
+    if d < 0 or d >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {dim})"
+        )
+    idx = int(index)
+    size = int(input.shape[d])
+    if idx < 0:
+        idx += size
+    if idx < 0 or idx >= size:
+        raise IndexError(
+            f"select(): index {index} out of range for tensor of size {tuple(input.shape)} at dimension {d}"
+        )
+    slices = [slice(None)] * ndim
+    slices[d] = idx
+    return input[tuple(slices)]
+
+
 def _byte_tensor_constructor_data(data, *, nested=False):
     """Match torch.ByteTensor for bytes nested in sequence inputs."""
     if isinstance(data, bytes):
@@ -529,16 +553,52 @@ def _array_keep_dtype(data):
     # buffer tensors) -> coerce to a base ndarray (same data, no copy).
     if isinstance(data, _np.ndarray) and type(data) is not _np.ndarray:
         data = _np.asarray(data)
-    if isinstance(data, _np.ndarray):
+    if isinstance(data, (_np.ndarray, _np.generic)):
         dn = data.dtype.name
         # jt.array(numpy_int64) silently downcasts to int32, OVERFLOWING values
         # that don't fit in 32 bits (e.g. byte counts ~1e10) BEFORE any later
         # .int64() cast can recover them. Build the wide-dtype Var directly.
-        if dn in ("int64", "uint64"):
-            return jt.array(data, dtype="int64")
-        if dn == "float64":
-            return jt.array(data, dtype="float64")
+        if dn in ("int64", "uint64", "float64", "complex128"):
+            return jt.array(data, dtype=dn)
     return jt.array(data)
+
+
+def _wrap_unsigned_nep50_ints(_np, obj):
+    if isinstance(obj, (bool, _np.bool_)):
+        return int(obj)
+    if isinstance(obj, (int, _np.integer)):
+        iv = int(obj)
+        if iv < -(1 << 63) or iv >= (1 << 64):
+            raise OverflowError(f"Python integer {iv} out of bounds for uint64")
+        return iv & 0xFFFFFFFFFFFFFFFF
+    if isinstance(obj, list):
+        return [_wrap_unsigned_nep50_ints(_np, item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_wrap_unsigned_nep50_ints(_np, item) for item in obj)
+    return obj
+
+
+def _asarray_compat(_np, data, dtype):
+    if dtype is None:
+        return _np.asarray(data)
+    try:
+        return _np.asarray(data, dtype=dtype)
+    except OverflowError:
+        target = _np.dtype(dtype)
+        if target.kind not in ("i", "u"):
+            raise
+        # Under NumPy 2.0 (NEP 50), converting out-of-range Python ints
+        # directly to a narrower or unsigned integer dtype raises OverflowError
+        # instead of two's-complement wrapping as in PyTorch and NumPy 1.x.
+        try:
+            return _np.asarray(data, dtype=_np.int64).astype(target)
+        except OverflowError:
+            if target.kind == "u":
+                try:
+                    return _np.asarray(data, dtype=_np.uint64).astype(target)
+                except OverflowError:
+                    return _np.asarray(_wrap_unsigned_nep50_ints(_np, data), dtype=_np.uint64).astype(target)
+            raise
 
 
 _BUILTIN_SCALARS = frozenset((bool, int, float, complex))
@@ -568,6 +628,18 @@ def _detached_values(data, Var, dtypes):
     return data
 
 
+def _cuda_scalar_sequence(data, Var, device):
+    if type(data) not in (list, tuple) or not data or not isinstance(data[0], Var):
+        return False
+    first = data[0]
+    source_device = first.device
+    if not _device_is_cuda(device) or source_device.type not in ("cpu", "cuda"):
+        return False
+    source_dtype = first.dtype
+    return all(isinstance(item, Var) and item.numel() == 1
+               and item.device == source_device and item.dtype == source_dtype for item in data)
+
+
 def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
     g = compatibility_owner(jt)
     Var = g.Var
@@ -595,10 +667,16 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
         storage_dtype = ds if ds in numpy_dtypes else "float32" if ds == "bfloat16" else None
         if isinstance(data, jt.Var):
             v = jt.Var.copy(data).detach()
+        elif not kw and _cuda_scalar_sequence(data, Var, device):
+            # Concatenate one-element tensors without observing their device
+            # values on the host. The final constructor still detaches.
+            with jt.no_grad(), tensor_frontend(Var, device=data[0].device, like=data[0]):
+                parts = [item.reshape((1,)) for item in data]
+                v = parts[0].clone() if len(parts) == 1 else cat(parts)
         elif isinstance(data, (_np.ndarray, _np.generic)):
             # NumPy input carries its own dtype; explicit conversion happens
             # before the native array constructor can narrow it.
-            data = _np.asarray(data, dtype=_jittor_dtype_name(storage_dtype))
+            data = _asarray_compat(_np, data, _jittor_dtype_name(storage_dtype))
             v = _array_keep_dtype(data)          # explicit numpy: preserve dtype (torch does too)
         else:
             # torch's tensor/as_tensor([t1, t2, ...]) flattens SCALAR tensors into a
@@ -617,7 +695,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, **kw):
                 ds = storage_dtype = str(_np.result_type(*element_dtypes))
             # Resolve Python defaults before constructing native storage. An
             # explicit float64 value must never pass through float32 first.
-            arr = _np.asarray(data, dtype=_jittor_dtype_name(storage_dtype))
+            arr = _asarray_compat(_np, data, _jittor_dtype_name(storage_dtype))
             if ds is None and arr.dtype.kind in ("f", "c"):
                 getter = getattr(g, "get_default_dtype", None)
                 default_dtype = _dtype_to_str(getter()) if getter is not None else "float32"
@@ -733,7 +811,9 @@ def _nested_from_tensors(tensors, *a, layout=None, **k):
 
 
 def _nested_from_jagged(values, offsets, *a, **k):
-    return _NestedTensor.from_jagged(values, offsets, ragged_idx=k.pop("ragged_idx", None))
+    return _NestedTensor.from_jagged(
+        values, offsets, ragged_idx=k.pop("ragged_idx", None),
+        lengths=k.pop("lengths", None))
 
 
 def _check_to_pybool(cond):
@@ -776,11 +856,29 @@ def cat(tensors, dim=0, out=None, axis=None):
 
 def _cat_impl(tensors, dim=0, out=None, axis=None):
     if out is None and axis is None and type(dim) is int:
+        if (dim in (2, -2) and jt.flags.keep_graph == 2 and jt.flags.no_grad
+                and not jt.flags.amp_reg and type(tensors) in (list, tuple) and len(tensors) == 2
+                and isinstance(tensors[1], jt.Var) and tensors[1].ndim == 4
+                and hasattr(tensors[1], "_jt_pending_neox_rope") and isinstance(tensors[0], jt.Var)):
+            from jittor._runtime.dispatch import try_dispatch
+
+            fused = try_dispatch("nn.neox_rope_concat.inference", *tensors)
+            if fused is not None:
+                return fused
+        if (jt.flags.use_cuda and type(tensors) in (list, tuple) and len(tensors) == 2
+                and isinstance(tensors[0], jt.Var) and isinstance(tensors[1], jt.Var)
+                and tensors[0].ndim > 0 and -tensors[0].ndim <= dim < tensors[0].ndim
+                and tensors[0].shape[dim] == 1 and tensors[0].is_stop_grad()):
+            from jittor._runtime.dispatch import try_dispatch
+
+            fused = try_dispatch("tensor.cat_exclusive_cumprod", tensors[0], tensors[1], dim)
+            if fused is not None:
+                return fused
         fast = (_FAST_CAT or _bind_fast_cat())(tensors, dim)
         if fast is not NotImplemented:
             if jt.flags.no_grad and fast.is_stop_grad():
-                return fast
-            return _cat_grad_result(fast, tensors)
+                return _maybe_tag_rotate_half(fast, tensors, dim)
+            return _maybe_tag_rotate_half(_cat_grad_result(fast, tensors), tensors, dim)
         # The native fast path above declines whenever a backend registers its
         # own concat kernel (ACL does), so on ACL every `cat` falls through the
         # whole frontend below -- the `__torch_function__` scan, the `None`
@@ -809,7 +907,7 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 # so restore the common input dtype the frontend promises.
                 if _jittor_dtype_name(result.dtype) != name0:
                     result = result.cast(name0)
-                return _cat_grad_result(result, seq)
+                return _maybe_tag_rotate_half(_cat_grad_result(result, seq), seq, dim)
     g = compatibility_owner(jt)
     if axis is not None: dim = axis      # torch accepts axis= (mmrotate PSC head)
     # Honor the __torch_function__ protocol: tensordict (and other tensor-likes)
@@ -838,18 +936,17 @@ def _cat_impl(tensors, dim=0, out=None, axis=None):
                 ragged_idx=getattr(_seq[0], "_ragged_idx", _seq[0].dim() - 1),
             )
         for _t in _seq:
-            _tf = getattr(type(_t), "__torch_function__", None)
-            if _tf is not None and not isinstance(_t, jt.Var):
-                # torch.overrides' rules: no dispatch inside
-                # torch._C._disabled_torch_function_impl, and none for a type
-                # whose hook is that function.
-                from ..cuda.api import _torch_function_override
-                if _torch_function_override(type(_t)) is None:
-                    continue
+            _tp = type(_t)
+            if _tp is jt.Var or _tp is g.Var:
+                continue
+            from ..cuda.api import _torch_function_override
+            _tf = _torch_function_override(_tp)
+            if _tf is not None:
                 _kw = {}
                 if dim != 0: _kw["dim"] = dim
                 if out is not None: _kw["out"] = out
-                return _tf(g.cat, (type(_t),), (_seq,), _kw)
+                _types = tuple(dict.fromkeys(type(_x) for _x in _seq))
+                return _tf(g.cat, _types, (_seq,), _kw)
     tensors = [t for t in tensors if t is not None]
     nonempty = [t for t in tensors if t.numel() > 0]
     if len(nonempty) == 0:
@@ -891,6 +988,21 @@ def _cat_grad_result(value, tensors):
     return value
 
 
+def _maybe_tag_rotate_half(result, tensors, dim):
+    if (
+        (dim == -1 or dim == 3)
+        and isinstance(result, jt.Var)
+        and result.ndim == 4
+        and isinstance(tensors, (list, tuple))
+        and len(tensors) == 2
+    ):
+        from jittor.ops.concatenation import _detect_rotate_half_source
+        src = _detect_rotate_half_source(tensors, 3)
+        if src is not None:
+            result._jt_rotate_half_src = src
+    return result
+
+
 def _cat_result(value, out):
     # ``out=`` may be a view (``flat.narrow(...)``): write through it.
     if out is None:
@@ -904,42 +1016,75 @@ _CUDA_EAGER_STACK = getattr(jt.core, "_cuda_eager_stack", None)
 
 def stack(tensors, dim=0, *, axis=None, out=None):
     if axis is not None: dim = axis
-    tlist = tensors if type(tensors) in (list, tuple) else list(tensors)
-    n = len(tlist)
-    if 2 <= n <= 8:
-        if _CUDA_EAGER_STACK is not None and type(dim) is int:
-            eager = _CUDA_EAGER_STACK(tlist, dim)
-            if eager is not None:
+    from .interleaved_rope import tag_stack
+
+    values = list(tensors)
+    n = len(values)
+    if n > 0:
+        g = compatibility_owner(jt)
+        tensor_type = g.Var
+        for _t in values:
+            _tp = type(_t)
+            if _tp is tensor_type or _tp is jt.Var:
+                continue
+            from ..cuda.api import _torch_function_override
+            _tf = _torch_function_override(_tp)
+            if _tf is not None:
+                _kw = {}
+                if dim != 0:
+                    _kw["dim"] = dim
                 if out is not None:
-                    out.assign(eager)
-                    return out
-                return eager
-        if (jt.flags.use_cuda and jt.has_cuda
-                and not getattr(jt, "has_acl", False) and not getattr(jt, "has_rocm", False)):
-            first = tlist[0]
-            if (isinstance(first, jt.Var) and first.placement_backend in (-1, 1)
-                    and (jt.flags.no_grad or all(
-                        isinstance(t, jt.Var) and not t.requires_grad for t in tlist))):
-                sh = tuple(first.shape)
-                dt = first.dtype
-                nd = len(sh)
-                d = dim + nd + 1 if dim < 0 else dim
-                if (0 <= d <= nd and first.numel() > 0
-                        and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
-                                and t.placement_backend in (-1, 1) and t._storage_is_contiguous()
-                                for t in tlist)):
-                    fast_cat_n = getattr(jt.core.ops, "fast_cat_n", None)
-                    if fast_cat_n is not None:
-                        res = fast_cat_n([t.unsqueeze(d) for t in tlist], d)
-                        if out is not None:
-                            out.assign(res)
-                            return out
-                        return res
-    res = _jt_stack(list(tlist), dim)
+                    _kw["out"] = out
+                _types = tuple(dict.fromkeys(type(_x) for _x in values))
+                return _tf(g.stack, _types, (values,), _kw)
+    if (n >= 4 and type(dim) is int and jt.flags.use_cuda and jt.flags.no_grad
+            and not jt.flags.amp_reg and isinstance(values[-1], jt.Var)
+            and not values[-1].is_finished and values[-1].ndim == 2):
+        from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import try_linear_scan_stack
+        fused_scan = try_linear_scan_stack(values, dim)
+        if fused_scan is not None:
+            if out is not None:
+                out.assign(fused_scan)
+                return out
+            return tag_stack(values, dim, fused_scan)
+    if 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
+        eager = _CUDA_EAGER_STACK(values, dim)
+        if eager is not None:
+            if out is not None:
+                out.assign(eager)
+                return out
+            return tag_stack(values, dim, eager)
+    if 2 <= n <= 32:
+        first = values[0]
+        if isinstance(first, jt.Var) and (
+            first.placement_backend == 1
+            or (first.placement_backend < 0 and jt.flags.use_cuda)
+        ):
+            sh = tuple(first.shape)
+            dt = first.dtype
+            nd = len(sh)
+            d = dim + nd + 1 if dim < 0 else dim
+            if (0 <= d <= nd and first.numel() > 0
+                    and all(isinstance(t, jt.Var) and t.dtype == dt and tuple(t.shape) == sh
+                            for t in values)):
+                from jittor._runtime.dispatch import backend_op
+                res = None
+                if (all(t._storage_is_contiguous() for t in values)
+                        or (n >= 3 and nd == 1 and d == 1)):
+                    res = backend_op("cat_n")([t.unsqueeze(d) for t in values], d)
+                elif n == 2 and nd <= 3:
+                    res = backend_op("cat2")(values[0].unsqueeze(d), values[1].unsqueeze(d), d, False)
+                if res is not None:
+                    res = _cat_grad_result(res, values)
+                    if out is not None:
+                        out.assign(res)
+                        return out
+                    return tag_stack(values, dim, res)
+    res = _jt_stack(values, dim)
     if out is not None:
         out.assign(res)
         return out
-    return res
+    return tag_stack(values, dim, res)
 
 
 class FloatTensor(metaclass=_TypedTensorMeta):
@@ -1115,6 +1260,7 @@ def install(ctx):
     Var = ctx.state["Var"]
     from ...frontend import frontend_factory
     g.index_select = _index_select
+    g.select = _select
     # torch.Tensor is both (a) the isinstance target and (b) a legacy constructor:
     # torch.Tensor(d0, d1, ...) makes an UNINITIALISED tensor of that shape (DETR's
     # _init_layers: torch.Tensor(num_levels, embed_dims)), while torch.Tensor(data)
@@ -1135,6 +1281,14 @@ def install(ctx):
     g.tensor = tensor
 
     g._foreach_zero_ = foreach_zero_
+    from ...foreach import FOREACH_OPS
+    for _fe_name, _fe_fn in FOREACH_OPS.items():
+        setattr(g, _fe_name, _fe_fn)
+    register_api_bindings(
+        g, "torch", tuple(FOREACH_OPS.keys()), Fidelity.APPROXIMATE,
+        "Batched Python loop over tensor list matching Torch _foreach_* semantics; "
+        "fused multi-tensor launch kernels are not provided.",
+    )
 
     g.as_tensor = as_tensor
 
@@ -1159,6 +1313,11 @@ def install(ctx):
     g.pi = _math.pi
     g.e = _math.e
     g.strided = "strided"
+    g.sparse_coo = "sparse_coo"
+    g.sparse_csr = "sparse_csr"
+    g.sparse_csc = "sparse_csc"
+    g.sparse_bsr = "sparse_bsr"
+    g.sparse_bsc = "sparse_bsc"
     g.jagged = "jagged"
     g.contiguous_format = "contiguous_format"
     g.preserve_format = "preserve_format"
@@ -1224,7 +1383,7 @@ def install(ctx):
     _install_reductions(g)
 
     register_api_bindings(g, 'torch',
-        ('Generator', 'Size', 'Tensor', 'as_tensor', 'broadcast_shapes', 'cat', 'channels_last', 'channels_last_3d', 'concat', 'concatenate', 'contiguous_format', 'corrcoef', 'e', 'enable_grad', 'from_numpy', 'frombuffer', 'grad', 'index_select', 'inf', 'inference_mode', 'jagged', 'layout', 'memory_format', 'nan', 'nested', 'no_grad', 'pi', 'preserve_format', 'stack', 'strided', 'tensor') + tuple(_TYPED_TENSOR_CLASSES.keys()),
+        ('Generator', 'Size', 'Tensor', 'as_tensor', 'broadcast_shapes', 'cat', 'channels_last', 'channels_last_3d', 'concat', 'concatenate', 'contiguous_format', 'corrcoef', 'e', 'enable_grad', 'from_numpy', 'frombuffer', 'grad', 'index_select', 'inf', 'inference_mode', 'jagged', 'layout', 'memory_format', 'nan', 'nested', 'no_grad', 'pi', 'preserve_format', 'select', 'sparse_bsc', 'sparse_bsr', 'sparse_coo', 'sparse_csc', 'sparse_csr', 'stack', 'strided', 'tensor') + tuple(_TYPED_TENSOR_CLASSES.keys()),
         Fidelity.APPROXIMATE, 'Native tensor allocation and conversion with Torch dtype, device, and frontend policies; supported argument and backend subsets apply')
 
 from .shape_api import (
@@ -1265,6 +1424,7 @@ from .shape_api import (
     _torch_reshape,
     _torch_permute,
     _torch_transpose,
+    _torch_unbind,
     _torch_t,
     _torch_view,
     _torch_view_base,
@@ -1280,6 +1440,12 @@ def install_methods(ctx):
     Var = ctx.state["Var"]
     _DTYPE_OBJS = ctx.state["dtypes"]
     _install_tensor_methods(g, Var, _DTYPE_OBJS)
+    from ...amp import _autocast_state
+    from .method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
+
+    g.cat = g.concat = g.concatenate = jt.core._compat_eager_arithmetic(
+        Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
+        _autocast_state.order, cat)
     # torch's Tensor.size() returns a torch.Size (tuple subclass) when called with
     # no arg, and an int for size(dim); jittor's native size() returns a NanoVector,
     # which breaks torch idioms like `(n,) + data.size()[1:]` (mmdet's unmap()).
@@ -1289,6 +1455,11 @@ def install_methods(ctx):
     Var.transpose = g.transpose = _torch_transpose
     Var.t = g.t = _torch_t
     Var._base = property(_torch_view_base)
+    Var.unbind = g.unbind = _torch_unbind
+    register_api_bindings(g, "torch", ("unbind",), Fidelity.APPROXIMATE,
+                          "Return indexed storage views with a removed axis.")
+    register_api_bindings(Var, "torch.Tensor", ("unbind",), Fidelity.APPROXIMATE,
+                          "Return indexed storage views with a removed axis.")
 
     # jittor's core reshape/view reject a torch.Size (a tuple SUBCLASS) -> normalize
     # a single Size/tuple-subclass arg to a plain tuple so `x.reshape(other.size())`
@@ -1302,9 +1473,11 @@ def install_methods(ctx):
     # that is what `_torch_reshape` would delegate to.
     from . import shape_api as _shape_api
     from jittor._core import var as _native_var
+    _shape_api._SIZE_CLS = _Size
     _shape_api._FAST_VIEW = (getattr(jt.core, "_fast_view", None)
                              if _orig_reshape is _native_var.reshape else None)
     _shape_api._FAST_STORAGE_TRANSPOSE = getattr(jt.core, "_fast_storage_transpose", None)
+    _shape_api._FAST_STORAGE_PERMUTE = getattr(jt.core, "_fast_storage_permute", None)
     if _orig_reshape is _native_var.reshape:
         # Torch first tries a genuine strided view; the wrapper below copies
         # only when the native view explicitly rejects this target shape.

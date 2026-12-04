@@ -13,12 +13,17 @@ from jittor import nn
 from jittor._core.hooks import _RemovableHandle
 from jittor.nn.backends import hooks as _backend_hooks
 from jittor.backends.cuda.kernels.nn.rms_norm_training_cuda import _rms_norm_training_cuda
-from jittor.backends.cuda.kernels.nn.rms_norm_cuda import _rms_norm_cuda, _rms_norm_source
+from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
+    _rms_norm_cuda,
+    _rms_norm_single_round_cuda,
+    _rms_norm_source,
+    _rms_norm_weightless_cuda,
+)
 from ...context import registry_for
 from ...fidelity import Fidelity, register_fidelity
 from ...nested import _torch_register_leaf
 from ...tensor_state import get_tensor_state, compatibility_owner
-from ...types import _device_is_cpu, _device_is_cuda, _is_index, _make_cpu_resident, _make_cuda_resident, current_accelerator_index, device, dtype, _cuda_index_of
+from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
 from ....diagnostics import EXPECTED, swallowed
 from ....stub_policy import unimplemented as _unimplemented
 from .... import fsdp_hooks as _fsdp_hooks
@@ -56,9 +61,9 @@ _ORIG_MODULE_GETATTR = nn.Module.__getattr__
 _ORIG_MODULE_REGISTER_BACKWARD_HOOK = nn.Module.register_backward_hook
 _ORIG_MODULE_REMOVE_BACKWARD_HOOK = nn.Module.remove_backward_hook
 
-_TORCH_HOOK_TABLES = {
+_TORCH_HOOK_TABLES = frozenset({
     "_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks",
-}
+})
 
 
 def _getattr(self, name):
@@ -170,12 +175,29 @@ def _acl_bfloat16_rms_norm(value, weight, epsilon):
 def _standard_rms_norm(self, args, kwargs):
     """A fused RMS norm for the standard single-argument shape, or None."""
     cls_name = type(self).__name__
+    is_diffusers_rms = (
+        cls_name == "RMSNorm"
+        and type(self).__module__ == "diffusers.models.normalization"
+        and "eps" in self.__dict__
+        and getattr(self, "bias", None) is None
+        and len(getattr(self, "dim", ())) == 1
+    )
+    is_t5_rms = (
+        cls_name.endswith("LayerNorm")
+        and "variance_epsilon" in self.__dict__
+        and "bias" not in self.__dict__
+        and "normalized_shape" not in self.__dict__
+    )
+    is_gemma4_rms = (
+        cls_name == "Gemma4RMSNorm"
+        and "eps" in self.__dict__
+    )
     if (
-        not cls_name.endswith("RMSNorm")
+        (not cls_name.endswith("RMSNorm") and not is_t5_rms)
         or cls_name.endswith("RMSNormGated")
         or len(args) != 1
         or kwargs
-        or "variance_epsilon" not in self.__dict__
+        or ("variance_epsilon" not in self.__dict__ and not is_diffusers_rms and not is_gemma4_rms)
         # Optional affine weights and partial variance are different public
         # forward contracts. Leave their computation with the module owner.
         or getattr(self, "has_weight", True) is False
@@ -187,13 +209,24 @@ def _standard_rms_norm(self, args, kwargs):
     ):
         return None
     value = args[0]
+    if not isinstance(value, jt.Var):
+        return None
+    epsilon = self.__dict__["eps"] if (is_diffusers_rms or is_gemma4_rms) else self.__dict__["variance_epsilon"]
+    if is_gemma4_rms:
+        if getattr(self, "with_scale", False) is False:
+            return _rms_norm_weightless_cuda(value, epsilon)
+        weight = getattr(self, "weight", None)
+        if not isinstance(weight, jt.Var):
+            return None
+        return _rms_norm_single_round_cuda(value, weight, epsilon)
+    if is_diffusers_rms and getattr(self, "elementwise_affine", False) is False:
+        return _rms_norm_weightless_cuda(value, epsilon)
     weight = getattr(self, "weight", None)
-    if not isinstance(value, jt.Var) or not isinstance(weight, jt.Var):
+    if not isinstance(weight, jt.Var):
         return None
     # Mixed input/weight dtypes have promotion semantics owned by forward.
     if _jittor_dtype_name(value.dtype) != _jittor_dtype_name(weight.dtype):
         return None
-    epsilon = self.__dict__["variance_epsilon"]
     pytorch_order = _acl_bfloat16_rms_norm(value, weight, epsilon)
     if pytorch_order is not None:
         return pytorch_order
@@ -390,6 +423,27 @@ _IncompatibleKeys = _collections.namedtuple(
     "IncompatibleKeys", ["missing_keys", "unexpected_keys"])
 
 
+def _find_state_owner(root, key):
+    """Resolve a dotted state-dict key to ``(owner, leaf_name)``."""
+    parts = str(key).split(".")
+    obj = root
+    for part in parts[:-1]:
+        if isinstance(obj, nn.Sequential):
+            if part in obj.layers:
+                obj = obj.layers[part]
+            elif str(part).isdigit() and int(part) in obj.layers:
+                obj = obj.layers[int(part)]
+            elif hasattr(obj, part):
+                obj = getattr(obj, part)
+            else:
+                return None, None
+        elif hasattr(obj, part):
+            obj = getattr(obj, part)
+        else:
+            return None, None
+    return obj, parts[-1]
+
+
 def _find_state_target(root, key):
     """Resolve a dotted state-dict key to the live attribute it names."""
     obj = root
@@ -399,6 +453,8 @@ def _find_state_target(root, key):
                 obj = obj.layers[part]
             elif str(part).isdigit() and int(part) in obj.layers:
                 obj = obj.layers[int(part)]
+            elif hasattr(obj, part):
+                obj = getattr(obj, part)
             else:
                 return None
         elif hasattr(obj, part):
@@ -428,9 +484,12 @@ def _preserve_target_dtypes_for_load(root, state_dict):
     if not isinstance(state_dict, dict):
         return state_dict
     converted = None
+    from ...wrapper_subclass import is_wrapper_subclass
     for key, value in state_dict.items():
         target = _find_state_target(root, key)
-        if not isinstance(target, jt.Var):
+        if not isinstance(target, jt.Var) or is_wrapper_subclass(target):
+            continue
+        if is_wrapper_subclass(value):
             continue
         src = _state_source_to_var(value)
         if not isinstance(src, jt.Var):
@@ -607,17 +666,39 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
             return self.named_parameters()
         return self._named_vars("parameters", recurse=False)
 
-    trainable = set()
+    param_requires_grad = {}
     try:
         for name, parameter in named_parameters():
-            if parameter.requires_grad:
-                trainable.add(name)
+            param_requires_grad[name] = bool(parameter.requires_grad)
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _load_state_dict: read trainable parameters", exc)
     # A lazy-to-lazy checkpoint carries no tensor contents to copy.
     if any(is_lazy(value) for value in state_dict.values()):
         state_dict = {key: value for key, value in state_dict.items() if not is_lazy(value)}
+    from ...wrapper_subclass import is_wrapper_subclass
     load_state = state_dict if assign else _preserve_target_dtypes_for_load(self, state_dict)
+    if assign:
+        from ...context import get_install_context
+        remaining = {}
+        param_cls = getattr(getattr(get_install_context(jt).target_namespace, "nn", None), "Parameter", None)
+        for key, value in load_state.items():
+            target = _find_state_target(self, key)
+            if is_wrapper_subclass(value) or is_wrapper_subclass(target):
+                owner, leaf = _find_state_owner(self, key)
+                if owner is not None and leaf is not None:
+                    assigned = value
+                    if (param_cls is not None
+                            and isinstance(target, param_cls)
+                            and isinstance(value, jt.Var)):
+                        target_requires_grad = bool(target.requires_grad)
+                        if not isinstance(value, param_cls):
+                            assigned = param_cls(value, requires_grad=target_requires_grad)
+                        else:
+                            assigned.requires_grad_(target_requires_grad)
+                    setattr(owner, leaf, assigned)
+                    continue
+            remaining[key] = value
+        load_state = remaining
     if not assign:
         # Native loading rebinds each holder. Torch's copying form preserves
         # allocations shared with flat optimizer buffers and detached aliases.
@@ -633,7 +714,9 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
                 # in-place update of this existing leaf. Native Module
                 # parameters are plain Vars and have no Torch ``copy_`` method.
                 with jt.no_grad():
-                    if not target._copy_view_into(value):
+                    if is_wrapper_subclass(target):
+                        target.copy_(value)
+                    elif not target._copy_view_into(value):
                         target._copy_into(value)
             else:
                 remaining[key] = value
@@ -646,8 +729,16 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         _ORIG_MODULE_LOAD_STATE_DICT(self, load_state)
     try:
         for name, parameter in named_parameters():
-            if name in trainable and parameter.is_stop_grad():
+            if name not in param_requires_grad:
+                continue
+            want_grad = param_requires_grad[name]
+            if is_wrapper_subclass(parameter):
+                if bool(parameter.requires_grad) != want_grad:
+                    parameter.requires_grad_(want_grad)
+            elif want_grad and parameter.is_stop_grad():
                 parameter.start_grad()
+            elif not want_grad and not parameter.is_stop_grad():
+                parameter.stop_grad()
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _load_state_dict: restore trainable parameters", exc)
 
@@ -841,6 +932,7 @@ def _parameter_map_set(self, value):
     if not isinstance(value, _MutableMapping):
         raise TypeError("Module._parameters must be assigned a mutable mapping")
     object.__setattr__(self, "_torch_parameter_mapping_override", value)
+    vars(self)["_parameters"] = value
 
 def _parameters(self, recurse=True):
     """Torch's ``parameters()``: iterable *and* indexable. See `_ParamList`."""
@@ -917,11 +1009,14 @@ def _eval(self):
 
 
 _MODULE_FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
+_MODULE_CONVERTIBLE_DTYPES = _MODULE_FLOAT_DTYPES + ("complex64", "complex128")
 
 
 def _module_cast_var_if_needed(v, ds, copy=False):
     """Cast ``v`` to ``ds``, or return it as-is when that is already its dtype."""
     if copy or _jittor_dtype_name(v.dtype) != ds:
+        if ds in ("float16", "bfloat16") and _jittor_dtype_name(v.dtype) in ("complex64", "complex128"):
+            return v.cast("float32").cast(ds)
         return v.cast(ds)
     return v
 
@@ -936,8 +1031,36 @@ def _module_cast_float_dtype(self, ds):
             if p.dtype.is_float() if hasattr(p.dtype, "is_float") else ("float" in _jittor_dtype_name(p.dtype)):
                 new_p = _module_cast_var_if_needed(p, ds)
                 if new_p is not p:
-                    p.assign(new_p)
+                    p._rebind_detached(new_p)
     return self
+
+
+def _apply_native_module(module, convert):
+    """Apply ``convert`` to a native ``jt.Module`` subtree, honoring child ``_apply``."""
+    seen = set()
+    for child in module.children():
+        if id(child) in seen:
+            continue
+        seen.add(id(child))
+        child_apply = getattr(child, "_apply", None)
+        if callable(child_apply):
+            child_apply(convert)
+        else:
+            _apply_native_module(child, convert)
+    seen_vars = set()
+    for _, value in module._named_vars("owned", recurse=False):
+        if id(value) in seen_vars:
+            continue
+        seen_vars.add(id(value))
+        moved = convert(value)
+        if moved is not value:
+            value._rebind_detached(moved)
+        gradient = getattr(value, "_torch_grad", None)
+        if isinstance(gradient, jt.Var):
+            new_gradient = convert(gradient)
+            if new_gradient is not gradient:
+                gradient._rebind_detached(new_gradient.detach())
+    return module
 
 
 def _module_apply(self, convert, recurse=True):
@@ -951,7 +1074,11 @@ def _module_apply(self, convert, recurse=True):
         for child in self.children():
             if id(child) not in seen:
                 seen.add(id(child))
-                child._apply(convert)
+                child_apply = getattr(child, "_apply", None)
+                if callable(child_apply):
+                    child_apply(convert)
+                else:
+                    _apply_native_module(child, convert)
     return _module_replace_vars(self, convert, recurse=False)
 
 
@@ -983,17 +1110,24 @@ def _module_replace_vars(self, convert, recurse=True):
                     if role == "parameter":
                         parameter = value
                         if replacement is not value:
-                            if bool(value._is_meta) != bool(replacement._is_meta):
-                                # A metadata-only leaf cannot acquire storage
-                                # through assign: replace its registered holder.
-                                parameter = compatibility_owner(jt).nn.Parameter(
-                                    replacement, requires_grad=value.requires_grad)
+                            is_wrapper = (
+                                getattr(value, "_torch_wrapper_meta", None) is not None
+                                or getattr(replacement, "_torch_wrapper_meta", None) is not None
+                            )
+                            crosses_meta = bool(value._is_meta) != bool(replacement._is_meta)
+                            if is_wrapper or crosses_meta:
+                                param_cls = type(module)._nn_frontend_owner.Parameter
+                                replacement = param_cls(
+                                    replacement, requires_grad=bool(value.requires_grad)
+                                )
                             else:
+                                # Retain upstream detached leaf rebinding for real storage.
                                 on_cpu = replacement.location() == "cpu"
-                                value.assign(replacement.detach())
+                                value._rebind_detached(replacement.detach())
                                 if on_cpu:
                                     _make_cpu_resident(value, inplace=True)
-                        replacement = parameter
+                                replacement = value
+                        parameter = replacement
                         gradient = getattr(value, "_torch_grad", None)
                         if isinstance(gradient, jt.Var):
                             new_gradient = convert(gradient)
@@ -1047,7 +1181,14 @@ def _module_replace_vars(self, convert, recurse=True):
                             except (AttributeError, TypeError) as exc:
                                 swallowed("torch/installers/nn.py _module_replace_vars: new_value.is_buffer = getattr(value, 'is_buffer')", exc)
                             try:
-                                new_value._torch_grad = getattr(value, "_torch_grad")
+                                gradient = getattr(value, "_torch_grad", None)
+                                if isinstance(gradient, jt.Var):
+                                    new_gradient = convert(gradient)
+                                    if new_gradient is not gradient:
+                                        gradient.assign(new_gradient)
+                                    new_value._torch_grad = gradient
+                                elif hasattr(value, "_torch_grad"):
+                                    new_value._torch_grad = gradient
                             except (AttributeError, TypeError) as exc:
                                 swallowed("torch/installers/nn.py _module_replace_vars: new_value._torch_grad = getattr(value, '_torch_grad')", exc)
                             try:
@@ -1093,59 +1234,66 @@ def _module_to_conversion(ds, dev, copy, v):
             requested["copy"] = True
         return v.to(**requested)
     out = v
-    if ds is not None and ds in _MODULE_FLOAT_DTYPES:
-        is_float = v.dtype.is_float() if hasattr(v.dtype, "is_float") else ("float" in _jittor_dtype_name(v.dtype))
-        if is_float:
+    if ds is not None and ds in _MODULE_CONVERTIBLE_DTYPES:
+        if hasattr(v, "is_floating_point") and hasattr(v, "is_complex"):
+            is_convertible = v.is_floating_point() or v.is_complex()
+        else:
+            is_convertible = _jittor_dtype_name(v.dtype) in _MODULE_CONVERTIBLE_DTYPES
+        if is_convertible:
             out = _module_cast_var_if_needed(out, ds, copy=copy)
     # A moved view must be rebound instead of assigning through its old storage.
     if _device_is_cpu(dev):
-        out = _make_cpu_resident(out, inplace=out is v and v._base is None)
+        out = _make_cpu_resident(out, inplace=out is v and getattr(v, "_base", None) is None)
         if getattr(out, "_jittor_torch_meta", False):
             out._jittor_torch_meta = False
     elif _device_is_cuda(dev):
-        inplace = out is v and v._base is None
-        out = _make_cuda_resident(out, force=True, inplace=inplace)
+        kind = _device_type_name(dev)
         # A bare .to("cuda")/.cuda() is the *current* device, as in torch --
         # `model_on_cuda1.cuda()` with current_device()==0 lands on cuda:0.
-        # This used to fall back to the parameter's own device, which kept the
-        # model on cuda:1 and disagreed with `Tensor.to("cuda")` in the same
-        # installation. See types.current_accelerator_index.
+        # Resolve the full target once and pass it straight to the first copy
+        # so unavailable backends fail cleanly and cross-card moves never stage
+        # through card 0.
         idx = _cuda_index_of(dev)
         if idx is None:
             idx = current_accelerator_index()
-        if idx is not None and isinstance(out, jt.Var):
-            cur = getattr(out, "device_id", -1)
-            if cur >= 0 and cur != int(idx):
-                moved = out.to_device(int(idx))
-                if out is v and inplace:
-                    # torch's Module.to is in place: the Parameter
-                    # object keeps its identity -- an optimizer or a
-                    # state_dict already holding it must keep working
-                    # -- and only its storage moves.
-                    v.assign(moved)
-                    out = v
-                else:
-                    out = moved
+        target_dev = device(kind, int(idx))
+        inplace = out is v and getattr(v, "_base", None) is None
+        out = _make_cuda_resident(out, force=True, inplace=inplace, device=target_dev)
         if getattr(out, "_jittor_torch_meta", False):
             out._jittor_torch_meta = False
     return out
 
 
 def _module_to(self, *args, **kwargs):
-    """Torch's ``Module.to``: cast floating tensors, migrate residency."""
-    # torch Module.to(device/dtype/...) casts floating tensors and migrates
-    # tensor residency when an explicit cpu/cuda device is requested.
+    """Torch's ``Module.to``: cast floating/complex tensors, migrate residency."""
+    # torch Module.to(device/dtype/...) casts floating/complex tensors and
+    # migrates tensor residency when an explicit cpu/cuda/npu device is given.
+    _KNOWN_MODULE_TO_KEYWORDS = ("device", "dtype", "non_blocking", "copy", "memory_format")
+    unknown = [name for name in kwargs if name not in _KNOWN_MODULE_TO_KEYWORDS]
+    if unknown:
+        raise TypeError(
+            "Module.to() got an unexpected keyword argument %r"
+            % (sorted(unknown)[0],))
     ds = None
-    dev = kwargs.get("device")
+    dev = None
+    if "device" in kwargs and kwargs["device"] is not None:
+        dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to")
+    if "dtype" in kwargs and kwargs["dtype"] is not None:
+        raw_dt = kwargs["dtype"]
+        if isinstance(raw_dt, dtype):
+            ds = raw_dt.name
+        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in dtype._registry:
+            ds = raw_dt.replace("torch.", "")
+        else:
+            raise TypeError(
+                "nn.Module.to() expected dtype to be a torch.dtype, got %r"
+                % (raw_dt,))
     copy = bool(kwargs.get("copy", False))
-    scanned = list(args)
-    if kwargs.get("dtype") is not None:
-        scanned.append(kwargs["dtype"])
-    for a in scanned:
+    for a in args:
         if isinstance(a, dtype):
             ds = a.name
         elif isinstance(a, device):
-            dev = a
+            dev = _normalize_device_arg(a, "torch.nn.Module.to")
         elif isinstance(a, jt.Var):
             ds = _jittor_dtype_name(a.dtype)
             dev = a.device
@@ -1153,30 +1301,21 @@ def _module_to(self, *args, **kwargs):
             # torch's Module.to(non_blocking) flag; not a device.
             continue
         elif _is_index(a):
-            # `model.to(1)` is `model.to("cuda:1")` in torch. A bare int used
-            # to match none of these branches and be dropped, so the module
-            # stayed where it was and the caller was told nothing -- the
-            # Module-level twin of the `Tensor.to(1)` hole closed in section 31
-            # of docs/results/2026-09-14-vllm-omni-h3-enablement.md.
-            dev = device("cuda", int(a))
+            dev = _normalize_device_arg(a, "torch.nn.Module.to")
         elif isinstance(a, str):
             bare = a.replace("torch.", "")
             if bare in dtype._registry:
                 ds = bare
-            elif bare.split(":")[0] in ("cpu", "cuda", "npu"):
-                dev = bare
             else:
-                # Same policy as Tensor.to: refuse rather than silently leave
-                # every parameter where it was.
-                device(bare.split(":")[0])
-                _unimplemented(
-                    "torch.nn.Module.to(%r)" % (a,),
-                    "leave every parameter and buffer on its old device while "
-                    "reporting that the move to %r succeeded" % (a,),
-                    "This layer places tensors on cpu, cuda and npu only.",
-                    stub_result=None)
-    if _device_is_cuda(dev):
-        jt.flags.use_cuda = 1
+                dev = _normalize_device_arg(a, "torch.nn.Module.to")
+    if ds is not None and ds not in _MODULE_CONVERTIBLE_DTYPES:
+        raise TypeError(
+            "nn.Module.to only accepts floating point or complex dtypes, "
+            "but got desired dtype=%s" % (ds,))
+    dev_kind = _device_type_name(dev)
+    if dev_kind in ("cuda", "npu"):
+        from ...frontend import _placement_request
+        _placement_request(jt, dev)
     if dev is not None or ds is not None:
         # `_apply` rebinds every parameter and buffer with ``.data = ...``;
         # outside a write scope each of those resolves its destination's
@@ -1225,7 +1364,7 @@ def _module_accelerator_device(kind, dev):
         resolved = device(dev.type, getattr(dev, "index", None))
     else:
         resolved = device(dev)
-    if resolved.type not in ("cuda", "npu"):
+    if resolved.type != kind:
         raise ValueError("Expected a %s device, but got: %s" % (kind, dev))
     return resolved
 
@@ -1610,6 +1749,7 @@ def _install_module_methods(nn, registry=None):
     from jittor.nn.functional import normalization as _normalization
     from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as _lt_linear
     from jittor.backends.cuda.kernels.nn import layer_norm_cuda as _layer_norm_cuda
+    from jittor.backends.cuda.kernels.nn import rms_norm_cuda as _rms_backend
     from jittor.nn.modules.normalization import LayerNorm as _NativeLayerNorm
     from jittor.nn.modules.activation import _FunctionModule as _NativeFunctionModule
     from jittor.nn.functional import activation as _activation
@@ -1633,11 +1773,15 @@ def _install_module_methods(nn, registry=None):
         "prefer_forward": _prefer_forward,
         "standard_rms_norm": _standard_rms_norm,
         "rms_selector_state": _rms_selector_state,
+        "rms_getattr_state": (globals(), _getattr, _getattr.__code__,
+                              _ORIG_MODULE_GETATTR, _ORIG_MODULE_GETATTR.__code__,
+                              _TORCH_HOOK_TABLES),
         "linear_execute": _NativeLinear.execute,
         "linear_training_state": _linear_training_dispatch_state(nn, _kernel_dispatch),
         "matmul_kernel": _matrix._cublas_matmul,
         "rms_norm_inference": _rms_norm_cuda.__wrapped__,
         "rms_norm_source": _rms_norm_source,
+        "add_rms_norm_source": _rms_backend._add_rms_norm_source,
         "dropout_execute": _NativeDropout.execute,
         "function_module_execute": _NativeFunctionModule.execute,
         "nn_namespace": jt.nn,
@@ -1660,9 +1804,12 @@ def _install_module_methods(nn, registry=None):
         "bn_coefficients_key": _normalization._EVAL_COEFFICIENTS,
         "lt_linear_header": _lt_linear._HEADER,
         "lt_linear_source": _lt_linear._source,
+        "lt_linear_act_build": jt.core._lt_linear_act_build,
         "layer_norm_execute": _NativeLayerNorm.execute,
         "layer_norm_inference": _layer_norm_cuda._layer_norm_no_grad_cuda.__wrapped__,
         "layer_norm_source": _layer_norm_cuda._affine_source,
+        "layer_norm_weight_only_source": _layer_norm_cuda._weight_only_source,
+        "residual_layer_norm_source": _layer_norm_cuda._residual_layer_norm_source,
         "acl_possible": bool(getattr(jt.compiler, "has_acl", 0)),
     }
     jt.core._module_call_bind(M, _call, _dispatch_module_call, _published_ids,

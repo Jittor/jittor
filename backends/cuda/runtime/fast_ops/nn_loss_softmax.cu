@@ -1,0 +1,843 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+// Precompiled CUDA softmax (forward + backward) and multi-dtype loss kernels
+// (smooth_l1, huber, bce, mse, l1, kl_div, bce_with_logits, cross_entropy, nll).
+#include "common.cuh"
+#include "ops/composite/index_bounds.h"
+
+namespace jittor {
+using namespace fast_ops_detail;
+namespace {
+
+// ---- Vectorized 128-bit single-read warp softmax forward (width <= 1024) ----
+template <int IS_LOG, int PER4>
+__global__ __launch_bounds__(256) void k_softmax_warp_f32_vec4(
+    const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int w4 = static_cast<int>(width >> 2);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const float4* xrow = reinterpret_cast<const float4*>(xp + row * width);
+        float4* yrow = reinterpret_cast<float4*>(yp + row * width);
+        float4 cache[PER4];
+        float max_v = -CUDART_INF_F;
+        auto upd = [&](float a) {
+            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
+        };
+        #pragma unroll
+        for (int i = 0; i < PER4; ++i) {
+            int j = lane + (i << 5);
+            if (j < w4) {
+                float4 v = xrow[j];
+                cache[i] = v;
+                upd(v.x); upd(v.y); upd(v.z); upd(v.w);
+            }
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < PER4; ++i) {
+            int j = lane + (i << 5);
+            if (j < w4) {
+                float4 v = cache[i];
+                if constexpr (IS_LOG) {
+                    v.x -= max_v; v.y -= max_v; v.z -= max_v; v.w -= max_v;
+                    cache[i] = v;
+                    sum += ::expf(v.x) + ::expf(v.y) + ::expf(v.z) + ::expf(v.w);
+                } else {
+                    v.x = ::expf(v.x - max_v);
+                    v.y = ::expf(v.y - max_v);
+                    v.z = ::expf(v.z - max_v);
+                    v.w = ::expf(v.w - max_v);
+                    cache[i] = v;
+                    sum += v.x + v.y + v.z + v.w;
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if constexpr (IS_LOG) {
+            float lse = ::logf(sum);
+            #pragma unroll
+            for (int i = 0; i < PER4; ++i) {
+                int j = lane + (i << 5);
+                if (j < w4) {
+                    float4 v = cache[i];
+                    yrow[j] = make_float4(v.x - lse, v.y - lse, v.z - lse, v.w - lse);
+                }
+            }
+        } else {
+            float inv = 1.0f / sum;
+            #pragma unroll
+            for (int i = 0; i < PER4; ++i) {
+                int j = lane + (i << 5);
+                if (j < w4) {
+                    float4 v = cache[i];
+                    yrow[j] = make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+                }
+            }
+        }
+    }
+}
+
+template <bool IS_BF16, int IS_LOG, int PER8>
+__global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
+    const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int w8 = static_cast<int>(width >> 3);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const uint4* xrow = reinterpret_cast<const uint4*>(xp + row * width);
+        uint4* yrow = reinterpret_cast<uint4*>(yp + row * width);
+        float c0[PER8], c1[PER8], c2[PER8], c3[PER8], c4[PER8], c5[PER8], c6[PER8], c7[PER8];
+        float max_v = -CUDART_INF_F;
+        auto upd = [&](float a) {
+            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
+        };
+        #pragma unroll
+        for (int i = 0; i < PER8; ++i) {
+            int j = lane + (i << 5);
+            if (j < w8) {
+                uint4 v = xrow[j];
+                unpack_pair_16f<IS_BF16>(v.x, c0[i], c1[i]);
+                unpack_pair_16f<IS_BF16>(v.y, c2[i], c3[i]);
+                unpack_pair_16f<IS_BF16>(v.z, c4[i], c5[i]);
+                unpack_pair_16f<IS_BF16>(v.w, c6[i], c7[i]);
+                upd(c0[i]); upd(c1[i]); upd(c2[i]); upd(c3[i]);
+                upd(c4[i]); upd(c5[i]); upd(c6[i]); upd(c7[i]);
+            }
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < PER8; ++i) {
+            int j = lane + (i << 5);
+            if (j < w8) {
+                if constexpr (IS_LOG) {
+                    c0[i] -= max_v; c1[i] -= max_v; c2[i] -= max_v; c3[i] -= max_v;
+                    c4[i] -= max_v; c5[i] -= max_v; c6[i] -= max_v; c7[i] -= max_v;
+                    sum += ::expf(c0[i]) + ::expf(c1[i]) + ::expf(c2[i]) + ::expf(c3[i])
+                         + ::expf(c4[i]) + ::expf(c5[i]) + ::expf(c6[i]) + ::expf(c7[i]);
+                } else {
+                    c0[i] = ::expf(c0[i] - max_v); c1[i] = ::expf(c1[i] - max_v);
+                    c2[i] = ::expf(c2[i] - max_v); c3[i] = ::expf(c3[i] - max_v);
+                    c4[i] = ::expf(c4[i] - max_v); c5[i] = ::expf(c5[i] - max_v);
+                    c6[i] = ::expf(c6[i] - max_v); c7[i] = ::expf(c7[i] - max_v);
+                    sum += c0[i] + c1[i] + c2[i] + c3[i] + c4[i] + c5[i] + c6[i] + c7[i];
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if constexpr (IS_LOG) {
+            float lse = ::logf(sum);
+            #pragma unroll
+            for (int i = 0; i < PER8; ++i) {
+                int j = lane + (i << 5);
+                if (j < w8) {
+                    yrow[j] = make_uint4(
+                        pack_pair_16f<IS_BF16>(c0[i] - lse, c1[i] - lse),
+                        pack_pair_16f<IS_BF16>(c2[i] - lse, c3[i] - lse),
+                        pack_pair_16f<IS_BF16>(c4[i] - lse, c5[i] - lse),
+                        pack_pair_16f<IS_BF16>(c6[i] - lse, c7[i] - lse));
+                }
+            }
+        } else {
+            float inv = 1.0f / sum;
+            #pragma unroll
+            for (int i = 0; i < PER8; ++i) {
+                int j = lane + (i << 5);
+                if (j < w8) {
+                    yrow[j] = make_uint4(
+                        pack_pair_16f<IS_BF16>(c0[i] * inv, c1[i] * inv),
+                        pack_pair_16f<IS_BF16>(c2[i] * inv, c3[i] * inv),
+                        pack_pair_16f<IS_BF16>(c4[i] * inv, c5[i] * inv),
+                        pack_pair_16f<IS_BF16>(c6[i] * inv, c7[i] * inv));
+                }
+            }
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ __launch_bounds__(256) void k_softmax_warp(
+    const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    const int per = static_cast<int>((width + 31) >> 5);
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t base = row * width;
+        float cache[16];
+        float max_v = -CUDART_INF_F;
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            if (j < width) {
+                float v = load_elem_f32<DTYPE>(xp, base + j);
+                cache[i] = v;
+                max_v = (isnan(v) || isnan(max_v)) ? CUDART_NAN_F : (v > max_v ? v : max_v);
+            }
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        float sum = 0.0f;
+        for (int i = 0; i < per; ++i) {
+            int j = lane + (i << 5);
+            if (j < width) {
+                float d = cache[i] - max_v;
+                if constexpr (IS_LOG) {
+                    cache[i] = d;
+                    sum += ::expf(d);
+                } else {
+                    float e = ::expf(d);
+                    cache[i] = e;
+                    sum += e;
+                }
+            }
+        }
+        sum = warp_allsum_f32(sum);
+        if constexpr (IS_LOG) {
+            float lse = ::logf(sum);
+            for (int i = 0; i < per; ++i) {
+                int j = lane + (i << 5);
+                if (j < width) store_elem_f32<DTYPE>(yp, base + j, cache[i] - lse);
+            }
+        } else {
+            float inv = 1.0f / sum;
+            for (int i = 0; i < per; ++i) {
+                int j = lane + (i << 5);
+                if (j < width) store_elem_f32<DTYPE>(yp, base + j, cache[i] * inv);
+            }
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ void k_softmax_block(
+    const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t base = row * width;
+        float max_v = -CUDART_INF_F;
+        for (int64_t j = tid; j < width; j += 256) {
+            float v = load_elem_f32<DTYPE>(xp, base + j);
+            max_v = (isnan(v) || isnan(max_v)) ? CUDART_NAN_F : (v > max_v ? v : max_v);
+        }
+        max_v = warp_allmax_nan_f32(max_v);
+        if (lane == 0) s[wid] = max_v;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : -CUDART_INF_F;
+            v = warp_allmax_nan_f32(v);
+            if (lane == 0) s[0] = v;
+        }
+        __syncthreads();
+        float row_max = s[0];
+        float sum = 0.0f;
+        for (int64_t j = tid; j < width; j += 256) {
+            sum += ::expf(load_elem_f32<DTYPE>(xp, base + j) - row_max);
+        }
+        sum = warp_allsum_f32(sum);
+        if (lane == 0) s[wid] = sum;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s[0] = IS_LOG ? ::logf(v) : (1.0f / v);
+        }
+        __syncthreads();
+        float scale = s[0];
+        for (int64_t j = tid; j < width; j += 256) {
+            float d = load_elem_f32<DTYPE>(xp, base + j) - row_max;
+            float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
+            store_elem_f32<DTYPE>(yp, base + j, out_v);
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+static void dispatch_softmax(const void* x, void* y, int64_t rows, int64_t width, int is_log) {
+    if constexpr (DTYPE == 0) {
+        if (width <= 1024 && (width & 3) == 0 && rows >= 8 && is_aligned16(x) && is_aligned16(y)) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            const float* xf = static_cast<const float*>(x);
+            float* yf = static_cast<float*>(y);
+            int per4 = static_cast<int>(((width >> 2) + 31) >> 5);
+            if (per4 <= 1) {
+                if (is_log) k_softmax_warp_f32_vec4<1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+                else        k_softmax_warp_f32_vec4<0, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+            } else if (per4 == 2) {
+                if (is_log) k_softmax_warp_f32_vec4<1, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+                else        k_softmax_warp_f32_vec4<0, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+            } else if (per4 <= 4) {
+                if (is_log) k_softmax_warp_f32_vec4<1, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+                else        k_softmax_warp_f32_vec4<0, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+            } else {
+                if (is_log) k_softmax_warp_f32_vec4<1, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+                else        k_softmax_warp_f32_vec4<0, 8><<<blocks, 256, 0, cudaStreamPerThread>>>(xf, yf, rows, width);
+            }
+            return;
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        if (width <= 1024 && (width & 7) == 0 && rows >= 8 && is_aligned16(x) && is_aligned16(y)) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            const uint16_t* xh = static_cast<const uint16_t*>(x);
+            uint16_t* yh = static_cast<uint16_t*>(y);
+            int per8 = static_cast<int>(((width >> 3) + 31) >> 5);
+            if (per8 <= 1) {
+                if (is_log) k_softmax_warp_16f_vec8<IS_BF16, 1, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, rows, width);
+                else        k_softmax_warp_16f_vec8<IS_BF16, 0, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, rows, width);
+            } else if (per8 == 2) {
+                if (is_log) k_softmax_warp_16f_vec8<IS_BF16, 1, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, rows, width);
+                else        k_softmax_warp_16f_vec8<IS_BF16, 0, 2><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, rows, width);
+            } else {
+                if (is_log) k_softmax_warp_16f_vec8<IS_BF16, 1, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, rows, width);
+                else        k_softmax_warp_16f_vec8<IS_BF16, 0, 4><<<blocks, 256, 0, cudaStreamPerThread>>>(xh, yh, rows, width);
+            }
+            return;
+        }
+    }
+    if (width <= 512 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_log) k_softmax_warp<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, rows, width);
+        else        k_softmax_warp<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_log) k_softmax_block<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, rows, width);
+        else        k_softmax_block<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, y, rows, width);
+    }
+}
+
+// ---- Precompiled Softmax / LogSoftmax Backward (FP32/FP16/BF16) ----
+template <int DTYPE, int IS_LOG>
+__global__ __launch_bounds__(256) void k_softmax_bwd_warp(
+    const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
+    int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t base = row * width;
+        float acc = 0.0f;
+        if constexpr (DTYPE == 0) {
+            if ((width & 3) == 0 && is_aligned16(yp) && is_aligned16(dyp)) {
+                const float4* y4 = reinterpret_cast<const float4*>(static_cast<const float*>(yp) + base);
+                const float4* dy4 = reinterpret_cast<const float4*>(static_cast<const float*>(dyp) + base);
+                int64_t w4 = width >> 2;
+                for (int64_t j = lane; j < w4; j += 32) {
+                    float4 d = dy4[j];
+                    if constexpr (IS_LOG) {
+                        acc += (d.x + d.y) + (d.z + d.w);
+                    } else {
+                        float4 y = y4[j];
+                        acc = ::fmaf(d.x, y.x, ::fmaf(d.y, y.y, ::fmaf(d.z, y.z, ::fmaf(d.w, y.w, acc))));
+                    }
+                }
+            } else {
+                const float* y = static_cast<const float*>(yp) + base;
+                const float* dy = static_cast<const float*>(dyp) + base;
+                for (int64_t j = lane; j < width; j += 32) {
+                    acc = IS_LOG ? (acc + dy[j]) : ::fmaf(dy[j], y[j], acc);
+                }
+            }
+        } else {
+            for (int64_t j = lane; j < width; j += 32) {
+                float d = load_elem_f32<DTYPE>(dyp, base + j);
+                acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, base + j), acc);
+            }
+        }
+        acc = warp_allsum_f32(acc);
+        if constexpr (DTYPE == 0) {
+            if ((width & 3) == 0 && is_aligned16(yp) && is_aligned16(dyp) && is_aligned16(dxp)) {
+                const float4* y4 = reinterpret_cast<const float4*>(static_cast<const float*>(yp) + base);
+                const float4* dy4 = reinterpret_cast<const float4*>(static_cast<const float*>(dyp) + base);
+                float4* dx4 = reinterpret_cast<float4*>(static_cast<float*>(dxp) + base);
+                int64_t w4 = width >> 2;
+                for (int64_t j = lane; j < w4; j += 32) {
+                    float4 y = y4[j];
+                    float4 d = dy4[j];
+                    if constexpr (IS_LOG) {
+                        dx4[j] = make_float4(
+                            d.x - ::expf(y.x) * acc, d.y - ::expf(y.y) * acc,
+                            d.z - ::expf(y.z) * acc, d.w - ::expf(y.w) * acc);
+                    } else {
+                        dx4[j] = make_float4(
+                            y.x * (d.x - acc), y.y * (d.y - acc),
+                            y.z * (d.z - acc), y.w * (d.w - acc));
+                    }
+                }
+            } else {
+                const float* y = static_cast<const float*>(yp) + base;
+                const float* dy = static_cast<const float*>(dyp) + base;
+                float* dx = static_cast<float*>(dxp) + base;
+                for (int64_t j = lane; j < width; j += 32) {
+                    dx[j] = IS_LOG ? (dy[j] - ::expf(y[j]) * acc) : (y[j] * (dy[j] - acc));
+                }
+            }
+        } else {
+            for (int64_t j = lane; j < width; j += 32) {
+                float y = load_elem_f32<DTYPE>(yp, base + j);
+                float d = load_elem_f32<DTYPE>(dyp, base + j);
+                float out_v = IS_LOG ? (d - ::expf(y) * acc) : (y * (d - acc));
+                store_elem_f32<DTYPE>(dxp, base + j, out_v);
+            }
+        }
+    }
+}
+
+template <int DTYPE, int IS_LOG>
+__global__ void k_softmax_bwd_block(
+    const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
+    int64_t rows, int64_t width
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t base = row * width;
+        float acc = 0.0f;
+        for (int64_t j = tid; j < width; j += 256) {
+            float d = load_elem_f32<DTYPE>(dyp, base + j);
+            acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, base + j), acc);
+        }
+        acc = warp_allsum_f32(acc);
+        if (lane == 0) s[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) s[0] = v;
+        }
+        __syncthreads();
+        float row_acc = s[0];
+        for (int64_t j = tid; j < width; j += 256) {
+            float y = load_elem_f32<DTYPE>(yp, base + j);
+            float d = load_elem_f32<DTYPE>(dyp, base + j);
+            float out_v = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
+            store_elem_f32<DTYPE>(dxp, base + j, out_v);
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+static void dispatch_softmax_bwd(
+    const void* y, const void* dy, void* dx, int64_t rows, int64_t width, int is_log
+) {
+    if (width <= 1024 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_log) k_softmax_bwd_warp<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, rows, width);
+        else        k_softmax_bwd_warp<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_log) k_softmax_bwd_block<DTYPE, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, rows, width);
+        else        k_softmax_bwd_block<DTYPE, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(y, dy, dx, rows, width);
+    }
+}
+
+// ---- Pointwise Losses (smooth_l1, huber, bce, mse, l1, kl_div, bce_with_logits) ----
+template <int KIND>
+__device__ __forceinline__ float eval_pointwise_loss(float x, float t, float param) {
+    if constexpr (KIND == 0) {
+        float d = ::fabsf(x - t);
+        return (d < param) ? (0.5f * d * d / param) : (d - 0.5f * param);
+    } else if constexpr (KIND == 1) {
+        float d = ::fabsf(x - t);
+        return (d < param) ? (0.5f * d * d) : (param * (d - 0.5f * param));
+    } else if constexpr (KIND == 2) {
+        if (isnan(x) || isnan(t)) return x + t;
+        float li = ::logf(x > 1e-44f ? x : 1e-44f);
+        if (li < -100.0f) li = -100.0f;
+        float omx = 1.0f - x;
+        float l1 = ::logf(omx > 1e-44f ? omx : 1e-44f);
+        if (l1 < -100.0f) l1 = -100.0f;
+        return -(t * li + (1.0f - t) * l1);
+    } else if constexpr (KIND == 3) {
+        float d = x - t;
+        return d * d;
+    } else if constexpr (KIND == 4) {
+        return ::fabsf(x - t);
+    } else if constexpr (KIND == 5) {
+        float st = t > 1e-12f ? t : 1e-12f;
+        return t * (::logf(st) - x);
+    } else if constexpr (KIND == 6) {
+        return ::expf(t) * (t - x);
+    } else {
+        // bce_with_logits (clamp only non-finite +/-inf for NaN safety, matching loss.py)
+        float cx = ::isfinite(x) ? x : (x < 0.0f ? -50.0f : 50.0f);
+        float max_val = (-cx > 0.0f) ? -cx : 0.0f;
+        return (1.0f - t) * cx + max_val + ::log1pf(::expf(-::fabsf(cx)));
+    }
+}
+
+template <int DTYPE, int KIND>
+__global__ void k_pointwise_loss_elem(
+    const void* __restrict__ x, const void* __restrict__ t, void* __restrict__ out,
+    int64_t n, float param
+) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        float vx = load_elem_f32<DTYPE>(x, i);
+        float vt = load_elem_f32<DTYPE>(t, i);
+        store_elem_f32<DTYPE>(out, i, eval_pointwise_loss<KIND>(vx, vt, param));
+    }
+}
+
+template <int DTYPE, int KIND>
+__global__ void k_pointwise_loss_reduce(
+    const void* __restrict__ x, const void* __restrict__ t, float* __restrict__ part,
+    int64_t n, float param
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float acc = 0.0f;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid;
+         i < n;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        acc += eval_pointwise_loss<KIND>(
+            load_elem_f32<DTYPE>(x, i), load_elem_f32<DTYPE>(t, i), param);
+    }
+    acc = warp_allsum_f32(acc);
+    if (lane == 0) s[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s[lane] : 0.0f;
+        v = warp_allsum_f32(v);
+        if (lane == 0) part[blockIdx.x] = v;
+    }
+}
+
+template <int DTYPE>
+__global__ void k_sum_finalize_scaled_t(
+    const float* __restrict__ part, void* __restrict__ out, int n_blocks, float inv_scale
+) {
+    __shared__ float s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float acc = 0.0f;
+    for (int i = tid; i < n_blocks; i += 256) acc += part[i];
+    acc = warp_allsum_f32(acc);
+    if (lane == 0) s[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s[lane] : 0.0f;
+        v = warp_allsum_f32(v);
+        if (lane == 0) store_elem_f32<DTYPE>(out, 0, v * inv_scale);
+    }
+}
+
+template <int DTYPE, int KIND>
+static void dispatch_pointwise_loss(
+    const void* x, const void* t, void* out, float* part_buf,
+    int64_t n, int n_blocks, float param, int red_mode, int64_t batch_div
+) {
+    if (red_mode == 0) {
+        k_pointwise_loss_elem<DTYPE, KIND><<<grid_blocks(n), 256, 0, cudaStreamPerThread>>>(x, t, out, n, param);
+    } else {
+        k_pointwise_loss_reduce<DTYPE, KIND><<<n_blocks, 256, 0, cudaStreamPerThread>>>(x, t, part_buf, n, param);
+        float inv_scale = 1.0f;
+        if (red_mode == 2) inv_scale = 1.0f / static_cast<float>(n);
+        else if (red_mode == 3) inv_scale = 1.0f / static_cast<float>(batch_div > 0 ? batch_div : 1);
+        k_sum_finalize_scaled_t<DTYPE><<<1, 256, 0, cudaStreamPerThread>>>(part_buf, out, n_blocks, inv_scale);
+    }
+}
+
+template <int DTYPE>
+static void dispatch_pointwise_loss_kind(
+    const void* x, const void* target, void* out, float* part_buf,
+    int64_t n, int n_blocks, int loss_kind, float param, int red_mode, int64_t batch_div
+) {
+    switch (loss_kind) {
+        case 0: dispatch_pointwise_loss<DTYPE, 0>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 1: dispatch_pointwise_loss<DTYPE, 1>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 2: dispatch_pointwise_loss<DTYPE, 2>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 3: dispatch_pointwise_loss<DTYPE, 3>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 4: dispatch_pointwise_loss<DTYPE, 4>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 5: dispatch_pointwise_loss<DTYPE, 5>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 6: dispatch_pointwise_loss<DTYPE, 6>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        case 7: dispatch_pointwise_loss<DTYPE, 7>(x, target, out, part_buf, n, n_blocks, param, red_mode, batch_div); break;
+        default: break;
+    }
+}
+
+// ---- Multi-dtype CrossEntropy & NLL Loss (FP16 / BF16) ----
+template <int DTYPE, typename TType, int WRITE_F32>
+__global__ void k_ce_fwd_t(
+    const void* __restrict__ xp, const TType* __restrict__ tp,
+    const void* __restrict__ wp, void* __restrict__ loss_out,
+    float* __restrict__ rw_p, int64_t N, int64_t C,
+    int has_ignore, int64_t ignore_idx, IndexFault* fault
+) {
+    __shared__ float s_buf[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < N; row += gridDim.x) {
+        int64_t t = static_cast<int64_t>(tp[row]);
+        if (has_ignore && t == ignore_idx) {
+            if (tid == 0) {
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = 0.0f;
+                else store_elem_f32<DTYPE>(loss_out, row, 0.0f);
+                if (rw_p) rw_p[row] = 0.0f;
+            }
+            __syncthreads();
+            continue;
+        }
+        if (t < 0 || t >= C) {
+            if (tid == 0) {
+                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = t;
+                    fault->size = C;
+                    __threadfence_system();
+                    fault->dim = 1;
+                    __threadfence_system();
+                } else {
+                    printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
+                           (long long)t, (long long)C);
+                }
+                __trap();
+            }
+            return;
+        }
+        const int64_t base = row * C;
+        float m = -CUDART_INF_F;
+        for (int64_t c = tid; c < C; c += 256) {
+            float v = load_elem_f32<DTYPE>(xp, base + c);
+            if (v > m) m = v;
+        }
+        m = warp_allmax_nan_f32(m);
+        if (lane == 0) s_buf[wid] = m;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s_buf[lane] : -CUDART_INF_F;
+            v = warp_allmax_nan_f32(v);
+            if (lane == 0) s_buf[0] = v;
+        }
+        __syncthreads();
+        float row_max = s_buf[0];
+
+        float s = 0.0f;
+        for (int64_t c = tid; c < C; c += 256) {
+            s += ::expf(load_elem_f32<DTYPE>(xp, base + c) - row_max);
+        }
+        s = warp_allsum_f32(s);
+        if (lane == 0) s_buf[wid] = s;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s_buf[lane] : 0.0f;
+            v = warp_allsum_f32(v);
+            if (lane == 0) {
+                float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                float xt = load_elem_f32<DTYPE>(xp, base + t);
+                float lv = (::logf(v) - (xt - row_max)) * w;
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                else store_elem_f32<DTYPE>(loss_out, row, lv);
+                if (rw_p) rw_p[row] = w;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE>
+__global__ void k_loss_reduce_t(
+    const float* __restrict__ losses, const float* __restrict__ weights,
+    void* __restrict__ out_scalar, int64_t N, int is_mean
+) {
+    __shared__ float sl[8];
+    __shared__ float sw[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float ls = 0.0f, ws = 0.0f;
+    for (int64_t i = tid; i < N; i += 256) {
+        ls += losses[i];
+        ws += weights[i];
+    }
+    ls = warp_allsum_f32(ls);
+    ws = warp_allsum_f32(ws);
+    if (lane == 0) { sl[wid] = ls; sw[wid] = ws; }
+    __syncthreads();
+    if (wid == 0) {
+        ls = (lane < 8) ? sl[lane] : 0.0f;
+        ws = (lane < 8) ? sw[lane] : 0.0f;
+        ls = warp_allsum_f32(ls);
+        ws = warp_allsum_f32(ws);
+        if (lane == 0) store_elem_f32<DTYPE>(out_scalar, 0, is_mean ? (ls / ws) : ls);
+    }
+}
+
+template <int DTYPE, typename TType, int WRITE_F32>
+__global__ void k_nll_fwd_t(
+    const void* __restrict__ xp, const TType* __restrict__ tp,
+    const void* __restrict__ wp, void* __restrict__ loss_out,
+    float* __restrict__ rw_p, int64_t N, int64_t C,
+    int64_t ignore_idx, IndexFault* fault
+) {
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         row < N;
+         row += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t t = static_cast<int64_t>(tp[row]);
+        if (t == ignore_idx) {
+            if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = 0.0f;
+            else store_elem_f32<DTYPE>(loss_out, row, 0.0f);
+            if (rw_p) rw_p[row] = 0.0f;
+            continue;
+        }
+        if (t < 0 || t >= C) {
+            if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                fault->index = t;
+                fault->size = C;
+                __threadfence_system();
+                fault->dim = 1;
+                __threadfence_system();
+            } else {
+                printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
+                       (long long)t, (long long)C);
+            }
+            __trap();
+            return;
+        }
+        float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+        float lv = -load_elem_f32<DTYPE>(xp, row * C + t) * w;
+        if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+        else store_elem_f32<DTYPE>(loss_out, row, lv);
+        if (rw_p) rw_p[row] = w;
+    }
+}
+
+} // namespace
+
+void cuda_fast_softmax(
+    const void* x, void* y, int64_t rows, int64_t width, int is_log, int dtype_id
+) {
+    if (rows <= 0 || width <= 0) return;
+    if (dtype_id == 0)      dispatch_softmax<0>(x, y, rows, width, is_log);
+    else if (dtype_id == 1) dispatch_softmax<1>(x, y, rows, width, is_log);
+    else if (dtype_id == 2) dispatch_softmax<2>(x, y, rows, width, is_log);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_softmax_bwd(
+    const void* y, const void* dy, void* dx,
+    int64_t rows, int64_t width, int is_log, int dtype_id
+) {
+    if (rows <= 0 || width <= 0) return;
+    if (dtype_id == 0)      dispatch_softmax_bwd<0>(y, dy, dx, rows, width, is_log);
+    else if (dtype_id == 1) dispatch_softmax_bwd<1>(y, dy, dx, rows, width, is_log);
+    else if (dtype_id == 2) dispatch_softmax_bwd<2>(y, dy, dx, rows, width, is_log);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_pointwise_loss(
+    const void* x, const void* target, void* out, float* part_buf,
+    int64_t n, int n_blocks, int loss_kind, float param, int red_mode,
+    int dtype_id, int64_t batch_div
+) {
+    if (n <= 0) return;
+    if (dtype_id == 0)      dispatch_pointwise_loss_kind<0>(x, target, out, part_buf, n, n_blocks, loss_kind, param, red_mode, batch_div);
+    else if (dtype_id == 1) dispatch_pointwise_loss_kind<1>(x, target, out, part_buf, n, n_blocks, loss_kind, param, red_mode, batch_div);
+    else if (dtype_id == 2) dispatch_pointwise_loss_kind<2>(x, target, out, part_buf, n, n_blocks, loss_kind, param, red_mode, batch_div);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_cross_entropy_t(
+    const void* x, const void* target, int target_is_i64,
+    const void* weight, void* out, float* temp_losses, float* temp_weights,
+    int64_t N, int64_t C, int has_ignore, int64_t ignore_idx,
+    int red_mode, int dtype_id, IndexFault* fault
+) {
+    if (N <= 0 || C <= 0) return;
+    if (dtype_id == 0) {
+        cuda_fast_cross_entropy_f32(
+            static_cast<const float*>(x), target, target_is_i64,
+            static_cast<const float*>(weight), static_cast<float*>(out),
+            temp_losses, temp_weights, N, C, has_ignore, ignore_idx, red_mode, fault);
+        return;
+    }
+    int blocks = static_cast<int>(std::min<int64_t>(N, 65535));
+    void* loss_dst = (red_mode == 0) ? out : static_cast<void*>(temp_losses);
+    float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
+    if (dtype_id == 1) {
+        if (red_mode == 0) {
+            if (target_is_i64) k_ce_fwd_t<1, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            else               k_ce_fwd_t<1, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else {
+            if (target_is_i64) k_ce_fwd_t<1, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            else               k_ce_fwd_t<1, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            k_loss_reduce_t<1><<<1, 256, 0, cudaStreamPerThread>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
+        }
+    } else if (dtype_id == 2) {
+        if (red_mode == 0) {
+            if (target_is_i64) k_ce_fwd_t<2, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            else               k_ce_fwd_t<2, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else {
+            if (target_is_i64) k_ce_fwd_t<2, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            else               k_ce_fwd_t<2, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            k_loss_reduce_t<2><<<1, 256, 0, cudaStreamPerThread>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
+        }
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_nll_loss_t(
+    const void* x, const void* target, int target_is_i64,
+    const void* weight, void* out, float* temp_losses, float* temp_weights,
+    int64_t N, int64_t C, int64_t ignore_idx,
+    int red_mode, int dtype_id, IndexFault* fault
+) {
+    if (N <= 0 || C <= 0) return;
+    if (dtype_id == 0) {
+        cuda_fast_nll_loss_f32(
+            static_cast<const float*>(x), target, target_is_i64,
+            static_cast<const float*>(weight), static_cast<float*>(out),
+            temp_losses, temp_weights, N, C, ignore_idx, red_mode, fault);
+        return;
+    }
+    int blocks = grid_blocks(N);
+    void* loss_dst = (red_mode == 0) ? out : static_cast<void*>(temp_losses);
+    float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
+    if (dtype_id == 1) {
+        if (red_mode == 0) {
+            if (target_is_i64) k_nll_fwd_t<1, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+            else               k_nll_fwd_t<1, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+        } else {
+            if (target_is_i64) k_nll_fwd_t<1, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+            else               k_nll_fwd_t<1, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+            k_loss_reduce_t<1><<<1, 256, 0, cudaStreamPerThread>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
+        }
+    } else if (dtype_id == 2) {
+        if (red_mode == 0) {
+            if (target_is_i64) k_nll_fwd_t<2, int64_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+            else               k_nll_fwd_t<2, int32_t, 0><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+        } else {
+            if (target_is_i64) k_nll_fwd_t<2, int64_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+            else               k_nll_fwd_t<2, int32_t, 1><<<blocks, 256, 0, cudaStreamPerThread>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+            k_loss_reduce_t<2><<<1, 256, 0, cudaStreamPerThread>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
+        }
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+} // namespace jittor

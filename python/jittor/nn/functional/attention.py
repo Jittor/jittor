@@ -34,6 +34,34 @@ def _attention_bias(scores, attn_mask, is_causal):
 _EXACT_CAUSAL = [None, False]
 
 
+def _make_on_device(ref, factory):
+    """Construct a helper tensor via ``factory()`` on ``ref``'s backend/device."""
+    ctx = dispatch_context(ref)
+    cur = dispatch_context()
+    if cur.backend == ctx.backend and (ctx.device_id < 0 or cur.device_id == ctx.device_id):
+        return factory()
+    flag_scope = getattr(jt, "flag_scope", None)
+    if ctx.backend == "cpu":
+        if flag_scope is not None:
+            with flag_scope(use_cuda=0):
+                out = factory()
+                cpu_fn = getattr(out, "cpu", None)
+                return cpu_fn() if cpu_fn is not None else out
+        return factory()
+    if ctx.backend == "cuda" and flag_scope is not None:
+        with flag_scope(use_cuda=1):
+            out = factory()
+            to_device = getattr(out, "to_device", None)
+            if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+                out = to_device(ctx.device_id)
+            return out
+    out = factory()
+    to_device = getattr(out, "to_device", None)
+    if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+        out = to_device(ctx.device_id)
+    return out
+
+
 def _exactly_causal(mask, query_length, source_length, batch=1):
     """Whether `mask` is literally the causal keep-mask.
 
@@ -57,13 +85,17 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
     try:
         base = mask._view_base_id() if mask._is_view() else -1
         key = (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-               mask._storage_offset(), tuple(mask._storage_strides()))
+               mask._storage_offset(), tuple(mask._storage_strides()),
+               mask._saved_storage_version())
     except Exception:
         key = None
     if key is not None and _EXACT_CAUSAL[0] == key:
         return _EXACT_CAUSAL[1]
     with jt.no_grad():
-        expected = jt.tril(jt.ones((query_length, source_length), dtype="bool"))
+        expected = _make_on_device(
+            mask,
+            lambda: jt.tril(jt.ones((query_length, source_length), dtype="bool")),
+        )
         blocks_value = mask.reshape((blocks, query_length, source_length))
         if blocks == 1:
             verdict = bool(
@@ -78,18 +110,47 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
     return verdict
 
 
+def _exactly_causal_traced(mask, query_length, source_length, batch=1, *, pure_const=False):
+    """Check whether `mask` is literally causal using a guarded StepCapture predicate."""
+    if _jittor_dtype_name(mask.dtype) != "bool":
+        return False
+    if len(mask.shape) != 4 or query_length != source_length or query_length < 2:
+        return False
+    blocks = int(mask.shape[0])
+    if int(mask.shape[1]) != 1 or blocks not in (1, int(batch)):
+        return False
+    if int(mask.shape[-2]) != query_length or int(mask.shape[-1]) != source_length:
+        return False
+    from jittor._runtime.step_capture import guarded_predicate
+    with jt.no_grad():
+        expected = _make_on_device(
+            mask,
+            lambda: jt.tril(jt.ones((query_length, source_length), dtype="bool")),
+        )
+        blocks_value = mask.reshape((blocks, query_length, source_length))
+        if blocks == 1:
+            expr = (blocks_value.reshape((query_length, source_length)) == expected).all()
+        else:
+            expr = (blocks_value == expected.broadcast(blocks_value.shape)).all()
+    if pure_const:
+        res = expr._step_guarded_predicate(-1)
+        if res is None or len(res[1]) != 0:
+            return False
+        return bool(res[0])
+    verdict = guarded_predicate(expr)
+    return bool(verdict) if verdict is not None else False
+
+
 def causal_mask_rewrite(query, key, attn_mask, is_causal):
     """Whether this call's mask should be handed on as ``is_causal``.
 
     The verdict costs one host read of a mask that a decoder rebuilds every
     step. Outside a capture that is cheap and buys a fused causal kernel.
-    Inside one it is fatal: a capture refuses a trace that read a value back,
-    because the next call's Python path could differ, so this read kept the
-    default-SDPA path from ever being replayed and rebuilt its graph on every
-    call. While tracing, leave the mask on the device and hand it to SDPA
-    unchanged -- the same attention math, and the captured graph stays
-    value-independent because the mask is one of its inputs, copied in on
-    every replay.
+    Inside an active StepCapture, evaluate it only through a guarded
+    predicate over constants and pre-trace leaves (or strictly constant
+    expressions with zero leaves when training) so any dynamic mask input
+    stays on the general path and any mutated pre-trace leaf invalidates the
+    capture cleanly.
     """
     if attn_mask is None or is_causal:
         return False
@@ -98,8 +159,21 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
     if dispatch_context().backend not in ("cuda", "cpu"):
         return False
     from jittor._runtime import graph_replay, step_capture
-    if step_capture.tracing() or bool(graph_replay._TRACING[0]):
+    if bool(graph_replay._TRACING[0]):
         return False
+    if step_capture.tracing():
+        cap = step_capture._ACTIVE
+        if cap is None:
+            return False
+        q_len, k_len, batch = int(query.shape[-2]), int(key.shape[-2]), int(query.shape[0])
+        cache_key = ("causal", attn_mask.var_ptr, q_len, k_len, batch)
+        cached = cap.mask_terms.get(cache_key)
+        if cached is not None:
+            return cached
+        verdict = _exactly_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=(cap.scalar_epoch is None))
+        cap.mask_terms[cache_key] = verdict
+        return verdict
     return _exactly_causal(attn_mask, int(query.shape[-2]), int(key.shape[-2]),
                            int(query.shape[0]))
 
@@ -345,6 +419,8 @@ def _repeated_heads(tensor):
         return None
     b, heads, group, length, dim = shape
     unsqueezed = _skip_clones(expanded._input(0))
+    while not unsqueezed.is_finished and unsqueezed._producer_name() == "contiguous":
+        unsqueezed = _skip_clones(unsqueezed._input(0))
     if _shape(unsqueezed) != (b, heads, 1, length, dim):
         return None
     if not unsqueezed.is_finished and unsqueezed._producer_name() == "getitem":
@@ -358,6 +434,26 @@ def _repeated_heads(tensor):
 #: answered with one, for a caller that remembers the route (the Torch
 #: frontend's `scaled_dot_product_attention`); the caller clears it.
 LAST_FUSED_KERNEL = [None]
+LAST_GROUPED_KERNEL = [None]
+
+
+def _capture_prefers_batched_fp32(query, key):
+    from jittor._runtime import step_capture
+
+    if (not step_capture.active() or len(query.shape) != 4 or len(key.shape) != 4
+            or tuple(query.shape[:2]) != tuple(key.shape[:2])):
+        return False
+    batch, heads, queries, width = (int(size) for size in query.shape)
+    keys = int(key.shape[-2])
+    scores = batch * heads * queries * keys
+    if not (0 < queries and 0 < keys and scores >= (1 << 18)):
+        return False
+    if max(queries, keys) <= 128 and scores <= (4 << 20):
+        return True
+    # Dense batched GEMMs can pay for storing the probabilities when the
+    # sequences are short relative to the projected features. Cap both that
+    # expansion and the absolute size of one FP32 score buffer (128 MiB).
+    return max(queries, keys) <= 4 * width and scores <= (32 << 20)
 
 
 def _scaled_dot_product_attention(
@@ -432,19 +528,15 @@ def _scaled_dot_product_attention(
     if enable_gqa and (
         int(key.shape[-3]) != int(query.shape[-3]) or int(value.shape[-3]) != int(query.shape[-3])
     ):
-        fused = try_dispatch(
-            "nn.fused_attention_gqa",
-            query,
-            key,
-            value,
-            attn_mask=attn_mask,
-            dropout_p=float(dropout_p or 0.0),
-            is_causal=is_causal,
-            scale=scale,
-            **precision_options,
-        ) if use_fused else None
-        if fused is not None:
-            return fused
+        options = dict(attn_mask=attn_mask, dropout_p=float(dropout_p or 0.0),
+                       is_causal=is_causal, scale=scale, **precision_options)
+        grouped_kernel = select_kernel("nn.fused_attention_gqa", query, key, value,
+                                       **options) if use_fused else None
+        if grouped_kernel is not None:
+            fused = grouped_kernel(query, key, value, **options)
+            if fused is not None:
+                LAST_GROUPED_KERNEL[0] = grouped_kernel
+                return fused
         grouped_inputs = (key, value)
         key = _expand_heads(query, key, "key")
         value = _expand_heads(query, value, "value")
@@ -484,28 +576,37 @@ def _scaled_dot_product_attention(
     # A fused kernel never writes the [..., Lq, Lk] scores to memory; see
     # backends/cuda/kernels/nn/cudnn_attention_cuda.py. It declines what it
     # cannot run, and everything below is the path for that.
+    fused_scale = scale
+    flags = getattr(jt, "flags", None)
+    if use_fused and flags is not None and flags.no_grad and not flags.amp_reg:
+        from ._layout import peel_attention_qkv_views
+        fused_q, fused_k, fused_v, fused_scale = peel_attention_qkv_views(
+            query, key, value, scale
+        )
+    else:
+        fused_q, fused_k, fused_v = query, key, value
     fused_kernel = select_kernel(
         "nn.fused_attention",
-        query,
-        key,
-        value,
+        fused_q,
+        fused_k,
+        fused_v,
         attn_mask=attn_mask,
         dropout_p=probability,
         is_causal=is_causal,
-        scale=scale,
+        scale=fused_scale,
         **precision_options,
     ) if use_fused else None
     fused = (
         None
         if fused_kernel is None
         else fused_kernel(
-            query,
-            key,
-            value,
+            fused_q,
+            fused_k,
+            fused_v,
             attn_mask=attn_mask,
             dropout_p=probability,
             is_causal=is_causal,
-            scale=scale,
+            scale=fused_scale,
             **precision_options,
         )
     )
@@ -534,6 +635,19 @@ def _scaled_dot_product_attention(
                 )
             if out is not None:
                 return out.cast(query_dtype)
+        # Short bounded FP32 captured steps intentionally decline tiled
+        # `fused_attention_f32` to avoid recomputing scores in backward.
+        # Keep them on `_composite` so probabilities are computed once with
+        # the fused CUB softmax forward and backward instead of recomputing
+        # Q@K^T and scalar max/sum reductions inside `_MemoryEfficientAttention`.
+        if (use_fused and query_dtype == "float32"
+                and dispatch_context(query, key, value).backend == "cuda"
+                and _capture_prefers_batched_fp32(query, key)
+                and (attn_mask is None or not _output_requires_grad(attn_mask))):
+            return _composite(
+                query, key, value, attn_mask, probability, is_causal,
+                scale_factor, query_dtype
+            )
         return _MemoryEfficientAttention.apply(
             query, key, value, attn_mask, bool(is_causal), float(scale_factor)
         )
@@ -612,8 +726,9 @@ def _query_block(query, key, is_causal):
 
 
 def _composite(query, key, value, attn_mask, probability, is_causal, scale_factor, query_dtype):
-    """Attention built from matmuls and a softmax, for calls without a backward."""
-    if _jittor_dtype_name(query.dtype) in ("float16", "bfloat16"):
+    """Attention built from matmuls and a softmax."""
+    compute_dtype = _jittor_dtype_name(query.dtype)
+    if compute_dtype in ("float16", "bfloat16"):
         with _opmath_scope(query):
             return _composite(
                 _softmax_precision(query),
@@ -627,23 +742,36 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
             )
     query_length = int(query.shape[-2])
     source_length = int(key.shape[-2])
-    query_scale, key_scale = _attention_scale_factors(query, scale_factor)
-    if query_scale != 1.0:
-        query = query * query_scale
-    if key_scale != 1.0:
-        key = key * key_scale
-    scores = _product(query, key, trans_b=True)
+    scores = None
+    if (compute_dtype == "float32" and len(query.shape) == len(key.shape) == 4
+            and query.shape[:2] == key.shape[:2]
+            and dispatch_context(query, key).backend == "cuda"):
+        kernel = select_kernel("batched_matmul", query, key, False, True)
+        from jittor.nn.functional.matrix import _cublas_batched_matmul
+        if kernel is _cublas_batched_matmul:
+            # The op's storage adapter keeps the logical inputs in the gradient
+            # graph, including inputs backed by strided transpose views.
+            scores = kernel(query, key, trans_b=True, alpha=float(scale_factor))
+    if scores is None:
+        scores = jt.nn.matmul(query, key.transpose(-2, -1))
+        if scale_factor != 1.0:
+            scores = scores * scale_factor
     softmax_options = dict(log=False, zero_all_neg_inf=attn_mask is not None, dim=-1)
     fast_softmax = select_kernel("nn.softmax", scores, **softmax_options)
-    zero_fully_masked = fast_softmax is not None and attn_mask is not None
     skip_row_valid = fast_softmax is not None and (is_causal or attn_mask is not None)
-    negative = jt.array(float("-inf") if zero_fully_masked else -1e30).cast(scores.dtype)
+    negative = _make_on_device(
+        scores,
+        lambda: jt.array(float("-inf")).cast(scores.dtype),
+    )
     valid_positions = None
 
     if is_causal:
-        causal = jt.triu(
-            jt.ones((query_length, source_length), dtype="bool"),
-            diagonal=1,
+        causal = _make_on_device(
+            scores,
+            lambda: jt.triu(
+                jt.ones((query_length, source_length), dtype="bool"),
+                diagonal=1,
+            ),
         )
         scores = jt.ternary(
             causal,
@@ -689,7 +817,21 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
         weights = jt.nn.dropout(weights, p=probability, is_train=True)
     if _jittor_dtype_name(weights.dtype) != _jittor_dtype_name(value.dtype):
         weights = weights.cast(value.dtype)
-    output = jt.nn.matmul(weights, value)
+    output = None
+    if (compute_dtype == "float32" and len(query.shape) == len(value.shape) == 4
+            and dispatch_context(query, value).backend == "cuda"
+            and query.numel() >= (1 << 18) and not query._storage_is_contiguous()):
+        _, heads, rows, width = query.shape
+        if tuple(query._storage_strides()) == (rows * heads * width, width, heads * width, 1):
+            from jittor.nn.functional.matrix import _cublas_batched_matmul
+
+            kernel = select_kernel("batched_matmul", weights, value, False, False)
+            if kernel is _cublas_batched_matmul:
+                # Keep the sequence dimension outside the heads in storage.
+                # A consumer can merge the heads after a metadata transpose.
+                output = kernel(weights, value, sequence_major_output=True)
+    if output is None:
+        output = jt.nn.matmul(weights, value)
     return output if _jittor_dtype_name(output.dtype) == query_dtype else output.cast(query_dtype)
 
 

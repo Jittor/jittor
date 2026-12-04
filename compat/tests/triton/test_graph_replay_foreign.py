@@ -135,3 +135,75 @@ def test_eager_triton_batch_preserves_pending_readers_without_a_global_flush(mon
         assert jt.core._first_finished([unrelated]) == -1
         np.testing.assert_array_equal(snapshot.numpy(), data + 1)
         np.testing.assert_array_equal(x.numpy(), data + 2)
+
+
+def test_bridge_triton_captured_into_cuda_graph_replay():
+    import jittor as jt
+    if not capability.check_accelerator("cuda", backend=jt).enabled:
+        pytest.skip("real CUDA and Triton are required")
+    triton = pytest.importorskip("triton")
+    global tl
+    import triton.language as tl
+    import jittor.compat.triton  # activate bridge
+
+    @triton.jit
+    def affine_kernel(X, W, O, N: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        tl.store(O + i, tl.load(X + i, m, 0.0) * tl.load(W + i, m, 0.0) + 1.0, m)
+
+    class BridgeModel(jt.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = jt.full((256,), 3.0, dtype="float32")
+
+        def execute(self, x):
+            out = jt.empty(x.shape, x.dtype)
+            affine_kernel[(2,)](x, self.w, out, N=256, BLOCK=128)
+            return out * 2.0
+
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0, async_execution=1), jt.no_grad():
+        model = BridgeModel()
+        replay = jt.graph_replay(model)
+        before = jt.core.graph_launch_count()
+        for value in (1.0, 2.0, 3.0, 4.0, 5.0):
+            x = jt.full((256,), value, dtype="float32")
+            out = replay(x)
+            np.testing.assert_array_equal(
+                out.numpy(), np.full(256, (value * 3.0 + 1.0) * 2.0, dtype="float32")
+            )
+        assert jt.core.graph_launch_count() > before, (
+            "bridge Triton launch should be captured into CUDA Graph replay"
+        )
+        np.testing.assert_array_equal(model.w.numpy(), np.full(256, 3.0, dtype="float32"))
+
+
+def test_bridge_graph_node_async_inplace_and_options(monkeypatch):
+    import jittor as jt
+    if not capability.check_accelerator("cuda", backend=jt).enabled:
+        pytest.skip("real CUDA and Triton are required")
+    triton = pytest.importorskip("triton")
+    global tl
+    import triton.language as tl
+    from jittor.compat.triton import backend
+
+    @triton.jit
+    def inc_kernel(X, N: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < N
+        tl.store(X + i, tl.load(X + i, m, 0.0) + 1.0, m)
+
+    monkeypatch.setenv("JITTOR_TRITON_GRAPH_NODE", "1")
+    with jt.flag_scope(use_cuda=1, async_execution=1, auto_flush_ops=8, async_min_caller_us=0), jt.no_grad():
+        # In-place kernel preserves pending reader snapshot via order_after_readers.
+        data = np.arange(128, dtype=np.float32)
+        x = jt.array(data)
+        x.sync(True, False)
+        snap = x.clone()
+        backend.run(inc_kernel, (x,), {"N": 128, "BLOCK": 128, "launch_cooperative_grid": True, "maxnreg": 64}, (1,))
+        np.testing.assert_array_equal(snap.numpy(), data)
+        np.testing.assert_array_equal(x.numpy(), data + 1.0)
+
+        # Unsupported num_ctas != 1 must raise clearly instead of silently dropping.
+        with pytest.raises(backend.JittorTritonError, match="num_ctas"):
+            backend.run(inc_kernel, (x,), {"N": 128, "BLOCK": 128, "num_ctas": 2}, (1,))

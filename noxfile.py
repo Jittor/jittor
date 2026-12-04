@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 try:
     from _helpers.gate_scope import (  # noqa: E402
         native_arguments as gate_native_arguments,
+        smoke_ignore_arguments as gate_smoke_ignores,
         torch_arguments as gate_torch_arguments,
     )
     from _helpers.tiers import (  # noqa: E402
@@ -219,8 +220,7 @@ CPU_TORCH_ORACLE_TESTS = (
     # real PyTorch; in the native gate they skip for the oracle's absence.
     "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
     "test_torch_conversion_keeps_every_dtype",
-    "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
-    "test_values_survive_the_conversion",
+    "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::test_values_survive_the_conversion",
     "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
     "test_a_value_that_float32_cannot_hold",
     "tests/serialization/test_native_serialization_ownership.py::"
@@ -403,6 +403,9 @@ _SESSION_ENV_PASSTHROUGH = (
     "CUDA_HOME",
     "CUDA_PATH",
     "CUDA_VISIBLE_DEVICES",
+    "JT_BUILD_NVCC_FLAGS",
+    "JT_CCACHE",
+    "CCACHE_DIR",
     "HIP_PATH",
     "ROCM_HOME",
     "ROCM_PATH",
@@ -793,14 +796,26 @@ def _install_ecosystem_adapter(session, env, python, library):
     variable = "JITTOR_" + library.upper() + "_SOURCE"
     selected = os.environ.get(variable)
     if not selected:
-        session.error("Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
-                      % (variable, library))
+        session.error(
+            "Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
+            % (variable, library)
+        )
     source = Path(selected).expanduser().resolve()
     if not (source / "pyproject.toml").is_file():
         session.error("%s is not an adapter project: %s" % (variable, source))
     env[variable] = str(source)
-    session.run(python, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
-                "-e", str(source), external=True, env=env)
+    session.run(
+        python,
+        "-m",
+        "pip",
+        "install",
+        "--no-deps",
+        "--no-build-isolation",
+        "-e",
+        str(source),
+        external=True,
+        env=env,
+    )
 
 
 #: The completion detector, shared with ``tools/run_test_suite.py``. A native
@@ -1072,6 +1087,14 @@ def format(session):
     session.run("ruff", "format", "--check", "--no-cache", *FORMAT_FILES)
 
 
+@nox.session(python="3.11")
+def ruff(session):
+    """Run both Ruff lint and format ratchets in one shared environment."""
+    session.install(RUFF)
+    session.run("ruff", "check", "--no-cache", *RATCHET_FILES)
+    session.run("ruff", "format", "--check", "--no-cache", *FORMAT_FILES)
+
+
 @nox.session(python="3.11", venv_backend="none")
 def imports(session):
     """Check import direction and the import-cycle ratchet.
@@ -1247,12 +1270,10 @@ def packaging(session):
             # never pass this audit.
             with zipfile.ZipFile(str(wheel)) as archive:
                 records = [
-                    name for name in archive.namelist()
-                    if name.endswith(".dist-info/RECORD")
+                    name for name in archive.namelist() if name.endswith(".dist-info/RECORD")
                 ]
                 if len(records) != 1:
-                    session.error(
-                        "expected exactly one wheel RECORD, found %d" % len(records))
+                    session.error("expected exactly one wheel RECORD, found %d" % len(records))
                 record_args = (
                     "--allow-content-change",
                     hashlib.sha256(archive.read(records[0])).hexdigest(),
@@ -1343,10 +1364,12 @@ def docs_links(session):
 
 @nox.session(python="3.11", venv_backend="venv")
 def tutorials(session):
-    """Materialize MyST sources and execute five offline CPU tutorial smokes."""
+    """Materialize MyST sources and execute offline CPU tutorial smokes."""
     _root, env = _session_env(session, "tutorials")
     env["nvcc_path"] = ""
     env["JITTOR_TEST_DEVICES"] = "cpu"
+    env["JITTOR_TEST_MANUAL"] = "1"
+    env["JITTOR_TEST_REQUIRE_EXECUTION"] = "1"
     session.install(
         "-r",
         str(DOCS_REQUIREMENTS),
@@ -1571,15 +1594,18 @@ def _cpu_gate_env(session):
     gate_config = home / "cpu-gate.gitconfig"
     with tempfile.TemporaryDirectory(dir=str(home)) as temporary:
         fresh = Path(temporary) / "config"
-        subprocess.run(["git", "config", "--file", str(fresh),
-                        "safe.directory", str(REPO_ROOT)], check=True)
+        subprocess.run(
+            ["git", "config", "--file", str(fresh), "safe.directory", str(REPO_ROOT)], check=True
+        )
         fresh.replace(gate_config)
-    env.update({
-        "GIT_CONFIG_GLOBAL": str(gate_config),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_COUNT": "0",
-        "GIT_CONFIG_PARAMETERS": None,
-    })
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": str(gate_config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_CONFIG_PARAMETERS": None,
+        }
+    )
     # Nox overlays this mapping on the parent environment, so removing the key
     # would still leak a caller-provided real Torch into ordinary Jittor tests.
     env["REAL_TORCH_SITE"] = ""
@@ -1626,6 +1652,9 @@ def smoke(session):
     interpreter or a Jupyter kernel, and neither is what a pull request is
     waiting to hear.
     """
+    workers = _runtime_gate_workers()
+    if not session.posargs:
+        _enforce_smoke_budget(session, workers)
     env = _require_execution(_cpu_gate_env(session))
     session.install(*CPU_GATE_REQUIREMENTS)
     session.run("python", "-c", _CPU_PROBE, env=env)
@@ -1637,9 +1666,7 @@ def smoke(session):
     # ``loadgroup``: the four tests that intentionally share module state are
     # marked as one xdist group, while independent tests in the same file can
     # run on other workers.  Full keeps loadfile's surveyed ordering.
-    workers = _runtime_gate_workers()
-    _enforce_smoke_budget(session, workers)
-    fast = ("-m", "not slow") + _xdist(workers, distribution="loadgroup")
+    fast = ("-m", "not slow") + gate_smoke_ignores() + _xdist(workers, distribution="loadgroup")
     env = _split_threads(env, workers)
     _run_pytest_once(session, gate_native_arguments() + fast, env)
     torch_env = env.copy()
@@ -2922,12 +2949,6 @@ def ecosystem_peft(session):
     )
 
 
-
-
-
-
-
-
 @nox.session(python=False)
 def ecosystem_diffusers_source(session):
     """Run the original full UNet forward, gradients and three-step training."""
@@ -2995,8 +3016,6 @@ def ecosystem_diffusers_source(session):
         external=True,
         env=env,
     )
-
-
 
 
 @nox.session(python=False)

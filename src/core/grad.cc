@@ -16,8 +16,10 @@
 #include "ops/composite/getitem_op.h"
 #include "core/var_slices.h"
 #include "core/var_holder.h"
+#include "runtime/device.h"
 #include "runtime/submission_pipeline.h"
 #include <atomic>
+#include <cstring>
 #include <limits>
 #include <algorithm>
 
@@ -114,10 +116,98 @@ static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
 static auto make_stack_scalars = op_constructor<VarPtr, vector<Var*>&&>("stack_scalars");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 
 DEFINE_FLAG(int, batch_slice_grads, 4,
     "Stack the gradients of this many or more one-element integer slices of "
     "one var and add them with a single scatter. 0 disables it.");
+
+struct SingleAxisSlice {
+    int axis = -1;
+    int64 begin = 0;
+    int64 end = 0;
+    bool is_int = false;
+};
+
+// Recognize a basic `getitem` that selects a single axis interval `[begin, end)`
+// (step == 1, end > begin) while leaving every other axis untouched.
+static bool extract_single_axis_slice(const GetitemOp* op, const Var* var, SingleAxisSlice& out) {
+    const auto& shape = var->shape;
+    int nd = (int)shape.size();
+    if (nd <= 0 || var->num <= 0 || op->vs.n <= 0) return false;
+    int n_ellipsis = 0;
+    for (int i = 0; i < op->vs.n; ++i)
+        if (op->vs.slices[i].is_ellipsis()) ++n_ellipsis;
+    if (n_ellipsis > 1) return false;
+    int non_ell = op->vs.n - n_ellipsis;
+    if (non_ell > nd) return false;
+    int found_axis = -1;
+    int64 found_begin = 0, found_end = 0;
+    bool found_is_int = false;
+    int d = 0;
+    for (int i = 0; i < op->vs.n; ++i) {
+        const auto& s = op->vs.slices[i];
+        if (s.is_ellipsis()) {
+            d += nd - non_ell;
+            continue;
+        }
+        if (d >= nd) return false;
+        int64 dim_size = shape[d];
+        if (dim_size <= 0) return false;
+        if (s.is_int()) {
+            int64 idx = s.i < 0 ? s.i + dim_size : s.i;
+            if (idx < 0 || idx >= dim_size) return false;
+            if (found_axis >= 0) return false;
+            found_axis = d;
+            found_begin = idx;
+            found_end = idx + 1;
+            found_is_int = true;
+        } else if (s.is_slice()) {
+            const auto& sl = s.slice;
+            if (!(sl.mask & 4) && sl.step != 1) return false;
+            int64 b = (sl.mask & 1) ? 0 : sl.start;
+            int64 e = (sl.mask & 2) ? dim_size : sl.stop;
+            if (b < 0) b += dim_size;
+            if (e < 0) e += dim_size;
+            b = std::max<int64>(0, std::min(b, dim_size));
+            e = std::max<int64>(0, std::min(e, dim_size));
+            if (e <= b) return false;
+            if (b == 0 && e == dim_size) {
+                ++d;
+                continue;
+            }
+            if (found_axis >= 0) return false;
+            found_axis = d;
+            found_begin = b;
+            found_end = e;
+            found_is_int = false;
+        } else {
+            return false;
+        }
+        ++d;
+    }
+    if (found_axis < 0) return false;
+    out = {found_axis, found_begin, found_end, found_is_int};
+    return true;
+}
+
+static bool slice_grad_matches_shape(const Var* dout, const NanoVector& shape, const SingleAxisSlice& sl) {
+    int nd = (int)shape.size();
+    if (sl.is_int) {
+        if ((int)dout->shape.size() != nd - 1) return false;
+        for (int d = 0, j = 0; d < nd; ++d) {
+            if (d == sl.axis) continue;
+            if (dout->shape[j++] != shape[d]) return false;
+        }
+        return true;
+    }
+    if ((int)dout->shape.size() != nd) return false;
+    for (int d = 0; d < nd; ++d) {
+        int64 expected = (d == sl.axis) ? (sl.end - sl.begin) : shape[d];
+        if (dout->shape[d] != expected) return false;
+    }
+    return true;
+}
 
 // The flat offset an all-integer `getitem` of `var` reads, or -1 when it is not
 // one element of `var` named by integers alone.
@@ -301,7 +391,20 @@ static void apply_tensor_hook(Var* var, VarPtr& gradient) {
         << "Tensor gradient hook changed the gradient shape";
     USER_CHECK(replacement->dtype() == gradient->dtype())
         << "Tensor gradient hook changed the gradient dtype";
-    USER_CHECK(replacement->device_id == gradient->device_id)
+    auto logical_device_matches = [](Var* a, Var* b) {
+        if (a->placement.explicit_backend && b->placement.explicit_backend)
+            return a->placement == b->placement;
+        if (a->placement.explicit_backend != b->placement.explicit_backend) {
+            Var* ex = a->placement.explicit_backend ? a : b;
+            Var* im = a->placement.explicit_backend ? b : a;
+            if (ex->placement.device.backend == BackendId::Cpu)
+                return im->flag(VarFlags::_host_resident) || !runtime_use_cuda();
+            return !im->flag(VarFlags::_host_resident) && runtime_use_cuda()
+                && (im->device_id < 0 || im->device_id == ex->placement.device.index);
+        }
+        return a->device_id == b->device_id;
+    };
+    USER_CHECK(logical_device_matches(replacement.ptr, gradient.ptr))
         << "Tensor gradient hook changed the gradient device";
     gradient = move(replacement);
 }
@@ -328,6 +431,79 @@ void warn_grad_break(int i, Var* v) {
                  "jt.flags.missing_grad_error=1 to raise instead.");
 }
 
+static thread_local const vector<Var*>* active_grad_gvars = nullptr;
+static thread_local const NodeIndex* active_grad_gvar_index = nullptr;
+static thread_local const vector<bool>* active_grad_is_target = nullptr;
+
+struct ActiveGradTargetScope {
+    const vector<Var*>* prev_gvars;
+    const NodeIndex* prev_index;
+    const vector<bool>* prev_target;
+    ActiveGradTargetScope(
+        const vector<Var*>* gvars,
+        const NodeIndex* idx,
+        const vector<bool>* tgt
+    )
+        : prev_gvars(active_grad_gvars),
+          prev_index(active_grad_gvar_index),
+          prev_target(active_grad_is_target) {
+        active_grad_gvars = gvars;
+        active_grad_gvar_index = idx;
+        active_grad_is_target = tgt;
+    }
+    ~ActiveGradTargetScope() {
+        active_grad_gvars = prev_gvars;
+        active_grad_gvar_index = prev_index;
+        active_grad_is_target = prev_target;
+    }
+};
+
+bool any_active_grad_target(const vector<VarHolder*>& vars) {
+    for (VarHolder* vh : vars) {
+        if (!vh || !vh->var) continue;
+        Var* v = vh->var;
+        if (v->grad_hook) return true;
+        if (active_grad_gvar_index && active_grad_is_target
+                && active_grad_gvar_index->has(v)) {
+            int idx = active_grad_gvar_index->get(v);
+            if (idx >= 0 && idx < (int)active_grad_is_target->size()
+                    && (*active_grad_is_target)[idx])
+                return true;
+        }
+    }
+    return false;
+}
+
+bool any_active_grad_target_ptrs(const vector<int64>& ptrs) {
+    if (ptrs.empty() || !active_grad_gvars || !active_grad_is_target)
+        return false;
+    const size_t n = active_grad_gvars->size();
+    for (size_t i = 0; i < n; ++i) {
+        Var* v = (*active_grad_gvars)[i];
+        if (!(*active_grad_is_target)[i] && !v->grad_hook)
+            continue;
+        int64 vp = static_cast<int64>(reinterpret_cast<uintptr_t>(v));
+        for (int64 p : ptrs) {
+            if (p == vp) return true;
+        }
+    }
+    return false;
+}
+
+static bool is_user_custom_grad_op(const Op* op) {
+    if (!op) return false;
+    const char* n = op->name();
+    return n && (!std::strcmp(n, "tape") || !std::strcmp(n, "tapes")
+                 || !std::strcmp(n, "numpy_code") || !std::strcmp(n, "code"));
+}
+
+static string format_forward_op_origin(const Op* op) {
+    if (!op || !op->launch_origin) return "";
+    LaunchOrigin where;
+    if (!runtime_launch_history().origin(op->launch_origin, where)) return "";
+    return string(" (forward op '") + op->name_ex() + "' created at " + where.file + ":" + S(where.line) + ")";
+}
+
 vector<VarPtr> grad(
     Var* loss,
     vector<Var*> targets,
@@ -338,13 +514,18 @@ vector<VarPtr> grad(
     // `SubmissionPipeline::grad_construction_depth`.
     GradConstructionScope construction(runtime_submission_pipeline());
     LOGvv << "loss:" >> loss << "targets:" >> targets;
-    USER_CHECK(loss->is_float()) << "Loss should be float";
+    USER_CHECK(loss->is_float()) << "Loss should be float, got dtype"
+        << loss->dtype() << "with shape" << loss->shape
+        << "(loss must be a floating-point tensor).";
     USER_CHECK(!loss->flag(VarFlags::_first_order_only))
         << "Higher-order gradients are not supported because this loss "
         << "depends on a first-order-only gradient result.";
-    for (Var* var : targets)
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+        Var* var = targets[idx];
         USER_CHECK(var->is_float() || var->dtype().is_complex())
-            << "Targets of grad should be float or complex";
+            << "Targets of grad should be float or complex, got target[" >> idx
+            >> "] with dtype" << var->dtype() << "and shape" << var->shape >> ".";
+    }
     // A var whose differentiability an earlier backward gave up (see the
     // retain_graph branch at the end of this function). Reaching one means the
     // caller is backwarding through a graph that was already released.
@@ -420,6 +601,8 @@ vector<VarPtr> grad(
         if (target_id[i] >= 0) is_target[target_id[i]] = true;
     }
 
+    ActiveGradTargetScope active_target_scope(&gvars, &gvar_index, &is_target);
+
     if (grads.size()) {
         grads[0] = make_number(1.f, loss);
         assign_attrs(grads[0].ptr, loss);
@@ -439,6 +622,14 @@ vector<VarPtr> grad(
         vector<pair<Var*, int>> outputs;
         vector<int> input_grad_ids;
     };
+
+    struct SingleSliceGradInfo {
+        bool valid = false;
+        SingleAxisSlice sl;
+        Var* dout = nullptr;
+        Op* slice_op = nullptr;
+    };
+    vector<SingleSliceGradInfo> single_slice_info(gvars.size());
 
     // Snapshot one var's outgoing structure immediately before consuming it.
     // Grad construction may append new consumers to this same list, or add
@@ -514,11 +705,19 @@ vector<VarPtr> grad(
                 }
                 auto stacked = make_stack_scalars(move(values));
                 VarPtr index;
-                if (var->num <= std::numeric_limits<int32>::max()) {
-                    vector<int32> narrow(offsets.begin(), offsets.end());
-                    index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
-                } else {
-                    index = make_array(offsets.data(), {(int64)offsets.size()}, ns_int64);
+                {
+                    // Construct scatter indices on the differentiated tensor's
+                    // own placement/device rather than the ambient device.
+                    TensorPlacement idx_placement = var->placement;
+                    TensorPlacementScope idx_scope(idx_placement);
+                    if (var->num <= std::numeric_limits<int32>::max()) {
+                        vector<int32> narrow(offsets.begin(), offsets.end());
+                        index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
+                    } else {
+                        index = make_array(offsets.data(), {(int64)offsets.size()}, ns_int64);
+                    }
+                    if (!var->placement.explicit_backend && var->device_id >= 0)
+                        index->device_id = var->device_id;
                 }
                 VarPtr acc = grad ? move(grad) : make_number(0, var);
                 VarSlices vs(1);
@@ -531,6 +730,264 @@ vector<VarPtr> grad(
                 for (int k : members) batched[k] = 1;
             }
         }
+        // Complete, pairwise-disjoint single-axis slice partition — either direct
+        // `getitem` consumers (e.g. MoE `w[0..E-1]`, RoPE `x[..., :h]` / `x[..., h:]`)
+        // or through identical-shape `reshape -> getitem` consumers (e.g. fused
+        // QKV views unwrapped into separate `reshape` nodes before SDPA): avoid
+        // allocating zero-filled buffers and running N additive `setitem` kernels.
+        if (!grad && outgoing.size() == 1 && !batched[0]
+                && !var->grad_hook && !var->recorded_gradient_shape
+                && !var->flag(VarFlags::_unrecorded_view)
+                && var->dtype() != ns_bool && var->num > 0) {
+            const auto& sn = outgoing[0];
+            Op* op = sn.op;
+            if (sn.input_index == 0 && op->is_op(op_ids::getitem())
+                    && !op->flag(OpFlags::_grads) && sn.outputs.size() == 1) {
+                int oid = sn.outputs[0].second;
+                SingleAxisSlice sl;
+                if (oid >= 0 && grads[oid] && grads[oid]->num > 0
+                        && extract_single_axis_slice(static_cast<GetitemOp*>(op), var, sl)
+                        && slice_grad_matches_shape(grads[oid].ptr, var->shape, sl)) {
+                    single_slice_info[i] = {true, sl, grads[oid].ptr, op};
+                }
+            }
+        }
+        if (outgoing.size() >= 2 && !var->recorded_gradient_shape
+                && var->dtype() != ns_bool && var->num > 0) {
+            struct PartitionPiece {
+                int out_idx;
+                SingleAxisSlice sl;
+                Var* raw_grad;
+                Op* meta_op;
+                NanoVector target_shape;
+                bool via_reshape;
+            };
+            vector<PartitionPiece> cands;
+            cands.reserve(outgoing.size());
+            for (uint k = 0; k < outgoing.size(); ++k) {
+                if (batched[k]) continue;
+                const auto& snapshot = outgoing[k];
+                Op* op = snapshot.op;
+                if (snapshot.input_index != 0 || op->flag(OpFlags::_grads)
+                        || snapshot.outputs.size() != 1)
+                    continue;
+                int id = snapshot.outputs[0].second;
+                if (id < 0) continue;
+                if (op->is_op(op_ids::getitem())) {
+                    if (!grads[id] || grads[id]->num <= 0) continue;
+                    SingleAxisSlice sl;
+                    if (!extract_single_axis_slice(static_cast<GetitemOp*>(op), var, sl))
+                        continue;
+                    if (!slice_grad_matches_shape(grads[id].ptr, var->shape, sl))
+                        continue;
+                    cands.push_back({(int)k, sl, grads[id].ptr, op, var->shape, false});
+                } else if (single_slice_info[id].valid) {
+                    static const OpId id_reshape = get_op_id("reshape");
+                    if (!op->is_op(id_reshape)) continue;
+                    Var* r = snapshot.outputs[0].first;
+                    const auto& info = single_slice_info[id];
+                    if (r->dtype() == var->dtype() && r->num == var->num
+                            && op->requested_backend() == info.slice_op->requested_backend()
+                            && op->float32_precision == info.slice_op->float32_precision) {
+                        cands.push_back({(int)k, info.sl, info.dout, info.slice_op, r->shape, true});
+                    }
+                }
+            }
+            if (cands.size() >= 2) {
+                // Partition candidates by (via_reshape, target_shape, axis).
+                vector<char> cand_used(cands.size(), 0);
+                for (size_t seed = 0; seed < cands.size(); ++seed) {
+                    if (cand_used[seed]) continue;
+                    const NanoVector& tshape = cands[seed].target_shape;
+                    const int axis = cands[seed].sl.axis;
+                    const bool via_reshape = cands[seed].via_reshape;
+                    const int nd = (int)tshape.size();
+                    vector<size_t> group_idx;
+                    for (size_t j = seed; j < cands.size(); ++j) {
+                        if (cand_used[j]) continue;
+                        if (cands[j].via_reshape == via_reshape
+                                && cands[j].sl.axis == axis
+                                && cands[j].target_shape == tshape) {
+                            group_idx.push_back(j);
+                        }
+                    }
+                    if (group_idx.size() < 2) continue;
+                    vector<PartitionPiece> group;
+                    group.reserve(group_idx.size());
+                    for (size_t gi : group_idx) group.push_back(cands[gi]);
+                    std::sort(group.begin(), group.end(),
+                              [](const PartitionPiece& a, const PartitionPiece& b) {
+                                  if (a.sl.begin != b.sl.begin) return a.sl.begin < b.sl.begin;
+                                  return a.sl.end < b.sl.end;
+                              });
+                    bool complete = (group[0].sl.begin == 0
+                                     && group.back().sl.end == tshape[axis]);
+                    for (size_t j = 1; complete && j < group.size(); ++j) {
+                        if (group[j].sl.begin != group[j - 1].sl.end) complete = false;
+                    }
+                    if (!complete) continue;
+                    Op* first = group[0].meta_op;
+                    const auto req_backend = first->requested_backend();
+                    const auto f32_prec = first->float32_precision;
+                    bool uniform_meta = true;
+                    for (size_t j = 1; j < group.size(); ++j) {
+                        Op* oj = group[j].meta_op;
+                        if (oj->requested_backend() != req_backend
+                                || oj->float32_precision != f32_prec) {
+                            uniform_meta = false;
+                            break;
+                        }
+                    }
+                    if (!uniform_meta) continue;
+
+                    TraceGradGuard trace_guard(first);
+                    AmpGradGuard agg(first);
+                    ExecutionBackendScope backend_scope(req_backend);
+                    TensorPlacementScope placement_scope(first->graph_placement());
+                    Float32PrecisionScope precision_scope(f32_prec);
+                    LaunchOriginScope origin_scope(first->launch_origin);
+                    BackwardStorageReadScope storage_reads(first);
+
+                    vector<VarPtr> owned;
+                    owned.reserve(group.size());
+                    for (const auto& p : group) {
+                        VarPtr v = p.raw_grad;
+                        if (v->dtype() != var->dtype()) v = make_unary(v, var->dtype());
+                        owned.push_back(move(v));
+                    }
+
+                    // Fast path A: axis == 0 with direct-to-output aliasing via
+                    // `make_empty` + `setitem(..., ns_void)` -> `setitem_inplace`
+                    // aliases each producer straight into the output slice (0 kernels).
+                    bool can_zero_copy_axis0 = (axis == 0 && !grad);
+                    if (can_zero_copy_axis0) {
+                        int64 inner_elems = var->num / tshape[0];
+                        unordered_set<Op*> seen_producers;
+                        for (size_t j = 0; j < group.size(); ++j) {
+                            Var* vj = owned[j].ptr;
+                            Op* prod = vj->input();
+                            if (vj->is_finished() || vj->is_sharing() || vj->allocator
+                                    || vj->mem_ptr || !vj->_outputs.empty()
+                                    || !vj->is_contiguous() || !prod
+                                    || prod->flag(OpFlags::_custom_flag)
+                                    || prod->is_storage_view()
+                                    || prod->outputs().size() != 1
+                                    || !seen_producers.insert(prod).second
+                                    || vj->num != (group[j].sl.end - group[j].sl.begin) * inner_elems) {
+                                can_zero_copy_axis0 = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    VarPtr combined;
+                    if (can_zero_copy_axis0) {
+                        // Emit in ascending producer Var::id order so `setitem_inplace`
+                        // control dependencies always point forward in creation order.
+                        vector<size_t> order(group.size());
+                        for (size_t j = 0; j < group.size(); ++j) order[j] = j;
+                        std::sort(order.begin(), order.end(),
+                                  [&](size_t a, size_t b) {
+                                      return owned[a]->id < owned[b]->id;
+                                  });
+                        VarPtr acc = make_empty(tshape, var->dtype());
+                        for (size_t idx : order) {
+                            const auto& sl = group[idx].sl;
+                            VarSlices vs(1);
+                            if (sl.is_int)
+                                vs.slices[0].set_int(sl.begin);
+                            else {
+                                vs.slices[0].slice.start = sl.begin;
+                                vs.slices[0].slice.stop = sl.end;
+                                vs.slices[0].slice.step = 1;
+                                vs.slices[0].slice.mask = 0;
+                            }
+                            acc = make_setitem(acc, move(vs), owned[idx], ns_void);
+                        }
+                        combined = move(acc);
+                    } else if (group.size() <= 32
+                               && has_op("fast_cat_n")
+                               && accelerator_backend_id() == BackendId::Cuda
+                               && req_backend == BackendId::Cuda) {
+                        bool all_cuda_pieces = true;
+                        for (size_t j = 0; j < group.size(); ++j) {
+                            Var* vj = owned[j].ptr;
+                            if (vj->placement.explicit_backend
+                                    && vj->placement.device.backend != BackendId::Cuda) {
+                                all_cuda_pieces = false;
+                                break;
+                            }
+                        }
+                        if (all_cuda_pieces) {
+                            static auto make_fast_cat_n =
+                                op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
+                            vector<VarPtr> reshaped;
+                            reshaped.reserve(group.size());
+                            vector<Var*> raw_pieces;
+                            raw_pieces.reserve(group.size());
+                            for (size_t j = 0; j < group.size(); ++j) {
+                                if (group[j].sl.is_int) {
+                                    NanoVector pshape;
+                                    for (int d = 0; d < nd; ++d)
+                                        pshape.push_back(d == axis ? 1 : tshape[d]);
+                                    reshaped.push_back(make_reshape(owned[j], pshape));
+                                    raw_pieces.push_back(reshaped.back().ptr);
+                                } else {
+                                    raw_pieces.push_back(owned[j].ptr);
+                                }
+                            }
+                            combined = make_fast_cat_n(move(raw_pieces), axis);
+                        }
+                    }
+
+                    if (!combined) {
+                        // General fallback (CPU / >32 pieces / mixed placement):
+                        // skip zero-fill and additive read-modify-write via ns_void.
+                        vector<size_t> order(group.size());
+                        for (size_t j = 0; j < group.size(); ++j) order[j] = j;
+                        std::sort(order.begin(), order.end(),
+                                  [&](size_t a, size_t b) {
+                                      return owned[a]->id < owned[b]->id;
+                                  });
+                        VarPtr acc = make_empty(tshape, var->dtype());
+                        for (size_t idx : order) {
+                            const auto& sl = group[idx].sl;
+                            VarSlices vs(axis + 1);
+                            for (int d = 0; d < axis; ++d) {
+                                vs.slices[d].slice.start = 0;
+                                vs.slices[d].slice.stop = 0;
+                                vs.slices[d].slice.step = 1;
+                                vs.slices[d].slice.mask = 7;
+                            }
+                            if (sl.is_int)
+                                vs.slices[axis].set_int(sl.begin);
+                            else {
+                                vs.slices[axis].slice.start = sl.begin;
+                                vs.slices[axis].slice.stop = sl.end;
+                                vs.slices[axis].slice.step = 1;
+                                vs.slices[axis].slice.mask = 0;
+                            }
+                            acc = make_setitem(acc, move(vs), owned[idx], ns_void);
+                        }
+                        combined = move(acc);
+                    }
+
+                    if (via_reshape && combined->shape != var->shape)
+                        combined = make_reshape(combined, var->shape);
+                    check_backward_storage_read(combined.ptr);
+                    if (var->loop_options) combined->loop_options = var->loop_options;
+                    assign_attrs(combined.ptr, var);
+                    if (!grad)
+                        grad = move(combined);
+                    else {
+                        grad = make_binary(grad, combined, ns_add);
+                        assign_attrs(grad.ptr, var);
+                    }
+                    for (size_t gi : group_idx) cand_used[gi] = 1;
+                    for (const auto& p : group) batched[p.out_idx] = 1;
+                }
+            }
+        }
         for (uint k = 0; k < outgoing.size(); k++) {
             if (batched[k]) continue;
             const auto& snapshot = outgoing[k];
@@ -541,13 +998,16 @@ vector<VarPtr> grad(
                 int n_i = snapshot.input_grad_ids.size();
                 STACK_ALLOC(Var*, douts, n_o);
                 STACK_ALLOC2(VarPtr, dins, n_i);
+                bool has_any_dout = false;
                 for (int i=0; i<n_o; i++) {
                     int id = snapshot.outputs[i].second;
                     if (id>=0) {
                         douts[i] = grads[id];
+                        if (douts[i]) has_any_dout = true;
                     } else
                         douts[i] = nullptr;
                 }
+                if (!has_any_dout) continue;
                 TraceGradGuard trace_guard(op);
                 {
                     AmpGradGuard agg(op);
@@ -562,11 +1022,31 @@ vector<VarPtr> grad(
                     int id = snapshot.input_grad_ids[i];
                     if (id>=0) {
                         auto din = normalize_recorded_gradient(gvars[id], move(dins[i]));
-                        auto& grad = grads[id];
-                        if (din && grad) {
-                            grad = make_binary(grad, din, ns_add);
-                        } else
-                            grad = move(din);
+                        if (din) {
+                            if (din->num>=0 && gvars[id]->num>0 && !gvars[id]->recorded_gradient_shape) {
+                                if (din->shape != gvars[id]->shape) {
+                                    if (is_user_custom_grad_op(op)) {
+                                        USER_SHAPE_ERROR << "Custom backward for input " >> i
+                                            << "returned gradient with shape" << din->shape
+                                            >> ", expected shape" << gvars[id]->shape
+                                            >> format_forward_op_origin(op) >> ".";
+                                    }
+                                    ASSERT(din->shape == gvars[id]->shape)
+                                        << "Backward op '" >> op->name_ex()
+                                        >> "' produced gradient shape" << din->shape
+                                        << "for input " >> i << "with shape" << gvars[id]->shape
+                                        >> format_forward_op_origin(op)
+                                        << "(dvar" << din << "var" << gvars[id] >> ")";
+                                }
+                            }
+                            auto& grad = grads[id];
+                            if (grad) {
+                                grad = make_binary(grad, din, ns_add);
+                                assign_attrs(grad.ptr, gvars[id]);
+                            } else {
+                                grad = move(din);
+                            }
+                        }
                     }
                 }
             } else {
@@ -600,10 +1080,23 @@ vector<VarPtr> grad(
                     VarPtr dvar = make_grad(
                         op, out, dout, var, snapshot.input_index);
                     dvar = normalize_recorded_gradient(var, move(dvar));
-                    if (dvar && dvar->num>=0 && var->num>0 && !var->recorded_gradient_shape)
+                    if (dvar && dvar->num>=0 && var->num>0 && !var->recorded_gradient_shape) {
                         // var->num == 0 represents a any match var
-                        ASSERT(dvar->num==var->num && dvar->shape.size()==var->shape.size())
-                        << "dvar" << dvar << "var" << var;
+                        if (dvar->shape != var->shape) {
+                            if (is_user_custom_grad_op(op)) {
+                                USER_SHAPE_ERROR << "Custom backward for input " >> snapshot.input_index
+                                    << "returned gradient with shape" << dvar->shape
+                                    >> ", expected shape" << var->shape
+                                    >> format_forward_op_origin(op) >> ".";
+                            }
+                            ASSERT(dvar->shape == var->shape)
+                                << "Backward op '" >> op->name_ex()
+                                >> "' produced gradient shape" << dvar->shape
+                                << "for input " >> snapshot.input_index << "with shape" << var->shape
+                                >> format_forward_op_origin(op)
+                                << "(dvar" << dvar << "var" << var >> ")";
+                        }
+                    }
                     if (!grad)
                         grad = move(dvar);
                     else if (dvar) {
@@ -646,9 +1139,9 @@ vector<VarPtr> grad(
         if (id>=0) {
             auto observed = observed_target_grads.find(var);
             if (observed == observed_target_grads.end() || observed->second.ptr == grads[id].ptr)
-                grad = move(grads[id]);
+                grad = VarPtr(grads[id].ptr);
             else
-                grad = move(observed->second);
+                grad = VarPtr(observed->second.ptr);
         }
         if (!grad && materialize_grads) {
             // TODO: better warning message
@@ -670,9 +1163,11 @@ vector<VarPtr> grad(
     }
     if (!retain_graph) {
         unordered_set<Var*> held_vars;
-        held_vars.reserve(runtime_holder_state().holders().size());
+        held_vars.reserve(runtime_holder_state().holders().size() + results.size());
         for (auto& vh : runtime_holder_state().holders())
             held_vars.insert(vh->var);
+        for (auto& r : results)
+            if (r) held_vars.insert(r.ptr);
         SetupFreeBuffer setup_free_buffer;
         // Mark before releasing: set_stop_grad drops backward liveness and can
         // queue the node for free. The mark records *why* this var stopped
@@ -691,7 +1186,7 @@ vector<VarPtr> grad(
                 gvars[i]->set_stop_grad();
             }
         for (int i=0; i<grads.size(); i++)
-            if (grads[i]) {
+            if (grads[i] && !held_vars.count(grads[i].ptr)) {
                 grads[i]->set_flag(VarFlags::_graph_freed);
                 grads[i]->set_stop_grad();
             }

@@ -3,6 +3,9 @@ from ...context import get_install_context
 from . import jt, np, dtype, _jittor_dtype_name, _dtype_to_str, _diff, _trapz, nn
 from .method_api import _ip, _tensor_pow
 from ...amp import _autocast_fp32_call
+from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
+    try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
+)
 
 
 def _torch_view_base(self):
@@ -18,19 +21,50 @@ def _permutation_view(input, axes):
     return result
 
 
+def _torch_unbind(input, dim=0):
+    """Return slices along the axis; share split backward when autograd tracks input."""
+    if getattr(input, "is_nested", False) and hasattr(input, "unbind"):
+        return input.unbind(dim)
+    from jittor._core.var import _transpose_axis
+
+    rank = input.ndim
+    if not rank:
+        raise IndexError("unbind requires a tensor with at least one dimension")
+    axis = _transpose_axis(dim, rank, 0)
+    length = int(input.shape[axis])
+    if not length:
+        return ()
+    if getattr(input, "requires_grad", False) and not jt.flags.no_grad:
+        # Share one native multi-output split backward instead of building a
+        # full-input setitem-gradient graph per independently indexed slice.
+        owner = get_install_context(jt).target_namespace
+        return tuple(part.squeeze(axis) for part in owner.split(input, [1] * length, dim=axis))
+    prefix = (slice(None),) * axis
+    # The native CUDA unbind can copy several slices in one launch. Torch
+    # exposes a view even for large slices whose innermost stride is > 1.
+    return tuple(input[prefix + (index,)] for index in range(length))
+
+
 def _torch_permute(input, *dims, **kwargs):
-    from jittor._core.var import _transpose_permutation
     if kwargs:
         if set(kwargs) != {'dims'} or dims:
             raise TypeError('permute expects one dims sequence or positional dimensions')
         dims = kwargs['dims']
     elif len(dims) == 1 and isinstance(dims[0], (tuple, list, jt.NanoVector)):
         dims = dims[0]
+    if _FAST_STORAGE_PERMUTE is not None:
+        result = _FAST_STORAGE_PERMUTE(input, dims)
+        if result is not None:
+            return result
+    from jittor._core.var import _transpose_permutation
     axes = _transpose_permutation(dims, input.ndim, input.shape)
     return _permutation_view(input, axes)
 
 
 def _torch_transpose(input, *dims, **kwargs):
+    if getattr(input, "_torch_wrapper_meta", None) is not None and len(dims) == 2 and not kwargs:
+        from ...wrapper_subclass import _w_transpose
+        return _w_transpose(input, dims[0], dims[1])
     if not kwargs and _FAST_STORAGE_TRANSPOSE is not None:
         result = _FAST_STORAGE_TRANSPOSE(input, dims)
         if result is not None:
@@ -66,16 +100,27 @@ def _torch_transpose(input, *dims, **kwargs):
 
 
 def _torch_t(input):
+    if getattr(input, "_torch_wrapper_meta", None) is not None:
+        from ...wrapper_subclass import _w_t
+        return _w_t(input)
     if input.ndim > 2:
         raise RuntimeError('t() expects a tensor with <= 2 dimensions')
     axes = (1, 0) if input.ndim == 2 else tuple(range(input.ndim))
     return _permutation_view(input, axes)
 
+_SIZE_CLS = None
+
+
 def _torch_size(self, dim=None):
+    if dim is not None:
+        return self.shape[dim]
+    size_cls = _SIZE_CLS
+    if size_cls is not None:
+        return size_cls(self.shape)
     _context = get_install_context(jt)
     _native = _context.state["tensor_shape_api"]
     _Size = _native['_Size']
-    return self.shape[dim] if dim is not None else _Size(self.shape)
+    return _Size(self.shape)
 
 
 def _dtype_itemsize_name(ds):
@@ -120,13 +165,34 @@ def _bitcast(self, dt):
 #: the frames. None answers for everything else.
 _FAST_VIEW = None
 _FAST_STORAGE_TRANSPOSE = None
+_FAST_STORAGE_PERMUTE = None
 
 
 def _torch_reshape(self, *shape, **_kw):
+    if not _kw:
+        d = getattr(self, "__dict__", None)
+        if not d or "_torch_wrapper_meta" not in d:
+            if _FAST_VIEW is not None:
+                out = _FAST_VIEW(self, shape)
+                if out is not None:
+                    return out
+        elif d["_torch_wrapper_meta"] is not None:
+            from ...wrapper_subclass import _w_reshape
+            return _w_reshape(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=True)
 
 
 def _torch_view(self, *shape, **_kw):
+    if not _kw:
+        d = getattr(self, "__dict__", None)
+        if not d or "_torch_wrapper_meta" not in d:
+            if _FAST_VIEW is not None:
+                out = _FAST_VIEW(self, shape)
+                if out is not None:
+                    return out
+        elif d["_torch_wrapper_meta"] is not None:
+            from ...wrapper_subclass import _w_view
+            return _w_view(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=False)
 
 
@@ -152,8 +218,9 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
         # an empty positional tuple and a "shape can't be empty" core error.
         _named = _kw.get("shape", _kw.get("size", None))
         if _named is not None:
-            shape = _named if isinstance(_named, (tuple, list)) else (_named,)
-            shape = (tuple(int(s) for s in shape),)
+            shape = (_named if isinstance(_named, (jt.NanoVector, tuple, list))
+                     else (_named,))
+            shape = (tuple(int(s.item()) if isinstance(s, jt.Var) else int(s) for s in shape),)
     if len(shape) == 1 and isinstance(shape[0], dtype):
         return _bitcast(self, shape[0])
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
@@ -254,6 +321,13 @@ def _torch_var_sum(self, *a, **k):
         raise IndexError(
             "Dimension out of range (expected to be in range of [-1, 0], "
             "but got %d)" % int(dims[0]))
+    if out is None and dt is None and self.ndim == 4 and jt.flags.no_grad:
+        if (a == (-1,) and not k) or (not a and k == {"dim": -1}):
+            from jittor.backends.cuda.kernels.nn.grid_sample_cuda import try_reduce_sampled_grids
+
+            fused = try_reduce_sampled_grids(self)
+            if fused is not None:
+                return fused
     result = _autocast_fp32_call(_orig_var_sum, self, *a, eligible=dt is None and out is None, **k)
     if dt is not None and _jittor_dtype_name(result.dtype) != _dtype_to_str(dt):
         result = result.cast(_dtype_to_str(dt))
@@ -270,6 +344,8 @@ def _torch_sum(input, *a, **k):
     _orig_module_sum = _native['_orig_module_sum']
     if isinstance(input, (Var, jt.Var)):
         return _torch_var_sum(input, *a, **k)
+    if getattr(input, "is_nested", False) and hasattr(input, "sum"):
+        return input.sum(*a, **k)
     return _orig_module_sum(input, *a, **k)
 
 
@@ -290,12 +366,14 @@ def _torch_mean(input, *a, **k):
 
 
 def _index_add_inplace(self, dim, index, source, *, alpha=1):
+    if jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend == 1:
+        fast = _try_index_add_inplace_cuda(self, dim, index, source, alpha=alpha)
+        if fast is not None:
+            return fast
     # Through the Tensor in-place owner, not the native `index_add_`: that one
     # assigns without the requires-grad bookkeeping, so the written sources
     # dropped out of the graph whenever the target did not already require grad.
-    if alpha != 1:
-        source = source * alpha
-    return _ip(self, self.index_add(dim, index, source))
+    return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
 
 
@@ -340,6 +418,17 @@ def _method_mean(self, *a, **k):
     reduce_dtype = k.pop('dtype', None)
     if reduce_dtype is not None:
         self = self.cast(_reduction_dtype('mean', reduce_dtype))
+    if (self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
+            and not jt.flags.amp_reg and not self._storage_is_contiguous()):
+        dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
+        keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
+        if keepdim and isinstance(dim, int) and dim in (1, -3) and len(a) <= 2:
+            from jittor.backends.cuda.kernels.nn.nhwc_channel_norm_cuda import (
+                try_nhwc_channel_mean_cuda,
+            )
+            fast = try_nhwc_channel_mean_cuda(self)
+            if fast is not None:
+                return fast
     return _plain_reduce('mean', self, *a, **k)
 
 

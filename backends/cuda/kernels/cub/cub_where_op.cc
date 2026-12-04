@@ -78,15 +78,66 @@ __global__ static void where_kernel(
     }
 }
 
+template <int BLOCK_THREADS>
+__global__ static void where_small_block_kernel(
+    const Ti* __restrict__ cond,
+    int64 n,
+    To* __restrict__ num_nonzeros
+    @for(i, 0, NDIM, 1, ,index_t shape_@i, To* out_@i)
+) {
+    typedef cub::BlockScan<int, BLOCK_THREADS> BlockScan;
+    __shared__ typename BlockScan::TempStorage temp_storage;
+    int running = 0;
+    for (int64 base = 0; base < n; base += BLOCK_THREADS) {
+        int64 idx = base + threadIdx.x;
+        int flag = (idx < n && cond[idx] != Ti(0)) ? 1 : 0;
+        int offset = 0;
+        int block_total = 0;
+        BlockScan(temp_storage).ExclusiveSum(flag, offset, block_total);
+        if (flag) {
+            int pos = running + offset;
+            To x = (To)idx;
+            @for(j, NDIM-1, 0, -1,
+                To i@j = x % shape_@j;
+                out_@j[pos] = i@j;
+                x /= shape_@j;
+            )
+            out_0[pos] = x;
+            (void)shape_0;
+        }
+        running += block_total;
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        *num_nonzeros = (To)running;
+    }
+}
+
 void CubWhereOp::jit_run(){
     // Every count here is int64 because `To` is (an index is int64, like
     // torch's). It used to be `int`/`index_t`, which was invisible while To was
     // int32 and would have silently truncated the nonzero count once it was
     // not -- and `std::min(1024, num_nonzeros_h)` would not even compile.
     int64 N = cond->num;
-    size_t temp_storage_bytes=0;
+    if (N == 0) {
+        @for(i, 0, NDIM, outs[@i]->set_shape({0});)
+        return;
+    }
     size_t num_nonzeros_allocation;
     auto num_nonzeros = runtime_executor().temp_allocator->alloc(sizeof(To), num_nonzeros_allocation);
+    if (N <= 8192) {
+        where_small_block_kernel<256><<<1, 256>>>(
+            cond->ptr<Ti>(), N, (To*)num_nonzeros
+            @for(i, 0, NDIM, 1, , cond->shape[@i], outs[@i]->ptr<To>())
+        );
+        To num_nonzeros_h;
+        backend_copy(&num_nonzeros_h, {BackendId::Cpu, 0}, num_nonzeros,
+                     {accelerator_backend_id(), current_device()}, sizeof(To));
+        @for(i, 0, NDIM, outs[@i]->set_shape({(int64)num_nonzeros_h});)
+        runtime_executor().temp_allocator->free(num_nonzeros, sizeof(To), num_nonzeros_allocation);
+        return;
+    }
+    size_t temp_storage_bytes=0;
 
     size_t temp_storage_allocation;
     void* temp_storage;

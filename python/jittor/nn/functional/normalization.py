@@ -59,27 +59,55 @@ def _bn_normalize(x, mean, var, dims, eps):
     return cls.apply(x, mean, var)
 
 
-def _batch_statistics(x, dims, sync):
-    """Mean and variance over ``dims``, optionally reduced across ranks.
-
-    Two passes on purpose. ``E[x^2] - E[x]^2`` -- what the sync branch used --
-    cancels catastrophically as soon as the mean is large next to the standard
-    deviation, and it was used *only* for synchronized normalization, so the error appeared when the
-    job was distributed and nowhere else.
-
-    The variance is reduced after the mean, so the all-reduced value is the true
-    global two-pass variance and a world of one reproduces the single-process
-    numbers exactly. That is two collectives, the same count as the old
-    ``(mean, E[x^2])`` pair.
-    """
-    xmean = jt.mean(x, dims=dims)
-    if sync:
-        from jittor import distributed as dist
-        xmean = dist.all_reduce(xmean, op="mean")
+def _batch_statistics_with_count(x, dims, sync, process_group=None):
+    """Mean, variance, and total sample count over ``dims``, optionally synced."""
+    if not sync:
+        xmean = jt.mean(x, dims=dims)
+        deviation = x - xmean.broadcast(x, dims)
+        xvar = jt.mean(deviation * deviation, dims=dims)
+        count = 1
+        for dim in dims:
+            count *= int(x.shape[dim])
+        return xmean, xvar, count
+    from jittor import distributed as dist
+    local_count = 1
+    for dim in dims:
+        local_count *= int(x.shape[dim])
+    local_sum = jt.sum(x, dims=dims)
+    global_sum = dist.all_reduce(local_sum, op="sum", group=process_group)
+    if global_sum is None:
+        global_sum = local_sum
+    # Match device/dtype of local_sum for count reduction.
+    ctx = dispatch_context(local_sum)
+    cur = dispatch_context()
+    if ctx.backend == "cpu" and cur.backend != "cpu":
+        with jt.flag_scope(use_cuda=0):
+            count_val = jt.full((1,), float(local_count), dtype=local_sum.dtype).cpu()
+    else:
+        count_val = jt.full((1,), float(local_count), dtype=local_sum.dtype)
+        if ctx.backend == "cpu":
+            count_val = count_val.cpu()
+        elif ctx.device_id >= 0 and getattr(count_val, "device_id", -1) != ctx.device_id:
+            count_val = count_val.to_device(ctx.device_id)
+    count_val = count_val.stop_grad()
+    global_count = dist.all_reduce(count_val, op="sum", group=process_group)
+    if global_count is None:
+        global_count = count_val
+    denom = global_count.maximum(1.0)
+    xmean = global_sum / denom
     deviation = x - xmean.broadcast(x, dims)
-    xvar = jt.mean(deviation * deviation, dims=dims)
-    if sync:
-        xvar = dist.all_reduce(xvar, op="mean")
+    local_sq = jt.sum(deviation * deviation, dims=dims)
+    global_sq = dist.all_reduce(local_sq, op="sum", group=process_group)
+    if global_sq is None:
+        global_sq = local_sq
+    xvar = global_sq / denom
+    return xmean, xvar, global_count
+
+
+def _batch_statistics(x, dims, sync, process_group=None):
+    """Mean and variance over ``dims``, optionally reduced across ranks."""
+    xmean, xvar, _ = _batch_statistics_with_count(
+        x, dims, sync, process_group=process_group)
     return xmean, xvar
 
 
@@ -116,7 +144,7 @@ def _affine(xhat, weight, bias, num_features, ndim):
     return xhat * weight + bias
 
 
-def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
+def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None):
     """Training-mode batch norm. Returns ``(y, mean, var)``.
 
     The single body behind ``nn.BatchNorm.execute`` and
@@ -145,7 +173,7 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
                 return fast
         elif selected is not None:
             return (selected(x, weight, bias, eps),) + _batch_statistics(x, dims, sync)
-    xmean, xvar = _batch_statistics(x, dims, sync)
+    xmean, xvar = _batch_statistics(x, dims, sync, process_group=process_group)
     xhat = _bn_normalize(x, xmean, xvar, dims, eps)
     return _affine(xhat, weight, bias, x.shape[1], x.ndim), xmean, xvar
 
@@ -158,6 +186,63 @@ def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
     if fast is not None:
         return fast
     scale, shift = _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps)
+    offer = getattr(x, "_jt_depthwise_affine", None)
+    if (offer is not None and offer[0] == x.id and not x.is_finished
+            and jt.flags.no_grad and not jt.flags.amp_reg
+            and all(isinstance(term, jt.Var) and term.dtype == x.dtype
+                    and tuple(term.shape) == (x.shape[1],) for term in (scale, shift))):
+        build = offer[1]
+        fused = build(scale, shift)
+        if fused is not None:
+            from .activation import offer_activation
+
+            stamps = scale._saved_storage_version(), shift._saved_storage_version()
+
+            def activate(kind):
+                if (kind == "silu" and jt.flags.no_grad and not jt.flags.amp_reg
+                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                    return build(scale, shift, silu=True)
+                return None
+
+            offer_activation(fused, activate)
+            return fused
+    conv_offer = getattr(x, "__dict__", {}).get("_jt_conv_affine")
+    if (conv_offer is not None and conv_offer[0] == x.id and not x.is_finished
+            and jt.flags.no_grad and not jt.flags.amp_reg
+            and all(isinstance(term, jt.Var)
+                    and tuple(term.shape) == (x.shape[1],)
+                    and (term.dtype == x.dtype or _jittor_dtype_name(term.dtype) == "float32")
+                    for term in (scale, shift))):
+        build_conv = conv_offer[1]
+        built = build_conv(scale=scale, shift=shift)
+        if built is not None:
+            from .activation import offer_activation
+            from ._layout import channels_last_source
+
+            fused_view, fused_storage = built
+            stamps = scale._saved_storage_version(), shift._saved_storage_version()
+
+            def _conv_activate(kind):
+                if (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
+                        and jt.flags.no_grad and not jt.flags.amp_reg
+                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                    res = build_conv(scale=scale, shift=shift, act=kind)
+                    return None if res is None else res[0]
+                return None
+
+            def _conv_residual(kind, r, storage=False):
+                if (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
+                        and jt.flags.no_grad and not jt.flags.amp_reg
+                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                    r_nhwc = r if storage else channels_last_source(r)
+                    if r_nhwc is None:
+                        return None
+                    res = build_conv(scale=scale, shift=shift, residual=r_nhwc, act=kind)
+                    return None if res is None else res[0]
+                return None
+
+            offer_activation(fused_view, _conv_activate, residual=_conv_residual, storage=fused_storage)
+            return fused_view
     return x * scale.broadcast(x, dims) + shift.broadcast(x, dims)
 
 
@@ -193,8 +278,14 @@ def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
     return scale, shift
 
 
-def _unbiased(var, x, dims, world_size=1):
+def _unbiased(var, x, dims, world_size=1, total_count=None):
     """Bessel-corrected variance for the running buffer, as torch stores it."""
+    if total_count is not None:
+        if isinstance(total_count, jt.Var):
+            safe_denom = (total_count - 1.0).maximum(1.0)
+            factor = jt.ternary(total_count > 1.0, total_count / safe_denom, jt.ones_like(total_count))
+            return var * factor
+        return var * (total_count / (total_count - 1)) if total_count > 1 else var
     count = world_size
     for dim in dims:
         count *= x.shape[dim]
@@ -476,8 +567,15 @@ def layer_norm(
         # it describes itself only through the register, whose inferred result
         # dtype for a half input is half, so that path keeps the narrowing.
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-            wide = layer_norm(x.float32(), normalized_shape, weight, bias,
-                              eps, elementwise_affine)
+            wide = None
+            if (_output_requires_grad(x, weight, bias) and len(normalized_shape) == 1
+                    and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)):
+                from jittor._runtime.dispatch import try_dispatch
+                wide = try_dispatch("nn.add_layer_norm.amp_training",
+                                    x, normalized_shape, weight, bias, eps)
+            if wide is None:
+                wide = layer_norm(x.float32(), normalized_shape, weight, bias,
+                                  eps, elementwise_affine)
         if _torch_autocast_active():
             return wide
         return wide.cast(_jittor_dtype_name(x.dtype))

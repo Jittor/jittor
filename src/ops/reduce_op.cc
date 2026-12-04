@@ -250,6 +250,43 @@ unordered_set<string> reduce_ops = {
 
 EXTERN_LIB int amp_reg;
 
+static VarPtr make_mean_via_sum(
+    Var* x,
+    uint reduce_mask,
+    uint keepdims_mask,
+    bool preserve_reduction_dtype
+) {
+    auto xdim = x->shape.size();
+    int64 red_num = 1;
+    for (uint i = 0; i < xdim; ++i) {
+        if (x->shape[i] < 0) return nullptr;
+        if (reduce_mask >> i & 1) red_num *= x->shape[i];
+    }
+    NanoString y_dtype = reduce_dtype_infer(ns_mean, x->ns, preserve_reduction_dtype);
+    VarPtr src_holder;
+    Var* src = x;
+    if (x->dtype() != y_dtype) {
+        src_holder = make_unary(x, y_dtype);
+        src = src_holder.ptr;
+    }
+    VarPtr sum = make_reduce2(src, ns_add, reduce_mask, keepdims_mask);
+    VarPtr n;
+    if (y_dtype == ns_float64 || y_dtype == ns_complex128) {
+        double count = double(red_num);
+        n = make_array(&count, {}, ns_float64);
+        n->device_id = sum->device_id;
+        if (sum->placement.explicit_backend) n->placement = sum->placement;
+    } else if (y_dtype == ns_float32 || y_dtype == ns_complex64) {
+        float count = float(red_num);
+        n = make_array(&count, {}, ns_float32);
+        n->device_id = sum->device_id;
+        if (sum->placement.explicit_backend) n->placement = sum->placement;
+    } else {
+        n = make_number(float(red_num), sum);
+    }
+    return make_binary(sum, n, ns_divide);
+}
+
 ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
     : x(x) {
     const auto& policy = backend_ops(construction_target_backend(x)).execution;
@@ -293,6 +330,17 @@ ReduceOp::ReduceOp(Var* x, NanoString op, NanoVector dims, bool keepdims)
                 << "for a" << (int)xdim >> "-D var; valid dims are" << -(int)xdim
                 << "to" << ((int)xdim-1) >> ".";
             reduce_mask |= 1u<<dim;
+        }
+    }
+    if (op == ns_mean) {
+        if (x->dtype() == ns_bool) {
+            auto x_f32 = make_unary(x, ns_float32);
+            forward(make_reduce2(x_f32, ns_mean, reduce_mask, keepdims_mask));
+            return;
+        }
+        if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
+            forward(mean);
+            return;
         }
     }
     // if (x->dtype() == ns_bool && ns == ns_add)
@@ -340,6 +388,17 @@ ReduceOp::ReduceOp(Var* x, NanoString op, uint dims_mask, uint keepdims_mask)
             "(bitwise and shift reductions are not defined for floating-point or complex types).";
     reduce_mask = dims_mask;
     this->keepdims_mask = keepdims_mask;
+    if (op == ns_mean) {
+        if (x->dtype() == ns_bool) {
+            auto x_f32 = make_unary(x, ns_float32);
+            forward(make_reduce2(x_f32, ns_mean, reduce_mask, keepdims_mask));
+            return;
+        }
+        if (VarPtr mean = make_mean_via_sum(x, reduce_mask, keepdims_mask, policy.preserve_reduction_dtype)) {
+            forward(mean);
+            return;
+        }
+    }
     y = create_output(nullptr, reduce_dtype_infer(ns, x->ns, policy.preserve_reduction_dtype));
 }
 
@@ -385,9 +444,31 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return ret;
     }
     if (ns == ns_multiply) {
-        VarPtr a = make_binary(dout, out, ns_multiply);
-        VarPtr b = make_broadcast_to(a, v, reduce_mask, keepdims_mask);
-        return make_binary(b, v, ns_divide);
+        VarPtr zero = make_number(0, v);
+        VarPtr one = make_number(1, v);
+        VarPtr is_zero = make_binary(v, zero, ns_equal);
+        VarPtr is_zero_i = make_unary(is_zero, ns_int32);
+        VarPtr zero_count = make_reduce2(is_zero_i, ns_add, reduce_mask, keepdims_mask);
+        VarPtr zc_b = make_broadcast_to(zero_count, v, reduce_mask, keepdims_mask);
+        VarPtr v_nonzero = make_ternary(is_zero, one, v);
+        VarPtr prod_nonzero = make_reduce2(v_nonzero, ns_multiply, reduce_mask, keepdims_mask);
+        VarPtr pnz_b = make_broadcast_to(prod_nonzero, v, reduce_mask, keepdims_mask);
+        VarPtr dout_b = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
+        VarPtr out_b = make_broadcast_to(out, v, reduce_mask, keepdims_mask);
+        VarPtr zero_i = make_number(0, zc_b);
+        VarPtr one_i = make_number(1, zc_b);
+        VarPtr no_zeros = make_binary(zc_b, zero_i, ns_equal);
+        VarPtr single_zero = make_binary(zc_b, one_i, ns_equal);
+        VarPtr other = make_binary(out_b, v_nonzero, ns_divide);
+        VarPtr other_at_zero = pnz_b;
+        if (v->dtype().is_complex()) {
+            other = make_unary(other, ns_conj);
+            other_at_zero = make_unary(other_at_zero, ns_conj);
+        }
+        VarPtr normal = make_binary(dout_b, other, ns_multiply);
+        VarPtr at_zero = make_binary(dout_b, other_at_zero, ns_multiply);
+        VarPtr single_mask = make_binary(single_zero, is_zero, ns_logical_and);
+        return make_ternary(no_zeros, normal, make_ternary(single_mask, at_zero, zero));
     }
     if (ns == ns_mean) {
         VarPtr a = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
@@ -416,14 +497,24 @@ VarPtr ReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         // which is the common case and the reason the cost is acceptable here:
         // this is the backward, which already broadcasts twice.
         VarPtr zeros = make_number(0, v);
-        VarPtr ones = make_number(1, v);
         VarPtr a = make_broadcast_to(out, v, reduce_mask, keepdims_mask);
         VarPtr cond = make_binary(v, a, ns_equal);
-        VarPtr hits = make_ternary(cond, ones, zeros);
-        VarPtr n = make_reduce2(hits, ns_add, reduce_mask, keepdims_mask);
-        VarPtr nb = make_broadcast_to(n, v, reduce_mask, keepdims_mask);
         VarPtr dv = make_broadcast_to(dout, v, reduce_mask, keepdims_mask);
-        VarPtr share = make_binary(dv, nb, ns_divide);
+        VarPtr share;
+        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) {
+            // Avoid fp16 tie-count overflow at >= 65536 equal elements.
+            VarPtr hits = make_unary(cond, ns_float32);
+            VarPtr n = make_reduce2(hits, ns_add, reduce_mask, keepdims_mask);
+            VarPtr nb = make_broadcast_to(n, v, reduce_mask, keepdims_mask);
+            VarPtr dv32 = make_unary(dv, ns_float32);
+            share = make_unary(make_binary(dv32, nb, ns_divide), v->dtype());
+        } else {
+            VarPtr ones = make_number(1, v);
+            VarPtr hits = make_ternary(cond, ones, zeros);
+            VarPtr n = make_reduce2(hits, ns_add, reduce_mask, keepdims_mask);
+            VarPtr nb = make_broadcast_to(n, v, reduce_mask, keepdims_mask);
+            share = make_binary(dv, nb, ns_divide);
+        }
         return make_ternary(cond, share, zeros);
     }
     return nullptr;

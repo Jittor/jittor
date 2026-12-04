@@ -41,12 +41,18 @@ void Var::refresh_alias_requires_grad() {
 void Var::check_alias_history() const {
     if (autograd_alias && autograd_alias->custom_backward_view) {
         USER_CHECK(*autograd_alias->version == autograd_alias->creation_version)
-            << "A custom backward view or another view of its base has been modified inplace.";
+            << "A custom backward view or another view of its base has been modified inplace "
+            << "(view shape" << shape << ", dtype" << dtype()
+            << ", created at storage version" << autograd_alias->creation_version
+            << ", current version" << *autograd_alias->version
+            >> "). Avoid modifying tensors needed for backward in place, or clone before mutating.";
     }
     USER_CHECK(!autograd_alias || !autograd_alias->stale_unrecorded_view())
         << "A view was created in no_grad mode and its base or another view "
-           "of its base has been modified inplace. This use of the view is "
-           "ambiguous; create the view and perform the inplace operation "
+           "of its base has been modified inplace (view shape" << shape << ", dtype" << dtype()
+        << ", created at storage version" << (autograd_alias ? autograd_alias->creation_version : 0)
+        << ", current version" << (autograd_alias && autograd_alias->version ? *autograd_alias->version : 0)
+        >> "). This use of the view is ambiguous; create the view and perform the inplace operation "
            "in the same grad mode.";
 }
 
@@ -211,6 +217,24 @@ Var::Var(NanoVector shape, NanoString dtype)
     numel();
     notify_node_created(this);
 }
+
+Var::Var(NanoVector shape, NanoString dtype, Device dev, bool is_scalar)
+    : shape(shape) {
+    check_tensor_rank(shape);
+    flags.set(NodeFlags::_var, 1);
+    flags.set(NodeFlags::_stop_grad, 1);
+    flags.set(NodeFlags::_finished, 1);
+    device_id = (dev.backend == BackendId::Cpu) ? -1 : dev.index;
+    placement = TensorPlacement(dev);
+    set_flag(VarFlags::_stop_fuse, 1);
+    set_flag(VarFlags::_placement_published, 1);
+    if (is_scalar) set_flag(VarFlags::_is_scalar, 1);
+    ns = dtype;
+    ASSERT(ns.is_dtype());
+    number_of_lived_vars.fetch_add(1, std::memory_order_relaxed);
+    numel();
+    notify_node_created(this);
+}
     
 string Var::to_string() {
     string s = dtype().to_cstring();
@@ -340,6 +364,9 @@ bool Var::alloc(Allocator* allocator) {
         }
         share_src = nullptr;
         share_offset = 0;
+        // Independent storage gets an independent mutation version token so
+        // writes here do not bump the untouched source's saved version.
+        set_storage_version(StorageVersionPtr::make(id));
         USER_CHECK(size == 0 || (is_contiguous() && (!input() || !input()->is_storage_view())))
             << "Allocator cannot represent shared strided storage";
     }

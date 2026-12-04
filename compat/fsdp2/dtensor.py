@@ -4,6 +4,7 @@ import types
 import numpy as np
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from . import common
 from ..diagnostics import EXPECTED, swallowed
@@ -332,9 +333,8 @@ class DTensor(metaclass=_DTensorMeta):
     def __getattr__(self, name):
         return getattr(self._local_tensor, name)
 
-    def __array__(self, dtype=None):
-        arr = self._local_tensor.numpy()
-        return arr.astype(_jittor_dtype_name(dtype)) if dtype is not None else arr
+    def __array__(self, dtype=None, copy=None):
+        return self._local_tensor.__array__(dtype=dtype, copy=copy)
 
 
 def distribute_tensor(tensor, device_mesh=None, placements=None, src_data_rank=0, **kwargs):

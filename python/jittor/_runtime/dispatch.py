@@ -448,6 +448,9 @@ def select_kernel(op, *args, **kwargs):
     return None
 
 
+_NATIVE_SELECT_OWNER = select_kernel
+
+
 def try_dispatch(op, *args, **kwargs):
     # Fast path: nothing is registered under this op on any backend, so no
     # argument walk or placement query can change the answer. This spares the
@@ -455,7 +458,11 @@ def try_dispatch(op, *args, **kwargs):
     # (`where`, `getitem`, `arg_reduce`, ...) in a pure-jittor run.
     if op not in _registered_ops:
         return None
-    implementation = select_kernel(op, *args, **kwargs)
+    native = _NATIVE_SELECT
+    if native and select_kernel is _NATIVE_SELECT_OWNER and dispatch_context is _NATIVE_DISPATCH_CONTEXT:
+        implementation = native(op, args, kwargs)
+    else:
+        implementation = select_kernel(op, *args, **kwargs)
     return None if implementation is None else implementation(*args, **kwargs)
 
 
@@ -575,3 +582,31 @@ def override_kernel(op, backend, implementation, *, dtypes=None,
             else:
                 _kernels.pop((op, backend), None)
             _invalidate()
+
+
+def _noop_backend_op(*args):
+    return None
+
+
+_BACKEND_OP_CACHE: Dict[str, Callable[..., Any]] = {}
+
+
+def backend_op(slot_name: str) -> Callable[..., Any]:
+    """Return a zero-overhead C++ backend dispatcher callable for ``slot_name``.
+
+    Calling the returned handle dispatches directly into the active backend's
+    registered differentiable C++ operator (checking tensor placement, dtype,
+    device match, and AMP policy in C++), or returns ``None`` so the caller
+    transparently falls back to the backend-agnostic reference implementation.
+    """
+    cached = _BACKEND_OP_CACHE.get(slot_name)
+    if cached is not None:
+        return cached
+    native = sys.modules.get("jittor")
+    core = getattr(native, "core", None) if native is not None else sys.modules.get("jittor_core")
+    getter = getattr(core, "_get_backend_op", None) if core is not None else None
+    if getter is None:
+        return _noop_backend_op
+    fn = getter(slot_name)
+    _BACKEND_OP_CACHE[slot_name] = fn
+    return fn

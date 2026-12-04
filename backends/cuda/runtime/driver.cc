@@ -1,6 +1,7 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
+#include "runtime/graph_capture.h"
 #include "ops/composite/index_bounds.h"
 #include <cuda_runtime.h>
 #include "helper_cuda.h"
@@ -25,6 +26,20 @@ int accelerator_count() {
     auto& count = runtime_device_state().device_count;
     if (count == -1 && cudaGetDeviceCount(&count) != cudaSuccess) count = 0;
     return count;
+}
+
+static std::atomic<bool> cuda_deterministic_algorithms{false};
+
+void set_deterministic_algorithms(bool enabled) {
+    if (!runtime_device_state().use_cuda || accelerator_count() <= 0)
+        throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    cuda_deterministic_algorithms.store(enabled, std::memory_order_release);
+}
+
+bool get_deterministic_algorithms() {
+    if (!runtime_device_state().use_cuda || accelerator_count() <= 0)
+        throw std::runtime_error("Backend does not support deterministic algorithm policy");
+    return cuda_deterministic_algorithms.load(std::memory_order_acquire);
 }
 
 // The device the calling thread is actually bound to, or -1 when unknown.
@@ -83,6 +98,7 @@ int accelerator_current() {
 }
 
 int accelerator_caller_device() {
+    if (accelerator_count() <= 1) return -1;
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) {
         cudaGetLastError();
@@ -390,6 +406,16 @@ void* graph_capture_end(int device) {
         auto status = cudaStreamEndCapture(cudaStreamPerThread, &graph);
         if (status != cudaSuccess || !graph) {
             cudaGetLastError();
+            string reason = string("CUDA graph capture failed: ") + cudaGetErrorString(status);
+            if (status == cudaErrorStreamCaptureUnsupported
+                    || status == cudaErrorStreamCaptureInvalidated
+                    || status == cudaErrorStreamCaptureImplicit
+                    || status == cudaErrorStreamCaptureIsolation
+                    || status == cudaErrorStreamCaptureUnjoined) {
+                reason += " (likely caused by a host sync such as .item()/.numpy()/.sync(), "
+                          "a synchronous allocation, or work on an untracked stream during capture)";
+            }
+            graph_capture_refuse(reason, false);
             LOGvv << "graph capture did not close:" << cudaGetErrorString(status);
             return nullptr;
         }
@@ -600,11 +626,11 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
     int device = target.backend == BackendId::Cpu ? source.index : target.index;
     on_device_void(device, [&] {
         if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {
-            // Small same-device feeds need compute order, not a separate
-            // transfer engine. Two event joins cost more than copying these
-            // bytes and serialize every input of a replayed step. Keep large
-            // and peer transfers on the existing copy-stream path.
-            if (source.index == target.index && size <= (64u << 10)) {
+            // Same-device ordered D2D copies already need compute-stream order:
+            // routing them to the copy stream forces two event joins and a
+            // cross-stream handoff with zero overlap opportunity. Keep peer
+            // transfers on the copy stream.
+            if (source.index == target.index) {
                 copy_async(dst, target, src, source, size,
                            backend_stream(target, BackendStreamKind::Compute));
                 return;
@@ -774,6 +800,8 @@ BackendOps make_cuda_backend() {
     ops.memory_allocate = raw_allocate;
     ops.memory_free = raw_free;
     ops.memory_info = memory_info;
+    ops.set_deterministic_algorithms = set_deterministic_algorithms;
+    ops.get_deterministic_algorithms = get_deterministic_algorithms;
     ops.check_error = check_error;
     ops.compute_stream = compute_stream;
     ops.graph_capture_begin = graph_capture_begin;

@@ -1,0 +1,208 @@
+// ***************************************************************
+// Copyright (c) 2023 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 11
+#include <cuda_bf16.h>
+#endif
+#include <math.h>
+#include <math_constants.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+#include "core/common.h"
+#include "helper_cuda.h"
+#include "ops/composite/index_bounds.h"
+#include "runtime/cuda_fast_ops.h"
+
+namespace jittor {
+namespace fast_ops_detail {
+
+static inline int grid_blocks(int64_t work, int threads = 256) {
+    int64_t b = (work + threads - 1) / threads;
+    if (b < 1) b = 1;
+    if (b > 65535) b = 65535;
+    return static_cast<int>(b);
+}
+
+__host__ __device__ static inline bool is_aligned16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+
+static inline size_t align256(size_t n) {
+    return (n + 255u) & ~size_t(255u);
+}
+
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 11
+    __nv_bfloat16 bv = __float2bfloat16_rn(x);
+    return *reinterpret_cast<const uint16_t*>(&bv);
+#else
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffU) > 0x7f800000U) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040U);
+    }
+    uint32_t lsb = (u >> 16) & 1U;
+    u += 0x7fffU + lsb;
+    return static_cast<uint16_t>(u >> 16);
+#endif
+}
+
+__device__ __forceinline__ float fp16_bits_to_f32(uint16_t b) {
+    __half h = *reinterpret_cast<const __half*>(&b);
+    return __half2float(h);
+}
+
+__device__ __forceinline__ uint16_t f32_to_fp16_bits(float x) {
+    __half h = __float2half_rn(x);
+    return *reinterpret_cast<const uint16_t*>(&h);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void unpack_pair_16f(uint32_t packed, float& f0, float& f1) {
+    if constexpr (IS_BF16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 11
+        __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&packed);
+        float2 fl = __bfloat1622float2(b2);
+        f0 = fl.x;
+        f1 = fl.y;
+#else
+        f0 = bf16_bits_to_f32(static_cast<uint16_t>(packed & 0xffffU));
+        f1 = bf16_bits_to_f32(static_cast<uint16_t>(packed >> 16));
+#endif
+    } else {
+        __half2 h2 = *reinterpret_cast<const __half2*>(&packed);
+        float2 fl = __half22float2(h2);
+        f0 = fl.x;
+        f1 = fl.y;
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ uint32_t pack_pair_16f(float f0, float f1) {
+    if constexpr (IS_BF16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 11
+        __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f0, f1));
+        return *reinterpret_cast<const uint32_t*>(&b2);
+#else
+        uint16_t b0 = f32_to_bf16_bits(f0);
+        uint16_t b1 = f32_to_bf16_bits(f1);
+        return static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+#endif
+    } else {
+        __half2 h2 = __float22half2_rn(make_float2(f0, f1));
+        return *reinterpret_cast<const uint32_t*>(&h2);
+    }
+}
+
+template <int DTYPE>
+__device__ __forceinline__ float load_elem_f32(const void* p, int64_t i) {
+    if constexpr (DTYPE == 0) {
+        return static_cast<const float*>(p)[i];
+    } else if constexpr (DTYPE == 1) {
+        return fp16_bits_to_f32(static_cast<const uint16_t*>(p)[i]);
+    } else {
+        return bf16_bits_to_f32(static_cast<const uint16_t*>(p)[i]);
+    }
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void store_elem_f32(void* p, int64_t i, float v) {
+    if constexpr (DTYPE == 0) {
+        static_cast<float*>(p)[i] = v;
+    } else if constexpr (DTYPE == 1) {
+        static_cast<uint16_t*>(p)[i] = f32_to_fp16_bits(v);
+    } else {
+        static_cast<uint16_t*>(p)[i] = f32_to_bf16_bits(v);
+    }
+}
+
+__device__ __forceinline__ float warp_allsum_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ double warp_allsum_f64(double v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ int64_t warp_allsum_i64(int64_t v) {
+    long long lv = static_cast<long long>(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        lv += __shfl_xor_sync(0xffffffffu, lv, o);
+    }
+    return static_cast<int64_t>(lv);
+}
+
+__device__ __forceinline__ float warp_allmax_nan_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, o);
+        v = (isnan(v) || isnan(other)) ? CUDART_NAN_F : (other > v ? other : v);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_allmin_nan_f32(float v) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, o);
+        v = (isnan(v) || isnan(other)) ? CUDART_NAN_F : (other < v ? other : v);
+    }
+    return v;
+}
+
+template <int IS_MIN>
+__device__ __forceinline__ void cumminmax_combine(
+    float av, int64_t ai, float bv, int64_t bi, float& ov, int64_t& oi
+) {
+    if (isnan(av)) {
+        ov = av; oi = ai;
+        return;
+    }
+    bool b_wins = isnan(bv) || (IS_MIN ? (bv < av) : (bv > av));
+    if (b_wins) {
+        ov = bv; oi = bi;
+    } else {
+        ov = av; oi = ai;
+    }
+}
+
+struct FastOpsScratch {
+    void* buf = nullptr;
+    size_t cap = 0;
+    int* d_count = nullptr;
+    int* h_count = nullptr;
+    unsigned long long* d_range = nullptr;
+    unsigned long long* h_range = nullptr;
+
+    void* ensure_buf(size_t bytes);
+    bool ensure_counts();
+};
+
+std::mutex& scratch_mutex();
+FastOpsScratch& device_scratch(int dev_id);
+
+std::mutex& lib_path_mutex();
+const std::string& registered_lib_path(int kind);
+void* try_open_shared_lib(const std::string& custom, const char* const* names, int count);
+
+} // namespace fast_ops_detail
+} // namespace jittor

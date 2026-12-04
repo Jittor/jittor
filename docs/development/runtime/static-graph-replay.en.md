@@ -57,6 +57,12 @@ the restored budget as well. Exceeding the budget only refuses device recording;
 the executor and its memory-reclamation mechanism remains available, and calls that leave
 `no_grad` keep building an ordinary differentiable forward.
 
+Replay reconstructs returned containers around fresh tensor results. In addition to standard
+containers, it accepts plain Python objects whose state is entirely in their attribute dictionary,
+and nodes registered with the active Torch pytree registry. A registration must express every
+tensor as a child and keep context independent of tensor values. Flattening and rebuilding must
+be pure structural operations. Cyclic outputs and objects with opaque state require eager execution.
+
 ## Guards: when a capture is invalidated, and when it is forbidden outright
 
 A captured graph is **a snapshot of one set of shapes, one set of parameters and one Python
@@ -169,8 +175,15 @@ takes the step, avoiding stale pointers or a duplicate optimizer update.
 `_graph_has_host_prefix` and `_graph_host_prefix_bytes` identify this path; the
 budget bound is not a measured memory peak.
 
-Explicit training capture can also stage `where`/`nonzero` indices whose
-dependencies are ordinary read-only device expressions. Compaction and the
+In an inference step, the Torch frontend can specialize small, pure integer
+and boolean expressions used by Python. Their tensor dependencies must be
+materialized before tracing and backed by storage with tracked mutations.
+Replay checks the dependency identities and versions before using the traced
+values. Reads of call arguments and storage with writable external aliases
+continue to require eager execution.
+
+Step capture can also stage `where`/`nonzero` indices whose dependencies are
+ordinary read-only device expressions, including storage views. Compaction and the
 host read of the selected count run every step, outside device recording.
 Both contents and count remain live. A preflight checks boundary shapes and
 addresses before optimizer/RNG prologue hooks advance; an incompatible count
@@ -188,7 +201,10 @@ declining the trace later must not execute that update a second time.
 
 CUDA fused Adam/AdamW read live step, learning rate, found-inf, betas, decay
 and epsilon from one small device header. Scheduler changes therefore do not
-force a new trace. Providers without this capability retain their guards;
+force a new trace. CUDA live headers use float64 to retain Python scalar
+precision before deriving FP32 update coefficients; parameter, gradient and
+moment tensors retain their own dtypes. Other providers use their declared
+header dtype. Providers without live-scalar support retain their guards;
 coupled Adam weight decay still changes the update path and invalidates it.
 
 DDP buffer broadcasts inside a captured training step must remain graph

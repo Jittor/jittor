@@ -166,6 +166,212 @@ static __global__ void warp_seg_arg_reduce(
         }
     }
 }
+__device__ __forceinline__ bool arg_is_better(Tx cand_v, int cand_i, Tx best_v, int best_i) {
+    #if IS_MIN
+    return (cand_v < best_v) || (cand_v == best_v && cand_i < best_i);
+    #else
+    return (cand_v > best_v) || (cand_v == best_v && cand_i < best_i);
+    #endif
+}
+
+template <int TPB>
+static __global__ void single_seg_arg_reduce_1block(
+    const Tx* __restrict__ xp,
+    const Toffsets* __restrict__ offsets,
+    int* __restrict__ yp,
+    Tx* __restrict__ y_keyp
+) {
+    const int seg_start = (int)offsets[0];
+    const int seg_len = (int)offsets[1] - seg_start;
+    if (seg_len <= 0) return;
+
+    bool has_val = false;
+    Tx best_v = Tx(0);
+    int best_i = 0;
+    for (int i = threadIdx.x; i < seg_len; i += TPB) {
+        Tx v = xp[seg_start + i];
+        if (!has_val || arg_is_better(v, i, best_v, best_i)) {
+            best_v = v;
+            best_i = i;
+            has_val = true;
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        Tx ov = __shfl_down_sync(0xffffffffu, best_v, d);
+        int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+        int ohas = __shfl_down_sync(0xffffffffu, (int)has_val, d);
+        if (ohas && (!has_val || arg_is_better(ov, oi, best_v, best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_val = true;
+        }
+    }
+    constexpr int WARPS = TPB / 32;
+    __shared__ Tx s_val[WARPS];
+    __shared__ int s_idx[WARPS];
+    __shared__ int s_has[WARPS];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = best_i;
+        s_has[warp] = (int)has_val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        has_val = (lane < WARPS) ? (s_has[lane] != 0) : false;
+        best_v = (lane < WARPS) ? s_val[lane] : Tx(0);
+        best_i = (lane < WARPS) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int d = WARPS / 2; d > 0; d >>= 1) {
+            Tx ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int ohas = __shfl_down_sync(0xffffffffu, (int)has_val, d);
+            if (ohas && (!has_val || arg_is_better(ov, oi, best_v, best_i))) {
+                best_v = ov;
+                best_i = oi;
+                has_val = true;
+            }
+        }
+        if (lane == 0 && has_val) {
+            yp[0] = best_i;
+            y_keyp[0] = best_v;
+        }
+    }
+}
+
+template <int TPB>
+static __global__ void single_seg_arg_reduce_stage1(
+    const Tx* __restrict__ xp,
+    const Toffsets* __restrict__ offsets,
+    Tx* __restrict__ part_val,
+    int* __restrict__ part_idx
+) {
+    const int seg_start = (int)offsets[0];
+    const int seg_len = (int)offsets[1] - seg_start;
+    if (seg_len <= 0) {
+        if (threadIdx.x == 0) part_idx[blockIdx.x] = -1;
+        return;
+    }
+
+    bool has_val = false;
+    Tx best_v = Tx(0);
+    int best_i = -1;
+    const int stride = gridDim.x * TPB;
+    for (int i = blockIdx.x * TPB + threadIdx.x; i < seg_len; i += stride) {
+        Tx v = xp[seg_start + i];
+        if (!has_val || arg_is_better(v, i, best_v, best_i)) {
+            best_v = v;
+            best_i = i;
+            has_val = true;
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        Tx ov = __shfl_down_sync(0xffffffffu, best_v, d);
+        int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+        int ohas = __shfl_down_sync(0xffffffffu, (int)has_val, d);
+        if (ohas && (!has_val || arg_is_better(ov, oi, best_v, best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_val = true;
+        }
+    }
+    constexpr int WARPS = TPB / 32;
+    __shared__ Tx s_val[WARPS];
+    __shared__ int s_idx[WARPS];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = has_val ? best_i : -1;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best_i = (lane < WARPS) ? s_idx[lane] : -1;
+        best_v = (lane < WARPS) ? s_val[lane] : Tx(0);
+        has_val = (best_i >= 0);
+        #pragma unroll
+        for (int d = WARPS / 2; d > 0; d >>= 1) {
+            Tx ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int ohas = __shfl_down_sync(0xffffffffu, (int)has_val, d);
+            if (ohas && (!has_val || arg_is_better(ov, oi, best_v, best_i))) {
+                best_v = ov;
+                best_i = oi;
+                has_val = true;
+            }
+        }
+        if (lane == 0) {
+            part_val[blockIdx.x] = best_v;
+            part_idx[blockIdx.x] = has_val ? best_i : -1;
+        }
+    }
+}
+
+static __global__ void single_seg_arg_reduce_stage2(
+    const Tx* __restrict__ part_val,
+    const int* __restrict__ part_idx,
+    int num_blocks,
+    int* __restrict__ yp,
+    Tx* __restrict__ y_keyp
+) {
+    bool has_val = false;
+    Tx best_v = Tx(0);
+    int best_i = -1;
+    for (int i = threadIdx.x; i < num_blocks; i += 128) {
+        int idx = part_idx[i];
+        if (idx >= 0) {
+            Tx v = part_val[i];
+            if (!has_val || arg_is_better(v, idx, best_v, best_i)) {
+                best_v = v;
+                best_i = idx;
+                has_val = true;
+            }
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        Tx ov = __shfl_down_sync(0xffffffffu, best_v, d);
+        int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+        int ohas = __shfl_down_sync(0xffffffffu, (int)has_val, d);
+        if (ohas && (!has_val || arg_is_better(ov, oi, best_v, best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_val = true;
+        }
+    }
+    __shared__ Tx s_val[4];
+    __shared__ int s_idx[4];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        s_val[warp] = best_v;
+        s_idx[warp] = has_val ? best_i : -1;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best_i = (lane < 4) ? s_idx[lane] : -1;
+        best_v = (lane < 4) ? s_val[lane] : Tx(0);
+        has_val = (best_i >= 0);
+        #pragma unroll
+        for (int d = 2; d > 0; d >>= 1) {
+            Tx ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int ohas = __shfl_down_sync(0xffffffffu, (int)has_val, d);
+            if (ohas && (!has_val || arg_is_better(ov, oi, best_v, best_i))) {
+                best_v = ov;
+                best_i = oi;
+                has_val = true;
+            }
+        }
+        if (lane == 0 && has_val) {
+            yp[0] = best_i;
+            y_keyp[0] = best_v;
+        }
+    }
+}
 #endif
 
 void CubArgReduceOp::jit_run() {
@@ -181,7 +387,24 @@ void CubArgReduceOp::jit_run() {
 
     #if WARP_ARG
     const int last_dim = x->shape.size() ? (int)x->shape[x->shape.size() - 1] : 0;
-    if (num_segments >= 8 && last_dim > 0 && last_dim <= 2048) {
+    if (num_segments == 1 && last_dim > 0) {
+        if (last_dim <= 8192) {
+            single_seg_arg_reduce_1block<256><<<1, 256>>>(xp, offsetsp, yp, y_keyp);
+            return;
+        }
+        const int num_blocks = std::min(128, (last_dim + 1023) / 1024);
+        const size_t val_bytes = ((size_t)num_blocks * sizeof(Tx) + 15) & ~size_t(15);
+        const size_t total_bytes = val_bytes + (size_t)num_blocks * sizeof(int);
+        size_t part_alloc;
+        char* part_buf = (char*)runtime_executor().temp_allocator->alloc(total_bytes, part_alloc);
+        Tx* part_val = reinterpret_cast<Tx*>(part_buf);
+        int* part_idx = reinterpret_cast<int*>(part_buf + val_bytes);
+        single_seg_arg_reduce_stage1<256><<<num_blocks, 256>>>(xp, offsetsp, part_val, part_idx);
+        single_seg_arg_reduce_stage2<<<1, 128>>>(part_val, part_idx, num_blocks, yp, y_keyp);
+        runtime_executor().temp_allocator->free(part_buf, total_bytes, part_alloc);
+        return;
+    }
+    if (num_segments >= 2 && last_dim > 0 && last_dim <= 2048) {
         const int blocks = std::min((num_segments + 7) / 8, 65535);
         warp_seg_arg_reduce<<<blocks, 256>>>(xp, offsetsp, yp, y_keyp, num_segments);
         return;

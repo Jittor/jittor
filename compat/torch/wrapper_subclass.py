@@ -1,0 +1,575 @@
+"""PyTorch ``Tensor._make_wrapper_subclass`` and ``__torch_dispatch__`` support.
+
+All metadata properties and dispatch hooks are installed only on wrapper
+subclasses on first construction, leaving plain ``torch.Tensor``, ``jt.Var``,
+and ``nn.Parameter`` fast paths untouched.
+"""
+from copy import deepcopy as _deepcopy
+import operator as _operator
+
+import jittor as jt
+
+from ..diagnostics import swallowed
+from .nested import _TorchSize
+from .tensor_state import compatibility_owner
+
+_NOT_DISPATCHED = object()
+_ELEMENT_SIZES = {
+    "bool": 1, "uint8": 1, "int8": 1,
+    "float8_e4m3fn": 1, "float8_e4m3fnuz": 1, "float8_e5m2": 1,
+    "float8_e5m2fnuz": 1, "float8_e8m0fnu": 1, "float4_e2m1fn_x2": 1,
+    "uint16": 2, "int16": 2, "float16": 2, "bfloat16": 2,
+    "uint32": 4, "int32": 4, "float32": 4,
+    "uint64": 8, "int64": 8, "float64": 8,
+    "complex64": 8, "complex128": 16,
+}
+
+
+class _WrapperMeta:
+    __slots__ = (
+        "shape", "strides", "dtype", "device", "layout",
+        "storage_offset", "requires_grad", "pin_memory",
+    )
+
+    def __init__(self, shape, strides, dtype, device, layout, storage_offset,
+                 requires_grad, pin_memory):
+        self.shape = shape
+        self.strides = strides
+        self.dtype = dtype
+        self.device = device
+        self.layout = layout
+        self.storage_offset = storage_offset
+        self.requires_grad = requires_grad
+        self.pin_memory = pin_memory
+
+
+def _compute_contiguous_strides(shape):
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc *= max(int(shape[i]), 1)
+    return tuple(strides)
+
+
+def _dtype_element_size(dt):
+    itemsize = getattr(dt, "itemsize", None)
+    if isinstance(itemsize, int) and itemsize > 0:
+        return itemsize
+    return _ELEMENT_SIZES.get(str(dt).replace("torch.", ""), 4)
+
+
+def _resolve_torch_dtype(torch_mod, req_dtype):
+    if req_dtype is None:
+        return torch_mod.get_default_dtype()
+    if isinstance(req_dtype, str):
+        return getattr(torch_mod, req_dtype.replace("torch.", ""), torch_mod.float32)
+    return req_dtype
+
+
+def _resolve_torch_device(torch_mod, req_device):
+    from .frontend import default_device
+    from .types import active_device_context
+
+    if req_device is None:
+        req_device = active_device_context() or default_device()
+    dev = torch_mod.device(req_device)
+    if dev.type == "cuda" and dev.index is None:
+        cur = 0
+        if hasattr(torch_mod, "cuda") and hasattr(torch_mod.cuda, "current_device"):
+            try:
+                cur = int(torch_mod.cuda.current_device())
+            except RuntimeError as exc:
+                swallowed("torch/wrapper_subclass.py _resolve_torch_device: current_device()", exc)
+                cur = 0
+        dev = torch_mod.device("cuda", cur)
+    return dev
+
+
+def is_wrapper_subclass(obj):
+    return getattr(obj, "_torch_wrapper_meta", None) is not None
+
+
+def _iter_relevant_objects(args, kwargs):
+    for a in args:
+        if isinstance(a, (list, tuple)):
+            for sub in a:
+                yield sub
+        else:
+            yield a
+    if kwargs:
+        for v in kwargs.values():
+            if isinstance(v, (list, tuple)):
+                for sub in v:
+                    yield sub
+            else:
+                yield v
+
+
+def _order_types_by_mro(types_list):
+    unique = list(dict.fromkeys(types_list))
+    if len(unique) <= 1:
+        return tuple(unique)
+    ordered = []
+    for tp in unique:
+        inserted = False
+        for i, existing in enumerate(ordered):
+            if issubclass(tp, existing) and tp is not existing:
+                ordered.insert(i, tp)
+                inserted = True
+                break
+        if not inserted:
+            ordered.append(tp)
+    return tuple(ordered)
+
+
+def dispatch_torch_function(torch_fn, args, kwargs=None):
+    """Run Layer-1 ``__torch_function__`` dispatch if any arg overrides it."""
+    from .installers.cuda.api import _torch_function_override
+
+    kwargs = {} if kwargs is None else kwargs
+    handlers = {}
+    all_types = []
+    for obj in _iter_relevant_objects(args, kwargs):
+        tp = type(obj)
+        is_var = isinstance(obj, jt.Var)
+        if is_var:
+            all_types.append(tp)
+        if tp is jt.Var:
+            continue
+        override = _torch_function_override(tp)
+        if override is not None:
+            if not is_var:
+                all_types.append(tp)
+            if tp not in handlers:
+                handlers[tp] = override
+    if not handlers:
+        return False, _NOT_DISPATCHED
+    ordered_types = _order_types_by_mro(all_types)
+    for tp in ordered_types:
+        override = handlers.get(tp)
+        if override is None:
+            continue
+        res = override(torch_fn, ordered_types, args, kwargs)
+        if res is not NotImplemented:
+            return True, res
+    return False, _NOT_DISPATCHED
+
+
+def dispatch_torch_dispatch(aten_op, args, kwargs=None):
+    """Run Layer-2 ``__torch_dispatch__`` if any tensor arg defines it."""
+    kwargs = {} if kwargs is None else kwargs
+    handlers = {}
+    all_types = []
+    for obj in _iter_relevant_objects(args, kwargs):
+        if isinstance(obj, jt.Var):
+            tp = type(obj)
+            all_types.append(tp)
+            dispatch_fn = getattr(tp, "__torch_dispatch__", None)
+            if dispatch_fn is not None and tp not in handlers:
+                handlers[tp] = dispatch_fn
+    if not handlers:
+        return False, _NOT_DISPATCHED
+    ordered_types = _order_types_by_mro(all_types)
+    for tp in ordered_types:
+        dispatch_fn = handlers.get(tp)
+        if dispatch_fn is None:
+            continue
+        res = dispatch_fn(aten_op, ordered_types, args, kwargs)
+        if res is not NotImplemented:
+            return True, res
+    raise NotImplementedError(
+        "No __torch_dispatch__ implementation handled %r for types %r"
+        % (aten_op, ordered_types)
+    )
+
+
+def dispatch_subclass_op(torch_fn, aten_op, args, kwargs=None):
+    """Run PyTorch's two-layer dispatch: ``__torch_function__`` then ``__torch_dispatch__``."""
+    kwargs = {} if kwargs is None else kwargs
+    if torch_fn is not None:
+        handled, result = dispatch_torch_function(torch_fn, args, kwargs)
+        if handled:
+            return True, result
+    if aten_op is not None:
+        handled, result = dispatch_torch_dispatch(aten_op, args, kwargs)
+        if handled:
+            return True, result
+    return False, _NOT_DISPATCHED
+
+
+def _wrapper_meta(self):
+    meta = getattr(self, "_torch_wrapper_meta", None)
+    if meta is None:
+        raise RuntimeError("Expected a wrapper subclass instance with metadata")
+    return meta
+
+
+def _w_shape(self): return _wrapper_meta(self).shape
+def _w_ndim(self): return len(_wrapper_meta(self).shape)
+def _w_dim(self): return len(_wrapper_meta(self).shape)
+def _w_size(self, dim=None):
+    sh = _wrapper_meta(self).shape
+    return sh if dim is None else sh[_operator.index(dim)]
+def _w_numel(self): return _wrapper_meta(self).shape.numel()
+def _w_stride(self, dim=None):
+    st = _wrapper_meta(self).strides
+    return st if dim is None else st[_operator.index(dim)]
+def _w_storage_offset(self): return _wrapper_meta(self).storage_offset
+def _w_dtype(self): return _wrapper_meta(self).dtype
+def _w_device(self): return _wrapper_meta(self).device
+def _w_is_cuda(self): return _wrapper_meta(self).device.type == "cuda"
+def _w_is_cpu(self): return _wrapper_meta(self).device.type == "cpu"
+def _w_is_mps(self): return _wrapper_meta(self).device.type == "mps"
+def _w_is_xpu(self): return _wrapper_meta(self).device.type == "xpu"
+def _w_is_meta(self): return _wrapper_meta(self).device.type == "meta"
+def _w_layout(self): return _wrapper_meta(self).layout
+def _w_element_size(self): return _dtype_element_size(_wrapper_meta(self).dtype)
+def _w_is_contiguous(self, memory_format=None):
+    meta = _wrapper_meta(self)
+    return meta.strides == _compute_contiguous_strides(meta.shape)
+def _w_requires_grad_get(self): return _wrapper_meta(self).requires_grad
+def _w_requires_grad_set(self, value):
+    flag = bool(value)
+    _wrapper_meta(self).requires_grad = flag
+    if flag:
+        jt.Var.start_grad(self)
+    else:
+        jt.Var.stop_grad(self)
+def _w_requires_grad_(self, requires_grad=True):
+    _w_requires_grad_set(self, requires_grad)
+    return self
+
+
+def _w_detach(self):
+    torch_mod = compatibility_owner(jt)
+    _, res = dispatch_subclass_op(torch_mod.Tensor.detach, torch_mod.ops.aten.detach.default, (self,), {})
+    return res
+
+
+def _w_clone(self, *, memory_format=None):
+    torch_mod = compatibility_owner(jt)
+    kw = {} if memory_format is None else {"memory_format": memory_format}
+    _, res = dispatch_subclass_op(torch_mod.Tensor.clone, torch_mod.ops.aten.clone.default, (self,), kw)
+    return res
+
+
+def _w_contiguous(self, memory_format=None):
+    torch_mod = compatibility_owner(jt)
+    kw = {} if memory_format is None else {"memory_format": memory_format}
+    _, res = dispatch_subclass_op(torch_mod.Tensor.contiguous, torch_mod.ops.aten.contiguous.default, (self,), kw)
+    return res
+
+
+def _w_copy_(self, src, non_blocking=False):
+    torch_mod = compatibility_owner(jt)
+    kw = {"non_blocking": non_blocking} if non_blocking else {}
+    _, res = dispatch_subclass_op(torch_mod.Tensor.copy_, torch_mod.ops.aten.copy_.default, (self, src), kw)
+    return self if res is None else res
+
+
+def _w_to(self, *args, **kwargs):
+    torch_mod = compatibility_owner(jt)
+    aten = torch_mod.ops.aten
+    handled, res = dispatch_torch_function(torch_mod.Tensor.to, (self,) + args, kwargs)
+    if handled:
+        return res
+    try:
+        handled, res = dispatch_torch_dispatch(aten._to_copy.default, (self,) + args, kwargs)
+        if handled:
+            return res
+    except NotImplementedError as exc:
+        swallowed("torch/wrapper_subclass.py _w_to: fallback to aten.to.dtype_layout", exc)
+        dev, dt, _, _ = torch_mod._C._nn._parse_to(*args, **kwargs)
+        to_kw = {}
+        if dev is not None:
+            to_kw["device"] = torch_mod.device(dev)
+        if dt is not None:
+            to_kw["dtype"] = dt
+        handled, res = dispatch_torch_dispatch(aten.to.dtype_layout, (self,), to_kw)
+        if handled:
+            return res
+        raise
+
+
+def _w_cpu(self, memory_format=None): return self.to("cpu")
+def _w_cuda(self, device=None, non_blocking=False, memory_format=None):
+    return self.to("cuda" if device is None else device, non_blocking=non_blocking)
+def _w_float(self): return self.to(dtype=compatibility_owner(jt).float32)
+def _w_half(self): return self.to(dtype=compatibility_owner(jt).float16)
+def _w_bfloat16(self): return self.to(dtype=compatibility_owner(jt).bfloat16)
+def _w_double(self): return self.to(dtype=compatibility_owner(jt).float64)
+
+
+def _w_is_pinned(self, device=None):
+    torch_mod = compatibility_owner(jt)
+    handled, res = dispatch_subclass_op(torch_mod.Tensor.is_pinned, torch_mod.ops.aten.is_pinned.default, (self,), {})
+    return res if handled else _wrapper_meta(self).pin_memory
+
+
+def _w_pin_memory(self, device=None):
+    torch_mod = compatibility_owner(jt)
+    _, res = dispatch_subclass_op(torch_mod.Tensor.pin_memory, torch_mod.ops.aten._pin_memory.default, (self,), {})
+    return res
+
+
+def _w_select(self, dim, index):
+    torch_mod = compatibility_owner(jt)
+    _, res = dispatch_subclass_op(
+        torch_mod.select, torch_mod.ops.aten.select.int,
+        (self, _operator.index(dim), _operator.index(index)), {},
+    )
+    return res
+
+
+def _w_t(self):
+    torch_mod = compatibility_owner(jt)
+    _, res = dispatch_subclass_op(torch_mod.Tensor.t, torch_mod.ops.aten.t.default, (self,), {})
+    return res
+
+
+def _w_transpose(self, dim0, dim1):
+    torch_mod = compatibility_owner(jt)
+    _, res = dispatch_subclass_op(
+        torch_mod.Tensor.transpose, torch_mod.ops.aten.transpose.int,
+        (self, _operator.index(dim0), _operator.index(dim1)), {},
+    )
+    return res
+
+
+def _w_view(self, *shape):
+    torch_mod = compatibility_owner(jt)
+    target_shape = list(shape[0]) if (len(shape) == 1 and isinstance(shape[0], (tuple, list))) else list(shape)
+    _, res = dispatch_subclass_op(torch_mod.Tensor.view, torch_mod.ops.aten.view.default, (self, target_shape), {})
+    return res
+
+
+def _w_reshape(self, *shape):
+    torch_mod = compatibility_owner(jt)
+    target_shape = list(shape[0]) if (len(shape) == 1 and isinstance(shape[0], (tuple, list))) else list(shape)
+    _, res = dispatch_subclass_op(torch_mod.Tensor.reshape, torch_mod.ops.aten.reshape.default, (self, target_shape), {})
+    return res
+
+
+def _w_getitem(self, item):
+    torch_mod = compatibility_owner(jt)
+    handled, res = dispatch_torch_function(torch_mod.Tensor.__getitem__, (self, item), {})
+    if handled:
+        return res
+    idx_tuple = item if isinstance(item, tuple) else (item,)
+    if any(x is Ellipsis for x in idx_tuple):
+        non_none = sum(1 for x in idx_tuple if x is not Ellipsis and x is not None)
+        fill = max(0, self.ndim - non_none)
+        expanded, replaced = [], False
+        for x in idx_tuple:
+            if x is Ellipsis and not replaced:
+                expanded.extend([slice(None)] * fill)
+                replaced = True
+            else:
+                expanded.append(x)
+        idx_tuple = tuple(expanded)
+    if any(isinstance(x, jt.Var) for x in idx_tuple):
+        indices = [None if isinstance(x, slice) and x == slice(None) else x for x in idx_tuple]
+        _, res = dispatch_torch_dispatch(torch_mod.ops.aten.index.Tensor, (self, indices), {})
+        return res
+    cur, dim, aten = self, 0, torch_mod.ops.aten
+    for x in idx_tuple:
+        if isinstance(x, slice):
+            if x.start is None and x.stop is None and x.step in (None, 1):
+                dim += 1
+                continue
+            start = 0 if x.start is None else int(x.start)
+            stop = cur.shape[dim] if x.stop is None else int(x.stop)
+            step = 1 if x.step is None else int(x.step)
+            if start < 0:
+                start = max(0, cur.shape[dim] + start)
+            if stop < 0:
+                stop = max(0, cur.shape[dim] + stop)
+            _, cur = dispatch_torch_dispatch(aten.slice.Tensor, (cur, dim, start, stop, step), {})
+            dim += 1
+        elif isinstance(x, int):
+            idx = int(x)
+            if idx < 0:
+                idx += cur.shape[dim]
+            _, cur = dispatch_torch_dispatch(aten.select.int, (cur, dim, idx), {})
+        else:
+            raise NotImplementedError(
+                "Unsupported index type %s for wrapper subclass %s"
+                % (type(x).__name__, type(self).__name__)
+            )
+    return cur
+
+
+class _BinaryWrapperMethod:
+    """Descriptor dispatching a binary operator through ``dispatch_subclass_op``."""
+
+    def __init__(self, torch_name, aten_name, aten_overload, reverse=False):
+        self._torch_name = torch_name
+        self._aten_name = aten_name
+        self._aten_overload = aten_overload
+        self._reverse = reverse
+
+    def __call__(self, self_obj, other):
+        torch_mod = compatibility_owner(jt)
+        torch_fn = getattr(torch_mod, self._torch_name)
+        aten_op = getattr(getattr(torch_mod.ops.aten, self._aten_name), self._aten_overload)
+        args = (other, self_obj) if self._reverse else (self_obj, other)
+        handled, res = dispatch_subclass_op(torch_fn, aten_op, args, {})
+        return res if handled else NotImplemented
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        from functools import partial
+        return partial(self.__call__, instance)
+
+
+def _w_jt_op_dispatch(self, op_name, *args, **kwargs):
+    torch_mod = compatibility_owner(jt)
+    if op_name == "linear":
+        return torch_mod.nn.functional.linear(args[0], args[1], args[2])
+    if op_name == "embedding":
+        weight, indices, pad, max_norm, norm_type, scale_grad, sparse = args
+        return torch_mod.nn.functional.embedding(
+            indices, weight, padding_idx=pad, max_norm=max_norm,
+            norm_type=norm_type, scale_grad_by_freq=scale_grad, sparse=sparse,
+        )
+    raise NotImplementedError("Unsupported native op dispatch %r" % op_name)
+
+
+def _rebuild_wrapper_subclass(cls, flattened_dict, metadata, outer_size, outer_stride, is_param):
+    rebuilt = cls.__tensor_unflatten__(flattened_dict, metadata, outer_size, outer_stride)
+    if is_param:
+        rebuilt._is_param = True
+    return rebuilt
+
+
+def _w_deepcopy(self, memo):
+    if hasattr(self, "__tensor_flatten__") and hasattr(type(self), "__tensor_unflatten__"):
+        tensor_names, metadata = self.__tensor_flatten__()
+        copied_tensors = {name: _deepcopy(getattr(self, name), memo) for name in tensor_names}
+        rebuilt = type(self).__tensor_unflatten__(
+            copied_tensors, _deepcopy(metadata, memo), self.shape, self.stride()
+        )
+        if getattr(self, "_is_param", False):
+            rebuilt._is_param = True
+        memo[id(self)] = rebuilt
+        return rebuilt
+    return self.clone()
+
+
+def _w_reduce_ex(self, proto):
+    if hasattr(self, "__tensor_flatten__") and hasattr(type(self), "__tensor_unflatten__"):
+        tensor_names, metadata = self.__tensor_flatten__()
+        flattened = {name: getattr(self, name) for name in tensor_names}
+        return (
+            _rebuild_wrapper_subclass,
+            (type(self), flattened, metadata, self.shape, self.stride(),
+             bool(getattr(self, "_is_param", False))),
+        )
+    return object.__reduce_ex__(self, proto)
+
+
+_WRAPPER_PROPERTIES = (
+    ("shape", property(_w_shape)),
+    ("ndim", property(_w_ndim)),
+    ("dtype", property(_w_dtype)),
+    ("device", property(_w_device)),
+    ("is_cuda", property(_w_is_cuda)),
+    ("is_cpu", property(_w_is_cpu)),
+    ("is_mps", property(_w_is_mps)),
+    ("is_xpu", property(_w_is_xpu)),
+    ("is_meta", property(_w_is_meta)),
+    ("layout", property(_w_layout)),
+    ("requires_grad", property(_w_requires_grad_get, _w_requires_grad_set)),
+)
+
+_WRAPPER_METHODS = (
+    ("dim", _w_dim), ("size", _w_size), ("numel", _w_numel),
+    ("stride", _w_stride), ("storage_offset", _w_storage_offset),
+    ("element_size", _w_element_size), ("is_contiguous", _w_is_contiguous),
+    ("requires_grad_", _w_requires_grad_), ("detach", _w_detach),
+    ("clone", _w_clone), ("contiguous", _w_contiguous), ("copy_", _w_copy_),
+    ("to", _w_to), ("cpu", _w_cpu), ("cuda", _w_cuda),
+    ("float", _w_float), ("half", _w_half), ("bfloat16", _w_bfloat16), ("double", _w_double),
+    ("is_pinned", _w_is_pinned), ("pin_memory", _w_pin_memory),
+    ("select", _w_select), ("t", _w_t), ("transpose", _w_transpose),
+    ("view", _w_view), ("reshape", _w_reshape), ("__getitem__", _w_getitem),
+    ("__add__", _BinaryWrapperMethod("add", "add", "Tensor", False)),
+    ("__radd__", _BinaryWrapperMethod("add", "add", "Tensor", True)),
+    ("__sub__", _BinaryWrapperMethod("sub", "sub", "Tensor", False)),
+    ("__rsub__", _BinaryWrapperMethod("sub", "sub", "Tensor", True)),
+    ("__mul__", _BinaryWrapperMethod("mul", "mul", "Tensor", False)),
+    ("__rmul__", _BinaryWrapperMethod("mul", "mul", "Tensor", True)),
+    ("__truediv__", _BinaryWrapperMethod("div", "div", "Tensor", False)),
+    ("__matmul__", _BinaryWrapperMethod("matmul", "mm", "default", False)),
+    ("__rmatmul__", _BinaryWrapperMethod("matmul", "mm", "default", True)),
+    ("__deepcopy__", _w_deepcopy), ("__reduce_ex__", _w_reduce_ex),
+    ("_jt_op_dispatch", _w_jt_op_dispatch),
+)
+
+
+def _has_user_override(cls, name, base_tensor_type, var_type):
+    for base in cls.__mro__:
+        if base is base_tensor_type or base is var_type or base is object:
+            break
+        if name in base.__dict__:
+            return True
+    return False
+
+
+def _ensure_wrapper_subclass_protocol(cls, backend):
+    if cls.__dict__.get("_torch_wrapper_protocol_installed", False):
+        return
+    base_tensor_type = compatibility_owner(backend).Tensor
+    var_type = backend.Var
+    for name, prop in _WRAPPER_PROPERTIES:
+        if not _has_user_override(cls, name, base_tensor_type, var_type):
+            setattr(cls, name, prop)
+    for name, method in _WRAPPER_METHODS:
+        if not _has_user_override(cls, name, base_tensor_type, var_type):
+            setattr(cls, name, method)
+    cls._torch_wrapper_protocol_installed = True
+
+
+def tensor_make_wrapper_subclass(
+    cls, size, strides=None, storage_offset=None, memory_format=None,
+    dtype=None, layout=None, device=None, pin_memory=False, requires_grad=False,
+    dispatch_sizes_strides_policy=None, dispatch_device=False,
+    dispatch_layout=False, _custom_metadata=None,
+):
+    """Create a wrapper ``torch.Tensor`` subclass carrying logical metadata."""
+    from .frontend import tensor_frontend
+
+    backend = getattr(cls, "_frontend_backend", None)
+    if backend is None or not issubclass(cls, backend.Var):
+        raise TypeError("_make_wrapper_subclass expects a Torch Tensor subclass")
+    shape_tuple = (int(size),) if isinstance(size, int) else tuple(_operator.index(s) for s in size)
+    shape = _TorchSize(shape_tuple)
+    resolved_strides = (_compute_contiguous_strides(shape_tuple) if strides is None
+                        else tuple(_operator.index(s) for s in strides))
+    torch_mod = compatibility_owner(backend)
+    resolved_dtype = _resolve_torch_dtype(torch_mod, dtype)
+    resolved_device = _resolve_torch_device(torch_mod, device)
+    resolved_layout = torch_mod.strided if layout is None else layout
+
+    _ensure_wrapper_subclass_protocol(cls, backend)
+
+    with tensor_frontend(cls, device=resolved_device):
+        value = backend.empty((0,), dtype="float32")
+    if not requires_grad:
+        value.stop_grad()
+    else:
+        value.requires_grad = True
+    object.__setattr__(
+        value, "_torch_wrapper_meta",
+        _WrapperMeta(
+            shape=shape, strides=resolved_strides, dtype=resolved_dtype,
+            device=resolved_device, layout=resolved_layout,
+            storage_offset=0 if storage_offset is None else int(storage_offset),
+            requires_grad=bool(requires_grad), pin_memory=bool(pin_memory),
+        ),
+    )
+    return value

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Python.h>
+#include "core/common.h"
 
 namespace jittor {
 
@@ -14,6 +15,37 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
 
 // Copy a materialized graph output into caller-owned CUDA storage.
 // @pyjt(_try_snapshot_cuda_step_output)
-PyObject* try_snapshot_cuda_step_output(PyObject* source);
+PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad=false);
+
+// Attach a backward-raising Tapes edge from `sources` to `value` without
+// constructing per-input TapeOps.
+// @pyjt(_tag_replayed_result)
+PyObject* tag_replayed_result(PyObject* value, PyObject* sources);
+
+// Build an opaque fast-replay descriptor for a CUDA-Graph StepCapture
+// (supports both stateless inference and stateful training/decode steps).
+// Returns None when the signature/output layout should use the general path.
+// @pyjt(_build_fast_cuda_step_replay)
+PyObject* build_fast_cuda_step_replay(
+    int64 graph_handle, int64 pool_handle, bool guard_external_backward,
+    bool expect_no_grad, PyObject* pos_args, PyObject* kwargs, PyObject* targets,
+    PyObject* pending_roots, PyObject* folded_leaves, PyObject* grad_leaves,
+    PyObject* const_inputs, PyObject* state_holders, PyObject* state_olds,
+    PyObject* guards, PyObject* prologue_hooks, PyObject* out_requires_grad,
+    PyObject* diff_leaves, PyObject* graph_outs, int output_kind,
+    PyObject* object_arguments=nullptr, PyObject* scalar_guards=nullptr,
+    PyObject* leaf_ptr_guards=nullptr);
+
+// Check whether `(args, kwargs)` matches the captured signature of a
+// FastCudaStepReplay capsule without executing the replay.
+// @pyjt(_match_fast_cuda_step_replay_args)
+bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObject* kwargs);
+
+// Execute a CUDA-Graph StepCapture replay in a single C++ call:
+// validate signature/guards/state/leaves, run prologue, stage inputs, launch
+// CUDA graph, and snapshot outputs on one compute-stream acquisition.
+// Returns None on any miss so the Python fallback handles it.
+// @pyjt(_try_fast_cuda_step_replay)
+PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs);
 
 } // namespace jittor

@@ -254,6 +254,69 @@ def _as_list(x):
     return list(x)
 
 
+def _is_complex_var(var):
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    return isinstance(var, jt.Var) and _dtype_name(var.dtype).startswith("complex")
+
+
+class _VJPSeed(jt.Function):
+    """Form the real VJP inner product without differentiating ``seed`` in this pass."""
+
+    def execute(self, out, seed):
+        self._seed = seed
+        if _is_complex_var(out):
+            return (out * seed.conj()).real.sum()
+        return (out * seed).sum()
+
+    def grad(self, grad_out):
+        return grad_out * self._seed, None
+
+
+def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
+    if weight is None:
+        if not allow_non_scalar_none and isinstance(out, jt.Var) and out.numel() != 1:
+            raise RuntimeError(
+                "grad can be implicitly created only for scalar outputs "
+                "(got output shape(s) %s); pass grad_outputs="
+                % str(tuple(out.shape)))
+        return out.real.sum() if _is_complex_var(out) else out.sum()
+    w = weight if isinstance(weight, jt.Var) else jt.array(weight)
+    if tuple(w.shape) != tuple(out.shape):
+        raise RuntimeError(
+            "Mismatch in shape: grad_output[0] has a shape of %s and "
+            "output[0] has a shape of %s." % (tuple(w.shape), tuple(out.shape)))
+    w = w.cast(out.dtype)
+    if create_graph and getattr(w, "requires_grad", False):
+        return _VJPSeed()(out, w)
+    w_det = w.detach()
+    w_det.stop_grad()
+    if _is_complex_var(out):
+        return (out * w_det.conj()).real.sum()
+    return (out * w_det).sum()
+
+
+def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
+    if gos is None:
+        terms = [
+            _vjp_term(o, None, create_graph=create_graph,
+                      allow_non_scalar_none=allow_non_scalar_none)
+            for o in outs
+        ]
+    else:
+        if len(gos) != len(outs):
+            raise RuntimeError(
+                "got %d grad_outputs for %d outputs" % (len(gos), len(outs)))
+        terms = [
+            _vjp_term(o, w, create_graph=create_graph,
+                      allow_non_scalar_none=allow_non_scalar_none)
+            for o, w in zip(outs, gos)
+        ]
+    loss = terms[0]
+    for term in terms[1:]:
+        loss = loss + term
+    return loss
+
+
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
          create_graph=False, only_inputs=True, allow_unused=None,
          is_grads_batched=False, materialize_grads=False, **kw):
@@ -265,22 +328,6 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     ins = _as_list(inputs)
     if any(not o._has_gradient_edge() for o in outs):
         raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
-    if grad_outputs is None:
-        # torch: "grad can be implicitly created only for scalar outputs".
-        # This used to sum every output element, i.e. silently assume a
-        # grad_output of ones -- a different vector-Jacobian product from
-        # the one the caller forgot to specify, with no error.
-        non_scalar = [tuple(o.shape) for o in outs
-                      if isinstance(o, jt.Var) and o.numel() != 1]
-        if non_scalar:
-            raise RuntimeError(
-                "grad can be implicitly created only for scalar outputs "
-                "(got output shape(s) %s); pass grad_outputs="
-                % ", ".join(str(shape) for shape in non_scalar))
-        loss = outs[0].sum() if len(outs) == 1 else sum(o.sum() for o in outs)
-    else:
-        gos = _as_list(grad_outputs)
-        loss = sum((o * w).sum() for o, w in zip(outs, gos))
     # torch keeps these two separate: retain_graph decides whether the graph
     # survives the call, create_graph decides whether the RETURNED grads are
     # themselves differentiable. Folding create_graph into retain_graph made
@@ -292,9 +339,62 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
             "materialize_grads=True, but got: allow_unused=False.")
     allow_unused = bool(materialize_grads) if allow_unused is None \
         else bool(allow_unused)
-    with _create_graph_scope(create_graph):
-        with _backward_callbacks():
-            gs = list(jt.core.grad_optional(loss, ins, rg))
+    if is_grads_batched:
+        if grad_outputs is None:
+            raise RuntimeError(
+                "grad_outputs must be provided when is_grads_batched=True")
+        batched_gos = _as_list(grad_outputs)
+        if len(batched_gos) != len(outs):
+            raise RuntimeError(
+                "got %d grad_outputs for %d outputs" % (len(batched_gos), len(outs)))
+        batch_size = None
+        norm_gos = []
+        for o, w in zip(outs, batched_gos):
+            if w is None:
+                raise RuntimeError(
+                    "grad_outputs cannot contain None when is_grads_batched=True")
+            w_var = w if isinstance(w, jt.Var) else jt.array(w)
+            if w_var.ndim < 1 or tuple(w_var.shape[1:]) != tuple(o.shape):
+                raise RuntimeError(
+                    "Mismatch in batched grad_output shape %s for output shape %s"
+                    % (tuple(w_var.shape), tuple(o.shape)))
+            if batch_size is None:
+                batch_size = int(w_var.shape[0])
+            elif int(w_var.shape[0]) != batch_size:
+                raise RuntimeError(
+                    "All batched grad_outputs must share the same batch size")
+            norm_gos.append(w_var)
+        per_batch = []
+        for idx in range(batch_size):
+            slice_gos = [w[idx] for w in norm_gos]
+            per_batch.append(grad(
+                outs, ins, grad_outputs=slice_gos,
+                retain_graph=(True if idx + 1 < batch_size else rg),
+                create_graph=create_graph, only_inputs=only_inputs,
+                allow_unused=allow_unused, is_grads_batched=False,
+                materialize_grads=materialize_grads))
+        stacked = []
+        for inp_idx, inp in enumerate(ins):
+            items = [row[inp_idx] for row in per_batch]
+            if all(item is None for item in items):
+                stacked.append(None)
+            elif batch_size == 0:
+                empty = jt.zeros((0,) + tuple(inp.shape), dtype=inp.dtype)
+                if create_graph:
+                    empty.start_grad()
+                else:
+                    empty.stop_grad()
+                stacked.append(empty)
+            else:
+                stacked.append(jt.stack(items, dim=0))
+        return tuple(stacked)
+    gos = None if grad_outputs is None else _as_list(grad_outputs)
+    with jt.enable_grad():
+        loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
+                               allow_non_scalar_none=False)
+        with _create_graph_scope(create_graph):
+            with _backward_callbacks():
+                gs = list(jt.core.grad_optional(loss, ins, rg))
     missing = [i for i, value in enumerate(gs) if value is None]
     if missing and materialize_grads:
         for i in missing:
@@ -468,14 +568,28 @@ def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True
 def backward(tensors, grad_tensors=None, retain_graph=None,
              create_graph=False, inputs=None, **kw):
     # torch.autograd.backward(tensors, ...) accumulates grads into leaf
-    # .grad. Route each tensor through Var.backward (the optimizer bridge /
-    # no-optimizer leaf path installed on Var).
+    # .grad in a single backward traversal so hooks fire once and
+    # retain_graph=False can differentiate multiple roots together.
     ts = _as_list(tensors)
+    if not ts:
+        return None
     gts = None if grad_tensors is None else _as_list(grad_tensors)
-    for i, t in enumerate(ts):
-        gt = None if gts is None else gts[i]
-        t.backward(gradient=gt, retain_graph=retain_graph,
-                    create_graph=create_graph)
+    if gts is not None and len(gts) != len(ts):
+        raise RuntimeError(
+            "got %d grad_tensors for %d tensors" % (len(gts), len(ts)))
+    if len(ts) == 1:
+        gt = None if gts is None else gts[0]
+        ts[0].backward(gradient=gt, retain_graph=retain_graph,
+                       create_graph=create_graph, inputs=inputs)
+        return None
+    if any(not t.requires_grad or not t._has_gradient_edge() for t in ts):
+        raise RuntimeError(
+            "element 0 of tensors does not require grad and does not have a grad_fn")
+    with jt.enable_grad():
+        loss = _build_vjp_loss(ts, gts, create_graph=bool(create_graph),
+                               allow_non_scalar_none=True)
+    loss.backward(retain_graph=retain_graph, create_graph=create_graph,
+                  inputs=inputs)
     return None
 
 

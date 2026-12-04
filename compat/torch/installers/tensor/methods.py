@@ -3,6 +3,7 @@ from ...fidelity import Fidelity, register_api_bindings, register_fidelity
 from ....transaction import set_attr
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+from . import interleaved_rope
 from .method_api import (
     _CAST_APIS, _UNARY_INPLACE_APIS,
     _api_fill,
@@ -257,6 +258,16 @@ def _bind_native_binary(jt, natives, mark_cpu_like):
     method_api._FAST_BINARY = jt.core._fast_binary
 
 
+def _api_iter(self):
+    if not self.ndim:
+        raise TypeError("iteration over a 0-d tensor")
+    elems = self.unbind(0)
+    if self.placement_backend == 1:
+        from jittor.backends.cuda.kernels.indexing.host_cache import tag_iter_elements
+        elems = tag_iter_elements(self, elems)
+    return iter(elems)
+
+
 def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # Var.dtype natively returns jittor's NanoString, which is unhashable and
     # not == to torch dtype objects. Return the canonical immutable frontend
@@ -265,10 +276,9 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     _owner = _import_module(__package__)
     _bind_native_fast_paths(_owner.jt)
     _NativeVar = _owner.jt.Var
-    _native_item = _type_attribute(_NativeVar, "item")
-    _native_cpu_copy = _type_attribute(_NativeVar, "cpu")
     _install_expand_shape_adapter(Var)
     _install_expand_as_grad_adapter(Var)
+    Var.__iter__ = _api_iter
     _native_operators = {name: getattr(Var, name, None)
                          for name in (*_BINARY_APIS, '__ne__')}
     _bind_native_binary(_owner.jt, _native_operators, _owner._mark_cpu_like)
@@ -614,6 +624,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     for name, implementation in _CAST_APIS.items():
         setattr(Var, name, implementation)
 
+    Var.flatten = interleaved_rope.flatten
+
     # torch's Tensor.type(): with a dtype/typed-tensor-name it casts; with no
     # argument it returns the torch type-NAME string ('torch.FloatTensor' ...).
     Var.type = _var_type
@@ -787,8 +799,6 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         '_native_norm': locals().get('_native_norm'),
         '_native_numpy': locals().get('_native_numpy'),
         '_native_array': locals().get('_native_array'),
-        '_native_item': _native_item,
-        '_native_cpu_copy': _native_cpu_copy,
         '_native_requires_grad': locals().get('_native_requires_grad'),
         '_native_inplace_version': _type_attribute(Var, 'inplace_version'),
         '_native_squeeze': locals().get('_native_squeeze'),

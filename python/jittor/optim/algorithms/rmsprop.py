@@ -36,6 +36,7 @@ class RMSprop(Optimizer):
 
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
         values = group["values"] = []
         for p in group["params"]:
             values.append(_state_buffer(p))
@@ -43,6 +44,7 @@ class RMSprop(Optimizer):
 
     def step(self, loss=None, retain_graph=False):
         self.pre_step(loss, retain_graph)
+        absent = getattr(self, "_absent_grads", ())
         for pg in self.param_groups:
             # get arguments from each param_groups
             lr = pg.get("lr", self.lr)
@@ -50,7 +52,8 @@ class RMSprop(Optimizer):
             alpha = pg.get("alpha", self.alpha)
             weight_decay = pg.get("weight_decay", self.weight_decay)
             for p, g, v in zip(pg["params"], pg["grads"], pg["values"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
+                if not _param_requires_grad(p) or not _grad_matches_param(p, g) or id(p) in absent:
+                    continue
                 # RMSprop's L2 penalty contributes to the accumulated square
                 # average as well as the parameter update; keep .grad intact.
                 if weight_decay != 0:

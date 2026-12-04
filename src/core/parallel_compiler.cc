@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -132,6 +133,7 @@ struct CompileTask {
     // exists for a cache miss, and a cache miss is about to invoke a C++
     // compiler.
     string description;
+    bool is_user_code = false;
 };
 
 struct CompileResult {
@@ -196,11 +198,10 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         const char* op_kind = nullptr;
         try {
         if (op->type() != OpType::other) {
-            op = &fused_op;
-            is_fused_op = true;
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
             root = fuse_ops[rr-1];
-            load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+            op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+            is_fused_op = op == &fused_op;
         }
         // `op`, never `fused_op.ops`. Printing the sub-operator list walks
         // every `Op*` in it, and that is exactly what was crashing in both
@@ -256,7 +257,8 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         } else {
             task_rid = rid;
         }
-        tasks.push_back({task_rid, string(jit_key), describe()});
+        bool is_user_code = !is_fused_op && op->name() && !std::strcmp(op->name(), "code");
+        tasks.push_back({task_rid, string(jit_key), describe(), is_user_code});
 
 
         LOGvv << "Op needs compile:" << op;
@@ -289,9 +291,19 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
             }
             const char* named = op_desc.size() ? op_desc.c_str()
                 : op_kind ? op_kind : "(operator not yet identified)";
-            LOGf << "Compiling" << (is_fused_op ? "fused operator" : "operator")
-                << named << "(" >> (rid+1) << "of" << queue.size() >> ") failed."
-                << "\n\nReason: " >> e.what() >> source_note;
+            string reason = e.what();
+            bool is_user_code_err = (!is_fused_op && op_kind && !std::strcmp(op_kind, "code"))
+                || reason.find("jt.code source:") != string::npos
+                || reason.find("jt.code header:") != string::npos;
+            std::stringstream ss;
+            ss << "Compiling " << (is_fused_op ? "fused operator " : "operator ")
+               << named << " (" << (rid+1) << " of " << queue.size() << ") failed.";
+            if (!is_user_code_err && !dynamic_cast<const UserError*>(&e)) {
+                ss << "\nThis is a Jittor internal generated-kernel compilation failure, "
+                      "not a syntax error in your Python code.";
+            }
+            ss << "\n\nReason: " << reason << source_note;
+            throw_same_kind(e, ss.str());
         }
     }
     if (tasks.empty()) return;
@@ -374,6 +386,10 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
                 auto op_entry = OpCompiler::do_compile(op);
                 context->entry = op_entry;
                 string new_jit_key = op->get_jit_key(jkl);
+                const bool new_compiled_shapes = fused_op.get_loop_option("compile_shapes") != 0;
+                const bool prev_had_shapes = task.previous_jit_key.find("«shapes:") != string::npos;
+                CHECK(!new_compiled_shapes || prev_had_shapes)
+                    << "Shape-specialized fused kernel cannot be cached under a shape-agnostic key";
 
                 // compile relay operators
                 for (auto& vrg : context->vrm.relay_groups) {
@@ -410,14 +426,22 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
                 // `task.description`, not the Op pointers: see CompileTask.
                 // Dereferencing them here is what turned a reportable compile
                 // error into a segfault.
+                string reason = e.what();
+                bool is_user_code_err = task.is_user_code
+                    || reason.find("jt.code source:") != string::npos
+                    || reason.find("jt.code header:") != string::npos;
                 ss << "Compiling " << (is_fused_op ? "fused operator " : "operator ")
-                    << task.description << " (" << i+1 << " of " << n << ") failed."
-                    << "\n\nReason: " << e.what();
+                    << task.description << " (" << i+1 << " of " << n << ") failed.";
+                if (!is_user_code_err && !dynamic_cast<const UserError*>(&e)) {
+                    ss << "\nThis is a Jittor internal generated-kernel compilation failure, "
+                          "not a syntax error in your Python code.";
+                }
+                ss << "\n\nReason: " << reason;
                 if (prepared_key.size())
                     ss << "\n\ngenerated source: "
                         << Op::get_filename_from_jit_key(prepared_key, ".cc");
                 ss << '\n';
-                throw std::runtime_error(ss.str());
+                throw_same_kind(e, ss.str());
             } catch (...) {
                 cancelled.store(true, std::memory_order_release);
                 throw;

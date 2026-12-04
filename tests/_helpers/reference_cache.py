@@ -67,26 +67,42 @@ _fingerprint = None
 
 
 def source_fingerprint(root=None):
-    """A content hash of the implementation under ``python/jittor``.
+    """A content hash of the implementation trees that can change numeric outputs.
 
-    Content, not mtime: a checkout or a rebase rewrites mtimes without changing
-    a single number, and an mtime-keyed cache would throw away every entry on
-    every branch switch. Computed once per process (a few hundred files).
+    When ``root`` is omitted, covers ``python/jittor``, ``src``, and
+    ``backends`` so C++/CUDA kernel edits invalidate cached references as well
+    as Python edits. Content, not mtime: a checkout or a rebase rewrites
+    mtimes without changing a single number, and an mtime-keyed cache would
+    throw away every entry on every branch switch. Computed once per process.
     """
     global _fingerprint
     if root is None and _fingerprint is not None:
         return _fingerprint
-    base = Path(root) if root is not None else REPO_ROOT / "python" / "jittor"
+    if root is not None:
+        roots = (Path(root),)
+        rel_base = Path(root)
+    else:
+        roots = tuple(
+            candidate
+            for candidate in (
+                REPO_ROOT / "python" / "jittor",
+                REPO_ROOT / "src",
+                REPO_ROOT / "backends",
+            )
+            if candidate.exists()
+        )
+        rel_base = REPO_ROOT
     digest = hashlib.blake2b(digest_size=16)
-    for path in sorted(base.rglob("*")):
-        if not path.is_file() or path.suffix not in _FINGERPRINT_SUFFIXES:
-            continue
-        if any(part in _FINGERPRINT_SKIP_PARTS for part in path.parts):
-            continue
-        digest.update(path.relative_to(base).as_posix().encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
+    for base in roots:
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.suffix not in _FINGERPRINT_SUFFIXES:
+                continue
+            if any(part in _FINGERPRINT_SKIP_PARTS for part in path.parts):
+                continue
+            digest.update(path.relative_to(rel_base).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
     value = digest.hexdigest()
     if root is None:
         _fingerprint = value

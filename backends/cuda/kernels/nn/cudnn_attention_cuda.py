@@ -91,6 +91,8 @@ def _build(frontend):
 
 def _library():
     """The loaded library, or None when the cudnn frontend is not installed."""
+    if "library" in _state and _state.get("checked"):
+        return _state["library"]
     with _lock:
         if "library" not in _state:
             frontend = _frontend_include()
@@ -106,8 +108,10 @@ def _library():
                     _state["library"] = _build(frontend)
         library = _state["library"]
     if library is not None and not _state.get("checked"):
-        _state["checked"] = True
-        _warn_if_unusable()
+        from jittor._runtime import step_capture
+        if not step_capture.tracing():
+            _state["checked"] = True
+            _warn_if_unusable()
     return library
 
 
@@ -121,8 +125,8 @@ def _warn_if_unusable():
     """
     try:
         with jt.no_grad():
-            query = jt.randn((1, 2, 16, 64)).bfloat16().cuda()
-            key = jt.randn((1, 2, 16, 64)).bfloat16().cuda()
+            query = jt.zeros((1, 2, 16, 64), dtype="bfloat16").cuda()
+            key = jt.zeros((1, 2, 16, 64), dtype="bfloat16").cuda()
             usable = _supported(query, key, 0.125, False, False, None, 0)
     except Exception:
         return
@@ -157,33 +161,193 @@ int jt_cudnn_sdpa_backward(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_
 # in. `layout` has a bit per tensor (q 1, k 2, v 4) for one given to the kernel
 # as [batch, seq, heads, head_dim] -- the tensor a transpose view was taken of
 # -- rather than [batch, heads, seq, head_dim]; see cudnn_sdpa.cc.
-_Q, _K, _V = 1, 2, 4
+_Q, _K, _V, _PACKED_QKV, _TUNE_FORWARD, _DENSE_OUTPUT, _PACKED_KV = 1, 2, 4, 8, 16, 32, 64
 
 
 def _dims(layout):
+    if layout & _PACKED_QKV:
+        return ("in0->shape[0], in0->shape[3], in0->shape[3], in0->shape[1], "
+                "in0->shape[1], in0->shape[4]")
     q_seq, k_seq = layout & _Q, layout & _K
+    if layout & _PACKED_KV:
+        return ("in0->shape[0], in0->shape[%d], in1->shape[3], in0->shape[%d], "
+                "in1->shape[1], in0->shape[3]" % (2 if q_seq else 1, 1 if q_seq else 2))
     return ("in0->shape[0], in0->shape[%d], in1->shape[%d], in0->shape[%d], "
             "in1->shape[%d], in0->shape[3]" % (2 if q_seq else 1, 2 if k_seq else 1,
                                                1 if q_seq else 2, 1 if k_seq else 2))
 
 
 def _logical(t, seq_major):
+    if len(t.shape) == 5:
+        b, s, _, h, d = (int(size) for size in t.shape)
+        return (b, h, s, d)
     b, x, y, d = (int(size) for size in t.shape)
     return (b, y, x, d) if seq_major else (b, x, y, d)
 
 
-def _physical(t):
+def _dense_storage_layout(tensor):
+    """Return ``(root, strides, offset)`` for a non-negative-stride view of a dense Var."""
+    strides = tuple(int(s) for s in tensor._storage_strides())
+    if (any(int(n) == 0 for n in tensor.shape)
+            or strides[-1] != 1 or any(s < 0 for s in strides)):
+        return None
+    root = tensor
+    seen = set()
+    while not root._storage_is_contiguous():
+        if id(root) in seen:
+            return None
+        seen.add(id(root))
+        parent = root._view_base_object()
+        if not isinstance(parent, jt.Var):
+            return None
+        root = parent
+    if (_jittor_dtype_name(root.dtype) != _jittor_dtype_name(tensor.dtype)
+            or int(root.placement_backend) != int(tensor.placement_backend)):
+        return None
+    if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
+        return None
+    offset = int(tensor._storage_offset()) - int(root._storage_offset())
+    end = offset + sum((int(n) - 1) * s for n, s in zip(tensor.shape, strides))
+    if offset < 0 or end >= int(root.numel()):
+        return None
+    return root, strides, offset
+
+
+def _packed_qkv_view(query, key, value):
+    """Return a dense ``(b, s, 3, h, d)`` view if ``q, k, v`` are slices of one
+    packed QKV projection ``[b, s, 3, h, d]`` (or ``[b, s, 3*h*d]``), else None.
+    """
+    if tuple(query.shape) != tuple(key.shape) or tuple(query.shape) != tuple(value.shape):
+        return None
+    b, h, s, d = (int(size) for size in query.shape)
+    if b <= 0 or h <= 0 or s <= 0 or d <= 0:
+        return None
+    if all(t._storage_is_contiguous() for t in (query, key, value)):
+        return None
+    layouts = [_dense_storage_layout(t) for t in (query, key, value)]
+    if any(layout is None for layout in layouts):
+        return None
+    roots = [layout[0] for layout in layouts]
+    if roots[0].var_ptr != roots[1].var_ptr or roots[0].var_ptr != roots[2].var_ptr:
+        return None
+    root = roots[0]
+    if int(root.numel()) != b * s * 3 * h * d:
+        return None
+    offsets = [layout[2] for layout in layouts]
+    if offsets != [0, h * d, 2 * h * d]:
+        return None
+    expected = (3 * s * h * d, d, 3 * h * d, 1)
+    for _, st, _ in layouts:
+        if len(st) != 4:
+            return None
+        for dim_size, actual_s, exp_s in zip((b, h, s, d), st, expected):
+            if dim_size > 1 and actual_s != exp_s:
+                return None
+    return root.detach().reshape((b, s, 3, h, d))
+
+
+def _packed_kv_view(key, value):
+    """Return a dense ``(b, s, 2, h, d)`` view if ``k, v`` are slices of one
+    packed KV projection ``[b, s, 2, h, d]`` (or ``[b, s, 2*h*d]``), else None.
+    """
+    if tuple(key.shape) != tuple(value.shape):
+        return None
+    b, h, s, d = (int(size) for size in key.shape)
+    if b <= 0 or h <= 0 or s <= 0 or d <= 0:
+        return None
+    if key._storage_is_contiguous() and value._storage_is_contiguous():
+        return None
+    layouts = [_dense_storage_layout(t) for t in (key, value)]
+    if any(layout is None for layout in layouts):
+        return None
+    if layouts[0][0].var_ptr != layouts[1][0].var_ptr:
+        return None
+    root = layouts[0][0]
+    if int(root.numel()) != b * s * 2 * h * d:
+        return None
+    if [layout[2] for layout in layouts] != [0, h * d]:
+        return None
+    expected = (2 * s * h * d, d, 2 * h * d, 1)
+    for _, st, _ in layouts:
+        if len(st) != 4:
+            return None
+        for dim_size, actual_s, exp_s in zip((b, h, s, d), st, expected):
+            if dim_size > 1 and actual_s != exp_s:
+                return None
+    return root.detach().reshape((b, s, 2, h, d))
+
+
+def _physical(t, allow_pending=False):
     """(tensor, seq_major): the [b, s, h, d] source of a [b, h, s, d] transpose
     view, which the kernel reads in place, or `t` itself."""
     if not isinstance(t, jt.Var):
         return t, False
+    if (getattr(t, "_jittor_gradient_hooks", None)
+            or getattr(t, "_backward_hooks", None)
+            or getattr(t, "_retains_grad", False)
+            or getattr(t, "retains_grad", False)):
+        return t, False
+    if allow_pending:
+        pending = _pending_sequence_input(t)
+        if pending is not None:
+            return pending, True
     if tuple(t._transpose_view_axes()) == (0, 2, 1, 3):
-        return t._transpose_view_source(), True
+        source = t._transpose_view_source()
+        if source is not None:
+            return source, True
     # Whose view record went with its root's holder (see
     # `_producer_transpose_axes`): the graph still knows.
     if tuple(t._producer_transpose_axes()) == (0, 2, 1, 3):
-        return t._input(0), True
+        inputs = t._inputs()
+        if inputs:
+            return inputs[0], True
+    # Finished zero-copy strided view: strides identify dense [b, s, h, d].
+    if len(t.shape) == 4 and not t._storage_is_contiguous() and not t._storage_offset():
+        b, h, s, d = (int(size) for size in t.shape)
+        if min(b, h, s, d) > 0:
+            expected = (s * h * d, d, h * d, 1)
+            if not any(size > 1 and stride != exp
+                       for size, stride, exp in zip(t.shape, t._storage_strides(), expected)):
+                restored = t._storage_permute((0, 2, 1, 3))
+                if restored._storage_is_contiguous():
+                    return restored, True
     return t, False
+
+
+def _pending_sequence_input(tensor):
+    if not tensor._is_pending_contiguous():
+        return None
+    view = tensor._input(0)
+    # A detach may retain the strided storage through a CloneOp after the
+    # transpose's Python holder has died.
+    while view._producer_name() == "clone":
+        view = view._input(0)
+    source, sequence_major = _physical(view)
+    if sequence_major and source._storage_is_contiguous():
+        return source
+    return None
+
+
+def _version(tensor):
+    return tensor.var_ptr, tensor._saved_storage_version()
+
+
+def contiguous_attention_output(view):
+    """Produce the sequence-major copy requested from a pending SDPA result."""
+    if tuple(view._transpose_view_axes()) != (0, 2, 1, 3):
+        return None
+    output = view._view_base_object()
+    offer = getattr(output, "_jt_attention_output_layout", None)
+    if offer is None or output.is_finished:
+        return None
+    operands, versions, output_version, scale, layout = offer
+    if (tuple(view.shape) != (output.shape[0], output.shape[2], output.shape[1], output.shape[3])
+            or tuple(view._storage_strides()) != tuple(output._storage_strides()[i] for i in (0, 2, 1, 3))
+            or view._storage_offset() != output._storage_offset()
+            or _version(output) != output_version
+            or any(_version(tensor) != version for tensor, version in zip(operands, versions))):
+        return None
+    return _forward(*operands, scale, False, False, layout=layout)[0]
 
 
 def _header():
@@ -194,6 +358,15 @@ def _bias_dims(bias):
     return (0, 0) if bias is None else (int(bias.shape[0]), int(bias.shape[1]))
 
 
+def _bias_uses_io_dtype(library):
+    if "bias_uses_io_dtype" not in _state:
+        probe = library.jt_cudnn_sdpa_bias_uses_io_dtype
+        probe.argtypes = []
+        probe.restype = ctypes.c_int
+        _state["bias_uses_io_dtype"] = bool(probe())
+    return _state["bias_uses_io_dtype"]
+
+
 def _supported(query, key, scale, causal, training, bias=None, layout=0):
     bias_b, bias_h = _bias_dims(bias)
     shape = (tuple(query.shape), tuple(key.shape), _jittor_dtype_name(query.dtype),
@@ -201,21 +374,40 @@ def _supported(query, key, scale, causal, training, bias=None, layout=0):
              layout)
     answer = _supported_shapes.get(shape)
     if answer is None:
-        # Asked through the executor, with the handle and device the real call
-        # will use: cuDNN's own check_support is the only complete answer.
+        lib = _library()
+        if lib is None:
+            return False
         dtype = _DTYPES[shape[2]]
-        probe = jt.code(
-            (1,), "int32", [query, key],
-            cuda_header=_header(),
-            cuda_src=f"""
-            cudnnHandle_t handle = jittor::cudnn_bind_stream();
-            int64_t workspace = 0;
-            int ok = jt_cudnn_sdpa_supported(handle, {dtype}, {_dims(layout)}, {float(scale)!r}f,
-                                             {int(causal)}, {int(training)}, {layout},
-                                             {bias_b}, {bias_h}, &workspace);
-            cudaMemcpy(out0_p, &ok, sizeof(int), cudaMemcpyHostToDevice);
-            """)
-        answer = bool(probe.item())
+        b, h, sq, d = _logical(query, layout & _Q)
+        _, hk, skv, _ = _logical(key, layout & _K)
+        fn = getattr(lib, "jt_cudnn_sdpa_supported_host", None)
+        if fn is not None:
+            fn.argtypes = [
+                ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+            ]
+            fn.restype = ctypes.c_int
+            answer = bool(fn(dtype, b, h, hk, sq, skv, d, float(scale),
+                             int(causal), int(training), int(layout),
+                             int(bias_b), int(bias_h)))
+        else:
+            from jittor._runtime import step_capture
+            if step_capture.tracing():
+                return False
+            inputs = [query] if (layout & _PACKED_QKV) else [query, key]
+            probe = jt.code(
+                (1,), "int32", inputs,
+                cuda_header=_header(),
+                cuda_src=f"""
+                cudnnHandle_t handle = jittor::cudnn_bind_stream();
+                int64_t workspace = 0;
+                int ok = jt_cudnn_sdpa_supported(handle, {dtype}, {_dims(layout)}, {float(scale)!r}f,
+                                                 {int(causal)}, {int(training)}, {layout},
+                                                 {bias_b}, {bias_h}, &workspace);
+                cudaMemcpy(out0_p, &ok, sizeof(int), cudaMemcpyHostToDevice);
+                """)
+            answer = bool(probe.item())
         _supported_shapes[shape] = answer
     return answer
 
@@ -223,22 +415,57 @@ def _supported(query, key, scale, causal, training, bias=None, layout=0):
 def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     bias_b, bias_h = _bias_dims(bias)
-    b, h, sq, _ = _logical(query, layout & _Q)
+    packed_qkv = bool(layout & _PACKED_QKV)
+    packed_kv = bool(layout & _PACKED_KV)
+    b, h, sq, d = _logical(query, layout & _Q)
+    out_shape = (b, h, sq, d) if layout & _DENSE_OUTPUT else (
+        (b, sq, h, d) if packed_qkv else query.shape)
     stats_shape = (b, h, sq, 1)
     if _HEADER_TEXT[0] is None:
         _HEADER_TEXT[0] = _header()
+    inputs = (
+        [query] if packed_qkv else ([query, key] if packed_kv else [query, key, value])
+    ) + ([] if bias is None else [bias])
+    source = _forward_source(dtype, layout, float(scale), bool(causal), bool(training),
+                             bias is not None, bias_b, bias_h)
+    if _INFERENCE_CODE is not None and not training and jt.flags.no_grad:
+        return _INFERENCE_CODE(out_shape, query.dtype, inputs, source, _HEADER_TEXT[0]), None
     outputs = jt.code(
-        [query.shape, stats_shape] if training else [query.shape],
+        [out_shape, stats_shape] if training else [out_shape],
         [query.dtype, "float32"] if training else [query.dtype],
-        [query, key, value] + ([] if bias is None else [bias]),
+        inputs,
         cuda_header=_HEADER_TEXT[0],
-        cuda_src=_forward_source(dtype, layout, float(scale), bool(causal), bool(training),
-                                 bias is not None, bias_b, bias_h))
+        cuda_src=source)
     return outputs[0], (outputs[1] if training else None)
 
 
 #: `_header()`, formatted once: the descriptor's path does not move.
 _HEADER_TEXT = [None]
+_INFERENCE_CODE = getattr(jt.core, "_cuda_inference_code", None)
+_DENSE_ATTENTION_CODE = getattr(jt.core, "_cuda_dense_attention_code", None)
+
+
+
+def _prepare_dense_attention(device, dtype, b, h, hk, sq, skv, d, scale):
+    if jt.core.current_device() != device:
+        return None
+    library = _library()
+    if library is None:
+        return None
+    probe = getattr(library, "jt_cudnn_sdpa_supported_host", None)
+    if probe is None:
+        return None
+    probe.argtypes = [
+        ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+    ]
+    probe.restype = ctypes.c_int
+    if not probe(dtype, b, h, hk, sq, skv, d, scale, 0, 0, 0, 0, 0):
+        return None
+    if _HEADER_TEXT[0] is None:
+        _HEADER_TEXT[0] = _header()
+    return _forward_source(dtype, 0, scale, False, False, False, 0, 0), _HEADER_TEXT[0]
 
 
 @functools.lru_cache(maxsize=256)
@@ -246,6 +473,19 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
     # A model calls attention with the same settings in every layer, and
     # formatting this was a third of building the operator.
     dims = _dims(layout)
+    if layout & _PACKED_QKV:
+        q_ptr = "in0_p"
+        k_ptr = "(in0_p + (int64_t)in0->shape[3] * in0->shape[4])"
+        v_ptr = "(in0_p + 2LL * (int64_t)in0->shape[3] * in0->shape[4])"
+        bias_ptr = "in1_p" if has_bias else "nullptr"
+    elif layout & _PACKED_KV:
+        q_ptr = "in0_p"
+        k_ptr = "in1_p"
+        v_ptr = "(in1_p + (int64_t)in1->shape[3] * in1->shape[4])"
+        bias_ptr = "in2_p" if has_bias else "nullptr"
+    else:
+        q_ptr, k_ptr, v_ptr = "in0_p", "in1_p", "in2_p"
+        bias_ptr = "in3_p" if has_bias else "nullptr"
     return f"""
         cudnnHandle_t handle = jittor::cudnn_bind_stream();
         int64_t size = jt_cudnn_sdpa_forward_workspace(handle, {dtype}, {dims},
@@ -254,7 +494,7 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
         jittor::CudnnWorkspace workspace(size);
         if (jt_cudnn_sdpa_forward(handle, {dtype}, {dims}, {scale!r}f,
                 {int(causal)}, {int(training)}, {layout}, {bias_b}, {bias_h},
-                in0_p, in1_p, in2_p, {"in3_p" if has_bias else "nullptr"}, out0_p,
+                {q_ptr}, {k_ptr}, {v_ptr}, {bias_ptr}, out0_p,
                 {"out1_p" if training else "nullptr"}, workspace.ptr))
             LOGf << "cuDNN attention forward:" << jt_cudnn_sdpa_last_error();
         """
@@ -284,20 +524,1034 @@ def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, 
         """)
 
 
+_UNPACK_QKV_SRC = r'''
+__global__ __launch_bounds__(256) static void jt_unpack_qkv3_vec16(
+        const in0_type* __restrict__ qkv,
+        out0_type* __restrict__ q,
+        out1_type* __restrict__ k,
+        out2_type* __restrict__ v,
+        int64_t total_vecs,
+        int64_t hd_vecs) {
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(qkv);
+    uint4* __restrict__ dst0 = reinterpret_cast<uint4*>(q);
+    uint4* __restrict__ dst1 = reinterpret_cast<uint4*>(k);
+    uint4* __restrict__ dst2 = reinterpret_cast<uint4*>(v);
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; idx < total_vecs; idx += stride) {
+        int64_t slot = idx / hd_vecs;
+        int64_t col = idx - slot * hd_vecs;
+        int64_t tok = slot / 3;
+        int which = (int)(slot - tok * 3);
+        int64_t out_idx = tok * hd_vecs + col;
+        uint4 val = src[idx];
+        if (which == 0) dst0[out_idx] = val;
+        else if (which == 1) dst1[out_idx] = val;
+        else dst2[out_idx] = val;
+    }
+}
+__global__ __launch_bounds__(256) static void jt_unpack_qkv3_scalar(
+        const in0_type* __restrict__ qkv,
+        out0_type* __restrict__ q,
+        out1_type* __restrict__ k,
+        out2_type* __restrict__ v,
+        int64_t total,
+        int64_t hd) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int64_t slot = idx / hd;
+        int64_t col = idx - slot * hd;
+        int64_t tok = slot / 3;
+        int which = (int)(slot - tok * 3);
+        int64_t out_idx = tok * hd + col;
+        in0_type val = qkv[idx];
+        if (which == 0) q[out_idx] = val;
+        else if (which == 1) k[out_idx] = val;
+        else v[out_idx] = val;
+    }
+}
+int64_t hd = (int64_t)in0->shape[3] * (int64_t)in0->shape[4];
+int64_t total = in0->num;
+constexpr int VEC = 16 / sizeof(in0_type);
+if (VEC > 1 && (hd % VEC == 0)
+        && ((((size_t)in0_p | (size_t)out0_p | (size_t)out1_p | (size_t)out2_p) & 15u) == 0)) {
+    int64_t total_vecs = total / VEC;
+    int64_t hd_vecs = hd / VEC;
+    int blocks = (int)std::min((total_vecs + 255LL) / 256LL, 65535LL);
+    if (blocks > 0)
+        jt_unpack_qkv3_vec16<<<blocks, 256>>>(in0_p, out0_p, out1_p, out2_p, total_vecs, hd_vecs);
+} else if (total > 0) {
+    int blocks = (int)std::min((total + 255LL) / 256LL, 65535LL);
+    jt_unpack_qkv3_scalar<<<blocks, 256>>>(in0_p, out0_p, out1_p, out2_p, total, hd);
+}
+CHECK(0 == cudaGetLastError());
+'''
+
+_PACK_DQKV_SRC = r'''
+__global__ __launch_bounds__(256) static void jt_pack_dqkv3_vec16(
+        const in0_type* __restrict__ dq,
+        const in1_type* __restrict__ dk,
+        const in2_type* __restrict__ dv,
+        out0_type* __restrict__ dqkv,
+        int64_t total_vecs,
+        int64_t hd_vecs) {
+    const uint4* __restrict__ s0 = reinterpret_cast<const uint4*>(dq);
+    const uint4* __restrict__ s1 = reinterpret_cast<const uint4*>(dk);
+    const uint4* __restrict__ s2 = reinterpret_cast<const uint4*>(dv);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(dqkv);
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; idx < total_vecs; idx += stride) {
+        int64_t slot = idx / hd_vecs;
+        int64_t col = idx - slot * hd_vecs;
+        int64_t tok = slot / 3;
+        int which = (int)(slot - tok * 3);
+        int64_t in_idx = tok * hd_vecs + col;
+        uint4 val = (which == 0) ? s0[in_idx] : ((which == 1) ? s1[in_idx] : s2[in_idx]);
+        dst[idx] = val;
+    }
+}
+__global__ __launch_bounds__(256) static void jt_pack_dqkv3_scalar(
+        const in0_type* __restrict__ dq,
+        const in1_type* __restrict__ dk,
+        const in2_type* __restrict__ dv,
+        out0_type* __restrict__ dqkv,
+        int64_t total,
+        int64_t hd) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int64_t slot = idx / hd;
+        int64_t col = idx - slot * hd;
+        int64_t tok = slot / 3;
+        int which = (int)(slot - tok * 3);
+        int64_t in_idx = tok * hd + col;
+        dqkv[idx] = (which == 0) ? dq[in_idx] : ((which == 1) ? dk[in_idx] : dv[in_idx]);
+    }
+}
+int64_t hd = (int64_t)out0->shape[3] * (int64_t)out0->shape[4];
+int64_t total = out0->num;
+constexpr int VEC = 16 / sizeof(out0_type);
+if (VEC > 1 && (hd % VEC == 0)
+        && ((((size_t)in0_p | (size_t)in1_p | (size_t)in2_p | (size_t)out0_p) & 15u) == 0)) {
+    int64_t total_vecs = total / VEC;
+    int64_t hd_vecs = hd / VEC;
+    int blocks = (int)std::min((total_vecs + 255LL) / 256LL, 65535LL);
+    if (blocks > 0)
+        jt_pack_dqkv3_vec16<<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total_vecs, hd_vecs);
+} else if (total > 0) {
+    int blocks = (int)std::min((total + 255LL) / 256LL, 65535LL);
+    jt_pack_dqkv3_scalar<<<blocks, 256>>>(in0_p, in1_p, in2_p, out0_p, total, hd);
+}
+CHECK(0 == cudaGetLastError());
+'''
+
+
+def _packed_qkv_root_for_training(query, key, value):
+    """Return differentiable dense ``(b, s, 3, h, d)`` root if ``q, k, v`` are
+    hook-free view slices of one contiguous packed QKV tensor, else None."""
+    if tuple(query.shape) != tuple(key.shape) or tuple(query.shape) != tuple(value.shape):
+        return None
+    b, h, s, d = (int(size) for size in query.shape)
+    if b <= 0 or h <= 0 or s <= 0 or d <= 0:
+        return None
+    if all(t._storage_is_contiguous() for t in (query, key, value)):
+        return None
+    layouts = [_dense_storage_layout(t) for t in (query, key, value)]
+    if any(layout is None for layout in layouts):
+        return None
+    root = layouts[0][0]
+    if layouts[1][0].var_ptr != root.var_ptr or layouts[2][0].var_ptr != root.var_ptr:
+        return None
+    if int(root.numel()) != b * s * 3 * h * d:
+        return None
+    if [layout[2] for layout in layouts] != [0, h * d, 2 * h * d]:
+        return None
+    expected = (3 * s * h * d, d, 3 * h * d, 1)
+    for _, st, _ in layouts:
+        if len(st) != 4:
+            return None
+        for dim_size, actual_s, exp_s in zip((b, h, s, d), st, expected):
+            if dim_size > 1 and actual_s != exp_s:
+                return None
+    if not _output_requires_grad(root):
+        return None
+    for t in (query, key, value):
+        if not _output_requires_grad(t):
+            return None
+        cur = t
+        seen = set()
+        while cur.var_ptr != root.var_ptr:
+            if id(cur) in seen:
+                return None
+            seen.add(id(cur))
+            if (cur.is_stop_grad()
+                    or getattr(cur, "_jittor_gradient_hooks", None)
+                    or getattr(cur, "_backward_hooks", None)
+                    or getattr(cur, "_retains_grad", False)
+                    or getattr(cur, "retains_grad", False)):
+                return None
+            cur = cur._view_base_object()
+            if not isinstance(cur, jt.Var):
+                return None
+    return root.reshape((b, s, 3, h, d))
+
+
+_FA2_BWD_HEADER = r'''
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+#include <math.h>
+
+__device__ __forceinline__ float jt_fa2_ex2_fast(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+template <typename T>
+__device__ __forceinline__ uint32_t jt_fa2_pack2(float a, float b);
+
+template <>
+__device__ __forceinline__ uint32_t jt_fa2_pack2<__nv_bfloat16>(float a, float b) {
+    __nv_bfloat162 v = __float22bfloat162_rn(make_float2(a, b));
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <>
+__device__ __forceinline__ uint32_t jt_fa2_pack2<__half>(float a, float b) {
+    __half2 v = __float22half2_rn(make_float2(a, b));
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <typename T>
+__device__ __forceinline__ void jt_fa2_mma_m16n8k16(
+        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const float (&c)[4]);
+
+template <>
+__device__ __forceinline__ void jt_fa2_mma_m16n8k16<__nv_bfloat16>(
+        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const float (&c)[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
+
+template <>
+__device__ __forceinline__ void jt_fa2_mma_m16n8k16<__half>(
+        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const float (&c)[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
+
+__device__ __forceinline__ void jt_fa2_ldmatrix_x4(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void jt_fa2_ldmatrix_x4_trans(
+        uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+}
+
+__device__ __forceinline__ void jt_fa2_cp_async_16(void* smem_ptr, const void* gmem_ptr, bool valid) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    if (valid) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr));
+    } else {
+        *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0, 0, 0, 0);
+    }
+}
+
+__device__ __forceinline__ int jt_fa2_swizzle(int row, int col_chunk) {
+    return col_chunk ^ (row & 7);
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) static void jt_fa2_bwd_preprocess(
+        const T* __restrict__ O,
+        const T* __restrict__ dO,
+        float* __restrict__ Delta,
+        int B, int H, int Sq, int D,
+        int64_t o_sb, int64_t o_sh, int64_t o_ss,
+        int64_t do_sb, int64_t do_sh, int64_t do_ss) {
+    int row_idx = blockIdx.x * (blockDim.x / 8) + (threadIdx.x >> 3);
+    int lane8 = threadIdx.x & 7;
+    int total_rows = B * H * Sq;
+    if (row_idx >= total_rows) return;
+    int sq = row_idx % Sq;
+    int tmp = row_idx / Sq;
+    int h = tmp % H;
+    int b = tmp / H;
+    const T* o_row = O + b * o_sb + h * o_sh + sq * o_ss;
+    const T* do_row = dO + b * do_sb + h * do_sh + sq * do_ss;
+    float acc = 0.0f;
+    for (int col = lane8 * 8; col < D; col += 64) {
+        uint4 ov = *reinterpret_cast<const uint4*>(o_row + col);
+        uint4 dov = *reinterpret_cast<const uint4*>(do_row + col);
+        const T* oe = reinterpret_cast<const T*>(&ov);
+        const T* doe = reinterpret_cast<const T*>(&dov);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            acc = fmaf(static_cast<float>(oe[k]), static_cast<float>(doe[k]), acc);
+        }
+    }
+    acc += __shfl_xor_sync(0xffffffff, acc, 4);
+    acc += __shfl_xor_sync(0xffffffff, acc, 2);
+    acc += __shfl_xor_sync(0xffffffff, acc, 1);
+    if (lane8 == 0) Delta[row_idx] = acc;
+}
+
+template <typename T, int ROWS, int D>
+__device__ __forceinline__ void jt_fa2_load_tile_async(
+        T* smem, const T* gmem_base, int64_t row_stride, int row_start, int max_rows) {
+    constexpr int CHUNKS = D / 8;
+    constexpr int TOTAL = ROWS * CHUNKS;
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < TOTAL; idx += 128) {
+        int r = idx / CHUNKS;
+        int c = idx - r * CHUNKS;
+        int gr = row_start + r;
+        jt_fa2_cp_async_16(
+            smem + r * D + jt_fa2_swizzle(r, c) * 8,
+            gmem_base + (int64_t)gr * row_stride + c * 8,
+            gr < max_rows);
+    }
+}
+
+template <typename T, int D>
+__device__ __forceinline__ void jt_fa2_load_warp_a(
+        uint32_t (&a_regs)[D / 16][4], const T* smem, int warp_row_base, int lane) {
+    int m_off = lane & 15;
+    int k_half = (lane >> 4) & 1;
+    int r = warp_row_base + m_off;
+    #pragma unroll
+    for (int kd = 0; kd < D / 16; ++kd) {
+        int c = kd * 2 + k_half;
+        jt_fa2_ldmatrix_x4(a_regs[kd][0], a_regs[kd][1], a_regs[kd][2], a_regs[kd][3],
+                           smem + r * D + jt_fa2_swizzle(r, c) * 8);
+    }
+}
+
+template <typename T, int D>
+__device__ __forceinline__ void jt_fa2_store_warp_out(
+        T* smem_out, T* gmem_base, int64_t row_stride,
+        const float (&acc)[D / 8][4], float out_scale,
+        int warp_row_base, int row_start, int max_rows, int lane) {
+    int g = lane >> 2;
+    int t = lane & 3;
+    int r0 = warp_row_base + g;
+    int r1 = warp_row_base + g + 8;
+    uint32_t* smem_u32 = reinterpret_cast<uint32_t*>(smem_out);
+    constexpr int D_U32 = D / 2;
+    #pragma unroll
+    for (int n = 0; n < D / 8; ++n) {
+        int col_u32 = n * 4 + t;
+        smem_u32[r0 * D_U32 + col_u32] = jt_fa2_pack2<T>(acc[n][0] * out_scale, acc[n][1] * out_scale);
+        smem_u32[r1 * D_U32 + col_u32] = jt_fa2_pack2<T>(acc[n][2] * out_scale, acc[n][3] * out_scale);
+    }
+    __syncthreads();
+    constexpr int CHUNKS = D / 8;
+    constexpr int TOTAL = 64 * CHUNKS;
+    #pragma unroll
+    for (int idx = threadIdx.x; idx < TOTAL; idx += 128) {
+        int r = idx / CHUNKS;
+        int c = idx - r * CHUNKS;
+        int gr = row_start + r;
+        if (gr < max_rows) {
+            *reinterpret_cast<uint4*>(gmem_base + (int64_t)gr * row_stride + c * 8) =
+                *reinterpret_cast<const uint4*>(smem_out + r * D + c * 8);
+        }
+    }
+}
+
+template <typename T, int D, bool CAUSAL>
+__global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
+        const T* __restrict__ Q, const T* __restrict__ K, const T* __restrict__ V,
+        const T* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ Delta,
+        T* __restrict__ dQ,
+        int B, int Hq, int Hkv, int Sq, int Skv,
+        int64_t q_sb, int64_t q_sh, int64_t q_ss,
+        int64_t k_sb, int64_t k_sh, int64_t k_ss,
+        int64_t v_sb, int64_t v_sh, int64_t v_ss,
+        int64_t do_sb, int64_t do_sh, int64_t do_ss,
+        int64_t dq_sb, int64_t dq_sh, int64_t dq_ss,
+        float scale) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr float LOG2E = 1.4426950408889634074f;
+    int bh = (int)blockIdx.x;
+    int num_m_tiles = (Sq + BM - 1) / BM;
+    int m_tile = CAUSAL ? (num_m_tiles - 1 - (int)blockIdx.y) : (int)blockIdx.y;
+    int m_start = m_tile * BM;
+    int b = bh / Hq;
+    int hq = bh - b * Hq;
+    int hkv = (Hq == Hkv) ? hq : (hq / (Hq / Hkv));
+
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int warp_row = warp_id * 16;
+
+    const T* q_ptr = Q + b * q_sb + hq * q_sh;
+    const T* k_ptr = K + b * k_sb + hkv * k_sh;
+    const T* v_ptr = V + b * v_sb + hkv * v_sh;
+    const T* do_ptr = dO + b * do_sb + hq * do_sh;
+    T* dq_ptr = dQ + b * dq_sb + hq * dq_sh;
+    const float* lse_ptr = LSE + (int64_t)bh * Sq;
+    const float* delta_ptr = Delta + (int64_t)bh * Sq;
+
+    extern __shared__ __align__(16) char smem_raw[];
+    T* sK0 = reinterpret_cast<T*>(smem_raw);
+    T* sV0 = sK0 + BN * D;
+    T* sK1 = sV0 + BN * D;
+    T* sV1 = sK1 + BN * D;
+
+    jt_fa2_load_tile_async<T, BM, D>(sK0, q_ptr, q_ss, m_start, Sq);
+    jt_fa2_load_tile_async<T, BM, D>(sV0, do_ptr, do_ss, m_start, Sq);
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    uint32_t q_reg[D / 16][4];
+    uint32_t do_reg[D / 16][4];
+    jt_fa2_load_warp_a<T, D>(q_reg, sK0, warp_row, lane);
+    jt_fa2_load_warp_a<T, D>(do_reg, sV0, warp_row, lane);
+    __syncthreads();
+
+    int gr0 = m_start + warp_row + g;
+    int gr1 = gr0 + 8;
+    float lse0_log2 = ((gr0 < Sq) ? lse_ptr[gr0] : 0.0f) * LOG2E;
+    float lse1_log2 = ((gr1 < Sq) ? lse_ptr[gr1] : 0.0f) * LOG2E;
+    float delta0 = (gr0 < Sq) ? delta_ptr[gr0] : 0.0f;
+    float delta1 = (gr1 < Sq) ? delta_ptr[gr1] : 0.0f;
+    float scale_log2 = scale * LOG2E;
+
+    float dq_acc[D / 8][4];
+    #pragma unroll
+    for (int d = 0; d < D / 8; ++d) {
+        dq_acc[d][0] = dq_acc[d][1] = dq_acc[d][2] = dq_acc[d][3] = 0.0f;
+    }
+
+    int causal_shift = 0;
+    int max_n = CAUSAL ? min(Skv, m_start + BM + causal_shift) : Skv;
+    int num_n_tiles = (max_n + BN - 1) / BN;
+
+    int b_row_off = (lane & 7) + ((lane >> 4) & 1) * 8;
+    int b_k_half = (lane >> 3) & 1;
+    int bt_row_off = (lane & 15);
+    int bt_col_half = (lane >> 4) & 1;
+
+    if (num_n_tiles > 0) {
+        jt_fa2_load_tile_async<T, BN, D>(sK0, k_ptr, k_ss, 0, Skv);
+        jt_fa2_load_tile_async<T, BN, D>(sV0, v_ptr, v_ss, 0, Skv);
+        asm volatile("cp.async.commit_group;\n" ::);
+    }
+
+    for (int n_tile = 0; n_tile < num_n_tiles; ++n_tile) {
+        int cur = n_tile & 1;
+        T* sK = cur ? sK1 : sK0;
+        T* sV = cur ? sV1 : sV0;
+        if (n_tile + 1 < num_n_tiles) {
+            int nxt_start = (n_tile + 1) * BN;
+            T* sKn = cur ? sK0 : sK1;
+            T* sVn = cur ? sV0 : sV1;
+            jt_fa2_load_tile_async<T, BN, D>(sKn, k_ptr, k_ss, nxt_start, Skv);
+            jt_fa2_load_tile_async<T, BN, D>(sVn, v_ptr, v_ss, nxt_start, Skv);
+            asm volatile("cp.async.commit_group;\ncp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+
+        int n_start = n_tile * BN;
+        float s_acc[BN / 8][4];
+        #pragma unroll
+        for (int n = 0; n < BN / 8; ++n)
+            s_acc[n][0] = s_acc[n][1] = s_acc[n][2] = s_acc[n][3] = 0.0f;
+        #pragma unroll
+        for (int kd = 0; kd < D / 16; ++kd) {
+            #pragma unroll
+            for (int n2 = 0; n2 < BN / 16; ++n2) {
+                int r = n2 * 16 + b_row_off;
+                int c = kd * 2 + b_k_half;
+                uint32_t b0[2], b1[2];
+                jt_fa2_ldmatrix_x4(b0[0], b0[1], b1[0], b1[1], sK + r * D + jt_fa2_swizzle(r, c) * 8);
+                jt_fa2_mma_m16n8k16<T>(s_acc[n2 * 2],     q_reg[kd], b0, s_acc[n2 * 2]);
+                jt_fa2_mma_m16n8k16<T>(s_acc[n2 * 2 + 1], q_reg[kd], b1, s_acc[n2 * 2 + 1]);
+            }
+        }
+
+        bool need_mask = (n_start + BN > Skv) || (CAUSAL && (n_start + BN > m_start + causal_shift));
+        float p_val[BN / 8][4];
+        if (need_mask) {
+            #pragma unroll
+            for (int n = 0; n < BN / 8; ++n) {
+                int c0 = n_start + n * 8 + t * 2;
+                int c1 = c0 + 1;
+                bool m00 = (c0 < Skv) && (!CAUSAL || c0 <= gr0 + causal_shift);
+                bool m01 = (c1 < Skv) && (!CAUSAL || c1 <= gr0 + causal_shift);
+                bool m10 = (c0 < Skv) && (!CAUSAL || c0 <= gr1 + causal_shift);
+                bool m11 = (c1 < Skv) && (!CAUSAL || c1 <= gr1 + causal_shift);
+                p_val[n][0] = m00 ? jt_fa2_ex2_fast(fmaf(s_acc[n][0], scale_log2, -lse0_log2)) : 0.0f;
+                p_val[n][1] = m01 ? jt_fa2_ex2_fast(fmaf(s_acc[n][1], scale_log2, -lse0_log2)) : 0.0f;
+                p_val[n][2] = m10 ? jt_fa2_ex2_fast(fmaf(s_acc[n][2], scale_log2, -lse1_log2)) : 0.0f;
+                p_val[n][3] = m11 ? jt_fa2_ex2_fast(fmaf(s_acc[n][3], scale_log2, -lse1_log2)) : 0.0f;
+            }
+        } else {
+            #pragma unroll
+            for (int n = 0; n < BN / 8; ++n) {
+                p_val[n][0] = jt_fa2_ex2_fast(fmaf(s_acc[n][0], scale_log2, -lse0_log2));
+                p_val[n][1] = jt_fa2_ex2_fast(fmaf(s_acc[n][1], scale_log2, -lse0_log2));
+                p_val[n][2] = jt_fa2_ex2_fast(fmaf(s_acc[n][2], scale_log2, -lse1_log2));
+                p_val[n][3] = jt_fa2_ex2_fast(fmaf(s_acc[n][3], scale_log2, -lse1_log2));
+            }
+        }
+
+        #pragma unroll
+        for (int n = 0; n < BN / 8; ++n)
+            s_acc[n][0] = s_acc[n][1] = s_acc[n][2] = s_acc[n][3] = 0.0f;
+        #pragma unroll
+        for (int kd = 0; kd < D / 16; ++kd) {
+            #pragma unroll
+            for (int n2 = 0; n2 < BN / 16; ++n2) {
+                int r = n2 * 16 + b_row_off;
+                int c = kd * 2 + b_k_half;
+                uint32_t b0[2], b1[2];
+                jt_fa2_ldmatrix_x4(b0[0], b0[1], b1[0], b1[1], sV + r * D + jt_fa2_swizzle(r, c) * 8);
+                jt_fa2_mma_m16n8k16<T>(s_acc[n2 * 2],     do_reg[kd], b0, s_acc[n2 * 2]);
+                jt_fa2_mma_m16n8k16<T>(s_acc[n2 * 2 + 1], do_reg[kd], b1, s_acc[n2 * 2 + 1]);
+            }
+        }
+
+        uint32_t ds_reg[BN / 16][4];
+        #pragma unroll
+        for (int n2 = 0; n2 < BN / 16; ++n2) {
+            int i0 = n2 * 2, i1 = n2 * 2 + 1;
+            ds_reg[n2][0] = jt_fa2_pack2<T>(p_val[i0][0] * (s_acc[i0][0] - delta0),
+                                            p_val[i0][1] * (s_acc[i0][1] - delta0));
+            ds_reg[n2][1] = jt_fa2_pack2<T>(p_val[i0][2] * (s_acc[i0][2] - delta1),
+                                            p_val[i0][3] * (s_acc[i0][3] - delta1));
+            ds_reg[n2][2] = jt_fa2_pack2<T>(p_val[i1][0] * (s_acc[i1][0] - delta0),
+                                            p_val[i1][1] * (s_acc[i1][1] - delta0));
+            ds_reg[n2][3] = jt_fa2_pack2<T>(p_val[i1][2] * (s_acc[i1][2] - delta1),
+                                            p_val[i1][3] * (s_acc[i1][3] - delta1));
+        }
+
+        #pragma unroll
+        for (int n2 = 0; n2 < BN / 16; ++n2) {
+            int r = n2 * 16 + bt_row_off;
+            #pragma unroll
+            for (int d2 = 0; d2 < D / 16; ++d2) {
+                int c = d2 * 2 + bt_col_half;
+                uint32_t b0[2], b1[2];
+                jt_fa2_ldmatrix_x4_trans(b0[0], b0[1], b1[0], b1[1], sK + r * D + jt_fa2_swizzle(r, c) * 8);
+                jt_fa2_mma_m16n8k16<T>(dq_acc[d2 * 2],     ds_reg[n2], b0, dq_acc[d2 * 2]);
+                jt_fa2_mma_m16n8k16<T>(dq_acc[d2 * 2 + 1], ds_reg[n2], b1, dq_acc[d2 * 2 + 1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    jt_fa2_store_warp_out<T, D>(sK0, dq_ptr, dq_ss, dq_acc, scale, warp_row, m_start, Sq, lane);
+}
+
+template <typename T, int D, bool CAUSAL>
+__global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
+        const T* __restrict__ Q, const T* __restrict__ K, const T* __restrict__ V,
+        const T* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ Delta,
+        T* __restrict__ dK, T* __restrict__ dV,
+        int B, int Hq, int Hkv, int Sq, int Skv,
+        int64_t q_sb, int64_t q_sh, int64_t q_ss,
+        int64_t k_sb, int64_t k_sh, int64_t k_ss,
+        int64_t v_sb, int64_t v_sh, int64_t v_ss,
+        int64_t do_sb, int64_t do_sh, int64_t do_ss,
+        int64_t dk_sb, int64_t dk_sh, int64_t dk_ss,
+        int64_t dv_sb, int64_t dv_sh, int64_t dv_ss,
+        float scale) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr float LOG2E = 1.4426950408889634074f;
+    int bhkv = (int)blockIdx.x;
+    int n_tile = (int)blockIdx.y;
+    int n_start = n_tile * BN;
+    int b = bhkv / Hkv;
+    int hkv = bhkv - b * Hkv;
+    int group = Hq / Hkv;
+
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int warp_row = warp_id * 16;
+
+    const T* k_ptr = K + b * k_sb + hkv * k_sh;
+    const T* v_ptr = V + b * v_sb + hkv * v_sh;
+    T* dk_ptr = dK + b * dk_sb + hkv * dk_sh;
+    T* dv_ptr = dV + b * dv_sb + hkv * dv_sh;
+
+    extern __shared__ __align__(16) char smem_raw[];
+    T* sQ0 = reinterpret_cast<T*>(smem_raw);
+    T* sO0 = sQ0 + BM * D;
+    T* sQ1 = sO0 + BM * D;
+    T* sO1 = sQ1 + BM * D;
+    float* sLse = reinterpret_cast<float*>(sO1 + BM * D);
+    float* sDelta = sLse + BM;
+
+    jt_fa2_load_tile_async<T, BN, D>(sQ0, k_ptr, k_ss, n_start, Skv);
+    jt_fa2_load_tile_async<T, BN, D>(sO0, v_ptr, v_ss, n_start, Skv);
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    uint32_t k_reg[D / 16][4];
+    uint32_t v_reg[D / 16][4];
+    jt_fa2_load_warp_a<T, D>(k_reg, sQ0, warp_row, lane);
+    jt_fa2_load_warp_a<T, D>(v_reg, sO0, warp_row, lane);
+    __syncthreads();
+
+    float dk_acc[D / 8][4];
+    float dv_acc[D / 8][4];
+    #pragma unroll
+    for (int d = 0; d < D / 8; ++d) {
+        dk_acc[d][0] = dk_acc[d][1] = dk_acc[d][2] = dk_acc[d][3] = 0.0f;
+        dv_acc[d][0] = dv_acc[d][1] = dv_acc[d][2] = dv_acc[d][3] = 0.0f;
+    }
+
+    int gn0 = n_start + warp_row + g;
+    int gn1 = gn0 + 8;
+    int causal_shift = 0;
+    int start_m_row = CAUSAL ? max(0, n_start - causal_shift) : 0;
+    int start_m_tile = start_m_row / BM;
+    int num_m_tiles = (Sq + BM - 1) / BM;
+    float scale_log2 = scale * LOG2E;
+
+    int b_row_off = (lane & 7) + ((lane >> 4) & 1) * 8;
+    int b_k_half = (lane >> 3) & 1;
+    int bt_row_off = (lane & 15);
+    int bt_col_half = (lane >> 4) & 1;
+
+    for (int gh = 0; gh < group; ++gh) {
+        int hq = hkv * group + gh;
+        int bhq = b * Hq + hq;
+        const T* q_ptr = Q + b * q_sb + hq * q_sh;
+        const T* do_ptr = dO + b * do_sb + hq * do_sh;
+        const float* lse_ptr = LSE + (int64_t)bhq * Sq;
+        const float* delta_ptr = Delta + (int64_t)bhq * Sq;
+
+        if (start_m_tile < num_m_tiles) {
+            jt_fa2_load_tile_async<T, BM, D>(sQ0, q_ptr, q_ss, start_m_tile * BM, Sq);
+            jt_fa2_load_tile_async<T, BM, D>(sO0, do_ptr, do_ss, start_m_tile * BM, Sq);
+            asm volatile("cp.async.commit_group;\n" ::);
+        }
+
+        for (int m_tile = start_m_tile; m_tile < num_m_tiles; ++m_tile) {
+            int step = m_tile - start_m_tile;
+            int cur = step & 1;
+            T* sQ = cur ? sQ1 : sQ0;
+            T* sO = cur ? sO1 : sO0;
+            int m_start = m_tile * BM;
+            if (m_tile + 1 < num_m_tiles) {
+                int nxt_start = (m_tile + 1) * BM;
+                T* sQn = cur ? sQ0 : sQ1;
+                T* sOn = cur ? sO0 : sO1;
+                jt_fa2_load_tile_async<T, BM, D>(sQn, q_ptr, q_ss, nxt_start, Sq);
+                jt_fa2_load_tile_async<T, BM, D>(sOn, do_ptr, do_ss, nxt_start, Sq);
+                asm volatile("cp.async.commit_group;\ncp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            if (threadIdx.x < BM) {
+                int gm = m_start + threadIdx.x;
+                sLse[threadIdx.x] = (gm < Sq) ? (lse_ptr[gm] * LOG2E) : 0.0f;
+                sDelta[threadIdx.x] = (gm < Sq) ? delta_ptr[gm] : 0.0f;
+            }
+            __syncthreads();
+
+            float st_acc[BM / 8][4];
+            #pragma unroll
+            for (int m = 0; m < BM / 8; ++m)
+                st_acc[m][0] = st_acc[m][1] = st_acc[m][2] = st_acc[m][3] = 0.0f;
+            #pragma unroll
+            for (int kd = 0; kd < D / 16; ++kd) {
+                #pragma unroll
+                for (int m2 = 0; m2 < BM / 16; ++m2) {
+                    int r = m2 * 16 + b_row_off;
+                    int c = kd * 2 + b_k_half;
+                    uint32_t b0[2], b1[2];
+                    jt_fa2_ldmatrix_x4(b0[0], b0[1], b1[0], b1[1], sQ + r * D + jt_fa2_swizzle(r, c) * 8);
+                    jt_fa2_mma_m16n8k16<T>(st_acc[m2 * 2],     k_reg[kd], b0, st_acc[m2 * 2]);
+                    jt_fa2_mma_m16n8k16<T>(st_acc[m2 * 2 + 1], k_reg[kd], b1, st_acc[m2 * 2 + 1]);
+                }
+            }
+
+            bool need_mask = (m_start + BM > Sq) || (n_start + BN > Skv) || (CAUSAL && (m_start < n_start + BN - causal_shift));
+            uint32_t pt_reg[BM / 16][4];
+            float pt_val[BM / 8][4];
+            if (need_mask) {
+                #pragma unroll
+                for (int m2 = 0; m2 < BM / 16; ++m2) {
+                    int i0 = m2 * 2, i1 = m2 * 2 + 1;
+                    int lm00 = i0 * 8 + t * 2, lm01 = lm00 + 1;
+                    int lm10 = i1 * 8 + t * 2, lm11 = lm10 + 1;
+                    float l00 = sLse[lm00], l01 = sLse[lm01];
+                    float l10 = sLse[lm10], l11 = sLse[lm11];
+                    int gm00 = m_start + lm00, gm01 = m_start + lm01;
+                    int gm10 = m_start + lm10, gm11 = m_start + lm11;
+                    float p00 = ((gm00 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm00 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][0], scale_log2, -l00)) : 0.0f;
+                    float p01 = ((gm01 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm01 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][1], scale_log2, -l01)) : 0.0f;
+                    float p02 = ((gm00 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm00 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][2], scale_log2, -l00)) : 0.0f;
+                    float p03 = ((gm01 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm01 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i0][3], scale_log2, -l01)) : 0.0f;
+                    float p10 = ((gm10 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm10 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][0], scale_log2, -l10)) : 0.0f;
+                    float p11 = ((gm11 < Sq) && (gn0 < Skv) && (!CAUSAL || gn0 <= gm11 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][1], scale_log2, -l11)) : 0.0f;
+                    float p12 = ((gm10 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm10 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][2], scale_log2, -l10)) : 0.0f;
+                    float p13 = ((gm11 < Sq) && (gn1 < Skv) && (!CAUSAL || gn1 <= gm11 + causal_shift)) ? jt_fa2_ex2_fast(fmaf(st_acc[i1][3], scale_log2, -l11)) : 0.0f;
+                    pt_reg[m2][0] = jt_fa2_pack2<T>(p00, p01);
+                    pt_reg[m2][1] = jt_fa2_pack2<T>(p02, p03);
+                    pt_reg[m2][2] = jt_fa2_pack2<T>(p10, p11);
+                    pt_reg[m2][3] = jt_fa2_pack2<T>(p12, p13);
+                    pt_val[i0][0] = p00; pt_val[i0][1] = p01; pt_val[i0][2] = p02; pt_val[i0][3] = p03;
+                    pt_val[i1][0] = p10; pt_val[i1][1] = p11; pt_val[i1][2] = p12; pt_val[i1][3] = p13;
+                }
+            } else {
+                #pragma unroll
+                for (int m2 = 0; m2 < BM / 16; ++m2) {
+                    int i0 = m2 * 2, i1 = m2 * 2 + 1;
+                    int lm00 = i0 * 8 + t * 2, lm01 = lm00 + 1;
+                    int lm10 = i1 * 8 + t * 2, lm11 = lm10 + 1;
+                    float l00 = sLse[lm00], l01 = sLse[lm01];
+                    float l10 = sLse[lm10], l11 = sLse[lm11];
+                    float p00 = jt_fa2_ex2_fast(fmaf(st_acc[i0][0], scale_log2, -l00));
+                    float p01 = jt_fa2_ex2_fast(fmaf(st_acc[i0][1], scale_log2, -l01));
+                    float p02 = jt_fa2_ex2_fast(fmaf(st_acc[i0][2], scale_log2, -l00));
+                    float p03 = jt_fa2_ex2_fast(fmaf(st_acc[i0][3], scale_log2, -l01));
+                    float p10 = jt_fa2_ex2_fast(fmaf(st_acc[i1][0], scale_log2, -l10));
+                    float p11 = jt_fa2_ex2_fast(fmaf(st_acc[i1][1], scale_log2, -l11));
+                    float p12 = jt_fa2_ex2_fast(fmaf(st_acc[i1][2], scale_log2, -l10));
+                    float p13 = jt_fa2_ex2_fast(fmaf(st_acc[i1][3], scale_log2, -l11));
+                    pt_reg[m2][0] = jt_fa2_pack2<T>(p00, p01);
+                    pt_reg[m2][1] = jt_fa2_pack2<T>(p02, p03);
+                    pt_reg[m2][2] = jt_fa2_pack2<T>(p10, p11);
+                    pt_reg[m2][3] = jt_fa2_pack2<T>(p12, p13);
+                    pt_val[i0][0] = p00; pt_val[i0][1] = p01; pt_val[i0][2] = p02; pt_val[i0][3] = p03;
+                    pt_val[i1][0] = p10; pt_val[i1][1] = p11; pt_val[i1][2] = p12; pt_val[i1][3] = p13;
+                }
+            }
+
+            #pragma unroll
+            for (int m2 = 0; m2 < BM / 16; ++m2) {
+                int r = m2 * 16 + bt_row_off;
+                #pragma unroll
+                for (int d2 = 0; d2 < D / 16; ++d2) {
+                    int c = d2 * 2 + bt_col_half;
+                    uint32_t b0[2], b1[2];
+                    jt_fa2_ldmatrix_x4_trans(b0[0], b0[1], b1[0], b1[1], sO + r * D + jt_fa2_swizzle(r, c) * 8);
+                    jt_fa2_mma_m16n8k16<T>(dv_acc[d2 * 2],     pt_reg[m2], b0, dv_acc[d2 * 2]);
+                    jt_fa2_mma_m16n8k16<T>(dv_acc[d2 * 2 + 1], pt_reg[m2], b1, dv_acc[d2 * 2 + 1]);
+                }
+            }
+
+            #pragma unroll
+            for (int m = 0; m < BM / 8; ++m)
+                st_acc[m][0] = st_acc[m][1] = st_acc[m][2] = st_acc[m][3] = 0.0f;
+            #pragma unroll
+            for (int kd = 0; kd < D / 16; ++kd) {
+                #pragma unroll
+                for (int m2 = 0; m2 < BM / 16; ++m2) {
+                    int r = m2 * 16 + b_row_off;
+                    int c = kd * 2 + b_k_half;
+                    uint32_t b0[2], b1[2];
+                    jt_fa2_ldmatrix_x4(b0[0], b0[1], b1[0], b1[1], sO + r * D + jt_fa2_swizzle(r, c) * 8);
+                    jt_fa2_mma_m16n8k16<T>(st_acc[m2 * 2],     v_reg[kd], b0, st_acc[m2 * 2]);
+                    jt_fa2_mma_m16n8k16<T>(st_acc[m2 * 2 + 1], v_reg[kd], b1, st_acc[m2 * 2 + 1]);
+                }
+            }
+
+            {
+                uint32_t dst_reg[BM / 16][4];
+                #pragma unroll
+                for (int m2 = 0; m2 < BM / 16; ++m2) {
+                    int i0 = m2 * 2, i1 = m2 * 2 + 1;
+                    float d00 = sDelta[i0 * 8 + t * 2];
+                    float d01 = sDelta[i0 * 8 + t * 2 + 1];
+                    float d10 = sDelta[i1 * 8 + t * 2];
+                    float d11 = sDelta[i1 * 8 + t * 2 + 1];
+                    dst_reg[m2][0] = jt_fa2_pack2<T>(pt_val[i0][0] * (st_acc[i0][0] - d00),
+                                                     pt_val[i0][1] * (st_acc[i0][1] - d01));
+                    dst_reg[m2][1] = jt_fa2_pack2<T>(pt_val[i0][2] * (st_acc[i0][2] - d00),
+                                                     pt_val[i0][3] * (st_acc[i0][3] - d01));
+                    dst_reg[m2][2] = jt_fa2_pack2<T>(pt_val[i1][0] * (st_acc[i1][0] - d10),
+                                                     pt_val[i1][1] * (st_acc[i1][1] - d11));
+                    dst_reg[m2][3] = jt_fa2_pack2<T>(pt_val[i1][2] * (st_acc[i1][2] - d10),
+                                                     pt_val[i1][3] * (st_acc[i1][3] - d11));
+                }
+                #pragma unroll
+                for (int m2 = 0; m2 < BM / 16; ++m2) {
+                    int r = m2 * 16 + bt_row_off;
+                    #pragma unroll
+                    for (int d2 = 0; d2 < D / 16; ++d2) {
+                        int c = d2 * 2 + bt_col_half;
+                        uint32_t b0[2], b1[2];
+                        jt_fa2_ldmatrix_x4_trans(b0[0], b0[1], b1[0], b1[1], sQ + r * D + jt_fa2_swizzle(r, c) * 8);
+                        jt_fa2_mma_m16n8k16<T>(dk_acc[d2 * 2],     dst_reg[m2], b0, dk_acc[d2 * 2]);
+                        jt_fa2_mma_m16n8k16<T>(dk_acc[d2 * 2 + 1], dst_reg[m2], b1, dk_acc[d2 * 2 + 1]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    jt_fa2_store_warp_out<T, D>(sQ0, dk_ptr, dk_ss, dk_acc, scale, warp_row, n_start, Skv, lane);
+    __syncthreads();
+    jt_fa2_store_warp_out<T, D>(sQ0, dv_ptr, dv_ss, dv_acc, 1.0f,  warp_row, n_start, Skv, lane);
+}
+'''
+
+
+def _fa2_sm80_available():
+    archs = getattr(jt.flags, "cuda_archs", None)
+    return bool(archs) and min(int(a) for a in archs) >= 80
+
+
+def _fa2_packed_bwd_supported(qkv, bias):
+    if bias is not None or not _fa2_sm80_available():
+        return False
+    if _jittor_dtype_name(qkv.dtype) not in ("bfloat16", "float16"):
+        return False
+    return len(qkv.shape) == 5 and int(qkv.shape[4]) == 64
+
+
+@functools.lru_cache(maxsize=64)
+def _fa2_packed_bwd_source(scale, causal, head_dim):
+    return f"""
+int B = (int)in0->shape[0];
+int S = (int)in0->shape[1];
+int H = (int)in0->shape[3];
+constexpr int D_VAL = {int(head_dim)};
+constexpr bool CAUSAL_VAL = {'true' if causal else 'false'};
+float scale_val = {float(scale)!r}f;
+int64_t qkv_ss = (int64_t)3 * H * D_VAL;
+int64_t qkv_sb = (int64_t)S * qkv_ss;
+int64_t qkv_sh = (int64_t)D_VAL;
+int64_t o_ss = (int64_t)H * D_VAL;
+int64_t o_sb = (int64_t)S * o_ss;
+int64_t o_sh = (int64_t)D_VAL;
+const in0_type* Q = in0_p;
+const in0_type* K = in0_p + (int64_t)H * D_VAL;
+const in0_type* V = in0_p + (int64_t)2 * H * D_VAL;
+out0_type* dQ = out0_p;
+out0_type* dK = out0_p + (int64_t)H * D_VAL;
+out0_type* dV = out0_p + (int64_t)2 * H * D_VAL;
+int total_rows = B * H * S;
+int pre_blocks = (total_rows + 31) / 32;
+if (pre_blocks > 0) {{
+    jt_fa2_bwd_preprocess<in0_type><<<pre_blocks, 256>>>(
+        in1_p, in2_p, out1_p, B, H, S, D_VAL,
+        o_sb, o_sh, o_ss, o_sb, o_sh, o_ss);
+    int tiles = (S + 63) / 64;
+    dim3 grid(B * H, tiles);
+    size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
+    size_t smem_dkv = smem_dq + 128 * sizeof(float);
+    jt_fa2_bwd_dkv_kernel<in0_type, D_VAL, CAUSAL_VAL><<<grid, 128, smem_dkv>>>(
+        Q, K, V, in2_p, in3_p, out1_p, dK, dV,
+        B, H, H, S, S,
+        qkv_sb, qkv_sh, qkv_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        o_sb, o_sh, o_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        scale_val);
+    jt_fa2_bwd_dq_kernel<in0_type, D_VAL, CAUSAL_VAL><<<grid, 128, smem_dq>>>(
+        Q, K, V, in2_p, in3_p, out1_p, dQ,
+        B, H, H, S, S,
+        qkv_sb, qkv_sh, qkv_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        o_sb, o_sh, o_ss,
+        qkv_sb, qkv_sh, qkv_ss,
+        scale_val);
+}}
+CHECK(0 == cudaGetLastError());
+"""
+
+
+def _fa2_packed_backward(qkv, out, grad_out, stats, scale, causal):
+    b, s, _, h, d = (int(x) for x in qkv.shape)
+    if not grad_out._storage_is_contiguous():
+        grad_out = grad_out.contiguous()
+    dqkv, _ = jt.code(
+        [qkv.shape, (b, h, s)],
+        [qkv.dtype, "float32"],
+        [qkv, out, grad_out, stats],
+        cuda_header=_FA2_BWD_HEADER,
+        cuda_src=_fa2_packed_bwd_source(scale, bool(causal), d),
+    )
+    return dqkv
+
+
+def _fa2_unpacked_bwd_supported(query, key, value, bias, layout):
+    if bias is not None or not _fa2_sm80_available():
+        return False
+    if layout & (_PACKED_QKV | _PACKED_KV | _DENSE_OUTPUT):
+        return False
+    if _jittor_dtype_name(query.dtype) not in ("bfloat16", "float16"):
+        return False
+    if query.dtype != key.dtype or query.dtype != value.dtype:
+        return False
+    if len(query.shape) != 4 or len(key.shape) != 4 or len(value.shape) != 4:
+        return False
+    b, hq, sq, d = _logical(query, layout & _Q)
+    bk, hkv, skv, dk = _logical(key, layout & _K)
+    bv, hv, sv, dv = _logical(value, layout & _V)
+    if d != 64 or dk != 64 or dv != 64:
+        return False
+    if b != bk or b != bv or hkv != hv or skv != sv or hkv <= 0 or (hq % hkv) != 0:
+        return False
+    return sq > 0 and skv > 0
+
+
+@functools.lru_cache(maxsize=64)
+def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim):
+    q_seq = bool(layout & _Q)
+    k_seq = bool(layout & _K)
+    v_seq = bool(layout & _V)
+    q_s = "in0->shape[1]" if q_seq else "in0->shape[2]"
+    q_h = "in0->shape[2]" if q_seq else "in0->shape[1]"
+    k_s = "in1->shape[1]" if k_seq else "in1->shape[2]"
+    k_h = "in1->shape[2]" if k_seq else "in1->shape[1]"
+    q_strides = ("int64_t q_ss = (int64_t)Hq * D_VAL, q_sh = D_VAL, q_sb = (int64_t)Sq * q_ss;"
+                 if q_seq else
+                 "int64_t q_ss = D_VAL, q_sh = (int64_t)Sq * D_VAL, q_sb = (int64_t)Hq * q_sh;")
+    k_strides = ("int64_t k_ss = (int64_t)Hkv * D_VAL, k_sh = D_VAL, k_sb = (int64_t)Skv * k_ss;"
+                 if k_seq else
+                 "int64_t k_ss = D_VAL, k_sh = (int64_t)Skv * D_VAL, k_sb = (int64_t)Hkv * k_sh;")
+    v_strides = ("int64_t v_ss = (int64_t)Hkv * D_VAL, v_sh = D_VAL, v_sb = (int64_t)Skv * v_ss;"
+                 if v_seq else
+                 "int64_t v_ss = D_VAL, v_sh = (int64_t)Skv * D_VAL, v_sb = (int64_t)Hkv * v_sh;")
+    return f"""
+int B = (int)in0->shape[0];
+int Sq = (int){q_s};
+int Hq = (int){q_h};
+int Skv = (int){k_s};
+int Hkv = (int){k_h};
+constexpr int D_VAL = {int(head_dim)};
+constexpr bool CAUSAL_VAL = {'true' if causal else 'false'};
+float scale_val = {float(scale)!r}f;
+{q_strides}
+{k_strides}
+{v_strides}
+int total_rows = B * Hq * Sq;
+int pre_blocks = (total_rows + 31) / 32;
+if (pre_blocks > 0) {{
+    jt_fa2_bwd_preprocess<in0_type><<<pre_blocks, 256>>>(
+        in3_p, in4_p, out3_p, B, Hq, Sq, D_VAL,
+        q_sb, q_sh, q_ss, q_sb, q_sh, q_ss);
+    int m_tiles = (Sq + 63) / 64;
+    int n_tiles = (Skv + 63) / 64;
+    size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
+    size_t smem_dkv = smem_dq + 128 * sizeof(float);
+    jt_fa2_bwd_dkv_kernel<in0_type, D_VAL, CAUSAL_VAL><<<dim3(B * Hkv, n_tiles), 128, smem_dkv>>>(
+        in0_p, in1_p, in2_p, in4_p, in5_p, out3_p, out1_p, out2_p,
+        B, Hq, Hkv, Sq, Skv,
+        q_sb, q_sh, q_ss,
+        k_sb, k_sh, k_ss,
+        v_sb, v_sh, v_ss,
+        q_sb, q_sh, q_ss,
+        k_sb, k_sh, k_ss,
+        v_sb, v_sh, v_ss,
+        scale_val);
+    jt_fa2_bwd_dq_kernel<in0_type, D_VAL, CAUSAL_VAL><<<dim3(B * Hq, m_tiles), 128, smem_dq>>>(
+        in0_p, in1_p, in2_p, in4_p, in5_p, out3_p, out0_p,
+        B, Hq, Hkv, Sq, Skv,
+        q_sb, q_sh, q_ss,
+        k_sb, k_sh, k_ss,
+        v_sb, v_sh, v_ss,
+        q_sb, q_sh, q_ss,
+        q_sb, q_sh, q_ss,
+        scale_val);
+}}
+CHECK(0 == cudaGetLastError());
+"""
+
+
+def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causal, layout):
+    b, hq, sq, d = _logical(query, layout & _Q)
+    if not grad_out._storage_is_contiguous():
+        grad_out = grad_out.contiguous()
+    dq, dk, dv, _ = jt.code(
+        [query.shape, key.shape, value.shape, (b, hq, sq)],
+        [query.dtype, key.dtype, value.dtype, "float32"],
+        [query, key, value, out, grad_out, stats],
+        cuda_header=_FA2_BWD_HEADER,
+        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d),
+    )
+    return dq, dk, dv
+
+
 class _CudnnAttention(jt.Function):
     """Fused attention that saves one float per query row for its backward."""
 
     # The tensors are the physical ones (see `_physical`); every gradient
     # comes back in its tensor's own layout, and the output in the query's.
+    # When `layout & _PACKED_QKV`, `query` is a contiguous `[b, s, 3, h, d]`
+    # packed QKV tensor (`key` and `value` are None). On SM80+ with D=64 and
+    # no additive bias, cuDNN runs directly on packed QKV in forward and the
+    # SM80 tensor-core FA2 backward writes packed dQKV directly (zero unpack/pack).
     def execute(self, query, key, value, bias, scale, causal, layout):
         self.scale, self.causal, self.layout = scale, causal, layout
+        if layout & _PACKED_QKV:
+            if (_fa2_packed_bwd_supported(query, bias)
+                    and _supported(query, query, scale, causal, True, bias, _PACKED_QKV)):
+                out, stats = _forward(query, query, query, scale, causal, True, bias, _PACKED_QKV)
+                self.saved = (query, None, None, out, stats, bias, query.shape, query.dtype, True)
+                return out
+            b, s, _, h, d = (int(x) for x in query.shape)
+            q, k, v = jt.code(
+                [(b, s, h, d), (b, s, h, d), (b, s, h, d)],
+                [query.dtype, query.dtype, query.dtype],
+                [query],
+                cuda_src=_UNPACK_QKV_SRC,
+            )
+            inner_layout = _Q | _K | _V
+            out, stats = _forward(q, k, v, scale, causal, True, bias, inner_layout)
+            self.saved = (q, k, v, out, stats, bias, query.shape, query.dtype, False)
+            return out
         out, stats = _forward(query, key, value, scale, causal, True, bias, layout)
-        self.saved = (query, key, value, out, stats, bias)
+        self.saved = (query, key, value, out, stats, bias, None, None, False)
         return out
 
     def grad(self, grad_out):
-        query, key, value, out, stats, bias = self.saved
+        query, key, value, out, stats, bias, qkv_shape, qkv_dtype, direct_packed = self.saved
         grad_out = grad_out.cast(query.dtype)
+        if self.layout & _PACKED_QKV:
+            if direct_packed:
+                dqkv = _fa2_packed_backward(query, out, grad_out, stats, self.scale, self.causal)
+                return dqkv, None, None, None, None, None, None
+            dq, dk, dv = _backward(
+                query, key, value, out, grad_out, stats, self.scale, self.causal,
+                _Q | _K | _V, bias)
+            dqkv = jt.code(qkv_shape, qkv_dtype, [dq, dk, dv], cuda_src=_PACK_DQKV_SRC)
+            return dqkv, None, None, None, None, None, None
+        if _fa2_unpacked_bwd_supported(query, key, value, bias, self.layout):
+            grad_query, grad_key, grad_value = _fa2_unpacked_backward(
+                query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout)
+            return grad_query, grad_key, grad_value, None, None, None, None
         grad_query, grad_key, grad_value = _backward(
             query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout, bias)
         return grad_query, grad_key, grad_value, None, None, None, None
@@ -393,7 +1647,8 @@ def _reduced_precision_admitted(query, key, value, attn_mask, dropout_p, is_caus
 
 def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                            is_causal=False, scale=None, *, grouped=False,
-                           allow_reduced_precision=False, enable_gqa=False):
+                           allow_reduced_precision=False, enable_gqa=False,
+                           optimize_inference=False):
     """Run attention through cuDNN, or return None to decline.
 
     ``grouped``: `key` and `value` may have fewer heads than `query`, each
@@ -401,39 +1656,118 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     """
     if float(dropout_p or 0.0) != 0.0:
         return None
-    if len(query.shape) != 4 or len(key.shape) != 4 or len(value.shape) != 4:
+    query_shape = query.shape
+    if (optimize_inference and attn_mask is None and not is_causal
+            and len(query_shape) == 4 and query_shape[3] >= 32
+            and _DENSE_ATTENTION_CODE is not None):
+        output = _DENSE_ATTENTION_CODE(
+            query, key, value, scale, grouped or enable_gqa, _prepare_dense_attention)
+        if output is not None:
+            return output
+    key_shape, value_shape = key.shape, value.shape
+    if len(query_shape) != 4 or len(key_shape) != 4 or len(value_shape) != 4:
         return None
-    if tuple(key.shape) != tuple(value.shape) or query.shape[0] != key.shape[0] \
-            or query.shape[3] != key.shape[3]:
+    if tuple(key_shape) != tuple(value_shape) or query_shape[0] != key_shape[0] \
+            or query_shape[3] != key_shape[3]:
         return None
     # Equal head counts through `nn.fused_attention`: it has no enable_gqa, so
     # a mismatch there is the caller's error to raise on the path below.
-    heads, key_heads = int(query.shape[1]), int(key.shape[1])
+    heads, key_heads = int(query_shape[1]), int(key_shape[1])
     if key_heads != heads and not ((grouped or enable_gqa) and key_heads > 0 and heads % key_heads == 0):
         return None
     dtype = _jittor_dtype_name(query.dtype)
     if dtype not in _DTYPES or _jittor_dtype_name(key.dtype) != dtype \
             or _jittor_dtype_name(value.dtype) != dtype:
         return None
-    reduced_precision = (allow_reduced_precision and _reduced_precision_admitted(
-        query, key, value, attn_mask, dropout_p, is_causal))
-    if not (_accuracy_admitted(query) or reduced_precision):
+    reduced_precision = False
+    if not _accuracy_admitted(query):
+        reduced_precision = allow_reduced_precision and _reduced_precision_admitted(
+            query, key, value, attn_mask, dropout_p, is_causal)
+        if not reduced_precision:
+            return None
+    training = _output_requires_grad(query, key, value)
+    if training and jt.core.backend_deterministic_algorithms_enabled():
         return None
     if attn_mask is not None:
         if _output_requires_grad(attn_mask):
             return None
         from jittor._runtime import step_capture
-        # Mask admission depends on device values. Preserve replay by using
-        # the graph-only attention path while tracing rather than reading a
-        # fresh mask back to the host during capture.
-        if step_capture.tracing():
+        # Backward mask admission checks whether finite row offsets absorb
+        # log(Lk) via a host readback; decline during capture when training.
+        # Inference mask preparation is pure device graph ops and capture-safe.
+        if step_capture.tracing() and training:
             return None
-    if _library() is None:
+    if (optimize_inference and not training and not is_causal and query.shape[3] > 0
+            and 0 < query.shape[2] <= 32 and key.shape[2] >= 256):
+        from .split_kv_attention_cuda import split_kv_attention
+
+        split_scale = float(scale) if scale is not None else float(query.shape[3]) ** -0.5
+        out = split_kv_attention(query, key, value, attn_mask, split_scale)
+        if out is not None:
+            return out
+    library = _library()
+    if library is None:
         return None
-    scale = float(scale) if scale is not None else float(query.shape[3]) ** -0.5
-    training = _output_requires_grad(query, key, value)
-    (query, q_seq), (key, k_seq), (value, v_seq) = (_physical(t) for t in (query, key, value))
-    layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+    io_bias = attn_mask is not None and _bias_uses_io_dtype(library)
+    if io_bias and _jittor_dtype_name(attn_mask.dtype) not in ("bool", dtype):
+        # The public mask may carry more precision than Q/K/V.
+        return None
+    scale = float(scale) if scale is not None else float(query_shape[3]) ** -0.5
+    if (optimize_inference and not training and attn_mask is None and not is_causal
+            and dtype == "bfloat16" and min(query_shape[2], key_shape[2]) >= 256
+            and jt.flags.keep_graph == 2):
+        tensors = (query, key, value)
+        pending = tuple(_pending_sequence_input(tensor) for tensor in tensors)
+        if any(tensor is not None for tensor in pending):
+            physical = tuple((source, True) if source is not None else _physical(tensor)
+                             for tensor, source in zip(tensors, pending))
+            operands = tuple(tensor for tensor, _ in physical)
+            layout = sum(bit for bit, (_, seq_major) in zip((_Q, _K, _V), physical) if seq_major)
+            for mode in (layout | _TUNE_FORWARD, layout):
+                if _supported(*operands[:2], scale, False, False, layout=mode):
+                    out = _forward(*operands, scale, False, False, layout=mode)[0]
+                    return out.transpose(0, 2, 1, 3) if layout & _Q else out
+    if (optimize_inference and not training and attn_mask is None and not is_causal
+            and dtype == "float16" and min(query_shape[2], key_shape[2]) >= 256
+            and jt.flags.keep_graph == 2):
+        operands = tuple(_pending_sequence_input(tensor) for tensor in (query, key, value))
+        if all(tensor is not None for tensor in operands):
+            layout = _Q | _K | _V | _TUNE_FORWARD
+            if (_supported(*operands[:2], scale, False, False, layout=layout)
+                    and _supported(*operands[:2], scale, False, False,
+                                   layout=layout | _DENSE_OUTPUT)):
+                out = _forward(*operands, scale, False, False, layout=layout | _DENSE_OUTPUT)[0]
+                out._jt_attention_output_layout = (
+                    operands, tuple(map(_version, operands)), _version(out), scale, layout)
+                return out
+    orig_query, orig_key, orig_value = query, key, value
+    q_phys, q_seq = _physical(query, allow_pending=not training)
+    q_own_contig = q_seq and q_phys._storage_is_contiguous() and int(q_phys.numel()) == int(query.numel())
+    packed_qkv = (None if training or query_shape != key_shape or q_own_contig
+                  else _packed_qkv_view(query, key, value))
+    used_pending = False
+    if packed_qkv is not None:
+        query = key = value = packed_qkv
+        q_seq = k_seq = v_seq = True
+        layout = _PACKED_QKV
+    else:
+        query = q_phys
+        k_phys, k_seq = _physical(key, allow_pending=not training)
+        k_own_contig = k_seq and k_phys._storage_is_contiguous() and int(k_phys.numel()) == int(key.numel())
+        packed_kv = None if training or k_own_contig else _packed_kv_view(key, value)
+        if packed_kv is not None:
+            key = value = packed_kv
+            k_seq = v_seq = True
+            layout = (_Q if q_seq else 0) | _PACKED_KV
+            used_pending = query is not orig_query and orig_query._is_pending_contiguous()
+        else:
+            key = k_phys
+            value, v_seq = _physical(value, allow_pending=not training)
+            layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+            used_pending = any(
+                cur is not orig and orig._is_pending_contiguous()
+                for cur, orig in ((query, orig_query), (key, orig_key), (value, orig_value))
+            )
 
     def logical(out):
         # The output is laid out as the query is; hand it back as the
@@ -441,9 +1775,33 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
         return out.transpose(0, 2, 1, 3) if q_seq else out
 
     if attn_mask is None:
+        if not training and min(_logical(query, q_seq)[2], _logical(key, k_seq)[2]) >= 256:
+            from jittor._runtime.step_capture import tracing
+
+            # Fixed-shape graph replay amortizes cuDNN's one-time search.
+            # Check the bounded set of plans before building the tuned op.
+            tuned_layout = layout | _TUNE_FORWARD
+            if tracing() and _supported(query, key, scale, is_causal, False, layout=tuned_layout):
+                return logical(_forward(query, key, value, scale, bool(is_causal), False,
+                                        layout=tuned_layout)[0])
         if not _supported(query, key, scale, is_causal, training, layout=layout):
-            return None
+            if layout & _PACKED_KV or used_pending:
+                query, q_seq = _physical(orig_query)
+                key, k_seq = _physical(orig_key)
+                value, v_seq = _physical(orig_value)
+                layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+                if not _supported(query, key, scale, is_causal, training, layout=layout):
+                    return None
+            else:
+                return None
         if training:
+            if not reduced_precision:
+                packed_train = _packed_qkv_root_for_training(orig_query, orig_key, orig_value)
+                if packed_train is not None and _supported(
+                        query, key, scale, is_causal, True, layout=_Q | _K | _V):
+                    return _CudnnAttention.apply(
+                        packed_train, None, None, None, scale, bool(is_causal),
+                        _PACKED_QKV).transpose(0, 2, 1, 3)
             implementation = _CudnnRoundedAttention if reduced_precision else _CudnnAttention
             return logical(implementation.apply(
                 query, key, value, None, scale, bool(is_causal), layout))
@@ -451,17 +1809,31 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                                 layout=layout)[0])
     # Constant masks can use cuDNN's biased backward.
     bias, live = _mask_terms(attn_mask, _logical(query, q_seq), _logical(key, k_seq),
-                             query.dtype, bool(is_causal))
-    if bias is None or not _supported(query, key, scale, is_causal, training, bias, layout):
+                             query.dtype, bool(is_causal), check_absorbed=training,
+                             replace_infinity=not io_bias)
+    if bias is None:
         return None
+    if not _supported(query, key, scale, is_causal, training, bias, layout):
+        if used_pending:
+            query, q_seq = _physical(orig_query)
+            key, k_seq = _physical(orig_key)
+            value, v_seq = _physical(orig_value)
+            layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+            if not _supported(query, key, scale, is_causal, training, bias, layout):
+                return None
+        else:
+            return None
+    if io_bias:
+        bias = _cast_io_bias(bias, query.dtype)
     if training:
-        out = logical(_CudnnAttention.apply(
-            query, key, value, bias, scale, bool(is_causal), layout))
+        out = _CudnnAttention.apply(query, key, value, bias, scale, bool(is_causal), layout)
     else:
-        out = logical(_forward(query, key, value, scale, bool(is_causal), False, bias, layout)[0])
+        out = _forward(query, key, value, scale, bool(is_causal), False, bias, layout)[0]
     # Empty rows were made safe before cuDNN computes statistics. This masks
-    # their outputs and upstream gradients to zero, so its backward stays finite.
-    return jt.ternary(live.broadcast(out.shape), out, jt.zeros_like(out))
+    # their outputs and upstream gradients to zero in the kernel's layout.
+    if q_seq:
+        live = live._storage_permute(jt.NanoVector((0, 2, 1, 3)))
+    return logical(jt.ternary(live.broadcast(out.shape), out, jt.zeros_like(out)))
 
 
 #: What the last mask was turned into: (key, mask, bias, live rows). One
@@ -470,7 +1842,22 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
 _MASK_TERMS = []
 
 
-def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False):
+def _cast_io_bias(bias, dtype):
+    from jittor._runtime import step_capture
+    cap = step_capture._ACTIVE
+    if cap is None:
+        return bias.cast(dtype)
+    key = ("io", bias.var_ptr, _jittor_dtype_name(dtype))
+    cached = cap.mask_terms.get(key)
+    if cached is not None and cached[0] is bias:
+        return cached[1]
+    casted = bias.cast(dtype)
+    cap.mask_terms[key] = (bias, casted)
+    return casted
+
+
+def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
+                check_absorbed=True, replace_infinity=True):
     """The additive bias for `attn_mask` and which query rows keep a key.
 
     Built once per mask, not once per layer. A decoder hands every layer the
@@ -482,15 +1869,25 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False):
     decoded token. A view is recognised by the Var it views and where in it
     it looks; anything else only by being the same object.
     """
+    from jittor._runtime import step_capture
+    cap = step_capture._ACTIVE
+    tracing = step_capture.tracing()
     base = attn_mask._view_base_id() if attn_mask._is_view() else -1
-    key = (base, attn_mask.var_ptr if base < 0 else 0, bool(causal),
+    storage_ver = tuple(attn_mask._saved_storage_version()[1:])
+    key = (base, attn_mask.var_ptr if base < 0 else 0, storage_ver,
+           bool(causal), bool(check_absorbed), bool(replace_infinity),
            tuple(attn_mask.shape), attn_mask._storage_offset(),
            tuple(attn_mask._storage_strides()), _jittor_dtype_name(attn_mask.dtype),
            _jittor_dtype_name(dtype), tuple(query_dims), tuple(key_dims))
-    for entry in _MASK_TERMS:
-        if entry[0] == key and (base >= 0 or entry[1] is attn_mask):
-            return entry[2], entry[3]
-    _MASK_TERMS.clear()
+    if cap is not None:
+        entry = cap.mask_terms.get(key)
+        if entry is not None and (base >= 0 or entry[0] is attn_mask):
+            return entry[1], entry[2]
+    elif not tracing:
+        for entry in _MASK_TERMS:
+            if entry[0] == key and (base >= 0 or entry[1] is attn_mask):
+                return entry[2], entry[3]
+        _MASK_TERMS.clear()
     # Bias and saved statistics have a float32 ABI, independent of an
     # outer autocast preference.
     with jt.flag_scope(amp_reg=0):
@@ -504,19 +1901,37 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False):
             effective = jt.ternary(hidden, negative, bias)
         top = effective.max([-1], keepdims=True)
         live = jt.logical_not(jt.isinf(top) & (top < 0))
-        if key_dims[2] > 1:
+        if check_absorbed and key_dims[2] > 1:
             # The fused backward reconstructs exp(score - logsumexp). If a
             # finite row offset absorbs log(Lk) in float32, that subtraction
             # loses its normalizer. Keep the explicit-softmax path for these
             # rows; -inf rows are handled separately below.
             absorbed = jt.isfinite(top) & (top + math.log(key_dims[2]) == top)
             if bool(absorbed.any().item()):
-                _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
+                if cap is not None:
+                    cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
+                elif not tracing:
+                    _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
                 return None, None
-        # cuDNN does not define an all -inf row. Give it valid probabilities,
-        # then zero that row outside the custom function (including its gradient).
+        # Preserve the FP32-bias path's finite sentinel. The IO-typed path
+        # accepts -inf and can preserve it exactly, including in float16.
+        if replace_infinity:
+            neg_inf = jt.isinf(bias) & (bias < 0)
+            has_neg_inf_row = neg_inf.any(dim=-1, keepdims=True)
+            # If a live row has a finite bias <= -1e8 alongside -inf, replacing
+            # -inf with -1e9 could let the masked key beat valid entries.
+            if bool((live & has_neg_inf_row & (top <= -1e8)).any().item()):
+                if cap is not None:
+                    cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
+                elif not tracing:
+                    _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
+                return None, None
+            bias = jt.ternary(neg_inf, jt.array(-1e9).float32().broadcast(bias.shape), bias)
         bias = jt.ternary(live, bias, jt.zeros_like(bias))
-    _MASK_TERMS.append((key, attn_mask if base < 0 else None, bias, live))
+    if cap is not None:
+        cap.mask_terms[key] = (attn_mask if base < 0 else None, bias, live)
+    elif not tracing:
+        _MASK_TERMS.append((key, attn_mask if base < 0 else None, bias, live))
     return bias, live
 
 
@@ -527,15 +1942,19 @@ def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
             query, key, value, attn_mask, dropout_p, is_causal)))
 
 
+def _cudnn_fused_attention_auto(query, key, value, **kwargs):
+    return _cudnn_fused_attention(query, key, value, optimize_inference=True, **kwargs)
+
+
 # Not `dtypes=`: the registry filters on every tensor argument, and a bool mask
 # would take a float16 call off this kernel. `supports` looks at the query
 # only, which also keeps float32 for `fused_attention_f32_cuda.py`.
-register_kernel("nn.fused_attention", "cuda", _cudnn_fused_attention, supports=_supports)
+register_kernel("nn.fused_attention", "cuda", _cudnn_fused_attention_auto, supports=_supports)
 register_kernel("nn.cudnn_attention", "cuda", _cudnn_fused_attention, supports=_supports)
 
 
 def _cudnn_fused_attention_gqa(query, key, value, **kwargs):
-    return _cudnn_fused_attention(query, key, value, grouped=True, **kwargs)
+    return _cudnn_fused_attention(query, key, value, grouped=True, optimize_inference=True, **kwargs)
 
 
 # Grouped-query attention without repeating the key and value heads first: a

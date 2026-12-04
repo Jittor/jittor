@@ -27,6 +27,8 @@
 
 namespace jittor {
 
+DECLARE_FLAG(int, auto_convert_64_to_32);
+
 template<class T>
 struct vector_to_tuple {
     typedef T value_type;
@@ -158,6 +160,14 @@ DEF_IS(float64, T) from_py_object(PyObject* obj) {
     if (PyFloat_CheckExact(obj))
         return PyFloat_AS_DOUBLE(obj);
     return PyLong_AsDouble(obj);
+}
+
+DEF_IS(float32, bool) is_type(PyObject* obj) {
+    return is_type<float64>(obj);
+}
+
+DEF_IS(float32, T) from_py_object(PyObject* obj) {
+    return static_cast<T>(from_py_object<float64>(obj));
 }
 
 struct Slice;
@@ -464,10 +474,11 @@ EXTERN_LIB PyHeapTypeObject PyjtVarHolder;
 DEF_IS(ArrayArgs, bool) is_type(PyObject* obj) {
     return 
         PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type) ||
-        Py_TYPE(obj) == PyArray_Type || 
+        PyObject_TypeCheck(obj, PyArray_Type) || 
         PyFloat_CheckExact(obj) ||
         PyLong_CheckExact(obj) ||
         PyBool_Check(obj) ||
+        PyObject_TypeCheck(obj, PyBoolArrType_Type) ||
         // Not CheckExact: numpy's complex128 scalar is a subclass of python
         // complex, and it is the one complex numpy scalar the type table
         // cannot serve (NPY_CDOUBLE maps to ns_void). complex64 scalars are
@@ -556,17 +567,19 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
             _fill_scalar_array_args(args, value, ns_int64);
         return args;
     }
-    if (PyBool_Check(obj)) {
+    if (PyBool_Check(obj) || PyObject_TypeCheck(obj, PyBoolArrType_Type)) {
         T args;
-        _fill_scalar_array_args(args, (int8)(obj == Py_True), ns_bool);
+        int is_true = PyBool_Check(obj) ? (obj == Py_True) : PyObject_IsTrue(obj);
+        CHECK(is_true >= 0);
+        _fill_scalar_array_args(args, (int8)is_true, ns_bool);
         return args;
     }
-    // A complex scalar. jittor's complex support is complex64 throughout --
-    // binary_dtype_infer returns ns_complex64 for every complex combination --
-    // so narrow here the same way a python float becomes float32 above.
-    // This has to precede the numpy scalar path: numpy's complex128 is a
-    // subclass of python complex, and NPY_CDOUBLE has no NanoString.
-    if (PyComplex_Check(obj)) {
+    // A Python complex scalar narrows to complex64 here just as Python float
+    // narrows to float32. NumPy complex128 scalars are subclasses of Python
+    // complex and go through the NumPy array branch below so they keep
+    // ns_complex128, matching np.float64.
+    if (PyComplex_CheckExact(obj)
+            || (PyComplex_Check(obj) && !PyObject_TypeCheck(obj, PyNumberArrType_Type))) {
         T args;
         args.buffer.reset(new char[sizeof(float32) * 2]);
         auto* p = (float32*)args.buffer.get();
@@ -581,14 +594,17 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
         auto ptr = GET_RAW_PTR(VarHolder, obj);
         return move(fetch_sync({ptr}).at(0));
     }
-    // PyArray_Type
-    auto arr = (PyArray_Proxy*)obj;
-    if (Py_TYPE(obj) != PyArray_Type || !is_c_style(arr)) {
-        PyObjHolder holder(
-            Py_TYPE(obj) != PyArray_Type ? 
-                PyArray_FROM_O(obj) :
-                PyArray_Copy(obj));
-        auto arr = (PyArray_Proxy*)holder.obj;
+    // PyArray_Type (including ndarray subclasses), list, or numpy number scalar
+    const bool is_ndarray = PyObject_TypeCheck(obj, PyArray_Type);
+    const bool is_numpy_scalar = !is_ndarray && PyObject_TypeCheck(obj, PyNumberArrType_Type);
+    PyObjHolder holder;
+    PyObject* src_obj = obj;
+    if (!is_ndarray) {
+        holder.assign(PyArray_FROM_O(obj));
+        src_obj = holder.obj;
+    }
+    auto arr = (PyArray_Proxy*)src_obj;
+    if (!is_ndarray || !is_c_style(arr)) {
         int64 size = PyArray_Size(arr);
         T args;
         if (arr->nd)
@@ -598,8 +614,31 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
         args.dtype = get_type_str(arr);
         args.buffer.reset(new char[size]);
         args.ptr = (void*)args.buffer.get();
-        memcpy((void*)args.buffer.get(), (void*)arr->data, size);
-        if (Py_TYPE(obj) != PyArray_Type && args.dtype.dsize()==8) {
+        if (is_c_style(arr)) {
+            memcpy((void*)args.buffer.get(), (void*)arr->data, size);
+        } else {
+#if defined(__linux__) || defined(_WIN32)
+            STACK_ALLOC(int64_t, dims, arr->nd ? arr->nd : 1);
+#elif defined(__APPLE__)
+            long dims[arr->nd ? arr->nd : 1];
+#endif
+            for (int i=0; i<arr->nd; i++)
+                dims[i] = arr->dimensions[i];
+            PyObjHolder dst(PyArray_New(
+                PyArray_Type, // subtype
+                arr->nd, // nd
+                arr->nd ? dims : NULL, // dims
+                get_typenum(args.dtype), // type_num
+                NULL, // strides
+                (void*)args.ptr, // data
+                0, // itemsize
+                NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE, // flags
+                NULL // obj
+            ));
+            ASSERT(0 == PyArray_CopyInto(dst.obj, src_obj));
+        }
+        if (!is_ndarray && !(is_numpy_scalar && !auto_convert_64_to_32)
+                && args.dtype.dsize()==8 && !args.dtype.is_complex()) {
             // convert to 32bit
             auto num = size/8;
             if (args.dtype.is_int()) {
@@ -1228,7 +1267,7 @@ void load_var_slice(PyObject* obj, T* var_slice, vector<unique_ptr<VarHolder>>& 
         var_slice->set_none();
     } else
     if (PyObject_TypeCheck(obj, PyNumberArrType_Type)) {
-        // numpy scalar index (np.int64/np.int32/np.float64/np.bool_ ...).
+        // numpy number scalar index (np.int64/np.int32/np.float64 ...).
         // Old code fabricated a numpy-1.x PyArrayDescr_Proxy on the stack and
         // called PyArray_CastScalarToCtype, which faults on numpy>=2 because the
         // PyArray_Descr layout changed. All numpy number scalars support

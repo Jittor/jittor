@@ -691,6 +691,56 @@ class TestGraphedModule(unittest.TestCase):
             for blk in graph_model.blocks:
                 blk.invalidate()
 
+    def test_replaced_buffer_and_aliased_inputs_are_sound(self):
+        class _BufAliasMod(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = jt.array([2.0])
+                self.register_buffer("bias", jt.array([1.0]).stop_grad())
+
+            def execute(self, a, b):
+                scale = 3.0 if a is b else 1.0
+                return (a * self.weight + b) * scale + self.bias
+
+        eager = _BufAliasMod()
+        graphed = jt.graphed_module(_BufAliasMod(), warmup=1, record=True)
+        graphed.module.weight.assign(eager.weight.copy())
+        graphed.module.bias.assign(eager.bias.copy())
+        try:
+            for step in range(4):
+                x_np = np.array([1.5 + step], dtype=np.float32)
+                xe = jt.array(x_np).start_grad()
+                xg = jt.array(x_np).start_grad()
+                ye = eager(xe, xe)
+                yg = graphed(xg, xg)
+                np.testing.assert_allclose(yg.numpy(), ye.numpy(), rtol=1e-5, atol=1e-5)
+                ge = jt.grad(ye.sum(), [xe, eager.weight])
+                gg = jt.grad(yg.sum(), [xg, graphed.module.weight])
+                for a, b in zip(gg, ge):
+                    np.testing.assert_allclose(a.numpy(), b.numpy(), rtol=1e-5, atol=1e-5)
+
+            # Reassign buffer attribute with a fresh Var: must invalidate & recapture.
+            eager.bias = jt.array([10.0]).stop_grad()
+            graphed.module.bias = jt.array([10.0]).stop_grad()
+            xe = jt.array([2.0]).start_grad()
+            xg = jt.array([2.0]).start_grad()
+            ye = eager(xe, xe)
+            yg = graphed(xg, xg)
+            np.testing.assert_allclose(yg.numpy(), ye.numpy(), rtol=1e-5, atol=1e-5)
+            for a, b in zip(jt.grad(yg.sum(), [xg]), jt.grad(ye.sum(), [xe])):
+                np.testing.assert_allclose(a.numpy(), b.numpy(), rtol=1e-5, atol=1e-5)
+
+            # Distinct inputs (x, y) must NOT reuse the aliased (x, x) capture.
+            xe1, xe2 = jt.array([2.0]).start_grad(), jt.array([4.0]).start_grad()
+            xg1, xg2 = jt.array([2.0]).start_grad(), jt.array([4.0]).start_grad()
+            ye = eager(xe1, xe2)
+            yg = graphed(xg1, xg2)
+            np.testing.assert_allclose(yg.numpy(), ye.numpy(), rtol=1e-5, atol=1e-5)
+            for a, b in zip(jt.grad(yg.sum(), [xg1, xg2]), jt.grad(ye.sum(), [xe1, xe2])):
+                np.testing.assert_allclose(a.numpy(), b.numpy(), rtol=1e-5, atol=1e-5)
+        finally:
+            graphed.invalidate()
+
 
 if __name__ == "__main__":
     unittest.main()

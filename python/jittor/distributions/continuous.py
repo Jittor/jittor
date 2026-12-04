@@ -52,6 +52,10 @@ class Normal(Distribution):
         import jittor as jt
         return 0.5 * (1 + jt.erf((x - self.mu) / (self.sigma * np.sqrt(2.0))))
 
+    def icdf(self, value):
+        import jittor as jt
+        return self.mu + self.sigma * math.sqrt(2.0) * jt.erfinv(2.0 * value - 1.0)
+
     def entropy(self):
         import jittor as jt
         return 0.5+0.5*np.log(2*np.pi)+jt.safe_log(self.sigma)
@@ -102,6 +106,36 @@ class Uniform(Distribution):
     def entropy(self):
         import jittor as jt
         return jt.safe_log(self.high - self.low)
+
+    @property
+    def mean(self):
+        return (self.high + self.low) / 2.0
+
+    @property
+    def mode(self):
+        import jittor as jt
+        base = self.low if isinstance(self.low, jt.Var) else (
+            self.high if isinstance(self.high, jt.Var) else jt.array(self.low).float32()
+        )
+        return jt.full(self.batch_shape, float("nan"), dtype=base.dtype)
+
+    @property
+    def variance(self):
+        return ((self.high - self.low) ** 2) / 12.0
+
+    @property
+    def stddev(self):
+        var = self.variance
+        if hasattr(var, "sqrt"):
+            return var.sqrt()
+        return math.sqrt(var)
+
+    def cdf(self, x):
+        import jittor as jt
+        return jt.clamp((x - self.low) / (self.high - self.low), 0.0, 1.0)
+
+    def icdf(self, value):
+        return self.low + value * (self.high - self.low)
 
 class GammaDistribution(Distribution):
     '''

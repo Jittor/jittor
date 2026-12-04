@@ -100,6 +100,7 @@ class GradScaler:
         # the scaler; see `_device_state`. From then on they are the state.
         self._device = None
         self._found_inf_var = None
+        self._per_optimizer_states = {}
 
     def is_enabled(self):
         return self._enabled
@@ -200,11 +201,22 @@ class GradScaler:
         raise ValueError("outputs must be a Var or an iterable of Vars")
 
     def _grads(self, optimizer):
+        jt = _jittor()
         gs = []
+        seen = set()
         for pg in getattr(optimizer, "param_groups", []):
-            for g in (pg.get("grads", []) or []):
-                if g is not None:
-                    gs.append(g)
+            group_grads = pg.get("grads")
+            if group_grads:
+                for g in group_grads:
+                    if isinstance(g, jt.Var) and id(g) not in seen:
+                        seen.add(id(g))
+                        gs.append(g)
+            else:
+                for p in (pg.get("params", []) or []):
+                    g = getattr(p, "grad", None)
+                    if isinstance(g, jt.Var) and id(g) not in seen:
+                        seen.add(id(g))
+                        gs.append(g)
         return gs
 
     def unscale_(self, optimizer):
@@ -230,12 +242,22 @@ class GradScaler:
             if not g.numel():
                 continue
             checks.append(self._gradient_isfinite(g))
-            unscaled = g * inv
-            if _jittor_dtype_name(unscaled.dtype) != _jittor_dtype_name(g.dtype):
-                unscaled = unscaled.cast(_jittor_dtype_name(g.dtype))
+            g_dtype = _jittor_dtype_name(g.dtype)
+            if g_dtype in ("float16", "bfloat16"):
+                unscaled = (g.float32() * inv).cast(g_dtype)
+            else:
+                unscaled = g * inv
+                if _jittor_dtype_name(unscaled.dtype) != g_dtype:
+                    unscaled = unscaled.cast(g_dtype)
             g.update(unscaled)
-        self._found_inf = not bool(jt.stack(checks).all().item()) if checks else False
+        found_inf = not bool(jt.stack(checks).all().item()) if checks else False
+        self._found_inf = found_inf
         self._unscaled = True
+        self._per_optimizer_states[id(optimizer)] = {
+            "unscaled": True,
+            "found_inf": found_inf,
+            "found_inf_var": None,
+        }
 
     def _gradient_isfinite(self, grad):
         """AMP's check domain, before the reciprocal changes any values.
@@ -259,13 +281,28 @@ class GradScaler:
         checks = []
         if grads:
             scale = self._device_state(grads[0])[0]
-            inv = (1.0 / scale.float64()).float32()
+            inv = (1.0 / scale.float64()).float32().reshape(())
             for g in grads:
                 checks.append(self._gradient_isfinite(g))
-                unscaled = g * inv.reshape(()).cast(g.dtype)
+                g_dtype = _jittor_dtype_name(g.dtype)
+                if g_dtype in ("float16", "bfloat16"):
+                    # Keep the reciprocal in float32 opmath: casting inv to
+                    # float16 before multiplying underflows scales > 2**24 to 0
+                    # even when the true unscaled gradient fits in float16.
+                    unscaled = (g.float32() * inv).cast(g_dtype)
+                elif g_dtype == "float64":
+                    unscaled = g * inv.float64()
+                else:
+                    unscaled = g * inv.cast(g_dtype)
                 g.update(unscaled)
-        self._found_inf_var = jt.logical_not(jt.stack(checks).all()) if checks else None
+        found_inf_var = jt.logical_not(jt.stack(checks).all()) if checks else None
+        self._found_inf_var = found_inf_var
         self._unscaled = True
+        self._per_optimizer_states[id(optimizer)] = {
+            "unscaled": True,
+            "found_inf": False,
+            "found_inf_var": found_inf_var,
+        }
 
     def step(self, optimizer, *args, **kwargs):
         """Unscale if needed, then step -- unless a gradient was not finite.
@@ -276,23 +313,36 @@ class GradScaler:
         """
         if not self._enabled:
             return optimizer.step(*args, **kwargs)
-        if not self._unscaled:
+        opt_id = id(optimizer)
+        opt_state = self._per_optimizer_states.get(opt_id)
+        if opt_state is None or not opt_state["unscaled"]:
             self.unscale_(optimizer)
+            opt_state = self._per_optimizer_states.get(opt_id)
+        if opt_state is not None:
+            opt_state["unscaled"] = False
+            found_inf = opt_state["found_inf"]
+            found_inf_var = opt_state["found_inf_var"]
+        else:
+            found_inf = self._found_inf
+            found_inf_var = self._found_inf_var
         self._unscaled = False
-        if self._on_device() and self._found_inf_var is not None:
+        if self._on_device() and found_inf_var is not None:
             from jittor._runtime import step_capture
             skips = getattr(optimizer, "_skips_step_on_device", None)
             if step_capture.active() and skips is not None and skips():
                 # The optimizer's update reads the flag and skips on the device.
-                optimizer.__dict__["_amp_found_inf"] = self._found_inf_var
+                optimizer.__dict__["_amp_found_inf"] = found_inf_var
                 try:
                     return optimizer.step(*args, **kwargs)
                 finally:
                     optimizer.__dict__.pop("_amp_found_inf", None)
             # Decided here, which reads the flag back: a captured step then
             # runs as written from this point, and is not replayed.
-            self._found_inf = bool(self._found_inf_var.numpy().reshape(-1)[0])
-        if self._found_inf:
+            found_inf = bool(found_inf_var.numpy().reshape(-1)[0])
+            if opt_state is not None:
+                opt_state["found_inf"] = found_inf
+        self._found_inf = found_inf
+        if found_inf:
             # Clear the gradients the skipped step would have consumed.
             # `Optimizer.backward` *accumulates* into `pg["grads"]` and
             # `post_step` is what normally empties them, so a skip that left
@@ -316,18 +366,34 @@ class GradScaler:
         """Back off after an overflow, or grow after a clean run."""
         if not self._enabled:
             return
-        if self._on_device() and new_scale is None and self._found_inf_var is not None:
+        jt = _jittor()
+        states = list(self._per_optimizer_states.values())
+        any_found_inf = self._found_inf or any(s["found_inf"] for s in states)
+        flag_vars = [s["found_inf_var"] for s in states if s["found_inf_var"] is not None]
+        if not flag_vars and self._found_inf_var is not None:
+            flag_vars = [self._found_inf_var]
+        if flag_vars:
+            agg_var = flag_vars[0] if len(flag_vars) == 1 else jt.stack(flag_vars).any()
+            if any_found_inf:
+                agg_var = jt.ones_like(agg_var)
+        else:
+            agg_var = None
+        self._per_optimizer_states.clear()
+        self._unscaled = False
+        if self._on_device() and new_scale is None and agg_var is not None:
+            self._found_inf_var = agg_var
             return self._update_on_device()
+        self._found_inf_var = None
         if new_scale is not None and self._device is not None:
             self._pull()
             self._device = None     # a new scale from outside: start over
         if new_scale is not None:
             self._scale = float(new_scale.item()
-                                if isinstance(new_scale, _jittor().Var)
+                                if isinstance(new_scale, jt.Var)
                                 else new_scale)
             self._found_inf = False
             return
-        if self._found_inf:
+        if any_found_inf:
             with np.errstate(over="ignore", invalid="ignore"):
                 self._scale = float(np.float32(self._scale * self._backoff_factor))
             self._growth_tracker = 0
@@ -389,3 +455,7 @@ class GradScaler:
         self._growth_interval = int(state_dict["growth_interval"])
         self._growth_tracker = int(state_dict["_growth_tracker"])
         self._device = None
+        self._found_inf = False
+        self._unscaled = False
+        self._found_inf_var = None
+        self._per_optimizer_states.clear()

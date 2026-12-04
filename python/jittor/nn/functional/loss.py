@@ -2,7 +2,7 @@
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._runtime.dispatch import dispatch_context, try_dispatch
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
 
 from .vector import cosine_similarity
 
@@ -10,7 +10,16 @@ _CUDA_LOSS_KERNELS_LOADED = False
 _CUDA_EAGER_CE = getattr(jt.core, "_cuda_eager_cross_entropy", None)
 _CUDA_EAGER_NLL = getattr(jt.core, "_cuda_eager_nll_loss", None)
 _CUDA_EAGER_BCE_LOGITS = getattr(jt.core, "_cuda_eager_bce_with_logits", None)
+_BACKEND_LOSS = backend_op("loss")
+_BACKEND_NLL_LOSS = backend_op("nll_loss")
 _RED_MODE = {"none": 0, "sum": 1, "mean": 2}
+_KL_RED_MODE = {"none": 0, "sum": 1, "mean": 2, "batchmean": 3}
+
+
+def _try_backend_loss(x, target, loss_kind, param, red_mode):
+    if isinstance(x, jt.Var) and x.numel() > 0:
+        return _BACKEND_LOSS(x, target, loss_kind, param, red_mode)
+    return None
 
 
 def _ensure_cuda_loss_kernels():
@@ -104,8 +113,10 @@ class _CrossEntropyRows(jt.Function):
         if self.narrow_dtype is not None:
             x = x.float32()
         # An ignored or zero-weight target still has to index somewhere; its
-        # weight is 0, so which column it reads does not matter.
-        safe = jt.ternary(target_weight != 0, target, jt.zeros_like(target))
+        # weight is 0, so mask its row explicitly rather than multiplying by 0
+        # (a -inf/NaN logit on an ignored row otherwise produces inf * 0 = NaN).
+        active = target_weight != 0
+        safe = jt.ternary(active, target, jt.zeros_like(target))
         # Spelled exactly as the composite did: under the Torch frontend
         # `x.max(1)` is torch's (values, indices) pair.
         top = x.max([1], keepdims=True)
@@ -120,12 +131,14 @@ class _CrossEntropyRows(jt.Function):
         self.saved = (x, safe, top, logsum, target_weight)
         # Gather before shifting the target: sharing `shifted` between the
         # reduction and gather would materialize another full [N, C] tensor.
-        return (logsum - (picked - top.reshape((rows,)))) * target_weight
+        row_loss = (logsum - (picked - top.reshape((rows,)))) * target_weight
+        return jt.ternary(active, row_loss, jt.zeros_like(row_loss))
 
     def grad(self, dloss):
         # Not cleared: a retain_graph backward may call grad() again.
         x, safe, top, logsum, target_weight = self.saved
-        scale = dloss * target_weight
+        active = target_weight != 0
+        scale = jt.ternary(active, dloss * target_weight, jt.zeros_like(target_weight))
         # `scale` at each row's target column and 0 elsewhere, built by the
         # reindex itself -- a one-hot from `index(1) == target` would
         # materialise an [N, C] index grid first.
@@ -133,7 +146,11 @@ class _CrossEntropyRows(jt.Function):
                                   overflow_conditions=["i1 != @e0(i0)"],
                                   extras=[safe])
         logp = (x - top) - logsum.broadcast(x, [1])
-        dx = logp.exp() * scale.broadcast(x, [1]) - at_target
+        dx = jt.ternary(
+            active.broadcast(x, [1]),
+            logp.exp() * scale.broadcast(x, [1]) - at_target,
+            jt.zeros_like(x),
+        )
         if self.narrow_dtype is not None:
             dx = dx.cast(self.narrow_dtype)
         return dx, None, None
@@ -155,7 +172,9 @@ def _checked_class_target(target, classes, ignore_index):
     if ignore_index is not None:
         keep = target == ignore_index
         probe = jt.ternary(keep, jt.zeros_like(target), probe)
-    checked = jt.arange(classes, dtype=target.dtype)[probe]
+    from jittor._core.var import device_scope_like
+    with device_scope_like(target):
+        checked = jt.arange(classes, dtype=target.dtype)[probe]
     return checked if keep is None else jt.ternary(keep, target, checked)
 
 
@@ -177,9 +196,10 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
     if output.ndim >= 2:
         target = _checked_class_target(target, int(output.shape[1]), ignore_index)
     target_shape = target.shape
-    if len(output.shape) == 4:
+    if len(output.shape) > 2:
         c_dim = output.shape[1]
-        output = output.transpose((0, 2, 3, 1))
+        perm = (0,) + tuple(range(2, len(output.shape))) + (1,)
+        output = output.transpose(perm)
         output = output.reshape((-1, c_dim))
 
     target = target.reshape((-1, ))
@@ -192,6 +212,10 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
             % (output.shape[0], target.shape[0], list(target_shape)))
     target_weight = ((target >= 0) & (target < output.shape[1])).float32()
     if weight is not None:
+        if weight.ndim != 1 or int(weight.shape[0]) != int(output.shape[1]):
+            raise jt.JittorShapeError(
+                "cross_entropy_loss: weight must have shape (%d,), got %s"
+                % (int(output.shape[1]), list(weight.shape)))
         safe_target = target if ignore_index is None else jt.ternary(
             target == ignore_index, jt.zeros_like(target), target)
         target_weight = target_weight * weight[safe_target]
@@ -225,6 +249,10 @@ cross_entropy = cross_entropy_loss
 
 
 def mse_loss(output, target, reduction="mean"):
+    _check_reduction(reduction)
+    res = _try_backend_loss(output, target, 3, 1.0, _RED_MODE[reduction])
+    if res is not None:
+        return res
     loss = (output-target).sqr()
     return _reduce(loss, reduction)
 
@@ -242,6 +270,10 @@ def bce_loss(output, target, weight=None, size_average=True):
 
 
 def l1_loss(output, target, reduction="mean"):
+    _check_reduction(reduction)
+    res = _try_backend_loss(output, target, 4, 1.0, _RED_MODE[reduction])
+    if res is not None:
+        return res
     loss = (output-target).abs()
     return _reduce(loss, reduction)
 
@@ -260,6 +292,10 @@ def smooth_l1_loss(y_true, y_pred, reduction="mean", beta=1.0):
         raise RuntimeError("smooth_l1_loss does not support negative beta")
     if beta == 0:
         return l1_loss(y_true, y_pred, reduction)
+    _check_reduction(reduction)
+    res = _try_backend_loss(y_true, y_pred, 0, float(beta), _RED_MODE[reduction])
+    if res is not None:
+        return res
     diff = jt.abs(y_true - y_pred)
     bounded = jt.minimum(diff, beta)
     loss = jt.ternary(diff < beta, 0.5 * bounded * (bounded / beta), diff - 0.5 * beta)
@@ -270,6 +306,10 @@ def huber_loss(input, target, reduction="mean", delta=1.0):
     """Huber loss with the PyTorch reduction and ``delta`` contract."""
     if delta <= 0:
         raise ValueError("delta must be greater than zero")
+    _check_reduction(reduction)
+    res = _try_backend_loss(input, target, 1, float(delta), _RED_MODE[reduction])
+    if res is not None:
+        return res
     distance = (input - target).abs()
     loss = jt.ternary(
         distance < delta,
@@ -282,25 +322,36 @@ def huber_loss(input, target, reduction="mean", delta=1.0):
 def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=None,
                         reduction="mean"):
     """Binary cross entropy for probabilities in ``[0, 1]``."""
+    reduction = _legacy_reduction(reduction, size_average, reduce)
+    _check_reduction(reduction)
+    if weight is None:
+        res = _try_backend_loss(input, target, 2, 1.0, _RED_MODE[reduction])
+        if res is not None:
+            return res
     log_input = jt.maximum(jt.log(jt.maximum(input, 1e-44)), -100.0)
     log_inverse = jt.maximum(jt.log(jt.maximum(1.0 - input, 1e-44)), -100.0)
     loss = -(target * log_input + (1.0 - target) * log_inverse)
     if weight is not None:
         loss = loss * weight
-    reduction = _legacy_reduction(reduction, size_average, reduce)
     return _reduce(loss, reduction)
 
 
 def kl_div(input, target, size_average=None, reduce=None, reduction="mean",
            log_target=False):
     """Kullback-Leibler divergence with Torch-compatible reductions."""
+    reduction = _legacy_reduction(reduction, size_average, reduce)
+    allowed = _REDUCTIONS + ("batchmean",)
+    _check_reduction(reduction, allowed)
+    if reduction != "batchmean" or (input.ndim >= 1 and input.shape[0] > 0):
+        res = _try_backend_loss(input, target, 6 if log_target else 5, 1.0, _KL_RED_MODE[reduction])
+        if res is not None:
+            return res
     if log_target:
         loss = jt.exp(target) * (target - input)
     else:
-        safe_target = jt.maximum(target, 1e-12)
-        loss = target * (jt.log(safe_target) - input)
-    allowed = _REDUCTIONS + ("batchmean",)
-    _check_reduction(reduction, allowed)
+        positive = target > 0
+        safe_target = jt.ternary(positive, target, jt.ones_like(target))
+        loss = jt.ternary(positive, target * (jt.log(safe_target) - input), jt.zeros_like(input))
     if reduction == "batchmean":
         return loss.sum() / input.shape[0]
     return _reduce(loss, reduction, allowed)
@@ -322,7 +373,10 @@ def cosine_embedding_loss(input1, input2, target, margin=0.0,
 
 
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
-    variance = jt.maximum(var, eps)
+    # Match PyTorch: clamp variance at eps in forward while preserving unit
+    # derivative with respect to `var` even where `var < eps`.
+    clamped = jt.maximum(var, eps)
+    variance = var + (clamped - var).detach()
     loss = 0.5 * (jt.log(variance) + (input - target) ** 2 / variance)
     if full:
         loss = loss + 0.5 * 1.8378770664093453
@@ -330,47 +384,76 @@ def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"
 
 
 def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
+    _check_reduction(reduction)
+    if output.ndim >= 3:
+        expected_target = (int(output.shape[0]),) + tuple(int(s) for s in output.shape[2:])
+        if tuple(int(s) for s in target.shape) != expected_target:
+            raise jt.JittorShapeError(
+                f"nll_loss expects target shape {expected_target} for output shape {tuple(output.shape)}, "
+                f"got {tuple(target.shape)}"
+            )
+        n_classes = int(output.shape[1])
+        perm = [0] + list(range(2, output.ndim)) + [1]
+        flat_out = output.permute(*perm).reshape((-1, n_classes))
+        flat_tgt = target.reshape((-1,))
+        res = nll_loss(flat_out, flat_tgt, weight=weight, ignore_index=ignore_index, reduction=reduction)
+        if reduction == "none":
+            return res.reshape(target.shape)
+        return res
     assert output.ndim<=2 and output.ndim>0 and target.ndim==1, (
-        f"nll_loss expects a 1-D or 2-D output and a 1-D target, "
+        f"nll_loss expects a 1-D, 2-D, or N-D output with matching target, "
         f"output.shape:{output.shape}, target.shape:{target.shape}")
     n_classes = output.shape[-1]
     assert weight is None or weight.numel()==n_classes, (
         f"nll_loss weight must have one entry per class, "
         f"got {weight.numel()} for {n_classes} classes")
-    assert ignore_index<0 or ignore_index<n_classes, (
-        f"nll_loss ignore_index {ignore_index} is out of range for "
-        f"{n_classes} classes")
-    _check_reduction(reduction)
-    if _CUDA_EAGER_NLL is not None:
-        eager = _CUDA_EAGER_NLL(output, target, weight, int(ignore_index), _RED_MODE[reduction])
-        if eager is not None:
-            return eager
+    if output.ndim == 2 and output.shape[0] > 0 and output.shape[1] > 0:
+        if weight is None:
+            res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
+            if res is not None:
+                return res
+        elif isinstance(weight, jt.Var) and weight.ndim == 1:
+            res = _BACKEND_NLL_LOSS(output, target, weight, int(ignore_index), _RED_MODE[reduction])
+            if res is not None:
+                return res
     _ensure_cuda_loss_kernels()
     fast = try_dispatch("nn.nll_loss", output, target, weight=weight,
                         ignore_index=ignore_index, reduction=reduction)
     if fast is not None:
         return fast
-    if weight is None and ignore_index < 0 and output.ndim == 2:
-        loss = -output.reindex([output.shape[0]], ["i0", "@e0(i0)"], extras=[target])
-        return _reduce(loss, reduction)
+    if n_classes == 0:
+        if target.numel() > 0 and bool((target != ignore_index).any()):
+            raise IndexError("Target is out of bounds for nll_loss with 0 classes")
+        zero_anchor = (output * 0).sum()
+        loss = jt.zeros_like(target).cast(output.dtype) + zero_anchor
+        if reduction == "mean":
+            return loss.sum() / jt.zeros((), dtype=output.dtype)
+        if reduction == "sum":
+            return loss.sum()
+        return loss
+    ignored = target == ignore_index
+    safe_target = jt.ternary(ignored, jt.zeros_like(target), target)
     if weight is None:
-        weight = jt.ones((n_classes,))
-    # torch ignores the class `ignore_index` (any value >=0 is a valid class id, incl.
-    # 0); the default -100 is a sentinel for "ignore nothing". The old `>0` test silently
-    # let ignore_index=0 through, so class 0 was still counted. Clone before zeroing so a
-    # user-supplied weight Var isn't mutated in place.
-    if ignore_index>=0:
-        weight = weight.clone()
-        weight[ignore_index]=0
-    if output.ndim==2:
-        index = jt.index((output.shape[0],),dim=0)
-        loss = -output[index,target]*weight[target]
+        row_weight = jt.ternary(
+            ignored, jt.zeros_like(target).float32(), jt.ones_like(target).float32()
+        )
     else:
-        loss = -output[target[0]]*weight[target[0]]
-    if reduction=="mean":
-        total_weight  = weight[target].sum() if output.ndim==2 else weight[target[0]].sum()
-        return loss.sum()/total_weight
-    if reduction=="sum":
+        row_weight = jt.ternary(
+            ignored, jt.zeros_like(target).cast(weight.dtype), weight[safe_target]
+        )
+    active = row_weight != 0
+    if output.ndim == 2:
+        picked = output.reindex([output.shape[0]], ["i0", "@e0(i0)"], extras=[safe_target])
+        raw_loss = -picked * row_weight
+        loss = jt.ternary(active, raw_loss, jt.zeros_like(raw_loss))
+    else:
+        picked = output[safe_target[0]]
+        w0 = row_weight[0]
+        raw_loss = -picked * w0
+        loss = jt.ternary(w0 != 0, raw_loss, jt.zeros_like(raw_loss))
+    if reduction == "mean":
+        return loss.sum() / row_weight.sum()
+    if reduction == "sum":
         return loss.sum()
     return loss
 
@@ -381,10 +464,9 @@ def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=Non
 
     eff_reduction = reduction if reduction is not None else ("mean" if size_average else "sum")
     if weight is None and pos_weight is None and eff_reduction in _REDUCTIONS:
-        if _CUDA_EAGER_BCE_LOGITS is not None:
-            eager = _CUDA_EAGER_BCE_LOGITS(output, target, _RED_MODE[eff_reduction])
-            if eager is not None:
-                return eager
+        res = _try_backend_loss(output, target, 7, 1.0, _RED_MODE[eff_reduction])
+        if res is not None:
+            return res
         _ensure_cuda_loss_kernels()
         fast = try_dispatch("nn.bce_with_logits", output, target,
                             weight=None, pos_weight=None, reduction=eff_reduction)
@@ -393,9 +475,10 @@ def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=Non
 
     # The stable formula below is exact for any FINITE logit, but literal +/-inf
     # (e.g. Grounding-DINO's ContrastiveEmbed masks padding logits with -inf) makes
-    # (1-target)*(-inf) and inf-inf produce NaN. Clamp to +/-50 — sigmoid is fully
-    # saturated there, so loss/grad for finite logits are unchanged; only inf is removed.
-    output = jt.minimum(jt.maximum(output, -50.0), 50.0)
+    # (1-target)*(-inf) and inf-inf produce NaN. Only clamp non-finite entries so
+    # large finite wrong-sign logits retain accurate loss and non-zero gradients.
+    clamped = jt.minimum(jt.maximum(output, -50.0), 50.0)
+    output = jt.ternary(jt.isfinite(output), output, clamped)
     max_val = jt.maximum(-output, 0.0)
     log_term = jt.log1p((-jt.abs(output)).exp())
     if pos_weight is not None:

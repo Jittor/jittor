@@ -12,19 +12,17 @@
 
 namespace jittor {
 
+// ABI-stable prefix shared by NumPy 1.x and 2.x PyArray_Descr.
+// Fields after `type_num` (`flags`, `elsize`, `alignment`, ...) moved in
+// NumPy 2.0 and must not be added or read through this proxy struct.
 struct PyArrayDescr_Proxy {
     PyObject_HEAD
     PyObject* typeobj;
     char kind;
     char type;
     char byteorder;
-    char flags;
+    char _former_flags;
     int type_num;
-    int elsize;
-    int alignment;
-    char* subarray;
-    PyObject *fields;
-    PyObject *names;
 };
 
 struct PyArray_Proxy {
@@ -58,15 +56,29 @@ EXTERN_LIB NPY_TYPES ns2npy[];
 #define NPY_ARRAY_C_CONTIGUOUS    0x0001
 #define NPY_ARRAY_ALIGNED         0x0100
 #define NPY_ARRAY_WRITEABLE       0x0400
-// NPY_ARRAY_C_CONTIGUOUS=1
-inline bool is_c_style(PyArray_Proxy* obj) { return obj->flags & 1; }
+
+inline bool is_native_byteorder(char byteorder) {
+    if (byteorder == '=' || byteorder == '|')
+        return true;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return byteorder == '>';
+#else
+    return byteorder == '<';
+#endif
+}
+
+// C-contiguous AND native byteorder so raw memory copy / aliasing is valid.
+inline bool is_c_style(PyArray_Proxy* obj) {
+    return (obj->flags & NPY_ARRAY_C_CONTIGUOUS) &&
+           is_native_byteorder(obj->descr->byteorder);
+}
 inline NanoString get_type_str(PyArray_Proxy* obj) {
+    int type_num = obj->descr->type_num;
     NanoString type = ns_void;
-    if (obj->descr->type_num < NPY_END)
-        type = npy2ns[obj->descr->type_num];
+    if (type_num >= 0 && type_num < NPY_END)
+        type = npy2ns[type_num];
     USER_CHECK(type != ns_void) << "Numpy type not support, type_num:"
-        << obj->descr->type_num 
-        << "type_char:" << obj->descr->type << NPY_END << npy2ns[obj->descr->type_num];
+        << type_num << " type_char:" << obj->descr->type;
     return type;
 }
 
@@ -80,6 +92,7 @@ EXTERN_LIB unordered_map<string, int> np_typenum_map;
 
 EXTERN_LIB void** PyArray_API;
 EXTERN_LIB PyTypeObject *PyArray_Type;
+EXTERN_LIB PyTypeObject *PyBoolArrType_Type;
 EXTERN_LIB PyTypeObject *PyNumberArrType_Type;
 EXTERN_LIB PyTypeObject *PyArrayDescr_Type;
 EXTERN_LIB PyObject* (*PyArray_New)(PyTypeObject *, int, npy_intp const *, int, npy_intp const *, void *, int, int, PyObject *);
@@ -88,12 +101,9 @@ EXTERN_LIB unsigned int (*PyArray_GetNDArrayCFeatureVersion)();
 EXTERN_LIB int (*PyArray_SetBaseObject)(PyObject *arr, PyObject *obj);
 EXTERN_LIB PyObject* (*PyArray_NewCopy)(PyObject *, int);
 EXTERN_LIB int (*PyArray_CopyInto)(PyObject *, PyObject *);
-EXTERN_LIB void (*PyArray_CastScalarToCtype)(PyObject* scalar, void* ctypeptr, PyArrayDescr_Proxy* outcode);
 
 #define PyArray_Copy(obj) PyArray_NewCopy(obj, 0)
 
-#define NPY_ARRAY_ALIGNED         0x0100
-#define NPY_ARRAY_WRITEABLE       0x0400
 #define NPY_ARRAY_BEHAVED      (NPY_ARRAY_ALIGNED | \
                                 NPY_ARRAY_WRITEABLE)
 
@@ -102,10 +112,6 @@ EXTERN_LIB void (*PyArray_CastScalarToCtype)(PyObject* scalar, void* ctypeptr, P
 
 #define PyArray_SimpleNew(nd, dims, typenum) \
         PyArray_New(PyArray_Type, nd, dims, typenum, NULL, NULL, 0, 0, NULL)
-
-#define PyArray_SimpleNewFromData(nd, dims, typenum, data) \
-        PyArray_New(&PyArray_Type, nd, dims, typenum, NULL, \
-                    data, 0, NPY_ARRAY_CARRAY, NULL)
 
 #define PyArray_FROM_O(m) PyArray_FromAny(m, NULL, 0, 0, 0, NULL)
 

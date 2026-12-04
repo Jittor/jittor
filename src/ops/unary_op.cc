@@ -5,7 +5,9 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <cstring>
 #include "type/cpu_math.h"
+#include "type/fp16_compute.h"
 #include "core/var.h"
 #include "ops/unary_op.h"
 #include "ops/layout_propagation.h"
@@ -910,6 +912,22 @@ bool write_exact(NanoString dtype, long double v, void* out) {
     JT_WRITE(uint8, ns_uint8) JT_WRITE(uint16, ns_uint16) JT_WRITE(uint32, ns_uint32)
     JT_WRITE(float32, ns_float32) JT_WRITE(float64, ns_float64)
     #undef JT_WRITE
+    if (dtype == ns_float16) {
+        float32 f = (float32)v;
+        if (!std::isfinite(f)) return false;
+        float16 h(f);
+        if ((long double)(float32)h != v) return false;
+        std::memcpy(out, &h, sizeof(h));
+        return true;
+    }
+    if (dtype == ns_bfloat16) {
+        float32 f = (float32)v;
+        if (!std::isfinite(f)) return false;
+        bfloat16 b(f);
+        if ((long double)(float32)b != v) return false;
+        std::memcpy(out, &b, sizeof(b));
+        return true;
+    }
     if (dtype == ns_int64) {
         if (v < -9223372036854775808.0L || v >= 9223372036854775808.0L) return false;
         *(int64*)out = (int64)v; return true;
@@ -927,14 +945,30 @@ bool write_exact(NanoString dtype, long double v, void* out) {
 // (`count_fuse`) -- and so is the array behind it: an integer `clamp`
 // converts each bound to the tensor's dtype this way, and paid for four
 // launches a call that its maximum/minimum kernel now folds in as constants.
-// Only exact conversions of integer and bool values are folded, and only of a
-// Python number, which never requires a gradient.
+// Exact conversions of integer/bool values and IEEE round-to-nearest-even
+// float32 -> float16/bfloat16 conversions of finite Python numbers (matching
+// CUDA device rounding bit-for-bit) are folded on the host.
 VarPtr fold_number_cast(Var* x, NanoString dtype) {
     if (x->num != 1 || !x->flag(VarFlags::_python_number) || x->is_finished()) return VarPtr();
     Op* producer = x->input();
     if (!producer || !producer->is_op(op_ids::array())) return VarPtr();
     auto* array = static_cast<ArrayOp*>(producer);
     if (!array->host_value_known()) return VarPtr();
+    if (x->dtype() == ns_float32 && (dtype == ns_float16 || dtype == ns_bfloat16)) {
+        float32 f = *array->ptr<float32>();
+        if (!std::isfinite(f)) return VarPtr();
+        alignas(8) char converted[8];
+        if (dtype == ns_float16) {
+            float16 h(f);
+            std::memcpy(converted, &h, sizeof(h));
+        } else {
+            bfloat16 b(f);
+            std::memcpy(converted, &b, sizeof(b));
+        }
+        VarPtr out = make_array(converted, x->shape, dtype);
+        out->set_flag(VarFlags::_python_number);
+        return out;
+    }
     long double value;
     if (!read_integral(x->dtype(), array->ptr<char>(), value)) return VarPtr();
     alignas(8) char converted[8];
@@ -945,8 +979,8 @@ VarPtr fold_number_cast(Var* x, NanoString dtype) {
 
 VarPtr UnaryOp::forward_before_construct(Var* x, NanoString op) {
     if (op.is_dtype() && op != x->dtype()) return fold_number_cast(x, op);
-    if (op != x->dtype()) return VarPtr();
-    // Counted as the op the constructor used to build and discard: automatic
+    if (op != x->dtype() && !(op == ns_conj && !x->dtype().is_complex())) return VarPtr();
+    // Counted as the op the constructor would build and discard: automatic
     // flushes and module-boundary cuts are placed by this count, and they have
     // to fall where they fell. Without it every identity cast moved the later
     // cuts by one -- a DDPM UNet training step batched differently and ran
@@ -990,7 +1024,7 @@ UnaryOp::UnaryOp(Var* x, NanoString op) : x(x) {
             << "Unary op 'as_imag' takes a float32 or float64 Var, but got x:"
             >> x->dtype().to_cstring();
     NanoString dtype;
-    if (ns == x->dtype()) {
+    if (ns == x->dtype() || (ns == ns_conj && !x->dtype().is_complex())) {
         forward(x);
         return;
     }
@@ -1018,6 +1052,8 @@ UnaryOp::UnaryOp(Var* x, NanoString op) : x(x) {
     y = create_output(nullptr, dtype);
     y->set_flag(VarFlags::_is_scalar, x->flag(VarFlags::_is_scalar));
     y->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
+    if (x->flag(VarFlags::_placement_published))
+        y->set_flag(VarFlags::_placement_published);
     bool bin = ns.get(NanoString::_no_need_back_in);
     bool bout = ns.get(NanoString::_no_need_back_out);
     if (bin || bout) {
@@ -1175,9 +1211,21 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return promote ? make_unary(result, x->dtype()) : result;
     }
 
-    // dasinh(x) = 1/sqrt(x^2+1)
+    // dasinh(x) = 1/sqrt(x^2+1); scale by max(|x|, 1) to avoid x^2 overflow.
     if (ns == ns_asinh) {
         auto one = make_number(1, x);
+        if (!x->dtype().is_complex()) {
+            auto ax = make_unary(x, ns_abs);
+            auto m = make_binary(ax, one, ns_maximum);
+            auto rx = make_binary(ax, m, ns_divide);
+            auto r1 = make_binary(one, m, ns_divide);
+            auto s = make_binary(
+                make_binary(rx, rx, ns_multiply),
+                make_binary(r1, r1, ns_multiply),
+                ns_add);
+            auto denom = make_binary(m, make_unary(s, ns_sqrt), ns_multiply);
+            return make_binary(dout, denom, ns_divide);
+        }
         auto x2 = make_binary(x, x, ns_multiply);
         x2 = make_binary(x2, one, ns_add);
         x2 = make_unary(x2, ns_sqrt);

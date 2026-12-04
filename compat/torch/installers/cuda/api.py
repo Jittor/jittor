@@ -875,16 +875,7 @@ def _mem_reserved(device=None, *a, **k):
 
 
 def _native_peak(index):
-    """The pools' own high-water mark for one device, or 0 if they keep none.
-
-    The Python-side mark only moves when some memory API is *called*, so on its
-    own it misses every peak reached inside an execution batch: a training step
-    that filled 22 GB read 0.1-1.3 GB. The pools record the peak on every
-    allocation; the sampled mark stays as the fallback for a process that
-    turned them off.
-    """
-    if index < 0:
-        return 0
+    """The pools' own high-water mark for one device (or host for -1)."""
     return int(jt.core.device_memory_peak(int(index)))
 
 
@@ -1791,6 +1782,14 @@ def _api_c_mod__get_tracing_state():
     return None
 
 
+def _api_c_mod__cpu_is_amx_tile_supported():
+    return False
+
+
+def _api_c_mod__cpu_is_vnni_supported():
+    return False
+
+
 def _api_c_mod__log_api_usage_once(*a, **k):
     return None
 
@@ -1856,7 +1855,14 @@ def _api_c_mod__cuda_setAllocatorSettings(*args, **kwargs):
 
 
 def _api_accelerator_is_available(*a, **k):
-    return True
+    target = _cuda_target()
+    cuda_mod = getattr(target, "cuda", None)
+    if cuda_mod is not None and cuda_mod.is_available():
+        return True
+    npu_mod = getattr(target, "npu", None)
+    if npu_mod is not None and npu_mod.is_available():
+        return True
+    return False
 
 
 def _api_accelerator_current_device_index(*a, **k):
@@ -1871,8 +1877,21 @@ def _api_accelerator_set_stream(*a, **k):
     return None
 
 
-def _api_accelerator_current_accelerator(*a, **k):
-    return _cuda_target().device('cuda')
+def _api_accelerator_current_accelerator(check_available: bool = False):
+    target = _cuda_target()
+    cuda_mod = getattr(target, "cuda", None)
+    if cuda_mod is not None and cuda_mod.is_available():
+        return target.device('cuda')
+    npu_mod = getattr(target, "npu", None)
+    if npu_mod is not None and npu_mod.is_available():
+        return target.device('npu')
+    if check_available:
+        return None
+    if bool(getattr(jt, "has_cuda", False)):
+        return target.device('cuda')
+    if bool(getattr(jt, "has_npu", False)) or bool(getattr(jt, "has_acl", False)):
+        return target.device('npu')
+    return None
 
 
 _CUDA_FIDELITY_DETAILS = {

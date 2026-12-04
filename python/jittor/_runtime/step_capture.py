@@ -32,7 +32,7 @@ step is captured:
 
 What cannot be seen is refused rather than replayed wrongly: a step that reads
 a value back to the host (its Python path then depends on tensor values), or
-a result that is not Vars in plain containers. Explicit CUDA captures use a
+a result that replay cannot reconstruct. Explicit CUDA captures use a
 live Philox seed/counter for supported random draws, including dropout; draws
 stay fresh but need not match the eager RNG stream. Exact automatic captures
 refuse random draws instead.
@@ -57,6 +57,8 @@ built state, such as optimizer moments); the second is captured; later calls
 replay. `stats` says what happened.
 """
 
+import copy
+import functools
 import weakref
 from contextlib import contextmanager
 
@@ -65,8 +67,10 @@ import numpy as np
 import jittor as jt
 import jittor_core as _core
 
-from .graph_replay import (_capture_barriers, _RERECORD_LIMIT, _Unreplayable, _WorkingSet, _dense, _empty_like,
-                           _host_state, _module_vars, _native_dtype, _object_ids, _training,
+from .graph_replay import (_TRACING, _ModuleBindings, _auto_inputs, _capture_barriers,
+                           _compile_rebuilder, _RERECORD_LIMIT, _Unreplayable, _WorkingSet,
+                           _dense, _element_size, _empty_like, _host_state, _module_vars,
+                           _native_dtype, _object_ids, _training,
                            _graph_has_nondeterministic_op,
                            _input_vars, _map_inputs, _no_auto, _output_template,
                            _rebuild, _signature)
@@ -88,6 +92,20 @@ class _GraphPool:
     def __init__(self):
         self.handle = _core._graph_pool_create()
         self._release = weakref.finalize(self, _core._graph_pool_release, self.handle)
+
+
+def _cuda_free_and_total_bytes():
+    if not jt.flags.use_cuda:
+        return 0, 0
+    info = _core.get_mem_info()
+    total = int(info.total_cuda_ram)
+    if total <= 0:
+        return 0, 0
+    reserved = max(
+        int(_core.device_memory_reserved(int(_core.current_device()))),
+        int(info.total_cuda_used),
+    )
+    return max(0, total - reserved), total
 
 
 def _function_pool(fn):
@@ -133,6 +151,65 @@ def active():
     return _ACTIVE is not None
 
 
+def _remember_pure_code(value):
+    """Offer a backend-owned, pure CodeOp result for constant folding."""
+    if _ACTIVE is not None and jt.flags.no_grad:
+        _ACTIVE.pure_code.append(value._alias())
+    return value
+
+
+def _remember_folded_leaves(entries):
+    """Register original leaf tensors whose values were packed into a capture leaf."""
+    if _ACTIVE is not None and entries:
+        _ACTIVE.extra_folded_leaves.extend(entries)
+
+
+def _input_storage_version(value):
+    if value.placement_backend == 1:
+        return tuple(value._step_guarded_storage_version())
+    return ()
+
+
+def _guarded_read(read):
+    cap = _ACTIVE
+    if cap is None or cap.scalar_epoch is None:
+        return None
+    result = read(cap.scalar_epoch)
+    if result is None:
+        return None
+    value, guards = result
+    for source, version, snapshot in guards:
+        cap.scalar_guards.setdefault(id(source), (source, version, snapshot))
+    cap.used_guarded_scalar = True
+    return value
+
+
+def _scalar_guards_unchanged(cap):
+    for source, version, snapshot in cap.scalar_guards.values():
+        if snapshot is None:
+            if source._step_guarded_storage_version() != version:
+                return False
+        elif source._saved_storage_version() != version or source.numpy().tobytes() != snapshot:
+            return False
+    return True
+
+
+def guarded_scalar(value):
+    """Read a shape scalar from small pure expressions over pre-trace leaves."""
+    return _guarded_read(value._step_guarded_scalar)
+
+
+def guarded_array(value):
+    """Read a small pure tensor as an independent copy for Python metadata."""
+    return _guarded_read(value._step_guarded_array)
+
+
+def guarded_predicate(value):
+    """Read a pure boolean predicate over constants and pre-trace leaves."""
+    result = _guarded_read(value._step_guarded_predicate)
+    return None if result is None else bool(result)
+
+
 def tracing():
     """Whether the code running now is being traced for a replay.
 
@@ -141,7 +218,6 @@ def tracing():
     checked on the host, as Transformers does to drop an all-ones attention
     mask -- and a capture refuses exactly that.
     """
-    from .graph_replay import _TRACING
     return _ACTIVE is not None or _TRACING[0] > 0
 
 
@@ -166,13 +242,13 @@ def live_array(value, refresh, dtype="float32"):
     # learning rate is the same from one step to the next, and building an
     # array and copying it in was most of a ResNet-50 replay's host time
     # before its graph could launch.
-    last = [value]
+    last = [_snapshot_guard_value(value)]
 
     def refill():
         now = refresh()
-        if now == last[0]:
+        if _guard_values_equal(now, last[0]):
             return
-        last[0] = now
+        last[0] = _snapshot_guard_value(now)
         var._write_inplace(np.asarray(now, dtype=dtype))
     cap.prologue.append(refill)
     return var
@@ -207,10 +283,46 @@ def publish_gradients(leaves):
         _ACTIVE.published_gradients.extend(leaves)
 
 
+def keep_shape_dependency(indices):
+    # Some dynamic outputs are used only through their Python shape. Their
+    # coordinate producers still need to run during replay preflight, before
+    # optimizer hooks or graph launch, so a changed extent re-enters Python.
+    if _ACTIVE is not None:
+        _ACTIVE.shape_dependencies.append(indices)
+
+
+def _observe_dynamic_indices(values):
+    """Retain coordinate lookups whose shape Python can inspect."""
+    if _ACTIVE is not None:
+        if any(value.is_finished for value in values):
+            refuse("the step materialized dynamic indices outside the kept graph")
+            return
+        _ACTIVE.shape_dependencies.extend(values)
+
+
+def _snapshot_guard_value(value):
+    if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
+        return value
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, tuple):
+        return tuple(_snapshot_guard_value(item) for item in value)
+    if isinstance(value, (list, dict, set)):
+        return copy.deepcopy(value)
+    return value
+
+
+def _guard_values_equal(lhs, rhs):
+    if isinstance(lhs, np.ndarray) or isinstance(rhs, np.ndarray):
+        return (isinstance(lhs, np.ndarray) and isinstance(rhs, np.ndarray)
+                and lhs.dtype == rhs.dtype and np.array_equal(lhs, rhs))
+    return lhs == rhs
+
+
 def guard(read):
     """Re-capture whenever `read()` differs from its value now."""
     if _ACTIVE is not None:
-        _ACTIVE.guards.append((read, read()))
+        _ACTIVE.guards.append((read, _snapshot_guard_value(read())))
 
 
 def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
@@ -254,12 +366,13 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
     on_replay(advance)
     first = indices[0]
     live_hyper = bool(getattr(impl, 'accepts_live_hyperparameters', False))
+    dtype = getattr(impl, "live_hyperparameter_dtype", "float32")
     if live_hyper:
         def refresh():
             betas, decay, epsilon = frozen()
             return [float(steps[first]), float(read_lr()), 0.,
                     float(betas[0]), float(betas[1]), float(decay), float(epsilon)]
-        hyper = live_array(refresh(), refresh)
+        hyper = live_array(refresh(), refresh, dtype=dtype)
     else:
         guard(frozen)
         hyper = live_array([float(steps[first]), float(read_lr())],
@@ -272,7 +385,7 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
         _materialize(skipped)
         owner._amp_skipped_steps = skipped
     found = found_inf.float32().reshape((1,))
-    parts = [hyper[:1] - skipped, hyper[1:2], found]
+    parts = [hyper[:1] - skipped.cast(dtype), hyper[1:2], found.cast(dtype)]
     if live_hyper:
         parts.append(hyper[3:])
     hyper = jt.concat(parts)
@@ -469,6 +582,22 @@ def live_rate(impl, read_lr, frozen):
     return read_lr()
 
 
+def capture_already_refused():
+    """Return True when an active capture has already been refused or did a host readback."""
+    cap = _ACTIVE
+    if cap is None:
+        return False
+    if cap.refused is not None:
+        return True
+    start_rb = cap.start_readbacks
+    if start_rb is not None and _core._host_readback_count() != start_rb:
+        cap.refused = (
+            "the step read a value back to the host, so its path depends on "
+            "tensor values and cannot be replayed")
+        return True
+    return False
+
+
 def refuse(reason):
     """The step being captured cannot be replayed; it keeps running as written."""
     if _ACTIVE is not None and _ACTIVE.refused is None:
@@ -489,6 +618,9 @@ _ReplayedResult = None
 def _replayed_result(value, sources):
     """``value``, a replayed step's result, as an output of ``sources`` -- what
     the step read that asks for a gradient -- whose backward raises."""
+    tag = getattr(_core, "_tag_replayed_result", None)
+    if tag is not None:
+        return tag(value, sources)
     global _ReplayedResult
     if _ReplayedResult is None:
         class _ReplayedResult(jt.Function):
@@ -505,13 +637,19 @@ def _replayed_result(value, sources):
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "roots", "state",
-                 "state_lists", "prologue", "guards", "signature", "refused", "random",
+                 "state_lists", "prologue", "guards", "leaf_ptr_guards", "signature", "refused", "random",
                  "frozen_random", "exact", "graph_bytes", "published_gradients",
-                 "gradient_leaves", "differentiable_leaves", "dynamic_prefix")
+                 "gradient_leaves", "differentiable_leaves", "dynamic_prefix",
+                 "shape_dependencies", "pending_roots", "folded_leaves", "extra_folded_leaves",
+                 "scalar_epoch", "scalar_guards",
+                 "used_guarded_scalar", "short_attention", "mask_terms", "pure_unary",
+                 "object_arguments", "pure_code", "constant_inputs", "start_readbacks",
+                 "mutated_inputs", "non_input_leaves")
 
     def __init__(self):
         self.prologue = []
         self.guards = []
+        self.leaf_ptr_guards = None
         self.refused = None
         self.random = None
         self.exact = False
@@ -520,6 +658,156 @@ class _Capture:
         self.gradient_leaves = []
         self.differentiable_leaves = []
         self.dynamic_prefix = None
+        self.shape_dependencies = []
+        self.folded_leaves = None
+        self.extra_folded_leaves = []
+        self.scalar_epoch = None
+        self.scalar_guards = {}
+        self.used_guarded_scalar = False
+        self.short_attention = {}
+        self.mask_terms = {}
+        self.pure_unary = {}
+        self.object_arguments = None
+        self.pure_code = []
+        self.constant_inputs = ()
+        self.start_readbacks = None
+        self.mutated_inputs = ()
+        self.non_input_leaves = ()
+
+
+def _vars_alias_storage(a, b):
+    """Whether two Var holders refer to the same or overlapping storage."""
+    if a is b or a.var_ptr == b.var_ptr:
+        return True
+    ver_a = a._step_guarded_storage_version()
+    ver_b = b._step_guarded_storage_version()
+    if len(ver_a) >= 2 and len(ver_b) >= 2 and ver_a[1] and ver_a[1] == ver_b[1]:
+        return True
+    ptr_a = a._mem_ptr_now
+    ptr_b = b._mem_ptr_now
+    if not ptr_a or not ptr_b or a.location() != b.location():
+        return False
+    if a.location() == "device" and int(a.device_id) != int(b.device_id):
+        return False
+    size_a = a.numel() * _element_size(a.dtype)
+    size_b = b.numel() * _element_size(b.dtype)
+    if size_a <= 0 or size_b <= 0:
+        return ptr_a == ptr_b
+    return ptr_a < ptr_b + size_b and ptr_b < ptr_a + size_a
+
+
+def _collect_captured_modules(fn, args, kwargs):
+    """Discover `jt.Module` instances reachable from `fn` and call arguments."""
+    from jittor._core.module import _walk
+    roots = []
+    root_ids = set()
+    visited = set()
+    budget = [256]
+
+    def visit(obj, depth):
+        if obj is None or budget[0] <= 0 or depth > 4:
+            return
+        if isinstance(obj, (bool, int, float, str, bytes, jt.Var, type)):
+            return
+        if isinstance(obj, weakref.ReferenceType):
+            visit(obj(), depth + 1)
+            return
+        obj_id = id(obj)
+        if obj_id in visited:
+            return
+        visited.add(obj_id)
+        budget[0] -= 1
+        if isinstance(obj, jt.Module):
+            if obj_id not in root_ids:
+                root_ids.add(obj_id)
+                roots.append(obj)
+            return
+        if type(obj) in (tuple, list, set, frozenset):
+            for item in obj:
+                visit(item, depth + 1)
+            return
+        if type(obj) is dict:
+            for item in obj.values():
+                visit(item, depth + 1)
+            return
+        if isinstance(obj, functools.partial):
+            visit(obj.func, depth + 1)
+            visit(obj.args, depth + 1)
+            visit(obj.keywords, depth + 1)
+            return
+        owner = getattr(obj, "__self__", None)
+        if owner is not None:
+            visit(owner, depth + 1)
+        wrapped = getattr(obj, "__wrapped__", None)
+        if wrapped is not None:
+            visit(wrapped, depth + 1)
+        closure = getattr(obj, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    continue
+                visit(cell_val, depth + 1)
+        defaults = getattr(obj, "__defaults__", None)
+        if defaults:
+            for val in defaults:
+                visit(val, depth + 1)
+        kwdefaults = getattr(obj, "__kwdefaults__", None)
+        if isinstance(kwdefaults, dict):
+            for val in kwdefaults.values():
+                visit(val, depth + 1)
+        code = getattr(obj, "__code__", None)
+        fn_globals = getattr(obj, "__globals__", None)
+        if code is not None and isinstance(fn_globals, dict):
+            for name in code.co_names:
+                if name in fn_globals:
+                    val = fn_globals[name]
+                    if (isinstance(val, jt.Module)
+                            or type(val) in (tuple, list, dict)
+                            or hasattr(val, "__code__")
+                            or isinstance(val, functools.partial)):
+                        visit(val, depth + 1)
+        elif not callable(obj) or not hasattr(obj, "__code__"):
+            attrs = getattr(obj, "__dict__", None)
+            if isinstance(attrs, dict):
+                for val in attrs.values():
+                    if isinstance(val, jt.Module) or type(val) in (tuple, list, dict):
+                        visit(val, depth + 1)
+
+    visit(fn, 0)
+    visit(args, 0)
+    if kwargs:
+        visit(kwargs, 0)
+    if not roots:
+        return (), ()
+    fast_modes = []
+    custom_modes = []
+    seen_mods = set()
+    default_is_training = jt.Module.is_training
+    for root in roots:
+        for _, mod in _walk(root):
+            mid = id(mod)
+            if mid in seen_mods:
+                continue
+            seen_mods.add(mid)
+            if type(mod).is_training is default_is_training:
+                fast_modes.append((weakref.ref(mod), bool(mod.__dict__.get("is_train", True))))
+            else:
+                custom_modes.append((weakref.ref(mod), _training(mod)))
+    return tuple(fast_modes), tuple(custom_modes)
+
+
+def _module_modes_unchanged(fast_modes, custom_modes):
+    for ref, expected in fast_modes:
+        mod = ref()
+        if mod is None or bool(mod.__dict__.get("is_train", True)) != expected:
+            return False
+    for ref, expected in custom_modes:
+        mod = ref()
+        if mod is None or _training(mod) != expected:
+            return False
+    return True
 
 
 def _finish_normally(roots):
@@ -616,27 +904,41 @@ def _write_back_in_graph(state, roots):
     return state
 
 
+_DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS = getattr(_core, "_try_stage_cuda_step_inputs", None)
+
+
 class StepCapture:
     """A callable that replays `fn`'s captured step. See the module docstring."""
 
     def __init__(self, fn, *, record=True, exact_random=False, max_retained_bytes=None,
-                 _guard_external_backward=False):
+                 _guard_external_backward=False, _module_regions=False, _record_delay=2):
         """`exact_random` refuses a step that draws random numbers rather than
         drawing them from a capture's own stream; `max_retained_bytes` bounds
         what a device recording may keep allocated (see `_record_cuda_graph`).
         """
         self._fn = fn
         self._guard_external_backward = _guard_external_backward
+        self._module_regions = _module_regions
+        self._regions = None
         self._exact_random = exact_random
         self._max_retained_bytes = max_retained_bytes
+        self._record_delay = int(_record_delay)
         self._capture = None
         self._refused = None
         self._seen = None
+        self._input_versions = ()
+        self._specialize_inputs = True
+        self._linear_groups = ()
+        self._fp32_nn_candidates = ()
+        self._gated_mlp_pairs = ()
         self._recaptures = 0
-        self._replays_since_capture = 0
+        self._cap_replays = 0
         self._cuda_graph = 0
         self._pool = None
         self._graph_out = None
+        self._fast_replay = None
+        self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
@@ -676,6 +978,22 @@ class StepCapture:
         self.stats["eager"] += 1
         with _no_auto():
             if not self._guard_external_backward or self._refused is not None:
+                if (self._regions is not None and jt.flags.no_grad and jt.flags.use_cuda
+                        and not _core._state_capture_active() and not _core.graph_capture_active()):
+                    launches = self.stats["region_graph"]
+                    self._regions.begin_step()
+                    try:
+                        with self._regions.scope():
+                            result = self._fn(*args, **kwargs)
+                    finally:
+                        self._regions.end_step()
+                    # The outer call used CUDA graphs even when its host
+                    # control flow required more than one region launch.
+                    if self.stats["region_graph"] != launches:
+                        self.stats["graph"] += 1
+                    elif self._regions.exhausted():
+                        self._regions = None
+                    return result
                 return self._fn(*args, **kwargs)
             grad_enabled = not bool(jt.flags.no_grad)
             token = _core._begin_step_backward_probe()
@@ -712,6 +1030,26 @@ class StepCapture:
         # Everything that exists now becomes a leaf of the graph: a replay
         # re-runs whatever is still pending, including a leaf's own producer.
         jt.sync_all()
+        from jittor.nn.functional._parallel_linear import parallel_linear_scope
+
+        grouping = (
+            _make_capture_packed_linears(
+                self._linear_groups, self._fp32_nn_candidates, self._max_retained_bytes)
+            if (self._linear_groups or self._fp32_nn_candidates) else None
+        )
+        self._linear_groups = ()
+        self._fp32_nn_candidates = ()
+        if self._gated_mlp_pairs:
+            from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
+            prepack_gated_mlp_weights(self._gated_mlp_pairs)
+            self._gated_mlp_pairs = ()
+        scalar_epoch = _core._step_scalar_epoch() if jt.flags.no_grad else None
+        objects = []
+        if jt.flags.no_grad:
+            _auto_inputs((args, kwargs), None, objects)
+        host_state = _host_state(objects) if objects else None
+
+        original_inputs = _input_vars((args, kwargs), [])
 
         def private_copy(value):
             copy = _empty_like(value)
@@ -719,8 +1057,11 @@ class StepCapture:
                 copy._copy_into(value)
             return copy
         private_args, private_kwargs = _map_inputs((args, kwargs), private_copy)
+        private_inputs = _input_vars((private_args, private_kwargs), [])
+        private_input_index = {id(v): i for i, v in enumerate(private_inputs)}
 
         cap = _Capture()
+        cap.scalar_epoch = scalar_epoch
         cap.exact = self._exact_random
         working = _WorkingSet()
         before = jt.flags.keep_graph
@@ -730,96 +1071,242 @@ class StepCapture:
         # a partial capture can make the final sync repeat state updates.
         flush_before = jt.flags.auto_flush_ops
         async_flush_before = jt.flags.async_flush_ops
-        _ACTIVE = cap
-        _core._state_capture_begin()
-        jt.flags.keep_graph = 2
+        rank_before = jt.flags.auto_compile_shapes_rank
         jt.flags.auto_flush_ops = 0
         jt.flags.async_flush_ops = 0
-        records = []
-        readbacks = _core._host_readback_count()
         try:
-            with _capture_barriers() as barriers, _no_auto():
-                result = self._fn(*private_args, **private_kwargs)
-                if barriers:
-                    cap.refused = cap.refused or (
-                        "the step contains an opaque operation: " + barriers[0])
-        finally:
-            try:
-                records = _core._state_capture_end()
-            finally:
-                jt.flags.async_flush_ops = async_flush_before
-                jt.flags.auto_flush_ops = flush_before
-                jt.flags.keep_graph = before
-                _ACTIVE = None
-        if _core._host_readback_count() != readbacks:
-            cap.refused = cap.refused or (
-                "the step read a value back to the host, so its path depends on "
-                "tensor values and cannot be replayed")
-
-        outputs = []
-        try:
-            template = _output_template(result, outputs, {}, _object_ids((args, kwargs)))
-        except _Unreplayable as exc:
+            _ACTIVE = cap
+            _core._state_capture_begin()
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            records = []
+            outputs = []
             template = None
-            cap.refused = cap.refused or str(exc)
-        # Dense inside the graph, since every replay copies these as raw bytes
-        # (see `_dense`).
-        outputs[:] = [_dense(o) for o in outputs]
-        # An indexed write can legitimately share a strided persistent cache.
-        # Densifying it would turn that in-place write into a whole-cache copy
-        # on each replay.
-        records = [(holder, old, new if new._same_step_storage(old) else _dense(new))
-                   for holder, old, new in records]
-        published = {}
-        for parameter in cap.published_gradients:
-            gradient = getattr(parameter, "_torch_grad", None)
-            if isinstance(gradient, jt.Var):
-                published[id(gradient)] = gradient
-        gradient_sources = [(holder, _core._snapshot_step_gradient(holder))
-                            for holder in published.values()]
-        roots = _unique([source for _, source in gradient_sources]
-                        + outputs + [new for _, _, new in records])
-        # Pass-through outputs (e.g. a model dataclass echoing an already-
-        # materialized input tensor like `output.input_ids`) are finished
-        # leaves rather than pending graph roots; keeping them in `cap.roots`
-        # would make `_first_finished(cap.roots)` invalidate the capture on
-        # the very next call.
-        roots = [r for r in roots if not r.is_finished]
-        # Everything that can refuse is decided before the graph runs: a
-        # refused step then runs exactly once, as written. Deciding after --
-        # running it kept, then putting the state back and running it again --
-        # took a step twice wherever an update writes storage the capture
-        # cannot see: the fused SGD writes its velocities into its own inputs.
-        if cap.refused is None and not roots:
-            cap.refused = "the step computes nothing"
-        # A host-generator draw left in the graph re-runs, and so draws again,
-        # on every executor replay; only a device recording would freeze it.
-        cap.frozen_random = _graph_has_nondeterministic_op()
-        if cap.frozen_random and cap.exact and cap.refused is None:
-            cap.refused = ("the call draws random numbers, which a replay would draw "
-                           "again on every run")
-        if cap.refused is None:
-            prefix = _core._step_shape_prefix_create(roots)
-            if prefix < 0:
-                cap.refused = ("dynamic output shapes require an admissible "
-                               "read-only device prefix")
-            elif prefix:
-                cap.dynamic_prefix = _ShapePrefix(prefix)
-        if cap.refused is not None:
-            self._refused = cap.refused
-            _finish_normally(roots)
-            _commit_captured_state(records)
-            return None, result
+            readbacks = _core._host_readback_count()
+            cap.start_readbacks = readbacks
+            try:
+                with _capture_barriers() as barriers, _no_auto(), parallel_linear_scope(grouping):
+                    result = self._fn(*private_args, **private_kwargs)
+                    try:
+                        template = _output_template(result, outputs, {}, _object_ids((args, kwargs)))
+                    except _Unreplayable as exc:
+                        cap.refused = cap.refused or str(exc)
+                    if barriers:
+                        cap.refused = cap.refused or (
+                            "the step contains an opaque operation: " + barriers[0])
+            finally:
+                try:
+                    records = _core._state_capture_end()
+                finally:
+                    jt.flags.auto_compile_shapes_rank = rank_before
+                    jt.flags.keep_graph = before
+                    _ACTIVE = None
+                    cap.short_attention.clear()
+                    cap.mask_terms.clear()
+                    cap.pure_unary.clear()
+            if _core._host_readback_count() != readbacks:
+                if (self._module_regions and jt.flags.no_grad and jt.flags.use_cuda
+                        and _core.graph_capture_supported()):
+                    from .module_replay import ModuleRegions
+                    self._regions = ModuleRegions(self.stats)
+                cap.refused = cap.refused or (
+                    "the step read a value back to the host, so its path depends on "
+                    "tensor values and cannot be replayed")
+            object_tensors = []
+            if objects and (host_state is None or _host_state(objects, object_tensors) != host_state):
+                cap.refused = cap.refused or "the step changed or could not inspect Python argument state"
 
-        # Finish pending outputs without repeating already executed updates.
-        jt.flags.keep_graph = 2
-        try:
-            # A fresh detach/clone or post-update readout can still be pending
-            # even when the optimizer already ran. Resolve only new work,
-            # using successfully executed kept values as temporary boundaries.
-            _core._materialize_step_readouts(roots, bool(gradient_sources))
+            # Dense inside the graph, since every replay copies these as raw bytes
+            # (see `_dense`). Keep auto-flush disabled until `_materialize_step_readouts`
+            # finishes; otherwise `jt.contiguous` on a non-contiguous output (such as
+            # a channels-last conv2d view) triggers `Executor::auto_flush` with
+            # `keep_graph=0` and truncates the captured graph mid-model.
+            outputs[:] = [_dense(o) for o in outputs]
+            # An indexed write can legitimately share a strided persistent cache.
+            # Densifying it would turn that in-place write into a whole-cache copy
+            # on each replay.
+            records = [(holder, old, new if new._same_step_storage(old) else _dense(new))
+                       for holder, old, new in records]
+            published = {}
+            for parameter in cap.published_gradients:
+                gradient = getattr(parameter, "_torch_grad", None)
+                if isinstance(gradient, jt.Var):
+                    published[id(gradient)] = gradient
+            gradient_sources = [(holder, _core._snapshot_step_gradient(holder))
+                                for holder in published.values()]
+            roots = _unique([source for _, source in gradient_sources]
+                            + outputs + [new for _, _, new in records] + cap.shape_dependencies)
+            mutated_arg_records = []
+            mutated_non_input_leaves = ()
+            mutated_arg_aliased = False
+            for holder, old, new in records:
+                arg_idx = private_input_index.get(id(holder))
+                if arg_idx is not None:
+                    mutated_arg_records.append((arg_idx, original_inputs[arg_idx], holder, old, new))
+                elif any(_vars_alias_storage(holder, caller_var)
+                         for caller_var in original_inputs):
+                    cap.refused = cap.refused or (
+                        "the step mutated captured state that aliases a caller argument")
+                    mutated_arg_aliased = True
+            if mutated_arg_records:
+                mutated_non_input_leaves = tuple(
+                    v for v in _core._step_leaf_holders(roots)
+                    if id(v) not in private_input_index
+                )
+                for arg_idx, caller_var, holder, old, new in mutated_arg_records:
+                    if (tuple(new.shape) != tuple(old.shape)
+                            or str(_native_dtype(new)) != str(_native_dtype(old))
+                            or int(new.device_id) != int(old.device_id)
+                            or new.placement_backend != old.placement_backend):
+                        cap.refused = cap.refused or (
+                            "the step changed the shape, dtype, or device of a caller argument")
+                    elif caller_var._is_view() or not caller_var._storage_is_contiguous():
+                        cap.refused = cap.refused or (
+                            "the step mutated a view or non-contiguous caller argument")
+                    elif any(j != arg_idx and _vars_alias_storage(caller_var, other)
+                             for j, other in enumerate(original_inputs)):
+                        cap.refused = cap.refused or (
+                            "the step mutated a caller argument that aliases another argument")
+                        mutated_arg_aliased = True
+                    elif any(_vars_alias_storage(caller_var, leaf)
+                             for leaf in mutated_non_input_leaves):
+                        cap.refused = cap.refused or (
+                            "the step mutated a caller argument that aliases captured state")
+                        mutated_arg_aliased = True
+            # Everything that can refuse is decided before the graph runs: a
+            # refused step then runs exactly once, as written. Deciding after --
+            # running it kept, then putting the state back and running it again --
+            # took a step twice wherever an update writes storage the capture
+            # cannot see: the fused SGD writes its velocities into its own inputs.
+            packed_leaves = grouping.guarded_leaves() if grouping is not None else []
+            if grouping is not None:
+                # Clear transient 4-D reshape view caches attached to packed
+                # projection outputs (`base.__dict__["_jt_packed_4d_views"]`).
+                # Those cached views hold a C++ base reference back to `base`,
+                # forming a cycle that Python GC cannot break; any peeled view
+                # not consumed by `roots` would survive as an unkept pending
+                # sink and cause a later `jt.sync_all()` to re-run the kept
+                # graph under `keep_graph=0`.
+                for packed_out in grouping.memo.values():
+                    packed_out.__dict__.pop("_jt_packed_4d_views", None)
+                grouping.memo.clear()
+                grouping.slices.clear()
+            if packed_leaves:
+                written = {old.var_ptr for _, old, _ in records}
+                if any(ptr in written or tensor.var_ptr != ptr or tensor._saved_storage_version() != version
+                       for tensor, ptr, version in packed_leaves):
+                    cap.refused = cap.refused or "the step writes a packed projection parameter"
+            if cap.refused is None and not roots:
+                cap.refused = "the step computes nothing"
+            # A host-generator draw left in the graph re-runs, and so draws again,
+            # on every executor replay; only a device recording would freeze it.
+            cap.frozen_random = _graph_has_nondeterministic_op()
+            if cap.frozen_random and cap.exact and cap.refused is None:
+                cap.refused = ("the call draws random numbers, which a replay would draw "
+                               "again on every run")
+            if cap.used_guarded_scalar and cap.refused is None:
+                if (records or gradient_sources or cap.prologue or cap.frozen_random
+                        or not _scalar_guards_unchanged(cap)):
+                    cap.refused = "the step baked a scalar while updating captured state"
+            if cap.refused is None:
+                prefix = _core._step_shape_prefix_create(roots)
+                if prefix < 0:
+                    cap.refused = ("dynamic output shapes require an admissible "
+                                   "read-only device prefix")
+                elif prefix:
+                    cap.dynamic_prefix = _ShapePrefix(prefix)
+            if cap.refused is not None:
+                self._refused = cap.refused
+                cap.pure_code.clear()
+                if (mutated_arg_aliased
+                        and _core._host_readback_count() == readbacks
+                        and not barriers):
+                    # Private input copies separated an argument from another
+                    # argument or captured leaf it aliases. Nothing ran yet:
+                    # drop the speculative trace and execute eager once.
+                    with jt.no_grad():
+                        for holder, old, _ in records:
+                            holder._update(old)
+                        for root in roots:
+                            if not root.is_finished:
+                                root._release_kept()
+                    jt.flags.async_flush_ops = async_flush_before
+                    jt.flags.auto_flush_ops = flush_before
+                    with _no_auto():
+                        return None, self._fn(*args, **kwargs)
+                _finish_normally(roots)
+                if mutated_arg_records:
+                    non_arg_records = [r for r in records if id(r[0]) not in private_input_index]
+                    _commit_captured_state(non_arg_records)
+                    for _, caller_var, _, _, new in mutated_arg_records:
+                        if (not caller_var._is_view()
+                                and caller_var._storage_is_contiguous()
+                                and tuple(new.shape) == tuple(caller_var.shape)
+                                and str(_native_dtype(new)) == str(_native_dtype(caller_var))
+                                and int(new.device_id) == int(caller_var.device_id)):
+                            with jt.no_grad():
+                                caller_var._copy_into(new, False)
+                        else:
+                            caller_var.assign(new)
+                else:
+                    _commit_captured_state(records)
+                return None, result
+
+            # Fold pure input-independent constant subgraphs (e.g. static position
+            # biases, shifted-window masks, cuDNN attention mask checks) for
+            # stateless inference captures before materializing the kept graph.
+            if (bool(jt.flags.no_grad) and not records and not gradient_sources
+                    and not cap.prologue and not cap.frozen_random
+                    and cap.dynamic_prefix is None):
+                private_ptrs = {v.var_ptr for v in private_inputs}
+                guarded_leaves = [v for v in _core._step_leaf_holders(roots)
+                                  if v.var_ptr not in private_ptrs and v._step_guarded_storage_version()]
+                # A stable, versioned argument can feed the same constant
+                # subgraphs as closure parameters. Use its private copy as the
+                # leaf, and validate the caller's version before every replay.
+                stable = {}
+                if self._input_versions:
+                    for i, (source, version) in enumerate(zip(original_inputs, self._input_versions)):
+                        if version and version == _input_storage_version(source):
+                            stable[i] = (private_inputs[i], version)
+                changing_inputs = [v for i, v in enumerate(private_inputs) if i not in stable]
+                constant_copies = [v for v, _ in stable.values()]
+                folded_ids = set(_core._fold_graph_constants(
+                    roots, changing_inputs, guarded_leaves + constant_copies, pure_code=cap.pure_code))
+                cap.constant_inputs = tuple((i, version) for i, (v, version) in stable.items()
+                                            if int(v.id) in folded_ids)
+                self._input_versions = ()
+                if folded_ids:
+                    cap.folded_leaves = [
+                        (v, v.var_ptr, v._saved_storage_version())
+                        for v in guarded_leaves if int(v.id) in folded_ids
+                    ]
+
+            cap.pure_code.clear()
+            if cap.extra_folded_leaves:
+                packed_leaves = list(packed_leaves or ()) + cap.extra_folded_leaves
+                cap.extra_folded_leaves.clear()
+            if packed_leaves:
+                cap.folded_leaves = (cap.folded_leaves or []) + packed_leaves
+            # Folding can finish a returned intermediate while evaluating one of
+            # its consumers. Treat it as a leaf of the kept batch below.
+            ready_roots = {id(root) for root in roots if root.is_finished}
+            # Finish pending outputs without repeating already executed updates.
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            try:
+                # A fresh detach/clone or post-update readout can still be pending
+                # even when the optimizer already ran. Resolve only new work,
+                # using successfully executed kept values as temporary boundaries.
+                _core._materialize_step_readouts(roots, bool(gradient_sources))
+            finally:
+                jt.flags.auto_compile_shapes_rank = rank_before
+                jt.flags.keep_graph = before
         finally:
-            jt.flags.keep_graph = before
+            jt.flags.async_flush_ops = async_flush_before
+            jt.flags.auto_flush_ops = flush_before
 
         # Point every rebound holder back at its old Var, which the graph
         # reads, and give it the new value. The step has run once, so this is
@@ -834,14 +1321,22 @@ class StepCapture:
         # replayed against a new batch returned the loss of the batch it was
         # captured on, and its update used that step's gradients.
         jt.flags.keep_graph = 2
+        if rank_before > 4:
+            jt.flags.auto_compile_shapes_rank = 4
         try:
             state = _commit_captured_state(records)
         finally:
+            jt.flags.auto_compile_shapes_rank = rank_before
             jt.flags.keep_graph = before
         with jt.no_grad():
             state = _write_back_in_graph(state, roots)
 
         recorded_holders = {id(holder) for holder, _, _ in records}
+        if objects:
+            # Keep the objects alive for their identity guard. _adopt checks
+            # tensor holders whose writes belong to the capture.
+            reads = [(v, v.var_ptr) for v in object_tensors if id(v) not in recorded_holders]
+            cap.object_arguments = objects, host_state, reads
         with jt.no_grad():
             for holder, source in gradient_sources:
                 if id(holder) not in recorded_holders:
@@ -850,7 +1345,16 @@ class StepCapture:
                     # changes to an inputless view of its storage.
                     holder._update(_core._ready_step_gradient(source))
 
-        cap.inputs = _input_vars((private_args, private_kwargs), [])
+        cap.inputs = private_inputs
+        if mutated_arg_records:
+            cap.mutated_inputs = tuple((arg_idx, old) for arg_idx, _, _, old, _ in mutated_arg_records)
+            cap.non_input_leaves = mutated_non_input_leaves
+        fast_modes, custom_modes = _collect_captured_modules(self._fn, args, kwargs)
+        if fast_modes or custom_modes:
+            cap.guards.append((
+                lambda _f=fast_modes, _c=custom_modes: _module_modes_unchanged(_f, _c),
+                True,
+            ))
         # What the step reads that asks for a gradient besides its inputs --
         # a parameter, a closure tensor. Its result then has gradients a
         # replay cannot give; see `_results`.
@@ -862,6 +1366,9 @@ class StepCapture:
         cap.outputs = outputs
         cap.template = template
         cap.roots = roots
+        # Keep already materialized outputs as graph leaves for address checks
+        # and readout copies. Only a root with captured work can lose that work.
+        cap.pending_roots = [root for root in roots if id(root) not in ready_roots]
         cap.state = state
         cap.state_lists = ([holder for holder, _, _, _ in state],
                            [old for _, old, _, _ in state])
@@ -874,38 +1381,40 @@ class StepCapture:
         cap.graph_bytes = working.bytes()
         if cap.dynamic_prefix is not None:
             cap.dynamic_prefix.seal()
+        if cap.mutated_inputs:
+            self._commit_mutated_inputs(cap, original_inputs)
         return cap, self._results(cap, outputs, (args, kwargs))
 
     def _results(self, cap, sources, call_inputs):
-        if jt.flags.no_grad and self._cuda_graph and sources is self._graph_out:
+        if self._cuda_graph and sources is self._graph_out:
             outs = []
+            no_grad = bool(jt.flags.no_grad)
             for value, source in zip(cap.outputs, sources):
-                out = _core._try_snapshot_cuda_step_output(source)
+                req = (not no_grad) and bool(value.requires_grad)
+                out = _core._try_snapshot_cuda_step_output(source, req)
                 if out is None:
                     out = _empty_like(value)
-                    out._copy_into(source, False)
+                    with jt.no_grad():
+                        out._copy_into(source, False)
                 outs.append(out)
+            if not no_grad:
+                guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
+                if guarded:
+                    extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+                    differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
+                    if differentiable:
+                        for i in guarded:
+                            outs[i] = _replayed_result(outs[i], differentiable)
             return _rebuild(cap.template, outs)
 
         outs = [_empty_like(o) for o in cap.outputs]
         with jt.no_grad():
             for out, src in zip(outs, sources):
                 out._copy_into(src, False)
-        # The values are copies out of the recorded step, with no autograd
-        # edge to this call's inputs or to the step's parameters: a grad
-        # through them used to answer zero (`jt.grad(step(x), x)` was 4, 0,
-        # 0 for x = 2, 3, 4), and the step's part of a grad that also had
-        # another path was dropped without a word (`step(x) + x.sum()` gave
-        # 1, where 7 is right). Each result is given that edge back through
-        # `_ReplayedResult`, whose backward raises: a grad that would flow
-        # into the step fails, one that does not is untouched.
-        # Detached readouts already have no gradient path into the step.
-        # Building a Function for them tapes every parameter despite its
-        # output being nondifferentiable (hundreds of tapes per scalar loss).
         guarded = [i for i, out in enumerate(outs) if bool(out.requires_grad)]
         if not jt.flags.no_grad and guarded:
-            differentiable = _unique(cap.differentiable_leaves + [
-                v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)])
+            extra = [v for v in _input_vars(call_inputs, []) if bool(v.requires_grad)]
+            differentiable = _unique(cap.differentiable_leaves + extra) if extra else cap.differentiable_leaves
             if differentiable:
                 for i in guarded:
                     outs[i] = _replayed_result(outs[i], differentiable)
@@ -913,34 +1422,65 @@ class StepCapture:
 
     # -- guards --------------------------------------------------------
     def _stale(self, cap, args, kwargs):
-        if _core._first_finished(cap.roots) >= 0:
+        if _core._first_finished(cap.pending_roots) >= 0:
             return "the captured graph was finished, most likely by a read"
         if self._call_signature(args, kwargs) != cap.signature:
             return "the inputs changed shape or dtype, or the gradient mode changed"
+        if cap.object_arguments is not None:
+            objects, host_state, reads = cap.object_arguments
+            if _host_state(objects) != host_state or any(v.var_ptr != ptr for v, ptr in reads):
+                return "Python argument state changed"
+        if cap.folded_leaves:
+            for holder, ptr, ver in cap.folded_leaves:
+                if holder.var_ptr != ptr or holder._step_guarded_storage_version() != ver:
+                    return "a folded constant leaf was replaced or mutated"
+        if not _scalar_guards_unchanged(cap):
+            return "a scalar dependency was replaced or mutated"
         # Adopt rebound state holders (e.g. a StaticCache reset/prefill between
         # generate() calls) BEFORE checking leaf var_ptrs: _adopt restores each
         # state holder back to its captured `old` Var when shape, dtype and
         # gradient policy still match.
         holders, olds = cap.state_lists
-        start = 0
-        while True:
-            rebound = _core._first_rebound(
-                holders if start == 0 else holders[start:],
-                olds if start == 0 else olds[start:])
-            if rebound < 0:
-                break
-            index = start + rebound
-            if not _adopt(holders[index], olds[index]):
-                return "state the step updates was replaced from outside it"
-            start = index + 1
+        if holders:
+            start = 0
+            while True:
+                rebound = _core._first_rebound(
+                    holders if start == 0 else holders[start:],
+                    olds if start == 0 else olds[start:])
+                if rebound < 0:
+                    break
+                index = start + rebound
+                if not _adopt(holders[index], olds[index]):
+                    return "state the step updates was replaced from outside it"
+                start = index + 1
         if cap.gradient_leaves and _core._first_changed_step_leaf(*cap.gradient_leaves) >= 0:
             return "a captured leaf was rebound or changed its gradient policy"
+        if cap.leaf_ptr_guards:
+            for holder, ptr in cap.leaf_ptr_guards:
+                if holder.var_ptr != ptr:
+                    return "a value the step baked in has changed"
+        if cap.mutated_inputs:
+            given = _input_vars((args, kwargs), [])
+            for arg_idx, _ in cap.mutated_inputs:
+                caller_var = given[arg_idx]
+                if caller_var._is_view() or not caller_var._storage_is_contiguous():
+                    return "a mutated caller argument is a view or non-contiguous"
+                if any(j != arg_idx and _vars_alias_storage(caller_var, other)
+                       for j, other in enumerate(given)):
+                    return "a mutated caller argument aliases another argument"
+                if any(_vars_alias_storage(caller_var, leaf) for leaf in cap.non_input_leaves):
+                    return "a mutated caller argument aliases captured state"
         for read, value in cap.guards:
             if read() != value:
                 return "a value the step baked in has changed"
         return None
 
     # -- replay --------------------------------------------------------
+    def _commit_mutated_inputs(self, cap, given):
+        with jt.no_grad():
+            for arg_idx, updated in cap.mutated_inputs:
+                given[arg_idx]._copy_into(updated, False)
+
     def _write_back(self, cap):
         with jt.no_grad():
             for _, old, new, inplace in cap.state:
@@ -978,15 +1518,19 @@ class StepCapture:
             return
         # Caller readouts must finish before capture begins: recording their
         # snapshots would repeat the copy on every later graph launch.
-        before = jt.flags.keep_graph
-        jt.flags.keep_graph = 0
-        try:
-            _core._preserve_step_readers(cap.state_lists[1])
-        finally:
-            jt.flags.keep_graph = before
+        if cap.state_lists[1]:
+            before = jt.flags.keep_graph
+            jt.flags.keep_graph = 0
+            try:
+                _core._preserve_step_readers(cap.state_lists[1])
+            finally:
+                jt.flags.keep_graph = before
         outs = [_empty_like(o) for o in cap.outputs]
         before = jt.flags.keep_graph
+        rank_before = jt.flags.auto_compile_shapes_rank
         jt.flags.keep_graph = 2
+        if rank_before > 4:
+            jt.flags.auto_compile_shapes_rank = 4
         handle = 0
         try:
             with _pool_scope(self._pool, allocate=True):
@@ -1009,6 +1553,7 @@ class StepCapture:
                 _core.graph_release(handle)
             return
         finally:
+            jt.flags.auto_compile_shapes_rank = rank_before
             jt.flags.keep_graph = before
         if not handle:
             refusal = _core.graph_capture_refusal()
@@ -1050,14 +1595,25 @@ class StepCapture:
         if pending:
             jt.sync(pending, False, False)
         dynamic_prefix = cap.dynamic_prefix is not None
-        if dynamic_prefix:
+        skip_dynamic_preflight = (
+            dynamic_prefix
+            and not cap.prologue
+            and not cap.state_lists[1]
+            and bool(self._cuda_graph)
+            and self._graph_has_host_prefix
+            and not _core.graph_leaves_moved(self._cuda_graph)
+        )
+        if dynamic_prefix and not skip_dynamic_preflight:
             # Dynamic extents must be checked before prologue hooks advance
             # optimizer counters or the RNG. Prefix work is read-only; an
             # incompatible extent therefore still permits exactly one eager
             # step on the original inputs and current training state.
             with jt.no_grad(), jt.flag_scope(keep_graph=2):
-                for captured, given in zip(cap.inputs, given):
-                    captured._copy_into(given)
+                staged = (self._cuda_graph and not cap.host_inputs
+                          and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
+                if not staged:
+                    for captured, src in zip(cap.inputs, given):
+                        captured._copy_into(src)
             valid = (_core.graph_prepare_host_prefix(self._cuda_graph, True)
                      if self._cuda_graph else cap.dynamic_prefix.check())
             if not valid:
@@ -1075,6 +1631,7 @@ class StepCapture:
         # the graph from the first copy through the replay and its outputs.
         before = jt.flags.keep_graph
         jt.flags.keep_graph = 2
+        ran = False
         try:
             # A graph built after the capture -- an unrelated forward from a
             # parameter, left pending -- saves activations whose inputs are
@@ -1087,21 +1644,24 @@ class StepCapture:
             # their memory must be retained as an ordinary batch retains it
             # (`keep_graph=2` would free it after the batch, and the backward
             # would recompute the reader from the value the replay then wrote).
-            outer_keep = jt.flags.keep_graph
-            jt.flags.keep_graph = 0
-            try:
-                preserved = _core._preserve_step_readers(cap.state_lists[1])
-            finally:
-                jt.flags.keep_graph = outer_keep
-            if preserved:
-                self.stats["preserved"] = self.stats.get("preserved", 0) + 1
-            if not dynamic_prefix:
-                # Dynamic replay has already staged the inputs for preflight.
-                staged = (jt.flags.no_grad and self._cuda_graph
-                          and not self._graph_has_host_prefix and not cap.prologue
-                          and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
-                if not staged:
-                    with jt.no_grad():
+            if cap.state_lists[1]:
+                outer_keep = jt.flags.keep_graph
+                jt.flags.keep_graph = 0
+                try:
+                    preserved = _core._preserve_step_readers(cap.state_lists[1])
+                finally:
+                    jt.flags.keep_graph = outer_keep
+                if preserved:
+                    self.stats["preserved"] = self.stats.get("preserved", 0) + 1
+            if not dynamic_prefix or skip_dynamic_preflight:
+                # Dynamic replay without prologue hooks stages inputs here so
+                # graph_launch_host_prefix evaluates the dynamic prefix once.
+                with jt.no_grad():
+                    staged = (self._cuda_graph
+                              and (not self._graph_has_host_prefix or skip_dynamic_preflight)
+                              and not cap.host_inputs
+                              and _core._try_stage_cuda_step_inputs(cap.inputs, given, True))
+                    if not staged:
                         for target, source in zip(cap.inputs, given):
                             target._copy_into(source)
             if self._cuda_graph and not _core.graph_leaves_moved(self._cuda_graph):
@@ -1111,17 +1671,23 @@ class StepCapture:
                     # false means a boundary moved and no device step ran.
                     recorded = _core.graph_launch_host_prefix(self._cuda_graph)
                     if not recorded and dynamic_prefix:
-                        # A user hook changed a previously admitted boundary.
-                        # Retrying Python now would advance its counters twice.
-                        self.invalidate()
-                        raise RuntimeError("a replay hook changed the dynamic prefix; "
-                                           "the training step was not launched")
+                        if skip_dynamic_preflight:
+                            if not _core.graph_leaves_moved(self._cuda_graph):
+                                raise _PrefixChanged
+                        else:
+                            # A user hook changed a previously admitted boundary.
+                            # Retrying Python now would advance its counters twice.
+                            self.invalidate()
+                            raise RuntimeError("a replay hook changed the dynamic prefix; "
+                                               "the training step was not launched")
                 else:
                     _core.graph_launch(self._cuda_graph)
                     recorded = True
                 if recorded:
                     self.stats["graph"] += 1
-                    return self._results(cap, self._graph_out, (args, kwargs))
+                    result = self._results(cap, self._graph_out, (args, kwargs))
+                    ran = True
+                    return result
             if self._cuda_graph:
                 # A leaf the recording reads has moved -- a parameter read back
                 # to the host migrates -- so its addresses are stale; this step
@@ -1129,6 +1695,9 @@ class StepCapture:
                 _core.graph_release(self._cuda_graph)
                 self._cuda_graph = 0
                 self._graph_out = None
+                self._fast_replay = None
+                self._fast_replay_output_kind = -1
+                self._fast_rebuilder = None
                 self._graph_has_host_prefix = False
                 self._graph_has_dynamic_prefix = False
                 self._graph_host_prefix_bytes = 0
@@ -1143,14 +1712,92 @@ class StepCapture:
                 self.invalidate()
                 raise RuntimeError("a replay hook changed the dynamic prefix; "
                                    "the training step was not launched")
-            with _pool_allocations(self._pool):
-                jt.sync(cap.roots, False, False)
-                self._write_back(cap)
-            return self._results(cap, cap.outputs, (args, kwargs))
+            rank_before = jt.flags.auto_compile_shapes_rank
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            try:
+                with _pool_allocations(self._pool):
+                    jt.sync(cap.roots, False, False)
+                    self._write_back(cap)
+            finally:
+                jt.flags.auto_compile_shapes_rank = rank_before
+            result = self._results(cap, cap.outputs, (args, kwargs))
+            ran = True
+            return result
         finally:
             jt.flags.keep_graph = before
+            if ran and cap.mutated_inputs:
+                self._commit_mutated_inputs(cap, given)
+
+    def _build_fast_replay(self, cap, args, kwargs):
+        self._fast_replay = None
+        self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
+        if (not self._cuda_graph or self._graph_out is None
+                or self._graph_has_host_prefix or cap.host_inputs
+                or cap.dynamic_prefix is not None
+                or cap.mutated_inputs):
+            return
+        builder = getattr(_core, "_build_fast_cuda_step_replay", None)
+        if builder is None:
+            return
+        scalar_guards_arg = None
+        if cap.scalar_guards:
+            scalar_guards_arg = []
+            for source, version, snapshot in cap.scalar_guards.values():
+                if snapshot is not None:
+                    return
+                scalar_guards_arg.append((source, version))
+        obj_args_arg = None
+        if cap.object_arguments is not None:
+            objects, _, reads = cap.object_arguments
+            obj_args_arg = (objects, reads if reads else None)
+        leaf_ptr_guards_arg = cap.leaf_ptr_guards if cap.leaf_ptr_guards else None
+        template = cap.template
+        n_outs = len(self._graph_out)
+        if template == ("var", 0) and n_outs == 1:
+            output_kind = 0
+        elif (isinstance(template, tuple) and len(template) == 3
+              and template[0] == "seq" and template[1] in (tuple, list)
+              and len(template[2]) == n_outs
+              and all(child == ("var", i) for i, child in enumerate(template[2]))):
+            output_kind = 1 if template[1] is tuple else 2
+        else:
+            output_kind = 3
+        pool_handle = self._pool.handle if self._pool is not None else 0
+        holders, olds = cap.state_lists
+        out_reqs = [bool(o.requires_grad) for o in cap.outputs]
+        cap_obj = builder(
+            self._cuda_graph, pool_handle, bool(self._guard_external_backward),
+            bool(jt.flags.no_grad), args, kwargs if kwargs else None,
+            cap.inputs, cap.pending_roots, cap.folded_leaves,
+            cap.gradient_leaves or None, cap.constant_inputs or None,
+            holders if holders else None, olds if olds else None,
+            cap.guards if cap.guards else None,
+            cap.prologue if cap.prologue else None, out_reqs,
+            cap.differentiable_leaves if cap.differentiable_leaves else None,
+            self._graph_out, output_kind,
+            obj_args_arg, scalar_guards_arg, leaf_ptr_guards_arg)
+        if cap_obj is not None:
+            self._fast_replay = cap_obj
+            self._fast_replay_output_kind = output_kind
+            self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
 
     def __call__(self, *args, **kwargs):
+        fast = self._fast_replay
+        if (fast is not None
+                and _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS is not None
+                and _core._try_stage_cuda_step_inputs is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
+            out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
+            if out is not None:
+                self._cap_replays += 1
+                self.stats["replayed"] += 1
+                self.stats["graph"] += 1
+                rebuilder = self._fast_rebuilder
+                if rebuilder is not None:
+                    return rebuilder(out)
+                return out
+        fast = None
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
             return self._eager(args, kwargs)
@@ -1163,21 +1810,30 @@ class StepCapture:
         if self._refused is not None:
             return self._eager(args, kwargs)
         cap = self._capture
+        if cap is not None and cap.constant_inputs:
+            values = _input_vars((args, kwargs), [])
+            if any(i >= len(values) or _input_storage_version(values[i]) != version
+                   for i, version in cap.constant_inputs):
+                self.last_invalidated = "a folded input was replaced or mutated"
+                self.invalidate()
+                self._specialize_inputs = False
+                self._input_versions = ()
+                cap = None
         reason = self._stale(cap, args, kwargs) if cap is not None else None
         if reason is not None:
+            reused = self._cap_replays
             self.last_invalidated = reason
             self.invalidate()
             cap = None
             # A capture that amortized across many replays (e.g. a full static
             # KV-cache generate() session) is a session boundary, not thrashing.
-            if self._replays_since_capture >= 4:
+            if reused >= 4:
                 self._recaptures = 0
             else:
                 self._recaptures += 1
-            self._replays_since_capture = 0
-            if self._recaptures >= _GIVE_UP_AFTER:
-                self._refused = "the step kept changing, so it was re-captured too often"
-                return self._eager(args, kwargs)
+                if self._recaptures >= _GIVE_UP_AFTER:
+                    self._refused = "the step kept changing, so it was re-captured too often"
+                    return self._eager(args, kwargs)
         if cap is None:
             signature = self._call_signature(args, kwargs)
             if signature != self._seen:
@@ -1185,6 +1841,43 @@ class StepCapture:
                 # whatever the step creates lazily, which must exist -- and
                 # be executed -- before a capture can treat it as a leaf.
                 self._seen = signature
+                if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
+                    # When ample GPU memory is free before the first eager step,
+                    # create the function's private graph pool now while the
+                    # default allocator has no idle eager scratch segments to
+                    # cudaFree (avoiding multi-second gc_all stalls on replay 1).
+                    if self._pool is None and _core.graph_capture_supported():
+                        free_bytes, total_bytes = _cuda_free_and_total_bytes()
+                        if free_bytes >= max(8 << 30, (total_bytes * 9) // 20):
+                            self._pool = _function_pool(self._fn)
+                    from jittor.nn.functional._parallel_linear import parallel_linear_scope
+                    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import _GATED_DISCOVERY
+                    inputs = _input_vars((args, kwargs), [])
+                    discovery = _make_capture_linear_discovery(inputs)
+                    gated_pairs = []
+                    gated_token = _GATED_DISCOVERY.set(gated_pairs)
+                    try:
+                        with parallel_linear_scope(discovery):
+                            result = self._eager(args, kwargs)
+                    finally:
+                        _GATED_DISCOVERY.reset(gated_token)
+                    if self._refused is not None:
+                        self._pool = None
+                    self._linear_groups = discovery.groups() if self._refused is None else ()
+                    self._fp32_nn_candidates = discovery.fp32_nn_candidates() if self._refused is None else ()
+                    self._gated_mlp_pairs = tuple(gated_pairs) if self._refused is None else ()
+                    if self._gated_mlp_pairs and self._linear_groups:
+                        gated_weights = {
+                            id(w) for w_gate, w_up in self._gated_mlp_pairs
+                            for w in (w_gate, w_up)
+                        }
+                        self._linear_groups = tuple(
+                            group for group in self._linear_groups
+                            if not any(id(operands[0]) in gated_weights for _, operands, _ in group[1])
+                        )
+                    if self._specialize_inputs and self._guard_external_backward and self._refused is None:
+                        self._input_versions = tuple(map(_input_storage_version, inputs))
+                    return result
                 return self._eager(args, kwargs)
             cap, result = self._capture_now(args, kwargs)
             self.stats["captured"] += 1
@@ -1192,8 +1885,7 @@ class StepCapture:
                 self.stats["eager"] += 1
                 return result
             self._capture = cap
-            self._replays_since_capture = 0
-            self._record_at = self.stats["replayed"] + 2
+            self._record_at = self.stats["replayed"] + self._record_delay
             return result
         if (not self._cuda_graph and self._graph_refused is None
                 and self.stats["replayed"] >= self._record_at):
@@ -1211,8 +1903,8 @@ class StepCapture:
             # cap must be gone: otherwise eager's writes can resolve its now
             # unmarked pending readers, executing the stale update once more.
             return self._eager(args, kwargs)
+        self._cap_replays += 1
         self.stats["replayed"] += 1
-        self._replays_since_capture += 1
         return out
 
     def _record_before_replay(self, cap, args, kwargs):
@@ -1226,7 +1918,9 @@ class StepCapture:
         """
         _core.graph_wait()
         self._record_cuda_graph(cap)
-        if not self._cuda_graph:
+        if self._cuda_graph:
+            self._build_fast_replay(cap, args, kwargs)
+        else:
             self._pool = None
 
     def invalidate(self):
@@ -1236,6 +1930,9 @@ class StepCapture:
         marks come off, so the graph is an ordinary pending one, and with the
         capture's references gone nothing holds the part that updates state.
         """
+        self._fast_replay = None
+        self._fast_replay_output_kind = -1
+        self._fast_rebuilder = None
         if self._cuda_graph:
             _core.graph_release(self._cuda_graph)
             self._cuda_graph = 0
@@ -1243,6 +1940,10 @@ class StepCapture:
         self._graph_has_host_prefix = False
         self._graph_has_dynamic_prefix = False
         self._graph_host_prefix_bytes = 0
+        self._cap_replays = 0
+        self._linear_groups = ()
+        self._fp32_nn_candidates = ()
+        self._gated_mlp_pairs = ()
         cap, self._capture = self._capture, None
         if cap is None:
             self._pool = None
@@ -1259,54 +1960,39 @@ class _PolicyStep(StepCapture):
     """A module call the automatic replay policy captures, state included.
 
     See the policy in `graph_replay`. Nobody asked for this capture, so it
-    guards what an explicit one leaves to its caller, and re-captures when
-    any of it changes:
-
-      - the host-side state of the objects the call was given (`_host_state`),
-        which the capture run must also have left as it found it;
-      - which Var every parameter and registered buffer of the module, and
-        every Var those objects hold, is: a load or an assignment outside the
-        call rebinds one, and
-        the graph would go on reading the old one. State the step updates is
-        put back first (`_adopt`), so a cache reset between two `generate`
-        calls is taken over rather than re-captured;
-      - the module's training mode.
+    guards the module's parameters, buffers and training mode in addition
+    to the inference step's argument-state guards.
 
     And it refuses a call that draws random numbers (`exact_random`).
     """
 
-    def __init__(self, module, objects, signature, max_retained_bytes):
+    def __init__(self, module, signature, max_retained_bytes):
         ref = weakref.ref(module)
 
         def call(*args, **kwargs):
             return ref()(*args, **kwargs)
         super().__init__(call, exact_random=True, max_retained_bytes=max_retained_bytes)
         self._module_ref = ref
-        self._objects = objects
         # The policy has run this signature as written already, which is what
         # the first call of a signature is for.
         self._seen = signature
 
     def _capture_now(self, args, kwargs):
-        objects = self._objects
-        before = _host_state(objects)
         cap, result = super()._capture_now(args, kwargs)
         if cap is None:
             return cap, result
-        leaves = []
-        after = _host_state(objects, leaves)
         module = self._module_ref()
-        if after is None or after != before or module is None:
-            # What the capture baked in is out of date already.
-            self._refused = "the call changes the host-side state of what it was given"
+        if module is None:
+            self._refused = "the captured module is no longer alive"
             for root in cap.roots:
                 if not root.is_finished:
                     root._release_kept()
             return None, result
-        leaves.extend(v for v in _module_vars(module) if isinstance(v, jt.Var))
+        leaves = [v for v in _module_vars(module) if isinstance(v, jt.Var)]
         ref = self._module_ref
-        cap.guards.append((lambda: _host_state(objects), after))
-        cap.guards.append((lambda: [v.var_ptr for v in leaves], [v.var_ptr for v in leaves]))
+        cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
+        bindings = _ModuleBindings(module)
+        cap.guards.append((bindings.valid, True))
         cap.guards.append((lambda: _training(ref()), _training(module)))
         return cap, result
 
@@ -1314,3 +2000,281 @@ class _PolicyStep(StepCapture):
 def capture_step(fn, *, record=True):
     """Replay `fn`'s step instead of rebuilding it. See the module docstring."""
     return StepCapture(fn, record=record)
+
+
+def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None):
+    """Run pre-transposed FP32 NN cuBLASLt linear (zero runtime transpose)."""
+    from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
+        _HEADER,
+        _gemm_source,
+        _source as _lt_bias_source,
+    )
+    from jittor.nn.functional.activation import offer_activation
+
+    if not value.is_finished and value._producer_op() == "binary.add":
+        from jittor.backends.cuda.kernels.nn.softmax_cuda import try_fused_bcast_sub_gather_add
+
+        fused_in = try_fused_bcast_sub_gather_add(value)
+        if fused_in is not None:
+            value = fused_in
+
+    shape = [int(d) for d in value.shape]
+    src = _gemm_source(
+        "fwd", rows, cin, cout, "float32",
+        capture_tuning=True, transposed_weight=True, forward_bias=True,
+    )
+    out = jt.code(shape[:-1] + [cout], "float32", [value, w_t, bias],
+                  cuda_header=_HEADER, cuda_src=src).stop_grad()
+    if jt.flags.keep_graph == 2:
+        out = _remember_pure_code(out)
+    if orig_weight is not None and jt.flags.no_grad and not jt.flags.amp_reg and rows >= 16:
+        def _build_act(act, _v=value, _w=orig_weight, _b=bias, _shape=shape,
+                       _rows=rows, _cin=cin, _cout=cout):
+            if act not in ("gelu_tanh", "relu"):
+                return None
+            act_src = _lt_bias_source(_rows, _cin, _cout, "float32", False, act)
+            act_out = jt.code(_shape[:-1] + [_cout], "float32", [_v, _w, _b],
+                              cuda_header=_HEADER, cuda_src=act_src).stop_grad()
+            if jt.flags.keep_graph == 2:
+                act_out = _remember_pure_code(act_out)
+            return act_out
+        offer_activation(out, _build_act)
+    return out
+
+
+def _make_capture_linear_discovery(inputs):
+    from jittor._core.dtypes import dtype_name
+    from jittor._runtime.dispatch import dispatch_context
+    from jittor.nn.functional._parallel_linear import LinearDiscovery, _signature, _version
+
+    class _CaptureLinearDiscovery(LinearDiscovery):
+        def __init__(self, in_vars):
+            super().__init__(in_vars)
+            self._small_half = {}
+            self._wide_half = {}
+            self._fp32_nn = {}
+            self._fp32_uses = {}
+
+        def __call__(self, value, weight, bias, unpacked=None):
+            out = super().__call__(value, weight, bias, unpacked)
+            if value.ndim < 2 or weight.ndim != 2 or not value.numel():
+                return out
+            shape = tuple(int(s) for s in value.shape)
+            cout, cin = int(weight.shape[0]), int(weight.shape[1])
+            dtype = dtype_name(value.dtype)
+            if dtype not in ("float32", "float16", "bfloat16") or weight.dtype != value.dtype:
+                return out
+            if cin != shape[-1] or not value._storage_is_contiguous():
+                return out
+            operands = (weight,) if bias is None else (weight, bias)
+            if any(t.var_ptr in self.inputs or not t._storage_is_contiguous() for t in operands):
+                return out
+            if bias is not None and (tuple(bias.shape) != (cout,) or bias.dtype != weight.dtype):
+                return out
+            context = dispatch_context(value, *operands)
+            if context.backend != "cuda":
+                return out
+            rows = int(value.numel()) // cin
+            key = _signature(weight, bias)
+            mark = (int(value.id), shape, dtype, context.device_id)
+            call = (key, operands, tuple(_version(t) for t in operands))
+
+            if dtype in ("float16", "bfloat16") and 16 <= rows < 32 and min(cin, cout) >= 256:
+                self._small_half.setdefault(mark, []).append(call)
+            if dtype in ("float16", "bfloat16") and rows >= 32 and min(cin, cout) >= 256:
+                proj_bytes = rows * cout * 2
+                if (2 << 20) < proj_bytes <= (8 << 20):
+                    self._wide_half.setdefault(mark, []).append(call)
+            if (dtype == "float32" and bias is not None and rows >= 48
+                    and min(cin, cout) >= 128
+                    and rows * cin * cout >= (1 << 20)
+                    and cin * cout * 4 <= (32 << 20)):
+                self._fp32_uses[key] = self._fp32_uses.get(key, 0) + 1
+                if key not in self._fp32_nn:
+                    self._fp32_nn[key] = (
+                        weight, bias, tuple(_version(t) for t in operands), context.device_id)
+            return out
+
+        def groups(self):
+            groups = list(super().groups())
+            used = {key for _, calls in groups for key, _, _ in calls}
+            for mark, calls in self._small_half.items():
+                keys = {key for key, _, _ in calls}
+                if (2 <= len(calls) <= 3 and not keys & used
+                        and all(self.uses[k] == 1 for k in keys)):
+                    total_cout = sum(int(op[0].shape[0]) for _, op, _ in calls)
+                    if total_cout <= 16384:
+                        groups.append((mark, calls))
+                        used.update(keys)
+            for mark, calls in self._wide_half.items():
+                keys = {key for key, _, _ in calls}
+                if (4 <= len(calls) <= 8 and not keys & used
+                        and all(self.uses[k] == 1 for k in keys)):
+                    total_cout = sum(int(op[0].shape[0]) for _, op, _ in calls)
+                    if total_cout <= 16384:
+                        groups.append((mark, calls))
+                        used.update(keys)
+            return groups
+
+        def fp32_nn_candidates(self):
+            return tuple(
+                (key, entry) for key, entry in self._fp32_nn.items()
+                if self._fp32_uses.get(key, 0) >= 1
+            )
+
+    return _CaptureLinearDiscovery(inputs)
+
+
+def _make_capture_packed_linears(groups, fp32_nn_candidates, max_retained_bytes):
+    from jittor._core.dtypes import dtype_name
+    from jittor._runtime.dispatch import dispatch_context
+    from jittor.nn.functional._parallel_linear import PackedLinears, _signature, _version
+
+    class _CapturePackedLinears(PackedLinears):
+        def __init__(self, grp, nn_cands, max_bytes):
+            super().__init__(grp, max_bytes)
+            # PackedLinears caps total packed parameter bytes at 512 MiB by
+            # default, which truncates deep LLMs and multi-stream DiTs with
+            # >1 GiB of MLP/QKV projections (leaving QKV or late layers
+            # unpacked). When plenty of GPU VRAM is free and max_bytes allows,
+            # extend the pack budget up to min(3 GiB, free_vram // 4) for
+            # remaining eligible groups.
+            if grp:
+                packed_keys = set(self.by_parameter.keys())
+                remaining = [
+                    (mark, calls) for mark, calls in grp
+                    if any(key not in packed_keys for key, _, _ in calls)
+                ]
+                if remaining:
+                    free_bytes, _ = _cuda_free_and_total_bytes()
+                    target_cap = min(3072 << 20, free_bytes // 4)
+                    if max_bytes is not None:
+                        target_cap = min(target_cap, max_bytes)
+                    used_bytes = 0
+                    seen_p = set()
+                    for pack, _, _ in self.by_parameter.values():
+                        if id(pack) not in seen_p:
+                            seen_p.add(id(pack))
+                            used_bytes += sum(
+                                t.numel() for t in pack[5]
+                            ) * (4 if pack[3] == "float32" else 2)
+                    extra_budget = target_cap - used_bytes
+                    for (_, shape, dtype, device), calls in remaining:
+                        if any(key in self.by_parameter for key, _, _ in calls):
+                            continue
+                        live = tuple(t for _, operands, _ in calls for t in operands)
+                        checks = tuple(v for _, _, versions in calls for v in versions)
+                        has_bias = any(len(operands) == 2 for _, operands, _ in calls)
+                        size = sum(t.numel() for t in live) * (4 if dtype == "float32" else 2)
+                        if (size > extra_budget
+                                or tuple(_version(t) for t in live) != checks
+                                or any(not t._step_guarded_storage_version() for t in live)):
+                            continue
+                        weights = jt.concat(tuple(operands[0] for _, operands, _ in calls), 0)
+                        if has_bias:
+                            bias_parts = tuple(
+                                operands[1] if len(operands) == 2
+                                else jt.zeros((operands[0].shape[0],), dtype=dtype)
+                                for _, operands, _ in calls
+                            )
+                            bias = jt.concat(bias_parts, 0)
+                        else:
+                            bias = None
+                        tensors = [weights] if bias is None else [weights, bias]
+                        jt.sync(tensors)
+                        pack = (weights, bias, shape, dtype, device, live, checks)
+                        start = 0
+                        for key, operands, _ in calls:
+                            stop = start + operands[0].shape[0]
+                            self.by_parameter[key] = pack, start, stop
+                            start = stop
+                        extra_budget -= size
+            self._fp32_nn_map = {}
+            self._fp32_nn_used = {}
+            self._packed_fp32_wt = {}
+
+            budget = (512 << 20) if max_bytes is None else min(512 << 20, max_bytes // 2)
+            seen_packs = set()
+            for _, (pack, _, _) in self.by_parameter.items():
+                weights, bias, shape, dtype, device, live, checks = pack
+                if id(pack) in seen_packs or dtype != "float32" or bias is None:
+                    continue
+                seen_packs.add(id(pack))
+                cin = int(weights.shape[1])
+                cout = int(weights.shape[0])
+                rows = 1
+                for d in shape[:-1]:
+                    rows *= int(d)
+                nbytes = cin * cout * 4
+                if rows >= 48 and min(cin, cout) >= 128 and nbytes <= budget:
+                    wt = weights.transpose((1, 0)).contiguous().stop_grad()
+                    jt.sync([wt])
+                    self._packed_fp32_wt[weights.var_ptr] = (wt, rows, cin, cout)
+                    budget -= nbytes
+
+            for key, (weight, bias, checks, device) in nn_cands:
+                if key in self.by_parameter:
+                    continue
+                live = (weight, bias)
+                nbytes = int(weight.numel()) * 4
+                if (nbytes > budget or tuple(_version(t) for t in live) != checks
+                        or any(not t._step_guarded_storage_version() for t in live)):
+                    continue
+                wt = weight.transpose((1, 0)).contiguous().stop_grad()
+                jt.sync([wt])
+                self._fp32_nn_map[key] = (
+                    wt, bias, int(weight.shape[1]), int(weight.shape[0]), device, live, checks)
+                budget -= nbytes
+
+        def __call__(self, value, weight, bias, unpacked=None):
+            key = _signature(weight, bias)
+            match = self.by_parameter.get(key)
+            if match is not None:
+                pack, start, stop = match
+                weights, pbias, shape, dtype, device, live, checks = pack
+                wt_info = self._packed_fp32_wt.get(weights.var_ptr)
+                if (wt_info is not None
+                        and tuple(int(s) for s in value.shape) == tuple(int(s) for s in shape)
+                        and dtype_name(value.dtype) == "float32"
+                        and value._storage_is_contiguous()):
+                    ctx = dispatch_context(value, weights)
+                    if (ctx.backend == "cuda" and ctx.device_id == device
+                            and tuple(_version(t) for t in live) == checks):
+                        mkey = (weights.var_ptr, value.var_ptr, tuple(value._saved_storage_version()))
+                        result = self.memo.get(mkey)
+                        if result is None:
+                            wt, rows, cin, cout = wt_info
+                            result = self.memo[mkey] = _lt_fp32_nn_linear(
+                                value, wt, pbias, rows, cin, cout)
+                            self.used[weights.var_ptr] = (live, checks)
+                        out = result[..., start:stop].contiguous()
+                        self.slices[out.id] = (result, start, stop)
+                        return out
+                return super().__call__(value, weight, bias, unpacked)
+
+            nn_entry = self._fp32_nn_map.get(key)
+            if nn_entry is None:
+                return None
+            wt, _, cin, cout, device, live, checks = nn_entry
+            if (dtype_name(value.dtype) != "float32" or not value._storage_is_contiguous()
+                    or value.ndim < 2 or int(value.shape[-1]) != cin):
+                return None
+            rows = int(value.numel()) // cin
+            if rows < 48:
+                return None
+            ctx = dispatch_context(value, wt, bias)
+            if ctx.backend != "cuda" or ctx.device_id != device:
+                return None
+            if tuple(_version(t) for t in live) != checks:
+                return None
+            self._fp32_nn_used[wt.var_ptr] = (live, checks)
+            return _lt_fp32_nn_linear(value, wt, bias, rows, cin, cout, orig_weight=weight)
+
+        def guarded_leaves(self):
+            leaves = list(super().guarded_leaves())
+            for tensors, stamps in self._fp32_nn_used.values():
+                for tensor, (pointer, version) in zip(tensors, stamps):
+                    leaves.append((tensor, pointer, version))
+            return leaves
+
+    return _CapturePackedLinears(groups, fp32_nn_candidates, max_retained_bytes)

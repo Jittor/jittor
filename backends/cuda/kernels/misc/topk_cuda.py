@@ -1,4 +1,7 @@
-"""Small sorted top-k for wide CUDA inference rows."""
+"""Fast CUDA top-k for inference and training (small-row register, 1-pass block, and tiled wide)."""
+
+from functools import lru_cache
+from math import prod
 
 # Promotion to FP32 is exact for both 16-bit formats. The low mantissa
 # bits after promotion cannot distinguish values of the same sign.
@@ -7,13 +10,21 @@ _FIRST_RADIX_BIT = {"float32": 0, "float16": 13, "bfloat16": 16}
 
 def supports_wide_topk(x, k, dim=-1, largest=True, sorted=True):
     from jittor._core.dtypes import dtype_name
-    from jittor._core.flags import _output_requires_grad
 
-    return (len(x.shape) == 2 and dim in (-1, 1) and largest and sorted
-            and type(k) is int and 1 <= k <= 32 and 0 < x.shape[0] <= 65535
-            and 20000 <= x.shape[1] <= 2147483647
-            and dtype_name(x.dtype) in _FIRST_RADIX_BIT
-            and not _output_requires_grad(x))
+    ndim = len(x.shape)
+    if ndim < 1 or dim not in (-1, ndim - 1):
+        return False
+    if type(k) is not int or not (1 <= k <= 64):
+        return False
+    cols = int(x.shape[-1])
+    if not (k <= cols <= 2147483647):
+        return False
+    rows = prod(int(s) for s in x.shape[:-1]) if ndim > 1 else 1
+    if not (0 < rows <= 2147483647):
+        return False
+    if dtype_name(x.dtype) not in _FIRST_RADIX_BIT:
+        return False
+    return True
 
 
 _HEADER = """
@@ -22,6 +33,126 @@ __device__ static inline unsigned order_key(float x) {
     unsigned bits = __float_as_uint(x);
     return isnan(x) ? 0xffffffffu : (bits & 0x80000000u ? ~bits : bits ^ 0x80000000u);
 }
+__device__ static inline unsigned order_key_desc(float x) {
+    if (isnan(x)) return 0xffff0000u;
+    unsigned bits = (x == 0.0f) ? 0u : __float_as_uint(x);
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+__device__ static inline unsigned order_key_asc(float x) {
+    if (isnan(x)) return 0xfffe0000u;
+    unsigned bits = (x == 0.0f) ? 0u : __float_as_uint(x);
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+template<bool Largest>
+__device__ __forceinline__ bool topk_better(unsigned ka, int ia, unsigned kb, int ib) {
+    if constexpr (Largest) {
+        return (ka > kb) || (ka == kb && ia < ib);
+    } else {
+        return (ka < kb) || (ka == kb && ia < ib);
+    }
+}
+
+template<bool Largest>
+__device__ __forceinline__ void warp_bitonic_sort32(unsigned& k, int& id, int lane) {
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = (lane & size) != 0;
+        #pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const unsigned ok = __shfl_xor_sync(0xffffffffu, k, stride);
+            const int oid = __shfl_xor_sync(0xffffffffu, id, stride);
+            const bool want_better = ((lane & stride) == 0) ? !dir : dir;
+            if (topk_better<Largest>(ok, oid, k, id) == want_better) {
+                k = ok;
+                id = oid;
+            }
+        }
+    }
+}
+
+template<bool Largest>
+__device__ __forceinline__ void warp_bitonic_merge_top32(
+        unsigned& wk, int& wid, unsigned ck, int cid, int lane) {
+    warp_bitonic_sort32<Largest>(ck, cid, lane);
+    const unsigned rk = __shfl_sync(0xffffffffu, ck, 31 - lane);
+    const int rid = __shfl_sync(0xffffffffu, cid, 31 - lane);
+    if (topk_better<Largest>(rk, rid, wk, wid)) {
+        wk = rk;
+        wid = rid;
+    }
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const unsigned ok = __shfl_xor_sync(0xffffffffu, wk, stride);
+        const int oid = __shfl_xor_sync(0xffffffffu, wid, stride);
+        const bool want_better = (lane & stride) == 0;
+        if (topk_better<Largest>(ok, oid, wk, wid) == want_better) {
+            wk = ok;
+            wid = oid;
+        }
+    }
+}
+"""
+
+_WARP_SELECT_FWD = """
+__global__ static void warp_select_topk(@ARGS_DEF) {
+    @PRECALC
+    constexpr bool LARGEST = IS_LARGEST;
+    constexpr int K = SMALL_K;
+    constexpr unsigned PAD = LARGEST ? 0u : 0xffffffffu;
+    constexpr int INF_ID = 0x7fffffff;
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const long long row = (long long)blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    const long long rows = out0_shape0;
+    if (row >= rows) return;
+
+    const in0_type* row_in = in0_p + row * (long long)COLUMNS;
+    unsigned wk = (lane < COLUMNS) ? ORDER_KEY((float)(row_in[lane])) : PAD;
+    int wid = (lane < COLUMNS) ? lane : INF_ID;
+    warp_bitonic_sort32<LARGEST>(wk, wid, lane);
+
+    unsigned thresh_k = __shfl_sync(0xffffffffu, wk, K - 1);
+    int thresh_id = __shfl_sync(0xffffffffu, wid, K - 1);
+
+    unsigned bk = PAD;
+    int bid = INF_ID;
+
+    for (int base = 32; base < COLUMNS; base += 32) {
+        const int col = base + lane;
+        unsigned ck = PAD;
+        int cid = INF_ID;
+        bool pass = false;
+        if (col < COLUMNS) {
+            ck = ORDER_KEY((float)(row_in[col]));
+            cid = col;
+            pass = topk_better<LARGEST>(ck, cid, thresh_k, thresh_id);
+        }
+        if (__any_sync(0xffffffffu, pass)) {
+            if (__any_sync(0xffffffffu, pass && bid != INF_ID)) {
+                warp_bitonic_merge_top32<LARGEST>(wk, wid, bk, bid, lane);
+                thresh_k = __shfl_sync(0xffffffffu, wk, K - 1);
+                thresh_id = __shfl_sync(0xffffffffu, wid, K - 1);
+                bk = PAD;
+                bid = INF_ID;
+            }
+            if (pass) {
+                bk = ck;
+                bid = cid;
+            }
+        }
+    }
+    if (__any_sync(0xffffffffu, bid != INF_ID)) {
+        warp_bitonic_merge_top32<LARGEST>(wk, wid, bk, bid, lane);
+    }
+    if (lane < K) {
+        @out0(row, lane) = row_in[wid];
+        @out1(row, lane) = (int64_t)wid;
+    }
+}
+const long long _rows = out0_shape0;
+const unsigned _blocks = (unsigned)((_rows + 3LL) / 4LL);
+if (_blocks > 0) warp_select_topk<<<_blocks, 128>>>(@ARGS);
 """
 
 _TILE = """
@@ -29,25 +160,88 @@ __global__ static void select_tile(@ARGS_DEF) {
     @PRECALC
     using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
     __shared__ typename Sort::TempStorage storage;
-    int row = blockIdx.y;
     int tile = blockIdx.x;
-    unsigned keys[8];
-    int ids[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
-        int id = col < COLUMNS ? FETCH_ID : -1;
-        ids[j] = id;
-        keys[j] = id < 0 ? 0 : order_key(@in0(row, id));
-    }
-    Sort(storage).SortDescending(keys, ids, FIRST_RADIX_BIT, 32);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int rank = threadIdx.x * 8 + j;
-        if (rank < SMALL_K) @out0(row, tile*SMALL_K + rank) = ids[j];
+    for (int64_t row = blockIdx.y; row < out0_shape0; row += gridDim.y) {
+        unsigned keys[8];
+        int ids[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
+            int id = col < COLUMNS ? FETCH_ID : -1;
+            ids[j] = id;
+            keys[j] = id < 0 ? 0 : order_key(@in0(row, id));
+        }
+        Sort(storage).SortDescending(keys, ids, FIRST_RADIX_BIT, 32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int rank = threadIdx.x * 8 + j;
+            if (rank < SMALL_K) @out0(row, tile*SMALL_K + rank) = ids[j];
+        }
+        __syncthreads();
     }
 }
-select_tile<<<dim3(out0_shape1 / SMALL_K, out0_shape0), 128>>>(@ARGS);
+select_tile<<<dim3((unsigned)(out0_shape1 / SMALL_K), (unsigned)(out0_shape0 < 65535 ? out0_shape0 : 65535)), 128>>>(@ARGS);
+"""
+
+_TILE_GEN = """
+__global__ static void select_tile_gen(@ARGS_DEF) {
+    @PRECALC
+    using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
+    __shared__ typename Sort::TempStorage storage;
+    int row = blockIdx.x;
+    int64_t num_tiles = out0_shape1 / SMALL_K;
+    for (int64_t tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
+        unsigned keys[8];
+        int ids[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int64_t col = tile * 1024 + threadIdx.x * 8 + j;
+            int id = col < COLUMNS ? FETCH_ID : -1;
+            ids[j] = id;
+            keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
+        }
+        Sort(storage).SORT_METHOD(keys, ids, FIRST_RADIX_BIT, 32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int rank = threadIdx.x * 8 + j;
+            if (rank < SMALL_K) @out0(row, tile * SMALL_K + rank) = ids[j];
+        }
+        __syncthreads();
+    }
+}
+{
+    int64_t _ntiles = out0_shape1 / SMALL_K;
+    select_tile_gen<<<dim3((unsigned)out0_shape0, (unsigned)(_ntiles < 65535 ? _ntiles : 65535)), 128>>>(@ARGS);
+}
+"""
+
+_ONE_PASS = """
+__global__ static void block_topk_1pass(@ARGS_DEF) {
+    @PRECALC
+    using Sort = cub::BlockRadixSort<unsigned, BLOCK_THREADS, BLOCK_ITEMS, int>;
+    __shared__ typename Sort::TempStorage storage;
+    int row = blockIdx.x;
+    unsigned keys[BLOCK_ITEMS];
+    int ids[BLOCK_ITEMS];
+    #pragma unroll
+    for (int j = 0; j < BLOCK_ITEMS; ++j) {
+        int col = threadIdx.x * BLOCK_ITEMS + j;
+        int id = col < COLUMNS ? FETCH_ID : -1;
+        ids[j] = id;
+        keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
+    }
+    Sort(storage).SORT_METHOD(keys, ids, FIRST_RADIX_BIT, 32);
+    #pragma unroll
+    for (int j = 0; j < BLOCK_ITEMS; ++j) {
+        int rank = threadIdx.x * BLOCK_ITEMS + j;
+        if (rank < SMALL_K) {
+            int id = ids[j];
+            @out0(row, rank) = @in0(row, id);
+            @out1(row, rank) = (int64_t)id;
+        }
+    }
+}
+block_topk_1pass<<<out0_shape0, BLOCK_THREADS>>>(@ARGS);
 """
 
 _ORDER = """
@@ -115,29 +309,308 @@ gather_stable<<<out0_shape0,32>>>(@ARGS);
 """
 
 
-def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
-    """Merge tile winners; stable radix selection preserves input order at the cutoff."""
+_SMALL_ROW_FWD = """
+__global__ static void small_row_topk(@ARGS_DEF) {
+    @PRECALC
+    long long row = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long rows = out0_shape0;
+    if (row >= rows) return;
+    const in0_type* row_in = in0_p + row * (long long)COLUMNS;
+    unsigned keys[COLUMNS];
+    #pragma unroll
+    for (int c = 0; c < COLUMNS; ++c) {
+        keys[c] = ORDER_KEY((float)(row_in[c]));
+    }
+    unsigned long long used = 0ULL;
+    #pragma unroll
+    for (int r = 0; r < SMALL_K; ++r) {
+        int best_id = -1;
+        unsigned best_key = 0u;
+        #pragma unroll
+        for (int c = 0; c < COLUMNS; ++c) {
+            if (used & (1ULL << c)) continue;
+            unsigned kc = keys[c];
+            if (best_id < 0 || (kc CMP_OP best_key)) {
+                best_id = c;
+                best_key = kc;
+            }
+        }
+        used |= (1ULL << best_id);
+        @out0(row, r) = row_in[best_id];
+        @out1(row, r) = (int64_t)best_id;
+    }
+}
+long long _rows = out0_shape0;
+unsigned _blocks = (unsigned)((_rows + 255LL) / 256LL);
+small_row_topk<<<_blocks, 256>>>(@ARGS);
+"""
+
+
+_SMALL_ROW_BWD = """
+__global__ static void small_row_topk_bwd(@ARGS_DEF) {
+    @PRECALC
+    long long row = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long rows = out0_shape0;
+    if (row >= rows) return;
+    out0_type* dx = out0_p + row * (long long)COLUMNS;
+    #pragma unroll
+    for (int c = 0; c < COLUMNS; ++c) {
+        dx[c] = out0_type(0.0f);
+    }
+    #pragma unroll
+    for (int r = 0; r < SMALL_K; ++r) {
+        int idx = (int)@in1(row, r);
+        if (idx >= 0 && idx < COLUMNS) {
+            dx[idx] = out0_type(@in0(row, r));
+        }
+    }
+}
+long long _rows = out0_shape0;
+unsigned _blocks = (unsigned)((_rows + 255LL) / 256LL);
+small_row_topk_bwd<<<_blocks, 256>>>(@ARGS);
+"""
+
+
+_SCATTER_BWD = """
+__global__ static void scatter_topk_bwd(@ARGS_DEF) {
+    @PRECALC
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)in0_shape0 * (long long)SMALL_K;
+    if (tid >= total) return;
+    long long row = tid / (long long)SMALL_K;
+    int r = (int)(tid - row * (long long)SMALL_K);
+    int idx = (int)@in1(row, r);
+    if (idx >= 0 && idx < out0_shape1) {
+        @out0(row, idx) = out0_type(@in0(row, r));
+    }
+}
+cudaMemsetAsync(out0_p, 0, out0->size);
+long long _total = (long long)in0_shape0 * (long long)SMALL_K;
+unsigned _blocks = (unsigned)((_total + 255LL) / 256LL);
+if (_blocks > 0) scatter_topk_bwd<<<_blocks, 256>>>(@ARGS);
+"""
+
+
+@lru_cache(maxsize=256)
+def _small_row_topk_src(cols, k, largest):
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    cmp_op = ">" if largest else "<"
+    return (
+        _SMALL_ROW_FWD
+        .replace("COLUMNS", str(cols))
+        .replace("SMALL_K", str(k))
+        .replace("ORDER_KEY", order_fn)
+        .replace("CMP_OP", cmp_op)
+    )
+
+
+@lru_cache(maxsize=256)
+def _warp_select_topk_src(cols, k, largest):
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    return (
+        _WARP_SELECT_FWD
+        .replace("IS_LARGEST", "true" if largest else "false")
+        .replace("COLUMNS", str(cols))
+        .replace("SMALL_K", str(k))
+        .replace("ORDER_KEY", order_fn)
+    )
+
+
+@lru_cache(maxsize=256)
+def _tile_topk_src(cur_cols, has_ids, k, first_radix_bit):
+    fetch = "@in1(row,col)" if has_ids else "int(col)"
+    return (
+        _TILE.replace("COLUMNS", str(cur_cols))
+        .replace("FETCH_ID", fetch)
+        .replace("SMALL_K", str(k))
+        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
+    )
+
+
+@lru_cache(maxsize=64)
+def _order_topk_src(k):
+    return _ORDER.replace("K", str(k))
+
+
+@lru_cache(maxsize=256)
+def _tile_gen_topk_src(cur_cols, has_ids, k, first_radix_bit, largest):
+    fetch = "@in1(row, col)" if has_ids else "int(col)"
+    sort_method = "SortDescending" if largest else "Sort"
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    pad_key = "0u" if largest else "0xffff0000u"
+    return (
+        _TILE_GEN
+        .replace("COLUMNS", str(cur_cols))
+        .replace("FETCH_ID", fetch)
+        .replace("SMALL_K", str(k))
+        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
+        .replace("SORT_METHOD", sort_method)
+        .replace("ORDER_KEY", order_fn)
+        .replace("PAD_KEY", pad_key)
+    )
+
+
+@lru_cache(maxsize=256)
+def _one_pass_topk_src(b_threads, b_items, cur_cols, has_ids, k, first_radix_bit, largest):
+    fetch = "@in1(row, col)" if has_ids else "int(col)"
+    sort_method = "SortDescending" if largest else "Sort"
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    pad_key = "0u" if largest else "0xffff0000u"
+    return (
+        _ONE_PASS
+        .replace("BLOCK_THREADS", str(b_threads))
+        .replace("BLOCK_ITEMS", str(b_items))
+        .replace("COLUMNS", str(cur_cols))
+        .replace("FETCH_ID", fetch)
+        .replace("SMALL_K", str(k))
+        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
+        .replace("SORT_METHOD", sort_method)
+        .replace("ORDER_KEY", order_fn)
+        .replace("PAD_KEY", pad_key)
+    )
+
+
+def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
+    """Run CUDA top-k forward returning (values, indices) without autograd wrapping."""
     import jittor as jt
     from jittor._core.dtypes import dtype_name
 
     first_radix_bit = _FIRST_RADIX_BIT[dtype_name(x.dtype)]
-    rows, cols = map(int, x.shape)
-    ids = None
-    while True:
-        tiles = (cols + 1023) // 1024
-        inputs = [x] if ids is None else [x, ids]
-        fetch = 'int(col)' if ids is None else '@in1(row,col)'
-        source = (_TILE.replace('COLUMNS', str(cols)).replace('FETCH_ID', fetch)
-                       .replace('SMALL_K', str(k))
-                       .replace('FIRST_RADIX_BIT', str(first_radix_bit)))
-        ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
-        if tiles == 1:
-            break
-        cols = tiles * k
-    if first_radix_bit:
-        # Tiled radix selection retains input order within ties, as in the
-        # full sort that handled low-precision rows before this fast path.
+    orig_shape = tuple(int(s) for s in x.shape)
+    ndim = len(orig_shape)
+    cols = orig_shape[-1]
+    rows = prod(orig_shape[:-1]) if ndim > 1 else 1
+
+    # Register-resident 1-thread-per-row path for small rows (e.g. MoE routers).
+    if cols <= 64 and k <= 16:
+        x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
+        source = _small_row_topk_src(cols, k, bool(largest))
+        vals, out_ids = jt.code(
+            [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
+            cuda_header=_HEADER, cuda_src=source,
+        )
+        if ndim != 2:
+            out_shape = orig_shape[:-1] + (k,)
+            vals = vals.reshape(out_shape)
+            out_ids = out_ids.reshape(out_shape)
+        return vals, out_ids
+
+    # Preserve exact legacy wide-2D path for wide vocab top-k.
+    if ndim == 2 and largest and sorted and k <= 32 and rows <= 65535 and cols >= 20000:
+        ids = None
+        cur_cols = cols
+        while True:
+            tiles = (cur_cols + 1023) // 1024
+            inputs = [x] if ids is None else [x, ids]
+            source = _tile_topk_src(cur_cols, ids is not None, k, first_radix_bit)
+            ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
+            if tiles == 1:
+                break
+            cur_cols = tiles * k
+        if first_radix_bit:
+            return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
+                                 cuda_src=_GATHER_STABLE))
         return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
-                             cuda_src=_GATHER_STABLE))
-    return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
-                         cuda_header=_HEADER, cuda_src=_ORDER.replace('K', str(k))))
+                             cuda_header=_HEADER, cuda_src=_order_topk_src(k)))
+
+    x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
+
+    # Coalesced warp-per-row threshold-filtered bitonic selection for medium rows.
+    # Avoids full 32-bit CUB BlockRadixSort across all elements when k <= 32.
+    if 64 < cols <= 4096 and k <= 32 and rows >= 32:
+        source = _warp_select_topk_src(cols, k, bool(largest))
+        vals, out_ids = jt.code(
+            [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
+            cuda_header=_HEADER, cuda_src=source,
+        )
+        if ndim != 2:
+            out_shape = orig_shape[:-1] + (k,)
+            vals = vals.reshape(out_shape)
+            out_ids = out_ids.reshape(out_shape)
+        return vals, out_ids
+
+    ids = None
+    cur_cols = cols
+    while cur_cols > 1024:
+        tiles = (cur_cols + 1023) // 1024
+        inputs = [x2d] if ids is None else [x2d, ids]
+        source = _tile_gen_topk_src(cur_cols, ids is not None, k, first_radix_bit, bool(largest))
+        ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
+        cur_cols = tiles * k
+
+    if cur_cols <= 256:
+        b_threads, b_items = 64, 4
+    elif cur_cols <= 512:
+        b_threads, b_items = 128, 4
+    else:
+        b_threads, b_items = 128, 8
+
+    inputs = [x2d] if ids is None else [x2d, ids]
+    source = _one_pass_topk_src(b_threads, b_items, cur_cols, ids is not None, k, first_radix_bit, bool(largest))
+    vals, out_ids = jt.code(
+        [(rows, k), (rows, k)], [x.dtype, jt.int64], inputs,
+        cuda_header=_HEADER, cuda_src=source,
+    )
+    if ndim != 2:
+        out_shape = orig_shape[:-1] + (k,)
+        vals = vals.reshape(out_shape)
+        out_ids = out_ids.reshape(out_shape)
+    return vals, out_ids
+
+
+@lru_cache(maxsize=128)
+def _topk_training_cuda_cls(cols, k, largest, sorted_flag):
+    import jittor as jt
+
+    if cols <= 64:
+        bwd_src = (
+            _SMALL_ROW_BWD
+            .replace("COLUMNS", str(cols))
+            .replace("SMALL_K", str(k))
+        )
+    else:
+        bwd_src = _SCATTER_BWD.replace("SMALL_K", str(k))
+
+    class TopKTrainingCUDA(jt.Function):
+        def execute(self, x):
+            self.orig_shape = tuple(int(s) for s in x.shape)
+            self.x_dtype = x.dtype
+            vals, out_ids = _wide_topk_forward_cuda(x, k, largest=largest, sorted=sorted_flag)
+            out_ids = out_ids.stop_grad()
+            self.saved_ids = out_ids
+            return vals
+
+        def grad(self, grad_vals):
+            if grad_vals is None:
+                return None
+            orig_shape = self.orig_shape
+            ndim = len(orig_shape)
+            rows = prod(orig_shape[:-1]) if ndim > 1 else 1
+            gv = grad_vals
+            if gv.dtype != self.x_dtype:
+                gv = gv.cast(self.x_dtype)
+            gv2d = gv.contiguous().reshape(rows, k) if (ndim != 2 or not gv._storage_is_contiguous()) else gv
+            ids2d = (
+                self.saved_ids.contiguous().reshape(rows, k)
+                if (ndim != 2 or not self.saved_ids._storage_is_contiguous())
+                else self.saved_ids
+            )
+            dx2d = jt.code(
+                (rows, cols), self.x_dtype, [gv2d, ids2d],
+                cuda_src=bwd_src,
+            )
+            return dx2d.reshape(orig_shape) if ndim != 2 else dx2d
+
+    return TopKTrainingCUDA
+
+
+def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
+    """Fast CUDA top-k: register small-row, 1-pass block, or tiled wide; supports autograd."""
+    from jittor._core.flags import _output_requires_grad
+
+    if _output_requires_grad(x):
+        cols = int(x.shape[-1])
+        ctx = _topk_training_cuda_cls(cols, int(k), bool(largest), bool(sorted))()._new_call_context()
+        vals = ctx._run_call(x)
+        return vals, ctx.saved_ids
+    return _wide_topk_forward_cuda(x, k, largest=largest, sorted=sorted)

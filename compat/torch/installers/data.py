@@ -7,6 +7,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import collections as _collections_data
 import concurrent.futures as _futures_data
+import copy as _copy_data
 import itertools as _itertools_data
 import numbers as _numbers_data
 import threading as _threading_data
@@ -239,6 +240,28 @@ class _SubsetRandomSampler(_Sampler):
         return len(self.indices)
 
 
+class _WeightedRandomSampler(_Sampler):
+    def __init__(self, weights, num_samples, replacement=True, generator=None):
+        import numpy as _np
+        if hasattr(weights, "numpy"):
+            w = _np.asarray(weights.numpy(), dtype=_np.float64)
+        else:
+            w = _np.asarray(list(weights), dtype=_np.float64)
+        self.weights = w
+        self.num_samples = int(num_samples)
+        self.replacement = bool(replacement)
+        self.generator = generator
+    def __iter__(self):
+        import numpy as _np
+        total = float(self.weights.sum())
+        probs = self.weights / total if total > 0 else _np.full_like(self.weights, 1.0 / max(len(self.weights), 1))
+        rng = _np.random.default_rng()
+        idx = rng.choice(len(self.weights), size=self.num_samples, replace=self.replacement, p=probs)
+        return iter(int(i) for i in idx.tolist())
+    def __len__(self):
+        return self.num_samples
+
+
 class _BatchSampler(_Sampler):
     def __init__(self, sampler, batch_size, drop_last):
         self.sampler = sampler
@@ -292,9 +315,21 @@ class _DistributedSampler(_Sampler):
     def __init__(self, dataset, num_replicas=None, rank=None, shuffle=True,
                  seed=0, drop_last=False):
         import math as _math
+        from jittor import distributed as _dist
         self.dataset = dataset
-        self.num_replicas = 1 if num_replicas is None else int(num_replicas)
-        self.rank = 0 if rank is None else int(rank)
+        if num_replicas is None:
+            num_replicas = _dist.get_world_size() if _dist.is_initialized() else 1
+        if rank is None:
+            rank = _dist.get_rank() if _dist.is_initialized() else 0
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        if self.num_replicas <= 0:
+            raise ValueError(f"Invalid num_replicas {self.num_replicas}")
+        if self.rank < 0 or self.rank >= self.num_replicas:
+            raise ValueError(
+                f"Invalid rank {self.rank}, rank should be in the interval "
+                f"[0, {self.num_replicas - 1}]"
+            )
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self.drop_last = bool(drop_last)
@@ -724,11 +759,277 @@ def _default_convert(value):
     return value
 
 
+def _is_stateful_component(value):
+    return (value is not None
+            and callable(getattr(value, "state_dict", None))
+            and callable(getattr(value, "load_state_dict", None)))
+
+
+class _ListBatchSampler(_Sampler):
+    """Replay a precomputed sequence of map-style index batches."""
+
+    def __init__(self, batches):
+        self._batches = batches
+
+    def __iter__(self):
+        return iter(self._batches)
+
+    def __len__(self):
+        return len(self._batches)
+
+
+class _StatefulIterableIter(_BaseDataLoaderIter):
+    """Single-epoch iterable iterator tracking exact consumed items and dataset state."""
+
+    def __init__(self, loader, *, skip_items=0, batches_yielded=0, items_yielded=0,
+                 dataset_state=None):
+        self._loader = loader
+        self._dataset = loader.dataset
+        self._has_dataset_state = _is_stateful_component(self._dataset)
+        self._batch_size = getattr(loader, "batch_size", 1)
+        self._drop_last = bool(getattr(loader, "drop_last", False))
+        self._data_iter = iter(self._dataset)
+        if skip_items > 0:
+            for _ in range(skip_items):
+                try:
+                    next(self._data_iter)
+                except StopIteration:
+                    break
+        self._batches_yielded = int(batches_yielded)
+        self._items_yielded = int(items_yielded)
+        self._in_epoch = True
+        self._exhausted = False
+        self._last_dataset_state = (
+            _copy_data.deepcopy(dataset_state)
+            if dataset_state is not None
+            else (_copy_data.deepcopy(self._dataset.state_dict()) if self._has_dataset_state else None)
+        )
+
+    def __next__(self):
+        if self._exhausted:
+            raise StopIteration
+        target_size = 1 if self._batch_size is None else int(self._batch_size)
+        batch = []
+        while len(batch) < target_size:
+            try:
+                batch.append(next(self._data_iter))
+            except StopIteration:
+                break
+        if not batch or (self._drop_last and self._batch_size is not None and len(batch) < target_size):
+            self._exhausted = True
+            self._in_epoch = False
+            self._batches_yielded = 0
+            self._items_yielded = 0
+            self._last_dataset_state = None
+            raise StopIteration
+        result = _fetch_batch(self._loader, batch)
+        self._batches_yielded += 1
+        self._items_yielded += len(batch)
+        if self._has_dataset_state:
+            self._last_dataset_state = _copy_data.deepcopy(self._dataset.state_dict())
+        return result
+
+    def snapshot(self):
+        if not self._in_epoch:
+            return {
+                "version": 1,
+                "kind": "iterable",
+                "in_epoch": False,
+                "batches_yielded": 0,
+                "items_yielded": 0,
+                "has_dataset_state": self._has_dataset_state,
+                "dataset_state": None,
+            }
+        return {
+            "version": 1,
+            "kind": "iterable",
+            "in_epoch": True,
+            "batches_yielded": self._batches_yielded,
+            "items_yielded": self._items_yielded,
+            "has_dataset_state": self._has_dataset_state,
+            "dataset_state": _copy_data.deepcopy(self._last_dataset_state),
+        }
+
+
+class _StatefulMapIter(_BaseDataLoaderIter):
+    """Map-style epoch iterator recording yielded batches against the epoch's batch plan."""
+
+    def __init__(self, loader, epoch_batches, batches_yielded=0):
+        self._loader = loader
+        self._epoch_batches = [list(batch) for batch in epoch_batches]
+        self._batches_yielded = int(batches_yielded)
+        self._in_epoch = True
+        self._exhausted = False
+        remaining = self._epoch_batches[self._batches_yielded:]
+        if int(getattr(loader, "num_workers", 0) or 0) > 0 and isinstance(loader, _DataLoader):
+            original_sampler = loader.batch_sampler
+            loader.batch_sampler = _ListBatchSampler(remaining)
+            try:
+                self._inner = _MultiProcessingDataLoaderIter(loader)
+            finally:
+                loader.batch_sampler = original_sampler
+        else:
+            self._inner = None
+            self._remaining_iter = iter(remaining)
+
+    def __next__(self):
+        if self._exhausted:
+            raise StopIteration
+        try:
+            if self._inner is not None:
+                batch = next(self._inner)
+            else:
+                batch = _fetch_batch(self._loader, next(self._remaining_iter))
+        except StopIteration:
+            self._exhausted = True
+            self._in_epoch = False
+            self._batches_yielded = 0
+            self._epoch_batches = []
+            raise
+        self._batches_yielded += 1
+        return batch
+
+    def snapshot(self):
+        sampler = getattr(self._loader, "sampler", None)
+        has_sampler_state = _is_stateful_component(sampler)
+        if not self._in_epoch:
+            return {
+                "version": 1,
+                "kind": "map",
+                "in_epoch": False,
+                "batches_yielded": 0,
+                "epoch_batches": [],
+                "has_sampler_state": has_sampler_state,
+                "sampler_state": _copy_data.deepcopy(sampler.state_dict()) if has_sampler_state else None,
+            }
+        return {
+            "version": 1,
+            "kind": "map",
+            "in_epoch": True,
+            "batches_yielded": self._batches_yielded,
+            "epoch_batches": [list(batch) for batch in self._epoch_batches],
+            "has_sampler_state": has_sampler_state,
+            "sampler_state": _copy_data.deepcopy(sampler.state_dict()) if has_sampler_state else None,
+        }
+
+
 class _StatefulLoaderState:
+    def __init__(self, *args, snapshot_every_n_steps=1, **kwargs):
+        if snapshot_every_n_steps is not None:
+            steps = int(snapshot_every_n_steps)
+            if steps < 1:
+                raise ValueError("snapshot_every_n_steps must be >= 1, got %r" % (snapshot_every_n_steps,))
+            self.snapshot_every_n_steps = steps
+        else:
+            self.snapshot_every_n_steps = None
+        super().__init__(*args, **kwargs)
+        self._stateful_pending = None
+        self._stateful_active = None
+
+    def _is_iterable_loader(self):
+        dataset = getattr(self, "dataset", None)
+        if hasattr(self, "_iterable_dataset"):
+            return bool(self._iterable_dataset)
+        return isinstance(dataset, _IterableDataset) or not hasattr(dataset, "__len__")
+
+    def __iter__(self):
+        pending = self._stateful_pending
+        self._stateful_pending = None
+        if self._is_iterable_loader():
+            skip_items = 0
+            batches_yielded = 0
+            items_yielded = 0
+            dataset_state = None
+            if pending is not None and pending.get("in_epoch", False):
+                batches_yielded = int(pending.get("batches_yielded", 0))
+                items_yielded = int(pending.get("items_yielded", 0))
+                if pending.get("has_dataset_state"):
+                    dataset_state = pending.get("dataset_state")
+                else:
+                    skip_items = items_yielded
+            iterator = _StatefulIterableIter(
+                self,
+                skip_items=skip_items,
+                batches_yielded=batches_yielded,
+                items_yielded=items_yielded,
+                dataset_state=dataset_state,
+            )
+            self._stateful_active = iterator
+            self._iterator = iterator
+            return iterator
+        if pending is not None and pending.get("in_epoch", False):
+            epoch_batches = pending["epoch_batches"]
+            batches_yielded = int(pending["batches_yielded"])
+        else:
+            epoch_batches = [list(batch) for batch in self.batch_sampler]
+            batches_yielded = 0
+        iterator = _StatefulMapIter(self, epoch_batches, batches_yielded=batches_yielded)
+        self._stateful_active = iterator
+        self._iterator = iterator
+        return iterator
+
     def state_dict(self):
-        return {}
+        if self._stateful_pending is not None:
+            return _copy_data.deepcopy(self._stateful_pending)
+        if self._stateful_active is not None:
+            return self._stateful_active.snapshot()
+        if self._is_iterable_loader():
+            dataset = getattr(self, "dataset", None)
+            has_dataset_state = _is_stateful_component(dataset)
+            return {
+                "version": 1,
+                "kind": "iterable",
+                "in_epoch": False,
+                "batches_yielded": 0,
+                "items_yielded": 0,
+                "has_dataset_state": has_dataset_state,
+                "dataset_state": _copy_data.deepcopy(dataset.state_dict()) if has_dataset_state else None,
+            }
+        sampler = getattr(self, "sampler", None)
+        has_sampler_state = _is_stateful_component(sampler)
+        return {
+            "version": 1,
+            "kind": "map",
+            "in_epoch": False,
+            "batches_yielded": 0,
+            "epoch_batches": [],
+            "has_sampler_state": has_sampler_state,
+            "sampler_state": _copy_data.deepcopy(sampler.state_dict()) if has_sampler_state else None,
+        }
 
     def load_state_dict(self, state_dict):
+        if not isinstance(state_dict, dict):
+            raise TypeError("StatefulDataLoader.load_state_dict expects a dict, got %s"
+                            % type(state_dict).__name__)
+        if "version" not in state_dict or state_dict.get("kind") not in ("iterable", "map"):
+            raise ValueError("Invalid StatefulDataLoader state_dict: missing version or kind")
+        expected_kind = "iterable" if self._is_iterable_loader() else "map"
+        if state_dict["kind"] != expected_kind:
+            raise ValueError("StatefulDataLoader checkpoint kind %r does not match %r loader"
+                             % (state_dict["kind"], expected_kind))
+        copied = _copy_data.deepcopy(state_dict)
+        if expected_kind == "map" and copied.get("in_epoch", False):
+            if "epoch_batches" not in copied or "batches_yielded" not in copied:
+                raise ValueError("Map-style StatefulDataLoader checkpoint is missing epoch_batches/batches_yielded")
+            if int(copied["batches_yielded"]) < 0 or int(copied["batches_yielded"]) > len(copied["epoch_batches"]):
+                raise ValueError("Invalid batches_yielded %r for epoch of %d batches"
+                                 % (copied["batches_yielded"], len(copied["epoch_batches"])))
+        if expected_kind == "iterable":
+            if int(copied.get("batches_yielded", 0)) < 0 or int(copied.get("items_yielded", 0)) < 0:
+                raise ValueError("Iterable StatefulDataLoader checkpoint has negative progress counters")
+            if copied.get("has_dataset_state") and copied.get("dataset_state") is not None:
+                dataset = getattr(self, "dataset", None)
+                if not _is_stateful_component(dataset):
+                    raise ValueError(
+                        "Checkpoint contains dataset state, but dataset does not implement load_state_dict"
+                    )
+                dataset.load_state_dict(_copy_data.deepcopy(copied["dataset_state"]))
+        elif copied.get("has_sampler_state") and copied.get("sampler_state") is not None:
+            sampler = getattr(self, "sampler", None)
+            if _is_stateful_component(sampler):
+                sampler.load_state_dict(_copy_data.deepcopy(copied["sampler_state"]))
+        self._stateful_active = None
+        self._stateful_pending = copied
         return None
 
 
@@ -750,7 +1051,8 @@ _DATA_APIS = {
     "TensorDataset": _TensorDataset, "ConcatDataset": _ConcatDataset,
     "Subset": _Subset, "Sampler": _Sampler,
     "SequentialSampler": _SequentialSampler, "RandomSampler": _RandomSampler,
-    "SubsetRandomSampler": _SubsetRandomSampler, "BatchSampler": _BatchSampler,
+    "SubsetRandomSampler": _SubsetRandomSampler, "WeightedRandomSampler": _WeightedRandomSampler,
+    "BatchSampler": _BatchSampler,
     "DistributedSampler": _DistributedSampler, "DataLoader": _DataLoader,
     "default_collate": _default_collate, "default_convert": _default_convert,
     "get_worker_info": _get_worker_info,
@@ -771,7 +1073,10 @@ register_fidelity(
 )
 register_fidelity(
     "torchdata.stateful_dataloader.StatefulDataLoader", StatefulDataLoader,
-    Fidelity.APPROXIMATE, "ordered data loading; checkpoint state is empty and is not restored",
+    Fidelity.APPROXIMATE,
+    "ordered data loading with state_dict/load_state_dict checkpoint and resume for "
+    "map-style and iterable datasets (including stateful IterableDataset); "
+    "multi-worker worker-local RNG state is not serialized",
 )
 
 
@@ -807,7 +1112,7 @@ def install(ctx):
         _modules["torch.utils.data.dataset"] = _dataset_mod
         _data.dataset = _dataset_mod
         _sampler_mod = _types2.ModuleType("torch.utils.data.sampler")
-        for _name in ("Sampler", "SequentialSampler", "RandomSampler", "SubsetRandomSampler", "BatchSampler", "DistributedSampler"):
+        for _name in ("Sampler", "SequentialSampler", "RandomSampler", "SubsetRandomSampler", "WeightedRandomSampler", "BatchSampler", "DistributedSampler"):
             setattr(_sampler_mod, _name, getattr(_data, _name))
         _modules["torch.utils.data.sampler"] = _sampler_mod
         _data.sampler = _sampler_mod

@@ -1,3 +1,6 @@
+import math
+import operator
+
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import _checked_class_target, _legacy_reduction, smooth_l1_loss as _native_smooth_l1
 from ...fidelity import Fidelity, register_api_bindings
@@ -7,34 +10,133 @@ import jittor as jt
 from jittor import nn
 from ...types import _dtype_to_str
 
+from jittor._runtime.dispatch import backend_op
+
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+
+def _embedding_compat(input, weight, padding_idx=None, max_norm=None,
+                      norm_type=2.0, scale_grad_by_freq=False, sparse=False):
+    from ...context import get_install_context
+    ctx = get_install_context(jt)
+    target = ctx.target_namespace
+    tensor_type = ctx.state["Var"]
+    param_type = ctx.state.get("Parameter")
+    if (type(weight) not in (jt.Var, tensor_type, param_type)
+            or type(input) not in (jt.Var, tensor_type, param_type)):
+        from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+        kw = {}
+        if padding_idx is not None:
+            kw["padding_idx"] = padding_idx
+        if max_norm is not None:
+            kw["max_norm"] = max_norm
+        if norm_type != 2.0:
+            kw["norm_type"] = norm_type
+        if scale_grad_by_freq:
+            kw["scale_grad_by_freq"] = scale_grad_by_freq
+        if sparse:
+            kw["sparse"] = sparse
+        handled, res = dispatch_torch_function(
+            target.nn.functional.embedding, (input, weight), kw
+        )
+        if handled:
+            return res
+        aten_pad = -1 if padding_idx is None else int(padding_idx)
+        handled, res = dispatch_torch_dispatch(
+            target.ops.aten.embedding.default,
+            (weight, input, aten_pad, bool(scale_grad_by_freq), bool(sparse)),
+            {},
+        )
+        if handled:
+            return res
+    return nn.embedding(input, weight, padding_idx=padding_idx, max_norm=max_norm,
+                        norm_type=norm_type, scale_grad_by_freq=scale_grad_by_freq,
+                        sparse=sparse)
+
 
 def _pixel_shuffle(input, upscale_factor):
-    r = upscale_factor
-    N, Cr2, H, W = input.shape
+    r = int(upscale_factor)
+    if input.ndim < 3:
+        raise RuntimeError(
+            "pixel_shuffle expects input to have at least 3 dimensions, but got %d" % input.ndim)
+    lead = tuple(int(d) for d in input.shape[:-3])
+    Cr2, H, W = (int(d) for d in input.shape[-3:])
+    if r <= 0 or Cr2 % (r * r) != 0:
+        raise RuntimeError(
+            "pixel_shuffle expects channel dim (%d) divisible by upscale_factor^2 (%d)" % (Cr2, r * r))
     C = Cr2 // (r * r)
-    return input.reshape((N, C, r, r, H, W)).permute(0, 1, 4, 2, 5, 3).reshape((N, C, H * r, W * r))
+    n_lead = len(lead)
+    lead_axes = tuple(range(n_lead))
+    perm = lead_axes + (n_lead, n_lead + 3, n_lead + 1, n_lead + 4, n_lead + 2)
+    return input.reshape(lead + (C, r, r, H, W)).permute(*perm).reshape(lead + (C, H * r, W * r))
 
 def _pixel_unshuffle(input, downscale_factor):
-    r = downscale_factor
-    N, C, H, W = input.shape
-    return input.reshape((N, C, H // r, r, W // r, r)).permute(0, 1, 3, 5, 2, 4).reshape((N, C * r * r, H // r, W // r))
+    r = int(downscale_factor)
+    if input.ndim < 3:
+        raise RuntimeError(
+            "pixel_unshuffle expects input to have at least 3 dimensions, but got %d" % input.ndim)
+    lead = tuple(int(d) for d in input.shape[:-3])
+    C, H, W = (int(d) for d in input.shape[-3:])
+    if r <= 0 or H % r != 0 or W % r != 0:
+        raise RuntimeError(
+            "pixel_unshuffle expects height (%d) and width (%d) divisible by downscale_factor (%d)"
+            % (H, W, r))
+    n_lead = len(lead)
+    lead_axes = tuple(range(n_lead))
+    perm = lead_axes + (n_lead, n_lead + 2, n_lead + 4, n_lead + 1, n_lead + 3)
+    return input.reshape(lead + (C, H // r, r, W // r, r)).permute(*perm).reshape(
+        lead + (C * r * r, H // r, W // r))
 
 def _gumbel_softmax(logits, tau=1.0, hard=False, eps=1e-10, dim=-1):
-    u = jt.rand(logits.shape)
+    from jittor._runtime.dispatch import dispatch_context as _dispatch_context
+    on_cpu = _dispatch_context(logits).backend == "cpu"
+    if on_cpu and getattr(jt.flags, "use_cuda", 0):
+        with jt.flag_scope(use_cuda=0):
+            u = jt.rand(logits.shape).cpu()
+    else:
+        u = jt.rand(logits.shape)
+        if on_cpu and logits.placement_backend == 0:
+            u = u.cpu()
+        elif not on_cpu and logits.placement_backend > 0 and logits.device_id >= 0:
+            u = u.to_device(logits.device_id)
     g = -jt.log(-jt.log(u + eps) + eps)             # Gumbel(0,1) noise
     y = nn.softmax((logits + g) / tau, dim=dim)
     if hard:
-        m = y.max(dim, keepdims=True)
-        y_hard = (y >= m).float32()
+        axis = dim if dim >= 0 else dim + y.ndim
+        raw_arg = y.argmax(axis)
+        idx = raw_arg[0] if isinstance(raw_arg, tuple) else raw_arg
+        classes = int(y.shape[axis])
+        if on_cpu and getattr(jt.flags, "use_cuda", 0):
+            with jt.flag_scope(use_cuda=0):
+                ar = jt.arange(classes, dtype=idx.dtype).cpu()
+        else:
+            ar = jt.arange(classes, dtype=idx.dtype)
+            if on_cpu and logits.placement_backend == 0:
+                ar = ar.cpu()
+            elif not on_cpu and logits.placement_backend > 0 and logits.device_id >= 0:
+                ar = ar.to_device(logits.device_id)
+        view_shape = [1] * y.ndim
+        view_shape[axis] = classes
+        y_hard = (idx.unsqueeze(axis) == ar.reshape(view_shape)).cast(y.dtype)
         y = (y_hard - y).stop_grad() + y            # straight-through estimator
     return y
 
 def _rms_norm(input, normalized_shape, weight=None, eps=None):
+    name = _dtype_to_str(input.dtype)
     if eps is None:
-        eps = 1.1920929e-07                          # finfo(float32).eps, torch default
-    ndn = len(normalized_shape) if hasattr(normalized_shape, "__len__") else 1
+        eps = 2.220446049250313e-16 if name == "float64" else 1.1920929e-07
+    normalized = ((int(normalized_shape),) if isinstance(normalized_shape, int)
+                  else tuple(int(s) for s in normalized_shape))
+    ndn = len(normalized)
+    if ndn == 0 or ndn > input.ndim or tuple(int(s) for s in input.shape[-ndn:]) != normalized:
+        raise RuntimeError(
+            "Given normalized_shape=%s, expected input with shape [*, %s], but got input of size %s"
+            % (list(normalized), ", ".join(str(s) for s in normalized), list(input.shape)))
+    if weight is not None and tuple(int(s) for s in weight.shape) != normalized:
+        raise RuntimeError(
+            "Expected weight to be a tensor of shape %s, but got %s"
+            % (list(normalized), list(weight.shape)))
     dims = list(range(input.ndim - ndn, input.ndim))
     # ATen accumulates the statistic in float32 for half and bfloat16, then
     # casts the result back: bfloat16 in, bfloat16 out. Computing at whatever
@@ -42,9 +144,6 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     # silently widened every model whose norms are RMSNorm -- MiniMax-H3's
     # block stack is bfloat16 throughout -- to float32, which takes the matmuls
     # off the tensor cores and the attention off the flash backend.
-    name = _dtype_to_str(input.dtype)
-    normalized = ((normalized_shape,) if isinstance(normalized_shape, int)
-                  else tuple(normalized_shape))
     if (_CUDA_EAGER_RMS_NORM is not None and not jt.flags.amp_reg
             and name in ("float32", "float16", "bfloat16")
             and len(normalized) == 1
@@ -55,6 +154,9 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
         eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
         if eager is not None:
             return eager
+    fast = _try_single_round_rms_norm(input, normalized, weight, eps)
+    if fast is not None:
+        return fast
     if (name == "float32" and weight is not None
             and _dtype_to_str(weight.dtype) == "float32"
             and len(normalized) == 1
@@ -72,11 +174,10 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     return out.cast(name)
 
 def _selu(input, inplace=False):
-    if not inplace and _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 33)
-        if eager is not None:
-            return eager
     _check_activation_input(input, "selu")
+    res = _BACKEND_UNARY_EXT(input, 33, 0.0, 0.0, 0)
+    if res is not None:
+        return _activation_result(input, res, inplace)
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
     negative_input = jt.ternary(input > 0, 0.0, input)
@@ -86,13 +187,12 @@ def _selu(input, inplace=False):
 
 
 def _hardtanh(input, min_val=-1.0, max_val=1.0, inplace=False):
-    if not inplace and min_val <= max_val and _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 30, float(min_val), float(max_val))
-        if eager is not None:
-            return eager
     _check_activation_input(input, "hardtanh")
     if min_val > max_val:
         raise ValueError("min_val cannot be greater than max_val")
+    res = _BACKEND_UNARY_EXT(input, 30, float(min_val), float(max_val), 0)
+    if res is not None:
+        return _activation_result(input, res, inplace)
     dtype = _dtype_to_str(input.dtype)
     if dtype == "bool" or dtype.startswith("complex"):
         raise NotImplementedError(f"hardtanh does not support {dtype} inputs")
@@ -183,13 +283,14 @@ def _avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False,
 
 
 def _threshold(input, threshold, value, inplace=False):
-    m = (input > threshold).float32()
-    return m * input + (1 - m) * value
+    out = jt.ternary(input > threshold, input, jt.full_like(input, value))
+    return _activation_result(input, out, inplace)
 
 def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
              swap=False, size_average=None, reduce=None, reduction="mean"):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     def _d(a, b):
-        return ((jt.abs(a - b) ** p).sum(-1) + eps) ** (1.0 / p)
+        return (jt.abs(a - b + eps) ** p).sum(-1) ** (1.0 / p)
     dp, dn = _d(anchor, positive), _d(anchor, negative)
     if swap:
         dn = jt.minimum(dn, _d(positive, negative))
@@ -198,6 +299,7 @@ def _triplet(anchor, positive, negative, margin=1.0, p=2.0, eps=1e-6,
 
 def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
                  eps=1e-8, reduce=None, reduction="mean"):
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     loss = (jt.exp(input) - target * input) if log_input else (input - target * jt.log(input + eps))
     if full:
         import math as _mp
@@ -208,13 +310,19 @@ def _poisson_nll(input, target, log_input=True, full=False, size_average=None,
 from ...context import get_install_context
 from types import MappingProxyType
 from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUnshuffle
-from .extra_api import _adapt_extra
+from .extra_api import _adapt_extra, _try_single_round_rms_norm
+
+_JT_SOFTMAX = None
+
 
 def _softmax(input, dim=-1, _stacklevel=3, dtype=None):
-    _context = get_install_context(jt)
-    _jt_softmax = _context.state["nn_functional_native"]['_jt_softmax']
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
+    fn = _JT_SOFTMAX
+    if fn is not None:
+        return fn(input, dim=dim)
+    _context = get_install_context(jt)
+    _jt_softmax = _context.state["nn_functional_native"]['_jt_softmax']
     return _jt_softmax(input, dim=dim)
 
 
@@ -227,6 +335,58 @@ def _log_softmax(input, dim=None, _stacklevel=3, dtype=None):
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
     return _jt_log_softmax(input, dim=dim)
+
+
+def _linear_interpolate_1d(input, size, scale_factor, align_corners, recompute_scale_factor):
+    if input.ndim != 3:
+        raise NotImplementedError("linear interpolation requires input shaped (N, C, L)")
+    if not input.is_floating_point():
+        raise RuntimeError("linear interpolation requires floating-point input")
+    if (size is None) == (scale_factor is None):
+        raise ValueError("specify exactly one of size and scale_factor")
+
+    length = int(input.shape[-1])
+    scale = None
+    if size is not None:
+        if recompute_scale_factor:
+            raise ValueError("recompute_scale_factor is only applicable to scale_factor")
+        if isinstance(size, (tuple, list)):
+            if len(size) != 1:
+                raise ValueError("size must specify one spatial dimension")
+            size = size[0]
+        output_length = operator.index(size)
+    else:
+        if isinstance(scale_factor, (tuple, list)):
+            if len(scale_factor) != 1:
+                raise ValueError("scale_factor must specify one spatial dimension")
+            scale_factor = scale_factor[0]
+        factor = float(scale_factor)
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError("scale_factor must be finite and positive")
+        output_length = math.floor(length * factor)
+        if not recompute_scale_factor:
+            scale = 1.0 / factor
+    if length <= 0 or output_length <= 0:
+        raise RuntimeError("input and output lengths must be positive")
+    if length == output_length:
+        return input.clone()
+
+    dtype = _dtype_to_str(input.dtype)
+    compute_dtype = "float64" if dtype == "float64" else "float32"
+    positions = jt.arange(output_length, dtype=compute_dtype)
+    if align_corners:
+        ratio = (length - 1) / (output_length - 1) if output_length > 1 else 0.0
+        positions = positions * ratio
+    else:
+        ratio = length / output_length if scale is None else scale
+        positions = (positions + 0.5) * ratio - 0.5
+    positions = positions.clamp(0.0, length - 1)
+    left = positions.cast("int64")
+    right = (left + 1).clamp(0, length - 1)
+    weight = positions - left.cast(compute_dtype)
+    first = jt.index_select(input, 2, left).cast(compute_dtype)
+    second = jt.index_select(input, 2, right).cast(compute_dtype)
+    return (first * (1 - weight) + second * weight).cast(dtype)
 
 
 def _interpolate(input=None, size=None, scale_factor=None,
@@ -243,6 +403,8 @@ def _interpolate(input=None, size=None, scale_factor=None,
     # Resize creates coordinate tensors internally. Allocate them on the
     # input device even when the process is currently using an accelerator.
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
+        if mode == "linear":
+            return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
         return _jt_interpolate(input, size=size,
                                scale_factor=scale_factor, mode=mode,
                                align_corners=ac)
@@ -258,8 +420,16 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     _context = get_install_context(jt)
     nn = _context.target_namespace.nn
     _jt_ce = _context.state["nn_functional_native"]['_jt_ce']
+    reduction = _legacy_reduction(reduction, size_average, reduce)
     if (isinstance(target, jt.Var) and target.ndim == input.ndim
             and "int" not in _jittor_dtype_name(target.dtype)):
+        if tuple(int(s) for s in target.shape) != tuple(int(s) for s in input.shape):
+            raise RuntimeError(
+                "Expected target shape %s to match input shape %s for floating-point target"
+                % (tuple(target.shape), tuple(input.shape)))
+        if ignore_index is not None and int(ignore_index) >= 0:
+            raise RuntimeError(
+                "ignore_index is not supported for floating-point targets")
         Cc = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
         cdim = 1 if input.ndim >= 2 else -1
         logp = nn.log_softmax(input, dim=cdim)
@@ -279,10 +449,17 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     C = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
     if not label_smoothing:
         ii = -100 if ignore_index is None else ignore_index
+        if input.ndim == 1:
+            target = _checked_class_target(target, C, ignore_index)
+            out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
+                         weight=weight, ignore_index=ii, reduction=reduction)
+            return out.reshape(()) if reduction == "none" else out
         return _jt_ce(input, target, weight=weight, ignore_index=ii,
                       reduction=reduction)
     target = _checked_class_target(target, C, ignore_index)
-    if input.ndim > 2:                  # (N,C,d...) -> (M,C)
+    if input.ndim == 1:
+        x = input.reshape((1, C))
+    elif input.ndim > 2:                # (N,C,d...) -> (M,C)
         perm = [0] + list(range(2, input.ndim)) + [1]
         x = input.transpose(perm).reshape((-1, C))
     else:
@@ -301,14 +478,17 @@ def _cross_entropy(input, target, weight=None, size_average=None,
         smooth = -logp.sum(dim=-1)
     loss = (1.0 - label_smoothing) * nll + (label_smoothing / C) * smooth
     if ig is not None:
-        keep = (t != ig).float32()
-        loss = loss * keep
+        keep_mask = (t != ig)
+        keep = keep_mask.float32()
+        loss = jt.ternary(keep_mask, loss, jt.zeros_like(loss))
         norm = (wt * keep).sum() if wt is not None else keep.sum()
     else:
         norm = wt.sum() if wt is not None else jt.array(float(t.shape[0]))
     if reduction == "sum":
         return loss.sum()
     if reduction == "none":
+        if input.ndim == 1:
+            return loss.reshape(())
         return loss.reshape(target.shape) if input.ndim > 2 else loss
     return loss.sum() / norm
 
@@ -371,10 +551,9 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
 def _api_F_logsigmoid(input):
     # The piecewise min/abs form has a zero subgradient at x=0. Preference
     # losses start at exactly zero log-ratio and require d/dx logsigmoid(0)=1/2.
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 36)
-        if eager is not None:
-            return eager
+    res = _BACKEND_UNARY_EXT(input, 36, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.logsigmoid", input)
@@ -389,17 +568,19 @@ def _api_F_softmin(input, dim=-1, _stacklevel=3, dtype=None):
 
 
 def _api_F_tanhshrink(input):
+    res = _BACKEND_UNARY_EXT(input, 50, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return input - jt.tanh(input)
 
 
 def _api_F_celu(input, alpha=1.0, inplace=False):
-    if not inplace and alpha != 0 and _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 32, float(alpha))
-        if eager is not None:
-            return eager
     _check_activation_input(input, "celu")
     if alpha == 0:
         raise RuntimeError("ZeroDivisionError: alpha cannot be 0 for CELU")
+    res = _BACKEND_UNARY_EXT(input, 32, float(alpha), 0.0, 0)
+    if res is not None:
+        return _activation_result(input, res, inplace)
     from jittor._runtime.dispatch import try_dispatch
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.celu", input, alpha=alpha)
@@ -440,7 +621,9 @@ def _install_functional(ctx):
         # torch: F.softmax(input, dim=None, _stacklevel=3, dtype=None).
         # When dtype is given, input is cast to it before softmax (used by
         # transformers' eager attention: F.softmax(scores, dim=-1, dtype=fp32)).
+        global _JT_SOFTMAX
         _jt_softmax = nn.softmax
+        _JT_SOFTMAX = _jt_softmax
         F.softmax = _softmax
     if hasattr(nn, "log_softmax"):
         _jt_log_softmax = nn.log_softmax
@@ -544,7 +727,7 @@ def _install_functional(ctx):
         _CNEG = -1e30
         F.ctc_loss = _ctc_loss
     if hasattr(nn, "layer_norm"): F.layer_norm = nn.layer_norm
-    if hasattr(nn, "embedding"): F.embedding = nn.embedding
+    if hasattr(nn, "embedding"): F.embedding = _embedding_compat
     nn.functional = F
     g.nn.functional = nn.functional
     if not hasattr(nn.functional, "cosine_similarity") and hasattr(nn, "cosine_similarity"):

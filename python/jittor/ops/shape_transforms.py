@@ -3,6 +3,9 @@
 from collections.abc import Sequence
 
 import numpy as np
+from .._runtime.dispatch import backend_op
+
+_BACKEND_REPEAT = backend_op("repeat")
 
 
 
@@ -38,6 +41,24 @@ def repeat(x, *shape):
         return result
     len_x_shape = len(x.shape)
     len_shape = len(shape)
+    if (
+        hasattr(np, "integer")
+        and len_x_shape >= 1
+        and 1 <= max(len_x_shape, len_shape) <= 6
+        and all(isinstance(s, (int, np.integer)) and not isinstance(s, bool) and int(s) >= 0 for s in shape)
+    ):
+        if len_x_shape < len_shape:
+            x_in = x.reshape((1,) * (len_shape - len_x_shape) + tuple(x.shape))
+            reps = [int(s) for s in shape]
+        elif len_x_shape > len_shape:
+            x_in = x
+            reps = [1] * (len_x_shape - len_shape) + [int(s) for s in shape]
+        else:
+            x_in = x
+            reps = [int(s) for s in shape]
+        res = _BACKEND_REPEAT(x_in, reps)
+        if res is not None:
+            return res
     x_shape = x.shape
     rep_shape = shape
     if len_x_shape < len_shape:
@@ -91,8 +112,14 @@ def chunk(x, chunks, dim=0):
         >>> print(res[0].shape, res[1].shape)
         [5,3,3,] [5,3,3,]
     '''
-    if dim<0:
-        dim += x.ndim
+    ndim = x.ndim
+    orig_dim = dim
+    if dim < 0:
+        dim += ndim
+    if dim < 0 or dim >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
+        )
     l = x.shape[dim]
     res = []
     if l <= chunks:

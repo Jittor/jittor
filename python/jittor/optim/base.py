@@ -20,13 +20,17 @@ from copy import deepcopy
 
 
 def _grad_matches_param(p, g):
-    return isinstance(g, jt.Var) and g.shape == p.shape
+    if not isinstance(g, jt.Var) or g.shape != p.shape:
+        return False
+    if p.placement_backend >= 0 and g.placement_backend == p.placement_backend and g.device_id == p.device_id:
+        return True
+    return _effective_device(g) == _effective_device(p)
 
 def _param_requires_grad(p):
     return bool(p.requires_grad)
 
 #: Group-dict keys that are not per-parameter state buffers.
-_NON_STATE_KEYS = frozenset(("params", "grads", "_adagrad_steps"))
+_NON_STATE_KEYS = frozenset(("params", "_adagrad_steps"))
 _EMPTY_FROZENSET = frozenset()
 
 # Lazily cached submodules to avoid per-step import overhead while preserving
@@ -111,20 +115,19 @@ def _realign_state_buffers(param_groups):
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
-            # The same raw placement is the same device, whatever the
-            # ambient flag says -- and it is what every step of an
-            # unmoved model sees, so the resolution below (a dispatch
-            # lookup for an unplaced Var) is kept for the pairs that differ.
             p_backend = param.placement_backend
             p_device = param.device_id
+            target = None
             for buffers in state_lists:
                 buffer = buffers[i]
                 if not isinstance(buffer, var_type):
                     continue
                 if buffer.placement_backend == p_backend and buffer.device_id == p_device:
                     continue
-                target = _effective_device(param)
-                if _effective_device(buffer) == target:
+                if target is None:
+                    target = _effective_device(param)
+                if (_effective_device(buffer) == target
+                        and not (p_backend >= 0 and buffer.placement_backend != p_backend)):
                     continue
                 # `update` keeps the buffer's object identity, which a caller
                 # reading `optimizer.state[p][...]` and the algorithms' own
@@ -134,27 +137,19 @@ def _realign_state_buffers(param_groups):
 
 
 def _effective_device(var):
-    """Where ``var`` actually is: ``-1`` for the host, else the device index.
+    """Where ``var`` logically belongs: ``-1`` for the host, else the device index.
 
-    The raw fields cannot be compared directly. An explicitly placed Var says
-    so in ``placement_backend`` (0 is the host, and its ``device_id`` is -1);
-    an unplaced one follows the ambient ``use_cuda`` flag and its ``device_id``
-    only means something while that flag is on. Comparing the raw pair instead
-    read a host-resident `jt.array` (unplaced, ``device_id`` 0, under
-    ``use_cuda=0``) as being on a different device from its own zero buffer
-    (explicitly host-placed, ``device_id`` -1) and "moved" the buffer to
-    cuda:0 -- inside a CPU-only scope.
+    Explicit placement (``placement_backend >= 0``) is authoritative. Unplaced
+    Vars follow the dispatch table rather than temporary host staging
+    (``migrate_to_cpu()``), matching graph construction and execution.
     """
     backend = var.placement_backend
     if backend == 0:
         return -1
     if backend > 0:
         return int(var.device_id)
-    # Unplaced: ask the dispatch table where this Var's ops would run, not the
-    # `use_cuda` flag. The two answer the same question, but a backend-flag
-    # read inside an operator domain is what
-    # `tests/structure/runtime/test_backend_op_registry_contract` forbids:
-    # device selection goes through the registered table, not around it.
+    if getattr(var, "_pending_host_copy", False):
+        return -1
     if dispatch_context(var).backend == "cpu":
         return -1
     index = int(var.device_id)
@@ -213,8 +208,17 @@ class Optimizer(object):
         self._absent_grads = set()
         self.__input_params = []
 
+    def _apply_group_defaults(self, group):
+        if hasattr(self, "lr"):
+            group.setdefault("lr", self.lr)
+        defaults = getattr(self, "defaults", None)
+        if isinstance(defaults, dict):
+            for key, value in defaults.items():
+                group.setdefault(key, value)
+
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
         self.param_groups.append(group)
 
     def _advance_step_count(self, pg):
@@ -276,18 +280,24 @@ class Optimizer(object):
 
         """
         if self.__zero_grad: return
+        _realign_state_buffers(self.param_groups)
         grads = []
         for pg in self.param_groups:
             for p, g in zip(pg["params"], pg["grads"]):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
-                grads.append(g.flatten())
+                grads.append(g)
         if len(grads) == 0: return
-        total_norm = jt.norm(jt.concat(grads), norm_type)
+        # Compute norm in float32 across possibly mixed-dtype gradients so
+        # concat never fails on dtype mismatch or overflows in FP16/BF16.
+        flat_grads = [g.flatten().float32() for g in grads]
+        total_norm = jt.norm(jt.concat(flat_grads), norm_type)
         clip_coef = jt.minimum(max_norm / (total_norm + 1e-6), 1.0)
-        for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
-                g.update(g*clip_coef)
+        for g in grads:
+            dname = str(g.dtype)
+            if dname in ("float16", "bfloat16"):
+                _update_preserve_dtype(g, (g.float32() * clip_coef).cast(g.dtype))
+            else:
+                _update_preserve_dtype(g, g * clip_coef.cast(g.dtype))
 
     @property
     def defaults(self):
@@ -366,7 +376,11 @@ class Optimizer(object):
                         continue
                     key = id(g)
                     zero = cache.get(key)
-                    if zero is None or zero.shape != g.shape or zero.dtype != g.dtype:
+                    if (zero is None or zero.shape != g.shape or zero.dtype != g.dtype
+                            or zero.placement_backend != g.placement_backend
+                            or zero.device_id != g.device_id
+                            or (g.placement_backend < 0
+                                and _effective_device(zero) != _effective_device(g))):
                         zero = cache[key] = jt.zeros_like(g).stop_grad()
                     g.update(zero)
         seen_ddp_states = None
@@ -521,6 +535,10 @@ class Optimizer(object):
                         pg_grads[i] = g
                     else:
                         if not self.__zero_grad:
+                            target = _effective_device(g)
+                            if _effective_device(slot) != target:
+                                slot.update(slot._copy_to_cpu() if target < 0
+                                            else slot.to_device(target))
                             g = g + slot
                         slot.update(g)
                     entries.append((p, pg_grads[i]))
@@ -572,6 +590,24 @@ class Optimizer(object):
                         parameter.assign(synchronized)
                         add_dep(parameter)
 
+        # Standalone `optimizer.backward(loss)` is used for gradient
+        # accumulation across micro-batches. Materialize the accumulated
+        # gradients so previous micro-batch forward activations are released
+        # immediately instead of growing memory linearly with acc_step.
+        # Keep `optimizer.step(loss)` (`pre_step`) and graph/step capture lazy.
+        if (
+            not getattr(self, "_in_pre_step", False)
+            and not jt.flags.keep_graph
+            and not jt.core.graph_capture_active()
+            and not jt.core._state_capture_active()
+        ):
+            sync_vars = [gradient for _, gradient in entries if gradient is not None]
+            for gradient in grads[pid:]:
+                if gradient is not None:
+                    sync_vars.append(gradient)
+            if sync_vars:
+                jt.sync(sync_vars)
+
     def pre_step(self, loss, retain_graph=False):
         """ something should be done before step, such as calc gradients, mpi sync, and so on.
 
@@ -584,7 +620,12 @@ class Optimizer(object):
                     self.post_step()
         """
         if loss is not None:
-            self.backward(loss, retain_graph)
+            prev = getattr(self, "_in_pre_step", False)
+            self._in_pre_step = True
+            try:
+                self.backward(loss, retain_graph)
+            finally:
+                self._in_pre_step = prev
         _realign_state_buffers(self.param_groups)
         _get_ddp_mod()._assert_ddp_step_ready(self)
         _get_fsdp_opt_mod()._assert_step_ready(self)

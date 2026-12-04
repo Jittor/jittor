@@ -16,8 +16,12 @@ from jittor_core import _fast_permute, _fast_transpose, _fast_unsqueeze, _fast_v
 from .flags import flag_scope, flags as _runtime_flags
 from .._runtime.acl_clamp import dispatch_acl_clamp
 from .._runtime.backend_libraries import get_library as _get_library
-from .._runtime.dispatch import register_kernel as _register_kernel, try_dispatch as _try_dispatch
+from .._runtime.dispatch import backend_op as _backend_op, register_kernel as _register_kernel, try_dispatch as _try_dispatch
 from .._runtime.dispatch import dispatch_context as _dispatch_context
+
+_BACKEND_UNARY_EXT = _backend_op("unary_ext")
+_BACKEND_LINALG_PAIR = _backend_op("linalg_pair")
+_BACKEND_MASKED_FILL = _backend_op("masked_fill")
 
 unary = ops.unary
 int32 = ops.int32
@@ -59,6 +63,23 @@ Var.is_floating_point = _is_floating_point
 Var.is_complex = _is_complex
 Var.is_signed = _is_signed
 
+def _wrap_unsigned_nep50_ints(obj):
+    if isinstance(obj, (ori_bool, np.bool_)):
+        return ori_int(obj)
+    if isinstance(obj, (ori_int, np.integer)):
+        iv = ori_int(obj)
+        if iv < -(1 << 63) or iv >= (1 << 64):
+            raise OverflowError(f"Python integer {iv} out of bounds for uint64")
+        return iv & 0xFFFFFFFFFFFFFFFF
+    if isinstance(obj, (list, range, core.NanoVector)):
+        return [_wrap_unsigned_nep50_ints(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_wrap_unsigned_nep50_ints(item) for item in obj)
+    if isinstance(obj, np.ndarray) and obj.dtype.kind == "i":
+        return obj.astype(np.uint64)
+    return obj
+
+
 def array(data, dtype=None):
     ''' Constructs a jittor Var from a number, List, numpy array or another jittor Var.
 
@@ -99,7 +120,23 @@ def array(data, dtype=None):
             if dtype == "bfloat16":
                 ret = ops.array(np.array(data, "float32")).cast(dtype)
             else:
-                ret = ops.array(np.array(data, dtype))
+                try:
+                    arr = np.array(data, dtype)
+                except OverflowError:
+                    target = np.dtype(dtype)
+                    if target.kind not in ("i", "u"):
+                        raise
+                    try:
+                        arr = np.array(data, np.int64).astype(target)
+                    except OverflowError:
+                        if target.kind == "u":
+                            try:
+                                arr = np.array(data, np.uint64).astype(target)
+                            except OverflowError:
+                                arr = np.array(_wrap_unsigned_nep50_ints(data), np.uint64).astype(target)
+                        else:
+                            raise
+                ret = ops.array(arr)
     else:
         ret = ops.array(data)
     # TODO: move those code to core
@@ -256,7 +293,7 @@ def to_device(self, device):
     # Testing `location() != "cpu"` also accepted "none", which is what an
     # unmaterialized Var reports -- so `x.cpu().cuda()` with no sync in between
     # matched the index, skipped the copy and silently stayed on the host.
-    if device == self.device_id and self.location() == "device":
+    if self.placement_backend > 0 and device == self.device_id and self.location() == "device":
         return self
     return _core_to_device(self, device)
 
@@ -282,37 +319,38 @@ def _copy_to_cpu(self):
 Var._copy_to_cpu = _copy_to_cpu
 
 
-def _device(self):
-    '''Where this Var's data is, as a torch-style ``"cpu"`` or ``"cuda:N"``.
+def _logical_device_spelling(var):
+    '''Logical placement of ``var`` as ``"cpu"``, ``"cuda:N"``, or ``"npu:N"``.
 
-    Reports the residency :meth:`location` reports, not the global
-    ``use_cuda`` flag: a Var that has been copied to the host reads ``"cpu"``
-    even while the flag is on. A Var whose data has not been produced yet has
-    no residency to report, so it answers with where it will land -- the
-    current device when the flag is on, the host when it is off -- which is
-    what ``location() == "none"`` means.
-
-    ``device_id`` is the index alone and keeps the source device across a
-    ``cpu()``; this is the pair, and it is what a torch caller reads.
+    Explicit placement (``placement_backend >= 0``) is authoritative even when
+    the executor temporarily parked the bytes in host memory (e.g., via
+    ``migrate_to_cpu()``) or before materialization. Unplaced native Vars follow
+    the ambient runtime backend rather than temporary host staging.
     '''
-    where = self.location()
-    if where == "cpu":
+    pb = ori_int(var.placement_backend)
+    if pb == 0:
         return "cpu"
-    if where in ("device", "disk"):
-        return "cuda:%d" % ori_int(self.device_id)
-    # Not materialized: no allocation exists to ask, so report the placement it
-    # will get. A test that wants the settled answer syncs first.
-    if getattr(self, "_pending_host_copy", False):
-        # ...except for a pending `.cpu()`, whose destination is already
-        # decided. See _copy_to_cpu.
+    if pb > 0:
+        backend = "npu" if pb == 2 else "cuda"
+        index = ori_int(var.device_id)
+        if index < 0:
+            cur_fn = getattr(core, "current_device", None)
+            index = ori_int(cur_fn()) if cur_fn is not None else 0
+        return "%s:%d" % (backend, index if index >= 0 else 0)
+    if getattr(var, "_pending_host_copy", False):
         return "cpu"
     import jittor as _jt
     if not _jt.flags.use_cuda:
         return "cpu"
-    index = ori_int(self.device_id)
-    return "cuda:%d" % (index if index >= 0 else ori_int(core.current_device()))
+    accel_kind = "npu" if getattr(_jt.compiler, "has_acl", False) else "cuda"
+    index = ori_int(var.device_id)
+    if index < 0:
+        cur_fn = getattr(core, "current_device", None)
+        index = ori_int(cur_fn()) if cur_fn is not None else 0
+    return "%s:%d" % (accel_kind, index if index >= 0 else 0)
 
-Var.device = property(_device)
+
+Var.device = property(_logical_device_spelling)
 
 def float_auto(x):
     import jittor as jt
@@ -740,6 +778,11 @@ def std(x, dim=None, keepdim=False, keepdims=None):
 Var.std = std
 
 def norm(x, p=2, dim=-1, keepdims=False, eps=1e-30, keepdim=False):
+    '''Compute the p-norm (p=1 or p=2) of ``x`` along ``dim``.
+
+    By default ``dim=-1`` reduces over the last dimension of ``x``. Pass a
+    tuple/list of dimensions to reduce over multiple axes.
+    '''
     keepdim = keepdim or keepdims
     if p not in (1, 2):
         raise ValueError("norm: only p=1 and p=2 are supported")
@@ -1125,8 +1168,9 @@ def _clamp_cpu(x, min_v=None, max_v=None):
     # bound, reversed bounds -- takes the general path.
     if type(min_v) is ori_int and type(max_v) is ori_int and min_v <= max_v \
             and _jittor_dtype_name(x.dtype) in _CLAMP_INT_DTYPES:
-        min_v = jt.unary(min_v, x.dtype).stop_grad()
-        max_v = jt.unary(max_v, x.dtype).stop_grad()
+        with device_scope_like(x, prefer_reference=True):
+            min_v = jt.unary(min_v, x.dtype).stop_grad()
+            max_v = jt.unary(max_v, x.dtype).stop_grad()
         result = dispatch_acl_clamp(x, min_v, max_v)
         if result is not None:
             return result
@@ -1146,7 +1190,7 @@ def _clamp_cpu(x, min_v=None, max_v=None):
                 and isinstance(bound, numbers.Real)
                 and not isinstance(bound, numbers.Integral)):
             value = value.cast("float32")
-        with device_scope_like(value):
+        with device_scope_like(value, prefer_reference=True):
             bound = jt.unary(bound, value.dtype).stop_grad()
         return value, bound
 
@@ -1184,6 +1228,20 @@ def _clamp_cpu(x, min_v=None, max_v=None):
 _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
+    # Unified differentiable backend clamp for scalar float/int bounds.
+    # Preserve pending binary.add chains so downstream residual_layer_norm
+    # and elementwise fusion can absorb clamp(a + b, lo, hi).
+    if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+            and not (not x.is_finished and x._producer_op() == "binary.add")
+            and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
+            and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))):
+        lo = 0.0 if min_v is None else ori_float(min_v)
+        hi = 0.0 if max_v is None else ori_float(max_v)
+        cflags = (1 if min_v is not None else 0) | (2 if max_v is not None else 0)
+        if (not (cflags == 3 and lo > hi)) and (lo == lo) and (hi == hi):
+            res = _BACKEND_UNARY_EXT(x, 27, lo, hi, cflags)
+            if res is not None:
+                return res
     # `_clamp_cpu`'s graph built natively, when nothing but `_clamp_cpu` could
     # be dispatched to. The native path declines (NotImplemented) for any
     # input it does not render exactly -- a Var or numpy bound, a bool, an
@@ -1242,6 +1300,10 @@ def _outer_cpu(x, y):
 _register_kernel("outer", "*", _outer_cpu)
 
 def outer(x, y):
+    if isinstance(x, Var) and isinstance(y, Var) and x.ndim == 1 and y.ndim == 1:
+        res = _BACKEND_LINALG_PAIR(x, y, 0, 0)
+        if res is not None:
+            return res
     return _try_dispatch("outer", x, y)
 
 Var.outer = outer
@@ -1290,7 +1352,10 @@ def where(condition=None, x=None, y=None, dtype=None, **kwargs):
     if x is None and y is None:
         result = _try_dispatch("tensor.where", condition)
         if result is None:
-            return _native_where(condition) if dtype is None else _native_where(condition, dtype)
+            result = _native_where(condition) if dtype is None else _native_where(condition, dtype)
+            from jittor._runtime.step_capture import _observe_dynamic_indices
+            _observe_dynamic_indices(result)
+            return result
         if dtype is not None:
             result = [value.cast(dtype) for value in result]
         return result
@@ -1386,6 +1451,16 @@ Var.type_as = type_as
 Var.astype = Var.cast
 
 def masked_fill(x, mask, value):
+    if (
+        isinstance(x, Var)
+        and isinstance(mask, Var)
+        and isinstance(value, (ori_int, ori_float, ori_bool))
+        and x.shape == mask.shape
+        and (_jittor_dtype_name(x.dtype) != "int64" or not isinstance(value, ori_int) or abs(value) <= (1 << 53))
+    ):
+        res = _BACKEND_MASKED_FILL(x, mask, ori_float(value))
+        if res is not None:
+            return res
     import jittor as jt
     return jt.ternary(mask, value, x)
 
@@ -1867,9 +1942,13 @@ def is_var(v):
     return isinstance(v, Var)
 
 def _var__array__(self, dtype=None, copy=None):
+    if copy is False:
+        raise ValueError("Unable to avoid copy while creating an array as requested.")
     a = self.numpy()
     if dtype is not None:
-        a = a.astype(_jittor_dtype_name(dtype))
+        if not (isinstance(dtype, np.dtype) or (isinstance(dtype, type) and issubclass(dtype, (np.generic, np.dtype)))):
+            dtype = _jittor_dtype_name(dtype)
+        a = a.astype(dtype, copy=False)
     return a
 
 Var.__array__ = _var__array__

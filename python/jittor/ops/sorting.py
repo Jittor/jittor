@@ -2,8 +2,19 @@
 
 import collections as _collections
 from jittor_core import Var
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from .. import _arg_policy
-from .._runtime.dispatch import select_kernel
+from .._runtime.dispatch import backend_op, select_kernel
+
+_BACKEND_ORDER = backend_op("order")
+_BACKEND_UNIQUE = backend_op("unique")
+
+
+def _try_backend_order(x, dim, k, largest, mode, keepdim):
+    if not isinstance(x, Var) or x.ndim == 0 or dim != x.ndim - 1 or x.numel() <= 0:
+        return None
+    return _BACKEND_ORDER(x, int(k), bool(largest), int(mode), bool(keepdim))
+
 
 def sort(input, dim=-1, descending=False, stable=False):
     ''' Sort along ``dim``, returning ``(values, indices)`` like ``torch.sort``.
@@ -12,6 +23,11 @@ def sort(input, dim=-1, descending=False, stable=False):
     The default keeps the existing, potentially unstable ordering.
     '''
     import jittor as jt
+    if not stable and isinstance(input, Var) and input.ndim > 0:
+        d = dim if dim >= 0 else dim + input.ndim
+        res = _try_backend_order(input, d, 0, descending, 3, False)
+        if res is not None:
+            return res
     index, value = jt.argsort(input, dim, descending, stable=stable)
     return value, index
 
@@ -20,6 +36,11 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     import jittor as jt
     keepdim = keepdim or keepdims
     if dim is None:
+        if isinstance(x, Var) and 0 < x.numel() <= 2048:
+            res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
+            if res is not None:
+                v = res[0]
+                return v.reshape(()) if not keepdim else v.reshape((1,) * x.ndim)
         x = x.reshape(-1)
         dim = 0
         requested_dim = dim
@@ -32,6 +53,12 @@ def median(x, dim=None, keepdim=False, keepdims=False):
             f"median(): dimension out of range (expected to be in range of "
             f"[-{x.ndim}, {x.ndim - 1}], but got {requested_dim})"
         )
+    res = _try_backend_order(x, dim, 0, False, 2, keepdim)
+    if res is not None:
+        v = res[0]
+        if x.ndim == 1 and not keepdim:
+            return v.reshape(())
+        return v
 
     sorted_result = jt.argsort(x, dim)
     if isinstance(sorted_result, (tuple, list)):
@@ -92,6 +119,12 @@ def unique(
     from jittor.backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_ops
     import jittor as jt
 
+    if (dim is None and not return_inverse and not return_counts
+            and isinstance(input, Var) and 0 <= input.numel() <= 2147483647):
+        res = _BACKEND_UNIQUE(input)
+        if res is not None:
+            return res
+
     # One implementation, every dtype, both devices. There used to be four
     # arms here: the native int32 CUDA kernel; "cast to int32 and recurse" for
     # integers that fit; `flag_scope(use_cuda=0)` -- compute the whole thing on
@@ -116,7 +149,7 @@ def unique(
 
     input_flatten = input_flatten.transpose(dim, 0)
     orig_shape = input_flatten.shape
-    input_flatten = input_flatten.view(orig_shape[0], -1)
+    input_flatten = input_flatten.reshape(orig_shape[0], -1)
 
     code = select_kernel("misc.unique_code", input_flatten)
     indice = code((input_flatten.shape[0], ), 'int32', [input_flatten],
@@ -245,22 +278,18 @@ def unique_consecutive(input, return_inverse=False, return_counts=False, dim=Non
             out = flat
             group = jt.zeros([0], dtype='int64')
         else:
-            # boundary[i] == True where element i starts a new run.
-            #
-            # The leading True is derived from `flat` rather than written as
-            # `jt.ones([1], dtype='bool')`: `jt.ones` follows the *ambient*
-            # placement, so a run over a tensor that was placed explicitly
-            # (MiniMax-H3 builds its sigma schedule with `device="cpu"`) mixed
-            # two placements and `dispatch_context` rejected the concat.
-            leading = flat[:1] == flat[:1]
-            if n == 1:
-                keep = leading
-            else:
-                diff = flat[1:] != flat[:-1]
-                keep = jt.concat([leading, diff], dim=0)
-            # group id of each input element = cumulative count of run-starts - 1
-            group = keep.int32().cumsum(0) - 1   # 0-based group index per element
-            out = flat[keep]
+            # Build the run starts without concatenating into a temporary
+            # via setitem. The read-only mask can run in a step shape prefix.
+            with placement_scope_like(flat):
+                first = jt.index(flat.shape, 0) == 0
+            previous = flat.reindex(flat.shape, ["i0-1"])
+            keep = first | (flat != previous)
+            indices = jt.where(keep)[0]
+            from .._runtime.step_capture import keep_shape_dependency
+            keep_shape_dependency(indices)
+            out = flat[indices]
+            if return_inverse or return_counts:
+                group = keep.int32().cumsum(0) - 1
         ret = [out]
         if return_inverse:
             ret.append(group.int64() if n else group)
@@ -332,6 +361,11 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     if dim<0:
         dim+=input.ndim
 
+    if 0 < k <= int(input.shape[dim]):
+        res = _try_backend_order(input, dim, k, largest, 0, False)
+        if res is not None:
+            return res
+
     kernel = _select_topk_kernel(input, k, dim, largest, sorted)
     if kernel is not None:
         return kernel(input, k, dim, largest, sorted)
@@ -364,6 +398,13 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         dim = -1
     if dim<0:
         dim+=input.ndim
+    if 1 <= k <= int(input.shape[dim]):
+        res = _try_backend_order(input, dim, k, False, 1, keepdim)
+        if res is not None:
+            v, idx = res
+            if input.ndim == 1 and not keepdim:
+                return _KthValueResult(v.reshape(()), idx.reshape(()))
+            return _KthValueResult(v, idx)
     # native jt.argsort returns (index, values); the torch_compat layer overrides
     # the module-level argsort to torch's indices-only. Handle both.
     sorter = select_kernel("misc.kthvalue_argsort", input)

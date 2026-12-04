@@ -262,7 +262,7 @@ class OneCycleLR(LRScheduler):
         super().__init__(optimizer, last_epoch, verbose)
 
     def _anneal(self, start, end, pct):
-        pct = min(max(float(pct), 0.0), 1.0)
+        pct = float(pct)
         if self.anneal_strategy == "linear":
             return start + (end - start) * pct
         return end + (start - end) / 2.0 * (1.0 + _math.cos(_math.pi * pct))
@@ -271,7 +271,7 @@ class OneCycleLR(LRScheduler):
         first_end = self.pct_start * self.total_steps - 1
         last_end = self.total_steps - 1
         if self.three_phase:
-            second_end = first_end * 2 + 1
+            second_end = first_end * 2
             return [
                 (first_end, self.base_lrs, self.max_lrs, self.max_momentums, self.base_momentums),
                 (second_end, self.max_lrs, self.base_lrs, self.base_momentums, self.max_momentums),
@@ -283,17 +283,23 @@ class OneCycleLR(LRScheduler):
         ]
 
     def get_lr(self):
-        step_num = min(max(self.last_epoch, 0), max(self.total_steps - 1, 0))
+        step_num = self.last_epoch
+        if step_num > self.total_steps:
+            raise ValueError(
+                f"Tried to step {step_num} times. The specified number of total steps is {self.total_steps}"
+            )
         start_step = 0.0
-        selected = self._phases()[-1]
-        for phase in self._phases():
-            if step_num <= phase[0]:
+        phases = self._phases()
+        for index, phase in enumerate(phases):
+            # Torch permits the final call at total_steps and extrapolates
+            # the last phase; the next call exceeds the schedule's budget.
+            if step_num <= phase[0] or index == len(phases) - 1:
                 selected = phase
                 break
             start_step = phase[0]
         end_step, start_lrs, end_lrs, start_moms, end_moms = selected
         denom = end_step - start_step
-        pct = 1.0 if denom <= 0 else (step_num - start_step) / denom
+        pct = (step_num - start_step) / denom
         lrs = [self._anneal(s, e, pct) for s, e in zip(start_lrs, end_lrs)]
         if self.cycle_momentum:
             moms = [self._anneal(s, e, pct) for s, e in zip(start_moms, end_moms)]
@@ -356,32 +362,87 @@ class ChainedScheduler:
         for s in self._scheds: s.step()
     def get_last_lr(self):
         return self._scheds[-1].get_last_lr()
-    def state_dict(self): return {}
-    def load_state_dict(self, sd): pass
+    def state_dict(self):
+        return {"_schedulers": [s.state_dict() for s in self._scheds]}
+    def load_state_dict(self, sd):
+        children = sd.get("_schedulers")
+        if children is not None:
+            if len(children) != len(self._scheds):
+                raise ValueError("ChainedScheduler checkpoint has a different number of schedulers")
+            for scheduler, child in zip(self._scheds, children):
+                scheduler.load_state_dict(child if isinstance(child, dict) else child.state_dict())
 
 
 class ReduceLROnPlateau:
     def __init__(self, optimizer, mode="min", factor=0.1, patience=10, threshold=1e-4,
-                 min_lr=0.0, **k):
+                 threshold_mode="rel", cooldown=0, min_lr=0.0, eps=1e-8, **k):
+        if mode not in ("min", "max"):
+            raise ValueError(f"mode {mode!r} is unknown; expected 'min' or 'max'")
+        if threshold_mode not in ("rel", "abs"):
+            raise ValueError(f"threshold_mode {threshold_mode!r} is unknown; expected 'rel' or 'abs'")
         self.optimizer = optimizer; self.mode = mode; self.factor = factor
-        self.patience = patience; self.threshold = threshold; self.min_lr = min_lr
+        self.patience = patience; self.threshold = threshold
+        self.threshold_mode = threshold_mode
+        self.cooldown = int(cooldown)
+        self.cooldown_counter = 0
+        self.eps = float(eps)
+        n_groups = max(1, len(getattr(optimizer, "param_groups", ())))
+        if isinstance(min_lr, (list, tuple)):
+            if len(min_lr) != n_groups:
+                raise ValueError(f"expected {n_groups} min_lrs, got {len(min_lr)}")
+            self.min_lrs = [float(v) for v in min_lr]
+        else:
+            self.min_lrs = [float(min_lr)] * n_groups
+        self.min_lr = min_lr
         self.best = None; self.num_bad = 0
+        self._last_lr = self._current_lrs()
+
+    def _current_lrs(self):
+        pgs = getattr(self.optimizer, "param_groups", None)
+        if pgs:
+            default_lr = float(getattr(self.optimizer, "lr", 0.0))
+            return [float(pg.get("lr", default_lr)) for pg in pgs]
+        return [float(getattr(self.optimizer, "lr", 0.0))]
+
+    def _is_better(self, current, best):
+        if self.mode == "min" and self.threshold_mode == "rel":
+            return current < best * (1.0 - self.threshold)
+        if self.mode == "min" and self.threshold_mode == "abs":
+            return current < best - self.threshold
+        if self.mode == "max" and self.threshold_mode == "rel":
+            return current > best * (1.0 + self.threshold)
+        return current > best + self.threshold
+
     def step(self, metric=None, epoch=None):
         if metric is None: return
         m = float(metric)
-        better = (self.best is None or
-                  (m < self.best - self.threshold if self.mode == "min"
-                   else m > self.best + self.threshold))
+        better = self.best is None or self._is_better(m, self.best)
         if better:
-            self.best = m; self.num_bad = 0
+            self.best = m
+            self.num_bad = 0
         else:
             self.num_bad += 1
-            if self.num_bad > self.patience:
-                new = max(self.min_lr, getattr(self.optimizer, "lr", 0.0) * self.factor)
-                _set_lrs(self.optimizer, [new] * len(_base_lrs(self.optimizer)))
-                self.num_bad = 0
+        if self.cooldown_counter > 0:
+            self.cooldown_counter -= 1
+            self.num_bad = 0
+        if self.num_bad > self.patience:
+            cur_lrs = self._current_lrs()
+            min_lrs = self.min_lrs
+            if len(min_lrs) < len(cur_lrs):
+                min_lrs = list(min_lrs) + [min_lrs[-1] if min_lrs else 0.0] * (len(cur_lrs) - len(min_lrs))
+            new_lrs = [
+                max(floor, lr * self.factor) if (lr - max(floor, lr * self.factor)) > self.eps else lr
+                for lr, floor in zip(cur_lrs, min_lrs)
+            ]
+            _set_lrs(self.optimizer, new_lrs)
+            self._last_lr = list(new_lrs)
+            self.cooldown_counter = self.cooldown
+            self.num_bad = 0
+            return
+        self._last_lr = self._current_lrs()
+
     def get_last_lr(self):
-        return [getattr(self.optimizer, "lr", 0.0)]
+        return list(self._last_lr)
     def state_dict(self):
         return {k: v for k, v in self.__dict__.items() if k != "optimizer"}
     def load_state_dict(self, sd): self.__dict__.update(sd)

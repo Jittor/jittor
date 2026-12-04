@@ -51,10 +51,10 @@ Typical use::
 
 Arguments may be positional or keyword, and plain tuples, lists and dicts of
 Vars; anything else is matched by identity and treated as a constant of the
-capture. The result may be a Var or any nesting of tuples, lists, named
-tuples, dicts and dataclasses of them -- `ModelOutput` and diffusers' output
-classes included -- and comes back as that same structure around fresh Vars
-of the module's own tensor type. Under the torch frontend,
+capture. The result may nest Vars in tuples, lists, named tuples, dicts,
+dataclasses, registered pytree nodes and plain Python state containers. It
+comes back as that same structure around fresh Vars of the module's own
+tensor type. Under the torch frontend,
 `torch.compile(model, mode="reduce-overhead")` wraps a module in this.
 
 What it is worth, on the one shape that measured reproducibly here -- a
@@ -100,15 +100,20 @@ many fell back and why -- because a silent fallback that quietly costs the
 speedup is worse than none.
 """
 
+from collections import OrderedDict as _OrderedDict
 from contextlib import contextmanager, nullcontext as _nullcontext
+from contextvars import ContextVar
 import copy as _copy
 import dataclasses as _dataclasses
+import sys
 import threading
 import time
+from types import GetSetDescriptorType
 import weakref
 
 import jittor as jt
 import jittor_core as _core
+from . import amp_context as _amp_context
 
 from .. import flags
 
@@ -119,6 +124,10 @@ _TRACING = [0]
 #: Recordings dropped because a leaf moved before recording is given up.
 _RERECORD_LIMIT = 8
 
+#: Cached C++ fast-replay argument matcher, avoiding per-call getattr.
+_MATCH_FAST_CUDA_STEP_REPLAY_ARGS = getattr(_core, "_match_fast_cuda_step_replay_args", None)
+
+
 #: Ops whose output depends on more than their inputs. A captured graph
 #: replays the values it recorded, so a graph containing one of these is not
 #: re-runnable at all and capture refuses rather than repeating a draw.
@@ -126,6 +135,7 @@ _NONDETERMINISTIC_OPS = ("random", "curand_random")
 
 
 _capture_state = threading.local()
+_module_regions = ContextVar("module regions", default=None)
 
 
 def graph_replay_barrier(reason):
@@ -156,79 +166,118 @@ class _no_auto:
     would take turns answering with each other's buffers.
     """
 
-    __slots__ = ("_call_state", "_depth")
+    __slots__ = ("_call_state", "_depth", "_regions")
 
     def __enter__(self):
         from jittor._core.module import _CALL_STATE
         self._call_state = _CALL_STATE
         self._depth = _CALL_STATE.depth
         _CALL_STATE.depth = self._depth + 1
+        self._regions = _module_regions.set(None) if _module_regions.get() is not None else None
         return self
 
     def __exit__(self, *exc):
         self._call_state.depth = self._depth
+        if self._regions is not None:
+            _module_regions.reset(self._regions)
         return False
 
 
 class _Capture:
-    __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "training",
-                 "signature")
+    __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
+                 "training", "amp_state", "signature")
 
 
 class _Unreplayable(Exception):
     """A module result the capture cannot hand back; the message says why."""
 
 
-def _spec(value):
+def _spec(value, seen_vars=None):
     """What has to match for a captured graph to still answer for `value`."""
     if isinstance(value, jt.Var):
+        if seen_vars is not None:
+            key = id(value)
+            alias = seen_vars.get(key)
+            if alias is not None:
+                return ("var_alias", alias)
+            seen_vars[key] = len(seen_vars)
         return ("var", type(value), tuple(value.shape), str(value.dtype))
     if value is None or isinstance(value, (int, float, bool, str)):
         return ("scalar", type(value).__name__, value)
     if type(value) in (tuple, list):
-        return (type(value).__name__,) + tuple(_spec(v) for v in value)
+        return (type(value).__name__,) + tuple(_spec(v, seen_vars) for v in value)
     if type(value) is dict:
-        return ("dict",) + tuple((k, _spec(v)) for k, v in value.items())
+        return ("dict",) + tuple((k, _spec(v, seen_vars)) for k, v in value.items())
     return ("other", type(value).__name__, id(value))
 
 
 def _signature(args, kwargs=None):
+    seen_vars = {}
     if not kwargs:
-        return tuple(_spec(a) for a in args)
-    return (tuple(_spec(a) for a in args),
-            tuple((k, _spec(v)) for k, v in kwargs.items()))
+        return tuple(_spec(a, seen_vars) for a in args)
+    return (tuple(_spec(a, seen_vars) for a in args),
+            tuple((k, _spec(v, seen_vars)) for k, v in kwargs.items()))
 
 
-def _input_vars(value, out):
-    """Every Var in `value`, in the order `_map_inputs` visits them."""
+def _input_vars(value, out, _seen=None):
+    """Every unique Var in `value`, in the order `_map_inputs` first visits them."""
+    if _seen is None:
+        _seen = set()
     if isinstance(value, jt.Var):
-        out.append(value)
+        key = id(value)
+        if key not in _seen:
+            _seen.add(key)
+            out.append(value)
     elif type(value) in (tuple, list):
         for v in value:
-            _input_vars(v, out)
+            _input_vars(v, out, _seen)
     elif type(value) is dict:
         for v in value.values():
-            _input_vars(v, out)
+            _input_vars(v, out, _seen)
     return out
 
 
-def _map_inputs(value, fn):
-    """`value` with each Var replaced by `fn(var)`.
+def _map_inputs(value, fn, _memo=None):
+    """`value` with each unique Var replaced by `fn(var)` (preserving aliases).
 
     Only the plain containers are walked, the same ones `_spec` describes:
     anything else is matched by identity, so a Var hidden inside it is a
     constant of the capture, exactly as a closure variable would be.
     """
+    if _memo is None:
+        _memo = {}
     if isinstance(value, jt.Var):
-        return fn(value)
+        key = id(value)
+        mapped = _memo.get(key)
+        if mapped is None:
+            mapped = _memo[key] = fn(value)
+        return mapped
     if type(value) in (tuple, list):
-        return type(value)(_map_inputs(v, fn) for v in value)
+        return type(value)(_map_inputs(v, fn, _memo) for v in value)
     if type(value) is dict:
-        return {k: _map_inputs(v, fn) for k, v in value.items()}
+        return {k: _map_inputs(v, fn, _memo) for k, v in value.items()}
     return value
 
 
-def _output_template(value, leaves, index, passthrough=()):
+def _plain_output_state(value):
+    """State of a Python value object with ordinary allocation and copying."""
+    cls = type(value)
+    if any(getattr(cls, name, None) is not getattr(object, name, None) for name in (
+        "__new__", "__getattribute__", "__setattr__", "__getstate__", "__setstate__",
+        "__reduce__", "__reduce_ex__", "__copy__", "__del__",
+    )):
+        return None
+    hierarchy = cls.__mro__
+    if any(base.__dict__.get("__slots__") for base in hierarchy):
+        return None
+    descriptor = next((base.__dict__["__dict__"] for base in hierarchy
+                       if "__dict__" in base.__dict__), None)
+    if isinstance(descriptor, GetSetDescriptorType):
+        return descriptor.__get__(value, cls) or None
+    return None
+
+
+def _output_template(value, leaves, index, passthrough=(), active=None):
     """Describe `value` as a tree over `leaves`, the distinct Vars it holds.
 
     What a module returns is rarely a lone Var: `nn.LSTM` returns a tuple, a
@@ -249,20 +298,45 @@ def _output_template(value, leaves, index, passthrough=()):
         return ("var", i)
     if value is None or isinstance(value, (bool, int, float, str)):
         return ("const", value)
+    active = set() if active is None else active
+    identity = id(value)
+    if identity in active:
+        raise _Unreplayable("the module returned a cyclic result, which replay cannot rebuild")
+    active.add(identity)
+    try:
+        return _output_container(value, leaves, index, passthrough, active)
+    finally:
+        active.remove(identity)
+
+
+def _output_container(value, leaves, index, passthrough, active):
+    def visit(child):
+        return _output_template(child, leaves, index, passthrough, active)
+
     if type(value) in (tuple, list):
-        return ("seq", type(value), [_output_template(v, leaves, index, passthrough) for v in value])
+        return ("seq", type(value), [visit(child) for child in value])
     if isinstance(value, tuple) and hasattr(type(value), "_fields"):
-        return ("namedtuple", type(value),
-                [_output_template(v, leaves, index, passthrough) for v in value])
+        return ("namedtuple", type(value), [visit(child) for child in value])
     if isinstance(value, dict):
-        return ("dict", value,
-                [(k, _output_template(v, leaves, index, passthrough)) for k, v in value.items()])
+        return ("dict", value, [(key, visit(child)) for key, child in value.items()])
     if _dataclasses.is_dataclass(value) and not isinstance(value, type):
         return ("dataclass", value,
-                [(f.name, _output_template(getattr(value, f.name), leaves, index, passthrough))
-                 for f in _dataclasses.fields(value)])
+                [(field.name, visit(getattr(value, field.name))) for field in _dataclasses.fields(value)])
     if id(value) in passthrough:
+        if isinstance(passthrough, dict):
+            return ("var", passthrough[id(value)])
         return ("const", value)
+    pytree = sys.modules.get("torch.utils._pytree")
+    node = getattr(pytree, "SUPPORTED_NODES", {}).get(type(value))
+    if node is not None:
+        children, context = node.flatten_fn(value)
+        return ("pytree", node.unflatten_fn, context, [visit(child) for child in children])
+    torch = sys.modules.get("torch")
+    if isinstance(value, type) or type(value) is getattr(torch, "dtype", None):
+        return ("const", value)
+    state = _plain_output_state(value)
+    if state is not None:
+        return ("state", type(value), [(name, visit(child)) for name, child in state.items()])
     raise _Unreplayable(f"the module returned a {type(value).__name__}, which "
                         "replay cannot rebuild")
 
@@ -290,6 +364,12 @@ def _rebuild(template, values):
         return template[1](_rebuild(t, values) for t in template[2])
     if kind == "namedtuple":
         return template[1](*[_rebuild(t, values) for t in template[2]])
+    if kind == "pytree":
+        return template[1]([_rebuild(child, values) for child in template[3]], template[2])
+    if kind == "state":
+        result = object.__new__(template[1])
+        vars(result).update((name, _rebuild(child, values)) for name, child in template[2])
+        return result
     if kind == "dict":
         if type(template[1]) is dict:
             return {k: _rebuild(t, values) for k, t in template[2]}
@@ -304,6 +384,79 @@ def _rebuild(template, values):
     result = _copy.copy(template[1])
     for name, t in template[2]:
         object.__setattr__(result, name, _rebuild(t, values))
+    return result
+
+
+def _compile_rebuilder(template):
+    """Compile a low-overhead closure equivalent to ``_rebuild(template, values)``.
+
+    Avoids per-call recursive dispatch and ``copy.copy`` overhead on common
+    structured outputs such as HuggingFace ``ModelOutput`` / Diffusers
+    ``BaseOutput`` (``OrderedDict`` subclasses with dataclass fields).
+    """
+    kind = template[0]
+    if kind == "var":
+        idx = template[1]
+        return lambda values, _i=idx: values[_i]
+    if kind == "const":
+        val = template[1]
+        return lambda values, _v=val: _v
+    if kind == "seq":
+        cls = template[1]
+        children = tuple(_compile_rebuilder(t) for t in template[2])
+        if cls is tuple:
+            if len(children) == 2:
+                c0, c1 = children
+                return lambda values, _c0=c0, _c1=c1: (_c0(values), _c1(values))
+            return lambda values, _cs=children: tuple(c(values) for c in _cs)
+        if cls is list:
+            return lambda values, _cs=children: [c(values) for c in _cs]
+        return lambda values, _cls=cls, _cs=children: _cls(c(values) for c in _cs)
+    if kind == "namedtuple":
+        cls = template[1]
+        children = tuple(_compile_rebuilder(t) for t in template[2])
+        return lambda values, _cls=cls, _cs=children: _cls(*(c(values) for c in _cs))
+    if kind == "dict":
+        proto = template[1]
+        cls = type(proto)
+        items = tuple((k, _compile_rebuilder(t)) for k, t in template[2])
+        if cls is dict:
+            return lambda values, _it=items: {k: c(values) for k, c in _it}
+        has_slots = any(base.__dict__.get("__slots__") for base in cls.__mro__)
+        proto_dict = getattr(proto, "__dict__", None)
+        if (not has_slots and isinstance(proto_dict, dict)
+                and getattr(cls, "__copy__", None) is None
+                and len(proto) == len(items)):
+            base_new = None
+            if issubclass(cls, _OrderedDict) and cls.__new__ is _OrderedDict.__new__:
+                base_new = _OrderedDict.__new__
+            elif cls.__new__ is dict.__new__:
+                base_new = dict.__new__
+            if base_new is not None:
+                saved_attrs = dict(proto_dict)
+                if saved_attrs:
+                    def _build_dict_sub(values, _new=base_new, _cls=cls,
+                                        _attrs=saved_attrs, _it=items):
+                        res = _new(_cls)
+                        res.__dict__.update(_attrs)
+                        for k, c in _it:
+                            res[k] = c(values)
+                        return res
+                    return _build_dict_sub
+                def _build_dict_sub_noattrs(values, _new=base_new, _cls=cls, _it=items):
+                    res = _new(_cls)
+                    for k, c in _it:
+                        res[k] = c(values)
+                    return res
+                return _build_dict_sub_noattrs
+        return lambda values, _proto=proto, _it=items: _rebuild_dict_copy(_proto, _it, values)
+    return lambda values, _tmpl=template: _rebuild(_tmpl, values)
+
+
+def _rebuild_dict_copy(proto, items, values):
+    result = _copy.copy(proto)
+    for k, c in items:
+        result[k] = c(values)
     return result
 
 
@@ -399,6 +552,182 @@ def _module_vars(module):
             seen.add(id(leaf))
             result.append(leaf)
     return result
+
+
+class _ModuleBindings:
+    """Guard current module attribute/container bindings and training modes.
+
+    Guarding only the captured Var holders misses attribute rebinding such as
+    ``m.bias = jt.array(...)`` or ``m.weights[0] = fresh_var``, which leaves
+    the old holder intact while routing future eager calls to the new Var.
+    Uses weak references to modules so automatic weak replays never retain a
+    module tree.
+    """
+
+    __slots__ = ("entries", "containers", "custom")
+
+    def __init__(self, module):
+        from jittor._core.module import _walk
+        entries = []
+        containers = []
+        custom = []
+        default_is_training = jt.Module.is_training
+        default_var_attrs = jt.Module._var_attrs
+        if isinstance(module, jt.Module):
+            walk_iter = _walk(module)
+        else:
+            walk_iter = (("", module),)
+        for _, child in walk_iter:
+            child_ref = weakref.ref(child)
+            attrs = getattr(child, "__dict__", None)
+            if attrs is None:
+                entries.append((child_ref, False, _training(child), None, (), (), (), ()))
+                continue
+            fast_mode = type(child).is_training is default_is_training
+            mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
+            var_slots = []
+            mod_slots = []
+            none_slots = []
+            other_keys = []
+            for key, value in attrs.items():
+                if isinstance(value, jt.Var):
+                    var_slots.append((key, value))
+                elif isinstance(value, jt.Module):
+                    mod_slots.append((key, weakref.ref(value)))
+                elif value is None:
+                    none_slots.append(key)
+                else:
+                    other_keys.append(key)
+            entries.append((
+                child_ref,
+                fast_mode,
+                mode,
+                frozenset(attrs.keys()),
+                tuple(var_slots),
+                tuple(mod_slots),
+                tuple(none_slots),
+                tuple(other_keys),
+            ))
+            layers = attrs.get("layers")
+            if isinstance(layers, dict):
+                containers.append((
+                    child_ref,
+                    "layers",
+                    tuple(layers.keys()),
+                    tuple(weakref.ref(v) if isinstance(v, jt.Module) else v
+                          for v in layers.values()),
+                ))
+            params = attrs.get("params")
+            if isinstance(params, dict):
+                containers.append((
+                    child_ref,
+                    "params",
+                    tuple(params.keys()),
+                    tuple(params.values()),
+                ))
+            values = attrs.get("_values")
+            if isinstance(values, dict):
+                containers.append((
+                    child_ref,
+                    "_values_dict",
+                    tuple(values.keys()),
+                    tuple(values.values()),
+                ))
+            elif isinstance(values, list):
+                containers.append((
+                    child_ref,
+                    "_values_list",
+                    None,
+                    tuple(values),
+                ))
+            var_attrs_fn = getattr(type(child), "_var_attrs", None)
+            if (var_attrs_fn is not None
+                    and var_attrs_fn is not default_var_attrs
+                    and not (isinstance(params, dict) and type(child).__name__ == "ParameterList")
+                    and not (isinstance(values, (list, dict)) and "_values" in attrs)):
+                custom.append((child_ref, tuple(child._var_attrs())))
+        self.entries = tuple(entries)
+        self.containers = tuple(containers)
+        self.custom = tuple(custom)
+
+    def valid(self):
+        for (child_ref, fast_mode, mode, expected_keys,
+             var_slots, mod_slots, none_slots, other_keys) in self.entries:
+            child = child_ref()
+            if child is None:
+                return False
+            if expected_keys is None:
+                if _training(child) != mode:
+                    return False
+                continue
+            attrs = child.__dict__
+            cur_mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
+            if cur_mode != mode:
+                return False
+            for key, expected in var_slots:
+                if attrs.get(key) is not expected:
+                    return False
+            for key, mod_ref in mod_slots:
+                mod = mod_ref()
+                if mod is None or attrs.get(key) is not mod:
+                    return False
+            for key in none_slots:
+                if attrs.get(key, _MISSING) is not None:
+                    return False
+            for key in other_keys:
+                if isinstance(attrs.get(key), (jt.Var, jt.Module)):
+                    return False
+            if attrs.keys() != expected_keys:
+                for key, value in attrs.items():
+                    if key not in expected_keys and isinstance(value, (jt.Var, jt.Module)):
+                        return False
+        for child_ref, kind, keys, expected_vals in self.containers:
+            child = child_ref()
+            if child is None:
+                return False
+            attrs = child.__dict__
+            if kind == "layers":
+                cur = attrs.get("layers")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if isinstance(exp, weakref.ReferenceType):
+                        if val is not exp():
+                            return False
+                    elif val is not exp:
+                        return False
+            elif kind == "params":
+                cur = attrs.get("params")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if val is not exp:
+                        return False
+            elif kind == "_values_dict":
+                cur = attrs.get("_values")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if val is not exp:
+                        return False
+            else:
+                cur = attrs.get("_values")
+                if not isinstance(cur, list) or len(cur) != len(expected_vals):
+                    return False
+                for val, exp in zip(cur, expected_vals):
+                    if val is not exp:
+                        return False
+        for child_ref, expected_attrs in self.custom:
+            child = child_ref()
+            if child is None:
+                return False
+            cur_attrs = child._var_attrs()
+            if len(cur_attrs) != len(expected_attrs):
+                return False
+            for (k1, v1), (k2, v2) in zip(cur_attrs, expected_attrs):
+                if k1 != k2 or v1 is not v2:
+                    return False
+        return True
 
 
 def _sync_result(output):
@@ -564,6 +893,8 @@ class GraphReplay:
             copy._copy_into(value)
             return copy
         private_args, private_kwargs = _map_inputs((args, kwargs), private_copy)
+        private_inputs = _input_vars((private_args, private_kwargs), [])
+        private_ptrs = [v.var_ptr for v in private_inputs]
 
         before = jt.flags.keep_graph
         # 2, not 1: the graph stays re-runnable, but an intermediate's memory
@@ -578,11 +909,19 @@ class GraphReplay:
         # above its eager peak.
         flush_before = jt.flags.auto_flush_ops
         jt.flags.auto_flush_ops = 0
+        rank_before = jt.flags.auto_compile_shapes_rank
+        if rank_before > 4:
+            jt.flags.auto_compile_shapes_rank = 4
         readbacks = _core._host_readback_count()
         _TRACING[0] += 1
         try:
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 output = self._module(*private_args, **private_kwargs)
+                if [v.var_ptr for v in private_inputs] != private_ptrs:
+                    self._refused = (
+                        "the traced call performed an in-place storage update on a tensor "
+                        "argument, which graph replay cannot reproduce")
+                    return None
                 if barriers:
                     self._refused = "the traced call contains an opaque operation: " + barriers[0]
                     return None
@@ -597,10 +936,19 @@ class GraphReplay:
                 except _Unreplayable as exc:
                     self._refused = str(exc)
                     return None
+                if _core._host_readback_count() != readbacks or barriers:
+                    self._refused = "output flattening must not read tensors or execute opaque operations"
+                    return None
                 if not outputs:
                     self._refused = "the module returned no Var"
                     return None
                 outputs[:] = [_dense(o) for o in outputs]
+                if _graph_has_nondeterministic_op():
+                    self._refused = "the graph draws random numbers, so a replay would repeat them"
+                    return None
+                private_inputs = _input_vars((private_args, private_kwargs), [])
+                guarded_leaves = [p for p in params if isinstance(p, jt.Var)]
+                _core._fold_graph_constants(outputs, private_inputs, guarded_leaves)
                 # These vars' own graph and nothing else. A plain `sync()` is a
                 # weak sync: it also sweeps in whatever other holder vars happen
                 # to be pending, and with `keep_graph` on those become part of
@@ -608,9 +956,6 @@ class GraphReplay:
                 # replay. Measured through nsys, a capture taken with unrelated
                 # work pending executed 219 kernels a call instead of 132.
                 jt.sync(outputs, False, False)
-            if _graph_has_nondeterministic_op():
-                self._refused = "the graph draws random numbers, so a replay would repeat them"
-                return None
             if any(o.is_finished for o in outputs):
                 # Nothing outside this method has touched the graph yet, so
                 # what can have finished it is the traced call reading a value
@@ -622,6 +967,7 @@ class GraphReplay:
                 return None
         finally:
             _TRACING[0] -= 1
+            jt.flags.auto_compile_shapes_rank = rank_before
             jt.flags.auto_flush_ops = flush_before
             jt.flags.keep_graph = before
 
@@ -632,10 +978,13 @@ class GraphReplay:
         cap.host_inputs = any(int(v.device_id) < 0 for v in cap.inputs)
         cap.outputs = outputs
         cap.template = template
-        # Identity, not value: an optimizer step or a load rebinds the holder
-        # to a new Var, and the captured graph would keep reading the old one.
-        cap.params = [(p, p.var_ptr) for p in params]
+        # Identity and storage version: an optimizer step, load, or in-place
+        # mutation changes the holder's Var or storage version, which must
+        # invalidate both the captured graph and any folded constant leaves.
+        cap.params = [(p, p.var_ptr, p._saved_storage_version()) for p in params]
+        cap.bindings = _ModuleBindings(self._module)
         cap.training = _training(self._module)
+        cap.amp_state = (int(jt.flags.amp_reg), _amp_context.torch_autocast_active())
         cap.signature = _signature(args, kwargs)
         return cap
 
@@ -652,10 +1001,14 @@ class GraphReplay:
                 return "the captured graph was finished, most likely by a read"
         if _signature(args, kwargs) != cap.signature:
             return "the inputs changed shape or dtype"
+        if (int(jt.flags.amp_reg), _amp_context.torch_autocast_active()) != cap.amp_state:
+            return "the AMP or autocast state changed since the graph was captured"
         if _training(self._module) != cap.training:
             return "the module changed training mode"
-        for holder, ptr in cap.params:
-            if holder.var_ptr != ptr:
+        if not cap.bindings.valid():
+            return "a parameter, buffer, or submodule binding changed since the graph was captured"
+        for holder, ptr, ver in cap.params:
+            if holder.var_ptr != ptr or holder._saved_storage_version() != ver:
                 return "a parameter or buffer was replaced since the graph was captured"
         return None
 
@@ -793,6 +1146,7 @@ class GraphReplay:
             return False
         outs = [_empty_like(o) for o in cap.outputs]
         before = jt.flags.keep_graph
+        rank_before = jt.flags.auto_compile_shapes_rank
         # 2, as for a replay: an intermediate's memory goes back after its
         # last use. While recording, the pools hold such a free for the
         # recording and hand the block to a later allocation of the same
@@ -800,6 +1154,8 @@ class GraphReplay:
         # PyTorch's private graph pool does -- rather than every buffer it
         # touches: an SD1.5 UNet step held 4.2 GB that way against 1.9 GB.
         jt.flags.keep_graph = 2
+        if rank_before > 4:
+            jt.flags.auto_compile_shapes_rank = 4
         handle = 0
         try:
             # Drain first: the recording must contain the step, not the
@@ -823,6 +1179,7 @@ class GraphReplay:
                 _core.graph_release(handle)
             return False
         finally:
+            jt.flags.auto_compile_shapes_rank = rank_before
             jt.flags.keep_graph = before
         if not handle:
             refusal = _core.graph_capture_refusal()
@@ -921,7 +1278,10 @@ class GraphReplay:
             self.stats["graph"] += 1
             return _rebuild(cap.template, outs)
         before = jt.flags.keep_graph
+        rank_before = jt.flags.auto_compile_shapes_rank
         jt.flags.keep_graph = 2
+        if rank_before > 4:
+            jt.flags.auto_compile_shapes_rank = 4
         try:
             # Syncing the captured outputs is what re-runs the graph, once
             # for all of them; the copies build no op, so it does not grow.
@@ -929,6 +1289,7 @@ class GraphReplay:
             for out, src in zip(outs, cap.outputs):
                 out._copy_into(src, False)
         finally:
+            jt.flags.auto_compile_shapes_rank = rank_before
             jt.flags.keep_graph = before
         return _rebuild(cap.template, outs)
 
@@ -956,6 +1317,8 @@ class GraphReplay:
             # buffer the module builds lazily, so the capture that follows has
             # nothing pending underneath it.
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
+            given_inputs = _input_vars((args, kwargs), [])
+            input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
             working = _WorkingSet()
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
@@ -969,6 +1332,12 @@ class GraphReplay:
                 # Running Python again would apply their side effects twice,
                 # and a later graph replay would omit those effects entirely.
                 self._refused = "the warm-up modified Python argument state, which graph replay cannot reproduce"
+                self.stats["rebuilt"] += 1
+                return result
+            if [(v.var_ptr, v._saved_storage_version()) for v in given_inputs] != input_versions:
+                self._refused = (
+                    "the warm-up performed an in-place storage update on a tensor "
+                    "argument, which graph replay cannot reproduce")
                 self.stats["rebuilt"] += 1
                 return result
             # What a device recording of this graph would hold.
@@ -1093,7 +1462,7 @@ def release_auto_replay(module):
     state.give_up = True
 
 
-def _stateful_call(module, state, args, kw, objects):
+def _stateful_call(module, state, args, kw, objects, nbytes=0):
     """The `_StatefulCall` for a call that passes objects, or None."""
     if state.unstable >= _UNSTABLE_LIMIT:
         state.entries.clear()
@@ -1116,7 +1485,7 @@ def _stateful_call(module, state, args, kw, objects):
                     entries.clear()
                     return None
         try:
-            entry = _StatefulCall(module, state, signature, objects)
+            entry = _StatefulCall(module, state, signature, objects, nbytes)
         except TypeError:
             # An object without weak references: nothing to tell it apart by
             # once it is gone.
@@ -1129,6 +1498,7 @@ def _stateful_call(module, state, args, kw, objects):
     if entry.step is not None and entry.step.refused is not None:
         # Refused for good; running it as written needs no wrapper.
         return None
+    entry.nbytes = nbytes
     entry.objects = objects
     return entry
 
@@ -1143,9 +1513,9 @@ class _StatefulCall:
     that is never captured must not outlive its `generate`.
     """
 
-    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step")
+    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step", "nbytes")
 
-    def __init__(self, module, auto, signature, objects):
+    def __init__(self, module, auto, signature, objects, nbytes=0):
         self.module_ref = weakref.ref(module)
         self.auto = auto
         self.signature = signature
@@ -1154,6 +1524,7 @@ class _StatefulCall:
         self.objects = None
         self.last = None
         self.step = None
+        self.nbytes = nbytes
 
     def holds(self, objects):
         refs = self.refs
@@ -1175,9 +1546,7 @@ class _StatefulCall:
         self.auto.unstable = 0
         if before == self.last:
             from .step_capture import _PolicyStep
-            # The step holds them strongly: its guards read them, and the id
-            # in the signature must not pass to another object.
-            self.step = _PolicyStep(module, objects, self.signature,
+            self.step = _PolicyStep(module, self.signature,
                                     jt.flags.auto_graph_replay_retain_bytes)
         self.last = after
         return result
@@ -1315,9 +1684,11 @@ _AUTO_SCALARS = (int, float, bool, str)
 def _auto_inputs(value, found, objects):
     """Bytes of the Vars in `value`'s plain containers.
 
-    `found` counts them; any other object is appended to `objects`.
+    `found` counts them when requested. Other objects go into `objects`.
     """
     if isinstance(value, jt.Var):
+        if found is None:
+            return 0
         found[0] += 1
         return value.numel() * _element_size(value.dtype)
     kind = type(value)
@@ -1406,8 +1777,14 @@ def _walk_host_state(value, out, seen, vars_out):
         out.append(key)
         return
     attrs = getattr(value, "__dict__", None)
-    slots = [name for cls in kind.__mro__ for name in getattr(cls, "__slots__", ())
-             if name not in ("__dict__", "__weakref__")]
+    slots = []
+    for cls in kind.__mro__:
+        raw_slots = getattr(cls, "__slots__", ())
+        if isinstance(raw_slots, str):
+            raw_slots = (raw_slots,)
+        for name in raw_slots:
+            if name not in ("__dict__", "__weakref__"):
+                slots.append(name)
     if attrs is None and not slots:
         # Opaque: a number type, a dtype, a device. Identity is all there is.
         out.append(key)
@@ -1444,18 +1821,28 @@ def auto_replay_for(module, args, kw):
     attributes = module.__dict__
     if "base_model" in attributes and "_peft_config" in attributes:
         return None
+    state = attributes.get("_auto_graph_replay")
+    retain_bytes = flags.auto_graph_replay_retain_bytes
+    if (state is not None and not state.give_up and state.retain_bytes == retain_bytes
+            and state.previous is not None):
+        prev_entry = state.entries.get(state.previous)
+        if (prev_entry is not None and prev_entry.step is not None
+                and prev_entry.step._fast_replay is not None
+                and prev_entry.nbytes <= flags.auto_graph_replay_bytes):
+            if (_MATCH_FAST_CUDA_STEP_REPLAY_ARGS is not None
+                    and _MATCH_FAST_CUDA_STEP_REPLAY_ARGS(
+                        prev_entry.step._fast_replay, args, kw if kw else None)):
+                return prev_entry.step
     found = _auto_arguments(args, kw)
     if found is None:
         return None
     nbytes, objects = found
-    state = module.__dict__.get("_auto_graph_replay")
     if state is None:
         # Written through __dict__: Module.__setattr__ classifies assignments
         # into parameters and buffers, and this is neither.
-        state = module.__dict__["_auto_graph_replay"] = _AutoState()
+        state = attributes["_auto_graph_replay"] = _AutoState()
     if state.give_up:
         return None
-    retain_bytes = flags.auto_graph_replay_retain_bytes
     if state.retain_bytes != retain_bytes:
         # A runtime scope must also constrain graphs captured before it.
         # Release every signature's recording through its existing owner;
@@ -1472,16 +1859,18 @@ def auto_replay_for(module, args, kw):
     if nbytes > flags.auto_graph_replay_bytes:
         return None
     if objects:
-        return _stateful_call(module, state, args, kw, objects)
+        return _stateful_call(module, state, args, kw, objects, nbytes)
     # Input shapes alone are not stability: diffusion VAEs cast their weights
     # around every decode. Capturing again on every rebind executes the eager
     # warm-up, capture and replay instead of one forward. Wait for unchanged
     # parameter/buffer holders too. A live capture already owns this list, so
     # steady calls need no second traversal of the module tree.
     capture = state.replay._capture if state.replay is not None else None
-    holders = (p for p, _ in capture.params) if capture is not None else _module_vars(module)
-    signature = (_signature(args, kw), tuple((id(p), p.var_ptr) for p in holders))
-    if signature != state.signature:
+    bindings_valid = capture is not None and capture.bindings.valid()
+    holders = (p for p, _, _ in capture.params) if bindings_valid else _module_vars(module)
+    signature = (_signature(args, kw),
+                 tuple((id(p), p.var_ptr, p._saved_storage_version()) for p in holders))
+    if (capture is not None and not bindings_valid) or signature != state.signature:
         state.signature = signature
         state.seen = 1
         if state.replay is not None:

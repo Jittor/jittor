@@ -55,3 +55,42 @@ def test_invalid_native_class_target_on_real_cuda(label):
         name="native_invalid_loss_target")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "INVALID-TARGET-CAUGHT" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("bad_row", [[-float("inf"), 0.0], [-float("inf"), -float("inf")], [float("nan"), 0.0]])
+def test_cross_entropy_ignored_row_nonfinite_logits_do_not_poison_loss_or_grad(device, bad_row):
+    if device == "cuda":
+        require_accelerator("cuda")
+    with jt.runtime.scope(use_cuda=int(device == "cuda")):
+        logits = jt.array([bad_row, [0.0, 0.0]], dtype="float32")
+        targets = jt.array([-100, 0], dtype="int64")
+        loss = jt.nn.cross_entropy_loss(logits, targets, ignore_index=-100)
+        np.testing.assert_allclose(loss.numpy(), np.log(2.0), rtol=1e-6)
+        dx = jt.grad(loss, logits).numpy()
+        np.testing.assert_allclose(dx, [[0.0, 0.0], [-0.5, 0.5]], atol=1e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_cross_entropy_zero_class_weight_neginf_does_not_produce_nan(device):
+    if device == "cuda":
+        require_accelerator("cuda")
+    with jt.runtime.scope(use_cuda=int(device == "cuda")):
+        logits = jt.array([[-float("inf"), 0.0], [0.0, 0.0]], dtype="float32")
+        targets = jt.array([0, 1], dtype="int64")
+        weight = jt.array([0.0, 1.0], dtype="float32")
+        loss = jt.nn.cross_entropy_loss(logits, targets, weight=weight)
+        np.testing.assert_allclose(loss.numpy(), np.log(2.0), rtol=1e-6)
+        dx = jt.grad(loss, logits).numpy()
+        np.testing.assert_allclose(dx, [[0.0, 0.0], [0.5, -0.5]], atol=1e-6)
+
+
+@pytest.mark.parametrize("ignore_index,bad_target", [(-100, -100), (0, 0)])
+def test_nll_loss_ignored_row_neginf_does_not_produce_nan(ignore_index, bad_target):
+    with jt.runtime.scope(use_cuda=0):
+        logp = jt.array([[-float("inf"), 0.0], [-0.5, -1.5]], dtype="float32")
+        targets = jt.array([bad_target, 1], dtype="int64")
+        loss = jt.nn.nll_loss(logp, targets, ignore_index=ignore_index)
+        np.testing.assert_allclose(loss.numpy(), 1.5, rtol=1e-6)
+        dx = jt.grad(loss, logp).numpy()
+        np.testing.assert_allclose(dx, [[0.0, 0.0], [0.0, -1.0]], atol=1e-6)

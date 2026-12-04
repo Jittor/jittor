@@ -379,9 +379,12 @@ struct Node {
     struct input_t {
         Node* node;
         uint32 back_index;
-        input_t(Node* n=nullptr, uint32 back_index=0)
-            : node(n), back_index(back_index) {}
+        bool control;
+        input_t(Node* n=nullptr, uint32 back_index=0, bool control=false)
+            : node(n), back_index(back_index), control(control) {}
         output_t& reverse();
+        bool is_control() const { return control; }
+        void mark_control() { control = true; reverse().index = -1; }
         operator Node*() { return node; }
         operator Op*() { return (Op*)node; }
         operator Var*() { return (Var*)node; }

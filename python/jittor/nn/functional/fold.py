@@ -4,18 +4,23 @@ import jittor as jt  # noqa: F401
 
 
 def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
-    assert X.ndim == 4, f"unfold expects a 4-D input, got shape {X.shape}"
+    if X.ndim != 4:
+        raise jt.JittorShapeError(f"unfold expects a 4-D input, got shape {list(X.shape)}")
     # Accept int OR (tuple/list) pairs -- torch passes lists, e.g. convbert's
     # nn.functional.unfold(kernel_size=[k, 1], padding=[(k-1)//2, 0]).
     _pair = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)  # noqa: E731
     kernel_size = _pair(kernel_size)
-    assert kernel_size[0] > 0 and kernel_size[1] > 0, "kernel size must be positive"
+    if not (kernel_size[0] > 0 and kernel_size[1] > 0):
+        raise jt.JittorValueError(f"unfold: kernel_size must be positive, got {kernel_size}")
     dilation = _pair(dilation)
-    assert dilation[0] > 0 and dilation[1] > 0, "dilation must be positive"
+    if not (dilation[0] > 0 and dilation[1] > 0):
+        raise jt.JittorValueError(f"unfold: dilation must be positive, got {dilation}")
     padding = _pair(padding)
-    assert padding[0] >= 0 and padding[1] >= 0, "padding must be non-negative"
+    if not (padding[0] >= 0 and padding[1] >= 0):
+        raise jt.JittorValueError(f"unfold: padding must be non-negative, got {padding}")
     stride = _pair(stride)
-    assert stride[0] > 0 and stride[1] > 0, "stride must be positive"
+    if not (stride[0] > 0 and stride[1] > 0):
+        raise jt.JittorValueError(f"unfold: stride must be positive, got {stride}")
     n, c, h, w = X.shape
     shape = X.shape
     area = kernel_size[0] * kernel_size[1]
@@ -43,17 +48,23 @@ def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
 
 
 def fold(X, output_size, kernel_size, dilation=1, padding=0, stride=1):
-    assert X.ndim == 3, f"fold expects a 3-D input, got shape {X.shape}"
-    assert output_size[0] > 0 and output_size[1] > 0, "output size must be positive."
+    if X.ndim != 3:
+        raise jt.JittorShapeError(f"fold expects a 3-D input, got shape {list(X.shape)}")
+    if not (output_size[0] > 0 and output_size[1] > 0):
+        raise jt.JittorValueError(f"fold: output_size must be positive, got {output_size}")
     _pair = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)  # noqa: E731
     kernel_size = _pair(kernel_size)
-    assert kernel_size[0] > 0 and kernel_size[1] > 0, "kernel size must be positive"
+    if not (kernel_size[0] > 0 and kernel_size[1] > 0):
+        raise jt.JittorValueError(f"fold: kernel_size must be positive, got {kernel_size}")
     dilation = _pair(dilation)
-    assert dilation[0] > 0 and dilation[1] > 0, "dilation must be positive"
+    if not (dilation[0] > 0 and dilation[1] > 0):
+        raise jt.JittorValueError(f"fold: dilation must be positive, got {dilation}")
     padding = _pair(padding)
-    assert padding[0] >= 0 and padding[1] >= 0, "padding must be non-negative"
+    if not (padding[0] >= 0 and padding[1] >= 0):
+        raise jt.JittorValueError(f"fold: padding must be non-negative, got {padding}")
     stride = _pair(stride)
-    assert stride[0] > 0 and stride[1] > 0, "stride must be positive"
+    if not (stride[0] > 0 and stride[1] > 0):
+        raise jt.JittorValueError(f"fold: stride must be positive, got {stride}")
     n, cl, num = X.shape
     area = kernel_size[0] * kernel_size[1]
     block_nums = []

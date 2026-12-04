@@ -25,6 +25,7 @@ struct GradCallback;
 // A caller with a successful device-synchronous receipt may publish the
 // existing bytes through an inputless, finished storage owner. No sync here.
 VarPtr ready_storage_alias(VarHolder* source);
+VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_version);
 // @pyjt(submit_pending_fetches)
 void submit_pending_fetches();
 // @pyjt(meta_empty)
@@ -193,6 +194,7 @@ struct VarHolder {
      */
     // @pyjt(fetch_sync,numpy)
     ArrayArgs fetch_sync();
+    ArrayArgs read_array(bool weak_sync);
 
     inline void release_holder() {var->holder = nullptr;}
     inline void own_holder() {var->holder = this;}
@@ -207,7 +209,12 @@ struct VarHolder {
     // @pyjt(assign)
     // @attrs(return_self)
     VarHolder* assign(VarHolder* v);
-    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy);
+    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached = false);
+    // Detach any view relationship and rebind this holder in place without
+    // writing through to a former view's base (used by Module.to/cpu/cuda).
+    // @pyjt(_rebind_detached)
+    // @attrs(return_self)
+    VarHolder* rebind_detached(VarHolder* v);
 
     /**
      * update parameter and global variable,
@@ -330,7 +337,7 @@ struct VarHolder {
     inline VarHolder* migrate_to_gpu_() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        migrate_to_gpu(var, get_allocator());
+        migrate_to_gpu(var, device_migration_allocator());
         #endif
         return this;
     }
@@ -557,6 +564,9 @@ struct VarHolder {
     // @pyjt(_try_indexed_storage_write)
     bool try_indexed_storage_write(VarHolder* values, vector<VarHolder*>&& indices,
                                    NanoVector axes);
+    // @pyjt(_try_slice_fill_write)
+    bool try_slice_fill_write(NanoVector starts, NanoVector lens, NanoVector steps,
+                              float64 fill_val);
 private:
     // One logical user copy may update several retained physical view buffers.
     // The ledger is local to that transaction, never shared by reentrant calls.
@@ -665,6 +675,9 @@ public:
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
+    // @pyjt(_step_guarded_storage_version)
+    vector<uint64> step_guarded_storage_version();
+
     // @pyjt(__get__raw_ptr)
     uint64 raw_ptr();
 
@@ -693,16 +706,52 @@ public:
      * ambient one.
      */
     inline int migration_device() {
+        if (var->placement.explicit_backend) {
+            if (var->placement.device.backend == BackendId::Cpu) return -1;
+            return var->placement.device.index;
+        }
         int device = (int)var->device_id;
         return device < 0 ? current_device() : device;
+    }
+
+    inline Allocator* device_migration_allocator() {
+        #ifdef HAS_ACCELERATOR
+        if (var->placement.explicit_backend) {
+            USER_CHECK(var->placement.device.backend != BackendId::Cpu)
+                << "Cannot acquire accelerator device pointer for an explicitly CPU tensor";
+            return get_allocator(var->placement.device, false);
+        }
+        int dev = migration_device();
+        USER_CHECK(dev >= 0) << "No active accelerator device for device pointer";
+        return get_allocator({accelerator_backend_id(), dev}, false);
+        #else
+        USER_ERROR << "Accelerator backend is unavailable";
+        return nullptr;
+        #endif
+    }
+
+    inline bool resident_on_target_accelerator() {
+        #ifdef HAS_ACCELERATOR
+        if (!var->allocator || !var->allocator->is_cuda()) return false;
+        if (var->placement.explicit_backend && var->placement.device.backend == BackendId::Cpu)
+            return false;
+        int expected = migration_device();
+        return expected < 0 || var->allocator->device() < 0
+            || var->allocator->device() == expected;
+        #else
+        return false;
+        #endif
     }
 
     // @pyjt(__get__device_raw_ptr)
     inline uint64 device_raw_ptr() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (!var->allocator->is_cuda())
-            migrate_to_gpu(var, get_allocator(migration_device(), false));
+        if (var->size > 0 && !resident_on_target_accelerator())
+            migrate_to_gpu(var, device_migration_allocator());
+        if (var->size > 0)
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;
@@ -736,8 +785,11 @@ public:
     inline uint64 device_ptr_ready() {
         if (!var->mem_ptr) sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (!var->allocator->is_cuda())
-            migrate_to_gpu(var, get_allocator(migration_device(), false));
+        if (var->size > 0 && !resident_on_target_accelerator())
+            migrate_to_gpu(var, device_migration_allocator());
+        if (var->size > 0)
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;
@@ -749,6 +801,18 @@ public:
      */
     // @pyjt(item)
     ItemData item();
+    // @pyjt(_item_without_migration)
+    ItemData item_without_migration();
+    ItemData read_item(bool migrate);
+
+    // @pyjt(_step_guarded_scalar)
+    PyObject* step_guarded_scalar(int64 epoch);
+
+    // @pyjt(_step_guarded_array)
+    PyObject* step_guarded_array(int64 epoch);
+
+    // @pyjt(_step_guarded_predicate)
+    PyObject* step_guarded_predicate(int64 epoch);
 
     /**
      * return the number of dimensions.
@@ -921,11 +985,14 @@ public:
         USER_CHECK(!var->is_finished()) << "_add_dependency requires an unexecuted tensor";
         auto a = var->input();
         var->input()->add_inputs(b);
-        auto edge = a->_inputs.end();
-        for (int i=0; i<b.size(); i++) {
-            edge = std::prev(edge);
-            // set -1 mean this is a control dependency edge
-            edge->reverse().index = -1;
+        {
+            std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+            auto edge = a->_inputs.end();
+            for (int i=0; i<b.size(); i++) {
+                edge = std::prev(edge);
+                // set -1 mean this is a control dependency edge
+                edge->mark_control();
+            }
         }
         return this;
     }
@@ -1055,6 +1122,11 @@ public:
     // @pyjt(_producer_op)
     string producer_op();
 
+    // Whether this unfinished tensor is produced by an untransposed, unit-alpha
+    // batched matmul (`A @ B`).
+    // @pyjt(_producer_is_plain_bmm)
+    bool producer_is_plain_bmm();
+
     inline bool is_view() { return view && view->base; }
 
     // A view stays a view after its weak writeback owner has died.
@@ -1098,11 +1170,15 @@ public:
  */
 // @pyjt(_host_readback_count)
 int64 host_readback_count();
+// @pyjt(_step_scalar_epoch)
+int64 step_scalar_epoch();
 // An implicit dynamic-shape read can make a trace ineligible before the
 // optimizer runs, just as an explicit value read does.
 // @pyjt(_state_capture_active)
 bool state_capture_active();
 void note_shape_readback();
+// @pyjt(_eager_other_dispatch_count)
+int64 eager_other_dispatch_count();
 
 /**
     Start recording which live holders get rebound to a different Var.
@@ -1207,6 +1283,7 @@ int preserve_step_readers(const vector<VarHolder*>& storages);
 
 // Complete new readouts against this call's already-executed kept values.
 // Does not finish or alter the original graph needed by later replays.
+void materialize_step_values(const vector<Var*>& roots, bool device_sync=false);
 // @pyjt(_materialize_step_readouts)
 void materialize_step_readouts(const vector<VarHolder*>& roots, bool device_sync=false);
 

@@ -113,12 +113,15 @@ def _elementwise(name, args, scalar_body, vector_body, total, spatial, channels,
     four and every pointer is 16-byte aligned, which `_launch` checks.
     """
     def kernel(kernel_name, body, width):
+        items = total // width
+        idx_t = "int" if items < (1 << 31) else "long long"
+        plane = spatial // width
         return f"""
     __global__ static void {kernel_name}({args}) {{
-        long long stride = (long long)gridDim.x * blockDim.x;
-        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-                i < {total // width}LL; i += stride) {{
-            int c = (int)((i * {width} / {spatial}) % {channels});
+        {idx_t} stride = ({idx_t})gridDim.x * blockDim.x;
+        for ({idx_t} i = ({idx_t})blockIdx.x * blockDim.x + threadIdx.x;
+                i < ({idx_t}){items}; i += stride) {{
+            int c = (int)((i / {plane}) % {channels});
             {body}
         }}
     }}
@@ -177,6 +180,8 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
     if residual:
         assert act == "relu", act
         grad_act = _ACTIVATIONS[""][1]
+    # Center before scaling. Expanding the affine around zero can lose
+    # the learned bias or change the sign at a ReLU threshold.
     header = _header(_WELFORD, _PAIR) + f"""
     __device__ __forceinline__ float jt_bn_act(float z) {{ {forward_act} }}
     __device__ __forceinline__ float jt_bn_act_grad(float gs, float z) {{ {grad_act} }}
@@ -184,45 +189,45 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
     parts = segments * channels
     apply_v4 = """
         float4 v = reinterpret_cast<const float4*>(x)[i];
-        float k = coef[c], b = coef[%d + c];
+        float k = coef[c], b = coef[%d + c], m = coef[%d + c];
         reinterpret_cast<float4*>(y)[i] = make_float4(
-            jt_bn_act(v.x * k + b), jt_bn_act(v.y * k + b),
-            jt_bn_act(v.z * k + b), jt_bn_act(v.w * k + b));
-    """ % channels
+            jt_bn_act((v.x - m) * k + b), jt_bn_act((v.y - m) * k + b),
+            jt_bn_act((v.z - m) * k + b), jt_bn_act((v.w - m) * k + b));
+    """ % (channels, 2 * channels)
     apply_body = """
-        y[i] = out0_type(jt_bn_act(static_cast<float>(x[i]) * coef[c] + coef[%d + c]));
-    """ % channels
+        y[i] = out0_type(jt_bn_act((static_cast<float>(x[i]) - coef[%d + c]) * coef[c] + coef[%d + c]));
+    """ % (2 * channels, channels)
     residual_v4 = """
         float4 v = reinterpret_cast<const float4*>(x)[i];
         float4 s = reinterpret_cast<const float4*>(r)[i];
-        float k = coef[c], b = coef[%d + c];
+        float k = coef[c], b = coef[%d + c], m = coef[%d + c];
         reinterpret_cast<float4*>(y)[i] = make_float4(
-            jt_bn_act(v.x * k + b + s.x), jt_bn_act(v.y * k + b + s.y),
-            jt_bn_act(v.z * k + b + s.z), jt_bn_act(v.w * k + b + s.w));
-    """ % channels
+            jt_bn_act((v.x - m) * k + b + s.x), jt_bn_act((v.y - m) * k + b + s.y),
+            jt_bn_act((v.z - m) * k + b + s.z), jt_bn_act((v.w - m) * k + b + s.w));
+    """ % (channels, 2 * channels)
     residual_body = """
-        y[i] = out0_type(jt_bn_act(static_cast<float>(x[i]) * coef[c] + coef[%d + c]
+        y[i] = out0_type(jt_bn_act((static_cast<float>(x[i]) - coef[%d + c]) * coef[c] + coef[%d + c]
                                    + static_cast<float>(r[i])));
-    """ % channels
+    """ % (2 * channels, channels)
     # The backward takes the gradient through the activation from the value it
     # had, recomputed from x and the forward's coefficients (`fcoef`).
     grad_v4 = """
         float4 gs = reinterpret_cast<const float4*>(grad_y)[i];
         float4 v = reinterpret_cast<const float4*>(x)[i];
-        float fk = fcoef[c], fb = fcoef[%d + c];
+        float fk = fcoef[c], fb = fcoef[%d + c], m = fcoef[%d + c];
         float4 g = make_float4(
-            jt_bn_act_grad(gs.x, v.x * fk + fb), jt_bn_act_grad(gs.y, v.y * fk + fb),
-            jt_bn_act_grad(gs.z, v.z * fk + fb), jt_bn_act_grad(gs.w, v.w * fk + fb));
+            jt_bn_act_grad(gs.x, (v.x - m) * fk + fb), jt_bn_act_grad(gs.y, (v.y - m) * fk + fb),
+            jt_bn_act_grad(gs.z, (v.z - m) * fk + fb), jt_bn_act_grad(gs.w, (v.w - m) * fk + fb));
         float k1 = coef[c], k2 = coef[%d + c], k3 = coef[%d + c];
         reinterpret_cast<float4*>(grad_x)[i] = make_float4(
             k1 * g.x + k2 * v.x + k3, k1 * g.y + k2 * v.y + k3,
             k1 * g.z + k2 * v.z + k3, k1 * g.w + k2 * v.w + k3);
-    """ % (channels, channels, 2 * channels)
+    """ % (channels, 2 * channels, channels, 2 * channels)
     grad_body = """
         float v = static_cast<float>(x[i]);
-        float g = jt_bn_act_grad(static_cast<float>(grad_y[i]), v * fcoef[c] + fcoef[%d + c]);
+        float g = jt_bn_act_grad(static_cast<float>(grad_y[i]), (v - fcoef[%d + c]) * fcoef[c] + fcoef[%d + c]);
         grad_x[i] = out0_type(coef[c] * g + coef[%d + c] * v + coef[%d + c]);
-    """ % (channels, channels, 2 * channels)
+    """ % (2 * channels, channels, channels, 2 * channels)
 
     statistics_launch = f"batch_norm_statistics<<<dim3({channels}, {segments}), {_THREADS}>>>(in0_p, out3_p);"
     statistics_v4 = ""
@@ -266,10 +271,10 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             f"else {statistics_launch}")
         sums_body = """
             float4 v = x[index], g = grad_y[index];
-            float d0 = jt_bn_act_grad(g.x, v.x * fk + fb);
-            float d1 = jt_bn_act_grad(g.y, v.y * fk + fb);
-            float d2 = jt_bn_act_grad(g.z, v.z * fk + fb);
-            float d3 = jt_bn_act_grad(g.w, v.w * fk + fb);
+            float d0 = jt_bn_act_grad(g.x, (v.x - center) * fk + fb);
+            float d1 = jt_bn_act_grad(g.y, (v.y - center) * fk + fb);
+            float d2 = jt_bn_act_grad(g.z, (v.z - center) * fk + fb);
+            float d3 = jt_bn_act_grad(g.w, (v.w - center) * fk + fb);
             local.a += (d0 + d1) + (d2 + d3);
             local.b += (d0 * (v.x - center) + d1 * (v.y - center))
                 + (d2 * (v.z - center) + d3 * (v.w - center));
@@ -298,10 +303,133 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             f"(const float4*)in1_p, in2_p, in5_p, out3_p);\n"
             f"else {sums_launch}")
 
+    use_l2_single = (channels >= 32 and count <= 1_000_000 and total < (1 << 31))
+    use_single_stats = use_l2_single and (channels >= 128 or count <= 250_000)
+
+    def _l2_loop(threads, width, body, pre=""):
+        plane = spatial // width
+        items = count // width
+        step_n, step_off = divmod(threads, plane)
+        return f"""
+                {{
+                int item = threadIdx.x;
+                int sample = item / {plane};
+                int offset = item - sample * {plane};
+                {pre}
+                #pragma unroll 4
+                for (; item < {items}; item += {threads}) {{
+                    int index = (sample * {channels} + c) * {plane} + offset;
+                    {body}
+                    sample += {step_n};
+                    offset += {step_off};
+                    if (offset >= {plane}) {{ offset -= {plane}; sample++; }}
+                }}
+                }}
+        """
+
     def statistics(x, weight, bias):
-        """mean, var, rstd and the (scale, shift) the apply uses."""
+        """mean, var, rstd and the (scale, bias, center) the apply uses."""
+        if use_single_stats:
+            st_threads = 512 if (count // vector) >= 8192 else 256
+            st_v4 = ""
+            st_launch = (
+                f"batch_norm_statistics_single<<<{channels}, {st_threads}>>>("
+                "in0_p, in1_p, in2_p, out0_p, out1_p, out2_p, out3_p);")
+            if vector == 4:
+                st_v4 = f"""
+                __global__ static void __launch_bounds__({st_threads}) batch_norm_statistics_single_v4(
+                        const float4* __restrict__ x, const in1_type* __restrict__ weight,
+                        const in2_type* __restrict__ bias, float* __restrict__ mean,
+                        float* __restrict__ var, float* __restrict__ rstd,
+                        float* __restrict__ coef) {{
+                    typedef cub::BlockReduce<JtBnWelford, {st_threads}> BlockReduce;
+                    __shared__ typename BlockReduce::TempStorage storage;
+                    int c = blockIdx.x;
+                    JtBnWelford local{{0.0f, 0.0f, 0.0f}};
+                    float cs1 = 0.0f, cs2 = 0.0f, cx0 = 0.0f;
+                    int ccnt = 0;
+                    {_l2_loop(st_threads, 4, '''
+                        float4 v = x[index];
+                        if (ccnt == 0) cx0 = v.x;
+                        float d0 = v.x - cx0, d1 = v.y - cx0, d2 = v.z - cx0, d3 = v.w - cx0;
+                        cs1 += (d0 + d1) + (d2 + d3);
+                        cs2 += (d0 * d0 + d1 * d1) + (d2 * d2 + d3 * d3);
+                        ccnt += 4;
+                        if (ccnt == 32) {
+                            float dm = cs1 * 0.03125f;
+                            JtBnWelford chunk{32.0f, cx0 + dm, fmaxf(0.0f, cs2 - cs1 * dm)};
+                            local = JtBnWelfordSum()(local, chunk);
+                            cs1 = 0.0f; cs2 = 0.0f; ccnt = 0;
+                        }
+                    ''')}
+                    if (ccnt > 0) {{
+                        float nf = (float)ccnt;
+                        float dm = cs1 / nf;
+                        JtBnWelford chunk{{nf, cx0 + dm, fmaxf(0.0f, cs2 - cs1 * dm)}};
+                        local = JtBnWelfordSum()(local, chunk);
+                    }}
+                    JtBnWelford tot = BlockReduce(storage).Reduce(local, JtBnWelfordSum());
+                    if (threadIdx.x == 0) {{
+                        float variance = tot.m2 / tot.n;
+                        float r = rsqrtf(variance + {eps:.9g}f);
+                        float k = r * static_cast<float>(weight[c]);
+                        mean[c] = tot.mean;
+                        var[c] = variance;
+                        rstd[c] = r;
+                        coef[c] = k;
+                        coef[{channels} + c] = static_cast<float>(bias[c]);
+                        coef[{2 * channels} + c] = tot.mean;
+                    }}
+                }}
+                """
+                st_launch = (
+                    f"if (((size_t)in0_p & 15) == 0) "
+                    f"batch_norm_statistics_single_v4<<<{channels}, {st_threads}>>>("
+                    f"(const float4*)in0_p, in1_p, in2_p, out0_p, out1_p, out2_p, out3_p);\n"
+                    f"else {st_launch}")
+            mean, var, rstd, coef = jt.code(
+                [(channels,), (channels,), (channels,), (3 * channels,)],
+                ["float32", "float32", "float32", "float32"],
+                [x, weight, bias],
+                cuda_header=header,
+                cuda_src=f"""
+                __global__ static void __launch_bounds__({st_threads}) batch_norm_statistics_single(
+                        const in0_type* __restrict__ x, const in1_type* __restrict__ weight,
+                        const in2_type* __restrict__ bias, float* __restrict__ mean,
+                        float* __restrict__ var, float* __restrict__ rstd,
+                        float* __restrict__ coef) {{
+                    typedef cub::BlockReduce<JtBnWelford, {st_threads}> BlockReduce;
+                    __shared__ typename BlockReduce::TempStorage storage;
+                    int c = blockIdx.x;
+                    JtBnWelford local{{0.0f, 0.0f, 0.0f}};
+                    {_l2_loop(st_threads, 1, '''
+                        float value = static_cast<float>(x[index]);
+                        local.n += 1.0f;
+                        float delta = value - local.mean;
+                        local.mean += delta * __frcp_rn(local.n);
+                        local.m2 += delta * (value - local.mean);
+                    ''')}
+                    JtBnWelford tot = BlockReduce(storage).Reduce(local, JtBnWelfordSum());
+                    if (threadIdx.x == 0) {{
+                        float variance = tot.m2 / tot.n;
+                        float r = rsqrtf(variance + {eps:.9g}f);
+                        float k = r * static_cast<float>(weight[c]);
+                        mean[c] = tot.mean;
+                        var[c] = variance;
+                        rstd[c] = r;
+                        coef[c] = k;
+                        coef[{channels} + c] = static_cast<float>(bias[c]);
+                        coef[{2 * channels} + c] = tot.mean;
+                    }}
+                }}
+                {st_v4}
+                {st_launch}
+                CHECK(0 == cudaGetLastError());
+                """,
+            )
+            return mean, var, rstd, coef
         mean, var, rstd, partial, coef = jt.code(
-            [(channels,), (channels,), (channels,), (3 * parts,), (2 * channels,)],
+            [(channels,), (channels,), (channels,), (3 * parts,), (3 * channels,)],
             ["float32", "float32", "float32", "float32", "float32"],
             [x, weight, bias],
             cuda_header=header,
@@ -350,7 +478,8 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                 var[c] = variance;
                 rstd[c] = r;
                 coef[c] = k;
-                coef[{channels} + c] = static_cast<float>(bias[c]) - total.mean * k;
+                coef[{channels} + c] = static_cast<float>(bias[c]);
+                coef[{2 * channels} + c] = total.mean;
             }}
             {statistics_launch}
             batch_norm_finish<<<{_per_channel(channels)}>>>(
@@ -367,8 +496,8 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                 cuda_header=header,
                 cuda_src=f"""
                 {_elementwise("batch_norm_apply_residual",
-                              "const in0_type* x, const in1_type* coef, "
-                              "const in2_type* r, out0_type* y",
+                              "const in0_type* __restrict__ x, const in1_type* __restrict__ coef, "
+                              "const in2_type* __restrict__ r, out0_type* __restrict__ y",
                               residual_body, residual_v4, total, spatial, channels, vector)}
                 {_launch("batch_norm_apply_residual", "in0_p, in1_p, in2_p, out0_p",
                          ("in0_p", "in2_p", "out0_p"), total, vector)}
@@ -380,7 +509,8 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             cuda_header=header,
             cuda_src=f"""
             {_elementwise("batch_norm_apply",
-                          "const in0_type* x, const in1_type* coef, out0_type* y",
+                          "const in0_type* __restrict__ x, const in1_type* __restrict__ coef, "
+                          "out0_type* __restrict__ y",
                           apply_body, apply_v4, total, spatial, channels, vector)}
             {_launch("batch_norm_apply", "in0_p, in1_p, out0_p",
                      ("in0_p", "out0_p"), total, vector)}
@@ -414,6 +544,134 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             if residual:
                 # relu's gradient, from the output; the residual's is the same.
                 grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
+            if use_l2_single:
+                # Single-kernel L2-resident backward: each block processes one
+                # channel's reduction immediately followed by its grad_x write
+                # while that channel's x and grad_y remain hot in L2 cache.
+                # Cap concurrent blocks so active channels fit inside ~52 MiB.
+                bytes_per_ch = max(count * 8, 1)
+                max_ch = max(16, (60 * 1024 * 1024) // bytes_per_ch)
+                grid_bwd = min(channels, max_ch)
+                bwd_threads = 512 if (count // vector) >= 8192 else 256
+                bwd_l2_v4 = ""
+                bwd_l2_launch = (
+                    f"batch_norm_backward_l2<<<{grid_bwd}, {bwd_threads}>>>("
+                    "in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, out1_p, out2_p);")
+                if vector == 4:
+                    bwd_l2_v4 = f"""
+                    __global__ static void __launch_bounds__({bwd_threads}) batch_norm_backward_l2_v4(
+                            const float4* __restrict__ grad_y, const float4* __restrict__ x,
+                            const in2_type* __restrict__ mean, const in3_type* __restrict__ rstd,
+                            const in4_type* __restrict__ weight, const in5_type* __restrict__ fcoef,
+                            float4* __restrict__ grad_x, out1_type* __restrict__ grad_weight,
+                            out2_type* __restrict__ grad_bias) {{
+                        typedef cub::BlockReduce<JtBnPair, {bwd_threads}> BlockReduce;
+                        __shared__ typename BlockReduce::TempStorage storage;
+                        __shared__ float s_k1, s_k2, s_k3;
+                        for (int c = blockIdx.x; c < {channels}; c += gridDim.x) {{
+                            float center = static_cast<float>(mean[c]);
+                            float fk = fcoef[c], fb = fcoef[{channels} + c];
+                            JtBnPair local{{0.0f, 0.0f}};
+                            {_l2_loop(bwd_threads, 4, '''
+                                float4 v = x[index], g = grad_y[index];
+                                float d0 = jt_bn_act_grad(g.x, (v.x - center) * fk + fb);
+                                float d1 = jt_bn_act_grad(g.y, (v.y - center) * fk + fb);
+                                float d2 = jt_bn_act_grad(g.z, (v.z - center) * fk + fb);
+                                float d3 = jt_bn_act_grad(g.w, (v.w - center) * fk + fb);
+                                local.a += (d0 + d1) + (d2 + d3);
+                                local.b += (d0 * (v.x - center) + d1 * (v.y - center))
+                                    + (d2 * (v.z - center) + d3 * (v.w - center));
+                            ''')}
+                            JtBnPair tot = BlockReduce(storage).Reduce(local, JtBnPairSum());
+                            if (threadIdx.x == 0) {{
+                                float r = static_cast<float>(rstd[c]);
+                                float sum_dy = tot.a;
+                                float sum_dy_xhat = tot.b * r;
+                                grad_bias[c] = out2_type(sum_dy);
+                                grad_weight[c] = out1_type(sum_dy_xhat);
+                                float k1 = r * static_cast<float>(weight[c]);
+                                float k2 = -k1 * r * sum_dy_xhat / {count}.0f;
+                                float k3 = -k1 * sum_dy / {count}.0f - k2 * center;
+                                s_k1 = k1; s_k2 = k2; s_k3 = k3;
+                            }}
+                            __syncthreads();
+                            float k1 = s_k1, k2 = s_k2, k3 = s_k3;
+                            {_l2_loop(bwd_threads, 4, '''
+                                float4 v = x[index], g = grad_y[index];
+                                float d0 = jt_bn_act_grad(g.x, (v.x - center) * fk + fb);
+                                float d1 = jt_bn_act_grad(g.y, (v.y - center) * fk + fb);
+                                float d2 = jt_bn_act_grad(g.z, (v.z - center) * fk + fb);
+                                float d3 = jt_bn_act_grad(g.w, (v.w - center) * fk + fb);
+                                grad_x[index] = make_float4(
+                                    k1 * d0 + k2 * v.x + k3, k1 * d1 + k2 * v.y + k3,
+                                    k1 * d2 + k2 * v.z + k3, k1 * d3 + k2 * v.w + k3);
+                            ''')}
+                            __syncthreads();
+                        }}
+                    }}
+                    """
+                    bwd_l2_launch = (
+                        f"if ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 15) == 0) "
+                        f"batch_norm_backward_l2_v4<<<{grid_bwd}, {bwd_threads}>>>("
+                        f"(const float4*)in0_p, (const float4*)in1_p, in2_p, in3_p, in4_p, in5_p, "
+                        f"(float4*)out0_p, out1_p, out2_p);\n"
+                        f"else {bwd_l2_launch}")
+                grad_x, grad_weight, grad_bias = jt.code(
+                    [grad_y.shape, weight.shape, weight.shape],
+                    [grad_y.dtype, weight.dtype, weight.dtype],
+                    [grad_y, x, mean, rstd, weight, fcoef],
+                    cuda_header=header,
+                    cuda_src=f"""
+                    __global__ static void __launch_bounds__({bwd_threads}) batch_norm_backward_l2(
+                            const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
+                            const in2_type* __restrict__ mean, const in3_type* __restrict__ rstd,
+                            const in4_type* __restrict__ weight, const in5_type* __restrict__ fcoef,
+                            out0_type* __restrict__ grad_x, out1_type* __restrict__ grad_weight,
+                            out2_type* __restrict__ grad_bias) {{
+                        typedef cub::BlockReduce<JtBnPair, {bwd_threads}> BlockReduce;
+                        __shared__ typename BlockReduce::TempStorage storage;
+                        __shared__ float s_k1, s_k2, s_k3;
+                        for (int c = blockIdx.x; c < {channels}; c += gridDim.x) {{
+                            float center = static_cast<float>(mean[c]);
+                            float fk = fcoef[c], fb = fcoef[{channels} + c];
+                            JtBnPair local{{0.0f, 0.0f}};
+                            {_l2_loop(bwd_threads, 1, '''
+                                float v = static_cast<float>(x[index]);
+                                float dy = jt_bn_act_grad(static_cast<float>(grad_y[index]),
+                                                          (v - center) * fk + fb);
+                                local.a += dy;
+                                local.b += dy * (v - center);
+                            ''')}
+                            JtBnPair tot = BlockReduce(storage).Reduce(local, JtBnPairSum());
+                            if (threadIdx.x == 0) {{
+                                float r = static_cast<float>(rstd[c]);
+                                float sum_dy = tot.a;
+                                float sum_dy_xhat = tot.b * r;
+                                grad_bias[c] = out2_type(sum_dy);
+                                grad_weight[c] = out1_type(sum_dy_xhat);
+                                float k1 = r * static_cast<float>(weight[c]);
+                                float k2 = -k1 * r * sum_dy_xhat / {count}.0f;
+                                float k3 = -k1 * sum_dy / {count}.0f - k2 * center;
+                                s_k1 = k1; s_k2 = k2; s_k3 = k3;
+                            }}
+                            __syncthreads();
+                            float k1 = s_k1, k2 = s_k2, k3 = s_k3;
+                            {_l2_loop(bwd_threads, 1, '''
+                                float v = static_cast<float>(x[index]);
+                                float dy = jt_bn_act_grad(static_cast<float>(grad_y[index]),
+                                                          (v - center) * fk + fb);
+                                grad_x[index] = out0_type(k1 * dy + k2 * v + k3);
+                            ''')}
+                            __syncthreads();
+                        }}
+                    }}
+                    {bwd_l2_v4}
+                    {bwd_l2_launch}
+                    CHECK(0 == cudaGetLastError());
+                    """,
+                )
+                grad_residual = (grad_y,) if residual else ()
+                return (grad_x, grad_weight, grad_bias) + grad_residual + (None,) * self.stats_given
             grad_x, grad_weight, grad_bias, partial, coef = jt.code(
                 [grad_y.shape, weight.shape, weight.shape,
                  (2 * parts,), (3 * channels,)],
@@ -432,7 +690,7 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                     {_channel_loop(channels, spatial, count, per_segment, '''
                         float v = static_cast<float>(x[index]);
                         float dy = jt_bn_act_grad(static_cast<float>(grad_y[index]),
-                                                  v * fk + fb);
+                                                  (v - center) * fk + fb);
                         local.a += dy;
                         local.b += dy * (v - center);
                     ''')}
@@ -564,6 +822,8 @@ def _batch_norm_nhwc_cls(count, channels, eps, act="", residual=False):
     if residual:
         assert act == "relu", act
         grad_act = _ACTIVATIONS[""][1]
+    # Center before scaling. Expanding the affine around zero can lose
+    # the learned bias or change the sign at a ReLU threshold.
     header = _header(_WELFORD, _PAIR) + f"""
     #define CHANNELS {channels}
     __device__ __forceinline__ float jt_bn_act(float z) {{ {forward_act} }}
@@ -635,7 +895,7 @@ for (int k = 0; k < 4; k++) m2[k] = shared[8 + k][ty + span][tx];""",
             float g[4] = {g4.x, g4.y, g4.z, g4.w}, v[4] = {v4.x, v4.y, v4.z, v4.w};
             #pragma unroll
             for (int k = 0; k < 4; k++) {
-                float d = jt_bn_act_grad(g[k], v[k] * fk[k] + fb[k]);
+                float d = jt_bn_act_grad(g[k], (v[k] - center[k]) * fk[k] + fb[k]);
                 a[k] += d;
                 b[k] += d * (v[k] - center[k]);
             }
@@ -661,9 +921,10 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
         "batch_norm_apply_nhwc", "const float* x, const float* coef, float* y", """
             float4 v = reinterpret_cast<const float4*>(x)[i];
             float4 k = jt_bn_ld4(coef, lane), b = jt_bn_ld4(coef + CHANNELS, lane);
+            float4 m = jt_bn_ld4(coef + 2 * CHANNELS, lane);
             reinterpret_cast<float4*>(y)[i] = make_float4(
-                jt_bn_act(v.x * k.x + b.x), jt_bn_act(v.y * k.y + b.y),
-                jt_bn_act(v.z * k.z + b.z), jt_bn_act(v.w * k.w + b.w));
+                jt_bn_act((v.x - m.x) * k.x + b.x), jt_bn_act((v.y - m.y) * k.y + b.y),
+                jt_bn_act((v.z - m.z) * k.z + b.z), jt_bn_act((v.w - m.w) * k.w + b.w));
         """)
     residual_kernel = elementwise(
         "batch_norm_apply_residual_nhwc",
@@ -671,9 +932,10 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
             float4 v = reinterpret_cast<const float4*>(x)[i];
             float4 s = reinterpret_cast<const float4*>(r)[i];
             float4 k = jt_bn_ld4(coef, lane), b = jt_bn_ld4(coef + CHANNELS, lane);
+            float4 m = jt_bn_ld4(coef + 2 * CHANNELS, lane);
             reinterpret_cast<float4*>(y)[i] = make_float4(
-                jt_bn_act(v.x * k.x + b.x + s.x), jt_bn_act(v.y * k.y + b.y + s.y),
-                jt_bn_act(v.z * k.z + b.z + s.z), jt_bn_act(v.w * k.w + b.w + s.w));
+                jt_bn_act((v.x - m.x) * k.x + b.x + s.x), jt_bn_act((v.y - m.y) * k.y + b.y + s.y),
+                jt_bn_act((v.z - m.z) * k.z + b.z + s.z), jt_bn_act((v.w - m.w) * k.w + b.w + s.w));
         """)
     backward_apply_kernel = elementwise(
         "batch_norm_backward_apply_nhwc",
@@ -681,12 +943,13 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
             float4 gs = reinterpret_cast<const float4*>(grad_y)[i];
             float4 v = reinterpret_cast<const float4*>(x)[i];
             float4 fk = jt_bn_ld4(fcoef, lane), fb = jt_bn_ld4(fcoef + CHANNELS, lane);
+            float4 m = jt_bn_ld4(fcoef + 2 * CHANNELS, lane);
             float4 k1 = jt_bn_ld4(coef, lane), k2 = jt_bn_ld4(coef + CHANNELS, lane);
             float4 k3 = jt_bn_ld4(coef + 2 * CHANNELS, lane);
-            float g0 = jt_bn_act_grad(gs.x, v.x * fk.x + fb.x);
-            float g1 = jt_bn_act_grad(gs.y, v.y * fk.y + fb.y);
-            float g2 = jt_bn_act_grad(gs.z, v.z * fk.z + fb.z);
-            float g3 = jt_bn_act_grad(gs.w, v.w * fk.w + fb.w);
+            float g0 = jt_bn_act_grad(gs.x, (v.x - m.x) * fk.x + fb.x);
+            float g1 = jt_bn_act_grad(gs.y, (v.y - m.y) * fk.y + fb.y);
+            float g2 = jt_bn_act_grad(gs.z, (v.z - m.z) * fk.z + fb.z);
+            float g3 = jt_bn_act_grad(gs.w, (v.w - m.w) * fk.w + fb.w);
             reinterpret_cast<float4*>(grad_x)[i] = make_float4(
                 k1.x * g0 + k2.x * v.x + k3.x, k1.y * g1 + k2.y * v.y + k3.y,
                 k1.z * g2 + k2.z * v.z + k3.z, k1.w * g3 + k2.w * v.w + k3.w);
@@ -695,7 +958,7 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
 
     def statistics(x, weight, bias):
         mean, var, rstd, partial, coef = jt.code(
-            [(channels,), (channels,), (channels,), (3 * parts,), (2 * channels,)],
+            [(channels,), (channels,), (channels,), (3 * parts,), (3 * channels,)],
             ["float32", "float32", "float32", "float32", "float32"],
             [x, weight, bias],
             cuda_header=header,
@@ -728,7 +991,8 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
                 var[c] = variance;
                 rstd[c] = r;
                 coef[c] = k;
-                coef[{channels} + c] = static_cast<float>(bias[c]) - total.mean * k;
+                coef[{channels} + c] = static_cast<float>(bias[c]);
+                coef[{2 * channels} + c] = total.mean;
             }}
             {{ auto jt_bn_error = cudaGetLastError(); CHECK(jt_bn_error == cudaSuccess) << "before batch norm statistics: " << cudaGetErrorString(jt_bn_error); }}
             batch_norm_statistics_nhwc<<<{grid}>>>(in0_p, out3_p);

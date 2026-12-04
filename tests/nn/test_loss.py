@@ -287,6 +287,24 @@ class TestLossReductionContract(unittest.TestCase):
                     reduce=reduce).numpy()
                 np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
+    def test_kl_div_zero_target_no_nan_forward_and_backward(self):
+        # Regression for #641: zero target probabilities must contribute 0
+        # instead of 0 * log(0) = NaN in both KLDivLoss and kl_div.
+        student = jnn.log_softmax(jt.array([3.0, 4.0, 5.0], dtype="float32")).start_grad()
+        teacher = jnn.softmax(jt.array([1.0, 1000.0, 2.0], dtype="float32"))
+        expected = float(-student.numpy()[1] / 3.0)
+        for reduction, denom in (("batchmean", 3.0), ("sum", 1.0), ("mean", 3.0)):
+            loss_mod = jnn.KLDivLoss(reduction=reduction)(student, teacher)
+            loss_fn = jnn.kl_div(student, teacher, reduction=reduction)
+            self.assertTrue(np.isfinite(float(loss_mod.item())))
+            np.testing.assert_allclose(loss_mod.numpy(), -student.numpy()[1] / denom, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(loss_fn.numpy(), loss_mod.numpy(), rtol=1e-5, atol=1e-5)
+        x = jt.array([[float("-inf"), -1.0, -2.0]], dtype="float32").start_grad()
+        t = jt.array([[0.0, 0.5, 0.5]], dtype="float32")
+        loss = jnn.KLDivLoss(reduction="sum")(x, t)
+        self.assertTrue(np.isfinite(float(loss.item())))
+        gx = jt.grad(loss, x).numpy()
+        np.testing.assert_allclose(gx, [[0.0, -0.5, -0.5]], rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

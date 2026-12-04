@@ -266,6 +266,8 @@ def install_with_registry(dist, torch_module=None, registry=None):
     tensor_experimental_mod._context_parallel = tensor_experimental_cp_mod
     tensor_experimental_mod.context_parallel = (
         _context_parallel.context_parallel)
+    tensor_experimental_mod.register_sharding = public_helpers.register_sharding
+    tensor_experimental_mod.local_map = public_helpers.local_map
     for context_parallel_mod in (tensor_experimental_attention_mod,
                                  tensor_experimental_cp_mod):
         context_parallel_mod.context_parallel = (

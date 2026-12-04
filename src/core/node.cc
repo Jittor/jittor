@@ -16,6 +16,10 @@ namespace jittor {
 
 // TEMP DIAGNOSTIC: see Node::erase_output. Cached because the erase path runs
 // for every edge of every node the liveness drain frees.
+static inline bool propagates_pending_to_inputs(const Node* n) {
+    return n->is_var() || !static_cast<const Op*>(n)->flag(OpFlags::_no_input_storage);
+}
+
 static bool h3_fuse_dump_on() {
     static const bool on = getenv("H3_FUSE_DUMP") != nullptr;
     return on;
@@ -313,7 +317,7 @@ void Node::free() {
         if (liveness.backward.active()) {
             enqueue_liveness(in.node, LivenessStep::release_backward);
         }
-        if (liveness.pending.active() && !is_finished())
+        if (liveness.pending.active() && !is_finished() && propagates_pending_to_inputs(this))
             enqueue_liveness(in.node, LivenessStep::release_pending);
     }
     _inputs.clear();
@@ -352,7 +356,7 @@ void Node::own_pending_liveness() {
     CHECK_EXIST;
     bool became_live = liveness.pending.own();
     // p2: an unfinished node with pending liveness keeps its inputs pending
-    if (became_live && !is_finished())
+    if (became_live && !is_finished() && propagates_pending_to_inputs(this))
         for (auto* in : inputs())
             enqueue_liveness(in, LivenessStep::own_pending);
 }
@@ -361,7 +365,7 @@ void Node::release_pending_liveness() {
     CHECK_EXIST;
     if (flags.get(NodeFlags::_queued_for_free)) return;
     bool became_dead = liveness.pending.release();
-    if (became_dead && !is_finished()) {
+    if (became_dead && !is_finished() && propagates_pending_to_inputs(this)) {
         for (auto* in : inputs())
             enqueue_liveness(in, LivenessStep::release_pending);
     }
@@ -521,13 +525,27 @@ void Node::release_both_liveness() {
     CHECK_EXIST;
     std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
     if (liveness_queue.empty() && free_buffer().empty()
-            && !flags.get(NodeFlags::_queued_for_free)
-            && liveness.forward.count() > 1 && liveness.backward.count() > 1
-            && liveness.pending.count() > 1) {
-        liveness.forward.release();
-        liveness.backward.release();
-        liveness.pending.release();
-        return;
+            && !flags.get(NodeFlags::_queued_for_free)) {
+        if (liveness.forward.count() > 1 && liveness.backward.count() > 1
+                && liveness.pending.count() > 1) {
+            liveness.forward.release();
+            liveness.backward.release();
+            liveness.pending.release();
+            return;
+        }
+        if (free_buffer_depth == 0 && is_var() && is_finished()
+                && _inputs.empty() && _outputs.empty()
+                && liveness.forward.count() == 1 && liveness.backward.count() == 1
+                && liveness.pending.count() == 1
+                && !((Var*)this)->flag(VarFlags::_kept)) {
+            liveness.forward.release();
+            liveness.backward.release();
+            liveness.pending.release();
+            flags.set(NodeFlags::_queued_for_free);
+            free_var((Var*)this);
+            delete this;
+            return;
+        }
     }
     SetupFreeBuffer setup_free_buffer;
     enqueue_liveness(this, LivenessStep::release_forward);
@@ -628,7 +646,7 @@ void Node::finish_pending_liveness() {
     SetupFreeBuffer setup_free_buffer;
     flags.set(NodeFlags::_finished);
     // p1 no longer holds once we are finished
-    if (liveness.pending.active())
+    if (liveness.pending.active() && propagates_pending_to_inputs(this))
         for (auto* in : inputs()) {
             enqueue_liveness(in, LivenessStep::release_pending);
         }
@@ -677,10 +695,12 @@ void Node::release_inputs() {
         if (!in.node->is_stop_grad() && in.node->liveness.forward.active())
             enqueue_liveness(this, LivenessStep::release_forward);
         in.node->erase_output(in.back_index);
-        if (liveness.backward.active()) {
+        bool backward_already_released = is_finished() && (is_var() || is_stop_grad())
+            && (!in.node->liveness.forward.active() || is_stop_grad());
+        if (liveness.backward.active() && !backward_already_released) {
             enqueue_liveness(in.node, LivenessStep::release_backward);
         }
-        if (liveness.pending.active())
+        if (!is_finished() && liveness.pending.active() && propagates_pending_to_inputs(this))
             enqueue_liveness(in.node, LivenessStep::release_pending);
     }
     _inputs.clear();
@@ -720,7 +740,7 @@ void Node::set_inputs(Node* const* nodes, size_t count) {
     // Take the new liveness before dropping the old edges, so that a node that
     // appears in both the old and the new input list never drops to zero.
     const bool b_active = liveness.backward.active();
-    const bool p_active = liveness.pending.active();
+    const bool p_active = liveness.pending.active() && propagates_pending_to_inputs(this);
     for (size_t i = 0; i < count; i++) {
         Node* node = nodes[i];
         if (!node->is_stop_grad() && node->liveness.forward.active())
@@ -753,7 +773,7 @@ void Node::add_inputs(const vector<Node*>& nodes) {
     ASSERT(!is_finished());
     std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
     const bool b_active = liveness.backward.active();
-    const bool p_active = liveness.pending.active();
+    const bool p_active = liveness.pending.active() && propagates_pending_to_inputs(this);
     for (Node* node : nodes) {
         if (!node->is_stop_grad() && node->liveness.forward.active())
             enqueue_liveness(this, LivenessStep::own_forward);

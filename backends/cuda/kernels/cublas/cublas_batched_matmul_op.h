@@ -18,13 +18,24 @@
 namespace jittor {
 
 struct CublasBatchedMatmulOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     Var* a, * b, * c;
     bool trans_a, trans_b;
+    float alpha;
+    bool sequence_major_output;
+    // Preserve the four-argument typed registration with unit scaling.
     CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b);
+    CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, float alpha);
+    CublasBatchedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, float alpha,
+                         bool sequence_major_output);
 
     const char* name() const override { return "cublas_batched_matmul"; }
+    bool is_plain_batched_matmul() const override {
+        return !trans_a && !trans_b && alpha == 1.0f;
+    }
     void infer_shape() override;
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
+    void run() override;
     DECLARE_jit_run;
 };
 

@@ -1,4 +1,6 @@
 #include "runtime/backend.h"
+#include "runtime/backend_streams.h"
+#include "runtime/device_state.h"
 #include "runtime/runtime.h"
 #include "runtime/executor_entry.h"
 #include "runtime/launch_diagnostics.h"
@@ -133,6 +135,14 @@ bool backend_get_deterministic_algorithms() {
     return backend.get_deterministic_algorithms();
 }
 
+bool backend_deterministic_algorithms_enabled() {
+    if (!runtime_device_state().use_cuda) return false;
+    const auto& backend = backend_ops(accelerator_backend_id());
+    if (!backend.get_deterministic_algorithms) return false;
+    if (backend.device_count && backend.device_count() <= 0) return false;
+    return backend.get_deterministic_algorithms();
+}
+
 static const BackendOps* graph_backend() {
     const auto id = accelerator_backend_id();
     if (id == BackendId::Cpu) return nullptr;
@@ -157,7 +167,10 @@ void* backend_graph_capture_end() {
 void backend_graph_launch(void* graph) {
     const auto* ops = graph_backend();
     if (!ops || !graph) return;
-    ops->graph_launch(graph, ops->current_device());
+    const int device = ops->current_device();
+    ops->graph_launch(graph, device);
+    if (device >= 0 && device < 64)
+        backend_compute_stream_release(1ull << device);
 }
 
 void backend_graph_release(void* graph) {

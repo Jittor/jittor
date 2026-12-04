@@ -806,6 +806,186 @@ class TestGraphReplay(unittest.TestCase):
         replay(self.feed[1])
         self.assertEqual(jt.flags.keep_graph, 0)
 
+    def test_reassigned_buffer_parameter_and_container_bindings_are_noticed(self):
+        # Replacing an attribute or container slot with a fresh Var/Module leaves
+        # the old captured holder intact; replay must guard current bindings too.
+        class _Rebindable(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("bias", jt.array([2.0]).stop_grad())
+                self.weights = nn.ParameterList([jt.array([1.0])])
+                self.layers = nn.Sequential(nn.Linear(1, 1))
+                self.layers[0].weight.assign(jt.ones((1, 1)))
+                self.layers[0].bias.assign(jt.zeros((1,)))
+                self.drop = nn.Dropout(p=1.0).eval()
+                self.extra = None
+                self.tag = 1
+
+            def execute(self, x):
+                y = self.layers(self.drop(x)) * self.weights[0] + self.bias
+                if self.extra is not None:
+                    y = y + self.extra
+                if hasattr(self, "added"):
+                    y = y + self.added
+                return y
+
+        x = jt.array([[1.0]])
+        x.sync(True, False)
+        model = _Rebindable()
+        replay = graph_replay(model, x)
+        try:
+            np.testing.assert_allclose(replay(x).numpy(), [[3.0]], rtol=1e-5)
+
+            # 1. Reassign registered buffer attribute with a fresh Var.
+            before = replay.stats["captured"]
+            model.bias = jt.array([5.0]).stop_grad()
+            np.testing.assert_allclose(replay(x).numpy(), [[6.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 2. Reassign ParameterList slot with a fresh Var.
+            before = replay.stats["captured"]
+            model.weights[0] = jt.array([3.0])
+            np.testing.assert_allclose(replay(x).numpy(), [[8.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 3. Reassign Sequential layer with a fresh submodule.
+            before = replay.stats["captured"]
+            new_linear = nn.Linear(1, 1)
+            new_linear.weight.assign(jt.full((1, 1), 2.0))
+            new_linear.bias.assign(jt.zeros((1,)))
+            model.layers[0] = new_linear
+            np.testing.assert_allclose(replay(x).numpy(), [[11.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 4. Replace None attribute with a Var.
+            before = replay.stats["captured"]
+            model.extra = jt.array([10.0]).stop_grad()
+            np.testing.assert_allclose(replay(x).numpy(), [[21.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 5. Delete an unrelated attribute while adding a brand-new Var attribute
+            #    so len(model.__dict__) stays unchanged.
+            before = replay.stats["captured"]
+            del model.tag
+            model.added = jt.array([4.0]).stop_grad()
+            np.testing.assert_allclose(replay(x).numpy(), [[25.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 6. Toggle a child submodule's training mode directly.
+            before = replay.stats["captured"]
+            model.drop.train()
+            np.testing.assert_allclose(replay(x).numpy(), [[19.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+        finally:
+            replay.invalidate()
+
+        # Automatic replay (stateless GraphReplay and stateful _PolicyStep) must
+        # also notice reassigned buffer attributes.
+        auto_model = _Buffered()
+        with jt.flag_scope(auto_graph_replay=1), jt.no_grad():
+            for _ in range(4):
+                np.testing.assert_allclose(auto_model(self.feed[0]).numpy(),
+                                           self.feed[0].numpy(), rtol=1e-5)
+            self.assertIsNotNone(auto_model.__dict__["_auto_graph_replay"].replay)
+            auto_model.scale = jt.full((8,), 4.0).stop_grad()
+            np.testing.assert_allclose(auto_model(self.feed[0]).numpy(),
+                                       self.feed[0].numpy() * 4.0, rtol=1e-5)
+            if auto_model.__dict__["_auto_graph_replay"].replay is not None:
+                auto_model.__dict__["_auto_graph_replay"].replay.invalidate()
+
+        policy_model, cache = _Buffered(), _KVCache()
+        with jt.flag_scope(auto_graph_replay=1), jt.no_grad():
+            for i in range(6):
+                np.testing.assert_allclose(policy_model(self.feed[i % len(self.feed)], cache=cache).numpy(),
+                                           self.feed[i % len(self.feed)].numpy(), rtol=1e-5)
+            steps = self._stateful_steps(policy_model)
+            self.assertEqual(len(steps), 1)
+            before = steps[0].stats["captured"]
+            policy_model.scale = jt.full((8,), 5.0).stop_grad()
+            np.testing.assert_allclose(policy_model(self.feed[1], cache=cache).numpy(),
+                                       self.feed[1].numpy() * 5.0, rtol=1e-5)
+            self.assertGreater(steps[0].stats["captured"], before)
+            steps[0].invalidate()
+
+    def test_aliased_arguments_preserve_identity_and_guard_signature(self):
+        class _AliasBranch(nn.Module):
+            def execute(self, a, b):
+                return a + 1.0 if a is b else a - 1.0
+
+        class _NestedAlias(nn.Module):
+            def execute(self, pair, mapping):
+                same_pair = pair[0] is pair[1]
+                same_map = mapping["left"] is mapping["right"]
+                return pair[0] + (10.0 if same_pair else 1.0) + (20.0 if same_map else 2.0)
+
+        x = jt.array([3.0]).stop_grad()
+        y = jt.array([3.0]).stop_grad()
+        jt.sync([x, y], True, False)
+
+        rep = graph_replay(_AliasBranch())
+        try:
+            np.testing.assert_allclose(rep(x, x).numpy(), [4.0])
+            np.testing.assert_allclose(rep(x, x).numpy(), [4.0])
+            self.assertEqual(rep.stats["captured"], 1)
+            np.testing.assert_allclose(rep(x, y).numpy(), [2.0])
+            np.testing.assert_allclose(rep(x, y).numpy(), [2.0])
+            self.assertEqual(rep.stats["captured"], 2)
+            np.testing.assert_allclose(rep(x, x).numpy(), [4.0])
+            self.assertEqual(rep.stats["captured"], 3)
+        finally:
+            rep.invalidate()
+
+        nested = graph_replay(_NestedAlias())
+        try:
+            np.testing.assert_allclose(nested([x, x], {"left": x, "right": x}).numpy(), [33.0])
+            np.testing.assert_allclose(nested([x, x], {"left": x, "right": x}).numpy(), [33.0])
+            np.testing.assert_allclose(nested([x, y], {"left": x, "right": y}).numpy(), [6.0])
+            np.testing.assert_allclose(nested([x, x], {"left": x, "right": y}).numpy(), [15.0])
+        finally:
+            nested.invalidate()
+
+    def test_inplace_argument_mutation_refuses_graph_replay(self):
+        class _MutateArg(nn.Module):
+            def execute(self, x):
+                x.assign(x + 1.0)
+                return x * 2.0
+
+        rep = graph_replay(_MutateArg())
+        try:
+            for val in (0.0, 2.0, 4.0):
+                arg = jt.array([val]).stop_grad()
+                out = rep(arg)
+                np.testing.assert_allclose(arg.numpy(), [val + 1.0])
+                np.testing.assert_allclose(out.numpy(), [(val + 1.0) * 2.0])
+            self.assertIsNotNone(rep.refused)
+            self.assertEqual(rep.stats["replayed"], 0)
+        finally:
+            rep.invalidate()
+
+    def test_layernorm_linear_follows_each_input_under_keep_graph(self):
+        class _NormLinear(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(8)
+                self.lin = nn.Linear(8, 8)
+
+            def execute(self, x):
+                return self.lin(self.norm(x))
+
+        model = _NormLinear().eval()
+        with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+            want = [model(f).numpy().copy() for f in self.feed]
+        replay = graph_replay(model)
+        try:
+            got = [replay(f).numpy().copy() for f in self.feed]
+            for actual, expected in zip(got, want):
+                np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+            self.assertEqual(len({g.tobytes() for g in got}), len(self.feed))
+            self.assertIsNone(replay.refused)
+            self.assertGreaterEqual(replay.stats["replayed"], len(self.feed))
+        finally:
+            replay.invalidate()
+
 
 # `check_accelerator(...).enabled`, not `machine_has_accelerator`: the
 # question a gate asks is whether CUDA is usable in *this build*, not
@@ -895,3 +1075,164 @@ def test_cpu_dynamic_ternary_condition_survives_replay_input_writes():
             assert replay.stats["replayed"] == len(feed)
         finally:
             replay.invalidate()
+
+
+def test_graph_replay_specializes_4d_shapes_only_during_capture():
+    observed = []
+
+    class Probe(nn.Module):
+        def execute(self, value):
+            observed.append(int(jt.flags.auto_compile_shapes_rank))
+            return value * 2 + 1
+
+    with jt.flag_scope(use_cuda=0, use_acl=0, auto_graph_replay=0, auto_compile_shapes_rank=8), jt.no_grad():
+        x = jt.array(np.ones((2, 2), dtype="float32"))
+        replay = GraphReplay(Probe())
+        try:
+            out = replay(x)
+            np.testing.assert_array_equal(out.numpy(), np.full((2, 2), 3., dtype="float32"))
+            assert observed == [8, 4]
+            assert int(jt.flags.auto_compile_shapes_rank) == 8
+        finally:
+            replay.invalidate()
+
+    observed.clear()
+    with jt.flag_scope(use_cuda=0, use_acl=0, auto_graph_replay=0, auto_compile_shapes_rank=0), jt.no_grad():
+        x = jt.array(np.ones((2, 2), dtype="float32"))
+        replay = GraphReplay(Probe())
+        try:
+            out = replay(x)
+            np.testing.assert_array_equal(out.numpy(), np.full((2, 2), 3., dtype="float32"))
+            assert observed == [0, 0]
+            assert int(jt.flags.auto_compile_shapes_rank) == 0
+        finally:
+            replay.invalidate()
+
+
+def test_graph_replay_folds_constant_parameter_and_mask_subgraphs():
+    class MaskedBias(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.table = jt.array(np.arange(16, dtype="float32").reshape(4, 4))
+            self.register_buffer("idx", jt.array(np.array([0, 2, 1, 3], dtype="int32")))
+
+        def execute(self, x):
+            bias = self.table[self.idx].transpose(1, 0).contiguous()
+            mask = jt.zeros((4, 4), dtype="float32")
+            mask[2:, :2] = -10.0
+            return x + bias + mask
+
+    with jt.flag_scope(use_cuda=0, use_acl=0, auto_graph_replay=0), jt.no_grad():
+        model = MaskedBias()
+        x1 = jt.array(np.ones((4, 4), dtype="float32"))
+        x2 = jt.array(np.full((4, 4), 2.0, dtype="float32"))
+        expected1 = model(x1).numpy()
+        expected2 = model(x2).numpy()
+        replay = GraphReplay(model)
+        try:
+            np.testing.assert_allclose(replay(x1).numpy(), expected1, rtol=1e-5, atol=1e-5)
+            # Both constant branches (indexed/transposed bias and setitem mask)
+            # must be folded into finished leaves so replay skips them.
+            out = replay._capture.outputs[0]
+            assert not out.is_finished
+            # Output is (x + bias) + mask; mask (rhs of outer add) and bias (rhs of inner add)
+            # must both be finished constant leaves.
+            assert out._input(1).is_finished
+            assert out._input(0)._input(1).is_finished
+            # In-place mutation of a guarded parameter must invalidate the folded graph.
+            before_captures = replay.stats["captured"]
+            model.table._write_inplace(np.full((4, 4), 5.0, dtype="float32"))
+            expected3 = model(x2).numpy()
+            np.testing.assert_allclose(replay(x2).numpy(), expected3, rtol=1e-5, atol=1e-5)
+            assert replay.stats["captured"] > before_captures
+        finally:
+            replay.invalidate()
+
+
+def test_graph_replay_does_not_fold_unguarded_external_tensor():
+    external = jt.array(np.full((4, 4), 3.0, dtype="float32"))
+    external.sync(True, False)
+
+    class UsesExternal(nn.Module):
+        def execute(self, x):
+            return x + (external * 2.0)
+
+    with jt.flag_scope(use_cuda=0, use_acl=0, auto_graph_replay=0), jt.no_grad():
+        model = UsesExternal()
+        x = jt.array(np.ones((4, 4), dtype="float32"))
+        replay = GraphReplay(model)
+        try:
+            np.testing.assert_allclose(replay(x).numpy(), np.full((4, 4), 7.0, dtype="float32"))
+            external._write_inplace(np.full((4, 4), 10.0, dtype="float32"))
+            np.testing.assert_allclose(replay(x).numpy(), np.full((4, 4), 21.0, dtype="float32"))
+        finally:
+            replay.invalidate()
+
+
+def test_step_capture_folds_stateless_inference_constants_and_guards_mutation():
+    from jittor._runtime.step_capture import StepCapture
+
+    table = jt.array(np.arange(16, dtype="float32").reshape(4, 4))
+    idx = jt.array(np.array([0, 2, 1, 3], dtype="int32"))
+    jt.sync([table, idx], True, False)
+
+    def forward(x):
+        bias = table[idx].transpose(1, 0).contiguous()
+        mask = jt.zeros((4, 4), dtype="float32")
+        mask[2:, :2] = -10.0
+        return x + bias + mask
+
+    with jt.flag_scope(use_cuda=0, use_acl=0, auto_graph_replay=0), jt.no_grad():
+        x1 = jt.array(np.ones((4, 4), dtype="float32"))
+        x2 = jt.array(np.full((4, 4), 2.0, dtype="float32"))
+        want1 = forward(x1).numpy()
+        want2 = forward(x2).numpy()
+        step = StepCapture(forward, record=False)
+        try:
+            # First call is eager warmup, second captures and folds constants.
+            np.testing.assert_allclose(step(x1).numpy(), want1, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(step(x2).numpy(), want2, rtol=1e-5, atol=1e-5)
+            assert step.stats["captured"] == 1
+            out = step._capture.outputs[0]
+            assert not out.is_finished
+            assert out._input(1).is_finished
+            assert out._input(0)._input(1).is_finished
+            # In-place mutation of a folded leaf invalidates the capture.
+            table._write_inplace(np.full((4, 4), 5.0, dtype="float32"))
+            want3 = forward(x2).numpy()
+            np.testing.assert_allclose(step(x2).numpy(), want3, rtol=1e-5, atol=1e-5)
+            assert step.stats["captured"] == 2
+        finally:
+            step.invalidate()
+
+
+def test_step_capture_checks_versions_only_for_folded_dependencies():
+    from jittor._runtime.step_capture import StepCapture
+
+    devices = [0]
+    if _test_capability.check_accelerator("cuda", backend=jt).enabled:
+        devices.append(1)
+    for use_cuda in devices:
+        with jt.flag_scope(use_cuda=use_cuda, use_acl=0, auto_graph_replay=0,
+                           backend_fallback="error"), jt.no_grad():
+            table = jt.full((4, 4), 2.0)
+            live = jt.full((4, 4), 3.0)
+            x = jt.full((4, 4), 1.0)
+            jt.sync([table, live, x], bool(use_cuda), False)
+
+            def forward(value):
+                return (value + table * table) * live
+
+            step = StepCapture(forward, record=bool(use_cuda))
+            try:
+                for _ in range(6):
+                    np.testing.assert_array_equal(step(x).numpy(), np.full((4, 4), 15.0))
+                assert {value.var_ptr for value, _, _ in step._capture.folded_leaves} == {table.var_ptr}
+                live._write_inplace(np.full((4, 4), 5.0, dtype="float32"))
+                np.testing.assert_array_equal(step(x).numpy(), np.full((4, 4), 25.0))
+                assert step.stats["captured"] == 1
+                table._write_inplace(np.full((4, 4), 4.0, dtype="float32"))
+                np.testing.assert_array_equal(step(x).numpy(), np.full((4, 4), 85.0))
+                assert step.stats["captured"] == 2
+            finally:
+                step.invalidate()

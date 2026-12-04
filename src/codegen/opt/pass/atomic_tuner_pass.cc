@@ -7,13 +7,19 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <algorithm>
+#include <cstring>
 #include <sstream>
+#include <unordered_set>
 #include <omp.h>
 #include "core/var.h"
+#include "ops/op_register.h"
 #include "codegen/opt/expr.h"
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/atomic_tuner_pass.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
+#include "runtime/backend.h"
+#include "utils/str_utils.h"
 
 namespace jittor {
 
@@ -82,9 +88,299 @@ string get_reduce_init_code(Op* op, Var* var, bool is_cuda) {
 // range declarations at the call site:
 //   loop_orders     -- for each rewritten kernel, the new loop order
 //   loop_func_names -- the name of the kernel function it belongs to
+struct DirectReduceFlush {
+    KernelIR* ir;
+    string dst;
+    string store_val;
+    bool is_add;
+    bool warp_shuffleable;
+    bool needs_ordered_float_atomic;
+};
+
+struct DirectReduceInfo {
+    bool eligible = false;
+    vector<DirectReduceFlush> flushes;
+    std::unordered_set<string> output_ptrs;
+};
+
+static bool reduce_ident_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+static bool is_plain_ident(const string& s) {
+    if (s.empty() || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+    for (char c : s)
+        if (!reduce_ident_char(c)) return false;
+    return true;
+}
+
+static bool is_warp_shuffleable_dtype(NanoString dtype) {
+    return dtype == ns_float32 || dtype == ns_float64
+        || dtype == ns_float16 || dtype == ns_bfloat16
+        || dtype == ns_int32 || dtype == ns_int64
+        || dtype == ns_uint32 || dtype == ns_uint64
+        || dtype == ns_complex64 || dtype == ns_complex128;
+}
+
+static string reduce_substitute(const string& s, const unordered_map<string, string>& defs, int depth = 0) {
+    if (depth > 16) return s;
+    string out;
+    for (size_t i = 0; i < s.size();) {
+        if (reduce_ident_char(s[i]) && !isdigit((unsigned char)s[i])) {
+            size_t j = i;
+            while (j < s.size() && reduce_ident_char(s[j])) j++;
+            string id = s.substr(i, j - i);
+            auto it = defs.find(id);
+            if (it == defs.end()) {
+                out += id;
+            } else {
+                string sub = strip(reduce_substitute(it->second, defs, depth + 1));
+                if (!sub.empty() && sub[0] == '+') sub = "0 " + sub;
+                out += "(" + sub + ")";
+            }
+            i = j;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+static string replace_ident_exact(const string& s, const string& from, const string& to) {
+    string out;
+    for (size_t i = 0; i < s.size();) {
+        if (reduce_ident_char(s[i]) && !isdigit((unsigned char)s[i])) {
+            size_t j = i;
+            while (j < s.size() && reduce_ident_char(s[j])) j++;
+            string id = s.substr(i, j - i);
+            out += (id == from) ? to : id;
+            i = j;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+struct ReduceVecAccess { size_t begin, close; string name; };
+static vector<ReduceVecAccess> reduce_vec_accesses(const string& code,
+                                                   const unordered_map<string, string>& pointers) {
+    vector<ReduceVecAccess> found;
+    for (size_t i = 0; i < code.size(); i++) {
+        if (!reduce_ident_char(code[i]) || (i && reduce_ident_char(code[i - 1]))) continue;
+        size_t j = i;
+        while (j < code.size() && reduce_ident_char(code[j])) j++;
+        if (j < code.size() && code[j] == '[' && pointers.count(code.substr(i, j - i))) {
+            int depth = 0;
+            size_t k = j;
+            for (; k < code.size(); k++) {
+                if (code[k] == '[') depth++;
+                if (code[k] == ']' && --depth == 0) break;
+            }
+            if (k >= code.size()) return {};
+            found.push_back({i, k, code.substr(i, j - i)});
+        }
+        i = j - 1;
+    }
+    return found;
+}
+
+// Vectorize unit-stride contiguous input loads inside the hoisted inner
+// reduction loop of a CUDA kernel (e.g. 128-bit uint4 for 8x bf16/fp16 or
+// 4x fp32). Inserts a vectorized main loop right before the inner loop and
+// adjusts the original inner loop to handle only the tail (or the full range
+// when a row start is not aligned).
+static void vectorize_reduce_loop(Pass* pass, KernelIR* func, const vector<KernelIR*>& loops,
+                                  const DirectReduceInfo& dinfo) {
+    if (pass->op->execution_backend() != BackendId::Cuda) return;
+    if (loops.size() < 2) return;
+    KernelIR* inner_loop = loops.back();
+    if (inner_loop->type != KernelIRType::loop || !inner_loop->has_attr(kir::lvalue)
+            || !inner_loop->has_attr(kir::rvalue) || inner_loop->inner.size() != 3)
+        return;
+    const string lv = inner_loop->attrs[kir::lvalue];
+    const string range_expr = inner_loop->attrs[kir::rvalue];
+    if (inner_loop->inner[0]->type != KernelIRType::define
+            || !inner_loop->inner[0]->has_attr(kir::rvalue)
+            || !inner_loop->inner[0]->has_attr(kir::dtype))
+        return;
+    const string tid_var = strip(inner_loop->inner[0]->attrs[kir::rvalue]);
+    const string index_t = strip(inner_loop->inner[0]->attrs[kir::dtype]);
+    if (!is_plain_ident(tid_var)) return;
+    const string step_code = strip(inner_loop->inner[2]->attrs[kir::code]);
+    const string step_prefix = lv + "+=";
+    if (!startswith(step_code, step_prefix) || !endswith(step_code, ";")) return;
+    const string tnum_var = strip(step_code.substr(step_prefix.size(),
+                                                   step_code.size() - step_prefix.size() - 1));
+    if (!is_plain_ident(tnum_var)) return;
+
+    // Require straight-line inner loop body without nested control flow or atomics.
+    for (auto& c : inner_loop->children) {
+        if (c->type == KernelIRType::loop || c->type == KernelIRType::branch
+                || c->type == KernelIRType::func || c->has_attr(kir::has_bc))
+            return;
+        if (c->has_attr(kir::code) && c->attrs[kir::code].find("atomic") != string::npos)
+            return;
+    }
+
+    unordered_map<string, string> pointers;
+    for (auto& a : func->inner) {
+        if (a->type != KernelIRType::define) continue;
+        string dtype = a->get_attr(kir::dtype), name = a->get_attr(kir::lvalue);
+        if (name.size() < 2 || name.back() != 'p' || dtype.find('*') == string::npos) continue;
+        dtype = strip(dtype.substr(0, dtype.find('*')));
+        pointers[name] = dtype;
+    }
+    if (pointers.empty()) return;
+
+    unordered_map<string, string> defs;
+    std::unordered_set<string> inner_defs;
+    for (auto& c : func->children) {
+        if (c.get() == loops[0]) break;
+        if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+            defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+    }
+    for (size_t li = 0; li + 1 < loops.size(); li++) {
+        for (auto& c : loops[li]->before)
+            if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+                defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+        for (auto& c : loops[li]->children) {
+            if (c.get() == loops[li + 1]) break;
+            if (c->type == KernelIRType::define && c->has_attr(kir::rvalue))
+                defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+        }
+    }
+    for (auto& c : inner_loop->children) {
+        if (c->type == KernelIRType::define && c->has_attr(kir::rvalue)) {
+            defs[c->attrs[kir::lvalue]] = c->attrs[kir::rvalue];
+            inner_defs.insert(c->attrs[kir::lvalue]);
+        }
+    }
+    for (auto& c : inner_loop->children) {
+        if (c->type != KernelIRType::none || !c->has_attr(kir::code)) continue;
+        auto& code = c->attrs[kir::code];
+        size_t j = 0;
+        while (j < code.size() && reduce_ident_char(code[j])) j++;
+        size_t k = j;
+        while (k < code.size() && code[k] == ' ') k++;
+        if (j && k < code.size() && (code[k] == '=' || (k + 1 < code.size() && code[k + 1] == '=' && strchr("+-*/%&|^", code[k]))))
+            defs.erase(code.substr(0, j));
+    }
+
+    unordered_map<string, string> ptr_base0;
+    std::unordered_set<string> rejected;
+    for (auto& c : inner_loop->children) {
+        for (const char* attr : {kir::code, kir::rvalue}) {
+            if (!c->has_attr(attr)) continue;
+            auto& code = c->attrs[attr];
+            for (auto& a : reduce_vec_accesses(code, pointers)) {
+                if (dinfo.output_ptrs.count(a.name)) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                if (attr == kir::code && a.begin == 0) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                size_t before = a.begin;
+                while (before && (code[before - 1] == ' ' || code[before - 1] == '(')) before--;
+                if (before && code[before - 1] == '&') {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                string index = code.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1);
+                string resolved = strip(reduce_substitute(index, defs));
+                if (!resolved.empty() && resolved[0] == '+') resolved = "0 " + resolved;
+                if (resolved.find_first_not_of(" +-*()_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != string::npos) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                string base0_raw = replace_ident_exact(resolved, lv, "0");
+                auto base0_e = expr::make(base0_raw)->expand()->simplify();
+                string base0 = base0_e->to_string();
+                if (!expr::match(expr::make(resolved).get(),
+                                 expr::make("(" + base0 + ")+(" + lv + ")").get())) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                bool base_ok = true;
+                base0_e->dfs([&](expr::Expr* sym) {
+                    if (sym->is_sym() && (sym->str == lv || inner_defs.count(sym->str)))
+                        base_ok = false;
+                });
+                if (!base_ok) {
+                    rejected.insert(a.name);
+                    continue;
+                }
+                auto it = ptr_base0.find(a.name);
+                if (it == ptr_base0.end()) {
+                    ptr_base0[a.name] = base0;
+                } else if (it->second != base0) {
+                    rejected.insert(a.name);
+                }
+            }
+        }
+    }
+
+    int widest = 0;
+    vector<string> vec_ptrs;
+    unordered_map<string, int> ptr_dsize;
+    for (auto& kv : ptr_base0) {
+        if (rejected.count(kv.first)) continue;
+        uint op_id, opvar_id; Op* vop; Var* var;
+        string name = kv.first.substr(0, kv.first.size() - 1);
+        if (!pass->pm->oc->try_get_op_var_by_name(name, op_id, opvar_id, vop, var)) continue;
+        int ds = (int)var->dsize();
+        if (ds != 1 && ds != 2 && ds != 4) continue;
+        ptr_dsize[kv.first] = ds;
+        widest = std::max(widest, ds);
+        vec_ptrs.push_back(kv.first);
+    }
+    if (vec_ptrs.empty() || widest == 0 || widest > 4) return;
+    int lanes = 16 / widest;
+    if (lanes < 2) return;
+    std::sort(vec_ptrs.begin(), vec_ptrs.end());
+    const string V = S(lanes);
+
+    string body;
+    for (auto& c : inner_loop->children) {
+        string text = c->to_string();
+        auto acc = reduce_vec_accesses(text, pointers);
+        for (int i = (int)acc.size() - 1; i >= 0; i--) {
+            auto& a = acc[i];
+            if (std::find(vec_ptrs.begin(), vec_ptrs.end(), a.name) == vec_ptrs.end()) continue;
+            text = text.substr(0, a.begin) + "reinterpret_cast<const " + pointers[a.name]
+                + "*>(&_vr_raw_" + a.name + ")[_vr_k]" + text.substr(a.close + 1);
+        }
+        body += text + "\n";
+    }
+
+    string base_defs, aligned = "true", loads;
+    for (auto& p : vec_ptrs) {
+        int bytes = lanes * ptr_dsize[p];
+        if (bytes != 16 && bytes != 8 && bytes != 4 && bytes != 2) return;
+        string vtype = bytes == 16 ? "uint4" : bytes == 8 ? "uint2" : bytes == 4 ? "unsigned int" : "unsigned short";
+        base_defs += index_t + " _vr_base_" + p + " = " + ptr_base0[p] + ";\n";
+        aligned += " && ((size_t)(" + p + " + _vr_base_" + p + ") & " + S(bytes - 1) + "u) == 0";
+        loads += vtype + " _vr_raw_" + p + " = *reinterpret_cast<const " + vtype + "*>("
+            + p + " + (_vr_base_" + p + " + _vr_iv * " + V + "));\n";
+    }
+    string vec_code = base_defs
+        + index_t + " _vr_vecs = (" + aligned + ") ? (" + range_expr + ") / " + V + " : 0;\n"
+        + "for (" + index_t + " _vr_iv = " + tid_var + "; _vr_iv < _vr_vecs; _vr_iv += " + tnum_var + ") {\n"
+        + loads
+        + "#pragma unroll\nfor (int _vr_k = 0; _vr_k < " + V + "; _vr_k++) {\n"
+        + index_t + " " + lv + " = _vr_iv * " + V + " + _vr_k;\n"
+        + body + "}\n}\n";
+    inner_loop->push_back(vec_code, &inner_loop->before, true);
+    inner_loop->inner[0]->attrs[kir::rvalue] = "_vr_vecs * " + V + " + " + tid_var;
+}
+
 static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
-                        vector<vector<int>>& loop_orders, vector<string>& loop_func_names) {
+                        vector<vector<int>>& loop_orders, vector<string>& loop_func_names,
+                        vector<DirectReduceInfo>& direct_infos) {
     LOGvvvv << "tune_atomic" << func->children;
+    int top_level_loops = 0;
+    for (auto& c : func->children)
+        if (c->type == KernelIRType::loop) top_level_loops++;
     // loop_lvalues[i]: induction variable of the i-th loop of the nest,
     // counted from the outside in, in the *original* order
     vector<string> loop_lvalues;
@@ -174,6 +470,9 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
         for (int j = (int)order.size() - 1; j >= (int)split_pos; j--) new_order.push_back(order[j]);
         loop_orders.push_back(new_order);
         loop_func_names.push_back(func->attrs[kir::lvalue]);
+        direct_infos.emplace_back();
+        auto& dinfo = direct_infos.back();
+        dinfo.eligible = is_cuda && top_level_loops == 1 && loops.size() >= 2;
 
         // Interchange the loop headers so that nesting position p holds the
         // loop named loop_lvalues[order[p]].
@@ -189,6 +488,12 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
 
         for (uint ai = 0; ai < atomic_stmts.size(); ai++) {
             KernelIR* stmt = atomic_stmts[ai];
+            for (KernelIR* p = stmt->father; p && p != func; p = p->father) {
+                if (p->type == KernelIRType::branch) {
+                    dinfo.eligible = false;
+                    break;
+                }
+            }
             auto rely = split(stmt->get_attr(kir::rely), ",");
             // innermost nesting position this atomic's address depends on
             int last_rely_pos = -1;
@@ -208,7 +513,9 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             //   cpu_flush / cuda_flush   the single atomic emitted afterwards
             auto try_atomic = [&](const string& acc_code, const vector<string>& syms,
                                   const string& cpu_pat, const string& cuda_pat,
-                                  const string& cpu_flush, const string& cuda_flush) -> bool {
+                                  const string& cpu_flush, const string& cuda_flush,
+                                  bool is_add_op = false,
+                                  const string& direct_val_tmpl = "") -> bool {
                 auto pattern = is_cuda ? expr::make(cuda_pat) : expr::make(cpu_pat);
                 if (!expr::match(e.get(), pattern.get(), syms, {}, matches)) return false;
                 unordered_map<string, string> smap;
@@ -223,7 +530,10 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 ASSERT(index_def != nullptr);
                 // the address already changes in the innermost dependent loop,
                 // so there is nothing to hoist
-                if (last_rely_pos >= 0 && index_def->father == loops[last_rely_pos]) return true;
+                if (last_rely_pos >= 0 && index_def->father == loops[last_rely_pos]) {
+                    dinfo.eligible = false;
+                    return true;
+                }
                 auto& target = loops.at(last_rely_pos + 1);
                 target->push_back(OpCompiler::precompile(smap, is_cuda ? cuda_flush : cpu_flush) + ";",
                                   &target->after);
@@ -232,6 +542,38 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 Var* var;
                 // ptr is "op{i}_{name}p"; drop the trailing 'p' to get the var
                 pass->pm->oc->get_op_var_by_name(ptr.substr(0, ptr.length() - 1), op_id, opvar_id, op, var);
+                // Ordered-int float atomicMax/atomicMin relies on FloatAtomicFixPass
+                // (which runs after AtomicTunerPass) matching a bare cuda_atomic_max/min
+                // statement, encoding the init kernel, and appending fix_float().
+                // Wrapping it in `if (tnum==1) ... else cuda_atomic_min(...)` hides it
+                // from FloatAtomicFixPass and leaves negative floats in ordered-int form.
+                const bool needs_ordered_float_atomic =
+                    is_cuda
+                    && backend_ops(pass->op->execution_backend()).execution.ordered_float_atomics
+                    && (var->dtype() == ns_float32 || var->dtype() == ns_float64)
+                    && (startswith(cuda_pat, "cuda_atomic_max(")
+                        || startswith(cuda_pat, "cuda_atomic_min("));
+                if (!is_cuda || !op->is_op(op_ids::reduce())
+                        || last_rely_pos != (int)loops.size() - 2
+                        || direct_val_tmpl.empty()
+                        || needs_ordered_float_atomic) {
+                    dinfo.eligible = false;
+                } else {
+                    bool ordered_float_minmax = is_cuda
+                        && backend_ops(op->execution_backend()).execution.ordered_float_atomics
+                        && (var->dtype() == ns_float32 || var->dtype() == ns_float64)
+                        && (startswith(cuda_flush, "cuda_atomic_max(")
+                            || startswith(cuda_flush, "cuda_atomic_min("));
+                    dinfo.output_ptrs.insert(ptr);
+                    dinfo.flushes.push_back({
+                        target->after.back().get(),
+                        dst,
+                        OpCompiler::precompile(smap, direct_val_tmpl),
+                        is_add_op,
+                        is_warp_shuffleable_dtype(var->dtype()),
+                        ordered_float_minmax,
+                    });
+                }
                 auto init_code = get_reduce_init_code(op, var, is_cuda);
                 if (var->dtype() != op->input(0)->dtype()) {
                     // accumulate in the output dtype, not the input one
@@ -255,41 +597,83 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             // atomic below would never see one.
             if (try_atomic(tmp_name + "=" + tmp_name + "+@b", {"a", "b"},
                     "cpu_atomic_add(&a,b)", "atomicAdd(&a,b)",
-                    "cpu_atomic_add(&@a," + tmp_name + ")", "atomicAdd(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_add(&@a," + tmp_name + ")", "atomicAdd(&@a," + tmp_name + ")",
+                    true, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "-@b", {"a", "b"},
                     "cpu_atomic_sub(&a,b)", "atomicSub(&a,b)",
                     "cpu_atomic_sub(&@a," + tmp_name + ")", "atomicSub(&@a," + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "*@b", {"a", "b"},
                     "cpu_atomic_mul(&a,b)", "cuda_atomic_mul(&a,b)",
-                    "cpu_atomic_mul(&@a," + tmp_name + ")", "cuda_atomic_mul(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_mul(&@a," + tmp_name + ")", "cuda_atomic_mul(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=jittor::_max(@T@@(" + tmp_name + "),@T@@(@b))", {"a", "b", "T"},
                     "cpu_atomic_max(&a,T(b))", "cuda_atomic_max(&a,T(b))",
-                    "cpu_atomic_max(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_max(&@a,@T@@(" + tmp_name + "))") ||
+                    "cpu_atomic_max(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_max(&@a,@T@@(" + tmp_name + "))",
+                    false, "@T@@(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=jittor::_min(@T@@(" + tmp_name + "),@T@@(@b))", {"a", "b", "T"},
                     "cpu_atomic_min(&a,T(b))", "cuda_atomic_min(&a,T(b))",
-                    "cpu_atomic_min(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_min(&@a,@T@@(" + tmp_name + "))") ||
+                    "cpu_atomic_min(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_min(&@a,@T@@(" + tmp_name + "))",
+                    false, "@T@@(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "&@b", {"a", "b"},
                     "cpu_atomic_and(&a,b)", "atomicAnd(&a,b)",
-                    "cpu_atomic_and(&@a," + tmp_name + ")", "atomicAnd(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_and(&@a," + tmp_name + ")", "atomicAnd(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "|@b", {"a", "b"},
                     "cpu_atomic_or(&a,b)", "atomicOr(&a,b)",
-                    "cpu_atomic_or(&@a," + tmp_name + ")", "atomicOr(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_or(&@a," + tmp_name + ")", "atomicOr(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "^@b", {"a", "b"},
                     "cpu_atomic_xor(&a,b)", "atomicXor(&a,b)",
-                    "cpu_atomic_xor(&@a," + tmp_name + ")", "atomicXor(&@a," + tmp_name + ")") ||
+                    "cpu_atomic_xor(&@a," + tmp_name + ")", "atomicXor(&@a," + tmp_name + ")",
+                    false, tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "&&@b", {"a", "b"},
                     "cpu_atomic_and(&a,bool(b))", "atomicAnd(&a,bool(b))",
-                    "cpu_atomic_and(&@a,bool(" + tmp_name + "))", "atomicAnd(&@a,bool(" + tmp_name + "))") ||
+                    "cpu_atomic_and(&@a,bool(" + tmp_name + "))", "atomicAnd(&@a,bool(" + tmp_name + "))",
+                    false, "bool(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "||@b", {"a", "b"},
                     "cpu_atomic_or(&a,bool(b))", "atomicOr(&a,bool(b))",
-                    "cpu_atomic_or(&@a,bool(" + tmp_name + "))", "atomicOr(&@a,bool(" + tmp_name + "))") ||
+                    "cpu_atomic_or(&@a,bool(" + tmp_name + "))", "atomicOr(&@a,bool(" + tmp_name + "))",
+                    false, "bool(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=((bool(" + tmp_name + "))!=(bool(@b)))", {"a", "b"},
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))",
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))"))
                 continue;
             LOGf << "Atomic not match" << e;
         }
+        if (is_cuda && dinfo.eligible) {
+            vectorize_reduce_loop(pass, func, loops, dinfo);
+        }
     }
+}
+
+static bool is_pure_reduce_init_kernel(KernelIR* init_func,
+                                       const std::unordered_set<string>& output_ptrs) {
+    bool ok = true;
+    int writes = 0;
+    init_func->dfs([&](unique_ptr<KernelIR>& node) {
+        if (!ok) return;
+        if (node->type == KernelIRType::branch) {
+            ok = false;
+            return;
+        }
+        if (!node->has_attr(kir::code)) return;
+        const auto& code = node->attrs[kir::code];
+        if (code.find("atomic") != string::npos) {
+            ok = false;
+            return;
+        }
+        auto eq = code.find('=');
+        auto br = code.find('[');
+        if (br == string::npos || eq == string::npos || br > eq) return;
+        string lhs = strip(code.substr(0, br));
+        string rhs = code.substr(eq + 1);
+        if (rhs.find('[') != string::npos || !output_ptrs.count(lhs)) {
+            ok = false;
+            return;
+        }
+        writes++;
+    });
+    return ok && writes >= (int)output_ptrs.size();
 }
 
 void AtomicTunerPass::run() {
@@ -299,10 +683,11 @@ void AtomicTunerPass::run() {
     if (!parallel) return;
     vector<vector<int>> loop_orders;
     vector<string> loop_func_names;
+    vector<DirectReduceInfo> direct_infos;
     for (uint i = 0; i < ir->before.size(); i++) {
         auto& kernel = ir->before[i];
         if (kernel->get_attr(kir::dtype).find("__global__ void") == string::npos) continue;
-        tune_atomic(this, kernel.get(), is_cuda, loop_orders, loop_func_names);
+        tune_atomic(this, kernel.get(), is_cuda, loop_orders, loop_func_names, direct_infos);
     }
     // tune_atomic reordered the loops inside each kernel; the thread range
     // declarations at the call site (tn0, tn1, ...) have to follow, because
@@ -339,37 +724,181 @@ void AtomicTunerPass::run() {
             call->rebuild_scope();
             if (para_opt_level <= 3) {
                 // The innermost loop after reordering is the one carrying the
-                // atomic. Giving it every remaining thread makes the atomic
-                // contend with itself, so cap it at a quarter of its range and
-                // hand the threads back to the outer dimensions.
-                int max_tn = 0;
-                int max_pos = 0;
-                for (uint j = 0; j < loop_orders[fi].size(); j++)
-                    if (loop_orders[fi][j] > max_tn) {
-                        max_tn = loop_orders[fi][j];
-                        max_pos = j;
-                    }
-                if (max_pos > 0 && loop_orders[fi][max_pos - 1] < max_tn) {
+                // atomic. For eligible single-axis reductions (`dinfo.eligible`),
+                // `loop_orders[fi].back()` is always the reduced axis (even when
+                // reducing a non-last dimension like dim=1 of a 3D tensor).
+                const auto& dinfo = direct_infos[fi];
+                int target_tn = 0;
+                int target_pos = 0;
+                bool apply_tune = false;
+                if (dinfo.eligible && loop_orders[fi].size() >= 2) {
+                    target_pos = (int)loop_orders[fi].size() - 1;
+                    target_tn = loop_orders[fi][target_pos];
+                    apply_tune = true;
+                } else {
+                    for (uint j = 0; j < loop_orders[fi].size(); j++)
+                        if (loop_orders[fi][j] > target_tn) {
+                            target_tn = loop_orders[fi][j];
+                            target_pos = j;
+                        }
+                    apply_tune = target_pos > 0 && loop_orders[fi][target_pos - 1] < target_tn;
+                }
+                if (apply_tune) {
                     vector<string> prev_tns;
+                    string inner_range;
+                    string target_tn_name = "tn" + S(target_tn);
                     for (uint ci = 0; ci < call->children.size(); ci++) {
                         auto& stmt = call->children[ci];
-                        if (stmt->has_attr(kir::lvalue) && startswith(stmt->attrs[kir::lvalue], "tn" + S(max_tn))) {
+                        if (stmt->has_attr(kir::lvalue) && stmt->attrs[kir::lvalue] == target_tn_name) {
                             auto& rvalue = stmt->attrs[kir::rvalue];
                             ASSERT(startswith(rvalue, "get_thread_range_log"));
                             LOGvvvv << "change rvalue from" << rvalue;
                             auto range = split(rvalue, ",").at(1);
                             range = split(range, ")").at(0);
-                            rvalue = "get_thread_range_log(thread_num_left, std::min<int64>(" + range +
-                                     ", std::max<int64>(" + range + "/4,32)))";
+                            inner_range = range;
+                            string range_product;
+                            for (auto& prev : prev_tns) {
+                                auto* def = call->find_define(prev);
+                                ASSERT(def);
+                                auto& prv = def->attrs[kir::rvalue];
+                                auto pr = split(prv, ",").at(1);
+                                pr = split(pr, ")").at(0);
+                                if (range_product.size()) range_product += '*';
+                                range_product += '(';
+                                range_product += pr;
+                                range_product += ')';
+                            }
+                            KernelIR* target_func = nullptr;
+                            for (auto& kf : ir->before) {
+                                if (kf->get_attr(kir::lvalue) == loop_func_names[fi]) {
+                                    target_func = kf.get();
+                                    break;
+                                }
+                            }
+                            string tnum_inner = "tnum" + S(target_tn);
+                            // FloatAtomicFixPass rewrites top-level cuda_atomic_max/min
+                            // statements on float32/float64 buffers to ordered-int
+                            // representation and appends fix_float(). Wrapping them
+                            // inside an `if (tnum == 1)` branch hides them from that
+                            // pass and corrupts negative reductions.
+                            bool any_ordered_float_atomic = false;
+                            for (const auto& fl : dinfo.flushes) {
+                                if (fl.needs_ordered_float_atomic) {
+                                    any_ordered_float_atomic = true;
+                                    break;
+                                }
+                            }
+                            bool can_direct = is_cuda && dinfo.eligible && !dinfo.flushes.empty()
+                                && !any_ordered_float_atomic
+                                && !range_product.empty()
+                                && op->get_loop_option("use_shared_reduce", 1) != 2
+                                && target_func && target_func->find_define(tnum_inner) != nullptr;
+                            const auto& policy = backend_ops(op->execution_backend()).execution;
+                            bool all_warp_shuffle_add = !dinfo.flushes.empty();
+                            for (const auto& fl : dinfo.flushes) {
+                                if (!fl.is_add || !fl.warp_shuffleable) {
+                                    all_warp_shuffle_add = false;
+                                    break;
+                                }
+                            }
+                            bool can_warp_direct = can_direct
+                                && all_warp_shuffle_add
+                                && target_tn == (int)loop_orders[fi].size() - 1
+                                && para_opt_level >= 2
+                                && !op->get_loop_option("no_warp_reduce")
+                                && !op->get_loop_option("fix_thread_num", 0)
+                                && policy.supports_generated_device_kernels
+                                && policy.warp_shuffle_width == 32;
+                            string small_cond;
+                            string warp_direct_cond;
+                            if (can_direct) {
+                                // For small/medium reductions with ample outer
+                                // parallelism, keep 1 thread per output
+                                // (tn_inner = 0, tnum_inner = 1): overwrite the output
+                                // directly without atomics and skip the zero-init kernel.
+                                small_cond = "(((" + range + ")<32 && (" + range_product + ")>=256)"
+                                    " || ((" + range + ")<=128 && (" + range_product + ")>=65536))";
+                                if (can_warp_direct) {
+                                    // For medium last-axis additive reductions with ample
+                                    // outer parallelism, pin tnum_inner = 32 (1 warp per
+                                    // output row): reduce via 5 warp shuffles and write
+                                    // directly from lane 0, skipping both atomics and the
+                                    // separate zero-init kernel.
+                                    warp_direct_cond = "((" + range + ")>=32 && (" + range + ")<=4096 && (" + range_product + ")>=256)";
+                                    rvalue = small_cond + " ? 0 : (" + warp_direct_cond
+                                        + " ? get_thread_range_log(thread_num_left, 32)"
+                                        + " : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                        ", std::max<int64>(" + range + "/4,32))))";
+                                } else {
+                                    rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                             ", std::max<int64>(" + range + "/4,32)))";
+                                }
+                                for (const auto& fl : dinfo.flushes) {
+                                    if (fl.is_add) {
+                                        fl.ir->attrs[kir::direct_store_tnum] = tnum_inner;
+                                        if (can_warp_direct) {
+                                            fl.ir->attrs[kir::warp_direct_tnum] = tnum_inner;
+                                        }
+                                    } else {
+                                        fl.ir->attrs[kir::code] = "if (" + tnum_inner + "==1) { "
+                                            + fl.dst + "=" + fl.store_val + "; } else { "
+                                            + fl.ir->attrs[kir::code] + " }";
+                                    }
+                                }
+                                if (i > 0) {
+                                    auto& prev_block = ir->children[i - 1];
+                                    KernelIR* init_call = nullptr;
+                                    for (auto& ps : prev_block->children) {
+                                        if (ps->has_attr(kir::loop_func)) {
+                                            init_call = ps.get();
+                                            break;
+                                        }
+                                    }
+                                    KernelIR* init_func = nullptr;
+                                    if (init_call) {
+                                        for (auto& kf : ir->before) {
+                                            if (kf->get_attr(kir::lvalue) == init_call->attrs[kir::loop_func]) {
+                                                init_func = kf.get();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (init_call && init_func && is_pure_reduce_init_kernel(init_func, dinfo.output_ptrs)) {
+                                        string skip_init_cond = can_warp_direct
+                                            ? ("(" + small_cond + " || " + warp_direct_cond + ")")
+                                            : small_cond;
+                                        auto cond_expr = expr::make(skip_init_cond);
+                                        bool syms_ok = true;
+                                        cond_expr->dfs([&](expr::Expr* sym) {
+                                            if (!sym->is_sym()) return;
+                                            bool found_def = false;
+                                            for (uint di = 0; di < i - 1; ++di) {
+                                                if (ir->children[di]->type == KernelIRType::define &&
+                                                    ir->children[di]->attrs[kir::lvalue] == sym->str) {
+                                                    found_def = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!found_def) syms_ok = false;
+                                        });
+                                        if (syms_ok) {
+                                            init_call->attrs[kir::code] = "if (!" + skip_init_cond + ") " + init_call->attrs[kir::code];
+                                        }
+                                    }
+                                }
+                            } else {
+                                rvalue = "get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                         ", std::max<int64>(" + range + "/4,32)))";
+                            }
                             LOGvvvv << "change rvalue to" << rvalue;
                             if (para_opt_level >= 2) {
                                 // keep at least 32 threads (5 bits) on the
-                                // atomic dimension by borrowing from the
-                                // dimensions declared before it
-                                string tn_name = "tn" + S(max_tn);
+                                // atomic dimension when its range can fill a
+                                // warp and direct-store was not selected.
+                                string direct_guard = can_direct ? ("!(" + small_cond + ") && ") : "";
                                 for (auto& prev : prev_tns) {
-                                    call->insert(ci + 1, "if (" + tn_name + "<5) {int _ = std::min(5-" +
-                                                 tn_name + "," + prev + "); " + tn_name + "+=_; " + prev + "-=_;}");
+                                    call->insert(ci + 1, "if (" + direct_guard + "(" + range + ")>=32 && " + target_tn_name + "<5) {int _ = std::min(5-" +
+                                                 target_tn_name + "," + prev + "); " + target_tn_name + "+=_; " + prev + "-=_;}");
                                 }
                             }
                             break;

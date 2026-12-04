@@ -1,8 +1,27 @@
 """Stateful padding modules."""
 
 import jittor as jt
+from jittor.misc import _pair
 
 from ..functional.padding import pad as pad
+
+
+class ReflectionPad1d(jt.Module):
+    def __init__(self, padding):
+        self.padding = tuple(_pair(padding))
+        if len(self.padding) != 2:
+            raise ValueError("ReflectionPad1d needs two padding widths")
+
+    def execute(self, x):
+        if x.ndim not in (2, 3):
+            raise RuntimeError("ReflectionPad1d expects a 2D or 3D input")
+        left, right = self.padding
+        width = x.shape[-1]
+        if max(left, right) >= width:
+            raise RuntimeError("Padding size should be less than the input width")
+        if width + left + right <= 0:
+            raise RuntimeError("ReflectionPad1d output width must be positive")
+        return pad(x, self.padding, mode="reflect")
 
 
 class ReflectionPad2d(jt.Module):
@@ -71,7 +90,7 @@ class ConstantPad2d(jt.Module):
             self.pr = self.padding
             self.pt = self.padding
             self.pb = self.padding
-        elif isinstance(self.padding, tuple):
+        elif isinstance(self.padding, (tuple, list)):
             self.pl, self.pr, self.pt, self.pb = self.padding
         else:
             raise TypeError(f"ConstantPad2d padding just support int or tuple, but found {type(padding)}")
@@ -80,14 +99,14 @@ class ConstantPad2d(jt.Module):
             raise ValueError(f"padding must be non-negative")
 
     def execute(self, x):
-        assert len(x.shape) >= 2
         shape = x.shape
-        tar_shape = shape[0:-2] + [shape[-2]+self.pt+self.pb,shape[-1]+self.pl+self.pr]
-        tar_dims = []
-        for i in range(len(shape)-2):
-            tar_dims.append(f"i{i}")
-        tar_dims.append(f"i{i+1}-{self.pt}")
-        tar_dims.append(f"i{i+2}-{self.pl}")
+        n = len(shape)
+        if n < 2:
+            raise ValueError(f"ConstantPad2d expects input with at least 2 dimensions, but got {n}D")
+        tar_shape = shape[:-2] + [shape[-2]+self.pt+self.pb, shape[-1]+self.pl+self.pr]
+        tar_dims = [f"i{idx}" for idx in range(n - 2)]
+        tar_dims.append(f"i{n-2}-{self.pt}")
+        tar_dims.append(f"i{n-1}-{self.pl}")
         return x.reindex(tar_shape, tar_dims, overflow_value=self.value)
 
 

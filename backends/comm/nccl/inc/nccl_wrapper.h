@@ -34,6 +34,9 @@ namespace jittor {
 #include "type/nano_string.h"
 #include "runtime/device.h"
 #include "runtime/cuda_streams.h"
+#ifndef JIT
+#include "core/var_holder.h"
+#endif
 
 // helper_cuda.h guards this overload behind `#ifdef NCCL_H_`, so it only appears
 // when nccl.h was included BEFORE it. Its own include guard makes the include
@@ -52,6 +55,7 @@ EXTERN_LIB ncclUniqueId id;
 EXTERN_LIB int nccl_device_id;
 
 struct Var;
+struct VarHolder;
 
 /**
 Put the collective on this device's communication stream, ordered after the
@@ -62,7 +66,9 @@ first collective of the bucket: a group has to be open around the NCCL calls
 themselves, and the calls happen here, during graph execution, not while the
 Python-level scope object is being constructed.
 */
-cudaStream_t nccl_stream_begin();
+// Skip the wait only if the communication stream already depends on every
+// producer of the current collective on this device.
+cudaStream_t nccl_stream_begin(bool wait_for_compute = true);
 
 /**
 Close out one collective. Takes the operator's input and output because the
@@ -105,6 +111,12 @@ join is still outstanding, rather than quietly stacking held blocks.
 */
 // @pyjt(nccl_bucket_begin)
 void nccl_bucket_begin(bool defer_join=true);
+// Start another group on the same ordered stream before the graph's join.
+struct NcclBucketCompletion;
+void nccl_bucket_begin_deferred(NcclBucketCompletion* completion = nullptr);
+void nccl_wait_bucket(NcclBucketCompletion& completion);
+void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
+                              NcclBucketCompletion* completion = nullptr);
 // @pyjt(nccl_bucket_end)
 void nccl_bucket_end();
 
@@ -116,6 +128,49 @@ window existed rather than assuming it.
 */
 // @pyjt(nccl_comm_wait)
 bool nccl_comm_wait();
+
+// Submit ordered reductions. Large eager plans publish a completion per
+// bucket so that consumers can run before the later reductions finish.
+// @pyjt(nccl_all_reduce_buckets)
+vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
+                                         const vector<int>& bucket_sizes,
+                                         bool inplace=false);
+// Submit ordered dense gradient buckets followed by deferred sparse index/value
+// all-gathers in one eager plan with per-bucket completions.
+// @pyjt(nccl_all_reduce_buckets_sparse)
+vector<VarHolder*> nccl_all_reduce_buckets_sparse(
+    const vector<VarHolder*>& gradients,
+    const vector<int>& bucket_sizes,
+    const vector<VarHolder*>& sparse_idx,
+    const vector<VarHolder*>& sparse_val,
+    bool inplace=false);
+// Whether all ranks are local on one host and lack GPU-to-GPU P2P access
+// (host-staged SHM transport).
+// @pyjt(nccl_is_local_host_shm)
+bool nccl_is_local_host_shm();
+// Lock-free host-memory all-gather of small int64 metadata vectors across
+// local ranks (0 GPU stream sync). Returns {} if local host SHM is unavailable.
+// @pyjt(nccl_host_allgather_int64)
+vector<int64> nccl_host_allgather_int64(const vector<int64>& local_vals);
+// Attach per-bucket completion events to deferred all-reduce outputs and
+// return ordered wait nodes (one per bucket), keeping rank-stable launch order.
+// @pyjt(nccl_wait_buckets)
+vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures);
+// Return rank-stable completion order for independent updates, or an empty
+// vector if a gradient has other producers or the writes may overlap.
+// @pyjt(nccl_gradient_ready_order)
+vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
+                                        const vector<VarHolder*>& written);
+// Inspect a pending gradient for a profitable sparse row scatter-add:
+//   g = setitem(base, [idx], val, add)  or  g = base + setitem(zeros, [idx], val, add).
+// Returns {} if ineligible, {idx, val} if base is zero (untied), or
+// {idx, val, base} if base is a private computed tensor (e.g. tied lm_head).
+// @pyjt(nccl_decompose_sparse_scatter)
+vector<VarHolder*> nccl_decompose_sparse_scatter(VarHolder* gradient, int world_size);
+// Build an additive row scatter setitem(base, [idx], val, add), aliasing
+// `base` in place whenever `base` is pending and has no other data readers.
+// @pyjt(nccl_scatter_add_inplace)
+VarHolder* nccl_scatter_add_inplace(VarHolder* base, VarHolder* idx, VarHolder* val);
 
 /**
 Wait on the host until every point-to-point operation already issued on this

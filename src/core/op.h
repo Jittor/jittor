@@ -61,7 +61,7 @@ struct Op : Node {
     // The outputs until the op maker takes them over. Inline: almost every op
     // has exactly one, and a heap vector here was an allocation per operator.
     SmallVector<VarPtr, 1> outputs_holder;
-    vector<SavedStorageVersion> saved_storage_versions;
+    SmallVector<SavedStorageVersion, 4> saved_storage_versions;
     // Atomic: the parallel compiler constructs and destroys ops on its
     // worker threads, and these are read from the main thread.
     static std::atomic<int64> number_of_lived_ops;
@@ -110,6 +110,7 @@ struct Op : Node {
     // `prepare_fragment` with `execution_backend()` already in hand.
     void prepare_fragment_on(JK& key, BackendId backend);
     void optimize_generated_source(string& source);
+    bool uses_int64_index();
     void prepare_codegen_key(JK& key);
     void prepare_execution(JK& key);
     void execute_prepared(JK& key);
@@ -142,6 +143,7 @@ struct Op : Node {
     virtual void jit_prepare(JK& jk);
     virtual void do_jit_prepare(JK& jk);
     virtual const char* name() const = 0;
+    virtual bool is_plain_batched_matmul() const { return false; }
     virtual void statistics(uint64_t& in, uint64_t& out, uint64_t& compute);
     virtual void do_prepare(JK& jk);
     virtual void do_run_after_prepare(JK& jk);

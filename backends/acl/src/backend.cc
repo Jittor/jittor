@@ -6,6 +6,7 @@
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
 #include "mem/allocator.h"
+#include "mem/mem_info.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -632,6 +633,24 @@ void* allocate_memory(int device, BackendMemoryKind kind, size_t size) {
                 && status == kAclErrorRtMemoryAllocation) {
             p2p_refuse(device);
             status = aclrtMalloc(&pointer, size, ACL_MEM_MALLOC_HUGE_FIRST);
+        }
+        if (status == kAclErrorRtMemoryAllocation && kind != BackendMemoryKind::Pinned) {
+            size_t device_free = 0, device_total = 0;
+            aclError info = aclrtGetMemInfo(ACL_DDR_MEM, &device_free, &device_total);
+            string advice = info == ACL_SUCCESS && size > device_total
+                ? "This one allocation is larger than the whole device, "
+                  "so freeing memory will not help; check the shape of "
+                  "the operator that requested it."
+                : "Another process may be holding the device; reduce the "
+                  "batch size, or set auto_flush_ops=0 to let the whole "
+                  "graph be scheduled at once, which frees intermediates "
+                  "earlier.";
+            throw DeviceOutOfMemoryError(
+                device_out_of_memory_message(
+                    device, size, info == ACL_SUCCESS ? (int64)device_free : -1,
+                    info == ACL_SUCCESS ? (int64)device_total : -1, -1,
+                    "ACL", "NPU") +
+                " " + advice);
         }
         check_acl(status, "allocate ACL memory");
         try {

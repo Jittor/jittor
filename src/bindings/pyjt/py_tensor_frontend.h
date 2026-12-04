@@ -14,6 +14,10 @@ EXTERN_LIB PyObject* current_tensor_frontend_type();
 // ownership explicitly requested by its frontend type.
 EXTERN_LIB void bind_python_tensor_owner(PyObject* object);
 
+// Fast wrap type lookup for a plain frontend instance: returns an explicit
+// active frontend context type if set, otherwise Py_TYPE(self) (new ref).
+EXTERN_LIB PyObject* fast_wrap_plain_frontend_type(PyObject* self);
+
 // @pyjt(_set_tensor_frontend_type)
 PyObject* set_tensor_frontend_type(PyObject* type);
 
@@ -25,6 +29,14 @@ void reset_tensor_frontend_type(PyObject* token);
 PyObject* set_tensor_placement_context(int backend, int device=0);
 // @pyjt(_reset_tensor_placement)
 void reset_tensor_placement_context(PyObject* token);
+
+// Nested module calls often already have the requested context. In that
+// case these return its value as the saved state and restore it only when
+// the module changed it.
+PyObject* enter_module_tensor_type(PyObject* type);
+void leave_module_tensor_type(PyObject* saved);
+PyObject* enter_module_tensor_placement(int backend, int device);
+void leave_module_tensor_placement(PyObject* saved);
 // The placement native constructors (`jt.empty`, `jt.array`, `jt.zeros`)
 // stamp on the Vars they build. `_set_tensor_placement` only reaches Vars
 // built by a binding inside a frontend scope; outside one -- a native
@@ -62,6 +74,14 @@ bool frontend_precision_tiers(PyObject* type, int& matmul, int& cudnn);
 PyObject* set_float32_precision_context(int matmul, int cudnn);
 // @pyjt(_reset_float32_precision)
 void reset_float32_precision_context(PyObject* token);
+
+// Enter and leave the Torch Python frontend's construction scope in two
+// binding calls. The resolver still owns Python device/default semantics.
+// @pyjt(_enter_tensor_frontend_scope)
+PyObject* enter_tensor_frontend_scope(PyObject* type, PyObject* resolve_placement,
+                                      PyObject* args, bool stop, bool preserve);
+// @pyjt(_leave_tensor_frontend_scope)
+void leave_tensor_frontend_scope(PyObject* token);
 
 // Generated binding scopes infer a frontend only when none is already active.
 // A plain native Var never overrides its caller's explicit frontend choice.

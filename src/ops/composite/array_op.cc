@@ -40,12 +40,15 @@ ArrayOp::ArrayOp(ArrayArgs&& args) {
     #ifdef HAS_ACCELERATOR
     // Fused scalar values are emitted inside generated kernels on both backends.
     const bool device_array = construction_target_backend() != BackendId::Cpu;
+    const int target_dev = output->placement.explicit_backend
+        ? output->placement.device.index : output->device_id;
     if (device_array && output->flag(VarFlags::_force_fuse))
         set_flag(OpFlags::_cuda, 1);
     if (device_array && !save_mem && !use_pinned_host_memory()) {
         set_flag(OpFlags::_cpu, 0);
         set_flag(OpFlags::_cuda, 1);
-        if (!output->flag(VarFlags::_force_fuse)) {
+        if (!output->flag(VarFlags::_force_fuse)
+                && target_dev == cuda_dual_device_allocator.device()) {
             // free prev allocation first
             event_queue.flush();
             // alloc new allocation
@@ -104,15 +107,37 @@ void ArrayOp::run() {
     #ifdef HAS_ACCELERATOR
     if (allocation.allocator == &cuda_dual_allocator) {
         auto host_ptr = cuda_dual_allocator.get_dual_allocation(allocation.allocation).host_ptr;
-        int device = output->device_id;
-        auto copy_stream = backend_stream(
-            {accelerator_backend_id(), device}, BackendStreamKind::Copy);
-        Device target{accelerator_backend_id(), cuda_dual_device_allocator.device()};
-        backend_copy_async(allocation.ptr, target, host_ptr, {}, allocation.size,
-                           copy_stream);
-        backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
-        // delay free this allocation
-        allocation.allocator = &delay_free;
+        int device = output->placement.explicit_backend
+            ? output->placement.device.index : output->device_id;
+        if (device < 0) device = current_device();
+        if (device == cuda_dual_device_allocator.device()) {
+            auto copy_stream = backend_stream(
+                {accelerator_backend_id(), device}, BackendStreamKind::Copy);
+            Device target{accelerator_backend_id(), cuda_dual_device_allocator.device()};
+            backend_copy_async(allocation.ptr, target, host_ptr, {}, allocation.size,
+                               copy_stream);
+            backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
+            // delay free this allocation
+            allocation.allocator = &delay_free;
+        } else {
+            Allocator* dev_alloc = get_allocator({accelerator_backend_id(), device}, false);
+            Allocation dev_buf(dev_alloc, allocation.size);
+            backend_copy(dev_buf.ptr, {accelerator_backend_id(), device},
+                         host_ptr, {}, allocation.size, true);
+            allocation.~Allocation();
+            new (&allocation) Allocation(move(dev_buf));
+        }
+    } else if (flag(OpFlags::_cuda) && !flag(OpFlags::_cpu)
+            && allocation.allocator && !allocation.allocator->is_cuda()) {
+        int device = output->placement.explicit_backend
+            ? output->placement.device.index : output->device_id;
+        if (device < 0) device = current_device();
+        Allocator* dev_alloc = get_allocator({accelerator_backend_id(), device}, false);
+        Allocation dev_buf(dev_alloc, allocation.size);
+        backend_copy(dev_buf.ptr, {accelerator_backend_id(), device},
+                     allocation.ptr, {}, allocation.size, true);
+        allocation.~Allocation();
+        new (&allocation) Allocation(move(dev_buf));
     }
     #endif
     // free prev allocation and move into it

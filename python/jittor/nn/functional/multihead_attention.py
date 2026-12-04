@@ -143,14 +143,80 @@ def multi_head_attention_forward(
             (3 * embed_dim, embed_dim),
             "packed projection weight",
         )
-        bias_q = bias_key = bias_value = None
-        if in_proj_bias is not None:
-            bias_q = in_proj_bias[:embed_dim]
-            bias_key = in_proj_bias[embed_dim : 2 * embed_dim]
-            bias_value = in_proj_bias[2 * embed_dim :]
-        q = jt.nn.linear(query, in_proj_weight[:embed_dim], bias_q)
-        k = jt.nn.linear(key, in_proj_weight[embed_dim : 2 * embed_dim], bias_key)
-        v = jt.nn.linear(value, in_proj_weight[2 * embed_dim :], bias_value)
+        if query is key and key is value:
+            proj = jt.nn.linear(query, in_proj_weight, in_proj_bias)
+            if not need_weights and bias_k is None and not add_zero_attn and static_k is None and static_v is None:
+                proj_5d = proj.reshape(target_length, batch_size, 3, int(num_heads), head_dim)
+                q = proj_5d[:, :, 0].permute(1, 2, 0, 3)
+                k = proj_5d[:, :, 1].permute(1, 2, 0, 3)
+                v = proj_5d[:, :, 2].permute(1, 2, 0, 3)
+                source_length = target_length
+                _validate_mask(attn_mask, target_length, source_length, batch_size * int(num_heads))
+                if key_padding_mask is not None:
+                    expected = (batch_size, source_length)
+                    actual = tuple(int(size) for size in key_padding_mask.shape)
+                    if actual != expected:
+                        raise AssertionError(
+                            "key padding mask shape {} does not match {}".format(actual, expected)
+                        )
+                if is_causal and key_padding_mask is None:
+                    attention_bias = None
+                    causal_hint = True
+                else:
+                    attention_bias = None
+                    causal_hint = False
+                    if attn_mask is not None:
+                        if _jittor_dtype_name(attn_mask.dtype) == "bool":
+                            zero = jt.zeros(attn_mask.shape, dtype=q.dtype)
+                            attention_bias = jt.ternary(attn_mask, zero + float("-inf"), zero)
+                        else:
+                            attention_bias = attn_mask
+                        if attention_bias.ndim == 2:
+                            attention_bias = attention_bias.reshape(1, 1, target_length, source_length)
+                        else:
+                            attention_bias = attention_bias.reshape(
+                                batch_size, int(num_heads), target_length, source_length
+                            )
+                    if key_padding_mask is not None:
+                        if _jittor_dtype_name(key_padding_mask.dtype) == "bool":
+                            zero = jt.zeros(key_padding_mask.shape, dtype=q.dtype)
+                            padding_bias = jt.ternary(key_padding_mask, zero + float("-inf"), zero)
+                        else:
+                            padding_bias = key_padding_mask
+                        padding_bias = padding_bias.reshape(batch_size, 1, 1, source_length)
+                        attention_bias = (
+                            padding_bias if attention_bias is None else attention_bias + padding_bias
+                        )
+                output = jt.nn.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=attention_bias,
+                    dropout_p=dropout_probability if training else 0.0,
+                    is_causal=causal_hint,
+                )
+                output = output.permute(2, 0, 1, 3).reshape(target_length, batch_size, embed_dim)
+                output = jt.nn.linear(output, out_proj_weight, out_proj_bias)
+                if not is_batched:
+                    output = output.squeeze(1)
+                return output, None
+            q = proj[..., :embed_dim]
+            k = proj[..., embed_dim : 2 * embed_dim]
+            v = proj[..., 2 * embed_dim :]
+        elif key is value:
+            bias_q = None if in_proj_bias is None else in_proj_bias[:embed_dim]
+            bias_kv = None if in_proj_bias is None else in_proj_bias[embed_dim:]
+            q = jt.nn.linear(query, in_proj_weight[:embed_dim], bias_q)
+            kv = jt.nn.linear(key, in_proj_weight[embed_dim:], bias_kv)
+            k = kv[..., :embed_dim]
+            v = kv[..., embed_dim:]
+        else:
+            bias_q = bias_key = bias_value = None
+            if in_proj_bias is not None:
+                bias_q = in_proj_bias[:embed_dim]
+                bias_key = in_proj_bias[embed_dim : 2 * embed_dim]
+                bias_value = in_proj_bias[2 * embed_dim :]
+            q = jt.nn.linear(query, in_proj_weight[:embed_dim], bias_q)
+            k = jt.nn.linear(key, in_proj_weight[embed_dim : 2 * embed_dim], bias_key)
+            v = jt.nn.linear(value, in_proj_weight[2 * embed_dim :], bias_value)
 
     if (bias_k is None) != (bias_v is None):
         raise AssertionError("bias_k and bias_v must be provided together")

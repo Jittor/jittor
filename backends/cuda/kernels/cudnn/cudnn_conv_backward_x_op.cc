@@ -122,6 +122,9 @@ VarPtr CudnnConvBackwardXOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
+DECLARE_FLAG(int, keep_graph);
+EXTERN_LIB int cudnn_benchmark;
+
 
 void CudnnConvBackwardXOp::jit_run() {
     auto x = dx;
@@ -203,13 +206,21 @@ void CudnnConvBackwardXOp::jit_run() {
 #ifndef IS_ROCM
     {
         // Backend-API plan cache; falls through to the legacy path below when
-        // no plan can be built for this configuration.
-        ConvPlanRequest req = conv_plan_request(
-            CONV_PLAN_BWD_DATA,
-            getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
-            dimX, strideX, dimW,
-            filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
-            dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+        // no plan can be built for this configuration. During static-graph
+        // capture (keep_graph == 2), time candidate plans once per unique shape
+        // before CUDA-graph replay.
+        const ConvPlanRequest req = [&]() {
+            const int saved_benchmark = cudnn_benchmark;
+            if (keep_graph == 2 && cudnn_benchmark == 0) cudnn_benchmark = 1;
+            ConvPlanRequest built = conv_plan_request(
+                CONV_PLAN_BWD_DATA,
+                getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
+                dimX, strideX, dimW,
+                filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
+                dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
+            cudnn_benchmark = saved_benchmark;
+            return built;
+        }();
         if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) {
             return;
         }
@@ -248,7 +259,12 @@ void CudnnConvBackwardXOp::jit_run() {
     int perf_count;
     STACK_ALLOC(cudnnConvolutionBwdDataAlgoPerf_t,perf_results,num_algos);
     cudnnConvolutionBwdDataAlgo_t algo;
-    bool benchmark=true;
+#ifndef IS_ROCM
+    const bool deterministic = backend_deterministic_algorithms_enabled();
+#else
+    const bool deterministic = false;
+#endif
+    bool benchmark = !deterministic;
 
     // The key is a POD struct hashed as its bytes; see cudnn_conv_algo_key.h,
     // and tests/backends/cuda/test_cudnn_conv_algo_key.py for what keeps two
@@ -270,7 +286,7 @@ void CudnnConvBackwardXOp::jit_run() {
         conv_compute_type, conv_math_key,
         filterFormat_@WFORMAT, groups, max_workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
-        padA, convstrideA, dilationA);
+        padA, convstrideA, dilationA, deterministic ? 1 : 0);
     auto iter = bwdx_algo_cache.find(algo_key);
     
     if (iter!=bwdx_algo_cache.end()) algo = iter->second;
@@ -310,7 +326,11 @@ void CudnnConvBackwardXOp::jit_run() {
         }
         int best_algo_idx=-1;
         for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS){
+            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#ifndef IS_ROCM
+                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+            ){
                 best_algo_idx=i;
                 break;
             }

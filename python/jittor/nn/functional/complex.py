@@ -52,7 +52,8 @@ def _complex64_to_real2_raw(z):
 
 
 def _real2_to_complex64_raw(x):
-    assert x.shape[-1] == 2, f"view_as_complex expects last dim 2, got shape {x.shape}"
+    if x.ndim == 0 or x.shape[-1] != 2:
+        raise jt.JittorShapeError(f"view_as_complex expects last dim 2, got shape {list(x.shape)}")
     # The pair this reads is float32, because the complex dtype it builds is
     # complex64 and jittor has no complex128 (KI-COMPLEX-001, and
     # docs/notes/numerics/complex-dtype.md for what registering one would take). A
@@ -154,7 +155,8 @@ def _complex_to_real2_raw(z):
 
 
 def _real2_to_complex_raw(x):
-    assert x.shape[-1] == 2, f"view_as_complex expects last dim 2, got shape {x.shape}"
+    if x.ndim == 0 or x.shape[-1] != 2:
+        raise jt.JittorShapeError(f"view_as_complex expects last dim 2, got shape {list(x.shape)}")
     real_name = _jittor_dtype_name(x.dtype)
     if real_name not in _REAL_COMPLEX_DTYPE:
         raise NotImplementedError(
@@ -202,10 +204,15 @@ class _Real2ToComplex(jt.Function):
 
 
 def _complex_to_real2(z):
+    if getattr(jt, "reinterpret_view", None) is not None:
+        # The native op owns the backward and keeps the storage strides.
+        return _complex_to_real2_raw(z)
     return _ComplexToReal2.apply(z)
 
 
 def _real2_to_complex(x):
+    if getattr(jt, "reinterpret_view", None) is not None:
+        return _real2_to_complex_raw(x)
     return _Real2ToComplex.apply(x)
 
 
@@ -213,7 +220,10 @@ def polar(abs: jt.Var, angle: jt.Var) -> jt.Var:
     # torch.polar: magnitude `abs`, phase `angle` -> native complex (complex64
     # for a float32 pair, complex128 for a float64 pair). Differentiable
     # through the P1 bridge.
-    assert abs.shape == angle.shape
+    if abs.shape != angle.shape:
+        raise jt.JittorShapeError(
+            f"polar expects abs and angle to have the same shape, got {list(abs.shape)} and {list(angle.shape)}"
+        )
     return _real2_to_complex(jt.stack([abs * angle.cos(), abs * angle.sin()], dim=-1))
 
 
@@ -221,7 +231,8 @@ def view_as_complex(x: jt.Var) -> jt.Var:
     # torch.view_as_complex: real [..., 2] -> native complex64/complex128
     # (matching the input's own float32/float64 width). Callers that still
     # need the legacy pair use nn.ComplexNumber(...) directly.
-    assert x.shape[-1] == 2, f"view_as_complex expects last dim 2, got shape {x.shape}"
+    if x.ndim == 0 or x.shape[-1] != 2:
+        raise jt.JittorShapeError(f"view_as_complex expects last dim 2, got shape {list(x.shape)}")
     return _real2_to_complex(x)
 
 
@@ -231,9 +242,10 @@ def view_as_real(x) -> jt.Var:
     # (real/imag pair, always float32).
     if isinstance(x, jt.nn.ComplexNumber):
         return jt.stack([x.value[..., 0], x.value[..., 1]], dim=-1)
-    assert "complex" in _jittor_dtype_name(x.dtype), (
-        f"view_as_real expects a complex Var or ComplexNumber, got dtype {_jittor_dtype_name(x.dtype)}"
-    )
+    if "complex" not in _jittor_dtype_name(x.dtype):
+        raise jt.JittorTypeError(
+            f"view_as_real expects a complex Var or ComplexNumber, got dtype {_jittor_dtype_name(x.dtype)}"
+        )
     return _complex_to_real2(x)
 
 

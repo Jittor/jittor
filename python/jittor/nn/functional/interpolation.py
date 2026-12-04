@@ -2,6 +2,7 @@
 
 import math
 from numbers import Integral, Real
+from operator import index
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name
@@ -10,7 +11,6 @@ from jittor._runtime.dispatch import dispatch_context, try_dispatch
 from ._layout import channels_last_source, channels_last_view, records_no_grad
 
 _CUDA_RESIZE_LOADED = False
-_CUDA_EAGER_RESIZE_BILINEAR = getattr(jt.core, "_cuda_eager_resize_bilinear", None)
 
 
 def _ensure_cuda_resize():
@@ -36,9 +36,12 @@ def _antialias_size(input_size, size, scale_factor, recompute_scale_factor):
         if recompute_scale_factor:
             raise ValueError("recompute_scale_factor requires scale_factor")
         size = (size, size) if isinstance(size, Integral) else tuple(size)
-        if len(size) != 2 or not all(isinstance(extent, Integral) for extent in size):
+        if len(size) != 2:
             raise ValueError("size must have two integer spatial dimensions")
-        return tuple(map(int, size)), (None, None)
+        try:
+            return tuple(map(index, size)), (None, None)
+        except TypeError as error:
+            raise ValueError("size must have two integer spatial dimensions") from error
     factors = (scale_factor, scale_factor) if isinstance(scale_factor, Real) else tuple(scale_factor)
     if len(factors) != 2 or not all(
         isinstance(factor, Real) and math.isfinite(factor) and factor > 0 for factor in factors
@@ -258,12 +261,6 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
         raise ValueError("unsupported interpolation mode: {}".format(mode))
     if mode == "nearest-exact" and (align_corners or tf_mode):
         raise ValueError("nearest-exact requires align_corners=False and tf_mode=False")
-    if mode == "bilinear" and _CUDA_EAGER_RESIZE_BILINEAR is not None and not (
-        records_no_grad(img) and channels_last_source(img) is not None
-    ):
-        eager = _CUDA_EAGER_RESIZE_BILINEAR(img, int(H), int(W), bool(align_corners), bool(tf_mode))
-        if eager is not None:
-            return eager
     _ensure_cuda_resize()
     fast = try_dispatch("nn.resize", img, (H, W), mode, align_corners, tf_mode)
     if fast is not None:
@@ -366,8 +363,14 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
             if W > w:
                 y = y.clamp(0, w - 1)
     if source is not None:
-        return channels_last_view(_interpolate(_ChannelsLast(source), x, y, (nid, cid), mode))
-    return _interpolate(img, x, y, (nid, cid), mode)
+        res = _interpolate(_ChannelsLast(source), x, y, (nid, cid), mode)
+        if mode in ("bilinear", "bicubic") and dtype_name(res.dtype) != dtype_name(img.dtype):
+            res = res.cast(img.dtype)
+        return channels_last_view(res)
+    res = _interpolate(img, x, y, (nid, cid), mode)
+    if mode in ("bilinear", "bicubic") and dtype_name(res.dtype) != dtype_name(img.dtype):
+        res = res.cast(img.dtype)
+    return res
 
 
 def _integer_scaled_size(x, scale_factor, mode):
@@ -383,6 +386,34 @@ def _integer_scaled_size(x, scale_factor, mode):
     return tuple(int(size) * int(factor) for size, factor in zip(x.shape[-2:], factors))
 
 
+def _nearest_interpolate_1d(x, size, scale_factor):
+    if (size is None) == (scale_factor is None):
+        raise ValueError("Specify either size or scale_factor for interpolation")
+    width = x.shape[-1]
+    if width <= 0:
+        raise RuntimeError("input length must be positive")
+    if size is not None:
+        if isinstance(size, (tuple, list)):
+            size, = size
+        output_width = index(size)
+        scale = width / output_width if output_width > 0 else 0.0
+    else:
+        if isinstance(scale_factor, (tuple, list)):
+            scale_factor, = scale_factor
+        factor = float(scale_factor)
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError("scale_factor must be finite and positive")
+        output_width = math.floor(width * factor)
+        scale = 1.0 / factor
+    if output_width <= 0:
+        raise RuntimeError("output length must be positive")
+    if width == output_width:
+        return x.clone()
+    with device_scope_like(x, prefer_reference=True):
+        positions = (jt.arange(output_width, dtype="float32") * scale).int64()
+        return jt.index_select(x, 2, positions.minimum(width - 1))
+
+
 def interpolate(
     X,
     size=None,
@@ -391,6 +422,8 @@ def interpolate(
     align_corners=False,
     tf_mode=False,
 ):
+    if X.ndim == 3 and mode == "nearest":
+        return _nearest_interpolate_1d(X, size, scale_factor)
     if mode == "nearest-exact" and scale_factor is not None:
         size = _integer_scaled_size(X, scale_factor, mode)
         return jt.nn.resize(X, size, mode, align_corners, tf_mode)

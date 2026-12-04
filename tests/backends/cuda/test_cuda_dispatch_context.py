@@ -25,10 +25,17 @@ class TestCudaDispatchContext(unittest.TestCase):
             self.assertEqual(jt.core.dispatch_context([]), ("cuda", 0))
             self.assertEqual((x.location(), y.location(), jt.introspection.counters.live_ops,
                               jt.introspection.counters.held_vars), before)
+            # Host-staged CUDA tensor still dispatches to CUDA.
+            y.sync()
+            y.migrate_to_cpu()
+            self.assertEqual(y.location(), "cpu")
+            self.assertEqual(jt.core.dispatch_context([y]), ("cuda", 0))
+            # Explicitly CPU-placed tensor dispatches to CPU even under use_cuda=1.
             host = y.cpu()
             host.sync()
             self.assertEqual(host.location(), "cpu")
-            self.assertEqual(jt.core.dispatch_context([host]), ("cuda", 0))
+            self.assertEqual(host.placement_backend, 0)
+            self.assertEqual(jt.core.dispatch_context([host]), ("cpu", -1))
             np.testing.assert_array_equal(host.numpy(), np.arange(8, dtype=np.float32) + 1)
 
     def test_input_device_wins_without_mutating_pending_constants(self):

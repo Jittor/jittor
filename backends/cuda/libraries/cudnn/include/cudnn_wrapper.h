@@ -16,6 +16,7 @@
 #include "fp16_emu.h"
 #include "core/common.h"
 #include "type/nano_string.h"
+#include "runtime/backend.h"
 #include "runtime/float32_precision.h"
 #include "cudnn_conv_algo_key.h"
 
@@ -43,6 +44,9 @@ void set_benchmark(int enabled);
 
 // @pyjt(get_benchmark)
 int get_benchmark();
+
+// Whether inference CUDA-graph capture allows deterministic plan benchmarking.
+bool cudnn_capture_benchmark_enabled();
 
 // Shared by 2-D/3-D kernels, but owned separately for each device.
 ConvAlgoCache<cudnnConvolutionFwdAlgo_t>& cudnn_fwd_algo_cache();

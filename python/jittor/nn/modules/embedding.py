@@ -46,6 +46,12 @@ class Embedding(jt.Module):
             self.weight = self.weight.stop_grad()
 
     def execute(self, x):
+        dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
+        if dispatch is not None:
+            return dispatch(
+                "embedding", self.weight, x, self.padding_idx, self.max_norm,
+                self.norm_type, self.scale_grad_by_freq, self.sparse,
+            )
         return jt.nn.embedding(
             x,
             self.weight,
@@ -57,10 +63,11 @@ class Embedding(jt.Module):
         )
 
     def reset_parameters(self):
-        weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
-        if self.padding_idx is not None:
-            weight[self.padding_idx] = 0
-        self.weight.update(weight)
+        with jt.no_grad():
+            weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
+            if self.padding_idx is not None:
+                weight[self.padding_idx] = 0
+            self.weight.update(weight)
 
 
 class EmbeddingBag(jt.Module):

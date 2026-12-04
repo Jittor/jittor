@@ -63,6 +63,45 @@ def _pil_to_tensor(pic):
     t = _jt.array(arr.copy())           # HWC
     return _frontend_tensor(t.permute(2, 0, 1))   # CHW
 
+
+def _convert_pil_mode(img, mode):
+    if mode in (ImageReadMode.GRAY, "GRAY", "L"):
+        return img.convert("L")
+    if mode in (ImageReadMode.GRAY_ALPHA, "GRAY_ALPHA", "LA"):
+        return img.convert("LA")
+    if mode in (ImageReadMode.RGB, "RGB"):
+        return img.convert("RGB")
+    if mode in (ImageReadMode.RGB_ALPHA, "RGB_ALPHA", "RGBA"):
+        return img.convert("RGBA")
+    if img.mode == "P":
+        return img.convert("RGB")
+    return img
+
+
+def _read_image(path, mode=ImageReadMode.UNCHANGED, apply_exif_orientation=False):
+    """Real PIL-backed ``torchvision.io.read_image`` returning a uint8 CHW tensor."""
+    import os as _os
+    from PIL import Image as _Im, ImageOps as _ImageOps
+    with _Im.open(_os.fspath(path)) as img:
+        if apply_exif_orientation:
+            img = _ImageOps.exif_transpose(img)
+        img = _convert_pil_mode(img, mode)
+        return _pil_to_tensor(img)
+
+
+def _decode_image(input, mode=ImageReadMode.UNCHANGED, apply_exif_orientation=False):
+    """Real PIL-backed ``torchvision.io.decode_image`` for 1-D uint8 byte tensors."""
+    import io as _io
+    import numpy as _np
+    from PIL import Image as _Im, ImageOps as _ImageOps
+    raw = (bytes(input) if isinstance(input, (bytes, bytearray, memoryview))
+           else _np.asarray(input.numpy() if hasattr(input, "numpy") else input, dtype=_np.uint8).tobytes())
+    with _Im.open(_io.BytesIO(raw)) as img:
+        if apply_exif_orientation:
+            img = _ImageOps.exif_transpose(img)
+        img = _convert_pil_mode(img, mode)
+        return _pil_to_tensor(img)
+
 def _to_tensor(pic):
     # torchvision.transforms.functional.to_tensor semantics:
     # PIL/uint8 ndarray -> float CHW in [0,1].
@@ -204,24 +243,94 @@ class Compose:
         return "Compose(" + ", ".join(repr(t) for t in self.transforms) + ")"
 
 
-class Normalize:
+class Normalize(_nn.Module):
     def __init__(self, mean, std, inplace=False):
+        super().__init__()
         self.mean = mean
         self.std = std
         self.inplace = inplace
 
-    def __call__(self, tensor):
+    def execute(self, tensor):
         # tensor: (C,H,W) or (B,C,H,W) jittor Var / array.
         import numpy as _np
         t = tensor if isinstance(tensor, _jt.Var) else _jt.array(tensor)
         t = t.float32()
         c = t.shape[-3]
-        m = _jt.array(_np.asarray(self.mean, dtype=_np.float32)).reshape((c, 1, 1))
-        s = _jt.array(_np.asarray(self.std, dtype=_np.float32)).reshape((c, 1, 1))
-        return (t - m) / s
+        mean_arr = _np.asarray(self.mean, dtype=_np.float32).reshape(-1)
+        std_arr = _np.asarray(self.std, dtype=_np.float32).reshape(-1)
+        if mean_arr.size == 1:
+            mean_arr = _np.repeat(mean_arr, c)
+        if std_arr.size == 1:
+            std_arr = _np.repeat(std_arr, c)
+        m = _jt.array(mean_arr).reshape((c, 1, 1))
+        s = _jt.array(std_arr).reshape((c, 1, 1))
+        return _frontend_tensor((t - m) / s)
+
+    forward = execute
 
     def __repr__(self):
         return f"Normalize(mean={self.mean}, std={self.std})"
+
+
+class ConvertImageDtype(_nn.Module):
+    """torchvision.transforms.ConvertImageDtype with exact integer/float scaling."""
+
+    def __init__(self, dtype):
+        super().__init__()
+        self.dtype = dtype
+
+    @staticmethod
+    def _resolve_dtype_str(dt):
+        if isinstance(dt, str):
+            s = dt.replace("torch.", "")
+        else:
+            s = str(getattr(dt, "name", dt)).replace("torch.", "")
+        aliases = {"float": "float32", "double": "float64", "half": "float16", "long": "int64"}
+        return aliases.get(s, s)
+
+    def execute(self, image):
+        t = image if isinstance(image, _jt.Var) else _jt.array(image)
+        src = _jittor_dtype_name(t.dtype)
+        dst = self._resolve_dtype_str(self.dtype)
+        if src == dst:
+            return _frontend_tensor(t)
+        float_dtypes = ("float16", "bfloat16", "float32", "float64")
+        int_max = {"uint8": 255.0, "int8": 127.0, "int16": 32767.0, "int32": 2147483647.0}
+        if src in int_max and dst in float_dtypes:
+            return _frontend_tensor((t.float32() / int_max[src]).cast(dst))
+        if src in float_dtypes and dst in int_max:
+            hi = int_max[dst]
+            lo = 0.0 if dst == "uint8" else -hi - 1.0
+            return _frontend_tensor(_jt.clamp((t.float32() * hi).floor(), lo, hi).cast(dst))
+        return _frontend_tensor(t.cast(dst))
+
+    forward = execute
+
+    def __repr__(self):
+        return f"ConvertImageDtype(dtype={self.dtype})"
+
+
+class RandomHorizontalFlip(_nn.Module):
+    """torchvision.transforms.RandomHorizontalFlip for PIL images and tensors."""
+
+    def __init__(self, p=0.5):
+        super().__init__()
+        self.p = float(p)
+
+    def execute(self, img):
+        import random
+        if random.random() >= self.p:
+            return img
+        from PIL import Image as _Im
+        if isinstance(img, _Im.Image):
+            return img.transpose(_Im.Transpose.FLIP_LEFT_RIGHT)
+        t = img if isinstance(img, _jt.Var) else _jt.array(img)
+        return _frontend_tensor(_hflip(t))
+
+    forward = execute
+
+    def __repr__(self):
+        return f"RandomHorizontalFlip(p={self.p})"
 
 
 class ToTensor:
@@ -232,9 +341,10 @@ class ToTensor:
         return "ToTensor()"
 
 
-class Resize:
+class Resize(_nn.Module):
     def __init__(self, size, interpolation=InterpolationMode.BILINEAR,
                  max_size=None, antialias=True, **kw):
+        super().__init__()
         self.size = size
         self.interpolation = interpolation
         self.max_size = max_size
@@ -242,6 +352,8 @@ class Resize:
 
     def _hw(self, h, w):
         size = self.size
+        if isinstance(size, (list, tuple)) and len(size) == 1:
+            size = int(size[0])
         if isinstance(size, int):
             # torchvision: scale shorter side to `size`, keep aspect ratio.
             if h <= w:
@@ -254,13 +366,14 @@ class Resize:
             return nh, nw
         return int(size[0]), int(size[1])
 
-    def __call__(self, pic):
+    def execute(self, pic):
         from PIL import Image as _Im
         if isinstance(pic, _Im.Image):
             nh, nw = self._hw(pic.height, pic.width)
             return pic.resize((nw, nh), _pil_resample(self.interpolation))
         # tensor (C,H,W) or (B,C,H,W): bilinear/bicubic/nearest via jittor.
         t = pic if isinstance(pic, _jt.Var) else _jt.array(pic)
+        orig_dtype = _jittor_dtype_name(t.dtype)
         nh, nw = self._hw(t.shape[-2], t.shape[-1])
         s = str(getattr(self.interpolation, "value", self.interpolation)).lower()
         mode = {"bilinear": "bilinear", "bicubic": "bicubic", "nearest": "nearest",
@@ -270,17 +383,27 @@ class Resize:
             y = _nn.interpolate(x, size=(nh, nw), mode=mode, align_corners=False)
         else:
             y = _nn.interpolate(x, size=(nh, nw), mode=mode)
-        return y if t.ndim == 4 else y.squeeze(0)
+        out = y if t.ndim == 4 else y.squeeze(0)
+        if orig_dtype == "uint8":
+            out = _jt.clamp(out.round(), 0, 255).uint8()
+        elif orig_dtype != "float32":
+            out = out.cast(orig_dtype)
+        return _frontend_tensor(out)
+
+    forward = execute
 
     def __repr__(self):
         return f"Resize(size={self.size}, interpolation={self.interpolation})"
 
 
-class RandomResizedCrop:
+class RandomResizedCrop(_nn.Module):
     """torchvision.transforms.RandomResizedCrop for PIL images and Vars."""
 
     def __init__(self, size, scale=(0.08, 1.0), ratio=(3.0 / 4.0, 4.0 / 3.0),
                  interpolation=InterpolationMode.BILINEAR, antialias=True, **kw):
+        super().__init__()
+        if isinstance(size, (list, tuple)) and len(size) == 1:
+            size = int(size[0])
         self.size = (size, size) if isinstance(size, int) else tuple(size)
         self.scale = tuple(scale)
         self.ratio = tuple(ratio)
@@ -300,7 +423,7 @@ class RandomResizedCrop:
         side = min(h, w)
         return (h - side) // 2, (w - side) // 2, side, side
 
-    def __call__(self, pic):
+    def execute(self, pic):
         from PIL import Image as _Im
         if isinstance(pic, _Im.Image):
             i, j, ch, cw = self._crop_box(pic.height, pic.width)
@@ -308,6 +431,8 @@ class RandomResizedCrop:
             return cropped.resize((self.size[1], self.size[0]), _pil_resample(self.interpolation))
         i, j, ch, cw = self._crop_box(pic.shape[-2], pic.shape[-1])
         return Resize(self.size, self.interpolation, antialias=self.antialias)(pic[..., i:i + ch, j:j + cw])
+
+    forward = execute
 
     def __repr__(self):
         return f"RandomResizedCrop(size={self.size}, scale={self.scale}, ratio={self.ratio})"
@@ -348,24 +473,87 @@ class Lambda:
         return "Lambda()"
 
 
-class CenterCrop:
+class CenterCrop(_nn.Module):
     def __init__(self, size):
+        super().__init__()
+        if isinstance(size, (list, tuple)) and len(size) == 1:
+            size = int(size[0])
         self.size = (size, size) if isinstance(size, int) else tuple(size)
 
-    def __call__(self, pic):
+    def execute(self, pic):
         from PIL import Image as _Im
         th, tw = self.size
         if isinstance(pic, _Im.Image):
             w, h = pic.width, pic.height
             l = int(round((w - tw) / 2.0)); t = int(round((h - th) / 2.0))
             return pic.crop((l, t, l + tw, t + th))
-        x = pic
+        x = pic if isinstance(pic, _jt.Var) else _jt.array(pic)
         h, w = x.shape[-2], x.shape[-1]
         t = int(round((h - th) / 2.0)); l = int(round((w - tw) / 2.0))
-        return x[..., t:t + th, l:l + tw]
+        return _frontend_tensor(x[..., t:t + th, l:l + tw])
+
+    forward = execute
 
     def __repr__(self):
         return f"CenterCrop(size={self.size})"
+
+
+class RandomCrop(_nn.Module):
+    """torchvision.transforms.RandomCrop for PIL images and tensors."""
+
+    def __init__(self, size, padding=None, pad_if_needed=False, fill=0, padding_mode="constant"):
+        super().__init__()
+        if isinstance(size, (list, tuple)) and len(size) == 1:
+            size = int(size[0])
+        self.size = (size, size) if isinstance(size, int) else (int(size[0]), int(size[1]))
+        self.padding = padding
+        self.pad_if_needed = bool(pad_if_needed)
+        self.fill = fill
+        self.padding_mode = padding_mode
+
+    @staticmethod
+    def get_params(img, output_size):
+        import random
+        from PIL import Image as _Im
+        if isinstance(img, _Im.Image):
+            w, h = img.width, img.height
+        else:
+            h, w = int(img.shape[-2]), int(img.shape[-1])
+        th, tw = output_size
+        if h < th or w < tw:
+            raise ValueError(f"Required crop size {(th, tw)} is larger than input image size {(h, w)}")
+        i = 0 if h == th else random.randint(0, h - th)
+        j = 0 if w == tw else random.randint(0, w - tw)
+        return i, j, th, tw
+
+    def execute(self, img):
+        from PIL import Image as _Im, ImageOps as _ImageOps
+        th, tw = self.size
+        if isinstance(img, _Im.Image):
+            if self.padding is not None:
+                img = _ImageOps.expand(img, border=self.padding, fill=self.fill)
+            if self.pad_if_needed:
+                pad_w = max(0, tw - img.width)
+                pad_h = max(0, th - img.height)
+                if pad_w or pad_h:
+                    img = _ImageOps.expand(img, border=(pad_w, pad_h, pad_w, pad_h), fill=self.fill)
+            i, j, ch, cw = self.get_params(img, self.size)
+            return img.crop((j, i, j + cw, i + ch))
+        x = img if isinstance(img, _jt.Var) else _jt.array(img)
+        if self.padding is not None:
+            x = _pad(x, self.padding, fill=self.fill, padding_mode=self.padding_mode)
+        if self.pad_if_needed:
+            pad_h = max(0, th - int(x.shape[-2]))
+            pad_w = max(0, tw - int(x.shape[-1]))
+            if pad_w or pad_h:
+                x = _pad(x, [pad_w, pad_h, pad_w, pad_h], fill=self.fill, padding_mode=self.padding_mode)
+        i, j, ch, cw = self.get_params(x, self.size)
+        return _frontend_tensor(x[..., i:i + ch, j:j + cw])
+
+    forward = execute
+
+    def __repr__(self):
+        return f"RandomCrop(size={self.size}, padding={self.padding})"
 
 
 class ColorJitter:
@@ -593,9 +781,30 @@ def _draw_bounding_boxes(image, boxes, labels=None, colors=None, fill=False,
     return _frontend_tensor(_jt.array(out))
 
 
+def _roi_align(*args, **kwargs):
+    from jittor.compat.torch.vision import roi_align
+
+    return roi_align(*args, **kwargs)
+
+
+def _nms(*args, **kwargs):
+    from jittor.compat.torch.vision import nms
+
+    return nms(*args, **kwargs)
+
+
+def _batched_nms(*args, **kwargs):
+    from jittor.compat.torch.vision import batched_nms
+
+    return batched_nms(*args, **kwargs)
+
+
 class _OpsModule(types.ModuleType):
     __path__ = []   # package marker so torchvision.<ns>.<sub> imports descend
     box_convert = staticmethod(_box_convert)
+    roi_align = staticmethod(_roi_align)
+    nms = staticmethod(_nms)
+    batched_nms = staticmethod(_batched_nms)
 
 
 class _ModelsModule(types.ModuleType):
@@ -618,8 +827,8 @@ class _UtilsModule(types.ModuleType):
 
 
 _CONCRETE = {"InterpolationMode": InterpolationMode, "ImageReadMode": ImageReadMode,
-             "decode_image": (lambda *a, **k: None), "read_image": (lambda *a, **k: None),
-             "encode_jpeg": (lambda *a, **k: None), "decode_jpeg": (lambda *a, **k: None),
+             "decode_image": _decode_image, "read_image": _read_image,
+             "encode_jpeg": (lambda *a, **k: None), "decode_jpeg": _decode_image,
              "vflip": _vflip, "hflip": _hflip, "rot90": _rot90, "rotate": _rotate,
              "pil_to_tensor": _pil_to_tensor, "to_tensor": _to_tensor,
              "resize": _resize, "normalize": _normalize, "pad": _pad, "crop": _crop,
@@ -630,8 +839,10 @@ _CONCRETE = {"InterpolationMode": InterpolationMode, "ImageReadMode": ImageReadM
              # real class-based transforms (torchvision.transforms.*)
              "Compose": Compose, "Normalize": Normalize, "ToTensor": ToTensor,
              "Resize": Resize, "ToPILImage": ToPILImage, "Lambda": Lambda,
-             "CenterCrop": CenterCrop, "ColorJitter": ColorJitter,
-             "RandomResizedCrop": RandomResizedCrop}
+             "CenterCrop": CenterCrop, "RandomCrop": RandomCrop, "ColorJitter": ColorJitter,
+             "RandomResizedCrop": RandomResizedCrop,
+             "ConvertImageDtype": ConvertImageDtype,
+             "RandomHorizontalFlip": RandomHorizontalFlip}
 
 
 class _AnyModule(types.ModuleType):

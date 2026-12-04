@@ -23,6 +23,7 @@
 #include "runtime/backend.h"
 #include "runtime/backend_fallback.h"
 #include "ops/op_register.h"
+#include "ops/composite/contiguous_op.h"
 #include "core/executor.h"
 #include "core/exec_plan.h"
 #include "core/exec_runner.h"
@@ -131,6 +132,16 @@ void Executor::auto_flush() {
     const bool deferrable = deferrable_flush();
     if (!policy.supports_auto_flush && !(policy.async_auto_flush_only && deferrable))
         return;
+    // If the previous CUDA inference batch still has work, let Python build
+    // a little more before entering the executor and waiting on it. Bound
+    // the extension in operators. Explicit synchronization still submits
+    // its roots immediately, and capture keeps its fixed boundaries.
+    if (deferrable && no_grad && !keep_graph && lazy_execution
+            && accelerator_backend_id() == BackendId::Cuda
+            && async_exec_inflight.load(std::memory_order_acquire)
+            && Op::number_of_created_ops - pipeline.last_run_ops
+                < 2LL * std::max(auto_flush_ops, async_flush_ops))
+        return;
     vector<Var*> vars;
     int64 pending_bytes = 0;
     auto& holder_state = runtime_holder_state();
@@ -157,6 +168,13 @@ void Executor::auto_flush() {
         // `auto_flush_ops` 120 and 136. What such a var reads is launched
         // when something that must be written out -- a matmul, a
         // convolution, a reduction -- needs it.
+        // In inference a storage view can be consumed as a slice of a
+        // pending expression. Submitting the view early writes the entire
+        // expression even when all of its consumers read individual slices.
+        if (no_grad) {
+            while (op && op->is_storage_view() && op->inputs().size() == 1)
+                op = op->inputs().front()->input();
+        }
         if (op && (op->type() == OpType::element || op->type() == OpType::broadcast))
             return true;
         vars.push_back(var);
@@ -184,8 +202,9 @@ void Executor::flush_at_module_boundary() {
     // At a module's return rather than mid-module, so a block -- a residual
     // unit, a transformer layer -- stays in one batch where it can.
     auto& pipeline = runtime_submission_pipeline();
-    if (deferrable_flush()
-            && Op::number_of_created_ops - pipeline.last_run_ops >= async_flush_ops) {
+    if (async_flush_ops > 0
+            && Op::number_of_created_ops - pipeline.last_run_ops >= async_flush_ops
+            && deferrable_flush()) {
         const auto previous = pipeline.last_run_ops;
         const int calls = exec_called;
         auto_flush();
@@ -218,8 +237,11 @@ void Executor::submit_pending(Var* target, bool force) {
         auto_flush();
 #endif
 
+    // Under `keep_graph`, flushing leaves every captured op unfinished and
+    // cannot reduce `number_of_lived_ops`; forcing a sync on every subsequent
+    // holder creation would re-execute the growing kept graph O(N^2) times.
     if (target->is_finished()
-            || (lazy_execution && Op::number_of_lived_ops < 100000)) return;
+            || (lazy_execution && (keep_graph || Op::number_of_lived_ops < 100000))) return;
     auto eager_target = target;
     for (int i=0; i<5; i++) {
         auto op = eager_target->input();
@@ -235,8 +257,17 @@ void Executor::submit_pending(Var* target, bool force) {
     run_sync({target}, true);
 }
 
-void load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, int ll, int rr, int64 tt) {
+Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, int ll, int rr, int64 tt) {
     (void)tt;
+    if (rr - ll == 1) {
+        Op* op = ops[fuse_ops[ll]];
+        if (op->is_op(op_ids::contiguous()) && op->execution_backend() == BackendId::Cuda) {
+            const auto* contiguous = static_cast<ContiguousOp*>(op);
+            if (contiguous->cuda_copy_width > 1 || contiguous->cuda_transpose_axis >= 0)
+                return op;
+        }
+    }
+
     fused_op.ops.clear();
     fused_op.edges.clear();
     // Membership through the segment's own index rather than a traversal
@@ -249,9 +280,22 @@ void load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, i
     }
     LOGvvv << "Prepare fused_op" << fused_op.ops;
     fused_op.update_ops_and_edges();
+    return &fused_op;
 }
 
 static void top_weak_sync(vector<Var*>& vars) {
+    if (vars.size() == 1 && !vars[0]->is_finished()) {
+        auto& roots = runtime_holder_state();
+        auto* holder = roots.peek_pending();
+        if (!holder || holder->var->id > vars[0]->id)
+            return;
+        if (holder->var == vars[0]) {
+            roots.consume_pending();
+            auto* next = roots.peek_pending();
+            if (!next || next->var->id > vars[0]->id)
+                return;
+        }
+    }
     TraversalEpoch epoch("top_weak_sync");
     int64 max_id=0;
     for (auto v : vars) {
@@ -563,6 +607,12 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // has to be a lock. Explicit dynamic-input prerequisite submissions are
     // on this thread and pass straight through; constructors never submit.
     ExecutorEntryScope entry;
+    // Automatic flush selected pending roots while the preceding batch was
+    // in flight. Some of them may have finished while we waited for it.
+    if (may_defer)
+        vars.erase(std::remove_if(vars.begin(), vars.end(), [](Var* root) {
+            return root->is_finished();
+        }), vars.end());
     // A strong, nonblocking sync of successfully materialized roots has no
     // work to submit. Optimizer stores repeatedly reach this case for both
     // sides of an already completed storage-alias update. Keep the worker
@@ -584,16 +634,34 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     pipeline.last_run_ops = Op::number_of_created_ops;
     if (weak_sync && !use_threading)
         top_weak_sync(vars);
+    int entry_device = -1;
+    #ifdef HAS_ACCELERATOR
+    entry_device = current_device();
+    #endif
+    if ((!may_defer || device_sync) && !vars.empty()) {
+        Op* single_op = nullptr;
+        bool single_candidate = true;
+        for (Var* v : vars) {
+            if (v->is_finished()) continue;
+            Op* producer = v->input();
+            if (!producer || (single_op && producer != single_op)) {
+                single_candidate = false;
+                break;
+            }
+            single_op = producer;
+        }
+        if (single_candidate && single_op
+                && try_run_single_cuda_op_fast(*this, single_op, vars, device_sync, weak_sync, entry_device)) {
+            pipeline.last_run_ops = Op::number_of_created_ops;
+            return;
+        }
+    }
     resolve_dynamic_inputs(*this, vars);
     this->allocator = get_allocator();
     this->temp_allocator = get_allocator(true);
     // Each op allocates from and launches on the device its outputs live on;
     // the caller gets its own current device back when the run is over, and
     // every device the run touched is waited on rather than just one.
-    int entry_device = -1;
-    #ifdef HAS_ACCELERATOR
-    entry_device = current_device();
-    #endif
     // == phases 2-5: graph -> execution plan ==
     auto state = acquire_batch_state();
     ExecPlan& plan = state->plan;
@@ -601,9 +669,8 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // immediately, then let the planner extend this hold to every Var it
     // reaches before any graph rewrite can release their producer Ops.
     VarPtrBatch& planning_hold = state->planning_hold;
-    planning_hold.own_all(vars);
+    planning_hold = std::move(root_hold);
     build_exec_plan(vars, weak_sync, plan, planning_hold);
-    trace_batch.mark(stb_planned);
     // Hold the batch's vars for its duration -- and with them the ops that
     // produce them, since an op's liveness comes from its outputs, so an op
     // whose output var is held cannot be freed either.
@@ -627,9 +694,50 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // edges released (`release_inputs`, which the shim uses to park tensors),
     // and the planner reads them.
     VarPtrBatch& batch_hold = state->batch_hold;
-    {
+    // Multi-output ops reached through only one output (for example `topk`
+    // reached via `idxs` during backward while `vals` is skipped by
+    // `auto_flush`) still allocate, inspect `allocator->is_cuda()`, write, and
+    // finish every Var in `op->outputs()` inside `run_exec_plan`. Hold any
+    // unreached sibling outputs so the main thread cannot concurrently drop
+    // their pending liveness and call `free_var_mem` while the async worker is
+    // executing that op.
+    auto& extra_vars = plan.scratch.new_planning_vars;
+    extra_vars.clear();
+    for (Var* o : plan.op_outputs) {
+        if (!plan.epoch->marked(o))
+            extra_vars.push_back(o);
+    }
+    if (planning_hold.size() == plan.all_vars.size()
+            && std::equal(plan.all_vars.begin(), plan.all_vars.end(), planning_hold.vars.begin())) {
+        // The traversal can own exactly the runner's Vars in release-slot
+        // order. Transfer those claims without a second liveness pass.
+        batch_hold = std::move(planning_hold);
+        if (!extra_vars.empty()) {
+            if (extra_vars.size() > 1) {
+                std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
+                extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
+            }
+            batch_hold.own_all(extra_vars);
+            extra_vars.clear();
+        }
+    } else {
         std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
         batch_hold.own_all_locked(plan.all_vars);
+        if (vars.size() != static_cast<size_t>(plan.start_var_num)) {
+            // Waiting for the previous batch can finish some requested roots
+            // before planning starts. The runner still checks them at the
+            // end, after the caller has resumed and can rebind their holders.
+            for (Var* v : vars)
+                if (!plan.epoch->marked(v)) extra_vars.push_back(v);
+        }
+        if (!extra_vars.empty()) {
+            if (extra_vars.size() > 1) {
+                std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
+                extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
+            }
+            batch_hold.own_all_locked(extra_vars);
+            extra_vars.clear();
+        }
         // The final batch hold now owns every pointer the plan keeps. Releasing
         // traversal-only holds may discard superseded nodes from earlier graph
         // optimization passes, but cannot invalidate this plan.
@@ -652,6 +760,7 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     fused_op.batch_plan = &plan;
 
     // compile all ops, prevent compiling during running
+    trace_batch.mark(stb_planned);
     try {
         parallel_compile_all_ops(plan.queue, plan.range, fused_op,
                                  plan.fuse_ops, plan.ops, plan.stamp);
@@ -701,22 +810,34 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
 // issued, which is a lost block at best and someone else's block at worst.
 struct ForeignCudaAllocation { size_t size, allocation; Allocator* allocator; };
 static unordered_map<void*, ForeignCudaAllocation> foreign_cuda_allocations;
+static std::mutex foreign_cuda_allocations_mutex;
 
 extern "C" void* jittor_cuda_malloc(void*, size_t size, int device_id) {
     size_t allocation;
-    auto* allocator = runtime_executor().allocator;
-    void* ptr=allocator->alloc(size, allocation);
-    if (ptr) foreign_cuda_allocations[ptr] = {size, allocation, allocator};
+    Allocator* allocator = runtime_executor().allocator;
+#ifdef HAS_ACCELERATOR
+    if (device_id >= 0)
+        allocator = get_allocator({accelerator_backend_id(), device_id}, false);
+#endif
+    void* ptr = allocator->alloc(size, allocation);
+    if (ptr) {
+        std::lock_guard<std::mutex> guard(foreign_cuda_allocations_mutex);
+        foreign_cuda_allocations[ptr] = {size, allocation, allocator};
+    }
     return ptr;
 }
 
 extern "C" void jittor_cuda_free(void*, void* ptr, int device_id) {
     if (!ptr) return;
-    auto iter = foreign_cuda_allocations.find(ptr);
-    CHECK(iter != foreign_cuda_allocations.end())
-        << "jittor_cuda_free: pointer was not allocated by jittor_cuda_malloc" << ptr;
-    auto info = iter->second;
-    foreign_cuda_allocations.erase(iter);
+    ForeignCudaAllocation info;
+    {
+        std::lock_guard<std::mutex> guard(foreign_cuda_allocations_mutex);
+        auto iter = foreign_cuda_allocations.find(ptr);
+        CHECK(iter != foreign_cuda_allocations.end())
+            << "jittor_cuda_free: pointer was not allocated by jittor_cuda_malloc" << ptr;
+        info = iter->second;
+        foreign_cuda_allocations.erase(iter);
+    }
     info.allocator->free(ptr, info.size, info.allocation);
 }
 

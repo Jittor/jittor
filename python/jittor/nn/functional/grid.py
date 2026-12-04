@@ -10,8 +10,6 @@ from .interpolation import _interpolate
 from ..._runtime.dispatch import register_kernel, select_kernel
 
 _CUDA_GRID_SAMPLE_LOADED = False
-_CUDA_EAGER_GS2D = getattr(jt.core, "_cuda_eager_grid_sample_2d", None)
-_CUDA_EAGER_AFFINE4D = getattr(jt.core, "_cuda_eager_affine_grid_4d", None)
 _GS_MODE_MAP = {"bilinear": 0, "nearest": 1}
 _GS_PAD_MAP = {"zeros": 0, "border": 1, "reflection": 2}
 
@@ -55,12 +53,24 @@ def grid_sample_v0(input, grid, mode="bilinear", padding_mode="zeros"):
         >>> nn.grid_sample(x, grid)
         [[[[3.25]]]]
     """
-    assert padding_mode == "zeros"
+    if padding_mode != "zeros":
+        raise jt.JittorValueError(
+            f"grid_sample_v0 only supports padding_mode='zeros', got {padding_mode!r}"
+        )
+    if len(input.shape) != 4 or len(grid.shape) != 4:
+        raise jt.JittorShapeError(
+            f"grid_sample_v0 expects 4-D input and 4-D grid, got input {list(input.shape)} and grid {list(grid.shape)}"
+        )
     Ni, Ci, Hi, Wi = input.shape
     No, Ho, Wo, D = grid.shape
-    assert D == 2
-    assert Ni == No
-    assert len(input.shape) == 4 and len(grid.shape)
+    if D != 2:
+        raise jt.JittorShapeError(
+            f"grid_sample_v0 expects grid last dim to be 2, got grid shape {list(grid.shape)}"
+        )
+    if Ni != No:
+        raise jt.JittorShapeError(
+            f"grid_sample_v0 expects matching batch sizes, got input {list(input.shape)} and grid {list(grid.shape)}"
+        )
 
     nid, cid, hid, wid = jt.index((Ni, Ci, Ho, Wo))
     x = ((grid[:, :, :, 1].unsqueeze(1).repeat([1, Ci, 1, 1]) + 1) / 2) * (Hi - 1)
@@ -144,10 +154,6 @@ def make_base_grid_5D(theta, N, C, D, H, W, align_corners):
 
 
 def affine_grid_generator_4D(theta, N, C, H, W, align_corners):
-    if _CUDA_EAGER_AFFINE4D is not None:
-        eager = _CUDA_EAGER_AFFINE4D(theta, int(N), int(H), int(W), bool(align_corners))
-        if eager is not None:
-            return eager
     from ..._runtime.dispatch import try_dispatch
     _ensure_cuda_grid_sample()
     fast = try_dispatch("nn.affine_grid_4d", theta, N, C, H, W, align_corners)
@@ -165,16 +171,32 @@ def affine_grid_generator_5D(theta, N, C, D, H, W, align_corners):
 
 
 def affine_grid(theta, size, align_corners=False):
-    assert _jittor_dtype_name(theta.dtype) in ["float", "float32", "float64"]
-    assert min(size) > 0
-    assert len(size) in [4, 5]
+    theta_dtype = _jittor_dtype_name(theta.dtype)
+    if theta_dtype not in ("float", "float16", "bfloat16", "float32", "float64"):
+        raise jt.JittorTypeError(
+            f"affine_grid expects floating-point theta, got dtype {theta_dtype}"
+        )
+    if len(size) not in (4, 5):
+        raise jt.JittorValueError(
+            f"affine_grid only supports 4-D (N, C, H, W) or 5-D (N, C, D, H, W) size, got {list(size)}"
+        )
+    if min(size) <= 0:
+        raise jt.JittorValueError(
+            f"affine_grid expects all dimensions of size to be positive, got {list(size)}"
+        )
     if len(size) == 4:
-        assert theta.ndim == 3 and theta.shape[-2] == 2 and theta.shape[-1] == 3
+        if not (theta.ndim == 3 and theta.shape[-2] == 2 and theta.shape[-1] == 3):
+            raise jt.JittorShapeError(
+                f"affine_grid expects theta of shape [N, 2, 3] for 4-D size {list(size)}, got {list(theta.shape)}"
+            )
         return jt.nn.affine_grid_generator_4D(
             theta, size[0], size[1], size[2], size[3], align_corners
         )
     if len(size) == 5:
-        assert theta.ndim == 3 and theta.shape[-2] == 3 and theta.shape[-1] == 4
+        if not (theta.ndim == 3 and theta.shape[-2] == 3 and theta.shape[-1] == 4):
+            raise jt.JittorShapeError(
+                f"affine_grid expects theta of shape [N, 3, 4] for 5-D size {list(size)}, got {list(theta.shape)}"
+            )
         return jt.nn.affine_grid_generator_5D(
             theta, size[0], size[1], size[2], size[3], size[4], align_corners
         )
@@ -226,6 +248,17 @@ def grid_sampler_compute_source_index(coord, size, padding_mode, align_corners):
     return coord
 
 
+class _AttachZeroGridGrad(jt.Function):
+    def execute(self, out, grid):
+        self._grid_shape = grid.shape
+        self._grid_dtype = grid.dtype
+        return out
+
+    def grad(self, grad_out):
+        with device_scope_like(grad_out):
+            return grad_out, jt.zeros(self._grid_shape, self._grid_dtype)
+
+
 def grid_sampler_3d(X, grid, mode, padding_mode, align_corners):
     N = X.shape[0]
     C = X.shape[1]
@@ -253,7 +286,10 @@ def grid_sampler_3d(X, grid, mode, padding_mode, align_corners):
 
     if mode == "nearest":
         # Sampling at a half-integer coordinate selects the even index.
-        return X.reindex([nid, cid, zid.round().int32(), yid.round().int32(), xid.round().int32()])
+        out = X.reindex([nid, cid, zid.round().int32(), yid.round().int32(), xid.round().int32()])
+        if not grid.is_stop_grad():
+            out = _AttachZeroGridGrad.apply(out, grid)
+        return out
     if mode == "bilinear":
         fx, fy, fz = xid.floor_int(), yid.floor_int(), zid.floor_int()
         cx, cy, cz = fx + 1, fy + 1, fz + 1
@@ -301,7 +337,10 @@ def grid_sampler_2d(X, grid, mode, padding_mode, align_corners):
 
     if mode == "nearest":
         # Sampling at a half-integer coordinate selects the even index.
-        return X.reindex([nid, cid, yid.round().int32(), xid.round().int32()])
+        out = X.reindex([nid, cid, yid.round().int32(), xid.round().int32()])
+        if not grid.is_stop_grad():
+            out = _AttachZeroGridGrad.apply(out, grid)
+        return out
     if mode == "bilinear":
         # xid,yid = (xid+0.00001),(yid+0.00001)
         fx, fy = xid.floor_int(), yid.floor_int()
@@ -317,10 +356,25 @@ def grid_sampler_2d(X, grid, mode, padding_mode, align_corners):
 
 
 def grid_sampler(X, grid, mode, padding_mode, align_corners):
-    assert X.dtype == grid.dtype
-    assert (X.ndim == 4 or X.ndim == 5) and X.ndim == grid.ndim
-    assert X.shape[0] == grid.shape[0] and grid.shape[-1] == X.ndim - 2
-    assert X.numel() > 0
+    if X.dtype != grid.dtype:
+        raise jt.JittorTypeError(
+            f"grid_sample expects input and grid to have the same dtype, got "
+            f"{_jittor_dtype_name(X.dtype)} and {_jittor_dtype_name(grid.dtype)}"
+        )
+    if not ((X.ndim == 4 or X.ndim == 5) and X.ndim == grid.ndim):
+        raise jt.JittorShapeError(
+            f"grid_sample expects both input and grid to be 4-D or 5-D, got "
+            f"input {list(X.shape)} and grid {list(grid.shape)}"
+        )
+    if X.shape[0] != grid.shape[0] or grid.shape[-1] != X.ndim - 2:
+        raise jt.JittorShapeError(
+            f"grid_sample expects matching batch size and grid last dim {X.ndim - 2}, got "
+            f"input {list(X.shape)} and grid {list(grid.shape)}"
+        )
+    if X.numel() <= 0:
+        raise jt.JittorShapeError(
+            f"grid_sample expects non-empty input, got input shape {list(X.shape)}"
+        )
     if X.ndim == 4:
         return jt.nn.grid_sampler_2d(X, grid, mode, padding_mode, align_corners)
     return jt.nn.grid_sampler_3d(X, grid, mode, padding_mode, align_corners)
@@ -333,18 +387,14 @@ def grid_sample(
     padding_mode="zeros",
     align_corners=False,
 ):
-    assert mode in ["bilinear", "nearest"], (
-        f"grid_sample mode must be bilinear or nearest, got {mode!r}"
-    )
-    assert padding_mode in ["zeros", "border", "reflection"], (
-        f"grid_sample padding_mode must be zeros, border or reflection, got {padding_mode!r}"
-    )
-    if _CUDA_EAGER_GS2D is not None:
-        eager = _CUDA_EAGER_GS2D(
-            input, grid, _GS_MODE_MAP[mode], _GS_PAD_MAP[padding_mode], bool(align_corners)
+    if mode not in ("bilinear", "nearest"):
+        raise jt.JittorValueError(
+            f"grid_sample mode must be 'bilinear' or 'nearest', got {mode!r}"
         )
-        if eager is not None:
-            return eager
+    if padding_mode not in ("zeros", "border", "reflection"):
+        raise jt.JittorValueError(
+            f"grid_sample padding_mode must be 'zeros', 'border' or 'reflection', got {padding_mode!r}"
+        )
     _ensure_cuda_grid_sample()
     kernel = select_kernel("nn.grid_sample", input, grid, mode, padding_mode, align_corners)
     if kernel is not None:

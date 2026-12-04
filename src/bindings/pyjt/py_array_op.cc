@@ -62,6 +62,8 @@ VarHolder* reuse_np_array(PyObject* obj) {
         shape.push_back(1);
     dtype = get_type_str(arr);
     USER_CHECK(is_c_style(arr));
+    USER_CHECK(arr->flags & NPY_ARRAY_WRITEABLE)
+        << "reuse_np_array requires a writeable numpy array";
 
     VarPtr vp(shape, dtype);
     if (vp->is_meta) return new VarHolder(std::move(vp));
@@ -90,6 +92,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
     args.ptr = nullptr;
     allocation.ptr = nullptr;
     void* ori_ptr = nullptr;
+    bool can_reuse = false;
     // ArrayOp copies out of args before this function returns, so the staging
     // union can live on this frame -- it must not be shared with any other
     // conversion that might run in between.
@@ -117,18 +120,20 @@ ArrayOp::ArrayOp(PyObject* obj) {
             args = {&scalar, {}, ns_int64};
         }
     } else
-    if (PyBool_Check(obj)) {
-        scalar.i8 = obj == Py_True;
+    if (PyBool_Check(obj) || PyObject_TypeCheck(obj, PyBoolArrType_Type)) {
+        int is_true = PyBool_Check(obj) ? (obj == Py_True) : PyObject_IsTrue(obj);
+        CHECK(is_true >= 0);
+        scalar.i8 = (int8)is_true;
         args = {&scalar, {}, ns_bool};
     } else
-    // Not CheckExact: numpy's complex128 scalar is a subclass of python
-    // complex, and it is the one complex numpy scalar the type table cannot
-    // serve (NPY_CDOUBLE has no NanoString). numpy's complex64 is not a
-    // subclass and goes down the array branch below, which handles it.
-    // jittor's complex support is complex64 throughout -- dtype_infer returns
-    // ns_complex64 for every complex combination, before it looks at anything
-    // else -- so narrow here the same way a python float becomes float32.
-    if (PyComplex_Check(obj)) {
+    // Python complex literals narrow to complex64 with exact double staging
+    // (widened on demand against float64/complex128 operands). NumPy complex128
+    // scalars are subclasses of Python complex, so route them through the NumPy
+    // dtype path when auto_convert_64_to_32 is disabled so full precision is
+    // preserved consistently with 0-D complex128 ndarrays.
+    if (PyComplex_CheckExact(obj)
+            || (PyComplex_Check(obj)
+                && (auto_convert_64_to_32 || !PyObject_TypeCheck(obj, PyNumberArrType_Type)))) {
         // The exact value is kept as for a float, for a complex128 operand.
         python_float = PyComplex_RealAsDouble(obj);
         python_imag = PyComplex_ImagAsDouble(obj);
@@ -146,11 +151,12 @@ ArrayOp::ArrayOp(PyObject* obj) {
             args = move(fetch_sync({ptr}).at(0));
         }
     } else
-    if (Py_TYPE(obj) == PyArray_Type ||
+    if (PyObject_TypeCheck(obj, PyArray_Type) ||
         PyList_CheckExact(obj) || PyTuple_CheckExact(obj) ||
         PyObject_TypeCheck(obj, PyNumberArrType_Type)
     ) {
-        if (Py_TYPE(obj) != PyArray_Type) {
+        const bool from_py_sequence = PyList_CheckExact(obj) || PyTuple_CheckExact(obj);
+        if (!PyObject_TypeCheck(obj, PyArray_Type)) {
             holder.assign(PyArray_FROM_O(obj));
             obj = holder.obj;
         }
@@ -159,37 +165,44 @@ ArrayOp::ArrayOp(PyObject* obj) {
             args.shape = NanoVector::make(arr->dimensions, arr->nd);
         // A zero-dimensional NumPy value keeps the empty shape it arrived
         // with; one stored element and one tensor dimension are independent.
-        args.dtype = get_type_str(arr);
+        const NanoString src_dtype = get_type_str(arr);
+        args.dtype = src_dtype;
         if (is_c_style(arr)) {
             args.ptr = arr->data;
             ori_ptr = arr->data;
+            can_reuse = (arr->flags & NPY_ARRAY_WRITEABLE) != 0;
         }
 
-        // use 32-bit by default. complex64 is also dsize 8 but must NOT be narrowed
-        // to 32-bit (it's a float32 real/imag pair, not a 64-bit scalar) -> exclude it.
-        if ((auto_convert_64_to_32 || holder.obj)
-            && args.dtype.dsize() == 8 && args.ptr && !args.dtype.is_complex()) {
-            if (meta_construction) {
-                if (args.dtype.is_int()) args.dtype = ns_int32;
-                else if (args.dtype.is_float()) args.dtype = ns_float32;
-            } else {
-                auto size = PyArray_Size(arr);
-                args.buffer.reset(new char[size]);
-                auto pre_data = args.ptr;
+        // Use 32-bit by default regardless of strides or byte order.
+        // complex64 is also dsize 8 but must NOT be narrowed (it is a float32
+        // real/imag pair, not a 64-bit scalar) -> exclude complex dtypes.
+        const bool narrow_64_to_32 = (auto_convert_64_to_32 || from_py_sequence)
+            && src_dtype.dsize() == 8 && !src_dtype.is_complex()
+            && (src_dtype.is_int() || src_dtype.is_float());
+        if (narrow_64_to_32) {
+            if (src_dtype.is_int()) {
+                args.dtype = ns_int32;
+            } else if (src_dtype.is_float()) {
+                args.dtype = ns_float32;
+            }
+            // Convert contiguous native-endian inputs directly in a 64-bit
+            // counted loop (below) or via PyArray_CopyInto for non-C-style
+            // inputs so all layouts apply the exact same narrowing policy.
+            if (args.ptr && !meta_construction) {
+                const int64 num = PyArray_Size(arr) / 8;
+                args.buffer.reset(new char[static_cast<size_t>(num) * 4]);
+                const void* pre_data = args.ptr;
                 args.ptr = args.buffer.get();
-                auto num = size/8;
-                if (args.dtype.is_int()) {
-                    auto* __restrict__ i64 = (int64*)pre_data;
+                if (src_dtype.is_int()) {
+                    const auto* __restrict__ i64 = (const int64*)pre_data;
                     auto* __restrict__ i32 = (int32*)args.ptr;
-                    for (int i=0; i<num; i++)
+                    for (int64 i = 0; i < num; ++i)
                         i32[i] = (int32)i64[i];
-                    args.dtype = ns_int32;
-                } else if (args.dtype.is_float()) {
-                    auto* __restrict__ f64 = (float64*)pre_data;
+                } else {
+                    const auto* __restrict__ f64 = (const float64*)pre_data;
                     auto* __restrict__ f32 = (float32*)args.ptr;
-                    for (int i=0; i<num; i++)
+                    for (int64 i = 0; i < num; ++i)
                         f32[i] = (float32)f64[i];
-                    args.dtype = ns_float32;
                 }
             }
         }
@@ -252,7 +265,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
 
     if (args.ptr) {
         // if has ptr, copy from ptr
-        if (reuse_array && !runtime_flag_use_cuda() && args.ptr == ori_ptr) {
+        if (reuse_array && can_reuse && !runtime_flag_use_cuda() && args.ptr == ori_ptr) {
             allocation.~Allocation();
             make_foreign_allocation(allocation, 
                 ori_ptr, output->size, 
@@ -264,18 +277,19 @@ ArrayOp::ArrayOp(PyObject* obj) {
             backend_copy(host_ptr, {}, args.ptr, {}, size);
         }
     } else {
-        // this is non-continue numpy array
+        // this is non-contiguous or non-native-endian numpy array
+        const int nd = args.shape.size();
 #if defined(__linux__) || defined(_WIN32)
-        STACK_ALLOC(int64_t, dims, args.shape.size());
+        STACK_ALLOC(int64_t, dims, nd ? nd : 1);
 #elif defined(__APPLE__)
-        long dims[args.shape.size()];
+        long dims[nd ? nd : 1];
 #endif
-        for (int i=0; i<args.shape.size(); i++)
+        for (int i=0; i<nd; i++)
             dims[i] = args.shape[i];
         holder.assign(PyArray_New(
             PyArray_Type, // subtype
-            args.shape.size(), // nd
-            dims, // dims
+            nd, // nd
+            nd ? dims : NULL, // dims
             get_typenum(args.dtype), // type_num
             NULL, // strides
             (void*)host_ptr, // data
@@ -283,7 +297,6 @@ ArrayOp::ArrayOp(PyObject* obj) {
             NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE, // flags
             NULL // obj
         ));
-        // TODO: fix not c style auto convert
         ASSERT(0==PyArray_CopyInto(holder.obj, obj));
     }
 }

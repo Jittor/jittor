@@ -3,7 +3,9 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import numpy as np
 from jittor_core import Var
-from .._runtime.dispatch import optional_kernel
+from .._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_SEARCHSORTED = backend_op("searchsorted")
 
 @optional_kernel("misc.searchsorted", "acl")
 def _searchsorted_acl(sorted, values, right, out_dtype, out):
@@ -63,6 +65,18 @@ Example::
     result = _searchsorted_acl(sorted, values, right, out_dtype, out)
     if result is not None:
         return result
+    if (isinstance(sorted, Var) and isinstance(values, Var)
+            and sorted.ndim >= 1 and values.ndim >= 1
+            and sorted.dtype == values.dtype
+            and (sorted.ndim == 1 or tuple(sorted.shape[:-1]) == tuple(values.shape[:-1]))):
+        ret = _BACKEND_SEARCHSORTED(sorted, values, bool(right), bool(out_int32))
+        if ret is not None:
+            if scalar_value:
+                ret = ret.reshape(())
+            if out is not None:
+                out.assign(ret)
+                return out
+            return ret
     out_ctype = "int32" if out_int32 else "int64"
     _searchsorted_header = f"""
 namespace jittor {{

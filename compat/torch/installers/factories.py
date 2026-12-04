@@ -9,6 +9,9 @@ Split out of the tensor installer, which it runs as part of.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core import var as _native_creation
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_SHAPE = backend_op("shape")
 
 import functools
 import inspect
@@ -127,6 +130,14 @@ def _invoke_factory_impl(name, args, kwargs):
         mean = kwargs.get("mean", args[0] if args else None)
         std = kwargs.get("std", args[1] if len(args) > 1 else None)
         like = mean if isinstance(mean, jt.Var) else std if isinstance(std, jt.Var) else None
+    if like is not None:
+        like_tp = type(like)
+        if like_tp is not context.target_namespace.Var and like_tp is not jt.Var:
+            from .cuda.api import _torch_function_override
+            tf = _torch_function_override(like_tp)
+            if tf is not None:
+                public_api = getattr(context.target_namespace, name)
+                return tf(public_api, (like_tp,), args, kwargs)
     requested = kwargs.get("device")
     # ``torch.arange(tensor_bound)`` inherits the bound tensor's device when no
     # explicit device is supplied. This matters for CUDA scalar bounds used by
@@ -255,6 +266,28 @@ def _is_floating_bound(value):
 
 
 _CUDA_EAGER_ARANGE_I64 = getattr(jt.core, "_cuda_eager_arange_i64", None)
+_CUDA_FAST_EMPTY = getattr(jt.core, "_cuda_fast_empty", None)
+_MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
+_EMPTY_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad"))
+_DEFAULT_EMPTY_IMPL = None
+_EMPTY_FAST_TARGET = None
+_EMPTY_DTYPE_CACHE = {}
+
+
+def _parse_cuda_device_id(dev):
+    if type(dev) is str:
+        if dev == "cuda":
+            return -1
+        if dev.startswith("cuda:"):
+            try:
+                return int(dev[5:])
+            except ValueError:
+                return -2
+        return -2
+    if getattr(dev, "type", None) == "cuda":
+        idx = getattr(dev, "index", None)
+        return idx if type(idx) is int else (-1 if idx is None else -2)
+    return -2
 
 
 def arange(*args, **kwargs):
@@ -317,7 +350,36 @@ def bernoulli(*args, **kwargs):
 
 
 def empty(*args, **kwargs):
+    if (_CUDA_FAST_EMPTY is not None and _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
+            and args and kwargs):
+        dev = kwargs.get("device")
+        if dev is not None and (len(kwargs) == 1
+                or (len(kwargs) == 2 and "dtype" in kwargs)
+                or (kwargs.keys() <= _EMPTY_FAST_KWARGS and kwargs.get("requires_grad", False) is False)):
+            dev_id = -1 if (type(dev) is str and dev == "cuda") else _parse_cuda_device_id(dev)
+            if dev_id >= -1:
+                target = _EMPTY_FAST_TARGET
+                if target is not None:
+                    impl, tensor_type, namespace, state = target
+                    if state.get("factory_implementations", {}).get("empty") is impl:
+                        req_dtype = kwargs.get("dtype")
+                        if req_dtype is None:
+                            req_dtype = namespace.get_default_dtype()
+                        if type(req_dtype) is str:
+                            dt_name = req_dtype
+                        else:
+                            dt_name = _EMPTY_DTYPE_CACHE.get(req_dtype)
+                            if dt_name is None:
+                                dt_name = _dtype_to_str(req_dtype)
+                                _EMPTY_DTYPE_CACHE[req_dtype] = dt_name
+                        res = _CUDA_FAST_EMPTY(
+                            args[0] if len(args) == 1 else args, dt_name, tensor_type, dev_id)
+                        if res is not None:
+                            return res
     return _invoke_factory("empty", args, kwargs)
+
+
+_PY_EMPTY = empty
 
 
 def empty_like(*args, **kwargs):
@@ -377,10 +439,26 @@ def randperm(*args, **kwargs):
 
 
 def tril(*args, **kwargs):
+    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
+        if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
+            x = args[0]
+            if x.ndim >= 2:
+                diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
+                res = _BACKEND_SHAPE(x, 0, int(diag), 3)
+                if res is not None:
+                    return res
     return _invoke_factory("tril", args, kwargs)
 
 
 def triu(*args, **kwargs):
+    if args and isinstance(args[0], jt.Var) and not getattr(args[0], "_jittor_torch_meta", False):
+        if len(args) <= 2 and (not kwargs or (len(kwargs) == 1 and "diagonal" in kwargs)):
+            x = args[0]
+            if x.ndim >= 2:
+                diag = args[1] if len(args) == 2 else kwargs.get("diagonal", 0)
+                res = _BACKEND_SHAPE(x, 0, int(diag), 2)
+                if res is not None:
+                    return res
     return _invoke_factory("triu", args, kwargs)
 
 
@@ -405,11 +483,43 @@ del _name, _api
 
 
 def _publish_factory(root, name, implementation):
+    global _DEFAULT_EMPTY_IMPL, _EMPTY_FAST_TARGET
     context = get_install_context(root)
     delegates = dict(context.state.get("factory_implementations", {}))
     delegates[name] = implementation
     bind_delegates(context, "factory_implementations", delegates)
-    setattr(root, name, FACTORY_APIS.get(name, implementation))
+    published = FACTORY_APIS.get(name, implementation)
+    if name == "empty":
+        if (type(implementation) is functools.partial
+                and implementation.func is _constructor_adapter
+                and implementation.args == ("empty", _native_creation.empty, True)
+                and not implementation.keywords):
+            _DEFAULT_EMPTY_IMPL = implementation
+            tensor_type = getattr(root, "Var", None)
+            if getattr(tensor_type, "_frontend_backend", None) is jt:
+                _EMPTY_FAST_TARGET = (implementation, tensor_type, root, context.state)
+                if _MAKE_FAST_EMPTY is not None:
+                    # Pre-populate common Torch dtypes so the C fast wrapper
+                    # resolves them on the very first call.
+                    for dt_name in ("float32", "float16", "bfloat16", "float64",
+                                    "int64", "int32", "int16", "int8", "uint8", "bool"):
+                        dt_obj = getattr(root, dt_name, None)
+                        if dt_obj is not None:
+                            _EMPTY_DTYPE_CACHE[dt_obj] = dt_name
+                    published = _MAKE_FAST_EMPTY(
+                        _PY_EMPTY, tensor_type, globals(), _ORIG_FRESH_CUDA_EMPTY,
+                        _EMPTY_DTYPE_CACHE, implementation, context.state,
+                    )
+                    globals()["empty"] = published
+                    FACTORY_APIS["empty"] = published
+                    register_fidelity("torch.empty", published, Fidelity.APPROXIMATE,
+                                      _FACTORY_FIDELITY_DETAIL)
+            else:
+                _EMPTY_FAST_TARGET = None
+        else:
+            _DEFAULT_EMPTY_IMPL = None
+            _EMPTY_FAST_TARGET = None
+    setattr(root, name, published)
 
 
 def _factory_implementation(value):
@@ -478,6 +588,12 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
         dtype = namespace.get_default_dtype() if like is None else like.dtype
     dtype = _dtype_to_str(dtype)
 
+    if like is None and _CUDA_FAST_EMPTY is not None:
+        shape_arg = args[0] if len(args) == 1 else args
+        fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
+        if fast is not None:
+            return fast
+
     # These built-ins only allocate a fresh leaf. The native constructors
     # still read the frontend and placement, and the leaf is explicitly stopped.
     token = jt.core._set_tensor_frontend_type(tensor_type)
@@ -493,6 +609,9 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
             jt.core._reset_tensor_placement(placement_token)
     finally:
         jt.core._reset_tensor_frontend_type(token)
+
+
+_ORIG_FRESH_CUDA_EMPTY = _fresh_cuda_empty
 
 
 def _empty_like_implementation(input, **kwargs):
@@ -707,6 +826,19 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     # to int32. Distributed peers may allocate torch.long receive buffers.
     if name == "randint" and kwargs.get("dtype") is None:
         kwargs["dtype"] = "int64"
+    if name == "full" and kwargs.get("dtype") is None and len(args) >= 2:
+        fill_val = args[1]
+        if isinstance(fill_val, (bool, np.bool_)):
+            kwargs["dtype"] = "bool"
+        elif isinstance(fill_val, (int, np.integer)):
+            kwargs["dtype"] = "int64"
+        elif isinstance(fill_val, (complex, np.complexfloating)):
+            default_f = _jittor_dtype_name(_dtype_to_str(g.get_default_dtype()))
+            kwargs["dtype"] = "complex128" if default_f == "float64" else "complex64"
+        elif isinstance(fill_val, jt.Var):
+            kwargs["dtype"] = _dtype_to_str(fill_val.dtype)
+        else:
+            kwargs["dtype"] = _dtype_to_str(g.get_default_dtype())
     if "dtype" not in kwargs and name in _DEFAULT_FLOAT_FACTORIES:
         default_dtype = _dtype_to_str(g.get_default_dtype())
         if _jittor_dtype_name(default_dtype) != "float32":
@@ -1079,9 +1211,11 @@ def _randint_adapter(original, *args, generator=None, **kwargs):
         low = 0
 
     def _scalar(value):
-        return value.item() if isinstance(value, jt.Var) else int(value)
+        return int(value.item()) if isinstance(value, jt.Var) else int(value)
 
-    shape = tuple(int(dim) for dim in size) if isinstance(size, (tuple, list)) else (int(size),)
+    shape = (tuple(_scalar(dim) for dim in size)
+             if isinstance(size, (jt.NanoVector, tuple, list))
+             else (_scalar(size),))
     return _random_adapter(original, _scalar(low), _scalar(high), shape,
                            generator=generator, _name="randint", **kwargs)
 

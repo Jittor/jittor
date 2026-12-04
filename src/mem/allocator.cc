@@ -51,18 +51,73 @@ std::unordered_map<
 // The lock is held for a lookup or a single insertion, not across `gc()`: that
 // is the one part that can be slow, and it is why `gc_all` copies the
 // allocators out first.
+// Lock order: allocators_setup_mutex -> SFRLAllocator::sfrl_allocators_mu ->
+// SFRLAllocator::mutex -> {allocators_mutex, capture_held_mutex}.
+// `allocators_mutex` is a strict leaf lock so `gc_all()` (called under
+// `SFRLAllocator::mutex` on OOM retry) can never deadlock with allocator setup.
 static std::mutex allocators_mutex;
+static std::mutex allocators_setup_mutex;
+
+template <class T>
+static inline void setup_allocator_before_insert(
+    T* a, Allocator* underlying, list<SFRLAllocator*>&
+) {
+    a->setup(underlying);
+}
+static inline void setup_allocator_before_insert(
+    SFRLAllocator* a, Allocator* underlying, list<SFRLAllocator*>& pending_node
+) {
+    a->setup_unregistered(underlying);
+    if (underlying) pending_node.push_front(a);
+}
+static inline void setup_allocator_commit(
+    Allocator*, unique_ptr<Allocator>& a, unique_ptr<Allocator>* slot_ptr,
+    list<SFRLAllocator*>&
+) {
+    std::lock_guard<std::mutex> guard(allocators_mutex);
+    *slot_ptr = move(a);
+}
+static inline void setup_allocator_commit(
+    SFRLAllocator* p, unique_ptr<Allocator>& a, unique_ptr<Allocator>* slot_ptr,
+    list<SFRLAllocator*>& pending_node
+) {
+    // Acquire Level 1 (`sfrl_allocators_mu`) then Level 3 (`allocators_mutex`)
+    // before performing the two noexcept state transitions (`list::splice` and
+    // `unique_ptr` move-assign) atomically. Neither lock is acquired inside a
+    // noexcept function, and no throw can occur between publication and
+    // ownership transfer.
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    std::lock_guard<std::mutex> guard(allocators_mutex);
+    p->register_global_node_locked(pending_node);
+    *slot_ptr = move(a);
+}
 
 template <class T>
 Allocator* setup_allocator(Allocator* underlying) {
     pair<string, Allocator*> key{typeid(T).name(), underlying};
-    std::lock_guard<std::mutex> guard(allocators_mutex);
-    auto iter = allocators.find(key);
-    if (iter != allocators.end()) return iter->second.get();
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        auto iter = allocators.find(key);
+        if (iter != allocators.end() && iter->second) return iter->second.get();
+    }
+    std::lock_guard<std::mutex> setup_guard(allocators_setup_mutex);
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        auto iter = allocators.find(key);
+        if (iter != allocators.end() && iter->second) return iter->second.get();
+    }
     auto a = std::make_unique<T>();
-    auto* p = a.get();
-    a->setup(underlying);
-    allocators[key] = move(a);
+    list<SFRLAllocator*> pending_node;
+    setup_allocator_before_insert(a.get(), underlying, pending_node);
+    T* p = a.get();
+    unique_ptr<Allocator> owned(move(a));
+    // Pre-allocate the map slot before committing publication and ownership.
+    unique_ptr<Allocator>* slot_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(allocators_mutex);
+        slot_ptr = &allocators[key];
+    }
+    setup_allocator_commit(p, owned, slot_ptr, pending_node);
     return p;
 }
 
@@ -106,6 +161,7 @@ Allocator* get_array_host_allocator() {
 }
 
 vector<Allocation>* capture_held_frees = nullptr;
+std::atomic<bool> capture_hold_active{false};
 static std::mutex capture_held_mutex;
 
 bool hold_free_for_capture(Allocator* allocator, void* mem_ptr, size_t size,
@@ -140,8 +196,10 @@ bool reuse_held_for_capture(Allocator* allocator,
 
 void begin_capture_hold() {
     std::lock_guard<std::mutex> lock(capture_held_mutex);
-    ASSERT(!capture_held_frees) << "a device graph is already being recorded";
+    ASSERT(!capture_held_frees && !capture_hold_active.load(std::memory_order_acquire))
+        << "a device graph is already being recorded";
     capture_held_frees = new vector<Allocation>();
+    capture_hold_active.store(true, std::memory_order_release);
 }
 
 void sfrl_fence_capture(vector<Allocation>& held);
@@ -150,10 +208,15 @@ vector<Allocation> end_capture_hold() {
     unique_ptr<vector<Allocation>> held;
     {
         std::lock_guard<std::mutex> lock(capture_held_mutex);
-        if (capture_held_frees) sfrl_fence_capture(*capture_held_frees);
         held.reset(capture_held_frees);
         capture_held_frees = nullptr;
     }
+    struct ClearCaptureHoldActive {
+        ~ClearCaptureHoldActive() noexcept {
+            capture_hold_active.store(false, std::memory_order_release);
+        }
+    } clear_active;
+    if (held) sfrl_fence_capture(*held);
     vector<Allocation> result;
     if (held) result = std::move(*held);
     return result;
@@ -279,7 +342,8 @@ void gc_all() {
     {
         std::lock_guard<std::mutex> guard(allocators_mutex);
         all.reserve(allocators.size());
-        for (auto& kv : allocators) all.push_back(kv.second.get());
+        for (auto& kv : allocators)
+            if (kv.second) all.push_back(kv.second.get());
     }
     for (auto* allocator : all) allocator->gc();
 }
@@ -390,6 +454,22 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
                 << "allocator" << old_allocator->name()
                 << "cannot pin a share group for migration";
         }
+        struct OldBlockPin {
+            Allocator* alloc;
+            void* ptr;
+            size_t span;
+            size_t token;
+            bool active = true;
+            ~OldBlockPin() {
+                if (active) alloc->free(ptr, span, token);
+            }
+            void release() {
+                if (active) {
+                    active = false;
+                    alloc->free(ptr, span, token);
+                }
+            }
+        } pin{old_allocator, base, var->storage_span_bytes(), old_allocation, true};
 
         // The blocking copy, outside the ring lock. `backend_copy` releases the
         // GIL while it waits for the device, and a writer that holds the GIL on
@@ -438,7 +518,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
         if (!alive || !valid || members.size() < 2) {
             // Drop the pin and, unless the group is simply gone, let the next
             // iteration collect whatever the ring is now.
-            old_allocator->free(base, var->storage_span_bytes(), old_allocation);
+            pin.release();
             if (!alive) return false;
             if (!valid) continue;
             // Only one span is left: nothing is aliased any more.
@@ -467,7 +547,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
         for (size_t i=0; i<members.size(); i++)
             old_allocator->free(base + offsets[i], members[i]->storage_span_bytes(), old_allocation);
         // Drop the copy's pin on the old block.
-        old_allocator->free(base, var->storage_span_bytes(), old_allocation);
+        pin.release();
         a.ptr = nullptr;
         return true;
     }
@@ -477,7 +557,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
 void migrate_to_cpu(Var* var, Allocator* allocator) {
     var->require_storage("storage migration");
     #ifdef HAS_ACCELERATOR
-    if (!use_cuda_managed_allocator)
+    if (!var->allocator || !var->allocator->is_managed())
         allocator = cpu_allocator;
     #endif
     if (var->storage_span_bytes() == 0) {
@@ -501,16 +581,16 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
     // plain path below runs instead (see migrate_group).
     if (PREDICT_BRANCH_NOT_TAKEN(var->share_next != nullptr)
         && var->mem_ptr && var->allocator->is_cuda()
-        && (var->allocator == &delay_free || !use_cuda_managed_allocator)
+        && (var->allocator == &delay_free || !var->allocator->is_managed())
         && migrate_group(var, allocator, false))
         return;
     if (var->allocator == &delay_free) {
-        var->allocator = allocator;
         delay_free.migrate_to_cpu(
-            var->mem_ptr, var->allocation, var->storage_span_bytes(), var->allocator
+            var->mem_ptr, var->allocation, var->storage_span_bytes(), allocator
         );
+        var->allocator = allocator;
     } else
-    if (!use_cuda_managed_allocator) {
+    if (!var->allocator->is_managed()) {
         if (!var->allocator->is_cuda()) return;
         // must be a device allocator. Issue the copy with the var's own
         // device current, so it is ordered after the kernels that produced it

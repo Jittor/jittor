@@ -311,34 +311,71 @@ class _RegisteredOp:
         return "%s.%s" % (self.namespace, self.name)
 
 
-class _AtenOpProxy:
-    """An unregistered `torch.ops.aten.<name>` answered by `torch.<name>`.
+class _AtenOpOverloadProxy:
+    """Cached overload identity for ``torch.ops.aten.<name>.<overload>``."""
 
-    Libraries reference aten overloads (`aten.empty_like.default`) while
-    defining wrapper subclasses, and only ever call them; the eager function
-    of the same name is the implementation. Overload attribute access returns
-    this proxy itself, so `.default`, `.Tensor` and `.out` all dispatch to the
-    same function. Method-style ops (`aten.new_zeros.default(t, size)`) have no
-    module-level counterpart and dispatch through the first tensor instead.
+    def __init__(self, name, overload, function):
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_overload", overload)
+        object.__setattr__(self, "_function", function)
+        object.__setattr__(self, "__name__", "%s.%s" % (name, overload))
+        object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
+        object.__setattr__(self, "__module__", "torch.ops.aten")
+
+    def __call__(self, *args, **kwargs):
+        from .wrapper_subclass import dispatch_torch_dispatch
+        from .aten_eager import aten_eager_call
+        handled, result = dispatch_torch_dispatch(self, args, kwargs)
+        if handled:
+            return result
+        return aten_eager_call(
+            _library_state()["torch_module"],
+            object.__getattribute__(self, "_name"),
+            object.__getattribute__(self, "_function"),
+            args,
+            kwargs,
+        )
+
+    def __repr__(self):
+        return "torch.ops.aten.%s.%s" % (
+            object.__getattribute__(self, "_name"),
+            object.__getattribute__(self, "_overload"),
+        )
+
+
+class _AtenOpProxy:
+    """A cached unregistered ``torch.ops.aten.<name>`` packet with overload proxies.
+
+    Libraries reference aten overloads (``aten.linear.default``,
+    ``aten.slice.Tensor``) as dictionary keys in subclass ``__torch_dispatch__``
+    tables and invoke them directly on inner tensors. Caching both packets and
+    per-overload proxies guarantees stable object identity and distinct hashes.
     """
 
     def __init__(self, name, function):
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_function", function)
+        object.__setattr__(self, "_overloads", {})
+        object.__setattr__(self, "__name__", str(name))
+        object.__setattr__(self, "__qualname__", "aten.%s" % name)
+        object.__setattr__(self, "__module__", "torch.ops.aten")
 
     def __call__(self, *args, **kwargs):
-        function = object.__getattribute__(self, "_function")
-        if function is not None:
-            return function(*args, **kwargs)
-        name = object.__getattribute__(self, "_name")
-        if not args or not hasattr(args[0], name):
-            raise AttributeError(
-                "torch.ops.aten.%s has no eager function and no method on its "
-                "first argument" % name)
-        return getattr(args[0], name)(*args[1:], **kwargs)
+        return self.__getattr__("default")(*args, **kwargs)
 
     def __getattr__(self, overload):
-        return self
+        if overload.startswith("__") and overload.endswith("__"):
+            raise AttributeError(overload)
+        overloads = object.__getattribute__(self, "_overloads")
+        proxy = overloads.get(overload)
+        if proxy is None:
+            proxy = _AtenOpOverloadProxy(
+                object.__getattribute__(self, "_name"),
+                overload,
+                object.__getattribute__(self, "_function"),
+            )
+            overloads[overload] = proxy
+        return proxy
 
     def __repr__(self):
         return "torch.ops.aten.%s" % object.__getattribute__(self, "_name")
@@ -348,6 +385,7 @@ class _OpNamespace:
     def __init__(self, namespace):
         object.__setattr__(self, "_namespace", namespace)
         object.__setattr__(self, "_ops", {})
+        object.__setattr__(self, "_aten_proxies", {})
 
     def get_or_create(self, name):
         with InstallTransaction._lock:
@@ -362,9 +400,14 @@ class _OpNamespace:
         if name in ops:
             return ops[name]
         if object.__getattribute__(self, "_namespace") == "aten":
-            torch_module = _library_state()["torch_module"]
-            function = getattr(torch_module, name, None)
-            return _AtenOpProxy(name, function if callable(function) else None)
+            proxies = object.__getattribute__(self, "_aten_proxies")
+            proxy = proxies.get(name)
+            if proxy is None:
+                torch_module = _library_state()["torch_module"]
+                function = getattr(torch_module, name, None)
+                proxy = _AtenOpProxy(name, function if callable(function) else None)
+                proxies[name] = proxy
+            return proxy
         raise AttributeError(
             "torch.ops.%s has no op '%s'" % (object.__getattribute__(self, "_namespace"), name)
         )

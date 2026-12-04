@@ -30,18 +30,24 @@ class Linear(Module):
         return linear(x, self.weight, self.bias)
 
     def reset_parameters(self):
-        self.weight.update(
-            init.invariant_uniform(
+        from jittor._core.var import device_scope_like
+        with jt.no_grad(), device_scope_like(self.weight):
+            new_w = init.invariant_uniform(
                 (self.out_features, self.in_features), self.weight.dtype
             )
-        )
-        if self.bias is not None:
-            bound = 1.0 / math.sqrt(self.in_features)
-            self.bias.update(
-                init.uniform(
+            if hasattr(self.weight, "copy_"):
+                self.weight.copy_(new_w)
+            else:
+                self.weight.update(new_w)
+            if self.bias is not None:
+                bound = 1.0 / math.sqrt(self.in_features)
+                new_b = init.uniform(
                     (self.out_features,), self.bias.dtype, -bound, bound
                 )
-            )
+                if hasattr(self.bias, "copy_"):
+                    self.bias.copy_(new_b)
+                else:
+                    self.bias.update(new_b)
 
 
 class Conv1d_sp(Linear):

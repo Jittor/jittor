@@ -1,9 +1,12 @@
 """Installation-owned NN types; implementation lives outside type factories."""
 import types
 import inspect
+from contextlib import contextmanager
 from functools import partial
+from threading import Lock
 
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import adopt_owned_children
@@ -51,6 +54,9 @@ def module_setattr(module, name, value):
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
 _NATIVE_CALL = None
+_region_scope_lock = Lock()
+_region_scope_count = 0
+_region_dispatch = None
 
 
 def module_call(module, *args, **kwargs):
@@ -58,6 +64,43 @@ def module_call(module, *args, **kwargs):
     if native is not None:
         return native(module, args, kwargs)
     return python_module_call(module, *args, **kwargs)
+
+
+def _python_call(module, args, kwargs):
+    return python_module_call(module, *args, **kwargs)
+
+
+def _call_replay_region(eager, module, args, kwargs):
+    regions = _module_regions.get()
+    if regions is None:
+        return eager(module, args, kwargs)
+    return regions.call(module, args, kwargs, eager)
+
+
+@contextmanager
+def module_replay_scope(replay):
+    """Install the replay dispatcher for the duration of a broken step."""
+    global _NATIVE_CALL, _region_scope_count, _region_dispatch
+    with _region_scope_lock:
+        if _region_scope_count == 0:
+            original = _NATIVE_CALL
+            eager = _python_call if original is None else original
+            dispatch = partial(_call_replay_region, eager)
+            _region_dispatch = original, dispatch
+            _NATIVE_CALL = dispatch
+        _region_scope_count += 1
+    token = _module_regions.set(replay)
+    try:
+        yield
+    finally:
+        _module_regions.reset(token)
+        with _region_scope_lock:
+            _region_scope_count -= 1
+            if _region_scope_count == 0:
+                original, dispatch = _region_dispatch
+                if _NATIVE_CALL is dispatch:
+                    _NATIVE_CALL = original
+                _region_dispatch = None
 
 
 def module_init(module, *args, **kwargs):
@@ -154,7 +197,9 @@ class LayerInitializer:
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
         if self._group_norm:
             self.original = partial(_init_group_norm, native.__init__)
-        elif native is getattr(owner.backend.nn, "InstanceNorm", None):
+        elif (isinstance(native, type)
+              and isinstance(getattr(owner.backend.nn, "InstanceNorm", None), type)
+              and issubclass(native, owner.backend.nn.InstanceNorm)):
             self.original = partial(_init_instance_norm, native.__init__)
         else:
             self.original = native.__init__
@@ -170,7 +215,7 @@ class LayerInitializer:
         padding_mode = self._take_torch_only_kwargs(kwargs)
         arguments = self.signature.bind_partial(module, *args, **kwargs)
         requested_dtype = arguments.arguments.get("dtype")
-        requested_device = arguments.arguments.get("device") if self._group_norm else None
+        requested_device = arguments.arguments.get("device")
         external = owner.external_objects(args, kwargs)
         frozen = False
         if self.native.__name__ == "Embedding":
@@ -185,6 +230,8 @@ class LayerInitializer:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
                 adopt_owned_children(owner, module, external, frozen)
+                for _view_attr in ("_modules", "_parameters", "_buffers"):
+                    getattr(module, _view_attr, None)
                 if issubclass(self.native, getattr(owner.backend.nn, "BatchNorm", ())):
                     standard_norms = tuple(getattr(owner.backend.nn, name, None) for name in
                                            ("BatchNorm", "BatchNorm1d", "BatchNorm2d", "BatchNorm3d"))
@@ -203,7 +250,8 @@ class LayerInitializer:
                 # explicit float32 spelling, ignoring Torch's default dtype
                 # and even a public dtype= argument. Checkpoint loaders infer
                 # their destination dtype from these freshly built tensors.
-                if self.native.__name__ not in ("Linear", "Embedding"):
+                if (self.native.__name__ not in ("Linear", "Embedding")
+                        and not getattr(self.native, "_torch_typed_initializer", False)):
                     target_dtype = (_default_tensor_dtype(owner.backend)
                                     if requested_dtype is None else dtype_name(requested_dtype))
                     _cast_owned_constructor_tensors(owner, module, external, target_dtype)

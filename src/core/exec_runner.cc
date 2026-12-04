@@ -4,7 +4,9 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <fstream>
 #include <unordered_set>
 #ifdef HAS_ACCELERATOR
 #include "core/event_queue.h"
@@ -19,12 +21,22 @@
 #include "runtime/launch_diagnostics.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/code_op.h"
+#include "codegen/nvrtc_compiler.h"
 #include "ops/composite/fetch_op.h"
 #include "ops/composite/tape_op.h"
 #include "core/exec_runner.h"
 #include "core/executor.h"
+#include "core/graph.h"
 #include "core/var.h"
 #include "core/op.h"
+#include "ops/unary_op.h"
+#include "ops/binary_op.h"
+#include "ops/ternary_op.h"
+#include "ops/reduce_op.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/submission_pipeline.h"
+#include "runtime/tier0_ops.h"
 #include "mem/allocator.h"
 #include "core/fused_op.h"
 #include "runtime/profiler/profiler_guard.h"
@@ -43,7 +55,55 @@
 namespace jittor {
 
 EXTERN_LIB MemoryProfiler memory_profiler;
+#ifdef HAS_ACCELERATOR
+static std::atomic<uint64> outstanding_accelerator_devices{0};
+
+struct OutstandingDevicesPublishGuard {
+    uint64& touched;
+    bool published = false;
+    void publish() noexcept {
+        if (!published && touched) {
+            outstanding_accelerator_devices.fetch_or(touched, std::memory_order_acq_rel);
+            published = true;
+        }
+    }
+    ~OutstandingDevicesPublishGuard() noexcept { publish(); }
+};
+
+struct EntryDeviceRestoreGuard {
+    int entry_device;
+    bool restored = false;
+    void restore() {
+        restored = true;
+        if (entry_device >= 0 && entry_device != current_device())
+            set_current_device(entry_device);
+    }
+    ~EntryDeviceRestoreGuard() noexcept {
+        if (restored) return;
+        try {
+            restore();
+        } catch (const std::exception& e) {
+            LOGw << "Failed to restore entry device " << entry_device
+                 << " while unwinding execution error: " << e.what();
+        } catch (...) {
+            LOGw << "Failed to restore entry device " << entry_device
+                 << " while unwinding execution error";
+        }
+    }
+};
+#endif
 DECLARE_FLAG(int, profile_memory_enable);
+DECLARE_FLAG(int, use_threading);
+DECLARE_FLAG(int, profiler_enable);
+DECLARE_FLAG(int, trace_py_var);
+DECLARE_FLAG(bool, no_grad);
+
+DEFINE_FLAG(int, eager_other_op_dispatch, 0,
+    "Directly dispatch ready native CUDA OpType::other ops at Op::init() tail "
+    "without building a full BFS/ExecPlan. 0=off (default, preserves full batch "
+    "coalescing for micro-op fwbw), 1=opt-in training-safe eager overlap "
+    "(keeps Op attached to out->input() so autograd and saved_storage_versions "
+    "stay 100% intact), 2=also dispatch safe non-fusion no_grad ops.");
 
 // from fetch_op.cc
 EXTERN_LIB list<VarPtr> fetcher_to_free;
@@ -65,8 +125,8 @@ static inline void check_input_is_backed(Var* v, Op* op) {
 }
 
 
-static void propagate_needed_flags(const vector<Op*>& ops, const FusedOp& fused) {
-    for (int i=ops.size()-1; i>=0; i--) {
+static void propagate_needed_flags(Op* const* ops, size_t count, const FusedOp& fused) {
+    for (size_t i = count; i-- > 0;) {
         bool has_need = 0;
         auto op = ops[i];
         for (auto o : op->outputs())
@@ -82,7 +142,7 @@ static void propagate_needed_flags(const vector<Op*>& ops, const FusedOp& fused)
 }
 
 static inline void propergate_needed_flags(FusedOp& fused_op) {
-    propagate_needed_flags(fused_op.ops, fused_op);
+    propagate_needed_flags(fused_op.ops.data(), fused_op.ops.size(), fused_op);
 }
 
 
@@ -95,12 +155,41 @@ static inline void propergate_needed_flags(FusedOp& fused_op) {
 // <file:line>]` prefix inside the outer one -- two timestamps and two source
 // locations for one error. Everything below the reason is still here; it is
 // just below it.
+static string format_var_device(const Var* v) {
+    auto backend_label = [](BackendId backend, int index) -> string {
+        if (backend == BackendId::Cpu) return "cpu";
+        const char* name = backend_ops(backend).name;
+        string label = (name && name[0]) ? string(name) : string("accelerator");
+        if (index >= 0) label += ":" + S(index);
+        return label;
+    };
+    if (v->placement.explicit_backend) {
+        string label = backend_label(v->placement.device.backend, v->placement.device.index);
+        if (v->placement.device.backend != BackendId::Cpu && v->mem_ptr && v->allocator
+                && !v->allocator->is_cuda()) {
+            label += "(host-staged)";
+        }
+        return label;
+    }
+    if (v->mem_ptr && v->allocator) {
+        if (!v->allocator->is_cuda()) {
+            if (v->flag(VarFlags::_host_resident) || !runtime_use_cuda()) return "cpu";
+            return backend_label(accelerator_backend_id(), v->device_id) + "(host-staged)";
+        }
+        int dev = v->device_id >= 0 ? v->device_id : v->allocator->device();
+        return backend_label(accelerator_backend_id(), dev);
+    }
+    if (v->flag(VarFlags::_host_resident) || !runtime_use_cuda()) return "cpu";
+    int dev = v->device_id >= 0 ? v->device_id : current_device();
+    return backend_label(accelerator_backend_id(), dev);
+}
+
 static string describe_vars(const vector<Var*>& vars) {
     string out;
     for (auto v : vars) {
         if (out.size()) out += ", ";
         std::stringstream ss;
-        ss << v->dtype() << v->shape;
+        ss << v->dtype() << v->shape << '@' << format_var_device(v);
         // `Var::name` is a `cstr`, not a `std::string`; stream it rather than
         // concatenating.
         if (v->name.size()) ss << ' ' << v->name;
@@ -109,29 +198,90 @@ static string describe_vars(const vector<Var*>& vars) {
     return out.size() ? out : "(none)";
 }
 
+// Read one source line for error reporting only (zero cost on the hot path).
+static string read_source_line(const char* path, int line) {
+    if (!path || !path[0] || line <= 0) return "";
+    if (path[0] == '<') return "";
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return "";
+    string text;
+    for (int cur = 1; cur <= line; ++cur) {
+        if (!std::getline(ifs, text)) return "";
+    }
+    size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == string::npos) return "";
+    size_t end = text.find_last_not_of(" \t\r\n");
+    text = text.substr(start, end - start + 1);
+    if (text.size() > 160) text = text.substr(0, 157) + "...";
+    return text;
+}
+
 // The Python lines that built the operator, from the origin every op records
 // at construction (`Op::launch_origin`, no tracing needed). A fused op names
-// each distinct line of its members: which member failed is not known here.
-static string creation_sites(Op* op, bool is_fused_op) {
-    vector<uint64> origins;
+// each distinct line of its members alongside the fused member op names and
+// source snippets.
+static string creation_sites(Op* op, bool is_fused_op, string* detail_block = nullptr) {
+    struct OriginEntry {
+        uint64 id;
+        vector<string> ops;
+    };
+    vector<OriginEntry> entries;
+    auto record = [&](uint64 id, const string& name) {
+        if (!id) return;
+        for (auto& entry : entries) {
+            if (entry.id == id) {
+                if (std::find(entry.ops.begin(), entry.ops.end(), name) == entry.ops.end())
+                    entry.ops.push_back(name);
+                return;
+            }
+        }
+        entries.push_back({id, {name}});
+    };
     if (is_fused_op) {
         for (auto* sub : ((FusedOp*)op)->ops)
-            if (std::find(origins.begin(), origins.end(), sub->launch_origin) == origins.end())
-                origins.push_back(sub->launch_origin);
+            record(sub->launch_origin, sub->name_ex());
     } else {
-        origins.push_back(op->launch_origin);
+        record(op->launch_origin, op->name_ex());
     }
-    string out;
+    string summary;
+    std::ostringstream detail;
     int shown = 0;
-    for (auto id : origins) {
+    int extra = 0;
+    for (const auto& entry : entries) {
         LaunchOrigin where;
-        if (!id || !runtime_launch_history().origin(id, where)) continue;
-        if (shown == 4) { out += ", ..."; break; }
-        if (out.size()) out += ", ";
-        out += string(where.file) + ":" + S(where.line);
+        if (!runtime_launch_history().origin(entry.id, where)) continue;
+        if (shown >= 6) {
+            extra++;
+            continue;
+        }
+        string loc = string(where.file) + ":" + S(where.line);
+        if (shown < 4) {
+            if (summary.size()) summary += ", ";
+            summary += loc;
+        } else if (shown == 4) {
+            summary += ", ...";
+        }
+        if (detail_block) {
+            string src_line = read_source_line(where.file, where.line);
+            if (is_fused_op) {
+                detail << "    " << loc << " (";
+                for (size_t i = 0; i < entry.ops.size(); ++i) {
+                    if (i) detail << ", ";
+                    detail << entry.ops[i];
+                }
+                detail << ")\n";
+                if (src_line.size()) detail << "      > " << src_line << "\n";
+            } else if (src_line.size()) {
+                detail << "    > " << src_line << "\n";
+            }
+        }
         shown++;
     }
-    return out;
+    if (detail_block && extra > 0) {
+        detail << "    ... and " << extra << " more fused site(s)\n";
+    }
+    if (detail_block) *detail_block = detail.str();
+    return summary;
 }
 
 void check_op_async_error(Op* op, bool is_fused_op, const std::exception& e,
@@ -166,7 +316,8 @@ void check_op_async_error(Op* op, bool is_fused_op, const std::exception& e,
     // The Python frames are the second thing a reader wants and the only part
     // that names their own code: the traceback points at the line that needed
     // the result, not the one that built the operator.
-    string sites = stack.size() ? "" : creation_sites(op, is_fused_op);
+    string site_detail;
+    string sites = stack.size() ? "" : creation_sites(op, is_fused_op, &site_detail);
     if (stack.size()) {
         report << "\n[Async Backtrace]: ---";
         for (auto& s : stack) {
@@ -178,6 +329,7 @@ void check_op_async_error(Op* op, bool is_fused_op, const std::exception& e,
         report << "\n";
     } else if (sites.size()) {
         report << "\nThe failing operator was created at: " << sites << "\n";
+        if (site_detail.size()) report << site_detail;
     } else {
         report << "\n[Async Backtrace]: unavailable\n";
     }
@@ -235,7 +387,13 @@ static inline Allocator* var_allocator(Var* v, Allocator* op_allocator) {
 
 static inline int op_target_device(Op* op) {
     for (Var* v : op->outputs())
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+            return v->placement.device.index;
+    for (Var* v : op->outputs())
         if (v->device_id >= 0) return v->device_id;
+    for (Var* v : op->inputs())
+        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cpu)
+            return v->placement.device.index;
     for (Var* v : op->inputs())
         if (v->device_id >= 0) return v->device_id;
     return current_device();
@@ -465,7 +623,10 @@ static bool releases_pending(Op* op, FusedOp& fused, const vector<Var*>& last_us
         int index = fused.var_index.get(out);
         if (index < 0) { releases = false; break; }
         int type = fused.vars[index].type;
-        if (type == 2) continue;
+        if (type == 2) {
+            if (out->flag(VarFlags::_kept)) { releases = false; break; }
+            continue;
+        }
         if (type != 1 || out->holder) { releases = false; break; }
         int edges = 0;
         for (Op* consumer : out->outputs()) {
@@ -473,7 +634,7 @@ static bool releases_pending(Op* op, FusedOp& fused, const vector<Var*>& last_us
                 releases = false;
                 break;
             }
-            for (Var* in : consumer->inputs()) edges += in == out;
+            edges += 1;
         }
         int hold = std::find(last_used.begin(), last_used.end(), out) != last_used.end();
         if (!releases || out->liveness.pending.count() != edges + hold) { releases = false; break; }
@@ -509,13 +670,14 @@ static bool dies_after(Var* v, FusedOp& fused, const vector<Var*>& last_used,
     }
     int hold = last_use;
     if (v->liveness.pending.count() != edges + hold) return false;
-    return !v->flag(VarFlags::_needed_by_backward) || !v->liveness.forward.active();
+    return !v->flag(VarFlags::_needed_by_backward);
 }
 
 // Whether the kernel reads every element of `v` only in the iteration that
-// writes the same element of `out`, and before that write: each op reading
-// `v` is elementwise over `v`'s own shape and feeds `out`. A read after the
-// store would see the new value, a read at another index another thread's.
+// writes the same element of `out`, and before that write: every op inside the
+// segment reachable forward from `v` (up to `out`) is elementwise over `v`'s
+// own shape and feeds `out`. A read after the store would see the new value,
+// and an intervening transpose/reindex would read another thread's index.
 static bool reads_before_writing(Var* v, Var* out, FusedOp& fused) {
     Op* producer = out->input();
     if (!producer || producer->type() != OpType::element || !fused.op_index.has(producer))
@@ -531,15 +693,26 @@ static bool reads_before_writing(Var* v, Var* out, FusedOp& fused) {
             if (p && fused.op_index.has(p)) stack.push_back(p);
         }
     }
-    for (Op* op : fused.ops) {
-        bool reads = false;
-        for (Var* in : op->inputs()) reads |= in == v;
-        if (!reads) continue;
-        if (op->type() != OpType::element || !feeds.count(op)) return false;
-        for (Var* o : op->outputs())
-            if (o->shape != v->shape) return false;
+    unordered_set<Op*> seen_ops;
+    vector<Var*> var_stack = {v};
+    bool has_reader = false;
+    while (!var_stack.empty()) {
+        Var* cur = var_stack.back();
+        var_stack.pop_back();
+        for (Op* op : fused.ops) {
+            bool reads = false;
+            for (Var* in : op->inputs()) reads |= in == cur;
+            if (!reads) continue;
+            if (cur == v) has_reader = true;
+            if (!seen_ops.insert(op).second) continue;
+            if (op->type() != OpType::element || !feeds.count(op)) return false;
+            for (Var* o : op->outputs()) {
+                if (o->shape != v->shape) return false;
+                if (o != out) var_stack.push_back(o);
+            }
+        }
     }
-    return true;
+    return has_reader;
 }
 
 // Give each output of an elementwise segment the block of an input the
@@ -583,6 +756,7 @@ static bool shares_only_with_its_tape_source(Var* v) {
     if (!op || !dynamic_cast<TapeOp*>(op)) return false;
     Var* source = v->share_next;
     return op->inputs().front() == source && !source->holder && source->outputs().size() == 1
+        && !source->flag(VarFlags::_needed_by_backward) && !source->liveness.pending.active()
         && source->mem_ptr == v->mem_ptr && source->size == v->size
         && !source->flag(VarFlags::_host_resident);
 }
@@ -658,8 +832,9 @@ static bool has_stream_candidate(FusedOp& fused) {
 // What finishing a segment does to the graph: the outputs it wrote stop
 // keeping their inputs pending. Shared by the calling thread, which does it as
 // each segment ends, and the async worker, which queues it (see below).
-static void finish_fused_outputs(const vector<Var*>& outputs) {
-    for (Var* var : outputs) {
+static void finish_fused_outputs(Var* const* outputs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        Var* var = outputs[i];
         if (var->flag(VarFlags::_kept)) continue;
         var->finish_pending_liveness();
     }
@@ -690,7 +865,7 @@ static void finish_unfused(Op* op, vector<Var*>& outputs_bk) {
         var->finish_pending_liveness();
 }
 
-DEFINE_FLAG(int64, async_release_lag_bytes, 16<<20, "On the async worker (see `async_execution`), how much memory the releases it has queued behind its launches may hold back before it waits for the graph lock to apply them; they are otherwise applied whenever the lock is free. An output that could take over a dying input's memory waits for the lock too when it is a quarter of this or more, rather than being allocated afresh.");
+DEFINE_FLAG(int64, async_release_lag_bytes, 16<<20, "On the async worker (see `async_execution`), how much memory the releases it has queued behind its launches may hold back before it waits for the graph lock to apply them. An output that could take over a dying input's memory waits for the lock too when it is a quarter of this or more, rather than being allocated afresh.");
 
 namespace {
 // The async worker's graph bookkeeping, applied behind its launches.
@@ -704,7 +879,7 @@ namespace {
 // with no worker at all. A launch reads none of that bookkeeping (a segment is
 // loaded from the batch's own snapshot), so the worker launches without the
 // lock and queues the releases and finishes in their order. The queue is
-// applied whenever the lock happens to be free, before anything reads
+// applied in groups when the lock happens to be free, before anything reads
 // liveness again (the dying-input reuse), once the releases it holds back
 // pass `async_release_lag_bytes`, and when the loop is over -- on an
 // exception too.
@@ -712,12 +887,15 @@ struct DeferredGraphWork {
     struct Item {
         int released_segment = -1;  // the batch's hold on what this segment used last
         Op* op = nullptr;           // an operator to finish
-        vector<Op*> fused_ops;      // or a fused segment to finish: its operators
-        vector<Var*> outputs;       // and the outputs it wrote
+        size_t first_op = 0, op_count = 0;
+        size_t first_output = 0, output_count = 0;
     };
     ExecPlan& plan;
     FusedOp& fused;
-    vector<Item> items;
+    SmallVector<Item, 16> items;
+    // One reusable buffer per batch, including all of its pending segments.
+    SmallVector<Op*, 32> fused_ops;
+    SmallVector<Var*, 16> fused_outputs;
     size_t front = 0;
     int64 lag_bytes = 0;
     vector<Var*> outputs_bk;
@@ -737,9 +915,14 @@ struct DeferredGraphWork {
         items.back().op = op;
     }
     void finish(FusedOp& segment) {
-        items.emplace_back();
-        items.back().fused_ops = segment.ops;
-        for (Var* var : segment.outputs()) items.back().outputs.push_back(var);
+        Item item;
+        item.first_op = fused_ops.size();
+        item.op_count = segment.ops.size();
+        for (auto* op : segment.ops) fused_ops.push_back(op);
+        item.first_output = fused_outputs.size();
+        for (Var* var : segment.outputs()) fused_outputs.push_back(var);
+        item.output_count = fused_outputs.size() - item.first_output;
+        items.push_back(item);
     }
     // The caller holds the graph lock.
     void apply() {
@@ -750,11 +933,14 @@ struct DeferredGraphWork {
             } else if (item.op) {
                 finish_unfused(item.op, outputs_bk);
             } else {
-                propagate_needed_flags(item.fused_ops, fused);
-                finish_fused_outputs(item.outputs);
+                propagate_needed_flags(fused_ops.begin() + item.first_op, item.op_count, fused);
+                if (item.output_count)
+                    finish_fused_outputs(fused_outputs.begin() + item.first_output, item.output_count);
             }
         }
         items.clear();
+        fused_ops.clear();
+        fused_outputs.clear();
         front = 0;
         lag_bytes = 0;
     }
@@ -768,12 +954,14 @@ struct DeferredGraphWork {
         std::lock_guard<GraphMutationMutex> graph(graph_mutation_mutex());
         apply();
     }
-    // Between operators: when the lock is free, or when waiting for it is
-    // cheaper than the memory the queued releases keep.
+    // Amortize handoffs of the graph lock across small operators. Large
+    // batches of bytes still drain immediately at the existing memory limit.
     void step() {
-        if (empty()) return;
-        if (try_apply_and_hold()) graph_mutation_mutex().unlock();
-        else if (lag_bytes > async_release_lag_bytes) apply_now();
+        if (lag_bytes > async_release_lag_bytes) {
+            apply_now();
+        } else if (items.size() - front >= 32 && try_apply_and_hold()) {
+            graph_mutation_mutex().unlock();
+        }
     }
     ~DeferredGraphWork() {
         if (empty()) return;
@@ -810,6 +998,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     // the next one free to read what they are still writing.
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
+    OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
+    EntryDeviceRestoreGuard entry_device_guard{entry_device};
     #else
     (void)entry_device;
     #endif
@@ -891,11 +1081,10 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         if (PREDICT_BRANCH_NOT_TAKEN(V_ON(1))) prepared_jit_key.clear();
         try {
         if (op->type() != OpType::other) {
-            op = &fused_op;
-            is_fused_op = true;
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
             root = fuse_ops[rr-1];
-            load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+            op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+            is_fused_op = op == &fused_op;
         }
         // A kept graph run again: an in-graph constant has already moved its
         // data into its output (ArrayOp::run), so there is nothing to run --
@@ -906,7 +1095,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             if (is_fused_op) {
                 fused_outputs_buf.clear();
                 for (Var* var : op->outputs()) fused_outputs_buf.push_back(var);
-                finish_fused_outputs(fused_outputs_buf);
+                finish_fused_outputs(fused_outputs_buf.data(), fused_outputs_buf.size());
             } else finish_unfused(op, outputs_bk);
             continue;
         }
@@ -917,6 +1106,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         const auto requested_backend = placement.explicit_backend
             ? placement.device.backend : execution_target_backend();
         const auto execution_backend = op->execution_backend_for(requested_backend);
+        const bool storage_view = op->is_storage_view();
         ExecutionBackendScope operation_backend_scope(requested_backend);
         TensorPlacementScope placement_scope(placement);
         Float32PrecisionScope precision_scope(op->float32_precision);
@@ -935,6 +1125,32 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         #endif
         trace_op.named(op, is_fused_op,
                        requested_backend == BackendId::Cpu ? -1 : execution_device);
+        #if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+        // A resident alias performs no compute, transfer, or driver call.
+        // Keep the ordinary runner for views that cross an allocator boundary.
+        if (storage_view && !save_mem && !keep_graph && !trace_py_var
+                && !profile_memory_enable && !graph_capture_recording
+                && requested_backend == execution_backend
+                && op->_inputs.size() == 1 && op->_outputs.size() == 1) {
+            Var* source = op->input(0);
+            Var* view = op->output(0);
+            const bool device_storage = execution_backend != BackendId::Cpu;
+            if (view->share_src == source && source->mem_ptr && source->allocator == allocator
+                    && allocator->is_cuda() == device_storage
+                    && (!device_storage || allocator->device() == execution_device)) {
+                CHECK(view->alloc(allocator)) << "Unable to allocate memory for" << view;
+                trace_op.allocated();
+                exe.last_is_cuda = device_storage;
+                if (on_worker) {
+                    deferred.finish(op);
+                    deferred.step();
+                } else {
+                    finish_unfused(op, outputs_bk);
+                }
+                continue;
+            }
+        }
+        #endif
         const bool need_launch_record = execution_backend != BackendId::Cpu
             || requested_backend != BackendId::Cpu
             || op->flag(OpFlags::_manual_device);
@@ -969,7 +1185,10 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             allocation_target.backend = requested_backend;
         #endif
         allocator = get_allocator(allocation_target, false);
-        temp_allocator = get_allocator(allocation_target, true);
+        // The accelerator workspace and tensors use the same pool. Only the
+        // CPU can choose a separate temporary allocator.
+        temp_allocator = allocation_target.backend == BackendId::Cpu
+            ? get_allocator(allocation_target, true) : allocator;
         exe.allocator = allocator;
         exe.temp_allocator = temp_allocator;
         if (save_mem) {
@@ -1038,7 +1257,10 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             memory_profiler.check();
         trace_op.allocated();
         LOGvvv << "Run" << op << "inputs:" << op->inputs() << "outputs:" << op->outputs();
-        op->prepare_execution_on(jkl, execution_backend);
+        if (storage_view)
+            jkl.clear();
+        else
+            op->prepare_execution_on(jkl, execution_backend);
         if (PREDICT_BRANCH_NOT_TAKEN(V_ON(1)))
             prepared_jit_key.assign(jkl.to_cstring(), jkl.size);
         bool is_cuda = execution_backend != BackendId::Cpu;
@@ -1069,7 +1291,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 if (op->flag(OpFlags::_no_input_storage)) break;
                 // A control edge orders two ops and carries no data: what it
                 // comes from may have no memory of its own (fused away).
-                if (edge.reverse().index < 0) continue;
+                if (edge.is_control()) continue;
                 Var* v = edge.node->var();
                 // An input with no allocator has no memory to read, and the
                 // launch below would dereference the null one -- a segfault
@@ -1092,7 +1314,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         } else {
             for (auto& edge : op->_inputs) {
                 if (op->flag(OpFlags::_no_input_storage)) break;
-                if (edge.reverse().index < 0) continue;  // a control edge
+                if (edge.is_control()) continue;  // a control edge
                 Var* v = edge.node->var();
                 check_input_is_backed(v, op);
                 // device_copy deliberately accepts a host-resident input and
@@ -1101,6 +1323,13 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 if (v->allocator && !v->allocator->is_cuda()
                         && !op->flag(OpFlags::_manual_device))
                     migrate_to_gpu(v, var_allocator(v, allocator));
+                else if (v->allocator && v->allocator->is_cuda()
+                        && !op->flag(OpFlags::_manual_device)
+                        && execution_device >= 0 && v->allocator->device() >= 0
+                        && v->allocator->device() != execution_device)
+                    USER_ERROR << "Input tensor resides on accelerator device"
+                        << v->allocator->device() << "but op" << op->name()
+                        << "is executing on device" << execution_device;
             }
             for (Var* v : op->outputs()) {
                 if (!v->allocator->is_cuda() && !v->flag(VarFlags::_host_resident))
@@ -1117,24 +1346,27 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     ASSERT(vi.var->mem_ptr || vi.var->size == 0) << vi.var;
         } else if (!op->flag(OpFlags::_no_input_storage)) {
             for (auto& edge : op->_inputs)
-                if (edge.reverse().index >= 0)
+                if (!edge.is_control())
                     ASSERT(edge.node->var()->mem_ptr || edge.node->var()->size == 0)
                         << edge.node->var();
         }
         #endif
         exe.last_is_cuda = is_cuda;
         // _JT_SEH_START2;
-        if (execution_backend != BackendId::Cpu)
-            record_active_launch(backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
-        else
-            int_division_by_zero.store(0, std::memory_order_relaxed);
-        op->execute_prepared_on(jkl, execution_backend);
-        // An integer `//`, `%` or fmod by zero in a host kernel (see
-        // type/floor_divide_compute.h): torch's CPU kernels raise
-        // "RuntimeError: ZeroDivisionError" for it.
-        if (execution_backend == BackendId::Cpu
-                && PREDICT_BRANCH_NOT_TAKEN(int_division_by_zero.exchange(0, std::memory_order_relaxed)))
-            throw std::runtime_error("ZeroDivisionError: integer division or modulo by zero");
+        // A storage view shares its allocation above. Transfers, if needed,
+        // keep the operation's attribution, but the view itself has no kernel.
+        if (!storage_view) {
+            if (is_cuda)
+                record_active_launch(backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
+            else
+                int_division_by_zero.store(0, std::memory_order_relaxed);
+            op->execute_prepared_on(jkl, execution_backend);
+            // An integer `//`, `%` or fmod by zero in a host kernel (see
+            // type/floor_divide_compute.h) must surface at that operation.
+            if (!is_cuda && PREDICT_BRANCH_NOT_TAKEN(
+                    int_division_by_zero.exchange(0, std::memory_order_relaxed)))
+                throw std::runtime_error("ZeroDivisionError: integer division or modulo by zero");
+        }
         // _JT_SEH_END2;
         #ifdef HAS_ACCELERATOR
         // migrate to gpu
@@ -1184,7 +1416,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
             fused_outputs_buf.clear();
             for (Var* var : op->outputs()) fused_outputs_buf.push_back(var);
-            finish_fused_outputs(fused_outputs_buf);
+            finish_fused_outputs(fused_outputs_buf.data(), fused_outputs_buf.size());
             continue;
         }
         // Leave everything alive and re-runnable; see the `keep_graph` flag
@@ -1257,8 +1489,22 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     if (device_sync && !runtime_use_cuda())
         backend_ops(BackendId::Cpu).synchronize(0);
     #ifdef HAS_ACCELERATOR
+    outstanding_guard.publish();
     uint64 wait_devices = touched_devices;
     if (device_sync) {
+        // Include devices of requested, already-materialized roots so a second
+        // `sync(device_sync=True)` after an async submission still waits on the
+        // tensor's actual device even when the plan itself is empty.
+        for (Var* v : vars) {
+            if (v->allocator && v->allocator->is_cuda()) {
+                int d = v->allocator->device();
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            } else if (v->placement.explicit_backend
+                    && v->placement.device.backend != BackendId::Cpu) {
+                int d = v->placement.device.index;
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            }
+        }
         uint64 fetch_devices = pending_fetch_device_mask();
         // Preserve the implicit current-device wait of an empty batch when
         // adding fetch's copy device makes the mask nonempty. Compute handoff
@@ -1285,14 +1531,927 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
             throw;
         }
+        uint64 synced = wait_devices;
+        if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+            synced = 1ull << entry_device;
+        if (synced)
+            outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
         // Outside the wait on purpose: these are fetch callbacks, and they
         // touch Python objects.
         event_queue.flush();
     }
-    if (entry_device >= 0 && entry_device != current_device())
-        set_current_device(entry_device);
+    entry_device_guard.restore();
     LOGvv << "cudaDeviceSynchronize times:" << sync_times << "/" <<queue.size() << "device_sync:" << device_sync;
     #endif
+}
+
+uint64 pending_outstanding_accelerator_devices() {
+    #ifdef HAS_ACCELERATOR
+    return outstanding_accelerator_devices.load(std::memory_order_acquire);
+    #else
+    return 0;
+    #endif
+}
+
+void clear_outstanding_accelerator_devices(uint64 synced) {
+    #ifdef HAS_ACCELERATOR
+    if (synced)
+        outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
+    #else
+    (void)synced;
+    #endif
+}
+
+void sync_outstanding_accelerator_devices() {
+    #ifdef HAS_ACCELERATOR
+    uint64 pending = outstanding_accelerator_devices.load(std::memory_order_acquire);
+    if (!pending) return;
+    ExecutorEntryScope entry;
+    pending = outstanding_accelerator_devices.load(std::memory_order_acquire);
+    if (!pending) return;
+    {
+        DeviceWaitScope wait;
+        sync_devices(pending);
+    }
+    outstanding_accelerator_devices.fetch_and(~pending, std::memory_order_acq_rel);
+    event_queue.flush();
+    #endif
+}
+
+namespace {
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+static inline int fast_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    if (dt == ns_int32) return 3;
+    if (dt == ns_int64) return 4;
+    if (dt == ns_bool) return 5;
+    return -1;
+}
+
+static inline int fast_unary_op_id(NanoString ns) {
+    if (ns == ns_exp) return (int)FastUnaryOp::Exp;
+    if (ns == ns_log) return (int)FastUnaryOp::Log;
+    if (ns == ns_log1p) return (int)FastUnaryOp::Log1p;
+    if (ns == ns_sqrt) return (int)FastUnaryOp::Sqrt;
+    if (ns == ns_abs) return (int)FastUnaryOp::Abs;
+    if (ns == ns_negative) return (int)FastUnaryOp::Neg;
+    if (ns == ns_sin) return (int)FastUnaryOp::Sin;
+    if (ns == ns_cos) return (int)FastUnaryOp::Cos;
+    if (ns == ns_tan) return (int)FastUnaryOp::Tan;
+    if (ns == ns_tanh) return (int)FastUnaryOp::Tanh;
+    if (ns == ns_sigmoid) return (int)FastUnaryOp::Sigmoid;
+    if (ns == ns_relu) return (int)FastUnaryOp::Relu;
+    if (ns == ns_erf) return (int)FastUnaryOp::Erf;
+    if (ns == ns_floor) return (int)FastUnaryOp::Floor;
+    if (ns == ns_ceil) return (int)FastUnaryOp::Ceil;
+    if (ns == ns_round) return (int)FastUnaryOp::Round;
+    if (ns == ns_asin) return (int)FastUnaryOp::Asin;
+    if (ns == ns_acos) return (int)FastUnaryOp::Acos;
+    if (ns == ns_atan) return (int)FastUnaryOp::Atan;
+    if (ns == ns_sinh) return (int)FastUnaryOp::Sinh;
+    if (ns == ns_cosh) return (int)FastUnaryOp::Cosh;
+    if (ns == ns_asinh) return (int)FastUnaryOp::Asinh;
+    if (ns == ns_acosh) return (int)FastUnaryOp::Acosh;
+    if (ns == ns_atanh) return (int)FastUnaryOp::Atanh;
+    if (ns == ns_erfinv) return (int)FastUnaryOp::Erfinv;
+    return -1;
+}
+
+static inline int fast_binary_fp_op_id(NanoString ns) {
+    if (ns == ns_add) return (int)FastBinaryOp::Add;
+    if (ns == ns_subtract) return (int)FastBinaryOp::Sub;
+    if (ns == ns_multiply) return (int)FastBinaryOp::Mul;
+    if (ns == ns_divide) return (int)FastBinaryOp::Div;
+    if (ns == ns_pow) return (int)FastBinaryOp::Pow;
+    if (ns == ns_maximum) return (int)FastBinaryOp::Maximum;
+    if (ns == ns_minimum) return (int)FastBinaryOp::Minimum;
+    if (ns == ns_floor_divide) return (int)FastBinaryOp::FloorDiv;
+    if (ns == ns_fmod) return (int)FastBinaryOp::Fmod;
+    if (ns == ns_mod) return (int)FastBinaryOp::Remainder;
+    return -1;
+}
+
+static inline int fast_compare_op_id(NanoString ns) {
+    if (ns == ns_equal) return 0;
+    if (ns == ns_not_equal) return 1;
+    if (ns == ns_less) return 2;
+    if (ns == ns_less_equal) return 3;
+    if (ns == ns_greater) return 4;
+    if (ns == ns_greater_equal) return 5;
+    return -1;
+}
+
+static inline int fast_bitwise_binary_op_id(NanoString ns) {
+    if (ns == ns_bitwise_and) return 0;
+    if (ns == ns_bitwise_or) return 1;
+    if (ns == ns_bitwise_xor) return 2;
+    if (ns == ns_left_shift) return 3;
+    if (ns == ns_right_shift) return 4;
+    return -1;
+}
+
+static inline int fast_logical_binary_op_id(NanoString ns) {
+    if (ns == ns_logical_and) return 6;
+    if (ns == ns_logical_or) return 7;
+    if (ns == ns_logical_xor) return 8;
+    return -1;
+}
+
+enum class PrecompiledKind : uint8_t {
+    None = 0,
+    UnaryFp,
+    Predicate,
+    BitwiseUnary,
+    BinaryFp,
+    Compare,
+    BitwiseBinary,
+    Where,
+    ReduceLastdim,
+    ReduceProd,
+};
+
+struct PrecompiledDesc {
+    PrecompiledKind kind = PrecompiledKind::None;
+    int op_code = 0;
+    int dtype_id = 0;
+    int extra = 0; // out_i64 or elem_bytes
+    int64_t n = 0; // element count or rows
+    int64_t width = 0;
+    Var* a = nullptr;
+    Var* b = nullptr;
+    Var* c = nullptr;
+    Var* out = nullptr;
+};
+
+static bool match_precompiled_single_cuda_op(Op* op, PrecompiledDesc& d) {
+    static const OpId ternary_id = get_op_id("ternary");
+    const OpId tid = op->type_id();
+    if (tid == op_ids::unary()) {
+        auto* uop = static_cast<UnaryOp*>(op);
+        if (uop->layout_value) return false;
+        Var* x = uop->x;
+        Var* y = uop->y;
+        if (!x->is_contiguous() || y->num != x->num) return false;
+        int dt = fast_dtype_id(x->dtype());
+        if (dt < 0) return false;
+        if (x->dtype() == y->dtype() && dt <= 2) {
+            int fid = fast_unary_op_id(uop->ns);
+            if (fid >= 0) {
+                d.kind = PrecompiledKind::UnaryFp;
+                d.op_code = fid;
+                d.dtype_id = dt;
+                d.n = x->num;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+        }
+        if (y->dtype() == ns_bool && dt <= 2) {
+            int pred = (uop->ns == ns_isnan) ? 0
+                     : (uop->ns == ns_isinf) ? 1
+                     : (uop->ns == ns_isfinite) ? 2 : -1;
+            if (pred >= 0) {
+                d.kind = PrecompiledKind::Predicate;
+                d.op_code = pred;
+                d.dtype_id = dt;
+                d.n = x->num;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+        }
+        if (uop->ns == ns_bitwise_not && x->dtype() == y->dtype() && dt >= 3) {
+            d.kind = PrecompiledKind::BitwiseUnary;
+            d.op_code = 5;
+            d.dtype_id = dt;
+            d.n = x->num;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if (uop->ns == ns_logical_not && y->dtype() == ns_bool) {
+            d.kind = PrecompiledKind::BitwiseUnary;
+            d.op_code = 9;
+            d.dtype_id = dt;
+            d.n = x->num;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        return false;
+    }
+    if (tid == op_ids::binary()) {
+        auto* bop = static_cast<BinaryOp*>(op);
+        if (bop->layout_value) return false;
+        Var* x = bop->x;
+        Var* y = bop->y;
+        Var* z = bop->z;
+        if (!x->is_contiguous() || !y->is_contiguous()
+                || x->num != z->num || y->num != z->num
+                || x->dtype() != y->dtype())
+            return false;
+        int dt = fast_dtype_id(x->dtype());
+        if (dt < 0) return false;
+        if (z->dtype() == x->dtype() && dt <= 2) {
+            int fid = fast_binary_fp_op_id(bop->ns);
+            if (fid >= 0) {
+                d.kind = PrecompiledKind::BinaryFp;
+                d.op_code = fid;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+        }
+        if (z->dtype() == ns_bool) {
+            int cmp = fast_compare_op_id(bop->ns);
+            if (cmp >= 0) {
+                d.kind = PrecompiledKind::Compare;
+                d.op_code = cmp;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+            int log_op = fast_logical_binary_op_id(bop->ns);
+            if (log_op >= 0) {
+                d.kind = PrecompiledKind::BitwiseBinary;
+                d.op_code = log_op;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+        }
+        if (z->dtype() == x->dtype() && dt >= 3) {
+            int bit_op = fast_bitwise_binary_op_id(bop->ns);
+            if (bit_op >= 0 && (dt != 5 || bit_op <= 2)) {
+                d.kind = PrecompiledKind::BitwiseBinary;
+                d.op_code = bit_op;
+                d.dtype_id = dt;
+                d.n = z->num;
+                d.a = x;
+                d.b = y;
+                d.out = z;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (tid == ternary_id) {
+        auto* top = static_cast<TernaryOp*>(op);
+        Var* cond = top->cond;
+        Var* x = top->x;
+        Var* y = top->y;
+        Var* z = top->z;
+        if (cond->dtype() != ns_bool || x->dtype() != y->dtype() || y->dtype() != z->dtype())
+            return false;
+        if (!cond->is_contiguous() || !x->is_contiguous() || !y->is_contiguous())
+            return false;
+        if (cond->num != z->num || x->num != z->num || y->num != z->num)
+            return false;
+        int elem_bytes = z->dsize();
+        if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8)
+            return false;
+        d.kind = PrecompiledKind::Where;
+        d.extra = elem_bytes;
+        d.n = z->num;
+        d.a = cond;
+        d.b = x;
+        d.c = y;
+        d.out = z;
+        return true;
+    }
+    if (tid == op_ids::reduce()) {
+        auto* rop = static_cast<ReduceOp*>(op);
+        Var* x = rop->x;
+        Var* y = rop->y;
+        if (!x->is_contiguous() || x->num <= 0 || y->num <= 0) return false;
+        const int rank = (int)x->shape.size();
+        if (rank <= 0 || rank > 30) return false;
+        const uint32 mask = rop->reduce_mask;
+        if (mask == 0) return false;
+        // Check that all non-trivial reduced dims form a contiguous trailing suffix.
+        int64_t width = 1;
+        int dim = rank - 1;
+        while (dim >= 0 && ((mask >> dim) & 1u)) {
+            width *= x->shape[dim];
+            --dim;
+        }
+        if (width <= 0) return false;
+        for (int i = 0; i <= dim; ++i) {
+            if (((mask >> i) & 1u) && x->shape[i] != 1)
+                return false;
+        }
+        const int64_t rows = x->num / width;
+        if (rows != y->num || rows * width != x->num) return false;
+        const int dt = fast_dtype_id(x->dtype());
+        if (dt < 0) return false;
+        if (rop->ns == ns_add) {
+            if (dt <= 2 && y->dtype() == x->dtype() && (rows >= 16 || width <= 65536)) {
+                d.kind = PrecompiledKind::ReduceLastdim;
+                d.op_code = 0;
+                d.dtype_id = dt;
+                d.extra = 0;
+                d.n = rows;
+                d.width = width;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+            if ((dt == 3 || dt == 4) && (rows >= 16 || width <= 8192)) {
+                if ((dt == 3 && (y->dtype() == ns_int32 || y->dtype() == ns_int64))
+                        || (dt == 4 && y->dtype() == ns_int64)) {
+                    d.kind = PrecompiledKind::ReduceLastdim;
+                    d.op_code = 0;
+                    d.dtype_id = dt;
+                    d.extra = (y->dtype() == ns_int64) ? 1 : 0;
+                    d.n = rows;
+                    d.width = width;
+                    d.a = x;
+                    d.out = y;
+                    return true;
+                }
+            }
+            if (dt == 5 && y->dtype() == ns_int64 && (rows >= 16 || width <= 8192)) {
+                d.kind = PrecompiledKind::ReduceLastdim;
+                d.op_code = 7;
+                d.dtype_id = 5;
+                d.extra = 1;
+                d.n = rows;
+                d.width = width;
+                d.a = x;
+                d.out = y;
+                return true;
+            }
+            return false;
+        }
+        if (rop->ns == ns_mean && dt <= 2 && y->dtype() == x->dtype()
+                && (rows >= 16 || width <= 65536)) {
+            d.kind = PrecompiledKind::ReduceLastdim;
+            d.op_code = 1;
+            d.dtype_id = dt;
+            d.extra = 0;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if ((rop->ns == ns_maximum || rop->ns == ns_minimum)
+                && y->dtype() == x->dtype() && dt <= 4
+                && ((dt <= 2 && (rows >= 16 || width <= 65536))
+                    || (dt >= 3 && (rows >= 16 || width <= 8192)))) {
+            d.kind = PrecompiledKind::ReduceLastdim;
+            d.op_code = (rop->ns == ns_maximum) ? 2 : 3;
+            d.dtype_id = dt;
+            d.extra = 0;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if (rop->ns == ns_multiply && y->dtype() == x->dtype() && dt <= 4
+                && (rows >= 16 || width <= 8192)) {
+            d.kind = PrecompiledKind::ReduceProd;
+            d.dtype_id = dt;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        if ((rop->ns == ns_logical_or || rop->ns == ns_logical_and)
+                && y->dtype() == ns_bool && (rows >= 16 || width <= 8192)) {
+            d.kind = PrecompiledKind::ReduceLastdim;
+            d.op_code = (rop->ns == ns_logical_or) ? 5 : 6;
+            d.dtype_id = dt;
+            d.extra = 0;
+            d.n = rows;
+            d.width = width;
+            d.a = x;
+            d.out = y;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static void launch_precompiled_single_cuda_op(const PrecompiledDesc& d) {
+    if (d.n <= 0) return;
+    switch (d.kind) {
+        case PrecompiledKind::UnaryFp:
+            if (d.dtype_id == 0)
+                cuda_fast_unary_f32((FastUnaryOp)d.op_code,
+                    static_cast<const float*>(d.a->mem_ptr),
+                    static_cast<float*>(d.out->mem_ptr), d.n, 0.0f, 0.0f, 0);
+            else
+                cuda_fast_unary_16f((FastUnaryOp)d.op_code,
+                    d.a->mem_ptr, d.out->mem_ptr, d.n, 0.0f, 0.0f, 0, d.dtype_id == 2 ? 1 : 0);
+            return;
+        case PrecompiledKind::Predicate:
+            cuda_fast_predicate(d.a->mem_ptr, static_cast<uint8_t*>(d.out->mem_ptr),
+                d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::BitwiseUnary:
+            cuda_fast_bitwise(d.a->mem_ptr, nullptr, d.out->mem_ptr, d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::BinaryFp:
+            if (d.dtype_id == 0)
+                cuda_fast_binary_f32((FastBinaryOp)d.op_code,
+                    static_cast<const float*>(d.a->mem_ptr),
+                    static_cast<const float*>(d.b->mem_ptr),
+                    static_cast<float*>(d.out->mem_ptr), d.n);
+            else
+                cuda_fast_binary_16f((FastBinaryOp)d.op_code,
+                    d.a->mem_ptr, d.b->mem_ptr, d.out->mem_ptr, d.n, d.dtype_id == 2 ? 1 : 0);
+            return;
+        case PrecompiledKind::Compare:
+            cuda_fast_compare(d.a->mem_ptr, d.b->mem_ptr,
+                static_cast<uint8_t*>(d.out->mem_ptr), d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::BitwiseBinary:
+            cuda_fast_bitwise(d.a->mem_ptr, d.b->mem_ptr, d.out->mem_ptr, d.n, d.op_code, d.dtype_id);
+            return;
+        case PrecompiledKind::Where:
+            cuda_fast_where(static_cast<const uint8_t*>(d.a->mem_ptr),
+                d.b->mem_ptr, d.c->mem_ptr, d.out->mem_ptr, d.n, d.extra);
+            return;
+        case PrecompiledKind::ReduceLastdim:
+            cuda_fast_reduce_lastdim(d.a->mem_ptr, d.out->mem_ptr,
+                d.n, d.width, d.op_code, d.dtype_id, d.extra);
+            return;
+        case PrecompiledKind::ReduceProd:
+            if (d.dtype_id == 0)
+                cuda_fast_prod_lastdim_f32(static_cast<const float*>(d.a->mem_ptr),
+                    static_cast<float*>(d.out->mem_ptr), d.n, d.width);
+            else if (d.dtype_id <= 2)
+                cuda_fast_prod_lastdim_16f(d.a->mem_ptr, d.out->mem_ptr,
+                    d.n, d.width, d.dtype_id == 2 ? 1 : 0);
+            else
+                cuda_fast_prod_lastdim_int(d.a->mem_ptr, d.out->mem_ptr,
+                    d.n, d.width, d.dtype_id == 4 ? 1 : 0);
+            return;
+        default:
+            return;
+    }
+}
+#endif
+
+} // namespace
+
+bool try_run_single_cuda_op_fast(
+    Executor& exe, Op* op, const vector<Var*>& vars,
+    bool device_sync, bool weak_sync, int entry_device
+) {
+#if !defined(IS_CUDA) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
+    (void)exe; (void)op; (void)vars; (void)device_sync; (void)weak_sync; (void)entry_device;
+    return false;
+#else
+    if (!op || check_graph || keep_graph || save_mem || use_threading
+            || graph_capture_active() || profiler_enable || profile_memory_enable
+            || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
+            || V_ON(1) || !runtime_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda)
+        return false;
+    if (op->is_finished()
+            || op->flag(OpFlags::_has_gopt)
+            || op->flag(OpFlags::_must_stay_pending)
+            || op->flag(OpFlags::_no_input_storage)
+            || op->flag(OpFlags::_manual_device))
+        return false;
+
+    int64 max_root_id = 0;
+    for (Var* v : vars) {
+        if (!v->is_finished())
+            max_root_id = std::max(max_root_id, v->id);
+    }
+    for (Var* out : op->outputs()) {
+        if (out->is_finished() || out->flag(VarFlags::_kept)
+                || out->flag(VarFlags::_execution_failed)
+                || out->flag(VarFlags::_is_swapped)
+                || out->flag(VarFlags::_host_resident)
+                || (out->num < 0 && op->type() != OpType::other)
+                || out->flags.get(NodeFlags::_fetch)
+                || graph_capture_host_leaf(out) || step_readout_ready(out))
+            return false;
+        for (auto& edge : out->_outputs) {
+            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
+                    && !step_readout_ready(edge.node)
+                    && (out->num < 0
+                        || edge.node->flags.get(NodeFlags::_fetch)
+                        || (weak_sync && edge.node->liveness.pending.active()
+                            && edge.node->id <= max_root_id)))
+                return false;
+        }
+    }
+
+    const auto placement = op->graph_placement();
+    const auto requested_backend = placement.explicit_backend
+        ? placement.device.backend : execution_target_backend();
+    if (requested_backend != BackendId::Cuda)
+        return false;
+    const auto execution_backend = op->execution_backend_for(requested_backend);
+    if (execution_backend != BackendId::Cuda)
+        return false;
+    const int execution_device = op_target_device(op);
+    if (execution_device < 0 || execution_device >= 64)
+        return false;
+
+    for (auto& edge : op->_inputs) {
+        if (edge.is_control()) {
+            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
+                    && !step_readout_ready(edge.node))
+                return false;
+            continue;
+        }
+        Var* in = edge.node->var();
+        if (!in->is_finished() || in->flag(VarFlags::_kept)
+                || in->flag(VarFlags::_is_swapped) || in->num < 0
+                || in->flags.get(NodeFlags::_fetch))
+            return false;
+        if (in->size > 0) {
+            if (!in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
+                return false;
+            if (in->allocator->device() != execution_device)
+                return false;
+            if (in->device_id >= 0 && in->device_id != execution_device)
+                return false;
+        }
+    }
+
+    Allocator* allocator = get_allocator({BackendId::Cuda, execution_device}, false);
+
+    enum class FastMode : uint8_t { StorageView, Precompiled, NativeOther, CachedJitOther };
+    FastMode mode = FastMode::StorageView;
+    PrecompiledDesc precompiled;
+    using native_fn_t = decltype(op->implementation_on(BackendId::Cuda).kernel.native);
+    native_fn_t native_fn = nullptr;
+    jit_op_entry_t jit_entry = nullptr;
+
+    if (op->is_storage_view()) {
+        if (op->_inputs.size() != 1 || op->_outputs.size() != 1)
+            return false;
+        Var* source = op->input(0);
+        Var* view = op->output(0);
+        if (view->share_src != source
+                || (source->size > 0 && (!source->mem_ptr || source->allocator != allocator)))
+            return false;
+        mode = FastMode::StorageView;
+    } else if (match_precompiled_single_cuda_op(op, precompiled)) {
+        mode = FastMode::Precompiled;
+    } else if (op->type() == OpType::other) {
+        const auto& kernel = op->implementation_on(BackendId::Cuda).kernel;
+        if (!kernel.jit && kernel.native) {
+            native_fn = kernel.native;
+            mode = FastMode::NativeOther;
+        } else if (kernel.jit == execute_registered_jit && jit_tier_mode() != 0) {
+            CodeOp* code_op = op->is_op(op_ids::code()) ? static_cast<CodeOp*>(op) : nullptr;
+            bool use_cached_code = (code_op && code_op->cached_entry_matches(BackendId::Cuda));
+            if (use_cached_code) {
+                jit_entry = code_op->cached_jit_entry;
+                mode = FastMode::CachedJitOther;
+            } else {
+                ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+                TensorPlacementScope placement_scope(placement);
+                Float32PrecisionScope precision_scope(op->float32_precision);
+                JK& jkl = get_jk();
+                try {
+                    op->prepare_execution_on(jkl, BackendId::Cuda);
+                } catch (const std::exception& e) {
+                    for (Var* v : op->outputs())
+                        v->set_flag(VarFlags::_execution_failed);
+                    check_op_async_error(op, false, e, "");
+                }
+                if (jkl.empty()) {
+                    if (!kernel.native) return false;
+                    native_fn = kernel.native;
+                    mode = FastMode::NativeOther;
+                } else {
+                    if (!jit_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, jit_entry))
+                        return false;
+                    if (code_op) {
+                        if (jit_entry == &nvrtc_code_op_entry) {
+                            code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jkl.to_cstring(), (size_t)jkl.size);
+                        } else {
+                            code_op->nvrtc_code_kernel = nullptr;
+                        }
+                        if (code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
+                            code_op->entry_cache_slot->try_publish(
+                                jit_entry,
+                                code_op->nvrtc_code_kernel,
+                                static_cast<int>(BackendId::Cuda),
+                                code_op->uses_int64_index() ? 1 : 0,
+                                current_code_math_policy_tag());
+                        }
+                    }
+                    mode = FastMode::CachedJitOther;
+                }
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // Hold inputs and outputs across launch + finish_unfused so releasing
+    // pending liveness cannot destroy a Var while it is still referenced.
+    SmallVector<VarPtr, 8> op_hold;
+    for (auto& edge : op->_inputs)
+        if (!edge.is_control()) op_hold.push_back(edge.node->var());
+    for (Var* out : op->outputs())
+        op_hold.push_back(out);
+
+    EntryDeviceRestoreGuard entry_device_guard{entry_device};
+    if (execution_device != current_device())
+        set_current_device(execution_device);
+    exe.allocator = allocator;
+    exe.temp_allocator = allocator;
+
+    uint64 touched_devices = 0;
+    uint64 wait_only_devices = 0;
+    OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
+    thread_local vector<Var*> fast_outputs_bk;
+    if (mode == FastMode::StorageView) {
+        Var* view = op->output(0);
+        CHECK(view->alloc(allocator)) << "Unable to allocate memory for" << view;
+        if (execution_device >= 0 && execution_device < 64)
+            wait_only_devices |= 1ull << execution_device;
+        exe.last_is_cuda = true;
+        finish_unfused(op, fast_outputs_bk);
+    } else {
+        backend_compute_stream_acquire();
+        ComputeHandoffScope compute_handoff{touched_devices};
+        ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+        TensorPlacementScope placement_scope(placement);
+        Float32PrecisionScope precision_scope(op->float32_precision);
+        LaunchOriginScope origin_scope(op->launch_origin);
+        LaunchRecord launch(LaunchRecord::uninitialized);
+        launch.origin = op->launch_origin;
+        launch.op_id = op->type_id();
+        launch.fused_count = 0;
+        const char* oname = op->name();
+        size_t nlen = 0;
+        while (nlen < sizeof(launch.name) - 1 && oname[nlen]) ++nlen;
+        std::memcpy(launch.name, oname, nlen);
+        launch.name[nlen] = '\0';
+        LaunchOperationScope launch_scope(&launch);
+        try {
+            for (Var* out : op->outputs()) {
+                CHECK(out->alloc(allocator))
+                    << "Unable to allocate memory for" << out;
+            }
+            touched_devices |= 1ull << execution_device;
+            exe.last_is_cuda = true;
+            record_active_launch(
+                backend_stream({BackendId::Cuda, execution_device}, BackendStreamKind::Compute));
+            if (mode == FastMode::Precompiled) {
+                launch_precompiled_single_cuda_op(precompiled);
+            } else if (mode == FastMode::NativeOther) {
+                native_fn(op);
+            } else {
+                jit_entry(op);
+            }
+            finish_unfused(op, fast_outputs_bk);
+        } catch (const std::exception& e) {
+            for (Var* v : op->outputs())
+                v->set_flag(VarFlags::_execution_failed);
+            check_op_async_error(op, false, e, "");
+        }
+    }
+
+    op_hold.clear();
+    if (!fetcher_to_free.empty())
+        fetcher_to_free.clear();
+
+    outstanding_guard.publish();
+    if (device_sync) {
+        uint64 wait_devices = touched_devices | wait_only_devices;
+        for (Var* v : vars) {
+            if (v->allocator && v->allocator->is_cuda()) {
+                int d = v->allocator->device();
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            } else if (v->placement.explicit_backend
+                    && v->placement.device.backend != BackendId::Cpu) {
+                int d = v->placement.device.index;
+                if (d >= 0 && d < 64) wait_devices |= 1ull << d;
+            }
+        }
+        uint64 fetch_devices = pending_fetch_device_mask();
+        if (fetch_devices && !wait_devices && entry_device >= 0 && entry_device < 64)
+            wait_devices |= 1ull << entry_device;
+        wait_devices |= fetch_devices;
+        exe.last_is_cuda = false;
+        try {
+            DeviceWaitScope wait;
+            sync_devices(wait_devices);
+        } catch (const std::exception&) {
+            throw;
+        }
+        uint64 synced = wait_devices;
+        if (!synced && runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+            synced = 1ull << entry_device;
+        if (synced)
+            outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
+        event_queue.flush();
+    }
+    entry_device_guard.restore();
+    return true;
+#endif
+}
+
+namespace {
+std::atomic<int64> g_eager_other_dispatch_count{0};
+} // namespace
+
+int64 eager_other_dispatch_count() {
+    return g_eager_other_dispatch_count.load(std::memory_order_relaxed);
+}
+
+bool try_eager_dispatch_cuda_other_op(Op* op) {
+#if !defined(IS_CUDA) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
+    (void)op;
+    return false;
+#else
+    const int mode = eager_other_op_dispatch;
+    if (mode <= 0 || !op)
+        return false;
+    if (op->type() != OpType::other || op->is_storage_view()
+            || op->_inputs.empty() || op->_outputs.empty())
+        return false;
+    if (check_graph || keep_graph || save_mem || use_threading
+            || profiler_enable || profile_memory_enable
+            || trace_py_var || reuse_dying_inputs == 2 || V_ON(1)
+            || !runtime_use_cuda()
+            || accelerator_backend_id() != BackendId::Cuda
+            || graph_capture_active() || state_capture_active()
+            || step_trace_active()
+            || rematerialization_has_recording_owner()
+            || op->rematerialization_owner != 0
+            || on_async_worker() || inside_executor()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+
+    thread_local bool in_eager_other_dispatch = false;
+    if (in_eager_other_dispatch)
+        return false;
+
+    if (op->is_finished()
+            || op->flag(OpFlags::_has_gopt)
+            || op->flag(OpFlags::_must_stay_pending)
+            || op->flag(OpFlags::_no_input_storage)
+            || op->flag(OpFlags::_manual_device)
+            || op->is_op(op_ids::code()))
+        return false;
+
+    if (mode == 1) {
+        if (no_grad || !op->liveness.forward.active())
+            return false;
+    } else if (no_grad) {
+        // Mode 2 also allows no_grad ops except ones whose pending producer
+        // name is matched by inference fusions or structure checks.
+        const char* oname = op->name();
+        if (std::strcmp(oname, "fast_cat2") == 0
+                || std::strcmp(oname, "fast_cat_n") == 0
+                || std::strcmp(oname, "sdpa_decode") == 0)
+            return false;
+    }
+
+    bool has_trainable_output = false;
+    for (Var* out : op->outputs()) {
+        if (out->is_finished() || out->flag(VarFlags::_kept)
+                || out->flag(VarFlags::_execution_failed)
+                || out->flag(VarFlags::_is_swapped)
+                || out->flag(VarFlags::_host_resident)
+                || out->share_src || out->share_next
+                || out->num < 0 || out->loop_options
+                || out->flags.get(NodeFlags::_fetch)
+                || !out->_outputs.empty()
+                || graph_capture_host_leaf(out) || step_readout_ready(out))
+            return false;
+        if (!out->is_stop_grad())
+            has_trainable_output = true;
+    }
+    if (mode == 1 && !has_trainable_output)
+        return false;
+
+    const auto placement = op->graph_placement();
+    const auto requested_backend = placement.explicit_backend
+        ? placement.device.backend : execution_target_backend();
+    if (requested_backend != BackendId::Cuda)
+        return false;
+    const auto execution_backend = op->execution_backend_for(requested_backend);
+    if (execution_backend != BackendId::Cuda)
+        return false;
+    const int execution_device = op_target_device(op);
+    if (execution_device < 0 || execution_device >= 64
+            || execution_device != current_device())
+        return false;
+
+    const auto& kernel = op->implementation_on(BackendId::Cuda).kernel;
+    if (kernel.jit || !kernel.native)
+        return false;
+
+    for (auto& edge : op->_inputs) {
+        if (edge.is_control()) {
+            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
+                    && !step_readout_ready(edge.node))
+                return false;
+            continue;
+        }
+        Var* in = edge.node->var();
+        if (!in->is_finished() || in->flag(VarFlags::_kept)
+                || in->flag(VarFlags::_is_swapped) || in->num < 0
+                || in->flags.get(NodeFlags::_fetch))
+            return false;
+        if (in->size > 0) {
+            if (!in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
+                return false;
+            if (in->allocator->device() != execution_device)
+                return false;
+            if (in->device_id >= 0 && in->device_id != execution_device)
+                return false;
+        }
+    }
+
+    TryExecutorEntryScope entry;
+    if (!entry.owns)
+        return false;
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+
+    struct ReentryGuard {
+        bool& flag;
+        explicit ReentryGuard(bool& f) : flag(f) { flag = true; }
+        ~ReentryGuard() { flag = false; }
+    } reentry(in_eager_other_dispatch);
+
+    Allocator* allocator = get_allocator({BackendId::Cuda, execution_device}, false);
+    Executor& exe = runtime_executor();
+    exe.allocator = allocator;
+    exe.temp_allocator = allocator;
+
+    SmallVector<VarPtr, 8> op_hold;
+    for (auto& edge : op->_inputs)
+        if (!edge.is_control()) op_hold.push_back(edge.node->var());
+    for (Var* out : op->outputs())
+        op_hold.push_back(out);
+
+    uint64 touched_devices = 0;
+    OutstandingDevicesPublishGuard outstanding_guard{touched_devices};
+    thread_local vector<Var*> eager_outputs_bk;
+    backend_compute_stream_acquire();
+    ComputeHandoffScope compute_handoff{touched_devices};
+    ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+    TensorPlacementScope placement_scope(placement);
+    Float32PrecisionScope precision_scope(op->float32_precision);
+    LaunchOriginScope origin_scope(op->launch_origin);
+    LaunchRecord launch(LaunchRecord::uninitialized);
+    launch.origin = op->launch_origin;
+    launch.op_id = op->type_id();
+    launch.fused_count = 0;
+    const char* oname = op->name();
+    size_t nlen = 0;
+    while (nlen < sizeof(launch.name) - 1 && oname[nlen]) ++nlen;
+    std::memcpy(launch.name, oname, nlen);
+    launch.name[nlen] = '\0';
+    LaunchOperationScope launch_scope(&launch);
+    try {
+        for (Var* out : op->outputs()) {
+            CHECK(out->alloc(allocator))
+                << "Unable to allocate memory for" << out;
+        }
+        touched_devices |= 1ull << execution_device;
+        exe.last_is_cuda = true;
+        record_active_launch(
+            backend_stream({BackendId::Cuda, execution_device}, BackendStreamKind::Compute));
+        kernel.native(op);
+        finish_unfused(op, eager_outputs_bk);
+    } catch (const std::exception& e) {
+        for (Var* v : op->outputs())
+            v->set_flag(VarFlags::_execution_failed);
+        check_op_async_error(op, false, e, "");
+    }
+
+    op_hold.clear();
+    if (!fetcher_to_free.empty())
+        fetcher_to_free.clear();
+    outstanding_guard.publish();
+    g_eager_other_dispatch_count.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#endif
 }
 
 } // jittor

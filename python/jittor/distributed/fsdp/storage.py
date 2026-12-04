@@ -123,6 +123,7 @@ def _release_full_params(state):
     for entry in getattr(state, "true_fsdp_params", ()):
         entry.full_param = None
         entry.full_public_grad = None
+        entry.pending_full_params = []
     state.true_fsdp_flat_full_param = None
     return state
 
@@ -167,6 +168,11 @@ def _unshard_module_params_impl(module, *, api):
                 entry.shape
             )
             entry.full_param = full
+            pending = getattr(entry, "pending_full_params", None)
+            if pending is None:
+                entry.pending_full_params = [full]
+            else:
+                pending.append(full)
             api._mark_fsdp_param_var(full, state, entry, "full")
             if getattr(entry, "requires_grad", True):
                 if full.is_stop_grad():
@@ -186,6 +192,11 @@ def _unshard_module_params_impl(module, *, api):
             )
             full = full_flat.reshape(entry.shape)
             entry.full_param = full
+            pending = getattr(entry, "pending_full_params", None)
+            if pending is None:
+                entry.pending_full_params = [full]
+            else:
+                pending.append(full)
             api._mark_fsdp_param_var(full, state, entry, "full")
             if getattr(entry, "requires_grad", True):
                 if full.is_stop_grad():

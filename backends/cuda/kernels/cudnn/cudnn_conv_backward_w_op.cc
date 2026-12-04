@@ -125,6 +125,9 @@ VarPtr CudnnConvBackwardWOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
+DECLARE_FLAG(int, keep_graph);
+EXTERN_LIB int cudnn_benchmark;
+
 
 void CudnnConvBackwardWOp::jit_run() {
     auto w = dw;
@@ -203,16 +206,41 @@ void CudnnConvBackwardWOp::jit_run() {
     };
 
 #ifndef IS_ROCM
-    {
-        // Backend-API plan cache; falls through to the legacy path below when
-        // no plan can be built for this configuration.
-        ConvPlanRequest req = conv_plan_request(
+    const ConvPlanRequest req = [&]() {
+        const int saved_benchmark = cudnn_benchmark;
+        if (keep_graph == 2 && cudnn_benchmark == 0) cudnn_benchmark = 1;
+        ConvPlanRequest built = conv_plan_request(
             CONV_PLAN_BWD_FILTER,
             getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
             dimX, strideX, dimW,
             filterFormat_@WFORMAT == CUDNN_TENSOR_NHWC,
             dimY, strideY, padA, convstrideA, dilationA, conv_math_type);
-        if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) {
+        cudnn_benchmark = saved_benchmark;
+        return built;
+    }();
+    // cuDNN's backend heuristics for strict-FP32 3x3 NCHW filter gradients can
+    // omit legacy Winograd Nonfused even when it is 20-25% faster. Without
+    // benchmarking, take Winograd directly; with benchmarking, time Winograd
+    // against the best backend plan once and cache the winner.
+    const bool winograd_eligible = !req.deterministic && fp32_conv && !req.allow_tf32
+        && groups == 1 && filterFormat_@WFORMAT == CUDNN_TENSOR_NCHW
+        && strideX[3] == 1 && strideY[3] == 1
+        && strideX[2] == dimX[3] && strideY[2] == dimY[3]
+        && strideX[1] == (int64)dimX[2] * dimX[3]
+        && strideY[1] == (int64)dimY[2] * dimY[3]
+        && dimW[2] == 3 && dimW[3] == 3
+        && strideh == 1 && stridew == 1 && dilationh == 1 && dilationw == 1
+        && dimX[1] >= 64 && dimY[1] >= 64
+        && dimX[2] >= 8 && dimX[3] >= 8 && dimY[2] >= 8 && dimY[3] >= 8;
+    const bool prefer_winograd = !req.benchmark && winograd_eligible;
+    ConvPlanEntry* bench_entry = nullptr;
+    if (!winograd_eligible) {
+        if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>()))
+            return;
+    } else if (req.benchmark) {
+        bench_entry = cudnn_conv_backend_entry(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+        if (bench_entry && bench_entry->prefer_legacy_winograd == 0) {
+            cudnn_conv_backend_execute_entry(*bench_entry, req.kind, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
             return;
         }
     }
@@ -238,6 +266,73 @@ void CudnnConvBackwardWOp::jit_run() {
 #ifndef IS_ROCM
     checkCudaErrors(cudnnSetConvolutionMathType(cudnnConvDesc, conv_math_type));
 #endif
+    const auto run = [&](cudnnConvolutionBwdFilterAlgo_t algorithm, size_t bytes) {
+        CudnnWorkspace workspace(bytes);
+        CudnnScalingType<Ty> alpha = 1, beta = 0;
+        return cudnnConvolutionBackwardFilter(
+            handle_, &alpha, cudnnIdesc, x->ptr<Tx>(), cudnnOdesc, y->ptr<Ty>(),
+            cudnnConvDesc, algorithm, workspace.ptr, workspace.size,
+            &beta, cudnnFdesc, w->ptr<Tw>());
+    };
+#ifndef IS_ROCM
+    if (prefer_winograd || (winograd_eligible && req.benchmark)) {
+        constexpr auto winograd = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED;
+        size_t bytes = 0;
+        auto status = cudnnGetConvolutionBackwardFilterWorkspaceSize(
+            handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, winograd, &bytes);
+        const bool wino_fits = (status == CUDNN_STATUS_SUCCESS
+            && bytes <= mem_info.total_cuda_ram * max_workspace_ratio);
+        if (prefer_winograd || (bench_entry && bench_entry->prefer_legacy_winograd == 1)) {
+            if (wino_fits) {
+                status = run(winograd, bytes);
+                if (status == CUDNN_STATUS_SUCCESS) return;
+            }
+            if (status != CUDNN_STATUS_SUCCESS && status != CUDNN_STATUS_NOT_SUPPORTED
+                    && status != CUDNN_STATUS_ARCH_MISMATCH)
+                checkCudaErrors(status);
+            if (bench_entry) {
+                bench_entry->prefer_legacy_winograd = 0;
+                cudnn_conv_backend_execute_entry(*bench_entry, req.kind, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+                return;
+            }
+            if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) return;
+        } else if (bench_entry && bench_entry->prefer_legacy_winograd == -1) {
+            cudaStream_t stream = cuda_compute_stream(current_device());
+            cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
+                cudaGetLastError();
+                capture = cudaStreamCaptureStatusNone;
+            }
+            if (wino_fits && capture == cudaStreamCaptureStatusNone && bench_entry->best_ms < 1e30f) {
+                float wino_ms = 1e30f;
+                CudnnWorkspace ws(bytes);
+                CudnnScalingType<Ty> alpha = 1, beta = 0;
+                auto exec_wino = [&]() {
+                    return cudnnConvolutionBackwardFilter(
+                        handle_, &alpha, cudnnIdesc, x->ptr<Tx>(), cudnnOdesc, y->ptr<Ty>(),
+                        cudnnConvDesc, winograd, ws.ptr, ws.size,
+                        &beta, cudnnFdesc, w->ptr<Tw>()) == CUDNN_STATUS_SUCCESS;
+                };
+                if (exec_wino()) {
+                    cudaEvent_t ev_start, ev_stop;
+                    cudaEventCreate(&ev_start); cudaEventCreate(&ev_stop);
+                    cudaEventRecord(ev_start, stream);
+                    bool ok = exec_wino() && exec_wino() && exec_wino() && exec_wino();
+                    cudaEventRecord(ev_stop, stream); cudaEventSynchronize(ev_stop);
+                    if (ok) cudaEventElapsedTime(&wino_ms, ev_start, ev_stop);
+                    cudaEventDestroy(ev_start); cudaEventDestroy(ev_stop);
+                }
+                if (wino_ms < bench_entry->best_ms) {
+                    bench_entry->prefer_legacy_winograd = 1;
+                    return;
+                }
+            }
+            bench_entry->prefer_legacy_winograd = 0;
+            cudnn_conv_backend_execute_entry(*bench_entry, req.kind, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>());
+            return;
+        }
+    }
+#endif
     cudnnConvolutionBwdFilterAlgo_t algos[] = {
         CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0,
         CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1,
@@ -250,7 +345,12 @@ void CudnnConvBackwardWOp::jit_run() {
     int perf_count;
     STACK_ALLOC(cudnnConvolutionBwdFilterAlgoPerf_t,perf_results,num_algos);
     cudnnConvolutionBwdFilterAlgo_t algo;
-    bool benchmark=true;
+#ifndef IS_ROCM
+    const bool deterministic = backend_deterministic_algorithms_enabled();
+#else
+    const bool deterministic = false;
+#endif
+    bool benchmark = !deterministic;
 
     // The key is a POD struct hashed as its bytes; see cudnn_conv_algo_key.h,
     // and tests/backends/cuda/test_cudnn_conv_algo_key.py for what keeps two
@@ -272,7 +372,7 @@ void CudnnConvBackwardWOp::jit_run() {
         conv_compute_type, conv_math_key,
         filterFormat_@WFORMAT, groups, max_workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
-        padA, convstrideA, dilationA);
+        padA, convstrideA, dilationA, deterministic ? 1 : 0);
     auto iter = bwdw_algo_cache.find(algo_key);
     
     if (iter!=bwdw_algo_cache.end()) algo = iter->second;
@@ -312,7 +412,11 @@ void CudnnConvBackwardWOp::jit_run() {
         }
         int best_algo_idx=-1;
         for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS){
+            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+#ifndef IS_ROCM
+                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
+#endif
+            ){
                 best_algo_idx=i;
                 break;
             }
@@ -337,19 +441,7 @@ void CudnnConvBackwardWOp::jit_run() {
     checkCudaErrors (cudnnGetConvolutionBackwardFilterWorkspaceSize(
         handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, 
         cudnnFdesc, algo, &workSpaceSize));
-    CudnnWorkspace workSpace(workSpaceSize);
-    CudnnScalingType<Ty> alpha=1, beta=0;
-    checkCudaErrors(cudnnConvolutionBackwardFilter(
-        handle_,
-        (void*)(&alpha),
-        cudnnIdesc,  x->ptr<Tx>(),
-        cudnnOdesc, y->ptr<Ty>(),
-        cudnnConvDesc,
-        algo,
-        workSpace.ptr, workSpace.size,
-        (void*)(&beta),
-        cudnnFdesc,  w->ptr<Tw>())
-    );
+    checkCudaErrors(run(algo, workSpaceSize));
 }
 #endif
 #endif // JIT

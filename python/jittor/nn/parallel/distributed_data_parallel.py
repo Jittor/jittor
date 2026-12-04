@@ -69,10 +69,15 @@ def _module_signature(module):
     return tuple(parameters), tuple(buffers)
 
 
+def _value_placement(value):
+    from jittor._runtime.dispatch import dispatch_context
+    ctx = dispatch_context(value)
+    return (ctx.backend, int(ctx.device_id))
+
+
 def _module_placements(parameters, buffers):
     placements = {
-        (getattr(value, "placement_backend", "unknown"),
-         int(getattr(value, "device_id", 0)))
+        _value_placement(value)
         for _, value in list(parameters) + list(buffers)
     }
     if len(placements) > 1:
@@ -92,8 +97,7 @@ def _signature_check(distributed, group, payload, description, reference):
     values = jt.array(
         words + [word * word for word in words], dtype="float32"
     ).stop_grad()
-    backend = getattr(reference, "placement_backend", None)
-    device_id = int(getattr(reference, "device_id", 0))
+    backend, device_id = _value_placement(reference)
     if backend == "cuda":
         values = values.cuda(device_id)
     elif backend == "npu":

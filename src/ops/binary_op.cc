@@ -5,12 +5,24 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <cstring>
 #include "core/var.h"
 #include "ops/binary_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
+#if defined(IS_CUDA) && !defined(IS_COREX)
+#include "mem/allocator.h"
+#include "runtime/async_exec.h"
+#include "runtime/backend.h"
+#include "runtime/backend_streams.h"
+#include "runtime/cuda_fast_ops.h"
+#include "runtime/device.h"
+#include "runtime/executor_entry.h"
+#include "runtime/graph_capture.h"
+#include "runtime/tensor_placement.h"
+#endif
 
 namespace jittor {
 
@@ -446,16 +458,84 @@ unordered_set<string> binary_ops = {
 // operand that already has the result shape constructs an op purely to throw
 // it away, and one operand is always in that position for the commonest
 // broadcasts there are: `x * 0.5`, `x + bias`, `x * mask`.
+static Var* unwrap_scalar_broadcast(Var* s) {
+    if (!s) return nullptr;
+    if (s->num == 1) return s;
+    Op* p = s->input();
+    if (p && p->type() == OpType::broadcast && p->_inputs.size() == 1
+            && p->input(0) && p->input(0)->num == 1) {
+        return p->input(0);
+    }
+    return nullptr;
+}
+
+static bool is_material_or_view(Var* u) {
+    if (!u) return false;
+    if (u->is_finished()) return true;
+    Op* p = u->input();
+    return p && p->is_storage_view();
+}
+
+// Push a small-factor broadcast (2x..4x) through a pending cheap elementwise
+// producer whose inputs are already materialized/views or scalar constants
+// (e.g. `(1.0 - wx) * feat` where `wx` is `(N, 1)` and `feat` is `(N, 2)`).
+// Without this, `BroadcastToOp` turns `(N, 1) -> (N, 2)` into a storage view
+// (`OpType::other`), which forces `1.0 - wx` to launch its own kernel instead
+// of fusing into the consumer kernel.
+static VarPtr push_small_broadcast(Var* v, Var* target) {
+    if (!v || !target || v->num <= 1 || target->num <= v->num) return VarPtr();
+    if (target->num > v->num * 4) return VarPtr();
+    if (v->is_finished() || v->flag(VarFlags::_stop_fuse) || v->autograd_alias)
+        return VarPtr();
+    if (!v->dtype().is_float()) return VarPtr();
+    if (v->shape.size() != target->shape.size()) return VarPtr();
+    for (size_t i = 0; i < v->shape.size(); ++i) {
+        if (v->shape[i] != target->shape[i] && v->shape[i] != 1) return VarPtr();
+    }
+    Op* prod = v->input();
+    if (!prod || prod->outputs().size() != 1) return VarPtr();
+    if (prod->is_op(op_ids::binary()) && prod->_inputs.size() == 2
+            && (prod->ns == ns_add || prod->ns == ns_subtract || prod->ns == ns_multiply)) {
+        Var* a = prod->input(0);
+        Var* b = prod->input(1);
+        if (!a || !b || a->num < 0 || b->num < 0) return VarPtr();
+        if (a->dtype() != v->dtype() || b->dtype() != v->dtype()) return VarPtr();
+        Var* sc_a = unwrap_scalar_broadcast(a);
+        Var* sc_b = unwrap_scalar_broadcast(b);
+        if (sc_a && is_material_or_view(b)) {
+            return make_binary(
+                make_broadcast_to(sc_a, target, {}),
+                make_broadcast_to(b, target, {}),
+                prod->ns);
+        }
+        if (sc_b && is_material_or_view(a)) {
+            return make_binary(
+                make_broadcast_to(a, target, {}),
+                make_broadcast_to(sc_b, target, {}),
+                prod->ns);
+        }
+    } else if (prod->is_op(op_ids::unary()) && prod->_inputs.size() == 1
+            && (prod->ns == ns_negative || prod->ns == ns_abs)) {
+        Var* u = prod->input(0);
+        if (u && u->num > 0 && u->dtype() == v->dtype() && is_material_or_view(u)) {
+            return make_unary(make_broadcast_to(u, target, {}), prod->ns);
+        }
+    }
+    return VarPtr();
+}
+
 static VarPtr broadcast_binary(Var* x, Var* y, NanoString op) {
     VarPtr xh, yh;
     Var* xp = x;
     Var* yp = y;
     if (y->num < 0 || BroadcastToOp::need_broadcast(x, y->shape)) {
-        xh = make_broadcast_to(x, y, {});
+        xh = push_small_broadcast(x, y);
+        if (!xh) xh = make_broadcast_to(x, y, {});
         xp = xh;
     }
     if (x->num < 0 || BroadcastToOp::need_broadcast(y, x->shape)) {
-        yh = make_broadcast_to(y, x, {});
+        yh = push_small_broadcast(y, x);
+        if (!yh) yh = make_broadcast_to(y, x, {});
         yp = yh;
     }
     return make_binary(xp, yp, op);
@@ -500,7 +580,129 @@ static VarPtr widen_python_float_operand(Var* value, Var* other, NanoString op) 
     return rebuilt;
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+DECLARE_FLAG(int, amp_reg);
+
+namespace {
+inline int cmp_op_id(NanoString op) {
+    if (op == ns_equal) return 0;
+    if (op == ns_not_equal) return 1;
+    if (op == ns_less) return 2;
+    if (op == ns_less_equal) return 3;
+    if (op == ns_greater) return 4;
+    if (op == ns_greater_equal) return 5;
+    return -1;
+}
+
+inline int cmp_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    if (dt == ns_int32) return 3;
+    if (dt == ns_int64) return 4;
+    return -1;
+}
+
+inline VarPtr alloc_eager_bool_var(const NanoVector& shape, int dev_id, bool is_scalar) {
+    Var* v = new Var(shape, ns_bool);
+    v->liveness.forward.own();
+    v->liveness.backward.own();
+    v->liveness.pending.own();
+    VarPtr vp;
+    vp.ptr = v;
+    if (is_scalar) vp->set_flag(VarFlags::_is_scalar, 1);
+    Device dev{BackendId::Cuda, dev_id};
+    Allocator* alloc = get_allocator(dev, false);
+    Allocation buf(alloc, vp->size);
+    vp->mem_ptr = buf.ptr;
+    vp->allocator = buf.allocator;
+    vp->allocation = buf.allocation;
+    buf.ptr = nullptr;
+    buf.allocator = nullptr;
+    buf.allocation = 0;
+    vp->placement = TensorPlacement(dev);
+    vp->device_id = dev_id;
+    vp->set_flag(VarFlags::_stop_fuse, 1);
+    vp->set_flag(VarFlags::_placement_published);
+    vp->set_stop_grad();
+    vp->flags.set(NodeFlags::_finished);
+    return vp;
+}
+
+inline bool extract_host_array_scalar(Var* v, double& out_val, bool& is_int) {
+    if (v->is_finished() || v->num != 1 || v->shape.size() != 0) return false;
+    Op* in_op = v->input();
+    if (!in_op || !in_op->is_op(op_ids::array())) return false;
+    auto* arr = static_cast<ArrayOp*>(in_op);
+    if (!arr->host_value_known()) return false;
+    NanoString dt = v->dtype();
+    is_int = dt.is_int() || dt.is_bool();
+    if (dt == ns_float32) out_val = static_cast<double>(*arr->ptr<float32>());
+    else if (dt == ns_float64) out_val = static_cast<double>(*arr->ptr<float64>());
+    else if (dt == ns_int32) out_val = static_cast<double>(*arr->ptr<int32>());
+    else if (dt == ns_int64) {
+        int64 iv = *arr->ptr<int64>();
+        if (iv < -9007199254740992LL || iv > 9007199254740992LL) return false;
+        out_val = static_cast<double>(iv);
+    } else if (dt == ns_bool) out_val = *arr->ptr<bool>() ? 1.0 : 0.0;
+    else return false;
+    return std::isfinite(out_val);
+}
+
+inline VarPtr try_eager_cuda_compare(Var* x, Var* y, NanoString op) {
+    int op_id = cmp_op_id(op);
+    if (op_id < 0) return VarPtr();
+    if (graph_capture_active() || state_capture_active() || amp_reg != 0
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Cuda)
+        return VarPtr();
+    if (!x->mem_ptr || !x->is_finished() || !x->allocator || !x->allocator->is_cuda()
+            || !x->is_contiguous() || x->flag(VarFlags::_kept)
+            || x->storage_offset_bytes != 0 || x->device_id < 0 || x->num <= 0)
+        return VarPtr();
+    int dt_id = cmp_dtype_id(x->dtype());
+    if (dt_id < 0) return VarPtr();
+    int dev_id = x->device_id;
+
+    // Fast path 1: tensor <op> host scalar (e.g. `x > 0`, `x != 0`)
+    double sval = 0.0;
+    bool s_is_int = false;
+    if (extract_host_array_scalar(y, sval, s_is_int)) {
+        if (dt_id >= 3 && !s_is_int) return VarPtr();
+        ExecutorEntryScope entry;
+        if (dev_id != current_device()) set_current_device(dev_id);
+        backend_compute_stream_acquire();
+        VarPtr out = alloc_eager_bool_var(x->shape, dev_id, x->shape.size() == 0);
+        cuda_fast_compare_scalar(x->mem_ptr, sval, static_cast<uint8_t*>(out->mem_ptr),
+                                 x->num, op_id, dt_id);
+        if (dev_id < 64) backend_compute_stream_release(1ull << dev_id);
+        return out;
+    }
+
+    // Fast path 2: same-shape same-dtype contiguous CUDA tensor <op> tensor
+    if (y->mem_ptr && y->is_finished() && y->allocator && y->allocator->is_cuda()
+            && y->is_contiguous() && !y->flag(VarFlags::_kept)
+            && y->storage_offset_bytes == 0 && y->device_id == dev_id
+            && y->dtype() == x->dtype() && y->shape == x->shape) {
+        ExecutorEntryScope entry;
+        if (dev_id != current_device()) set_current_device(dev_id);
+        backend_compute_stream_acquire();
+        VarPtr out = alloc_eager_bool_var(x->shape, dev_id, x->shape.size() == 0);
+        cuda_fast_compare(x->mem_ptr, y->mem_ptr, static_cast<uint8_t*>(out->mem_ptr),
+                          x->num, op_id, dt_id);
+        if (dev_id < 64) backend_compute_stream_release(1ull << dev_id);
+        return out;
+    }
+    return VarPtr();
+}
+} // namespace
+#endif
+
 VarPtr BinaryOp::forward_before_construct(Var* x, Var* y, NanoString op) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (VarPtr eager = try_eager_cuda_compare(x, y, op))
+        return eager;
+#endif
     if (VarPtr wide = widen_python_float_operand(x, y, op))
         return make_binary(wide, y, op);
     if (VarPtr wide = widen_python_float_operand(y, x, op))
@@ -534,9 +736,11 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
             need_broadcast = true;
             continue;
         }
-        USER_CHECKop(xshape,==,yshape) << "Shape not match for binary op '" >> op.to_cstring()
-            >> "', x:" >> x->to_string() >> ", y:" >> y->to_string()
-            << "(broadcasting requires matching dims or one of them to be 1).";
+        auto out_dim = std::max(xdim, ydim) - i - 1;
+        USER_SHAPE_CHECKop(xshape,==,yshape) << "Shape not match for binary op '" >> op.to_cstring()
+            >> "' at dim " >> out_dim >> " (from right: -" >> (i + 1) >> "): x:" >> x->to_string()
+            >> ", y:" >> y->to_string() << "(conflicting sizes " >> xshape >> " vs " >> yshape
+            >> "; broadcasting requires matching dims or one of them to be 1).";
     }
     if (need_broadcast) {
         // Reached only when the op is constructed directly: the op maker asks
@@ -591,6 +795,40 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
     #endif
 
     if (!op.is_float() && x->dtype().is_int() && y->dtype().is_int()) {
+        if ((op == ns_less || op == ns_less_equal || op == ns_greater
+                || op == ns_greater_equal || op == ns_equal || op == ns_not_equal)
+                && (x->dtype().is_unsigned() != y->dtype().is_unsigned())) {
+            // Exact mixed signed/unsigned integer comparison without C++
+            // usual-arithmetic conversion wrapping negative signed values.
+            if (x->dtype().dsize() < 8 && y->dtype().dsize() < 8) {
+                auto xp = make_unary(x, ns_int64);
+                auto yp = make_unary(y, ns_int64);
+                forward(make_binary(xp, yp, op));
+                return;
+            }
+            bool x_signed = !x->dtype().is_unsigned();
+            VarPtr s = x_signed ? (x->dtype() == ns_int64 ? VarPtr(x) : make_unary(x, ns_int64))
+                                : (y->dtype() == ns_int64 ? VarPtr(y) : make_unary(y, ns_int64));
+            VarPtr u = x_signed ? (y->dtype() == ns_uint64 ? VarPtr(y) : make_unary(y, ns_uint64))
+                                : (x->dtype() == ns_uint64 ? VarPtr(x) : make_unary(x, ns_uint64));
+            NanoString eff_op = op;
+            if (!x_signed) {
+                if (op == ns_less) eff_op = ns_greater;
+                else if (op == ns_less_equal) eff_op = ns_greater_equal;
+                else if (op == ns_greater) eff_op = ns_less;
+                else if (op == ns_greater_equal) eff_op = ns_less_equal;
+            }
+            VarPtr s_neg = make_binary(s, make_number(0, s), ns_less);
+            VarPtr u_cmp = make_binary(make_unary(s, ns_uint64), u, eff_op);
+            VarPtr res;
+            if (eff_op == ns_less || eff_op == ns_less_equal || eff_op == ns_not_equal) {
+                res = make_binary(s_neg, u_cmp, ns_logical_or);
+            } else {
+                res = make_binary(make_unary(s_neg, ns_logical_not), u_cmp, ns_logical_and);
+            }
+            forward(res);
+            return;
+        }
         auto ztype = binary_dtype_infer(op, x->ns, y->ns,
             x->flag(VarFlags::_is_scalar), y->flag(VarFlags::_is_scalar));
         if (ztype.is_float()) {
@@ -727,24 +965,22 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             if (v_index == 0)
                 return make_binary(dout, y, ns_divide);
             else {
-                // dy = -dz*x / y^2
+                // dy = -dz * (x / y) / y = -dz * z / y, avoiding y^2 overflow.
                 auto ndz = make_unary(dout, ns_negative);
-                auto ndzx = make_binary(ndz, x, ns_multiply);
-                auto y2 = make_binary(y, y, ns_multiply);
-                return make_binary(ndzx, y2, ns_divide);
+                auto ndzz = make_binary(ndz, z, ns_multiply);
+                return make_binary(ndzz, y, ns_divide);
             }
         }
         // complex (verified vs real torch 2.12): grad_a = dout/conj(y),
-        //   grad_b = -dout*conj(x)/conj(y)^2
+        //   grad_b = -dout*conj(z)/conj(y)
         auto cy = make_unary(y, ns_conj);
         if (v_index == 0)
             return make_binary(dout, cy, ns_divide);
         else {
             auto ndz = make_unary(dout, ns_negative);
-            auto cx = make_unary(x, ns_conj);
-            auto ndzx = make_binary(ndz, cx, ns_multiply);
-            auto cy2 = make_binary(cy, cy, ns_multiply);
-            return make_binary(ndzx, cy2, ns_divide);
+            auto cz = make_unary(z, ns_conj);
+            auto ndzz = make_binary(ndz, cz, ns_multiply);
+            return make_binary(ndzz, cy, ns_divide);
         }
     }
     if (ns == ns_mod) {
@@ -816,10 +1052,15 @@ VarPtr BinaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             auto x_y_1 = make_binary(x, y_1, ns_pow);
             return make_binary(d, x_y_1, ns_multiply);
         } else {
-            // dout * x^y * log(x)
-            auto log_x = make_unary(x, ns_log);
+            // dout * x^y * log(x), with derivative 0 at x == 0, y >= 0 (avoiding 0 * -inf = NaN).
+            auto zeros = make_number(0, dout);
+            auto x_is_0 = make_binary(x, make_number(0, x), ns_equal);
+            auto y_nonneg = make_binary(y, make_number(0, y), ns_greater_equal);
+            auto zero_case = make_binary(x_is_0, y_nonneg, ns_logical_and);
+            auto safe_x = make_ternary(zero_case, make_number(1, x), x);
+            auto log_x = make_unary(safe_x, ns_log);
             auto x_y_log_x = make_binary(z, log_x, ns_multiply);
-            return make_binary(dout, x_y_log_x, ns_multiply);
+            return make_ternary(zero_case, zeros, make_binary(dout, x_y_log_x, ns_multiply));
         }
     }
     return nullptr;

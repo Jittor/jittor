@@ -418,7 +418,8 @@ GraphEntryScope::GraphEntryScope(bool may_release_gil) : outer(nullptr), locked(
         else if (binding_thread.load(std::memory_order_relaxed) != me)
             second_binding_thread.store(true, std::memory_order_relaxed);
     }
-    if (async_exec_inflight.load(std::memory_order_acquire)) {
+    if ((!outer || outer == tls.suspended_at || !outer->locked)
+            && async_exec_inflight.load(std::memory_order_acquire)) {
         // Taken -- by the worker, or by another Python thread that may need
         // the GIL to let go of it.
         lock_graph(1, may_release_gil);

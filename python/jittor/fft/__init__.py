@@ -342,7 +342,8 @@ def _cufft_2d(value, sizes, dims, inverse, norm=None):
 
 def _dft_mats(size, inverse, like):
     context = dispatch_context(like)
-    key = (int(size), bool(inverse), context.backend, context.device_id)
+    real_dtype = "float64" if _jittor_dtype_name(like.dtype) in ("float64", "complex128") else "float32"
+    key = (int(size), bool(inverse), real_dtype, context.backend, context.device_id)
     cached = _dft_mat_cache.get(key)
     if cached is not None:
         _dft_mat_cache.move_to_end(key)
@@ -352,8 +353,8 @@ def _dft_mats(size, inverse, like):
     if not inverse:
         angle = -angle
     matrices = (
-        jt.array(np.cos(angle).astype("float32")),
-        jt.array(np.sin(angle).astype("float32")),
+        jt.array(np.cos(angle).astype(real_dtype), dtype=real_dtype),
+        jt.array(np.sin(angle).astype(real_dtype), dtype=real_dtype),
     )
     if context.device_id >= 0:
         matrices = tuple(matrix.to_device(context.device_id) for matrix in matrices)
@@ -470,9 +471,15 @@ def ifft(input, n=None, dim=-1, norm=None):
 
 
 def _fftn(input, sizes=None, dims=(-2, -1), norm=None, inverse=False):
-    dimensions = list(dims)
-    lengths = list(sizes) if sizes is not None else [None] * len(dimensions)
     probe = input.real if isinstance(input, _ComplexNumber) else input
+    if dims is None:
+        if sizes is not None:
+            dimensions = list(range(-len(sizes), 0))
+        else:
+            dimensions = list(range(probe.ndim))
+    else:
+        dimensions = list(dims)
+    lengths = list(sizes) if sizes is not None else [None] * len(dimensions)
     if len(dimensions) == 2 and dispatch_context(probe).backend == "cuda":
         fast = _cufft_2d(input, lengths, dimensions, inverse, norm=norm)
         if fast is not None:
@@ -491,11 +498,11 @@ def ifft2(input, s=None, dim=(-2, -1), norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
-def fftn(input, s=None, dim=(-2, -1), norm=None):
+def fftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, False)
 
 
-def ifftn(input, s=None, dim=(-2, -1), norm=None):
+def ifftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
@@ -745,10 +752,11 @@ def rfftfreq(n, d=1.0, *, out=None, dtype=None, device=None,
                         device, requires_grad, out, kwargs)
 
 
-from .spectral import stft  # noqa: E402 - load after native FFT definitions
+from .spectral import istft, stft  # noqa: E402 - load after native FFT definitions
 
 
 __all__ = [
+    "istft",
     "stft",
     "fft",
     "ifft",

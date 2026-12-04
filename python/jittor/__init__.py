@@ -111,6 +111,8 @@ with _lock.lock_scope():
     import jittor_core as core
     _publish(globals(), jittor_core, _NATIVE_CORE_EXPORTS)
     _publish(globals(), jittor_core.ops, _NATIVE_OP_EXPORTS)
+    if hasattr(core, "_wrap_fast_code"):
+        code = core._wrap_fast_code(code)
     _core_profiler = core.profiler
     from .build import compile_extern
     # in_mpi / rank / world_size are deliberately NOT imported here. Importing
@@ -147,6 +149,7 @@ with _lock.lock_scope():
 from ._core import api as _core_api
 from ._core.flags import _core_flags
 _publish(globals(), _core_api, _core_api.__all__)
+from ._core.code_compile import CompiledCudaKernel, compile_code, compile_cuda_kernel
 import jittor.ops as ops
 from .backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_kernels
 from .tools.benchmarking import BenchmarkResult, benchmark
@@ -228,6 +231,7 @@ JittorInternalError = jittor_utils.cc.JittorInternalError
 JittorIndexError = jittor_utils.cc.JittorIndexError
 JittorTypeError = jittor_utils.cc.JittorTypeError
 JittorShapeError = jittor_utils.cc.JittorShapeError
+JittorValueError = jittor_utils.cc.JittorValueError
 JittorOutOfMemoryError = jittor_utils.cc.JittorOutOfMemoryError
 
 _ran_post_process = False
@@ -377,7 +381,8 @@ _env_report.report(core, LOG)
 
 _ROOT_EXPORTS = (
     "LOG", "__version__", "attention", "autograd", "baddbmm", "bmm",
-    "bmm_transpose", "cat", "compile_custom_op", "compile_custom_ops",
+    "bmm_transpose", "cat", "compile_code", "compile_cuda_kernel",
+    "compile_custom_op", "compile_custom_ops",
     "compile_extern", "compiler", "concat", "contrib", "core", "cublas",
     "cudnn", "cufft", "curand", "cusparse", "dataset", "distributions",
     "dtype", "einsum", "fft", "gradfunctional", "has_cuda", "in_mpi",

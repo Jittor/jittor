@@ -1,11 +1,12 @@
 """Nested tensor, tensor-size, and leaf-parameter compatibility."""
+from operator import index
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import numpy as np
 from typing import Any, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
-from .tensor_state import get_tensor_state
+from .tensor_state import get_tensor_state, compatibility_owner
 
 
 class _TorchSize(tuple):
@@ -15,8 +16,7 @@ class _TorchSize(tuple):
     def __new__(cls, sizes=()):
         # torch.Size stores plain ints read through __index__, so
         # torch.Size((2, np.int64(1))) compares equal to a tensor's shape.
-        import operator
-        return super().__new__(cls, (operator.index(d) for d in sizes))
+        return super().__new__(cls, map(index, sizes))
 
     def numel(self):
         n = 1
@@ -31,13 +31,15 @@ class _NestedTensor:
     is_nested = True
 
     def __init__(self, tensors, ragged_idx=None):
-        assert len(tensors) > 0, "nested tensor requires at least one tensor"
+        if len(tensors) == 0:
+            raise ValueError("nested tensor requires at least one tensor")
         self._tensors = [t if isinstance(t, jt.Var) else jt.array(t) for t in tensors]
         sample_dim = int(self._tensors[0].ndim)
         self._ragged_idx = 1 if ragged_idx is None else int(ragged_idx)
-        assert 1 <= self._ragged_idx <= sample_dim, (
-            f"ragged_idx must be in [1, {sample_dim}], got {self._ragged_idx}"
-        )
+        if not (1 <= self._ragged_idx <= sample_dim):
+            raise ValueError(
+                f"ragged_idx must be in [1, {sample_dim}], got {self._ragged_idx}"
+            )
         cat_dim = self._ragged_idx - 1
         self._values = jt.concat(self._tensors, dim=cat_dim)
         lengths = [int(t.shape[cat_dim]) for t in self._tensors]
@@ -57,34 +59,22 @@ class _NestedTensor:
         offsets = offsets if isinstance(offsets, jt.Var) else jt.array(offsets)
         lengths = None if lengths is None else (
             lengths if isinstance(lengths, jt.Var) else jt.array(lengths))
-        offs = [int(x) for x in np.asarray(offsets.numpy()).reshape(-1)]
+        offs = [int(x) for x in np.asarray(
+            offsets.detach().cpu().numpy()).reshape(-1)]
         if ragged_idx is None:
             total = offs[-1] if offs else 0
             matches = [i for i, size in enumerate(values.shape) if int(size) == total]
             ragged_idx = (matches[0] + 1) if matches else 1
         else:
             ragged_idx = int(ragged_idx)
-        cat_dim = ragged_idx - 1
-        lens = None
-        if lengths is not None:
-            lens = [int(x) for x in np.asarray(lengths.numpy()).reshape(-1)]
-            if len(lens) != len(offs) - 1:
-                raise ValueError("lengths must contain one entry per nested sample")
-        tensors = []
-        for index, (start, end) in enumerate(zip(offs[:-1], offs[1:])):
-            if lens is not None:
-                end = start + lens[index]
-            if start < 0 or end < start or end > int(values.shape[cat_dim]):
-                raise ValueError("nested offsets/lengths exceed the values buffer")
-            sl = [slice(None)] * values.ndim
-            sl[cat_dim] = slice(start, end)
-            tensors.append(values[tuple(sl)])
         # Preserve the supplied packed buffer and metadata verbatim: a rebuild
         # from per-row slices would erase holes encoded by offsets/lengths.
         result = cls.__new__(cls)
         result._ragged_idx = ragged_idx
-        result._values, result._offsets, result._tensors = values, offsets, tensors
+        result._values = values
+        result._offsets = offsets
         result._lengths = lengths
+        result._tensors = list(result._rows(offsets_host=offs))
         return result
 
     @property
@@ -137,29 +127,102 @@ class _NestedTensor:
             raise NotImplementedError("nested tensor shim only supports unbind(dim=0)")
         return tuple(self._tensors)
 
+    def _rows(self, *, offsets_host=None):
+        """Current packed metadata owns row views, never a construction-time cache.
+
+        Only from_jagged supplies its just-read local offsets to avoid a second
+        transfer. Every later row operation rereads the actual public metadata.
+        This existing host control path does not relocate the packed payload.
+        """
+        values, lengths = self._values, self._lengths
+        cat_dim = self._ragged_idx - 1
+        offs = offsets_host
+        if offs is None:
+            offs = [int(x) for x in np.asarray(
+                self._offsets.detach().cpu().numpy()).reshape(-1)]
+        lens = None if lengths is None else [int(x) for x in
+            np.asarray(lengths.detach().cpu().numpy()).reshape(-1)]
+        if lens is not None and len(lens) != len(offs) - 1:
+            raise ValueError("lengths must contain one entry per nested sample")
+        tensors = []
+        for index, (start, end) in enumerate(zip(offs[:-1], offs[1:])):
+            if lens is not None:
+                end = start + lens[index]
+            if start < 0 or end < start or end > int(values.shape[cat_dim]):
+                raise ValueError("nested offsets/lengths exceed the values buffer")
+            sl = [slice(None)] * values.ndim
+            sl[cat_dim] = slice(start, end)
+            tensors.append(values[tuple(sl)])
+        if not tensors:
+            raise NotImplementedError("empty nested batch is not supported")
+        return tuple(tensors)
+
+    def sum(self, dim=None, keepdim=False, *, dtype=None):
+        """Reduce the packed buffer, or each row along its ragged axis.
+
+        Complete reduction includes holes, as native Torch does. Row reduction
+        rejects holes and delegates values, dtype, and device computation to
+        the dense Tensor reduction; metadata only determines row boundaries.
+        """
+        if dim is None:
+            if keepdim:
+                raise NotImplementedError("nested complete sum with keepdim is not implemented")
+            return self._values.sum(dtype=dtype)
+        if isinstance(dim, (tuple, list)):
+            if len(dim) != 1:
+                raise NotImplementedError("nested sum supports one ragged dimension")
+            dim = dim[0]
+        axis = index(dim)
+        if not -self.ndim <= axis < self.ndim:
+            raise IndexError("nested sum dimension out of range")
+        axis %= self.ndim
+        if axis != self._ragged_idx:
+            raise NotImplementedError("nested sum supports only the ragged dimension")
+        if self._lengths is not None:
+            raise RuntimeError(
+                "sum(): reducing across the ragged dimension is not supported "
+                "for non-contiguous nested tensors with holes"
+            )
+        owner = compatibility_owner(jt)
+        return owner.stack([
+            row.sum(dim=axis - 1, keepdim=keepdim, dtype=dtype)
+            for row in self._rows()
+        ], dim=0)
+
     def to_padded_tensor(self, padding=0, output_size=None):
         cat_dim = self._ragged_idx - 1
-        arrays = [np.asarray(t.numpy()) for t in self._tensors]
-        max_len = max(arr.shape[cat_dim] for arr in arrays)
-        sample_shape = list(arrays[0].shape)
+        rows = self._rows()
+        max_len = max(int(row.shape[cat_dim]) for row in rows)
+        sample_shape = [int(s) for s in rows[0].shape]
         if output_size is not None:
             output_size = tuple(int(x) for x in output_size)
-            assert len(output_size) == 1 + len(sample_shape), (
-                f"output_size length {len(output_size)} does not match nested tensor dim {1 + len(sample_shape)}"
-            )
-            assert output_size[0] == len(arrays), (
-                f"output_size batch {output_size[0]} does not match nested tensor batch {len(arrays)}"
-            )
+            if len(output_size) != 1 + len(sample_shape):
+                raise ValueError(
+                    f"output_size length {len(output_size)} does not match nested tensor dim {1 + len(sample_shape)}"
+                )
+            if output_size[0] != len(rows):
+                raise ValueError(
+                    f"output_size batch {output_size[0]} does not match nested tensor batch {len(rows)}"
+                )
             sample_shape = list(output_size[1:])
-            assert sample_shape[cat_dim] >= max_len, "output_size is smaller than the longest nested sample"
+            if sample_shape[cat_dim] < max_len:
+                raise ValueError(
+                    f"output_size[{1 + cat_dim}]={sample_shape[cat_dim]} is smaller than the longest nested sample ({max_len})"
+                )
         else:
             sample_shape[cat_dim] = max_len
-        out = np.full((len(arrays), *sample_shape), padding, dtype=_jittor_dtype_name(arrays[0].dtype))
-        for i, arr in enumerate(arrays):
-            sl = [i] + [slice(None)] * len(sample_shape)
-            sl[1 + cat_dim] = slice(0, arr.shape[cat_dim])
-            out[tuple(sl)] = arr
-        return jt.array(np.ascontiguousarray(out)).cast(_jittor_dtype_name(self.dtype))
+        target_len = sample_shape[cat_dim]
+        owner = compatibility_owner(jt)
+        padded_rows = []
+        for row in rows:
+            cur_len = int(row.shape[cat_dim])
+            if cur_len < target_len:
+                pad_shape = [int(s) for s in row.shape]
+                pad_shape[cat_dim] = target_len - cur_len
+                pad_chunk = owner.full(pad_shape, padding, dtype=self.dtype, device=row.device)
+                row = owner.cat([row, pad_chunk], dim=cat_dim)
+            padded_rows.append(row)
+        return owner.stack(padded_rows, dim=0)
 
     def __len__(self):
         return len(self._tensors)
@@ -212,8 +275,20 @@ class _NestedTensor:
     def cpu(self):
         return _NestedTensor.from_tensors([cast(Any, t).cpu() for t in self._tensors], self._ragged_idx)
 
+    def bool(self):
+        from .tensor_state import compatibility_owner
+        return self.to(dtype=compatibility_owner(jt).bool)
+
     def to(self, *args, **kwargs):
-        return _NestedTensor.from_tensors([cast(Any, t).to(*args, **kwargs) for t in self._tensors], self._ragged_idx)
+        values = self._values.to(*args, **kwargs)
+        if values is self._values:
+            return self
+        # A values dtype conversion must not cast offsets or erase packed holes.
+        offsets = self._offsets.to(device=values.device)
+        lengths = (None if self._lengths is None else
+                   self._lengths.to(device=values.device))
+        return type(self).from_jagged(
+            values, offsets, ragged_idx=self._ragged_idx, lengths=lengths)
 
     def unsqueeze(self, dim):
         sample_dim = self._tensors[0].ndim
@@ -232,6 +307,15 @@ class _NestedTensor:
 
     def numel(self):
         return sum(int(t.numel()) for t in self._tensors)
+
+    def _nested_tensor_size(self):
+        """Return an int64 tensor of per-element shapes matching PyTorch's nested tensor API."""
+        rows = [[int(d) for d in t.shape] for t in self._tensors]
+        arr = np.asarray(rows, dtype=np.int64)
+        out = jt.array(arr).int64()
+        if getattr(self._values, "is_cuda", False) and hasattr(out, "cuda"):
+            return out.cuda()
+        return out
 
     def numpy(self):
         return self.to_padded_tensor(0).numpy()
@@ -323,11 +407,7 @@ def _torch_prune_leaf_registry(keep_ids=None, keep_non_parameters=False):
     try:
         reg = get_tensor_state(jt).leaf_params
         keep = None if keep_ids is None else set(keep_ids)
-        for k, v in list(reg.items()):
-            if reg.is_weak(k):
-                # Neither another optimizer nor an unrelated graph decides
-                # whether this live holder can receive a future gradient.
-                continue
+        for k, v in reg.legacy_items():
             if (
                 keep is not None
                 and k not in keep

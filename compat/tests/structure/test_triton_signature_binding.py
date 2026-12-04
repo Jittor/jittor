@@ -136,3 +136,155 @@ def test_tensor_inventory_preserves_device_and_missing_operand_checks(bind_launc
     with pytest.raises(bind_launch.error, match="no tensor arguments"):
         bind_launch(kernel, (3,), {})
     assert bind_launch(kernel, (other, None), {})[3] == 1
+
+
+def test_ttir_written_param_analysis_soundness():
+    from jittor.compat.triton import backend
+
+    ttir_add = """
+    module {
+      tt.func public @add(%X: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.contiguity = 16 : i32} loc("X"), %Y: !tt.ptr<f32> {tt.divisibility = 16 : i32} loc("Y"), %O: !tt.ptr<f32> {tt.divisibility = 16 : i32} loc("O")) attributes {noinline = false} {
+        %0 = tt.splat %O : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+        %1 = tt.splat %X : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+        %2 = tt.load %1 : tensor<128x!tt.ptr<f32>>
+        %3 = tt.splat %Y : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>>
+        %4 = tt.load %3 : tensor<128x!tt.ptr<f32>>
+        %5 = arith.addf %2, %4 : tensor<128xf32>
+        tt.store %0, %5 : tensor<128x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_add, 3) == frozenset({2})
+
+    ttir_loop_and_atomic = """
+    module {
+      tt.func public @k(%A: !tt.ptr<f32>, %Out: !tt.ptr<f32>, %N: i32) {
+        %p0 = tt.make_tensor_ptr %A, [%N], [%N], [%N] : <!tt.ptr<f32>>
+        %res = scf.for %iv = %c0 to %N step %c16 iter_args(%p = %p0) -> (!tt.ptr<f32>) {
+          %v = tt.load %p : !tt.ptr<f32>
+          %pn = tt.advance %p, [%c16] : <!tt.ptr<f32>>
+          scf.yield %pn : !tt.ptr<f32>
+        }
+        %o0 = tt.addptr %Out, %N : !tt.ptr<f32>, i32
+        %old = tt.atomic_rmw fadd, relaxed, gpu, %o0, %val : (!tt.ptr<f32>, f32) -> f32
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_loop_and_atomic, 3) == frozenset({1})
+
+    ttir_int_to_ptr = """
+    module {
+      tt.func public @unsafe(%A: !tt.ptr<f32>) {
+        %p = tt.int_to_ptr %c0 : i64 -> !tt.ptr<f32>
+        tt.store %p, %v : !tt.ptr<f32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_int_to_ptr, 1) is None
+
+    # D-1: scf.if must union yielded pointer provenance from both then and else arms.
+    ttir_if_else = """
+    module {
+      tt.func public @choose(%a: !tt.ptr<i32>, %b: !tt.ptr<i32>, %flag: i1, %v: i32) {
+        %p = scf.if %flag -> (!tt.ptr<i32>) {
+          scf.yield %a : !tt.ptr<i32>
+        } else {
+          scf.yield %b : !tt.ptr<i32>
+        }
+        tt.store %p, %v : !tt.ptr<i32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_if_else, 4) == frozenset({0, 1})
+
+    # Nested scf.for and scf.while inside scf.if arms preserve provenance across all arms.
+    ttir_nested = """
+    module {
+      tt.func public @nested(%a: !tt.ptr<i32>, %b: !tt.ptr<i32>, %c: !tt.ptr<i32>, %flag: i1, %n: i32, %v: i32) {
+        %p = scf.if %flag -> (!tt.ptr<i32>) {
+          %r1 = scf.for %iv = %c0 to %n step %c1 iter_args(%cur = %a) -> (!tt.ptr<i32>) {
+            %nxt = tt.addptr %cur, %c1 : !tt.ptr<i32>, i32
+            scf.yield %nxt : !tt.ptr<i32>
+          }
+          scf.yield %r1 : !tt.ptr<i32>
+        } else {
+          %r2 = scf.while (%w = %b) : (!tt.ptr<i32>) -> (!tt.ptr<i32>) {
+            scf.condition(%flag) %w : !tt.ptr<i32>
+          } do {
+          ^bb0(%dw: !tt.ptr<i32>):
+            %dw2 = tt.addptr %dw, %c1 : !tt.ptr<i32>, i32
+            scf.yield %dw2 : !tt.ptr<i32>
+          }
+          scf.yield %r2 : !tt.ptr<i32>
+        }
+        %unused = tt.load %c : !tt.ptr<i32>
+        tt.store %p, %v : !tt.ptr<i32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_nested, 6) == frozenset({0, 1})
+
+    # Multi-result scf.if (%0:2 / %0#1) tracks each result slot independently.
+    ttir_multi_res = """
+    module {
+      tt.func public @multi(%a: !tt.ptr<i32>, %b: !tt.ptr<i32>, %flag: i1, %v: i32) {
+        %0:2 = scf.if %flag -> (i32, !tt.ptr<i32>) {
+          scf.yield %v, %a : i32, !tt.ptr<i32>
+        } else {
+          scf.yield %v, %b : i32, !tt.ptr<i32>
+        }
+        tt.store %0#1, %0#0 : !tt.ptr<i32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_multi_res, 4) == frozenset({0, 1})
+
+    # Unstructured cf.br falls back conservatively to None.
+    ttir_cf = """
+    module {
+      tt.func public @cfg(%a: !tt.ptr<i32>, %v: i32) {
+        cf.br ^bb1(%a : !tt.ptr<i32>)
+      ^bb1(%p: !tt.ptr<i32>):
+        tt.store %p, %v : !tt.ptr<i32>
+        tt.return
+      }
+    }
+    """
+    assert backend._analyze_ttir_written_params(ttir_cf, 2) is None
+
+
+def test_scalar_sig_and_pack_scalar_unsigned_64bit():
+    import ctypes
+    from jittor.compat.triton import backend
+
+    assert backend._scalar_sig(-(2 ** 31)) == "i32"
+    assert backend._scalar_sig((2 ** 31) - 1) == "i32"
+    assert backend._scalar_sig(2 ** 31) == "i64"
+    assert backend._scalar_sig(-(2 ** 63)) == "i64"
+    assert backend._scalar_sig((2 ** 63) - 1) == "i64"
+    assert backend._scalar_sig(2 ** 63) == "u64"
+    assert backend._scalar_sig((2 ** 64) - 1) == "u64"
+    for oob in (-(2 ** 63) - 1, 2 ** 64):
+        with pytest.raises(OverflowError):
+            backend._scalar_sig(oob)
+    packed = backend._pack_scalar("u64", (1 << 63) + 1)
+    assert isinstance(packed, ctypes.c_uint64)
+    assert packed.value == (1 << 63) + 1
+
+
+def test_declared_num_warps_and_num_stages_params_are_bound_not_consumed(bind_launch):
+    def function(dst, num_warps: "tl.constexpr" = 4, num_stages: "tl.constexpr" = 2):
+        pass
+
+    kernel = types.SimpleNamespace(fn=function, signature=inspect.signature(function))
+    signature, constants, options, _ = bind_launch(
+        kernel, (Operand(),), {"num_warps": 8, "num_stages": 5})
+    assert signature == {"dst": "*fp32", "num_warps": "constexpr", "num_stages": "constexpr"}
+    assert constants == {"num_warps": 8, "num_stages": 5}
+    assert options == {}

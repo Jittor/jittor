@@ -68,10 +68,14 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
 
 def svd(x, some=True, compute_uv=True, **kwargs):
     """Compute a singular value decomposition via Jittor's native linalg owner."""
+    from jittor.linalg._helpers import _conj_T
+
     from . import (
         jt,
     )
-    return jt.linalg.svd(x)
+    u, s, vh = jt.linalg.svd(x, full_matrices=not bool(some))
+    v = _conj_T(vh)
+    return u, s, v
 
 
 def svd_lowrank(A, q=6, niter=2, M=None):
@@ -160,8 +164,9 @@ def dot(input, tensor, *, out=None):
             "inconsistent tensor size, expected tensor [%d] and src [%d] to have the same number of elements"
             % (int(input.shape[0]), int(tensor.shape[0])))
     result = None
-    if _CUDA_EAGER_DOT is not None:
-        result = _CUDA_EAGER_DOT(input, tensor)
+    if int(input.shape[0]) > 0:
+        from jittor._runtime.dispatch import backend_op
+        result = backend_op("dot")(input, tensor)
     if result is None:
         result = _run_in_frontend(lambda a, b: jt.sum(a * b).reshape(()), input, tensor)
     if out is not None:
@@ -265,18 +270,31 @@ def solve(A, B, *, left=True, out=None):
     return result
 
 
+def solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=None):
+    """Solve a triangular linear system ``A @ X = B`` or ``X @ A = B``."""
+    from . import jt
+    result = _run_in_frontend(
+        jt.linalg.solve_triangular,
+        A, B, upper=upper, left=left, unitriangular=unitriangular,
+    )
+    if out is not None:
+        out.assign(result)
+        return out
+    return result
+
+
 def _trace_impl(input):
     from . import (
         jt,
     )
-    eager_trace = getattr(jt.core, "_cuda_eager_trace", None)
-    if eager_trace is not None:
-        eager = eager_trace(input)
-        if eager is not None:
-            return eager
     size = min(int(input.shape[0]), int(input.shape[1]))
     if size == 0:
         return input.reshape((-1,))[:0].sum()
+    if isinstance(input, jt.Var) and input.ndim == 2:
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("shape")(input, 0, 0, 4)
+        if res is not None:
+            return res
     return input.reindex([size], ["i0", "i0"]).sum()
 
 
@@ -331,6 +349,14 @@ def _mv_impl(input, vec, out=None):
         raise RuntimeError(
             "mv: size mismatch, matrix has %s columns but vector has %s elements"
             % (input.shape[1], vec.shape[0]))
+    if isinstance(input, jt.Var) and isinstance(vec, jt.Var) and input.numel() > 0:
+        from jittor._runtime.dispatch import backend_op
+        result = backend_op("linalg_pair")(input, vec, 0, 2)
+        if result is not None:
+            if out is not None:
+                out.assign(result)
+                return out
+            return result
     result = jt.matmul(input, vec)
     if out is not None:
         out.assign(result)
@@ -452,6 +478,12 @@ def mm(input, mat2, dtype_or_out=None, *, out=None, out_dtype=None):
 
 def kron(a, b):
     """Compute the Kronecker product through broadcasted Jittor views."""
+    from . import jt
+    if isinstance(a, jt.Var) and isinstance(b, jt.Var) and a.ndim == 2 and b.ndim == 2:
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("linalg_pair")(a, b, 0, 1)
+        if res is not None:
+            return res
     nd = max(a.ndim, b.ndim)
     a2 = a.reshape((1,) * (nd - a.ndim) + tuple(a.shape))
     b2 = b.reshape((1,) * (nd - b.ndim) + tuple(b.shape))

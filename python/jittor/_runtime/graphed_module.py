@@ -43,7 +43,7 @@ def _bind_runtime():
     global _BOUND, jt, _graph_replay, _step_capture
     global GraphReplay, _RERECORD_LIMIT, _Unreplayable, _capture_barriers
     global _dense, _empty_like, _graph_has_nondeterministic_op, _input_vars
-    global _map_inputs, _module_vars, _native_dtype, _no_auto, _object_ids
+    global _map_inputs, _module_vars, _ModuleBindings, _native_dtype, _no_auto, _object_ids
     global _output_template, _rebuild, _signature, _training, release_auto_replay
     global _GIVE_UP_AFTER, _GraphPool, _commit_captured_state, _pool_scope
     global _unique, _write_back_in_graph
@@ -65,6 +65,7 @@ def _bind_runtime():
     _input_vars = _gr._input_vars
     _map_inputs = _gr._map_inputs
     _module_vars = _gr._module_vars
+    _ModuleBindings = _gr._ModuleBindings
     _native_dtype = _gr._native_dtype
     _no_auto = _gr._no_auto
     _object_ids = _gr._object_ids
@@ -241,6 +242,7 @@ class _ForwardCapture:
         "state",
         "param_holders",
         "param_olds",
+        "bindings",
         "trainable_params",
         "trainable_param_olds",
         "n_inputs",
@@ -275,6 +277,7 @@ class _ForwardCapture:
         self.state = []
         self.param_holders = []
         self.param_olds = []
+        self.bindings = None
         self.trainable_params = []
         self.trainable_param_olds = []
         self.n_inputs = 0
@@ -496,6 +499,8 @@ class GraphedModule(_Module):
                 return "the captured backward graph was finished"
         if sig != cap.signature:
             return "inputs, gradient policy, training mode, or math flags changed"
+        if cap.bindings is not None and not cap.bindings.valid():
+            return "a module parameter, buffer, or submodule binding changed"
         for read, value in cap.guards:
             if read() != value:
                 return "a guarded value baked into the module changed"
@@ -634,6 +639,7 @@ class GraphedModule(_Module):
         cap.host_inputs = any(int(v.device_id) < 0 for v in static_inputs)
         cap.param_holders = param_holders
         cap.param_olds = param_olds
+        cap.bindings = _ModuleBindings(self._wrapped_module)
         cap.trainable_params = [param_holders[i] for i in trainable_indices]
         cap.trainable_param_olds = [param_olds[i] for i in trainable_indices]
         cap.n_inputs = len(static_inputs)
@@ -658,6 +664,8 @@ class GraphedModule(_Module):
         readbacks = _core._host_readback_count()
         records = []
         raw_out = None
+        fwd_outputs = []
+        template = None
         _step_capture._ACTIVE = cap
         _graph_replay._TRACING[0] += 1
         _enter_capture_depth()
@@ -668,6 +676,10 @@ class GraphedModule(_Module):
         try:
             with _capture_barriers() as barriers, _no_auto():
                 raw_out = self._wrapped_module(*static_args, **static_kwargs)
+                try:
+                    template = _output_template(raw_out, fwd_outputs, {}, _object_ids((args, kwargs)))
+                except _Unreplayable as exc:
+                    cap.refused = cap.refused or str(exc)
                 if barriers:
                     cap.refused = cap.refused or (
                         "the module contains an opaque operation: " + barriers[0]
@@ -705,20 +717,17 @@ class GraphedModule(_Module):
                 "on tensor values and cannot be graphed"
             )
 
-        fwd_outputs = []
-        template = None
-        try:
-            template = _output_template(raw_out, fwd_outputs, {}, _object_ids((args, kwargs)))
-        except _Unreplayable as exc:
-            cap.refused = cap.refused or str(exc)
-
         if cap.refused is None and not fwd_outputs:
             cap.refused = "the module returned no Var"
 
         if cap.refused is None:
+            static_input_ids = {id(v) for v in static_inputs}
             for holder, _, _ in records:
                 if id(holder) in trainable_ids:
                     cap.refused = "the module mutated a trainable parameter in place during forward"
+                    break
+                if id(holder) in static_input_ids:
+                    cap.refused = "the module mutated a caller input argument in place during forward"
                     break
 
         if cap.refused is None and _graph_has_nondeterministic_op():

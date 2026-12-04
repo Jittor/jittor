@@ -1,14 +1,17 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.flags import _output_requires_grad
 from enum import IntEnum as _IntEnum
 import math as _math
 import jittor as jt
 from jittor._runtime import dispatch as _dispatch_module
 from jittor.nn.backends import hooks as _backend_hooks
+from jittor.nn.functional._layout import peel_attention_qkv_views as _peel_attention_qkv_views
 from jittor.nn.functional.attention import (
     causal_mask_rewrite,
     scaled_dot_product_attention as _native_scaled_dot_product_attention,
     _scaled_dot_product_attention as _native_attention_dispatch,
     LAST_FUSED_KERNEL as _NATIVE_LAST_FUSED,
+    LAST_GROUPED_KERNEL as _NATIVE_LAST_GROUPED,
 )
 from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats
 
@@ -73,16 +76,45 @@ def _sdpa_flash_float32_cast_target():
     return None
 
 
+def _bottom_right_causal_mask(query, query_length, key_length):
+    """Bool keep-mask ``[query_length, key_length]`` aligned at bottom right."""
+    q_len = int(query_length)
+    k_len = int(key_length)
+    offset = k_len - q_len
+    on_cpu = _dispatch_module.dispatch_context(query).backend == "cpu"
+    if on_cpu and getattr(jt.flags, "use_cuda", 0):
+        with jt.flag_scope(use_cuda=0):
+            positions = jt.arange(k_len, dtype="int64").reshape((1, k_len))
+            queries = jt.arange(q_len, dtype="int64").reshape((q_len, 1)) + offset
+            mask = positions <= queries
+        return mask.cpu()
+    positions = jt.arange(k_len, dtype="int64").reshape((1, k_len))
+    queries = jt.arange(q_len, dtype="int64").reshape((q_len, 1)) + offset
+    mask = positions <= queries
+    if on_cpu and query.placement_backend == 0:
+        return mask.cpu()
+    if not on_cpu and query.placement_backend > 0 and query.device_id >= 0:
+        return mask.to_device(query.device_id)
+    return mask
+
+
 def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
                                             dropout_p, is_causal, sf,
-                                            enable_gqa=False, *, allow_math_fallback=True):
-    _sdpa_flash_backend_cache = get_install_context(jt).state["sdpa_backend_cache"]
+                                            enable_gqa=False, *,
+                                            allow_math_fallback=True,
+                                            causal_alignment="top_left"):
     acl_attention = _backend_hooks.acl_scaled_dot_product_attention
     # The hook answers with whatever kernel the backend registered. On CUDA
     # that is the native flash kernel, which loads the same flash library the
     # path below does but without its gates -- the capability-checked backend
     # cache, compact GQA heads, the statistics -- so the path below takes it.
-    if callable(acl_attention) and \
+    # Rectangular bottom-right causality (used by context parallelism) is
+    # native to FlashAttention2; non-CUDA hooks assume top-left causality.
+    rect_bottom_right = (
+        bool(is_causal) and causal_alignment == "bottom_right"
+        and int(query.shape[-2]) != int(key.shape[-2])
+    )
+    if callable(acl_attention) and not rect_bottom_right and \
             not getattr(acl_attention, "torch_frontend_loads_directly", False):
         acl_output = acl_attention(
             query,
@@ -130,27 +162,33 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
         _sdpa_flash_miss("head_dim_mismatch")
         return None
     if is_causal and 0 < int(q_shape[-2]) != int(k_shape[-2]) > 0:
-        # Torch SDPA aligns causality at top left; the public FlashAttention
-        # API aligns rectangular matrices at bottom right. Trim keys that no
-        # query can use, or split off the fully visible query suffix. Both
-        # pieces still run the official kernel and retain their slice grads.
         queries, keys = int(q_shape[-2]), int(k_shape[-2])
-        if queries < keys:
+        if causal_alignment == "bottom_right" and queries < keys:
+            # Context parallelism slices keys to the rank's visible prefix,
+            # whose causal triangle aligns at bottom right -- the exact layout
+            # FlashAttention's rectangular ``causal=True`` kernel computes.
+            pass
+        elif queries < keys:
+            # Torch SDPA aligns causality at top left; the public FlashAttention
+            # API aligns rectangular matrices at bottom right. Trim keys that no
+            # query can use, or split off the fully visible query suffix. Both
+            # pieces still run the official kernel and retain their slice grads.
             return _try_flash_scaled_dot_product_attention(
                 query, key[..., :queries, :], value[..., :queries, :],
                 None, dropout, True, sf, enable_gqa,
                 allow_math_fallback=allow_math_fallback)
-        prefix = _try_flash_scaled_dot_product_attention(
-            query[..., :keys, :], key, value, None, dropout, True, sf, enable_gqa,
-            allow_math_fallback=allow_math_fallback)
-        if prefix is None:
-            return None
-        suffix = _try_flash_scaled_dot_product_attention(
-            query[..., keys:, :], key, value, None, dropout, False, sf, enable_gqa,
-            allow_math_fallback=allow_math_fallback)
-        if suffix is None:
-            return None
-        return get_install_context(jt).target_namespace.cat((prefix, suffix), dim=-2)
+        else:
+            prefix = _try_flash_scaled_dot_product_attention(
+                query[..., :keys, :], key, value, None, dropout, True, sf, enable_gqa,
+                allow_math_fallback=allow_math_fallback)
+            if prefix is None:
+                return None
+            suffix = _try_flash_scaled_dot_product_attention(
+                query[..., keys:, :], key, value, None, dropout, False, sf, enable_gqa,
+                allow_math_fallback=allow_math_fallback)
+            if suffix is None:
+                return None
+            return get_install_context(jt).target_namespace.cat((prefix, suffix), dim=-2)
     # For CLIP-style short self-attention, the two cuBLAS matmuls plus the
     # fused softmax are faster than materializing the three layout copies
     # required by the separate-QKV FlashAttention wrapper. Keep this
@@ -178,9 +216,9 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
     q_dtype, k_dtype, v_dtype = _jittor_dtype_name(query.dtype), _jittor_dtype_name(key.dtype), _jittor_dtype_name(value.dtype)
     original_dtype = q_dtype
     cast_back = False
-    if not (q_dtype == k_dtype == v_dtype and _jittor_dtype_name(q_dtype) in ("float16", "bfloat16")):
+    if not (q_dtype == k_dtype == v_dtype and q_dtype in ("float16", "bfloat16")):
         cast_target = _sdpa_flash_float32_cast_target()
-        if cast_target is None or not (_jittor_dtype_name(q_dtype) == _jittor_dtype_name(k_dtype) == _jittor_dtype_name(v_dtype) == "float32"):
+        if cast_target is None or not (q_dtype == k_dtype == v_dtype == "float32"):
             _sdpa_flash_miss("dtype")
             return None
         query = query.to(cast_target)
@@ -218,8 +256,8 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
     token_fn = getattr(_fa_jittor, "backend_cache_token", None)
     backend_token = (token_fn() if static_cache and callable(token_fn)
                      else None)
-    cached = (_sdpa_flash_backend_cache.get(cache_key)
-              if static_cache and backend_token is not None else None)
+    backend_cache = get_install_context(jt).state["sdpa_backend_cache"] if static_cache else None
+    cached = backend_cache.get(cache_key) if backend_token is not None else None
     if cached is not None and cached[0] == backend_token:
         backend, capability_miss = cached[1], None
     else:
@@ -234,7 +272,7 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
         if (static_cache and backend_token is not None
                 and publication_token == backend_token
                 and backend is not None and capability_miss is None):
-            _sdpa_flash_backend_cache[cache_key] = (
+            backend_cache[cache_key] = (
                 backend_token,
                 backend,
             )
@@ -322,28 +360,27 @@ _ROUTES = {}
 
 
 def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa):
-    """What decides where an inference call goes, or None if it is not one
+    """What decides where a CUDA SDPA call goes, or None if it is not one
     to remember.
 
-    The walk -- the flash attempt here, the native function's flash kernel,
-    then `nn.fused_attention`'s selection -- reads only these: shapes, dtypes,
-    the mask's shape and dtype, the switches, grad mode, the kernel registry
-    and the flash loader's token. 17-27 us of Python a call, where the kernel
-    it ends in builds its operator in a third of that. Whether key and value
-    are grouped heads still in the making (`_repeated_heads`) depends on how
-    they were built, so a key whose producer is a reshape is not remembered.
+    Shared across both training and inference: the key carries whether any Q/K/V
+    input requires gradients (`training`), shapes, dtypes, mask shape/dtype,
+    switches, placement, dispatch generation, and flash loader token.
     """
-    if not jt.flags.no_grad or not jt.flags.use_cuda or jt.flags.amp_reg \
-            or enable_gqa or dropout_p or not isinstance(query, jt.Var) \
+    if not jt.flags.use_cuda or jt.flags.amp_reg \
+            or dropout_p or not isinstance(query, jt.Var) \
             or not isinstance(key, jt.Var) or not isinstance(value, jt.Var):
         return None
     if scale is not None and type(scale) not in (int, float):
         return None
-    if key._producer_name() == "reshape" or value._producer_name() == "reshape":
+    if not enable_gqa and (key._producer_name() == "reshape"
+                           or value._producer_name() == "reshape"):
         return None
     if attn_mask is None:
         mask = None
     elif isinstance(attn_mask, jt.Var):
+        if _output_requires_grad(attn_mask):
+            return None
         mask = (tuple(attn_mask.shape), str(attn_mask.dtype))
     else:
         return None
@@ -358,15 +395,17 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     token = loader.backend_cache_token()
     if token is None:
         return None
+    training = bool(_output_requires_grad(query, key, value))
     # Whether flash may take float32 as half precision, which decides a
     # "dtype" miss as much as the dtypes do.
     # Where the query lives, too: a route found for device tensors is a device
     # kernel, and the same shapes on the host took it and failed.
-    return (tuple(query.shape), tuple(key.shape), tuple(value.shape),
+    return (training, tuple(query.shape), tuple(key.shape), tuple(value.shape),
             str(query.dtype), str(key.dtype), str(value.dtype), mask, bool(is_causal),
             None if scale is None else float(scale), jt.flags.device_id,
             int(query.placement_backend), int(query.device_id),
-            _dispatch_state[0].generation, token, _sdpa_flash_float32_cast_target())
+            bool(enable_gqa), _dispatch_state[0].generation, token,
+            _sdpa_flash_float32_cast_target())
 
 
 _flash_loader = [None]
@@ -398,7 +437,8 @@ def _get_cuda_backends():
     return cuda
 
 
-def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, precision):
+def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, precision,
+                         causal_alignment="top_left"):
     """Honor explicit backend policies before consulting cached automatic routes."""
     cuda = _get_cuda_backends()
     flash = cuda.flash_sdp_enabled()
@@ -411,9 +451,13 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     if flash:
         output = _try_flash_scaled_dot_product_attention(
             query, key, value, mask, dropout, causal, sf, enable_gqa=gqa,
-            allow_math_fallback=math)
+            allow_math_fallback=math, causal_alignment=causal_alignment)
         if output is not None:
             return output
+    if causal_alignment == "bottom_right" and causal and mask is None \
+            and int(query.shape[-2]) > 0 and int(query.shape[-2]) != int(key.shape[-2]):
+        mask = _bottom_right_causal_mask(query, query.shape[-2], key.shape[-2])
+        causal = False
     for enabled, operation in ((efficient, 'nn.memory_efficient_attention'),
                                (cudnn, 'nn.cudnn_attention')):
         if enabled:
@@ -433,14 +477,21 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                  dropout_p=0.0, is_causal=False,
                                  scale=None, enable_gqa=False, **kw):
     global _autocast_dtype_fn
-    del kw
+    causal_alignment = kw.pop("_causal_alignment", "top_left")
+    if kw:
+        unexpected = ", ".join(repr(key) for key in sorted(kw))
+        raise TypeError(
+            "scaled_dot_product_attention() got unexpected keyword argument(s): %s"
+            % unexpected)
+    if is_causal and attn_mask is not None:
+        raise RuntimeError(
+            "Explicit attn_mask should not be set when is_causal=True")
     ac_dtype = _autocast_dtype_fn
     if ac_dtype is None:
         from ...amp import autocast_dtype as ac_dtype
         _autocast_dtype_fn = ac_dtype
-    target = ac_dtype('cuda')
-    if target is not None and _dispatch_module.dispatch_context(query, key, value).backend != 'cuda':
-        target = None
+    backend = _dispatch_module.dispatch_context(query, key, value).backend
+    target = ac_dtype(backend) if backend in ('cuda', 'cpu') else None
     if target is not None:
         eligible = ('float32', 'float16', 'bfloat16')
         query, key, value = [tensor.to(target) if _jittor_dtype_name(tensor.dtype) in eligible
@@ -456,7 +507,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
         attn_mask, is_causal = None, True
     q_shape = query.shape
-    if len(q_shape) == 4 and q_shape[2] == 1:
+    if (causal_alignment == "top_left" and len(q_shape) == 4 and q_shape[2] == 1
+            and len(key.shape) == 4 and key.shape[2] > 1):
         # Fast-path single-token decode when all default SDPA backends are enabled.
         cuda = _get_cuda_backends()
         if (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
@@ -485,17 +537,26 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         if _jittor_dtype_name(query.dtype) == "bfloat16" else {}
     )
     selected = _requested_attention(query, key, value, attn_mask, dropout_p,
-                                     is_causal, scale, enable_gqa, precision_options)
+                                     is_causal, scale, enable_gqa, precision_options,
+                                     causal_alignment=causal_alignment)
     if selected is not None:
         return selected
-    route_key = _route_key(query, key, value, attn_mask, dropout_p, is_causal,
-                           scale, enable_gqa)
+    route_key = (
+        None if causal_alignment != "top_left"
+        else _route_key(query, key, value, attn_mask, dropout_p, is_causal,
+                        scale, enable_gqa)
+    )
     if route_key is not None:
         route = _ROUTES.get(route_key)
         if route is not None:
             miss, kernel = route
-            out = kernel(query, key, value, attn_mask=attn_mask, dropout_p=0.0,
-                         is_causal=is_causal, scale=scale, **precision_options)
+            if route_key[0]:
+                pq, pk, pv, pscale = query, key, value, scale
+            else:
+                pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
+            out = kernel(pq, pk, pv, attn_mask=attn_mask, dropout_p=0.0,
+                         is_causal=is_causal, scale=pscale, enable_gqa=enable_gqa,
+                         **({} if enable_gqa else precision_options))
             if out is not None:
                 _sdpa_flash_miss(miss)
                 return out
@@ -507,11 +568,17 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     _LAST_MISS[0] = None
     flash = _try_flash_scaled_dot_product_attention(
         query, key, value, attn_mask, dropout_p, is_causal,
-        scale_factor, enable_gqa=enable_gqa)
+        scale_factor, enable_gqa=enable_gqa,
+        causal_alignment=causal_alignment)
     if flash is not None:
         return flash
+    if causal_alignment == "bottom_right" and is_causal and attn_mask is None \
+            and int(query.shape[-2]) > 0 and int(query.shape[-2]) != int(key.shape[-2]):
+        attn_mask = _bottom_right_causal_mask(query, query.shape[-2], key.shape[-2])
+        is_causal = False
     miss = _LAST_MISS[0]
     _NATIVE_LAST_FUSED[0] = None
+    _NATIVE_LAST_GROUPED[0] = None
     out = _native_scaled_dot_product_attention(
         query,
         key,
@@ -528,12 +595,14 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     # it does not take (float32, with no cast asked for: BERT-base in its
     # bench precision walked all of it 12 times a step) or a head size it
     # has no kernel for.
-    kernel = _NATIVE_LAST_FUSED[0]
+    kernel = (_NATIVE_LAST_GROUPED if enable_gqa else _NATIVE_LAST_FUSED)[0]
     if route_key is not None and kernel is not None \
-            and miss in ("mask", "no_backend", "dtype", "head_dim") and len(_ROUTES) < 256:
+            and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)
     return out
 
+
+scaled_dot_product_attention._supports_causal_alignment = True
 
 register_fidelity("torch.nn.functional.scaled_dot_product_attention", scaled_dot_product_attention, Fidelity.APPROXIMATE, "native attention mathematics with backend selection and GQA expansion; backend capability and precision restrictions apply")
 
@@ -545,6 +614,12 @@ class ScalingType(_IntEnum):
     BlockWise1x128 = 4
     BlockWise2D = 5
     DYNAMIC = 6
+
+
+class SwizzleType(_IntEnum):
+    NO_SWIZZLE = 0
+    SWIZZLE_32_4_4 = 1
+    SWIZZLE_128B = 2
 
 def _scaled_grouped_mm(*args, **kwargs):
     raise NotImplementedError(
@@ -560,6 +635,8 @@ def install_attention(ctx):
     g.scaled_dot_product_attention = scaled_dot_product_attention
     if not hasattr(nn.functional, "ScalingType"):
         nn.functional.ScalingType = ScalingType
+    if not hasattr(nn.functional, "SwizzleType"):
+        nn.functional.SwizzleType = SwizzleType
     if not hasattr(nn.functional, "scaled_grouped_mm"):
         nn.functional.scaled_grouped_mm = _scaled_grouped_mm
     g._torch_sdpa_flash_backend_cache = ctx.state["sdpa_backend_cache"]

@@ -49,13 +49,21 @@ class HolderRegistry(dict):
         except KeyError:
             return default
 
-    def items(self):
+    def items(self, *, exclude=()):
         result = []
-        for key in list(dict.keys(self)):
-            value = self.get(key, _ABSENT)
-            if value is not _ABSENT:
-                result.append((key, value))
+        for key, value in list(dict.items(self)):
+            if key in exclude:
+                continue
+            if isinstance(value, weakref.ReferenceType):
+                value = value()
+                if value is None:
+                    continue
+            result.append((key, value))
         return result
+
+    def legacy_items(self):
+        return [(key, value) for key, value in list(dict.items(self))
+                if not isinstance(value, weakref.ReferenceType)]
 
     def keys(self):
         return [key for key, value in self.items()]

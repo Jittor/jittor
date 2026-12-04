@@ -9,8 +9,11 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 """Linear solves, inverses, determinants and matrix powers."""
+import importlib.util as _importlib_util
+import os as _os
 import numpy as np
 
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.function import Function
 from ._helpers import (
     _cuda_gesv, _cuda_trsm, _host_lapack, _host_trsm, _is_batched, _is_cupy,
@@ -20,6 +23,94 @@ from ._helpers import (
 )
 from .results import INVEX
 from jittor._runtime.dispatch import select_kernel
+
+_CUSOLVER_PATH_REGISTERED = False
+
+
+def _ensure_cusolver_path(jt):
+    global _CUSOLVER_PATH_REGISTERED
+    if _CUSOLVER_PATH_REGISTERED:
+        return
+    _CUSOLVER_PATH_REGISTERED = True
+    setter = getattr(jt.core, "_cuda_eager_set_lib_path", None)
+    if setter is None or _importlib_util.find_spec("nvidia") is None:
+        return
+    for mod_name in ("nvidia.cu13", "nvidia.cusolver"):
+        spec = _importlib_util.find_spec(mod_name)
+        locs = getattr(spec, "submodule_search_locations", None) if spec is not None else None
+        if locs:
+            for base in locs:
+                for fn in ("libcusolver.so.12", "libcusolver.so.11", "libcusolver.so"):
+                    cand = _os.path.join(base, "lib", fn)
+                    if _os.path.isfile(cand):
+                        setter(2, cand)
+                        return
+
+
+def _materialize_cuda_f32(jt, xt):
+    pb = int(getattr(xt, "placement_backend", -1))
+    if _jittor_dtype_name(xt.dtype) != "float32" or not (pb == 1 or (pb == -1 and jt.flags.use_cuda)):
+        return None
+    src = xt.detach().stop_grad()
+    if not src.is_finished:
+        src.sync()
+    if src.location() != "device" or int(getattr(src, "device_id", -1)) < 0:
+        if pb == -1 and jt.flags.use_cuda:
+            dev = int(getattr(src, "device_id", -1))
+            src = src.to_device(dev if dev >= 0 else 0).stop_grad()
+            if not src.is_finished:
+                src.sync()
+        if src.location() != "device" or int(getattr(src, "device_id", -1)) < 0:
+            return None
+    if hasattr(src, "_storage_is_contiguous") and not src._storage_is_contiguous():
+        src = src.contiguous().stop_grad()
+        if not src.is_finished:
+            src.sync()
+    return src
+
+
+def _try_cuda_eager_f32(jt, fn_name, xt, *extra, materialize=False):
+    fn = getattr(jt.core, fn_name, None)
+    if fn is None:
+        return None
+    if not _CUSOLVER_PATH_REGISTERED:
+        _ensure_cusolver_path(jt)
+    if materialize:
+        need_grad = (not jt.flags.no_grad) and (not xt.is_stop_grad())
+        with jt.no_grad():
+            src = _materialize_cuda_f32(jt, xt)
+            if src is None:
+                return None
+            res = fn(src, *extra, need_grad)
+            if res is None:
+                src = src.clone().stop_grad()
+                src.sync()
+                res = fn(src, *extra, need_grad)
+            return res
+    return fn(xt, *extra)
+
+
+def _try_cuda_eager_solve_f32(jt, at, bt, materialize=False):
+    fn = getattr(jt.core, "_cuda_eager_solve_f32", None)
+    if fn is None:
+        return None
+    if not _CUSOLVER_PATH_REGISTERED:
+        _ensure_cusolver_path(jt)
+    if materialize:
+        need_grad = (not jt.flags.no_grad) and ((not at.is_stop_grad()) or (not bt.is_stop_grad()))
+        with jt.no_grad():
+            sa = _materialize_cuda_f32(jt, at)
+            sb = _materialize_cuda_f32(jt, bt)
+            if sa is None or sb is None:
+                return None
+            res = fn(sa, sb, need_grad)
+            if res is None:
+                sa = sa.clone().stop_grad()
+                sb = sb.clone().stop_grad()
+                jt.sync([sa, sb])
+                res = fn(sa, sb, need_grad)
+            return res
+    return fn(at, bt)
 
 
 @_batching_aware("single")
@@ -33,10 +124,10 @@ def inv(x):
     from .complex import complex_inv
     if isinstance(x, ComplexNumber):
         return complex_inv(x)
-    # Native complex takes the same path as real: numpy_code carries complex
-    # dtypes, and the backward below is written with conjugate transposes.
-    # Bridging to the ComplexNumber callback chain instead left its backward
-    # an opaque callback, so a second derivative raised.
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", x)
+    if eager is not None:
+        return eager
     return _Inv(x)(x)
 
 
@@ -81,6 +172,10 @@ class _Inv(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_inv_f32", xt, materialize=True)
+        if eager is not None:
+            self.mx = eager
+            return self.mx
         kernel = select_kernel("linalg_inv", xt)
         if kernel is not None:
             self.mx = kernel(xt)
@@ -237,6 +332,10 @@ def det(x):
     :param x (...,M,M):
     :return:|x| (...,1)
     """
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", x, True)
+    if eager is not None:
+        return eager
     return _Det(x)(x)
 
 
@@ -263,6 +362,10 @@ class _Det(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_det_f32", xt, True, materialize=True)
+        if eager is not None:
+            self.d = eager
+            return self.d
         x_s = xt.shape[:-2]
         if len(xt.shape) == 2:
             x_s.append(1)
@@ -270,7 +373,38 @@ class _Det(Function):
         return self.d
 
     def grad(self, dout):
+        import jittor as jt
         x = self.x
+        n = x.shape[-1]
+        if n == 0:
+            return jt.zeros_like(x)
+        if n == 1:
+            return dout.reshape(x.shape)
+        d_arr = self.d.numpy()
+        if np.any(d_arr == 0) or not np.all(np.isfinite(d_arr)):
+            # Singular (or underflowing-det) inputs cannot be inverted, but
+            # det(A) is a smooth polynomial with gradient adj(A)^H. Compute
+            # adj(A)^H = conj(det(U @ Vh)) * U @ diag(prod_{j != i} s_j) @ Vh
+            # from the full square SVD without dividing by zero singular values.
+            u, s, vh = jt.linalg.svd(x)
+            # Compute cofactor singular-value products in float64 and short-circuit
+            # rows with >= 2 zero singular values so large finite singular values
+            # cannot overflow to inf and produce inf * 0 = NaN.
+            s64 = s.float64()
+            zero_counts = (s64 == 0).int32().sum(-1, keepdims=True)
+            s_safe = jt.ternary(zero_counts >= 2, jt.zeros_like(s64), s64)
+            ones = jt.ones(list(s64.shape[:-1]) + [1], dtype="float64")
+            prefix = [ones]
+            for i in range(n - 1):
+                prefix.append(prefix[-1] * s_safe[..., i:i + 1])
+            suffix = [ones]
+            for i in range(n - 1, 0, -1):
+                suffix.append(suffix[-1] * s_safe[..., i:i + 1])
+            suffix.reverse()
+            cof_s = (jt.concat(prefix, dim=-1) * jt.concat(suffix, dim=-1)).cast(s.dtype)
+            sign = det(jt.matmul(u, vh)).reshape(list(x.shape[:-2]) + [1, 1]).conj()
+            n_d = dout.reshape(list(x.shape[:-2]) + [1, 1])
+            return (n_d * sign * jt.matmul(u * cof_s.unsqueeze(-2), vh)).reshape(x.shape)
         d = _reconnect(self.d, det(x))
         n_d = dout.reshape(list(dout.shape) + [1, 1])
         n_o = d.reshape(list(d.shape) + [1, 1])
@@ -289,6 +423,10 @@ def slogdet(x):
     sign array decides the sign of determinant and their values can be -1,0,1.Only Real number now.0 means det is 0 and logdet is -inf.
     logdet in shape (...,1).
     """
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", x, True)
+    if eager is not None:
+        return eager
     sign, mx = _Slogdet(x)(x)
     return sign, mx
 
@@ -316,11 +454,21 @@ class _Slogdet(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_slogdet_f32", xt, True, materialize=True)
+        if eager is not None:
+            self.sign, self.logabs = eager
+            return self.sign, self.logabs
         det_s = xt.shape[:-2]
         if len(det_s) == 0:
             det_s.append(1)
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        dname = _dtype_name(xt.dtype)
+        logabs_dtype = (
+            "float64" if dname == "complex128"
+            else ("float32" if dname == "complex64" else xt.dtype)
+        )
         self.sign, self.logabs = jt.numpy_code(
-            [det_s, det_s], [xt.dtype, xt.dtype], [xt], _slogdet_forward)
+            [det_s, det_s], [xt.dtype, logabs_dtype], [xt], _slogdet_forward)
         return self.sign, self.logabs
 
     def grad(self, gsign, glogabs):
@@ -423,6 +571,10 @@ class _Solve(Function):
         if self.known is not None:
             self.x = self.known
             return self.x
+        eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
+        if eager is not None:
+            self.x = eager
+            return self.x
         kernel = select_kernel("linalg_solve", at, bt)
         if kernel is not None:
             self.x = kernel(at, bt)
@@ -489,6 +641,10 @@ class _SolveTriangular(Function):
 
     def execute(self, at, bt):
         import jittor as jt
+        eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
+        if eager is not None:
+            self.x = eager
+            return self.x
         kernel = select_kernel("linalg_solve_triangular", at, bt, self.upper)
         if kernel is not None:
             self.x = kernel(at, bt, self.upper)
@@ -504,3 +660,98 @@ class _SolveTriangular(Function):
         x = _reconnect(self.x, _solve_triangular(a, b, upper))
         dA = -jt.matmul(db, _T(x))
         return dA, db
+
+
+def _validate_solve_triangular_dtype(dtype):
+    name = str(dtype)
+    if name not in ("float32", "float64", "complex64", "complex128"):
+        raise RuntimeError(
+            "linalg.solve_triangular: expected float32, float64, complex64 or "
+            f"complex128 tensors, got {name}"
+        )
+
+
+def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
+    r"""Solve a triangular linear system ``A @ X = B`` (``left=True``) or
+    ``X @ A = B`` (``left=False``).
+
+    Only the active triangle of ``a`` (upper when ``upper=True``, lower when
+    ``upper=False``) is read; entries in the other triangle -- and on the
+    diagonal when ``unitriangular=True`` -- are ignored in both forward and
+    backward passes.
+    """
+    import jittor as jt
+    from jittor._core.var import placement_scope_like
+
+    upper = bool(upper)
+    left = bool(left)
+    unitriangular = bool(unitriangular)
+
+    if a.ndim < 2:
+        raise RuntimeError(
+            f"linalg.solve_triangular: A must be at least 2-D, got {a.ndim}-D"
+        )
+    if b.ndim < 2:
+        raise RuntimeError(
+            f"linalg.solve_triangular: B must be at least 2-D, got {b.ndim}-D"
+        )
+    n = int(a.shape[-1])
+    if int(a.shape[-2]) != n:
+        raise RuntimeError(
+            f"linalg.solve_triangular: A must be batches of square matrices, got shape {tuple(a.shape)}"
+        )
+    if left:
+        if int(b.shape[-2]) != n:
+            raise RuntimeError(
+                f"linalg.solve_triangular: A has shape {tuple(a.shape)} and B has incompatible shape {tuple(b.shape)} for left=True"
+            )
+    else:
+        if int(b.shape[-1]) != n:
+            raise RuntimeError(
+                f"linalg.solve_triangular: A has shape {tuple(a.shape)} and B has incompatible shape {tuple(b.shape)} for left=False"
+            )
+
+    common_dtype = jt.binary_dtype_infer("add", a.dtype, b.dtype)
+    _validate_solve_triangular_dtype(common_dtype)
+    if str(a.dtype) != str(common_dtype):
+        a = a.cast(common_dtype)
+    if str(b.dtype) != str(common_dtype):
+        b = b.cast(common_dtype)
+
+    batch = list(np.broadcast_shapes(tuple(a.shape[:-2]), tuple(b.shape[:-2])))
+    a_full = batch + list(a.shape[-2:])
+    b_full = batch + list(b.shape[-2:])
+    if 0 in b_full:
+        with placement_scope_like(b):
+            return jt.zeros(b_full, dtype=common_dtype)
+
+    if list(a.shape) != a_full:
+        a = a.broadcast(a_full)
+    if list(b.shape) != b_full:
+        b = b.broadcast(b_full)
+
+    if not left:
+        # X @ A = B  <=>  A^T @ X^T = B^T (plain transpose, not conjugate).
+        a = a.transpose(-2, -1)
+        b = b.transpose(-2, -1)
+        upper = not upper
+
+    # Mask the unused triangle (and the diagonal for unitriangular=True) via
+    # triu/tril reindex rather than multiplication so NaNs outside the active
+    # triangle never poison forward or backward values and gradients vanish
+    # outside the active triangle automatically.
+    if unitriangular:
+        strict = jt.triu(a, 1) if upper else jt.tril(a, -1)
+        with placement_scope_like(a):
+            real_dtype = "float64" if str(common_dtype) in ("float64", "complex128") else "float32"
+            eye = jt.init.eye((n, n), dtype=real_dtype)
+            if str(common_dtype) != real_dtype:
+                eye = eye.cast(common_dtype)
+        a_eff = strict + eye
+    else:
+        a_eff = jt.triu(a, 0) if upper else jt.tril(a, 0)
+
+    x = _solve_triangular(a_eff, b, upper)
+    if not left:
+        x = x.transpose(-2, -1)
+    return x

@@ -1,6 +1,7 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
+#include "mem/mem_info.h"
 #include "hip/hip_runtime.h"
 #include <cstdlib>
 #include <stdexcept>
@@ -27,7 +28,8 @@ int current_device() {
     return state.current_device;
 }
 void set_device(int device) {
-    CHECK(device >= 0 && device < device_count()) << "Invalid ROCm device index" << device;
+    USER_INDEX_CHECK(device >= 0 && device < device_count())
+        << "Invalid ROCm device index " >> device << "(available device count: " >> device_count() >> ").";
     if (device == current_device()) return;
     hip_check(hipSetDevice(device), "hipSetDevice");
     auto& state = runtime_device_state();
@@ -51,10 +53,17 @@ template<class F> void on_device_void(int device, F&& f) { on_device(device, [&]
 void synchronize(uint64 devices) {
     if (!devices) { hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize"); return; }
     int previous = current_device();
-    for (int device = 0; device < 64; ++device) if (devices & (1ull << device)) {
-        set_device(device); hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize");
+    try {
+        for (int device = 0; device < 64; ++device) if (devices & (1ull << device)) {
+            if (device != current_device()) set_device(device);
+            hip_check(hipDeviceSynchronize(), "hipDeviceSynchronize");
+        }
+    } catch (...) {
+        try { if (previous >= 0 && previous != current_device()) set_device(previous); }
+        catch (...) { LOGe << "Could not restore ROCm device after synchronization failure"; }
+        throw;
     }
-    if (previous >= 0) set_device(previous);
+    if (previous >= 0 && previous != current_device()) set_device(previous);
 }
 void enable_peer(int from, int to) {
     int can = 0;
@@ -70,9 +79,38 @@ void* allocate(int device, BackendMemoryKind kind, size_t size) {
     if (!size) return nullptr;
     return on_device(device, [&]() -> void* {
         void* result = nullptr;
-        if (kind == BackendMemoryKind::Pinned) hip_check(hipHostMalloc(&result, size), "hipHostMalloc");
-        else if (kind == BackendMemoryKind::Managed) hip_check(hipMallocManaged(&result, size), "hipMallocManaged");
-        else hip_check(hipMalloc(&result, size), "hipMalloc");
+        hipError_t status = hipSuccess;
+        const char* op_name = "hipMalloc";
+        if (kind == BackendMemoryKind::Pinned) {
+            op_name = "hipHostMalloc";
+            status = hipHostMalloc(&result, size);
+        } else if (kind == BackendMemoryKind::Managed) {
+            op_name = "hipMallocManaged";
+            status = hipMallocManaged(&result, size);
+        } else {
+            status = hipMalloc(&result, size);
+        }
+        if (status == hipErrorMemoryAllocation) {
+            hipGetLastError();
+            size_t device_free = 0, device_total = 0;
+            auto info = hipMemGetInfo(&device_free, &device_total);
+            if (info != hipSuccess) hipGetLastError();
+            string advice = info == hipSuccess && size > device_total
+                ? "This one allocation is larger than the whole device, "
+                  "so freeing memory will not help; check the shape of "
+                  "the operator that requested it."
+                : "Another process may be holding the device; reduce the "
+                  "batch size, or set auto_flush_ops=0 to let the whole "
+                  "graph be scheduled at once, which frees intermediates "
+                  "earlier.";
+            throw DeviceOutOfMemoryError(
+                device_out_of_memory_message(
+                    device, size, info == hipSuccess ? (int64)device_free : -1,
+                    info == hipSuccess ? (int64)device_total : -1, -1,
+                    "ROCm", "GPU") +
+                " " + advice);
+        }
+        hip_check(status, op_name);
         return result;
     });
 }

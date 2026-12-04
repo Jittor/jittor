@@ -5,11 +5,13 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <cstring>
 #include "core/var.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/composite/getitem_op.h"
 #ifndef JIT
+#include "ops/composite/array_op.h"
 #include "ops/op_register.h"
 #endif
 
@@ -21,10 +23,38 @@ static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoStr
 static auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
 static auto make_getitem2 = op_constructor<vector<VarPtr>, Var*, VarSlices&&, int>("getitem");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+static auto make_setitem_const = op_constructor<VarPtr, Var*, VarSlices&&, int64, NanoString, NanoString>("setitem");
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
 static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+
+static bool extract_pending_scalar_const(Var* y, int64& bits_out, NanoString& dtype_out) {
+    if (!y || y->is_finished() || !y->is_stop_grad() || y->shape.size() != 0 || y->num != 1)
+        return false;
+    NanoString dt = y->dtype();
+    int dsize = dt.dsize();
+    if (dsize <= 0 || dsize > 8) return false;
+    static OpId clone_id = get_op_id("clone");
+    Var* cur = y;
+    Op* prod = cur->input();
+    while (prod && (prod->is_op(clone_id) || prod->is_op(op_ids::broadcast_to()))
+            && prod->_inputs.size() == 1) {
+        cur = prod->input(0);
+        if (!cur || cur->is_finished() || !cur->is_stop_grad() || cur->num != 1
+                || cur->dtype() != dt)
+            return false;
+        prod = cur->input();
+    }
+    if (!prod || !prod->is_op(op_ids::array())) return false;
+    auto* arr = static_cast<ArrayOp*>(prod);
+    if (!arr->host_value_known()) return false;
+    uint64_t raw = 0;
+    std::memcpy(&raw, arr->ptr<char>(), dsize);
+    bits_out = static_cast<int64>(raw);
+    dtype_out = dt;
+    return true;
+}
 
 static VarPtr sum_setitem_value_gradient(Var* gradient, Var* value) {
     NanoVector axes;
@@ -98,8 +128,8 @@ static Var* skip_disjoint_setitems(Var* x, const VarSlices& vs) {
     return x;
 }
 
-SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
-    : vs(move(slices)), op(op) {
+SetitemOp::SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString const_dtype, NanoString op)
+    : vs(move(slices)), op(op), has_const_val(true), const_dtype(const_dtype), const_bits(const_bits) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -109,7 +139,31 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
             if (vs.slices[i].is_var())
                 vs.slices[i].var->set_flag(VarFlags::_needed_by_backward);
     }
+    ASSERT(op == ns_void || op.is_binary());
+    create_output(nullptr, x->dtype());
+}
+
+SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
+    : vs(move(slices)), op(op) {
     USER_CHECK(op == ns_void || op.is_binary()) << "setitem requires void or a binary operation, got" << op;
+    if (!flag(OpFlags::_custom_flag)
+            && (op == ns_void || op == ns_add || op == ns_subtract)) {
+        int64 cbits = 0;
+        NanoString cdt;
+        if (extract_pending_scalar_const(y, cbits, cdt)) {
+            forward(make_setitem_const(x, move(vs), cbits, cdt, op));
+            return;
+        }
+    }
+    set_flag(OpFlags::_cpu);
+    set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_has_gopt);
+    if (op.get(NanoString::_no_need_back_in)) {
+        set_flag(OpFlags::_manual_set_vnbb);
+        for (int i=0; i<vs.n; i++)
+            if (vs.slices[i].is_var())
+                vs.slices[i].var->set_flag(VarFlags::_needed_by_backward);
+    }
     create_output(nullptr, x->dtype());
     if (flag(OpFlags::_custom_flag)) {
         set_flag(OpFlags::_grads);
@@ -118,7 +172,6 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
 
 void SetitemOp::infer_shape() {
     auto in = inputs().front();
-    auto data = input(1);
     auto out = outputs().front();
     auto in_shape = in->shape;
     auto nin = in_shape.size();
@@ -129,25 +182,35 @@ void SetitemOp::infer_shape() {
     StackVector<> out_shape;
     infer_index_slices(in, vs, first_oid_of_var, var_dim, i_to_vs, i_to_o, out_shape);
     // get broadcast mask of set value
-    auto data_shape = data->shape;
-    auto data_dim = data_shape.size();
     int bmask = 0;
     int bmask2 = 0;
+    if (!has_const_val) {
+        auto data = input(1);
+        auto data_shape = data->shape;
+        auto data_dim = data_shape.size();
 
-    USER_CHECKop(data_dim,<=,out_shape.size()) << "Data dimension not match";
-    for (int i=0; i<data_dim; i++) {
-        int j = i - data_dim + out_shape.size();
-        if (!(data_shape[i]==1 && out_shape[j]!=-1)) {
-            USER_CHECK(data_shape[i]<0 || out_shape[j]<0 || data_shape[i]==out_shape[j])
-                << "cannot assign a value of shape" << data_shape
-                << "to a slice of shape" << out_shape;
-            bmask |= (int)(1u<<j);
+        USER_CHECKop(data_dim,<=,out_shape.size()) << "Data dimension not match";
+        for (int i=0; i<data_dim; i++) {
+            int j = i - data_dim + out_shape.size();
+            if (!(data_shape[i]==1 && out_shape[j]!=-1)) {
+                USER_CHECK(data_shape[i]<0 || out_shape[j]<0 || data_shape[i]==out_shape[j])
+                    << "cannot assign a value of shape" << data_shape
+                    << "to a slice of shape" << out_shape;
+                bmask |= (int)(1u<<j);
+            }
         }
     }
 
     // optimized shape (each dim is a loop var)
     StackVector<> o_shape;
     int fov = -1;
+    if (first_oid_of_var == 0 && var_dim > 0) {
+        fov = 0;
+        for (int j = 0; j < var_dim; j++) {
+            o_shape.push_back(out_shape[j]);
+            bmask2 |= ((bmask >> j) & 1) << (o_shape.size() - 1);
+        }
+    }
     for (int i=0; i<nin; i++) {
         auto& vid = i_to_vs[i];
         auto& oid = i_to_o[i];
@@ -206,7 +269,7 @@ void SetitemOp::grads(Var** dout, VarPtr* dins) {
 // reduce=...)`) returning a slice-shaped gradient for a broadcast value; the
 // engine then aborts in grad.cc with `dvar->num == var->num`.
 VarPtr SetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    if (v_index >= 2)
+    if (v_index >= 2 || (has_const_val && v_index >= 1))
         return nullptr;
     if (op == ns_void) {
         if (v_index == 0) {
@@ -272,10 +335,10 @@ void SetitemOp::jit_prepare(JK& jk) {
             infer_shape();
             break;
         }
-    auto data = input(1);
     jk << "«OP:" << op
-        << "«Td:" << data->dtype()
+        << "«Td:" << (has_const_val ? const_dtype : input(1)->dtype())
         << "«BMASK=" << JK::hex((uint)bmask);
+    if (has_const_val) jk << "«CONST_VAL=1";
     // TODO: merge code
     auto in = inputs().front();
     int idim = i_to_vs.size();
@@ -331,7 +394,7 @@ void SetitemOp::jit_prepare(JK& jk) {
 
 void SetitemOp::jit_run() {
     auto in = inputs().front();
-    auto data = input(1);
+    @if(@is_def(CONST_VAL), , auto data = input(1);)
     auto out = outputs().front();
     if (out->num == 0) return;
 
@@ -371,19 +434,21 @@ void SetitemOp::jit_run() {
                 VST@i* vp@i = vs.slices[IV@i].var->ptr<VST@i>();
                 // Scalar index tensors use vp[0] and have no strides.
                 @if(VD>0,
-                    index_t vs@i@@s@{VD-1} = 1;
-                    @for(j,VD-2,-1,-1,index_t vs@i@@s@j = vs@i@@s@{j+1} *
-                        @if((VS@i>>(j+1))&1,oshape@{j+1+FOV},1);
-                    )
+                    index_t vs@i@@dim = vs.slices[IV@i].var->shape.size();
+                    @for(j,0,VD,index_t vs@i@@s@j = @if((VS@i>>j)&1, vs.slices[IV@i].var->storage_stride(@j - (VD - vs@i@@dim)), 0);)
                 )
             );
         )
     )
 
-    Td* dp = data->ptr<Td>();
-    @if(ODIM>0,
-        index_t dstride@{ODIM-1} = 1;
-        @for(i, ODIM-2, -1, -1, index_t dstride@i = dstride@{i+1} * @if((BMASK>>(i+1))&1,oshape@{i+1},1);)
+    @if(@is_def(CONST_VAL),
+        Td dval = const_scalar<Td>();
+    ,
+        Td* dp = data->ptr<Td>();
+        @if(ODIM>0,
+            index_t dstride@{ODIM-1} = 1;
+            @for(i, ODIM-2, -1, -1, index_t dstride@i = dstride@{i+1} * @if((BMASK>>(i+1))&1,oshape@{i+1},1);)
+        )
     )
     #ifdef JIT_cpu
     if (op != ip)
@@ -392,11 +457,13 @@ void SetitemOp::jit_run() {
     @expand_macro(indexing_backend_copy)
     #endif
 
+    @if(@is_def(CONST_VAL), ,
     if (ns.get(GetitemOp::_inplace) &&
         // array op may move the data allocation, double check
         // affect test_contrib.pu 
         in->shares_allocation_with(data))
         return;
+    )
 
     // This is a scatter, so unlike getitem the nest cannot simply be collapsed:
     // two output positions may address the same target element and the write is
@@ -416,7 +483,9 @@ void SetitemOp::jit_run() {
     )
     @if(@is_def(JIT_cpu) && ODIM>0, #pragma omp parallel for if(jt_outer_is_injective && jt_o_total >= 65536))
     @for(d, 0, ODIM, for (index_t i@d=0; i@d < oshape@d; i@d++)) {
+        @if(@is_def(CONST_VAL), ,
         index_t did = 0 @for(d, 0, ODIM, @if((BMASK>>d)&1,+ i@d * dstride@d));
+        )
         @for(d, 0, IDIM, index_t iid@d = 
             @if(IV@d==-1, i@{IO@d},
             @if(IV@d==-2, 0,
@@ -441,8 +510,8 @@ void SetitemOp::jit_run() {
 
         @if(@is_def(JIT_cpu),
             @if(@strcmp(@OP,void)==0,
-                op[iid] = (Ti)dp[did],
-                op[iid] = @expand_op(@OP, @Ti, op[iid], @Ti, dp[did], @Td)
+                op[iid] = (Ti)@if(@is_def(CONST_VAL), dval, dp[did]),
+                op[iid] = @expand_op(@OP, @Ti, op[iid], @Ti, @if(@is_def(CONST_VAL), dval, dp[did]), @Td)
             );
         ,
             @expand_macro(indexing_backend_update)

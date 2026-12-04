@@ -402,7 +402,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         closure = loss
         loss = None
     if closure is not None:
-        loss = closure()
+        with jt.enable_grad():
+            loss = closure()
     _fsdp2_step = _api._load_fsdp2_for_optimizer(self)
     if _fsdp2_step is not None and _fsdp2_step.optimizer_has_fsdp_params(self):
         if loss is not None and closure is None:
@@ -476,6 +477,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         eps = pg.get("eps", self.eps)
         weight_decay = pg.get("weight_decay", self.weight_decay)
         b0, b1 = pg.get("betas", self.betas)
+        group_decoupled = bool(pg.get("decoupled_weight_decay", decoupled_weight_decay))
         param_steps = _api._torch_param_steps(pg)
         # torch permits optimizers containing frozen or otherwise
         # unused parameters. loss.backward() then leaves the group
@@ -494,7 +496,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         # So the fused list update is taken unless the caller turned both
         # off, or asked for a variant it does not compute.
         fused = pg.get("fused", getattr(self, "fused", None))
-        want_fused = ((decoupled_weight_decay or weight_decay == 0) and fused is not False
+        want_fused = ((group_decoupled or weight_decay == 0) and fused is not False
                       and (fused is True or pg.get("foreach") is not False)
                       and not pg.get("amsgrad") and not pg.get("maximize"))
         active = []
@@ -511,7 +513,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             if active:
                 # With zero decay Adam and AdamW have the same update. The
                 # CUDA provider also accepts Adam's live step/LR accounting.
-                if decoupled_weight_decay or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
+                if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
                     fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
         if fused_impl is not None:
             # Provider selection is an observable callback boundary: rebuild
@@ -528,7 +530,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     stepped.append(i)
             lr_arg = lr
             if step_capture.active():   # a replay advances these without step()
-                if not decoupled_weight_decay:
+                if not group_decoupled:
                     # A nonzero coupled Adam decay requires the ordinary
                     # update; a live scalar must not change algorithm kind.
                     step_capture.guard(lambda g=pg: g.get('weight_decay', self.weight_decay) == 0)
@@ -562,7 +564,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     p, -g if pg.get("maximize", False) else g, v, m,
                     lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=param_steps[i],
-                    decoupled_weight_decay=decoupled_weight_decay,
+                    decoupled_weight_decay=group_decoupled,
                     torch_math=True,
                 ))
                 try:
@@ -590,9 +592,26 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
+    # Normalize Torch's positional signature (betas, eps, weight_decay) into
+    # explicit keywords so native Jittor's (eps, betas, weight_decay) order
+    # cannot swap betas and eps when passed positionally.
+    if args:
+        positional_names = ("betas", "eps", "weight_decay")
+        if len(args) > len(positional_names):
+            raise TypeError(
+                "%s() takes at most %d positional arguments (%d given)"
+                % (name, 2 + len(positional_names), 2 + len(args)))
+        for key, value in zip(positional_names, args):
+            if key in kwargs:
+                raise TypeError(
+                    "%s() got multiple values for argument %r" % (name, key))
+            kwargs[key] = value
+        args = ()
     # These are execution-policy options in Torch. Native Jittor's initializer
     # does not accept them, but downstream optimizers inspect the group values.
     foreach = kwargs.pop("foreach", None)
+    decoupled_weight_decay = bool(
+        kwargs.pop("decoupled_weight_decay", name == "AdamW"))
     options = {
         "amsgrad": kwargs.pop("amsgrad", False),
         "maximize": kwargs.pop("maximize", False),
@@ -608,7 +627,7 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
     options.update(
         foreach=foreach,
         fused=fused,
-        decoupled_weight_decay=(name == "AdamW"),
+        decoupled_weight_decay=decoupled_weight_decay,
     )
     for key, value in options.items():
         setattr(self, key, value)

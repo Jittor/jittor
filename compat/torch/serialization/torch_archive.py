@@ -109,14 +109,17 @@ def _load_parameter(data, requires_grad):
 
 
 class _ArchiveUnpickler(_pickle.Unpickler):
-    def __init__(self, stream, archive, data_dir, weights_only, source_devices, map_location=None):
+    def __init__(self, stream, archive, data_dir, weights_only, source_devices,
+                 map_location=None, view_specs=None):
         super().__init__(stream)
         self.archive = archive
         self.data_dir = data_dir
         self.weights_only = bool(weights_only)
         self.source_devices = source_devices
         self.map_location = map_location
+        self.view_specs = view_specs
         self.storage_cache = {}
+        self.base_tensors = {}
 
     def persistent_load(self, pid):
         assert pid[0] == "storage", pid
@@ -147,9 +150,19 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             _, stride = _checked_layout(offset, size, stride, numel, key)
             value = _meta_tensor(size, dtype_str, stride, offset, bool(requires_grad))
         else:
-            arr = _np_from_storage(raw, dtype_str, numel)
-            sub = _restore_strided(arr, offset, size, stride, key)
-            value = g.tensor(sub, dtype=dtype_str, device="cpu", requires_grad=bool(requires_grad))
+            _, stride = _checked_layout(offset, size, stride, numel, key)
+            base = self.base_tensors.get(key)
+            if base is None:
+                arr = _np_from_storage(raw, dtype_str, numel)
+                base = g.tensor(arr, dtype=dtype_str, device="cpu", requires_grad=False).reshape((-1,))
+                self.base_tensors[key] = base
+                if self.source_devices is not None:
+                    self.source_devices[id(base)] = source_device
+            value = base.as_strided(size, stride, offset)
+            if requires_grad:
+                value.start_grad()
+            if self.view_specs is not None:
+                self.view_specs[id(value)] = (key, base, size, stride, offset, bool(requires_grad), False)
         if self.source_devices is not None:
             self.source_devices[id(value)] = source_device
         return value
@@ -158,6 +171,11 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         parameter = _load_parameter(data, requires_grad)
         if self.source_devices is not None:
             self.source_devices[id(parameter)] = self.source_devices.get(id(data), "cpu")
+        if self.view_specs is not None and id(data) in self.view_specs:
+            spec = self.view_specs[id(data)]
+            self.view_specs[id(parameter)] = (
+                spec[0], spec[1], spec[2], spec[3], spec[4], bool(requires_grad), True
+            )
         if a:
             if not isinstance(a[0], dict):
                 raise _pickle.UnpicklingError("parameter state must be a dictionary")
@@ -183,10 +201,11 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         return _resolve_global(module, name, self.weights_only)
 
 
-def _load_torch_pt(path_or_file, weights_only=True, source_devices=None, map_location=None):
+def _load_torch_pt(path_or_file, weights_only=True, source_devices=None,
+                   map_location=None, view_specs=None):
     with _zipfile.ZipFile(path_or_file, "r") as archive:
         pkl_name = next(name for name in archive.namelist() if name.endswith("data.pkl"))
         data_dir = pkl_name[:-len("data.pkl")] + "data/"
         stream = _io.BytesIO(archive.read(pkl_name))
         return _ArchiveUnpickler(stream, archive, data_dir, weights_only, source_devices,
-                                 map_location).load()
+                                 map_location, view_specs=view_specs).load()

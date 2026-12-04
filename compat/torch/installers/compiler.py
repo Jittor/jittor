@@ -1,5 +1,7 @@
 """Stable compiler/transform facades and explicit installation bindings."""
 
+import collections as _collections
+import contextlib as _contextlib
 import sys as _sys
 
 import jittor as jt
@@ -7,9 +9,16 @@ import jittor as jt
 from ...diagnostics import swallowed
 from ...permissive import install_permissive_package
 from ...transaction import active_transaction
-from ..fidelity import Fidelity, register_fidelity
+from ..fidelity import Fidelity, register_api_bindings, register_fidelity
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
+from ..quantization import (
+    MinMaxObserver,
+    PerChannelMinMaxObserver,
+    QSCHEMES,
+    install_quantized_decomposed,
+    qscheme,
+)
 from ..context import get_install_context
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
@@ -88,7 +97,7 @@ def compile(model=None, *args, **kwargs):
         release_auto_replay(owner)
     # A function -- typically a whole training step, forward, backward and
     # optimizer update -- is captured and replayed as one graph.
-    return StepCapture(model, _guard_external_backward=True)
+    return StepCapture(model, _guard_external_backward=True, _module_regions=True)
 
 
 def script(obj=None, **kwargs):
@@ -165,26 +174,55 @@ class OptimizedModule(jt.nn.Module):
             if self._orig_mod.training:
                 return self.__dict__["_training_replay"](*args, **kwargs)
             replay = self.__dict__["_replay"]
-            out = replay(*args, **kwargs)
-            if (replay.refused is not None
-                    and "in-place storage update" in replay.refused
-                    and not self.__dict__.get("_promoted_eval_step")):
-                from jittor._runtime.step_capture import StepCapture
-                self.__dict__["_promoted_eval_step"] = True
-                self.__dict__["_replay"] = StepCapture(
-                    self._orig_mod, exact_random=True,
-                    _guard_external_backward=True)
-            return out
+            result = replay(*args, **kwargs)
+            refused = getattr(replay, "refused", None)
+            if refused and not self.__dict__.get("_promoted_eval_step"):
+                inplace_refused = "in-place storage update" in refused
+                if (inplace_refused
+                        or "requires step capture" in refused
+                        or "read a value back to the host" in refused):
+                    from jittor._runtime.graph_replay import GraphReplay
+                    if isinstance(replay, GraphReplay):
+                        from jittor._runtime.step_capture import StepCapture
+                        replay.invalidate()
+                        self.__dict__["_promoted_eval_step"] = True
+                        self.__dict__["_replay"] = StepCapture(
+                            self._orig_mod, exact_random=inplace_refused,
+                            _guard_external_backward=True, _module_regions=True)
+            return result
         return self._orig_mod(*args, **kwargs)
 
     def forward(self, *args, **kwargs):
         return self.execute(*args, **kwargs)
+
+    _WRAPPER_OWNED_ATTRS = frozenset({
+        "_orig_mod", "_replay", "_training_replay", "_auto_graph_replay",
+        "_promoted_eval_step", "is_train", "training",
+        "_modules", "_parameters", "_buffers",
+        "_forward_hooks", "_forward_pre_hooks", "_backward_hooks",
+        "_full_backward_hooks", "_state_dict_hooks",
+        "_load_state_dict_pre_hooks", "_load_state_dict_post_hooks",
+        "_non_persistent_buffers_set",
+    })
 
     def __getattr__(self, name):
         orig = self.__dict__.get("_orig_mod")
         if orig is None or name.startswith("__"):
             raise AttributeError(name)
         return getattr(orig, name)
+
+    def __setattr__(self, name, value):
+        orig = self.__dict__.get("_orig_mod")
+        if (orig is not None and not name.startswith("__")
+                and name not in self._WRAPPER_OWNED_ATTRS):
+            setattr(orig, name, value)
+            for key in ("_replay", "_training_replay"):
+                replay = self.__dict__.get(key)
+                invalidate = getattr(replay, "invalidate", None)
+                if callable(invalidate):
+                    invalidate()
+            return
+        super().__setattr__(name, value)
 
 
 class QuantStub(jt.nn.Module):
@@ -325,11 +363,42 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
         for d in parameters_and_buffers:
             merged.update(d)
         parameters_and_buffers = merged
+    alias_groups = {}
+    if tie_weights:
+        for iter_fn in (getattr(module, "named_parameters", None),
+                        getattr(module, "named_buffers", None)):
+            if not callable(iter_fn):
+                continue
+            try:
+                pairs = list(iter_fn(remove_duplicate=False))
+            except TypeError:
+                pairs = list(iter_fn())
+            for full_name, tensor in pairs:
+                if isinstance(tensor, jt.Var):
+                    alias_groups.setdefault(id(tensor), []).append(full_name)
+    resolved_targets = []
+    seen_targets = {}
+    for name, val in parameters_and_buffers.items():
+        owner, attr = _func_resolve(module, name)
+        orig = getattr(owner, attr, None)
+        names_to_set = [name]
+        if tie_weights and isinstance(orig, jt.Var) and id(orig) in alias_groups:
+            names_to_set = alias_groups[id(orig)]
+        for target_name in names_to_set:
+            t_owner, t_attr = _func_resolve(module, target_name)
+            key = (id(t_owner), t_attr)
+            if key in seen_targets:
+                if seen_targets[key] is not val:
+                    raise ValueError(
+                        f"functional_call received conflicting replacements for tied tensor {target_name!r}"
+                    )
+                continue
+            seen_targets[key] = val
+            resolved_targets.append((t_owner, t_attr, getattr(t_owner, t_attr, None), val))
     saved = []
     try:
-        for name, val in parameters_and_buffers.items():
-            owner, attr = _func_resolve(module, name)
-            saved.append((owner, attr, getattr(owner, attr, None)))
+        for owner, attr, orig, val in resolved_targets:
+            saved.append((owner, attr, orig))
             setattr(owner, attr, val)
         return module(*args, **kwargs)
     finally:
@@ -337,16 +406,30 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
             setattr(owner, attr, orig)
 
 
+def _prepare_diff_input(value):
+    if isinstance(value, jt.Var) and value.is_stop_grad():
+        alias = value.clone()
+        alias.start_grad()
+        return alias
+    return value
+
+
 def _func_grad_core(f, argnums, has_aux, want_value):
     def wrapped(*args, **kwargs):
         single = isinstance(argnums, int)
         nums = (argnums,) if single else tuple(argnums)
-        inputs = [args[i] for i in nums]
-        out = f(*args, **kwargs)
-        aux = None
-        if has_aux:
-            out, aux = out
-        grads = jt.grad(out, inputs)            # list, aligned with inputs
+        call_args = list(args)
+        with jt.enable_grad():
+            inputs = []
+            for idx in nums:
+                diff_arg = _prepare_diff_input(call_args[idx])
+                call_args[idx] = diff_arg
+                inputs.append(diff_arg)
+            out = f(*call_args, **kwargs)
+            aux = None
+            if has_aux:
+                out, aux = out
+            grads = jt.grad(out, inputs)            # list, aligned with inputs
         g0 = grads[0] if single else tuple(grads)
         if want_value:
             val = (out, aux) if has_aux else out
@@ -366,12 +449,15 @@ def _func_grad_and_value(f, argnums=0, has_aux=False):
 def _jacrev(f, argnums=0):
     # reverse-mode Jacobian: one backward pass per scalar output component.
     def wrapped(*args, **kwargs):
-        x = args[argnums]
-        out = f(*args, **kwargs)
-        flat = out.reshape(-1)
-        rows = [jt.grad(flat[i], [x])[0].reshape(-1) for i in range(int(flat.shape[0]))]
-        J = jt.stack(rows, dim=0)
-        return J.reshape(list(out.shape) + list(x.shape))
+        call_args = list(args)
+        with jt.enable_grad():
+            x = _prepare_diff_input(call_args[argnums])
+            call_args[argnums] = x
+            out = f(*call_args, **kwargs)
+            flat = out.reshape(-1)
+            rows = [jt.grad(flat[i], [x])[0].reshape(-1) for i in range(int(flat.shape[0]))]
+            J = jt.stack(rows, dim=0)
+            return J.reshape(list(out.shape) + list(x.shape))
     return wrapped
 
 
@@ -509,6 +595,10 @@ def _api_dynamo_allow_in_graph(f=None, **k):
     return f if f is not None else _identity
 
 
+def _api_dynamo_nonstrict_trace(f=None, **k):
+    return f if f is not None else _identity
+
+
 def _api_dynamo_disallow_in_graph(f=None, **k):
     return f if f is not None else _identity
 
@@ -578,6 +668,10 @@ def _api_dynamo_reset(*a, **k):
 
 
 def _api_eval_frame_is_dynamo_supported():
+    return False
+
+
+def _api_dynamo_is_compile_supported(*args, **kwargs):
     return False
 
 
@@ -962,16 +1056,37 @@ def install(ctx):
     except ImportError:  # Python 3.7
         from typing_extensions import Final as _Final
     _jit.Final = _Final
+    class TracerWarning(UserWarning):
+        pass
+    class TracingCheckError(Exception):
+        pass
+    _jit.TracerWarning = TracerWarning
+    _jit.TracingCheckError = TracingCheckError
     _bind_missing(g, "jit", _jit)
     _bind_missing(g, "ScriptModule", _jit.ScriptModule)
     _modules.setdefault("torch.jit", _jit)
-    # torch.ao: the quantization stubs eager models construct unconditionally.
+    # torch.ao: quantization stubs, min/max observers, and qschemes.
+    _bind_missing(g, "qscheme", qscheme)
+    for _qs_name, _qs_val in QSCHEMES.items():
+        _bind_missing(g, _qs_name, _qs_val)
     _adapt_module = ctx.state.get("nn_class_adapter", _identity)
     _ao = _types2.ModuleType("torch.ao")
     _ao.__path__ = []
     _ao_quantization = _types2.ModuleType("torch.ao.quantization")
+    _ao_quantization.__path__ = []
     _ao_quantization.QuantStub = _adapt_module(QuantStub)
     _ao_quantization.DeQuantStub = _adapt_module(DeQuantStub)
+    _ao_quantization.MinMaxObserver = _adapt_module(MinMaxObserver)
+    _ao_quantization.PerChannelMinMaxObserver = _adapt_module(PerChannelMinMaxObserver)
+    _ao_observer = _types2.ModuleType("torch.ao.quantization.observer")
+    _ao_observer.MinMaxObserver = _ao_quantization.MinMaxObserver
+    _ao_observer.PerChannelMinMaxObserver = _ao_quantization.PerChannelMinMaxObserver
+    _ao_quantization.observer = _ao_observer
+    _ao_fx = _types2.ModuleType("torch.ao.quantization.fx")
+    _ao_fx.__path__ = []
+    _ao_fx_decomposed = _types2.ModuleType("torch.ao.quantization.fx._decomposed")
+    _ao_fx._decomposed = _ao_fx_decomposed
+    _ao_quantization.fx = _ao_fx
     _ao_nn = _types2.ModuleType("torch.ao.nn")
     _ao_nn.__path__ = []
     _ao_quantized = _types2.ModuleType("torch.ao.nn.quantized")
@@ -980,9 +1095,18 @@ def install(ctx):
     _ao.nn = _ao_nn
     _ao_nn.quantized = _ao_quantized
     for _name, _module in (("torch.ao", _ao), ("torch.ao.quantization", _ao_quantization),
+                           ("torch.ao.quantization.observer", _ao_observer),
+                           ("torch.ao.quantization.fx", _ao_fx),
+                           ("torch.ao.quantization.fx._decomposed", _ao_fx_decomposed),
                            ("torch.ao.nn", _ao_nn), ("torch.ao.nn.quantized", _ao_quantized)):
         _modules.setdefault(_name, _module)
     _bind_missing(g, "ao", _modules["torch.ao"])
+    register_api_bindings(
+        _ao_quantization, "torch.ao.quantization",
+        ("MinMaxObserver", "PerChannelMinMaxObserver"),
+        Fidelity.APPROXIMATE,
+        "Eager min/max calibration observers computing uniform affine/symmetric qparams.",
+    )
     # torch.fx: a real, eager graph model.  DeepSpeed imports the graph IR and
     # Interpreter at module scope (runtime.engine -> compile.passes ->
     # profilers.graph_profile), so an importable placeholder is not enough:
@@ -1072,6 +1196,7 @@ def install(ctx):
     _dynamo.__path__ = []
     _dynamo.disable = _api_dynamo_disable
     _dynamo.allow_in_graph = _api_dynamo_allow_in_graph
+    _dynamo.nonstrict_trace = _api_dynamo_nonstrict_trace
     _dynamo.disallow_in_graph = _api_dynamo_disallow_in_graph
     _dynamo.assume_constant_result = _api_dynamo_assume_constant_result
     _dynamo.is_compiling = _api_dynamo_is_compiling
@@ -1093,6 +1218,12 @@ def install(ctx):
     _dynamo.OptimizedModule = _eval_frame.OptimizedModule
     _dynamo.eval_frame = _eval_frame
     _modules["torch._dynamo.eval_frame"] = _eval_frame
+    _dynamo_utils = _types2.ModuleType("torch._dynamo.utils")
+    _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
+    _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
+    _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
+    _dynamo.utils = _dynamo_utils
+    _modules["torch._dynamo.utils"] = _dynamo_utils
     _twh = _types2.ModuleType("torch._dynamo._trace_wrapped_higher_order_op")
 
     _twh.TransformGetItemToIndex = TransformGetItemToIndex
@@ -1113,6 +1244,7 @@ def install(ctx):
     _modules["torch._functorch.vmap"] = _functorch_vmap
     setattr(g, "_functorch", _functorch_pkg)
     install_torch_library(g, _modules)
+    install_quantized_decomposed(g, _modules.get("torch.ao.quantization.fx._decomposed"))
 
     # torch.func (functorch): functional transforms used by LoRA / meta-learning /
     # model ensembling (functorch). Jittor's autograd is graph-based, so these are

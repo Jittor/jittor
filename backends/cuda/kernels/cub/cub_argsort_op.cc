@@ -41,7 +41,9 @@ CubArgsortOp::CubArgsortOp(Var* x, Var* indexes, Var* offsets, bool descending, 
         // A device-wide radix sort per row uses the GPU for these shapes.
         const bool grouped = rows > 8 && rows <= 16 && width >= 131072 && width <= 262144
             && (dtype == ns_int32 || dtype == ns_int64);
-        rowwise = grouped || (rows > 0 && rows <= 8
+        const bool small_batch_wide = rows > 0 && rows <= 4 && width >= 4096
+            && (rows == 1 || dtype == ns_int32 || dtype == ns_int64);
+        rowwise = grouped || small_batch_wide || (rows > 0 && rows <= 8
             && width >= std::max<int64>(65536, rows * 16384));
     }
     y = create_output(nullptr, dtype);

@@ -4,7 +4,8 @@ import jittor as jt
 
 
 def _check_probability(p):
-    assert 0 <= p <= 1, "dropout probability has to be between 0 and 1, but got {}".format(p)
+    if not (0 <= p <= 1):
+        raise jt.JittorValueError(f"dropout probability has to be between 0 and 1, but got {p}")
 
 
 def _keep_scale(shape, p, dtype):
