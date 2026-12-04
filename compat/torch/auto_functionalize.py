@@ -1,4 +1,4 @@
-"""Eager lowering of declared CPU custom-op mutations to explicit outputs.
+"""Eager lowering of declared custom-op mutations to explicit outputs.
 
 This is the bounded dense implementation of ``auto_functionalized``. It is not
 an AOT compiler, a FunctionalTensor transform, or a proxy/FakeTensor handler.
@@ -40,9 +40,11 @@ def _geometry(value):
 def _check_tensor(value, torch):
     # Subclasses may override metadata/storage or own a dispatch transform.
     if type(value) is not torch.Tensor:
-        raise NotImplementedError("auto_functionalized requires ordinary CPU Tensors")
-    if value.is_meta or value.device.type != "cpu" or value.requires_grad:
-        raise NotImplementedError("auto_functionalized supports real CPU tensors without autograd")
+        raise NotImplementedError("auto_functionalized requires ordinary Tensors")
+    if value.requires_grad:
+        raise NotImplementedError("auto_functionalized supports real tensors without autograd")
+    from .tensor_placement import real_tensor_device, storage_pointer
+    device = real_tensor_device(value, torch)
     sizes, strides, offset, _, _ = _geometry(value)
     if value.numel() == 0 or offset < 0 or any(x < 0 for x in strides):
         raise NotImplementedError("auto_functionalized empty/negative-stride layouts are unsupported")
@@ -52,10 +54,10 @@ def _check_tensor(value, torch):
             if step < span:
                 raise NotImplementedError("auto_functionalized overlapping layouts are unsupported")
             span += (size - 1) * step
-    address = int(value.data_ptr())
+    address = storage_pointer(value, torch)
     if not address:
         raise RuntimeError("auto_functionalized nonempty tensor has no storage")
-    return address - offset * int(value.element_size())
+    return (*device, address - offset * int(value.element_size()))
 
 
 def _clone_preserve_strides(value, torch):
@@ -84,6 +86,9 @@ def _clone_preserve_strides(value, torch):
     if _geometry(result) != _geometry(value):
         raise NotImplementedError("auto_functionalized could not preserve exact tensor geometry")
     result.copy_(value)
+    from .tensor_placement import real_tensor_device
+    if real_tensor_device(result, torch) != real_tensor_device(value, torch):
+        raise RuntimeError("auto_functionalized clone changed physical device")
     return result
 
 
@@ -111,6 +116,8 @@ def auto_functionalized(_mutable_op, _only_clone_these_tensors=None, **kwargs):
         _validate_value(value, specs[name], torch)
         if isinstance(value, torch.Tensor):
             storage[name] = _check_tensor(value, torch)
+    if len({key[:2] for key in storage.values()}) > 1:
+        raise NotImplementedError("auto_functionalized mixed physical devices are unsupported")
     for name in mutable:
         if name in storage and any(other != name and key == storage[name]
                                    for other, key in storage.items()):
@@ -128,6 +135,9 @@ def auto_functionalized(_mutable_op, _only_clone_these_tensors=None, **kwargs):
     for name, geometry in before.items():
         if _geometry(updated[name]) != geometry:
             raise RuntimeError("auto_functionalized custom operator changed input metadata: " + name)
+        from .tensor_placement import real_tensor_device
+        if real_tensor_device(updated[name], torch) != storage[name][:2]:
+            raise RuntimeError("auto_functionalized custom operator changed physical device: " + name)
     outputs = result if isinstance(result, tuple) else (result,)
     if not returns:
         if result is not None:
@@ -140,6 +150,8 @@ def auto_functionalized(_mutable_op, _only_clone_these_tensors=None, **kwargs):
         for value, spec in zip(outputs, returns):
             _validate_value(value, spec, torch)
             key = _check_tensor(value, torch)
+            if keys and key[:2] != keys[0][:2]:
+                raise RuntimeError("auto_functionalized output changed physical device")
             if key in keys:
                 raise RuntimeError("auto_functionalized output aliases an input or output")
             keys.append(key)
@@ -189,5 +201,5 @@ def install(ctx):
     transaction.record_mapping_diffs(ctx.registry._published, published_before)
     register_fidelity(leaf_name + ".auto_functionalized", auto_functionalized,
                       Fidelity.APPROXIMATE,
-                      "Real eager CPU custom-op mutation lowering; static nonempty "
+                      "Real eager custom-op mutation lowering with native placement checks; static nonempty "
                       "nonaliasing tensors without autograd. No proxy, FakeTensor or AOT.")

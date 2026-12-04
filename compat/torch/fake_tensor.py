@@ -24,6 +24,13 @@ class DataDependentOutputException(UnsupportedFakeTensorException):
     pass
 
 
+def _require_native_meta(value):
+    from .tensor_placement import _native_state
+    state = _native_state(value)
+    if not state[0] or state[3] != "meta":
+        raise ValueError("FakeTensor backing must be a genuine native Meta Tensor")
+
+
 def _logical_device(value):
     """Normalize metadata placement without querying a runtime/current device."""
     import torch
@@ -102,8 +109,7 @@ class FakeTensor:
     """Mixin for the installation-owned real Tensor subtype created below."""
     def __new__(cls, fake_mode, elem, device, storage):
         import torch
-        if not elem._is_meta or elem.location() != "meta":
-            raise ValueError("FakeTensor backing must be a genuine meta Tensor")
+        _require_native_meta(elem)
         logical = _logical_device(device)
         identity = (logical.type, logical.index)
         if storage.logical_device is not None and storage.logical_device != identity:
@@ -111,6 +117,7 @@ class FakeTensor:
         storage.logical_device = identity
         with _disable_current_modes():
             result = torch.Tensor._make_subclass(cls, elem, elem.requires_grad)
+        _require_native_meta(result)
         result.fake_mode = fake_mode
         result.fake_device = logical
         result._fake_storage = storage
@@ -137,7 +144,13 @@ class FakeTensor:
 
     @property
     def is_cuda(self):
-        return self.device.type == "cuda"
+        # Match the installed frontend's accelerator API classification:
+        # native placement_backend=2 reports is_cuda while device stays npu.
+        return self.device.type in ("cuda", "npu")
+
+    def get_device(self):
+        device = self.device
+        return int(device.index) if device.type == "npu" else -1
 
     def untyped_storage(self):
         return self._fake_storage
@@ -302,8 +315,9 @@ class FakeTensorMode(TorchDispatchMode):
     def from_tensor(self, tensor, *, static_shapes=True, source=None, symbolic_context=None, trace=True):
         import torch
         if not static_shapes or source is not None or symbolic_context is not None or not trace:
-            raise UnsupportedFakeTensorException("FakeTensor converter supports static untraced CPU samples only")
+            raise UnsupportedFakeTensorException("FakeTensor converter supports static untraced samples only")
         if isinstance(tensor, FakeTensor):
+            _require_native_meta(tensor)
             if tensor.fake_mode is not self:
                 raise RuntimeError("Mixing FakeTensor modes is not allowed")
             return tensor
@@ -311,15 +325,15 @@ class FakeTensorMode(TorchDispatchMode):
             raise TypeError("FakeTensor.from_tensor expects a Tensor")
         if any(getattr(tensor, name, lambda: False)() for name in ("is_conj", "is_neg")):
             raise UnsupportedFakeTensorException("FakeTensor conjugate/negative view bits are not implemented")
-        if tensor._is_meta or tensor.device.type != "cpu":
-            raise UnsupportedFakeTensorException("FakeTensor converter is validated for real CPU inputs only")
-        from .library import _argument_residency
-        if _argument_residency((tensor,), {}) != "cpu":
-            raise UnsupportedFakeTensorException("FakeTensor input must have actual CPU residency")
-        pointer = int(tensor.data_ptr()) - tensor.storage_offset() * tensor.element_size()
+        from .tensor_placement import real_tensor_device, storage_pointer
+        device_identity = real_tensor_device(tensor, torch)
+        pointer = storage_pointer(tensor, torch) - tensor.storage_offset() * tensor.element_size()
+        # Recheck after actual materialization, before any memo lookup.
+        if real_tensor_device(tensor, torch) != device_identity:
+            raise RuntimeError("FakeTensor input placement changed while materializing")
         token = int(tensor._saved_storage_version()[1])
         signature = (tuple(tensor.shape), tuple(tensor.stride()), tensor.storage_offset(),
-                     str(tensor.dtype), tensor.requires_grad, token, pointer)
+                     str(tensor.dtype), tensor.requires_grad, token, pointer, device_identity)
         saved = self.tensor_memo.get(id(tensor))
         if saved is not None and saved[0]() is tensor and saved[1]() is not None:
             if saved[2] != signature:
@@ -339,7 +353,7 @@ class FakeTensorMode(TorchDispatchMode):
             base = parent
         # The native shared storage-version identity distinguishes allocator
         # address reuse; the address additionally distinguishes storage rebinding.
-        key = ("cpu", token, pointer)
+        key = (*device_identity, token, pointer)
         storage = self.storage_memo.get(key)
         if storage is None:
             storage = _MetaStorage(nbytes)
@@ -358,12 +372,11 @@ class FakeTensorMode(TorchDispatchMode):
         if not isinstance(elem, torch.Tensor):
             return elem
         device = _logical_device(device)
+        _require_native_meta(elem)
         if isinstance(elem, FakeTensor) and elem.__dict__.get("fake_mode") is self:
             if elem.device != device:
                 raise RuntimeError("FakeTensor aliases cannot change logical device")
             return elem
-        if not elem._is_meta:
-            raise RuntimeError("FakeTensor execution attempted to return a real tensor")
         if storage is None:
             cursor = elem
             while cursor is not None:
@@ -401,6 +414,7 @@ class FakeTensorMode(TorchDispatchMode):
         values = [x for x in _leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
         for value in values:
             if isinstance(value, FakeTensor):
+                _require_native_meta(value)
                 if value.fake_mode is not self:
                     raise RuntimeError("Mixing FakeTensor modes is not allowed")
             elif not self.allow_non_fake_inputs:

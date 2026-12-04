@@ -22,9 +22,9 @@ predicates: output/input storage aliases, returned input objects, and aliases
 among outputs. Real copies protect the caller's samples. Numerical comparisons
 do not substitute for this check; schema mutation checks run separately.
 
-The current scope is static CPU samples. Overlapping input samples, unsupported
+The executed qualification uses static CPU samples; guarded ACL admission is described below. Overlapping input samples, unsupported
 layout copying, composed modes, data-dependent scalars/output shapes, symbolic
-shapes and real accelerator sample conversion fail explicitly. The bounded inference AOT
+shapes and unsupported physical placements fail explicitly. The bounded inference AOT
 path described below performs its own real graph execution; it cannot inherit
 success from the preceding checks.
 This capability does not prove real NPU execution, complete official RMSNorm
@@ -79,7 +79,7 @@ capture or a compiled machine-code artifact.
 
 External input storage aliases, unsupported node effects, undeclared `out=` writes,
 metadata changes, symbolic view parameters, arbitrary indexing, noncontiguous
-reshape, autograd, subclasses, meta/empty tensors and accelerators are refused.
+reshape, autograd, subclasses, meta/empty tensors and unsupported physical placements are refused.
 The supported graph may be reused for compatible concrete shapes and new data;
 this graph pass has no symbolic shape solver or arbitrary Python tracer.
 Schema-declared custom `out` arguments use the same explicit mutation lowering.
@@ -107,7 +107,7 @@ of lazy expressions without a global synchronization or host data transfer.
 Both AOT opcheck selectors execute this compiler, independently validate fake
 metadata, and compare actual eager and graph returns plus all post-mutation
 arguments. A void result cannot pass by comparing `None` alone. Corrupt graphs,
-missing copy-back and wrong fake metadata fail. Training, accelerator tensors,
+missing copy-back and wrong fake metadata fail. Training, unsupported physical placements,
 external storage aliases, data-dependent output shapes, random effects, lists,
 multiple returns and unsupported dispatch modes remain explicit errors.
 `torch.func.functionalize` remains unsupported. CPU graph execution does not
@@ -136,9 +136,8 @@ relabelled onto another ordinal. Mixed logical-device operations are refused.
 
 Bare `npu`, CUDA/other accelerator labels, device migration, and reading fake
 data remain unsupported. An ordinal is metadata, not evidence that a physical
-device exists. `from_tensor`, real mutation lowering and inference AOT still
-require actual CPU samples; accepting logical metadata does not authorize real
-ACL execution. Host tests exercise genuine Meta storage only. Native's
+device exists. Logical metadata alone does not authorize real ACL execution. The physical
+admission below is separate; logical-device Host tests exercise genuine Meta storage only. Native's
 Meta-backing/logical-device separation informs the mechanism; Native NPU
 execution and the official ACL tests have not been run here.
 
@@ -146,3 +145,31 @@ This bounded custom-op provider requires one common logical input device even
 when a schema contains an argument called `device`. Cross-device custom fake
 kernels that Native Torch may support remain `NotImplementedError` here. Only
 owned allocation factories may explicitly choose a new logical output device.
+
+
+## Native physical placement admission
+
+Real conversion and bounded inference lowering retain the CPU path and include
+an ACL admission branch. It reads native Var descriptors for Meta state,
+placement backend, ordinal and allocation location rather than overridable
+Python attributes. ACL requires explicit backend 2, a matching nonnegative
+logical `npu:N` ordinal, an already loaded source-current ACL Core and its
+registered backend. No device enumeration or SDK initialization is requested.
+A lazy allocation may materialize through the owned public pointer method;
+host/disk parked storage, runtime-following placement and custom ACL subtypes
+are refused. Fake construction verifies native Meta backing before and after
+subclass creation.
+
+Storage identities include backend and ordinal. Inputs, writable clones,
+updates and returned Tensors must share a physical device; captured artifacts
+bind that identity through execution. Updates are checked after the joint
+directed synchronization and before copy-back. Physical conversion is checked
+before memo lookup. Logical NPU Fake `is_cuda` is true to match this frontend's
+existing accelerator API classification; `device` remains `npu:N` and backing
+remains Meta. `get_device()` returns the explicit ordinal, or -1 for CPU/meta.
+These properties neither enable CUDA nor establish actual device residency.
+
+CPU execution and genuine Meta/refusal tests cover this branch's Host contract.
+Actual ACL execution is NOT_RUN: it requires a reviewed, matching Framework/Core
+cohort and real device validation. The new admission checks do not establish
+SDK physical mapping, accelerator kernel coverage or official RMSNorm passage.

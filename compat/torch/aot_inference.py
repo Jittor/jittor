@@ -60,9 +60,9 @@ class CompiledOperator:
         for name, value in bound.arguments.items():
             _validate_value(value, self.specs[name], torch)
             if isinstance(value, torch.Tensor):
-                _check_tensor(value, torch)
+                physical = _check_tensor(value, torch)[:2]
                 self.tensor_names.append(name)
-                self.tensor_specs[name] = (value.dtype, tuple(value.shape), tuple(value.stride()))
+                self.tensor_specs[name] = (value.dtype, tuple(value.shape), tuple(value.stride()), physical)
                 symbolic[name] = Proxy(graph.placeholder(name))
             else:
                 self.constants[name] = value
@@ -101,8 +101,10 @@ class CompiledOperator:
                 if type(value) is not type(original) or value != original:
                     raise RuntimeError("compiled scalar/optional argument changed: " + name)
                 continue
-            _check_tensor(value, torch)
-            dtype, shape, strides = self.tensor_specs[name]
+            physical = _check_tensor(value, torch)[:2]
+            dtype, shape, strides, captured_device = self.tensor_specs[name]
+            if physical != captured_device:
+                raise RuntimeError("compiled physical backend/ordinal guard failed: " + name)
             if value.dtype != dtype or len(value.shape) != len(shape):
                 raise RuntimeError("compiled dtype/rank guard failed: " + name)
             if not self.dynamic and (tuple(value.shape) != shape or tuple(value.stride()) != strides):
@@ -126,6 +128,10 @@ class CompiledOperator:
         if isinstance(outputs, torch.Tensor):
             pending.append(outputs)
         jt.sync(pending, False, False)
+        from .tensor_placement import real_tensor_device
+        for index, update in zip(indices, updates):
+            if real_tensor_device(update, torch) != real_tensor_device(tensors[index], torch):
+                raise RuntimeError("compiled mutation physical device differs from its destination")
         with torch.no_grad():
             for index, update in zip(indices, updates):
                 tensors[index].copy_(update)

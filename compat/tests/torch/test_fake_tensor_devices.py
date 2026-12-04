@@ -22,7 +22,7 @@ def test_explicit_logical_ordinal_requires_no_device_or_real_storage(ordinal, dt
         value = torch.empty((2, 3), dtype=dtype, device=device)
         assert_meta(value, device)
         assert value.dtype == dtype and tuple(value.stride()) == (3, 1)
-        assert not value.is_cpu and not value.is_cuda and not value.is_meta
+        assert not value.is_cpu and value.is_cuda and not value.is_meta
         result = value + 1
         assert_meta(result, device)
         assert result.untyped_storage()._cdata != value.untyped_storage()._cdata
@@ -111,3 +111,12 @@ def test_custom_device_keyword_cannot_bypass_mixed_ordinal_check():
     assert_meta(other, "npu:1")
     assert other.untyped_storage()._cdata != x.untyped_storage()._cdata
     assert calls == []
+
+
+@pytest.mark.parametrize("device,ordinal,accelerator", [("cpu", -1, False), ("meta", -1, False), ("npu:0", 0, True), ("npu:7", 7, True)])
+def test_logical_device_properties_preserve_frontend_classification(device, ordinal, accelerator):
+    value = FakeTensorMode().empty_strided((2, 3), (3, 1), device=device)
+    assert value.get_device() == ordinal
+    assert value.is_cuda is accelerator
+    assert str(value.device) == device
+    assert value.location() == "meta" and value.data_ptr() == 0

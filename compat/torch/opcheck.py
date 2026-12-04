@@ -44,8 +44,9 @@ def _schema(op):
 
 
 def _storage(tensor):
-    if tensor.is_meta:
-        raise NotImplementedError("opcheck: meta input cannot validate real storage")
+    import torch
+    from .tensor_placement import real_tensor_device, storage_pointer
+    physical = real_tensor_device(tensor, torch)
     sizes, strides = tuple(tensor.shape), tuple(tensor.stride())
     if tensor.numel() == 0 or any(step < 0 for step in strides):
         raise NotImplementedError("opcheck: empty tensors or negative strides need storage identity support")
@@ -57,14 +58,21 @@ def _storage(tensor):
             if step < span:
                 raise NotImplementedError("opcheck: overlapping tensor layouts are unsupported")
             span += (size - 1) * step
-    address = int(tensor.data_ptr())
+    address = storage_pointer(tensor, torch)
     if not address:
         raise NotImplementedError("opcheck: nonempty tensor has no observable storage")
     base = address - int(tensor.storage_offset()) * int(tensor.element_size())
-    return (str(tensor.device), base), (sizes, strides, base)
+    if real_tensor_device(tensor, torch) != physical:
+        raise RuntimeError("opcheck: physical placement changed while materializing")
+    return (*physical, base), (sizes, strides, base)
 
 
 def _copy_inputs(args, kwargs, torch):
+    from .tensor_placement import real_tensor_device
+    devices = {real_tensor_device(value, torch) for value in _leaves((args, kwargs))
+               if isinstance(value, torch.Tensor)}
+    if len(devices) > 1:
+        raise NotImplementedError("opcheck: mixed physical input devices are unsupported")
     def copy(value):
         if not isinstance(value, torch.Tensor):
             return value

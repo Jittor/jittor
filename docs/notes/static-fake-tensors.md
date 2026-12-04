@@ -16,8 +16,8 @@ CPU 路径，比较输出形状、dtype、逻辑设备、requires-grad、offset 
 以及输入/输出存储别名、返回输入对象和输出之间别名三个整体谓词。
 调用方样本通过真实复制保护；数值比较不能替代此检查，schema 修改检查也单独执行。
 
-当前范围是静态 CPU 样本。重叠输入样本、复杂布局复制、嵌套模式组合、数据依赖
-标量/输出形状、符号形状和真实加速器样本转换仍明确报错。下文有界 inference AOT
+已执行验收范围是静态 CPU 样本；新增有守卫 ACL 准入见下文。重叠输入样本、复杂布局复制、嵌套模式组合、数据依赖
+标量/输出形状、符号形状和未支持的物理 placement 仍明确报错。下文有界 inference AOT
 独立执行真实图，不会因前三项通过而返回成功。本能力不证明真实 NPU
 计算、完整官方 RMSNorm 节点或完整 Support 工作流通过。
 
@@ -59,7 +59,7 @@ transpose 和 permute 保留逻辑别名根；写入通过非原地算术与公�
 不调用原普通 inplace 方法；它不是 CPU 设备 capture 或机器码编译产物。
 
 外部输入存储别名、未知节点副作用、未声明的 `out=` 写入、元数据变更、符号视图参数、
-非基本索引、非连续 reshape、autograd、Tensor 子类、meta/空张量及加速器均明确
+非基本索引、非连续 reshape、autograd、Tensor 子类、meta/空张量及未支持的物理 placement 均明确
 拒绝。支持图可用于兼容的具体形状和新数据，但该 pass 没有符号形状求解器或
 任意 Python tracer。schema 声明的 custom `out` 参数使用相同的显式 mutation lowering。
 
@@ -80,7 +80,7 @@ opaque 算子负责维度间约束；同一图执行新兼容形状和数值而�
 
 两个 AOT opcheck 选择项均执行该编译器，独立验证 fake 元数据，并比较真实 eager
 和图返回值及所有 mutation 后的参数。void 不能仅比较 `None` 就通过；图损坏、
-缺失 copy-back、错误 fake 元数据都会失败。训练、加速器 Tensor、外部共享存储
+缺失 copy-back、错误 fake 元数据都会失败。训练、未支持的物理 placement、外部共享存储
 输入、数据依赖输出形状、随机副作用、列表、多返回值及不支持的 dispatch mode
 仍明确拒绝。`torch.func.functionalize` 仍不支持。CPU 图执行不代表加速器执行
 或完整官方 RMSNorm 测试矩阵通过。
@@ -103,11 +103,32 @@ fake 元数据检查不比较标量的数据值。
 别名不能重新标记到另一 ordinal。混合逻辑设备运算会明确拒绝。
 
 无 ordinal 的 `npu`、CUDA/其他加速器标签、设备迁移和 fake 数据读取仍不支持。
-ordinal 仅为元数据，不证明物理设备存在。`from_tensor`、真实 mutation lowering
-及 inference AOT 仍要求真实 CPU 样本；逻辑元数据支持不授权实际 ACL 执行。
-Host 测试仅验证真实 Meta 存储。Native 的 Meta backing 与逻辑设备分离实现
+ordinal 仅为元数据，不证明物理设备存在。逻辑元数据支持不授权实际 ACL 执行，
+物理准入独立按下文验证；逻辑设备 Host 测试仅验证真实 Meta 存储。Native 的 Meta backing 与逻辑设备分离实现
 作为机制参考；此处未运行 Native NPU 或官方 ACL 验收。
 
 当前有界 custom-op provider 要求输入逻辑设备一致，即使 schema 包含名为
 `device` 的参数也不例外。Native Torch 可能支持的跨设备 custom fake kernel
 在此仍明确报 `NotImplementedError`；仅已有分配工厂允许显式指定新的输出逻辑设备。
+
+
+## 原生物理 placement 准入
+
+真实转换与有界 inference lowering 保留 CPU 路径，并加入 ACL 准入分支。
+Meta 状态、placement backend、ordinal 与分配位置直接读取原生 Var descriptor，
+不相信可覆盖的 Python 属性。ACL 要求显式 backend 2、与逻辑 `npu:N` 一致的
+非负 ordinal、已加载且 source-current 的 ACL Core 及其后端注册；不请求设备
+枚举或 SDK 初始化。lazy 分配可经本安装拥有的公开 pointer 方法物化，Host/disk
+驻留、FollowRuntime placement 及自定义 ACL 子类明确拒绝。
+Fake 构造在创建子类前后均验证原生 Meta backing。
+
+存储身份含 backend 与 ordinal；输入、可写副本、更新和返回 Tensor 必须同设备。
+捕获产物绑定物理设备并在执行时复核；全部更新经共同定向同步后、写回前再检查。
+真实转换在 memo 命中前完成物理核验。逻辑 NPU Fake 的 `is_cuda` 为 True，以匹配
+本 frontend 既有加速器 API 分类；`device` 仍为 `npu:N`，backing 仍为 Meta。
+`get_device()` 返回显式 ordinal，CPU/meta 返回 -1。这些属性不启用 CUDA，
+也不证明实际设备驻留。
+
+CPU 执行、真实 Meta 与拒绝用例验证 Host 合同。实际 ACL 执行为 NOT_RUN，
+仍需要经过整合审查且源码匹配的 Framework/Core cohort 和真实设备验收。
+新增准入不证明 SDK 物理映射、设备算子覆盖或官方 RMSNorm 节点通过。

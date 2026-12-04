@@ -13,12 +13,16 @@ from .auto_functionalize import _check_tensor, _contract, auto_functionalized
 def _inputs(values):
     import torch
     storage = set()
+    devices = set()
     for value in values:
         if isinstance(value, torch.Tensor):
             key = _check_tensor(value, torch)
             if key in storage:
                 raise NotImplementedError("functional graph aliased external inputs are unsupported")
             storage.add(key)
+            devices.add(key[:2])
+            if len(devices) > 1:
+                raise NotImplementedError("functional graph mixed physical devices are unsupported")
         elif value is not None and type(value) not in (int, float, bool):
             raise NotImplementedError("functional graph inputs must be ordinary CPU tensors or scalars")
 
