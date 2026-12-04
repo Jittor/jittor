@@ -55,3 +55,29 @@ AOT remain unsupported. `torch.func.functionalize` now explicitly rejects calls
 instead of returning the unchanged function as if it were transformed.
 `test_aot_dispatch_dynamic` and `test_aot_dispatch_static` still fail. This stage
 does not qualify the 23 official RMSNorm AOT cases or real NPU execution.
+
+## Functionalization of captured CPU FX graphs
+
+`jittor.compat.torch.functionalization.functionalize_graph(graph_module)` lowers
+supported mutations in an existing FX graph into executable SSA tensor
+expressions. Basic slices, contiguous reshapes, transposes and permutations
+retain their logical alias roots. Writes rebuild those roots using out-of-place
+arithmetic and the public expression-valued `jittor.setitem`; subsequent reads
+and returned views resolve against the current root, while earlier computed
+values keep their earlier versions. Mutable custom operators lower through the
+schema-qualified `auto_functionalized` higher-order operation.
+
+The result is a genuine new `GraphModule` returning `(outputs, updated_inputs)`;
+`mutated_input_indices` identifies the updated inputs. It leaves caller inputs
+unchanged, and returned views can alias a returned updated root. It does not
+implement `torch.func.functionalize` input copy-back or `remove='mutations_and_views'`.
+The compiled Python graph executes without re-entering the original function or
+calling its ordinary in-place methods. It is a tensor graph, not CPU device
+capture or a compiled machine-code artifact.
+
+External input storage aliases, unsupported node effects, `out=` writes,
+metadata changes, symbolic view parameters, arbitrary indexing, noncontiguous
+reshape, autograd, subclasses, meta/empty tensors and accelerators are refused.
+The supported graph may be reused for compatible concrete shapes and new data;
+this stage has no symbolic shape solver, automatic graph capture or dynamic AOT
+checker. Both AOT opcheck selectors remain explicit errors.

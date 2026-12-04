@@ -43,3 +43,22 @@ CPU 路径，比较输出形状、dtype、逻辑设备、requires-grad、offset 
 `torch.func.functionalize` 原来的 identity 返回已改为明确拒绝，避免把原函数当作
 完成变换的函数。`test_aot_dispatch_dynamic` 与 `test_aot_dispatch_static` 仍失败。
 本阶段不能作为 23 个 RMSNorm 官方 AOT 节点或 NPU 执行通过的证据。
+
+## 已捕获 CPU FX 图的 functionalization
+
+`jittor.compat.torch.functionalization.functionalize_graph(graph_module)` 将已有
+FX 图中支持的原地更新转为可执行 SSA Tensor 表达式。基本切片、连续 reshape、
+transpose 和 permute 保留逻辑别名根；写入通过非原地算术与公有的表达式
+`jittor.setitem` 重建根，后续读取和返回视图使用最新根，先前计算保留旧值。
+可变 custom op 使用 schema 约束的 `auto_functionalized` 高阶操作。
+
+结果是真实新 `GraphModule`，返回 `(outputs, updated_inputs)`，并以
+`mutated_input_indices` 标明更新输入的位置。调用者输入不变，返回视图可与返回的
+更新根共享存储。这里没有实现 `torch.func.functionalize` 的输入 copy-back，
+也没有实现 `remove='mutations_and_views'`。生成图执行不重新进入原 Python 函数，
+不调用原普通 inplace 方法；它不是 CPU 设备 capture 或机器码编译产物。
+
+外部输入存储别名、未知节点副作用、`out=` 写入、元数据变更、符号视图参数、
+非基本索引、非连续 reshape、autograd、Tensor 子类、meta/空张量及加速器均明确
+拒绝。支持图可用于兼容的具体形状和新数据，但本阶段没有符号形状求解器、自动
+捕获或 dynamic AOT checker；两个 AOT opcheck 选择项仍明确报错。
