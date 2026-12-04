@@ -317,6 +317,19 @@ def getitem(x, slices):
     return out
 
 
+def _has_0d_bool_mask(slices):
+    jt = _jt if _jt is not None else _jittor()
+    if isinstance(slices, jt.Var):
+        return slices.ndim == 0 and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")
+    if isinstance(slices, tuple):
+        return any(
+            isinstance(item, jt.Var) and item.ndim == 0
+            and _jittor_dtype_name(item.dtype) in ("bool", "uint8")
+            for item in slices
+        )
+    return False
+
+
 def _getitem_result(x, slices):
     """Apply Jittor indexing with the established Torch-compatible extensions."""
     jt = _jt if _jt is not None else _jittor()
@@ -327,7 +340,7 @@ def _getitem_result(x, slices):
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "uint8":
         slices = slices != 0
     slices = _dispatch_slices(slices)
-    if not _is_cascade_index(slices):
+    if not _is_cascade_index(slices) and not _has_0d_bool_mask(slices):
         result = try_dispatch("tensor.getitem", x, slices, None)
         if result is not None:
             return result
@@ -466,10 +479,11 @@ def setitem(x, slices, value):
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "uint8":
         slices = slices != 0
     slices = _dispatch_slices(slices)
-    result = try_dispatch("tensor.setitem", x, slices, value, None)
-    if result is not None:
-        # assign handles recorded views as well as ordinary tensor holders.
-        return x.assign(result)
+    if not _has_0d_bool_mask(slices):
+        result = try_dispatch("tensor.setitem", x, slices, value, None)
+        if result is not None:
+            # assign handles recorded views as well as ordinary tensor holders.
+            return x.assign(result)
     orig_shape = x.shape
     x_target = x
     if isinstance(slices, jt.Var) and _jittor_dtype_name(slices.dtype) == "bool":

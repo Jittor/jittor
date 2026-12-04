@@ -329,6 +329,22 @@ def aminmax(input, dim=None, keepdim=False, *, out=None):
     res = _aminmax_impl(input, dim=dim, keepdim=keepdim)
     if out is not None:
         out_min, out_max = out
+        res_dt = str(res.min.dtype).replace("torch.", "")
+        res_cuda = bool(getattr(res.min, "is_cuda", False))
+        res_dev = getattr(res.min, "device_id", -1)
+        for target_buf, label in ((out_min, "min"), (out_max, "max")):
+            buf_dt = str(target_buf.dtype).replace("torch.", "")
+            if buf_dt != res_dt:
+                raise RuntimeError(
+                    f"aminmax(): expected out.{label} dtype {res_dt}, got {buf_dt}"
+                )
+            if (
+                bool(getattr(target_buf, "is_cuda", False)) != res_cuda
+                or (res_cuda and getattr(target_buf, "device_id", -1) != res_dev)
+            ):
+                raise RuntimeError(
+                    f"aminmax(): expected out.{label} on the same device as input"
+                )
         if tuple(out_min.shape) != tuple(res.min.shape):
             out_min.resize_(tuple(res.min.shape))
         if tuple(out_max.shape) != tuple(res.max.shape):
@@ -451,7 +467,10 @@ def logsumexp(input, dim, keepdim=False):
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
             m = input.detach()
             m = jt.where(jt.isinf(m), jt.zeros_like(m), m)
-            return m + jt.log(jt.exp(input - m))
+            out = m + jt.log(jt.exp(input - m))
+            if str(out.dtype).replace("torch.", "") != name:
+                out = out.cast(name)
+            return out
 
     # Large FP32 last-axis CUDA reductions are used by TRL's selective
     # log-softmax. The generated reduction can use unordered atomics; select

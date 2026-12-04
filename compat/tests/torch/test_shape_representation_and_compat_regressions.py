@@ -780,7 +780,7 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 self.assertEqual(lin_s.weight.tolist(), [[2.0, 5.0]])
 
                 # Additional re-review edge cases:
-                # 1. aminmax(out=...) writes into provided pair and returns them
+                # 1. aminmax(out=...) writes into provided pair and rejects mismatched dtype
                 lo_out = torch.empty((), device=dev)
                 hi_out = torch.empty((), device=dev)
                 res_mm = torch.aminmax(torch.tensor(3.5, device=dev), dim=0, out=(lo_out, hi_out))
@@ -788,15 +788,25 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 self.assertIs(res_mm.max, hi_out)
                 self.assertAlmostEqual(lo_out.item(), 3.5, places=5)
                 self.assertAlmostEqual(hi_out.item(), 3.5, places=5)
+                with self.assertRaises(RuntimeError):
+                    torch.aminmax(
+                        torch.tensor(3.5, device=dev),
+                        dim=0,
+                        out=(torch.empty((), dtype=torch.int64, device=dev),
+                             torch.empty((), dtype=torch.int64, device=dev)),
+                    )
 
-                # 2. trapezoid single-point inf -> 0.0; mismatched singleton x raises
+                # 2. trapezoid single-point inf -> 0.0, int -> float promotion, mismatched singleton x raises
                 y_inf = torch.tensor([float("inf")], device=dev)
                 x_one = torch.tensor([0.0], device=dev)
                 self.assertEqual(torch.trapezoid(y_inf, x=x_one).item(), 0.0)
+                trap_i = torch.trapezoid(torch.tensor([2], device=dev), torch.tensor([3], device=dev))
+                self.assertEqual(trap_i.dtype, torch.get_default_dtype())
+                self.assertEqual(trap_i.item(), 0.0)
                 with self.assertRaises(Exception):
                     torch.trapezoid(torch.ones((3, 2, 3), device=dev), x=torch.ones((2, 3), device=dev), dim=0)
 
-                # 3. logsumexp respects default dtype float64 on int input, scalar inf grad is NaN
+                # 3. logsumexp respects default dtype float64 on int input, preserves fp16/bf16 on 0-D, scalar +-inf grad is NaN
                 prev_dt = torch.get_default_dtype()
                 try:
                     torch.set_default_dtype(torch.float64)
@@ -804,11 +814,15 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                     self.assertEqual(lse_i.dtype, torch.float64)
                 finally:
                     torch.set_default_dtype(prev_dt)
-                s_inf = torch.tensor(float("inf"), device=dev, requires_grad=True)
-                g_inf, = torch.autograd.grad(torch.logsumexp(s_inf, dim=0), s_inf)
-                self.assertTrue(math.isnan(g_inf.item()))
+                for half_dt in (torch.float16, torch.bfloat16):
+                    h0 = torch.tensor(1.5, dtype=half_dt, device=dev)
+                    self.assertEqual(torch.logsumexp(h0, dim=0).dtype, half_dt)
+                for inf_val in (float("inf"), float("-inf")):
+                    s_inf = torch.tensor(inf_val, device=dev, requires_grad=True)
+                    g_inf, = torch.autograd.grad(torch.logsumexp(s_inf, dim=0), s_inf)
+                    self.assertTrue(math.isnan(g_inf.item()))
 
-                # 4. SequentialLR preserves resumed child scheduler progress
+                # 4. SequentialLR preserves resumed child progress and nested SequentialLR milestone timing
                 p_lr = torch.nn.Parameter(torch.ones(1, device=dev))
                 opt_lr = torch.optim.SGD([p_lr], lr=1.0)
                 opt_lr.param_groups[0]["initial_lr"] = 1.0
@@ -818,10 +832,64 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 self.assertEqual(s1.last_epoch, 5)
                 self.assertAlmostEqual(seq.get_last_lr()[0], 0.03125, places=6)
 
+                p_nest = torch.nn.Parameter(torch.ones(1, device=dev))
+                opt_nest = torch.optim.SGD([p_nest], lr=1.0)
+                inner_a = torch.optim.lr_scheduler.ConstantLR(opt_nest, factor=0.5, total_iters=10)
+                inner_b = torch.optim.lr_scheduler.ConstantLR(opt_nest, factor=0.1, total_iters=10)
+                inner_seq = torch.optim.lr_scheduler.SequentialLR(opt_nest, [inner_a, inner_b], milestones=[2])
+                outer_b = torch.optim.lr_scheduler.ConstantLR(opt_nest, factor=0.01, total_iters=10)
+                outer_seq = torch.optim.lr_scheduler.SequentialLR(opt_nest, [inner_seq, outer_b], milestones=[5])
+                self.assertAlmostEqual(outer_seq.get_last_lr()[0], 0.5, places=6)
+                outer_seq.step()
+                self.assertAlmostEqual(outer_seq.get_last_lr()[0], 0.1, places=6)
+
                 # 5. Native bare 0-D bool indexing adds selection axis
                 jv = jt.array([1.0, 2.0, 3.0])
                 self.assertEqual(tuple(jv[jt.array(True)].shape), (1, 3))
                 self.assertEqual(tuple(jv[jt.array(False)].shape), (0, 3))
+
+                # 6. Parametrization safe append validates forward(current) then right_inverse(fwd)
+                class ExpLogParam(nn.Module):
+                    def forward(self, z):
+                        return torch.exp(z)
+                    def right_inverse(self, w):
+                        if bool((w <= 0).any().item()):
+                            raise ValueError("log requires positive values")
+                        return torch.log(w)
+
+                class BadInvShape(nn.Module):
+                    def forward(self, z):
+                        return z
+                    def right_inverse(self, w):
+                        return w.reshape(-1)
+
+                lin_neg = nn.Linear(2, 1, bias=False, device=dev, dtype=torch.float64).to(dev)
+                with torch.no_grad():
+                    lin_neg.weight.copy_(torch.tensor([[-1.0, -2.0]], device=dev, dtype=torch.float64))
+                parametrize.register_parametrization(lin_neg, "weight", TimesTwo())
+                parametrize.register_parametrization(lin_neg, "weight", ExpLogParam())
+                self.assertEqual(len(lin_neg.parametrizations.weight), 2)
+                with self.assertRaises(ValueError):
+                    parametrize.register_parametrization(lin_neg, "weight", BadInvShape())
+
+                # 7. CTC unreachable sample grad is NaN (zero_infinity=False) / 0 (zero_infinity=True),
+                # and NaN in an unused class does not contaminate finite forward loss.
+                lp_unreach = torch.full((1, 3), -math.log(3.0), device=dev, requires_grad=True)
+                tgt_unreach = torch.tensor([1, 2], dtype=torch.long, device=dev)
+                loss_unreach = F.ctc_loss(lp_unreach, tgt_unreach, (1,), (2,), zero_infinity=False)
+                self.assertTrue(math.isinf(loss_unreach.item()) and loss_unreach.item() > 0)
+                g_unreach, = torch.autograd.grad(loss_unreach, lp_unreach)
+                self.assertTrue(bool(torch.isnan(g_unreach).all().item()))
+
+                lp_zinf = torch.full((1, 3), -math.log(3.0), device=dev, requires_grad=True)
+                loss_zinf = F.ctc_loss(lp_zinf, tgt_unreach, (1,), (2,), zero_infinity=True)
+                self.assertEqual(loss_zinf.item(), 0.0)
+                g_zinf, = torch.autograd.grad(loss_zinf, lp_zinf)
+                self.assertEqual(g_zinf.tolist(), [[0.0, 0.0, 0.0]])
+
+                lp_unused_nan = torch.tensor([[-0.5, -0.5, float("nan")]], device=dev, requires_grad=True)
+                loss_fin = F.ctc_loss(lp_unused_nan, torch.tensor([1], dtype=torch.long, device=dev), (1,), (1,))
+                self.assertTrue(math.isfinite(loss_fin.item()))
 
                 # Buffer persistence preservation on parametrize + remove
                 class BufHolder(nn.Module):

@@ -1952,22 +1952,57 @@ def _api_flex_mod_noop_mask(*args, **kwargs):
 
 
 def _validate_parametrization_module(parametrization, reference, *, is_first=True):
+    ref_shape = tuple(reference.shape)
+    ref_dtype = _dtype_to_str(reference.dtype)
     with jt.no_grad():
+        if not is_first:
+            fwd = parametrization(reference)
+            if not isinstance(fwd, jt.Var):
+                raise ValueError(
+                    f"Parametrization forward must return a Tensor, got {type(fwd).__name__}"
+                )
+            if tuple(fwd.shape) != ref_shape:
+                raise ValueError(
+                    f"Registering a parametrization may not change the shape of the tensor: "
+                    f"expected {ref_shape}, got {tuple(fwd.shape)}"
+                )
+            if _dtype_to_str(fwd.dtype) != ref_dtype:
+                raise ValueError(
+                    f"Registering a parametrization may not change the dtype of the tensor: "
+                    f"expected {ref_dtype}, got {_dtype_to_str(fwd.dtype)}"
+                )
+            if hasattr(parametrization, "right_inverse"):
+                inv = parametrization.right_inverse(fwd)
+                if not isinstance(inv, jt.Var):
+                    raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
+                if tuple(inv.shape) != ref_shape:
+                    raise ValueError(
+                        f"right_inverse of an appended parametrization must preserve shape: "
+                        f"expected {ref_shape}, got {tuple(inv.shape)}"
+                    )
+                if _dtype_to_str(inv.dtype) != ref_dtype:
+                    raise ValueError(
+                        f"right_inverse of an appended parametrization must preserve dtype: "
+                        f"expected {ref_dtype}, got {_dtype_to_str(inv.dtype)}"
+                    )
+            return None
         if hasattr(parametrization, "right_inverse"):
             origs = parametrization.right_inverse(reference)
             if isinstance(origs, jt.Var):
+                if _dtype_to_str(origs.dtype) != ref_dtype:
+                    raise ValueError(
+                        f"right_inverse must return a Tensor with matching dtype: "
+                        f"expected {ref_dtype}, got {_dtype_to_str(origs.dtype)}"
+                    )
                 fwd = parametrization(origs)
             elif (
-                is_first
-                and isinstance(origs, (tuple, list))
+                isinstance(origs, (tuple, list))
                 and len(origs) > 0
                 and all(isinstance(v, jt.Var) for v in origs)
             ):
                 fwd = parametrization(*origs)
             else:
-                if is_first:
-                    raise TypeError("right_inverse must return a Tensor or a non-empty sequence of Tensors")
-                raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
+                raise TypeError("right_inverse must return a Tensor or a non-empty sequence of Tensors")
         else:
             origs = None
             fwd = parametrization(reference)
@@ -1975,15 +2010,15 @@ def _validate_parametrization_module(parametrization, reference, *, is_first=Tru
             raise ValueError(
                 f"Parametrization forward must return a Tensor, got {type(fwd).__name__}"
             )
-        if tuple(fwd.shape) != tuple(reference.shape):
+        if tuple(fwd.shape) != ref_shape:
             raise ValueError(
                 f"Registering a parametrization may not change the shape of the tensor: "
-                f"expected {tuple(reference.shape)}, got {tuple(fwd.shape)}"
+                f"expected {ref_shape}, got {tuple(fwd.shape)}"
             )
-        if _dtype_to_str(fwd.dtype) != _dtype_to_str(reference.dtype):
+        if _dtype_to_str(fwd.dtype) != ref_dtype:
             raise ValueError(
                 f"Registering a parametrization may not change the dtype of the tensor: "
-                f"expected {_dtype_to_str(reference.dtype)}, got {_dtype_to_str(fwd.dtype)}"
+                f"expected {ref_dtype}, got {_dtype_to_str(fwd.dtype)}"
             )
         return origs
 

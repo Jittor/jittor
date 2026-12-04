@@ -394,12 +394,15 @@ class SequentialLR(LRScheduler):
             _set_lrs(optimizer, initial_lrs)
 
         def _undo_initial_step(sched):
-            if hasattr(sched, "last_epoch"):
-                sched.last_epoch -= 1
-            if hasattr(sched, "_step_count"):
-                sched._step_count = max(0, int(sched._step_count) - 1)
-            for sub in getattr(sched, "_scheds", ()):
-                _undo_initial_step(sub)
+            subs = getattr(sched, "_scheds", None)
+            if subs is not None:
+                for sub in subs:
+                    _undo_initial_step(sub)
+            else:
+                if hasattr(sched, "last_epoch"):
+                    sched.last_epoch -= 1
+                if hasattr(sched, "_step_count"):
+                    sched._step_count = max(0, int(sched._step_count) - 1)
 
         for scheduler in self._scheds:
             _undo_initial_step(scheduler)

@@ -833,12 +833,27 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
                 a2 = jt.ternary(skip_mask, _shift(alpha, 2), neg_inf_vec)
                 alpha = lp_n[t][ext_idx] + _lse([alpha, _shift(alpha, 1), a2])
             nll = -(_lse([alpha[L - 1], alpha[L - 2]]) if L > 1 else alpha[L - 1])
-            # Match PyTorch LossCTC backward: dL/d(log_probs) = exp(log_probs) - posterior.
-            # Adding (exp(lp) - stop_grad(exp(lp))).sum() contributes 0 in forward and
-            # +exp(lp) in backward.
-            exp_lp = jt.exp(lp_n)
-            norm_corr = (exp_lp - exp_lp.detach()).sum()
-            losses.append(nll + norm_corr)
+            # Match PyTorch LossCTC backward without modifying forward nll:
+            # finite samples get grad_out * (exp(lp) - posterior); unreachable
+            # (+inf) samples get 0 when zero_infinity=True else NaN.
+            class _CTCNormCorr(jt.Function):
+                def execute(self, lp_sample, nll_sample):
+                    self.lp = lp_sample
+                    self.nll = nll_sample
+                    return nll_sample
+
+                def grad(self, grad_out):
+                    is_pos_inf = jt.isinf(self.nll) & (self.nll > 0)
+                    exp_lp = jt.exp(self.lp)
+                    if zero_infinity:
+                        g_lp = jt.ternary(is_pos_inf, jt.zeros_like(exp_lp), grad_out * exp_lp)
+                    else:
+                        nan_lp = jt.full_like(exp_lp, float("nan"))
+                        g_lp = jt.ternary(is_pos_inf, nan_lp, grad_out * exp_lp)
+                    g_nll = jt.ternary(is_pos_inf, jt.zeros_like(grad_out), grad_out)
+                    return g_lp, g_nll
+
+            losses.append(_CTCNormCorr()(lp_n, nll))
         out = jt.stack(losses).reshape((N,))
         if zero_infinity:
             out = jt.ternary(out == float("inf"), jt.zeros_like(out), out)
