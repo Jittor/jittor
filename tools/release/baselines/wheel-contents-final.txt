@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 2bfc5e6daa10dfa0eb9f76415bcf68c7430913d6565638217a947edbc57d686f
+# source-wheel-sha256: cd8917e51386d5374d898a8da960ec96455fd0e036a6ff71129257979862d798
 # entries: 1403
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-5c85a5c3a0a0eea1b7347fecc007343edfbc2ad234509f6e1869163a66a41da6  jittor-2.0.2.dist-info/RECORD
+6559683e0138488c82d8f143cf297384174450ca6d6124efd9127eb5cb194532  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -634,7 +634,7 @@ bda14165e2422633dfb9a2b46390dbe10d450a6d1990776defee9cc64097f44a  jittor/backend
 73d76136570b0daca850ce714a7024334c8dd738c41e76c336b74bea0ffd2ed6  jittor/build/compilation.py
 edc5c6ee28d71487de71a9a6828658ba54d6ede80f9d9e90f664871ccfc9f09c  jittor/build/compile_extern.py
 5c21ade902e528d750658c9ea95dca5afbd69802d6cb27addf0fa548d3822067  jittor/build/compiler.py
-ec4d1b6c41d5a773540896abf3f89c97d5061a1ba9496ef0a93f4127713459aa  jittor/build/dlink_compiler.py
+45f4a2bb9d5b423eff312a9a7748d0dcb7700e763da716cfb1a167a244a8c23a  jittor/build/dlink_compiler.py
 550a826e1ba31aae33995bdeb58d9e8b9ddc3c71d81ee98d605974ad4681805c  jittor/build/dumpdef.py
 144d66a82341bb69ad1d76f271f886b1d19affe916c5d185095dc09185e68967  jittor/build/init_cupy.py
 4b84fbec4e0d9f0aa2a9cb6970b059639aa523e75c904f2bd53d31766bc90a64  jittor/build/onednn.py
