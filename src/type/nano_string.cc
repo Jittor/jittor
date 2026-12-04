@@ -198,6 +198,8 @@ static unordered_set<string> no_need_back_in = {
     "isfinite",
 };
 
+// divide's denominator adjoint reads z (-dout*z/y), also for complex z.
+// Its output must therefore survive forward execution until backward uses it.
 static unordered_set<string> no_need_back_out = {
     "log1p",
     "void",
@@ -206,7 +208,6 @@ static unordered_set<string> no_need_back_out = {
     "add",
     "subtract",
     "multiply",
-    "divide",
     "isnan",
     "isinf",
     "isfinite",
