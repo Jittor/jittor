@@ -2,8 +2,11 @@
 
 import math
 import unittest
+from unittest import mock
 
 import jittor as jt
+from jittor.linalg.complex import complex_pinv
+from jittor.nn import ComplexNumber
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -14,10 +17,13 @@ from torch.distributions import (
     StudentT,
     TransformedDistribution,
 )
-from torch.distributions.transforms import AffineTransform
+from torch.distributions.transforms import AffineTransform, ComposeTransform
 from torch.utils.data import WeightedRandomSampler
 
+from tests._helpers.cupy_bridge import cuda_numpy_code_available
+
 _DEVICES = ("cpu", "cuda") if jt.has_cuda else ("cpu",)
+_NUMPY_CODE_DEVICES = ("cpu", "cuda") if (jt.has_cuda and cuda_numpy_code_available()) else ("cpu",)
 
 
 class TestNnModulesContainersAndInitRegressions(unittest.TestCase):
@@ -32,36 +38,72 @@ class TestNnModulesContainersAndInitRegressions(unittest.TestCase):
         self.assertIs(layers[1], added)
         self.assertEqual(list(layers.layers.keys()), ["0", "1"])
 
-    def test_spectral_norm_registers_weight_orig_and_preserves_device(self):
+    def test_spectral_norm_preserves_param_identity_eval_and_conv_transpose_dim(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 layer = nn.Linear(4, 3, bias=False).to(dev)
+                orig_param = layer.weight
+                opt = torch.optim.SGD(layer.parameters(), lr=0.1)
                 layer = nn.utils.spectral_norm(layer)
+
+                # Original parameter object stays registered so pre-created optimizer remains bound.
+                self.assertIs(layer.weight_orig, orig_param)
                 params = dict(layer.named_parameters())
                 sd = layer.state_dict()
                 self.assertIn("weight_orig", params)
                 self.assertIn("weight_orig", sd)
                 self.assertEqual(layer.weight_u.device.type, dev)
                 self.assertEqual(layer.weight_v.device.type, dev)
-                x = torch.randn(2, 4, device=dev)
-                y = layer(x)
-                y.sum().backward()
-                self.assertIsNotNone(layer.weight_orig.grad)
 
-    def test_orthogonal_init_supports_wide_and_tall_matrices(self):
+                # Eval mode must not update u / v buffers.
+                layer.eval()
+                u_before = layer.weight_u.clone()
+                v_before = layer.weight_v.clone()
+                _ = layer(torch.randn(2, 4, device=dev))
+                self.assertTrue(torch.allclose(layer.weight_u, u_before))
+                self.assertTrue(torch.allclose(layer.weight_v, v_before))
+
+                # Training mode with two forwards + backward + pre-created optimizer step.
+                layer.train()
+                before_step = layer.weight_orig.detach().clone()
+                x1 = torch.randn(2, 4, device=dev)
+                x2 = torch.randn(2, 4, device=dev)
+                y1 = layer(x1)
+                y2 = layer(x2)
+                (y1.sum() + y2.sum()).backward()
+                self.assertIsNotNone(layer.weight_orig.grad)
+                opt.step()
+                self.assertFalse(torch.allclose(layer.weight_orig.detach(), before_step))
+
+                # ConvTranspose defaults to dim=1.
+                deconv = nn.ConvTranspose2d(3, 5, kernel_size=2, bias=False).to(dev)
+                deconv = nn.utils.spectral_norm(deconv)
+                self.assertEqual(tuple(deconv.weight_u.shape), (5,))
+                self.assertEqual(tuple(deconv.weight_v.shape), (3 * 2 * 2,))
+
+    def test_orthogonal_init_supports_wide_tall_float64_and_empty_tensors(self):
         for dev in _DEVICES:
             for shape in ((3, 8), (8, 3), (4, 4)):
-                with self.subTest(device=dev, shape=shape):
-                    w = torch.empty(*shape, device=dev, dtype=torch.float32)
-                    nn.init.orthogonal_(w, gain=1.0)
-                    self.assertEqual(w.device.type, dev)
-                    if shape[0] <= shape[1]:
-                        prod = w @ w.T
-                        eye = torch.eye(shape[0], device=dev)
-                    else:
-                        prod = w.T @ w
-                        eye = torch.eye(shape[1], device=dev)
-                    self.assertLess(float((prod - eye).abs().max().item()), 1e-4)
+                for dtype, tol in ((torch.float32, 1e-4), (torch.float64, 1e-11)):
+                    with self.subTest(device=dev, shape=shape, dtype=dtype):
+                        w = torch.empty(*shape, device=dev, dtype=dtype)
+                        nn.init.orthogonal_(w, gain=1.0)
+                        self.assertEqual(w.device.type, dev)
+                        self.assertEqual(w.dtype, dtype)
+                        if shape[0] <= shape[1]:
+                            prod = w @ w.T
+                            eye = torch.eye(shape[0], device=dev, dtype=dtype)
+                        else:
+                            prod = w.T @ w
+                            eye = torch.eye(shape[1], device=dev, dtype=dtype)
+                        self.assertLess(float((prod - eye).abs().max().item()), tol)
+
+            for empty_shape in ((0, 4), (4, 0)):
+                with self.subTest(device=dev, shape=empty_shape):
+                    w = torch.empty(*empty_shape, device=dev, dtype=torch.float32)
+                    ret = nn.init.orthogonal_(w)
+                    self.assertIs(ret, w)
+                    self.assertEqual(tuple(w.shape), empty_shape)
 
     def test_module_apply_returns_self_and_visits_children_first(self):
         child = nn.Linear(2, 2)
@@ -71,13 +113,53 @@ class TestNnModulesContainersAndInitRegressions(unittest.TestCase):
         self.assertIs(ret, model)
         self.assertEqual(seen, [child, model])
 
-    def test_module_type_casts_parameters_and_buffers(self):
+    def test_tensor_and_module_type_casts_and_migrates_devices(self):
+        t_cpu = torch.ones(2, dtype=torch.float32, device="cpu")
+        self.assertEqual(t_cpu.type(), "torch.FloatTensor")
+        t_cpu_d = t_cpu.type("torch.DoubleTensor")
+        self.assertEqual(t_cpu_d.dtype, torch.float64)
+        self.assertEqual(t_cpu_d.device.type, "cpu")
+
         model = nn.Linear(2, 2)
         model.register_buffer("buf", torch.ones(2, dtype=torch.float32))
         out = model.type(torch.DoubleTensor)
         self.assertIs(out, model)
         self.assertEqual(model.weight.dtype, torch.float64)
         self.assertEqual(model.buf.dtype, torch.float64)
+        self.assertEqual(model.weight.device.type, "cpu")
+        self.assertEqual(model.buf.device.type, "cpu")
+
+        if jt.has_cuda:
+            t_cuda = t_cpu.type("torch.cuda.DoubleTensor")
+            self.assertEqual(t_cuda.device.type, "cuda")
+            self.assertEqual(t_cuda.dtype, torch.float64)
+            self.assertEqual(t_cuda.type(), "torch.cuda.DoubleTensor")
+
+            t_cuda2 = t_cpu.type(torch.cuda.FloatTensor)
+            self.assertEqual(t_cuda2.device.type, "cuda")
+            self.assertEqual(t_cuda2.dtype, torch.float32)
+            self.assertEqual(t_cuda2.type(), "torch.cuda.FloatTensor")
+
+            # CUDA -> CPU migration via CPU type name and typed tensor class.
+            t_back_str = t_cuda.type("torch.DoubleTensor")
+            self.assertEqual(t_back_str.device.type, "cpu")
+            self.assertEqual(t_back_str.dtype, torch.float64)
+            t_back_cls = t_cuda.type(torch.FloatTensor)
+            self.assertEqual(t_back_cls.device.type, "cpu")
+            self.assertEqual(t_back_cls.dtype, torch.float32)
+
+            # Module.type CPU <-> CUDA migration.
+            model.type("torch.cuda.FloatTensor")
+            self.assertEqual(model.weight.device.type, "cuda")
+            self.assertEqual(model.weight.dtype, torch.float32)
+            self.assertEqual(model.buf.device.type, "cuda")
+            self.assertEqual(model.buf.dtype, torch.float32)
+
+            model.type(torch.DoubleTensor)
+            self.assertEqual(model.weight.device.type, "cpu")
+            self.assertEqual(model.weight.dtype, torch.float64)
+            self.assertEqual(model.buf.device.type, "cpu")
+            self.assertEqual(model.buf.dtype, torch.float64)
 
     def test_functional_upsample_supports_scale_factor(self):
         for dev in _DEVICES:
@@ -182,16 +264,54 @@ class TestLossesSimilarityAndInterpolationRegressions(unittest.TestCase):
 
 
 class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
-    def test_repeat_interleave_output_size_preserves_grad(self):
+    def test_repeat_interleave_output_size_async_grad_and_zero_repeats(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 x = torch.tensor([2.0, 3.0], device=dev, requires_grad=True)
                 counts = torch.tensor([1, 2], device=dev)
-                y = torch.repeat_interleave(x, counts, dim=0, output_size=3)
+                if dev == "cuda":
+                    # Training-mode CUDA repeat_interleave with output_size must stay
+                    # on device without a host `.tolist()` roundtrip.
+                    with mock.patch.object(
+                        type(counts), "tolist",
+                        side_effect=AssertionError("unexpected host .tolist() sync on CUDA"),
+                    ):
+                        y = torch.repeat_interleave(x, counts, dim=0, output_size=3)
+                else:
+                    y = torch.repeat_interleave(x, counts, dim=0, output_size=3)
+                self.assertEqual(y.tolist(), [2.0, 3.0, 3.0])
                 g, = torch.autograd.grad(y.sum(), x)
                 self.assertEqual(g.tolist(), [1.0, 2.0])
 
-    def test_masked_scatter_broadcasts_input_and_mask(self):
+                # Non-zero dim with output_size on CUDA/CPU.
+                x2 = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev, requires_grad=True)
+                y2 = torch.repeat_interleave(x2, counts, dim=1, output_size=3)
+                self.assertEqual(y2.tolist(), [[1.0, 2.0, 2.0], [3.0, 4.0, 4.0]])
+                g2, = torch.autograd.grad(y2.sum(), x2)
+                self.assertEqual(g2.tolist(), [[1.0, 2.0], [1.0, 2.0]])
+
+                # All-zero repeats must preserve autograd graph (not detached constant).
+                zero_counts = torch.tensor([0, 0], device=dev)
+                for osz in (None, 0):
+                    xz = torch.tensor([2.0, 3.0], device=dev, requires_grad=True)
+                    yz = torch.repeat_interleave(xz, zero_counts, dim=0, output_size=osz)
+                    self.assertEqual(tuple(yz.shape), (0,))
+                    self.assertTrue(yz.requires_grad)
+                    gz, = torch.autograd.grad(yz.sum(), xz)
+                    self.assertEqual(gz.tolist(), [0.0, 0.0])
+
+                # Negative output_size is rejected on every device.
+                with self.assertRaises(RuntimeError):
+                    torch.repeat_interleave(x, counts, dim=0, output_size=-1)
+
+        # Mismatched output_size is rejected on CPU host path and int repeats.
+        x_cpu = torch.tensor([2.0, 3.0], device="cpu")
+        with self.assertRaises(RuntimeError):
+            torch.repeat_interleave(x_cpu, torch.tensor([1, 2]), dim=0, output_size=5)
+        with self.assertRaises(RuntimeError):
+            torch.repeat_interleave(x_cpu, 2, dim=0, output_size=5)
+
+    def test_masked_scatter_broadcasts_and_validates_dtypes_and_inplace_shape(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 x = torch.tensor([[10.0, 20.0, 30.0]], device=dev)
@@ -199,10 +319,26 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 source = torch.tensor([1.0, 2.0, 3.0], device=dev)
                 out = x.masked_scatter(mask, source)
                 self.assertEqual(out.tolist(), [[1.0, 20.0, 2.0], [10.0, 3.0, 30.0]])
-                with self.assertRaises(RuntimeError):
-                    x.clone().masked_scatter_(mask, source)
 
-    def test_nansum_and_nanmean_preserve_infinities(self):
+                # In-place broadcast expansion must fail before mask readback / source count check.
+                with self.assertRaisesRegex(RuntimeError, "expanded size"):
+                    x.clone().masked_scatter_(mask, torch.empty(0, dtype=torch.float32, device=dev))
+
+                # Invalid mask dtype (float32 / int64) and mismatched source dtype must be rejected.
+                bad_mask = torch.tensor([[1.0, 0.0, 1.0]], dtype=torch.float32, device=dev)
+                with self.assertRaises(RuntimeError):
+                    x.masked_scatter(bad_mask, source)
+                with self.assertRaises(RuntimeError):
+                    x.clone().masked_scatter_(bad_mask, source)
+
+                bad_src = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, device=dev)
+                valid_mask = torch.tensor([[True, False, True]], device=dev)
+                with self.assertRaises(RuntimeError):
+                    x.masked_scatter(valid_mask, bad_src)
+                with self.assertRaises(RuntimeError):
+                    x.clone().masked_scatter_(valid_mask, bad_src)
+
+    def test_nansum_and_nanmean_preserve_infinities_and_fp16_accumulation(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 x = torch.tensor([float("nan"), float("inf"), 1.0], dtype=torch.float32, device=dev)
@@ -211,13 +347,28 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 self.assertTrue(math.isinf(s) and s > 0)
                 self.assertTrue(math.isinf(m) and m > 0)
 
-    def test_histc_constant_tensor_auto_bounds(self):
+                # 70,000 float16 elements would overflow a float16 count (> 65504).
+                big_fp16 = torch.full((70000,), 0.25, dtype=torch.float16, device=dev)
+                m16 = torch.nanmean(big_fp16)
+                self.assertEqual(m16.dtype, torch.float16)
+                self.assertAlmostEqual(float(m16.item()), 0.25, places=3)
+
+    def test_histc_constant_tensor_and_equal_nonzero_bounds(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 out = torch.histc(torch.zeros(4, device=dev), bins=4)
                 self.assertEqual(out.tolist(), [0.0, 0.0, 4.0, 0.0])
 
-    def test_bincount_weighted_uses_floating_accumulator_and_input_device(self):
+                # Explicit equal non-zero bounds trigger auto-range inference.
+                out_eq_const = torch.histc(torch.full((4,), 5.0, device=dev), bins=4, min=2.0, max=2.0)
+                self.assertEqual(out_eq_const.tolist(), [0.0, 0.0, 4.0, 0.0])
+                out_eq_range = torch.histc(torch.tensor([1.0, 2.0, 3.0], device=dev), bins=2, min=2.0, max=2.0)
+                self.assertEqual(out_eq_range.tolist(), [1.0, 2.0])
+
+                with self.assertRaises(ValueError):
+                    torch.histc(torch.tensor([1.0, 2.0], device=dev), bins=4, min=3.0, max=1.0)
+
+    def test_bincount_weighted_empty_dtype_and_validation(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 labels = torch.zeros(200, dtype=torch.long, device=dev)
@@ -226,6 +377,27 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 self.assertEqual(res.device.type, dev)
                 self.assertEqual(res.dtype, torch.float64)
                 self.assertEqual(res.tolist(), [200.0])
+
+                # Empty weighted bincount returns int64 zeros of length minlength.
+                empty_in = torch.empty(0, dtype=torch.long, device=dev)
+                empty_w = torch.empty(0, dtype=torch.float32, device=dev)
+                empty_res = torch.bincount(empty_in, weights=empty_w, minlength=3)
+                self.assertEqual(empty_res.device.type, dev)
+                self.assertEqual(empty_res.dtype, torch.int64)
+                self.assertEqual(empty_res.tolist(), [0, 0, 0])
+
+                # Validation checks: 1-D non-negative integral input, matching weights, minlength >= 0.
+                with self.assertRaises(RuntimeError):
+                    torch.bincount(torch.zeros((2, 2), dtype=torch.long, device=dev))
+                with self.assertRaises(RuntimeError):
+                    torch.bincount(torch.tensor([0.0, 1.0], dtype=torch.float32, device=dev))
+                with self.assertRaises(RuntimeError):
+                    torch.bincount(torch.tensor([-1, 0], dtype=torch.long, device=dev))
+                with self.assertRaises(RuntimeError):
+                    torch.bincount(torch.tensor([0, 1], dtype=torch.long, device=dev),
+                                   weights=torch.ones(3, device=dev))
+                with self.assertRaises(RuntimeError):
+                    torch.bincount(torch.tensor([0, 1], dtype=torch.long, device=dev), minlength=-1)
 
     def test_where_three_arg_preserves_scalar_shape(self):
         for dev in _DEVICES:
@@ -253,98 +425,262 @@ class TestTensorOpsIndexingAndArithmeticRegressions(unittest.TestCase):
                 out.sub_(src, alpha=2)
                 self.assertAlmostEqual(out.item(), 0.0, places=1)
 
-    def test_index_fill_normalizes_negative_indices_on_input_device(self):
+    def test_index_fill_normalizes_negative_indices_and_rejects_oob(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 x = torch.zeros(4, device=dev)
                 x.index_fill_(0, torch.tensor([-1], device=dev), 1.0)
                 self.assertEqual(x.tolist(), [0.0, 0.0, 0.0, 1.0])
 
+                # Reject out-of-range dim (no modulo wrap) and out-of-range indices (-size-1, size).
+                with self.assertRaises(IndexError):
+                    x.index_fill(1, torch.tensor([0], device=dev), 2.0)
+                with self.assertRaises(IndexError):
+                    x.index_fill(-2, torch.tensor([0], device=dev), 2.0)
+                with self.assertRaises(IndexError):
+                    x.index_fill(0, torch.tensor([-5], device=dev), 2.0)
+                with self.assertRaises(IndexError):
+                    x.index_fill(0, torch.tensor([4], device=dev), 2.0)
+
 
 class TestAutogradAndLinalgRegressions(unittest.TestCase):
-    def test_inference_mode_false_preserves_gradients(self):
+    def test_inference_mode_false_enables_grad_even_when_nested(self):
         x = torch.tensor([2.0], requires_grad=True)
         with torch.inference_mode(False):
+            self.assertTrue(torch.is_grad_enabled())
             y = x * x
             self.assertTrue(y.requires_grad)
         with torch.inference_mode(True):
+            self.assertFalse(torch.is_grad_enabled())
             z = x * x
             self.assertFalse(z.requires_grad)
+            with torch.inference_mode(False):
+                self.assertTrue(torch.is_grad_enabled())
+                y_in = x * x
+                self.assertTrue(y_in.requires_grad)
+        with torch.no_grad():
+            self.assertFalse(torch.is_grad_enabled())
+            with torch.inference_mode(False):
+                self.assertTrue(torch.is_grad_enabled())
+                y_ng = x * x
+                self.assertTrue(y_ng.requires_grad)
 
-    def test_function_mark_non_differentiable(self):
-        seen_grad_mag = []
+    def test_function_mark_non_differentiable_materialization_and_alias(self):
+        for dev in _DEVICES:
+            with self.subTest(device=dev):
+                # Default materialize_grads=True passes zero tensor with matching shape/dtype/device.
+                seen_default = []
 
-        class WithMagnitude(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, x):
-                magnitude = x.abs()
-                ctx.mark_non_differentiable(magnitude)
-                return x.clone(), magnitude
+                class DefaultMaterialize(torch.autograd.Function):
+                    @staticmethod
+                    def forward(ctx, x):
+                        magnitude = x.abs().to(torch.float64)
+                        ctx.mark_non_differentiable(magnitude)
+                        return x.clone(), magnitude
 
-            @staticmethod
-            def backward(ctx, grad_x, grad_magnitude):
-                seen_grad_mag.append(grad_magnitude)
-                return grad_x
+                    @staticmethod
+                    def backward(ctx, grad_x, grad_magnitude):
+                        seen_default.append(grad_magnitude)
+                        return grad_x
 
-        x = torch.ones(2, requires_grad=True)
-        y, magnitude = WithMagnitude.apply(x)
-        self.assertTrue(y.requires_grad)
-        self.assertFalse(magnitude.requires_grad)
-        y.sum().backward()
-        self.assertEqual(x.grad.tolist(), [1.0, 1.0])
-        self.assertEqual(seen_grad_mag, [None])
+                x = torch.ones(2, dtype=torch.float32, device=dev, requires_grad=True)
+                y, magnitude = DefaultMaterialize.apply(x)
+                self.assertTrue(y.requires_grad)
+                self.assertFalse(magnitude.requires_grad)
+                y.sum().backward()
+                self.assertEqual(x.grad.tolist(), [1.0, 1.0])
+                self.assertEqual(len(seen_default), 1)
+                g_mag = seen_default[0]
+                self.assertIsNotNone(g_mag)
+                self.assertEqual(tuple(g_mag.shape), (2,))
+                self.assertEqual(g_mag.dtype, torch.float64)
+                self.assertEqual(g_mag.device.type, dev)
+                self.assertEqual(g_mag.tolist(), [0.0, 0.0])
 
-    def test_gradcheck_skips_non_differentiable_auxiliary_outputs(self):
+                # set_materialize_grads(False) passes None for unused/non-differentiable outputs.
+                seen_unmat = []
+
+                class Unmaterialized(torch.autograd.Function):
+                    @staticmethod
+                    def forward(ctx, x):
+                        ctx.set_materialize_grads(False)
+                        magnitude = x.abs()
+                        ctx.mark_non_differentiable(magnitude)
+                        return x.clone(), magnitude
+
+                    @staticmethod
+                    def backward(ctx, grad_x, grad_magnitude):
+                        seen_unmat.append(grad_magnitude)
+                        return grad_x
+
+                x2 = torch.ones(2, dtype=torch.float32, device=dev, requires_grad=True)
+                y2, mag2 = Unmaterialized.apply(x2)
+                self.assertFalse(mag2.requires_grad)
+                y2.sum().backward()
+                self.assertEqual(seen_unmat, [None])
+
+                # Marking an external tensor must not mutate its requires_grad flag.
+                ext = torch.tensor([3.0, 4.0], device=dev, requires_grad=True)
+
+                class ExternalAlias(torch.autograd.Function):
+                    @staticmethod
+                    def forward(ctx, x):
+                        ctx.mark_non_differentiable(ext)
+                        return x * 2.0, ext
+
+                    @staticmethod
+                    def backward(ctx, grad_x, grad_ext):
+                        return grad_x * 2.0
+
+                x3 = torch.ones(2, device=dev, requires_grad=True)
+                y3, out_ext = ExternalAlias.apply(x3)
+                self.assertFalse(out_ext.requires_grad)
+                self.assertTrue(ext.requires_grad)
+                y3.sum().backward()
+                self.assertEqual(x3.grad.tolist(), [2.0, 2.0])
+                (ext * 5.0).sum().backward()
+                self.assertEqual(ext.grad.tolist(), [5.0, 5.0])
+
+    def test_gradcheck_auxiliary_constant_and_complex_outputs(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
                 x = torch.tensor([-1.0, 2.0], dtype=torch.float64, device=dev, requires_grad=True)
                 self.assertTrue(torch.autograd.gradcheck(lambda t: (t.square(), t > 0), (x,)))
+                # All-constant non-differentiable output checks numeric Jacobian == 0.
+                self.assertTrue(torch.autograd.gradcheck(lambda t: torch.ones_like(t), (x,)))
+                # Non-constant detached output must fail gradcheck.
+                self.assertFalse(
+                    torch.autograd.gradcheck(lambda t: (t * 2.0).detach(), (x,), raise_exception=False)
+                )
+                # Complex outputs check both real and imaginary parts.
+                self.assertTrue(
+                    torch.autograd.gradcheck(lambda t: torch.complex(t.square(), t * 3.0), (x,))
+                )
+
+                class WrongImagGrad(torch.autograd.Function):
+                    @staticmethod
+                    def forward(ctx, t):
+                        return torch.complex(t * 2.0, t * 3.0)
+
+                    @staticmethod
+                    def backward(ctx, grad_out):
+                        # Correct real derivative (2.0), wrong imag derivative (0.0 instead of 3.0).
+                        return grad_out.real * 2.0
+
+                self.assertFalse(
+                    torch.autograd.gradcheck(WrongImagGrad.apply, (x,), raise_exception=False)
+                )
 
     def test_linalg_pinv_uses_dtype_relative_cutoff(self):
-        try:
-            import cupy  # noqa: F401
-            pinv_devs = _DEVICES
-        except ImportError:
-            pinv_devs = ("cpu",)
-        for dev in pinv_devs:
+        for dev in _NUMPY_CODE_DEVICES:
             with self.subTest(device=dev):
                 a = torch.tensor([[1.0, 0.0], [0.0, 1e-8]], dtype=torch.float32, device=dev)
                 self.assertEqual(torch.linalg.pinv(a)[1, 1].item(), 0.0)
                 ac = a.to(torch.complex64)
                 self.assertEqual(abs(torch.linalg.pinv(ac)[1, 1].item()), 0.0)
 
-    def test_linalg_eig_backward_eigenvalues_and_eigenvectors(self):
-        # General eig uses host LAPACK via numpy_code (CPU-only without CuPy).
-        dev = "cpu"
-        a = torch.tensor([[2.0, 1.0], [0.0, 3.0]], dtype=torch.float64, device=dev, requires_grad=True)
-        evals, _ = torch.linalg.eig(a)
-        evals.real.sum().backward()
-        self.assertTrue(torch.allclose(a.grad, torch.eye(2, dtype=torch.float64, device=dev), atol=1e-5))
+                # Native jittor.linalg.pinv and complex_pinv entry points directly.
+                with jt.flag_scope(use_cuda=1 if dev == "cuda" else 0):
+                    a_jt = jt.array([[1.0, 0.0], [0.0, 1e-8]], dtype="float32")
+                    self.assertEqual(float(jt.linalg.pinv(a_jt)[1, 1].item()), 0.0)
+                    cn = ComplexNumber(a_jt, jt.zeros_like(a_jt))
+                    cn_pinv = complex_pinv(cn)
+                    self.assertEqual(float(cn_pinv.real[1, 1].item()), 0.0)
+                    self.assertEqual(float(cn_pinv.imag[1, 1].item()), 0.0)
 
-        # Individual eigenvalue derivative: d(lambda_0)/dA = [[1, 0], [-1, 0]]
-        a2 = torch.tensor([[2.0, 1.0], [0.0, 3.0]], dtype=torch.float64, device=dev, requires_grad=True)
-        w2, _ = torch.linalg.eig(a2)
-        idx = 0 if abs(w2[0].real.item() - 2.0) < abs(w2[1].real.item() - 2.0) else 1
-        w2[idx].real.backward()
-        expected = torch.tensor([[1.0, 0.0], [-1.0, 0.0]], dtype=torch.float64, device=dev)
-        self.assertTrue(torch.allclose(a2.grad, expected, atol=1e-5))
+    def test_linalg_eig_backward_eigenvalues_eigenvectors_close_gap_and_contracts(self):
+        for dev in _NUMPY_CODE_DEVICES:
+            with self.subTest(device=dev):
+                a = torch.tensor([[2.0, 1.0], [0.0, 3.0]], dtype=torch.float64, device=dev, requires_grad=True)
+                evals, _ = torch.linalg.eig(a)
+                evals.real.sum().backward()
+                self.assertTrue(torch.allclose(a.grad, torch.eye(2, dtype=torch.float64, device=dev), atol=1e-5))
+
+                # Individual eigenvalue derivative: d(lambda_0)/dA = [[1, 0], [-1, 0]]
+                a2 = torch.tensor([[2.0, 1.0], [0.0, 3.0]], dtype=torch.float64, device=dev, requires_grad=True)
+                w2, _ = torch.linalg.eig(a2)
+                idx0 = 0 if abs(w2[0].real.item() - 2.0) < abs(w2[1].real.item() - 2.0) else 1
+                w2[idx0].real.backward()
+                expected_w = torch.tensor([[1.0, 0.0], [-1.0, 0.0]], dtype=torch.float64, device=dev)
+                self.assertTrue(torch.allclose(a2.grad, expected_w, atol=1e-5))
+
+                # True eigenvector derivative: for A=[[2, 1], [0, 3]], v1 = [1, 1]/sqrt(2),
+                # d(|v_{0,1}|^2)/dA = [[0.5, 0.5], [-0.5, -0.5]], verified analytically & via finite diff.
+                a3 = torch.tensor([[2.0, 1.0], [0.0, 3.0]], dtype=torch.float64, device=dev, requires_grad=True)
+                w3, v3 = torch.linalg.eig(a3)
+                idx1 = 0 if abs(w3[0].real.item() - 3.0) < abs(w3[1].real.item() - 3.0) else 1
+                (v3[0, idx1].abs() ** 2).backward()
+                expected_v = torch.tensor([[0.5, 0.5], [-0.5, -0.5]], dtype=torch.float64, device=dev)
+                self.assertTrue(torch.allclose(a3.grad, expected_v, atol=1e-5))
+
+                # Finite-difference check on a general non-symmetric matrix with complex/real eigenvectors.
+                def _eigvec_loss(mat):
+                    _, vecs = torch.linalg.eig(mat)
+                    return (vecs[0, 0].abs() ** 2) + 2.0 * (vecs[1, 1].abs() ** 2)
+
+                a_fd = torch.tensor([[2.5, 0.8], [-0.3, 4.1]], dtype=torch.float64, device=dev, requires_grad=True)
+                self.assertTrue(torch.autograd.gradcheck(_eigvec_loss, (a_fd,), eps=1e-6, atol=1e-4, rtol=1e-3))
+
+                # Close-but-distinct float64 eigenvalues (gap = 5e-13) must NOT zero off-diagonal terms.
+                gap = 5e-13
+                off = 1e-13
+                a_close = torch.tensor([[1.0, off], [0.0, 1.0 + gap]], dtype=torch.float64, device=dev, requires_grad=True)
+                wc, vc = torch.linalg.eig(a_close)
+                idx_hi = 0 if wc[0].real.item() > wc[1].real.item() else 1
+                (vc[0, idx_hi].abs() ** 2).backward()
+                # Exact d(|v_{0,hi}|^2)/dA_{01} = 2 * off * gap^2 / (off^2 + gap^2)^2
+                exact_d01 = 2.0 * off * (gap ** 2) / ((off ** 2 + gap ** 2) ** 2)
+                self.assertAlmostEqual(a_close.grad[0, 1].item() / exact_d01, 1.0, places=2)
+
+                # Degenerate (repeated) eigenvalues with eigenvector grad raise RuntimeError.
+                a_deg = torch.eye(2, dtype=torch.float64, device=dev, requires_grad=True)
+                _, v_deg = torch.linalg.eig(a_deg)
+                with self.assertRaises(RuntimeError):
+                    (v_deg[0, 0].abs() ** 2).backward()
+
+                # Complex phase-dependent loss raises RuntimeError; phase-invariant loss succeeds.
+                a_rot = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64, device=dev, requires_grad=True)
+                _, v_rot = torch.linalg.eig(a_rot)
+                with self.assertRaises(RuntimeError):
+                    v_rot.imag.sum().backward()
+
+                a_rot2 = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=torch.float64, device=dev, requires_grad=True)
+                _, v_rot2 = torch.linalg.eig(a_rot2)
+                (v_rot2[0, 0].abs() ** 2).backward()
+                self.assertTrue(torch.all(torch.isfinite(a_rot2.grad)).item())
 
 
 class TestDistributionsAndSamplerRegressions(unittest.TestCase):
-    def test_student_t_sample_depends_on_df_and_rsample_differentiates_df(self):
+    def test_student_t_reproducible_seed_df_dependence_and_fp16_cuda(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
+                # Same seed + same df must produce identical draws (CPU & CUDA).
                 torch.manual_seed(17)
-                a = StudentT(torch.tensor(1.0, device=dev)).sample((16,)).tolist()
+                a1 = StudentT(torch.tensor(1.0, device=dev)).sample((16,)).tolist()
+                torch.manual_seed(17)
+                a2 = StudentT(torch.tensor(1.0, device=dev)).sample((16,)).tolist()
+                self.assertEqual(a1, a2)
+
+                # Same seed + different df must differ.
                 torch.manual_seed(17)
                 b = StudentT(torch.tensor(30.0, device=dev)).sample((16,)).tolist()
-                self.assertNotEqual(a, b)
+                self.assertNotEqual(a1, b)
 
                 df = torch.tensor(3.0, device=dev, requires_grad=True)
                 s = StudentT(df).rsample((8,))
                 g, = torch.autograd.grad(s.pow(2).mean(), df)
                 self.assertTrue(math.isfinite(g.item()))
                 self.assertNotEqual(g.item(), 0.0)
+
+        if jt.has_cuda:
+            for narrow_dt in (torch.float16, torch.bfloat16):
+                with self.subTest(device="cuda", dtype=narrow_dt):
+                    df_n = torch.tensor(4.0, dtype=narrow_dt, device="cuda", requires_grad=True)
+                    samp = StudentT(df_n).rsample((8,))
+                    self.assertEqual(samp.dtype, narrow_dt)
+                    self.assertEqual(samp.device.type, "cuda")
+                    gn, = torch.autograd.grad(samp.float().pow(2).mean(), df_n)
+                    self.assertTrue(math.isfinite(float(gn.float().item())))
 
     def test_normal_preserves_singleton_batch_axis(self):
         for dev in _DEVICES:
@@ -357,26 +693,60 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 self.assertEqual(tuple(scalar_dist.batch_shape), ())
                 self.assertEqual(tuple(scalar_dist.rsample((8,)).shape), (8,))
 
-    def test_multivariate_normal_supports_batched_covariance(self):
-        for dev in _DEVICES:
-            with self.subTest(device=dev):
-                loc = torch.zeros(2, 2, device=dev)
-                cov = torch.stack([torch.eye(2, device=dev), 2.0 * torch.eye(2, device=dev)])
+    def test_multivariate_normal_batched_broadcasting_and_matrix_param_forms(self):
+        # Float32 exercises the no-CuPy CUDA eager fast path; float64 tests fallback when available.
+        dtype_device_pairs = [(torch.float32, dev) for dev in _DEVICES] + [
+            (torch.float64, dev) for dev in _NUMPY_CODE_DEVICES
+        ]
+        for dtype, dev in dtype_device_pairs:
+            with self.subTest(device=dev, dtype=dtype):
+                loc = torch.zeros(2, 2, dtype=dtype, device=dev)
+                cov = torch.stack([
+                    torch.eye(2, dtype=dtype, device=dev),
+                    2.0 * torch.eye(2, dtype=dtype, device=dev),
+                ])
                 dist = MultivariateNormal(loc, covariance_matrix=cov)
                 self.assertEqual(tuple(dist.batch_shape), (2,))
                 self.assertEqual(tuple(dist.event_shape), (2,))
                 lp = dist.log_prob(loc)
                 self.assertEqual(tuple(lp.shape), (2,))
-                # At loc, log_prob = -0.5 * (2*log(2*pi) + log|cov|)
                 self.assertAlmostEqual(lp[0].item(), -math.log(2.0 * math.pi), places=4)
                 self.assertAlmostEqual(lp[1].item(), -math.log(2.0 * math.pi) - math.log(2.0), places=4)
                 samp = dist.rsample((4,))
                 self.assertEqual(tuple(samp.shape), (4, 2, 2))
                 self.assertEqual(dist.variance.tolist(), [[1.0, 1.0], [2.0, 2.0]])
 
-    def test_transformed_distribution_honors_transform_event_dim(self):
+                # Matrix-only batch -> mean broadcasts to batch_shape + event_shape.
+                loc_unbatched = torch.tensor([1.0, -1.0], dtype=dtype, device=dev)
+                for kw in (
+                    {"covariance_matrix": cov},
+                    {"precision_matrix": torch.stack([torch.eye(2, dtype=dtype, device=dev),
+                                                      0.5 * torch.eye(2, dtype=dtype, device=dev)])},
+                    {"scale_tril": torch.stack([torch.eye(2, dtype=dtype, device=dev),
+                                                math.sqrt(2.0) * torch.eye(2, dtype=dtype, device=dev)])},
+                ):
+                    d_mat = MultivariateNormal(loc_unbatched, **kw)
+                    self.assertEqual(tuple(d_mat.batch_shape), (2,))
+                    self.assertEqual(tuple(d_mat.mean.shape), (2, 2))
+                    self.assertEqual(d_mat.mean.tolist(), [[1.0, -1.0], [1.0, -1.0]])
+                    self.assertEqual(tuple(d_mat.entropy().shape), (2,))
+
+                # Loc-only batch -> entropy broadcasts to batch_shape.
+                d_loc = MultivariateNormal(
+                    torch.zeros(3, 2, dtype=dtype, device=dev),
+                    covariance_matrix=torch.eye(2, dtype=dtype, device=dev),
+                )
+                self.assertEqual(tuple(d_loc.batch_shape), (3,))
+                ent = d_loc.entropy()
+                self.assertEqual(tuple(ent.shape), (3,))
+                expected_ent = 1.0 + math.log(2.0 * math.pi)
+                for v in ent.tolist():
+                    self.assertAlmostEqual(v, expected_ent, places=4)
+
+    def test_transformed_distribution_and_compose_transform_event_broadcasting(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
+                # Vector scale with event_dim=1.
                 base = Normal(torch.zeros(2, device=dev), torch.ones(2, device=dev))
                 transform = AffineTransform(0.0, torch.tensor([2.0, 3.0], device=dev), event_dim=1)
                 dist = TransformedDistribution(base, transform)
@@ -387,6 +757,31 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 expected = -math.log(2.0 * math.pi) - math.log(6.0)
                 self.assertAlmostEqual(lp.item(), expected, places=4)
 
+                # 2-D event (2, 3) with scalar scale=2.0 -> each of 6 elements contributes log(2).
+                base2d = Normal(torch.zeros(2, 3, device=dev), torch.ones(2, 3, device=dev))
+                t2d = AffineTransform(0.0, 2.0, event_dim=2)
+                dist2d = TransformedDistribution(base2d, t2d)
+                self.assertEqual(tuple(dist2d.batch_shape), ())
+                self.assertEqual(tuple(dist2d.event_shape), (2, 3))
+                lp2d = dist2d.log_prob(torch.zeros(2, 3, device=dev))
+                self.assertEqual(lp2d.ndim, 0)
+                expected2d = -3.0 * math.log(2.0 * math.pi) - 6.0 * math.log(2.0)
+                self.assertAlmostEqual(lp2d.item(), expected2d, places=4)
+
+                # ComposeTransform propagates internal event_dim and broadcasts scalar scales.
+                comp = ComposeTransform([
+                    AffineTransform(0.0, 2.0, event_dim=0),
+                    AffineTransform(0.0, 3.0, event_dim=2),
+                ])
+                self.assertEqual(comp.event_dim, 2)
+                dist_comp = TransformedDistribution(base2d, comp)
+                self.assertEqual(tuple(dist_comp.batch_shape), ())
+                self.assertEqual(tuple(dist_comp.event_shape), (2, 3))
+                lp_comp = dist_comp.log_prob(torch.zeros(2, 3, device=dev))
+                self.assertEqual(lp_comp.ndim, 0)
+                expected_comp = -3.0 * math.log(2.0 * math.pi) - 6.0 * math.log(6.0)
+                self.assertAlmostEqual(lp_comp.item(), expected_comp, places=4)
+
     def test_poisson_log_prob_zero_at_zero_rate(self):
         for dev in _DEVICES:
             with self.subTest(device=dev):
@@ -395,7 +790,15 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 self.assertAlmostEqual(got[0], 0.0, places=5)
                 self.assertAlmostEqual(got[1], -2.0, places=5)
 
-    def test_weighted_random_sampler_advances_and_reproduces_with_generator(self):
+    def test_weighted_random_sampler_shared_validation_and_torch_rng(self):
+        # Default generator=None uses Torch RNG stream (reproducible under torch.manual_seed).
+        torch.manual_seed(11)
+        def1 = list(WeightedRandomSampler([1.0, 2.0, 3.0], 8))
+        torch.manual_seed(11)
+        def2 = list(WeightedRandomSampler([1.0, 2.0, 3.0], 8))
+        self.assertEqual(def1, def2)
+
+        # Explicit generator advances state and reproduces draws.
         gen1 = torch.Generator().manual_seed(7)
         before = gen1.get_state().tolist()
         draws1 = list(WeightedRandomSampler([1.0, 2.0, 3.0], 8, generator=gen1))
@@ -405,6 +808,16 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
         gen2 = torch.Generator().manual_seed(7)
         draws2 = list(WeightedRandomSampler([1.0, 2.0, 3.0], 8, generator=gen2))
         self.assertEqual(draws1, draws2)
+
+        # Shared validation rejects negative/all-zero weights and invalid counts for both modes.
+        with self.assertRaises(RuntimeError):
+            WeightedRandomSampler([-1.0, 2.0], 4)
+        with self.assertRaises(RuntimeError):
+            WeightedRandomSampler([0.0, 0.0], 4)
+        with self.assertRaises(ValueError):
+            WeightedRandomSampler([1.0, 2.0], 0)
+        with self.assertRaises(RuntimeError):
+            WeightedRandomSampler([1.0, 0.0], 2, replacement=False)
 
 
 if __name__ == "__main__":

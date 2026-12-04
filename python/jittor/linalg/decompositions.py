@@ -399,21 +399,41 @@ class _Eig(Function):
         if gw is not None:
             m_grad = _diag_embed(gw, k)
         if gv is not None:
-            g = jt.matmul(vH, gv)
-            vHv = jt.matmul(vH, v)
-            diag_g_real = _diag_of(g).real.cast(x.dtype)
-            g_adj = g - vHv * diag_g_real.unsqueeze(-2)
-            wc = w.conj()
-            diff = wc.unsqueeze(-2) - wc.unsqueeze(-1)
-            from .._core.var import device_scope_like
-            with device_scope_like(x):
-                eye_mask = jt.init.eye(k).bool()
-            abs_diff = jt.abs(diff)
-            tol = 1e-12 if _jittor_dtype_name(x.dtype) == "complex128" else 1e-6
-            safe = jt.logical_and(jt.logical_not(eye_mask), abs_diff > tol)
-            denom = jt.ternary(safe, diff, jt.ones_like(diff))
-            k_term = jt.ternary(safe, g_adj / denom, jt.zeros_like(g_adj))
-            m_grad = k_term if m_grad is None else m_grad + k_term
+            gv_nonzero = bool(jt.any(jt.abs(gv.detach()) > 0).item()) if gv.numel() > 0 else False
+            if gv_nonzero:
+                g = jt.matmul(vH, gv)
+                diag_g = _diag_of(g)
+                # Complex eigenvectors are defined up to a per-column phase e^{i phi};
+                # first-order phase invariance requires Im(diag(V^H @ gV)) == 0.
+                dt_name = _jittor_dtype_name(x.dtype)
+                rtol = 1e-6 if dt_name == "complex128" else 1e-4
+                atol = 1e-10 if dt_name == "complex128" else 1e-5
+                imag_err = float(jt.abs(diag_g.imag.detach()).max().item())
+                g_scale = float(jt.abs(g.detach()).max().item())
+                if imag_err > atol + rtol * g_scale:
+                    raise RuntimeError(
+                        "linalg.eig backward: eigenvectors are defined up to a complex phase; "
+                        "the loss depends on eigenvector phase and its gradient is ill-defined"
+                    )
+                vHv = jt.matmul(vH, v)
+                diag_g_real = diag_g.real.cast(x.dtype)
+                g_adj = g - vHv * diag_g_real.unsqueeze(-2)
+                wc = w.conj()
+                diff = wc.unsqueeze(-2) - wc.unsqueeze(-1)
+                from .._core.var import device_scope_like
+                with device_scope_like(x):
+                    eye_mask = jt.init.eye(k).bool()
+                off_diag = jt.logical_not(eye_mask)
+                if len(diff.shape) > 2:
+                    off_diag = off_diag.reshape((1,) * (len(diff.shape) - 2) + (k, k)).broadcast(diff.shape)
+                if k > 1 and bool(jt.any(jt.logical_and(off_diag, jt.abs(diff.detach()) == 0)).item()):
+                    raise RuntimeError(
+                        "linalg.eig backward: gradient with respect to eigenvectors is "
+                        "ill-defined for degenerate (repeated) eigenvalues"
+                    )
+                denom = jt.ternary(off_diag, diff, jt.ones_like(diff))
+                k_term = jt.ternary(off_diag, g_adj / denom, jt.zeros_like(g_adj))
+                m_grad = k_term if m_grad is None else m_grad + k_term
         if m_grad is None:
             return jt.zeros_like(x)
         rhs = jt.matmul(m_grad, vH)

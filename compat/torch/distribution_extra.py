@@ -3,7 +3,7 @@ import math
 
 import jittor as jt
 
-from .distribution_api import CONSTRAINTS, _scope_like, _tensor_type
+from .distribution_api import CONSTRAINTS, _as_float_var, _scope_like, _tensor_type
 
 _EULER_GAMMA = 0.57721566490153286060651209008240243104215933593992
 
@@ -568,6 +568,80 @@ class Laplace(jt.distributions.Distribution):
 
     def entropy(self):
         return 1.0 + jt.log(2.0 * self.scale)
+
+def _mvlgamma(a, p):
+    total = 0.25 * p * (p - 1) * math.log(math.pi)
+    for j in range(1, p + 1):
+        total = total + jt.lgamma.apply(a + 0.5 * (1 - j))
+    return total
+
+
+class LKJCholesky(jt.distributions.Distribution):
+    """LKJ distribution over Cholesky factors of correlation matrices."""
+
+    has_rsample = False
+    arg_constraints = {"concentration": CONSTRAINTS["positive"]}
+
+    def __init__(self, dim, concentration=1.0, validate_args=None):
+        if int(dim) < 2:
+            raise ValueError("Expected dim to be an integer greater than or equal to 2, got %r" % (dim,))
+        self._frontend_type = _tensor_type()
+        self.dim = int(dim)
+        ref = concentration if isinstance(concentration, jt.Var) else None
+        with _scope_like(self._frontend_type, ref):
+            self.concentration = _as_float_var(concentration, ref)
+            batch_shape = tuple(int(s) for s in self.concentration.shape)
+        super().__init__(batch_shape=batch_shape, event_shape=(self.dim, self.dim),
+                         validate_args=validate_args)
+
+    def expand(self, batch_shape, _instance=None):
+        target_shape = tuple(int(s) for s in batch_shape)
+        with _scope_like(self._frontend_type, self.concentration):
+            return type(self)(self.dim, self.concentration.broadcast(target_shape),
+                              validate_args=False)
+
+    def _sample_impl(self, sample_shape=()):
+        import numpy as np
+        shape = self._extended_shape(sample_shape)
+        prefix = shape[:-2]
+        with _scope_like(self._frontend_type, self.concentration):
+            conc_np = np.broadcast_to(self.concentration.numpy().astype(np.float64), prefix)
+            marginal_conc = conc_np[..., None] + 0.5 * (self.dim - 2)
+            offset = 0.5 * np.arange(self.dim, dtype=np.float64)
+            beta_conc0 = np.maximum(marginal_conc - offset, 1e-6)
+            beta_conc1 = np.where(offset == 0.0, 1.0, offset)
+            y_np = np.random.beta(beta_conc1, beta_conc0)
+            y_np[..., 0] = 0.0
+            y = jt.array(y_np).cast(self.concentration.dtype).unsqueeze(-1)
+            u_normal = jt.randn(shape, dtype=self.concentration.dtype)
+            rows = jt.arange(self.dim).unsqueeze(1)
+            cols = jt.arange(self.dim).unsqueeze(0)
+            tril_mask = (rows > cols).cast(u_normal.dtype)
+            u_normal = u_normal * tril_mask
+            norm = jt.sqrt(jt.maximum((u_normal * u_normal).sum(dim=-1, keepdims=True), 1e-12))
+            u_hypersphere = (u_normal / norm) * tril_mask
+            w = jt.sqrt(jt.maximum(y, 0.0)) * u_hypersphere
+            diag_elems = jt.sqrt(jt.maximum(1.0 - (w * w).sum(dim=-1), 1e-12))
+            eye = (rows == cols).cast(w.dtype)
+            w = w + diag_elems.unsqueeze(-1) * eye
+            return w
+
+    def log_prob(self, value):
+        with _scope_like(self._frontend_type, self.concentration):
+            v = _as_float_var(value, self.concentration)
+            idx = jt.arange(1, self.dim)
+            diag_elems = v[..., idx, idx]
+            order = jt.arange(2, self.dim + 1, dtype=self.concentration.dtype)
+            order = 2.0 * (self.concentration - 1.0).unsqueeze(-1) + self.dim - order
+            unnormalized_log_pdf = (order * jt.log(diag_elems)).sum(dim=-1)
+            dm1 = self.dim - 1
+            alpha = self.concentration + 0.5 * dm1
+            denominator = jt.lgamma.apply(alpha) * dm1
+            numerator = _mvlgamma(alpha - 0.5, dm1)
+            pi_constant = 0.5 * dm1 * math.log(math.pi)
+            normalize_term = pi_constant + numerator - denominator
+            return unnormalized_log_pdf - normalize_term
+
 
 EXTRA_DISTRIBUTIONS = (
     ("Cauchy", "cauchy", Cauchy),

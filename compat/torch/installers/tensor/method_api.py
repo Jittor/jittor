@@ -1680,21 +1680,29 @@ def _cast_if_needed(tensor, dtype):
 
 
 def _var_type(self, dst_type=None, non_blocking=False, **kw):
-    _context = get_install_context(_owner.jt)
     if dst_type is None:
-        return _DTYPE_TO_TYPENAME.get(_jittor_dtype_name(self.dtype), "torch.FloatTensor")
+        base = _DTYPE_TO_TYPENAME.get(_jittor_dtype_name(self.dtype), "torch.FloatTensor")
+        return base.replace("torch.", "torch.cuda.", 1) if bool(getattr(self, "is_cuda", False)) else base
     target = self
     if isinstance(dst_type, str) and dst_type in _TYPENAME_TO_DTYPE:
         if dst_type.startswith("torch.cuda."):
             target = target.cuda()
+        elif bool(getattr(target, "is_cuda", False)):
+            target = target.cpu()
         return _cast_if_needed(target, _TYPENAME_TO_DTYPE[dst_type])
-    # Typed tensor classes (torch.BoolTensor, torch.LongTensor, ...) carry the
-    # native dtype on ``_jdtype``; they are not dtype objects for
-    # ``_dtype_to_str``, which would otherwise route through ``str()``.
+    # Typed tensor classes (torch.BoolTensor, torch.cuda.DoubleTensor, ...) carry
+    # `_jdtype` or `_tensor_name` + `__module__`; they migrate CPU <-> CUDA.
     typed_dtype = getattr(dst_type, "_jdtype", None)
+    tensor_name = getattr(dst_type, "_tensor_name", None)
+    if typed_dtype is None and tensor_name is not None:
+        mod = getattr(dst_type, "__module__", "")
+        full_name = f"{mod}.{tensor_name}" if mod else f"torch.{tensor_name}"
+        typed_dtype = _TYPENAME_TO_DTYPE.get(full_name)
     if typed_dtype is not None:
         if getattr(dst_type, "__module__", "").startswith("torch.cuda"):
             target = target.cuda()
+        elif bool(getattr(target, "is_cuda", False)):
+            target = target.cpu()
         return _cast_if_needed(target, typed_dtype)
     ds = _owner._dtype_to_str(dst_type)
     return _cast_if_needed(target, ds) if ds is not None else target

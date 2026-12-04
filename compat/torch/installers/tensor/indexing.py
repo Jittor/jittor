@@ -1,18 +1,18 @@
 """Torch tensor indexing ownership."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-def masked_scatter(input, mask, source):
-    """Copy ``source`` into the True positions of ``mask``, out of place.
-
-    ``source`` is consumed in row-major order and ``mask`` broadcasts to
-    ``input.shape``. Differentiable w.r.t. both operands -- the Qwen-VL path
-    scatters vision-tower image_embeds into the text inputs_embeds, and grads
-    must reach the ViT. Implemented as gather(source, running-count-of-True)
-    then where(mask), avoiding any sliced in-place write (a jittor no-view
-    no-op).
-    """
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+def _validate_masked_scatter(input, mask, source, op_name, inplace=False):
+    mask_dt = _jittor_dtype_name(mask.dtype)
+    if mask_dt not in ("bool", "uint8"):
+        raise RuntimeError(
+            f"{op_name}: expected mask dtype to be bool, got {mask_dt}"
+        )
+    in_dt = _jittor_dtype_name(input.dtype)
+    src_dt = _jittor_dtype_name(source.dtype)
+    if src_dt != in_dt:
+        raise RuntimeError(
+            f"{op_name}: expected self and source to have same dtypes but got {in_dt} and {src_dt}"
+        )
     s_in = tuple(int(d) for d in input.shape)
     s_mask = tuple(int(d) for d in mask.shape)
     if s_in == s_mask:
@@ -28,9 +28,31 @@ def masked_scatter(input, mask, source):
                 res.append(d2)
             else:
                 raise RuntimeError(
-                    f"masked_scatter: mask shape {s_mask} cannot broadcast with input shape {s_in}"
+                    f"{op_name}: mask shape {s_mask} cannot broadcast with input shape {s_in}"
                 )
         out_shape = tuple(reversed(res))
+    if inplace and out_shape != s_in:
+        raise RuntimeError(
+            f"{op_name}: expanded size {out_shape} does not match input shape {s_in}"
+        )
+    return s_in, s_mask, out_shape
+
+
+def masked_scatter(input, mask, source):
+    """Copy ``source`` into the True positions of ``mask``, out of place.
+
+    ``source`` is consumed in row-major order and ``mask`` broadcasts to
+    ``input.shape``. Differentiable w.r.t. both operands -- the Qwen-VL path
+    scatters vision-tower image_embeds into the text inputs_embeds, and grads
+    must reach the ViT. Implemented as gather(source, running-count-of-True)
+    then where(mask), avoiding any sliced in-place write (a jittor no-view
+    no-op).
+    """
+    from importlib import import_module as _import_module
+    _owner = _import_module(__package__)
+    s_in, s_mask, out_shape = _validate_masked_scatter(
+        input, mask, source, "masked_scatter", inplace=False
+    )
     b_input = input if s_in == out_shape else input.broadcast(out_shape)
     broadcast_mask = mask if s_mask == out_shape else mask.broadcast(out_shape)
     broadcast_mask = broadcast_mask.bool()
@@ -52,8 +74,6 @@ def masked_scatter(input, mask, source):
     # clamp: the out-of-range entries sit where the mask is False and are dropped
     picked = picked.maximum(0).minimum(src_numel - 1)
     gathered = source.reshape(-1)[picked].reshape(out_shape)
-    if _jittor_dtype_name(gathered.dtype) != _jittor_dtype_name(input.dtype):
-        gathered = gathered.cast(_jittor_dtype_name(input.dtype))
     return _owner.jt.ternary(broadcast_mask, gathered, b_input)
 
 
@@ -62,11 +82,9 @@ def masked_scatter_(input, mask, source):
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
     from .method_api import _ip
+    # Validate dtypes and in-place broadcast restrictions before graph/mask readback.
+    _validate_masked_scatter(input, mask, source, "masked_scatter_", inplace=True)
     res = _owner.masked_scatter(input, mask, source)
-    if tuple(int(d) for d in res.shape) != tuple(int(d) for d in input.shape):
-        raise RuntimeError(
-            f"masked_scatter_: expanded size {tuple(res.shape)} does not match input shape {tuple(input.shape)}"
-        )
     return _ip(input, res, preserve_storage=True)
 
 

@@ -100,6 +100,17 @@ class LogisticNormal(Distribution):
             x = transform(x)
         return x
 
+def _broadcast_to_shape(var, target_shape):
+    shape = tuple(int(d) for d in var.shape)
+    if shape == target_shape:
+        return var
+    if not target_shape:
+        return var.reshape(())
+    if not shape:
+        var = var.reshape((1,) * len(target_shape))
+    return var.broadcast(target_shape)
+
+
 class MultivariateNormal(Distribution):
     ''' torch.distributions.MultivariateNormal(loc, covariance_matrix=None,
     precision_matrix=None, scale_tril=None). Supports both a shared (k,k)
@@ -138,19 +149,19 @@ class MultivariateNormal(Distribution):
 
     @property
     def scale_tril(self):
-        return self._L
+        return _broadcast_to_shape(self._L, self.batch_shape + self.event_shape + self.event_shape)
 
     @property
     def covariance_matrix(self):
         if self._covariance_matrix is None:
             self._covariance_matrix = self._L.matmul(self._L.transpose(-2, -1))
-        return self._covariance_matrix
+        return _broadcast_to_shape(self._covariance_matrix, self.batch_shape + self.event_shape + self.event_shape)
 
     @property
     def precision_matrix(self):
         if self._precision_matrix is None:
             self._precision_matrix = self._Linv.transpose(-2, -1).matmul(self._Linv)
-        return self._precision_matrix
+        return _broadcast_to_shape(self._precision_matrix, self.batch_shape + self.event_shape + self.event_shape)
 
     def rsample(self, sample_shape=None):
         import jittor as jt
@@ -172,15 +183,15 @@ class MultivariateNormal(Distribution):
 
     def entropy(self):
         k = self.loc.shape[-1]
-        return 0.5 * k * (1 + _LOG2PI) + self._half_logdet
+        ent = 0.5 * k * (1 + _LOG2PI) + self._half_logdet
+        return _broadcast_to_shape(ent, self.batch_shape)
 
     @property
     def mean(self):
-        return self.loc
+        return _broadcast_to_shape(self.loc, self.batch_shape + self.event_shape)
 
     @property
     def variance(self):
         import jittor as jt
         diag_cov = jt.diagonal(self.covariance_matrix, dim1=-2, dim2=-1)
-        target_shape = self.batch_shape + self.event_shape
-        return diag_cov.broadcast(target_shape) if tuple(diag_cov.shape) != target_shape else diag_cov
+        return _broadcast_to_shape(diag_cov, self.batch_shape + self.event_shape)

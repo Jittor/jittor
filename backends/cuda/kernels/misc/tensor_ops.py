@@ -95,6 +95,7 @@ def _pack_flat_collective_cuda(parts):
                  supports=lambda x, repeats, dim, output_size, cpu_source=None: (
                      isinstance(repeats, jt.Var) and dim == 0
                      and output_size is not None
+                     and int(output_size) > 0
                      and not _output_requires_grad((x,))))
 def _repeat_interleave_dim0_cuda(x, repeats, dim, output_size, cpu_source=None):
     # int64 throughout. This used to cast the counts to int32, prefix-sum
@@ -103,13 +104,20 @@ def _repeat_interleave_dim0_cuda(x, repeats, dim, output_size, cpu_source=None):
     # could not do was refused rather than computed. Counting in int64
     # costs a wider prefix sum over one small vector and removes the limit.
     repeats = repeats.reshape(-1).int64()
-    n = x.shape[0]
+    n = int(x.shape[0])
     out0 = int(output_size)
-    assert repeats.shape[0] == n, \
-        f"repeat_interleave: repeats length {repeats.shape[0]} != dim size {n}"
-    if out0 == 0:
-        new_shape = list(x.shape); new_shape[0] = 0
-        return jt.zeros(new_shape, x.dtype)
+    if int(repeats.shape[0]) == 1 and n != 1:
+        repeats = repeats.broadcast((n,))
+    if int(repeats.shape[0]) != n:
+        raise ValueError(
+            f"repeat_interleave: repeats length {int(repeats.shape[0])} != dim size {n}"
+        )
+    if n == 0:
+        raise RuntimeError(
+            f"repeat_interleave: output_size ({out0}) does not match expected size (0)"
+        )
+    if repeats.device_id != x.device_id:
+        repeats = repeats.to_device(x.device_id)
     offsets = repeats.cumsum(0)
     inner = int(np.prod(x.shape[1:])) if x.ndim > 1 else 1
     out_shape = list(x.shape)
@@ -160,6 +168,84 @@ def _repeat_interleave_dim0_cuda(x, repeats, dim, output_size, cpu_source=None):
         ''',
         cpu_src=cpu_source() if cpu_source is not None else ""
     )
+
+
+@optional_kernel("misc.repeat_interleave_indices", _CUDA_CODE_BACKENDS,
+                 supports=lambda x, repeats, dim, output_size: (
+                     isinstance(repeats, jt.Var) and output_size is not None
+                     and int(output_size) > 0))
+def _repeat_interleave_indices_cuda(x, repeats, dim, output_size):
+    """Build 1-D int64 gather indices on-device without a host `.tolist()` sync."""
+    from jittor._core.var import device_scope_like
+    out0 = int(output_size)
+    n = int(x.shape[dim])
+    rep = repeats.reshape(-1).int64()
+    if int(rep.shape[0]) == 1 and n != 1:
+        rep = rep.broadcast((n,))
+    if int(rep.shape[0]) != n:
+        raise ValueError(
+            f"repeat_interleave: repeats length {int(rep.shape[0])} != dim size {n}"
+        )
+    if n == 0:
+        raise RuntimeError(
+            f"repeat_interleave: output_size ({out0}) does not match expected size (0)"
+        )
+    if rep.device_id != x.device_id:
+        rep = rep.to_device(x.device_id)
+    with device_scope_like(x):
+        offsets = rep.cumsum(0)
+        return jt.code(
+            [out0],
+            "int64",
+            [offsets],
+            cuda_header='''
+            #include <stdint.h>
+            template <typename R, typename O>
+            __global__ void repeat_interleave_indices_kernel(
+                const R* __restrict__ offsets,
+                O* __restrict__ out,
+                int64_t total,
+                int n) {
+                int64_t out_row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+                int64_t stride = (int64_t)blockDim.x * gridDim.x;
+                for (; out_row < total; out_row += stride) {
+                    int lo = 0, hi = n - 1;
+                    while (lo < hi) {
+                        int mid = (lo + hi) >> 1;
+                        if ((int64_t)offsets[mid] > out_row) hi = mid;
+                        else lo = mid + 1;
+                    }
+                    out[out_row] = (O)lo;
+                }
+            }
+            ''',
+            cuda_src='''
+            @alias(offsets, in0)
+            @alias(out, out0)
+            const int64_t total = out->num;
+            const int n = offsets_shape0;
+            int threads = 256;
+            int blocks = (int)((total + threads - 1) / threads);
+            if (blocks > 4096) blocks = 4096;
+            repeat_interleave_indices_kernel<offsets_type, out_type>
+                <<<blocks, threads>>>(offsets_p, out_p, total, n);
+            ''',
+            cpu_src='''
+            @alias(offsets, in0)
+            @alias(out, out0)
+            int64_t total = out->num;
+            int n = offsets_shape0;
+            for (int64_t out_row = 0; out_row < total; ++out_row) {
+                int lo = 0, hi = n - 1;
+                while (lo < hi) {
+                    int mid = (lo + hi) >> 1;
+                    if ((int64_t)offsets_p[mid] > out_row) hi = mid;
+                    else lo = mid + 1;
+                }
+                out_p[out_row] = (int64_t)lo;
+            }
+            ''',
+        )
 
 
 @optional_kernel("misc.stack_no_grad", _CUDA_CODE_BACKENDS)

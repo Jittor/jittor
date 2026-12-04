@@ -273,31 +273,26 @@ def histc(input, bins, min=0., max=0.):
     jt = _JT_MOD
     if bins <= 0:
         raise RuntimeError(f"bins must be > 0, but got {bins}")
-    if _CUDA_EAGER_HISTC is not None and not (min == 0 and max == 0):
-        min_f = float(min)
-        max_f = float(max)
-        if min_f >= max_f:
-            raise ValueError("histc: min must be less than max")
+    min_f = float(min)
+    max_f = float(max)
+    if min_f == max_f:
+        if input.numel() > 0:
+            min_f = float(input.min().item())
+            max_f = float(input.max().item())
+        if min_f == max_f:
+            min_f = min_f - 1.0
+            max_f = max_f + 1.0
+    if min_f >= max_f:
+        raise ValueError("histc: min must be less than max")
+    if _CUDA_EAGER_HISTC is not None:
         eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
         if eager is not None:
             return eager
     from .._core.var import device_scope_like
-    if min == 0 and max == 0:
-        if input.numel() == 0:
-            min, max = 0.0, 1.0
-        else:
-            lo = float(input.min().item())
-            hi = float(input.max().item())
-            if lo == hi:
-                min, max = lo - 1.0, hi + 1.0
-            else:
-                min, max = lo, hi
-    if min >= max:
-        raise ValueError("histc: min must be less than max")
     with device_scope_like(input):
-        bin_length = (max - min) / bins
-        histc = jt.floor((input[jt.logical_and(input >= min, input < max)] - min) / bin_length).int().reshape(-1)
+        bin_length = (max_f - min_f) / bins
+        histc = jt.floor((input[jt.logical_and(input >= min_f, input < max_f)] - min_f) / bin_length).int().reshape(-1)
         ones = histc.cast(input.dtype) * 0.0 + 1.0
         hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
-        hist[-1] += input[input == max].shape[0]
+        hist[-1] += input[input == max_f].shape[0]
         return hist

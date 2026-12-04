@@ -906,6 +906,7 @@ def pinv(input, *, atol=None, rtol=None, hermitian=False, out=None, rcond=None):
             rtol = 0.0
     atol_val = 0.0 if atol is None else atol
     with device_scope_like(input):
+        is_complex = dt in ("complex64", "complex128")
         if hermitian:
             w, v = eigh(input, UPLO="L")
             abs_w = jt.abs(w)
@@ -913,20 +914,23 @@ def pinv(input, *, atol=None, rtol=None, hermitian=False, out=None, rcond=None):
             tol = atol_val + rtol * max_w
             w_inv = jt.ternary(abs_w > tol, 1.0 / jt.ternary(abs_w > tol, w, jt.ones_like(w)), jt.zeros_like(w))
             vh = v.transpose(-2, -1)
-            if dt in ("complex64", "complex128"):
+            if is_complex:
                 vh = vh.conj()
+                w_inv = w_inv.cast(dt)
             res = jt.matmul(v * w_inv.unsqueeze(-2), vh)
         else:
             u, s, vh = jt.linalg.svd(input, full_matrices=False)
-            max_s = s.max(dim=-1, keepdims=True) if int(s.shape[-1]) > 0 else jt.zeros_like(s)
+            s_real = s.real if is_complex else s
+            max_s = s_real.max(dim=-1, keepdims=True) if int(s_real.shape[-1]) > 0 else jt.zeros_like(s_real)
             tol = atol_val + rtol * max_s
-            safe_s = jt.ternary(s > tol, s, jt.ones_like(s))
-            s_inv = jt.ternary(s > tol, 1.0 / safe_s, jt.zeros_like(s))
+            safe_s = jt.ternary(s_real > tol, s_real, jt.ones_like(s_real))
+            s_inv = jt.ternary(s_real > tol, 1.0 / safe_s, jt.zeros_like(s_real))
             uh = u.transpose(-2, -1)
             v = vh.transpose(-2, -1)
-            if dt in ("complex64", "complex128"):
+            if is_complex:
                 uh = uh.conj()
                 v = v.conj()
+                s_inv = s_inv.cast(dt)
             res = jt.matmul(v * s_inv.unsqueeze(-2), uh)
     if out is not None:
         if tuple(out.shape) != tuple(res.shape):

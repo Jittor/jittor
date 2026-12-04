@@ -271,9 +271,12 @@ def _dirac(tensor, groups=1):
 def _orth(t, gain=1.0):
     import numpy as _np
     from jittor._core.var import device_scope_like
+    if int(t.numel()) == 0:
+        return t
     sh = t.shape
     rows = int(sh[0])
     cols = int(t.numel() // rows) if len(sh) > 1 else 1
+    dt = _jittor_dtype_name(t.dtype)
     flattened = _np.random.randn(rows, cols)
     if rows < cols:
         flattened = flattened.T
@@ -284,7 +287,8 @@ def _orth(t, gain=1.0):
     if rows < cols:
         q = q.T
     with device_scope_like(t):
-        t.assign(jt.array((float(gain) * q).reshape(sh)).cast(_jittor_dtype_name(t.dtype)))
+        arr = jt.array((float(gain) * q).reshape(sh), dtype=dt)
+        t.assign(arr if _jittor_dtype_name(arr.dtype) == dt else arr.cast(dt))
     return t
 
 
