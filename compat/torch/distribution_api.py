@@ -526,11 +526,13 @@ class StudentT(jt.distributions.Distribution):
                if (ref is not None and self._frontend_type is not None)
                else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
         with ctx:
-            self.df = (df.cast(samp_dt) if _dn(df.dtype) != samp_dt else df) if isinstance(df, jt.Var) else jt.array(df, dtype=samp_dt)
-            self.loc = loc if isinstance(loc, jt.Var) else jt.array(loc, dtype=samp_dt)
-            self.scale = scale if isinstance(scale, jt.Var) else jt.array(scale, dtype=samp_dt)
+            df_v = (df.cast(samp_dt) if _dn(df.dtype) != samp_dt else df) if isinstance(df, jt.Var) else jt.array(df, dtype=samp_dt)
+            loc_v = loc if isinstance(loc, jt.Var) else jt.array(loc, dtype=samp_dt)
+            scale_v = scale if isinstance(scale, jt.Var) else jt.array(scale, dtype=samp_dt)
+            bs = Gumbel._batch_shape(df_v, loc_v, scale_v)
+            self.df, self.loc, self.scale = _broadcast_var(df_v, bs), _broadcast_var(loc_v, bs), _broadcast_var(scale_v, bs)
         self._sample_dtype = samp_dt
-        super().__init__(batch_shape=Gumbel._batch_shape(self.df, self.loc, self.scale), event_shape=(), validate_args=validate_args)
+        super().__init__(batch_shape=bs, event_shape=(), validate_args=validate_args)
 
     def expand(self, batch_shape, _instance=None):
         bs = tuple(int(s) for s in batch_shape)
@@ -557,13 +559,8 @@ class StudentT(jt.distributions.Distribution):
         import math
         v = value if isinstance(value, jt.Var) else jt.array(value).float32()
         y = (v - self.loc) / self.scale
-        z = (
-            self.scale.log()
-            + 0.5 * self.df.log()
-            + 0.5 * math.log(math.pi)
-            + jt.lgamma.apply(0.5 * self.df)
-            - jt.lgamma.apply(0.5 * (self.df + 1.0))
-        )
+        z = (self.scale.log() + 0.5 * self.df.log() + 0.5 * math.log(math.pi)
+             + jt.lgamma.apply(0.5 * self.df) - jt.lgamma.apply(0.5 * (self.df + 1.0)))
         return -0.5 * (self.df + 1.0) * jt.log1p((y * y) / self.df) - z
 
     @_sampling_scope

@@ -36,9 +36,8 @@ def _cuda_eig_supported():
     try:
         cupy.linalg.eig(cupy.eye(2, dtype=cupy.complex128))
         return True
-    except (AttributeError, NotImplementedError) as exc:
-        msg = str(exc).lower()
-        if "geev" in msg or "eig" in msg:
+    except (RuntimeError, NotImplementedError) as exc:
+        if "geev" in str(exc).lower():
             return False
         raise
 
@@ -835,6 +834,14 @@ class TestDistributionsAndSamplerRegressions(unittest.TestCase):
                 ).rsample((8,))
                 self.assertEqual(s_vec64.dtype, torch.float64)
                 self.assertEqual(s_vec64.device.type, dev)
+
+                s_batch_df = StudentT(
+                    torch.tensor([4.0, 5.0], dtype=torch.float32, device=dev),
+                    loc=torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    scale=torch.tensor(2.0, dtype=torch.float64, device=dev),
+                ).rsample((8,))
+                self.assertEqual(s_batch_df.dtype, torch.float64)
+                self.assertEqual(tuple(s_batch_df.shape), (8, 2))
 
                 s16_i64 = StudentT(
                     torch.tensor(4.0, dtype=torch.float16, device=dev),
