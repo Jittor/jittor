@@ -353,6 +353,16 @@ PyMultiprocessRingBuffer::~PyMultiprocessRingBuffer() {
 JIT_TEST(py_ring_buffer_shape_wire) {
     PyMultiprocessRingBuffer buffer(2048);
     auto rb = buffer.rb;
+    for (uint64 start : {uint64(0), uint64(2047), uint64(2048), uint64(4096)}) {
+        rb->clear();
+        rb->l = rb->r = start;
+        rb->l_cache = rb->r_cache = start;
+        auto write = start, read = start;
+        rb->push(0, write);
+        rb->pop(0, read);
+        ASSERTop(write, ==, start);
+        ASSERTop(read, ==, start);
+    }
     NanoVector packed(2, 3);
     for (uint64 start : {uint64(0), uint64(2037)}) {
         rb->clear();

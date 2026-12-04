@@ -162,6 +162,47 @@ def test_empty_shape_and_oversize_error_frame():
     np.testing.assert_array_equal(buffer.pop(), [9])
 
 
+@pytest.mark.parametrize("kind", ["numpy", "var", "spilled", "string"])
+@pytest.mark.parametrize("wrapped_header", [False, True])
+@pytest.mark.parametrize("cycle", [0, 1])
+def test_empty_payload_boundary_keeps_offsets(kind, wrapped_header, cycle):
+    buffer = jt.RingBuffer(2048)
+    buffer.keep_numpy_array(True)
+    for _ in range(cycle):
+        buffer.push("x" * 2039)
+        assert buffer.pop() == "x" * 2039
+    if kind == "string":
+        value, header_bytes, wrapped_end = "", 9, 2056
+        start = 2044 if wrapped_header else 2048 - header_bytes
+    else:
+        shape = (1,) * 10 + (0,) if kind == "spilled" else (0,)
+        value = np.empty(shape, dtype=np.uint8)
+        if kind == "var":
+            value = jt.array(value)
+        header_bytes = 101 if kind == "spilled" else 21
+        # Spilled rank fits before the wrap; eleven dimensions start at 2048.
+        wrapped_end = 2140 if kind == "spilled" else 2068
+        start = 2036 if wrapped_header else 2048 - header_bytes
+    buffer.push("x" * (start - 9))
+    assert buffer.pop() == "x" * (start - 9)
+    assert buffer.total_push() == buffer.total_pop() == cycle * 2048 + start
+    buffer.push(value)
+    expected_end = cycle * 2048 + (wrapped_end if wrapped_header else 2048)
+    # Check before pop: the regression rolls r behind l and would wait forever.
+    assert buffer.total_push() == expected_end
+    received = buffer.pop_for(100)
+    if kind == "string":
+        assert received == ""
+    else:
+        assert isinstance(received, jt.Var if kind == "var" else np.ndarray)
+        assert tuple(received.shape) == shape
+        assert (received.data if kind == "var" else received).size == 0
+    assert buffer.total_pop() == expected_end
+    buffer.push(17)
+    assert buffer.pop_for(100) == 17
+    assert buffer.total_push() == buffer.total_pop() == expected_end + 9
+
+
 def test_spill_from_dimension_bits_with_low_rank():
     buffer = jt.RingBuffer(4096)
     buffer.keep_numpy_array(True)
