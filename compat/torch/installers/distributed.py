@@ -5,6 +5,8 @@ changing the compatibility semantics.
 """
 
 import atexit
+import concurrent.futures
+import threading
 from dataclasses import dataclass
 import glob
 import os
@@ -349,6 +351,14 @@ def _reduce_name(op, reduce_op):
         return "min"
     if op == reduce_op.PRODUCT:
         return "product"
+    if op == reduce_op.BAND:
+        return "band"
+    if op == reduce_op.BOR:
+        return "bor"
+    if op == reduce_op.BXOR:
+        return "bxor"
+    if op == reduce_op.PREMUL_SUM:
+        return "sum"
     raise NotImplementedError(
         "unsupported Jittor torch.distributed all_reduce operation"
     )
@@ -583,6 +593,10 @@ class _ReduceOp:
     MAX = 2
     MIN = 3
     PRODUCT = 4
+    BAND = 5
+    BOR = 6
+    BXOR = 7
+    PREMUL_SUM = 8
 
 
 _ReduceOp.RedOpType = _ReduceOp
@@ -618,6 +632,12 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
                     result = jt.maximum(result, gathered[rank])
                 elif reduce_name == "min":
                     result = jt.minimum(result, gathered[rank])
+                elif reduce_name == "band":
+                    result = result & gathered[rank]
+                elif reduce_name == "bor":
+                    result = result | gathered[rank]
+                elif reduce_name == "bxor":
+                    result = result ^ gathered[rank]
                 else:
                     result = result * gathered[rank]
         _copy_tensor(tensor, result)
@@ -812,6 +832,11 @@ class Backend(str):
     MPI = "mpi"
     UCC = "ucc"
     UNDEFINED = "undefined"
+    default_device_backend_map = {"cpu": "gloo", "cuda": "nccl"}
+
+
+class HashStore(Store):
+    """Thread-safe in-memory key-value store matching ``torch.distributed.HashStore``."""
 
 
 class P2POp:
@@ -1021,16 +1046,130 @@ def _symmetric_memory_unavailable(*args, **kwargs):
 
 class Future:
     def __init__(self, devices=None):
-        self._value = None
+        self._future = concurrent.futures.Future()
+
+    @classmethod
+    def __class_getitem__(cls, item):
+        import types as _types
+        return _types.GenericAlias(cls, item)
+
+    def done(self):
+        return self._future.done()
+
     def set_result(self, value):
-        self._value = value
-        return self
+        self._future.set_result(value)
+
+    def set_exception(self, exception):
+        self._future.set_exception(exception)
+
     def value(self):
-        return self._value
+        if not self.done():
+            raise RuntimeError("Future doesn't have a value")
+        return self._future.result()
+
     def wait(self):
-        return self._value
+        return self._future.result()
+
+    def add_done_callback(self, callback):
+        self._future.add_done_callback(lambda _: callback(self))
+
     def then(self, callback):
-        return callback(self)
+        result_future = Future()
+
+        def complete(source):
+            try:
+                value = callback(source)
+            except Exception as error:
+                result_future.set_exception(error)
+            else:
+                result_future.set_result(value)
+
+        self.add_done_callback(complete)
+        return result_future
+
+
+def _futures_collect_all(futures):
+    """Complete after every input, preserving their original order."""
+    items = list(futures)
+    result = Future()
+    remaining = len(items)
+    lock = threading.Lock()
+
+    def completed(_):
+        nonlocal remaining
+        with lock:
+            remaining -= 1
+            last = remaining == 0
+        if last:
+            for child in items:
+                error = child._future.exception()
+                if error is not None:
+                    result.set_exception(error)
+                    return
+            result.set_result(items)
+
+    if items:
+        for item in items:
+            item.add_done_callback(completed)
+    else:
+        result.set_result(items)
+    return result
+
+
+def _futures_wait_all(futures):
+    """Wait on all ``Future``s in order and return their values."""
+    return [fut.wait() for fut in futures]
+
+
+class ZeroRedundancyOptimizer:
+    """``torch.distributed.optim.ZeroRedundancyOptimizer`` wrapper over a base optimizer."""
+
+    def __init__(
+        self,
+        params,
+        optimizer_class,
+        process_group=None,
+        parameters_as_bucket_view=False,
+        overlap_with_ddp=False,
+        **defaults,
+    ):
+        self.process_group = process_group
+        self.parameters_as_bucket_view = bool(parameters_as_bucket_view)
+        self.overlap_with_ddp = bool(overlap_with_ddp)
+        self._optimizer_class = optimizer_class
+        self._defaults = dict(defaults)
+        self.optim = optimizer_class(params, **defaults)
+        self.param_groups = self.optim.param_groups
+        self.defaults = getattr(self.optim, "defaults", self._defaults)
+
+    @property
+    def state(self):
+        return getattr(self.optim, "state", {})
+
+    def zero_grad(self, set_to_none=True):
+        return self.optim.zero_grad(set_to_none=set_to_none)
+
+    def step(self, closure=None, **kwargs):
+        result = self.optim.step(closure=closure, **kwargs) if closure is not None else self.optim.step(**kwargs)
+        if _group_size(self.process_group) > 1:
+            for group in self.param_groups:
+                for p in group.get("params", ()):
+                    if isinstance(p, jt.Var):
+                        _broadcast(p, src=0, group=self.process_group)
+        return result
+
+    def add_param_group(self, param_group):
+        self.optim.add_param_group(param_group)
+        self.param_groups = self.optim.param_groups
+
+    def consolidate_state_dict(self, to=0):
+        self._consolidated_state = self.optim.state_dict()
+
+    def state_dict(self):
+        return self.optim.state_dict()
+
+    def load_state_dict(self, state_dict):
+        return self.optim.load_state_dict(state_dict)
 
 
 class FileSystemReader:
@@ -1311,6 +1450,24 @@ def _api_rpc_shutdown(*a, **k):
     return None
 
 
+def _api_rpc_is_initialized():
+    return False
+
+
+def _api_rpc_require_initialized(func):
+    import functools
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if not _api_rpc_is_initialized():
+            raise RuntimeError(
+                "RPC has not been initialized. Call torch.distributed.rpc.init_rpc first."
+            )
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
 def _api_symmetric_memory_is_symm_mem_enabled_for_group(*a, **k):
     return False
 
@@ -1518,15 +1675,26 @@ def _install_distributed(g, registry=None):
     if rpc is None:
         rpc = _types.ModuleType("torch.distributed.rpc")
         _modules["torch.distributed.rpc"] = rpc
+    rpc.__path__ = getattr(rpc, "__path__", [])
     rpc.is_available = _api_rpc_is_available
     rpc.init_rpc = _api_rpc_init_rpc
     rpc.shutdown = _api_rpc_shutdown
+    rpc_api = _modules.get("torch.distributed.rpc.api")
+    if rpc_api is None:
+        rpc_api = _types.ModuleType("torch.distributed.rpc.api")
+        _modules["torch.distributed.rpc.api"] = rpc_api
+    rpc_api._require_initialized = _api_rpc_require_initialized
+    rpc_api._is_initialized = _api_rpc_is_initialized
+    rpc_api.init_rpc = _api_rpc_init_rpc
+    rpc_api.shutdown = _api_rpc_shutdown
+    rpc.api = rpc_api
     dist.rpc = rpc
 
     optim = _modules.get("torch.distributed.optim")
     if optim is None:
         optim = _types.ModuleType("torch.distributed.optim")
         _modules["torch.distributed.optim"] = optim
+    optim.ZeroRedundancyOptimizer = ZeroRedundancyOptimizer
     dist.optim = optim
 
 
@@ -1550,7 +1718,11 @@ def _install_distributed(g, registry=None):
         futures = _types.ModuleType("torch.futures")
         _modules["torch.futures"] = futures
     futures.Future = Future
+    futures.collect_all = _futures_collect_all
+    futures.wait_all = _futures_wait_all
     g.futures = futures
+    if not hasattr(g, "Future"):
+        g.Future = Future
 
     checkpoint = dist.checkpoint
     checkpoint.__path__ = getattr(checkpoint, "__path__", [])
@@ -1619,10 +1791,11 @@ def _install_distributed(g, registry=None):
         _modules[_m.__name__] = _m
 
     dist.Store = Store
+    dist.HashStore = HashStore
     dist.TCPStore = TCPStore
     dist.FileStore = FileStore
     dist.PrefixStore = PrefixStore
-    for name in ("Store", "TCPStore", "FileStore", "PrefixStore"):
+    for name in ("Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"):
         setattr(c10d, name, getattr(dist, name))
         setattr(g._C._distributed_c10d, name, getattr(dist, name))
 
@@ -1665,7 +1838,7 @@ def _install_distributed(g, registry=None):
          "broadcast_object_list", "gather_object", "new_group",
          "new_subgroups_by_enumeration", "get_global_rank", "get_process_group_ranks",
          "get_node_local_rank",
-         "Store", "TCPStore", "FileStore", "PrefixStore"),
+         "Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"),
         Fidelity.APPROXIMATE,
         "Reuses native ProcessGroup, store and collective owners; group, reduction "
         "and backend capability limits and existing Work semantics apply")

@@ -228,6 +228,57 @@ class _ModuleChildren(MutableMapping):
 
 
 _EMPTY_HOOK_INFO = {}
+_GLOBAL_FORWARD_PRE_HOOKS = OrderedDict()
+_GLOBAL_FORWARD_HOOKS = OrderedDict()
+_GLOBAL_HOOK_META = {}
+_GLOBAL_HOOK_LISTENERS = []
+
+
+def _notify_global_hook_listeners():
+    active = True if (_GLOBAL_FORWARD_PRE_HOOKS or _GLOBAL_FORWARD_HOOKS) else False
+    for listener in tuple(_GLOBAL_HOOK_LISTENERS):
+        listener(active)
+
+
+def register_module_forward_pre_hook(hook, *, prepend=False, with_kwargs=False):
+    if not callable(hook):
+        raise TypeError("forward pre-hook must be callable")
+    key = next(Module._hook_serial)
+    _GLOBAL_FORWARD_PRE_HOOKS[key] = hook
+    if with_kwargs:
+        _GLOBAL_HOOK_META[key] = {"with_kwargs": True}
+    if prepend:
+        _GLOBAL_FORWARD_PRE_HOOKS.move_to_end(key, last=False)
+    _notify_global_hook_listeners()
+
+    def _remove():
+        _GLOBAL_FORWARD_PRE_HOOKS.pop(key, None)
+        _GLOBAL_HOOK_META.pop(key, None)
+        _notify_global_hook_listeners()
+
+    return _RemovableHandle(_remove)
+
+
+def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, always_call=False):
+    if not callable(hook):
+        raise TypeError("forward hook must be callable")
+    key = next(Module._hook_serial)
+    _GLOBAL_FORWARD_HOOKS[key] = hook
+    if with_kwargs or always_call:
+        _GLOBAL_HOOK_META[key] = {
+            "with_kwargs": True if with_kwargs else False,
+            "always_call": True if always_call else False,
+        }
+    if prepend:
+        _GLOBAL_FORWARD_HOOKS.move_to_end(key, last=False)
+    _notify_global_hook_listeners()
+
+    def _remove():
+        _GLOBAL_FORWARD_HOOKS.pop(key, None)
+        _GLOBAL_HOOK_META.pop(key, None)
+        _notify_global_hook_listeners()
+
+    return _RemovableHandle(_remove)
 
 
 class _ModuleVars(MutableMapping):
@@ -655,6 +706,11 @@ class Module:
         """Register a hook that edits copied checkpoint state before loading."""
         return self._register_load_state_dict_pre_hook(hook, with_module=True)
 
+    def register_load_state_dict_post_hook(self, hook):
+        """Register a hook called after load_state_dict with (module, incompatible_keys)."""
+        from .state_dict_hooks import register
+        return register(self, "_load_state_dict_post_hooks", hook)
+
     @staticmethod
     def _state_dict_hook_scope(enabled):
         """Scope hook execution for internal namespace checks and native loads."""
@@ -944,6 +1000,8 @@ class Module:
         # `__call__` asks this for every module of every forward, and almost no
         # module has ever had a hook. The flag answers that case with one attribute
         # read that falls through to the class.
+        if _GLOBAL_FORWARD_PRE_HOOKS or _GLOBAL_FORWARD_HOOKS:
+            return True
         if not self._hook_table_created:
             return False
         # NB: no bool() -- ``from jittor import *`` at the top of this module
@@ -1048,8 +1106,14 @@ class Module:
         from jittor.compiler import LOG
         meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
         pre = self._hooks("_forward_pre_hooks")
-        for key, entry in list(pre.items()) if pre else ():
-            func, info = self._unpack_hook(key, entry, meta)
+        pre_entries = (
+            [(k, e, _GLOBAL_HOOK_META) for k, e in list(_GLOBAL_FORWARD_PRE_HOOKS.items())]
+            if _GLOBAL_FORWARD_PRE_HOOKS else []
+        )
+        if pre:
+            pre_entries.extend((k, e, meta) for k, e in list(pre.items()))
+        for key, entry, entry_meta in pre_entries:
+            func, info = self._unpack_hook(key, entry, entry_meta)
             # torch's forward_pre_hook convention:
             #   default:          hook(module, args) -> None | new_args
             #   with_kwargs=True: hook(module, args, kwargs) -> None | (new_args, new_kwargs)
@@ -1101,9 +1165,11 @@ class Module:
         # enforced at the parameter level (see Module.requires_grad_).
         fhooks_table = self._hooks("_forward_hooks")
         fhooks = (
-            [self._unpack_hook(k, e, meta) for k, e in fhooks_table.items()]
-            if fhooks_table else []
+            [self._unpack_hook(k, e, _GLOBAL_HOOK_META) for k, e in list(_GLOBAL_FORWARD_HOOKS.items())]
+            if _GLOBAL_FORWARD_HOOKS else []
         )
+        if fhooks_table:
+            fhooks.extend(self._unpack_hook(k, e, meta) for k, e in list(fhooks_table.items()))
         try:
             ret = self._dispatch_call(*args, **kw)
         except BaseException as exc:

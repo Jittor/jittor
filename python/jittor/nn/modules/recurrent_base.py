@@ -67,6 +67,10 @@ class RNNBase(jt.Module):
                 build_unit(f'bias_ih_l{layer}', gate_size)
                 build_unit(f'bias_hh_l{layer}', gate_size)
 
+    def flatten_parameters(self):
+        """Compact parameter layout for cuDNN; Jittor packs weights on demand."""
+        return None
+
     def _cudnn_flatten_weights(self, cudnn_mode):
         def copy_gates(param, offsets):
             nonlocal ft_weight

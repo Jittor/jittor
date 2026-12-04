@@ -1,5 +1,7 @@
 """Module-level utility APIs; installation only publishes their namespace."""
+import collections.abc as _collections_abc
 import operator as _operator
+import weakref as _weakref
 from collections import OrderedDict, defaultdict
 import json
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -141,8 +143,215 @@ class TorchDispatchMode:
     """Annotation placeholder; native dispatch does not consult this mode."""
 
 
+class UnsupportedFakeTensorException(RuntimeError):
+    """Exception raised when an op is unsupported under ``FakeTensorMode``."""
+
+
 class FakeTensorMode(_PlaceholderContext):
     """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
+
+    def is_our_fake(self, t):
+        return isinstance(t, FakeTensor) and getattr(t, "fake_mode", None) is self
+
+    def from_tensor(self, tensor, static_shapes=None, shape_env=None, **kwargs):
+        return tensor
+
+
+def _api_is_fbcode():
+    """Return False: this runtime is not Meta's internal fbcode environment."""
+    return False
+
+
+class OrderedSet(_collections_abc.MutableSet):
+    """Insertion-ordered mutable set matching ``torch.utils._ordered_set.OrderedSet``."""
+
+    __slots__ = ("_dict",)
+
+    def __init__(self, iterable=None):
+        self._dict = dict.fromkeys(iterable) if iterable is not None else {}
+
+    def __contains__(self, elem):
+        return elem in self._dict
+
+    def __iter__(self):
+        return iter(self._dict)
+
+    def __len__(self):
+        return len(self._dict)
+
+    def __reversed__(self):
+        return reversed(self._dict)
+
+    def add(self, elem):
+        self._dict[elem] = None
+
+    def discard(self, elem):
+        self._dict.pop(elem, None)
+
+    def clear(self):
+        self._dict.clear()
+
+    def copy(self):
+        return OrderedSet(self._dict)
+
+    def update(self, *others):
+        for other in others:
+            for elem in other:
+                self._dict[elem] = None
+
+    def difference_update(self, *others):
+        for other in others:
+            for elem in other:
+                self._dict.pop(elem, None)
+
+    def intersection_update(self, *others):
+        for other in others:
+            other_set = other if isinstance(other, (set, frozenset, OrderedSet)) else set(other)
+            self._dict = {k: None for k in self._dict if k in other_set}
+
+    def union(self, *others):
+        res = self.copy()
+        res.update(*others)
+        return res
+
+    def intersection(self, *others):
+        res = self.copy()
+        res.intersection_update(*others)
+        return res
+
+    def difference(self, *others):
+        res = self.copy()
+        res.difference_update(*others)
+        return res
+
+    def __repr__(self):
+        if not self._dict:
+            return "OrderedSet()"
+        return "OrderedSet(%r)" % (list(self._dict.keys()),)
+
+    def __eq__(self, other):
+        if isinstance(other, OrderedSet):
+            return len(self._dict) == len(other._dict) and self._dict.keys() == other._dict.keys()
+        if isinstance(other, (set, frozenset, _collections_abc.Set)):
+            return self._dict.keys() == other
+        return NotImplemented
+
+
+class WeakIdRef(_weakref.ref):
+    """Weak reference hashed and compared by referent identity."""
+
+    __slots__ = ("_id",)
+
+    def __new__(cls, key, callback=None):
+        self = super().__new__(cls, key, callback)
+        self._id = id(key)
+        return self
+
+    def __init__(self, key, callback=None):
+        pass
+
+    def __call__(self):
+        return super().__call__()
+
+    def __hash__(self):
+        return self._id
+
+    def __eq__(self, other):
+        a = self()
+        b = other() if isinstance(other, WeakIdRef) else None
+        if a is not None and b is not None:
+            return a is b
+        return self is other
+
+
+class WeakIdKeyDictionary(_collections_abc.MutableMapping):
+    """Weak key dictionary keyed by object identity, matching ``torch.utils.weak.WeakIdKeyDictionary``."""
+
+    def __init__(self, dict=None, ref_type=WeakIdRef):
+        self.data = {}
+        self.ref_type = ref_type
+        self._remove = self._make_remove()
+        if dict is not None:
+            self.update(dict)
+
+    def _make_remove(self):
+        self_ref = _weakref.ref(self)
+
+        def remove(k):
+            d = self_ref()
+            if d is not None:
+                d.data.pop(k, None)
+
+        return remove
+
+    def __delitem__(self, key):
+        del self.data[self.ref_type(key)]
+
+    def __getitem__(self, key):
+        return self.data[self.ref_type(key)]
+
+    def __len__(self):
+        return len(self.data)
+
+    def __iter__(self):
+        for ref in list(self.data.keys()):
+            obj = ref()
+            if obj is not None:
+                yield obj
+
+    def __contains__(self, key):
+        try:
+            wr = self.ref_type(key)
+        except TypeError:
+            return False
+        return wr in self.data
+
+    def __setitem__(self, key, value):
+        self.data[self.ref_type(key, self._remove)] = value
+
+    def copy(self):
+        new = WeakIdKeyDictionary(ref_type=self.ref_type)
+        for key, value in self.items():
+            new[key] = value
+        return new
+
+    def keyrefs(self):
+        return list(self.data.keys())
+
+
+class Thunk:
+    """Lazy one-shot computation wrapper matching ``torch.utils._thunk.Thunk``."""
+
+    __slots__ = ("f", "r")
+
+    def __init__(self, f):
+        self.f = f
+        self.r = None
+
+    def force(self):
+        if self.f is not None:
+            self.r = self.f()
+            self.f = None
+        return self.r
+
+    def has_computed(self):
+        return self.f is None
+
+
+def _device_constructors():
+    """Return the frozenset of tensor-creation factory functions on ``torch``."""
+    target = _utilities_context().target_namespace
+    names = (
+        "empty", "empty_strided", "empty_quantized", "zeros", "ones", "full",
+        "rand", "randn", "randint", "randperm", "arange", "range",
+        "linspace", "logspace", "eye", "tensor", "as_tensor", "scalar_tensor",
+        "sparse_coo_tensor", "tril_indices", "triu_indices",
+        "bartlett_window", "blackman_window", "hamming_window",
+        "hann_window", "kaiser_window", "normal",
+    )
+    return frozenset(
+        getattr(target, name) for name in names if hasattr(target, name)
+    )
 
 
 
@@ -257,6 +466,79 @@ def _load_state_dict_from_url(url, model_dir=None, map_location=None, progress=T
     return _utilities_context().target_namespace.load(cached_file, map_location=map_location, weights_only=weights_only)
 
 
+class _HParamSummary:
+    """Structured fallback summary container when tensorboardX/tensorboard is absent."""
+
+    def __init__(self, tag, data):
+        self.tag = tag
+        self.data = data
+
+    def __repr__(self):
+        return f"_HParamSummary(tag={self.tag!r}, data={self.data!r})"
+
+
+def _tensorboard_summary_hparams(hparam_dict=None, metric_dict=None, hparam_domain_discrete=None, run_name=None):
+    """``torch.utils.tensorboard.summary.hparams``."""
+    try:
+        from tensorboardX.summary import hparams as _real_hparams
+        return _real_hparams(
+            hparam_dict=hparam_dict,
+            metric_dict=metric_dict,
+            hparam_domain_discrete=hparam_domain_discrete,
+            run_name=run_name,
+        )
+    except EXPECTED as exc:
+        swallowed("torch/installers/utilities.py _tensorboard_summary_hparams: from tensorboardX.summary import hparams", exc)
+    if hparam_dict is None or not isinstance(hparam_dict, dict):
+        raise TypeError("hparam_dict should be a dictionary")
+    if metric_dict is None or not isinstance(metric_dict, dict):
+        raise TypeError("metric_dict should be a dictionary")
+    exp = _HParamSummary("experiment", {"hparams": dict(hparam_dict), "metrics": dict(metric_dict), "domain_discrete": hparam_domain_discrete})
+    ssi = _HParamSummary("session_start_info", {"hparams": dict(hparam_dict), "run_name": run_name})
+    sei = _HParamSummary("session_end_info", {"status": "STATUS_SUCCESS"})
+    return exp, ssi, sei
+
+
+class DeviceContext:
+    """``torch.utils._device.DeviceContext``: scoped default device override."""
+
+    def __init__(self, device):
+        target = get_install_context(jt).target_namespace
+        self.device = target.device(device)
+        self._prev_device = None
+
+    def __enter__(self):
+        target = get_install_context(jt).target_namespace
+        self._prev_device = target.get_default_device() if hasattr(target, "get_default_device") else None
+        self._flag_scope = jt.flag_scope(use_cuda=int(getattr(jt.flags, "use_cuda", 0)))
+        self._flag_scope.__enter__()
+        if hasattr(target, "set_default_device"):
+            target.set_default_device(self.device)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        target = get_install_context(jt).target_namespace
+        try:
+            if hasattr(target, "set_default_device"):
+                target.set_default_device(self._prev_device if self._prev_device is not None else "cpu")
+        finally:
+            if getattr(self, "_flag_scope", None) is not None:
+                self._flag_scope.__exit__(exc_type, exc_val, exc_tb)
+                self._flag_scope = None
+        return False
+
+
+def device_decorator(device, func):
+    import functools
+
+    @functools.wraps(func)
+    def _wrapped(*args, **kwargs):
+        with DeviceContext(device):
+            return func(*args, **kwargs)
+
+    return _wrapped
+
+
 def _real_summary_writer():
     """The genuine tensorboard writer, if one is installed.
 
@@ -312,6 +594,7 @@ class SummaryWriter:
     def add_graph(self, *a, **k): return None
     def add_histogram(self, *a, **k): return None
     def add_text(self, *a, **k): return None
+    def add_embedding(self, *a, **k): return None
     def flush(self): return None
     def close(self): return None
     def __enter__(self): return self
@@ -329,6 +612,8 @@ class _UtilsNS(_types2.ModuleType):
 
 
 class LeafSpec:
+    num_leaves = 1
+
     def __eq__(self, other):
         return type(self) is type(other)
 
@@ -341,6 +626,7 @@ class TreeSpec:
         self.type = type
         self.context = context
         self.children_specs = list(children_specs)
+        self.num_leaves = sum(getattr(c, "num_leaves", 1) for c in self.children_specs)
 
     def __eq__(self, other):
         if self is other:
@@ -497,6 +783,77 @@ def _treespec_dumps(treespec, protocol=None):
     return json.dumps([1, encode(treespec)])
 
 
+def _treespec_loads(serialized):
+    """Deserialize a ``TreeSpec`` JSON string produced by ``treespec_dumps``."""
+    import importlib
+    raw = json.loads(serialized)
+    if not isinstance(raw, list) or len(raw) != 2 or raw[0] != 1:
+        raise ValueError(f"Unsupported serialized TreeSpec format: {raw!r}")
+    nodes = _utilities_context().state["pytree_nodes"]
+    builtin_types = {
+        "builtins.list": list,
+        "builtins.tuple": tuple,
+        "builtins.dict": dict,
+        "collections.OrderedDict": OrderedDict,
+        "collections.defaultdict": defaultdict,
+    }
+    by_name = dict(builtin_types)
+    for node_cls, node_def in nodes.items():
+        sname = getattr(node_def, "serialized_type_name", None)
+        if sname:
+            by_name[sname] = node_cls
+
+    def decode(data):
+        tname = data["type"]
+        if tname is None:
+            return LeafSpec()
+        node_cls = by_name.get(tname)
+        if node_cls is None:
+            raise NotImplementedError(f"Unknown serialized TreeSpec type: {tname!r}")
+        node_def = nodes.get(node_cls)
+        from_dump = getattr(node_def, "from_dumpable_context", None)
+        raw_ctx = data["context"]
+        if from_dump is not None:
+            ctx = from_dump(raw_ctx)
+        elif node_cls is defaultdict and isinstance(raw_ctx, dict):
+            mod = importlib.import_module(raw_ctx["default_factory_module"])
+            factory = getattr(mod, raw_ctx["default_factory_name"])
+            ctx = (factory, raw_ctx["dict_context"])
+        elif isinstance(raw_ctx, str):
+            ctx = json.loads(raw_ctx)
+        else:
+            ctx = raw_ctx
+        children = [decode(c) for c in data["children_spec"]]
+        return TreeSpec(node_cls, ctx, children)
+
+    return decode(raw[1])
+
+
+def _broadcast_to_and_flatten(tree, treespec):
+    """Prefix-broadcast ``tree`` to match ``treespec`` and return flattened leaves, or ``None``."""
+    if _tree_is_leaf(tree):
+        return [tree] * getattr(treespec, "num_leaves", 1)
+    if isinstance(treespec, LeafSpec):
+        return None
+    node_type = _get_node_type(tree)
+    if node_type is not treespec.type:
+        return None
+    nodes = _utilities_context().state["pytree_nodes"]
+    node_def = nodes.get(node_type)
+    if node_def is None:
+        return None
+    children, context = node_def.flatten_fn(tree)
+    if context != treespec.context or len(children) != len(treespec.children_specs):
+        return None
+    out = []
+    for child, child_spec in zip(children, treespec.children_specs):
+        sub = _broadcast_to_and_flatten(child, child_spec)
+        if sub is None:
+            return None
+        out.extend(sub)
+    return out
+
+
 def _tree_flatten(x):
     leaves = []
     def rec(o):
@@ -600,8 +957,44 @@ class RemovableHandle:
         return False
 
 
-def _dlpack_not_implemented(*args, **kwargs):
-    raise NotImplementedError("torch.utils.dlpack is not implemented by jittor torch_compat")
+class DLDeviceType:
+    """DLPack device type enum matching ``torch.utils.dlpack.DLDeviceType``."""
+    kDLCPU = 1
+    kDLCUDA = 2
+    kDLCUDAHost = 3
+    kDLOpenCL = 4
+    kDLVulkan = 7
+    kDLMetal = 8
+    kDLVPI = 9
+    kDLROCM = 10
+    kDLROCMHost = 11
+    kDLExtDev = 12
+    kDLCUDAManaged = 13
+    kDLOneAPI = 14
+    kDLWebGPU = 15
+    kDLHexagon = 16
+
+
+def to_dlpack(tensor):
+    """Export a tensor to a DLPack capsule via Jittor's native C++ DLPack owner."""
+    return jt.to_dlpack(tensor)
+
+
+def from_dlpack(ext_tensor, *, device=None, copy=None):
+    """Import a tensor from a DLPack capsule or ``__dlpack__`` producer."""
+    from ..frontend import tensor_frontend
+    from ..types import _make_cpu_resident
+    target = get_install_context(jt).target_namespace
+    with tensor_frontend(target.Tensor, default_placement=False):
+        result = jt.from_dlpack(ext_tensor, copy=copy)
+        if not isinstance(result, target.Tensor):
+            result = target.Tensor(result)
+            result.stop_grad()
+    if result.dlpack_device()[0] == DLDeviceType.kDLCPU:
+        result = _make_cpu_resident(result, inplace=True)
+    if device is not None:
+        result = result.to(device=device)
+    return result
 
 
 class FlopCounterMode:
@@ -622,12 +1015,75 @@ class FlopCounterMode:
         return {}
 
 
-def assert_close(actual, expected, rtol=1e-5, atol=1e-8, **kwargs):
+def _to_numpy_for_compare(value):
     import numpy as np
+    if isinstance(value, jt.Var):
+        name = str(value.dtype)
+        if "bfloat16" in name:
+            return value.float().numpy()
+        return value.numpy()
+    if hasattr(value, "numpy") and callable(value.numpy):
+        return value.numpy()
+    return np.asarray(value)
 
-    actual = actual.numpy() if hasattr(actual, "numpy") else actual
-    expected = expected.numpy() if hasattr(expected, "numpy") else expected
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+
+def _default_close_tolerances(dtype, legacy=False):
+    import numpy as np
+    dt = np.dtype(dtype)
+    if dt == np.float16:
+        return (1e-3, 1e-3) if legacy else (1e-3, 1e-5)
+    if dt in (np.float32, np.complex64):
+        return (1e-4, 1e-5) if legacy else (1.3e-6, 1e-5)
+    if dt in (np.float64, np.complex128):
+        return (1e-5, 1e-8) if legacy else (1e-7, 1e-7)
+    return (0.0, 0.0)
+
+
+def assert_close(actual, expected, *, rtol=None, atol=None, equal_nan=False,
+                 check_device=True, check_dtype=True, check_layout=True,
+                 check_stride=False, msg=None, **kwargs):
+    import numpy as np
+    if isinstance(actual, jt.Var) and isinstance(expected, jt.Var):
+        if check_dtype and actual.dtype != expected.dtype:
+            raise AssertionError(
+                msg if isinstance(msg, str) and msg
+                else f"Tensor dtype mismatch: {actual.dtype} != {expected.dtype}"
+            )
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
+    if (rtol is None) != (atol is None):
+        raise ValueError("Both rtol and atol must be specified or both omitted")
+    if rtol is None:
+        is_bf16 = (
+            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
+            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
+        )
+        if is_bf16:
+            rtol, atol = 1.6e-2, 1e-5
+        else:
+            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=False)
+    err_msg = msg(a, b) if callable(msg) else (msg or "")
+    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=err_msg)
+
+
+def assert_allclose(actual, expected, rtol=None, atol=None, equal_nan=True, msg=""):
+    import numpy as np
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
+    if rtol is None and atol is None:
+        is_bf16 = (
+            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
+            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
+        )
+        if is_bf16:
+            rtol, atol = 1.6e-2, 1e-5
+        else:
+            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=True)
+    elif rtol is None:
+        rtol = 1e-5
+    elif atol is None:
+        atol = 1e-8
+    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=msg or "")
 
 
 load_url = _load_state_dict_from_url
@@ -647,6 +1103,28 @@ def _api_tutils__rebuild_parameter(data, requires_grad=True, *a, **k):
 
 def _api_tutils__rebuild_parameter_with_state(data, requires_grad=True, backward_hooks=None, state=None):
     return _torch_make_parameter(data, requires_grad)
+
+
+def _api_tutils__element_size(dtype):
+    """Return byte size of ``dtype``, matching ``torch._utils._element_size``."""
+    from ..wrapper_subclass import _dtype_element_size
+    return _dtype_element_size(dtype)
+
+
+def _rebuild_from_type_v2(func, new_type, args, state):
+    """Rebuild a tensor or tensor subclass via ``func(*args)`` and restore ``state``."""
+    ret = func(*args)
+    if state:
+        _set_obj_state(ret, state)
+    if new_type is not None and isinstance(new_type, type) and not isinstance(ret, new_type):
+        if hasattr(new_type, "_make_subclass"):
+            ret = new_type._make_subclass(new_type, ret, getattr(ret, "requires_grad", False))
+    return ret
+
+
+def _api_python_dispatch__disable_current_modes():
+    import contextlib as _cl
+    return _cl.nullcontext()
 
 
 def _api_hub_get_dir():
@@ -711,6 +1189,10 @@ def _api_fake_tensor_is_fake(tensor=None):
     return False
 
 
+def _api_fake_tensor_maybe_get_fake_mode(t):
+    return getattr(t, "fake_mode", None)
+
+
 def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
     return None
 
@@ -758,14 +1240,14 @@ _UTILITY_PLACEHOLDERS = frozenset((
     _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
     _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
-    _dlpack_not_implemented, load_url,
+    load_url,
 ))
 
 
 def _register_utility_fidelity(ctx):
     namespaces = [("torch", ctx.target_namespace)]
     namespaces.extend((name, module) for name, module in ctx.registry.module_map.items()
-                      if name in ("torch._utils", "torch.hub", "torch.profiler", "torch.testing")
+                      if name in ("torch._utils", "torch._environment", "torch.hub", "torch.profiler", "torch.testing")
                       or name.startswith(("torch.utils", "torch._subclasses")))
     for namespace, module in namespaces:
         for name, implementation in tuple(vars(module).items()):
@@ -871,9 +1353,17 @@ def install(ctx):
     _tutils._rebuild_parameter = _api_tutils__rebuild_parameter
     _tutils._rebuild_parameter_with_state = _api_tutils__rebuild_parameter_with_state
     _tutils._set_obj_state = _set_obj_state
+    _tutils._element_size = _api_tutils__element_size
     _modules["torch._utils"] = _tutils
     _tutils.is_compiling = _is_compiling
     g._utils = _tutils
+
+    if "torch._tensor" not in _modules:
+        _ttensor = _types2.ModuleType("torch._tensor")
+        _ttensor.Tensor = getattr(g, "Tensor", jt.Var)
+        _ttensor._rebuild_from_type_v2 = _rebuild_from_type_v2
+        _modules["torch._tensor"] = _ttensor
+    g._tensor = _modules["torch._tensor"]
 
     # PyTorch also publishes these helpers through the private C namespace.
     # DeepSpeed ZenFlow uses that spelling directly. Keep both owners pointed
@@ -916,10 +1406,13 @@ def install(ctx):
 
     if "torch.utils.tensorboard" not in _modules:
         _tb = _types2.ModuleType("torch.utils.tensorboard")
-
-
+        _tb.__path__ = []
         _tb.SummaryWriter = SummaryWriter
+        _tb_summary = _types2.ModuleType("torch.utils.tensorboard.summary")
+        _tb_summary.hparams = _tensorboard_summary_hparams
+        _tb.summary = _tb_summary
         _modules["torch.utils.tensorboard"] = _tb
+        _modules["torch.utils.tensorboard.summary"] = _tb_summary
 
     _install_amp_namespace(g, _modules)
 
@@ -943,6 +1436,35 @@ def install(ctx):
     g.utils._triton = _modules["torch.utils._triton"]
     if "torch.utils.tensorboard" in _modules:
         g.utils.tensorboard = _modules["torch.utils.tensorboard"]
+    if "torch.utils._device" not in _modules:
+        _device_mod = _types2.ModuleType("torch.utils._device")
+        _device_mod.DeviceContext = DeviceContext
+        _device_mod.device_decorator = device_decorator
+        _device_mod._device_constructors = _device_constructors
+        _device_mod.CURRENT_DEVICE = None
+        _modules["torch.utils._device"] = _device_mod
+    g.utils._device = _modules["torch.utils._device"]
+    if "torch.utils._ordered_set" not in _modules:
+        _ordered_set_mod = _types2.ModuleType("torch.utils._ordered_set")
+        _ordered_set_mod.OrderedSet = OrderedSet
+        _modules["torch.utils._ordered_set"] = _ordered_set_mod
+    g.utils._ordered_set = _modules["torch.utils._ordered_set"]
+    if "torch.utils.weak" not in _modules:
+        _weak_mod = _types2.ModuleType("torch.utils.weak")
+        _weak_mod.WeakIdRef = WeakIdRef
+        _weak_mod.WeakIdKeyDictionary = WeakIdKeyDictionary
+        _modules["torch.utils.weak"] = _weak_mod
+    g.utils.weak = _modules["torch.utils.weak"]
+    if "torch.utils._thunk" not in _modules:
+        _thunk_mod = _types2.ModuleType("torch.utils._thunk")
+        _thunk_mod.Thunk = Thunk
+        _modules["torch.utils._thunk"] = _thunk_mod
+    g.utils._thunk = _modules["torch.utils._thunk"]
+    if "torch._environment" not in _modules:
+        _env_mod = _types2.ModuleType("torch._environment")
+        _env_mod.is_fbcode = _api_is_fbcode
+        _modules["torch._environment"] = _env_mod
+    g._environment = _modules["torch._environment"]
     if "torch.utils._pytree" not in _modules:
         _pytree = _types2.ModuleType("torch.utils._pytree")
         SUPPORTED_NODES = {
@@ -968,6 +1490,8 @@ def install(ctx):
         _pytree.tree_is_leaf = _tree_is_leaf
         _pytree._is_leaf = _tree_is_leaf
         _pytree.treespec_dumps = _treespec_dumps
+        _pytree.treespec_loads = _treespec_loads
+        _pytree._broadcast_to_and_flatten = _broadcast_to_and_flatten
         _pytree._list_flatten = _list_flatten
         _pytree._list_unflatten = _list_unflatten
         _pytree._list_flatten_with_keys = _list_flatten_with_keys
@@ -1003,20 +1527,24 @@ def install(ctx):
     g.utils.hooks = _modules["torch.utils.hooks"]
     if "torch.utils.dlpack" not in _modules:
         _dlpack = _types2.ModuleType("torch.utils.dlpack")
-        _dlpack.from_dlpack = _dlpack_not_implemented
-        _dlpack.to_dlpack = _dlpack_not_implemented
+        _dlpack.DLDeviceType = DLDeviceType
+        _dlpack.from_dlpack = from_dlpack
+        _dlpack.to_dlpack = to_dlpack
         _modules["torch.utils.dlpack"] = _dlpack
     g.utils.dlpack = _modules["torch.utils.dlpack"]
+    g.from_dlpack = from_dlpack
     if "torch._subclasses.fake_tensor" not in _modules:
         _subclasses = _types2.ModuleType("torch._subclasses")
         _fake_tensor = _types2.ModuleType("torch._subclasses.fake_tensor")
         _functional_tensor = _types2.ModuleType("torch._subclasses.functional_tensor")
         _fake_tensor.FakeTensor = FakeTensor
         _fake_tensor.FakeTensorMode = FakeTensorMode
+        _fake_tensor.UnsupportedFakeTensorException = UnsupportedFakeTensorException
         _fake_tensor.unset_fake_temporarily = (
             _api_fake_tensor_unset_fake_temporarily
         )
         _fake_tensor.is_fake = _api_fake_tensor_is_fake
+        _fake_tensor.maybe_get_fake_mode = _api_fake_tensor_maybe_get_fake_mode
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor
@@ -1024,6 +1552,7 @@ def install(ctx):
         # from whichever of the two spellings it was written against.
         _subclasses.FakeTensor = _fake_tensor.FakeTensor
         _subclasses.FakeTensorMode = _fake_tensor.FakeTensorMode
+        _subclasses.UnsupportedFakeTensorException = UnsupportedFakeTensorException
         _subclasses.FunctionalTensor = _functional_tensor.FunctionalTensor
         _modules["torch._subclasses"] = _subclasses
         _modules["torch._subclasses.fake_tensor"] = _fake_tensor
@@ -1098,8 +1627,9 @@ def install_parity(ctx):
     module = registry.ensure
     testing = module("torch.testing")
     if not hasattr(testing, "assert_close"):
-
         testing.assert_close = assert_close
+    if not hasattr(testing, "assert_allclose"):
+        testing.assert_allclose = assert_allclose
     g.testing = testing
 
     model_zoo = module("torch.utils.model_zoo")
@@ -1113,6 +1643,7 @@ def install_parity(ctx):
         python_dispatch, "TorchDispatchMode", TorchDispatchMode
     )
     python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
+    python_dispatch._disable_current_modes = _api_python_dispatch__disable_current_modes
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
     g.utils._python_dispatch = python_dispatch
     _register_utility_fidelity(ctx)

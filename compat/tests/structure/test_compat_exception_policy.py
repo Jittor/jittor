@@ -170,6 +170,24 @@ def _forwards_worker_failure(path, handler):
             and (len(handler.body) == 1 or isinstance(handler.body[1], ast.Return)))
 
 
+def _forwards_future_failure(path, handler):
+    """Future.then must deliver arbitrary user callback errors to its waiter."""
+    if path != _COMPAT / "torch" / "installers" / "distributed.py" or not handler.name:
+        return False
+    block = handler._policy_parent
+    complete = block._policy_parent
+    method = complete._policy_parent
+    if not (isinstance(complete, ast.FunctionDef) and complete.name == "complete"
+            and isinstance(method, ast.FunctionDef) and method.name == "then"
+            and isinstance(method._policy_parent, ast.ClassDef) and method._policy_parent.name == "Future"):
+        return False
+    expected = ast.parse(f"result_future.set_exception({handler.name})").body[0]
+    returned = method.body[-1]
+    return (len(handler.body) == 1 and ast.dump(handler.body[0]) == ast.dump(expected)
+            and isinstance(returned, ast.Return) and isinstance(returned.value, ast.Name)
+            and returned.value.id == "result_future")
+
+
 def _records(handler):
     return any(isinstance(node, ast.Call)
                and isinstance(node.func, ast.Name)
@@ -233,7 +251,8 @@ class TestCompatExceptionPolicy(unittest.TestCase):
     def test_no_handler_catches_exception_at_large(self):
         offenders = [_where(path, handler) for path, handler in _handlers()
                      if _is_broad(handler) and not _only_reraises(handler)
-                     and not _forwards_worker_failure(path, handler)]
+                     and not _forwards_worker_failure(path, handler)
+                     and not _forwards_future_failure(path, handler)]
         self.assertEqual(
             offenders, [],
             "name the exceptions the block can raise, or use the declared "

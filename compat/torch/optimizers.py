@@ -19,6 +19,9 @@ def _unsupported_optimizer(name):
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from collections.abc import Mapping
+from typing import Any, Dict
+
+StateDict = Dict[str, Any]
 
 import jittor as jt
 import numpy as np
@@ -31,6 +34,7 @@ from .. import optimizer_kinds as _optimizer_kinds
 from .tensor_state import get_tensor_state
 
 
+from .optimizer_state import _state_setter
 from .optimizer_api import (
     adam_step, adamw_step, _STEP_APIS, _INITIALIZER_APIS,
     _state_getter, _lbfgs_type,
@@ -153,6 +157,7 @@ def _install_optimizers(g, registry=None):
             _modules["torch.optim.optimizer"] = _optim_sub
         _optim_sub.Optimizer = Base
         _optim_sub.ParamsT = object
+        _optim_sub.StateDict = StateDict
         _optim_sub.required = _OPTIMIZER_REQUIRED
         for _name in ("DeviceDict", "_default_to_fused_or_foreach",
                       "_disable_dynamo_if_unsupported",
@@ -172,7 +177,7 @@ def _install_optimizers(g, registry=None):
     # exp_avg_sq via mask/cat, del old key, set new key after replacing the param).
     if not hasattr(Base, "_torch_state_installed"):
         Base._OptState = _OptState
-        Base.state = property(_state_getter)
+        Base.state = property(_state_getter, _state_setter)
         Base._torch_state_installed = True
     if not getattr(Base, "_torch_state_dict_wrapped", False):
         _native_load_state_dict = Base.load_state_dict
@@ -247,6 +252,7 @@ def _install_optimizers(g, registry=None):
         _modules["torch.optim.optimizer"] = _optim_sub
     _optim_sub.Optimizer = Base
     _optim_sub.ParamsT = object
+    _optim_sub.StateDict = StateDict
     _optim_sub.required = _OPTIMIZER_REQUIRED
     for _name in ("DeviceDict", "_default_to_fused_or_foreach",
                   "_disable_dynamo_if_unsupported",

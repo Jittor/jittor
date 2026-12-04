@@ -304,3 +304,14 @@ class _OptState:
         return _ParamState(self, param, {})
     def get_state_dict_key(self, param):
         return self._find(param)
+
+
+def _state_setter(self, value):
+    if not isinstance(value, Mapping):
+        raise TypeError("optimizer state must be a mapping")
+    view = self.state
+    for param in list(view.keys()):
+        del view[param]
+    _optimizer_extra_state(self).clear()
+    for param, entry in value.items():
+        view[param] = entry

@@ -33,7 +33,7 @@ def _prefers_half():
 
 
 def _pair(value):
-    return value if isinstance(value, tuple) else (value, value)
+    return tuple(value) if isinstance(value, (tuple, list)) else (value, value)
 
 
 def _onednn_conv_ops():

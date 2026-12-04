@@ -294,12 +294,43 @@ def _torch_setitem(self, slices, value):
     if _try_scalar_slice_fill(self, slices, value):
         return self
     slices = _normalize_index_sequence(slices)
+    slices = _normalize_getitem_index(self, slices)
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _orig_setitem = _native['_orig_setitem']
     slices = _drop_trailing_full_slices(self, slices)
     slices = _align_advanced_index(self, slices)
     self._check_inplace_autograd()
+    # PyTorch 0-D bool mask indexing selects shape (1, *self.shape) when True
+    # and (0, *self.shape) when False. Native setitem rejects data_dim > out_dim
+    # (setitem_op.cc:192) for both 0-D targets and empty (0, *self.shape) RHS.
+    if (isinstance(slices, _NativeVar)
+            and slices.ndim == 0
+            and _jittor_dtype_name(slices.dtype) in ("bool", "uint8")):
+        selected = bool(slices.item())
+        if not selected:
+            if isinstance(value, _NativeVar):
+                vshape = tuple(int(d) for d in value.shape)
+                expected = (0,) + tuple(int(d) for d in self.shape)
+                if len(vshape) > len(expected):
+                    raise RuntimeError(
+                        f"shape mismatch: value tensor of shape {vshape} cannot be broadcast to indexing result of shape {expected}"
+                    )
+            return self
+        if isinstance(value, _NativeVar):
+            if _var_is_cpu_resident(value) and not _var_is_cpu_resident(self):
+                value = _make_cuda_resident(value)
+            elif not _var_is_cpu_resident(value) and _var_is_cpu_resident(self):
+                value = _make_cpu_resident(value)
+            if value.ndim > self.ndim:
+                value = _strip_assignment_leading_axes(value, self.ndim)
+            updated = value.cast(self.dtype)
+            if tuple(updated.shape) != tuple(self.shape):
+                updated = updated.broadcast(self.shape)
+            _ip(self, updated, preserve_storage=True)
+        else:
+            _ip(self, _owner.jt.full(self.shape, value, dtype=self.dtype), preserve_storage=True)
+        return self
     # Jittor's indexed-assignment backward exposes one gradient row per
     # selected position when a rank-1 parameter is assigned through a lower
     # rank boolean mask (for example Wav2Vec2 SpecAugment's
@@ -361,10 +392,17 @@ def _torch_setitem(self, slices, value):
             value = _make_cpu_resident(value)
         if value.ndim and value.shape[0] == 1:
             parts = slices if isinstance(slices, tuple) else (slices,)
-            if all(not isinstance(part, tuple) and _is_basic_index(part) for part in parts):
+            def _is_scalar_int_var(item):
+                return (isinstance(item, _NativeVar) and item.ndim == 0
+                        and _jittor_dtype_name(item.dtype).startswith(("int", "uint")))
+            if all(not isinstance(part, tuple) and (_is_basic_index(part) or _is_scalar_int_var(part))
+                   for part in parts):
                 # Integer indices remove axes and None inserts axes. Slices
                 # and Ellipsis preserve the rank of the axes they select.
-                removed = sum(isinstance(part, _owner.numbers.Integral) for part in parts)
+                removed = sum(
+                    isinstance(part, _owner.numbers.Integral) or _is_scalar_int_var(part)
+                    for part in parts
+                )
                 inserted = sum(part is None for part in parts)
                 region_rank = self.ndim - removed + inserted
                 if region_rank >= 0:
@@ -373,8 +411,8 @@ def _torch_setitem(self, slices, value):
         mask = slices
         if isinstance(mask, _NativeVar) and _jittor_dtype_name(mask.dtype) in ("bool", "uint8") \
                 and isinstance(value, _NativeVar) \
-                and len(mask.shape) < len(self.shape):
-            # Region selected by a lower-rank bool mask has shape
+                and 0 < len(mask.shape) <= len(self.shape):
+            # Region selected by a bool mask has shape
             # (N, *self.shape[mask.ndim:]). Drop only provably redundant
             # leading singleton axes from value until ranks agree.
             region_rank = 1 + (len(self.shape) - len(mask.shape))
@@ -789,13 +827,17 @@ def _comparison_operand(other):
                               _owner.np.number, _owner.np.bool_))
 
 
-def _torch_eq(input, other):
+def _torch_eq(input, other, *, out=None):
     if not _comparison_operand(other):
         raise TypeError("eq(): other must be a Tensor or Number, not " + type(other).__name__)
-    return _binary_native('__eq__', input, other)
+    res = _binary_native('__eq__', input, other)
+    if out is not None:
+        out.assign(res.cast(out.dtype))
+        return out
+    return res
 
 
-def _torch_ne(input, other):
+def _torch_ne(input, other, *, out=None):
     if not _comparison_operand(other):
         raise TypeError("ne(): other must be a Tensor or Number, not " + type(other).__name__)
     if (input is other and isinstance(input, _NativeVar)
@@ -805,14 +847,22 @@ def _torch_ne(input, other):
         # building subtraction and duplicate NaN-classification graphs.
         # Other holders use the native elementwise comparison below.
         with _new_scope(input, None):
-            return _owner.jt.isnan(input)
+            res = _owner.jt.isnan(input)
+        if out is not None:
+            out.assign(res.cast(out.dtype))
+            return out
+        return res
     # Arithmetic emulation overflows at the minimum signed integer and
     # allocates intermediate scalar tensors. The native predicate compares
     # values directly, retaining its frontend and placement policies.
     if type(other) in (bool, int, float) and other == 0:
         # Zero is exact in every numeric dtype; no promoted scalar is needed
         # for the truth conversion used by all/any and mask construction.
-        return _binary_native('__ne__', input, other)
+        res = _binary_native('__ne__', input, other)
+        if out is not None:
+            out.assign(res.cast(out.dtype))
+            return out
+        return res
     context = get_install_context(_owner.jt)
     dtype = _owner._dtype_to_str(context.target_namespace.result_type(input, other))
     a = input
@@ -836,7 +886,11 @@ def _torch_ne(input, other):
         a = a.cast(dtype)
     if _jittor_dtype_name(b.dtype) != dtype:
         b = b.cast(dtype)
-    return _binary_native('__ne__', a, b, context.state["tensor_native_api"])
+    res = _binary_native('__ne__', a, b, context.state["tensor_native_api"])
+    if out is not None:
+        out.assign(res.cast(out.dtype))
+        return out
+    return res
 
 
 def _nonzero(self, as_tuple=False, **kw):
@@ -1080,7 +1134,8 @@ def _normalize_getitem_index(data, index):
     if isinstance(index, _owner.np.ndarray) and index.ndim:
         if index.dtype.kind not in ("b", "i", "u"):
             return index
-        return _owner.jt.array(index, dtype=str(index.dtype))
+        torch = get_install_context(_owner.jt).target_namespace
+        return torch.as_tensor(index, device=data.device)
     if isinstance(index, tuple):
         return tuple(_normalize_getitem_index(data, item) for item in index)
     return index
@@ -1142,6 +1197,52 @@ def _torch_getitem(self, slices):
         native_getitem = context.state["tensor_native_api"]["_orig_getitem"]
         indices = _nonzero(slices, as_tuple=True)[0]
         out = native_getitem(self.unsqueeze(0), indices)
+        if isinstance(out, _NativeVar) and _owner._var_has_cpu_residency_hint(self):
+            out = _owner._mark_cpu_like(out, self)
+        return out
+    if (isinstance(slices, tuple)
+            and any(isinstance(item, _NativeVar) and item.ndim == 0
+                    and _jittor_dtype_name(item.dtype) == "bool"
+                    for item in slices)):
+        # In PyTorch, a 0-D bool tensor inside a tuple index consumes 0 dims
+        # of `self` and inserts a selection axis of size 1 (True) or 0 (False)
+        # at its position. Expand `self` with a size-1 axis at each 0-D bool
+        # position and replace the scalar bool with its 1-D nonzero index.
+        expanded = self
+        new_slices = []
+        axis = 0
+        # Count explicit non-None, non-0D-bool, non-Ellipsis dim consumers for Ellipsis expansion
+        def _is_0d_bool(obj):
+            return (isinstance(obj, _NativeVar) and obj.ndim == 0
+                    and _jittor_dtype_name(obj.dtype) == "bool")
+        non_ellipsis_consumed = 0
+        for item in slices:
+            if item is None or item is Ellipsis or _is_0d_bool(item):
+                continue
+            if isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) == "bool":
+                non_ellipsis_consumed += item.ndim
+            else:
+                non_ellipsis_consumed += 1
+        ellipsis_dims = max(0, self.ndim - non_ellipsis_consumed)
+        for item in slices:
+            if _is_0d_bool(item):
+                expanded = expanded.unsqueeze(axis)
+                new_slices.append(_nonzero(item, as_tuple=True)[0])
+                axis += 1
+            elif item is Ellipsis:
+                new_slices.extend([slice(None)] * ellipsis_dims)
+                axis += ellipsis_dims
+            elif item is None:
+                new_slices.append(None)
+            elif isinstance(item, _NativeVar) and _jittor_dtype_name(item.dtype) == "bool":
+                new_slices.append(item)
+                axis += item.ndim
+            else:
+                new_slices.append(item)
+                axis += 1
+        context = get_install_context(_owner.jt)
+        native_getitem = context.state["tensor_native_api"]["_orig_getitem"]
+        out = native_getitem(expanded, tuple(new_slices))
         if isinstance(out, _NativeVar) and _owner._var_has_cpu_residency_hint(self):
             out = _owner._mark_cpu_like(out, self)
         return out
@@ -1487,11 +1588,12 @@ def _var_detach_inplace(self):
     return self
 
 
-def _var_numpy(self, *args, **kwargs):
+def _var_numpy(self, *, force=False):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_numpy = _native['_native_numpy']
-    out = _native_numpy(self, *args, **kwargs)
+    src = self.detach() if force else self
+    out = _native_numpy(src)
     if getattr(self, "_torch_0d", False) and getattr(out, "size", 0) == 1:
         return out.reshape(())
     return out
@@ -2086,6 +2188,46 @@ def _T(self):
 
 def _mT(self):
     return self.transpose(-1, -2)
+
+
+def _mH(self):
+    t = self.transpose(-1, -2)
+    if _jittor_dtype_name(t.dtype) in ("complex64", "complex128"):
+        return t.conj()
+    return t
+
+
+def _api_gt_(self, other):
+    return _ip(self, (self > other).cast(self.dtype))
+
+
+def _api_lt_(self, other):
+    return _ip(self, (self < other).cast(self.dtype))
+
+
+def _api_ge_(self, other):
+    return _ip(self, (self >= other).cast(self.dtype))
+
+
+def _api_le_(self, other):
+    return _ip(self, (self <= other).cast(self.dtype))
+
+
+def _api_eq_(self, other):
+    return _ip(self, _torch_eq(self, other).cast(self.dtype))
+
+
+def _api_ne_(self, other):
+    return _ip(self, _torch_ne(self, other).cast(self.dtype))
+
+
+def _api_true_divide_(self, other):
+    res = self.float32() / other if _jittor_dtype_name(self.dtype) not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128") else self / other
+    return _ip(self, res.cast(self.dtype))
+
+
+def _api_log1p_(self):
+    return _ip(self, _owner.jt.log1p(self).cast(self.dtype))
 
 
 def _var_norm(self, p="fro", dim=None, keepdims=None, *rest,
@@ -3115,16 +3257,46 @@ def _api_lerp_(self, end, weight):
     return _ip(self, source + weight * (end - source), preserve_storage=True)
 
 
-def _api_addcmul_(self, tensor1, tensor2, *, value=1):
+def _unpack_addc_args(op_name, args, value, kwargs):
+    if len(args) == 3:
+        value, tensor1, tensor2 = args
+    elif len(args) == 2:
+        tensor1, tensor2 = args
+    elif len(args) == 1 and "tensor2" in kwargs:
+        tensor1 = args[0]
+        tensor2 = kwargs.pop("tensor2")
+    elif len(args) == 0 and "tensor1" in kwargs and "tensor2" in kwargs:
+        tensor1 = kwargs.pop("tensor1")
+        tensor2 = kwargs.pop("tensor2")
+    else:
+        raise TypeError(
+            "%s() expected (tensor1, tensor2, *, value=1) or (value, tensor1, tensor2)"
+            % op_name
+        )
+    if kwargs:
+        raise TypeError(
+            "%s() got unexpected keyword arguments: %s" % (op_name, ", ".join(sorted(kwargs)))
+        )
+    return tensor1, tensor2, value
+
+
+def _api_addcmul_(self, *args, value=1, **kwargs):
+    tensor1, tensor2, value = _unpack_addc_args("addcmul_", args, value, kwargs)
     return _ip(
         self, self + value * (tensor1 * tensor2), preserve_storage=True
     )
 
 
-def _api_addcdiv_(self, tensor1, tensor2, *, value=1):
+def _api_addcdiv_(self, *args, value=1, **kwargs):
+    tensor1, tensor2, value = _unpack_addc_args("addcdiv_", args, value, kwargs)
     return _ip(
         self, self + value * (tensor1 / tensor2), preserve_storage=True
     )
+
+
+def _api_cumsum_(self, dim, *, dtype=None):
+    res = _owner.cumsum(self, dim, dtype=dtype)
+    return _ip(self, res, preserve_storage=True)
 
 
 def _api_clamp_min(input, v):
@@ -3133,6 +3305,14 @@ def _api_clamp_min(input, v):
 
 def _api_clamp_max(input, v):
     return _clamp(input, max=v)
+
+
+def _api_clamp_min_(self, min):
+    return _ip(self, _clamp(self, min=min), preserve_storage=True)
+
+
+def _api_clamp_max_(self, max):
+    return _ip(self, _clamp(self, max=max), preserve_storage=True)
 
 
 def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
@@ -3228,6 +3408,33 @@ def _bernoulli_values(tensor, p=0.5, generator=None):
 
 def _api_bernoulli(self, p=0.5, *, generator=None):
     return _random_inplace(self, _bernoulli_values, p, generator=generator)
+
+
+def _api_bernoulli_out(self, p=None, *, generator=None):
+    prob = self if p is None else p
+    return _bernoulli_values(self, prob, generator=generator)
+
+
+def _api_to_dense(self, dtype=None, *, masked_grad=None):
+    if dtype is not None:
+        return self.to(dtype=dtype)
+    return self
+
+
+def _api_is_inference(self):
+    return bool(getattr(self, "_jittor_is_inference", False))
+
+
+def _api_array_wrap(self, array, context=None):
+    target = get_install_context(_owner.jt).target_namespace
+    arr = _owner.np.asarray(array)
+    return target.from_numpy(arr.copy() if not arr.flags["C_CONTIGUOUS"] else arr)
+
+
+def _api_reversed(self):
+    if self.ndim == 0:
+        raise TypeError("iteration over a 0-d tensor")
+    return _owner.jt.flip(self, 0)
 
 
 def _random_integer_values(tensor, low=None, high=None, generator=None):

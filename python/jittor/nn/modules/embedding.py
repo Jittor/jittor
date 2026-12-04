@@ -44,6 +44,8 @@ class Embedding(jt.Module):
                 self.weight[padding_idx] = 0
         if _freeze:
             self.weight = self.weight.stop_grad()
+        elif _weight is not None:
+            self.weight.start_grad()
 
     def execute(self, x):
         dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
@@ -68,6 +70,33 @@ class Embedding(jt.Module):
             if self.padding_idx is not None:
                 weight[self.padding_idx] = 0
             self.weight.update(weight)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        embeddings,
+        freeze=True,
+        padding_idx=None,
+        max_norm=None,
+        norm_type=2.0,
+        scale_grad_by_freq=False,
+        sparse=False,
+    ):
+        assert embeddings.ndim == 2, "Embeddings parameter is expected to be 2-dimensional"
+        rows, cols = embeddings.shape
+        weight = embeddings.clone() if isinstance(embeddings, jt.Var) else jt.array(embeddings)
+        return cls(
+            num_embeddings=rows,
+            embedding_dim=cols,
+            _weight=weight,
+            _freeze=freeze,
+            padding_idx=padding_idx,
+            max_norm=max_norm,
+            norm_type=norm_type,
+            scale_grad_by_freq=scale_grad_by_freq,
+            sparse=sparse,
+            dtype=weight.dtype,
+        )
 
 
 class EmbeddingBag(jt.Module):

@@ -5,8 +5,16 @@ from .api import (
     CUDAPluggableAllocator,
     CudaRuntimeState,
     DisableTorchFunctionSubclass,
+    _EnableTorchFunction,
+    _DisableAutocast,
+    _DisableTorchDispatch,
     EXPECTED,
     OutOfMemoryError,
+    ProcessContext,
+    ProcessExitedException,
+    ProcessRaisedException,
+    StorageWeakRef,
+    TensorType,
     TorchFunctionMode,
     _CUDA_TENSOR_TYPES,
     _CudaDeviceContext,
@@ -28,9 +36,13 @@ from .api import (
     _api_c_mod__cuda_setAllocatorSettings,
     _api_c_mod__disabled_torch_function_impl,
     _api_c_mod__get_tracing_state,
+    _api_c_mod__is_tracing,
     _api_c_mod__cpu_is_amx_tile_supported,
     _api_c_mod__cpu_is_vnni_supported,
     _api_c_mod__log_api_usage_once,
+    _api_c_nn_linear,
+    _api_c_nn_avg_pool2d,
+    _api_c_nn_avg_pool3d,
     _api_cpu_get_cpu_capability,
     _api_cuda__is_in_bad_fork,
     _api_cuda_backend_enable_cudnn_sdp,
@@ -73,6 +85,7 @@ from .api import (
     _api_functorch_c__remove_batch_dim,
     _api_functorch_c_get_unwrapped,
     _api_functorch_c_is_batchedtensor,
+    _api_functorch_c_is_functionaltensor,
     _api_g__C__autograd__pop_saved_tensors_default_hooks,
     _api_g__C__autograd__push_saved_tensors_default_hooks,
     _api_mkldnn_is_available,
@@ -91,12 +104,18 @@ from .api import (
     _api_mod_seed,
     _api_mod_set_device,
     _api_mod_synchronize,
+    _api_mp_get_all_sharing_strategies,
+    _api_mp_get_sharing_strategy,
     _api_mp_reductions_rebuild_cuda_tensor,
     _api_mp_reductions_rebuild_tensor,
     _api_mp_reductions_reduce_tensor,
+    _api_mp_set_sharing_strategy,
+    _api_mp_spawn,
+    _api_mp_start_processes,
     _api_mps_current_allocated_memory,
     _api_mps_driver_allocated_memory,
     _api_mps_is_available,
+    _api_mps_is_built,
     _api_overrides_get_default_nowrap_functions,
     _current_stream,
     _device_name,
@@ -331,16 +350,30 @@ def _install_cuda(g, registry=None):
     import importlib as _importlib
     _mp_spawn = _importlib.import_module("multiprocessing.spawn")
     _modules["torch.multiprocessing.spawn"] = _mp_spawn
-    for _spawn_exception in ("ProcessRaisedException", "ProcessExitedException"):
-        if not hasattr(_mp_spawn, _spawn_exception):
-            setattr(_mp_spawn, _spawn_exception, type(_spawn_exception, (RuntimeError,), {}))
+    _mp_spawn.ProcessRaisedException = ProcessRaisedException
+    _mp_spawn.ProcessExitedException = ProcessExitedException
+    _mp_spawn.ProcessContext = ProcessContext
+    _mp_spawn.start_processes = _api_mp_start_processes
+    _mp_spawn.spawn = _api_mp_spawn
     _mp_reductions = _types.ModuleType("torch.multiprocessing.reductions")
     _mp_reductions.reduce_tensor = _api_mp_reductions_reduce_tensor
     _mp_reductions.rebuild_cuda_tensor = _api_mp_reductions_rebuild_cuda_tensor
     _mp_reductions.rebuild_tensor = _api_mp_reductions_rebuild_tensor
+    _mp_reductions.StorageWeakRef = StorageWeakRef
     _modules["torch.multiprocessing.reductions"] = _mp_reductions
     try:
         g.multiprocessing.reductions = _mp_reductions
+        g.multiprocessing.spawn = _api_mp_spawn
+        g.multiprocessing.start_processes = _api_mp_start_processes
+        g.multiprocessing.ProcessContext = ProcessContext
+        g.multiprocessing.ProcessRaisedException = ProcessRaisedException
+        g.multiprocessing.ProcessExitedException = ProcessExitedException
+        if not hasattr(g.multiprocessing, "get_all_sharing_strategies"):
+            g.multiprocessing.get_all_sharing_strategies = _api_mp_get_all_sharing_strategies
+        if not hasattr(g.multiprocessing, "get_sharing_strategy"):
+            g.multiprocessing.get_sharing_strategy = _api_mp_get_sharing_strategy
+        if not hasattr(g.multiprocessing, "set_sharing_strategy"):
+            g.multiprocessing.set_sharing_strategy = _api_mp_set_sharing_strategy
     except (AttributeError, TypeError) as exc:
         swallowed("torch/installers/cuda/bindings.py _install_cuda: g.multiprocessing.reductions = _mp_reductions", exc)
 
@@ -369,20 +402,34 @@ def _install_cuda(g, registry=None):
         # even though Jittor has no TorchScript or ONNX graph exporter.
         c_mod.Graph = type("Graph", (), {})
         c_mod.Value = type("Value", (), {})
+        c_mod.TensorType = TensorType
+        c_mod.ScriptFunction = _types.FunctionType
+        if hasattr(g, "device"):
+            c_mod.DeviceObjType = g.device
         c_mod._get_tracing_state = _api_c_mod__get_tracing_state
+        c_mod._is_tracing = _api_c_mod__is_tracing
         c_mod._log_api_usage_once = _api_c_mod__log_api_usage_once
         c_mod._cuda_clearCublasWorkspaces = _api_c_mod__cuda_clearCublasWorkspaces
         c_mod._cuda_getCurrentRawStream = _api_c_mod__cuda_getCurrentRawStream
         c_mod.DisableTorchFunctionSubclass = DisableTorchFunctionSubclass
+        c_mod._EnableTorchFunction = _EnableTorchFunction
+        c_mod._DisableAutocast = _DisableAutocast
+        c_mod._DisableTorchDispatch = _DisableTorchDispatch
         c_mod._disabled_torch_function_impl = _api_c_mod__disabled_torch_function_impl
+        if hasattr(g, "Size"):
+            c_mod.Size = g.Size
         functorch_c = _types.ModuleType("torch._C._functorch")
         functorch_c.get_unwrapped = _api_functorch_c_get_unwrapped
         functorch_c.is_batchedtensor = _api_functorch_c_is_batchedtensor
+        functorch_c.is_functionaltensor = _api_functorch_c_is_functionaltensor
         functorch_c._add_batch_dim = _api_functorch_c__add_batch_dim
         functorch_c._remove_batch_dim = _api_functorch_c__remove_batch_dim
         c_mod._distributed_c10d = _types.SimpleNamespace(Reducer=type("Reducer", (), {}))
         nn_c = _types.ModuleType("torch._C._nn")
         nn_c._parse_to = _parse_to
+        nn_c.linear = _api_c_nn_linear
+        nn_c.avg_pool2d = _api_c_nn_avg_pool2d
+        nn_c.avg_pool3d = _api_c_nn_avg_pool3d
         c_mod._nn = nn_c
         cpu_c = _types.ModuleType("torch._C._cpu")
         cpu_c._is_amx_tile_supported = _api_c_mod__cpu_is_amx_tile_supported
@@ -401,6 +448,22 @@ def _install_cuda(g, registry=None):
         _modules["torch._C._cpu"] = cpu_c
         _modules["torch._C._functorch"] = functorch_c
     g._C = _modules["torch._C"]
+    if not hasattr(g, "TensorType"):
+        g.TensorType = TensorType
+    if not hasattr(g, "DeviceObjType") and hasattr(g, "device"):
+        g.DeviceObjType = g.device
+    if not hasattr(g._C, "ScriptFunction"):
+        g._C.ScriptFunction = _types.FunctionType
+    if not hasattr(g._C, "DeviceObjType") and hasattr(g, "device"):
+        g._C.DeviceObjType = g.device
+    if not hasattr(g._C, "_DisableAutocast"):
+        g._C._DisableAutocast = _DisableAutocast
+    if not hasattr(g._C, "_DisableTorchDispatch"):
+        g._C._DisableTorchDispatch = _DisableTorchDispatch
+    if not hasattr(g._C, "_EnableTorchFunction"):
+        g._C._EnableTorchFunction = _EnableTorchFunction
+    if not hasattr(g._C, "Size") and hasattr(g, "Size"):
+        g._C.Size = g.Size
     if not hasattr(g._C, "_autograd"):
         g._C._autograd = _types.SimpleNamespace()
     g._C._autograd._push_saved_tensors_default_hooks = _api_g__C__autograd__push_saved_tensors_default_hooks
@@ -460,6 +523,7 @@ def _install_cuda(g, registry=None):
         mps = _types.ModuleType("torch.backends.mps")
         _modules["torch.backends.mps"] = mps
     mps.is_available = getattr(mps, "is_available", _api_mps_is_available)
+    mps.is_built = getattr(mps, "is_built", _api_mps_is_built)
     cpu = _modules.get("torch.backends.cpu")
     if cpu is None:
         cpu = _types.ModuleType("torch.backends.cpu")
@@ -507,9 +571,17 @@ def _install_version(g, registry=None):
         swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
         version.cuda = None
     version.hip = None
+    version.xpu = None
     version.git_version = "jittor"
     _modules["torch.version"] = version
     g.version = version
+    from ...core_install_api import TorchVersion
+    torch_version_mod = _types.ModuleType("torch.torch_version")
+    torch_version_mod.TorchVersion = TorchVersion
+    torch_version_mod.internal_version = torch_api_version
+    torch_version_mod.__version__ = TorchVersion(torch_api_version)
+    _modules["torch.torch_version"] = torch_version_mod
+    g.torch_version = torch_version_mod
     config = _types.ModuleType("torch.__config__")
     config.show = lambda: f"Jittor {jittor_version} (Torch API {torch_api_version}, CUDA {version.cuda})"
     config.parallel_info = lambda: f"Jittor parallel backend (CUDA {version.cuda})"

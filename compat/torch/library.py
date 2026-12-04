@@ -6,13 +6,22 @@ bridge. Mutable dispatch state belongs to the active installation context.
 
 from __future__ import absolute_import
 
-import enum
 import re
 from typing import Any, Optional, Tuple, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..transaction import InstallTransaction, current_transaction, _MISSING
-from .library_metadata import _infer_schema, _install_dispatch_key_surface
+from .library_metadata import (
+    Tag,
+    _CPU_DISPATCH_ORDER,
+    _CUDA_DISPATCH_ORDER,
+    _DEVICE_DISPATCH_KEYS,
+    _FAKE_ONLY_KEYS,
+    _argument_residency,
+    _dispatch_order,
+    _infer_schema,
+    _install_dispatch_key_surface,
+)
 
 
 def _set_item(mapping, key, value):
@@ -29,88 +38,6 @@ def _set_attr(target, key, value):
         transaction.mutate_attr(target, key, value)
     else:
         setattr(target, key, value)
-
-
-class Tag(enum.Enum):
-    """Operator metadata tags exposed by ``torch.Tag``."""
-
-    core = 0
-    cudagraph_unsafe = 1
-    data_dependent_output = 2
-    dynamic_output_shape = 3
-    flexible_layout = 4
-    generated = 5
-    inplace_view = 6
-    maybe_aliasing_or_mutating = 7
-    needs_contiguous_strides = 8
-    needs_exact_strides = 9
-    needs_fixed_stride_order = 10
-    nondeterministic_bitwise = 11
-    nondeterministic_seeded = 12
-    pointwise = 13
-    pt2_compliant_tag = 14
-    reduction = 15
-    view_copy = 16
-
-
-# Dispatch keys, in the order torch's dispatcher would consider them for a real
-# (non-meta) tensor of each residency.  "Meta" is deliberately absent from both
-# lists: a meta kernel returns a correctly-shaped tensor holding NOTHING, so
-# serving a real call from it produces fake numbers silently.
-_CUDA_DISPATCH_ORDER = (
-    "CUDA", "AutogradCUDA", "PrivateUse1", "AutogradPrivateUse1",
-    "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
-)
-_CPU_DISPATCH_ORDER = (
-    "CPU", "AutogradCPU",
-    "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
-)
-_FAKE_ONLY_KEYS = ("Meta", "FakeTensor", "SparseCPU", "SparseCUDA")
-_DEVICE_DISPATCH_KEYS = {
-    "cpu": "CPU",
-    "cuda": "CUDA",
-    "default": "CompositeExplicitAutograd",
-}
-
-
-def _dispatch_order(residency):
-    order = _CUDA_DISPATCH_ORDER if residency == "cuda" else _CPU_DISPATCH_ORDER
-
-    # Autocast is a thread-local dtype policy and its dispatch key outranks the
-    # ordinary backend key in torch.  Query the policy for the tensor's actual
-    # residency: a CPU autocast context must not affect a CUDA registration (or
-    # vice versa), and an enabled=False nested context returns None here.
-    from .amp import autocast_dtype
-
-    if autocast_dtype(residency) is None:
-        return order
-    key = "AutocastCUDA" if residency == "cuda" else "AutocastCPU"
-    return (key,) + order
-
-
-def _argument_residency(args, kwargs):
-    """"cuda" or "cpu", from the first tensor argument -- as torch dispatches."""
-    import jittor as jt
-
-    from .types import _var_is_cpu_resident
-
-    def walk(value):
-        if isinstance(value, jt.Var):
-            return "cpu" if _var_is_cpu_resident(value) else "cuda"
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                found = walk(item)
-                if found is not None:
-                    return found
-        return None
-
-    for value in list(args) + list((kwargs or {}).values()):
-        found = walk(value)
-        if found is not None:
-            return found
-    return "cuda" if getattr(jt.flags, "use_cuda", 0) else "cpu"
 
 
 class _AutogradContext:
@@ -200,7 +127,7 @@ class _LibraryAutograd(jt.Function):
 
 class _RegisteredOp:
     def __init__(self, namespace, name, namespace_obj=None):
-        self.namespace = namespace
+        self._namespace = namespace
         self.name = name
         # `ns.op` is the packet its overloads hang off; `ns.op.overload` is a
         # `_RegisteredOp` too, created and stored under the full name.
@@ -213,6 +140,19 @@ class _RegisteredOp:
         self._backward = None
         self._setup_context = None
         self._overridden_by_integration = None
+
+    @property
+    def namespace(self):
+        return self._namespace
+
+    @property
+    def tags(self):
+        return self._tags
+
+    def has_kernel_for_dispatch_key(self, k):
+        key = str(k.name if hasattr(k, "name") else k)
+        key = _DEVICE_DISPATCH_KEYS.get(key, key)
+        return key in self._implementations
 
     def register_impl(self, dispatch_key, function, allow_override=False):
         with InstallTransaction._lock:
@@ -273,7 +213,7 @@ class _RegisteredOp:
                 return ops[full]
         raise AttributeError(
             "torch.ops.%s.%s has no overload '%s'"
-            % (object.__getattribute__(self, "namespace"),
+            % (object.__getattribute__(self, "_namespace"),
                object.__getattribute__(self, "name"), name))
 
     def overloads(self):
@@ -286,6 +226,12 @@ class _RegisteredOp:
                             if key.startswith(prefix))
         return names
 
+    @property
+    def overloadpacket(self):
+        ns = object.__getattribute__(self, "_namespace_obj")
+        base = object.__getattribute__(self, "name").split(".", 1)[0]
+        return object.__getattribute__(ns, "_ops").get(base, self) if ns is not None else self
+
     def __repr__(self):
         return "%s.%s" % (self.namespace, self.name)
 
@@ -293,10 +239,11 @@ class _RegisteredOp:
 class _AtenOpOverloadProxy:
     """Cached overload identity for ``torch.ops.aten.<name>.<overload>``."""
 
-    def __init__(self, name, overload, function):
+    def __init__(self, name, overload, function, packet=None):
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_overload", overload)
         object.__setattr__(self, "_function", function)
+        object.__setattr__(self, "overloadpacket", packet)
         object.__setattr__(self, "__name__", "%s.%s" % (name, overload))
         object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
         object.__setattr__(self, "__module__", "torch.ops.aten")
@@ -314,6 +261,18 @@ class _AtenOpOverloadProxy:
             args,
             kwargs,
         )
+
+    @property
+    def namespace(self):
+        return "aten"
+
+    @property
+    def tags(self):
+        return ()
+
+    def has_kernel_for_dispatch_key(self, k):
+        key = str(k.name if hasattr(k, "name") else k)
+        return key in ("CPU", "CUDA", "CompositeExplicitAutograd", "CompositeImplicitAutograd", "Autograd")
 
     def __repr__(self):
         return "torch.ops.aten.%s.%s" % (
@@ -349,10 +308,8 @@ class _AtenOpProxy:
         proxy = overloads.get(overload)
         if proxy is None:
             proxy = _AtenOpOverloadProxy(
-                object.__getattribute__(self, "_name"),
-                overload,
-                object.__getattribute__(self, "_function"),
-            )
+                object.__getattribute__(self, "_name"), overload,
+                object.__getattribute__(self, "_function"), self)
             overloads[overload] = proxy
         return proxy
 
@@ -663,8 +620,6 @@ def register_autograd(op, backward, *, setup_context=None, lib=None):
     _set_attr(target, "_setup_context", setup_context)
     return None
 
-
-
 class HigherOrderOperator:
     """Metadata-only higher-order operator placeholder."""
 
@@ -672,14 +627,11 @@ class HigherOrderOperator:
 def _annotation_identity(function):
     return function
 
-
 def register_torch_dispatch(*args, **kwargs):
     return _annotation_identity
 
-
 def register_vmap(*args, **kwargs):
     return _annotation_identity
-
 
 def get_ctx():
     return None

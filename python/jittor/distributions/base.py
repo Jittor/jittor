@@ -26,14 +26,24 @@ class Distribution:
     parameters to their own samples.
     '''
     has_rsample = False
+    has_enumerate_support = False
     arg_constraints = {}
+    _validate_args = False
     _batch_shape = ()
     _event_shape = ()
+
+    @staticmethod
+    def set_default_validate_args(value: bool):
+        if value not in [True, False]:
+            raise ValueError("Expected bool, got %r" % (value,))
+        Distribution._validate_args = bool(value)
 
     def __init__(self, batch_shape=(), event_shape=(), validate_args=None):
         self._batch_shape = tuple(batch_shape)
         self._event_shape = tuple(event_shape)
-        self._validate_args = validate_args
+        self._validate_args = (
+            self.__class__._validate_args if validate_args is None else bool(validate_args)
+        )
 
     @property
     def batch_shape(self):
@@ -95,14 +105,62 @@ class Distribution:
     def entropy(self):
         raise NotImplementedError
 
+    @property
+    def mean(self):
+        raise NotImplementedError
+
+    @property
+    def mode(self):
+        raise NotImplementedError
+
+    @property
+    def variance(self):
+        raise NotImplementedError
+
+    @property
+    def stddev(self):
+        return self.variance.sqrt()
+
 class Independent(Distribution):
     ''' torch.distributions.Independent: reinterpret the last
     `reinterpreted_batch_ndims` batch dims of `base_distribution` as event dims, i.e.
     sum log_prob/entropy over them. Common in RL continuous control:
     Independent(Normal(mu, sigma), 1). '''
-    def __init__(self, base_distribution, reinterpreted_batch_ndims):
+    def __init__(self, base_distribution, reinterpreted_batch_ndims, validate_args=None):
         self.base_dist = base_distribution
-        self.reinterpreted_batch_ndims = reinterpreted_batch_ndims
+        self.reinterpreted_batch_ndims = int(reinterpreted_batch_ndims)
+        base_batch = tuple(getattr(base_distribution, "batch_shape", ()))
+        base_event = tuple(getattr(base_distribution, "event_shape", ()))
+        if self.reinterpreted_batch_ndims > len(base_batch):
+            raise ValueError(
+                f"Expected reinterpreted_batch_ndims <= len(base_distribution.batch_shape), "
+                f"actual {self.reinterpreted_batch_ndims} vs {len(base_batch)}"
+            )
+        split = len(base_batch) - self.reinterpreted_batch_ndims
+        batch_shape = base_batch[:split]
+        event_shape = base_batch[split:] + base_event
+        super().__init__(batch_shape=batch_shape, event_shape=event_shape, validate_args=validate_args)
+
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        base_batch_shape = batch_shape + self.event_shape[:self.reinterpreted_batch_ndims]
+        if hasattr(self.base_dist, "expand"):
+            new_base = self.base_dist.expand(base_batch_shape)
+        else:
+            new_base = self.base_dist
+        return type(self)(new_base, self.reinterpreted_batch_ndims, validate_args=False)
+
+    @property
+    def mean(self):
+        return self.base_dist.mean
+
+    @property
+    def mode(self):
+        return self.base_dist.mode
+
+    @property
+    def variance(self):
+        return self.base_dist.variance
 
     def _sample_impl(self, sample_shape=None):
         return self.base_dist.sample(sample_shape)

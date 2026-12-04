@@ -160,6 +160,9 @@ def dispatch_torch_function(torch_fn, args, kwargs=None):
 
 def dispatch_torch_dispatch(aten_op, args, kwargs=None):
     """Run Layer-2 ``__torch_dispatch__`` if any tensor arg defines it."""
+    from .installers.cuda.api import _is_torch_dispatch_disabled
+    if _is_torch_dispatch_disabled():
+        return False, _NOT_DISPATCHED
     kwargs = {} if kwargs is None else kwargs
     handlers = {}
     all_types = []
