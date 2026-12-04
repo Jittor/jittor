@@ -110,6 +110,7 @@ class _CrossEntropyRows(jt.Function):
             target_weight = target_weight.to_device(context.device_id)
         self.narrow_dtype = (x.dtype if _jittor_dtype_name(x.dtype)
                              in ("float16", "bfloat16") else None)
+        x_in = x
         if self.narrow_dtype is not None:
             x = x.float32()
         # An ignored or zero-weight target still has to index somewhere; its
@@ -128,7 +129,7 @@ class _CrossEntropyRows(jt.Function):
         picked = x.reindex([rows], ["i0", "@e0(i0)"], extras=[safe])
         # Retain only per-row normalization values beside the original logits;
         # recompute the shift in the fused backward instead of saving [N, C].
-        self.saved = (x, safe, top, logsum, target_weight)
+        self.saved = (x_in, safe, top, logsum, target_weight)
         # Gather before shifting the target: sharing `shifted` between the
         # reduction and gather would materialize another full [N, C] tensor.
         row_loss = (logsum - (picked - top.reshape((rows,)))) * target_weight
@@ -136,7 +137,8 @@ class _CrossEntropyRows(jt.Function):
 
     def grad(self, dloss):
         # Not cleared: a retain_graph backward may call grad() again.
-        x, safe, top, logsum, target_weight = self.saved
+        x_in, safe, top, logsum, target_weight = self.saved
+        x = x_in.float32() if self.narrow_dtype is not None else x_in
         active = target_weight != 0
         scale = jt.ternary(active, dloss * target_weight, jt.zeros_like(target_weight))
         # `scale` at each row's target column and 0 elsewhere, built by the
@@ -145,6 +147,12 @@ class _CrossEntropyRows(jt.Function):
         at_target = scale.reindex(x.shape, ["i0"], overflow_value=0,
                                   overflow_conditions=["i1 != @e0(i0)"],
                                   extras=[safe])
+        if not jt.flags.no_grad:
+            # Higher-order differentiation (e.g. create_graph=True): recompute
+            # the per-row normalization from the rebound caller input so the
+            # cross-class Hessian terms remain connected in the graph.
+            top = x.max([1], keepdims=True).stop_grad()
+            logsum = (x - top).exp().sum([1], keepdims=True).log().reshape((x.shape[0],))
         logp = (x - top) - logsum.broadcast(x, [1])
         dx = jt.ternary(
             active.broadcast(x, [1]),
@@ -374,6 +382,12 @@ def cosine_embedding_loss(input1, input2, target, margin=0.0,
 
 
 def gaussian_nll_loss(input, target, var, full=False, eps=1e-6, reduction="mean"):
+    # PyTorch appends a trailing singleton axis when `var` provides one
+    # variance per example (`var.shape == input.shape[:-1]`).
+    if (isinstance(var, jt.Var) and isinstance(input, jt.Var)
+            and var.ndim == input.ndim - 1
+            and tuple(int(s) for s in var.shape) == tuple(int(s) for s in input.shape[:-1])):
+        var = var.unsqueeze(-1)
     # Match PyTorch: clamp variance at eps in forward while preserving unit
     # derivative with respect to `var` even where `var < eps`.
     clamped = jt.maximum(var, eps)

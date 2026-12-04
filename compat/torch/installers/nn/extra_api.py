@@ -372,8 +372,15 @@ def _l2_normalize(x, eps):
 
 
 def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=None):
+    from ...frontend import tensor_frontend
     w = getattr(module, name)
-    sdim = 0 if dim is None else dim
+    if dim is None:
+        is_transposed = bool(getattr(module, "transposed", False)) or type(module).__name__.startswith("ConvTranspose")
+        sdim = 1 if is_transposed else 0
+    else:
+        sdim = int(dim)
+    if sdim < 0:
+        sdim += w.ndim
     def _to_mat(W):
         if sdim == 0:
             return W.reshape(W.shape[0], -1)
@@ -383,23 +390,51 @@ def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=No
     h, wd = int(wmat.shape[0]), int(wmat.shape[1])
     try: delattr(module, name)
     except (AttributeError, TypeError) as exc: swallowed("torch/installers/nn.py spectral_norm: delattr(module, name)", exc)
-    setattr(module, name + "_orig", w.clone())
-    module.register_buffer(name + "_u", _l2_normalize(_jt.randn(h), eps))
-    module.register_buffer(name + "_v", _l2_normalize(_jt.randn(wd), eps))
-    def _recompute(mod):
+    # Re-register the original Parameter object so any pre-created optimizer
+    # stays bound to `weight_orig`.
+    module.register_parameter(name + "_orig", w)
+    with _jt.no_grad(), tensor_frontend(type(w), device=w.device):
+        u_init = _l2_normalize(_jt.randn(h, dtype=w.dtype), eps)
+        wm_det = wmat.detach()
+        v_init = _l2_normalize(_jt.matmul(wm_det.transpose(0, 1), u_init), eps)
+        u_init = _l2_normalize(_jt.matmul(wm_det, v_init), eps)
+        u_init = u_init.clone().detach()
+        v_init = v_init.clone().detach()
+        u_init.stop_grad()
+        v_init.stop_grad()
+    module.register_buffer(name + "_u", u_init)
+    module.register_buffer(name + "_v", v_init)
+    def _recompute(mod, do_power_iteration=None):
         W = getattr(mod, name + "_orig"); Wm = _to_mat(W)
-        uu = getattr(mod, name + "_u"); vv = getattr(mod, name + "_v")
-        for _ in range(max(1, n_power_iterations)):
-            vv = _l2_normalize(_jt.matmul(Wm.transpose(0, 1), uu), eps)
-            uu = _l2_normalize(_jt.matmul(Wm, vv), eps)
-        getattr(mod, name + "_u").update(uu)     # warm-start next forward
-        getattr(mod, name + "_v").update(vv)
-        sigma = _jt.matmul(uu.reshape(1, -1), _jt.matmul(Wm, vv.reshape(-1, 1)))
+        u_buf = getattr(mod, name + "_u"); v_buf = getattr(mod, name + "_v")
+        if do_power_iteration is None:
+            do_power_iteration = bool(getattr(mod, "training", True))
+        with _jt.no_grad():
+            uu = u_buf.detach()
+            vv = v_buf.detach()
+            if do_power_iteration:
+                Wm_det = Wm.detach()
+                for _ in range(max(1, n_power_iterations)):
+                    vv = _l2_normalize(_jt.matmul(Wm_det.transpose(0, 1), uu), eps)
+                    uu = _l2_normalize(_jt.matmul(Wm_det, vv), eps)
+                u_next = uu.clone().detach()
+                v_next = vv.clone().detach()
+                u_next.stop_grad()
+                v_next.stop_grad()
+                u_buf.update(u_next)                  # warm-start next forward
+                v_buf.update(v_next)
+            # Keep an independent detached snapshot for sigma so a subsequent
+            # forward's u_buf/v_buf update never invalidates this graph's saved tensors.
+            uu_snap = uu.clone().detach()
+            vv_snap = vv.clone().detach()
+            uu_snap.stop_grad()
+            vv_snap.stop_grad()
+        sigma = _jt.matmul(uu_snap.reshape(1, -1), _jt.matmul(Wm, vv_snap.reshape(-1, 1)))
         neww = W / sigma                          # sigma is 1-element -> scalar divide
         neww.persistent = False
         setattr(mod, name, neww)
     _ensure_reparam_hook(module).append(_recompute)
-    _recompute(module)
+    _recompute(module, do_power_iteration=False)
     return module
 
 

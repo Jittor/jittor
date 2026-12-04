@@ -1584,8 +1584,10 @@ def _register_parameter(self, name, param):
 
 
 def _module_type(self, dst_type=None):
-    """Torch's ``Module.type``, which Jittor has nothing to do for."""
-    return self
+    """Torch's ``Module.type``: cast parameters and buffers to ``dst_type``."""
+    if dst_type is None:
+        return self
+    return self._apply(lambda t: t.type(dst_type))
 
 
 # torch's nn.Module keeps `_non_persistent_buffers_set`, a set of the

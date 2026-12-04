@@ -269,7 +269,13 @@ class Poisson(Distribution):
     def log_prob(self, value):
         import jittor as jt
         value = _as_var(value)
-        return value * jt.log(self.rate) - self.rate - _lgamma(value + 1)
+        rate = self.rate
+        safe_term = jt.ternary(
+            jt.logical_and(rate == 0, value == 0),
+            jt.zeros_like(value),
+            value * jt.log(rate),
+        )
+        return safe_term - rate - _lgamma(value + 1)
 
     @property
     def mean(self):

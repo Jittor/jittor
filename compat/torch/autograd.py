@@ -53,12 +53,9 @@ def save_for_forward(self, *tensors):
 
 
 def mark_non_differentiable(self, *args):
-    """Mark output tensors as non-differentiable so they receive no gradient."""
+    """Mark output tensors as non-differentiable without mutating caller tensors."""
     existing = getattr(self, "_non_differentiable", ())
     self._non_differentiable = existing + tuple(args)
-    for tensor in args:
-        if isinstance(tensor, jt.Var):
-            tensor.stop_grad()
 
 
 def _saved_tensors(self):
@@ -180,11 +177,11 @@ def _call_record_inputs(self, *args, **kw):
 
         def execute_with_grad(*forward_args, **forward_kw):
             result = execute(*forward_args, **forward_kw)
+            non_diff_slots = getattr(ctx, "_non_differentiable_slots", ())
             values = result if isinstance(result, (tuple, list)) else (result,)
-            non_diff = {id(v) for v in getattr(ctx, "_non_differentiable", ())}
-            for value in values:
+            for i, value in enumerate(values):
                 if (isinstance(value, jt.Var)
-                        and id(value) not in non_diff
+                        and i not in non_diff_slots
                         and _jittor_dtype_name(value.dtype).startswith(("float", "bfloat", "complex"))):
                     value.start_grad()
             return result
@@ -208,13 +205,24 @@ def _call_record_inputs(self, *args, **kw):
         ctx._saved_versions = tuple(
             (rebinds.get(v[0], v[0]), *v[1:]) if v is not None else None
             for v in versions)
-    # Capture each forward OUTPUT's (shape, dtype) so the grad bridge can
-    # materialize a zeros grad for outputs that don't reach the backward'd
-    # scalar (torch's materialize_grads=True; see grad() below).
+    non_diff_slots = getattr(ctx, "_non_differentiable_slots", None)
+    if non_diff_slots:
+        if isinstance(out, (tuple, list)):
+            out_list = list(out)
+            for i in non_diff_slots:
+                if i < len(out_list) and isinstance(out_list[i], jt.Var):
+                    v = out_list[i].detach()
+                    v.stop_grad()
+                    out_list[i] = v
+            out = type(out)(out_list)
+        elif 0 in non_diff_slots and isinstance(out, jt.Var):
+            out = out.detach()
+            out.stop_grad()
     try:
         outs = out if isinstance(out, (tuple, list)) else (out,)
         ctx._fwd_outputs = [
-            (tuple(o.shape), _jittor_dtype_name(o.dtype)) if isinstance(o, jt.Var) else None
+            (tuple(o.shape), _jittor_dtype_name(o.dtype), getattr(o, "device", None), type(o))
+            if isinstance(o, jt.Var) else None
             for o in outs]
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: outs = out if isinstance(out, (tuple, list)) else (out,)", exc)
@@ -232,20 +240,22 @@ def function_grad(self, *grad_outputs):
         raise AttributeError(
             f"{type(self).__name__!r} object has no attribute 'grad'")
     # materialize_grads (torch default True): jittor hands None for a taped
-    # output that doesn't reach the backward'd scalar, but torch passes
-    # zeros_like(output) for FLOATING-point outputs (int/bool ones stay
-    # None — non-differentiable). 3DGS's rasterizer returns (color, radii,
-    # depth); a colour-only loss leaves depth's grad None, yet the C++
-    # backward requires a real zero tensor for it.
+    # output that doesn't reach the backward'd scalar, whereas PyTorch passes
+    # zeros_like(output) for every Tensor output slot (including non-differentiable
+    # int/bool outputs) unless set_materialize_grads(False) was called.
     if getattr(self, "_materialize_grads", True) and any(
             g is None for g in grad_outputs):
         outs = getattr(self, "_fwd_outputs", None)
         if outs is not None:
+            from .frontend import tensor_frontend
             go = list(grad_outputs)
             for i in range(min(len(go), len(outs))):
                 if go[i] is None and outs[i] is not None:
-                    shp, dt = outs[i]
-                    if not any(t in dt for t in ("int", "bool", "uint")):
+                    shp, dt, dev, otype = outs[i]
+                    if dev is not None:
+                        with tensor_frontend(otype, device=dev):
+                            go[i] = jt.zeros(shp, dtype=dt)
+                    else:
                         go[i] = jt.zeros(shp, dtype=dt)
             grad_outputs = tuple(go)
     requested = _backward_create_graph.get()
@@ -442,143 +452,14 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     return tuple(gs)
 
 
-def _gradcheck_outputs(value):
-    if isinstance(value, jt.Var):
-        return [value]
-    if isinstance(value, (tuple, list)) and value and all(
-            isinstance(item, jt.Var) for item in value):
-        return list(value)
-    raise TypeError("gradcheck expects func to return a Tensor or a tuple of Tensors")
-
-
-def _gradcheck_numpy(tensor):
-    return np.array(tensor.detach().numpy(), dtype=np.float64, copy=True)
-
-
-def _gradcheck_var(array, like):
-    # jt.array infers and, without an explicit dtype, converts float64 data to
-    # float32; pass the target dtype so central differences keep the input's
-    # precision (a float32 round-trip makes eps=1e-6 meaningless).
-    name = _jittor_dtype_name(like.dtype)
-    out = jt.array(array, dtype=name)
-    if _jittor_dtype_name(out.dtype) != name:
-        out = out.cast(name)
-    return out
-
-
-def _gradcheck_perturbed(inputs, positions, column, element, delta):
-    perturbed = list(inputs)
-    position = positions[column]
-    array = _gradcheck_numpy(inputs[position])
-    array.reshape(-1)[element] += delta
-    perturbed[position] = _gradcheck_var(array, inputs[position])
-    return tuple(perturbed)
-
-
-def _gradcheck_evaluate(func, inputs):
-    with jt.no_grad():
-        output = func(*inputs)
-    arrays = [_gradcheck_numpy(item).reshape(-1) for item in _gradcheck_outputs(output)]
-    return np.concatenate(arrays)
-
-
-def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True,
-              check_undefined_grad=True, nondet_tol=0.0, check_grad_dtypes=False,
-              check_batched_grad=False, check_forward_ad=False, check_backward_ad=True,
-              fast_mode=False, masked=None):
-    """Finite-difference gradient check against torch.autograd.grad.
-
-    Supported surface: real floating-point CPU inputs, a ``func`` returning one
-    Tensor or a tuple of Tensors, central differences with the given ``eps``,
-    analytic Jacobians from :func:`torch.autograd.grad`, ``atol + rtol *
-    |numeric|`` comparison, ``RuntimeError`` on mismatch (``False`` when
-    ``raise_exception=False``) and ``True`` otherwise.  Only inputs that are
-    floating point and require grad are checked; other inputs are constants.
-
-    Not implemented (raises ``NotImplementedError`` when requested): complex
-    inputs, forward-mode AD, batched gradients, sparse outputs and ``masked``.
-    ``nondet_tol`` treats differences at or below it as equal.
-    """
-    if masked is not None:
-        raise NotImplementedError("gradcheck(masked=...) is not implemented")
-    if check_forward_ad:
-        raise NotImplementedError("gradcheck(check_forward_ad=True) is not implemented")
-    if check_batched_grad:
-        raise NotImplementedError("gradcheck(check_batched_grad=True) is not implemented")
-    if not check_backward_ad:
-        raise NotImplementedError("gradcheck(check_backward_ad=False) is not implemented")
-    if not isinstance(inputs, (tuple, list)):
-        inputs = (inputs,)
-    inputs = tuple(inputs)
-    if not all(isinstance(item, jt.Var) or np.isscalar(item) for item in inputs):
-        raise TypeError("gradcheck inputs must be tensors or scalars")
-    positions = [index for index, tensor in enumerate(inputs)
-                 if isinstance(tensor, jt.Var) and bool(tensor.requires_grad)
-                 and "float" in _jittor_dtype_name(tensor.dtype)]
-    if not positions:
-        raise RuntimeError("gradcheck expects at least one floating-point input that requires grad")
-    outputs = _gradcheck_outputs(func(*inputs))
-    total = sum(int(output.numel()) for output in outputs)
-    if total == 0:
-        raise RuntimeError("gradcheck requires a non-empty output")
-    checked = tuple(inputs[index] for index in positions)
-    analytic = []
-    for output in outputs:
-        if int(output.numel()) == 1:
-            weights = [jt.ones(output.shape, _jittor_dtype_name(output.dtype))]
-        else:
-            weights = []
-            for flat_index in range(int(output.numel())):
-                flat = jt.zeros(int(output.numel()), dtype=_jittor_dtype_name(output.dtype))
-                flat[flat_index] = 1.0
-                weights.append(flat.reshape(tuple(output.shape)))
-        for weight in weights:
-            grads = grad(output, checked, grad_outputs=weight,
-                         retain_graph=True, allow_unused=True)
-            row = []
-            for index, gradient in zip(positions, grads):
-                size = int(inputs[index].numel())
-                row.append(np.zeros(size) if gradient is None
-                           else _gradcheck_numpy(gradient).reshape(-1))
-            analytic.append(row)
-    numeric = [[np.zeros(int(inputs[index].numel())) for index in positions]
-               for _ in range(total)]
-    for column, index in enumerate(positions):
-        size = int(inputs[index].numel())
-        for element in range(size):
-            plus = _gradcheck_evaluate(
-                func, _gradcheck_perturbed(inputs, positions, column, element, eps))
-            minus = _gradcheck_evaluate(
-                func, _gradcheck_perturbed(inputs, positions, column, element, -eps))
-            difference = (plus - minus) / (2.0 * eps)
-            for row in range(total):
-                numeric[row][column][element] = difference[row]
-    mismatches = []
-    for row in range(total):
-        for column in range(len(positions)):
-            for element in range(int(inputs[positions[column]].numel())):
-                actual = analytic[row][column][element]
-                expected = numeric[row][column][element]
-                # NaNs must fail even when both Jacobians contain them;
-                # subtract-and-compare alone accepts NaN because NaN > tol
-                # is false. isclose also rejects finite-vs-infinite entries.
-                if np.isclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False):
-                    continue
-                difference = abs(actual - expected)
-                if np.isfinite(difference) and nondet_tol and difference <= nondet_tol:
-                    continue
-                tolerance = atol + rtol * abs(expected)
-                mismatches.append((row, column, element, actual, expected,
-                                   difference, tolerance))
-
-    if mismatches:
-        detail = "; ".join(
-            "output %d input %d element %d: analytic %r vs numeric %r (diff %r > %r)"
-            % item for item in mismatches[:5])
-        if raise_exception:
-            raise RuntimeError("Jacobian mismatch for gradcheck: " + detail)
-        return False
-    return True
+from .grad import (  # noqa: E402, F401
+    _gradcheck_evaluate,
+    _gradcheck_numpy,
+    _gradcheck_outputs,
+    _gradcheck_perturbed,
+    _gradcheck_var,
+    gradcheck,
+)
 
 
 def backward(tensors, grad_tensors=None, retain_graph=None,
@@ -693,11 +574,32 @@ class Function(jt.Function):
                 if setup_context is not None:
                     result = type(self).forward(*args, **kwargs)
                     setup_context(self, args, result)
-                    return result
-                return type(self).forward(self, *args, **kwargs)
+                else:
+                    result = type(self).forward(self, *args, **kwargs)
+            non_diff = getattr(self, "_non_differentiable", ())
+            if non_diff:
+                non_diff_ids = {id(v) for v in non_diff if isinstance(v, jt.Var)}
+                values = result if isinstance(result, (tuple, list)) else (result,)
+                slots = {
+                    i for i, v in enumerate(values)
+                    if isinstance(v, jt.Var) and id(v) in non_diff_ids
+                }
+                self._non_differentiable_slots = slots
+                # Detach marked output slots before returning to Function._run_call so
+                # tape_together never mutates an external/aliased tensor's stop_grad bit.
+                if slots:
+                    if isinstance(result, (tuple, list)):
+                        out_list = list(result)
+                        for i in slots:
+                            out_list[i] = out_list[i].detach()
+                        result = type(result)(out_list)
+                    elif 0 in slots and isinstance(result, jt.Var):
+                        result = result.detach()
+            return result
         finally:
             # Retain only explicitly saved tensors, not every call argument.
             self.__dict__.pop("_torch_saved_input_origins", None)
+            self.__dict__.pop("_non_differentiable", None)
 
     __call__ = _call_record_inputs
     save_for_backward = save_for_backward

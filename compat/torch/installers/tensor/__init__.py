@@ -452,8 +452,12 @@ def enable_grad(func=None):
     return _GradDecoratorCtx(_orig_enable_grad, func)
 
 
-def inference_mode(func=None):
-    return _GradDecoratorCtx(_orig_no_grad, func)
+def inference_mode(mode=True):
+    if callable(mode):
+        return _GradDecoratorCtx(_orig_no_grad, mode)
+    if bool(mode):
+        return _GradDecoratorCtx(_orig_no_grad, None)
+    return _GradDecoratorCtx(_orig_enable_grad, None)
 
 def _grad_compat(loss, targets, *a, **k):
     # A lone Var target must return a lone grad (native jt.grad unwraps it via

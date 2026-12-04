@@ -63,8 +63,9 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
     # (len == x.shape[dim]). The per-element form is required by e.g. the Qwen-VL
     # vision tower (`repeat_interleave(grid_thw[:,1]*grid_thw[:,2], grid_thw[:,0])`).
     from jittor.backends.cuda.kernels.misc.tensor_ops import (
-        _repeat_interleave_dim0_cuda, _stack_no_grad_cuda_fast,
-        _unbind_no_grad_cuda_fast, _unique_code_cuda, _scan_2d_cuda,
+        _repeat_interleave_dim0_cuda, _repeat_interleave_indices_cuda,
+        _stack_no_grad_cuda_fast, _unbind_no_grad_cuda_fast,
+        _unique_code_cuda, _scan_2d_cuda,
     )
     import jittor as jt
     if dim is None:
@@ -72,6 +73,16 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
         dim = 0
     if dim < 0:
         dim += x.ndim
+    if dim < 0 or dim >= x.ndim:
+        raise IndexError(f"Dimension out of range (expected to be in range of [-{x.ndim}, {x.ndim - 1}], but got {dim})")
+    if output_size is not None:
+        output_size = int(output_size)
+        if output_size < 0:
+            raise RuntimeError("repeat_interleave: output_size must be non-negative")
+
+    def _empty_like_along_dim():
+        sl = tuple(slice(0, 0) if d == dim else slice(None) for d in range(x.ndim))
+        return x[sl].clone()
 
     if isinstance(repeats, Var) and repeats.numel() == 1 and output_size is None:
         # A scalar repeat count defines the shape. Keep the values being
@@ -81,6 +92,15 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
             raise RuntimeError("repeat_interleave: repeats must be nonnegative")
 
     if isinstance(repeats, int):
+        if repeats < 0:
+            raise RuntimeError("repeat_interleave: repeats must be nonnegative")
+        expected = int(x.shape[dim]) * repeats
+        if output_size is not None and output_size != expected:
+            raise RuntimeError(
+                f"repeat_interleave: output_size ({output_size}) does not match expected size ({expected})"
+            )
+        if repeats == 0:
+            return _empty_like_along_dim()
         # Built as expand + reshape rather than a `reindex` with a divided
         # index expression (``i{dim}/{repeats}``): that specific reindex
         # shape is a fused-kernel variant no backend registers natively (it
@@ -107,12 +127,28 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
     if result is not None:
         return result
 
+    n = int(x.shape[dim])
+    if output_size is not None and isinstance(repeats, Var):
+        from .._runtime.dispatch import dispatch_context
+        rep_len = int(repeats.numel())
+        if rep_len != n and not (rep_len == 1 and n != 1):
+            raise ValueError(
+                f"repeat_interleave: repeats length {rep_len} != dim size {n}"
+            )
+        if output_size == 0 and dispatch_context(x).backend in ("cuda", "rocm_legacy", "corex_legacy"):
+            from ..backends.cuda.kernels.misc.tensor_ops import _validate_cuda_repeat_zero_anchor
+            anchor = _validate_cuda_repeat_zero_anchor(x, repeats, dim)
+            empty_out = _empty_like_along_dim()
+            return empty_out if anchor is None else (empty_out + anchor)
+        index = _repeat_interleave_indices_cuda(x, repeats, dim, output_size)
+        if index is not None:
+            return x.getitem(tuple(slice(None) if d != dim else index for d in range(x.ndim)))
+
     # per-element repeats: build a gather index along `dim` then index_select.
     if isinstance(repeats, Var):
         rep_list = [int(c) for c in repeats.reshape(-1).tolist()]
     else:
         rep_list = [int(c) for c in repeats]
-    n = x.shape[dim]
     if len(rep_list) == 1 and n != 1:
         rep_list = rep_list * n
     if len(rep_list) != n:
@@ -121,21 +157,29 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
                 len(rep_list), n
             )
         )
+    if any(c < 0 for c in rep_list):
+        raise RuntimeError("repeat_interleave: repeats must be nonnegative")
+    total = sum(rep_list)
+    if output_size is not None and output_size != total:
+        raise RuntimeError(
+            f"repeat_interleave: output_size ({output_size}) does not match expected size ({total})"
+        )
+    if total == 0:
+        return _empty_like_along_dim()
+    from .._core.var import device_scope_like
     idx = []
     for i, c in enumerate(rep_list):
         idx.extend([i] * c)
-    index = jt.array(idx).int64()
-    if index.shape[0] == 0:
-        new_shape = list(x.shape); new_shape[dim] = 0
-        return jt.zeros(new_shape, x.dtype)
-    if dim == 0 and n == 1 and x.ndim == 1 and _jittor_dtype_name(x.dtype) in (
-        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
-    ):
-        value = int(x.item())
-        out = jt.full((index.shape[0],), value, x.dtype)
-        out._jittor_constant_index_value = value
-        return out
-    return x.getitem(tuple(slice(None) if d != dim else index for d in range(x.ndim)))
+    with device_scope_like(x):
+        index = jt.array(idx).int64()
+        if dim == 0 and n == 1 and x.ndim == 1 and _jittor_dtype_name(x.dtype) in (
+            "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
+        ):
+            value = int(x.item())
+            out = jt.full((index.shape[0],), value, x.dtype)
+            out._jittor_constant_index_value = value
+            return out
+        return x.getitem(tuple(slice(None) if d != dim else index for d in range(x.ndim)))
 
 
 def t(x):

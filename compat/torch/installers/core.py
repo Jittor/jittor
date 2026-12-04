@@ -684,19 +684,33 @@ def fill_(input, value):
 
 
 def bincount(input, weights=None, minlength=0):
+    import operator
+    from ..frontend import tensor_frontend
+    if input.ndim != 1 or _jittor_dtype_name(input.dtype) not in (
+            "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
+        raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+    ml = operator.index(minlength)
+    if ml < 0:
+        raise RuntimeError("minlength should be >= 0")
+    if weights is not None and (weights.ndim != 1 or int(weights.shape[0]) != int(input.shape[0])):
+        raise RuntimeError("weights should be 1-d and have the same length as input")
     x = input.reshape(-1).int64()
-    ml = max(int(minlength), 0)
-    if x.numel() == 0:
-        wdtype = weights.dtype if weights is not None else jt.int64
-        return jt.zeros((ml,), dtype=wdtype)
-    n = max(int(x.max().item()) + 1, ml)
-    if weights is not None:
-        out = jt.zeros((n,), dtype=weights.dtype)
-        src = weights.reshape(-1).cast(_jittor_dtype_name(weights.dtype))
-    else:
-        out = jt.zeros((n,), dtype=jt.int64)
-        src = jt.ones((x.shape[0],), dtype=jt.int64)
-    return out.scatter_add(0, x, src)
+    with tensor_frontend(type(input), device=input.device):
+        if x.numel() == 0:
+            # PyTorch returns int64 zeros for empty input even when weights are given.
+            return jt.zeros((ml,), dtype=jt.int64)
+        if int(x.min().item()) < 0:
+            raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+        n = max(int(x.max().item()) + 1, ml)
+        if weights is not None:
+            wname = _jittor_dtype_name(weights.dtype)
+            acc_dtype = "float32" if wname == "float32" else "float64"
+            out = jt.zeros((n,), dtype=acc_dtype)
+            src = weights.reshape(-1).cast(acc_dtype)
+        else:
+            out = jt.zeros((n,), dtype=jt.int64)
+            src = jt.ones((x.shape[0],), dtype=jt.int64)
+        return out.scatter_add(0, x, src)
 
 
 def segment_reduce(data, reduce="sum", *, lengths=None, **kw):

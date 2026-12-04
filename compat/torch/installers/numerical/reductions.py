@@ -62,11 +62,8 @@ def _nansum_impl(input, dim=None, keepdim=False, **kwargs):
     from . import (
         jt,
     )
-    # `jt.nan_to_num` does not exist -- `nan_to_num` is a tensor method, which is
-    # the spelling `elementwise.nan_to_num_` already uses. Reaching for it in the
-    # Jittor namespace raised `AttributeError: nan_to_num` for every input, so
-    # `nansum` never ran.
-    values = input.nan_to_num(nan=0.0)
+    # Replace only NaNs with zero; preserve +inf / -inf untouched.
+    values = jt.ternary(jt.isnan(input), jt.zeros_like(input), input)
     if dim is None:
         out = values.sum()
         return out.reshape((1,) * input.ndim) if (keepdim and input.ndim > 0) else out
@@ -81,17 +78,25 @@ def nansum(input, dim=None, keepdim=False, **kwargs):
     return _nansum_impl(input, dim=dim, keepdim=keepdim, **kwargs)
 
 
-def _nanmean_impl(input, dim=None, keepdim=False, **kwargs):
+def _nanmean_impl(input, dim=None, keepdim=False, dtype=None, **kwargs):
     from . import (
         jt,
     )
-    count = 1.0 - jt.isnan(input).float32()
-    values = input.nan_to_num(nan=0.0)
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    in_dt = _dtype_name(input.dtype)
+    out_dt = _dtype_name(dtype) if dtype is not None else in_dt
+    acc_dt = "float32" if out_dt in ("float16", "bfloat16") else out_dt
+    work = input.cast(acc_dt) if in_dt != acc_dt else input
+    valid = jt.logical_not(jt.isnan(work))
+    count = valid.cast(acc_dt)
+    values = jt.ternary(valid, work, jt.zeros_like(work))
     if dim is None:
-        out = values.sum() / count.sum()
-        return out.reshape((1,) * input.ndim) if (keepdim and input.ndim > 0) else out
-    return (values.sum(dim, keepdims=keepdim)
-            / count.sum(dim, keepdims=keepdim))
+        res = values.sum() / count.sum()
+        if keepdim and input.ndim > 0:
+            res = res.reshape((1,) * input.ndim)
+    else:
+        res = values.sum(dim, keepdims=keepdim) / count.sum(dim, keepdims=keepdim)
+    return res.cast(out_dt) if _dtype_name(res.dtype) != out_dt else res
 
 
 def nanmean(input, dim=None, keepdim=False, **kwargs):
