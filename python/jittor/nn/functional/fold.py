@@ -3,9 +3,15 @@
 import jittor as jt  # noqa: F401
 
 
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+
+
 def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
-    if X.ndim != 4:
-        raise jt.JittorShapeError(f"unfold expects a 4-D input, got shape {list(X.shape)}")
+    if X.ndim not in (3, 4):
+        raise jt.JittorShapeError(f"unfold expects a 3-D or 4-D input, got shape {list(X.shape)}")
+    unbatched = X.ndim == 3
+    if unbatched:
+        X = X.unsqueeze(0)
     # Accept int OR (tuple/list) pairs -- torch passes lists, e.g. convbert's
     # nn.functional.unfold(kernel_size=[k, 1], padding=[(k-1)//2, 0]).
     _pair = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)  # noqa: E731
@@ -36,7 +42,7 @@ def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
             [n, c, h + padding[0] * 2, w + padding[1] * 2],
             ["i0", "i1", f"i2-{padding[0]}", f"i3-{padding[1]}"],
         )
-    return X.reindex(
+    out = X.reindex(
         [n, c * area, block_nums[0] * block_nums[1]],
         [
             "i0",
@@ -45,11 +51,15 @@ def unfold(X, kernel_size, dilation=1, padding=0, stride=1):
             f"i2%{block_nums[1]}*{stride[1]}+(i1%{area})%{kernel_size[1]}*{dilation[1]}",
         ],
     )
+    return out.squeeze(0) if unbatched else out
 
 
 def fold(X, output_size, kernel_size, dilation=1, padding=0, stride=1):
-    if X.ndim != 3:
-        raise jt.JittorShapeError(f"fold expects a 3-D input, got shape {list(X.shape)}")
+    if X.ndim not in (2, 3):
+        raise jt.JittorShapeError(f"fold expects a 2-D or 3-D input, got shape {list(X.shape)}")
+    unbatched = X.ndim == 2
+    if unbatched:
+        X = X.unsqueeze(0)
     _pair = lambda v: tuple(v) if isinstance(v, (tuple, list)) else (v, v)  # noqa: E731
     output_size = _pair(output_size)
     if not (output_size[0] > 0 and output_size[1] > 0):
@@ -80,7 +90,9 @@ def fold(X, output_size, kernel_size, dilation=1, padding=0, stride=1):
             // stride[i - 2]
             + 1
         )
-    output = X.reindex_reduce(
+    is_bool = _jittor_dtype_name(X.dtype) == "bool"
+    src = X.int32() if is_bool else X
+    output = src.reindex_reduce(
         "add",
         [
             n,
@@ -95,12 +107,15 @@ def fold(X, output_size, kernel_size, dilation=1, padding=0, stride=1):
             f"i2%{block_nums[1]}*{stride[1]}+(i1%{area})%{kernel_size[1]}*{dilation[1]}",
         ],
     )
-    return output[
+    if is_bool:
+        output = output != 0
+    output = output[
         :,
         :,
         padding[0] : padding[0] + output_size[0],
         padding[1] : padding[1] + output_size[1],
     ]
+    return output.squeeze(0) if unbatched else output
 
 
 __all__ = ["fold", "unfold"]

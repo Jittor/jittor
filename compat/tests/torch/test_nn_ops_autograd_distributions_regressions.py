@@ -93,6 +93,47 @@ class TestNnModulesContainersAndInitRegressions(unittest.TestCase):
                 y = F.fold(x, output_size=2, kernel_size=2)
                 self.assertEqual(tuple(y.shape), (1, 1, 2, 2))
 
+    def test_fold_and_unfold_unbatched_inputs_and_bool_fold(self):
+        for dev in _DEVICES:
+            with self.subTest(device=dev):
+                cols = torch.ones(4, 4, device=dev, requires_grad=True)
+                y_f = F.fold(cols, output_size=(3, 3), kernel_size=2)
+                self.assertEqual(tuple(y_f.shape), (1, 3, 3))
+                self.assertEqual(y_f.tolist(), [[[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]]])
+                g_f, = torch.autograd.grad(y_f.sum(), cols)
+                self.assertEqual(tuple(g_f.shape), (4, 4))
+                self.assertEqual(g_f.tolist(), [[1.0] * 4 for _ in range(4)])
+
+                y_m = nn.Fold(output_size=(3, 3), kernel_size=2)(cols)
+                self.assertEqual(tuple(y_m.shape), (1, 3, 3))
+
+                img = torch.arange(9, dtype=torch.float32, device=dev).reshape(1, 3, 3).requires_grad_()
+                u_f = F.unfold(img, kernel_size=2)
+                self.assertEqual(tuple(u_f.shape), (4, 4))
+                self.assertEqual(
+                    u_f.tolist(),
+                    [[0.0, 1.0, 3.0, 4.0], [1.0, 2.0, 4.0, 5.0], [3.0, 4.0, 6.0, 7.0], [4.0, 5.0, 7.0, 8.0]],
+                )
+                g_u, = torch.autograd.grad(u_f.sum(), img)
+                self.assertEqual(tuple(g_u.shape), (1, 3, 3))
+                self.assertEqual(g_u.tolist(), [[[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]]])
+
+                u_m = nn.Unfold(kernel_size=2)(img)
+                self.assertEqual(tuple(u_m.shape), (4, 4))
+
+                b = torch.tensor(
+                    [[[True, False, False, True], [False, False, False, False],
+                      [False, False, False, False], [True, False, False, False]]],
+                    dtype=torch.bool,
+                    device=dev,
+                )
+                yb = F.fold(b, output_size=(3, 3), kernel_size=2)
+                self.assertEqual(yb.dtype, torch.bool)
+                self.assertEqual(
+                    yb.tolist(),
+                    [[[[True, False, False], [False, True, False], [False, False, False]]]],
+                )
+
 
 class TestLossesSimilarityAndInterpolationRegressions(unittest.TestCase):
     def test_cross_entropy_second_derivative_hessian(self):
