@@ -23,8 +23,9 @@ do not substitute for this check; schema mutation checks run separately.
 
 The current scope is static CPU samples. Overlapping input samples, unsupported
 layout copying, composed modes, data-dependent scalars/output shapes, symbolic
-shapes, accelerator simulation, functionalization, and AOT fail explicitly.
-`test_aot_dispatch_dynamic` cannot inherit success from the preceding checks.
+shapes and accelerator simulation fail explicitly. The bounded inference AOT
+path described below performs its own real graph execution; it cannot inherit
+success from the preceding checks.
 This capability does not prove real NPU execution, complete official RMSNorm
 nodes, or a complete Support workflow.
 
@@ -49,12 +50,12 @@ shapes, Tensor subclasses, autograd, FakeTensor/proxy/dispatch modes and selecti
 reinplacing are explicitly refused. Outputs must not alias any input or other
 output, and kernels must not change writable input metadata.
 
-This is an eager building block for future functionalization: no graph or
-compiled artifact is produced, and FunctionalTensor, mutation commit and dynamic
-AOT remain unsupported. `torch.func.functionalize` now explicitly rejects calls
+This eager building block itself produces no graph or compiled artifact.
+The separate graph compiler below consumes it; this leaf does not perform
+FunctionalTensor wrapping or commit caller mutations. `torch.func.functionalize` now explicitly rejects calls
 instead of returning the unchanged function as if it were transformed.
-`test_aot_dispatch_dynamic` and `test_aot_dispatch_static` still fail. This stage
-does not qualify the 23 official RMSNorm AOT cases or real NPU execution.
+The eager leaf alone does not qualify the 23 official RMSNorm AOT cases or
+real NPU execution.
 
 ## Functionalization of captured CPU FX graphs
 
@@ -75,9 +76,42 @@ The compiled Python graph executes without re-entering the original function or
 calling its ordinary in-place methods. It is a tensor graph, not CPU device
 capture or a compiled machine-code artifact.
 
-External input storage aliases, unsupported node effects, `out=` writes,
+External input storage aliases, unsupported node effects, undeclared `out=` writes,
 metadata changes, symbolic view parameters, arbitrary indexing, noncontiguous
 reshape, autograd, subclasses, meta/empty tensors and accelerators are refused.
 The supported graph may be reused for compatible concrete shapes and new data;
-this stage has no symbolic shape solver, automatic graph capture or dynamic AOT
-checker. Both AOT opcheck selectors remain explicit errors.
+this graph pass has no symbolic shape solver or arbitrary Python tracer.
+Schema-declared custom `out` arguments use the same explicit mutation lowering.
+
+## Bounded inference operator AOT
+
+`jittor.compat.torch.aot_inference.compile_operator` captures one registered
+opaque mutable custom-operator dispatch into a real FX `GraphModule`, lowers it
+with the functionalization pass, and executes that fixed graph on subsequent
+inputs. Capture executes no numeric kernel and retains no example Tensor. The
+opaque kernel executes once per graph call, through the higher-order operation;
+it is not traced or replaced with a numerical reference. Schema positional
+arguments remain positional even when the Python kernel uses different names;
+keyword-only arguments retain their schema names.
+
+For `dynamic=True`, positive extents are runtime dimensions, while rank, dtype
+and scalar/optional arguments are guarded. The opaque operator owns its
+inter-dimension constraints. The graph may execute new compatible shapes and
+values without recapture; this is not a general SymInt constraint solver. The
+static variant additionally guards exact shape and strides. After validating
+all mutation metadata, a directed public `jittor.sync` evaluates all graph
+results and updates before any input copy-back. This preserves pre-write reads
+of lazy expressions without a global synchronization or host data transfer.
+
+Both AOT opcheck selectors execute this compiler, independently validate fake
+metadata, and compare actual eager and graph returns plus all post-mutation
+arguments. A void result cannot pass by comparing `None` alone. Corrupt graphs,
+missing copy-back and wrong fake metadata fail. Training, accelerator tensors,
+external storage aliases, data-dependent output shapes, random effects, lists,
+multiple returns and unsupported dispatch modes remain explicit errors.
+`torch.func.functionalize` remains unsupported. CPU graph execution does not
+qualify accelerator execution or the complete official RMSNorm test matrix.
+
+Explicit defaulted graph placeholders are rejected because the underlying FX
+code generator does not support defaulted signatures. Node type and metadata
+are retained. The operator compiler binds all schema defaults before capture.

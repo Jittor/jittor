@@ -153,7 +153,12 @@ def functionalize_graph(module):
         if node.op == "placeholder":
             if started:
                 raise NotImplementedError("functional graph placeholders must precede operators")
-            result = graph.placeholder(node.target)
+            # The existing FX code generator does not implement defaulted
+            # signatures. Refuse explicit defaults rather than dropping them.
+            if node.args or node.meta.get("default_value") is not None:
+                raise NotImplementedError("functional graph placeholder defaults are unsupported")
+            result = graph.placeholder(node.target, type_expr=node.type)
+            result.meta = dict(node.meta)
             save(node, result)
             inputs.append(node)
             continue
@@ -164,7 +169,7 @@ def functionalize_graph(module):
             mutated = tuple(index for index, value in enumerate(inputs) if value in changed)
             graph.output((resolve(node.args[0]), tuple(current[inputs[index]] for index in mutated)))
             continue
-        if "out" in node.kwargs:
+        if "out" in node.kwargs and not (node.op == "call_function" and hasattr(node.target, "_schema")):
             raise NotImplementedError("functional graph out= writes need explicit mutation schemas")
         if node.op == "call_method" and node.target in views:
             if node.kwargs:

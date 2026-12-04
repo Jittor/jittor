@@ -2,7 +2,7 @@
 
 Schema checking currently accepts dense, nonempty, nonoverlapping strided
 Tensors and scalar/optional schema arguments. Unsupported schemas and the
-Static CPU FakeTensor checks execute real metadata dispatch. AOT checks fail explicitly. Storage observations use Tensor.data_ptr,
+Static CPU FakeTensor checks execute real metadata dispatch. Inference AOT checks capture and execute a bounded CPU FX graph; unsupported training and schemas fail explicitly. Storage observations use Tensor.data_ptr,
 not the compatibility storage wrapper's Python object identity.
 """
 import itertools
@@ -294,9 +294,12 @@ def opcheck(op, args, kwargs=None, *, test_utils=_DEFAULT_CHECKS,
     results = {}
     for name in test_utils:
         try:
-            if name not in tests:
-                raise NotImplementedError("opcheck: %s requires symbolic functionalization and dynamic AOT support" % name)
-            tests[name](op, args, kwargs, torch)
+            if name in ("test_aot_dispatch_static", "test_aot_dispatch_dynamic"):
+                from .aot_opcheck import check as check_aot
+                check_aot(op, args, kwargs, torch,
+                          dynamic=name == "test_aot_dispatch_dynamic", atol=atol, rtol=rtol)
+            else:
+                tests[name](op, args, kwargs, torch)
         except Exception as exc:
             if raise_exception:
                 raise OpCheckError("opcheck: %s failed with %s" % (name, exc)) from exc

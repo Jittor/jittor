@@ -121,7 +121,10 @@ def auto_functionalized(_mutable_op, _only_clone_these_tensors=None, **kwargs):
         if value is not None:
             updated[name] = _clone_preserve_strides(value, torch)
     before = {name: _geometry(updated[name]) for name in mutable if updated[name] is not None}
-    result = _mutable_op(**updated)
+    # Dispatcher schemas own positional argument order; Python kernels may use
+    # different parameter names (for example schema input versus kernel x).
+    call = signature.bind(**updated)
+    result = _mutable_op(*call.args, **call.kwargs)
     for name, geometry in before.items():
         if _geometry(updated[name]) != geometry:
             raise RuntimeError("auto_functionalized custom operator changed input metadata: " + name)

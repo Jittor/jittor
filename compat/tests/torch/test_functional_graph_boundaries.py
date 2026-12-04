@@ -104,3 +104,19 @@ def test_mutation_shape_or_dtype_mismatch_does_not_commit(other):
     with pytest.raises(RuntimeError):
         functionalize_graph(torch.fx.symbolic_trace(fn))(x, other)
     assert x.tolist() == [1, 1]
+
+
+def test_placeholder_defaults_rejected_and_type_metadata_retained():
+    graph = torch.fx.Graph(); x = graph.placeholder('x', type_expr=torch.Tensor)
+    scale = graph.placeholder('scale', default_value=2.)
+    graph.call_method('mul_', (x, scale)); graph.output(x)
+    with pytest.raises(NotImplementedError, match='placeholder defaults'):
+        functionalize_graph(torch.fx.GraphModule({}, graph))
+    scale.meta['default_value'] = None
+    transformed = functionalize_graph(torch.fx.GraphModule({}, graph))
+    first = next(iter(transformed.graph.nodes))
+    assert first.type is torch.Tensor and first.meta == x.meta
+    original = torch.ones(2)
+    output, updated = transformed(original, 3.)
+    assert output.tolist() == [3., 3.] and updated[0].tolist() == [3., 3.]
+    assert original.tolist() == [1., 1.]

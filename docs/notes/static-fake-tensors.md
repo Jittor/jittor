@@ -17,8 +17,8 @@ CPU 路径，比较输出形状、dtype、逻辑设备、requires-grad、offset 
 调用方样本通过真实复制保护；数值比较不能替代此检查，schema 修改检查也单独执行。
 
 当前范围是静态 CPU 样本。重叠输入样本、复杂布局复制、嵌套模式组合、数据依赖
-标量/输出形状、符号形状、加速器模拟、functionalization 和 AOT 仍明确报错。
-`test_aot_dispatch_dynamic` 不会因前三项通过而返回成功。本能力不证明真实 NPU
+标量/输出形状、符号形状和加速器模拟仍明确报错。下文有界 inference AOT
+独立执行真实图，不会因前三项通过而返回成功。本能力不证明真实 NPU
 计算、完整官方 RMSNorm 节点或完整 Support 工作流通过。
 
 当前静态范围不包含带梯度输入的自定义 autograd 包装、反向算术快捷运算、内存格式迁移或 inplace-view 检查；这些路径明确报错。注册算子与已接入的正向算术在 mode 外会按 FakeTensor 的真实 owner 重新进入模式，内部 metadata kernel 单独抑制重入。
@@ -38,10 +38,10 @@ CPU 路径，比较输出形状、dtype、逻辑设备、requires-grad、offset 
 符号形状、Tensor 子类、autograd、FakeTensor/proxy/dispatch-mode、选择性 reinplacing
 都明确拒绝；输出不得与输入或其他输出共享存储，kernel 不得更改可写输入元数据。
 
-这只是后续 functionalization 的 eager 基础，不建立图，不产生编译产物，
-不提供 FunctionalTensor、输入 mutation commit 或动态 AOT。
+此 eager 基础本身不建立图或产生编译产物；下文独立图编译器消费它。
+该 leaf 不提供 FunctionalTensor 包装或调用方输入 mutation commit。
 `torch.func.functionalize` 原来的 identity 返回已改为明确拒绝，避免把原函数当作
-完成变换的函数。`test_aot_dispatch_dynamic` 与 `test_aot_dispatch_static` 仍失败。
+完成变换的函数。
 本阶段不能作为 23 个 RMSNorm 官方 AOT 节点或 NPU 执行通过的证据。
 
 ## 已捕获 CPU FX 图的 functionalization
@@ -58,7 +58,32 @@ transpose 和 permute 保留逻辑别名根；写入通过非原地算术与公�
 也没有实现 `remove='mutations_and_views'`。生成图执行不重新进入原 Python 函数，
 不调用原普通 inplace 方法；它不是 CPU 设备 capture 或机器码编译产物。
 
-外部输入存储别名、未知节点副作用、`out=` 写入、元数据变更、符号视图参数、
+外部输入存储别名、未知节点副作用、未声明的 `out=` 写入、元数据变更、符号视图参数、
 非基本索引、非连续 reshape、autograd、Tensor 子类、meta/空张量及加速器均明确
-拒绝。支持图可用于兼容的具体形状和新数据，但本阶段没有符号形状求解器、自动
-捕获或 dynamic AOT checker；两个 AOT opcheck 选择项仍明确报错。
+拒绝。支持图可用于兼容的具体形状和新数据，但该 pass 没有符号形状求解器或
+任意 Python tracer。schema 声明的 custom `out` 参数使用相同的显式 mutation lowering。
+
+## 有界 inference 算子 AOT
+
+`jittor.compat.torch.aot_inference.compile_operator` 将一次已注册 opaque
+可变 custom-op dispatch 捕获为真实 FX `GraphModule`，再通过 functionalization
+pass 转换，后续输入执行这一固定图。捕获不执行数值 kernel，不保留样本 Tensor。
+每次图调用通过高阶操作执行原 opaque kernel 一次，不追踪其内部实现，也不以
+数值参考替代。schema 位置参数按位置调用，允许 Python kernel 使用不同形参名；
+keyword-only 参数仍保留 schema 名称。
+
+`dynamic=True` 时正维度大小是运行时输入，rank、dtype、标量与可选参数受守卫。
+opaque 算子负责维度间约束；同一图执行新兼容形状和数值而不重新捕获，这不是
+通用 SymInt 约束求解器。static 变体另检查精确 shape 与 stride。全部 mutation
+元数据验证后，定向公有 `jittor.sync` 在任何 copy-back 前求值全部图返回值与
+更新值，保护 lazy 表达式的旧输入读取，不进行全局同步或 Host 数据搬运。
+
+两个 AOT opcheck 选择项均执行该编译器，独立验证 fake 元数据，并比较真实 eager
+和图返回值及所有 mutation 后的参数。void 不能仅比较 `None` 就通过；图损坏、
+缺失 copy-back、错误 fake 元数据都会失败。训练、加速器 Tensor、外部共享存储
+输入、数据依赖输出形状、随机副作用、列表、多返回值及不支持的 dispatch mode
+仍明确拒绝。`torch.func.functionalize` 仍不支持。CPU 图执行不代表加速器执行
+或完整官方 RMSNorm 测试矩阵通过。
+
+底层 FX 代码生成器尚不支持默认参数签名，因此图中显式默认值 placeholder
+明确拒绝；节点 type 与元数据保留。算子编译器在捕获前已绑定全部 schema 默认值。

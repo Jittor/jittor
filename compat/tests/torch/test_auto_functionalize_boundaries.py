@@ -49,9 +49,19 @@ def test_missing_and_unknown_arguments_do_not_execute(op):
     assert calls == []
 
 
-def test_aot_check_stays_a_failure(op):
+def test_inference_aot_executes_real_graph(op):
     fn, calls = op
-    result = torch.library.opcheck(fn, (torch.ones(2),),
+    x = torch.ones(2)
+    result = torch.library.opcheck(fn, (x,),
+        test_utils=("test_aot_dispatch_dynamic",), raise_exception=False)
+    assert result["test_aot_dispatch_dynamic"] == "SUCCESS"
+    assert calls == [1, 1, 1]  # real fake-check comparison, eager, compiled graph
+    assert x.tolist() == [1., 1.]
+
+
+def test_training_aot_check_stays_a_failure(op):
+    fn, calls = op
+    result = torch.library.opcheck(fn, (torch.ones(2, requires_grad=True),),
         test_utils=("test_aot_dispatch_dynamic",), raise_exception=False)
     assert isinstance(result["test_aot_dispatch_dynamic"], NotImplementedError)
     assert calls == []
