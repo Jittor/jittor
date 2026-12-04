@@ -90,6 +90,136 @@ def test_ring_buffer():
     )
 
 
+def test_shape_slot_poison_reuse():
+    # Legal payload bytes become a bogus spilled NanoVector at the next wrap.
+    buffer = jt.RingBuffer(2000)
+    buffer.keep_numpy_array(True)
+    poison = np.zeros(2000, dtype=np.uint8)
+    poison[8] = 15
+    buffer.push(poison)
+    np.testing.assert_array_equal(buffer.pop(), poison)
+    assert buffer.total_push() == buffer.total_pop() == 2021
+    buffer.push("x" * 20)
+    assert buffer.pop() == "x" * 20
+    assert buffer.total_push() == buffer.total_pop() == 2068
+    buffer.push(np.array([3], dtype=np.uint8))
+    np.testing.assert_array_equal(buffer.pop(), [3])
+    assert buffer.total_push() == buffer.total_pop() == 2090
+
+
+@pytest.mark.parametrize("keep_numpy", [False, True])
+@pytest.mark.parametrize("as_var", [False, True])
+@pytest.mark.parametrize("rank", [2, 11, 32])
+def test_shape_roundtrip(rank, as_var, keep_numpy):
+    buffer = jt.RingBuffer(4096)
+    buffer.keep_numpy_array(keep_numpy)
+    # A reversed last axis exercises the strided copy path for NumPy inputs.
+    expected = np.arange(6, dtype=np.float32).reshape((1,) * (rank-2) + (2, 3))
+    expected = expected[..., ::-1]
+    value = jt.array(expected) if as_var else expected
+    buffer.push(value)
+    result = buffer.pop()
+    assert isinstance(result, np.ndarray if keep_numpy and not as_var else jt.Var)
+    np.testing.assert_array_equal(result if isinstance(result, np.ndarray) else result.data, expected)
+    shape_bytes = 16 if rank <= 10 else 8 * (rank+1)
+    assert buffer.total_push() == buffer.total_pop() == 1 + shape_bytes + 4 + expected.nbytes
+
+
+def test_packed_shape_wrap_and_scalar():
+    buffer = jt.RingBuffer(2048)
+    buffer.keep_numpy_array(True)
+    buffer.push("x" * 2027)
+    assert buffer.pop() == "x" * 2027
+    assert buffer.total_pop() == 2036
+    value = np.arange(6, dtype=np.uint8).reshape(2, 3)
+    buffer.push(value)
+    np.testing.assert_array_equal(buffer.pop(), value)
+    # Protocol byte at 2036; the entire 16-byte shape moves to offset 2048.
+    assert buffer.total_push() == buffer.total_pop() == 2074
+    buffer.push(np.array(7, dtype=np.int32))
+    result = buffer.pop()
+    assert result.shape == (1,)
+    np.testing.assert_array_equal(result, [7])
+
+
+def test_empty_shape_and_oversize_error_frame():
+    buffer = jt.RingBuffer(4096)
+    buffer.keep_numpy_array(True)
+    for shape in [(0, 3), (1,) * 10 + (0,), (1,) * 31 + (0,)]:
+        value = np.empty(shape, dtype=np.float32)
+        buffer.push(value)
+        result = buffer.pop()
+        assert result.shape == shape and result.size == 0
+    before = buffer.total_push()
+    buffer.push(np.zeros(10000, dtype=np.uint8))
+    assert buffer.total_push() > before
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="WorkerError:.*Buffer size too small"):
+            buffer.pop()
+        assert buffer.total_pop() == before
+    buffer.clear()
+    buffer.push(np.array([9], dtype=np.int32))
+    np.testing.assert_array_equal(buffer.pop(), [9])
+
+
+def test_spill_from_dimension_bits_with_low_rank():
+    buffer = jt.RingBuffer(4096)
+    buffer.keep_numpy_array(True)
+    value = np.empty((1<<20, 1<<20, 1<<20, 0), dtype=np.uint8)
+    buffer.push(value)
+    result = buffer.pop()
+    assert result.shape == value.shape and result.size == 0
+    assert buffer.total_push() == buffer.total_pop() == 1 + 8 * 5 + 4
+
+
+@pytest.mark.parametrize("as_var", [False, True])
+def test_received_payload_survives_ring_reuse(as_var):
+    buffer = jt.RingBuffer(2048)
+    buffer.keep_numpy_array(True)
+    original = np.arange(6, dtype=np.float32)
+    value = jt.array(original) if as_var else original.copy()
+    buffer.push(value)
+    received = buffer.pop()
+    buffer.clear()
+    buffer.push(np.full(6, 99, dtype=np.float32))
+    buffer.pop()
+    np.testing.assert_array_equal(received.data if as_var else received, original)
+
+
+def _send_shapes_after_fork(buffer):
+    # Both the shape heap and payload are allocated after the fork.
+    for rank in (11, 32):
+        value = np.arange(6, dtype=np.float32).reshape((1,) * (rank-2) + (2, 3))
+        buffer.push(value)
+        buffer.push(jt.array(value))
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="requires fork shared mmap")
+def test_spilled_shapes_across_processes():
+    import multiprocessing
+    buffer = jt.RingBuffer(4096)
+    buffer.keep_numpy_array(True)
+    process = multiprocessing.get_context("fork").Process(target=_send_shapes_after_fork, args=(buffer,))
+    process.start()
+    try:
+        for rank in (11, 32):
+            expected = np.arange(6, dtype=np.float32).reshape((1,) * (rank-2) + (2, 3))
+            for cls in (np.ndarray, jt.Var):
+                result = buffer.pop_for(10000)
+                assert isinstance(result, cls)
+                np.testing.assert_array_equal(result if cls is np.ndarray else result.data, expected)
+        process.join(10)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(10)
+
+
+def test_shape_wire_validation():
+    jt.tests.py_ring_buffer_shape_wire()
+
+
 class TestRingBuffer(unittest.TestCase):
 
     def test_ring_buffer(self):
