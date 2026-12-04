@@ -722,7 +722,7 @@ class _ProductOfOperands(jt.Function):
         from jittor.autograd.policy import get_policy
 
         self.check_saved_values = get_policy().preserve_requires_grad_on_assignment
-        self.forward_needs_grad = (not a.is_stop_grad(), not b.is_stop_grad())
+        self.forward_needs_grad = (bool(a.requires_grad), bool(b.requires_grad))
         # Freeze holder rebinding without adding pending operand readers.
         self.a = a._alias()
         self.b = b._alias()
@@ -771,6 +771,34 @@ class _ProductOfOperands(jt.Function):
         if needs_b:
             db = _sum_to_shape(matmul(_conj_last2(a, _base=a_base), g), b.shape).cast(b.dtype)
         return da, db
+
+
+
+class _MatmulSavedVersionGuard(jt.Function):
+    """Validate generic transpose products without changing their adjoint."""
+
+    def __init__(self, a, b):
+        needs_a, needs_b = bool(a.requires_grad), bool(b.requires_grad)
+        self.saved = []
+        for operand, needed in ((a, needs_b), (b, needs_a)):
+            if needed:
+                self.saved.append(operand._alias())
+                base = _transpose_base_last2(operand)
+                if base is not None:
+                    self.saved.append(base._alias())
+        self.versions = [tuple(value._saved_storage_version()) for value in self.saved]
+
+    def execute(self, product):
+        return product
+
+    def grad(self, gradient):
+        if any(tuple(value._saved_storage_version()) != version
+               for value, version in zip(self.saved, self.versions)):
+            raise RuntimeError(
+                "one of the variables needed for gradient computation has been "
+                "modified by an inplace operation"
+            )
+        return gradient
 
 
 def _keep_operand_grads(a, b, aa, bb, product):
@@ -1746,9 +1774,18 @@ def _matmul_impl(a, b):
         cn = max(an, bn)
         shape.append(cn)
     shape.extend([n, m, k])
+    guard = None
+    if not jt.flags.no_grad and (
+        _transpose_base_last2(a) is not None or _transpose_base_last2(b) is not None
+    ):
+        from jittor.autograd.policy import get_policy
+
+        if get_policy().preserve_requires_grad_on_assignment:
+            guard = _MatmulSavedVersionGuard(a, b)
     a = a.broadcast(shape, [-1])
     b = b.broadcast(shape, [-3])
-    return (a * b).sum(-2)
+    product = (a * b).sum(-2)
+    return guard(product) if guard is not None and guard.saved else product
 
 
 def bilinear(in1, in2, weight, bias):
