@@ -393,7 +393,7 @@ _ROOT_EXPORTS = (
     "world_size", "config", "capability", "introspection", "graph_replay", "graph_replay_barrier", "capture_step", "graphed_module",
     "profile", "profiling",
     "JittorError", "JittorInternalError", "JittorIndexError", "JittorTypeError",
-    "JittorShapeError", "JittorOutOfMemoryError",
+    "JittorShapeError", "JittorOutOfMemoryError", "JittorValueError",
 )
 
 __all__ = tuple(sorted(set(
