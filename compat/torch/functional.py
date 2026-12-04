@@ -263,19 +263,24 @@ def _trapz(y, x=None, dx=1, dim=-1, *, out=None):
             elif x.ndim < ndim:
                 x = x.reshape((1,) * (ndim - x.ndim) + tuple(x.shape))
 
-        if int(y.shape[dim]) <= 1:
+        y_len = int(y.shape[dim])
+        if y_len <= 1:
             sl0 = [slice(None)] * ndim
             sl0[dim] = slice(0, 0)
             y_empty = y[tuple(sl0)]
-            area = (y_empty + y_empty) * 0.5
             if x is None:
-                res = (area * dx).sum(dim=dim)
+                prod = (y_empty + y_empty) * dx
             elif int(x.shape[dim]) <= 1:
-                x_empty = x[tuple(sl0)]
-                res = (area * x_empty).sum(dim=dim)
+                prod = (y_empty + y_empty) * x[tuple(sl0)]
             else:
-                d = _diff(x, n=1, dim=dim)
-                res = (area * d).sum(dim=dim)
+                prod = (y_empty + y_empty) * _diff(x, n=1, dim=dim)
+            if y_len == 0:
+                res = prod.sum(dim=dim)
+                y_dt = _jittor_dtype_name(y.dtype)
+                if _jittor_dtype_name(res.dtype) != y_dt:
+                    res = res.cast(y_dt)
+            else:
+                res = prod.sum(dim=dim) / 2.0
             return _finish(res)
 
         sl0 = [slice(None)] * ndim
@@ -284,13 +289,12 @@ def _trapz(y, x=None, dx=1, dim=-1, *, out=None):
         sl1[dim] = slice(1, None)
         y0 = y[tuple(sl0)]
         y1 = y[tuple(sl1)]
-        area = (y0 + y1) * 0.5
         if x is None:
-            area = area * dx
+            area = (y0 + y1) * dx
         else:
             d = _diff(x, n=1, dim=dim)
-            area = area * d
-        res = area.sum(dim=dim)
+            area = (y0 + y1) * d
+        res = area.sum(dim=dim) / 2.0
     return _finish(res)
 
 

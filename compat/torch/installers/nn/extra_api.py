@@ -2052,11 +2052,17 @@ class _ParametrizationList(nn.Module):
             if isinstance(origs, jt.Var):
                 self.is_tensor = True
                 if isinstance(original, jt.Var):
-                    if (
-                        tuple(origs.shape) == tuple(original.shape)
-                        and _dtype_to_str(origs.dtype) == _dtype_to_str(original.dtype)
-                        and getattr(origs, "is_cuda", False) == getattr(original, "is_cuda", False)
-                    ):
+                    if _dtype_to_str(origs.dtype) != _dtype_to_str(original.dtype):
+                        raise ValueError(
+                            f"right_inverse must return a Tensor with matching dtype: "
+                            f"expected {_dtype_to_str(original.dtype)}, got {_dtype_to_str(origs.dtype)}"
+                        )
+                    if getattr(origs, "device", None) != getattr(original, "device", None):
+                        raise RuntimeError(
+                            f"right_inverse must return a Tensor on the same device: "
+                            f"expected {getattr(original, 'device', None)}, got {getattr(origs, 'device', None)}"
+                        )
+                    if tuple(origs.shape) == tuple(original.shape):
                         with jt.no_grad():
                             original.copy_(origs)
                     else:

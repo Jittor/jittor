@@ -330,20 +330,16 @@ def aminmax(input, dim=None, keepdim=False, *, out=None):
     if out is not None:
         out_min, out_max = out
         res_dt = str(res.min.dtype).replace("torch.", "")
-        res_cuda = bool(getattr(res.min, "is_cuda", False))
-        res_dev = getattr(res.min, "device_id", -1)
+        in_dev = getattr(input, "device", None)
         for target_buf, label in ((out_min, "min"), (out_max, "max")):
             buf_dt = str(target_buf.dtype).replace("torch.", "")
             if buf_dt != res_dt:
                 raise RuntimeError(
                     f"aminmax(): expected out.{label} dtype {res_dt}, got {buf_dt}"
                 )
-            if (
-                bool(getattr(target_buf, "is_cuda", False)) != res_cuda
-                or (res_cuda and getattr(target_buf, "device_id", -1) != res_dev)
-            ):
+            if getattr(target_buf, "device", None) != in_dev:
                 raise RuntimeError(
-                    f"aminmax(): expected out.{label} on the same device as input"
+                    f"aminmax(): expected out.{label} on device {in_dev}, got {getattr(target_buf, 'device', None)}"
                 )
         if tuple(out_min.shape) != tuple(res.min.shape):
             out_min.resize_(tuple(res.min.shape))

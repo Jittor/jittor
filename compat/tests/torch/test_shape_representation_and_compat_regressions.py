@@ -803,6 +803,13 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 trap_i = torch.trapezoid(torch.tensor([2], device=dev), torch.tensor([3], device=dev))
                 self.assertEqual(trap_i.dtype, torch.get_default_dtype())
                 self.assertEqual(trap_i.item(), 0.0)
+                trap_mix = torch.trapezoid(
+                    torch.tensor([2], dtype=torch.int64, device=dev),
+                    torch.tensor([3.0], dtype=torch.float16, device=dev),
+                )
+                self.assertEqual(trap_mix.dtype, torch.float16)
+                trap_empty = torch.trapezoid(torch.empty((0,), dtype=torch.int64, device=dev))
+                self.assertEqual(trap_empty.dtype, torch.int64)
                 with self.assertRaises(Exception):
                     torch.trapezoid(torch.ones((3, 2, 3), device=dev), x=torch.ones((2, 3), device=dev), dim=0)
 
@@ -872,6 +879,16 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parametrize.register_parametrization(lin_neg, "weight", BadInvShape())
 
+                class CastToDoubleInv(nn.Module):
+                    def forward(self, z):
+                        return z.float()
+                    def right_inverse(self, w):
+                        return w.double()
+
+                lin_unsafe = nn.Linear(2, 1, bias=False, device=dev, dtype=torch.float32).to(dev)
+                with self.assertRaises(ValueError):
+                    parametrize.register_parametrization(lin_unsafe, "weight", CastToDoubleInv(), unsafe=True)
+
                 # 7. CTC unreachable sample grad is NaN (zero_infinity=False) / 0 (zero_infinity=True),
                 # and NaN in an unused class does not contaminate finite forward loss.
                 lp_unreach = torch.full((1, 3), -math.log(3.0), device=dev, requires_grad=True)
@@ -890,6 +907,11 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 lp_unused_nan = torch.tensor([[-0.5, -0.5, float("nan")]], device=dev, requires_grad=True)
                 loss_fin = F.ctc_loss(lp_unused_nan, torch.tensor([1], dtype=torch.long, device=dev), (1,), (1,))
                 self.assertTrue(math.isfinite(loss_fin.item()))
+
+                # Initial unreachable states (t=0, s>=2) must not read NaN emissions.
+                lp_blank_nan = torch.tensor([[float("nan"), -0.5, -0.5]], device=dev)
+                loss_b_nan = F.ctc_loss(lp_blank_nan, torch.tensor([1], dtype=torch.long, device=dev), (1,), (1,))
+                self.assertAlmostEqual(loss_b_nan.item(), 0.5, places=5)
 
                 # Buffer persistence preservation on parametrize + remove
                 class BufHolder(nn.Module):

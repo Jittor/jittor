@@ -822,13 +822,13 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
                     skip[s] = True
             skip_mask = jt.array(skip)
             neg_inf_vec = jt.full((L,), float("-inf"), dtype=lp_dtype).stop_grad()
-            start = _np_ctc.full(L, -_np_ctc.inf, dtype="float64" if lp_dtype == "float64" else "float32")
-            start[0] = 0.0
+            reachable0 = _np_ctc.zeros(L, dtype="bool")
+            reachable0[0] = True
             if L > 1:
-                start[1] = 0.0
-            start_v = jt.array(start, dtype=lp_dtype).stop_grad()
+                reachable0[1] = True
+            reachable0_v = jt.array(reachable0)
             lp_n = log_probs[:Tn, n, :]
-            alpha = lp_n[0][ext_idx] + start_v
+            alpha = jt.ternary(reachable0_v, lp_n[0][ext_idx], neg_inf_vec)
             for t in range(1, Tn):
                 a2 = jt.ternary(skip_mask, _shift(alpha, 2), neg_inf_vec)
                 alpha = lp_n[t][ext_idx] + _lse([alpha, _shift(alpha, 1), a2])
