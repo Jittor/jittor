@@ -196,6 +196,7 @@ class LayerInitializer:
         self.owner = owner
         self.native = native
         native_init: Callable[..., Any] = getattr(native, "__init__")
+        self.original: Callable[..., Any]
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
         if self._group_norm:
             self.original = partial(_init_group_norm, native_init)

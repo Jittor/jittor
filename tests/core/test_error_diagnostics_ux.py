@@ -197,6 +197,7 @@ class TestBatch3ColorAndBackendContracts(unittest.TestCase):
                 "print('COLOR_OK')",
             ],
             env=env,
+            inherit=False,
             text=True,
             check=True,
         )
