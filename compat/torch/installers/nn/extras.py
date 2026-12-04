@@ -120,6 +120,7 @@ from .extra_api import (
     clip_grad_norm_,
     clip_grad_value_,
     embedding_init,
+    embedding_from_pretrained,
     linear_init,
     pad_sequence,
     remove_weight_norm,
@@ -822,6 +823,7 @@ def _install_nn_extras(nn, registry=None):
 
 
         embedding_cls.__init__ = embedding_init
+        embedding_cls.from_pretrained = classmethod(embedding_from_pretrained)
         embedding_cls.reset_parameters = _embedding_reset_parameters
         embedding_cls._torch_dtype_patched = True
 

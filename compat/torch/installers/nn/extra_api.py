@@ -1448,6 +1448,18 @@ def linear_init(self, in_features, out_features, bias=True,
         self.reset_parameters()
 
 
+def embedding_from_pretrained(cls, embeddings, freeze=True, padding_idx=None,
+                             max_norm=None, norm_type=2.0,
+                             scale_grad_by_freq=False, sparse=False):
+    # Torch wraps the supplied storage in a Parameter. Native Jittor's
+    # convenience constructor clones it, which breaks this public alias.
+    assert embeddings.ndim == 2, "Embeddings parameter is expected to be 2-dimensional"
+    rows, cols = embeddings.shape
+    return cls(rows, cols, _weight=embeddings, _freeze=freeze,
+               padding_idx=padding_idx, max_norm=max_norm, norm_type=norm_type,
+               scale_grad_by_freq=scale_grad_by_freq, sparse=sparse)
+
+
 def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
                    max_norm=None, norm_type=2.0,
                    scale_grad_by_freq=False, sparse=False,
