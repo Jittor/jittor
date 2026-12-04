@@ -76,8 +76,15 @@ def _clone_preserve_strides(value, torch):
         extent = 1
         for size in physical:
             extent *= size
-        backing = torch.empty(offset + extent, dtype=value.dtype, device=value.device)
-        result = backing[offset:offset + extent].reshape(physical)
+        # A zero-offset standalone allocation must stay standalone. Turning
+        # every dense clone into a slice/reshape adds a write-through view to
+        # an opaque mutable kernel and changes its assignment/lowering path.
+        # Only a requested nonzero storage offset requires that extra view.
+        if offset:
+            backing = torch.empty(offset + extent, dtype=value.dtype, device=value.device)
+            result = backing[offset:offset + extent].reshape(physical)
+        else:
+            result = torch.empty(tuple(physical), dtype=value.dtype, device=value.device)
         logical = [sizes[axis] for axis in order]
         if physical != logical:
             result = result[tuple(slice(0, size) for size in logical)]
