@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: d1df0fe6663d8d0e38f39bc152485b8cc3f2863b9de995333b654f9b62b0522f
+# source-wheel-sha256: b38ef7bb1117bae54db54e764a84a9daba257177691f0b283ba6f4d8b13c3320
 # entries: 1403
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-00a6d5927e1ebc018d6752bda767e5a53387e29fe12ccab7403f9dde6c798386  jittor-2.0.2.dist-info/RECORD
+492d90588063e05ca13f0c88618296565aa65c40055627f886dccde08cfcdfd6  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -962,7 +962,7 @@ ac24af780c56ad4a8756b6fbb04e9367b153571953eda66569686faf70d1529b  jittor/src/bin
 8de435e9c96bb301c2e1ee67209fc5ff7916a620542443d852c4141c01559844  jittor/src/bindings/pyjt/py_module_call.cc
 f6b0677ac245fc8dcace9628c6306fc04dd6d13822344a69d0757e0199a88c6f  jittor/src/bindings/pyjt/py_module_call.h
 bdb8a0e82469e622f7a9ecd263b75f97e06692dfaf6c19e502e4ad6ca64cdefb  jittor/src/bindings/pyjt/py_obj_holder.h
-6c366307044e29e986c3b3a24e52de71f9156fa44a73c1aa1ea6ee2c080c1b87  jittor/src/bindings/pyjt/py_ring_buffer.cc
+435c0f205249fae9bf25288fb8738c8708a77f75eaea2a519978eb476aa53f4e  jittor/src/bindings/pyjt/py_ring_buffer.cc
 92f5aa25f79f67cc3d7bb22433d2bad8d1d2fa965217dc2eadeb5f74faf5a307  jittor/src/bindings/pyjt/py_ring_buffer.h
 d391b8a85a63bd7dadf15363c2796edecac945e7be976321a3616c130f39d9d4  jittor/src/bindings/pyjt/py_serving_ops.cc
 f403b0b56c5d7b7d345cbe19028fddee4ada12ae24637cf930510496079c454d  jittor/src/bindings/pyjt/py_serving_ops.h
@@ -1310,7 +1310,7 @@ bf7b9d3b04202ee3c5d8ba52fda7ef1f7caeab3ee6489d1d59d2afdb415577ae  jittor/src/run
 452effad5d8b8cae3b5d3d7b74b6952684339034582600fa45d58519b0c51522  jittor/src/runtime/random_generator.h
 1625a80cd9816c79463cbf41881cfacd9f045c7d2aa9f787043c3213c4b0a7e0  jittor/src/runtime/rematerialization_scope.h
 98318cefa3076aebc706aaa7444901c508047e5ec720c7aa7aa3d72a9c4c1fa4  jittor/src/runtime/ring_buffer.cc
-910cc9048990c9727b160d8e4a13cb38c1d7580ddecddd700b0e007b7b745546  jittor/src/runtime/ring_buffer.h
+4eeac7839eee03b193b18c0b7b720a7f32bded36b936b047b811cd9173673df5  jittor/src/runtime/ring_buffer.h
 d764ba4522c26f93a1abac9c0d58e662a9bf6cbc55bed41a01af75c4b1d44727  jittor/src/runtime/rng_state.cc
 957671afcfb60b465d1afebf5b341e69dc27edb17b94837e29c84f4c7a7192df  jittor/src/runtime/rng_state.h
 14f553789d0063b542f3325b8ce61ecaf2afd8d76257a031dea66df073e7d35e  jittor/src/runtime/runtime.cc
