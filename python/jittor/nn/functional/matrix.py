@@ -770,9 +770,19 @@ class _ProductOfOperands(jt.Function):
                 "one of the variables needed for gradient computation has been "
                 "modified by an inplace operation"
             )
-        if a_value_changed or a_base_changed:
+        # Independent forward values must not reintroduce their writable base
+        # into a pending gradient reader, including higher-order derivatives.
+        if (
+            a_value_changed
+            or a_base_changed
+            or (self.check_saved_values and self.a_independent_value)
+        ):
             a_base = None
-        if b_value_changed or b_base_changed:
+        if (
+            b_value_changed
+            or b_base_changed
+            or (self.check_saved_values and self.b_independent_value)
+        ):
             b_base = None
         da = db = None
         if needs_a:

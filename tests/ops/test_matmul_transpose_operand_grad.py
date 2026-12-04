@@ -23,10 +23,7 @@ from _helpers import capability
 
 @pytest.fixture(params=["cpu", "cuda"])
 def device(request):
-    if (
-        request.param == "cuda"
-        and not capability.check_accelerator("cuda", backend=jt).enabled
-    ):
+    if request.param == "cuda" and not capability.check_accelerator("cuda", backend=jt).enabled:
         pytest.skip("CUDA is unavailable in this build")
     with jt.flag_scope(use_cuda=int(request.param == "cuda")):
         yield request.param
@@ -36,8 +33,8 @@ _TOL = {"float32": 3e-5, "float64": 1e-10, "complex64": 3e-5, "complex128": 1e-1
 
 
 def _operands(dtype, batch=()):
-    a = (np.arange(np.prod(batch, dtype=int) * 6).reshape(batch + (2, 3)) * 0.07 - 0.23)
-    b = (np.arange(np.prod(batch, dtype=int) * 12).reshape(batch + (3, 4)) * 0.07 - 0.12)
+    a = np.arange(np.prod(batch, dtype=int) * 6).reshape(batch + (2, 3)) * 0.07 - 0.23
+    b = np.arange(np.prod(batch, dtype=int) * 12).reshape(batch + (3, 4)) * 0.07 - 0.12
     if dtype.startswith("complex"):
         a = a + 0.3j * a[..., ::-1, :]
         b = b - 0.2j * b[..., :, ::-1]
@@ -69,7 +66,8 @@ def _loss(c):
 @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
 @pytest.mark.parametrize("batch", [(), (3,)], ids=["2d", "batched"])
 def test_gradient_reaches_the_transposed_operand_and_its_base(
-        device, batch, dtype, side, storage_view, materialized):
+    device, batch, dtype, side, storage_view, materialized
+):
     a_np, b_np = _operands(dtype, batch)
     with jt.flag_scope(transpose_storage_view=storage_view):
         a, a_base = _operand(a_np, side in ("left", "both"), dtype)
@@ -83,8 +81,11 @@ def test_gradient_reaches_the_transposed_operand_and_its_base(
     cc = a_np @ b_np
     expected_a = 2 * cc @ np.conj(np.swapaxes(b_np, -1, -2))
     expected_b = 2 * np.conj(np.swapaxes(a_np, -1, -2)) @ cc
-    expected_bases = [np.swapaxes(e, -1, -2)
-                      for e, v, w in ((expected_a, a_base, a), (expected_b, b_base, b)) if v is not w]
+    expected_bases = [
+        np.swapaxes(e, -1, -2)
+        for e, v, w in ((expected_a, a_base, a), (expected_b, b_base, b))
+        if v is not w
+    ]
     tol = _TOL[dtype]
     np.testing.assert_allclose(c.numpy(), cc, rtol=tol, atol=tol)
     for got, expected in zip(grads, [expected_a, expected_b] + expected_bases):
@@ -104,8 +105,11 @@ def test_second_derivative_through_the_transposed_operand(device, dtype):
     a, base = _operand(a_np, True, dtype)
     b = jt.array(b_np, dtype=dtype)
     ga = jt.grad(_loss(jt.matmul(a, b)), a)
-    inner = (ga * jt.array(v_np, dtype=dtype)).real.sum() if dtype.startswith("complex") \
+    inner = (
+        (ga * jt.array(v_np, dtype=dtype)).real.sum()
+        if dtype.startswith("complex")
         else (ga * jt.array(v_np, dtype=dtype)).sum()
+    )
     with jt.flag_scope(missing_grad_error=1):
         ha, hbase = jt.grad(inner, [a, base])
     expected = 2 * np.conj(v_np) @ b_np @ np.conj(b_np.T)
@@ -167,8 +171,10 @@ def test_transpose_of_a_transpose_keeps_the_intermediate(device, case):
     expected_base = np.transpose(expected_x, (1, 0) if case == "cancel" else (1, 0, 2))
     np.testing.assert_allclose(gx.numpy(), expected_x)
     np.testing.assert_allclose(gbase.numpy(), expected_base)
-    np.testing.assert_allclose(y.numpy(), np.transpose(np.transpose(base.numpy(),
-        (1, 0) if case == "cancel" else (1, 0, 2)), perm))
+    np.testing.assert_allclose(
+        y.numpy(),
+        np.transpose(np.transpose(base.numpy(), (1, 0) if case == "cancel" else (1, 0, 2)), perm),
+    )
 
 
 @pytest.mark.parametrize("dtype", ["float32", "complex64"])
@@ -329,7 +335,9 @@ def test_saved_transpose_operand_preserves_physical_operand_write_semantics(devi
         assert target._storage_address == pointer
 
 
-@pytest.mark.parametrize("explicit_forward", [False, True], ids=["native_forward", "explicit_forward"])
+@pytest.mark.parametrize(
+    "explicit_forward", [False, True], ids=["native_forward", "explicit_forward"]
+)
 def test_saved_transpose_operand_keeps_forward_autograd_policy(device, explicit_forward):
     policy = jt.autograd
     forward_policy = policy.EXPLICIT_REQUIRES_GRAD if explicit_forward else policy.NATIVE
@@ -414,7 +422,9 @@ def test_explicit_generic_saved_value_tracks_actual_transpose_storage(device, dt
     with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
         with jt.flag_scope(transpose_storage_view=storage_view):
             a = jt.array([[1, 2, 3], [4, 5, 6]], dtype=dtype).start_grad()
-            base = jt.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=dtype).stop_grad()
+            base = jt.array(
+                [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=dtype
+            ).stop_grad()
             b = base.transpose(1, 0)
             b.sync(weak_sync=False)
             out = jt.matmul(a, b)
@@ -455,7 +465,9 @@ def test_explicit_generic_saved_values_keep_policy_and_holder_lifetime(device, d
             dda = jt.grad(da.sum(), target)
             expected = a_np @ base_np.T
             np.testing.assert_array_equal(da.float32().numpy(), 2 * expected @ base_np)
-            np.testing.assert_array_equal(dda.float32().numpy(), 2 * np.ones_like(a_np) @ base_np.T @ base_np)
+            np.testing.assert_array_equal(
+                dda.float32().numpy(), 2 * np.ones_like(a_np) @ base_np.T @ base_np
+            )
         with policy.policy_scope(policy.EXPLICIT_REQUIRES_GRAD):
             a = jt.array(a_np, dtype=dtype).start_grad()
             base = jt.array(base_np, dtype=dtype).start_grad()
@@ -522,3 +534,53 @@ def test_explicit_accelerated_saved_values_distinguish_pending_and_materialized(
             assert base._storage_address == base_pointer
             if operand_pointer is not None:
                 assert operand._storage_address == operand_pointer
+
+
+@pytest.mark.parametrize("ready_gradient", [False, True], ids=["pending", "ready"])
+@pytest.mark.parametrize("transposed_side", ["left", "right"])
+def test_explicit_materialized_transpose_preserves_existing_gradient_readers(
+    device, transposed_side, ready_gradient
+):
+    # A gradient built before a base-only write must keep using the independent
+    # forward value. Checking versions only while building the first derivative
+    # is insufficient: reusing the base would add it to the second-order graph.
+    with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
+        with jt.flag_scope(transpose_storage_view=0):
+            if transposed_side == "right":
+                target_np = np.arange(6, dtype="float32").reshape(2, 3) % 3 - 1
+                base_np = np.arange(12, dtype="float32").reshape(4, 3) % 3 - 1
+                target = jt.array(target_np).start_grad()
+                base = jt.array(base_np).stop_grad()
+                operand = base.transpose(1, 0)
+                a, b = target, operand
+                expected_out = target_np @ base_np.T
+                expected_first = 2 * expected_out @ base_np
+                expected_second = 2 * np.ones_like(target_np) @ base_np.T @ base_np
+            else:
+                base_np = np.arange(6, dtype="float32").reshape(3, 2) % 3 - 1
+                target_np = np.arange(12, dtype="float32").reshape(3, 4) % 3 - 1
+                base = jt.array(base_np).stop_grad()
+                operand = base.transpose(1, 0)
+                target = jt.array(target_np).start_grad()
+                a, b = operand, target
+                expected_out = base_np.T @ target_np
+                expected_first = 2 * base_np @ expected_out
+                expected_second = 2 * base_np @ base_np.T @ np.ones_like(target_np)
+            operand.sync(weak_sync=False)
+            pointer, version = operand._storage_address, tuple(operand._saved_storage_version())
+            base_pointer = base._storage_address
+            assert pointer != base_pointer
+            out = jt.matmul(a, b)
+            first = jt.grad((out * out).sum(), target)
+            if ready_gradient:
+                first.sync(weak_sync=False)
+            with jt.no_grad():
+                base._copy_into(jt.zeros(base.shape, dtype="float32"))
+            assert tuple(operand._saved_storage_version()) == version
+            second = jt.grad(first.sum(), target)
+            np.testing.assert_array_equal(out.numpy(), expected_out)
+            np.testing.assert_array_equal(first.numpy(), expected_first)
+            np.testing.assert_array_equal(second.numpy(), expected_second)
+            np.testing.assert_array_equal(operand.numpy(), base_np.T)
+            assert operand._storage_address == pointer
+            assert base._storage_address == base_pointer
