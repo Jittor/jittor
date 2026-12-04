@@ -745,18 +745,13 @@ class _ProductOfOperands(jt.Function):
         g = g.cast(self.product.dtype)
         a_base, b_base = self.a_base, self.b_base
         a_changed = tuple(a._saved_storage_version()) != self.a_version or (
-            a_base is not None
-            and tuple(a_base._saved_storage_version()) != self.a_base_version
+            a_base is not None and tuple(a_base._saved_storage_version()) != self.a_base_version
         )
         b_changed = tuple(b._saved_storage_version()) != self.b_version or (
-            b_base is not None
-            and tuple(b_base._saved_storage_version()) != self.b_base_version
+            b_base is not None and tuple(b_base._saved_storage_version()) != self.b_base_version
         )
-        needs_a, needs_b = (self.forward_needs_grad if self.check_saved_values
-                            else (True, True))
-        if self.check_saved_values and (
-            (needs_a and b_changed) or (needs_b and a_changed)
-        ):
+        needs_a, needs_b = self.forward_needs_grad if self.check_saved_values else (True, True)
+        if self.check_saved_values and ((needs_a and b_changed) or (needs_b and a_changed)):
             raise RuntimeError(
                 "one of the variables needed for gradient computation has been "
                 "modified by an inplace operation"
@@ -771,7 +766,6 @@ class _ProductOfOperands(jt.Function):
         if needs_b:
             db = _sum_to_shape(matmul(_conj_last2(a, _base=a_base), g), b.shape).cast(b.dtype)
         return da, db
-
 
 
 class _MatmulSavedVersionGuard(jt.Function):
@@ -792,8 +786,10 @@ class _MatmulSavedVersionGuard(jt.Function):
         return product
 
     def grad(self, gradient):
-        if any(tuple(value._saved_storage_version()) != version
-               for value, version in zip(self.saved, self.versions)):
+        if any(
+            tuple(value._saved_storage_version()) != version
+            for value, version in zip(self.saved, self.versions)
+        ):
             raise RuntimeError(
                 "one of the variables needed for gradient computation has been "
                 "modified by an inplace operation"
@@ -811,8 +807,9 @@ def _keep_operand_grads(a, b, aa, bb, product):
 
         # A frozen transposed value can still be needed for the other input's
         # derivative. The explicit policy must retain its original version.
-        if ((a.is_stop_grad() and b.is_stop_grad())
-                or not get_policy().preserve_requires_grad_on_assignment):
+        if (
+            a.is_stop_grad() and b.is_stop_grad()
+        ) or not get_policy().preserve_requires_grad_on_assignment:
             return product
     wrapped = _ProductOfOperands(a, b, aa, bb, product)(a, b)
     if (
