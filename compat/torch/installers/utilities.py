@@ -702,8 +702,27 @@ def _api_pytree_register_constant(cls, name=None, namespace=None):
 
 
 def _api_fake_tensor_is_fake(tensor):
-    # The published subtype inherits this actual per-installation FakeTensor mixin.
-    return isinstance(tensor, FakeTensor)
+    # Keep upstream wrapper subclasses interoperable with genuine FakeTensor:
+    # Native recursively inspects flattened Tensor payloads and rejects a mix.
+    if isinstance(tensor, FakeTensor):
+        return True
+    if (isinstance(tensor, jt.Var)
+            and hasattr(type(tensor), "__tensor_flatten__")
+            and hasattr(type(tensor), "__tensor_unflatten__")):
+        names, _ = type(tensor).__tensor_flatten__(tensor)
+        found = None
+        for name in names:
+            value = getattr(tensor, name)
+            if not isinstance(value, jt.Var):
+                raise AssertionError("expected Tensor, got " + str(type(value)))
+            current = _api_fake_tensor_is_fake(value)
+            if found is not None and found != current:
+                raise AssertionError("got mixed fake and real tensors!")
+            found = current
+        return found or False
+    if isinstance(tensor, FunctionalTensor):
+        raise NotImplementedError("is_fake cannot inspect an unsupported FunctionalTensor")
+    return False
 
 
 def _api_python_dispatch__get_current_dispatch_mode():

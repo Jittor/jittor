@@ -65,3 +65,33 @@ def test_tensor_to_meta_string_uses_normalized_device_semantics():
     assert real.tolist() == [[1., 1., 1.], [1., 1., 1.]]
     with pytest.raises((RuntimeError, NotImplementedError)):
         meta.to('cpu')
+
+
+class Pair(torch.Tensor):
+    def __new__(cls, first, second):
+        return torch.Tensor._make_wrapper_subclass(
+            cls, first.shape, dtype=first.dtype, device=first.device, requires_grad=False)
+
+    def __init__(self, first, second):
+        self.first, self.second = first, second
+
+    def __tensor_flatten__(self):
+        return ['first', 'second'], None
+
+    @classmethod
+    def __tensor_unflatten__(cls, values, metadata, outer_size, outer_stride):
+        return cls(values['first'], values['second'])
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        raise NotImplementedError('Pair only exposes the flattening protocol in this test')
+
+
+def test_fake_identity_inspects_real_wrapper_payloads_and_rejects_mixed_owners():
+    real = torch.ones(2, device='cpu')
+    mode = FakeTensorMode()
+    fake = mode.from_tensor(real, static_shapes=True)
+    assert not is_fake(Pair(real, real))
+    assert is_fake(Pair(fake, fake))
+    with pytest.raises(AssertionError, match='mixed fake and real'):
+        is_fake(Pair(fake, real))
