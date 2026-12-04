@@ -85,5 +85,11 @@ opaque 算子负责维度间约束；同一图执行新兼容形状和数值而�
 仍明确拒绝。`torch.func.functionalize` 仍不支持。CPU 图执行不代表加速器执行
 或完整官方 RMSNorm 测试矩阵通过。
 
-底层 FX 代码生成器尚不支持默认参数签名，因此图中显式默认值 placeholder
-明确拒绝；节点 type 与元数据保留。算子编译器在捕获前已绑定全部 schema 默认值。
+底层 FX 代码生成器尚不支持默认参数签名，因此可识别的显式默认值 placeholder
+明确拒绝。既有 placeholder API 无法区分显式 `None` 默认值与无默认值，这一旧签名
+缺口仍不支持；节点 type 与元数据保留。算子编译器在捕获前已绑定包括 `None` 在内
+的全部 schema 默认值。
+
+custom fake 返回值在 dispatcher schema 边界校验：void 必须是 `None`，单 Tensor
+不能套 list/tuple，多返回值接受数量和各项类型匹配的 list/tuple 并规范为 tuple。
+fake 元数据检查不比较标量的数据值。

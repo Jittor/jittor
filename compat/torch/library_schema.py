@@ -83,3 +83,20 @@ def _validate_value(value, spec, torch):
     if not isinstance(value, expected):
         raise TypeError("opcheck: value does not match schema type " + kind)
 
+
+
+def _validate_return_value(value, specs, torch):
+    """Validate schema arity/types and canonicalize multiple dispatcher returns."""
+    if not specs:
+        if value is not None:
+            raise RuntimeError("void operator schema requires a None return")
+        return None
+    if len(specs) == 1:
+        # A single Tensor return is the Tensor itself, not [Tensor]/(Tensor,).
+        _validate_value(value, specs[0], torch)
+        return value
+    if not isinstance(value, (tuple, list)) or len(value) != len(specs):
+        raise RuntimeError("operator return arity differs from its schema")
+    for item, spec in zip(value, specs):
+        _validate_value(item, spec, torch)
+    return tuple(value)

@@ -229,6 +229,12 @@ def _test_faketensor(op, args, kwargs, torch):
     with mode:
         fake_result = op(*fake_args, **fake_kwargs)
     real_result = op(*real_args, **real_kwargs)
+    from .library_schema import _validate_return_value
+    _, _, returns = _schema(op)
+    # Compare schema-normalized structure, not arbitrary flattened containers.
+    # Scalar fake values describe metadata and need not equal eager data.
+    real_result = _validate_return_value(real_result, returns, torch)
+    fake_result = _validate_return_value(fake_result, returns, torch)
     real_outputs = list(_leaves(real_result))
     fake_outputs = list(_leaves(fake_result))
     if len(real_outputs) != len(fake_outputs):

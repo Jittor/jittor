@@ -427,6 +427,9 @@ class FakeTensorMode(TorchDispatchMode):
                 raise UnsupportedFakeTensorException("No fake implementation for " + repr(func))
             with self:
                 result = function(*args, **kwargs)
+            from .library_schema import _parse_schema, _validate_return_value
+            _, _, returns = _parse_schema(func._schema)
+            result = _validate_return_value(result, returns, torch)
         return _map(result, lambda x: self._wrap(x, logical))
 
 

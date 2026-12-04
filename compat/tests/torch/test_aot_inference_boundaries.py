@@ -201,3 +201,21 @@ def test_schema_keyword_only_argument_rejects_positional_rebinding(make_op):
     with pytest.raises(TypeError):
         compile_operator(op, (torch.ones(2), 3.))
     assert calls == []
+
+
+def test_compiled_view_commit_updates_existing_sibling_and_preserves_padding(make_op):
+    def kernel(x, residual): x.add_(residual); residual.mul_(2)
+    op = make_op('(Tensor(a!) x, Tensor(b!) residual) -> ()', kernel)
+    parent = torch.arange(18, dtype=torch.float16).reshape(3, 6)
+    other = torch.full((3, 6), 2., dtype=torch.float16)
+    x, sibling, residual = parent[:, :4], parent[:, :4], other[:, :4]
+    before = (parent.tolist(), other.tolist())
+    pointers = (x.data_ptr(), sibling.data_ptr(), residual.data_ptr())
+    strides = (tuple(x.stride()), tuple(sibling.stride()), tuple(residual.stride()))
+    compiled = compile_operator(op, (x, residual)); compiled(x, residual)
+    expected = [[value + 2 for value in row[:4]] for row in before[0]]
+    assert x.tolist() == sibling.tolist() == expected
+    assert parent.tolist() == [head + row[4:] for head, row in zip(expected, before[0])]
+    assert other.tolist() == [[4.] * 4 + row[4:] for row in before[1]]
+    assert pointers == (x.data_ptr(), sibling.data_ptr(), residual.data_ptr())
+    assert strides == (tuple(x.stride()), tuple(sibling.stride()), tuple(residual.stride()))

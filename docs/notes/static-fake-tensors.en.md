@@ -112,6 +112,13 @@ multiple returns and unsupported dispatch modes remain explicit errors.
 `torch.func.functionalize` remains unsupported. CPU graph execution does not
 qualify accelerator execution or the complete official RMSNorm test matrix.
 
-Explicit defaulted graph placeholders are rejected because the underlying FX
-code generator does not support defaulted signatures. Node type and metadata
-are retained. The operator compiler binds all schema defaults before capture.
+Recognizable explicit graph defaults are rejected because the underlying FX
+code generator does not support defaulted signatures. The existing placeholder
+API cannot distinguish an explicit `None` default from no default; that legacy
+signature gap remains unsupported. Node type and metadata are retained. The
+operator compiler binds all schema defaults before capture, including `None`.
+
+Custom fake returns are validated at the dispatcher schema boundary: void
+requires `None`, a single Tensor cannot be wrapped in a list/tuple, and multiple
+returns accept list/tuple with matching arity and element types, normalized to
+a tuple. Fake metadata checks do not compare scalar data values.

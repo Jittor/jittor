@@ -160,3 +160,50 @@ def test_data_dependent_concrete_size_is_rejected(register):
     op = register('(Tensor x) -> Tensor', lambda x: x + 1,
                   lambda x: x.new_empty((int(x[0, 0].item()),)))
     assert isinstance(result(op, (sample(),)), Exception)
+
+
+@pytest.mark.parametrize('kind', ['void_scalar', 'void_tuple', 'tensor_list', 'tensor_tuple'])
+@pytest.mark.parametrize('selector', ['test_faketensor', 'test_aot_dispatch_dynamic'])
+def test_fake_return_schema_rejects_wrong_value_or_container(register, kind, selector):
+    is_void = kind.startswith('void')
+    def kernel(x):
+        x.add_(1)
+        return None if is_void else x + 2
+    factories = {'void_scalar': lambda x: 1, 'void_tuple': lambda x: (),
+                 'tensor_list': lambda x: [torch.empty_like(x)],
+                 'tensor_tuple': lambda x: (torch.empty_like(x),)}
+    op = register('(Tensor(a!) x) -> ' + ('()' if is_void else 'Tensor'),
+                  kernel, factories[kind])
+    original = sample()
+    checked = torch.library.opcheck(op, (original,), test_utils=selector, raise_exception=False)
+    assert isinstance(checked[selector], Exception), checked
+    assert original.tolist() == [[1., 1., 1.], [1., 1., 1.]]
+
+
+@pytest.mark.parametrize('kind', ['void_scalar', 'void_tuple', 'tensor_list', 'tensor_tuple'])
+def test_direct_fake_dispatch_validates_return_schema(register, kind):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    is_void = kind.startswith('void')
+    factories = {'void_scalar': lambda x: 1, 'void_tuple': lambda x: (),
+                 'tensor_list': lambda x: [torch.empty_like(x)],
+                 'tensor_tuple': lambda x: (torch.empty_like(x),)}
+    calls = []
+    def kernel(x): calls.append(1); return None if is_void else x + 1
+    op = register('(Tensor(a!) x) -> ' + ('()' if is_void else 'Tensor'), kernel, factories[kind])
+    mode = FakeTensorMode(); fake = mode.from_tensor(sample())
+    with mode, pytest.raises((TypeError, RuntimeError)):
+        op(fake)
+    assert calls == []
+
+
+@pytest.mark.parametrize('container', [tuple, list])
+def test_multiple_fake_returns_use_schema_arity_not_container_identity(register, container):
+    op = register('(Tensor x) -> (Tensor, Tensor)',
+                  lambda x: container((x + 1, x + 2)),
+                  lambda x: container((torch.empty_like(x), torch.empty_like(x))))
+    assert result(op, (sample(),)) == 'SUCCESS'
+
+
+def test_scalar_fake_metadata_does_not_compare_data_values(register):
+    op = register('(Tensor x) -> int', lambda x: 1, lambda x: 2)
+    assert result(op, (sample(),)) == 'SUCCESS'
