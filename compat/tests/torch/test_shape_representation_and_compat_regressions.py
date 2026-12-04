@@ -810,6 +810,9 @@ class TestUnbatchedNnOpsOptimAndSpectralRegressions(unittest.TestCase):
                 self.assertEqual(trap_mix.dtype, torch.float16)
                 trap_empty = torch.trapezoid(torch.empty((0,), dtype=torch.int64, device=dev))
                 self.assertEqual(trap_empty.dtype, torch.int64)
+                trap_fp16 = torch.trapezoid(torch.tensor([0.0, 40000.0, 0.0], dtype=torch.float16, device=dev))
+                self.assertEqual(trap_fp16.dtype, torch.float16)
+                self.assertEqual(float(trap_fp16.item()), 40000.0)
                 with self.assertRaises(Exception):
                     torch.trapezoid(torch.ones((3, 2, 3), device=dev), x=torch.ones((2, 3), device=dev), dim=0)
 

@@ -280,7 +280,7 @@ def _trapz(y, x=None, dx=1, dim=-1, *, out=None):
                 if _jittor_dtype_name(res.dtype) != y_dt:
                     res = res.cast(y_dt)
             else:
-                res = prod.sum(dim=dim) / 2.0
+                res = (prod * 0.5).sum(dim=dim)
             return _finish(res)
 
         sl0 = [slice(None)] * ndim
@@ -290,11 +290,11 @@ def _trapz(y, x=None, dx=1, dim=-1, *, out=None):
         y0 = y[tuple(sl0)]
         y1 = y[tuple(sl1)]
         if x is None:
-            area = (y0 + y1) * dx
+            area = (y0 + y1) * 0.5 * dx
         else:
             d = _diff(x, n=1, dim=dim)
-            area = (y0 + y1) * d
-        res = area.sum(dim=dim) / 2.0
+            area = (y0 + y1) * d * 0.5
+        res = area.sum(dim=dim)
     return _finish(res)
 
 
