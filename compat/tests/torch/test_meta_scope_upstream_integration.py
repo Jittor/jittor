@@ -55,3 +55,13 @@ def test_meta_parameter_materialization_replaces_holder_not_missing_storage():
     with torch.no_grad():
         module.weight.fill_(2)
     torch.testing.assert_close(module(torch.ones(1, 3)), torch.full((1, 2), 6.), rtol=0, atol=0)
+
+
+def test_tensor_to_meta_string_uses_normalized_device_semantics():
+    real = torch.ones((2, 3), dtype=torch.float64)
+    meta = real.to('meta')
+    assert meta.is_meta and meta.dtype == real.dtype and tuple(meta.shape) == (2, 3)
+    assert meta.data_ptr() == 0
+    assert real.tolist() == [[1., 1., 1.], [1., 1., 1.]]
+    with pytest.raises((RuntimeError, NotImplementedError)):
+        meta.to('cpu')
