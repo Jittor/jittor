@@ -384,3 +384,25 @@ def test_explicit_policy_saved_transpose_outlives_caller_holders(device, dtype, 
             del da, loss, out, target
             gc.collect()
             jt.graph_check()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+def test_explicit_saved_transpose_keeps_mixed_derivative(device, dtype):
+    with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
+        test_adjoint_reuses_transpose_base_and_keeps_mixed_derivative(device, dtype)
+
+
+def test_explicit_frozen_transpose_keeps_second_derivative(device):
+    with jt.autograd.policy_scope(jt.autograd.EXPLICIT_REQUIRES_GRAD):
+        with jt.flag_scope(transpose_storage_view=1):
+            a_np = np.arange(6, dtype="float32").reshape(2, 3) % 3 - 1
+            base_np = np.arange(12, dtype="float32").reshape(4, 3) % 3 - 1
+            a = jt.array(a_np).start_grad()
+            base = jt.array(base_np).stop_grad()
+            out = jt.matmul(a, base.transpose(1, 0))
+            da = jt.grad((out * out).sum(), a)
+            dda = jt.grad(da.sum(), a)
+            expected = a_np @ base_np.T
+            np.testing.assert_array_equal(out.numpy(), expected)
+            np.testing.assert_array_equal(da.numpy(), 2 * expected @ base_np)
+            np.testing.assert_array_equal(dda.numpy(), 2 * np.ones_like(a_np) @ base_np.T @ base_np)

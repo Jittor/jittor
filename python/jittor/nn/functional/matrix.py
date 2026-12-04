@@ -719,6 +719,10 @@ class _ProductOfOperands(jt.Function):
     """
 
     def __init__(self, a, b, aa, bb, product):
+        from jittor.autograd.policy import get_policy
+
+        self.check_saved_values = get_policy().preserve_requires_grad_on_assignment
+        self.forward_needs_grad = (not a.is_stop_grad(), not b.is_stop_grad())
         # Freeze holder rebinding without adding pending operand readers.
         self.a = a._alias()
         self.b = b._alias()
@@ -740,18 +744,32 @@ class _ProductOfOperands(jt.Function):
         a, b = self.a, self.b
         g = g.cast(self.product.dtype)
         a_base, b_base = self.a_base, self.b_base
-        if a_base is not None and (
-            tuple(a._saved_storage_version()) != self.a_version
-            or tuple(a_base._saved_storage_version()) != self.a_base_version
+        a_changed = tuple(a._saved_storage_version()) != self.a_version or (
+            a_base is not None
+            and tuple(a_base._saved_storage_version()) != self.a_base_version
+        )
+        b_changed = tuple(b._saved_storage_version()) != self.b_version or (
+            b_base is not None
+            and tuple(b_base._saved_storage_version()) != self.b_base_version
+        )
+        needs_a, needs_b = (self.forward_needs_grad if self.check_saved_values
+                            else (True, True))
+        if self.check_saved_values and (
+            (needs_a and b_changed) or (needs_b and a_changed)
         ):
+            raise RuntimeError(
+                "one of the variables needed for gradient computation has been "
+                "modified by an inplace operation"
+            )
+        if a_changed:
             a_base = None
-        if b_base is not None and (
-            tuple(b._saved_storage_version()) != self.b_version
-            or tuple(b_base._saved_storage_version()) != self.b_base_version
-        ):
+        if b_changed:
             b_base = None
-        da = _sum_to_shape(matmul(g, _conj_last2(b, _base=b_base)), a.shape).cast(a.dtype)
-        db = _sum_to_shape(matmul(_conj_last2(a, _base=a_base), g), b.shape).cast(b.dtype)
+        da = db = None
+        if needs_a:
+            da = _sum_to_shape(matmul(g, _conj_last2(b, _base=b_base)), a.shape).cast(a.dtype)
+        if needs_b:
+            db = _sum_to_shape(matmul(_conj_last2(a, _base=a_base), g), b.shape).cast(b.dtype)
         return da, db
 
 
@@ -761,7 +779,13 @@ def _keep_operand_grads(a, b, aa, bb, product):
     if product is None or (aa is a and bb is b) or jt.flags.no_grad:
         return product
     if (aa is a or a.is_stop_grad()) and (bb is b or b.is_stop_grad()):
-        return product
+        from jittor.autograd.policy import get_policy
+
+        # A frozen transposed value can still be needed for the other input's
+        # derivative. The explicit policy must retain its original version.
+        if ((a.is_stop_grad() and b.is_stop_grad())
+                or not get_policy().preserve_requires_grad_on_assignment):
+            return product
     wrapped = _ProductOfOperands(a, b, aa, bb, product)(a, b)
     if (
         wrapped.placement_backend == 1

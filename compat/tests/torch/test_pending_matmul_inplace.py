@@ -418,3 +418,45 @@ def test_matmul_transpose_saved_versions_follow_forward_gradient_needs(device, d
     np.testing.assert_array_equal(base.detach().cpu().numpy(), expected_base)
     np.testing.assert_array_equal(b.detach().cpu().numpy(), expected_base.T)
     np.testing.assert_array_equal(out.detach().cpu().numpy(), expected_out)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16],
+                         ids=["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("batch", [(), (2,)], ids=["matrix", "batched"])
+@pytest.mark.parametrize("trainable", ["a", "base", "both"])
+@pytest.mark.parametrize("write", ["a", "base", "b"])
+def test_saved_matmul_versions_low_precision_and_batch(device, dtype, batch, trainable, write):
+    a_np = (np.arange(np.prod(batch or (1,)) * 6).reshape(batch + (2, 3)) % 3 - 1).astype("float32")
+    base_np = (np.arange(np.prod(batch or (1,)) * 12).reshape(batch + (4, 3)) % 3 - 1).astype("float32")
+    a = torch.tensor(a_np, dtype=dtype, device=device, requires_grad=trainable != "base")
+    base = torch.tensor(base_np, dtype=dtype, device=device, requires_grad=trainable != "a")
+    b = base.transpose(-2, -1)
+    out = torch.matmul(a, b)
+    expected_out = a_np @ np.swapaxes(base_np, -1, -2)
+    np.testing.assert_array_equal(out.detach().float().cpu().numpy(), expected_out)
+    tensors = {"a": a, "base": base, "b": b, "out": out}
+    pointers = {name: value.data_ptr() for name, value in tensors.items()}
+    versions = {name: value._version for name, value in tensors.items()}
+    target = tensors[write]
+    with torch.no_grad():
+        assert target.copy_(torch.zeros_like(target)) is target
+    requested = base if trainable == "base" else a
+    rejects = trainable == "both" or (trainable == "a" and write != "a") or (trainable == "base" and write == "a")
+    if rejects:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="inplace operation"):
+                torch.autograd.grad(out.sum(), requested, retain_graph=True)
+    else:
+        (gradient,) = torch.autograd.grad(out.sum(), requested)
+        expected = (np.broadcast_to(base_np.sum(axis=-2)[..., None, :], a_np.shape)
+                    if trainable == "a" else
+                    np.broadcast_to(a_np.sum(axis=-2)[..., None, :], base_np.shape))
+        np.testing.assert_array_equal(gradient.detach().float().cpu().numpy(), expected)
+    assert {name: value.data_ptr() for name, value in tensors.items()} == pointers
+    changed = {"a"} if write == "a" else {"base", "b"}
+    for name, value in tensors.items():
+        assert value._version == versions[name] + int(name in changed)
+        assert value.device.type == device
+    np.testing.assert_array_equal(out.detach().float().cpu().numpy(), expected_out)
+    np.testing.assert_array_equal(a.detach().float().cpu().numpy(), np.zeros_like(a_np) if write == "a" else a_np)
+    np.testing.assert_array_equal(base.detach().float().cpu().numpy(), base_np if write == "a" else np.zeros_like(base_np))
