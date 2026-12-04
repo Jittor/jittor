@@ -1,8 +1,9 @@
-"""Static CPU FakeTensor execution over genuine native meta storage.
+"""Static FakeTensor execution over genuine native meta storage.
 
 Logical devices and per-mode alias identity are separate from physical storage:
 no FakeTensor owns bytes or may call a real backend kernel. Symbolic shapes,
-accelerator simulation and data-dependent output sizes remain explicit errors.
+real accelerator conversion and data-dependent output sizes remain explicit errors.
+Explicit npu ordinals describe metadata only; they never initialize a device.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,6 +22,18 @@ class UnsupportedFakeTensorException(RuntimeError):
 
 class DataDependentOutputException(UnsupportedFakeTensorException):
     pass
+
+
+def _logical_device(value):
+    """Normalize metadata placement without querying a runtime/current device."""
+    import torch
+    result = torch.device(value)
+    if result.type in ("cpu", "meta"):
+        return result
+    if result.type == "npu" and type(result.index) is int and result.index >= 0:
+        return result
+    raise UnsupportedFakeTensorException(
+        "FakeTensor supports cpu/meta or an explicit nonnegative npu ordinal only")
 
 
 def _map(value, function):
@@ -61,6 +74,7 @@ class _MetaStorage:
         self._nbytes = nbytes
         self.roots = {}
         self.real_owners = []
+        self.logical_device = None
 
     @property
     def _cdata(self):
@@ -88,12 +102,17 @@ class FakeTensor:
     """Mixin for the installation-owned real Tensor subtype created below."""
     def __new__(cls, fake_mode, elem, device, storage):
         import torch
-        if not elem._is_meta:
+        if not elem._is_meta or elem.location() != "meta":
             raise ValueError("FakeTensor backing must be a genuine meta Tensor")
+        logical = _logical_device(device)
+        identity = (logical.type, logical.index)
+        if storage.logical_device is not None and storage.logical_device != identity:
+            raise RuntimeError("FakeTensor storage aliases cannot change logical device")
+        storage.logical_device = identity
         with _disable_current_modes():
             result = torch.Tensor._make_subclass(cls, elem, elem.requires_grad)
         result.fake_mode = fake_mode
-        result.fake_device = torch.device(device)
+        result.fake_device = logical
         result._fake_storage = storage
         return result
 
@@ -215,7 +234,7 @@ def make_fake_tensor_type(tensor_type):
 
 
 class FakeTensorMode(TorchDispatchMode):
-    """Real, bounded static fake execution. No symbolic or accelerator claim."""
+    """Static Meta execution with logical devices; no real accelerator claim."""
     def __init__(self, *, allow_non_fake_inputs=False, shape_env=None, static_shapes=None,
                  export=False):
         super().__init__()
@@ -338,7 +357,10 @@ class FakeTensorMode(TorchDispatchMode):
         import torch
         if not isinstance(elem, torch.Tensor):
             return elem
+        device = _logical_device(device)
         if isinstance(elem, FakeTensor) and elem.__dict__.get("fake_mode") is self:
+            if elem.device != device:
+                raise RuntimeError("FakeTensor aliases cannot change logical device")
             return elem
         if not elem._is_meta:
             raise RuntimeError("FakeTensor execution attempted to return a real tensor")
@@ -367,9 +389,7 @@ class FakeTensorMode(TorchDispatchMode):
             raise UnsupportedFakeTensorException("FakeTensor only supports unpinned strided metadata")
         size, stride = tuple(size), tuple(stride)
         dtype = dtype or torch.get_default_dtype()
-        device = torch.device(device or "cpu")
-        if device.type not in ("cpu", "meta"):
-            raise UnsupportedFakeTensorException("FakeTensor accelerator simulation is not implemented")
+        device = _logical_device(device or "cpu")
         with self._native_meta():
             dsize = int(torch.empty((), dtype=dtype, device="meta").element_size())
         storage = _MetaStorage(_span(size, stride) * dsize)
@@ -389,9 +409,7 @@ class FakeTensorMode(TorchDispatchMode):
             args, kwargs = _map((args, kwargs), lambda x: self.from_tensor(x)
                                 if isinstance(x, torch.Tensor) else x)
             values = [x for x in _leaves((args, kwargs)) if isinstance(x, FakeTensor)]
-        logical = torch.device(kwargs.get("device") or (values[0].device if values else "cpu"))
-        if logical.type not in ("cpu", "meta"):
-            raise UnsupportedFakeTensorException("FakeTensor accelerator simulation is not implemented")
+        logical = _logical_device(kwargs.get("device") or (values[0].device if values else "cpu"))
         if any(x.device != logical for x in values) and "device" not in kwargs:
             raise RuntimeError("FakeTensor inputs must have a common logical device")
         if func.namespace == "aten":

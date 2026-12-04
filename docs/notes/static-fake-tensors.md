@@ -1,6 +1,6 @@
-# 静态 CPU FakeTensor
+# 静态 FakeTensor 元数据
 
-FakeTensor 使用真实原生 metadata-only Var 作为 backing。逻辑设备是 CPU，
+FakeTensor 使用真实原生 metadata-only Var 作为 backing。逻辑设备可为 CPU、meta 或显式 `npu:N` ordinal，
 存储设备是 meta；它不拥有数据缓冲区，不能读取、迁移或执行该存储。
 `FakeTensorMode.from_tensor(..., static_shapes=True)` 缓存对象转换，保留同一
 存储的别名、shape、stride、storage offset、dtype 和 requires-grad 元数据。
@@ -17,7 +17,7 @@ CPU 路径，比较输出形状、dtype、逻辑设备、requires-grad、offset 
 调用方样本通过真实复制保护；数值比较不能替代此检查，schema 修改检查也单独执行。
 
 当前范围是静态 CPU 样本。重叠输入样本、复杂布局复制、嵌套模式组合、数据依赖
-标量/输出形状、符号形状和加速器模拟仍明确报错。下文有界 inference AOT
+标量/输出形状、符号形状和真实加速器样本转换仍明确报错。下文有界 inference AOT
 独立执行真实图，不会因前三项通过而返回成功。本能力不证明真实 NPU
 计算、完整官方 RMSNorm 节点或完整 Support 工作流通过。
 
@@ -93,3 +93,17 @@ opaque 算子负责维度间约束；同一图执行新兼容形状和数值而�
 custom fake 返回值在 dispatcher schema 边界校验：void 必须是 `None`，单 Tensor
 不能套 list/tuple，多返回值接受数量和各项类型匹配的 list/tuple 并规范为 tuple。
 fake 元数据检查不比较标量的数据值。
+
+## 显式逻辑 NPU 元数据
+
+`FakeTensorMode` 内的工厂与 `mode.empty_strided` 接受非负的显式 `npu:N`
+元数据，不查询当前设备，也不初始化后端。底层仍是真实原生 Meta Var
+（`_is_meta`、`location() == "meta"`、零指针），公开逻辑设备则是 `npu:N`。
+元数据存储绑定逻辑类型与 ordinal：view 保留该身份，clone 创建独立存储，
+别名不能重新标记到另一 ordinal。混合逻辑设备运算会明确拒绝。
+
+无 ordinal 的 `npu`、CUDA/其他加速器标签、设备迁移和 fake 数据读取仍不支持。
+ordinal 仅为元数据，不证明物理设备存在。`from_tensor`、真实 mutation lowering
+及 inference AOT 仍要求真实 CPU 样本；逻辑元数据支持不授权实际 ACL 执行。
+Host 测试仅验证真实 Meta 存储。Native 的 Meta backing 与逻辑设备分离实现
+作为机制参考；此处未运行 Native NPU 或官方 ACL 验收。

@@ -1,7 +1,8 @@
-# Static CPU FakeTensor
+# Static FakeTensor metadata
 
 FakeTensor uses genuine native metadata-only Vars as its backing. Its logical
-device is CPU and its storage device is meta. It owns no data buffer and cannot
+device can be CPU, meta, or an explicit `npu:N` ordinal; its storage device is
+meta. It owns no data buffer and cannot
 read, migrate, or execute that storage. `FakeTensorMode.from_tensor(...,
 static_shapes=True)` memoizes object conversion and preserves storage aliases,
 shape, strides, storage offset, dtype, and requires-grad metadata. Native
@@ -23,7 +24,7 @@ do not substitute for this check; schema mutation checks run separately.
 
 The current scope is static CPU samples. Overlapping input samples, unsupported
 layout copying, composed modes, data-dependent scalars/output shapes, symbolic
-shapes and accelerator simulation fail explicitly. The bounded inference AOT
+shapes and real accelerator sample conversion fail explicitly. The bounded inference AOT
 path described below performs its own real graph execution; it cannot inherit
 success from the preceding checks.
 This capability does not prove real NPU execution, complete official RMSNorm
@@ -122,3 +123,21 @@ Custom fake returns are validated at the dispatcher schema boundary: void
 requires `None`, a single Tensor cannot be wrapped in a list/tuple, and multiple
 returns accept list/tuple with matching arity and element types, normalized to
 a tuple. Fake metadata checks do not compare scalar data values.
+
+## Explicit logical NPU metadata
+
+Factories inside `FakeTensorMode` and `mode.empty_strided` accept explicit
+nonnegative `npu:N` metadata without asking for a current device or initializing
+a backend. Backing remains a genuine native Meta Var (`_is_meta`,
+`location() == "meta"`, zero pointer), even though the public logical device is
+`npu:N`. The metadata storage binds its logical type and ordinal: views retain
+that identity, clones obtain independent storage, and aliases cannot be
+relabelled onto another ordinal. Mixed logical-device operations are refused.
+
+Bare `npu`, CUDA/other accelerator labels, device migration, and reading fake
+data remain unsupported. An ordinal is metadata, not evidence that a physical
+device exists. `from_tensor`, real mutation lowering and inference AOT still
+require actual CPU samples; accepting logical metadata does not authorize real
+ACL execution. Host tests exercise genuine Meta storage only. Native's
+Meta-backing/logical-device separation informs the mechanism; Native NPU
+execution and the official ACL tests have not been run here.
