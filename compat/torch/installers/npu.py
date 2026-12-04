@@ -146,6 +146,36 @@ def npu_swiglu(input, dim=-1):
     return (gate * jt.sigmoid(gate)) * value
 
 
+def get_rng_state(device=None):
+    """Snapshot the native ACL stream as an opaque CPU ByteTensor."""
+    from .cuda.api import _acl_rng_state_pack
+    return _acl_rng_state_pack(jt.core.rng_state("acl", _index(device)))
+
+
+def set_rng_state(state, device=None):
+    """Restore the selected native ACL stream, including its draw position."""
+    from .cuda.api import _acl_rng_state_unpack
+    selected = _index(device)
+    payload = _acl_rng_state_unpack(state)
+    jt.core.set_rng_state("acl", payload, selected)
+
+
+def get_rng_state_all():
+    """Snapshot every visible ACL stream using the shared snapshot format."""
+    from .cuda.api import _acl_rng_state_pack
+    if not device_count():
+        return []
+    return [_acl_rng_state_pack(payload) for payload in jt.core.rng_states("acl")]
+
+
+def set_rng_state_all(states):
+    """Validate every snapshot before restoring any native ACL stream."""
+    from .cuda.api import _acl_rng_state_unpack
+    _require_acl()
+    payloads = [_acl_rng_state_unpack(state) for state in states]
+    jt.core.set_rng_states("acl", payloads)
+
+
 def _unsupported(*args, **kw):
     raise NotImplementedError(
         "This NPU API is outside the Jittor ACL device facade")
@@ -166,6 +196,8 @@ _REFUSED = (
 _SUPPORTED = ("is_available", "device_count", "current_device", "set_device",
               "device", "synchronize", "empty_cache", "is_bf16_supported",
               "manual_seed", "manual_seed_all",
+              'get_rng_state', 'set_rng_state', 'get_rng_state_all',
+              'set_rng_state_all',
               "npu_rms_norm", "npu_rotary_mul", "npu_swiglu")
 
 
@@ -191,6 +223,13 @@ def install(ctx):
         npu, "torch.npu", ("manual_seed", "manual_seed_all"),
         Fidelity.EXACT,
         "Seeds the ACL random generator used by Jittor device operations.")
+    register_api_bindings(
+        npu, "torch.npu",
+        (
+              'get_rng_state', 'set_rng_state', 'get_rng_state_all',
+              'set_rng_state_all',
+        ), Fidelity.EXACT,
+        'Opaque CPU ByteTensor snapshots of native ACL streams and counter positions.')
     register_api_bindings(
         npu, "torch.npu", ("synchronize", "empty_cache"), Fidelity.APPROXIMATE,
         "Submits Jittor's pending work and waits for every device it "
