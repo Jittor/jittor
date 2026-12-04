@@ -131,30 +131,17 @@ class _NodeDef:
         self.flatten_with_keys_fn = flatten_with_keys_fn
 
 
-class FakeTensor:
-    """Annotation placeholder; no fake execution semantics."""
+from ..fake_tensor import (FakeTensor, FakeTensorMode, make_fake_tensor_type,
+                           unset_fake_temporarily, UnsupportedFakeTensorException,
+                           DataDependentOutputException)
 
 
 class FunctionalTensor:
     """Annotation placeholder; no functionalization semantics."""
 
 
-class TorchDispatchMode:
-    """Annotation placeholder; native dispatch does not consult this mode."""
+from ..python_dispatch import TorchDispatchMode
 
-
-class UnsupportedFakeTensorException(RuntimeError):
-    """Exception raised when an op is unsupported under ``FakeTensorMode``."""
-
-
-class FakeTensorMode(_PlaceholderContext):
-    """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
-
-    def is_our_fake(self, t):
-        return isinstance(t, FakeTensor) and getattr(t, "fake_mode", None) is self
-
-    def from_tensor(self, tensor, static_shapes=None, shape_env=None, **kwargs):
-        return tensor
 
 
 def _api_is_fbcode():
@@ -1123,8 +1110,8 @@ def _rebuild_from_type_v2(func, new_type, args, state):
 
 
 def _api_python_dispatch__disable_current_modes():
-    import contextlib as _cl
-    return _cl.nullcontext()
+    from ..python_dispatch import _disable_current_modes
+    return _disable_current_modes()
 
 
 def _api_hub_get_dir():
@@ -1181,11 +1168,27 @@ def _api_pytree_register_constant(cls, name=None, namespace=None):
     return cls
 
 
-def _api_fake_tensor_unset_fake_temporarily():
-    return _ctxlib_utils.nullcontext()
-
-
-def _api_fake_tensor_is_fake(tensor=None):
+def _api_fake_tensor_is_fake(tensor):
+    # Keep upstream wrapper subclasses interoperable with genuine FakeTensor:
+    # Native recursively inspects flattened Tensor payloads and rejects a mix.
+    if isinstance(tensor, FakeTensor):
+        return True
+    if (isinstance(tensor, jt.Var)
+            and hasattr(type(tensor), "__tensor_flatten__")
+            and hasattr(type(tensor), "__tensor_unflatten__")):
+        names, _ = type(tensor).__tensor_flatten__(tensor)
+        found = None
+        for name in names:
+            value = getattr(tensor, name)
+            if not isinstance(value, jt.Var):
+                raise AssertionError("expected Tensor, got " + str(type(value)))
+            current = _api_fake_tensor_is_fake(value)
+            if found is not None and found != current:
+                raise AssertionError("got mixed fake and real tensors!")
+            found = current
+        return found or False
+    if isinstance(tensor, FunctionalTensor):
+        raise NotImplementedError("is_fake cannot inspect an unsupported FunctionalTensor")
     return False
 
 
@@ -1193,8 +1196,9 @@ def _api_fake_tensor_maybe_get_fake_mode(t):
     return getattr(t, "fake_mode", None)
 
 
-def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
-    return None
+def _api_python_dispatch__get_current_dispatch_mode():
+    from ..python_dispatch import _get_current_dispatch_mode
+    return _get_current_dispatch_mode()
 
 
 _INTRA_OP_THREADS = None
@@ -1237,7 +1241,6 @@ def _api_g_set_num_interop_threads(*args, **kwargs):
 _UTILITY_PLACEHOLDERS = frozenset((
     FakeTensor, FakeTensorMode, FunctionalTensor, TorchDispatchMode,
     FlopCounterMode,
-    _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
     _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
     load_url,
@@ -1341,6 +1344,17 @@ def _install_amp_namespace(g, _modules):
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
+    # A real provider replaces any permissive import namespace. Unknown
+    # reference operations remain absent instead of manufacturing no-op APIs.
+    from ..refs import _check_close_args
+    from ..fidelity import Fidelity, register_fidelity
+    refs = _types2.ModuleType("torch._refs")
+    refs._check_close_args = _check_close_args
+    refs.__all__ = ["_check_close_args"]
+    _modules["torch._refs"] = refs
+    g._refs = refs
+    register_fidelity("torch._refs._check_close_args", _check_close_args,
+                      Fidelity.EXACT, "Validate equal dtype and nonnegative tolerances.")
     # ---- torch._utils ----
     _tutils = _types2.ModuleType("torch._utils")
     _tutils._flatten_dense_tensors = _flatten_dense_tensors
@@ -1537,12 +1551,21 @@ def install(ctx):
         _subclasses = _types2.ModuleType("torch._subclasses")
         _fake_tensor = _types2.ModuleType("torch._subclasses.fake_tensor")
         _functional_tensor = _types2.ModuleType("torch._subclasses.functional_tensor")
-        _fake_tensor.FakeTensor = FakeTensor
+        _fake_tensor.FakeTensor = make_fake_tensor_type(g.Tensor)
         _fake_tensor.FakeTensorMode = FakeTensorMode
         _fake_tensor.UnsupportedFakeTensorException = UnsupportedFakeTensorException
+        _fake_tensor.DataDependentOutputException = DataDependentOutputException
         _fake_tensor.unset_fake_temporarily = (
-            _api_fake_tensor_unset_fake_temporarily
+            unset_fake_temporarily
         )
+        from ..fidelity import register_fidelity, Fidelity
+        for _name in ("FakeTensor", "FakeTensorMode", "unset_fake_temporarily"):
+            register_fidelity("torch._subclasses.fake_tensor." + _name,
+                              getattr(_fake_tensor, _name), Fidelity.APPROXIMATE,
+                              "Genuine native meta backing with per-mode storage/view identity and "
+                              "registered fake dispatch for CPU or explicit logical NPU metadata. "
+                              "Bounded inference AOT is separate; general symbolic shapes and "
+                              "training compilation are unsupported.")
         _fake_tensor.is_fake = _api_fake_tensor_is_fake
         _fake_tensor.maybe_get_fake_mode = _api_fake_tensor_maybe_get_fake_mode
         _functional_tensor.FunctionalTensor = FunctionalTensor
@@ -1643,9 +1666,17 @@ def install_parity(ctx):
         python_dispatch, "TorchDispatchMode", TorchDispatchMode
     )
     python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
-    python_dispatch._disable_current_modes = _api_python_dispatch__disable_current_modes
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
+    from .. import python_dispatch as _dispatch_modes
+    python_dispatch._get_current_dispatch_mode_stack = _dispatch_modes._get_current_dispatch_mode_stack
+    python_dispatch._pop_mode_temporarily = _dispatch_modes._pop_mode_temporarily
+    python_dispatch._disable_current_modes = _dispatch_modes._disable_current_modes
     g.utils._python_dispatch = python_dispatch
+    from .factories import _install_dispatch_factories
+    _install_dispatch_factories(ctx)
+    from ..cpu_capabilities import _is_avx512_bf16_supported
+    cpu = ctx.registry.ensure("torch.cpu")
+    cpu._is_avx512_bf16_supported = _is_avx512_bf16_supported
     _register_utility_fidelity(ctx)
 
 

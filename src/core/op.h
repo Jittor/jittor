@@ -91,6 +91,7 @@ struct Op : Node {
         { return flags.get_bit((int)f, nbits); }
     inline uint type() const { CHECK_EXIST; return flag(OpFlags::_op_type, OpFlags::_op_type_nbits); }
     inline void set_type(OpType t) { CHECK_EXIST; set_flag(OpFlags::_op_type, t, OpFlags::_op_type_nbits); }
+    bool is_meta() const;
     OpId type_id() const;
     void bind_definition(bool required = true) const;
     const OpDef& definition() const;

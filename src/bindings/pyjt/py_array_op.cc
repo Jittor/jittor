@@ -24,6 +24,8 @@
 
 namespace jittor {
 
+extern thread_local bool meta_construction;
+
 
 DEFINE_FLAG(int, auto_convert_64_to_32, 1, "auto convert 64bit numpy array into 32bit jittor array");
 DEFINE_FLAG(uint8, reuse_array, 0, "try reuse np.array memory into jt.array");
@@ -64,6 +66,7 @@ VarHolder* reuse_np_array(PyObject* obj) {
         << "reuse_np_array requires a writeable numpy array";
 
     VarPtr vp(shape, dtype);
+    if (vp->is_meta) return new VarHolder(std::move(vp));
     vp->finish_pending_liveness();
     vp->mem_ptr = arr->data;
 
@@ -141,7 +144,12 @@ ArrayOp::ArrayOp(PyObject* obj) {
     } else
     if (PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) {
         auto ptr = GET_RAW_PTR(VarHolder, obj);
-        args = move(fetch_sync({ptr}).at(0));
+        if (meta_construction) {
+            args.shape = ptr->var->shape;
+            args.dtype = ptr->var->dtype();
+        } else {
+            args = move(fetch_sync({ptr}).at(0));
+        }
     } else
     if (PyObject_TypeCheck(obj, PyArray_Type) ||
         PyList_CheckExact(obj) || PyTuple_CheckExact(obj) ||
@@ -180,7 +188,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
             // Convert contiguous native-endian inputs directly in a 64-bit
             // counted loop (below) or via PyArray_CopyInto for non-C-style
             // inputs so all layouts apply the exact same narrowing policy.
-            if (args.ptr) {
+            if (args.ptr && !meta_construction) {
                 const int64 num = PyArray_Size(arr) / 8;
                 args.buffer.reset(new char[static_cast<size_t>(num) * 4]);
                 const void* pre_data = args.ptr;
@@ -226,6 +234,7 @@ ArrayOp::ArrayOp(PyObject* obj) {
         output->set_flag(VarFlags::_is_scalar);
         output->set_flag(VarFlags::_is_constant);
     }
+    if (output->is_meta) return;
     void* host_ptr = nullptr;
     #ifdef HAS_ACCELERATOR
     // Fused scalar values are emitted inside generated kernels on both backends.

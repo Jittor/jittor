@@ -34,6 +34,9 @@ ArrayOp::ArrayOp(ArrayArgs&& args) {
         output->set_flag(VarFlags::_is_scalar);
         output->set_flag(VarFlags::_is_constant);
     }
+    // A meta constant records only shape/dtype; even staging storage would
+    // allocate data that can never be read or executed.
+    if (output->is_meta) return;
     #ifdef HAS_ACCELERATOR
     // Fused scalar values are emitted inside generated kernels on both backends.
     const bool device_array = construction_target_backend() != BackendId::Cpu;

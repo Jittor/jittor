@@ -28,6 +28,10 @@ StorageMutationVersion::StorageMutationVersion(int64 origin_var_id)
 }
 
 
+// Scoped by the frontend around native module/factory construction. Thread
+// local so another Python thread never inherits a temporary meta destination.
+thread_local bool meta_construction = false;
+
 void Var::refresh_alias_requires_grad() {
     if (autograd_alias && autograd_alias->inherit_requires_grad)
         set_flag(VarFlags::_requires_grad_disabled,
@@ -195,12 +199,12 @@ static inline void check_tensor_rank(const NanoVector& shape) {
 }
 
 Var::Var(NanoVector shape, NanoString dtype)
-    : shape(shape), 
+    : is_meta(meta_construction), shape(shape),
       loop_options(compile_options) {
     check_tensor_rank(shape);
     flags.set(NodeFlags::_var, 1);
-    device_id = current_device();
-    placement = current_tensor_placement();
+    device_id = is_meta ? -1 : current_device();
+    placement = is_meta ? TensorPlacement{} : current_tensor_placement();
     if (placement.explicit_backend)
         device_id = placement.device.backend == BackendId::Cpu ? -1 : placement.device.index;
     // complex dtypes are differentiable too (Wirtinger autograd), so they must not be
@@ -331,6 +335,8 @@ void Var::set_storage_strides(NanoVector strides) {
 }
 
 bool Var::alloc(Allocator* allocator) {
+    require_storage("allocation");
+    if (share_src) share_src->require_storage("storage alias allocation");
     if (mem_ptr) return true;
     if (auto* x = share_src) {
         // x->allocator used to be dereferenced unconditionally: sharing with a

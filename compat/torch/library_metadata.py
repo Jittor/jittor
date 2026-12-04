@@ -53,6 +53,9 @@ _DEVICE_DISPATCH_KEYS = {
 
 
 def _dispatch_order(residency):
+    if residency == "meta":
+        return ("Meta", "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
+                "CompositeImplicitAutograd", "BackendSelect", "")
     order = _CUDA_DISPATCH_ORDER if residency == "cuda" else _CPU_DISPATCH_ORDER
 
     # Autocast is a thread-local dtype policy and its dispatch key outranks the
@@ -75,6 +78,8 @@ def _argument_residency(args, kwargs):
 
     def walk(value):
         if isinstance(value, jt.Var):
+            if value._is_meta:
+                return "meta"
             return "cpu" if _var_is_cpu_resident(value) else "cuda"
         if isinstance(value, (list, tuple)):
             for item in value:

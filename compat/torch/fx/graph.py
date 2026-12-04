@@ -422,7 +422,7 @@ class Graph(object):
             global_refs[name] = a
             return name
 
-        def fmt_kwargs(kwargs_):
+        def fmt_kwargs(kwargs_, has_positional=True):
             if not kwargs_:
                 return ""
             parts = []
@@ -431,7 +431,7 @@ class Graph(object):
                     parts.append("%s=%s" % (k, fmt(v)))
                 else:
                     parts.append("**{%r: %s}" % (k, fmt(v)))
-            return ", " + ", ".join(parts)
+            return (", " if has_positional else "") + ", ".join(parts)
 
         def attr_chain(target):
             expr = root_module
@@ -455,11 +455,11 @@ class Graph(object):
             elif node.op == "call_module":
                 lines.append("    %s = %s(%s%s)" % (
                     name, attr_chain(node.target), args_str,
-                    fmt_kwargs(node.kwargs)))
+                    fmt_kwargs(node.kwargs, bool(node.args))))
             elif node.op == "call_function":
                 lines.append("    %s = %s(%s%s)" % (
                     name, global_name(node.target), args_str,
-                    fmt_kwargs(node.kwargs)))
+                    fmt_kwargs(node.kwargs, bool(node.args))))
             elif node.op == "call_method":
                 if not node.args:
                     raise RuntimeError(
@@ -473,7 +473,7 @@ class Graph(object):
                 lines.append("    %s = %s(%s%s)" % (
                     name, access,
                     ", ".join(fmt(a) for a in node.args[1:]),
-                    fmt_kwargs(node.kwargs)))
+                    fmt_kwargs(node.kwargs, len(node.args) > 1)))
             elif node.op == "output":
                 if len(node.args) != 1:
                     raise RuntimeError("output node must have one argument")

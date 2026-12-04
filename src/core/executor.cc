@@ -147,7 +147,7 @@ void Executor::auto_flush() {
     auto& holder_state = runtime_holder_state();
     holder_state.for_each_pending([&](VarHolder* holder) -> bool {
         auto var = holder->var;
-        if (var->is_finished()) return false;
+        if (var->is_meta || var->is_finished()) return false;
         if (var->_outputs.size()) return true;
         // Recovery work must not implicitly retry a failed, unrelated graph.
         // Explicit roots and their data dependencies still run normally.
@@ -219,6 +219,10 @@ void Executor::flush_at_module_boundary() {
 
 void Executor::submit_pending(Var* target, bool force) {
     auto& pipeline = runtime_submission_pipeline();
+    if (target && target->is_meta) {
+        USER_CHECK(!force) << "Cannot submit meta tensor: no data storage";
+        return;
+    }
     if (!target || pipeline.flush_active || target->is_finished()) return;
 
     if (force || target->num < 0) {
@@ -306,7 +310,7 @@ static void top_weak_sync(vector<Var*>& vars) {
         auto v = holder->var;
         if (v->id > max_id) break;
         roots.consume_pending();
-        if (epoch.marked(v)) continue;
+        if (v->is_meta || epoch.marked(v)) continue;
         if (v->_outputs.size()) continue;
         if (v->is_finished()) continue;
         // A failed root belongs to its explicit caller, not this batch.
@@ -586,6 +590,7 @@ static bool may_run_async(const ExecPlan& plan) {
 }
 
 void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, bool may_defer) {
+    for (auto* v : vars) v->require_storage("sync/execution");
     // Waiting can release Python-owned Function contexts left by the worker.
     // Their saved tensors may be roots collected by sync_all, so own those
     // roots before draining callbacks or releasing the graph lock. The batch

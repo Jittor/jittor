@@ -727,7 +727,9 @@ def _api_func_ns_vmap(*a, **k):
 
 
 def _api_func_ns_functionalize(fn, **k):
-    return fn
+    raise NotImplementedError(
+        "torch.func.functionalize requires a full functionalization transform; "
+        "eager custom-op mutation lowering alone cannot transform a function")
 
 
 def _api_onnx_parse_args(*arg_descriptors, **kwargs):
@@ -789,7 +791,7 @@ def _register_fx_fidelity(graph_module_cls):
         "Reports membership in the side-effectful callable registry.")
 
 
-_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule,))
+_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule, _api_func_ns_functionalize))
 
 
 def _register_compiler_fidelity(ctx):
@@ -1273,6 +1275,8 @@ def install(ctx):
     # arithmetic and do not need a prims interpreter.
     _prims_common = _types2.ModuleType("torch._prims_common")
 
+    # Native Torch uses this exact public Tensor class, including in annotations.
+    _prims_common.TensorLikeType = g.Tensor
     _prims_common.suggest_memory_format = _prims_suggest_memory_format
     _prims_common.make_contiguous_strides_for = _prims_make_contiguous_strides_for
     _prims_common.compute_required_storage_length = _prims_compute_required_storage_length
@@ -1590,6 +1594,8 @@ def install(ctx):
     _func_ns.jvp = _func_jvp
     _func_ns.stack_module_state = _stack_module_state
     _func_ns.functionalize = _api_func_ns_functionalize
+    from ..auto_functionalize import install as _install_mutation_lowering
+    _install_mutation_lowering(ctx)
     _modules["torch.func"] = _func_ns
     g.func = _func_ns
     # torch.nn.utils also exposes stateless.functional_call (older API path).

@@ -330,29 +330,11 @@ class device:
     # torch allows `with torch.device(...):` as a device context manager: new
     # tensors built inside the block default to that device. The factory
     # frontend reads `active_device_context()` to honor it.
-    #
-    # transformers' from_pretrained builds the model under `with
-    # torch.device("meta")` and uses that context to SKIP weight inits (and the
-    # `_is_hf_initialized` marking) -- see modeling_utils.get_torch_context_
-    # manager_or_global_device(), which probes `torch.tensor([]).device`. If the
-    # inits run anyway, modules end up flagged initialized, and the later
-    # `_initialize_missing_keys()` step never recomputes non-persistent buffers
-    # (e.g. RoPE inv_freq), leaving them as the `torch.empty_like` garbage that
-    # `_move_missing_keys_from_meta_to_device` wrote. We can't allocate real
-    # meta tensors in jittor, but we can make the *meta* context observable: push
-    # it on a thread-local stack so Var.device reports "meta" inside it. Tensors
-    # are still really allocated (harmless -- real weights get loaded over them),
-    # but transformers correctly skips the eager init. A meta block therefore
-    # does not join the default-device stack.
-    # An *indexed* CUDA device context is not a no-op any more: torch's
-    # `with torch.device("cuda:1"):` makes device 1 the default new tensors
-    # are built on, and jittor now has a current device that means exactly
-    # that. A bare "cuda" still names the current device, so it stays a no-op.
+    # Meta joins the same per-thread default-device stack as real devices.
+    # Factories create a genuine native metadata-only Var; existing tensors
+    # retain their own device independently of this context.
     def __enter__(self):
         _device_stack("all_stack").append(self)
-        if self.type == "meta":
-            _DEVICE_CTX_STACK.append(self)
-            return self
         _device_stack().append(self)
         if self.type in ("cuda", "npu") and self.index is not None:
             try:
@@ -369,7 +351,7 @@ class device:
         all_stack = _device_stack("all_stack")
         if all_stack and all_stack[-1] is self:
             all_stack.pop()
-        target = _DEVICE_CTX_STACK if self.type == "meta" else _device_stack()
+        target = _device_stack()
         if target and target[-1] is self:
             target.pop()
         prev = getattr(self, "_prev_index", None)
@@ -383,9 +365,6 @@ class device:
             self._prev_index = None
         return False
 
-
-# Meta contexts mark tensors during from_pretrained without changing placement.
-_DEVICE_CTX_STACK: typing.List[device] = []
 
 # Per-thread stack of `with torch.device(...):` blocks that change where new
 # tensors are allocated. torch keeps this in a thread-local DeviceContext
@@ -485,7 +464,7 @@ def _normalize_device_arg(raw_dev, api_name):
     elif isinstance(raw_dev, str):
         bare = raw_dev.replace("torch.", "")
         head, sep, tail = bare.partition(":")
-        if head in ("cpu", "cuda", "npu"):
+        if head in ("cpu", "cuda", "npu", "meta"):
             if sep and head == "cpu" and tail not in ("", "0"):
                 raise RuntimeError("CPU device does not accept index " + tail)
             if sep and head != "cpu":
@@ -508,7 +487,7 @@ def _normalize_device_arg(raw_dev, api_name):
     _unimplemented(
         "%s(device=%r)" % (api_name, raw_dev),
         "leave tensors on their old device while reporting that the move to %r succeeded" % (raw_dev,),
-        "This layer places tensors on cpu, cuda and npu only.",
+        "This layer places real tensors on cpu, cuda and npu, and supports metadata-only meta tensors.",
         stub_result=None)
     return None
 

@@ -21,6 +21,7 @@ static VarPtr make_device_copy(Var* x, int device) {
 }
 
 DeviceCopyOp::DeviceCopyOp(Var* x, int device) : x(x), device(device) {
+    x->require_storage("copy from meta to a real device");
     if (device >= 0 && !x->is_contiguous()) {
         forward(make_device_copy(contiguous_storage(x), device));
         return;
@@ -158,6 +159,8 @@ VarPtr device_copy(Var* x, int device) {
 }
 
 void adapt_cpu_scalar_operands(const PlacementInputs& inputs, vector<VarPtr>& owners) {
+    for (auto* slot : inputs)
+        if (*slot && (*slot)->is_meta) return;
     auto is_cpu_zero_dim_scalar = [](Var* value) {
         if (!value || value->shape.size() != 0) return false;
         if (value->placement.explicit_backend)

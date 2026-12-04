@@ -6,8 +6,9 @@ bridge. Mutable dispatch state belongs to the active installation context.
 
 from __future__ import absolute_import
 
+from contextvars import ContextVar
+import inspect
 import re
-from typing import Any, Optional, Tuple, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..transaction import InstallTransaction, current_transaction, _MISSING
@@ -22,6 +23,13 @@ from .library_metadata import (
     _infer_schema,
     _install_dispatch_key_surface,
 )
+from .library_autograd import (
+    _AutogradContext, _LibraryAutograd, _call_with_registered_autograd,
+)
+
+_EMPTY = inspect.Parameter.empty
+# Active only while a bounded schema check observes actual kernel dispatch.
+_schema_audit_observer = ContextVar("jittor_schema_audit_observer", default=None)
 
 
 def _set_item(mapping, key, value):
@@ -40,89 +48,6 @@ def _set_attr(target, key, value):
         setattr(target, key, value)
 
 
-class _AutogradContext:
-    """The ``ctx`` handed to a torch.library register_autograd backward."""
-
-    def __init__(self):
-        self._saved_tensors: Tuple[Any, ...] = ()
-        self._saved_versions: Tuple[Optional[Tuple[int, int, int]], ...] = ()
-
-    def save_for_backward(self, *tensors):
-        import jittor as jt
-
-        self._saved_tensors = tuple(tensors)
-        self._saved_versions = cast(Tuple[Optional[Tuple[int, int, int]], ...], tuple(
-            (tuple(t._saved_storage_version()) if isinstance(t, jt.Var) else None) for t in tensors)
-        )
-
-    @property
-    def saved_tensors(self):
-        import jittor as jt
-
-        for tensor, version in zip(self._saved_tensors, self._saved_versions):
-            if isinstance(tensor, jt.Var) and version is not None \
-                    and tuple(tensor._saved_storage_version()) != version:
-                raise RuntimeError(
-                    "one of the variables needed for gradient computation has "
-                    "been modified by an inplace operation")
-        return self._saved_tensors
-
-
-def _call_with_registered_autograd(op, function, args, kwargs):
-    """Run the forward inside a jt.Function so the registered backward runs.
-
-    ``register_autograd`` used to write ``op._backward`` and ``op._setup_context``
-    and nothing in the tree ever read them again.  A custom operator whose
-    forward leaves the tape (any op implemented with numpy, a C++ extension, or
-    an explicit stop_grad) therefore produced gradients of exactly zero, with
-    no error -- the model trained, and that operator never learned.
-    """
-    import jittor as jt
-
-    if getattr(jt.flags, "no_grad", 0):
-        return function(*args, **kwargs)
-    slots = [i for i, value in enumerate(args)
-             if isinstance(value, jt.Var) and value.requires_grad]
-    if not slots:
-        return function(*args, **kwargs)
-
-    return _LibraryAutograd(op, function, args, kwargs, slots)(
-        *[args[slot] for slot in slots])
-
-
-class _LibraryAutograd(jt.Function):
-    """One native taped call; configuration is copied into its call context."""
-
-    def __init__(self, op, function, args, kwargs, slots):
-        self.op, self.function = op, function
-        self.args, self.kwargs, self.slots = args, kwargs, slots
-
-    def execute(self, *taped):
-        full = list(self.args)
-        for slot, value in zip(self.slots, taped):
-            full[slot] = value
-        self._ctx = _AutogradContext()
-        output = self.function(*full, **self.kwargs)
-        if self.op._setup_context is not None:
-            self.op._setup_context(self._ctx, tuple(full), output)
-        # A registered backward, rather than the kernel's internal graph,
-        # owns differentiation. Under explicit-requires-grad policy a detached
-        # forward result stays stopped unless it is enabled before native tape
-        # construction. Integer/bool outputs remain non-differentiable.
-        from jittor._core.dtypes import dtype_name
-        outputs = output if isinstance(output, (tuple, list)) else (output,)
-        for value in outputs:
-            if isinstance(value, jt.Var) and dtype_name(value.dtype).startswith(
-                    ("float", "bfloat", "complex")):
-                value.start_grad()
-        return output
-
-    def grad(self, *grads):
-        produced = self.op._backward(self._ctx, *grads)
-        if not isinstance(produced, (tuple, list)):
-            produced = (produced,)
-        return tuple(produced[slot] if slot < len(produced) else None
-                     for slot in self.slots)
 
 
 class _RegisteredOp:
@@ -175,6 +100,9 @@ class _RegisteredOp:
         last, which meant every real call returned an empty fake tensor.
         """
         impls = self._implementations
+        residency = _argument_residency(args, kwargs)
+        if residency == "meta" and self._fake_impl is not None:
+            return self._fake_impl
         if not impls:
             raise NotImplementedError(
                 "operator %s::%s has no Jittor implementation"
@@ -197,6 +125,13 @@ class _RegisteredOp:
             "%s" % (self.namespace, self.name, residency, ", ".join(registered)))
 
     def __call__(self, *args, **kwargs):
+        from .python_dispatch import dispatch_operator
+        return dispatch_operator(self, self._call_impl, args, kwargs)
+
+    def _call_impl(self, *args, **kwargs):
+        observer = _schema_audit_observer.get()
+        if observer is not None:
+            observer(self)
         function = self.select_impl(args, kwargs)
         if self._backward is None:
             return function(*args, **kwargs)
@@ -451,7 +386,8 @@ class Library:
         if "(" not in str(schema):
             raise ValueError("operator schema must contain an argument list")
         op = self._op(schema)
-        _set_attr(op, "_schema", "%s::%s" % (self.ns, schema))
+        from .python_dispatch import FunctionSchema
+        _set_attr(op, "_schema", FunctionSchema("%s::%s" % (self.ns, schema)))
         _set_attr(op, "_tags", tuple(tags))
         return op.name
 
@@ -487,85 +423,95 @@ def define(qualname, schema, *, lib=None, tags=()):
         target.define(name + schema, tags=tags)
 
 
-def custom_op(name=None, fn=None, *args, **kwargs):
-    """torch.library.custom_op -- a generic registration API.
+class CustomOpDef:
+    """Executable definition backed by the installation-owned operator registry.
 
-    It used to carry a hard-coded branch comparing ``name`` against one
-    specific downstream library's operator, throwing the caller's
-    implementation away and substituting the shim's own.  A model-specific
-    special case inside a general-purpose registration API silently
-    overrides any library that registers that exact name.
-    Integration-supplied replacements now come from
-    jittor.compat.integrations, keyed by name, and the substitution is
-    recorded on the operator as ``_overridden_by_integration``.
+    This is the Python registration surface, not a libtorch dispatcher or a
+    promise of FakeTensor/compile support. Unsupported attributes stay absent.
     """
-    def decorator(implementation):
-        namespace = op_name = None
-        if isinstance(name, str) and "::" in name:
-            namespace, op_name = name.split("::", 1)
-            override = _integration_custom_op_overrides().get(name)
-            op = _library_state()["dispatcher"].get_or_create(namespace, op_name)
-            if override is not None:
-                _set_attr(op, "_overridden_by_integration", name)
-            op.register_impl(
-                "CompositeExplicitAutograd", override or implementation,
-                allow_override=True
-            )
-        # torch 2.6+ returns a definition object whose methods register the
-        # fake/kernel/autograd parts (`@op.register_fake`). Callers still call
-        # the definition as the eager implementation.
-        return _CustomOpDef(implementation, namespace, op_name)
 
-    return decorator(fn) if fn is not None else decorator
+    def __init__(self, operator, implementation):
+        self._opoverload = operator
+        self._init_fn = implementation
+        self._namespace = operator.namespace
+        self._name = operator.name
 
-
-class _CustomOpDef:
-    """The object `torch.library.custom_op` returns from torch 2.6 on."""
-
-    def __init__(self, implementation, namespace=None, name=None):
-        object.__setattr__(self, "_implementation", implementation)
-        object.__setattr__(self, "_namespace", namespace)
-        object.__setattr__(self, "_name", name)
+    @property
+    def _qualname(self):
+        return self._namespace + "::" + self._name
 
     def __call__(self, *args, **kwargs):
-        return object.__getattribute__(self, "_implementation")(*args, **kwargs)
-
-    def __getattr__(self, attribute):
-        return getattr(object.__getattribute__(self, "_implementation"), attribute)
-
-    def _qualname(self):
-        namespace = object.__getattribute__(self, "_namespace")
-        name = object.__getattribute__(self, "_name")
-        return "%s::%s" % (namespace, name) if namespace and name else None
+        return self._opoverload(*args, **kwargs)
 
     def register_fake(self, fn):
-        qualname = self._qualname()
-        if qualname is not None:
-            register_fake(qualname, fn)
-        return fn
+        return register_fake(self._opoverload, fn)
 
-    def register_kernel(self, *args, **kwargs):
-        # register_kernel(dispatch_key) -> decorator, or (dispatch_key, fn).
-        fn = args[-1] if args and callable(args[-1]) else None
-        if fn is not None and len(args) >= 2:
-            qualname = self._qualname()
-            if qualname is not None:
-                impl(qualname, args[0], fn)
-            return fn
+    def register_kernel(self, device_types, fn=None):
+        keys = {None: "CompositeExplicitAutograd", "cpu": "CPU",
+                "cuda": "CUDA", "npu": "PrivateUse1"}
+        devices = (device_types,) if device_types is None or isinstance(device_types, str) else tuple(device_types)
+        if not devices or any(device not in keys for device in devices):
+            raise NotImplementedError("custom operator device registration is unsupported: " + repr(device_types))
 
-        def decorator(function):
-            qualname = self._qualname()
-            if qualname is not None:
-                impl(qualname, args[0], function)
+        def register(function):
+            if not callable(function):
+                raise TypeError("custom operator kernel must be callable")
+            for device in devices:
+                self._opoverload.register_impl(keys[device], function, allow_override=True)
             return function
 
-        return decorator
+        return register(fn) if fn is not None else register
 
-    def register_autograd(self, fn):
-        qualname = self._qualname()
-        if qualname is not None:
-            register_autograd(qualname, fn)
-        return fn
+    def register_autograd(self, backward, *, setup_context=None):
+        return register_autograd(self._opoverload, backward, setup_context=setup_context)
+
+
+def custom_op(name=None, fn=None, *args, **kwargs):
+    """Register an eager implementation and return its real definition object.
+
+    The underlying registry retains its documented approximation boundaries;
+    a custom definition calls that registry, including later kernel and
+    autograd registrations, rather than bypassing it with the original fn.
+    """
+    if not isinstance(name, str) or name.count("::") != 1 or not all(name.split("::")):
+        raise ValueError("operator name must have the form namespace::name")
+
+    def decorator(implementation):
+        if not callable(implementation):
+            raise TypeError("custom operator implementation must be callable")
+        namespace, op_name = name.split("::")
+        override = _integration_custom_op_overrides().get(name)
+        op = _library_state()["dispatcher"].get_or_create(namespace, op_name)
+        schema = kwargs.get("schema")
+        if schema is not None:
+            if not isinstance(schema, str) or not schema.startswith("("):
+                raise ValueError("custom_op schema must start with its argument list")
+            schema = op_name + schema
+            from .opcheck import _parse_schema
+            _, arguments, _ = _parse_schema(schema)
+            declared = {argument for argument, spec in arguments.items() if spec[2]}
+            if declared != set(kwargs.get("mutates_args", ())):
+                raise ValueError("custom_op schema and mutates_args must describe the same mutations")
+        elif "mutates_args" in kwargs:
+            signature = inspect.signature(implementation)
+            # Preserve legacy eager definitions without annotations. They
+            # have no asserted schema and opcheck must reject that absence;
+            # guessing Tensor arguments would fabricate mutation contracts.
+            if (signature.return_annotation is not _EMPTY and
+                    all(parameter.annotation is not _EMPTY
+                        for parameter in signature.parameters.values())):
+                schema = infer_schema(implementation, mutates_args=kwargs["mutates_args"],
+                                      op_name=op_name)
+        if schema is not None:
+            from .python_dispatch import FunctionSchema
+            _set_attr(op, "_schema", FunctionSchema(namespace + "::" + schema))
+        if override is not None:
+            _set_attr(op, "_overridden_by_integration", name)
+        definition = CustomOpDef(op, implementation)
+        definition.register_kernel(kwargs.get("device_types"), override or implementation)
+        return definition
+
+    return decorator(fn) if fn is not None else decorator
 
 
 def register_fake(op, func=None, *, lib=None, **kwargs):
@@ -637,18 +583,9 @@ def get_ctx():
     return None
 
 
-_OPCHECK_EFFECT = (
-    "return None from every operator-correctness check, so a user's "
-    "custom-op test suite passes unconditionally whatever the operator does")
-_OPCHECK_HINT = "Test the operator directly against a reference implementation."
-
-
 def opcheck(*args, **kwargs):
-    from ..stub_policy import unimplemented
-    return unimplemented("torch.library.opcheck", _OPCHECK_EFFECT, _OPCHECK_HINT)
-
-
-setattr(cast(Any, opcheck), "_jittor_unimplemented", "torch.library.opcheck")
+    from .opcheck import opcheck as check
+    return check(*args, **kwargs)
 
 
 def infer_schema(prototype_function, *, mutates_args, op_name=None):
@@ -677,9 +614,7 @@ def install_torch_library(torch_module, modules):
     from ..functional_collectives import install_dispatcher as install_collective_dispatcher
     from .context import get_install_context
     from .fidelity import Fidelity, register_api_bindings
-    from ..stub_policy import record_unimplemented
     ctx = get_install_context(torch_module)
-    record_unimplemented("torch.library.opcheck", _OPCHECK_EFFECT, _OPCHECK_HINT)
     state = ctx.state.get("library_api")
     if state is None:
         dispatcher = getattr(torch_module, "ops", None)
@@ -703,6 +638,12 @@ def install_torch_library(torch_module, modules):
     torch_module.library = library_module
     torch_module._ops = ops_module
     torch_module.ops = state["dispatcher"]
+    # Publish the executable provider before permissive internal discovery.
+    internal_library = ctx.registry.ensure("torch._library", package=True)
+    custom_ops = ctx.registry.ensure("torch._library.custom_ops")
+    custom_ops.CustomOpDef = CustomOpDef
+    custom_ops.custom_op = custom_op
+    torch_module._library = internal_library
     install_collective_dispatcher(state["dispatcher"])
     torch_module.Tag = Tag
     torch_c = modules.get("torch._C")
@@ -726,10 +667,14 @@ def install_torch_library(torch_module, modules):
                           "native Function/Var gradient graph; fake kernels are metadata only. "
                           "Schema inference supports the documented Python annotation subset.")
     register_api_bindings(library_module, "torch.library",
-                          ("register_torch_dispatch", "register_vmap", "opcheck", "get_ctx"),
+                          ("register_torch_dispatch", "register_vmap", "get_ctx"),
                           Fidelity.UNIMPLEMENTED,
                           "Dispatch/vmap annotations do not install transforms; no fake context. "
-                          "opcheck is unsupported under the configured stub policy.")
+                          "No fake execution context is fabricated.")
+    register_api_bindings(library_module, "torch.library", ("opcheck",),
+                          Fidelity.APPROXIMATE,
+                          "Executes bounded real storage/schema and autograd-registration checks; "
+                          "static CPU fake dispatch compares metadata/aliasing; unsupported layouts, symbolic and AOT checks fail explicitly.")
     register_api_bindings(ops_module, "torch._ops", ("OpOverload", "OpOverloadPacket"),
                           Fidelity.APPROXIMATE, "One default overload backed by the native execution graph.")
     register_api_bindings(ops_module, "torch._ops", ("HigherOrderOperator",),

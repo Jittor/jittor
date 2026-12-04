@@ -69,9 +69,8 @@ _EMPTY_LIKE_FIDELITY_DETAIL = (
 def _is_meta_device_request(value):
     """Whether a ``device=`` argument names the meta device.
 
-    Jittor has no meta backend; callers that honour the request do so through
-    the observable-meta contract (see ``device.__enter__``), not by silently
-    picking a real device.
+    Metadata-only native Vars own shapes and dtypes without an allocation.
+    They do not borrow CPU storage or report a physical backend.
     """
     if value is None:
         return False
@@ -85,6 +84,36 @@ _TENSOR_FRONTEND = None
 
 
 def _invoke_factory(name, args, kwargs):
+    from ..python_dispatch import _get_current_dispatch_mode, call_builtin
+    if _get_current_dispatch_mode() is not None:
+        if name not in _DISPATCH_FACTORY_NAMES:
+            raise NotImplementedError("TorchDispatchMode has no declared factory " + name)
+        options = dict(kwargs)
+        grad = options.pop("requires_grad", False)
+        if options.get("out") is not None:
+            raise NotImplementedError("factory out overload under TorchDispatchMode is not implemented")
+        from ..types import active_device_context
+        from ..frontend import default_device
+        owner = get_install_context(jt).target_namespace
+        if options.get("device") is None:
+            like = args[0] if args and name.endswith("_like") else None
+            options["device"] = (like.device if like is not None else
+                                 owner.device(active_device_context() or default_device()))
+        options.setdefault("pin_memory", False)
+        if name in _DISPATCH_SHAPE_FACTORIES:
+            if not args:
+                args = (options.pop("size"),)
+            elif all(isinstance(x, int) for x in args):
+                args = (list(args),)
+        result = call_builtin("aten::" + _dispatch_factory_name(name),
+                              functools.partial(_dispatch_factory_impl, name), args, options)
+        if grad:
+            result.requires_grad_(True)
+        return result
+    return _invoke_factory_impl(name, args, kwargs)
+
+
+def _invoke_factory_impl(name, args, kwargs):
     global _TENSOR_FRONTEND
     context = get_install_context(jt)
     implementation = context.state.get("factory_implementations", {}).get(name)
@@ -119,31 +148,115 @@ def _invoke_factory(name, args, kwargs):
             if isinstance(value, jt.Var):
                 requested = "cuda" if value.is_cuda else "cpu"
                 break
-    meta = _is_meta_device_request(requested) or (
-        requested is None
-        and (
-            (like is None and in_meta_device_context())
-            or (isinstance(like, jt.Var) and getattr(like, "_jittor_torch_meta", False))
-        )
-    )
+    if requested is None:
+        from ..types import active_device_context
+        from ..frontend import default_device
+        requested = (like.device if like is not None else
+                     active_device_context() or default_device())
+    meta = _is_meta_device_request(requested)
     if not meta and (name == "empty" or name == "empty_like"):
         result = _fresh_cuda_empty(context.target_namespace, name, implementation, args,
                                    kwargs, requested, like)
         if result is not None:
             return result
-    # torch's meta tensors carry shape/dtype only; Jittor has no meta backend,
-    # so the same contract `with torch.device("meta")` uses applies here: the
-    # Var is really allocated (on the host) and reports "meta" via the
-    # `_jittor_torch_meta` mark that `Tensor.device`/`is_meta` read.
     with tensor_frontend(context.target_namespace.Var,
-                         device="cpu" if meta else requested, like=like):
-        result = implementation(*args, **kwargs)
-    if meta:
-        try:
-            result._jittor_torch_meta = True
-        except (AttributeError, TypeError) as exc:
-            swallowed("torch/installers/factories.py _invoke_factory: meta mark", exc)
-    return result
+                         device=requested, like=like):
+        if meta:
+            return _meta_factory(name, args, kwargs, context.target_namespace)
+        return implementation(*args, **kwargs)
+
+
+def _meta_factory(name, args, kwargs, owner):
+    """Allocate a genuine native metadata-only Var, never a CPU substitute."""
+    import math
+    unknown = set(kwargs) - {"dtype", "device", "requires_grad", "layout",
+                             "pin_memory", "memory_format", "size", "fill_value", "generator"}
+    if unknown:
+        raise TypeError("unsupported meta factory options: " + ", ".join(sorted(unknown)))
+    if kwargs.get("layout") not in (None, getattr(owner, "strided", None)):
+        raise NotImplementedError("meta construction currently supports strided tensors")
+    if kwargs.get("pin_memory"):
+        raise RuntimeError("meta tensors cannot use pinned host memory")
+    generator = kwargs.get("generator")
+    if generator is not None:
+        from ...generator import Generator
+        if not isinstance(generator, Generator):
+            raise TypeError("generator must be a torch.Generator")
+    like = args[0] if args and name.endswith("_like") else None
+    dt = kwargs.get("dtype")
+    if dt is None:
+        dt = like.dtype if like is not None else owner.get_default_dtype()
+        if name == "full":
+            fill = args[1] if len(args) > 1 else kwargs.get("fill_value")
+            if isinstance(fill, bool):
+                dt = owner.bool
+            elif isinstance(fill, int):
+                dt = owner.int64
+    if like is not None:
+        shape = tuple(like.shape)
+    elif name == "arange":
+        values = list(args)
+        if not 1 <= len(values) <= 3:
+            raise TypeError("arange expects end or start, end, step")
+        start, end = (0, values[0]) if len(values) == 1 else values[:2]
+        step = values[2] if len(values) == 3 else 1
+        if step == 0 or (end > start and step < 0) or (end < start and step > 0):
+            raise RuntimeError("invalid arange bounds/step")
+        shape = (max(0, int(math.ceil((end-start)/step))),)
+        if kwargs.get("dtype") is None and all(isinstance(v, int) for v in values):
+            dt = owner.int64
+    elif name in _DISPATCH_SHAPE_FACTORIES or name == "full":
+        value = args[0] if args else kwargs.get("size")
+        shape = tuple(args if args and all(isinstance(v, int) for v in args) else value)
+    else:
+        raise NotImplementedError("genuine meta factory is not implemented for " + name)
+    if any(not isinstance(v, int) or v < 0 for v in shape):
+        raise RuntimeError("meta tensor dimensions must be nonnegative integers")
+    factory = getattr(jt.core, "meta_empty", None)
+    if factory is None:
+        raise RuntimeError("genuine meta tensors require a matching Jittor Core with meta_empty")
+    value = factory(list(shape), _dtype_to_str(dt))
+    value.requires_grad_(bool(kwargs.get("requires_grad", False)))
+    if not shape:
+        value._torch_0d = True
+    return value
+
+
+_DISPATCH_SHAPE_FACTORIES = frozenset({"empty", "zeros", "ones", "rand", "randn"})
+_DISPATCH_FACTORY_NAMES = frozenset({"empty", "zeros", "ones", "rand", "randn",
+                                   "empty_like", "zeros_like", "ones_like",
+                                   "rand_like", "randn_like", "full", "full_like"})
+
+
+def _dispatch_factory_name(name):
+    return "empty.memory_format" if name == "empty" else name
+
+
+def _dispatch_factory_impl(name, *args, **kwargs):
+    return _invoke_factory_impl(name, args, kwargs)
+
+
+def _install_dispatch_factories(ctx):
+    from ..library import Library
+    library = Library("aten", "FRAGMENT")
+    options = "ScalarType? dtype=None, Layout? layout=None, Device? device=None, bool? pin_memory=None"
+    for name in sorted(_DISPATCH_FACTORY_NAMES):
+        opname = _dispatch_factory_name(name)
+        argument = "Tensor self" if name.endswith("_like") else "SymInt[] size"
+        if name in ("full", "full_like"):
+            argument += ", Scalar fill_value"
+        schema = opname + "(" + argument + ", *, " + options + ") -> Tensor"
+        library.define(schema)
+        library.impl(opname, functools.partial(_dispatch_factory_impl, name))
+        if name == "empty":
+            # Native packet invocation chooses the memory_format overload.
+            library.define("empty(SymInt[] size, *, " + options + ") -> Tensor")
+            library.impl("empty", functools.partial(_dispatch_factory_impl, name))
+    from .tensor import method_api
+    for name, method in (("add", method_api._tensor_add), ("sub", method_api._tensor_sub),
+                         ("mul", method_api._tensor_mul), ("div", method_api._tensor_truediv)):
+        library.define(name + ".Tensor(Tensor self, Tensor other) -> Tensor")
+        library.impl(name + ".Tensor", method)
 
 
 def _is_floating_bound(value):
@@ -459,8 +572,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
         if not all(type(dim) is int for dim in dimensions):
             return None
     elif (implementation is not _empty_like_implementation or len(args) != 1
-          or not isinstance(like, jt.Var) or getattr(like, "_jittor_torch_meta", False)
-          or getattr(like, "_jittor_torch_meta_data", False)):
+          or not isinstance(like, jt.Var) or getattr(like, "_is_meta", False)):
         return None
     elif not jt.flags.no_grad and not like._storage_is_contiguous():
         # Densifying in physical axis order may return a view. In grad mode
@@ -505,44 +617,8 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
 _ORIG_FRESH_CUDA_EMPTY = _fresh_cuda_empty
 
 
-def _copy_like(input):
-    return input.clone()
-
-
-def _materialize_meta_like(input, device, **kwargs):
-    """Copy an emulated-meta buffer's values onto the device the call asked for.
-
-    The copy has to be made explicitly: ``input.clone()`` keeps the input's
-    device, so a buffer built under the ``torch.device("meta")`` emulation (real
-    host storage) stayed on CPU even when the factory was called with
-    ``device="cuda"``. transformers materializes Qwen2's non-persistent rotary
-    buffers this way while loading with ``device_map="cuda"``; the parameters
-    moved to CUDA, those buffers did not, and DDP's NCCL broadcast then had no
-    CPU kernel. A fresh allocation under the factory's ambient placement would
-    follow the request, but it holds no values, so copy first and then move.
-    """
-    copied = _constructor_adapter("empty_like", _copy_like, False, input, **kwargs)
-    if _device_is_cpu(device):
-        return _make_cpu_resident(copied)
-    if _device_is_cuda(device):
-        return _make_cuda_resident(copied, force=True, device=device)
-    return copied
-
-
 def _empty_like_implementation(input, **kwargs):
     """Apply the shared factory options to the compiler's empty allocation."""
-    if getattr(input, "_jittor_torch_meta_data", False):
-        # The shim's meta context allocates real host storage, so a buffer
-        # built there already holds the values from __init__.  transformers'
-        # _move_missing_keys_from_meta_to_device materializes non-persistent
-        # buffers with torch.empty_like; returning uninitialized memory makes
-        # it lose those values, and the later _init_weights restore is skipped
-        # for modules that are already initialized (CLIP position_ids,
-        # SpeechT5 sinusoidal weights).  Materializing the emulated meta
-        # storage therefore copies it instead of exposing garbage -- onto the
-        # device the factory call requested.
-        device = kwargs.pop("device", None)
-        return _materialize_meta_like(input, device, **kwargs)
     factory = _allocate_empty_like
     memory_format = kwargs.get("memory_format")
     if memory_format not in (None, "preserve_format"):

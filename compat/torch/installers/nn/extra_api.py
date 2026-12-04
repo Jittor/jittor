@@ -1433,12 +1433,32 @@ def _upsample(input, size=None, scale_factor=None, mode="nearest",
 
 def linear_init(self, in_features, out_features, bias=True,
                 device=None, dtype=None):
-    _context = get_install_context(jt)
-    _torch_target = _context.target_namespace
-    native_linear_init = _context.state["nn_extra_native"]['native_linear_init']
-    native_linear_init(self, in_features, out_features, bias)
-    target_dtype = dtype if dtype is not None else _torch_target.get_default_dtype()
-    self.to(device=device, dtype=target_dtype)
+    from ...frontend import tensor_frontend
+    target = get_install_context(jt).target_namespace
+    target.nn.Module.__init__(self)
+    target_dtype = dtype if dtype is not None else target.get_default_dtype()
+    # Allocate first, then use the public reset hook, as Torch does. This
+    # preserves subclass hooks and the Tensorizer no-initialization context.
+    with tensor_frontend(target.Tensor, device=device):
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight = target.nn.Parameter(target.empty(
+            (out_features, in_features), device=device, dtype=target_dtype))
+        self.bias = (target.nn.Parameter(target.empty(
+            (out_features,), device=device, dtype=target_dtype)) if bias else None)
+        self.reset_parameters()
+
+
+def embedding_from_pretrained(cls, embeddings, freeze=True, padding_idx=None,
+                             max_norm=None, norm_type=2.0,
+                             scale_grad_by_freq=False, sparse=False):
+    # Torch wraps the supplied storage in a Parameter. Native Jittor's
+    # convenience constructor clones it, which breaks this public alias.
+    assert embeddings.ndim == 2, "Embeddings parameter is expected to be 2-dimensional"
+    rows, cols = embeddings.shape
+    return cls(rows, cols, _weight=embeddings, _freeze=freeze,
+               padding_idx=padding_idx, max_norm=max_norm, norm_type=norm_type,
+               scale_grad_by_freq=scale_grad_by_freq, sparse=sparse)
 
 
 def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
@@ -1464,17 +1484,21 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
             (num_embeddings, embedding_dim), dtype=target_dtype,
             device=device, requires_grad=not _freeze,
         )
-    native_embedding_init(
-        self, num_embeddings, embedding_dim, padding_idx,
-        _dtype_to_str(target_dtype), max_norm, norm_type,
-        scale_grad_by_freq, sparse, _weight, _freeze, device,
-    )
+    from ...frontend import tensor_frontend
+    with tensor_frontend(_torch_target.Tensor, device=device):
+        _weight = _torch_target.nn.Parameter(_weight, requires_grad=not _freeze)
+        native_embedding_init(
+            self, num_embeddings, embedding_dim, padding_idx,
+            _dtype_to_str(target_dtype), max_norm, norm_type,
+            scale_grad_by_freq, sparse, _weight, _freeze, device,
+        )
     if device is not None or dtype is not None or needs_initialization:
         self.to(device=device, dtype=target_dtype)
     if not needs_initialization:
         self.weight = _torch_target.nn.Parameter(self.weight, requires_grad=not _freeze)
     if needs_initialization:
-        with device_scope_like(self.weight):
+        with device_scope_like(self.weight), tensor_frontend(
+                _torch_target.Tensor, like=self.weight, default_placement=False):
             self.reset_parameters()
 
 

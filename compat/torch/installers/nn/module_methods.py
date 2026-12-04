@@ -22,8 +22,8 @@ from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
 from ...context import registry_for
 from ...fidelity import Fidelity, register_fidelity
 from ...nested import _torch_register_leaf
-from ...tensor_state import get_tensor_state
-from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
+from ...tensor_state import get_tensor_state, compatibility_owner
+from ...types import _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
 from ....diagnostics import EXPECTED, swallowed
 from ....stub_policy import unimplemented as _unimplemented
 from .... import fsdp_hooks as _fsdp_hooks
@@ -1110,34 +1110,43 @@ def _module_replace_vars(self, convert, recurse=True):
                 if role not in ("parameter", "buffer", "non_persistent_buffer"):
                     continue
                 identity = id(value)
+                if (role == "parameter" and identity in converted
+                        and bool(value._is_meta) != bool(converted[identity]._is_meta)):
+                    # Native _apply replaces each registered Parameter slot
+                    # separately when crossing the meta/storage boundary.
+                    identity = (identity, id(module), str(name))
                 if identity not in converted:
                     replacement = convert(value)
                     if role == "parameter":
+                        parameter = value
                         if replacement is not value:
                             is_wrapper = (
                                 getattr(value, "_torch_wrapper_meta", None) is not None
                                 or getattr(replacement, "_torch_wrapper_meta", None) is not None
                             )
-                            if is_wrapper:
+                            crosses_meta = bool(value._is_meta) != bool(replacement._is_meta)
+                            if is_wrapper or crosses_meta:
                                 param_cls = type(module)._nn_frontend_owner.Parameter
                                 replacement = param_cls(
                                     replacement, requires_grad=bool(value.requires_grad)
                                 )
                             else:
-                                # Module conversion changes parameter storage, not
-                                # its identity or its position as a graph leaf.
+                                # Retain upstream detached leaf rebinding for real storage.
                                 on_cpu = replacement.location() == "cpu"
                                 value._rebind_detached(replacement.detach())
                                 if on_cpu:
                                     _make_cpu_resident(value, inplace=True)
                                 replacement = value
+                        parameter = replacement
                         gradient = getattr(value, "_torch_grad", None)
                         if isinstance(gradient, jt.Var):
                             new_gradient = convert(gradient)
-                            if new_gradient is not gradient:
+                            if bool(gradient._is_meta) != bool(new_gradient._is_meta):
+                                parameter._torch_grad = new_gradient
+                            elif new_gradient is not gradient:
                                 gradient.assign(new_gradient)
                     elif replacement is not value:
-                        for attribute in ("is_buffer", "persistent", "_jittor_torch_meta_data"):
+                        for attribute in ("is_buffer", "persistent"):
                             if hasattr(value, attribute):
                                 setattr(replacement, attribute, getattr(value, attribute))
                     converted[identity] = replacement
@@ -1331,11 +1340,15 @@ def _module_to(self, *args, **kwargs):
     return self
 
 
+def _module_empty_conversion(dev, value):
+    owner = compatibility_owner(jt)
+    return owner.empty_like(value, device=dev, requires_grad=value.requires_grad)
+
+
 def _module_to_empty(self, *, device, recurse=True):
-    """Torch's ``to_empty``; Jittor has no meta storage, so values survive."""
-    # Jittor does not expose meta storage. Models are already materialized,
-    # so preserve their values while honoring the requested residency.
-    return _module_to(self, device=device)
+    """Allocate fresh tensors on the requested device without reading values."""
+    return self._apply(
+        _functools.partial(_module_empty_conversion, device), recurse=recurse)
 
 
 def _module_accelerator_device(kind, dev):
@@ -1541,32 +1554,6 @@ def _get_buffer(self, target):
     raise AttributeError(f"`{target}` is not a buffer")
 
 
-_register_buffer_original = [None]
-
-
-def _register_buffer(self, key, value=None, persistent=True, **kwargs):
-    """Register a buffer, tagging data built under the shim's meta context.
-
-    transformers' from_pretrained builds models inside ``torch.device("meta")``
-    and later materializes non-persistent buffers with ``torch.empty_like``.
-    Jittor has no meta storage: the buffer already holds its real values, so
-    the tag lets ``empty_like`` copy them instead of exposing uninitialized
-    memory (CLIP position_ids, SpeechT5 sinusoidal weights).
-    """
-    result = _register_buffer_original[0](self, key, value, persistent=persistent, **kwargs)
-    try:
-        if _DEVICE_CTX_STACK and getattr(_DEVICE_CTX_STACK[-1], "type", None) == "meta":
-            buffer = getattr(self, key, None)
-            if isinstance(buffer, jt.Var):
-                buffer._jittor_torch_meta_data = True
-    except EXPECTED as exc:
-        swallowed("torch/installers/nn.py _register_buffer: meta-data hint", exc)
-    return result
-
-
-_register_buffer._jittor_torch_meta_hint = True
-
-
 def _register_parameter(self, name, param):
     """Torch's ``register_parameter``: an explicit "this is a parameter"."""
     # This is torch's explicit "this attribute is a parameter" call, so
@@ -1667,9 +1654,8 @@ register_fidelity(
     "device.")
 register_fidelity(
     "torch.nn.Module.to_empty", _module_to_empty, Fidelity.APPROXIMATE,
-    "Honors the requested residency but preserves values instead of leaving "
-    "them uninitialized, because jittor exposes no meta storage. Callers that "
-    "rely on torch's uninitialized result see initialized data.")
+    "Allocates fresh tensors without copying values, including metadata-only "
+    "parameters and buffers; follows native meta Parameter replacement and recurse= policy.")
 register_fidelity(
     "torch.nn.Module.cuda", _module_cuda, Fidelity.APPROXIMATE,
     "Delegates to to(); a bare .cuda() keeps a parameter on the device it is "
@@ -1881,9 +1867,6 @@ def _install_module_methods(nn, registry=None):
         M.get_buffer = _get_buffer
     if not hasattr(M, "register_parameter"):
         M.register_parameter = _register_parameter
-    if not getattr(M.register_buffer, "_jittor_torch_meta_hint", False):
-        _register_buffer_original[0] = M.register_buffer
-        M.register_buffer = _register_buffer
     if not hasattr(M, "type"):
         M.type = _module_type
     if not isinstance(M.__dict__.get("_non_persistent_buffers_set"), property):
