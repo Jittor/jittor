@@ -284,6 +284,10 @@ static VarPtr make_mean_via_sum(
     } else {
         n = make_number(float(red_num), sum);
     }
+    // The reduction cardinality is an internal constant, not a trainable
+    // tensor operand. Without this, an untracked input's mean acquires a
+    // spurious gradient edge through the floating-point ArrayOp count.
+    n->set_stop_grad();
     return make_binary(sum, n, ns_divide);
 }
 
