@@ -664,7 +664,7 @@ def _install_lr_scheduler(g, registry=None):
         return
 
     ns = _types.ModuleType("torch.optim.lr_scheduler")
-    ns._enable_get_lr_call = _enable_get_lr_call
+    setattr(ns, "_enable_get_lr_call", _enable_get_lr_call)
     for _name, _cls in [("LRScheduler", LRScheduler), ("_LRScheduler", LRScheduler),
                         ("LambdaLR", LambdaLR), ("MultiplicativeLR", MultiplicativeLR),
                         ("ConstantLR", ConstantLR), ("LinearLR", LinearLR),
