@@ -235,6 +235,18 @@ class FakeTensor:
             return torch.empty(tuple(size), dtype=dtype or self.dtype,
                                device=device or self.device, requires_grad=requires_grad)
 
+    def new_empty_strided(self, size, stride, *, dtype=None, device=None,
+                          requires_grad=False, layout=None, pin_memory=False):
+        # A method receiver must carry its mode even outside an active scope.
+        # Passing only dtype/device to the factory would otherwise allocate bytes.
+        with self.fake_mode:
+            import torch
+            return torch.empty_strided(size, stride,
+                                       dtype=self.dtype if dtype is None else dtype,
+                                       device=self.device if device is None else device,
+                                       requires_grad=requires_grad, layout=layout,
+                                       pin_memory=pin_memory)
+
 
 _TYPE_CACHE = {}
 

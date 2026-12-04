@@ -82,3 +82,26 @@ def test_real_layouts_outside_basic_view_allocator_are_explicitly_unsupported(si
 def test_unsupported_allocation_options_are_not_ignored(kwargs):
     with pytest.raises(NotImplementedError):
         torch.ones(1).new_empty_strided((2, 3), (6, 1), **kwargs)
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_fake_receiver_keeps_mode_outside_active_scope(device):
+    from torch._subclasses.fake_tensor import FakeTensorMode, FakeTensor
+    from jittor.compat.torch.tensor_placement import _native_state
+    mode = FakeTensorMode()
+    source = mode.empty_strided((2, 3), (3, 1), device=device, dtype=torch.float64)
+    result = source.new_empty_strided((3, 5), (10, 1))
+    assert isinstance(result, FakeTensor) and result.fake_mode is mode
+    assert str(result.device) == device and result.dtype == torch.float64
+    assert tuple(result.stride()) == (10, 1) and not result.requires_grad
+    assert _native_state(result)[0] and _native_state(result)[3] == "meta"
+    assert result.data_ptr() == 0
+
+
+def test_fake_receiver_does_not_ignore_unsupported_options():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    source = FakeTensorMode().empty_strided((2, 3), (3, 1), device="cpu")
+    with pytest.raises(TypeError):
+        source.new_empty_strided((3, 5), (10, 1), unsupported_option=True)
+    with pytest.raises(NotImplementedError):
+        source.new_empty_strided((3, 5), (10, 1), pin_memory=True)
