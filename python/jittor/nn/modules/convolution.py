@@ -275,8 +275,11 @@ class Conv1d(jt.Module):
         self.bias = self._conv[0].bias
 
     def execute(self, x):
-        if x.dim() != 3:
-            raise ValueError("Input shape must be `(N, C, L)`!")
+        unbatched = (x.dim() == 2)
+        if unbatched:
+            x = x.unsqueeze(0)
+        elif x.dim() != 3:
+            raise ValueError("Input shape must be `(N, C, L)` or `(C, L)`!")
         N,C,D = x.shape
         assert C==self.in_channels
         conv = self._conv[0]
@@ -285,7 +288,7 @@ class Conv1d(jt.Module):
             result = _conv1d_width(x, weight, self.bias, conv.stride[0],
                                     conv.padding[0], conv.dilation[0], conv.groups)
             if result is not None:
-                return result
+                return result.squeeze(0) if unbatched else result
         conv.weight = weight.unsqueeze(-1)
         # The bias needs the same re-sync as the weight, and for the same
         # reason: the inner Conv is held in a list to escape module traversal,
@@ -301,4 +304,4 @@ class Conv1d(jt.Module):
         x = x.unsqueeze(-1)
         x = conv(x)
         y = x.squeeze(-1)
-        return y
+        return y.squeeze(0) if unbatched else y

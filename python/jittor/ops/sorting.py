@@ -292,7 +292,8 @@ def unique_consecutive(input, return_inverse=False, return_counts=False, dim=Non
                 group = keep.int32().cumsum(0) - 1
         ret = [out]
         if return_inverse:
-            ret.append(group.int64() if n else group)
+            inv = group.int64() if n else group
+            ret.append(inv.reshape(input.shape))
         if return_counts:
             if n == 0:
                 counts = jt.zeros([0], dtype='int64')

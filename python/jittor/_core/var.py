@@ -1140,25 +1140,109 @@ def squeeze(x, dim=None):
         # shape leaves nothing, which is the 0-d value torch returns -- this
         # used to collapse to [1] because jittor had no 0-d Var.
         return x.reshape([s for s in shape if s != 1])
-    else:
-        if dim < 0: dim += len(shape)
-        if dim < 0 or dim >= len(shape):
-            raise IndexError("squeeze: dimension {} out of range".format(dim))
-        # torch (and numpy): squeeze(dim) is a no-op when that dim's size != 1,
-        # not an error (canine's _downsample_attention_mask relies on this).
-        if shape[dim] != 1:
-            return x
-        return x.reshape(shape[:dim] + shape[dim+1:])
+    dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+    nd = len(shape)
+    if nd == 0:
+        seen_0d = False
+        for d in dims:
+            if ori_int(d) not in (0, -1):
+                raise IndexError("squeeze: dimension {} out of range".format(d))
+            if seen_0d:
+                raise RuntimeError("dim 0 appears multiple times in the list of dims")
+            seen_0d = True
+        return x
+    norm = set()
+    for d in dims:
+        d = ori_int(d)
+        if d < 0:
+            d += nd
+        if d < 0 or d >= nd:
+            raise IndexError("squeeze: dimension {} out of range".format(d))
+        if d in norm:
+            raise RuntimeError("dim {} appears multiple times in the list of dims".format(d))
+        norm.add(d)
+    new_shape = [s for i, s in enumerate(shape) if not (i in norm and s == 1)]
+    if len(new_shape) == nd:
+        return x
+    return x.reshape(new_shape)
 
 Var.squeeze = squeeze
 
 _CLAMP_INT_DTYPES = frozenset(("int8", "int16", "int32", "int64",
                                "uint8", "uint16", "uint32", "uint64"))
 
+def _zeros_with_frontend(ref, shape, dtype):
+    import jittor as jt
+    with device_scope_like(ref, prefer_reference=True):
+        token = jt.core._set_tensor_frontend_type(type(ref)) if type(ref) is not Var else None
+        try:
+            return jt.zeros(shape, dtype=dtype)
+        finally:
+            if token is not None:
+                jt.core._reset_tensor_frontend_type(token)
+
+
 def _clamp_cpu(x, min_v=None, max_v=None):
     import jittor as jt
-    if x.numel() == 0:
-        return x
+    any_empty = (
+        x.numel() == 0
+        or (isinstance(min_v, jt.Var) and min_v.numel() == 0)
+        or (isinstance(max_v, jt.Var) and max_v.numel() == 0)
+    )
+    if any_empty:
+        out_shape = [ori_int(s) for s in x.shape]
+        out_dtype = x.dtype
+        var_inputs = [x]
+        for bound in (min_v, max_v):
+            if isinstance(bound, jt.Var):
+                var_inputs.append(bound)
+                if _jittor_dtype_name(bound.dtype) != _jittor_dtype_name(out_dtype):
+                    out_dtype = jt.binary_dtype_infer("add", out_dtype, bound.dtype)
+                na, nb = len(out_shape), len(bound.shape)
+                nd = max(na, nb)
+                merged = []
+                for k in range(nd):
+                    da = out_shape[na - nd + k] if k >= nd - na else 1
+                    db = ori_int(bound.shape[nb - nd + k]) if k >= nd - nb else 1
+                    if da == db:
+                        merged.append(da)
+                    elif da == 1:
+                        merged.append(db)
+                    elif db == 1:
+                        merged.append(da)
+                    else:
+                        raise RuntimeError(f"clamp: shapes {out_shape} and {list(bound.shape)} are not broadcastable")
+                out_shape = merged
+            elif (bound is not None
+                  and "float" not in _jittor_dtype_name(out_dtype)
+                  and isinstance(bound, numbers.Real)
+                  and not isinstance(bound, numbers.Integral)):
+                out_dtype = "float32"
+        out_shape_t = tuple(out_shape)
+        needs_grad = (not jt.flags.no_grad) and any(not v.is_stop_grad() for v in var_inputs)
+        if not needs_grad:
+            if (out_shape_t == tuple(ori_int(s) for s in x.shape)
+                    and _jittor_dtype_name(out_dtype) == _jittor_dtype_name(x.dtype)):
+                return x
+            return _zeros_with_frontend(x, out_shape_t, out_dtype)
+
+        class _EmptyClamp(jt.Function):
+            def execute(self, *args):
+                self._inputs = args
+                out = _zeros_with_frontend(args[0], out_shape_t, out_dtype)
+                out.start_grad()
+                return out
+
+            def grad(self, grad_output):
+                grads = []
+                for a in self._inputs:
+                    if a.is_stop_grad():
+                        grads.append(None)
+                    else:
+                        grads.append(_zeros_with_frontend(a, tuple(ori_int(s) for s in a.shape), a.dtype))
+                return tuple(grads) if len(grads) > 1 else grads[0]
+
+        return _EmptyClamp.apply(*var_inputs)
     # An integer tensor between two Python ints in order -- index clamping,
     # the common call -- needs none of the promotion below. The bounds still
     # go through `jt.unary` at x's dtype exactly as `prepare_bound` sends
@@ -1916,6 +2000,8 @@ def format(v, spec):
 Var.__format__ = format
 
 def get_len(var):
+    if len(var.shape) == 0:
+        raise TypeError("len() of a 0-d tensor")
     return var.shape[0]
 
 Var.__len__ = get_len

@@ -848,11 +848,13 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # These native white-listed ops widen half results by design. Keep that
     # native policy separate from Torch's public Tensor/function boundaries.
     from ..numerical.elementwise import exp, pow
+    from ...native_api import tensor_unique as _torch_unique
     g.exp = Var.exp = exp
     g.pow = Var.pow = pow
+    Var.unique = _torch_unique
     register_api_bindings(g, 'torch', ('exp', 'pow'), Fidelity.APPROXIMATE,
         'Native math with Torch low-precision result dtypes outside explicit autocast; existing device and numerical limitations remain')
-    register_api_bindings(Var, 'torch.Tensor', ('exp', 'pow'), Fidelity.APPROXIMATE,
+    register_api_bindings(Var, 'torch.Tensor', ('exp', 'pow', 'unique'), Fidelity.APPROXIMATE,
         'Shares the public function implementation and preserves native explicit autocast policy')
 
     register_api_bindings(Var, 'torch.Tensor',

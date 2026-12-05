@@ -113,7 +113,16 @@ _SIZE_CLS = None
 
 def _torch_size(self, dim=None):
     if dim is not None:
-        return self.shape[dim]
+        nd = len(self.shape)
+        idx = int(dim)
+        if idx < 0:
+            idx += nd
+        if idx < 0 or idx >= nd:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+                if nd > 0 else f"Dimension specified as {dim} but tensor has no dimensions"
+            )
+        return self.shape[idx]
     size_cls = _SIZE_CLS
     if size_cls is not None:
         return size_cls(self.shape)
@@ -134,7 +143,8 @@ def _bitcast(self, dt):
     import numpy as _np
     if True:
         _np_view_of = {"bool": _np.bool_, "uint8": _np.uint8, "int8": _np.int8, "uint16": _np.uint16,
-                       "int16": _np.int16, "int32": _np.int32, "int64": _np.int64,
+                       "int16": _np.int16, "uint32": _np.uint32, "int32": _np.int32,
+                       "uint64": _np.uint64, "int64": _np.int64,
                        "float16": _np.float16, "bfloat16": _np.uint16,
                        "float32": _np.float32, "float64": _np.float64}
     ds = getattr(dt, "name", str(dt)).replace("torch.", "")
@@ -310,17 +320,14 @@ def _torch_var_sum(self, *a, **k):
         # reduce rejects every dim on a 0-D Var. torchmetrics reduces 0-D
         # statistics this way.
         requested = k.get("dim", k.get("dims"))
-        dims = (requested if isinstance(requested, (tuple, list))
-                else (requested,))
-        if all(int(dim) in (0, -1) for dim in dims):
-            result = self.reshape((1,)) if k.get("keepdims") else self
-            if out is not None:
-                out.assign(result)
+        _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
                 return out
-            return result
-        raise IndexError(
-            "Dimension out of range (expected to be in range of [-1, 0], "
-            "but got %d)" % int(dims[0]))
+            return out.copy_(result)
+        return result
     if out is None and dt is None and self.ndim == 4 and jt.flags.no_grad:
         if (a == (-1,) and not k) or (not a and k == {"dim": -1}):
             from jittor.backends.cuda.kernels.nn.grid_sample_cuda import try_reduce_sampled_grids
@@ -369,6 +376,20 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
     # dropped out of the graph whenever the target did not already require grad.
     return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
+
+
+def _validate_scalar_reduce_dims(requested):
+    dims = requested if isinstance(requested, (tuple, list)) else (requested,)
+    seen = False
+    for dim in dims:
+        d = int(dim)
+        if d not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                "but got %d)" % d)
+        if seen:
+            raise RuntimeError("dim 0 appears multiple times in the list of dims")
+        seen = True
 
 
 def _plain_reduce(name, self, *a, **k):
@@ -425,11 +446,7 @@ def _method_mean(self, *a, **k):
         _, k_norm = _norm_reduce_kw(a, dict(k))
         if 'dim' in k_norm or 'dims' in k_norm:
             requested = k_norm.get('dim', k_norm.get('dims'))
-            dims = requested if isinstance(requested, (tuple, list)) else (requested,)
-            if not all(int(dim) in (0, -1) for dim in dims):
-                raise IndexError(
-                    "Dimension out of range (expected to be in range of [-1, 0], "
-                    "but got %d)" % int(dims[0]))
+            _validate_scalar_reduce_dims(requested)
         result = self.clone()
         if out is not None:
             if tuple(out.shape) != tuple(result.shape):
@@ -458,14 +475,40 @@ def _method_mean(self, *a, **k):
 
 
 def _method_prod(self, *a, **k):
+    out = k.pop('out', None)
     reduce_dtype = k.pop('dtype', None)
+    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
+        reduce_dtype = a[0]
+        a = a[1:]
+    if out is not None:
+        if reduce_dtype is not None and _reduction_dtype('prod', reduce_dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("prod(): dtype must match the dtype of out")
+        if reduce_dtype is None:
+            reduce_dtype = out.dtype
+    if reduce_dtype is None and _jittor_dtype_name(self.dtype) in (
+            "bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64"):
+        reduce_dtype = "int64"
     if reduce_dtype is not None:
-        reduce_dtype = _reduction_dtype('prod', reduce_dtype)
+        reduce_dtype = reduce_dtype if isinstance(reduce_dtype, str) else _reduction_dtype('prod', reduce_dtype)
         self = self.cast(reduce_dtype)
+    if self.ndim == 0:
+        a_norm, k_norm = _norm_reduce_kw(a, dict(k))
+        requested = k_norm.get('dim', k_norm.get('dims'))
+        if requested is None and a_norm:
+            requested = a_norm[0]
+        if requested is not None:
+            _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
+                return out
+            return out.copy_(result)
+        return result
     # Fast warp-per-row CUDA path for single last-dim prod reductions
     dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
     keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
-    if isinstance(dim, int) and len(a) <= 2:
+    if out is None and isinstance(dim, int) and len(a) <= 2:
         eager_fn = getattr(jt.core, "_cuda_eager_prod", None)
         if eager_fn is not None:
             eager = eager_fn(self, dim, bool(keepdim))
@@ -485,6 +528,11 @@ def _method_prod(self, *a, **k):
     # result dtype as well as the input cast.
     if reduce_dtype is not None and _jittor_dtype_name(result.dtype) != reduce_dtype:
         result = result.cast(reduce_dtype)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
     return result
 
 
@@ -583,17 +631,57 @@ def _shape_resize_(self, *size, memory_format=None):
         if s < 0:
             raise RuntimeError(f"Trying to resize storage to negative size {target_shape}")
         new_n *= s
-    if new_n == old_n:
+    from jittor._core.var import device_scope_like
+    base_fn = getattr(self, "_storage_view_base_object", None)
+    root = base_fn() if callable(base_fn) else None
+    base_id = int(getattr(self, "_view_base_id", lambda: -1)())
+    is_view = (root is not None and root is not self) or bool(
+        getattr(self, "_has_view_provenance", lambda: False)()
+    )
+    if root is not None and root is not self and base_id >= 0:
+        root_id = int(getattr(root, "id", -2))
+        is_phys = bool(getattr(self, "_storage_view_is_physical", lambda: False)())
+        same_dtype = _jittor_dtype_name(root.dtype) == _jittor_dtype_name(self.dtype)
+        same_dev = getattr(root, "device", None) == getattr(self, "device", None)
+        if root_id == base_id and is_phys and same_dtype and same_dev and bool(root.is_contiguous()):
+            if old_n > 0:
+                self_ptr = int(self.untyped_storage().data_ptr())
+                root_ptr = int(root.untyped_storage().data_ptr())
+                same_alloc = self_ptr != 0 and self_ptr == root_ptr
+            else:
+                same_alloc = True
+            if same_alloc:
+                rel_offset = int(self.storage_offset()) - int(root.storage_offset())
+                if rel_offset >= 0 and rel_offset + new_n <= int(root.numel()):
+                    with device_scope_like(self, prefer_reference=True):
+                        flat_root = root if root.ndim == 1 else root.reshape((-1,))
+                        sliced = flat_root[rel_offset : rel_offset + new_n]
+                        new_view = (
+                            sliced
+                            if tuple(int(d) for d in sliced.shape) == target_shape
+                            else sliced.reshape(target_shape)
+                        )
+                    self._rebind_detached(new_view)
+                    self._set_storage_view_of(sliced, False)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+    if not is_view and new_n == old_n:
         self.assign(self.reshape(target_shape))
         return self
-    from jittor._core.var import device_scope_like
-    with device_scope_like(self):
-        buf = jt.empty((new_n,), dtype=self.dtype)
+    with device_scope_like(self, prefer_reference=True):
+        buf = jt.empty((new_n,), dtype=self.dtype).stop_grad()
         keep = min(old_n, new_n)
         if keep > 0:
             flat = self.contiguous().reshape((-1,))
             buf[:keep] = flat[:keep]
-        self.assign(buf.reshape(target_shape))
+        new_val = buf.reshape(target_shape)
+    if is_view:
+        self._rebind_detached(new_val)
+    else:
+        self.assign(new_val)
+    if hasattr(self, "_jittor_torch_meta_layout"):
+        del self._jittor_torch_meta_layout
     return self
 
 

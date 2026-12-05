@@ -417,15 +417,26 @@ _standard_gamma_grad_vec = np.vectorize(_standard_gamma_grad_one, otypes=[np.flo
 def sample_gamma(alpha, shape, *, dtype="float32"):
     r'''Draw Gamma(concentration=alpha, rate=1) with an implicit gradient in alpha.'''
     import jittor as jt
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    from jittor._core.var import device_scope_like
 
+    out_dt = _dtype_name(dtype)
+    work_dt = "float32" if out_dt in ("float16", "bfloat16") else out_dt
     alpha = alpha if isinstance(alpha, jt.Var) else jt.array(alpha)
-    alpha = alpha.cast(dtype)
+    alpha = alpha.cast(work_dt)
     # broadcast alpha to the requested sample shape (grad flows back, summed)
     alpha_b = alpha if tuple(alpha.shape) == tuple(shape) else alpha.broadcast(shape)
 
     impl = select_kernel("math.sample_gamma", alpha_b)
     if impl is not None:
-        return impl(alpha_b)
+        res = impl(alpha_b)
+        return res.cast(out_dt) if work_dt != out_dt else res
+
+    # Draw a reproducible seed from Jittor's RNG so torch.manual_seed /
+    # jt.set_global_seed controls CPU Gamma sampling without touching NumPy's
+    # global RNG state.
+    with device_scope_like(alpha_b, prefer_reference=True), jt.flag_scope(amp_reg=0):
+        seed_var = jt.random((2,), dtype="float64").stop_grad()
 
     # NumPy implements sampling and the pathwise gradient on the other backends.
     def _host(arr):
@@ -433,8 +444,14 @@ def sample_gamma(alpha, shape, *, dtype="float32"):
 
     def forward_code(xp, data):
         a = _host(data["inputs"][0]).astype(np.float64)
+        s_arr = _host(data["inputs"][1]).astype(np.float64)
+        seed_u64 = (
+            (int(np.uint64(s_arr[0] * (1 << 53))) << 32)
+            ^ int(np.uint64(s_arr[1] * (1 << 53)))
+        ) & 0xFFFFFFFFFFFFFFFF
+        rng = np.random.default_rng(seed_u64)
         out = data["outputs"][0]
-        samp = np.random.gamma(np.maximum(a, 1e-8)).astype(out.dtype)
+        samp = rng.gamma(np.maximum(a, 1e-8)).astype(out.dtype)
         xp.copyto(out, xp.asarray(samp) if hasattr(xp, "asarray") else samp)
 
     def backward_code(xp, data):
@@ -445,5 +462,9 @@ def sample_gamma(alpha, shape, *, dtype="float32"):
         res = (dout * _standard_gamma_grad_vec(a, x)).astype(out.dtype)
         xp.copyto(out, xp.asarray(res) if hasattr(xp, "asarray") else res)
 
-    return jt.numpy_code([alpha_b.shape], [alpha_b.dtype], [alpha_b],
-                         forward_code, [backward_code])[0]
+    def zero_seed_grad(xp, data):
+        data["outputs"][0].fill(0)
+
+    res = jt.numpy_code([alpha_b.shape], [alpha_b.dtype], [alpha_b, seed_var],
+                        forward_code, [backward_code, zero_seed_grad])[0]
+    return res.cast(out_dt) if work_dt != out_dt else res

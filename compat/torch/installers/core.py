@@ -684,19 +684,33 @@ def fill_(input, value):
 
 
 def bincount(input, weights=None, minlength=0):
+    import operator
+    from ..frontend import tensor_frontend
+    if input.ndim != 1 or _jittor_dtype_name(input.dtype) not in (
+            "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
+        raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+    ml = operator.index(minlength)
+    if ml < 0:
+        raise RuntimeError("minlength should be >= 0")
+    if weights is not None and (weights.ndim != 1 or int(weights.shape[0]) != int(input.shape[0])):
+        raise RuntimeError("weights should be 1-d and have the same length as input")
     x = input.reshape(-1).int64()
-    ml = max(int(minlength), 0)
-    if x.numel() == 0:
-        wdtype = weights.dtype if weights is not None else jt.int64
-        return jt.zeros((ml,), dtype=wdtype)
-    n = max(int(x.max().item()) + 1, ml)
-    if weights is not None:
-        out = jt.zeros((n,), dtype=weights.dtype)
-        src = weights.reshape(-1).cast(_jittor_dtype_name(weights.dtype))
-    else:
-        out = jt.zeros((n,), dtype=jt.int64)
-        src = jt.ones((x.shape[0],), dtype=jt.int64)
-    return out.scatter_add(0, x, src)
+    with tensor_frontend(type(input), device=input.device):
+        if x.numel() == 0:
+            # PyTorch returns int64 zeros for empty input even when weights are given.
+            return jt.zeros((ml,), dtype=jt.int64)
+        if int(x.min().item()) < 0:
+            raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+        n = max(int(x.max().item()) + 1, ml)
+        if weights is not None:
+            wname = _jittor_dtype_name(weights.dtype)
+            acc_dtype = "float32" if wname == "float32" else "float64"
+            out = jt.zeros((n,), dtype=acc_dtype)
+            src = weights.reshape(-1).cast(acc_dtype)
+        else:
+            out = jt.zeros((n,), dtype=jt.int64)
+            src = jt.ones((x.shape[0],), dtype=jt.int64)
+        return out.scatter_add(0, x, src)
 
 
 def segment_reduce(data, reduce="sum", *, lengths=None, **kw):
@@ -795,6 +809,32 @@ def _category(name):
     return 2
 
 
+def _result_type_many(*operands):
+    """Torch c10 ResultTypeState across 1+ tensors/scalars; returns dtype name string."""
+    tiers = [None, None, None]
+    for op in operands:
+        name, tier = _result_type_info(op)
+        tiers[tier] = name if tiers[tier] is None else _promote_pair(tiers[tier], name)
+    res = None
+    for name in tiers:
+        if name is None:
+            continue
+        if res is None:
+            res = name
+        elif _category(name) > _category(res):
+            res = _promote_pair(res, name)
+    return res or "float32"
+
+
+def _promote_to_float_dtype(*operands):
+    """Promote operands via Torch result_type, mapping int/bool to Torch default float dtype."""
+    dn = _result_type_many(*operands)
+    if dn in ("float16", "bfloat16", "float32", "float64"):
+        return dn
+    ctx = _misc_context()
+    return _dtype_to_str(ctx.jittor_module.get_default_dtype()) or "float32"
+
+
 def result_type(a, b):
     """torch's ``result_type`` for two operands.
 
@@ -835,6 +875,38 @@ def can_cast(from_dtype, to_dtype):
     if source == 2 and target == 1:
         return False
     return not (source != 0 and target == 0)
+
+
+def _write_tensor_out(out, result, op_name, inputs=()):
+    """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
+    ctx = _misc_context()
+    jt = ctx.native_backend
+    if not isinstance(out, jt.Var):
+        raise TypeError(f"{op_name}(): argument 'out' must be Tensor, not {type(out).__name__}")
+    if not jt.flags.no_grad and any(
+        bool(getattr(t, "requires_grad", False)) for t in (out, result, *inputs)
+    ):
+        raise RuntimeError(
+            f"{op_name}(): functions with out=... arguments don't support "
+            "automatic differentiation, but one of the arguments requires grad."
+        )
+    check_inplace = getattr(out, "_check_inplace_autograd", None)
+    if callable(check_inplace):
+        check_inplace()
+    res_dev = getattr(result, "device", None)
+    out_dev = getattr(out, "device", None)
+    if res_dev is not None and out_dev is not None and out_dev != res_dev:
+        raise RuntimeError(
+            f"{op_name}(): expected out on device {res_dev}, got {out_dev}"
+        )
+    if not can_cast(result.dtype, out.dtype):
+        raise RuntimeError(
+            f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
+        )
+    if tuple(out.shape) != tuple(result.shape):
+        out.resize_(result.shape)
+    out.copy_(result)
+    return out
 
 
 def set_default_dtype(d):
@@ -915,7 +987,7 @@ def as_strided(input, size, stride, storage_offset=None):
     then indexed past the end of it ("index 10751 is out of bounds for
     dimension 0 with size 5376").
     """
-    return input.as_strided(size, stride, 0 if storage_offset is None else storage_offset)
+    return input.as_strided(size, stride, storage_offset)
 
 
 def empty_strided(size, stride, *, dtype=None, layout=None, device=None,

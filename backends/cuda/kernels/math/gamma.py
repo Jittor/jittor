@@ -261,8 +261,10 @@ class _CudaGammaSampler(Function):
         from jittor._core.var import device_scope_like
 
         self.alpha = jt.contiguous(alpha)
-        with device_scope_like(alpha), jt.flag_scope(amp_reg=0):
+        with device_scope_like(alpha, prefer_reference=True), jt.flag_scope(amp_reg=0):
             seed = jt.random((2,), dtype="float64")
+        if seed.device_id != self.alpha.device_id:
+            seed = seed.to_device(self.alpha.device_id)
         self.sample = jt.code(alpha.shape, alpha.dtype, [self.alpha, seed],
                               cuda_header=_SAMPLE_GAMMA_HEADER, cuda_src=r"""
             int64_t total = out0->num;

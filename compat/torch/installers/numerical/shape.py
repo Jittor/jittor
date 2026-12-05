@@ -28,13 +28,59 @@ def row_stack(tensors):
 def hstack(tensors):
     """Stack one-dimensional tensors along 0 and higher-rank tensors along 1."""
     from . import (
-        _py_all,
         jt,
     )
+    from ..core import _result_type_many
+    tensors = list(tensors)
+    if not tensors:
+        raise RuntimeError("hstack expects a non-empty TensorList")
     # Torch applies atleast_1d first: 0-dim scalars join as one-element rows.
     tensors = [t.reshape((1,)) if t.ndim == 0 else t for t in tensors]
-    dim = 0 if _py_all(t.ndim == 1 for t in tensors) else 1
-    return jt.concat(tensors, dim=dim)
+    ref_dev = getattr(tensors[0], "device", None)
+    for t in tensors[1:]:
+        t_dev = getattr(t, "device", None)
+        if ref_dev is not None and t_dev is not None and t_dev != ref_dev:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, "
+                f"{ref_dev} and {t_dev}!"
+            )
+    out_dn = _result_type_many(*tensors)
+    # Match torch._refs.hstack: axis is determined by the first tensor's rank.
+    dim = 0 if tensors[0].ndim == 1 else 1
+    non_empty = [t for t in tensors if not (t.ndim == 1 and int(t.shape[0]) == 0)]
+    skipped = [t for t in tensors if (t.ndim == 1 and int(t.shape[0]) == 0)]
+    from ...frontend import tensor_frontend
+    with tensor_frontend(type(tensors[0]), like=tensors[0]):
+        if not non_empty:
+            casted = [t.cast(out_dn) if str(t.dtype).replace("torch.", "") != out_dn else t for t in tensors]
+            res = jt.concat(casted, dim=0)
+            zero_grad_inputs = list(tensors)
+        else:
+            casted = [t.cast(out_dn) if str(t.dtype).replace("torch.", "") != out_dn else t for t in non_empty]
+            res = jt.concat(casted, dim=dim)
+            zero_grad_inputs = list(skipped) + [
+                t for t in non_empty if t.ndim > dim and int(t.shape[dim]) == 0
+            ]
+        grad_skipped = [s for s in zero_grad_inputs if not s.is_stop_grad()]
+        if grad_skipped and not jt.flags.no_grad:
+            class _HstackEmptyAnchor(jt.Function):
+                def execute(self, out, *empties):
+                    self._empties = empties
+                    self._out_needs_grad = not out.is_stop_grad()
+                    out = out.clone()
+                    out.start_grad()
+                    return out
+
+                def grad(self, grad_output):
+                    from jittor._core.var import _zeros_with_frontend
+                    out_grad = grad_output if self._out_needs_grad else None
+                    return (out_grad,) + tuple(
+                        _zeros_with_frontend(e, tuple(int(d) for d in e.shape), e.dtype)
+                        for e in self._empties
+                    )
+
+            res = _HstackEmptyAnchor.apply(res, *grad_skipped)
+    return res
 
 
 def dstack(tensors):
@@ -62,10 +108,20 @@ def column_stack(tensors):
 
 def _movedim_impl(x, source, destination):
     nd = x.ndim
-    src = [s % nd for s in (
-        source if isinstance(source, (list, tuple)) else [source])]
-    dst = [d % nd for d in (
-        destination if isinstance(destination, (list, tuple)) else [destination])]
+    src_in = source if isinstance(source, (list, tuple)) else [source]
+    dst_in = destination if isinstance(destination, (list, tuple)) else [destination]
+    if nd == 0:
+        if len(src_in) != len(dst_in):
+            raise RuntimeError("movedim: source and destination must have the same length")
+        for s in src_in:
+            if int(s) not in (0, -1):
+                raise IndexError(f"Dimension out of range for 0-D tensor: {s}")
+        for d in dst_in:
+            if int(d) not in (0, -1):
+                raise IndexError(f"Dimension out of range for 0-D tensor: {d}")
+        return x
+    src = [s % nd for s in src_in]
+    dst = [d % nd for d in dst_in]
     order = [d for d in range(nd) if d not in src]
     for d, s in sorted(zip(dst, src)):
         order.insert(d, s)
@@ -89,9 +145,47 @@ def moveaxis(x, source, destination):
 
 
 def _unflatten_impl(input, dim, sizes):
-    d = dim % input.ndim
+    nd = input.ndim
+    if nd == 0:
+        raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})")
+    d = int(dim)
+    if d < 0:
+        d += nd
+    if d < 0 or d >= nd:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+        )
+    target_dim_size = int(input.shape[d])
+    resolved = [int(s) for s in sizes]
+    if not resolved:
+        raise RuntimeError("unflatten: sizes must be non-empty")
+    neg_idx = [i for i, s in enumerate(resolved) if s == -1]
+    if len(neg_idx) > 1:
+        raise RuntimeError("unflatten: only one dimension can be inferred (-1)")
+    for s in resolved:
+        if s < -1:
+            raise RuntimeError(f"unflatten: invalid size {s}")
+    known = 1
+    for s in resolved:
+        if s != -1:
+            known *= s
+    if len(neg_idx) == 1:
+        if known == 0:
+            raise RuntimeError(
+                f"unflatten: cannot infer size for -1 when another size is 0 in {resolved}"
+            )
+        if target_dim_size % known != 0:
+            raise RuntimeError(
+                f"unflatten: Provided sizes {resolved} don't multiply up to the size of dim {d} ({target_dim_size}) in the input tensor"
+            )
+        resolved[neg_idx[0]] = target_dim_size // known
+    else:
+        if known != target_dim_size:
+            raise RuntimeError(
+                f"unflatten: Provided sizes {resolved} don't multiply up to the size of dim {d} ({target_dim_size}) in the input tensor"
+            )
     return input.reshape(
-        list(input.shape[:d]) + list(sizes) + list(input.shape[d + 1:]))
+        list(input.shape[:d]) + resolved + list(input.shape[d + 1:]))
 
 
 def unflatten(input, dim, sizes):
@@ -103,8 +197,13 @@ def unflatten(input, dim, sizes):
 
 
 def _swapaxes_impl(input, axis0, axis1):
-    perm = list(range(input.ndim))
-    a, b = axis0 % input.ndim, axis1 % input.ndim
+    nd = input.ndim
+    if nd == 0:
+        if int(axis0) not in (0, -1) or int(axis1) not in (0, -1):
+            raise IndexError(f"Dimension out of range for 0-D tensor: ({axis0}, {axis1})")
+        return input
+    perm = list(range(nd))
+    a, b = axis0 % nd, axis1 % nd
     perm[a], perm[b] = perm[b], perm[a]
     return input.permute(perm)
 

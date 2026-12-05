@@ -418,13 +418,15 @@ def _integer_scaled_size(x, scale_factor, mode):
     return tuple(int(size) * int(factor) for size, factor in zip(x.shape[-2:], factors))
 
 
-def _nearest_interpolate_1d(x, size, scale_factor):
+def _nearest_interpolate_1d(x, size, scale_factor, recompute_scale_factor=None):
     if (size is None) == (scale_factor is None):
         raise ValueError("Specify either size or scale_factor for interpolation")
     width = x.shape[-1]
     if width <= 0:
         raise RuntimeError("input length must be positive")
     if size is not None:
+        if recompute_scale_factor:
+            raise ValueError("recompute_scale_factor is not meaningful with an explicit size.")
         if isinstance(size, (tuple, list)):
             (size,) = size
         output_width = index(size)
@@ -436,7 +438,7 @@ def _nearest_interpolate_1d(x, size, scale_factor):
         if not math.isfinite(factor) or factor <= 0:
             raise ValueError("scale_factor must be finite and positive")
         output_width = math.floor(width * factor)
-        scale = 1.0 / factor
+        scale = (width / output_width) if (recompute_scale_factor and output_width > 0) else (1.0 / factor)
     if output_width <= 0:
         raise RuntimeError("output length must be positive")
     if width == output_width:

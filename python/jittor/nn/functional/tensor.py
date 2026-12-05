@@ -4,7 +4,16 @@ import jittor as jt
 
 
 # reference: https://github.com/pytorch/pytorch/blob/8ea5b572a63b1acc538a9fc8d3862c73739116e8/torch/functional.py#L1258
-def tensordot(a, b, dims=2):
+def tensordot(a, b, dims=2, out=None):
+    if out is not None and not jt.flags.no_grad and (
+        getattr(a, "requires_grad", False)
+        or getattr(b, "requires_grad", False)
+        or getattr(out, "requires_grad", False)
+    ):
+        raise RuntimeError(
+            "tensordot(): functions with out=... arguments don't support automatic "
+            "differentiation, but one of the arguments requires grad."
+        )
     r"""Returns a contraction of a and b over multiple dimensions.
 
     :attr:`tensordot` implements a generalized matrix product.
@@ -29,6 +38,11 @@ def tensordot(a, b, dims=2):
     in these dimensions must match.
 
     """
+    if isinstance(dims, jt.Var):
+        if dims.ndim == 0:
+            dims = int(dims.item())
+        elif dims.ndim == 2 and int(dims.shape[0]) == 2:
+            dims = [[int(v) for v in dims[0].tolist()], [int(v) for v in dims[1].tolist()]]
     if not isinstance(dims, (tuple, list, int)):
         raise RuntimeError(
             "tensordot expects dims to be int or "
@@ -41,6 +55,10 @@ def tensordot(a, b, dims=2):
 
     if isinstance(dims, (tuple, list)):
         dims_a, dims_b = dims
+        if isinstance(dims_a, jt.Var):
+            dims_a = [int(v) for v in dims_a.reshape((-1,)).tolist()]
+        if isinstance(dims_b, jt.Var):
+            dims_b = [int(v) for v in dims_b.reshape((-1,)).tolist()]
 
     if isinstance(dims, (int)):
         if dims < 0:
@@ -116,7 +134,40 @@ def tensordot(a, b, dims=2):
         # multiply and reshape to target size
         return jt.matmul(t1, t2).reshape(rsizes)
 
-    return __tensordot_native(a, b, dims_a, dims_b)
+    result = __tensordot_native(a, b, dims_a, dims_b)
+    if out is not None:
+        res_dtype = str(result.dtype).replace("torch.", "")
+        out_dtype = str(out.dtype).replace("torch.", "")
+        if out_dtype != res_dtype:
+            raise RuntimeError(
+                f"tensordot: Expected the output tensor to have dtype {result.dtype}, "
+                f"but got an output tensor with dtype {out.dtype}"
+            )
+        res_dev = getattr(result, "device", None)
+        out_dev = getattr(out, "device", None)
+        if res_dev is not None and out_dev is not None:
+            rt = getattr(res_dev, "type", None)
+            ot = getattr(out_dev, "type", None)
+            if rt is not None and ot is not None:
+                same_dev = (str(rt) == str(ot) and (getattr(res_dev, "index", None) or 0) == (getattr(out_dev, "index", None) or 0))
+            else:
+                same_dev = (str(res_dev) == str(out_dev))
+            if not same_dev:
+                raise RuntimeError(
+                    f"Expected all tensors to be on the same device, but found at least two devices, {res_dev} and {out_dev}!"
+                )
+        if hasattr(out, "copy_"):
+            if tuple(out.shape) != tuple(result.shape):
+                if hasattr(out, "resize_"):
+                    out.resize_(result.shape)
+                else:
+                    out.assign(result)
+                    return out
+            out.copy_(result)
+        else:
+            out.assign(result)
+        return out
+    return result
 
 
 # reference: https://github.com/pytorch/pytorch/blob/5ed3b70d09a4ab2a5be4becfda9dd0d3e3227c39/aten/src/ATen/native/LinearAlgebra.cpp#L3375

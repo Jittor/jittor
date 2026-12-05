@@ -2,10 +2,10 @@
 import types as _types_dist
 from ..distribution_api import (
     CONSTRAINTS, _Constraint, _InverseTransform, AffineTransform, Binomial,
-    ComposeTransform, Gumbel, LKJCholesky, NegativeBinomial, RelaxedBernoulli,
+    ComposeTransform, Gumbel, NegativeBinomial, RelaxedBernoulli,
     RelaxedOneHotCategorical, StudentT, Transform, TransformedDistribution,
 )
-from ..distribution_extra import EXTRA_DISTRIBUTIONS
+from ..distribution_extra import EXTRA_DISTRIBUTIONS, LKJCholesky
 from ..distribution_extra_mv import EXTRA_DISTRIBUTIONS_MV
 from ..fidelity import Fidelity, register_api_bindings
 
@@ -232,9 +232,11 @@ class AbsTransform(Transform):
 
 class LowerCholeskyTransform(Transform):
     """Transform unconstrained square matrices to lower-triangular with positive diagonal."""
-    domain = CONSTRAINTS["real"]
+    domain = CONSTRAINTS["square"]
     codomain = CONSTRAINTS["lower_cholesky"]
     bijective = True
+    _in_event_dim = 2
+    _out_event_dim = 2
 
     def _call(self, x):
         import jittor as jt
@@ -266,6 +268,24 @@ class CorrCholeskyTransform(Transform):
     domain = CONSTRAINTS["real_vector"]
     codomain = CONSTRAINTS["corr_cholesky"]
     bijective = True
+    _in_event_dim = 1
+    _out_event_dim = 2
+
+    def forward_shape(self, shape):
+        import math
+        if len(shape) < 1:
+            raise ValueError("CorrCholeskyTransform requires at least 1 event dimension")
+        m = int(shape[-1])
+        n = int(round((1.0 + math.sqrt(1.0 + 8.0 * m)) / 2.0))
+        if n * (n - 1) // 2 != m:
+            raise ValueError(f"CorrCholeskyTransform: invalid input last dim {m}")
+        return tuple(shape[:-1]) + (n, n)
+
+    def inverse_shape(self, shape):
+        if len(shape) < 2 or int(shape[-1]) != int(shape[-2]):
+            raise ValueError(f"CorrCholeskyTransform: invalid output shape {shape}")
+        n = int(shape[-1])
+        return tuple(shape[:-2]) + (n * (n - 1) // 2,)
 
     def _call(self, x):
         import math

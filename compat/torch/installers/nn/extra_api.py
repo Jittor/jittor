@@ -381,8 +381,15 @@ def _l2_normalize(x, eps):
 
 
 def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=None):
+    from ...frontend import tensor_frontend
     w = getattr(module, name)
-    sdim = 0 if dim is None else dim
+    if dim is None:
+        is_transposed = bool(getattr(module, "transposed", False)) or type(module).__name__.startswith("ConvTranspose")
+        sdim = 1 if is_transposed else 0
+    else:
+        sdim = int(dim)
+    if sdim < 0:
+        sdim += w.ndim
     def _to_mat(W):
         if sdim == 0:
             return W.reshape(W.shape[0], -1)
@@ -392,23 +399,51 @@ def spectral_norm(module, name="weight", n_power_iterations=1, eps=1e-12, dim=No
     h, wd = int(wmat.shape[0]), int(wmat.shape[1])
     try: delattr(module, name)
     except (AttributeError, TypeError) as exc: swallowed("torch/installers/nn.py spectral_norm: delattr(module, name)", exc)
-    setattr(module, name + "_orig", w.clone())
-    module.register_buffer(name + "_u", _l2_normalize(_jt.randn(h), eps))
-    module.register_buffer(name + "_v", _l2_normalize(_jt.randn(wd), eps))
-    def _recompute(mod):
+    # Re-register the original Parameter object so any pre-created optimizer
+    # stays bound to `weight_orig`.
+    module.register_parameter(name + "_orig", w)
+    with _jt.no_grad(), tensor_frontend(type(w), device=w.device):
+        u_init = _l2_normalize(_jt.randn(h, dtype=w.dtype), eps)
+        wm_det = wmat.detach()
+        v_init = _l2_normalize(_jt.matmul(wm_det.transpose(0, 1), u_init), eps)
+        u_init = _l2_normalize(_jt.matmul(wm_det, v_init), eps)
+        u_init = u_init.clone().detach()
+        v_init = v_init.clone().detach()
+        u_init.stop_grad()
+        v_init.stop_grad()
+    module.register_buffer(name + "_u", u_init)
+    module.register_buffer(name + "_v", v_init)
+    def _recompute(mod, do_power_iteration=None):
         W = getattr(mod, name + "_orig"); Wm = _to_mat(W)
-        uu = getattr(mod, name + "_u"); vv = getattr(mod, name + "_v")
-        for _ in range(max(1, n_power_iterations)):
-            vv = _l2_normalize(_jt.matmul(Wm.transpose(0, 1), uu), eps)
-            uu = _l2_normalize(_jt.matmul(Wm, vv), eps)
-        getattr(mod, name + "_u").update(uu)     # warm-start next forward
-        getattr(mod, name + "_v").update(vv)
-        sigma = _jt.matmul(uu.reshape(1, -1), _jt.matmul(Wm, vv.reshape(-1, 1)))
+        u_buf = getattr(mod, name + "_u"); v_buf = getattr(mod, name + "_v")
+        if do_power_iteration is None:
+            do_power_iteration = bool(getattr(mod, "training", True))
+        with _jt.no_grad():
+            uu = u_buf.detach()
+            vv = v_buf.detach()
+            if do_power_iteration:
+                Wm_det = Wm.detach()
+                for _ in range(max(1, n_power_iterations)):
+                    vv = _l2_normalize(_jt.matmul(Wm_det.transpose(0, 1), uu), eps)
+                    uu = _l2_normalize(_jt.matmul(Wm_det, vv), eps)
+                u_next = uu.clone().detach()
+                v_next = vv.clone().detach()
+                u_next.stop_grad()
+                v_next.stop_grad()
+                u_buf.update(u_next)                  # warm-start next forward
+                v_buf.update(v_next)
+            # Keep an independent detached snapshot for sigma so a subsequent
+            # forward's u_buf/v_buf update never invalidates this graph's saved tensors.
+            uu_snap = uu.clone().detach()
+            vv_snap = vv.clone().detach()
+            uu_snap.stop_grad()
+            vv_snap.stop_grad()
+        sigma = _jt.matmul(uu_snap.reshape(1, -1), _jt.matmul(Wm, vv_snap.reshape(-1, 1)))
         neww = W / sigma                          # sigma is 1-element -> scalar divide
         neww.persistent = False
         setattr(mod, name, neww)
     _ensure_reparam_hook(module).append(_recompute)
-    _recompute(module)
+    _recompute(module, do_power_iteration=False)
     return module
 
 
@@ -809,10 +844,10 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
         return input
     target = get_install_context(jt).target_namespace
     if p == 1.0:
-        out = jt.zeros_like(input)
+        out = (input * 0).cast(input.dtype)
         if inplace:
-            input.assign(out)
-            return input
+            from ..tensor.method_api import _ip
+            return _ip(input, out, preserve_storage=True)
         return out
     keep_prob = 1.0 - p
     alpha = _ALPHA_DROPOUT_ALPHA
@@ -827,8 +862,8 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
         if _dtype_to_str(out.dtype) != dtype:
             out = out.cast(dtype)
     if inplace:
-        input.assign(out)
-        return input
+        from ..tensor.method_api import _ip
+        return _ip(input, out, preserve_storage=True)
     return out
 
 
@@ -862,10 +897,10 @@ def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
     if not training or p == 0.0:
         return input
     if p == 1.0:
-        out = jt.zeros_like(input)
+        out = (input * 0).cast(input.dtype)
         if inplace:
-            input.assign(out)
-            return input
+            from ..tensor.method_api import _ip
+            return _ip(input, out, preserve_storage=True)
         return out
     from jittor._core.var import device_scope_like
     target = get_install_context(jt).target_namespace
@@ -876,8 +911,8 @@ def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
             mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
         out = input * mask * (1.0 / keep_prob)
     if inplace:
-        input.assign(out)
-        return input
+        from ..tensor.method_api import _ip
+        return _ip(input, out, preserve_storage=True)
     return out
 
 
@@ -893,10 +928,10 @@ def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
     if not training or p == 0.0:
         return input
     if p == 1.0:
-        out = jt.zeros_like(input)
+        out = (input * 0).cast(input.dtype)
         if inplace:
-            input.assign(out)
-            return input
+            from ..tensor.method_api import _ip
+            return _ip(input, out, preserve_storage=True)
         return out
     from jittor._core.var import device_scope_like
     target = get_install_context(jt).target_namespace
@@ -907,8 +942,8 @@ def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
             mask = (target.rand(mask_shape, dtype="float32", device=input.device) < keep_prob).cast(input.dtype)
         out = input * mask * (1.0 / keep_prob)
     if inplace:
-        input.assign(out)
-        return input
+        from ..tensor.method_api import _ip
+        return _ip(input, out, preserve_storage=True)
     return out
 
 
@@ -1094,7 +1129,7 @@ def _try_single_round_rms_norm(x, normalized_shape, weight, eps):
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, normalized_shape, eps=1e-6, elementwise_affine=True, **k):
+    def __init__(self, normalized_shape, eps=None, elementwise_affine=True, **k):
         super().__init__()
         import jittor as _jt2
         if isinstance(normalized_shape, int):
@@ -1121,7 +1156,13 @@ class RMSNorm(nn.Module):
         # attention off the flash backend. The reduction also covers all of
         # `normalized_shape`, not just the trailing dim.
         name = _dtype_to_str(x.dtype)
-        fast = _try_single_round_rms_norm(x, self.normalized_shape, self.weight, self.eps)
+        wide = "float32" if name in ("float16", "bfloat16") else name
+        eps = self.eps
+        if eps is None:
+            torch_ns = get_install_context(jt).target_namespace
+            compute_dt = getattr(torch_ns, wide, x.dtype)
+            eps = float(torch_ns.finfo(compute_dt).eps)
+        fast = _try_single_round_rms_norm(x, self.normalized_shape, self.weight, eps)
         if fast is not None:
             return fast
         if (
@@ -1136,22 +1177,21 @@ class RMSNorm(nn.Module):
             and tuple(self.weight.shape) == self.normalized_shape
             and x._storage_is_contiguous()
             and self.weight._storage_is_contiguous()
-            and isinstance(self.eps, _Real)
-            and _math.isfinite(float(self.eps))
-            and self.eps > 0
+            and isinstance(eps, _Real)
+            and _math.isfinite(float(eps))
+            and eps > 0
         ):
             # Stock RMSNorm multiplies its weight before the final half cast.
             # The ACL kernel preserves that contract with FP32 statistics.
             # The portable computation handles the remaining layouts.
-            fast = _try_dispatch("nn.rms_norm.inference", x, self.weight, float(self.eps))
+            fast = _try_dispatch("nn.rms_norm.inference", x, self.weight, float(eps))
             if fast is not None:
                 return fast
-        wide = "float32" if name in ("float16", "bfloat16") else name
         ndn = len(self.normalized_shape)
         dims = tuple(range(x.ndim - ndn, x.ndim))
         y = x.cast(wide)
         v = (y ** 2).mean(dims, keepdims=True)
-        y = y * _jt2.rsqrt(v + self.eps)
+        y = y * _jt2.rsqrt(v + eps)
         if self.weight is not None:
             # Cast only when the parameter's dtype actually differs: `cast` is
             # dispatched with an explicit backend, and calling it on a parameter
@@ -1919,8 +1959,24 @@ def _dropout_init(self, p=0.5, inplace=False, *a, **k):
         if base in initializers:
             if not a and "is_train" not in k:
                 k["is_train"] = True
-            return initializers[base](self, p, *a, **k)
+            res = initializers[base](self, p, *a, **k)
+            self.inplace = bool(inplace)
+            return res
     raise RuntimeError("Dropout initializer has no native owner")
+
+
+def _dropout_execute(self, input):
+    from ..tensor.method_api import _ip
+    is_train = bool(self.is_training())
+    is_2d = isinstance(self, jt.nn.Dropout2d)
+    out = (
+        jt.nn.dropout2d(input, self.p, is_train)
+        if is_2d
+        else jt.nn.dropout(input, self.p, is_train)
+    )
+    if getattr(self, "inplace", False) and is_train and self.p > 0:
+        return _ip(input, out, preserve_storage=True)
+    return out
 
 
 def _api_flex_mod_create_block_mask(*args, **kwargs):
@@ -1939,7 +1995,275 @@ def _api_flex_mod_noop_mask(*args, **kwargs):
     return None
 
 
-def _api_parametrize_register_parametrization(module, *a, **k):
+def _validate_parametrization_module(parametrization, reference, *, is_first=True):
+    ref_shape = tuple(reference.shape)
+    ref_dtype = _dtype_to_str(reference.dtype)
+    with jt.no_grad():
+        if not is_first:
+            fwd = parametrization(reference)
+            if not isinstance(fwd, jt.Var):
+                raise ValueError(
+                    f"Parametrization forward must return a Tensor, got {type(fwd).__name__}"
+                )
+            if tuple(fwd.shape) != ref_shape:
+                raise ValueError(
+                    f"Registering a parametrization may not change the shape of the tensor: "
+                    f"expected {ref_shape}, got {tuple(fwd.shape)}"
+                )
+            if _dtype_to_str(fwd.dtype) != ref_dtype:
+                raise ValueError(
+                    f"Registering a parametrization may not change the dtype of the tensor: "
+                    f"expected {ref_dtype}, got {_dtype_to_str(fwd.dtype)}"
+                )
+            if hasattr(parametrization, "right_inverse"):
+                inv = parametrization.right_inverse(fwd)
+                if not isinstance(inv, jt.Var):
+                    raise TypeError("right_inverse of an appended parametrization must return a single Tensor")
+                if tuple(inv.shape) != ref_shape:
+                    raise ValueError(
+                        f"right_inverse of an appended parametrization must preserve shape: "
+                        f"expected {ref_shape}, got {tuple(inv.shape)}"
+                    )
+                if _dtype_to_str(inv.dtype) != ref_dtype:
+                    raise ValueError(
+                        f"right_inverse of an appended parametrization must preserve dtype: "
+                        f"expected {ref_dtype}, got {_dtype_to_str(inv.dtype)}"
+                    )
+            return None
+        if hasattr(parametrization, "right_inverse"):
+            origs = parametrization.right_inverse(reference)
+            if isinstance(origs, jt.Var):
+                if _dtype_to_str(origs.dtype) != ref_dtype:
+                    raise ValueError(
+                        f"right_inverse must return a Tensor with matching dtype: "
+                        f"expected {ref_dtype}, got {_dtype_to_str(origs.dtype)}"
+                    )
+                fwd = parametrization(origs)
+            elif (
+                isinstance(origs, (tuple, list))
+                and len(origs) > 0
+                and all(isinstance(v, jt.Var) for v in origs)
+            ):
+                fwd = parametrization(*origs)
+            else:
+                raise TypeError("right_inverse must return a Tensor or a non-empty sequence of Tensors")
+        else:
+            origs = None
+            fwd = parametrization(reference)
+        if not isinstance(fwd, jt.Var):
+            raise ValueError(
+                f"Parametrization forward must return a Tensor, got {type(fwd).__name__}"
+            )
+        if tuple(fwd.shape) != ref_shape:
+            raise ValueError(
+                f"Registering a parametrization may not change the shape of the tensor: "
+                f"expected {ref_shape}, got {tuple(fwd.shape)}"
+            )
+        if _dtype_to_str(fwd.dtype) != ref_dtype:
+            raise ValueError(
+                f"Registering a parametrization may not change the dtype of the tensor: "
+                f"expected {ref_dtype}, got {_dtype_to_str(fwd.dtype)}"
+            )
+        return origs
+
+
+class _ParametrizationList(nn.Module):
+    _torch_typed_initializer = True
+
+    def __init__(
+        self,
+        modules,
+        original,
+        unsafe=False,
+        is_buffer=False,
+        is_persistent=True,
+        precomputed_origs=None,
+    ):
+        super().__init__()
+        self._unsafe = bool(unsafe)
+        self._is_buffer = bool(is_buffer)
+        self._is_persistent = bool(is_persistent)
+        for idx, mod in enumerate(modules):
+            self.add_module(str(idx), mod)
+        first = modules[0]
+        parameter = get_install_context(jt).target_namespace.nn.Parameter
+        if hasattr(first, "right_inverse"):
+            if precomputed_origs is not None:
+                origs = precomputed_origs
+            else:
+                with jt.no_grad():
+                    origs = first.right_inverse(original)
+            if isinstance(origs, jt.Var):
+                self.is_tensor = True
+                if isinstance(original, jt.Var):
+                    if _dtype_to_str(origs.dtype) != _dtype_to_str(original.dtype):
+                        raise ValueError(
+                            f"right_inverse must return a Tensor with matching dtype: "
+                            f"expected {_dtype_to_str(original.dtype)}, got {_dtype_to_str(origs.dtype)}"
+                        )
+                    if getattr(origs, "device", None) != getattr(original, "device", None):
+                        raise RuntimeError(
+                            f"right_inverse must return a Tensor on the same device: "
+                            f"expected {getattr(original, 'device', None)}, got {getattr(origs, 'device', None)}"
+                        )
+                    if tuple(origs.shape) == tuple(original.shape):
+                        with jt.no_grad():
+                            original.copy_(origs)
+                    else:
+                        req_grad = bool(getattr(original, "requires_grad", False))
+                        with jt.no_grad():
+                            original.assign(origs.detach().clone())
+                        if not is_buffer:
+                            original.requires_grad_(req_grad)
+                    if is_buffer:
+                        self.register_buffer("original", original, persistent=self._is_persistent)
+                    else:
+                        self.original = original
+                elif is_buffer:
+                    self.register_buffer("original", origs.detach().clone(), persistent=self._is_persistent)
+                else:
+                    self.original = parameter(origs, requires_grad=original.requires_grad)
+            elif isinstance(origs, (tuple, list)) and len(origs) > 0 and all(isinstance(v, jt.Var) for v in origs):
+                self.is_tensor = False
+                self._num_originals = len(origs)
+                for idx, val in enumerate(origs):
+                    if is_buffer:
+                        self.register_buffer(
+                            f"original{idx}", val.detach().clone(), persistent=self._is_persistent
+                        )
+                    else:
+                        setattr(self, f"original{idx}", parameter(val, requires_grad=original.requires_grad))
+            else:
+                raise TypeError("right_inverse must return a Tensor or a non-empty sequence of Tensors")
+        else:
+            self.is_tensor = True
+            if is_buffer:
+                self.register_buffer("original", original, persistent=self._is_persistent)
+            else:
+                self.original = original
+
+    def __getitem__(self, index):
+        return tuple(self._modules.values())[index]
+
+    def __len__(self):
+        return len(self._modules)
+
+    def __iter__(self):
+        return iter(self._modules.values())
+
+    def append(self, parametrization):
+        self.add_module(str(len(self._modules)), parametrization)
+
+    def execute(self):
+        if self.is_tensor:
+            x = getattr(self, "0")(self.original)
+        else:
+            originals = [getattr(self, f"original{i}") for i in range(self._num_originals)]
+            x = getattr(self, "0")(*originals)
+        for idx in range(1, len(self._modules)):
+            x = getattr(self, str(idx))(x)
+        return x
+
+    def right_inverse(self, value):
+        with jt.no_grad():
+            cur = value
+            for idx in range(len(self._modules) - 1, -1, -1):
+                mod = getattr(self, str(idx))
+                if hasattr(mod, "right_inverse"):
+                    cur = mod.right_inverse(cur)
+                elif idx == 0 and not self.is_tensor:
+                    raise NotImplementedError(f"{type(mod).__name__} does not implement right_inverse")
+            if self.is_tensor:
+                self.original.copy_(cur)
+            else:
+                for idx, val in enumerate(cur):
+                    getattr(self, f"original{idx}").copy_(val)
+
+
+def _api_parametrize_register_parametrization(module, tensor_name, parametrization, *, unsafe=False):
+    context = get_install_context(jt)
+    adapt = context.state["nn_class_adapter"]
+    host_training = bool(module.is_training())
+    if _api_parametrize_is_parametrized(module, tensor_name):
+        plist = module.parametrizations[tensor_name]
+        if not hasattr(plist, "append"):
+            raise ValueError(f"Cannot append parametrization onto {type(plist).__name__} for {tensor_name}")
+        if host_training:
+            parametrization.train()
+        else:
+            parametrization.eval()
+        if not unsafe:
+            with jt.no_grad():
+                current = getattr(module, tensor_name)
+            _validate_parametrization_module(parametrization, current, is_first=False)
+        plist.append(parametrization)
+        return module
+    params_map = getattr(module, "_parameters", {})
+    buffers_map = getattr(module, "_buffers", {})
+    is_buffer = False
+    is_persistent = True
+    if tensor_name in params_map and isinstance(params_map[tensor_name], jt.Var):
+        original = params_map[tensor_name]
+    elif tensor_name in buffers_map and isinstance(buffers_map[tensor_name], jt.Var):
+        original = buffers_map[tensor_name]
+        is_buffer = True
+        is_persistent = tensor_name not in module.__dict__.get("_non_persistent_buffer_names", ())
+    else:
+        attr = getattr(module, tensor_name, None)
+        if not isinstance(attr, jt.Var):
+            raise ValueError(
+                f"Module '{type(module).__name__}' does not have a parameter, a buffer, "
+                f"or a parametrized element with name '{tensor_name}'"
+            )
+        original = attr
+    already_parametrized = _api_parametrize_is_parametrized(module)
+    if not already_parametrized and hasattr(module, "parametrizations"):
+        raise ValueError("Module already has an attribute named parametrizations")
+    if host_training:
+        parametrization.train()
+    else:
+        parametrization.eval()
+    precomputed_origs = (
+        None
+        if unsafe
+        else _validate_parametrization_module(parametrization, original, is_first=True)
+    )
+    plist = adapt(_ParametrizationList)(
+        [parametrization],
+        original,
+        unsafe=unsafe,
+        is_buffer=is_buffer,
+        is_persistent=is_persistent,
+        precomputed_origs=precomputed_origs,
+    )
+    if host_training:
+        plist.train()
+    else:
+        plist.eval()
+    if not already_parametrized:
+        base = type(module)
+        parametrized = type(f"Parametrized{base.__name__}", (base,), {
+            "__slots__": (),
+            "_jittor_weight_norm_base": base,
+        })
+        module.parametrizations = context.target_namespace.nn.ModuleDict()
+        object.__setattr__(module, "__class__", parametrized)
+
+    def get_tensor(owner):
+        p_mod = getattr(context.target_namespace.nn.utils, "parametrize", None)
+        if p_mod is not None and getattr(p_mod, "_cache_enabled", 0) > 0:
+            key = (id(owner), tensor_name)
+            if key not in p_mod._cache:
+                p_mod._cache[key] = owner.parametrizations[tensor_name]()
+            return p_mod._cache[key]
+        return owner.parametrizations[tensor_name]()
+
+    def set_tensor(owner, value):
+        owner.parametrizations[tensor_name].right_inverse(value)
+
+    delattr(module, tensor_name)
+    setattr(type(module), tensor_name, property(get_tensor, set_tensor))
+    module.parametrizations[tensor_name] = plist
     return module
 
 
@@ -1947,19 +2271,52 @@ def _api_parametrize_remove_parametrizations(module, tensor_name, leave_parametr
     if not _api_parametrize_is_parametrized(module, tensor_name):
         raise ValueError(f"Module does not have a parametrization on {tensor_name}")
     parameters = module.parametrizations[tensor_name]
-    if not leave_parametrized:
-        raise ValueError("Weight normalization requires leave_parametrized=True")
     base = _api_parametrize_type_before_parametrizations(module)
     parameter = get_install_context(jt).target_namespace.nn.Parameter
-    with jt.no_grad():
-        weight = parameter(parameters(), requires_grad=parameters.original1.requires_grad)
-    parameters.load_hook.remove()
+    is_buffer = bool(getattr(parameters, "_is_buffer", False))
+    is_persistent = bool(getattr(parameters, "_is_persistent", True))
+    if not leave_parametrized:
+        if not getattr(parameters, "is_tensor", False) or not hasattr(parameters, "original"):
+            raise ValueError("Weight normalization requires leave_parametrized=True")
+        restored = parameters.original
+    else:
+        with jt.no_grad():
+            computed = parameters()
+        orig = getattr(parameters, "original", None) if getattr(parameters, "is_tensor", False) else None
+        if isinstance(orig, jt.Var):
+            if (
+                tuple(orig.shape) == tuple(computed.shape)
+                and _dtype_to_str(orig.dtype) == _dtype_to_str(computed.dtype)
+            ):
+                with jt.no_grad():
+                    orig.copy_(computed)
+            else:
+                req_grad = bool(getattr(orig, "requires_grad", False))
+                with jt.no_grad():
+                    orig.assign(computed.detach().clone())
+                if not is_buffer:
+                    orig.requires_grad_(req_grad)
+            restored = orig
+        else:
+            req_grad = (
+                parameters.original.requires_grad
+                if hasattr(parameters, "original")
+                else parameters.original1.requires_grad
+            )
+            with jt.no_grad():
+                restored = computed.detach().clone() if is_buffer else parameter(computed, requires_grad=req_grad)
+    load_hook = getattr(parameters, "load_hook", None)
+    if load_hook is not None:
+        load_hook.remove()
     delattr(type(module), tensor_name)
     del module.parametrizations[tensor_name]
     if not module.parametrizations:
         del module.parametrizations
         object.__setattr__(module, "__class__", base)
-    module.register_parameter(tensor_name, weight)
+    if is_buffer:
+        module.register_buffer(tensor_name, restored, persistent=is_persistent)
+    else:
+        module.register_parameter(tensor_name, restored)
     return module
 
 
@@ -2018,6 +2375,8 @@ class _WeightNorm(nn.Module):
 
 
 class _WeightNormParameters(nn.Module):
+    _torch_typed_initializer = True
+
     def __init__(self, weight, normalization):
         super().__init__()
         self.add_module("0", normalization)

@@ -132,9 +132,9 @@ def embedding_bag(
             if start == end:
                 bag = values.sum(dim=0)
             elif mode == "max":
-                from jittor_core import ops as _native_ops
-
-                bag = _native_ops.reduce_maximum(values, 0)
+                win = jt.argmax(values, dim=0)
+                win_idx = win[0] if isinstance(win, tuple) else win
+                bag = values.gather(0, win_idx.unsqueeze(0)).squeeze(0)
             elif mode == "mean":
                 bag = values.mean(dim=0)
             else:
@@ -155,9 +155,9 @@ def embedding_bag(
         )
         values = values * sample_weights.reshape(sample_weights.shape + (1,))
     if mode == "max":
-        from jittor_core import ops as _native_ops
-
-        return _native_ops.reduce_maximum(values, 1)
+        win = jt.argmax(values, dim=1)
+        win_idx = win[0] if isinstance(win, tuple) else win
+        return values.gather(1, win_idx.unsqueeze(1)).squeeze(1)
     if mode == "mean":
         return values.mean(dim=1)
     return values.sum(dim=1)

@@ -62,13 +62,12 @@ def _nansum_impl(input, dim=None, keepdim=False, **kwargs):
     from . import (
         jt,
     )
-    # `jt.nan_to_num` does not exist -- `nan_to_num` is a tensor method, which is
-    # the spelling `elementwise.nan_to_num_` already uses. Reaching for it in the
-    # Jittor namespace raised `AttributeError: nan_to_num` for every input, so
-    # `nansum` never ran.
-    values = input.nan_to_num(nan=0.0)
-    return (values.sum() if dim is None
-            else values.sum(dim, keepdims=keepdim))
+    # Replace only NaNs with zero; preserve +inf / -inf untouched.
+    values = jt.ternary(jt.isnan(input), jt.zeros_like(input), input)
+    if dim is None:
+        out = values.sum()
+        return out.reshape((1,) * input.ndim) if (keepdim and input.ndim > 0) else out
+    return values.sum(dim, keepdims=keepdim)
 
 
 def nansum(input, dim=None, keepdim=False, **kwargs):
@@ -79,16 +78,25 @@ def nansum(input, dim=None, keepdim=False, **kwargs):
     return _nansum_impl(input, dim=dim, keepdim=keepdim, **kwargs)
 
 
-def _nanmean_impl(input, dim=None, keepdim=False, **kwargs):
+def _nanmean_impl(input, dim=None, keepdim=False, dtype=None, **kwargs):
     from . import (
         jt,
     )
-    count = 1.0 - jt.isnan(input).float32()
-    values = input.nan_to_num(nan=0.0)
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    in_dt = _dtype_name(input.dtype)
+    out_dt = _dtype_name(dtype) if dtype is not None else in_dt
+    acc_dt = "float32" if out_dt in ("float16", "bfloat16") else out_dt
+    work = input.cast(acc_dt) if in_dt != acc_dt else input
+    valid = jt.logical_not(jt.isnan(work))
+    count = valid.cast(acc_dt)
+    values = jt.ternary(valid, work, jt.zeros_like(work))
     if dim is None:
-        return values.sum() / count.sum()
-    return (values.sum(dim, keepdims=keepdim)
-            / count.sum(dim, keepdims=keepdim))
+        res = values.sum() / count.sum()
+        if keepdim and input.ndim > 0:
+            res = res.reshape((1,) * input.ndim)
+    else:
+        res = values.sum(dim, keepdims=keepdim) / count.sum(dim, keepdims=keepdim)
+    return res.cast(out_dt) if _dtype_name(res.dtype) != out_dt else res
 
 
 def nanmean(input, dim=None, keepdim=False, **kwargs):
@@ -111,12 +119,17 @@ def _quantile_impl(input, q, dim=None, keepdim=False,
     from jittor._core.var import device_scope_like
     out = kwargs.get("out", None)
     dt = dtype_name(input.dtype)
+    axis = dim
+    if values.ndim == 0 and axis is not None:
+        if int(axis) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected [-1, 0], got {axis})")
+        axis = None
     try:
         result = np.quantile(
-            values, quantile, axis=dim, keepdims=keepdim, method=interpolation)
+            values, quantile, axis=axis, keepdims=keepdim, method=interpolation)
     except TypeError:
         result = np.quantile(
-            values, quantile, axis=dim, keepdims=keepdim, interpolation=interpolation)
+            values, quantile, axis=axis, keepdims=keepdim, interpolation=interpolation)
     np_dt = np.float64 if dt == "float64" else np.float32
     with device_scope_like(input):
         res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
@@ -152,12 +165,17 @@ def _nanquantile_impl(input, q, dim=None, keepdim=False,
     values = input.numpy()
     quantile = q.numpy() if isinstance(q, jt.Var) else q
     dt = dtype_name(input.dtype)
+    axis = dim
+    if values.ndim == 0 and axis is not None:
+        if int(axis) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected [-1, 0], got {axis})")
+        axis = None
     try:
         result = np.nanquantile(
-            values, quantile, axis=dim, keepdims=keepdim, method=interpolation)
+            values, quantile, axis=axis, keepdims=keepdim, method=interpolation)
     except TypeError:
         result = np.nanquantile(
-            values, quantile, axis=dim, keepdims=keepdim, interpolation=interpolation)
+            values, quantile, axis=axis, keepdims=keepdim, interpolation=interpolation)
     np_dt = np.float64 if dt == "float64" else np.float32
     with device_scope_like(input):
         res = jt.array(np.asarray(result, dtype=np_dt), dtype=dt)
@@ -289,27 +307,90 @@ def _aminmax_impl(input, dim=None, keepdim=False):
         _AminMax,
     )
     if dim is None:
-        return _AminMax(input.min(), input.max())
+        lo, hi = input.min(), input.max()
+        if keepdim and input.ndim > 0:
+            sh = (1,) * input.ndim
+            lo, hi = lo.reshape(sh), hi.reshape(sh)
+        return _AminMax(lo, hi)
+    if input.ndim == 0:
+        if isinstance(dim, (tuple, list)):
+            raise TypeError("aminmax(): argument 'dim' must be int or None")
+        if int(dim) not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+            )
+        return _AminMax(input.clone(), input.clone())
     return _AminMax(
         input.min(dim, keepdims=keepdim),
         input.max(dim, keepdims=keepdim),
     )
 
 
-def aminmax(input, dim=None, keepdim=False):
+def aminmax(input, dim=None, keepdim=False, *, out=None):
     """Return named minimum and maximum reductions."""
     from . import (
         _aminmax_impl,
     )
-    return _aminmax_impl(input, dim=dim, keepdim=keepdim)
+    res = _aminmax_impl(input, dim=dim, keepdim=keepdim)
+    if out is not None:
+        out_min, out_max = out
+        res_dt = str(res.min.dtype).replace("torch.", "")
+        in_dev = getattr(input, "device", None)
+        for target_buf, label in ((out_min, "min"), (out_max, "max")):
+            buf_dt = str(target_buf.dtype).replace("torch.", "")
+            if buf_dt != res_dt:
+                raise RuntimeError(
+                    f"aminmax(): expected out.{label} dtype {res_dt}, got {buf_dt}"
+                )
+            if getattr(target_buf, "device", None) != in_dev:
+                raise RuntimeError(
+                    f"aminmax(): expected out.{label} on device {in_dev}, got {getattr(target_buf, 'device', None)}"
+                )
+        if tuple(out_min.shape) != tuple(res.min.shape):
+            out_min.resize_(tuple(res.min.shape))
+        if tuple(out_max.shape) != tuple(res.max.shape):
+            out_max.resize_(tuple(res.max.shape))
+        out_min.copy_(res.min)
+        out_max.copy_(res.max)
+        return type(res)(out_min, out_max)
+    return res
 
 
 def _logcumsumexp_impl(input, dim):
     from . import (
         jt,
     )
-    maximum = input.max(dim, keepdims=True)
-    return maximum + jt.log(jt.cumsum(jt.exp(input - maximum), dim))
+    from ..tensor.arithmetic import logaddexp as _logaddexp
+    nd = input.ndim
+    if nd == 0:
+        if int(dim) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})")
+        return input.clone()
+    d = int(dim) + nd if int(dim) < 0 else int(dim)
+    if d < 0 or d >= nd:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})")
+    in_dn = str(input.dtype).replace("torch.", "")
+    out_dn = in_dn if in_dn in ("float16", "bfloat16", "float32", "float64") else "float32"
+    length = int(input.shape[d])
+    if length <= 1 or input.numel() == 0:
+        return input.cast(out_dn) if out_dn != in_dn else input.clone()
+    # Hillis-Steele O(log L) parallel prefix scan with overflow/underflow-safe logaddexp.
+    compute_dn = "float32" if out_dn in ("float16", "bfloat16") else out_dn
+    out = input.cast(compute_dn) if in_dn != compute_dn else input
+    step = 1
+    while step < length:
+        prefix = [slice(None)] * nd
+        suffix = [slice(None)] * nd
+        head = [slice(None)] * nd
+        prefix[d] = slice(0, length - step)
+        suffix[d] = slice(step, length)
+        head[d] = slice(0, step)
+        combined = _logaddexp(out[tuple(suffix)], out[tuple(prefix)])
+        out = jt.concat([out[tuple(head)], combined], dim=d)
+        step <<= 1
+    if str(out.dtype).replace("torch.", "") != out_dn:
+        out = out.cast(out_dn)
+    return out
 
 
 def logcumsumexp(input, dim):
@@ -369,32 +450,90 @@ def logsumexp(input, dim, keepdim=False):
     from . import (
         jt,
     )
+    nd = input.ndim
+    dims_list = [dim] if isinstance(dim, int) else list(dim)
+    if nd == 0:
+        seen_0d = False
+        for d in dims_list:
+            if int(d) not in (0, -1):
+                raise IndexError(
+                    f"Dimension out of range (expected to be in range of [-1, 0], but got {d})"
+                )
+            if seen_0d:
+                raise RuntimeError("dim 0 appears multiple times in the list of dims")
+            seen_0d = True
+        norm_dims = []
+    else:
+        norm_dims = []
+        seen = set()
+        for d in dims_list:
+            d_int = int(d)
+            if d_int < -nd or d_int >= nd:
+                raise IndexError(
+                    f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {d})"
+                )
+            d_norm = d_int + nd if d_int < 0 else d_int
+            if d_norm in seen:
+                raise RuntimeError(f"dim {d_norm} appears multiple times in the list of dims")
+            seen.add(d_norm)
+            norm_dims.append(d_norm)
+        if not norm_dims:
+            norm_dims = list(range(nd))
+
+    orig_name = str(input.dtype).replace("torch.", "")
+    if orig_name in (
+        "bool", "uint8", "int8", "int16", "int32", "int64",
+        "uint16", "uint32", "uint64",
+    ):
+        from ...tensor_state import compatibility_owner
+        target = compatibility_owner(jt)
+        default_dt = str(target.get_default_dtype()).replace("torch.", "")
+        input = input.cast(default_dt)
+        name = default_dt
+    else:
+        name = orig_name
+
+    if nd == 0:
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            m = input.detach()
+            m = jt.where(jt.isinf(m), jt.zeros_like(m), m)
+            out = m + jt.log(jt.exp(input - m))
+            if str(out.dtype).replace("torch.", "") != name:
+                out = out.cast(name)
+            return out
+
     # Large FP32 last-axis CUDA reductions are used by TRL's selective
     # log-softmax. The generated reduction can use unordered atomics; select
     # the fixed-order backend only when its placement and layout contract holds.
     # All native Jittor spellings and unsupported Torch cases retain their path.
-    if (input.ndim >= 2 and type(dim) is int and dim in (-1, input.ndim - 1)
+    if (nd >= 2 and len(norm_dims) == 1 and norm_dims[0] == nd - 1
             and int(input.shape[-1]) >= 32768
-            and str(input.dtype).replace('torch.', '') == 'float32'):
+            and name == 'float32' and input.numel() > 0):
         from jittor._runtime.dispatch import select_kernel
         row = input.reshape((-1, int(input.shape[-1])))
         if select_kernel('nn.torch_logsumexp_last', row) is not None:
             result = _fixed_row_logsumexp_class()()(row)
             shape = tuple(int(v) for v in input.shape[:-1])
             return result.reshape(shape + ((1,) if keepdim else ()))
-    if (isinstance(input, jt.Var) and input.ndim >= 1 and type(dim) is int
-            and dim in (-1, input.ndim - 1) and input.numel() > 0):
+    if (isinstance(input, jt.Var) and nd >= 1 and len(norm_dims) == 1
+            and norm_dims[0] == nd - 1 and input.numel() > 0):
         from jittor._runtime.dispatch import backend_op
         res = backend_op("reduce_ext")(input, 3, 0.0, bool(keepdim))
         if res is not None:
             return res
-    # The maximum is only a numerical shift. Differentiating through it
-    # causes cancellation at the maximum in large rows; its derivative is
-    # unnecessary because the shifted expression is invariant to the shift.
-    with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-        m = input.max(dim, keepdims=True).detach()
-        m = jt.where(jt.isinf(m), jt.zeros_like(m), m)
-        out = m + jt.log(jt.exp(input - m).sum(dim, keepdims=True))
+
+    if input.numel() == 0:
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            work = input.cast("float32") if name in ("float16", "bfloat16") else input
+            out = jt.log(jt.exp(work).sum(norm_dims, keepdims=True))
+    else:
+        # The maximum is only a numerical shift. Differentiating through it
+        # causes cancellation at the maximum in large rows; its derivative is
+        # unnecessary because the shifted expression is invariant to the shift.
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            m = input.max(norm_dims, keepdims=True).detach()
+            m = jt.where(jt.isinf(m), jt.zeros_like(m), m)
+            out = m + jt.log(jt.exp(input - m).sum(norm_dims, keepdims=True))
     # Back to the input's dtype for the two half types. The shift-exp-sum-log
     # chain is computed in float32 whatever it is handed -- `exp` is on jittor's
     # white list (`src/type/nano_string.cc`), so it widens -- and that is the
@@ -404,14 +543,10 @@ def logsumexp(input, dim, keepdim=False):
     # model, at the op transformers reach for in every attention and every
     # cross-entropy. `jittor.nn.functional.softmax.logsumexp` carries the same
     # narrowing for the native spelling.
-    name = str(input.dtype).replace("torch.", "")
     if name in ("float16", "bfloat16") and \
             str(out.dtype).replace("torch.", "") != name:
         out = out.cast(name)
     if keepdim:
         return out
-    dims = [dim] if isinstance(dim, int) else list(dim)
-    nd = input.ndim
-    dims = [d % nd for d in dims]
-    target = [s for i, s in enumerate(input.shape) if i not in dims]
-    return out.reshape(target) if target else out.reshape(-1)
+    target = [s for i, s in enumerate(input.shape) if i not in norm_dims]
+    return out.reshape(tuple(target))

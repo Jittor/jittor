@@ -28,22 +28,68 @@ def einsum(equation, *operands):
     import numpy as np_cpu
     if len(operands) == 0:
         raise ValueError("einsum requires at least one operand")
-    # torch.einsum also accepts the operands packed in a single list/tuple, e.g.
-    # torch.einsum("bcxd,bcyd->bcxy", (query, key)) (used by longformer's windowed
-    # attention). Unpack that form so the operands are individual Vars below.
-    if len(operands) == 1 and isinstance(operands[0], (list, tuple)):
-        operands = tuple(operands[0])
-    # ``_parse_einsum_input`` calls ``asanyarray`` on the operands, so feed
-    # it shape-compatible numpy stand-ins and keep the original jittor Vars.
-    fake_ops = [np_cpu.empty([1] * len(o.shape), dtype=np_cpu.float32)
-                for o in operands]
     _einsumfunc = getattr(getattr(np_cpu, "_core", None), "einsumfunc", None)
     if _einsumfunc is None:
         _einsumfunc = np_cpu.core.einsumfunc
-    in_subs_str, out_sub, _ = _einsumfunc._parse_einsum_input(
-        [equation, *fake_ops])
+    if isinstance(equation, str):
+        # torch.einsum also accepts the operands packed in a single list/tuple, e.g.
+        # torch.einsum("bcxd,bcyd->bcxy", (query, key)) (used by longformer's windowed
+        # attention). Unpack that form so the operands are individual Vars below.
+        if len(operands) == 1 and isinstance(operands[0], (list, tuple)):
+            operands = tuple(operands[0])
+        # ``_parse_einsum_input`` calls ``asanyarray`` on the operands, so feed
+        # it shape-compatible numpy stand-ins and keep the original jittor Vars.
+        fake_ops = [np_cpu.empty([1] * len(o.shape), dtype=np_cpu.float32)
+                    for o in operands]
+        in_subs_str, out_sub, _ = _einsumfunc._parse_einsum_input(
+            [equation, *fake_ops])
+        operands = list(operands)
+    else:
+        # PyTorch interleaved sublist form: einsum(op0, sub0, op1, sub1, ..., [out_sub]).
+        # Map integer labels with PyTorch's alphabet (0..25 -> A..Z, 26..51 -> a..z)
+        # so ASCII ordering matches numeric label ordering when output subscripts are omitted.
+        _TORCH_EINSUM_SUBS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+        def _sublist_to_str(sub):
+            parts = []
+            for item in sub:
+                if item is Ellipsis:
+                    parts.append("...")
+                elif isinstance(item, int) and not isinstance(item, bool):
+                    if item < 0 or item >= len(_TORCH_EINSUM_SUBS):
+                        raise RuntimeError(
+                            f"einsum(): subscript {item} is out of range [0, {len(_TORCH_EINSUM_SUBS)})"
+                        )
+                    parts.append(_TORCH_EINSUM_SUBS[item])
+                else:
+                    raise TypeError(
+                        f"einsum(): subscript must be an integer or Ellipsis, got {type(item).__name__}"
+                    )
+            return "".join(parts)
+
+        all_args = (equation, *operands)
+        real_ops = []
+        in_parts = []
+        out_part = None
+        idx = 0
+        n_args = len(all_args)
+        while idx < n_args:
+            if idx + 1 == n_args:
+                out_part = _sublist_to_str(all_args[idx])
+                break
+            op = all_args[idx]
+            sub = all_args[idx + 1]
+            real_ops.append(op)
+            in_parts.append(_sublist_to_str(sub))
+            idx += 2
+        eq_str = ",".join(in_parts)
+        if out_part is not None:
+            eq_str = f"{eq_str}->{out_part}"
+        fake_ops = [np_cpu.empty([1] * len(o.shape), dtype=np_cpu.float32)
+                    for o in real_ops]
+        in_subs_str, out_sub, _ = _einsumfunc._parse_einsum_input([eq_str, *fake_ops])
+        operands = real_ops
     in_subs = in_subs_str.split(",")
-    operands = list(operands)
 
     new_subs, new_ops = [], []
     for i, (s, op) in enumerate(zip(in_subs, operands)):

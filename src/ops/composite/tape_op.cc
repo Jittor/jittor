@@ -42,22 +42,28 @@ void TapeOp::run() {
     Var* y = outputs().front();
     if (!y->size || y->mem_ptr == x->mem_ptr) return;
     ASSERT(x->mem_ptr && y->mem_ptr) << "tape run without storage" << x << y;
-    ASSERT(x->is_contiguous() && y->is_contiguous())
-        << "a tape that could not alias its input must copy it, and only a "
-           "contiguous one can be copied" << x << y;
+    size_t copy_bytes = y->size;
+    if (!x->is_contiguous() || !y->is_contiguous()) {
+        ASSERT(x->storage_strides == y->storage_strides
+                && x->storage_span_bytes() == y->storage_span_bytes())
+            << "a tape that could not alias its input must match its strided "
+               "storage span" << x << y;
+        copy_bytes = y->storage_span_bytes();
+    }
     auto device_of = [](Var* v) {
         Device d{};
         if (v->allocator && v->allocator->is_cuda())
             d = Device{accelerator_backend_id(), v->device_id < 0 ? 0 : v->device_id};
         return d;
     };
-    backend_copy(y->mem_ptr, device_of(y), x->mem_ptr, device_of(x), y->size, true);
+    backend_copy(y->mem_ptr, device_of(y), x->mem_ptr, device_of(x), copy_bytes, true);
 }
 
 void TapeOp::infer_shape() {
     auto x = inputs().front();
     auto y = outputs().front();
     y->set_shape(x->shape);
+    y->storage_strides = x->storage_strides;
     y->share_with(x);
 }
 

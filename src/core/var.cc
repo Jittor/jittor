@@ -338,9 +338,12 @@ bool Var::alloc(Allocator* allocator) {
         // allocated first) called a virtual function through a null pointer.
         // With the request in its own field the source's state can be asked
         // about, and an unusable source simply falls through to a real alloc.
-        if (x->allocator && x->allocator->share_with(storage_span_bytes(), x->allocation, share_offset)) {
+        int64 abs_offset = static_cast<int64>(x->storage_offset_bytes) + share_offset;
+        if (abs_offset >= 0 && x->allocator
+                && x->allocator->share_with(storage_span_bytes(), x->allocation,
+                                            static_cast<size_t>(abs_offset))) {
             mem_ptr = ((char*) x->mem_ptr) + share_offset;
-            storage_offset_bytes = x->storage_offset_bytes + share_offset;
+            storage_offset_bytes = static_cast<size_t>(abs_offset);
             allocation = x->allocation;
             this->allocator = x->allocator;
             // The request is consumed. This is what overwriting `allocator`
@@ -369,6 +372,7 @@ bool Var::alloc(Allocator* allocator) {
         mem_ptr = allocator->alloc(storage_span_bytes(), allocation);
     }
     storage_offset_bytes = 0;
+    storage_capacity_bytes = -1;
     this->allocator = allocator;
     // A failed allocation throws (see AlignedAllocator::alloc and
     // CudaDeviceAllocator::alloc), so a null pointer here only means a

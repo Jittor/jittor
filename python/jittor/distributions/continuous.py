@@ -58,7 +58,10 @@ class Normal(Distribution):
 
     def entropy(self):
         import jittor as jt
-        return 0.5+0.5*np.log(2*np.pi)+jt.safe_log(self.sigma)
+        ent = 0.5 + 0.5 * np.log(2 * np.pi) + jt.safe_log(self.sigma)
+        if isinstance(ent, jt.Var) and tuple(ent.shape) != tuple(self.batch_shape):
+            ent = jt.broadcast(ent, self.batch_shape)
+        return ent
 
     @property
     def mode(self):
@@ -281,10 +284,10 @@ class Beta(Distribution):
         return x / (x + y)
 
     def log_prob(self, value):
-        import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         value = _as_var(value)
         a, b = self.concentration1, self.concentration0
-        return (a - 1) * jt.log(value) + (b - 1) * jt.log(1 - value) - self._lbeta
+        return _xlogy_safe(a - 1, value) + _xlogy_safe(b - 1, 1 - value) - self._lbeta
 
     def entropy(self):
         a, b = self.concentration1, self.concentration0
@@ -337,9 +340,10 @@ class Gamma(Distribution):
 
     def log_prob(self, value):
         import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         value = _as_var(value)
         c, r = self.concentration, self.rate
-        return c * jt.log(r) + (c - 1) * jt.log(value) - r * value - _lgamma(c)
+        return c * jt.log(r) + _xlogy_safe(c - 1, value) - r * value - _lgamma(c)
 
     def entropy(self):
         import jittor as jt

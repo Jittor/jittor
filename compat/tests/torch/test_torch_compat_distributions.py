@@ -213,7 +213,7 @@ class TestNormal(Base):
             mu_v = jt.array([0.5]); sigma_v = jt.array([2.0])
             d = D.Normal(mu_v, sigma_v)
             s = d.rsample((64,))
-            self.assertEqual(tuple(s.shape), (64,), f"Normal.rsample shape {dev}")
+            self.assertEqual(tuple(s.shape), (64, 1), f"Normal.rsample shape {dev}")
             gmu, gsig = jt.grad(s.sum(), [mu_v, sigma_v])
             # d/dmu sum(mu + sigma*eps) = N (=64); d/dsigma = sum(eps) (random, ~nonzero)
             self.assertAlmostEqual(float(gmu.numpy().sum()), 64.0, delta=1e-3,
@@ -439,8 +439,8 @@ class TestExponential(Base):
             # batched rate (3,): sample() (no shape) == batch_shape (3,).
             d = self._dist()
             self.assertEqual(tuple(d.sample().shape), (3,), f"Exponential.sample() shape {dev}")
-            # scalar rate: sample(shape) returns exactly `shape`.
-            d0 = D.Exponential(jt.array([2.0]))
+            # scalar rate: sample(shape) returns exactly `shape`; 1-D (1,) keeps batch axis.
+            d0 = D.Exponential(jt.array(2.0))
             s = d0.sample((2000,))
             self.assertEqual(tuple(s.shape), (2000,), f"Exponential.sample((2000,)) shape {dev}")
             self.assertTrue(float(s.min().item()) >= 0.0,
@@ -464,7 +464,7 @@ class TestExponential(Base):
             rate_v = jt.array([1.5])
             d = D.Exponential(rate_v)
             s = d.rsample((128,))
-            self.assertEqual(tuple(s.shape), (128,), f"Exponential.rsample shape {dev}")
+            self.assertEqual(tuple(s.shape), (128, 1), f"Exponential.rsample shape {dev}")
             g = jt.grad(s.sum(), [rate_v])[0]
             self.assertNotEqual(float(g.numpy().sum()), 0.0,
                                 f"Exponential.rsample grad rate must be nonzero {dev}")

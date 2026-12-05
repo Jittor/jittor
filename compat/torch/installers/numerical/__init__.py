@@ -1797,10 +1797,18 @@ def _special_logit(input, eps=None, *, out=None):
 def _special_entr(input):
     """torch.special.entr: -x*log(x) for x > 0, 0 at 0, -inf for x < 0 (NaN stays NaN)."""
     import jittor as jt
-    safe = jt.where(input > 0, input, jt.ones_like(input))
-    value = -input * jt.log(safe)
-    value = jt.where(input == 0, jt.zeros_like(input), value)
-    return jt.where(input < 0, jt.full_like(input, float("-inf")), value)
+    x = input
+    dname = str(x.dtype).replace("torch.", "")
+    if dname in ("bool", "uint8", "int8", "int16", "int32", "int64"):
+        from ...context import get_install_context
+        default_dtype = get_install_context(jt).target_namespace.get_default_dtype()
+        x = x.cast(str(default_dtype).replace("torch.", ""))
+    elif dname not in ("float16", "bfloat16", "float32", "float64"):
+        raise NotImplementedError(f'"entr" not implemented for {x.dtype!r}')
+    safe = jt.where(x > 0, x, jt.ones_like(x))
+    value = -x * jt.log(safe)
+    value = jt.where(x == 0, jt.zeros_like(x), value)
+    return jt.where(x < 0, jt.full_like(x, float("-inf")), value)
 
 
 def _special_logsumexp(input, dim, keepdim=False, *, out=None):
@@ -1821,6 +1829,7 @@ def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
     """``torch.searchsorted`` accepting ``sorted_sequence`` and ``values``/``input`` keywords."""
     import jittor as jt
     from jittor.ops.search import searchsorted as _native_searchsorted
+    from .distance import _promote_search_operands
     if sorted_sequence is None:
         sorted_sequence = kwargs.pop("sorted", None)
     if values is None:
@@ -1830,6 +1839,7 @@ def _compat_searchsorted(sorted_sequence=None, values=None, *, out_int32=False,
         raise TypeError(f"searchsorted() got an unexpected keyword argument {bad!r}")
     if sorted_sequence is None or values is None:
         raise TypeError("searchsorted() requires sorted_sequence and values/input")
+    sorted_sequence, values = _promote_search_operands(sorted_sequence, values)
     return _native_searchsorted(
         sorted_sequence, values, right=right, out_int32=out_int32,
         side=side, sorter=sorter, out=out,

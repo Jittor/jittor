@@ -34,11 +34,11 @@ class Dirichlet(Distribution):
         return g / g.sum(-1, keepdims=True)
 
     def log_prob(self, value):
-        import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         value = _as_var(value)
         a = self.concentration
         a0 = a.sum(-1)
-        return ((a - 1) * jt.log(value)).sum(-1) + _lgamma(a0) - _lgamma(a).sum(-1)
+        return _xlogy_safe(a - 1, value).sum(-1) + _lgamma(a0) - _lgamma(a).sum(-1)
 
     def entropy(self):
         a = self.concentration
@@ -100,13 +100,25 @@ class LogisticNormal(Distribution):
             x = transform(x)
         return x
 
+def _broadcast_to_shape(var, target_shape):
+    shape = tuple(int(d) for d in var.shape)
+    if shape == target_shape:
+        return var
+    if not target_shape:
+        return var.reshape(())
+    if not shape:
+        var = var.reshape((1,) * len(target_shape))
+    return var.broadcast(target_shape)
+
+
 class MultivariateNormal(Distribution):
     ''' torch.distributions.MultivariateNormal(loc, covariance_matrix=None,
-    precision_matrix=None, scale_tril=None). Supports full (k,k) covariance
-    shared across an optional leading batch of loc/value. '''
+    precision_matrix=None, scale_tril=None). Supports both a shared (k,k)
+    covariance and batched (*batch, k, k) covariances. '''
     def __init__(self, loc, covariance_matrix=None, precision_matrix=None,
                  scale_tril=None, validate_args=None):
         import jittor as jt
+        from ._utils import _broadcast_two
         provided = (covariance_matrix is not None) + (precision_matrix is not None) + (scale_tril is not None)
         if provided != 1:
             raise ValueError(
@@ -125,58 +137,61 @@ class MultivariateNormal(Distribution):
             self._covariance_matrix = jt.linalg.inv(self._precision_matrix)
             self._L = jt.linalg.cholesky(self._covariance_matrix)
         self._Linv = jt.linalg.inv(self._L)
-        self._half_logdet = jt.log(jt.diag(self._L)).sum()          # 0.5*log|cov|
-        # torch parity: last dim of loc is the event; batch_shape = loc.shape[:-1],
-        # event_shape = (k,)
-        self.batch_shape = tuple(self.loc.shape[:-1])
+        diag_L = jt.diagonal(self._L, dim1=-2, dim2=-1)
+        self._half_logdet = jt.log(diag_L).sum(-1)                  # (*batch_cov,)
+        # torch parity: last dim of loc is the event; batch_shape broadcasts
+        # loc.shape[:-1] and scale_tril.shape[:-2].
+        self.batch_shape = _broadcast_two(
+            tuple(int(d) for d in self.loc.shape[:-1]),
+            tuple(int(d) for d in self._L.shape[:-2]),
+        )
         self.event_shape = (int(self.loc.shape[-1]),)
 
     @property
     def scale_tril(self):
-        return self._L
+        return _broadcast_to_shape(self._L, self.batch_shape + self.event_shape + self.event_shape)
 
     @property
     def covariance_matrix(self):
         if self._covariance_matrix is None:
             self._covariance_matrix = self._L.matmul(self._L.transpose(-2, -1))
-        return self._covariance_matrix
+        return _broadcast_to_shape(self._covariance_matrix, self.batch_shape + self.event_shape + self.event_shape)
 
     @property
     def precision_matrix(self):
         if self._precision_matrix is None:
             self._precision_matrix = self._Linv.transpose(-2, -1).matmul(self._Linv)
-        return self._precision_matrix
+        return _broadcast_to_shape(self._precision_matrix, self.batch_shape + self.event_shape + self.event_shape)
 
     def rsample(self, sample_shape=None):
-        # torch parity: sample_shape + batch_shape + event_shape. eps of the FULL
-        # shape, color by L, then add loc (loc broadcasts over the leading sample
-        # dims) -- was: sample_shape alone, which dropped batch dims and produced a
-        # matmul/broadcast error for sample_shape != () (and any batched loc).
         import jittor as jt
         from jittor._core.var import device_scope_like
         shape = _full_shape(sample_shape, self.batch_shape, self.event_shape)
         with device_scope_like(self.loc):
             eps = jt.randn(shape, dtype=self.loc.dtype)
-        return self.loc + eps.matmul(self._L.transpose(1, 0))
+        # Batched row-vector * L^T: (..., 1, k) @ (..., k, k) -> (..., k)
+        colored = eps.unsqueeze(-2).matmul(self._L.transpose(-1, -2)).squeeze(-2)
+        return self.loc + colored
 
     def log_prob(self, value):
         value = _as_var(value)
         k = self.loc.shape[-1]
         diff = value - self.loc
-        z = diff.matmul(self._Linv.transpose(1, 0))   # solves L z = diff per row
+        z = diff.unsqueeze(-2).matmul(self._Linv.transpose(-1, -2)).squeeze(-2)
         maha = (z * z).sum(-1)
         return -0.5 * (k * _LOG2PI + 2 * self._half_logdet + maha)
 
     def entropy(self):
         k = self.loc.shape[-1]
-        return 0.5 * k * (1 + _LOG2PI) + self._half_logdet
+        ent = 0.5 * k * (1 + _LOG2PI) + self._half_logdet
+        return _broadcast_to_shape(ent, self.batch_shape)
 
     @property
     def mean(self):
-        return self.loc
+        return _broadcast_to_shape(self.loc, self.batch_shape + self.event_shape)
 
     @property
     def variance(self):
-        # diagonal of the covariance, broadcast to loc's batch shape (torch semantics)
         import jittor as jt
-        return jt.diag(self.covariance_matrix) + jt.zeros_like(self.loc)
+        diag_cov = jt.diagonal(self.covariance_matrix, dim1=-2, dim2=-1)
+        return _broadcast_to_shape(diag_cov, self.batch_shape + self.event_shape)

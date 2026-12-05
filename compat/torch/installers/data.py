@@ -193,6 +193,10 @@ class _ConcatDataset(_TorchDataset):
         return self.cumulative_sizes[-1] if self.cumulative_sizes else 0
     def __getitem__(self, idx):
         import bisect as _bisect
+        if idx < 0:
+            if -idx > len(self):
+                raise ValueError("absolute value of index should not exceed dataset length")
+            idx = len(self) + idx
         dataset_idx = _bisect.bisect_right(self.cumulative_sizes, idx)
         prev = self.cumulative_sizes[dataset_idx - 1] if dataset_idx else 0
         return self.datasets[dataset_idx][idx - prev]
@@ -205,7 +209,13 @@ class _Subset(_TorchDataset):
     def __len__(self):
         return len(self.indices)
     def __getitem__(self, idx):
+        if isinstance(idx, list):
+            return self.dataset[[self.indices[i] for i in idx]]
         return self.dataset[self.indices[idx]]
+    def __getitems__(self, indices):
+        if callable(getattr(self.dataset, "__getitems__", None)):
+            return self.dataset.__getitems__([self.indices[idx] for idx in indices])
+        return [self.dataset[self.indices[idx]] for idx in indices]
 
 
 class _StackDataset(_TorchDataset):
@@ -340,21 +350,43 @@ class _SubsetRandomSampler(_Sampler):
 class _WeightedRandomSampler(_Sampler):
     def __init__(self, weights, num_samples, replacement=True, generator=None):
         import numpy as _np
+        if not isinstance(num_samples, int) or isinstance(num_samples, bool) or num_samples <= 0:
+            raise ValueError(
+                f"num_samples should be a positive integer value, but got num_samples={num_samples}"
+            )
+        if not isinstance(replacement, bool):
+            raise ValueError(
+                f"replacement should be a boolean value, but got replacement={replacement}"
+            )
         if hasattr(weights, "numpy"):
-            w = _np.asarray(weights.numpy(), dtype=_np.float64)
+            w = _np.asarray(weights.detach().cpu().numpy() if hasattr(weights, "detach") else weights.numpy(), dtype=_np.float64)
         else:
             w = _np.asarray(list(weights), dtype=_np.float64)
+        if w.ndim != 1:
+            raise ValueError("weights should be a 1d sequence")
+        if w.size == 0 or not _np.all(_np.isfinite(w)) or _np.any(w < 0) or float(w.sum()) <= 0.0:
+            raise RuntimeError(
+                "invalid multinomial distribution (weights must be non-negative, finite, and have positive sum)"
+            )
+        if not replacement and num_samples > int(_np.count_nonzero(w > 0)):
+            raise RuntimeError(
+                "cannot sample more elements without replacement than positive weights"
+            )
         self.weights = w
         self.num_samples = int(num_samples)
         self.replacement = bool(replacement)
         self.generator = generator
+
     def __iter__(self):
-        import numpy as _np
-        total = float(self.weights.sum())
-        probs = self.weights / total if total > 0 else _np.full_like(self.weights, 1.0 / max(len(self.weights), 1))
-        rng = _np.random.default_rng()
-        idx = rng.choice(len(self.weights), size=self.num_samples, replace=self.replacement, p=probs)
+        torch_ns = _torch_ns()
+        w_tensor = torch_ns.tensor(self.weights, dtype=torch_ns.float64, device="cpu")
+        idx = torch_ns.multinomial(
+            w_tensor, self.num_samples,
+            replacement=self.replacement,
+            generator=self.generator,
+        )
         return iter(int(i) for i in idx.tolist())
+
     def __len__(self):
         return self.num_samples
 
@@ -406,6 +438,10 @@ class _IterableBatchSampler(_Sampler):
                 batch = []
         if batch and not self.drop_last:
             yield batch
+
+    def __len__(self):
+        n = len(self.dataset)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
 
 
 class _DistributedSampler(_Sampler):

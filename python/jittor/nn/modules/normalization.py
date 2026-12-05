@@ -66,13 +66,13 @@ class BatchNorm(Module):
         self.register_buffer(
             "running_var", _constant_parameter((num_features,), "float32", 1.0).stop_grad()
         )
-        # Kept non-persistent, as it has always been here: jittor's checkpoints do
-        # not carry num_batches_tracked, and load_parameters/load_state_dict both
-        # special-case the key rather than report it missing.
+        # Keep num_batches_tracked non-persistent for exponential moving average
+        # to preserve legacy Jittor checkpoints, but persist it when momentum is
+        # None because cumulative moving average depends on the batch count.
         self.register_buffer(
             "num_batches_tracked",
             _constant_parameter((1,), "int32", 0.0).stop_grad(),
-            persistent=False,
+            persistent=(momentum is None and bool(track_running_stats)),
         )
 
     def execute(self, x):
@@ -119,18 +119,24 @@ class BatchNorm(Module):
         if self.is_train and self.track_running_stats:
             if self.num_batches_tracked is not None:
                 self.num_batches_tracked.update(self.num_batches_tracked + 1)
+            if self.momentum is None:
+                exp_avg_factor = (
+                    1.0 / self.num_batches_tracked.float32()
+                    if self.num_batches_tracked is not None
+                    else 1.0
+                )
+            else:
+                exp_avg_factor = self.momentum
             if self.running_mean is not None:
                 self.running_mean.update(
-                    self.running_mean + (xmean.reshape((-1,)) - self.running_mean) * self.momentum
+                    self.running_mean
+                    + (xmean.reshape((-1,)) - self.running_mean) * exp_avg_factor
                 )
             if self.running_var is not None:
                 self.running_var.update(
                     self.running_var
-                    + (
-                        _unbiased(xvar, x, dims, total_count=total_count).reshape((-1,))
-                        - self.running_var
-                    )
-                    * self.momentum
+                    + (_unbiased(xvar, x, dims, total_count=total_count).reshape((-1,)) - self.running_var)
+                    * exp_avg_factor
                 )
         return norm_x
 

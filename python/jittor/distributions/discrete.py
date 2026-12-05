@@ -182,7 +182,9 @@ class Geometric(Distribution):
     def entropy(self):
         import jittor as jt
         from jittor.nn import binary_cross_entropy_with_logits
-        return binary_cross_entropy_with_logits(jt.array(self.logits),jt.array(self.prob)) / self.prob
+        logits = self.logits if isinstance(self.logits, jt.Var) else jt.array(self.logits)
+        probs = self.prob if isinstance(self.prob, jt.Var) else jt.array(self.prob)
+        return binary_cross_entropy_with_logits(logits, probs, reduction="none") / probs
 
 class Bernoulli(Distribution):
     ''' torch.distributions.Bernoulli. NB: for Bernoulli the logits->probs map IS
@@ -269,7 +271,13 @@ class Poisson(Distribution):
     def log_prob(self, value):
         import jittor as jt
         value = _as_var(value)
-        return value * jt.log(self.rate) - self.rate - _lgamma(value + 1)
+        rate = self.rate
+        safe_term = jt.ternary(
+            jt.logical_and(rate == 0, value == 0),
+            jt.zeros_like(value),
+            value * jt.log(rate),
+        )
+        return safe_term - rate - _lgamma(value + 1)
 
     @property
     def mean(self):

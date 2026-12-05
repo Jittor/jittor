@@ -367,20 +367,93 @@ def svdvals(x, *, driver=None):
     return _svd_reduced(x)[1]
 
 
+@_host_lapack
+def _eig_forward(np, data):
+    a = data["inputs"][0]
+    w, v = data["outputs"]
+    tw, tv = np.linalg.eig(a)
+    np.copyto(w, tw)
+    np.copyto(v, tv)
+
+
+class _Eig(Function):
+    def __init__(self, x):
+        self.x = x
+
+    def execute(self, xt):
+        import jittor as jt
+        sw = xt.shape[:-2] + xt.shape[-1:]
+        self.w, self.v = jt.numpy_code(
+            [sw, xt.shape], [xt.dtype, xt.dtype], [xt], _eig_forward)
+        return self.w, self.v
+
+    def grad(self, gw, gv):
+        import jittor as jt
+        x = self.x
+        k = x.shape[-1]
+        w_live, v_live = eig(x)
+        w = _reconnect(self.w, w_live)
+        v = _reconnect(self.v, v_live)
+        vH = _conj_T(v)
+        m_grad = None
+        if gw is not None:
+            m_grad = _diag_embed(gw, k)
+        if gv is not None:
+            gv_nonzero = bool(jt.any(jt.abs(gv.detach()) > 0).item()) if gv.numel() > 0 else False
+            if gv_nonzero:
+                g = jt.matmul(vH, gv)
+                diag_g = _diag_of(g)
+                # Complex eigenvectors are defined up to a per-column phase e^{i phi};
+                # first-order phase invariance requires Im(diag(V^H @ gV)) == 0
+                # elementwise against pure absolute tolerance (matching PyTorch).
+                dt_name = _jittor_dtype_name(x.dtype)
+                atol = 1e-6 if dt_name == "complex128" else 1e-4
+                imag_err = jt.abs(diag_g.imag.detach())
+                if bool(jt.any(imag_err > atol).item()):
+                    raise RuntimeError(
+                        "linalg.eig backward: eigenvectors are defined up to a complex phase; "
+                        "the loss depends on eigenvector phase and its gradient is ill-defined"
+                    )
+                vHv = jt.matmul(vH, v)
+                diag_g_real = diag_g.real.cast(x.dtype)
+                g_adj = g - vHv * diag_g_real.unsqueeze(-2)
+                wc = w.conj()
+                diff = wc.unsqueeze(-2) - wc.unsqueeze(-1)
+                from .._core.var import device_scope_like
+                with device_scope_like(x):
+                    eye_mask = jt.init.eye(k).bool()
+                off_diag = jt.logical_not(eye_mask)
+                if len(diff.shape) > 2:
+                    off_diag = off_diag.reshape((1,) * (len(diff.shape) - 2) + (k, k)).broadcast(diff.shape)
+                if k > 1 and bool(jt.any(jt.logical_and(off_diag, jt.abs(diff.detach()) == 0)).item()):
+                    raise RuntimeError(
+                        "linalg.eig backward: gradient with respect to eigenvectors is "
+                        "ill-defined for degenerate (repeated) eigenvalues"
+                    )
+                denom = jt.ternary(off_diag, diff, jt.ones_like(diff))
+                k_term = jt.ternary(off_diag, g_adj / denom, jt.zeros_like(g_adj))
+                m_grad = k_term if m_grad is None else m_grad + k_term
+        if m_grad is None:
+            return jt.zeros_like(x)
+        rhs = jt.matmul(m_grad, vH)
+        return jt.linalg.solve(vH, rhs)
+
+
 def eig(x):
     r"""
     calculate the eigenvalues and eigenvectors of x.
     :param x (...,M,M):
-    :return (ComplexNumber):w, v.
+    :return: w, v (native complex when x is native complex, else ComplexNumber).
     w (...,M) : the eigenvalues.
     v (...,M,M) : normalized eigenvectors.
     """
     from ..nn import ComplexNumber
     from .complex import complex_eig
     if _is_native_complex(x):
-        # native complex64 -> bridge to the ComplexNumber path, return native.
-        w, v = complex_eig(_native_to_cn(x))
-        return _cn_to_native(w), _cn_to_native(v)
+        if x.shape[-2] != x.shape[-1]:
+            raise ValueError("only square matrix is supported for eig")
+        w, v = _Eig(x)(x)
+        return w, v
     if isinstance(x, ComplexNumber):
         return complex_eig(x)
     return complex_eig(ComplexNumber(x))

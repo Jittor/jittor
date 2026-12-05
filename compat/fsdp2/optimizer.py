@@ -89,6 +89,7 @@ def _sgd_hparams(opt, pg):
         pg.get("weight_decay", getattr(opt, "weight_decay", 0.0)),
         pg.get("dampening", getattr(opt, "dampening", 0.0)),
         pg.get("nesterov", getattr(opt, "nesterov", False)),
+        bool(pg.get("maximize", getattr(opt, "maximize", False))),
     )
 
 
@@ -99,13 +100,13 @@ def _sgd_update_for_param(opt, pg, state, entry, param, grad, value, *, index):
     per-buffer flag, not the parameter's step count: a parameter stepped
     without momentum earlier still seeds its buffer when momentum starts.
     """
-    lr, momentum, weight_decay, dampening, nesterov = _sgd_hparams(opt, pg)
+    lr, momentum, weight_decay, dampening, nesterov, maximize = _sgd_hparams(opt, pg)
     initialized = momentum_initialized_flags(pg)
     if not isinstance(value, jt.Var) or list(value.shape) != list(param.shape):
         value = jt.zeros_like(param).stop_grad()
     updated = sgd_update(
         param, grad, value, lr=lr, momentum=momentum, weight_decay=weight_decay,
-        dampening=dampening, nesterov=nesterov,
+        dampening=dampening, nesterov=nesterov, maximize=maximize,
         momentum_initialized=initialized[index], torch_math=getattr(opt, "torch_math", False))
     if momentum != 0 or nesterov:
         initialized[index] = True

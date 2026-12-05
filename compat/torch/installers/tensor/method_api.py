@@ -597,6 +597,18 @@ def _optimizer_update(self, value):
         return _ip(self, value, preserve_storage=True)
 
 
+class _CopyGradAnchor(_owner.jt.Function):
+    """Attach a zero-gradient edge to a overwritten differentiable view without mutating bytes."""
+
+    def execute(self, destination, source):
+        out = source.copy()
+        out.start_grad()
+        return out
+
+    def grad(self, gradient):
+        return _owner.jt.zeros_like(gradient), gradient
+
+
 class _DataAliasCopy(_owner.jt.Function):
     """Write shared data bytes while giving only the returned alias an edge."""
 
@@ -689,8 +701,12 @@ def _copy_(self, other, non_blocking=False):
     # the source receives the real incoming gradient, including broadcasting.
     if not _owner.jt.flags.no_grad and (self.requires_grad or src.requires_grad):
         self._validate_copy_from(src)
-        result = _DataAliasCopy()(self, src.clone())
-        self._update_copy_result(result)
+        if self._is_view():
+            staged = _CopyGradAnchor()(self, src.clone()) if (self.requires_grad and not src.requires_grad) else src.clone()
+            self._update_copy_result(staged)
+        else:
+            result = _DataAliasCopy()(self, src.clone())
+            self._update_copy_result(result)
         return self
     return _ip(self, src, preserve_storage=True)
 
@@ -818,8 +834,23 @@ def _clamp(input, min=None, max=None, min_v=None, max_v=None):
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_clamp = _native['_native_clamp']
-    return _native_clamp(input, min if min is not None else min_v,
-                         max if max is not None else max_v)
+    lo = min if min is not None else min_v
+    hi = max if max is not None else max_v
+    if isinstance(input, _NativeVar) and (lo is not None or hi is not None):
+        from ..core import _result_type_many
+        ops = [input]
+        if lo is not None:
+            ops.append(lo)
+        if hi is not None:
+            ops.append(hi)
+        target_dn = _result_type_many(*ops)
+        if _jittor_dtype_name(input.dtype) != target_dn:
+            input = input.cast(target_dn)
+        if isinstance(lo, _NativeVar) and _jittor_dtype_name(lo.dtype) != target_dn:
+            lo = lo.cast(target_dn)
+        if isinstance(hi, _NativeVar) and _jittor_dtype_name(hi.dtype) != target_dn:
+            hi = hi.cast(target_dn)
+    return _native_clamp(input, lo, hi)
 
 
 def _comparison_operand(other):
@@ -993,6 +1024,37 @@ class _Storage:
         bytes put that placement past the end of the buffer it was given.
         """
         return _storage_reach_elements(self._var) * _storage_dsize(self._var)
+    def _root_var(self):
+        cur = self._var
+        seen = set()
+        while isinstance(cur, _NativeVar) and id(cur) not in seen:
+            seen.add(id(cur))
+            phys_fn = getattr(cur, "_storage_view_is_physical", None)
+            if callable(phys_fn) and not bool(phys_fn()):
+                break
+            base_fn = getattr(cur, "_storage_view_base_object", None) or getattr(cur, "_view_base_object", None)
+            base = base_fn() if callable(base_fn) else None
+            if base is None or base is cur:
+                break
+            cur = base
+        return cur
+    def _flat_var(self):
+        cur = self._root_var()
+        flat_fn = getattr(cur, "_storage_flat_view", None)
+        if callable(flat_fn):
+            from ...frontend import tensor_frontend
+            with tensor_frontend(type(cur), like=cur):
+                return flat_fn()
+        return cur
+    @property
+    def device(self):
+        return self._var.device
+    def cpu(self):
+        return _Storage(self._flat_var().cpu())
+    def cuda(self, device=None, non_blocking=False):
+        return _Storage(self._flat_var().cuda(device=device, non_blocking=non_blocking))
+    def to(self, *args, **kwargs):
+        return _Storage(self._flat_var().to(*args, **kwargs))
 
 
 def _dense_arithmetic_operand(other):
@@ -1680,19 +1742,34 @@ def _cast_if_needed(tensor, dtype):
 
 
 def _var_type(self, dst_type=None, non_blocking=False, **kw):
-    _context = get_install_context(_owner.jt)
     if dst_type is None:
-        return _DTYPE_TO_TYPENAME.get(_jittor_dtype_name(self.dtype), "torch.FloatTensor")
-    if isinstance(dst_type, str) and dst_type in _jittor_dtype_name(_TYPENAME_TO_DTYPE):
-        return _cast_if_needed(self, _TYPENAME_TO_DTYPE[dst_type])
-    # Typed tensor classes (torch.BoolTensor, torch.LongTensor, ...) carry the
-    # native dtype on ``_jdtype``; they are not dtype objects for
-    # ``_dtype_to_str``, which would otherwise route through ``str()``.
+        base = _DTYPE_TO_TYPENAME.get(_jittor_dtype_name(self.dtype), "torch.FloatTensor")
+        return base.replace("torch.", "torch.cuda.", 1) if bool(getattr(self, "is_cuda", False)) else base
+    target = self
+    if isinstance(dst_type, str) and dst_type in _TYPENAME_TO_DTYPE:
+        if dst_type.startswith("torch.cuda."):
+            if not bool(getattr(target, "is_cuda", False)):
+                target = target.cuda()
+        elif bool(getattr(target, "is_cuda", False)):
+            target = target.cpu()
+        return _cast_if_needed(target, _TYPENAME_TO_DTYPE[dst_type])
+    # Typed tensor classes (torch.BoolTensor, torch.cuda.DoubleTensor, ...) carry
+    # `_jdtype` or `_tensor_name` + `__module__`; they migrate CPU <-> CUDA.
     typed_dtype = getattr(dst_type, "_jdtype", None)
+    tensor_name = getattr(dst_type, "_tensor_name", None)
+    if typed_dtype is None and tensor_name is not None:
+        mod = getattr(dst_type, "__module__", "")
+        full_name = f"{mod}.{tensor_name}" if mod else f"torch.{tensor_name}"
+        typed_dtype = _TYPENAME_TO_DTYPE.get(full_name)
     if typed_dtype is not None:
-        return _cast_if_needed(self, typed_dtype)
+        if getattr(dst_type, "__module__", "").startswith("torch.cuda"):
+            if not bool(getattr(target, "is_cuda", False)):
+                target = target.cuda()
+        elif bool(getattr(target, "is_cuda", False)):
+            target = target.cpu()
+        return _cast_if_needed(target, typed_dtype)
     ds = _owner._dtype_to_str(dst_type)
-    return _cast_if_needed(self, ds) if ds is not None else self
+    return _cast_if_needed(target, ds) if ds is not None else target
 
 
 def _complex_scalar_var(value, like=None):
@@ -1988,6 +2065,134 @@ def _dense_strides(size):
     return strides
 
 
+def _positive_divisors(n, lo=1, hi=None):
+    if hi is None or hi > n:
+        hi = n
+    if n <= 0 or lo > hi:
+        return []
+    factors = []
+    rem = int(n)
+    exp = 0
+    while (rem & 1) == 0:
+        rem >>= 1
+        exp += 1
+    if exp:
+        factors.append((2, exp))
+    f = 3
+    while f * f <= rem:
+        if rem % f == 0:
+            exp = 0
+            while rem % f == 0:
+                rem //= f
+                exp += 1
+            factors.append((f, exp))
+        f += 2
+    if rem > 1:
+        factors.append((rem, 1))
+    divs = [1]
+    for p, exp in factors:
+        cur = []
+        mul = 1
+        for _ in range(exp + 1):
+            for d in divs:
+                val = d * mul
+                if val <= hi:
+                    cur.append(val)
+            mul *= p
+        divs = cur
+    return sorted((d for d in divs if d >= lo), reverse=True)
+
+
+def _find_view_grid(permuted, p_strides, storage_offset, flat_len):
+    import math as _math
+    rank = len(permuted)
+    suffix_span = [0] * (rank + 1)
+    for k in range(rank - 1, -1, -1):
+        suffix_span[k] = suffix_span[k + 1] + (permuted[k] - 1) * p_strides[k]
+    suffix_gcd = [0] * (rank + 1)
+    suffix_gcd[rank - 1] = p_strides[rank - 1]
+    for k in range(rank - 2, -1, -1):
+        suffix_gcd[k] = _math.gcd(p_strides[k], suffix_gcd[k + 1])
+    span0_stride = (permuted[0] - 1) * p_strides[0]
+
+    def _build_result(g):
+        steps = [p_strides[k] // g[k] for k in range(rank)]
+        spans = [(permuted[k] - 1) * steps[k] + 1 for k in range(rank)]
+        grid_dims = [spans[0]] + [g[k - 1] // g[k] for k in range(1, rank)]
+        outer_step = g[-1]
+        base_offset = storage_offset
+        starts = [0] * rank
+        stop = base_offset + span0_stride + g[0] - outer_step + 1
+        if stop > flat_len:
+            for k in range(1, rank):
+                slack = grid_dims[k] - spans[k]
+                if slack <= 0:
+                    continue
+                pull = min(slack, base_offset // g[k])
+                if pull > 0:
+                    starts[k] = pull
+                    base_offset -= pull * g[k]
+            stop = base_offset + span0_stride + g[0] - outer_step + 1
+            if stop > flat_len:
+                return None
+        return base_offset, stop, outer_step, grid_dims, starts, steps
+
+    min_g0 = suffix_span[1] + 1
+    max_g0 = flat_len - span0_stride + p_strides[-1] - 1
+    for g0 in _positive_divisors(p_strides[0], lo=min_g0, hi=max_g0):
+        min_outer = max(1, span0_stride + g0 + 1 - flat_len)
+        if _math.gcd(g0, suffix_gcd[1]) < min_outer:
+            continue
+        failed = set()
+        chosen = [g0]
+
+        def _search(k, prev, rem_offset):
+            state = (k, prev, rem_offset)
+            if state in failed:
+                return None
+            d = _math.gcd(prev, p_strides[k])
+            min_gk = max(suffix_span[k + 1] + 1, min_outer)
+            max_gk = prev - (permuted[k] - 1) * p_strides[k]
+            cands = _positive_divisors(d, lo=min_gk, hi=max_gk)
+            if k == rank - 1:
+                if 1 in cands:
+                    cands.remove(1)
+                    cands.insert(0, 1)
+                for cand in cands:
+                    slack = (prev // cand) - ((permuted[k] - 1) * (p_strides[k] // cand) + 1)
+                    pull = min(slack, rem_offset // cand) if slack > 0 else 0
+                    final_base = rem_offset - pull * cand
+                    if final_base + span0_stride + g0 - cand + 1 <= flat_len:
+                        chosen.append(cand)
+                        res = _build_result(chosen)
+                        chosen.pop()
+                        if res is not None:
+                            return res
+                failed.add(state)
+                return None
+            common = _math.gcd(prev, suffix_gcd[k])
+            if common in cands:
+                cands.remove(common)
+                cands.insert(0, common)
+            for cand in cands:
+                if _math.gcd(cand, suffix_gcd[k + 1]) < min_outer:
+                    continue
+                slack = (prev // cand) - ((permuted[k] - 1) * (p_strides[k] // cand) + 1)
+                pull = min(slack, rem_offset // cand) if slack > 0 else 0
+                chosen.append(cand)
+                found = _search(k + 1, cand, rem_offset - pull * cand)
+                chosen.pop()
+                if found is not None:
+                    return found
+            failed.add(state)
+            return None
+
+        found = _search(1, g0, storage_offset)
+        if found is not None:
+            return found
+    return None
+
+
 def _as_strided_as_view(flat, size, stride, storage_offset):
     """`as_strided` as a real view, or None when it cannot be expressed as one.
 
@@ -2010,8 +2215,24 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
     being a copy rather than pretending to alias.
     """
     rank = len(size)
-    if rank == 0 or any(st <= 0 for st in stride):
+    if rank == 0:
+        return flat[storage_offset : storage_offset + 1].reshape(())
+    if any(st < 0 for st in stride):
         return None
+    zero_axes = [d for d in range(rank) if stride[d] == 0]
+    if zero_axes:
+        nz = [d for d in range(rank) if stride[d] > 0]
+        if not nz:
+            sub = flat[storage_offset : storage_offset + 1].reshape([1] * rank)
+        else:
+            sub = _as_strided_as_view(
+                flat, [size[d] for d in nz], [stride[d] for d in nz], storage_offset
+            )
+            if sub is None:
+                return None
+            for d in zero_axes:
+                sub = sub.unsqueeze(d)
+        return sub.expand(*size)
     numel = 1
     for s in size:
         numel *= s
@@ -2027,20 +2248,15 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
         stop = storage_offset + (permuted[0] - 1) * p_strides[0] + 1
         return flat[storage_offset:stop:p_strides[0]]
     else:
-        outer_step = p_strides[-1]
-        if any(p_strides[k] % p_strides[k + 1] != 0 for k in range(rank - 1)):
+        found = _find_view_grid(permuted, p_strides, storage_offset, int(flat.shape[0]))
+        if found is None:
             return None
-        grid_dims = [permuted[0]] + [p_strides[k] // p_strides[k + 1] for k in range(rank - 1)]
-        if any(permuted[k] > grid_dims[k] for k in range(rank)):
-            return None
-        grid_numel = 1
-        for gdim in grid_dims:
-            grid_numel *= gdim
-        stop = storage_offset + (grid_numel - 1) * outer_step + 1
-        if stop > int(flat.shape[0]):
-            return None
-        window = flat[storage_offset:stop:outer_step].reshape(grid_dims)
-        view = window[tuple(slice(0, p) for p in permuted)]
+        base_offset, stop, outer_step, grid_dims, starts, steps = found
+        window = flat[base_offset:stop:outer_step].reshape(grid_dims)
+        view = window[tuple(
+            slice(starts[k], starts[k] + (permuted[k] - 1) * steps[k] + 1, steps[k])
+            for k in range(rank)
+        )]
     if order == list(range(rank)):
         return view
     inverse = [0] * rank
@@ -2049,55 +2265,26 @@ def _as_strided_as_view(flat, size, stride, storage_offset):
     return view.permute(*inverse)
 
 
-def _as_strided(self, size, stride, storage_offset=0):
-    size = [int(s) for s in size]
-    stride = [int(s) for s in stride]
-    flat = self.reshape(-1)
-    # The gather below can only reach `flat`'s own elements, so a view that
-    # reaches past them reads outside this tensor: on a device tensor that is an
-    # `cudaErrorIllegalAddress` at whatever CUDA call comes next, with nothing
-    # naming this one. torch validates the same thing and raises
-    # ("setStorage: sizes ..., strides ..., storage_offset ... are too large").
-    #
-    # Measured on the H3 TP2 request, whose failure was a `getitem` with a
-    # full-length int64 index: `388956160 // 64 * 65 + 1` was the top index
-    # against a 388956160-element buffer -- a view described one sixty-fourth
-    # too large. Nothing else in the failure pointed at `as_strided`.
-    #
-    # A caller whose view really does fit a *larger* allocation has to go
-    # through the storage (`Tensor.set_(storage, offset, size, stride)`), which
-    # is byte-addressed from the allocation origin and can serve a shard at a
-    # nonzero offset. Called on a *tensor*, `flat` below is that tensor's own
-    # elements and the request genuinely cannot be served from them: rejecting
-    # it is the honest answer, serving it by reading past them is not.
-    n = int(flat.shape[0]) if len(flat.shape) else 1
-    # A zero-length axis addresses nothing, so no tensor is too small for it.
-    # torch requires `storage_offset + sum((size - 1) * stride) + 1` elements
-    # only when the view *has* elements and otherwise checks nothing but the
-    # sign of the offset: `arange(10).as_strided((0,), (1,), 10)`, a `(3, 0, 2)`
-    # shape and every view of an empty tensor come back empty. The span below
-    # drops `s <= 0` axes but keeps `storage_offset`, so an empty view read as
-    # one starting past the end and was refused -- and with it `x.set_(y)` for
-    # an empty `y`, which is how layerwise offload swaps a parameter for a
-    # zero-element placeholder.
-    empty = any(s == 0 for s in size)
-    lo = hi = int(storage_offset)
-    for s, st in zip(size, stride):
-        if s <= 0:
-            continue
-        span = (s - 1) * st
-        if span >= 0:
-            hi += span
-        else:
-            lo += span
-    if int(storage_offset) < 0 or (not empty and (lo < 0 or hi >= n)):
-        raise ValueError(
-            "as_strided: sizes %s, strides %s, storage_offset %d are too large "
-            "for the %d element(s) this tensor can address (the view would span "
-            "[%d, %d])" % (tuple(size), tuple(stride), int(storage_offset), n, lo, hi))
-    if empty:
-        return flat[:0].reshape(size)
-    view = _as_strided_as_view(flat, size, stride, int(storage_offset))
+def _as_strided_storage_base(tensor):
+    cur = tensor
+    seen = set()
+    while isinstance(cur, _NativeVar):
+        cid = id(cur)
+        if cid in seen:
+            break
+        seen.add(cid)
+        base_fn = getattr(cur, "_storage_view_base_object", None) or getattr(cur, "_view_base_object", None)
+        nxt = base_fn() if callable(base_fn) else None
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _as_strided_from_flat(flat, size, stride, offset):
+    if len(size) == 0:
+        return flat[offset : offset + 1].reshape(())
+    view = _as_strided_as_view(flat, size, stride, offset)
     if view is not None:
         return view
     g = get_install_context(_owner.jt).target_namespace
@@ -2108,9 +2295,79 @@ def _as_strided(self, size, stride, storage_offset=0):
         shp[d] = size[d]
         ar = ar.reshape(shp)
         idx = ar if idx is None else idx + ar
-    if storage_offset:
-        idx = idx + int(storage_offset)
+    if offset:
+        idx = idx + offset
     return flat[idx.reshape(-1)].reshape(size)
+
+
+def _as_strided(self, size, stride, storage_offset=None):
+    size = [int(s) for s in size]
+    stride = [int(s) for s in stride]
+    base = _as_strided_storage_base(self)
+    phys_numel = int(self._physical_storage_numel())
+    use_base = (
+        base is not self
+        and self._storage_view_is_physical()
+        and _jittor_dtype_name(base.dtype) == _jittor_dtype_name(self.dtype)
+        and int(base._storage_offset()) == 0
+        and base._storage_is_contiguous()
+        and int(base.numel()) == phys_numel
+    )
+    self_offset = int(self.storage_offset())
+    storage_offset = self_offset if storage_offset is None else int(storage_offset)
+    n = int(base.numel()) if use_base else phys_numel
+    empty = any(s == 0 for s in size)
+    lo = hi = storage_offset
+    for s, st in zip(size, stride):
+        if s <= 0:
+            continue
+        span = (s - 1) * st
+        if span >= 0:
+            hi += span
+        else:
+            lo += span
+    if storage_offset < 0 or (not empty and (lo < 0 or hi >= n)):
+        raise ValueError(
+            "as_strided: sizes %s, strides %s, storage_offset %d are too large "
+            "for the %d element(s) this tensor can address (the view would span "
+            "[%d, %d])" % (tuple(size), tuple(stride), storage_offset, n, lo, hi))
+    # Native zero-copy strided storage view over the underlying physical
+    # allocation for all non-negative strides (both empty and non-empty),
+    # preserving caller grad history, shared version counters, and write-through.
+    if all(st >= 0 for st in stride):
+        if use_base:
+            view = base._strided_view_from(
+                self,
+                size,
+                stride,
+                storage_offset,
+                [int(st) for st in self.stride()],
+                self_offset,
+            )
+        elif (
+            int(self._storage_offset()) == 0
+            and self._storage_is_contiguous()
+            and int(self.numel()) == phys_numel
+        ):
+            view = self._strided_view(size, stride, storage_offset)
+        else:
+            view = self._strided_view_in_allocation(
+                size,
+                stride,
+                storage_offset,
+                [int(st) for st in self.stride()],
+                self_offset,
+                phys_numel,
+            )
+        if empty:
+            view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
+        return view
+    if empty:
+        view = self.reshape(-1)[:0].reshape(size)
+        view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
+        return view
+    flat = self.reshape(-1)
+    return _as_strided_from_flat(flat, size, stride, storage_offset - self_offset)
 
 
 def _torch_where(self, *args):
@@ -3089,8 +3346,11 @@ def _api_fill(self, val):
     if _fill_captured_state(self, val):
         return self
     jt = _owner.jt
+    own_dtype = _jittor_dtype_name(self.dtype)
+    if own_dtype == "bool":
+        val = bool(val)
     direct_bool = (
-        type(val) is bool and _jittor_dtype_name(self.dtype) == "bool"
+        type(val) is bool and own_dtype == "bool"
         and not jt.flags.auto_graph_replay and not jt.core._state_capture_active()
         and not jt.core.graph_capture_active()
     )
@@ -3106,6 +3366,8 @@ def _api_fill(self, val):
             value = jt.full(self.shape, val, self.dtype)
         else:
             value = jt.ones(self.shape, self.dtype).stop_grad() * val
+            if _jittor_dtype_name(value.dtype) != own_dtype:
+                value = value.cast(own_dtype)
     return _ip(self, value, preserve_storage=True)
 
 
@@ -3217,7 +3479,13 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
             raise OverflowError("alpha is outside the integer scalar range")
         value = self + (other if alpha else False)
     else:
-        value = self - other * alpha if subtract else self + other * alpha
+        scaled_other = other
+        if isinstance(other, _NativeVar):
+            namespace = get_install_context(_owner.jt).target_namespace
+            common = _owner._dtype_to_str(namespace.result_type(self, other))
+            if common is not None and _jittor_dtype_name(other.dtype) != common:
+                scaled_other = other.cast(common)
+        value = self - scaled_other * alpha if subtract else self + scaled_other * alpha
     return _write_inplace_arithmetic_result(self, value)
 
 

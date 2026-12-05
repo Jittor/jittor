@@ -37,15 +37,22 @@ def _adaptive_avg_pool1d_batched(x, *, output_size):
             return res.reshape((N, C, int(ol)))
     if ol == 1:
         return x.reduce("mean", [2], keepdims=True)
-    s = math.floor(L / ol)
-    ks = L - (ol - 1) * s
-    l = (L - ks) // s + 1
-    xx = x.reindex([N, C, l, ks], [
-        "i0",          # Nid
-        "i1",          # Cid
-        f"i2*{s}+i3",  # Lid
-    ])
-    return xx.reduce("mean", [3])
+    if ol == L:
+        return x.clone()
+    if L % ol == 0:
+        s = L // ol
+        xx = x.reindex([N, C, ol, s], [
+            "i0",          # Nid
+            "i1",          # Cid
+            f"i2*{s}+i3",  # Lid
+        ])
+        return xx.reduce("mean", [3])
+    chunks = []
+    for idx in range(ol):
+        start = (idx * L) // ol
+        end = ((idx + 1) * L + ol - 1) // ol
+        chunks.append(x[:, :, start:end].reduce("mean", [2], keepdims=True))
+    return jt.concat(chunks, dim=2)
 
 
 def _max_pool1d_parameters(kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):

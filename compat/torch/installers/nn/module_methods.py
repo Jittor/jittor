@@ -689,7 +689,8 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
         param_cls = getattr(getattr(get_install_context(jt).target_namespace, "nn", None), "Parameter", None)
         for key, value in load_state.items():
             target = _find_state_target(self, key)
-            if is_wrapper_subclass(value) or is_wrapper_subclass(target):
+            if (is_wrapper_subclass(value) or is_wrapper_subclass(target)
+                    or (isinstance(value, jt.Var) and isinstance(target, jt.Var))):
                 owner, leaf = _find_state_owner(self, key)
                 if owner is not None and leaf is not None:
                     assigned = value
@@ -1584,8 +1585,10 @@ def _register_parameter(self, name, param):
 
 
 def _module_type(self, dst_type=None):
-    """Torch's ``Module.type``, which Jittor has nothing to do for."""
-    return self
+    """Torch's ``Module.type``: cast parameters and buffers to ``dst_type``."""
+    if dst_type is None:
+        return self
+    return self._apply(lambda t: t.type(dst_type))
 
 
 # torch's nn.Module keeps `_non_persistent_buffers_set`, a set of the

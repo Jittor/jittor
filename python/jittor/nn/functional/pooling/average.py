@@ -71,11 +71,16 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
     2-D and 3-D differ only in the rank, so they share this body; keeping two
     copies is what let the two of them drift apart in the first place.
     """
+    if x.ndim == rank + 1:
+        return _avg_pool_nd(
+            x.unsqueeze(0), rank, kernel_size, stride, padding,
+            ceil_mode, count_include_pad, api,
+        ).squeeze(0)
     if x.ndim != rank + 2:
         raise ValueError(
-            "{}: expected a {}-D input (N, C and {} spatial dims), but got a "
+            "{}: expected a {}-D or {}-D input, but got a "
             "{}-D input of shape {}.".format(
-                api, rank + 2, rank, x.ndim, tuple(x.shape)))
+                api, rank + 1, rank + 2, x.ndim, tuple(x.shape)))
     as_tuple = _pair if rank == 2 else _triple
     kernel = as_tuple(kernel_size)
     strides = kernel if stride is None else as_tuple(stride)

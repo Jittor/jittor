@@ -102,22 +102,31 @@ def index_fill(x, dim, index, val):
     ''' Out-of-place torch.index_fill: fill x along `dim` at the given `index`
     positions with scalar `val`. '''
     import jittor as jt
-    d = dim % x.ndim
-    size = x.shape[d]
-    idx = index.reshape((-1,)) if isinstance(index, Var) else jt.array(index).reshape((-1,))
-    ar = jt.arange(size).cast(idx.dtype)
-    mask1d = (ar.reshape((-1, 1)) == idx.reshape((1, -1))).any(1)      # (size,) bool
-    shp = [1] * x.ndim; shp[d] = size
-    mask = mask1d.reshape(shp).broadcast(x.shape)
-    # Selection must not convert untouched integers through floating point or
-    # multiply overwritten NaN/Inf values by zero. The fill shares x's dtype
-    # and placement, so both branches preserve their exact stored values.
     from .._core.var import device_scope_like
+    d = _indexing_dim("index_fill", x, dim)
+    size = int(x.shape[d])
     with device_scope_like(x):
+        idx = index.reshape((-1,)) if isinstance(index, Var) else jt.array(index).reshape((-1,))
+        if int(idx.numel()) == 0:
+            return x.clone()
+        idx = jt.ternary(idx < 0, idx + size, idx)
+        lo = int(idx.min().item())
+        hi = int(idx.max().item())
+        if lo < 0 or hi >= size:
+            raise IndexError(
+                f"index_fill: index out of range for dimension {d} with size {size}"
+            )
+        ar = jt.arange(size).cast(idx.dtype)
+        mask1d = (ar.reshape((-1, 1)) == idx.reshape((1, -1))).any(1)      # (size,) bool
+        shp = [1] * x.ndim; shp[d] = size
+        mask = mask1d.reshape(shp).broadcast(x.shape)
+        # Selection must not convert untouched integers through floating point or
+        # multiply overwritten NaN/Inf values by zero. The fill shares x's dtype
+        # and placement, so both branches preserve their exact stored values.
         # Supply dtype at construction: full_like's scalar fast path can
         # first narrow a Python int to int32 before casting it to int64.
         fill = jt.array(val, dtype=x.dtype).broadcast(x.shape)
-    return jt.ternary(mask, fill, x)
+        return jt.ternary(mask, fill, x)
 
 
 def _indexing_dim(op, x, dim):
@@ -169,7 +178,7 @@ def _indexing_index(op, x, dim, index, bounded):
             "%s: index must have the same number of dims as the input, but "
             "index is %d-D with shape %s and the input is %d-D with shape %s"
             % (op, index.ndim, list(index.shape), x.ndim, list(x.shape)))
-    if not bounded:
+    if not bounded or index.numel() == 0:
         return
     for axis in range(x.ndim):
         if axis != dim and index.shape[axis] > x.shape[axis]:
@@ -411,6 +420,11 @@ Example::
 
     '''
     dim = _indexing_dim("gather", x, dim)
+    if not isinstance(index, Var):
+        raise TypeError("gather: index must be a jt.Var, got %s"
+                        % type(index).__name__)
+    if index.numel() == 0:
+        return x.reshape((-1,))[:0].reshape(index.shape)
     _indexing_index("gather", x, dim, index, bounded=True)
     _ensure_cuda_indexing()
     result = try_dispatch("tensor.gather", x, dim, index)
@@ -430,9 +444,16 @@ Example::
 def isin(elements, test_elements, assume_unique=False, invert=False):
 
     import jittor as jt
-    elements = elements.unsqueeze(-1)
-    test_elements = test_elements.unsqueeze(0)
-    comparison = elements == test_elements
+    if not isinstance(elements, Var):
+        elements = jt.array(elements)
+    if not isinstance(test_elements, Var):
+        test_elements = jt.array(test_elements)
+    flat_test = test_elements.reshape((-1,))
+    if flat_test.numel() == 0:
+        from .._core.var import _zeros_with_frontend
+        res = _zeros_with_frontend(elements, elements.shape, "bool")
+        return jt.logical_not(res) if invert else res
+    comparison = elements.unsqueeze(-1) == flat_test
     result = comparison.any(dim=-1)
 
     if invert:

@@ -28,7 +28,12 @@ class PixelShuffle(jt.Module):
         self.upscale_factor = upscale_factor
 
     def execute(self, x):
-        n, c, h, w = x.shape
+        if x.ndim < 3:
+            raise RuntimeError(
+                f"pixel_shuffle expects input to have at least 3 dimensions, but got {x.ndim}"
+            )
+        lead = tuple(x.shape[:-3])
+        c, h, w = x.shape[-3], x.shape[-2], x.shape[-1]
         r = self.upscale_factor
         assert c % (r * r) == 0, (
             "input channel needs to be divided by upscale_factor's square in PixelShuffle"
@@ -37,7 +42,11 @@ class PixelShuffle(jt.Module):
             raise RuntimeError(
                 "pixel_shuffle expects a positive upscale_factor, but got {}".format(r)
             )
-        return x.reindex(
+        n = 1
+        for d in lead:
+            n *= int(d)
+        x4 = x.reshape((n, c, h, w))
+        out4 = x4.reindex(
             [n, int(c / r**2), h * r, w * r],
             [
                 "i0",
@@ -46,6 +55,7 @@ class PixelShuffle(jt.Module):
                 "i3/{}".format(r),
             ],
         )
+        return out4.reshape(lead + (int(c // (r * r)), h * r, w * r))
 
 
 __all__ = ["Flatten", "Identity", "PixelShuffle"]
