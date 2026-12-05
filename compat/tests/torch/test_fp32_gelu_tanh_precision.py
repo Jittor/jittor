@@ -41,10 +41,16 @@ def test_fp32_linear_gelu_tanh_bias_matches_ieee_tanhf(device):
         jt.sync([x, w, b], device == "cuda")
 
         out = F.gelu(F.linear(x, w, b), approximate="tanh")
+        if device == "cuda":
+            # Verify fused cuBLASLt linear+gelu_tanh code op path was dispatched
+            # directly on the three linear operands (not a standalone 1-input GELU).
+            assert out._producer_name() == "code"
+            assert len(out._inputs()) == 3
         jt.sync([out], device == "cuda")
-        actual = out.cpu().numpy()[0].astype(np.float64)
+        actual = out.cpu().numpy().astype(np.float64)
 
-    max_abs = float(np.max(np.abs(actual - expected)))
+    assert actual.shape == (256, 3072)
+    max_abs = float(np.max(np.abs(actual - expected[None, :])))
     assert max_abs < 1e-6, f"FP32 linear+gelu(tanh) max_abs={max_abs:.6g} exceeds 1e-6"
 
 

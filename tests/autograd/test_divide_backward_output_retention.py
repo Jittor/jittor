@@ -143,6 +143,42 @@ class TestDivideBackwardOutputRetention(JittorTestCase):
         np.testing.assert_allclose(gx.numpy(), expected_gx, rtol=1e-4, atol=1e-4)
         np.testing.assert_allclose(gy.numpy(), expected_gy, rtol=1e-4, atol=1e-4)
 
+    def test_real_divide_second_derivative_after_syncing_first_grad(self, device):
+        x_np = np.array([[2.0, -3.0, 4.0, 5.0], [1.5, 2.5, -3.5, 0.5]], dtype=np.float32)
+        y_np = np.array([[1.2, 0.8, 2.5, 1.5], [2.0, 1.5, 0.7, 3.0]], dtype=np.float32)
+        v_np = np.array([[0.3, -0.7, 1.1, -0.4], [0.9, 0.2, -0.5, 0.8]], dtype=np.float32)
+
+        x = jt.array(x_np)
+        y = jt.array(y_np)
+        v = jt.array(v_np).stop_grad()
+
+        def forward_loss(xv, yv):
+            q = xv / yv
+            parts = [q[:, i:i + 1].reshape(-1) for i in range(4)]
+            return ((parts[0] + parts[1]) * (parts[2] - parts[3])).sum()
+
+        loss = forward_loss(x, y)
+        loss.sync()
+        gy = jt.grad(loss, y)
+        gy.sync()
+        # Differentiate through the materialized first gradient of division.
+        hvp_y = jt.grad((gy * v).sum(), y)
+        jt.sync_all()
+
+        def ref_gy(yv):
+            # Analytical d/dy [sum((q0+q1)*(q2-q3))] with q = x / y:
+            # dq = [q2-q3, q2-q3, q0+q1, -(q0+q1)], dy = -dq * q / y
+            x64 = x_np.astype(np.float64)
+            q = x64 / yv
+            dq = np.stack([q[:, 2] - q[:, 3], q[:, 2] - q[:, 3], q[:, 0] + q[:, 1], -(q[:, 0] + q[:, 1])], axis=-1)
+            return -dq * q / yv
+
+        def ref_hvp_loss(yv):
+            return float((ref_gy(yv) * v_np.astype(np.float64)).sum())
+
+        expected_hvp = _numerical_grad(ref_hvp_loss, y_np)
+        np.testing.assert_allclose(hvp_y.numpy(), expected_hvp, rtol=2e-3, atol=2e-3)
+
     def test_cuda_fp16_fast_reduce_var_unheld_output_backward(self, device):
         if device != "cuda":
             return
@@ -159,8 +195,17 @@ class TestDivideBackwardOutputRetention(JittorTestCase):
         loss.sync()
         gx = jt.grad(loss, x)
         jt.sync_all()
-        self.assertEqual(tuple(gx.shape), x_np.shape)
-        self.assertTrue(np.all(np.isfinite(gx.numpy())))
+        actual = gx.numpy()
+        self.assertEqual(tuple(actual.shape), x_np.shape)
+        self.assertTrue(np.all(np.isfinite(actual)))
+
+        # Analytical gradient for unbiased variance (correction=1.0, N=16) weighted by 2.0 on rows 0..3 and 1.0 on rows 4..7.
+        x64 = x_np.astype(np.float64)
+        row_weights = np.array([2.0] * 4 + [1.0] * 4, dtype=np.float64)[:, None]
+        mean = x64.mean(axis=-1, keepdims=True)
+        expected = (row_weights * 2.0 * (x64 - mean) / (x64.shape[-1] - 1.0)).astype(np.float16)
+        self.assertGreater(float(np.max(np.abs(actual))), 0.05)
+        np.testing.assert_allclose(actual.astype(np.float32), expected.astype(np.float32), rtol=5e-3, atol=5e-3)
 
 
 instantiate_device_type_tests(TestDivideBackwardOutputRetention, globals())

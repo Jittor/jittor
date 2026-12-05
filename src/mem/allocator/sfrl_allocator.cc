@@ -1377,7 +1377,7 @@ bool SFRLAllocator::share_with(size_t size, size_t allocation, size_t offset) {
     std::unique_lock<std::recursive_mutex> lock(mutex);
     auto* block = id_space.get_occupied(allocation);
     ASSERT(block->occupied) << "share_with a freed allocation:" << allocation;
-    if (offset + size > block->size) return false;
+    if (offset > block->size || size > block->size - offset) return false;
     ++block->share_times;
     return true;
 }

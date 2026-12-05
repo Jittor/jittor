@@ -73,7 +73,7 @@ struct SharedAllocator final : Allocator {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         auto it = blocks.find(allocation);
         CHECK(it != blocks.end()) << "Unknown shared allocation";
-        if (size > it->second.size) return false;
+        if (offset > it->second.size || size > it->second.size - offset) return false;
         CHECK(it->second.owners != size_t(-1)) << "Shared owner count exhausted";
         ++it->second.owners;
         return true;

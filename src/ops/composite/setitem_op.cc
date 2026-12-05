@@ -129,7 +129,7 @@ static Var* skip_disjoint_setitems(Var* x, const VarSlices& vs) {
 }
 
 SetitemOp::SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString const_dtype, NanoString op)
-    : vs(move(slices)), op(op), has_const_val(true), const_dtype(const_dtype), const_bits(const_bits) {
+    : vs(move(slices)), raw_vs(vs), op(op), has_const_val(true), const_dtype(const_dtype), const_bits(const_bits) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -155,6 +155,7 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
             return;
         }
     }
+    raw_vs = vs;
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -171,6 +172,10 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
 }
 
 void SetitemOp::infer_shape() {
+    if (raw_vs.n == vs.n) {
+        for (int i = 0; i < vs.n; ++i)
+            if (!vs.slices[i].is_var()) vs.slices[i] = raw_vs.slices[i];
+    }
     auto in = inputs().front();
     auto out = outputs().front();
     auto in_shape = in->shape;
@@ -354,8 +359,9 @@ void SetitemOp::jit_prepare(JK& jk) {
         auto io = i_to_o[i];
         jk << "«IV" << JK::dec(i) << ':' << JK::sdec(iv);
         jk << "«IO" << JK::dec(i) << ':' << JK::sdec(io);
+        if (iv < 0) continue;
         auto& v = vs.slices[iv];
-        if (iv>=0 && io==-1) {
+        if (io==-1) {
             if (v.is_int()) {
                 jk << "«VS" << JK::dec(i) << ":-1";
             } else
@@ -377,7 +383,7 @@ void SetitemOp::jit_prepare(JK& jk) {
                 jk << "«VST" << JK::dec(i) << ':' << var->dtype();
             }
         } else
-        if (iv>=0 && io>=0) {
+        if (io>=0) {
             ASSERT(v.is_slice());
             jk << "«VS" << JK::dec(i) << ':';
             if (std::abs(v.slice.step) <= 1)

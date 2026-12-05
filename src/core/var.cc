@@ -352,20 +352,32 @@ bool Var::alloc(Allocator* allocator) {
         // With the request in its own field the source's state can be asked
         // about, and an unusable source simply falls through to a real alloc.
         int64 abs_offset = static_cast<int64>(x->storage_offset_bytes) + share_offset;
-        if (abs_offset >= 0 && x->allocator && (x->mem_ptr != nullptr || share_offset == 0)
-                && x->allocator->share_with(storage_span_bytes(), x->allocation,
-                                            static_cast<size_t>(abs_offset))) {
-            mem_ptr = x->mem_ptr ? ((char*) x->mem_ptr) + share_offset : nullptr;
+        const size_t span = static_cast<size_t>(storage_span_bytes());
+        const bool empty_view = (span == 0);
+        const size_t share_check_offset = empty_view ? 0 : static_cast<size_t>(abs_offset);
+        const bool src_backed = (x->mem_ptr != nullptr);
+        if (abs_offset >= 0 && x->allocator && (src_backed || empty_view)
+                && x->allocator->share_with(span, x->allocation, share_check_offset)) {
+            if (src_backed) {
+                char* base_ptr = x->storage_span_bytes() == 0
+                    ? static_cast<char*>(x->mem_ptr)
+                    : static_cast<char*>(x->mem_ptr) - x->storage_offset_bytes;
+                mem_ptr = empty_view ? base_ptr : base_ptr + abs_offset;
+            } else {
+                mem_ptr = nullptr;
+            }
             storage_offset_bytes = static_cast<size_t>(abs_offset);
             int64 src_cap = x->storage_capacity_bytes;
             if (src_cap < 0 && x->num >= 0) {
-                int64 span = x->storage_span_bytes();
+                int64 src_span = x->storage_span_bytes();
                 int64 off = static_cast<int64>(x->storage_offset_bytes);
-                if (span >= 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
-                    src_cap = off + span;
+                if (src_span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - src_span)
+                    src_cap = off + src_span;
             }
-            if (src_cap >= 0 && src_cap > storage_capacity_bytes)
+            if (src_cap >= 0)
                 storage_capacity_bytes = src_cap;
+            else if (empty_view)
+                storage_capacity_bytes = -1;
             allocation = x->allocation;
             this->allocator = x->allocator;
             // The request is consumed. This is what overwriting `allocator`

@@ -20,6 +20,7 @@ struct GetitemOp : Op {
     bool is_storage_view() const override { return storage_view; }
     static constexpr jittor::NanoString::Flags _inplace = (jittor::NanoString::Flags)0;
     VarSlices vs;
+    VarSlices raw_vs;
     // map i to related var slice
     NanoVector i_to_vs;
     // map i to related o

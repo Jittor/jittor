@@ -26,7 +26,7 @@ static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty")
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
-    : vs(move(slices)) {
+    : vs(move(slices)), raw_vs(vs) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -38,7 +38,7 @@ GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
 }
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices, int _) 
-    : vs(move(slices)) {
+    : vs(move(slices)), raw_vs(vs) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -93,7 +93,6 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             out_shape.push_back(1);
     }
     for (int i=0; i<nin; i++) {
-        auto& s = vs.slices[vid];
         if (vid >= vs.n) {
             // i i i 
             // | | |
@@ -102,7 +101,9 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             i_to_vs[i] = -1;
             i_to_o[i] = out_shape.size();
             out_shape.push_back(in_shape[i]);
-        } else
+            continue;
+        }
+        auto& s = vs.slices[vid];
         if (s.is_var()) {
             // i --> s ---> o
             //       + ---> o
@@ -202,7 +203,7 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
     if (first_oid_of_var >= 0) {
         bool nonempty_var_selection = true;
         for (int j = 0; j < var_dim; ++j)
-            if (out_shape[first_oid_of_var + j] == 0) nonempty_var_selection = false;
+            if (out_shape[first_oid_of_var + j] <= 0) nonempty_var_selection = false;
         if (nonempty_var_selection) {
             for (int i = 0; i < nin; ++i)
                 if (i_to_vs[i] >= 0 && vs.slices[i_to_vs[i]].is_var())
@@ -228,6 +229,10 @@ void GetitemOp::infer_slices(StackVector<>& i_to_vs, StackVector<>& i_to_o,
 }
 
 void GetitemOp::infer_shape() {
+    if (raw_vs.n == vs.n) {
+        for (int i = 0; i < vs.n; ++i)
+            if (!vs.slices[i].is_var()) vs.slices[i] = raw_vs.slices[i];
+    }
     auto in = inputs().front();
     auto out = outputs().front();
     auto in_shape = in->shape;
@@ -436,8 +441,9 @@ void GetitemOp::jit_prepare(JK& jk) {
         auto io = i_to_o[i];
         jk << "«IV" << JK::dec(i) << ':' << JK::sdec(iv);
         jk << "«IO" << JK::dec(i) << ':' << JK::sdec(io);
+        if (iv < 0) continue;
         auto& v = vs.slices[iv];
-        if (iv>=0 && io==-1) {
+        if (io==-1) {
             if (v.is_int()) {
                 jk << "«VS" << JK::dec(i) << ":-1";
             } else
@@ -459,7 +465,7 @@ void GetitemOp::jit_prepare(JK& jk) {
                 jk << "«VST" << JK::dec(i) << ':' << var->dtype();
             }
         } else
-        if (iv>=0 && io>=0) {
+        if (io>=0) {
             ASSERT(v.is_slice());
             jk << "«VS" << JK::dec(i) << ':';
             if (std::abs(v.slice.step) <= 1)
