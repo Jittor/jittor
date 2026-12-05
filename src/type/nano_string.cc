@@ -206,7 +206,6 @@ static unordered_set<string> no_need_back_out = {
     "add",
     "subtract",
     "multiply",
-    "divide",
     "isnan",
     "isinf",
     "isfinite",

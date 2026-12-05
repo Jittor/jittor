@@ -909,12 +909,23 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
     }
     bool bin = ns.get(NanoString::_no_need_back_in);
     bool bout = ns.get(NanoString::_no_need_back_out);
-    if (bin || bout) {
+    if (op == ns_divide) {
+        set_flag(OpFlags::_manual_set_vnbb);
+        if (!z->is_stop_grad()) {
+            // dx = dout / y (or dout / conj(y));
+            // dy = -dout * z / y (or -dout * conj(z) / conj(y)).
+            // Neither branch reads x; dy reads both z and y.
+            if (!x->is_stop_grad() || !y->is_stop_grad())
+                y->set_flag(VarFlags::_needed_by_backward);
+            if (!y->is_stop_grad())
+                z->set_flag(VarFlags::_needed_by_backward);
+        }
+    } else if (bin || bout) {
         set_flag(OpFlags::_manual_set_vnbb);
         if (!bin) {
-            if (!(y->is_stop_grad() && (op==ns_multiply || op==ns_divide)))
+            if (!(y->is_stop_grad() && op==ns_multiply))
                 x->set_flag(VarFlags::_needed_by_backward);
-            if (!(x->is_stop_grad() && (op==ns_multiply)))
+            if (!(x->is_stop_grad() && op==ns_multiply))
                 y->set_flag(VarFlags::_needed_by_backward);
         }
         if (!bout) {
