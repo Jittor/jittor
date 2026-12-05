@@ -5,10 +5,14 @@ import jittor as jt
 
 # reference: https://github.com/pytorch/pytorch/blob/8ea5b572a63b1acc538a9fc8d3862c73739116e8/torch/functional.py#L1258
 def tensordot(a, b, dims=2, out=None):
-    if out is not None and not jt.flags.no_grad and (
-        getattr(a, "requires_grad", False)
-        or getattr(b, "requires_grad", False)
-        or getattr(out, "requires_grad", False)
+    if (
+        out is not None
+        and not jt.flags.no_grad
+        and (
+            getattr(a, "requires_grad", False)
+            or getattr(b, "requires_grad", False)
+            or getattr(out, "requires_grad", False)
+        )
     ):
         raise RuntimeError(
             "tensordot(): functions with out=... arguments don't support automatic "
@@ -149,9 +153,11 @@ def tensordot(a, b, dims=2, out=None):
             rt = getattr(res_dev, "type", None)
             ot = getattr(out_dev, "type", None)
             if rt is not None and ot is not None:
-                same_dev = (str(rt) == str(ot) and (getattr(res_dev, "index", None) or 0) == (getattr(out_dev, "index", None) or 0))
+                same_dev = str(rt) == str(ot) and (getattr(res_dev, "index", None) or 0) == (
+                    getattr(out_dev, "index", None) or 0
+                )
             else:
-                same_dev = (str(res_dev) == str(out_dev))
+                same_dev = str(res_dev) == str(out_dev)
             if not same_dev:
                 raise RuntimeError(
                     f"Expected all tensors to be on the same device, but found at least two devices, {res_dev} and {out_dev}!"

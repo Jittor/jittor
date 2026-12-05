@@ -129,13 +129,15 @@ class BatchNorm(Module):
                 exp_avg_factor = self.momentum
             if self.running_mean is not None:
                 self.running_mean.update(
-                    self.running_mean
-                    + (xmean.reshape((-1,)) - self.running_mean) * exp_avg_factor
+                    self.running_mean + (xmean.reshape((-1,)) - self.running_mean) * exp_avg_factor
                 )
             if self.running_var is not None:
                 self.running_var.update(
                     self.running_var
-                    + (_unbiased(xvar, x, dims, total_count=total_count).reshape((-1,)) - self.running_var)
+                    + (
+                        _unbiased(xvar, x, dims, total_count=total_count).reshape((-1,))
+                        - self.running_var
+                    )
                     * exp_avg_factor
                 )
         return norm_x

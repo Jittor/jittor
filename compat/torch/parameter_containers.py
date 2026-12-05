@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any, Iterable, Tuple, cast
 
 
 def _as_parameter(container, value):
@@ -172,7 +172,7 @@ class ParameterDictAdapter:
 
     def update(self, values):
         if isinstance(values, Mapping) and not isinstance(values, (OrderedDict, ParameterDictAdapter)):
-            entries = sorted(values.items())
+            entries: Iterable[Tuple[Any, Any]] = sorted(values.items())
         elif isinstance(values, (Mapping, ParameterDictAdapter)):
             entries = values.items()
         else:

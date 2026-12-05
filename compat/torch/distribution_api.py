@@ -113,7 +113,7 @@ class Gumbel(jt.distributions.Distribution):
                 shapes.append(tuple(int(s) for s in p.shape))
             else:
                 shapes.append(())
-        out = ()
+        out: Tuple[int, ...] = ()
         for shape in shapes:
             res = []
             for i in range(1, max(len(out), len(shape)) + 1):
@@ -251,7 +251,7 @@ class Transform:
 
 
 def _broadcast_shapes(*shapes):
-    out = ()
+    out: Tuple[int, ...] = ()
     for s in shapes:
         res = []
         for i in range(1, max(len(out), len(s)) + 1):
@@ -527,7 +527,7 @@ class StudentT(jt.distributions.Distribution):
         ref = t_args[0] if t_args else None
         df_dt = _dn(df.dtype) if isinstance(df, jt.Var) else None
         samp_dt = df_dt if df_dt in ("float64", "float32", "bfloat16", "float16") else "float32"
-        ctx = (tensor_frontend(self._frontend_type, device=ref.device)
+        ctx = (tensor_frontend(self._frontend_type, device=cast(Any, ref).device)
                if (ref is not None and self._frontend_type is not None)
                else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
         with ctx:

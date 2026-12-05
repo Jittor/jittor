@@ -8,7 +8,7 @@ from ..diagnostics import EXPECTED, swallowed
 
 
 import math as _math
-from typing import Any, cast
+from typing import Any, Tuple, cast
 
 def _base_lrs(opt):
     out = []
@@ -327,7 +327,7 @@ class OneCycleLR(LRScheduler):
                     pg["base_momentum"] = base_m
                     pg["max_momentum"] = max_m
         else:
-            required = ("initial_lr", "max_lr", "min_lr")
+            required: Tuple[str, ...] = ("initial_lr", "max_lr", "min_lr")
             if self.cycle_momentum:
                 required = required + ("base_momentum", "max_momentum")
             for idx, pg in enumerate(pgs):

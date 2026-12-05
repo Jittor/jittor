@@ -56,9 +56,7 @@ class Sequential(jt.Module):
         self.add_module(key, module)
 
     def __delitem__(self, idx):
-        numeric_contiguous = all(
-            k == str(i) for i, k in enumerate(self.layers.keys())
-        )
+        numeric_contiguous = all(k == str(i) for i, k in enumerate(self.layers.keys()))
         if isinstance(idx, slice):
             keys = list(self.layers.keys())[idx]
             for key in keys:
