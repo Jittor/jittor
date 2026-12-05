@@ -15,6 +15,8 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import uuid
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -78,13 +80,20 @@ class TestCpuJitPchAndRelocatableRpath(unittest.TestCase):
         # Run with PCH enabled: verify PCH builds, extra_flags works cleanly,
         # and outputs are numerically identical.
         with jt.flag_scope(use_cuda=0, use_jit_pch=1):
-            # Trigger a fresh CPU kernel so PCH is definitely built & exercised.
+            # Keep the arithmetic coverage and compile an owned fresh PCH probe.
             d = jt.array(rs.uniform(0.5, 2.0, (13, 23)).astype(np.float32))
             e = jt.array(rs.uniform(0.5, 2.0, (13, 23)).astype(np.float32))
-            so_before = _jit_so_set(compiler.cache_path)
             z = ((d * 2.5 - e).sin() + (d + e * 0.5).tanh()).sum(dim=0)
             z.sync()
-            so_after = _jit_so_set(compiler.cache_path)
+            # A global jit/*.so snapshot can select another worker's temporary
+            # cache probe, which its owner may unlink before readelf opens it.
+            pch_tag = "cpu_pch_rpath_" + uuid.uuid4().hex
+            pch_probe = jt.code(
+                [1], "float32", [],
+                cpu_src=f"const float {pch_tag} = 1.0f; @out0(0) = {pch_tag};",
+            )
+            pch_probe.sync()
+            np.testing.assert_array_equal(pch_probe.numpy(), np.array([1.0], dtype=np.float32))
 
             got = run_ops()
             for g, r in zip(got, ref):
@@ -109,12 +118,60 @@ class TestCpuJitPchAndRelocatableRpath(unittest.TestCase):
         self.assertTrue(os.path.isfile(pch_gch + ".key"), f"missing CPU JIT PCH key: {pch_gch}.key")
 
         # Verify newly compiled .so uses relocatable $ORIGIN/.. rpath
-        sample_sos = sorted(so_after - so_before) or sorted(so_after)
+        sample_sos = [str(source.with_suffix(".so")) for source in
+                      _tagged_jit_sources(Path(compiler.cache_path) / "jit", pch_tag)]
         self.assertTrue(sample_sos)
         rpaths = _readelf_rpaths(sample_sos[0])
         if rpaths is not None:
             self.assertIn("$ORIGIN/..", rpaths)
             self.assertNotIn(compiler.cache_path, rpaths)
+
+
+def _tagged_jit_sources(jit_dir, tag):
+    """Find this test's sources while other workers remove their own files."""
+    matches = []
+    for cc_file in jit_dir.glob("*.cc"):
+        try:
+            text = cc_file.read_text(encoding="utf-8", errors="ignore")
+        except FileNotFoundError:
+            continue
+        if tag in text:
+            matches.append(cc_file)
+    if not matches:
+        raise AssertionError(f"local JIT source not found for {tag}")
+    return matches
+
+
+class TestTaggedJitSources(unittest.TestCase):
+    def test_unrelated_source_unlinked_after_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            own, other = root / "own.cc", root / "other.cc"
+            own.write_text("int own_tag = 4;")
+            other.write_text("int other_tag = 4;")
+            listed = [other, own]
+            other.unlink()
+            with mock.patch.object(Path, "glob", return_value=iter(listed)):
+                self.assertEqual(_tagged_jit_sources(root, "own_tag"), [own])
+
+    def test_missing_own_source_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            own = root / "own.cc"
+            own.write_text("int own_tag = 4;")
+            listed = [own]
+            own.unlink()
+            with mock.patch.object(Path, "glob", return_value=iter(listed)):
+                with self.assertRaisesRegex(AssertionError, "own_tag"):
+                    _tagged_jit_sources(root, "own_tag")
+
+    def test_other_read_errors_propagate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "own.cc").touch()
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    _tagged_jit_sources(root, "own_tag")
 
 
 class TestSharedJitCache(unittest.TestCase):
@@ -484,14 +541,13 @@ with jt.flag_scope(use_cuda=0, use_jit_pch=0, use_parallel_op_compiler=0):
                 # Verify atomic copy created an independent inode (not a hardlink)
                 jit_dir = Path(res1["cache_path"]) / "jit"
                 local_so = None
-                for cc_file in jit_dir.glob("*.cc"):
-                    if tag in cc_file.read_text(encoding="utf-8", errors="ignore"):
-                        cand = jit_dir / (cc_file.stem + ".so")
-                        if cand.is_file():
-                            local_so = cand
-                        for companion in jit_dir.glob(cc_file.stem + "*"):
-                            if companion != local_so:
-                                companion.unlink(missing_ok=True)
+                for cc_file in _tagged_jit_sources(jit_dir, tag):
+                    cand = jit_dir / (cc_file.stem + ".so")
+                    if cand.is_file():
+                        local_so = cand
+                    for companion in jit_dir.glob(cc_file.stem + "*"):
+                        if companion != local_so:
+                            companion.unlink(missing_ok=True)
                 self.assertIsNotNone(local_so, f"local .so not found for {tag}")
                 self.assertNotEqual(
                     os.stat(shared_so).st_ino, os.stat(local_so).st_ino,
@@ -521,10 +577,9 @@ with jt.flag_scope(use_cuda=0, use_jit_pch=0, use_parallel_op_compiler=0):
                 self.assertGreater(os.path.getsize(shared_so), 1024, "corrupt shared .so was not self-healed")
 
                 # 4. Delete local artifacts again and confirm the self-healed shared .so now hits!
-                for cc_file in jit_dir.glob("*.cc"):
-                    if tag in cc_file.read_text(encoding="utf-8", errors="ignore"):
-                        for companion in jit_dir.glob(cc_file.stem + "*"):
-                            companion.unlink(missing_ok=True)
+                for cc_file in _tagged_jit_sources(jit_dir, tag):
+                    for companion in jit_dir.glob(cc_file.stem + "*"):
+                        companion.unlink(missing_ok=True)
                 r3 = run_child_script(
                     script,
                     env={
@@ -599,7 +654,13 @@ with jt.flag_scope(use_cuda=0, rewrite_op=rewrite, use_parallel_op_compiler=0):
                 jit_dir = Path(res1["cache_path"]) / "jit"
                 edited = False
                 for cc_file in jit_dir.glob("*.cc"):
-                    text = cc_file.read_text(encoding="utf-8", errors="ignore")
+                    # Other workers may unlink their own generated sources
+                    # after glob() lists them. The tagged source is still
+                    # required below; missing it must fail the edit check.
+                    try:
+                        text = cc_file.read_text(encoding="utf-8", errors="ignore")
+                    except FileNotFoundError:
+                        continue
                     if tag in text:
                         self.assertIn(f"int k_{tag} = 10;", text)
                         cc_file.write_text(text.replace(f"int k_{tag} = 10;", f"int k_{tag} = 77;"), encoding="utf-8")

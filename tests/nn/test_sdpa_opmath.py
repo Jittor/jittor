@@ -110,7 +110,7 @@ class TestAttentionOpmath(unittest.TestCase):
             out = attention._scaled_dot_product_attention(
                 *operands, enable_gqa=True, is_causal=True, use_fused=False).cast(dtype)
             gradients = jt.grad((out.float32() * jt.array(cotangent)).sum(), inputs)
-            return out, *gradients
+            return (out, *gradients)
 
         with jt.flag_scope(use_cuda=int(device == "cuda"), amp_reg=0), forbid_backend_fallbacks():
             for dtype in ("bfloat16", "float16"):

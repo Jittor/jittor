@@ -1,9 +1,19 @@
 """Additional PyTorch probability distributions for ``torch.distributions`` compat."""
 import math
+from typing import Callable, TYPE_CHECKING, cast
 
 import jittor as jt
 
 from .distribution_api import CONSTRAINTS, _as_float_var, _scope_like, _tensor_type
+
+
+if TYPE_CHECKING:
+    from typing_extensions import Protocol
+    _ScalarMaximum = Callable[[jt.Var, float], jt.Var]
+
+    class _SupportsUnsqueeze(Protocol):
+        # Installed on Var by jittor._core.var, outside the generated stub.
+        def unsqueeze(self, dim: int) -> jt.Var: ...
 
 _EULER_GAMMA = 0.57721566490153286060651209008240243104215933593992
 
@@ -612,18 +622,18 @@ class LKJCholesky(jt.distributions.Distribution):
             beta_conc1 = np.where(offset == 0.0, 1.0, offset)
             y_np = np.random.beta(beta_conc1, beta_conc0)
             y_np[..., 0] = 0.0
-            y = jt.array(y_np).cast(self.concentration.dtype).unsqueeze(-1)
+            y = cast("_SupportsUnsqueeze", jt.array(y_np).cast(self.concentration.dtype)).unsqueeze(-1)
             u_normal = jt.randn(shape, dtype=self.concentration.dtype)
             rows = jt.arange(self.dim).unsqueeze(1)
             cols = jt.arange(self.dim).unsqueeze(0)
             tril_mask = (rows > cols).cast(u_normal.dtype)
             u_normal = u_normal * tril_mask
-            norm = jt.sqrt(jt.maximum((u_normal * u_normal).sum(dim=-1, keepdims=True), 1e-12))
+            norm = jt.sqrt(cast("_ScalarMaximum", jt.maximum)((u_normal * u_normal).sum(dim=-1, keepdims=True), 1e-12))
             u_hypersphere = (u_normal / norm) * tril_mask
-            w = jt.sqrt(jt.maximum(y, 0.0)) * u_hypersphere
-            diag_elems = jt.sqrt(jt.maximum(1.0 - (w * w).sum(dim=-1), 1e-12))
+            w = jt.sqrt(cast("_ScalarMaximum", jt.maximum)(y, 0.0)) * u_hypersphere
+            diag_elems = jt.sqrt(cast("_ScalarMaximum", jt.maximum)(1.0 - (w * w).sum(dim=-1), 1e-12))
             eye = (rows == cols).cast(w.dtype)
-            w = w + diag_elems.unsqueeze(-1) * eye
+            w = w + cast("_SupportsUnsqueeze", diag_elems).unsqueeze(-1) * eye
             return w
 
     def log_prob(self, value):

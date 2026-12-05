@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from collections.abc import Sequence, Mapping
 from _helpers.assertions import expect_error
+from _helpers.child_process import run_python_child
 from _helpers.state_leaks import assert_rss_growth_bounded
 from jittor import Function
 
@@ -489,6 +490,17 @@ class TestFunctionHigherOrder(unittest.TestCase):
                 np.testing.assert_allclose(second.numpy(), [12 - 6j, -9 - 3j], rtol=1e-6)
 
     def test_a_call_leaves_no_cyclic_garbage(self):
+        # Exact process-wide GC counts must not include a previous error test's
+        # traceback/Function class, released late by native callback cleanup.
+        child = (
+            "import runpy; namespace = runpy.run_path(%r); "
+            "case = namespace['TestFunctionHigherOrder'](%r); "
+            "case._assert_call_leaves_no_cyclic_garbage()"
+        ) % (__file__, "test_a_call_leaves_no_cyclic_garbage")
+        completed = run_python_child(["-c", child], text=True, merge_stderr=True)
+        self.assertEqual(completed.returncode, 0, completed.stdout)
+
+    def _assert_call_leaves_no_cyclic_garbage(self):
         # The container walk was a recursive local function, which refers to
         # itself through its closure: every call left a cycle for the cyclic
         # GC (eight objects a call), on the path every Function takes.

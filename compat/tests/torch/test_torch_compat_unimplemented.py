@@ -1032,8 +1032,11 @@ class TestDistributedStubs(StubPolicyBase):
 
     def test_whole_world_subgroup_enumeration_is_allowed(self):
         dist = self._dist()
-        groups, cur = dist.new_subgroups_by_enumeration([[0]])
+        cur, groups = dist.new_subgroups_by_enumeration([[0]])
         self.assertIs(cur, dist.group.WORLD)
+        self.assertIsInstance(groups, list)
+        self.assertEqual(len(groups), 1)
+        self.assertIs(groups[0], dist.group.WORLD)
 
     def test_partitioning_subgroup_enumeration_is_refused(self):
         dist = self._dist()

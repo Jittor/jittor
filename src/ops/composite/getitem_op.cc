@@ -22,7 +22,6 @@ namespace jittor {
 
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
-static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
@@ -355,11 +354,9 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
     VarPtr y = dout[0];
     if (!x) {
         auto in = inputs().front();
-        // ns.data represents this is the last split var
-        if (ns.data)
-            x = make_empty(in->shape, in->dtype());
-        else
-            x = make_number(0, in);
+        // Later split cotangents accumulate into regions not written by this
+        // slice. Every element of the carry must therefore start defined.
+        x = make_number(0, in);
     }
     if (!y) {
         y = make_number(0, outputs().front());

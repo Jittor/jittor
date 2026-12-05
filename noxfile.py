@@ -3,8 +3,6 @@
 from __future__ import print_function
 
 import hashlib
-import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -158,7 +156,6 @@ RATCHET_FILES = (
     "python/jittor/build/utils/cuda_wheel.py",
     "compat/shim/deploy.py",
     "tests/_helpers/torch_runtime.py",
-    "compat/tests/torch/test_torchmetrics_compat.py",
     *PYTEST_POLICY_FILES,
     "tools/release/pack_offline.py",
     "tools/docs/check_build.py",
@@ -800,6 +797,7 @@ def _install_ecosystem_adapter(session, env, python, library):
             "Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
             % (variable, library)
         )
+    assert selected is not None
     source = Path(selected).expanduser().resolve()
     if not (source / "pyproject.toml").is_file():
         session.error("%s is not an adapter project: %s" % (variable, source))
@@ -844,7 +842,10 @@ def _run_pytest_checked(session, argv, env, *, external=False):
     failure this check exists to make impossible.
     """
     sentinel = Path(session.create_tmp()) / "session-complete.json"
-    sentinel.unlink(missing_ok=True)
+    try:
+        sentinel.unlink()
+    except FileNotFoundError:
+        pass
     env = env.copy()
     env["JITTOR_SESSION_SENTINEL"] = str(sentinel)
     try:
@@ -1376,6 +1377,7 @@ def tutorials(session):
         "astunparse==1.6.3",
         "numpy==1.26.4",
         "pillow==11.0.0",
+        MATPLOTLIB,
         PYTEST,
         PYTEST_TIMEOUT,
         SETUPTOOLS,

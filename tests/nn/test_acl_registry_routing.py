@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import nullcontext
+from operator import index
 import importlib.util
 from pathlib import Path
 import sys
@@ -18,9 +19,14 @@ class Tensor:
         self.shape = tuple(shape)
         self.ndim = len(shape)
         self.dtype = dtype
+        # Shape-only tensors represent the ACL route, never the CUDA provider.
+        self.placement_backend = 2
 
     def dim(self):
         return self.ndim
+
+    def is_stop_grad(self):
+        return False
 
     def to(self, dtype):
         assert dtype == self.dtype
@@ -31,11 +37,20 @@ class Module:
     pass
 
 
-def _definitions(relative, names, namespace):
+def _definitions(relative, names, namespace, constants=()):
     tree = ast.parse((ROOT / "python/jittor" / relative).read_text())
-    tree.body = [node for node in tree.body
+    # Keep explicitly requested initializers from the real module as well as
+    # function bodies. Eager-provider caches are module state, not callbacks
+    # the routing fixture should replace with unconditional success stubs.
+    functions = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-    assert {node.name for node in tree.body} == set(names)
+    initializers = [node for node in tree.body
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in constants]
+    assert {node.name for node in functions} == set(names)
+    assert {node.targets[0].id for node in initializers} == set(constants)
+    tree.body = initializers + functions
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
@@ -45,6 +60,8 @@ def _definitions(relative, names, namespace):
 
 @pytest.fixture
 def routing(monkeypatch):
+    from jittor import JittorValueError
+
     def contraction_call(body, fallback, a, b):
         # This fixture tests registry ownership with shape-only tensors; the
         # real native callback's arithmetic and AMP policy have device tests.
@@ -54,10 +71,11 @@ def routing(monkeypatch):
         core=SimpleNamespace(Var=Tensor, dispatch_context=lambda tensors: ("acl", 0),
                              _matmul_contraction_call=contraction_call),
         flag_scope=lambda **kwargs: nullcontext(),
-        flags=SimpleNamespace(amp_reg=0),
+        flags=SimpleNamespace(amp_reg=0, no_grad=False),
         amp_flags=SimpleNamespace(keep_reduce=1, reduce16_no_fp32_acc=2,
                                   prefer16=4, prefer32=8),
         JittorShapeError=type("JittorShapeError", (RuntimeError, ValueError), {}),
+        JittorValueError=JittorValueError,
     )
     # `dispatch.py` imports `jittor._core.dtypes` at module scope. A
     # SimpleNamespace is not a package, so once "jittor" is replaced below the
@@ -70,6 +88,8 @@ def routing(monkeypatch):
     # Activation entry points register optional CUDA providers lazily. Import
     # their real dependencies before replacing the package with this stub.
     importlib.import_module("jittor.backends.cuda.kernels.nn.silu_cuda")
+    importlib.import_module("jittor.backends.cuda.kernels.nn.resize_cuda")
+    importlib.import_module("jittor.backends.cuda.kernels.pooling.avg_pool_cuda")
     monkeypatch.setitem(sys.modules, "jittor", native)
     monkeypatch.setitem(sys.modules, "jittor._core",
                         SimpleNamespace(dtypes=real_dtypes))
@@ -92,7 +112,7 @@ def routing(monkeypatch):
         raise ValueError("non-default inplace rejected before dispatch")
 
     namespace = {
-        "jt": native, "Module": Module,
+        "jt": native, "Module": Module, "index": index,
         "try_dispatch": dispatch.try_dispatch, "select_kernel": dispatch.select_kernel,
         # matrix.py's own import; the extracted routing functions only reach it
         # for a pair whose two dtypes differ, which these Tensors never are.
@@ -118,7 +138,11 @@ def routing(monkeypatch):
 ])
 def test_activation_function_and_existing_class_share_registration(routing, name, key, kwargs):
     routing.namespace["_RESIDUAL_OFFERS"] = {}
-    ns = _definitions("nn/functional/activation.py", [name, "_fused_activation"], routing.namespace)
+    helpers = ["_fused_activation"]
+    if name == "silu":
+        helpers.append("_remember_silu_operand")
+    ns = _definitions("nn/functional/activation.py", [name, *helpers], routing.namespace,
+                      constants=("_CUDA_EAGER_UNARY", "_CUDA_EAGER_SILU"))
     routing.register(key)
     function = ns[name]
     setattr(routing.jt.nn, name, function)
@@ -139,10 +163,13 @@ def test_activation_function_and_existing_class_share_registration(routing, name
 
 
 def test_resize_validates_geometry_and_mode_before_the_registered_kernel(routing):
-    function = _definitions("nn/functional/interpolation.py", ["resize"], routing.namespace)["resize"]
+    function = _definitions("nn/functional/interpolation.py", ["resize", "_ensure_cuda_resize"], routing.namespace,
+                            constants=("_CUDA_RESIZE_LOADED",))["resize"]
+    assert routing.namespace["_CUDA_RESIZE_LOADED"] is False
     routing.register("nn.resize")
     x = Tensor((1, 3, 4, 5))
     assert function(x, (8, 10)) is routing.marker
+    assert routing.namespace["_CUDA_RESIZE_LOADED"] is True
     assert routing.seen[0][1] == (x, (8, 10), "nearest", False, False)
     for tensor, size, mode in ((Tensor((3, 4, 5)), (8, 10), "nearest"),
                                (x, (0, 10), "nearest"), (x, (8, 10), "bad")):
@@ -171,11 +198,14 @@ def test_pool_keeps_the_native_module_and_routes_after_validation(routing):
 
 
 def test_average_pooling_uses_the_same_registry_without_duplicating_math(routing):
-    ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d"],
-                      routing.namespace)
+    ns = _definitions("nn/functional/pooling/average.py", ["_pool_output_size", "_avg_pool_nd", "avg_pool2d",
+                       "_ensure_cuda_avg_pool"], routing.namespace,
+                      constants=("_CUDA_AVG_POOL_LOADED",))
+    assert ns["_CUDA_AVG_POOL_LOADED"] is False
     routing.register("nn.pool2d")
     x = Tensor((1, 2, 8, 10))
     assert ns["avg_pool2d"](x, 2, count_include_pad=False) is routing.marker
+    assert ns["_CUDA_AVG_POOL_LOADED"] is True
     assert routing.seen[0][1] == (x, (2, 2), (2, 2), (0, 0), None, False,
                                   False, False, "mean")
     with pytest.raises(RuntimeError, match="kernel_size"):
@@ -253,7 +283,7 @@ def test_layer_norm_keeps_affine_parameters_and_validates_before_dispatch(routin
 
 def test_matmul_bmm_and_transpose_reuse_existing_keys(routing):
     names = ["_operand", "_check_matmul_shapes", "_transpose_base_last2", "_keep_operand_grads",
-             "_matmul_2d_cublas",
+             "_matmul_2d_cublas", "_try_batched_slice_matmul",
              "_mixed_float_compute_dtype", "_matmul_kernel_dispatch",
              # The AMP scope the three generic contractions share. It is a
              # module-level helper rather than three copies of the same
@@ -289,7 +319,7 @@ def test_dropout_keeps_the_native_probability_and_training_owner(routing):
     assert layer.execute(x) is x
     assert type(layer) is cls
     assert layer.p == 0.3 and layer.is_train is False
-    with pytest.raises(AssertionError, match="probability"):
+    with pytest.raises(routing.jt.JittorValueError, match="probability"):
         cls(p=2)
 
 
@@ -313,7 +343,7 @@ def test_sdpa_validates_dtype_and_dropout_before_registered_attention(routing):
     function = _definitions("nn/functional/attention.py",
                             ["causal_mask_rewrite", "_exactly_causal",
                              "scaled_dot_product_attention", "_scaled_dot_product_attention",
-                             "_shape", "_repeated_heads",
+                             "_shape", "_skip_clones", "_repeated_heads",
                              "_expand_heads"],
                             routing.namespace)["scaled_dot_product_attention"]
     routing.register("nn.scaled_dot_product_attention")

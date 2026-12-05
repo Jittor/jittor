@@ -179,6 +179,11 @@ struct VarHolder {
     bool reanchor_views_to_flat(VarHolder* flat);
     HolderLink holder_link;
     HolderLink pending_link;
+    // Non-owning ring of holders of this exact Var. Independent of the
+    // runtime's all/pending lists: one Var can have several Python wrappers.
+    // Null links mean this holder has explicitly released that membership.
+    VarHolder* var_holder_prev = nullptr;
+    VarHolder* var_holder_next = nullptr;
     // Set when this holder is a view of another one; see VarView.
     VarView* view = nullptr;
     // Head of the list of views onto this holder, so that destruction can tell
@@ -207,8 +212,31 @@ struct VarHolder {
     ArrayArgs fetch_sync();
     ArrayArgs read_array(bool weak_sync);
 
-    inline void release_holder() {var->holder = nullptr;}
-    inline void own_holder() {var->holder = this;}
+    inline void release_holder() {
+        if (!var_holder_prev) return;
+        if (var_holder_next == this) {
+            var->holder = nullptr;
+        } else {
+            var_holder_prev->var_holder_next = var_holder_next;
+            var_holder_next->var_holder_prev = var_holder_prev;
+            if (var->holder == this) var->holder = var_holder_next;
+        }
+        var_holder_prev = var_holder_next = nullptr;
+    }
+    inline void own_holder() {
+        if (!var_holder_prev) {
+            auto* head = var->holder;
+            if (head) {
+                var_holder_prev = head->var_holder_prev;
+                var_holder_next = head;
+                var_holder_prev->var_holder_next = this;
+                head->var_holder_prev = this;
+            } else {
+                var_holder_prev = var_holder_next = this;
+            }
+        }
+        var->holder = this;
+    }
     inline void track_pending() {
         if (var && !var->is_finished() && holder_link.linked() && !pending_link.linked())
             runtime_holder_state().mark_pending(holder_link, pending_link, this);
@@ -250,10 +278,12 @@ struct VarHolder {
     // @pyjt(swap)
     // @attrs(return_self)
     inline VarHolder* swap(VarHolder* v) {
+        if (v == this) return this;
         if (var->flag(VarFlags::_placement_published) || v->var->flag(VarFlags::_placement_published)) {
             var->set_flag(VarFlags::_placement_published);
             v->var->set_flag(VarFlags::_placement_published);
         }
+        release_holder(); v->release_holder();
         std::swap(var, v->var);
         own_holder(); v->own_holder();
         track_pending(); v->track_pending();

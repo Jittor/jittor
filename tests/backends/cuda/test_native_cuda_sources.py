@@ -104,7 +104,8 @@ class NativeCudaSources(unittest.TestCase):
         self.assertIn("stack_kernel<<<grid, block>>>", calls[0]["cuda_src"])
 
     def test_polygamma_injects_shared_math_only_once(self):
-        kernels = load_definitions(KERNELS / "math" / "gamma.py")
+        kernels = load_definitions(KERNELS / "math" / "gamma.py",
+                                   {"polygamma_cuda_header"})
         header = kernels.polygamma_cuda_header("/* shared_cpu_math */\n")
         self.assertEqual(header.count("/* shared_cpu_math */"), 1)
         self.assertTrue(header.startswith("#define C10_HOST_DEVICE __host__ __device__\n"))

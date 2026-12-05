@@ -4,7 +4,6 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
 
 import jittor as jt
-import numpy as np
 
 from .interpolation import _interpolate
 from ..._runtime.dispatch import register_kernel, select_kernel
@@ -141,6 +140,7 @@ def make_base_grid_5D(theta, N, C, D, H, W, align_corners):
 
 def affine_grid_generator_4D(theta, N, C, H, W, align_corners):
     from ..._runtime.dispatch import try_dispatch
+
     _ensure_cuda_grid_sample()
     fast = try_dispatch("nn.affine_grid_4d", theta, N, C, H, W, align_corners)
     if fast is not None:
@@ -384,9 +384,7 @@ def grid_sample(
     align_corners=False,
 ):
     if mode not in ("bilinear", "nearest"):
-        raise jt.JittorValueError(
-            f"grid_sample mode must be 'bilinear' or 'nearest', got {mode!r}"
-        )
+        raise jt.JittorValueError(f"grid_sample mode must be 'bilinear' or 'nearest', got {mode!r}")
     if padding_mode not in ("zeros", "border", "reflection"):
         raise jt.JittorValueError(
             f"grid_sample padding_mode must be 'zeros', 'border' or 'reflection', got {padding_mode!r}"

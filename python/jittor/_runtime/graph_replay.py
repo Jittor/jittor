@@ -583,7 +583,7 @@ class _ModuleBindings:
             if attrs is None:
                 entries.append((child_ref, False, _training(child), None, (), (), (), ()))
                 continue
-            fast_mode = type(child).is_training is default_is_training
+            fast_mode = getattr(type(child), "is_training", None) is default_is_training
             mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
             var_slots = []
             mod_slots = []

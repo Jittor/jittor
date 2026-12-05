@@ -1310,6 +1310,16 @@ def _publish_xdist_collected_files(config, collected_files):
         workeroutput[_XDIST_COLLECTED_FILES_KEY] = sorted(collected_files)
 
 
+@pytest.hookimpl(optionalhook=True, tryfirst=True)
+def pytest_xdist_make_scheduler(config, log):
+    """Keep loadgroup worker recovery live with the pinned xdist release."""
+    if config.getvalue("dist") != "loadgroup":
+        return None
+    from _helpers.xdist_scheduler import RestartSafeLoadGroupScheduling
+
+    return RestartSafeLoadGroupScheduling(config, log)
+
+
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error):
     """Merge collection facts before the controller evaluates session policy."""
