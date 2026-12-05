@@ -2,17 +2,12 @@
 from contextlib import nullcontext
 from functools import wraps
 from types import MappingProxyType
-from typing import Any, Callable, ContextManager, TYPE_CHECKING, Tuple, cast
+from typing import Any, Callable, ContextManager, Tuple, cast
 import jittor as jt
 from jittor import nn
 from ..diagnostics import EXPECTED, swallowed
 from .context import get_install_context
 from .frontend import tensor_frontend
-
-
-if TYPE_CHECKING:
-    # Native bindings accept Python scalars; the generated stub only lists Var.
-    _ScalarMaximum = Callable[[jt.Var, float], jt.Var]
 
 
 def _native_distribution_call(name, arguments):
@@ -775,7 +770,7 @@ class Binomial(jt.distributions.Distribution):
             log_factorial_n = jt.lgamma.apply(self.total_count + 1.0)
             log_factorial_k = jt.lgamma.apply(v + 1.0)
             log_factorial_nmk = jt.lgamma.apply(self.total_count - v + 1.0)
-            clamped_logits = cast("_ScalarMaximum", jt.maximum)(self.logits, 0.0)
+            clamped_logits = cast("Callable[[jt.Var, float], jt.Var]", jt.maximum)(self.logits, 0.0)
             normalize_term = (
                 self.total_count * clamped_logits
                 + self.total_count * jt.log1p(jt.exp(-jt.abs(self.logits)))

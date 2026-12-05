@@ -1,6 +1,6 @@
 """Additional PyTorch probability distributions for ``torch.distributions`` compat."""
 import math
-from typing import TYPE_CHECKING, cast
+from typing import Callable, TYPE_CHECKING, cast
 
 import jittor as jt
 
@@ -9,7 +9,7 @@ from .distribution_api import CONSTRAINTS, _as_float_var, _scope_like, _tensor_t
 
 if TYPE_CHECKING:
     from typing_extensions import Protocol
-    from .distribution_api import _ScalarMaximum
+    _ScalarMaximum = Callable[[jt.Var, float], jt.Var]
 
     class _SupportsUnsqueeze(Protocol):
         # Installed on Var by jittor._core.var, outside the generated stub.
