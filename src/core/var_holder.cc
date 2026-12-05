@@ -2240,36 +2240,27 @@ VarHolder* VarHolder::strided_view_from(
 
 int64 VarHolder::physical_storage_numel() {
     size_t elem_bytes = var->dsize();
+    if (elem_bytes == 0) return var->num;
     if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
         int64 cap_bytes = std::max(view->physical_root_bytes, var->storage_capacity_bytes);
-        return elem_bytes > 0
-            ? cap_bytes / static_cast<int64>(elem_bytes)
-            : var->num;
+        return cap_bytes / static_cast<int64>(elem_bytes);
     }
     int64 cap_bytes = var->storage_capacity_bytes;
     if (view && view->physical_storage && view->base) {
         Var* base_var = view->base->var;
-        int64 base_bytes = base_var->num * static_cast<int64>(base_var->dsize());
-        cap_bytes = std::max(cap_bytes, base_bytes);
         cap_bytes = std::max(cap_bytes, base_var->storage_capacity_bytes);
-        if (base_var->storage_offset_bytes > 0) {
-            int64 base_reach = static_cast<int64>(
-                base_var->storage_offset_bytes + static_cast<size_t>(base_var->storage_span_bytes()));
-            cap_bytes = std::max(cap_bytes, base_reach);
-        }
+        int64 base_reach = static_cast<int64>(
+            base_var->storage_offset_bytes + static_cast<size_t>(base_var->storage_span_bytes()));
+        cap_bytes = std::max(cap_bytes, base_reach);
         if (view->physical_root_bytes >= 0)
             cap_bytes = std::max(cap_bytes, view->physical_root_bytes);
     }
-    if (elem_bytes > 0) {
-        if (var->storage_offset_bytes > 0) {
-            int64 reach_bytes = static_cast<int64>(
-                var->storage_offset_bytes + static_cast<size_t>(var->storage_span_bytes()));
-            if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
-        }
-        if (cap_bytes >= 0)
-            return std::max(var->num, cap_bytes / static_cast<int64>(elem_bytes));
-    }
-    return var->num;
+    int64 reach_bytes = static_cast<int64>(
+        var->storage_offset_bytes + static_cast<size_t>(var->storage_span_bytes()));
+    if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
+    return cap_bytes >= 0
+        ? (cap_bytes / static_cast<int64>(elem_bytes))
+        : (var->is_contiguous() ? var->num : 0);
 }
 
 VarHolder* VarHolder::strided_view_in_allocation(

@@ -622,6 +622,16 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     deep_view.copy_(torch.tensor([3.0, 4.0], device=dev, requires_grad=True))
 
+                # Zero-stride view must bound as_strided by physical storage capacity, not logical numel.
+                zs_base = torch.arange(4, device=dev)
+                for zs_view in (
+                    zs_base.as_strided((2, 4), (0, 1), 0),
+                    zs_base.as_strided((2, 4), (0, 1), 0).detach(),
+                ):
+                    self.assertEqual(zs_view.as_strided((), (), 3).item(), 3)
+                    with self.assertRaises(ValueError):
+                        zs_view.as_strided((), (), 4)
+
                 # Large 3-D modular-disjoint strided view (> 2^24 span and > 2^20 numel) must write through.
                 big = torch.zeros(16_777_298, dtype=torch.float32, device=dev)
                 big.as_strided((2, 2, 262145), (32, 49, 64)).fill_(42.0)
