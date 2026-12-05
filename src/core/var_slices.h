@@ -50,11 +50,16 @@ struct VarSlices  {
     inline VarSlices(const VarSlices& other, bool negtive_set_none=false) : slices(new VarSlice[other.n]), n(other.n) {
         for (int i=0; i<n; i++) {
             slices[i] = other.slices[i];
-            if (negtive_set_none && 
-                slices[i].is_slice() && 
-                slices[i].slice.step < 0 &&
-                slices[i].slice.stop < 0) {
-                slices[i].slice.mask |= 2;
+            if (negtive_set_none &&
+                slices[i].is_slice() &&
+                slices[i].slice.step < 0) {
+                if (slices[i].slice.start == -1 &&
+                    slices[i].slice.stop == -1 &&
+                    (slices[i].slice.mask & 3) == 0) {
+                    slices[i].slice = Slice{0, 0, 1, 0};
+                } else if (slices[i].slice.stop < 0) {
+                    slices[i].slice.mask |= 2;
+                }
             }
         }
     }

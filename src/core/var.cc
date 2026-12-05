@@ -352,10 +352,10 @@ bool Var::alloc(Allocator* allocator) {
         // With the request in its own field the source's state can be asked
         // about, and an unusable source simply falls through to a real alloc.
         int64 abs_offset = static_cast<int64>(x->storage_offset_bytes) + share_offset;
-        if (abs_offset >= 0 && x->allocator
+        if (abs_offset >= 0 && x->allocator && (x->mem_ptr != nullptr || share_offset == 0)
                 && x->allocator->share_with(storage_span_bytes(), x->allocation,
                                             static_cast<size_t>(abs_offset))) {
-            mem_ptr = ((char*) x->mem_ptr) + share_offset;
+            mem_ptr = x->mem_ptr ? ((char*) x->mem_ptr) + share_offset : nullptr;
             storage_offset_bytes = static_cast<size_t>(abs_offset);
             int64 src_cap = x->storage_capacity_bytes;
             if (src_cap < 0 && x->num >= 0) {

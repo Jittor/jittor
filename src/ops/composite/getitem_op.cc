@@ -181,7 +181,7 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             } else {
                 i_to_vs[i] = vid++;
                 i_to_o[i] = out_shape.size();
-                if (in_shape_i > 0) {
+                if (in_shape_i >= 0) {
                     slice.fill(in_shape_i);
                     if (slice.step > 0) {
                         if (slice.stop <= slice.start)
@@ -238,7 +238,10 @@ void GetitemOp::infer_shape() {
     // shape return to use
     StackVector<> out_shape;
     infer_slices(i_to_vs, i_to_o, out_shape);
-    storage_view = outputs().size() == 1 && in->num >= 0;
+    bool known_shape = in->num >= 0;
+    for (int i=0; i<nin && known_shape; ++i)
+        if (in_shape[i] < 0) known_shape = false;
+    storage_view = outputs().size() == 1 && known_shape;
     vector<int64> storage_steps(out_shape.size(), 0);
     int64 storage_offset = 0;
     for (int i=0; i<nin && storage_view; ++i) {
@@ -277,8 +280,8 @@ void GetitemOp::infer_shape() {
     for (int i=0; i<nin; i++) {
         auto& vid = i_to_vs[i];
         auto& oid = i_to_o[i];
-        auto os = out_shape[oid];
         if (oid>=0) {
+            auto os = out_shape[oid];
             // Consecutive implicit dims collapse into a single loop, which then
             // walks the *flattened* extent while the index expansion still uses
             // the group's first stride (`iid@d = i_loop`, `+ iid@d*istride@d`).

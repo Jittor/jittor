@@ -133,8 +133,8 @@ static void setitem_inplace(SetitemOp* op) {
         }
     }
     auto output = op->outputs().front();
-    // return if output is all ready shared
-    if (output->allocator || output->is_sharing()) return;
+    // return if output is all ready shared or input is non-contiguous
+    if (output->allocator || output->is_sharing() || !input->is_contiguous()) return;
     output->share_with(input);
     rebase_saved_storage_versions(output);
     if (op->has_const_val) return;
@@ -210,7 +210,7 @@ static void setitem_inplace(SetitemOp* op) {
     } else if (s.is_slice()) {
         Slice ss = s.slice;
         // we also need to check the first dim is continuous
-        if (ss.step != 1)
+        if (((ss.mask & 4) ? 1 : ss.step) != 1 || in_shape[0] < 0)
             return;
         ss.fill(in_shape[0]);
         if (ss.start < 0 || ss.stop < ss.start || ss.stop > in_shape[0]) return;
@@ -273,8 +273,8 @@ static void getitem_inplace(GetitemOp* op) {
     auto in = op->inputs().front();
     auto ou = op->outputs().front();
 
-    // return if out is all ready inplaced
-    if (ou->allocator || ou->is_sharing())
+    // return if out is already inplaced or input cannot be aliased contiguously
+    if (ou->allocator || ou->is_sharing() || !in->is_contiguous() || in->num < 0)
         return;
 
     VarSlices vs = op->vs;
@@ -296,11 +296,17 @@ static void getitem_inplace(GetitemOp* op) {
     else
         s = vs.slices[0];
     if (s.is_var() || s.is_str()) return;
-    if (s.is_int())
-        size = in_shape[0] == 0 ? 0 : s.i * (in->size / in_shape[0]);
-    else if (s.is_slice()) {
-        size = in_shape[0] == 0 ? 0 : s.slice.start * (in->size / in_shape[0]);
-        if (s.slice.step != 1) return;
+    if (s.is_int()) {
+        if (in_shape.size() == 0 || in_shape[0] <= 0) return;
+        int64 idx = s.i < 0 ? s.i + in_shape[0] : s.i;
+        if (idx < 0 || idx >= in_shape[0]) return;
+        size = idx * (in->size / in_shape[0]);
+    } else if (s.is_slice()) {
+        if (in_shape.size() == 0 || in_shape[0] < 0) return;
+        Slice ss = s.slice;
+        if (((ss.mask & 4) ? 1 : ss.step) != 1) return;
+        ss.fill(in_shape[0]);
+        size = in_shape[0] == 0 ? 0 : ss.start * (in->size / in_shape[0]);
     }
     ASSERT(size>=0 && size<=in->size);
     ou->share_with(in, size);
@@ -311,7 +317,7 @@ static void getitem_inplace(GetitemOp* op) {
 }
 
 static bool slice_bounds(const VarSlice& s, int64 dim_size, int64& start, int64& stop) {
-    if (!s.is_slice()) return false;
+    if (!s.is_slice() || dim_size < 0) return false;
     Slice ss = s.slice;
     if (ss.mask == 7) {
         start = 0;
@@ -321,20 +327,10 @@ static bool slice_bounds(const VarSlice& s, int64 dim_size, int64& start, int64&
     int64 step = (ss.mask & 4) ? 1 : ss.step;
     if (step != 1)
         return false;
-    start = (ss.mask & 1) ? 0 : ss.start;
-    stop = (ss.mask & 2) ? dim_size : ss.stop;
-    if (start < 0) {
-        start += dim_size;
-        if (start < 0)
-            start = 0;
-    }
-    if (stop < 0)
-        stop += dim_size;
-    else
-        stop = std::min(dim_size, stop);
-    if (start < 0 || start > dim_size || stop < 0 || stop > dim_size || stop < start)
-        return false;
-    return true;
+    ss.fill(dim_size);
+    start = ss.start;
+    stop = ss.stop;
+    return stop >= start;
 }
 
 static bool full_slice(const VarSlice& s, int64 dim_size) {
@@ -352,7 +348,7 @@ static int64 slice_len(const VarSlice& s, int64 dim_size) {
 static void getitem_contiguous_inplace(GetitemOp* op) {
     auto in = op->inputs().front();
     auto ou = op->outputs().front();
-    if (ou->allocator || ou->is_sharing())
+    if (ou->allocator || ou->is_sharing() || !in->is_contiguous() || in->num < 0)
         return;
 
     VarSlices vs = op->vs;
