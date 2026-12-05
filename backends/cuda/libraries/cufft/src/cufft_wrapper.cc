@@ -24,7 +24,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 int cufft_max_cache_size = 32;
 struct DestroyCufftPlan {
@@ -185,12 +185,12 @@ inline bool cufft_can_eager(PyObject* obj, Var*& out_var, int& dev_id) {
     if (vh->view) {
         if (v->storage_offset_bytes != 0) return false;
         v->refresh_alias_requires_grad();
-        if (!no_grad && v->autograd_alias && !v->autograd_alias->created_without_grad
+        if (!runtime_flag_no_grad() && v->autograd_alias && !v->autograd_alias->created_without_grad
                 && v->autograd_alias->source
                 && v->autograd_alias->creation_version != *v->autograd_alias->version)
             return false;
     }
-    if (!no_grad && !v->is_stop_grad()
+    if (!runtime_flag_no_grad() && !v->is_stop_grad()
             && !v->flag(VarFlags::_requires_grad_disabled)) return false;
     if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda()) return false;
     if (!v->is_contiguous() || v->device_id < 0 || v->num <= 0 || v->shape.size() == 0) return false;

@@ -86,6 +86,54 @@ bool handoff_cleanup_registered = false;
 uint64 handoff_devices = 0;
 bool handoff_multi_thread = false;
 
+static constexpr int kMaxUserStreamDevices = 64;
+struct ThreadUserStreams {
+    uint64 handles[kMaxUserStreamDevices] = {};
+    uint64 active_mask = 0;
+};
+thread_local ThreadUserStreams tl_user_streams;
+
+struct UserStreamRelay {
+    BackendEvent in_event{};
+    BackendEvent out_event{};
+    bool created = false;
+};
+vector<UserStreamRelay> user_stream_relays;
+bool user_stream_relay_cleanup_registered = false;
+
+void cleanup_user_stream_relays() {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    for (auto& item : user_stream_relays) {
+        if (!item.created) continue;
+        try {
+            if (ops.event_destroy) {
+                ops.event_destroy(item.in_event);
+                ops.event_destroy(item.out_event);
+            }
+        } catch (const std::exception& error) {
+            LOGe << "User stream relay cleanup failed:" << error.what();
+        }
+    }
+    user_stream_relays.clear();
+    user_stream_relay_cleanup_registered = false;
+}
+
+UserStreamRelay& ensure_user_stream_relay(const BackendOps& ops, int device) {
+    if ((int)user_stream_relays.size() <= device)
+        user_stream_relays.resize(device + 1);
+    auto& item = user_stream_relays[device];
+    if (!item.created) {
+        item.in_event = backend_event({ops.id, device});
+        item.out_event = backend_event({ops.id, device});
+        item.created = true;
+        if (!user_stream_relay_cleanup_registered) {
+            register_cleanup_callback(&cleanup_user_stream_relays);
+            user_stream_relay_cleanup_registered = true;
+        }
+    }
+    return item;
+}
+
 void cleanup_handoffs() {
     const auto& ops = backend_ops(accelerator_backend_id());
     for (auto& item : handoffs) {
@@ -122,6 +170,81 @@ uint64 cuda_stream_dependency_count(int kind, int device) {
 }
 bool cuda_stream_join_pending(int kind, int device) {
     return get_resources(device).join_deferred[side_index(legacy_kind(kind))];
+}
+
+uint64 cuda_user_stream_create(int device) {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    return reinterpret_cast<uint64>(ops.stream_create(device, true));
+}
+void cuda_user_stream_destroy(int device, uint64 handle) {
+    if (!handle) return;
+    if (device >= 0 && device < kMaxUserStreamDevices
+            && tl_user_streams.handles[device] == handle) {
+        tl_user_streams.handles[device] = 0;
+        tl_user_streams.active_mask &= ~(1ull << device);
+    }
+    const auto& ops = backend_ops(accelerator_backend_id());
+    ops.stream_destroy(BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)});
+}
+void cuda_user_stream_set_current(int device, uint64 handle) {
+    if (device < 0 || device >= kMaxUserStreamDevices) return;
+    tl_user_streams.handles[device] = handle;
+    if (handle)
+        tl_user_streams.active_mask |= (1ull << device);
+    else
+        tl_user_streams.active_mask &= ~(1ull << device);
+}
+uint64 cuda_user_stream_get_current(int device) {
+    if (device < 0 || device >= kMaxUserStreamDevices) return 0;
+    return tl_user_streams.handles[device];
+}
+void cuda_user_stream_synchronize(int device, uint64 handle) {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    ops.stream_synchronize(BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)});
+}
+bool cuda_user_stream_query(int device, uint64 handle) {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    if (!ops.stream_query) return true;
+    return ops.stream_query(BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)});
+}
+void cuda_user_stream_wait_event(int stream_device, uint64 stream_handle, int event_device, uint64 event_handle) {
+    if (!event_handle) return;
+    const auto& ops = backend_ops(accelerator_backend_id());
+    ops.stream_wait_event(
+        BackendStream{{ops.id, stream_device}, reinterpret_cast<void*>(stream_handle)},
+        BackendEvent{{ops.id, event_device}, reinterpret_cast<void*>(event_handle)});
+}
+uint64 cuda_user_event_create(int device, bool enable_timing) {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    return reinterpret_cast<uint64>(ops.event_create(device, enable_timing));
+}
+void cuda_user_event_destroy(int device, uint64 handle) {
+    if (!handle) return;
+    const auto& ops = backend_ops(accelerator_backend_id());
+    ops.event_destroy(BackendEvent{{ops.id, device}, reinterpret_cast<void*>(handle)});
+}
+void cuda_user_event_record(int event_device, uint64 event_handle, int stream_device, uint64 stream_handle) {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    ops.event_record(
+        BackendEvent{{ops.id, event_device}, reinterpret_cast<void*>(event_handle)},
+        BackendStream{{ops.id, stream_device}, reinterpret_cast<void*>(stream_handle)});
+}
+void cuda_user_event_synchronize(int device, uint64 handle) {
+    if (!handle) return;
+    const auto& ops = backend_ops(accelerator_backend_id());
+    ops.event_synchronize(BackendEvent{{ops.id, device}, reinterpret_cast<void*>(handle)});
+}
+bool cuda_user_event_query(int device, uint64 handle) {
+    if (!handle) return true;
+    const auto& ops = backend_ops(accelerator_backend_id());
+    if (!ops.event_query) return true;
+    return ops.event_query(BackendEvent{{ops.id, device}, reinterpret_cast<void*>(handle)});
+}
+float64 cuda_user_event_elapsed_time(int start_device, uint64 start_handle, int end_device, uint64 end_handle) {
+    const auto& ops = backend_ops(accelerator_backend_id());
+    return static_cast<float64>(ops.event_elapsed(
+        BackendEvent{{ops.id, start_device}, reinterpret_cast<void*>(start_handle)},
+        BackendEvent{{ops.id, end_device}, reinterpret_cast<void*>(end_handle)}));
 }
 
 void backend_side_stream_wait_default(BackendStreamKind kind, int stream_device, int default_device) {
@@ -173,27 +296,43 @@ void backend_compute_stream_acquire() {
     // The recording already joined the last executing stream before capture.
     // Waiting on an outside event here would make it part of the recording.
     if (graph_capture_active()) return;
-    if (!handoff_owner_known) return;
-    if (handoff_owner == std::this_thread::get_id()) return;
     const auto& ops = backend_ops(accelerator_backend_id());
-    if (!handoff_multi_thread) {
-        // The first time a second thread reaches the executor. Nothing was
-        // recorded for it to wait on, because until this moment there was
-        // nobody to record for, so this one handoff is paid with a device
-        // wait -- once per process, and never again.
-        handoff_multi_thread = true;
-        ops.synchronize(handoff_devices);
-        return;
+    if (handoff_owner_known && handoff_owner != std::this_thread::get_id()) {
+        if (!handoff_multi_thread) {
+            // The first time a second thread reaches the executor. Nothing was
+            // recorded for it to wait on, because until this moment there was
+            // nobody to record for, so this one handoff is paid with a device
+            // wait -- once per process, and never again.
+            handoff_multi_thread = true;
+            ops.synchronize(handoff_devices);
+        } else {
+            for (int device = 0; device < (int)handoffs.size(); ++device) {
+                auto& item = handoffs[device];
+                if (!item.recorded) continue;
+                ops.stream_wait_event(backend_stream({ops.id, device}, BackendStreamKind::Compute),
+                                      item.event);
+            }
+        }
     }
-    for (int device = 0; device < (int)handoffs.size(); ++device) {
-        auto& item = handoffs[device];
-        if (!item.recorded) continue;
-        ops.stream_wait_event(backend_stream({ops.id, device}, BackendStreamKind::Compute),
-                              item.event);
+    if (tl_user_streams.active_mask != 0 && ops.event_record && ops.stream_wait_event) {
+        uint64 mask = tl_user_streams.active_mask;
+        for (int device = 0; mask != 0 && device < kMaxUserStreamDevices; ++device) {
+            uint64 bit = 1ull << device;
+            if (!(mask & bit)) continue;
+            mask &= ~bit;
+            uint64 handle = tl_user_streams.handles[device];
+            if (!handle) continue;
+            auto& relay = ensure_user_stream_relay(ops, device);
+            BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
+            BackendStream comp_s = backend_stream({ops.id, device}, BackendStreamKind::Compute);
+            ops.event_record(relay.in_event, user_s);
+            ops.stream_wait_event(comp_s, relay.in_event);
+        }
     }
 }
 
 bool backend_compute_stream_owned_here() {
+    if (tl_user_streams.active_mask != 0) return false;
     return !handoff_owner_known || handoff_owner == std::this_thread::get_id();
 }
 
@@ -206,23 +345,39 @@ void backend_compute_stream_release(uint64 devices) {
     handoff_devices |= devices;
     handoff_owner = std::this_thread::get_id();
     handoff_owner_known = true;
-    if (!handoff_multi_thread) return;
     const auto& ops = backend_ops(accelerator_backend_id());
-    for (int device = 0; device < 64; ++device) {
-        if (!(devices & (1ull << device))) continue;
-        if ((int)handoffs.size() <= device) handoffs.resize(device + 1);
-        auto& item = handoffs[device];
-        if (!item.created) {
-            item.event = backend_event({ops.id, device});
-            item.created = true;
-            if (!handoff_cleanup_registered) {
-                register_cleanup_callback(&cleanup_handoffs);
-                handoff_cleanup_registered = true;
+    if (handoff_multi_thread) {
+        for (int device = 0; device < 64; ++device) {
+            if (!(devices & (1ull << device))) continue;
+            if ((int)handoffs.size() <= device) handoffs.resize(device + 1);
+            auto& item = handoffs[device];
+            if (!item.created) {
+                item.event = backend_event({ops.id, device});
+                item.created = true;
+                if (!handoff_cleanup_registered) {
+                    register_cleanup_callback(&cleanup_handoffs);
+                    handoff_cleanup_registered = true;
+                }
             }
+            ops.event_record(item.event,
+                             backend_stream({ops.id, device}, BackendStreamKind::Compute));
+            item.recorded = true;
         }
-        ops.event_record(item.event,
-                         backend_stream({ops.id, device}, BackendStreamKind::Compute));
-        item.recorded = true;
+    }
+    uint64 active = devices & tl_user_streams.active_mask;
+    if (active != 0 && ops.event_record && ops.stream_wait_event) {
+        for (int device = 0; active != 0 && device < kMaxUserStreamDevices; ++device) {
+            uint64 bit = 1ull << device;
+            if (!(active & bit)) continue;
+            active &= ~bit;
+            uint64 handle = tl_user_streams.handles[device];
+            if (!handle) continue;
+            auto& relay = ensure_user_stream_relay(ops, device);
+            BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
+            BackendStream comp_s = backend_stream({ops.id, device}, BackendStreamKind::Compute);
+            ops.event_record(relay.out_event, comp_s);
+            ops.stream_wait_event(user_s, relay.out_event);
+        }
     }
 }
 

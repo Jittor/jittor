@@ -37,7 +37,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 DECLARE_FLAG(string, cache_path);
 
@@ -584,7 +584,7 @@ void Op::init() {
         set_flag(OpFlags::_requires_grad_snapshot);
         for (Var* v : inputs()) {
             v->refresh_alias_requires_grad();
-            if (!no_grad && !is_stop_grad()) v->check_alias_history();
+            if (!runtime_flag_no_grad() && !is_stop_grad()) v->check_alias_history();
             bool disabled = v->flag(VarFlags::_requires_grad_disabled);
             has_disabled_input |= disabled;
             has_unrecorded_view_input |= v->flag(VarFlags::_unrecorded_view);
@@ -646,7 +646,7 @@ void Op::init() {
     // Record values, never owning the saved Vars. The read scope below the
     // native backward builder decides which of these the derivative uses.
     // Native assignment/rebinding remains unchanged.
-    if (first_init && !no_grad && !all_inputs_stopped &&
+    if (first_init && !runtime_flag_no_grad() && !all_inputs_stopped &&
             autograd_policy.preserve_requires_grad_on_assignment) {
         saved_storage_versions.reserve(_inputs.size() + _outputs.size());
         for (Var* value : inputs()) {

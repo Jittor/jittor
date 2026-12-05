@@ -11,7 +11,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 FastMaskedSelectOp::FastMaskedSelectOp(Var* x, Var* mask)
     : x(x), mask(mask), out(nullptr) {
@@ -31,7 +31,7 @@ FastMaskedSelectOp::FastMaskedSelectOp(Var* x, Var* mask)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, x->dtype());
-    bool grad_off = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     if (!grad_off) {
         mask->set_flag(VarFlags::_needed_by_backward);
     }

@@ -224,7 +224,7 @@ class ContinuousBernoulli(jt.distributions.Distribution):
         cut = self._cut_probs()
         outside = self._outside_unstable_region()
         # Inverse CDF outside unstable region; linear approximation inside.
-        val = (jt.log1p(u * (2.0 * cut - 1.0) / (1.0 - cut)) + jt.log1p(-cut)) / (jt.log(cut) - jt.log1p(-cut))
+        val = jt.log1p(u * (2.0 * cut - 1.0) / (1.0 - cut)) / (jt.log(cut) - jt.log1p(-cut))
         return jt.ternary(outside, val, u)
 
     def log_prob(self, value):

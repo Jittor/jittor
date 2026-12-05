@@ -272,7 +272,7 @@ PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode
 }
 
 bool can_replace_pending_var(PyObject* x, PyObject* ignore_consumer) {
-    if (!no_grad || keep_graph == 1 || !is_var(x)) return false;
+    if (!runtime_flag_no_grad() || keep_graph == 1 || !is_var(x)) return false;
     auto* holder = GET_RAW_PTR(VarHolder, x);
     Var* residual = holder->var;
     if (residual->holder != holder || holder->view || holder->views || holder->capture_record
@@ -323,7 +323,7 @@ bool replace_pending_var(PyObject* target, PyObject* replacement, PyObject* igno
 }
 
 bool can_replace_pending_var_training(PyObject* x) {
-    if (no_grad || keep_graph == 1 || !is_var(x)) return false;
+    if (runtime_flag_no_grad() || keep_graph == 1 || !is_var(x)) return false;
     auto* holder = GET_RAW_PTR(VarHolder, x);
     Var* residual = holder->var;
     if (residual->holder != holder || holder->view || holder->views || holder->capture_record
@@ -875,7 +875,7 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 namespace compat_fast_detail {
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || keep_graph || graph_capture_active() || state_capture_active()
+    if (!runtime_flag_no_grad() || keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !is_plain_frontend_var(dst_obj) || !is_plain_frontend_var(src_obj))
@@ -1074,7 +1074,7 @@ PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn
     double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,
     PyObject* default_impl) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || dropout_p != 0.0 || !runtime_use_cuda()
+    if (!runtime_flag_no_grad() || dropout_p != 0.0 || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
             || !is_var(q) || !is_var(k) || !is_var(v)
             || !has_op("sdpa_decode"))
@@ -1158,7 +1158,7 @@ PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn
 
 PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool leading_none) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
             || !is_var(x_obj) || !is_var(idx_obj)
             || !fast_mean_nvrtc_available())
         Py_RETURN_NONE;
@@ -1194,7 +1194,7 @@ PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool lea
 PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObject* idx1_obj,
                                      bool trailing_none) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
             || !is_var(x_obj) || !is_var(idx0_obj) || !is_var(idx1_obj)
             || !fast_mean_nvrtc_available())
         Py_RETURN_NONE;
@@ -1236,7 +1236,7 @@ PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObje
 PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
                                        PyObject* src_obj, double alpha) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire)
             || dim != 0
@@ -1413,7 +1413,7 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
                                         PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!no_grad || amp_reg || keep_graph || save_mem || profiler_enable
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire)
             || !fast_mean_nvrtc_available()

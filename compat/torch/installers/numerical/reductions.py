@@ -37,6 +37,13 @@ def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
     # input dtype returns bool. Both the truth conversion and cast stay on device.
     if dtype_name(input.dtype) == "uint8":
         result = result.cast("uint8")
+    if out is not None:
+        if dtype_name(out.dtype) not in ("bool", "uint8"):
+            raise RuntimeError(f"all/any: expected out tensor with bool or uint8 dtype, got {out.dtype}")
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(tuple(result.shape))
+        out.copy_(result)
+        return out
     return result
 
 

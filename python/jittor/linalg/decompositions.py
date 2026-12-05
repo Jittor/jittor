@@ -14,7 +14,7 @@ import numpy as np
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.function import Function
 from ._helpers import (
-    _cuda_eigh, _cuda_svd_reduced, _host_lapack, _is_cupy,
+    _cuda_eigh, _cuda_svd_reduced, _cusolver_ops, _dense, _host_lapack, _is_cupy,
     _batching_aware, _conj_T, _diag_embed, _diag_of, _eye_like, _linalg_errors_raise,
     _cn_to_native, _is_native_complex, _matmul, _native_to_cn, _reconnect,
     _transpose,
@@ -22,6 +22,21 @@ from ._helpers import (
 from .results import SVD
 from jittor._runtime.dispatch import select_kernel
 from .solving import _solve_triangular, _try_cuda_eager_f32
+
+_CUSOLVER_DISPATCH_COUNTS = {"cholesky_ex": 0, "svd": 0}
+_CUSOLVER_DTYPES = ("float32", "float64", "complex64", "complex128")
+
+
+def _is_cuda_var(jt, xt):
+    dev = getattr(xt, "device", None)
+    if dev is not None and getattr(dev, "type", None) is not None:
+        return dev.type == "cuda"
+    pb = int(getattr(xt, "placement_backend", -1))
+    if pb == 1:
+        return True
+    if pb == 0:
+        return False
+    return bool(getattr(jt.flags, "use_cuda", 0))
 
 
 def _frobenius(x):
@@ -148,6 +163,28 @@ class _SVD(Function):
         m, n = xt.shape[-2:]
         k = min(m, n)
         batch = list(xt.shape[:-2])
+        on_cuda = _is_cuda_var(jt, xt)
+        if on_cuda:
+            ops = _cusolver_ops()
+            svd_op = getattr(ops, "cusolver_svd", None) if ops is not None else None
+            if svd_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
+                self.u, self.s, self.v = svd_op(_dense(xt), False)
+                _CUSOLVER_DISPATCH_COUNTS["svd"] += 1
+                return self.u, self.s, self.v
+            if not _cholesky_ex_cupy_available():
+                target_dev = xt.device
+                with jt.flag_scope(use_cuda=0):
+                    xt_cpu = xt.cpu()
+                    u_cpu, s_cpu, v_cpu = jt.numpy_code(
+                        [batch + [m, k], batch + [k], batch + [k, n]],
+                        [xt_cpu.dtype, xt_cpu.dtype, xt_cpu.dtype],
+                        [xt_cpu],
+                        _svd_reduced_forward,
+                    )
+                self.u = u_cpu.to(target_dev)
+                self.s = s_cpu.to(target_dev)
+                self.v = v_cpu.to(target_dev)
+                return self.u, self.s, self.v
         self.u, self.s, self.v = jt.numpy_code(
             [batch + [m, k], batch + [k], batch + [k, n]],
             [xt.dtype, xt.dtype, xt.dtype], [xt], _svd_reduced_forward)
@@ -225,6 +262,15 @@ class _SVDFull(Function):
 
     def execute(self, xt):
         import jittor as jt
+        on_cuda = _is_cuda_var(jt, xt)
+        if on_cuda:
+            ops = _cusolver_ops()
+            svd_op = getattr(ops, "cusolver_svd", None) if ops is not None else None
+            if svd_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
+                self.u, self.s, self.v = svd_op(_dense(xt), True)
+                _CUSOLVER_DISPATCH_COUNTS["svd"] += 1
+                return self.u, self.s, self.v
+
         @_host_lapack
         def forward_code(np, data):
             a = data["inputs"][0]
@@ -595,6 +641,182 @@ def eigvalsh(x, UPLO='L'):
         x = up + jt.triu(x, 1).transpose(-1, -2)  # mirror strict-upper -> lower
     w, _ = eigh(x)
     return w
+
+
+def _single_cholesky_with_info(np, mat, upper):
+    m = mat.shape[0]
+    if m == 0:
+        return np.empty_like(mat), 0
+    work = np.swapaxes(mat, -1, -2).conj() if upper else mat
+    try:
+        from scipy.linalg import lapack as _scipy_lapack
+        potrf = _scipy_lapack.get_lapack_funcs("potrf", (work,))
+        fac, info = potrf(work, lower=1, overwrite_a=False, clean=True)
+        if upper:
+            fac = np.swapaxes(fac, -1, -2).conj()
+        return fac.astype(mat.dtype, copy=False), int(info)
+    except Exception:
+        pass
+    try:
+        fac = np.linalg.cholesky(work)
+        if upper:
+            fac = np.swapaxes(fac, -1, -2).conj()
+        return fac.astype(mat.dtype, copy=False), 0
+    except np.linalg.LinAlgError:
+        pass
+    L = np.zeros_like(work)
+    for j in range(m):
+        if j > 0:
+            s = work[j, j] - np.dot(L[j, :j], np.conj(L[j, :j]))
+        else:
+            s = work[j, j]
+        diag = float(np.real(s))
+        if not np.isfinite(diag) or diag <= 0.0:
+            if upper:
+                L = np.swapaxes(L, -1, -2).conj()
+            return L, j + 1
+        L[j, j] = np.sqrt(diag)
+        if j + 1 < m:
+            if j > 0:
+                rem = work[j + 1 :, j] - L[j + 1 :, :j] @ np.conj(L[j, :j])
+            else:
+                rem = work[j + 1 :, j]
+            L[j + 1 :, j] = rem / L[j, j]
+    if upper:
+        L = np.swapaxes(L, -1, -2).conj()
+    return L, 0
+
+
+def _make_cholesky_ex_forward(upper):
+    @_host_lapack
+    def _cholesky_ex_forward(np, data):
+        import numpy as host_np
+        a = data["inputs"][0]
+        L_out = data["outputs"][0]
+        info_out = data["outputs"][1]
+        m = a.shape[-1]
+        if m == 0 or a.size == 0:
+            info_out.fill(0)
+            return
+        flat_a = a.reshape((-1, m, m))
+        batch_n = flat_a.shape[0]
+        if batch_n == 0:
+            info_out.fill(0)
+            return
+        work = np.swapaxes(flat_a, -1, -2).conj() if upper else flat_a
+        try:
+            with _linalg_errors_raise(np):
+                fac = np.linalg.cholesky(work)
+            if upper:
+                fac = np.swapaxes(fac, -1, -2).conj()
+            np.copyto(L_out, fac.reshape(a.shape))
+            info_out.fill(0)
+            return
+        except Exception:
+            pass
+        host_a = np.asnumpy(flat_a) if _is_cupy(np) else flat_a
+        flat_L = host_np.empty_like(host_a)
+        flat_info = host_np.empty((batch_n,), dtype=host_np.int32)
+        for i in range(batch_n):
+            flat_L[i], flat_info[i] = _single_cholesky_with_info(host_np, host_a[i], upper)
+        np.copyto(L_out, np.asarray(flat_L.reshape(a.shape)))
+        np.copyto(info_out, np.asarray(flat_info))
+    return _cholesky_ex_forward
+
+
+def _cholesky_ex_cupy_available():
+    try:
+        import cupy  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class _CholeskyEx(Function):
+    def __init__(self, x, upper=False):
+        self.x = x
+        self.upper = bool(upper)
+
+    def execute(self, xt):
+        import jittor as jt
+        batch_shape = tuple(int(d) for d in xt.shape[:-2])
+        batch_n = 1
+        for d in batch_shape:
+            batch_n *= d
+        m = int(xt.shape[-1])
+        if m == 0 or batch_n == 0:
+            from jittor._core.var import device_scope_like
+            with device_scope_like(xt, prefer_reference=True):
+                L = jt.zeros(xt.shape, dtype=xt.dtype)
+                info = jt.zeros(batch_shape, dtype="int32").stop_grad()
+            self.L = L
+            return L, info
+        on_cuda = _is_cuda_var(jt, xt)
+        if on_cuda:
+            ops = _cusolver_ops()
+            cholesky_ex_op = getattr(ops, "cusolver_cholesky_ex", None) if ops is not None else None
+            if cholesky_ex_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
+                L, info_1d = cholesky_ex_op(_dense(xt), self.upper)
+                _CUSOLVER_DISPATCH_COUNTS["cholesky_ex"] += 1
+                info = info_1d.reshape(batch_shape).stop_grad()
+                self.L = L
+                return L, info
+            if not _cholesky_ex_cupy_available():
+                target_dev = xt.device
+                with jt.flag_scope(use_cuda=0):
+                    xt_cpu = xt.cpu()
+                    L_cpu, info_1d_cpu = jt.numpy_code(
+                        [xt_cpu.shape, (batch_n,)],
+                        [xt_cpu.dtype, "int32"],
+                        [xt_cpu],
+                        _make_cholesky_ex_forward(self.upper),
+                    )
+                L = L_cpu.to(target_dev)
+                info = info_1d_cpu.reshape(batch_shape).to(target_dev).stop_grad()
+                self.L = L
+                return L, info
+        L, info_1d = jt.numpy_code(
+            [xt.shape, (batch_n,)],
+            [xt.dtype, "int32"],
+            [xt],
+            _make_cholesky_ex_forward(self.upper),
+        )
+        info = info_1d.reshape(batch_shape).stop_grad()
+        self.L = L
+        return L, info
+
+    def grad(self, gL, gInfo=None):
+        import jittor as jt
+        if gL is None:
+            return jt.zeros_like(self.x)
+        L_live, _ = cholesky_ex(self.x, upper=self.upper, check_errors=False)
+        L = _reconnect(self.L, L_live)
+        if self.upper:
+            L = _conj_T(L)
+            gL = _conj_T(gL)
+        LH = _conj_T(L)
+        eye = _eye_like(L.real if _is_native_complex(L) else L, L.shape[-1])
+        phi = jt.tril(jt.matmul(LH, gL)) * (1 - 0.5 * eye)
+        left = _solve_triangular(LH, phi, True)
+        gA = _conj_T(_solve_triangular(LH, _conj_T(left), True))
+        return (gA + _conj_T(gA)) * 0.5
+
+
+@_batching_aware("single")
+def cholesky_ex(x, upper=False, check_errors=False):
+    import jittor as jt
+    if x.ndim < 2 or int(x.shape[-2]) != int(x.shape[-1]):
+        raise RuntimeError(
+            f"linalg.cholesky_ex: Expected a square matrix or batch of square matrices, got shape {tuple(x.shape)}"
+        )
+    L, info = _CholeskyEx(x, upper=upper)(x)
+    if check_errors and int(info.numel()) > 0:
+        max_info = int(jt.max(info).item())
+        if max_info > 0:
+            raise RuntimeError(
+                f"linalg.cholesky_ex: The factorization could not be completed because the input is not positive-definite (the leading minor of order {max_info} is not positive-definite)."
+            )
+    return L, info
 
 
 @_batching_aware("single")

@@ -11,7 +11,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_cs_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -45,7 +45,7 @@ FastCosineSimOp::FastCosineSimOp(Var* x1, Var* x2, int d, float64 eps)
     auto grad_off = [](const Var* v) {
         return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    if (!no_grad && !(grad_off(x1) && grad_off(x2))) {
+    if (!runtime_flag_no_grad() && !(grad_off(x1) && grad_off(x2))) {
         x1->set_flag(VarFlags::_needed_by_backward);
         x2->set_flag(VarFlags::_needed_by_backward);
     }

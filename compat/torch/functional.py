@@ -207,6 +207,24 @@ def _diff(x, n=1, dim=-1, prepend=None, append=None):
     # torch.diff(input, n=1, dim=-1, prepend=None, append=None): prepend/append are
     # concatenated along `dim` before differencing (used by transformers' packed-
     # sequence detection via torch.diff(position_ids, prepend=..., dim=-1)).
+    import operator as _operator
+    n = _operator.index(n)
+    if n < 0:
+        raise RuntimeError(f"diff: order must be non-negative, got {n}")
+    d = _operator.index(dim)
+    if d < 0:
+        d += x.ndim
+    if d < 0 or d >= x.ndim:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-x.ndim}, {x.ndim - 1}], but got {dim})")
+    if n == 0:
+        for extra in (prepend, append):
+            if extra is not None:
+                ev = extra if isinstance(extra, jt.Var) else jt.array(extra)
+                if ev.ndim != x.ndim or any(
+                    i != d and int(ev.shape[i]) != int(x.shape[i]) for i in range(x.ndim)
+                ):
+                    raise RuntimeError("diff: prepend/append shape does not match input shape")
+        return x.clone()
     if prepend is not None or append is not None:
         parts = []
         if prepend is not None:
@@ -214,13 +232,13 @@ def _diff(x, n=1, dim=-1, prepend=None, append=None):
         parts.append(x)
         if append is not None:
             parts.append(append if isinstance(append, jt.Var) else jt.array(append))
-        x = jt.concat(parts, dim=dim)
+        x = jt.concat(parts, dim=d)
     for _ in range(n):
         idx = [slice(None)] * x.ndim
         idx0 = list(idx)
         idx1 = list(idx)
-        idx0[dim] = slice(1, None)
-        idx1[dim] = slice(0, -1)
+        idx0[d] = slice(1, None)
+        idx1[d] = slice(0, -1)
         x = x[tuple(idx0)] - x[tuple(idx1)]
     return x
 

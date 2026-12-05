@@ -118,7 +118,7 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
         // `torch.arange(1, device=dev) + cumulative_length` in StaticCache)
         // to an integer tensor of identical shape (1,) and backend is a no-op
         // clone that avoids launching two scalar kernels per layer.
-        if ((code == B_ADD || code == B_RADD) && no_grad
+        if ((code == B_ADD || code == B_RADD) && runtime_flag_no_grad()
                 && own.is_int() && own != ns_bool
                 && sv->shape.size() == 1 && sv->num == 1
                 && ov->shape.size() == 1 && ov->num == 1
@@ -208,7 +208,7 @@ void replace_reference(PyObject*& slot, PyObject* value) {
 }
 
 bool eager_cuda_arithmetic(PyObject* autocast_order, uint64 thread) {
-    return no_grad && !keep_graph && !amp_reg
+    return runtime_flag_no_grad() && !keep_graph && !amp_reg
         && PyThreadState_GetID(PyThreadState_Get()) == thread
         && !PyList_GET_SIZE(autocast_order)
         && runtime_use_cuda() && accelerator_backend_id() == BackendId::Cuda;
@@ -641,7 +641,7 @@ bool graph_replay_stack_active() {
 
 PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
-    if (n == 1 && !keywords && no_grad
+    if (n == 1 && !keywords && runtime_flag_no_grad()
             && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && !graph_replay_stack_active()) {
         try {
@@ -1053,7 +1053,7 @@ PyObject* fast_gelu(PyObject* x) {
             && accelerator_backend_id() == BackendId::Cuda && producer
             && construction_target_backend(var) == BackendId::Cuda
             && var->num > 0 && var->is_contiguous()
-            && (no_grad || var->is_stop_grad())) {
+            && (runtime_flag_no_grad() || var->is_stop_grad())) {
         const bool code_output = producer->is_op(op_ids::code());
         auto matmul = code_output ? nullptr : get_op_definition("cublas_matmul", false);
         if (code_output || (matmul && producer->is_op(matmul->id))) {
@@ -1107,7 +1107,7 @@ PyObject* fast_gelu(PyObject* x) {
 }
 
 PyObject* fast_silu(PyObject* x) {
-    if (!no_grad || amp_reg || !is_var(x) || kernel_op_registered("tensor.sigmoid"))
+    if (!runtime_flag_no_grad() || amp_reg || !is_var(x) || kernel_op_registered("tensor.sigmoid"))
         return none();
     auto* holder = GET_RAW_PTR(VarHolder, x);
     Var* value = holder->var;
@@ -1160,7 +1160,7 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
 }
 
 bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
-    if (!no_grad || graph_capture_active() || !runtime_use_cuda()
+    if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
             || !is_var(self) || !is_var(value)) return false;
     PyTensorFrontendScope frontend(self, nullptr, 0, false);
@@ -1229,7 +1229,7 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
 }
 
 bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result) {
-    if (!no_grad || graph_capture_active() || !runtime_use_cuda()
+    if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
             || !is_var(self) || !is_var(value)) return false;
     PyTensorFrontendScope frontend(self, nullptr, 0, false);
@@ -1415,7 +1415,7 @@ PyObject* transpose_by(PyObject* self, VarHolder* holder, NanoVector axes) {
     // it, and `jt.grad(loss, intermediate)` came back zero.
     unique_ptr<VarHolder> source;
     NanoVector prior;
-    if (no_grad || holder->var->is_stop_grad()) {
+    if (runtime_flag_no_grad() || holder->var->is_stop_grad()) {
         prior = holder->transpose_view_axes();
         if (prior.size()) {
             source.reset(holder->transpose_view_source());

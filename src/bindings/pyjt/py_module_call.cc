@@ -28,7 +28,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, auto_mixed_precision_level);
 DECLARE_FLAG(int, keep_graph);
@@ -667,7 +667,7 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
     if (runtime_flag_use_cuda() && !amp_reg) {
         int64 cin = w->shape[1], cout = w->shape[0];
         int64 rows = cin ? a->num / cin : 0;
-        if (!no_grad && !w->is_stop_grad()) {
+        if (!runtime_flag_no_grad() && !w->is_stop_grad()) {
             int64 min_product = int64(1) << (a->dtype() == ns_float32 ? 30 : 28);
             if (rows >= 1024 && rows * cout * cin >= min_product) return nullptr;
             if (keep_graph == 2 && rows >= 64
@@ -676,7 +676,7 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
                             && std::min(cin, cout) >= 8
                             && rows * cout * cin >= (int64(1) << 23))))
                 return nullptr;
-        } else if (no_grad && keep_graph == 2
+        } else if (runtime_flag_no_grad() && keep_graph == 2
                 && (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
                 && ((rows >= 16 && std::min(cin, cout) >= 128
                      && rows * cout * cin >= (int64(1) << 25))
@@ -688,7 +688,7 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
     // `matmul_transpose` hands a batched input over flattened in place only
     // when its buffer is dense.
     if (rank > 2 && !a->is_contiguous()) return nullptr;
-    const bool native_provider = no_grad && a->placement.explicit_backend
+    const bool native_provider = runtime_flag_no_grad() && a->placement.explicit_backend
         && a->placement.device.backend == BackendId::Cuda && a->placement == w->placement
         && cublas_select_cache.check(matmul_kernel, a->dtype());
     if (PyErr_Occurred()) return nullptr;
@@ -717,7 +717,7 @@ PyObject* linear_without_bias(PyObject* module, PyObject* dict, PyObject* x) {
 // than these small products. Only code and immutable registration identities
 // are remembered; every call reads live operands and creates fresh operators.
 PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* x) {
-    if (!linear_training_state || no_grad || amp_reg || keep_graph
+    if (!linear_training_state || runtime_flag_no_grad() || amp_reg || keep_graph
             || graph_capture_active() || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda || !dict || !is_var(x))
         return nullptr;
@@ -873,7 +873,7 @@ PyObject* wrap_like_input(PyObject* x, VarPtr&& value) {
 // forward. nullptr for anything else -- the first call, which moves the
 // filter, among it.
 PyObject* conv2d_inference(PyObject* dict, PyObject* x) {
-    if (!conv_cudnn_kernel || !cudnn_backend || !conv_filter_key || !no_grad || amp_reg
+    if (!conv_cudnn_kernel || !cudnn_backend || !conv_filter_key || !runtime_flag_no_grad() || amp_reg
             || !runtime_flag_use_cuda() || !dict || !is_var(x))
         return nullptr;
     PyObject* weight = PyDict_GetItem(dict, name_weight());
@@ -984,7 +984,7 @@ PyObject* batch_norm_eval_channels_last(PyObject* dict, PyObject* x) {
     for (auto* v : names) if (!v || !is_var(v)) return nullptr;
     // As `_batch_norm_eval_coefficients` keeps them: only where no gradient
     // flows through them.
-    if (!no_grad)
+    if (!runtime_flag_no_grad())
         for (auto* v : names)
             if (!GET_RAW_PTR(VarHolder, v)->var->is_stop_grad()) return nullptr;
     PyObject* eps = PyDict_GetItemString(dict, "eps");
@@ -1106,7 +1106,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
         Py_XDECREF(current);
         if (current != gelu_function_cached) { PyErr_Clear(); return nullptr; }
         if (PyDict_GET_SIZE(residual_offers)) return nullptr;
-        if (!no_grad || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
+        if (!runtime_flag_no_grad() || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
                 || accelerator_backend_id() != BackendId::Cuda)
             return nullptr;
         Var* v = GET_RAW_PTR(VarHolder, x)->var;
@@ -1243,7 +1243,7 @@ PyObject* activation_module(const TypeInfo& info, PyObject* dict, PyObject* x) {
     }
     // Precompiled CUDA SiLU (FP32 opmath for f32/f16/bf16, zero JIT, CUDA-Graph safe).
     if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
-            && !amp_reg && !state_capture_active() && (no_grad || v->is_stop_grad())
+            && !amp_reg && !state_capture_active() && (runtime_flag_no_grad() || v->is_stop_grad())
             && v->num > 0 && v->is_contiguous()
             && var_on_cuda_or_ambient(v) && is_fast_norm_dtype(v->dtype())
             && has_op("fast_silu")) {
@@ -1323,7 +1323,7 @@ PyObject* build_group_norm_nhwc(PyObject* like, Var* source, Var* weight, Var* b
 PyObject* group_norm_inference(PyObject* dict, PyObject* x) {
     if (!group_norm_function || !group_norm_kernel || !group_norm_source_fn
             || !group_norm_build_fn || !partial_type || !group_norm_activations
-            || !no_grad || amp_reg || auto_mixed_precision_level || !dict || !is_var(x))
+            || !runtime_flag_no_grad() || amp_reg || auto_mixed_precision_level || !dict || !is_var(x))
         return nullptr;
     PyObject* groups_obj = PyDict_GetItemString(dict, "num_groups");
     PyObject* channels_obj = PyDict_GetItemString(dict, "num_channels");
@@ -1413,7 +1413,7 @@ PyObject* build_lt_linear_inference(PyObject* x, PyObject* weight, PyObject* bia
 
 PyObject* linear_with_bias_inference(PyObject* dict, PyObject* x) {
     // A cuBLASLt kernel: CUDA only. `use_cuda` is also set on ACL.
-    if (!lt_linear_source_fn || lt_linear_header_text.empty() || !no_grad || amp_reg
+    if (!lt_linear_source_fn || lt_linear_header_text.empty() || !runtime_flag_no_grad() || amp_reg
             || !runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Cuda
             || !dict || !is_var(x))
         return nullptr;
@@ -1532,7 +1532,7 @@ bool rms_selector_unchanged() {
 // both providers declined and dispatch_native must continue to the module's
 // forward, without calling either provider a second time.
 PyObject* rms_norm_registered_inference(PyObject* module, PyObject* dict, PyObject* x) {
-    if ((!acl_possible && runtime_flag_use_cuda()) || !no_grad || !dict || !is_var(x)
+    if ((!acl_possible && runtime_flag_use_cuda()) || !runtime_flag_no_grad() || !dict || !is_var(x)
             || !rms_selector_unchanged()) return nullptr;
     // A property can present a different weight/epsilon from the instance's
     // stored values. Preserve Python attribute resolution for those modules.
@@ -1617,7 +1617,7 @@ bool match_pending_rms_norm(Var* v, Var*& raw_x, Var*& w_post, double& eps_post,
 }
 
 void maybe_fuse_post_norm_residual(PyObject* x) {
-    if (!no_grad || keep_graph == 1 || amp_reg || !runtime_flag_use_cuda()
+    if (!runtime_flag_no_grad() || keep_graph == 1 || amp_reg || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda)
         return;
     auto* holder = GET_RAW_PTR(VarHolder, x);
@@ -1683,7 +1683,7 @@ void maybe_fuse_post_norm_residual(PyObject* x) {
 
 PyObject* residual_rms_norm(PyObject* x, Var* gamma, int64 hidden, int64 threads, double eps,
                             bool round_before_weight = true) {
-    if (!add_rms_source_fn || !no_grad || keep_graph == 1 || amp_reg || hidden % 8
+    if (!add_rms_source_fn || !runtime_flag_no_grad() || keep_graph == 1 || amp_reg || hidden % 8
             || accelerator_backend_id() != BackendId::Cuda) return nullptr;
     auto* holder = GET_RAW_PTR(VarHolder, x);
     Var* residual = holder->var;
@@ -1962,7 +1962,7 @@ PyObject* rms_norm_inference(PyObject* module, TypeInfo& info, PyObject* dict, P
     // Zero-JIT precompiled CUDA FastRmsNormOp when the default CUDA RMSNorm
     // inference kernel is sole candidate and training declines under no_grad.
     if (runtime_flag_use_cuda() && accelerator_backend_id() == BackendId::Cuda
-            && no_grad && !amp_reg && is_fast_norm_dtype(a->dtype())
+            && runtime_flag_no_grad() && !amp_reg && is_fast_norm_dtype(a->dtype())
             && var_on_cuda_or_ambient(a) && var_on_cuda_or_ambient(gamma)
             && (!rms_selector_state || rms_selector_unchanged())
             && std::isfinite(epsilon) && epsilon > 0.0
@@ -2103,7 +2103,7 @@ Var* channel_scale_1d(Var* v, int64 hidden, NanoString dtype) {
 }
 
 PyObject* residual_layer_norm(PyObject* x, Var* gamma, Var* beta, int64 hidden, double eps) {
-    if (!residual_layer_norm_source_fn || !no_grad || keep_graph == 1
+    if (!residual_layer_norm_source_fn || !runtime_flag_no_grad() || keep_graph == 1
             || accelerator_backend_id() != BackendId::Cuda || hidden < 128
             || hidden > 4096 || hidden % 8)
         return nullptr;
@@ -2272,7 +2272,7 @@ PyObject* layer_norm_inference(PyObject* dict, PyObject* x) {
     if (!rank || hidden <= 0 || a->shape[rank - 1] != hidden || a->num < 0) return nullptr;
     if (gamma && (gamma->shape.size() != 1 || gamma->shape[0] != hidden)) return nullptr;
     if (beta && (beta->shape.size() != 1 || beta->shape[0] != hidden)) return nullptr;
-    if (!no_grad && (!a->is_stop_grad()
+    if (!runtime_flag_no_grad() && (!a->is_stop_grad()
             || (gamma && !gamma->is_stop_grad())
             || (beta && !beta->is_stop_grad())))
         return nullptr;
@@ -2430,7 +2430,7 @@ const char* recognize_gated_mlp_act(PyObject* act_obj) {
 }
 
 PyObject* gated_mlp_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
-    if (!dict || !no_grad || amp_reg || !runtime_flag_use_cuda()
+    if (!dict || !runtime_flag_no_grad() || amp_reg || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda || !is_var(x))
         return nullptr;
     if (info.gated_mlp_kind == 1) return nullptr;
@@ -2485,7 +2485,7 @@ PyObject* gated_mlp_inference(PyObject* module, TypeInfo& info, PyObject* dict, 
 }
 
 void maybe_record_gated_mlp_discovery(PyObject* module, PyObject* x) {
-    if (!parallel_linear_scope || !no_grad || amp_reg || !runtime_flag_use_cuda()
+    if (!parallel_linear_scope || !runtime_flag_no_grad() || amp_reg || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda || !is_var(x))
         return;
     TypeInfo& info = info_of(Py_TYPE(module));
@@ -2562,7 +2562,7 @@ PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject
     if (!dict || dict_has_hooks_or_fsdp(dict) || PyDict_GetItem(dict, name_forward()))
         return nullptr;
     Var* v = GET_RAW_PTR(VarHolder, x)->var;
-    if (!no_grad) {
+    if (!runtime_flag_no_grad()) {
         // Training fast path: route tanh-GELU activation modules directly to
         // jittor.nn.gelu(..., approximate="tanh") so they execute the vectorized
         // CUDA GeluTanhTrainingCUDA forward/backward (and bias-grad folding)
@@ -2618,7 +2618,7 @@ PyObject* fused_gelu_module_inference(PyObject* module, TypeInfo& info, PyObject
 }
 
 PyObject* grn_module_inference(PyObject* module, TypeInfo& info, PyObject* dict, PyObject* x) {
-    if (!no_grad || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph == 1 || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda || !is_var(x))
         return nullptr;
     if (info.grn_module_kind == 1) return nullptr;

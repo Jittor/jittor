@@ -173,6 +173,10 @@ struct VarHolder {
     // storage reach (`storage_offset_bytes + storage_span_bytes()`).
     // @pyjt(_storage_flat_view)
     VarHolder* storage_flat_view();
+    // Re-anchor existing views of this root tensor onto a shared 1-D flat view
+    // before changing this tensor's own shape/layout metadata in place.
+    // @pyjt(_reanchor_views_to_flat)
+    bool reanchor_views_to_flat(VarHolder* flat);
     HolderLink holder_link;
     HolderLink pending_link;
     // Set when this holder is a view of another one; see VarView.

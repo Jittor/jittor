@@ -7,6 +7,105 @@ import socket
 
 import numpy as np
 
+try:
+    import cloudpickle as _serializer
+    HAS_CLOUDPICKLE = True
+except ImportError:
+    _serializer = pickle
+    HAS_CLOUDPICKLE = False
+
+
+_PICKLE_MARK = object()
+
+
+def references_main_module(value):
+    """Return True if stdlib pickle would emit any ``__main__`` global reference."""
+    if HAS_CLOUDPICKLE:
+        return False
+    import pickletools
+    buffers = []
+    data = pickle.dumps(value, protocol=5, buffer_callback=buffers.append)
+    memo = {}
+    stack = []
+    next_memo_id = 0
+    for op, arg, _ in pickletools.genops(data):
+        name = op.name
+        if name == "GLOBAL":
+            if isinstance(arg, str) and arg.startswith("__main__ "):
+                return True
+            stack.append(None)
+        elif name == "STACK_GLOBAL":
+            if len(stack) >= 2 and stack[-2] == "__main__":
+                return True
+            if len(stack) >= 2:
+                stack.pop()
+                stack.pop()
+            stack.append(None)
+        elif name in (
+            "SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE",
+            "STRING", "SHORT_BINSTRING", "BINSTRING",
+        ):
+            stack.append(arg)
+        elif name == "MEMOIZE":
+            memo[next_memo_id] = stack[-1] if stack else None
+            next_memo_id += 1
+        elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
+            memo[arg] = stack[-1] if stack else None
+        elif name in ("GET", "BINGET", "LONG_BINGET"):
+            stack.append(memo.get(arg))
+        elif name == "POP":
+            if stack:
+                stack.pop()
+        elif name == "DUP":
+            stack.append(stack[-1] if stack else None)
+        elif name == "MARK":
+            stack.append(_PICKLE_MARK)
+        elif name == "POP_MARK":
+            while stack and stack.pop() is not _PICKLE_MARK:
+                pass
+        elif name in ("TUPLE", "LIST", "DICT", "FROZENSET"):
+            while stack and stack.pop() is not _PICKLE_MARK:
+                pass
+            stack.append(None)
+        elif name in ("APPENDS", "SETITEMS", "ADDITEMS"):
+            while stack and stack.pop() is not _PICKLE_MARK:
+                pass
+        elif name == "TUPLE1":
+            if stack:
+                stack.pop()
+            stack.append(None)
+        elif name == "TUPLE2":
+            for _ in range(min(2, len(stack))):
+                stack.pop()
+            stack.append(None)
+        elif name == "TUPLE3":
+            for _ in range(min(3, len(stack))):
+                stack.pop()
+            stack.append(None)
+        elif name in ("NEWOBJ", "REDUCE"):
+            for _ in range(min(2, len(stack))):
+                stack.pop()
+            stack.append(None)
+        elif name == "NEWOBJ_EX":
+            for _ in range(min(3, len(stack))):
+                stack.pop()
+            stack.append(None)
+        elif name in ("BUILD", "APPEND"):
+            if stack:
+                stack.pop()
+        elif name == "SETITEM":
+            for _ in range(min(2, len(stack))):
+                stack.pop()
+        elif name in (
+            "EMPTY_TUPLE", "EMPTY_LIST", "EMPTY_DICT", "EMPTY_SET",
+            "NONE", "NEWTRUE", "NEWFALSE", "BININT", "BININT1",
+            "BININT2", "INT", "LONG", "LONG1", "LONG4", "BINFLOAT",
+            "FLOAT", "BINBYTES", "SHORT_BINBYTES", "BINBYTES8",
+            "BYTEARRAY8", "NEXT_BUFFER",
+        ):
+            stack.append(None)
+    return False
+
 
 class Frame:
     def __init__(self, kind, index, memory, metadata_size, buffers, lease=None):
@@ -15,19 +114,17 @@ class Frame:
         self.lease = lease
 
     def decode(self):
-        import cloudpickle
         if self.lease is None:
             views = [memoryview(self.memory)[offset:offset + size] for offset, size in self.buffers]
         else:
             from ._dataloader_shared_memory import leased_buffer
             views = [leased_buffer(self.memory, offset, size, self.lease) for offset, size in self.buffers]
-        return cloudpickle.loads(self.memory[:self.metadata_size], buffers=views)
+        return _serializer.loads(self.memory[:self.metadata_size], buffers=views)
 
 
 def send_frame(channel, kind, index, value, pool=None):
-    import cloudpickle
     buffers = []
-    metadata = cloudpickle.dumps(value, protocol=5, buffer_callback=buffers.append)
+    metadata = _serializer.dumps(value, protocol=5, buffer_callback=buffers.append)
     offsets = []
     total = (len(metadata) + 63) // 64 * 64
     for buffer in buffers:

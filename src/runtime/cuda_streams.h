@@ -28,6 +28,34 @@ uint64 cuda_stream_dependency_count(int kind, int device);
 // @pyjt(_cuda_stream_join_pending)
 bool cuda_stream_join_pending(int kind, int device);
 
+// User-facing accelerator stream and event primitives bound to native handles.
+// @pyjt(_cuda_user_stream_create)
+uint64 cuda_user_stream_create(int device);
+// @pyjt(_cuda_user_stream_destroy)
+void cuda_user_stream_destroy(int device, uint64 handle);
+// @pyjt(_cuda_user_stream_synchronize)
+void cuda_user_stream_synchronize(int device, uint64 handle);
+// @pyjt(_cuda_user_stream_query)
+bool cuda_user_stream_query(int device, uint64 handle);
+// @pyjt(_cuda_user_stream_wait_event)
+void cuda_user_stream_wait_event(int stream_device, uint64 stream_handle, int event_device, uint64 event_handle);
+// @pyjt(_cuda_user_stream_set_current)
+void cuda_user_stream_set_current(int device, uint64 handle);
+// @pyjt(_cuda_user_stream_get_current)
+uint64 cuda_user_stream_get_current(int device);
+// @pyjt(_cuda_user_event_create)
+uint64 cuda_user_event_create(int device, bool enable_timing);
+// @pyjt(_cuda_user_event_destroy)
+void cuda_user_event_destroy(int device, uint64 handle);
+// @pyjt(_cuda_user_event_record)
+void cuda_user_event_record(int event_device, uint64 event_handle, int stream_device, uint64 stream_handle);
+// @pyjt(_cuda_user_event_synchronize)
+void cuda_user_event_synchronize(int device, uint64 handle);
+// @pyjt(_cuda_user_event_query)
+bool cuda_user_event_query(int device, uint64 handle);
+// @pyjt(_cuda_user_event_elapsed_time)
+float64 cuda_user_event_elapsed_time(int start_device, uint64 start_handle, int end_device, uint64 end_handle);
+
 inline BackendStreamKind backend_side_kind(CudaSideStreamKind kind) {
     CHECK(kind == CUDA_COPY_STREAM || kind == CUDA_COMMUNICATION_STREAM)
         << "Invalid side-stream kind";

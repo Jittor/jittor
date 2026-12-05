@@ -16,7 +16,7 @@ namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastCat2Op)
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static VarPtr make_fast_cat2_self(Var* a, Var* b, int dim, bool neg_a) {
     static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
@@ -113,7 +113,7 @@ FastCat2Op::FastCat2Op(Var* a, Var* b, int dim, bool neg_a)
             }
         }
     }
-    if (!neg_a && no_grad) {
+    if (!neg_a && runtime_flag_no_grad()) {
         if (Var* src = unwrap_pending_float_neg(a)) {
             forward(make_fast_cat2_self(src, b, dim, true));
             return;

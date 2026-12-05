@@ -12,7 +12,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_dot_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -40,7 +40,7 @@ FastDotOp::FastDotOp(Var* a, Var* b) : a(a), b(b), out(nullptr) {
     auto grad_off = [](const Var* v) {
         return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    if (!no_grad && !(grad_off(a) && grad_off(b))) {
+    if (!runtime_flag_no_grad() && !(grad_off(a) && grad_off(b))) {
         if (!grad_off(a)) b->set_flag(VarFlags::_needed_by_backward);
         if (!grad_off(b)) a->set_flag(VarFlags::_needed_by_backward);
     }

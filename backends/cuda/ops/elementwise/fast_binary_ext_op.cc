@@ -13,7 +13,7 @@ namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastBinaryExtOp)
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_bext_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -64,7 +64,7 @@ FastBinaryExtOp::FastBinaryExtOp(Var* x, Var* y, int op_code)
     auto grad_off = [](const Var* v) {
         return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    if (!no_grad && !(grad_off(x) && grad_off(y))) {
+    if (!runtime_flag_no_grad() && !(grad_off(x) && grad_off(y))) {
         x->set_flag(VarFlags::_needed_by_backward);
         y->set_flag(VarFlags::_needed_by_backward);
     }

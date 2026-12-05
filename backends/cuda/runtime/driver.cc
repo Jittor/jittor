@@ -462,6 +462,7 @@ void graph_release(void* graph, int device) {
 
 void* create_stream(int device, bool nonblocking) {
     return on_device(device, [&]() -> void* {
+        checkCudaErrors(cudaSetDevice(device));
         cudaStream_t stream;
         checkCudaErrors(cudaStreamCreateWithFlags(&stream,
             nonblocking ? cudaStreamNonBlocking : cudaStreamDefault));
@@ -470,17 +471,42 @@ void* create_stream(int device, bool nonblocking) {
 }
 void destroy_stream(BackendStream stream) {
     on_device_void(stream.device.index, [&] {
-        checkCudaErrors(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream.handle)));
+        cudaError_t set_err = cudaSetDevice(stream.device.index);
+        if (set_err == cudaErrorCudartUnloading) return;
+        checkCudaErrors(set_err);
+        cudaError_t err = cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream.handle));
+        if (err == cudaErrorCudartUnloading) return;
+        checkCudaErrors(err);
     });
 }
 void synchronize_stream(BackendStream stream) {
-    on_device_void(stream.device.index, [&] {
-        LaunchErrorScope error_scope(stream.device, true, reinterpret_cast<uintptr_t>(stream.handle));
-        checkCudaErrors(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream.handle)));
+    BackendStream target = stream;
+    if (!target.handle)
+        target.handle = accelerator_backend_stream(
+            target.device.index, BackendStreamKind::Compute);
+    on_device_void(target.device.index, [&] {
+        checkCudaErrors(cudaSetDevice(target.device.index));
+        LaunchErrorScope error_scope(target.device, true, reinterpret_cast<uintptr_t>(target.handle));
+        checkCudaErrors(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(target.handle)));
+    });
+}
+bool query_stream(BackendStream stream) {
+    BackendStream target = stream;
+    if (!target.handle)
+        target.handle = accelerator_backend_stream(
+            target.device.index, BackendStreamKind::Compute);
+    return on_device(target.device.index, [&] {
+        checkCudaErrors(cudaSetDevice(target.device.index));
+        cudaError_t err = cudaStreamQuery(reinterpret_cast<cudaStream_t>(target.handle));
+        if (err == cudaSuccess) return true;
+        if (err == cudaErrorNotReady) return false;
+        checkCudaErrors(err);
+        return false;
     });
 }
 void* create_event(int device, bool timing) {
     return on_device(device, [&]() -> void* {
+        checkCudaErrors(cudaSetDevice(device));
         cudaEvent_t event;
         checkCudaErrors(cudaEventCreateWithFlags(&event, timing ? cudaEventDefault : cudaEventDisableTiming));
         return reinterpret_cast<void*>(event);
@@ -488,25 +514,16 @@ void* create_event(int device, bool timing) {
 }
 void destroy_event(BackendEvent event) {
     on_device_void(event.device.index, [&] {
-        checkCudaErrors(cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event.handle)));
+        cudaError_t set_err = cudaSetDevice(event.device.index);
+        if (set_err == cudaErrorCudartUnloading) return;
+        checkCudaErrors(set_err);
+        cudaError_t err = cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event.handle));
+        if (err == cudaErrorCudartUnloading) return;
+        checkCudaErrors(err);
     });
 }
 void record_event(BackendEvent event, BackendStream stream) {
     CHECK(event.device.index == stream.device.index) << "Event and recording stream must share a device";
-    // Two things this used to get wrong on a device that is not the process
-    // default, both observed as cudaErrorInvalidResourceHandle(400) from
-    // cudaEventRecord inside a fused operator (rank 1 of a TP=2 run, and never
-    // rank 0):
-    //
-    //  - a caller that leaves the stream unset passes a null handle, which
-    //    reaches CUDA as the *legacy default stream*. This file avoids that
-    //    stream on purpose (see compute_stream: it is what breaks graph
-    //    capture), so resolve it to this device's compute stream.
-    //  - `on_device_void` only drives jittor's own device switch (ops.set_device
-    //    = accelerator_set). A thread whose CUDA context is still the process
-    //    default then records a device-1 event on a device-0 context, which CUDA
-    //    rejects while the device *indices* jittor compares still agree.
-    //    nccl_init calls both; do the same here.
     BackendStream target = stream;
     if (!target.handle)
         target.handle = accelerator_backend_stream(
@@ -520,21 +537,48 @@ void record_event(BackendEvent event, BackendStream stream) {
 }
 void synchronize_event(BackendEvent event) {
     on_device_void(event.device.index, [&] {
+        checkCudaErrors(cudaSetDevice(event.device.index));
         checkCudaErrors(cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(event.handle)));
+    });
+}
+bool query_event(BackendEvent event) {
+    return on_device(event.device.index, [&] {
+        checkCudaErrors(cudaSetDevice(event.device.index));
+        cudaError_t err = cudaEventQuery(reinterpret_cast<cudaEvent_t>(event.handle));
+        if (err == cudaSuccess) return true;
+        if (err == cudaErrorNotReady) return false;
+        checkCudaErrors(err);
+        return false;
     });
 }
 float elapsed_event(BackendEvent start, BackendEvent end) {
     return on_device(start.device.index, [&] {
+        checkCudaErrors(cudaSetDevice(start.device.index));
         float milliseconds = 0;
-        checkCudaErrors(cudaEventElapsedTime(&milliseconds, reinterpret_cast<cudaEvent_t>(start.handle),
-                                            reinterpret_cast<cudaEvent_t>(end.handle)));
+        cudaError_t err = cudaEventElapsedTime(
+            &milliseconds,
+            reinterpret_cast<cudaEvent_t>(start.handle),
+            reinterpret_cast<cudaEvent_t>(end.handle));
+        if (err == cudaErrorNotReady) {
+            checkCudaErrors(cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(end.handle)));
+            err = cudaEventElapsedTime(
+                &milliseconds,
+                reinterpret_cast<cudaEvent_t>(start.handle),
+                reinterpret_cast<cudaEvent_t>(end.handle));
+        }
+        checkCudaErrors(err);
         return milliseconds;
     });
 }
 void wait_event(BackendStream stream, BackendEvent event) {
-    on_device_void(stream.device.index, [&] {
-        LaunchErrorScope error_scope(stream.device, true, reinterpret_cast<uintptr_t>(stream.handle));
-        checkCudaErrors(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream.handle),
+    BackendStream target = stream;
+    if (!target.handle)
+        target.handle = accelerator_backend_stream(
+            target.device.index, BackendStreamKind::Compute);
+    on_device_void(target.device.index, [&] {
+        checkCudaErrors(cudaSetDevice(target.device.index));
+        LaunchErrorScope error_scope(target.device, true, reinterpret_cast<uintptr_t>(target.handle));
+        checkCudaErrors(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(target.handle),
                                           reinterpret_cast<cudaEvent_t>(event.handle), 0));
     });
 }
@@ -811,10 +855,12 @@ BackendOps make_cuda_backend() {
     ops.stream_create = create_stream;
     ops.stream_destroy = destroy_stream;
     ops.stream_synchronize = synchronize_stream;
+    ops.stream_query = query_stream;
     ops.event_create = create_event;
     ops.event_destroy = destroy_event;
     ops.event_record = record_event;
     ops.event_synchronize = synchronize_event;
+    ops.event_query = query_event;
     ops.event_elapsed = elapsed_event;
     ops.stream_wait_event = wait_event;
     ops.host_callback = host_callback;

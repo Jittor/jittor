@@ -219,7 +219,7 @@ PyObject* grad_optional_prepare(VarHolder* loss,
 }
 
 bool try_optimizer_copies(PyObject* targets, PyObject* values) {
-    if (!no_grad || graph_capture_active() || !runtime_use_cuda()
+    if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
             || !PyList_CheckExact(targets) || !PyList_CheckExact(values))
         return false;

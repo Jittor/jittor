@@ -109,10 +109,12 @@ struct BackendOps {
     void* (*stream_create)(int, bool) = nullptr;
     void (*stream_destroy)(BackendStream) = nullptr;
     void (*stream_synchronize)(BackendStream) = nullptr;
+    bool (*stream_query)(BackendStream) = nullptr;
     void* (*event_create)(int, bool) = nullptr;
     void (*event_destroy)(BackendEvent) = nullptr;
     void (*event_record)(BackendEvent, BackendStream) = nullptr;
     void (*event_synchronize)(BackendEvent) = nullptr;
+    bool (*event_query)(BackendEvent) = nullptr;
     float (*event_elapsed)(BackendEvent, BackendEvent) = nullptr;
     void (*stream_wait_event)(BackendStream, BackendEvent) = nullptr;
     void (*host_callback)(BackendStream, void (*)(void*), void*) = nullptr;
