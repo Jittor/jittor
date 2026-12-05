@@ -904,13 +904,15 @@ def _prims_elementwise_dtypes(*args, type_promotion_kind):
         if name == "bool":
             result_dtype = target.int64
             name = "int64"
-    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.COMPLEX_TO_FLOAT:
+    computation_dtype = result_dtype
+    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.COMPLEX_TO_FLOAT:
         if name == "complex64":
             result_dtype = target.float32
         elif name == "complex128":
             result_dtype = target.float64
-    computation_dtype = result_dtype
-    if type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT and name in ("float16", "bfloat16"):
+        elif name in ("float16", "bfloat16"):
+            computation_dtype = target.float32
+    elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT and name in ("float16", "bfloat16"):
         computation_dtype = target.float32
     elif type_promotion_kind is ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT and name in ("float16", "bfloat16"):
         computation_dtype = target.float32

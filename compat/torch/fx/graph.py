@@ -396,14 +396,7 @@ class Graph(object):
                     items += ","
                 return "(%s)" % items
             if isinstance(a, dict):
-                parts = []
-                for k, v in a.items():
-                    if isinstance(k, str) and k.isidentifier() \
-                            and not keyword.iskeyword(k):
-                        parts.append("%s=%s" % (k, fmt(v)))
-                    else:
-                        parts.append("**{%r: %s}" % (k, fmt(v)))
-                return ", ".join(parts)
+                return "{%s}" % ", ".join("%r: %s" % (k, fmt(v)) for k, v in a.items())
             if isinstance(a, slice):
                 return "%s(%s, %s, %s)" % (
                     global_name(slice), fmt(a.start), fmt(a.stop), fmt(a.step))

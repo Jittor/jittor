@@ -807,7 +807,76 @@ class CrossMapLRN2d(nn.Module):
     def execute(self, input):
         if input.ndim != 4:
             raise ValueError(f"CrossMapLRN2d expects 4D input (N, C, H, W), got {input.ndim}D")
-        return _local_response_norm(input, self.size, self.alpha, self.beta, float(self.k))
+        from jittor._core.var import device_scope_like
+        size = self.size
+        alpha = self.alpha
+        beta = self.beta
+        k = float(self.k)
+
+        class _CrossMapLRN2dFn(jt.Function):
+            def execute(self, x):
+                with device_scope_like(x, prefer_reference=True):
+                    channels = int(x.shape[1])
+                    if channels == 0:
+                        self.x = x
+                        self.scale = jt.empty_like(x)
+                        self.out = x.clone()
+                        return self.out
+                    sq = x * x
+                    pre_pad = int((size - 1) / 2 + 1)
+                    pre_pad_crop = min(pre_pad, channels)
+                    cur = sq[:, 0:1, :, :]
+                    for c in range(1, pre_pad_crop):
+                        cur = cur + sq[:, c:c + 1, :, :]
+                    slices = [cur]
+                    for c in range(1, channels):
+                        if c < channels - pre_pad + 1:
+                            cur = cur + sq[:, c + pre_pad - 1:c + pre_pad, :, :]
+                        if c > pre_pad:
+                            cur = cur - sq[:, c - pre_pad:c - pre_pad + 1, :, :]
+                        slices.append(cur)
+                    window_sum = jt.concat(slices, dim=1) if len(slices) > 1 else slices[0]
+                    scale = window_sum * (alpha / size) + k
+                    out = x * (scale ** (-beta))
+                self.x = x
+                self.scale = scale
+                self.out = out
+                return out
+
+            def grad(self, grad_output):
+                with device_scope_like(grad_output, prefer_reference=True):
+                    x = self.x
+                    scale = self.scale
+                    out = self.out
+                    channels = int(x.shape[1])
+                    if channels == 0:
+                        return grad_output.clone()
+                    ratio = grad_output * out / scale
+                    inv_pre_pad = int(size - (size - 1) / 2)
+                    pad_left = inv_pre_pad - 1
+                    pad_right = size - inv_pre_pad
+                    parts = []
+                    if pad_left > 0:
+                        parts.append(jt.zeros((x.shape[0], pad_left, x.shape[2], x.shape[3]), dtype=ratio.dtype))
+                    parts.append(ratio)
+                    if pad_right > 0:
+                        parts.append(jt.zeros((x.shape[0], pad_right, x.shape[2], x.shape[3]), dtype=ratio.dtype))
+                    padded = jt.concat(parts, dim=1) if len(parts) > 1 else parts[0]
+                    base_grad = grad_output * (scale ** (-beta))
+                    cache_ratio = 2.0 * alpha * beta / size
+                    accum = jt.zeros((x.shape[0], 1, x.shape[2], x.shape[3]), dtype=ratio.dtype)
+                    for c in range(size - 1):
+                        accum = accum + padded[:, c:c + 1, :, :]
+                    grad_slices = []
+                    for c in range(channels):
+                        accum = accum + padded[:, c + size - 1:c + size, :, :]
+                        grad_slices.append(
+                            base_grad[:, c:c + 1, :, :] - cache_ratio * x[:, c:c + 1, :, :] * accum
+                        )
+                        accum = accum - padded[:, c:c + 1, :, :]
+                    return jt.concat(grad_slices, dim=1) if len(grad_slices) > 1 else grad_slices[0]
+
+        return _CrossMapLRN2dFn.apply(input)
 
     def extra_repr(self):
         return f"{self.size}, alpha={self.alpha}, beta={self.beta}, k={self.k}"
@@ -844,7 +913,8 @@ def _alpha_dropout_fn(input, p=0.5, training=False, inplace=False):
         return input
     target = get_install_context(jt).target_namespace
     if p == 1.0:
-        out = (input * 0).cast(input.dtype)
+        with device_scope_like(input):
+            out = (input * jt.array(0.0, dtype=input.dtype)).cast(input.dtype)
         if inplace:
             from ..tensor.method_api import _ip
             return _ip(input, out, preserve_storage=True)
@@ -897,7 +967,9 @@ def _dropout3d_fn(input, p=0.5, training=True, inplace=False):
     if not training or p == 0.0:
         return input
     if p == 1.0:
-        out = (input * 0).cast(input.dtype)
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input):
+            out = (input * jt.array(0.0, dtype=input.dtype)).cast(input.dtype)
         if inplace:
             from ..tensor.method_api import _ip
             return _ip(input, out, preserve_storage=True)
@@ -928,7 +1000,9 @@ def _dropout1d_fn(input, p=0.5, training=True, inplace=False):
     if not training or p == 0.0:
         return input
     if p == 1.0:
-        out = (input * 0).cast(input.dtype)
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input):
+            out = (input * jt.array(0.0, dtype=input.dtype)).cast(input.dtype)
         if inplace:
             from ..tensor.method_api import _ip
             return _ip(input, out, preserve_storage=True)
@@ -1006,8 +1080,6 @@ class ReplicationPad1d(nn.Module):
             self.padding = (int(padding[0]), int(padding[1]))
         else:
             raise TypeError(f"ReplicationPad1d padding must be an int or 2-tuple, got {padding!r}")
-        if self.padding[0] < 0 or self.padding[1] < 0:
-            raise ValueError(f"padding must be non-negative, got {self.padding}")
 
     def execute(self, input):
         if input.ndim not in (2, 3):
@@ -1017,10 +1089,15 @@ class ReplicationPad1d(nn.Module):
         pl, pr = self.padding
         L = int(input.shape[-1])
         out_len = L + pl + pr
+        if out_len <= 0:
+            raise RuntimeError(
+                f"Output size ({out_len}) is too small for ReplicationPad1d with input length {L} and padding {self.padding}"
+            )
         r = pl + L - 1
+        d = input.ndim - 1
         out_shape = list(input.shape[:-1]) + [out_len]
-        dims = [f"i{k}" for k in range(input.ndim - 1)] + [
-            f"i{input.ndim - 1}<{pl} ? 0 : i{input.ndim - 1} > {r} ? {L - 1} : i{input.ndim - 1}-{pl}"
+        dims = [f"i{k}" for k in range(d)] + [
+            f"i{d} < ({pl}) ? 0 : (i{d} > ({r}) ? {L - 1} : (i{d} - ({pl})))"
         ]
         return input.reindex(out_shape, dims)
 
@@ -1388,11 +1465,12 @@ class Transformer(nn.Module):
     @staticmethod
     def generate_square_subsequent_mask(sz, device=None, dtype=None):
         # upper-triangular -inf mask (additive), like torch
-        from jittor._core.dtypes import dtype_for_compute
-        if dtype is not None:
-            dtype_for_compute(dtype)
-        m = _jtm.triu(_jtm.ones((sz, sz)), 1) * (-1e30)
-        return m
+        target = get_install_context(jt).target_namespace
+        dt = dtype if dtype is not None else target.get_default_dtype()
+        return target.triu(
+            target.full((sz, sz), float("-inf"), dtype=dt, device=device),
+            diagonal=1,
+        )
 
 
 class SyncBatchNorm(nn.BatchNorm):
@@ -1678,7 +1756,7 @@ def _fractional_starts_1d(in_size, out_size, k, u_col, device):
             f"kernel size ({k}) cannot be larger than input spatial size ({in_size})"
         )
     if out_size == 1:
-        return target.zeros((u_col.shape[0], u_col.shape[1], 1), dtype=target.int64, device=device)
+        return target.full((u_col.shape[0], u_col.shape[1], 1), max_start, dtype=target.int64, device=device)
     alpha = float(max_start) / float(out_size - 1)
     idx = target.arange(out_size, dtype=target.float64, device=device).reshape((1, 1, out_size))
     u = u_col.to(dtype=target.float64, device=device).unsqueeze(-1)
@@ -1849,9 +1927,9 @@ def _parallel_scatter_kwargs(inputs, kwargs, target_gpus, dim=0):
     inputs = _parallel_scatter(inputs, target_gpus, dim) if inputs else ()
     kwargs = _parallel_scatter(kwargs, target_gpus, dim) if kwargs else ()
     if len(inputs) < len(kwargs):
-        inputs = inputs + (() for _ in range(len(kwargs) - len(inputs)))
+        inputs = tuple(inputs) + tuple(() for _ in range(len(kwargs) - len(inputs)))
     elif len(kwargs) < len(inputs):
-        kwargs = kwargs + ({} for _ in range(len(inputs) - len(kwargs)))
+        kwargs = tuple(kwargs) + tuple({} for _ in range(len(inputs) - len(kwargs)))
     return tuple(inputs), tuple(kwargs)
 
 

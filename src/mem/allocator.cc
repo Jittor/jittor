@@ -541,6 +541,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
             auto* v = members[i];
             v->mem_ptr = (char*)a.ptr + offsets[i];
             v->storage_offset_bytes = offsets[i];
+            v->storage_capacity_bytes = static_cast<int64>(a.size);
             v->allocation = a.allocation;
             v->allocator = allocator;
         }

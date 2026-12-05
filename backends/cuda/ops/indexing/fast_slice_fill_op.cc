@@ -10,7 +10,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 namespace {
 inline int slice_fill_dtype_id(NanoString dt) {
@@ -33,7 +33,7 @@ FastSliceFillOp::FastSliceFillOp(
     bool version_recorded
 ) : x(x), out(nullptr), starts(starts), lens(lens), steps(steps), fill_val(fill_val),
     version_recorded(version_recorded) {
-    bool grad_free = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    bool grad_free = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     USER_CHECK(grad_free) << "fast_slice_fill requires no_grad or non-differentiable target";
     USER_CHECK(construction_target_backend(x) == BackendId::Cuda)
         << "fast_slice_fill requires CUDA";

@@ -11,7 +11,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_lp_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -51,7 +51,7 @@ FastLinalgPairOp::FastLinalgPairOp(Var* a, Var* b, int d, int mode)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, a->dtype());
-    bool grad_off = no_grad
+    bool grad_off = runtime_flag_no_grad()
         || ((a->is_stop_grad() || a->flag(VarFlags::_requires_grad_disabled))
             && (b->is_stop_grad() || b->flag(VarFlags::_requires_grad_disabled)));
     if (!grad_off) {

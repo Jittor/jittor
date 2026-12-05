@@ -22,6 +22,7 @@
 #include "runtime/submission_pipeline.h"
 #include "runtime/backend.h"
 #include "runtime/backend_fallback.h"
+#include "runtime/backend_streams.h"
 #include "ops/op_register.h"
 #include "ops/composite/contiguous_op.h"
 #include "core/executor.h"
@@ -60,7 +61,7 @@ DEFINE_FLAG(int, exec_called, 0, "exec sync called");
 DEFINE_FLAG(int, async_execution, 1, "Run an auto-flushed inference or training-forward batch on a worker thread while Python keeps building the graph, where admitted by the CUDA or ACL backend policy. ACL requires `backend_fallback=error`. Every executor entry, and so every read of a Var's data, waits for it first. See runtime/async_exec.h. Backward graph construction stays on the calling thread. 0 executes every batch on the calling thread. Without the worker such a flush also has to carry `auto_flush_bytes` of output to be taken; with it, any auto-flush is. On ACL nothing is auto-flushed at all unless the worker takes it (`async_auto_flush_only`): an inline flush there was measured slower at every batch size.");
 DEFINE_FLAG(int, async_flush_ops, 64, "With `async_execution`, such a graph is also flushed to the worker when a module call returns and this many operators have been created since the last flush (`auto_flush_ops` still applies between). 0 flushes at `auto_flush_ops` only.");
 DECLARE_FLAG(int, async_min_caller_us);
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
@@ -103,7 +104,7 @@ static bool worker_admits_accelerator() {
 // submission (`async_admits_grad`). The backward's own
 // construction window is excluded either way, in `auto_flush`.
 static bool worker_admits_grad() {
-    return no_grad
+    return runtime_flag_no_grad()
         || backend_ops(accelerator_backend_id()).execution.async_admits_grad;
 }
 
@@ -136,7 +137,7 @@ void Executor::auto_flush() {
     // a little more before entering the executor and waiting on it. Bound
     // the extension in operators. Explicit synchronization still submits
     // its roots immediately, and capture keeps its fixed boundaries.
-    if (deferrable && no_grad && !keep_graph && lazy_execution
+    if (deferrable && runtime_flag_no_grad() && !keep_graph && lazy_execution
             && accelerator_backend_id() == BackendId::Cuda
             && async_exec_inflight.load(std::memory_order_acquire)
             && Op::number_of_created_ops - pipeline.last_run_ops
@@ -171,7 +172,7 @@ void Executor::auto_flush() {
         // In inference a storage view can be consumed as a slice of a
         // pending expression. Submitting the view early writes the entire
         // expression even when all of its consumers read individual slices.
-        if (no_grad) {
+        if (runtime_flag_no_grad()) {
             while (op && op->is_storage_view() && op->inputs().size() == 1)
                 op = op->inputs().front()->input();
         }
@@ -798,7 +799,8 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     plan.epoch.reset();
 
     // == phases 6-7: execution plan -> executed kernels ==
-    if (may_defer && !device_sync && may_run_async(plan)) {
+    if (may_defer && !device_sync && !backend_compute_stream_has_active_user_stream()
+            && may_run_async(plan)) {
         // On the worker, while this thread returns to building the graph. The
         // bindings this thread is inside of keep running C++ after it returns,
         // so they take the graph lock first.

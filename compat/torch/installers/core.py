@@ -1192,12 +1192,60 @@ def is_grad_enabled():
 
 
 def is_inference_mode_enabled():
-    return bool(getattr(jt.flags, "no_grad", 0))
+    return not is_grad_enabled()
+
+
+def _set_no_grad_flag(disabled):
+    jt.flags.no_grad = 1 if disabled else 0
+
+
+class _SetGradEnabled:
+    """Context manager, bare toggle, and decorator matching ``torch.set_grad_enabled``."""
+
+    def __init__(self, mode):
+        self.prev = is_grad_enabled()
+        self.mode = bool(mode)
+        _set_no_grad_flag(not self.mode)
+
+    def __enter__(self):
+        _set_no_grad_flag(not self.mode)
+        return None
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _set_no_grad_flag(not self.prev)
+        return False
+
+    def __call__(self, func):
+        _set_no_grad_flag(not self.prev)
+        import functools
+        import inspect
+        from ..grad import _ScopedGenerator
+
+        if inspect.isgeneratorfunction(func):
+            scope_factory = self.clone
+
+            @functools.wraps(func)
+            def gen_wrapped(*args, **kwargs):
+                return _ScopedGenerator(func(*args, **kwargs), scope_factory)
+
+            return gen_wrapped
+
+        @functools.wraps(func)
+        def wrapped(*args, **kwargs):
+            with self.clone():
+                return func(*args, **kwargs)
+
+        return wrapped
+
+    def clone(self):
+        return _SetGradEnabled(self.mode)
+
+    def __repr__(self):
+        return f"set_grad_enabled(mode={self.mode})"
 
 
 def set_grad_enabled(mode):
-    owner = _misc_context().jittor_module
-    return owner.enable_grad() if mode else owner.no_grad()
+    return _SetGradEnabled(mode)
 
 
 def get_autocast_gpu_dtype(*args, **kwargs):

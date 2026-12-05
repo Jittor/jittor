@@ -1664,19 +1664,74 @@ def _load_cuda_library(name):
     setup_cuda_lib(name, extra_flags=link_flags)
 
 
+def _discover_wheel_cusolver():
+    """Locate optional NVIDIA cusolver wheel headers and shared library."""
+    import importlib.util
+    for mod_name in ("nvidia.cusolver", "nvidia.cu13"):
+        try:
+            spec = importlib.util.find_spec(mod_name)
+        except (ImportError, ValueError, ModuleNotFoundError):
+            spec = None
+        locs = getattr(spec, "submodule_search_locations", None) if spec is not None else None
+        if not locs:
+            continue
+        for base in locs:
+            inc_dir = os.path.join(base, "include")
+            lib_dir = os.path.join(base, "lib")
+            if not os.path.isfile(os.path.join(inc_dir, "cusolverDn.h")):
+                continue
+            for soname in ("libcusolver.so.12", "libcusolver.so.11", "libcusolver.so"):
+                cand = os.path.join(lib_dir, soname)
+                if os.path.isfile(cand):
+                    return inc_dir, cand
+    return None, None
+
+
 def setup_cusolver():
-    """The dense cuSOLVER ops behind CUDA ``linalg.solve``/``inv``/``qr``.
+    """The dense cuSOLVER ops behind CUDA ``linalg.solve``/``inv``/``qr``/``cholesky_ex``/``svd``.
 
     Loaded on first use, not with the libraries ``setup_cuda_extern`` loads:
     only linear algebra needs it. Declined, not failed, where cuSOLVER is not
-    part of the toolchain: the NVIDIA wheel stack (``cuda_wheel``) does not
-    carry it, and Corex is not known to. The linalg frontend then keeps its
-    CuPy callbacks.
+    installed (or on Corex). When running on an NVIDIA wheel stack, uses the
+    optional ``nvidia-cusolver-cu12`` / ``nvidia-cusolver`` wheel if present.
     """
     if not has_cuda or not is_cuda or has_corex:
         return
     if cuda_wheel_stack:
-        LOG.v("cuSOLVER is not part of the CUDA wheel stack; linalg keeps its CuPy path")
+        extra_inc, cusolver_so = _discover_wheel_cusolver()
+        if not extra_inc or not cusolver_so:
+            LOG.v("cuSOLVER is not installed in the CUDA wheel stack; linalg keeps its fallback path")
+            return
+        for dep in ("cudart", "nvJitLink", "cublasLt", "cublas", "cusparse"):
+            try:
+                preload_cuda_library(dep, required=False)
+            except (RuntimeError, OSError):
+                pass
+        ctypes.CDLL(cusolver_so, dlopen_flags)
+        link_flags = library_resource("cuda_extern", "link_flags")
+        if link_flags is None:
+            setup_cuda_extern()
+            if get_library("cusolver") is not None:
+                return
+            link_flags = library_resource("cuda_extern", "link_flags") or ""
+        cuda_root = backend_root(jittor_path, "cuda")
+        jt_cuda_include = os.path.join(cuda_root, "include")
+        jt_culib_include = os.path.join(cuda_root, "libraries", "cusolver", "include")
+        culib_src_files = _cuda_library_sources("cusolver")
+        if not culib_src_files:
+            return
+        cs_link = cuda_library_link_flags("cusolver", cusolver_so)
+        culib = compile_custom_ops(
+            culib_src_files,
+            return_module=True,
+            backend="accelerator",
+            extra_flags=(
+                f' -I"{jt_cuda_include}" -I"{jt_culib_include}" -I"{extra_inc}" '
+                f'{cuda_sdk_flags} {cs_link} {link_flags} '
+            ),
+        )
+        register_library("cusolver", culib)
+        LOG.vv("Get cusolver_ops: " + str(dir(culib.ops)))
         return
     _load_cuda_library("cusolver")
 

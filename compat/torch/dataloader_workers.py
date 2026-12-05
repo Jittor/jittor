@@ -53,10 +53,16 @@ def _worker_environment():
     return env
 
 
+class UnsupportedProcessBatchError(RuntimeError):
+    """Raised when a worker produces a batch that cannot use CPU process IPC."""
+
+
 class ProcessPrefetch:
-    def __init__(self, loader, indices, seed):
+    def __init__(self, loader, indices, seed, first_indices=None):
         self.indices = indices
-        self.maximum = max(1, int(loader.num_workers)) * max(1, int(loader.prefetch_factor or 2))
+        self._iterable_dataset = bool(getattr(loader, '_iterable_dataset', False))
+        self._num_workers = max(1, int(loader.num_workers))
+        self.maximum = self._num_workers * max(1, int(loader.prefetch_factor or 2))
         self.timeout = float(loader.timeout or 0)
         self.persistent = bool(loader.persistent_workers)
         self.results = queue.Queue()
@@ -64,9 +70,15 @@ class ProcessPrefetch:
         self.current = self.sent = self.active = 0
         self.actors = []
         self.closed = False
+        self._booted_workers = 0
+        self._ready_workers = 0
+        self._primed = False
+        self._exhausted_workers = set()
+        self._worker_of_req = {}
+        self._rr = 0
         environment = _worker_environment()
         try:
-            for worker_id in range(int(loader.num_workers)):
+            for worker_id in range(self._num_workers):
                 parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                 try:
                     process = subprocess.Popen(
@@ -79,14 +91,29 @@ class ProcessPrefetch:
                     child.close()
                 actor = (parent, process)
                 self.actors.append(actor)
-                configuration = dict(dataset=loader.dataset, collate_fn=loader.collate_fn,
-                                     batch_size=loader.batch_size, _iterable_dataset=False,
-                                     num_workers=loader.num_workers, worker_init_fn=loader.worker_init_fn,
-                                     worker_id=worker_id, seed=seed + worker_id)
+                configuration = dict(
+                    dataset=loader.dataset,
+                    collate_fn=loader.collate_fn,
+                    batch_size=loader.batch_size,
+                    drop_last=bool(getattr(loader, 'drop_last', False)),
+                    _iterable_dataset=self._iterable_dataset,
+                    num_workers=self._num_workers,
+                    worker_init_fn=loader.worker_init_fn,
+                    worker_id=worker_id,
+                    seed=seed + worker_id,
+                )
                 send_frame(parent, 'initialize', None, configuration)
                 threading.Thread(target=self._receive, args=(actor,), daemon=True,
                                  name='jt-loader-io-%d' % worker_id).start()
-            self._fill()
+            if self._iterable_dataset:
+                self._dispatch_one_iterable()
+            elif first_indices is not None:
+                send_frame(self.actors[0][0], 'fetch', 0, first_indices)
+                self.sent = 1
+                self.active = 1
+            else:
+                self._primed = True
+                self._fill()
         except BaseException:
             self.close()
             raise
@@ -113,7 +140,26 @@ class ProcessPrefetch:
         finally:
             mappings.clear()
 
+    def _dispatch_one_iterable(self):
+        n = len(self.actors)
+        for _ in range(n):
+            worker_id = self._rr % n
+            self._rr += 1
+            if worker_id not in self._exhausted_workers:
+                req = self.sent
+                self._worker_of_req[req] = worker_id
+                send_frame(self.actors[worker_id][0], 'fetch', req, None)
+                self.sent += 1
+                self.active += 1
+                return True
+        return False
+
     def _fill(self):
+        if self._iterable_dataset:
+            while self.active < self.maximum:
+                if not self._dispatch_one_iterable():
+                    return
+            return
         while self.active < self.maximum:
             try:
                 indices = next(self.indices)
@@ -134,46 +180,140 @@ class ProcessPrefetch:
                 if process.poll() is not None]
         if dead:
             raise RuntimeError('DataLoader worker processes exited: %s' % (dead,))
-        self.indices = iter(batch_sampler)
         self.current = self.sent = 0
+        self._primed = True
+        if self._iterable_dataset:
+            self._exhausted_workers.clear()
+            self._worker_of_req.clear()
+            self._rr = 0
+            for channel, _ in self.actors:
+                send_frame(channel, 'reset', None, None)
+        else:
+            self.indices = iter(batch_sampler)
         # Batch indices can restart after a drain. Shared-memory slot IDs are
         # independent and retain their leases across epochs.
         self._fill()
         return True
 
-    def __next__(self):
-        if self.active == 0:
-            if not self.persistent:
-                self.close()
-            raise StopIteration
-        deadline = time.monotonic() + self.timeout if self.timeout else None
-        try:
-            while self.current not in self.pending:
-                remaining = .25 if deadline is None else min(.25, deadline - time.monotonic())
-                if remaining <= 0:
+    def _wait_workers_booted(self, deadline=None):
+        boot_deadline = deadline if deadline is not None else (time.monotonic() + 60.0)
+        while self._booted_workers < len(self.actors):
+            remaining = min(0.25, boot_deadline - time.monotonic())
+            if remaining <= 0:
+                if deadline is not None:
                     raise RuntimeError('DataLoader timed out after %s seconds' % self.timeout)
-                try:
-                    frame = self.results.get(timeout=remaining)
-                except queue.Empty:
-                    dead = [(process.pid, process.poll()) for _, process in self.actors
-                            if process.poll() is not None]
-                    if dead:
-                        raise RuntimeError('DataLoader worker processes exited: %s' % (dead,))
-                    continue
-                if isinstance(frame, tuple):
-                    raise RuntimeError('DataLoader worker channel failed: %s' % (frame,))
-                if frame.kind == 'ready':
-                    continue
-                if frame.kind == 'error' and frame.index is None:
-                    _raise_worker_error(frame.decode())
-                self.pending[frame.index] = frame
-            frame = self.pending.pop(self.current)
-            self.current += 1
-            self.active -= 1
-            self._fill()
-            if frame.kind == 'error':
+                raise RuntimeError('DataLoader timed out waiting for worker processes to start')
+            try:
+                frame = self.results.get(timeout=remaining)
+            except queue.Empty:
+                dead = [(process.pid, process.poll()) for _, process in self.actors
+                        if process.poll() is not None]
+                if dead:
+                    raise RuntimeError('DataLoader worker processes exited: %s' % (dead,))
+                continue
+            if isinstance(frame, tuple):
+                raise RuntimeError('DataLoader worker channel failed: %s' % (frame,))
+            if frame.kind == 'booted':
+                self._booted_workers += 1
+                continue
+            if frame.kind == 'ready':
+                self._ready_workers += 1
+                continue
+            if frame.kind == 'error' and frame.index is None:
                 _raise_worker_error(frame.decode())
-            return decode_batch(frame.decode())
+            if frame.kind == 'done':
+                wid = self._worker_of_req.get(frame.index)
+                if wid is not None:
+                    self._exhausted_workers.add(wid)
+            self.pending[frame.index] = frame
+
+    def _wait_workers_ready(self, deadline=None):
+        while self._ready_workers < len(self.actors):
+            remaining = 0.25 if deadline is None else min(0.25, deadline - time.monotonic())
+            if remaining <= 0:
+                raise RuntimeError('DataLoader timed out after %s seconds' % self.timeout)
+            try:
+                frame = self.results.get(timeout=remaining)
+            except queue.Empty:
+                dead = [(process.pid, process.poll()) for _, process in self.actors
+                        if process.poll() is not None]
+                if dead:
+                    raise RuntimeError('DataLoader worker processes exited: %s' % (dead,))
+                continue
+            if isinstance(frame, tuple):
+                raise RuntimeError('DataLoader worker channel failed: %s' % (frame,))
+            if frame.kind == 'booted':
+                self._booted_workers += 1
+                continue
+            if frame.kind == 'ready':
+                self._ready_workers += 1
+                continue
+            if frame.kind == 'error' and frame.index is None:
+                _raise_worker_error(frame.decode())
+            if frame.kind == 'done':
+                wid = self._worker_of_req.get(frame.index)
+                if wid is not None:
+                    self._exhausted_workers.add(wid)
+            self.pending[frame.index] = frame
+
+    def __next__(self):
+        try:
+            deadline = time.monotonic() + self.timeout if self.timeout else None
+            if self._booted_workers < len(self.actors):
+                self._wait_workers_booted(deadline=deadline)
+            if self._ready_workers < len(self.actors):
+                self._wait_workers_ready(deadline=deadline)
+            while True:
+                if self.active == 0:
+                    if not self.persistent:
+                        self.close()
+                    raise StopIteration
+                if deadline is None and self.timeout:
+                    deadline = time.monotonic() + self.timeout
+                while self.current not in self.pending:
+                    remaining = .25 if deadline is None else min(.25, deadline - time.monotonic())
+                    if remaining <= 0:
+                        raise RuntimeError('DataLoader timed out after %s seconds' % self.timeout)
+                    try:
+                        frame = self.results.get(timeout=remaining)
+                    except queue.Empty:
+                        dead = [(process.pid, process.poll()) for _, process in self.actors
+                                if process.poll() is not None]
+                        if dead:
+                            raise RuntimeError('DataLoader worker processes exited: %s' % (dead,))
+                        continue
+                    if isinstance(frame, tuple):
+                        raise RuntimeError('DataLoader worker channel failed: %s' % (frame,))
+                    if frame.kind == 'booted':
+                        self._booted_workers += 1
+                        continue
+                    if frame.kind == 'ready':
+                        self._ready_workers += 1
+                        continue
+                    if frame.kind == 'error' and frame.index is None:
+                        _raise_worker_error(frame.decode())
+                    if frame.kind == 'done':
+                        wid = self._worker_of_req.get(frame.index)
+                        if wid is not None:
+                            self._exhausted_workers.add(wid)
+                    self.pending[frame.index] = frame
+                frame = self.pending.pop(self.current)
+                self._worker_of_req.pop(self.current, None)
+                self.current += 1
+                self.active -= 1
+                if not self._primed:
+                    self._primed = True
+                if frame.kind == 'unsupported':
+                    raise UnsupportedProcessBatchError('batch requires main-thread fallback')
+                if frame.kind == 'done':
+                    self._fill()
+                    continue
+                self._fill()
+                if frame.kind == 'error':
+                    _raise_worker_error(frame.decode())
+                return decode_batch(frame.decode())
+        except StopIteration:
+            raise
         except BaseException:
             self.close()
             raise

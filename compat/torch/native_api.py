@@ -336,6 +336,11 @@ class NativeOperation:
                     result = (result[0],) + tuple(value.int64() for value in result[1:])
                 return result
             result = implementation(*args, **kwargs)
+            if (self._operation_key == "linalg.svd" and isinstance(result, tuple)
+                    and len(result) == 3 and hasattr(result[1], "dtype")):
+                from jittor._core.dtypes import dtype_name as _dt_name
+                if _dt_name(result[1].dtype).startswith("complex"):
+                    result = type(result)(result[0], result[1].real, result[2])
             if out_target is not None:
                 if self._operation_key in ("atan2", "arctan2", "hypot"):
                     from .installers.core import _write_tensor_out

@@ -47,7 +47,7 @@
 namespace jittor {
 
 DECLARE_FLAG(int, auto_flush_ops);
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
@@ -195,12 +195,12 @@ inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool c
     if (vh->view) {
         if (v->storage_offset_bytes != 0) return false;
         v->refresh_alias_requires_grad();
-        if (!no_grad && v->autograd_alias && !v->autograd_alias->created_without_grad
+        if (!runtime_flag_no_grad() && v->autograd_alias && !v->autograd_alias->created_without_grad
                 && v->autograd_alias->source
                 && v->autograd_alias->creation_version != *v->autograd_alias->version)
             return false;
     }
-    if (check_grad && !no_grad && !v->is_stop_grad()
+    if (check_grad && !runtime_flag_no_grad() && !v->is_stop_grad()
             && !v->flag(VarFlags::_requires_grad_disabled)) return false;
     if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda()) return false;
     if (!v->is_contiguous() || v->device_id < 0 || v->num <= 0) return false;

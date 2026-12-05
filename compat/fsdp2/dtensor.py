@@ -51,7 +51,7 @@ class DeviceMesh:
             self._axis_groups((axis,))
 
     def _axis_groups(self, axes):
-        from jittor.distributed.process_group import ProcessGroup
+        from jittor.distributed.process_group import ProcessGroup, get_default_group
 
         root = self._root
         axes = tuple(axes)
@@ -64,7 +64,7 @@ class DeviceMesh:
             group = root._group_cache.get(ranks)
             if group is None:
                 if ranks == tuple(range(common._world_size())):
-                    group = ProcessGroup(name="mesh_world")
+                    group = get_default_group()
                 else:
                     group = ProcessGroup(ranks, name="mesh_" + "_".join(map(str, ranks)))
                     if root._init_backend:
@@ -288,6 +288,180 @@ class _DTensorSizeMethod:
         return self.shape[dim]
 
 
+def _split_ranges(length, parts):
+    base = (length + parts - 1) // parts
+    ranges = []
+    start = 0
+    for _ in range(parts):
+        end = min(start + base, length)
+        ranges.append((start, end))
+        start = end
+    return ranges
+
+
+def _infer_global_shape(local_shape, mesh, placements):
+    shape = [int(d) for d in local_shape]
+    mesh_arr = np.asarray(mesh.mesh)
+    for mesh_dim, placement in enumerate(placements):
+        if isinstance(placement, Shard) and mesh_dim < mesh_arr.ndim:
+            dim = int(placement.dim)
+            if dim < 0:
+                dim += len(shape)
+            if 0 <= dim < len(shape):
+                shape[dim] *= int(mesh_arr.shape[mesh_dim])
+    return tuple(shape)
+
+
+def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferred=False):
+    from jittor import distributed as _dist
+    if not _dist.is_initialized():
+        raise NotImplementedError(
+            "DTensor.redistribute across multiple ranks requires an initialized process group"
+        )
+    mesh_ranks = np.asarray(mesh.mesh).reshape(-1)
+    world_size = int(mesh_ranks.size)
+    dim = int(placement.dim)
+    if dim < 0:
+        dim += len(global_shape)
+    if dim < 0 or dim >= len(global_shape):
+        raise IndexError("Shard dimension out of range")
+    dim_size = int(global_shape[dim])
+    split_factor = int(getattr(placement, "split_factor", 1))
+    outer_blocks = _split_ranges(dim_size, split_factor)
+    rank_lengths = [0] * world_size
+    block_subranges = []
+    for s0, e0 in outer_blocks:
+        subs = _split_ranges(e0 - s0, world_size)
+        block_subranges.append(subs)
+        for r, (rs, re) in enumerate(subs):
+            rank_lengths[r] += max(0, re - rs)
+    from jittor._core.var import device_scope_like
+    group = mesh.get_group()
+    local_shape = tuple(int(d) for d in local.shape)
+    expected_ndim = len(global_shape)
+    # Exchange rank ndims and local shapes collectively before raising so no rank
+    # can deadlock waiting in all_gather while another rank raises locally.
+    with device_scope_like(local, prefer_reference=True):
+        local_ndim_var = jt.array([len(local_shape)], dtype="int64")
+        gathered_ndims = _dist.all_gather(local_ndim_var, group=group)
+    actual_ndims = [int(v) for v in gathered_ndims.numpy().reshape(-1)]
+    if len(actual_ndims) != world_size or any(nd != expected_ndim for nd in actual_ndims):
+        raise ValueError(
+            f"DTensor local ranks {actual_ndims} do not match global shape {global_shape}"
+        )
+    with device_scope_like(local, prefer_reference=True):
+        local_shape_var = jt.array(list(local_shape), dtype="int64").unsqueeze(0)
+        gathered_shapes = _dist.all_gather(local_shape_var, group=group)
+    all_shapes = [
+        tuple(int(v) for v in row)
+        for row in gathered_shapes.numpy().reshape((world_size, expected_ndim))
+    ]
+    for r, r_shape in enumerate(all_shapes):
+        for axis, expected_size in enumerate(global_shape):
+            if axis != dim and r_shape[axis] != int(expected_size):
+                raise ValueError(
+                    f"DTensor rank {r} local shape {r_shape} disagrees with "
+                    f"global shape {global_shape} on non-sharded axis {axis}"
+                )
+    actual_lengths = [r_shape[dim] for r_shape in all_shapes]
+    cur_len = local_shape[dim]
+    if shape_inferred and len(set(actual_lengths)) > 1:
+        raise ValueError(
+            "DTensor.from_local(..., shape=None) cannot redistribute uneven shards "
+            f"{actual_lengths} along dim {dim}; specify an explicit global shape"
+        )
+    if actual_lengths != rank_lengths:
+        raise ValueError(
+            f"DTensor local shard lengths {actual_lengths} along dim {dim} do not match "
+            f"expected lengths {rank_lengths} for global shape {global_shape}"
+        )
+    max_len = max(rank_lengths) if rank_lengths else 0
+    if cur_len < max_len:
+        pad_shape = list(local.shape)
+        pad_shape[dim] = max_len - cur_len
+        with device_scope_like(local, prefer_reference=True):
+            pad = jt.zeros(pad_shape, dtype=local.dtype)
+            padded = jt.concat([local, pad], dim=dim)
+    else:
+        padded = local
+    gathered = _dist.all_gather(padded.unsqueeze(0), group=group)
+    rank_shards = []
+    for r in range(world_size):
+        sl = [slice(None)] * len(global_shape)
+        sl[dim] = slice(0, rank_lengths[r])
+        rank_shards.append(gathered[r][tuple(sl)])
+    cursors = [0] * world_size
+    ordered = []
+    for subs in block_subranges:
+        for r, (rs, re) in enumerate(subs):
+            seg = re - rs
+            if seg > 0:
+                sl = [slice(None)] * len(global_shape)
+                sl[dim] = slice(cursors[r], cursors[r] + seg)
+                ordered.append(rank_shards[r][tuple(sl)])
+                cursors[r] += seg
+    if not ordered:
+        sl = [slice(None)] * len(global_shape)
+        sl[dim] = slice(0, 0)
+        return jt.Var.copy(local[tuple(sl)])
+    return jt.concat(ordered, dim=dim) if len(ordered) > 1 else jt.Var.copy(ordered[0])
+
+
+def _redistribute_dtensor(dtensor, device_mesh=None, placements=None):
+    src_mesh = getattr(dtensor, "_dtensor_device_mesh", getattr(dtensor, "device_mesh", None))
+    src_pls = tuple(getattr(dtensor, "_dtensor_placements", getattr(dtensor, "placements", (Replicate(),))))
+    local = getattr(dtensor, "_local_tensor", dtensor)
+    shape_inferred = bool(getattr(dtensor, "_dtensor_shape_inferred", False))
+    src_global_shape = tuple(
+        getattr(
+            dtensor,
+            "_dtensor_global_shape",
+            _infer_global_shape(local.shape, src_mesh, src_pls) if src_mesh is not None else tuple(int(d) for d in local.shape),
+        )
+    )
+    dst_mesh = src_mesh if device_mesh is None else device_mesh
+    dst_pls = src_pls if placements is None else tuple(placements)
+
+    same_mesh = (
+        src_mesh is dst_mesh
+        or (
+            src_mesh is not None
+            and dst_mesh is not None
+            and src_mesh.device_type == dst_mesh.device_type
+            and np.array_equal(np.asarray(src_mesh.mesh), np.asarray(dst_mesh.mesh))
+        )
+    )
+    if same_mesh and dst_pls == src_pls:
+        return _mark_dtensor(jt.Var.copy(local), dst_mesh, dst_pls, src_global_shape)
+    if not same_mesh or dst_mesh is None or dst_mesh.ndim != 1 or len(src_pls) != 1 or len(dst_pls) != 1:
+        raise NotImplementedError(
+            "DTensor.redistribute currently supports single-axis redistribution on the same mesh"
+        )
+    if any(isinstance(p, Partial) for p in src_pls + dst_pls):
+        raise NotImplementedError("DTensor.redistribute does not support Partial placements")
+
+    world_size = int(np.asarray(dst_mesh.mesh).size)
+    if world_size <= 1:
+        return _mark_dtensor(jt.Var.copy(local), dst_mesh, dst_pls, src_global_shape)
+
+    src_p = src_pls[0]
+    dst_p = dst_pls[0]
+    if isinstance(src_p, Replicate):
+        full = local
+    elif isinstance(src_p, Shard):
+        full = _all_gather_shard_to_full(
+            local, src_mesh, src_p, src_global_shape, shape_inferred=shape_inferred
+        )
+    else:
+        raise NotImplementedError(f"DTensor.redistribute does not support source placement {src_p!r}")
+
+    if isinstance(dst_p, Replicate):
+        return _mark_dtensor(jt.Var.copy(full), dst_mesh, dst_pls, src_global_shape)
+    if isinstance(dst_p, Shard):
+        return distribute_tensor(full, dst_mesh, dst_pls, src_data_rank=None)
+    raise NotImplementedError(f"DTensor.redistribute does not support target placement {dst_p!r}")
+
+
 def _mark_dtensor(tensor, device_mesh=None, placements=None, global_shape=None):
     mesh = device_mesh or DeviceMesh(
         "cuda" if getattr(jt, "has_cuda", 0) else "cpu", (0,))
@@ -296,8 +470,14 @@ def _mark_dtensor(tensor, device_mesh=None, placements=None, global_shape=None):
     object.__setattr__(tensor, "_dtensor_placements", pls)
     object.__setattr__(tensor, "device_mesh", mesh)
     object.__setattr__(tensor, "placements", pls)
-    shape = tuple(tensor.shape) if global_shape is None else tuple(global_shape)
+    shape_inferred = global_shape is None
+    shape = (
+        _infer_global_shape(tensor.shape, mesh, pls)
+        if shape_inferred
+        else tuple(int(dim) for dim in global_shape)
+    )
     object.__setattr__(tensor, "_dtensor_global_shape", shape)
+    object.__setattr__(tensor, "_dtensor_shape_inferred", shape_inferred)
     object.__setattr__(tensor, "size", _DTensorSizeMethod(shape))
     object.__setattr__(tensor, "_spec", types.SimpleNamespace(mesh=mesh, placements=pls))
     if not callable(getattr(tensor, "to_local", None)):
@@ -307,11 +487,7 @@ def _mark_dtensor(tensor, device_mesh=None, placements=None, global_shape=None):
                            types.MethodType(_full_tensor, tensor))
     if not callable(getattr(tensor, "redistribute", None)):
         def _redistribute(self, device_mesh=None, placements=None, **kwargs):
-            return _mark_dtensor(
-                self,
-                device_mesh or getattr(self, "_dtensor_device_mesh", None),
-                placements or getattr(self, "_dtensor_placements", None),
-            )
+            return _redistribute_dtensor(self, device_mesh=device_mesh, placements=placements)
         object.__setattr__(tensor, "redistribute", types.MethodType(_redistribute, tensor))
     return tensor
 
@@ -341,10 +517,7 @@ class DTensor(metaclass=_DTensorMeta):
         return _full_tensor(self, *args, **kwargs)
 
     def redistribute(self, device_mesh=None, placements=None, **kwargs):
-        self.device_mesh = device_mesh or self.device_mesh
-        self.placements = tuple(placements or self.placements)
-        self._spec = types.SimpleNamespace(mesh=self.device_mesh, placements=self.placements)
-        return self
+        return _redistribute_dtensor(self, device_mesh=device_mesh, placements=placements)
 
     def __getattr__(self, name):
         return getattr(self._local_tensor, name)
@@ -369,11 +542,20 @@ def distribute_tensor(tensor, device_mesh=None, placements=None, src_data_rank=0
         mesh_ranks = np.asarray(mesh.mesh).reshape(-1)
         if common._rank() not in mesh_ranks:
             raise RuntimeError("current rank is not a member of the DTensor mesh")
-        if mesh_ranks.size > 1 and src_data_rank is not None:
-            from jittor.distributed import broadcast
-            tensor = broadcast(
-                tensor, src=int(mesh_ranks[0]), group=mesh.get_group())
-        return _mark_dtensor(tensor, mesh, placement_values, global_shape)
+        if src_data_rank is not None:
+            src_idx = int(src_data_rank)
+            if src_idx < 0 or src_idx >= int(mesh_ranks.size):
+                raise ValueError("src_data_rank must be a valid mesh-local rank")
+            if mesh_ranks.size > 1:
+                from jittor.distributed import broadcast
+                local_tensor = jt.Var.copy(
+                    broadcast(tensor, src=int(mesh_ranks[src_idx]), group=mesh.get_group())
+                )
+            else:
+                local_tensor = jt.Var.copy(tensor)
+        else:
+            local_tensor = jt.Var.copy(tensor)
+        return _mark_dtensor(local_tensor, mesh, placement_values, global_shape)
     if mesh.ndim != 1 or len(placement_values) != 1 or len(shard_placements) != 1:
         raise NotImplementedError("DTensor sharding currently supports one mesh axis")
     dim = shard_placements[0].dim
@@ -392,12 +574,32 @@ def distribute_tensor(tensor, device_mesh=None, placements=None, src_data_rank=0
     # caller broadcast the full sequence before sharding, and a second broadcast
     # here would overwrite a deliberately per-rank buffer with rank 0's copy.
     if src_data_rank is not None:
-        if int(src_data_rank) not in set(int(rank) for rank in mesh_ranks):
-            raise ValueError("src_data_rank must belong to the DeviceMesh")
+        src_idx = int(src_data_rank)
+        if src_idx < 0 or src_idx >= world_size:
+            raise ValueError("src_data_rank must be a valid mesh-local rank")
         if world_size > 1:
             from jittor.distributed import broadcast
-            tensor = broadcast(tensor, src=int(src_data_rank), group=mesh.get_group())
+            tensor = broadcast(tensor, src=int(mesh_ranks[src_idx]), group=mesh.get_group())
     dim_size = global_shape[dim]
+    split_factor = int(getattr(shard_placements[0], "split_factor", 1))
+    if split_factor > 1:
+        parts = []
+        for s0, e0 in _split_ranges(dim_size, split_factor):
+            sub_ranges = _split_ranges(e0 - s0, world_size)
+            rs, re = sub_ranges[local_rank]
+            if re > rs:
+                sl = [slice(None)] * len(global_shape)
+                sl[dim] = slice(s0 + rs, s0 + re)
+                parts.append(tensor[tuple(sl)])
+        if parts:
+            local_tensor = jt.Var.copy(
+                jt.concat(parts, dim=dim) if len(parts) > 1 else parts[0]
+            )
+        else:
+            sl = [slice(None)] * len(global_shape)
+            sl[dim] = slice(0, 0)
+            local_tensor = jt.Var.copy(tensor[tuple(sl)])
+        return _mark_dtensor(local_tensor, mesh, placement_values, global_shape)
     if dim_size % world_size:
         raise NotImplementedError(
             "DTensor Shard requires an evenly divisible dimension")

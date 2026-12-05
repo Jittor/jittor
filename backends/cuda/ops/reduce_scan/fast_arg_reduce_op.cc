@@ -11,7 +11,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_ar_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -45,7 +45,7 @@ FastArgReduceOp::FastArgReduceOp(Var* x, bool is_min, bool keepdims)
     if (dt >= 3) {
         vals->set_stop_grad();
     } else {
-        bool grad_off = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+        bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
         if (!grad_off) {
             idxs->set_flag(VarFlags::_needed_by_backward);
         }

@@ -19,7 +19,7 @@ PyObject* eager_tensor_type = nullptr;
 #if defined(IS_CUDA) && !defined(IS_COREX)
 VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const* inputs,
                            size_t count, NativeCudaCode kernel, const char* name) {
-    if (!no_grad || keep_graph || save_mem || profiler_enable
+    if (!runtime_flag_no_grad() || keep_graph || save_mem || profiler_enable
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire))
         return {};

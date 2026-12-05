@@ -13,7 +13,7 @@ namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastSoftmaxOp)
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_sm_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -44,7 +44,7 @@ FastSoftmaxOp::FastSoftmaxOp(Var* x, int d, bool is_log)
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, x->dtype());
-    bool grad_off = no_grad || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
     if (!grad_off) {
         // Softmax backward only needs `out`, not `x`.
         out->set_flag(VarFlags::_needed_by_backward);

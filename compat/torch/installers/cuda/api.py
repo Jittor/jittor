@@ -616,66 +616,218 @@ globals().update(_CUDA_TENSOR_TYPES)
 device_type = device
 
 
+def _has_native_cuda_device(index):
+    if index is None or index < 0:
+        return False
+    try:
+        return bool(is_available()) and int(index) < int(device_count())
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _has_native_cuda_device", exc)
+        return False
+
+
+def _flush_lazy_ops_async():
+    try:
+        jt.sync_all(False)
+    except EXPECTED as exc:
+        swallowed("torch/installers/cuda/api.py _flush_lazy_ops_async", exc)
+
+
+def _sync_native_active_stream(index, stream):
+    if not _has_native_cuda_device(index):
+        return
+    set_fn = getattr(jt.core, "_cuda_user_stream_set_current", None)
+    if callable(set_fn):
+        handle = int(getattr(stream, "cuda_stream", 0) or 0) if stream is not None else 0
+        set_fn(int(index), handle)
+
+
 class _Stream:
-    def __init__(self, device=None, priority=0, *a, **k):
+    def __init__(self, device=None, priority=0, _is_default=False, *a, **k):
         self.cuda_stream = 0
+        self._owned = False
         if device is None:
-            self.device = device_type("cuda", current_device())
+            dev_idx = int(current_device())
         elif isinstance(device, int):
-            self.device = device_type("cuda", device)
+            dev_idx = int(device)
         else:
-            self.device = device_type(device)
+            parsed = device_type(device)
+            if getattr(parsed, "type", "cuda") != "cuda":
+                raise ValueError(f"Expected a cuda device, got {parsed}")
+            raw_idx = getattr(parsed, "index", None)
+            dev_idx = int(raw_idx) if (raw_idx is not None and raw_idx >= 0) else int(current_device())
+        self._device_idx = dev_idx
+        self.device = device_type("cuda", dev_idx)
         self.priority = int(priority)
+        if not _is_default and _has_native_cuda_device(dev_idx):
+            create_fn = getattr(jt.core, "_cuda_user_stream_create", None)
+            if callable(create_fn):
+                self.cuda_stream = int(create_fn(dev_idx))
+                self._owned = self.cuda_stream != 0
+
+    def _device_index(self):
+        idx = getattr(self, "_device_idx", None)
+        if idx is not None and idx >= 0:
+            return int(idx)
+        dev_idx = getattr(self.device, "index", None)
+        return int(dev_idx) if (dev_idx is not None and dev_idx >= 0) else int(current_device())
+
+    def __del__(self):
+        if getattr(self, "_owned", False) and getattr(self, "cuda_stream", 0):
+            handle = self.cuda_stream
+            self.cuda_stream = 0
+            self._owned = False
+            try:
+                destroy_fn = getattr(jt.core, "_cuda_user_stream_destroy", None)
+                if callable(destroy_fn):
+                    destroy_fn(self._device_index(), handle)
+            except EXPECTED as exc:
+                swallowed("torch/installers/cuda/api.py _Stream.__del__", exc)
+
     def __enter__(self): return self
     def __exit__(self, *a): return False
-    def synchronize(self): jt.sync_all(True)
-    # Jittor serialises every logical stream onto one physical stream, so
-    # "wait for that other stream" is already satisfied by program order.
-    # These are honest no-ops, not missing implementations.
-    def wait_stream(self, *a, **k): return None
-    def wait_event(self, *a, **k): return None
+
+    def synchronize(self):
+        dev_idx = self._device_index()
+        if _has_native_cuda_device(dev_idx):
+            _flush_lazy_ops_async()
+            sync_fn = getattr(jt.core, "_cuda_user_stream_synchronize", None)
+            if callable(sync_fn):
+                sync_fn(dev_idx, int(self.cuda_stream))
+                return None
+        jt.sync_all(True)
+        return None
+
+    def wait_stream(self, stream):
+        if stream is None:
+            return None
+        if not isinstance(stream, _Stream):
+            raise TypeError("wait_stream expects a torch.cuda.Stream")
+        self.wait_event(stream.record_event())
+        return None
+
+    def wait_event(self, event):
+        if event is None:
+            return None
+        if not isinstance(event, _Event):
+            raise TypeError("wait_event expects a torch.cuda.Event")
+        handle = int(getattr(event, "_handle", 0) or 0)
+        ev_dev = getattr(event, "_device_index", None)
+        dev_idx = self._device_index()
+        if handle and ev_dev is not None and _has_native_cuda_device(dev_idx):
+            wait_fn = getattr(jt.core, "_cuda_user_stream_wait_event", None)
+            if callable(wait_fn):
+                _flush_lazy_ops_async()
+                wait_fn(dev_idx, int(self.cuda_stream), int(ev_dev), handle)
+        return None
+
     def record_event(self, event=None, *a, **k):
-        if event is not None and hasattr(event, "record"):
+        if event is None:
+            event = _Event()
+        if hasattr(event, "record"):
             event.record(self)
         return event
-    def query(self): return True
+
+    def query(self):
+        dev_idx = self._device_index()
+        if _has_native_cuda_device(dev_idx):
+            _flush_lazy_ops_async()
+            query_fn = getattr(jt.core, "_cuda_user_stream_query", None)
+            if callable(query_fn):
+                return bool(query_fn(dev_idx, int(self.cuda_stream)))
+        return True
 
 
 class _Event:
-    """torch.cuda.Event.
-
-    Timing used to be a lie: elapsed_time() returned 0.0 unconditionally,
-    so every `start.record(); ...; end.record(); start.elapsed_time(end)`
-    benchmark reported 0 ms and any code dividing by it produced inf/NaN.
-    Jittor has no CUDA event objects exposed, so record() takes a host
-    timestamp after a device synchronisation, which measures the same
-    wall-clock interval for the single physical stream used here.
-    """
+    """torch.cuda.Event backed by native CUDA events when CUDA is available."""
 
     def __init__(self, enable_timing=False, blocking=False,
                  interprocess=False, *a, **k):
         self.enable_timing = bool(enable_timing)
+        self.blocking = bool(blocking)
+        self.interprocess = bool(interprocess)
+        self._handle = 0
+        self._device_index = None
+        self._recorded = False
         self._time = None
 
+    @property
+    def cuda_event(self):
+        return int(self._handle)
+
+    def __del__(self):
+        handle = getattr(self, "_handle", 0)
+        dev_idx = getattr(self, "_device_index", None)
+        if handle and dev_idx is not None:
+            self._handle = 0
+            try:
+                destroy_fn = getattr(jt.core, "_cuda_user_event_destroy", None)
+                if callable(destroy_fn):
+                    destroy_fn(int(dev_idx), int(handle))
+            except EXPECTED as exc:
+                swallowed("torch/installers/cuda/api.py _Event.__del__", exc)
+
     def record(self, stream=None, *a, **k):
+        if stream is None:
+            stream = _current_stream()
+        elif not isinstance(stream, _Stream):
+            raise TypeError("record expects a torch.cuda.Stream or None")
+        dev_idx = stream._device_index()
+        if _has_native_cuda_device(dev_idx):
+            create_fn = getattr(jt.core, "_cuda_user_event_create", None)
+            record_fn = getattr(jt.core, "_cuda_user_event_record", None)
+            if callable(create_fn) and callable(record_fn):
+                _flush_lazy_ops_async()
+                if self._handle == 0:
+                    self._handle = int(create_fn(dev_idx, self.enable_timing))
+                    self._device_index = dev_idx
+                elif self._device_index != dev_idx:
+                    raise RuntimeError(
+                        f"Event on device {self._device_index} cannot be recorded on "
+                        f"stream on device {dev_idx}"
+                    )
+                record_fn(int(self._device_index), int(self._handle), dev_idx, int(stream.cuda_stream))
+                self._recorded = True
+                return None
         import time as _time_event
         try:
             jt.sync_all(True)
         except EXPECTED as exc:
             swallowed("torch/installers/cuda/api.py record: jt.sync_all(True)", exc)
         self._time = _time_event.perf_counter()
+        self._device_index = dev_idx
+        self._recorded = True
         return None
 
     def synchronize(self):
+        if not self._recorded:
+            return None
+        if self._handle and self._device_index is not None:
+            sync_fn = getattr(jt.core, "_cuda_user_event_synchronize", None)
+            if callable(sync_fn):
+                sync_fn(int(self._device_index), int(self._handle))
+                return None
         try:
             jt.sync_all(True)
         except EXPECTED as exc:
             swallowed("torch/installers/cuda/api.py synchronize: jt.sync_all(True)", exc)
+        return None
 
     def query(self):
+        if not self._recorded:
+            return True
+        if self._handle and self._device_index is not None:
+            query_fn = getattr(jt.core, "_cuda_user_event_query", None)
+            if callable(query_fn):
+                return bool(query_fn(int(self._device_index), int(self._handle)))
         return self._time is not None
 
     def wait(self, stream=None):
+        if stream is None:
+            stream = _current_stream()
+        elif not isinstance(stream, _Stream):
+            raise TypeError("wait expects a torch.cuda.Stream or None")
+        stream.wait_event(self)
         return None
 
     def elapsed_time(self, end_event):
@@ -683,6 +835,15 @@ class _Event:
             raise RuntimeError(
                 "Both events must be created with enable_timing=True to "
                 "call elapsed_time()")
+        if not self._recorded or not getattr(end_event, "_recorded", False):
+            raise RuntimeError(
+                "elapsed_time() needs both events to have been recorded")
+        end_handle = int(getattr(end_event, "_handle", 0) or 0)
+        end_dev = getattr(end_event, "_device_index", None)
+        if self._handle and end_handle and self._device_index is not None and end_dev is not None:
+            elapsed_fn = getattr(jt.core, "_cuda_user_event_elapsed_time", None)
+            if callable(elapsed_fn):
+                return float(elapsed_fn(int(self._device_index), int(self._handle), int(end_dev), end_handle))
         if self._time is None or getattr(end_event, "_time", None) is None:
             raise RuntimeError(
                 "elapsed_time() needs both events to have been recorded")
@@ -690,31 +851,31 @@ class _Event:
 
 
 def _device_stream(device, attribute):
-    """One logical stream per device, created on first use.
-
-    ``current_stream(1)``/``default_stream(1)`` used to ignore the argument and
-    hand back the one process-wide stream object, whose ``.device`` read
-    ``cuda:0``. A caller that records an event on it, or reads
-    ``stream.device`` to decide where to launch, was then told a device the
-    stream does not belong to. The streams are still logical -- jittor
-    serialises them onto one physical backend stream -- but their identity and
-    their device are now the ones asked for.
-    """
+    """One logical default stream per device, created on first use."""
     index = _cuda_device_index(device)
     table = getattr(_cuda_runtime(), attribute)
     stream = table.get(index)
     if stream is None:
-        stream = _Stream(device=index)
+        stream = _Stream(device=index, _is_default=True)
         table[index] = stream
     return stream
 
 
+def _thread_stream_map():
+    state = _cuda_runtime().stream_state
+    by_device = getattr(state, "by_device", None)
+    if by_device is None:
+        by_device = {}
+        state.by_device = by_device
+    return by_device
+
+
 def _current_stream(device=None, *a, **k):
-    current = getattr(_cuda_runtime().stream_state, "current", None)
-    if current is not None and (
-            device is None or _cuda_device_index(device) == current.device.index):
+    index = _cuda_device_index(device)
+    current = _thread_stream_map().get(index)
+    if current is not None:
         return current
-    return _device_stream(device, "device_default_streams")
+    return _device_stream(index, "device_default_streams")
 
 
 def _set_stream(stream):
@@ -722,41 +883,56 @@ def _set_stream(stream):
         return None
     if not isinstance(stream, _Stream):
         raise TypeError("set_stream expects a torch.cuda.Stream or None")
-    _cuda_runtime().stream_state.current = stream
+    index = stream._device_index()
+    if _has_native_cuda_device(index):
+        _flush_lazy_ops_async()
+    if index != current_device():
+        set_device(index)
+    _thread_stream_map()[index] = stream
+    _sync_native_active_stream(index, stream)
     return None
 
 
 class _StreamContext:
-    """``with torch.cuda.stream(s):`` -- s is current, and so is s's device.
-
-    torch's stream context is also a device context: entering a stream that
-    belongs to cuda:1 makes cuda:1 current for the block and restores the
-    caller's device on the way out. This used to change only the logical
-    stream, so work issued inside ``with torch.cuda.stream(side_stream_on_1)``
-    was still placed on whatever device was current outside it.
-    """
+    """``with torch.cuda.stream(s):`` -- restores both source and target device streams."""
     def __init__(self, stream):
         if stream is not None and not isinstance(stream, _Stream):
             raise TypeError("stream expects a torch.cuda.Stream or None")
         self.stream = stream
-        self.previous = None
+        self.src_prev_stream = None
+        self.dst_prev_stream = None
         self.previous_index = -1
+        self.target_index = -1
     def __enter__(self):
         if self.stream is not None:
-            self.previous = _current_stream()
-            index = getattr(self.stream.device, "index", None)
-            if index is not None and index >= 0:
-                self.previous_index = current_device()
-                if self.previous_index != index:
-                    set_device(index)
+            self.previous_index = current_device()
+            self.src_prev_stream = _current_stream(self.previous_index)
+            self.target_index = self.stream._device_index()
+            if self.target_index != self.previous_index:
+                if _has_native_cuda_device(self.previous_index):
+                    _flush_lazy_ops_async()
+                set_device(self.target_index)
+                self.dst_prev_stream = _current_stream(self.target_index)
+            else:
+                self.dst_prev_stream = None
             _set_stream(self.stream)
         return self
     def __exit__(self, *exc):
         if self.stream is not None:
-            _set_stream(self.previous)
+            if _has_native_cuda_device(self.target_index):
+                _flush_lazy_ops_async()
+            if self.src_prev_stream is not None and self.previous_index >= 0:
+                _thread_stream_map()[self.previous_index] = self.src_prev_stream
+                _sync_native_active_stream(self.previous_index, self.src_prev_stream)
+            if self.dst_prev_stream is not None and self.target_index >= 0:
+                _thread_stream_map()[self.target_index] = self.dst_prev_stream
+                _sync_native_active_stream(self.target_index, self.dst_prev_stream)
             if self.previous_index >= 0 and self.previous_index != current_device():
                 set_device(self.previous_index)
+            self.src_prev_stream = None
+            self.dst_prev_stream = None
             self.previous_index = -1
+            self.target_index = -1
         return False
 
 

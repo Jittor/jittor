@@ -2479,7 +2479,17 @@ def _api_ne_(self, other):
 
 
 def _api_true_divide_(self, other):
-    res = self.float32() / other if _jittor_dtype_name(self.dtype) not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128") else self / other
+    self_dt = _jittor_dtype_name(self.dtype)
+    if self_dt not in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type {self.dtype}"
+        )
+    res = self / other
+    res_dt = _jittor_dtype_name(res.dtype)
+    if res_dt.startswith("complex") and not self_dt.startswith("complex"):
+        raise RuntimeError(
+            f"result type Complex can't be cast to the desired output type {self.dtype}"
+        )
     return _ip(self, res.cast(self.dtype))
 
 
@@ -3517,12 +3527,15 @@ def _api_div(self, o):
 
 
 def _api_lerp(self, end, weight):
-    return self + weight * (end - self)
+    from ..numerical.elementwise import lerp
+    return lerp(self, end, weight)
 
 
 def _api_lerp_(self, end, weight):
+    from ..numerical.elementwise import lerp
     source = _inplace_saved_input(self, end)
-    return _ip(self, source + weight * (end - source), preserve_storage=True)
+    res = lerp(source, end, weight)
+    return _ip(self, res, preserve_storage=True)
 
 
 def _unpack_addc_args(op_name, args, value, kwargs):
@@ -3924,7 +3937,20 @@ def _api_is_shared(self):
 
 
 def _api_is_contiguous(self, *a, **k):
-    if k.get("memory_format") == CHANNELS_LAST_3D:
+    fmt = k.get("memory_format")
+    if fmt == "channels_last":
+        shape = tuple(self.shape)
+        if len(shape) != 4:
+            return False
+        strides = self._storage_strides()
+        expected = 1
+        for axis in (1, 3, 2, 0):
+            size = shape[axis]
+            if size != 1 and strides[axis] != expected:
+                return False
+            expected *= size
+        return True
+    if fmt == CHANNELS_LAST_3D:
         return is_channels_last_3d(self)
     layout = getattr(self, "_jittor_torch_meta_layout", None)
     if layout is not None:

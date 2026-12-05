@@ -12,7 +12,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static int sdpa_dtype_id(NanoString dtype) {
     if (dtype == ns_float32) return 0;
@@ -58,7 +58,7 @@ static VarPtr make_sdpa_decode_4(Var* q, Var* k, Var* v, Var* mask, float64 scal
 }
 
 static void init_sdpa_decode(SdpaDecodeOp* self, Var* q, Var* k, Var* v, Var* mask, float64 scale) {
-    USER_CHECK(no_grad) << "sdpa_decode requires no_grad";
+    USER_CHECK(runtime_flag_no_grad()) << "sdpa_decode requires no_grad";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "sdpa_decode requires CUDA";
     if (!last_dim_dense(q) || !last_dim_dense(k) || !last_dim_dense(v)) {
         VarPtr qc = last_dim_dense(q) ? VarPtr() : contiguous_storage(q);

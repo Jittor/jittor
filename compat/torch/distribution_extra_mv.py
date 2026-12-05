@@ -320,8 +320,13 @@ class Multinomial(jt.distributions.Distribution):
         v = _same_device_like(value, self.probs)
         log_factorial_n = jt.lgamma.apply(v.sum(-1) + 1.0)
         log_factorial_xs = jt.lgamma.apply(v + 1.0).sum(-1)
-        log_probs = jt.log(_clamp_probs(self.probs))
-        terms = jt.ternary(v == 0, _same_device_like(0.0, v), v * log_probs)
+        log_probs = self._categorical.logits
+        safe_log_probs = jt.ternary(
+            (v == 0) & jt.isinf(log_probs),
+            _same_device_like(0.0, log_probs),
+            log_probs,
+        )
+        terms = v * safe_log_probs
         return log_factorial_n - log_factorial_xs + terms.sum(-1)
 
 
@@ -441,19 +446,20 @@ class VonMises(jt.distributions.Distribution):
     @property
     def variance(self):
         k = self.concentration
-        i0 = jt.exp(_log_modified_bessel_fn_0(k))
         small_coef1 = (0.00032411, 0.00301532, 0.02658733, 0.15084934, 0.51498869, 0.87890594, 0.5)
         large_coef1 = (
             -0.00420059, 0.01787654, -0.02895312, 0.02282967,
             -0.01031555, 0.00163801, -0.00362018, -0.03988024, 0.39894228,
         )
         t_s = (k / 3.75) ** 2
-        i1_small = k * _eval_poly(t_s, small_coef1)
+        safe_k_small = jt.maximum(k, _same_device_like(1e-30, k))
+        log_i1_small = jt.log(safe_k_small * _eval_poly(t_s, small_coef1))
         safe_k = jt.maximum(k, _same_device_like(3.75, k))
         t_l = 3.75 / safe_k
-        i1_large = jt.exp(safe_k) / jt.sqrt(safe_k) * _eval_poly(t_l, large_coef1)
-        i1 = jt.ternary(k < 3.75, i1_small, i1_large)
-        return 1.0 - i1 / i0
+        log_i1_large = safe_k - 0.5 * jt.log(safe_k) + jt.log(_eval_poly(t_l, large_coef1))
+        log_i1 = jt.ternary(k < 3.75, log_i1_small, log_i1_large)
+        ratio = jt.ternary(k == 0, _same_device_like(0.0, k), jt.exp(log_i1 - _log_modified_bessel_fn_0(k)))
+        return 1.0 - ratio
 
     def sample(self, sample_shape=()):
         shape = self._extended_shape(sample_shape)

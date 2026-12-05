@@ -434,6 +434,8 @@ class Tracer(object):
                     if proxy is None:
                         proxy = tracer.create_proxy(
                             "get_attr", qualname, (), {})
+                        if getattr(tracer, "param_shapes_constant", False):
+                            proxy = ParameterProxy(tracer, proxy.node, qualname, value)
                         tracer._parameter_proxies[qualname] = proxy
                     return proxy
             return value
