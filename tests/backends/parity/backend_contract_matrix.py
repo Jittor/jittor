@@ -355,6 +355,15 @@ def _probe_reinterpret_view(jt_):
     return jt_.array(_fixed((4, 6))).view(3, 8).numpy()
 
 
+def _probe_strided_view(jt_):
+    # Reach the registered native view for a non-contiguous layout and rank0.
+    # Concatenate on the selected backend before taking the one host snapshot.
+    x = jt_.array(_fixed((4, 6)))
+    view = x._strided_view((2, 3), (6, 2), 1)
+    scalar = x._strided_view((), (), 4)
+    return jt_.concat([view.reshape(-1), scalar.reshape(1)]).numpy()
+
+
 def _probe_empty(jt_):
     # An allocation has no value to compare, so compare what it *does* promise:
     # shape and dtype. A cell still runs on every backend.
@@ -619,6 +628,7 @@ PROBES = {
     "reshape": _probe_reshape,
     "safe_clip": _probe_safe_clip,
     "setitem": _probe_setitem,
+    "strided_view": _probe_strided_view,
     "tape": _probe_tape,
     "transpose": _probe_transpose,
     "cutt_transpose": _probe_transpose,
