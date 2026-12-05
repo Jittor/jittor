@@ -928,28 +928,53 @@ def test_dataloader_worker_info_present_on_first_batch():
     assert plain_init_calls == [0]
 
     # Worker init stall must honor DataLoader.timeout instead of hanging forever
+    import time as _time_dl
+    t_init = _time_dl.monotonic()
     stalled_loader = DataLoader(
         _InitCheckMapDataset(4),
         batch_size=2,
         num_workers=1,
-        timeout=0.3,
-        worker_init_fn=_SlowInitWorker(5.0),
+        timeout=3.5,
+        worker_init_fn=_SlowInitWorker(12.0),
     )
     with pytest.raises(RuntimeError, match="timed out"):
         next(iter(stalled_loader))
+    assert (_time_dl.monotonic() - t_init) < 10.0
 
     # Worker __setstate__ stall during unpickling must also honor DataLoader.timeout promptly (not 60s)
-    import time as _time_dl
     t0 = _time_dl.monotonic()
     stalled_unpickle_loader = DataLoader(
-        _SlowUnpickleDataset(delay_sec=5.0),
+        _SlowUnpickleDataset(delay_sec=12.0),
         batch_size=2,
         num_workers=1,
-        timeout=0.3,
+        timeout=3.5,
     )
     with pytest.raises(RuntimeError, match="timed out"):
         next(iter(stalled_unpickle_loader))
-    assert (_time_dl.monotonic() - t0) < 15.0
+    assert (_time_dl.monotonic() - t0) < 10.0
+
+    # Worker blocking during import BEFORE sending 'booted' must also honor DataLoader.timeout
+    import sys as _sys_boot
+    with tempfile.TemporaryDirectory() as _boot_tmp:
+        with open(os.path.join(_boot_tmp, "sitecustomize.py"), "w", encoding="utf-8") as _sf:
+            _sf.write("import os, time\nif os.environ.get('JT_TEST_BLOCK_WORKER_BOOT'):\n    time.sleep(5.0)\n")
+        _sys_boot.path.insert(0, _boot_tmp)
+        os.environ["JT_TEST_BLOCK_WORKER_BOOT"] = "1"
+        try:
+            t_boot = _time_dl.monotonic()
+            stalled_boot_loader = DataLoader(
+                _InitCheckMapDataset(4),
+                batch_size=2,
+                num_workers=1,
+                timeout=0.3,
+            )
+            with pytest.raises(RuntimeError, match="timed out"):
+                next(iter(stalled_boot_loader))
+            assert (_time_dl.monotonic() - t_boot) < 10.0
+        finally:
+            os.environ.pop("JT_TEST_BLOCK_WORKER_BOOT", None)
+            if _boot_tmp in _sys_boot.path:
+                _sys_boot.path.remove(_boot_tmp)
 
     # references_main_module detects both __main__ and multiprocessing spawn's __mp_main__
     import sys as _sys_dl
