@@ -308,17 +308,44 @@ class OneCycleLR(LRScheduler):
         self.three_phase = bool(three_phase)
         self.div_factor = float(div_factor)
         self.final_div_factor = float(final_div_factor)
-        n = len(getattr(optimizer, "param_groups", []) or [None])
-        self.max_lrs = _list_for_groups(max_lr, n, "max_lr")
-        self.base_lrs = [lr / self.div_factor for lr in self.max_lrs]
-        self.min_lrs = [lr / self.final_div_factor for lr in self.base_lrs]
-        self.base_momentums = _list_for_groups(base_momentum, n, "base_momentum")
-        self.max_momentums = _list_for_groups(max_momentum, n, "max_momentum")
-        for pg, lr, max_lr_v, min_lr in zip(getattr(optimizer, "param_groups", []) or [],
-                                            self.base_lrs, self.max_lrs, self.min_lrs):
-            pg["initial_lr"] = lr
-            pg["max_lr"] = max_lr_v
-            pg["min_lr"] = min_lr
+        pgs = getattr(optimizer, "param_groups", []) or []
+        n = len(pgs or [None])
+        if last_epoch == -1:
+            self.max_lrs = _list_for_groups(max_lr, n, "max_lr")
+            self.base_lrs = [lr / self.div_factor for lr in self.max_lrs]
+            self.min_lrs = [lr / self.final_div_factor for lr in self.base_lrs]
+            self.base_momentums = _list_for_groups(base_momentum, n, "base_momentum")
+            self.max_momentums = _list_for_groups(max_momentum, n, "max_momentum")
+            for pg, lr, max_lr_v, min_lr, base_m, max_m in zip(
+                pgs, self.base_lrs, self.max_lrs, self.min_lrs,
+                self.base_momentums, self.max_momentums,
+            ):
+                pg["initial_lr"] = lr
+                pg["max_lr"] = max_lr_v
+                pg["min_lr"] = min_lr
+                if self.cycle_momentum:
+                    pg["base_momentum"] = base_m
+                    pg["max_momentum"] = max_m
+        else:
+            required = ("initial_lr", "max_lr", "min_lr")
+            if self.cycle_momentum:
+                required = required + ("base_momentum", "max_momentum")
+            for idx, pg in enumerate(pgs):
+                for key in required:
+                    if key not in pg:
+                        raise KeyError(
+                            f"param '{key}' is not specified in param_groups[{idx}] "
+                            "when resuming an optimizer"
+                        )
+            self.max_lrs = [float(pg["max_lr"]) for pg in pgs] if pgs else _list_for_groups(max_lr, n, "max_lr")
+            self.base_lrs = [float(pg["initial_lr"]) for pg in pgs] if pgs else [m / self.div_factor for m in self.max_lrs]
+            self.min_lrs = [float(pg["min_lr"]) for pg in pgs] if pgs else [b / self.final_div_factor for b in self.base_lrs]
+            if self.cycle_momentum:
+                self.base_momentums = [float(pg["base_momentum"]) for pg in pgs] if pgs else _list_for_groups(base_momentum, n, "base_momentum")
+                self.max_momentums = [float(pg["max_momentum"]) for pg in pgs] if pgs else _list_for_groups(max_momentum, n, "max_momentum")
+            else:
+                self.base_momentums = _list_for_groups(base_momentum, n, "base_momentum")
+                self.max_momentums = _list_for_groups(max_momentum, n, "max_momentum")
         super().__init__(optimizer, last_epoch, verbose)
 
     def _anneal(self, start, end, pct):
@@ -506,7 +533,10 @@ class ReduceLROnPlateau:
     def step(self, metric=None, epoch=None):
         if metric is None: return
         m = float(metric)
-        better = self.best is None or self._is_better(m, self.best)
+        if _math.isnan(m):
+            better = False
+        else:
+            better = self.best is None or self._is_better(m, self.best)
         if better:
             self.best = m
             self.num_bad = 0

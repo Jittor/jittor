@@ -20,12 +20,16 @@ struct BroadcastToOp final : Op {
     // False until then, so an op asked before its shape is inferred is
     // executed rather than skipped.
     bool expand_is_view = false;
+    bool pending_dynamic_infer = false;
     bool is_storage_view() const override { return expand_is_view; }
+    bool needs_shape_reinfer() const override { return pending_dynamic_infer; }
     void run() override;
     Var* x, * y, * z;
     NanoVector shape;
     uint32 bcast_mask;
     uint32 keepdims_mask;
+    uint32 explicit_bcast_mask = 0;
+    uint32 explicit_keepdims_mask = 0;
 
     /**
     Broadcast ``x`` to a given shape.

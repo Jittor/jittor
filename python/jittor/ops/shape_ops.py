@@ -12,19 +12,28 @@ def _repeat_interleave_cpu_source():
     return ('''
         @alias(x, in0)
         @alias(offsets, in1)
+        @alias(min_rep, in2)
         @alias(out, out0)
         int64_t total = out->num;
         int n = x_shape0;
-        int64_t inner = out->num / out_shape0;
-        for (int64_t linear = 0; linear < total; ++linear) {
-            int64_t out_row = linear / inner;
-            int lo = 0, hi = n - 1;
-            while (lo < hi) {
-                int mid = (lo + hi) >> 1;
-                if ((int64_t)offsets_p[mid] > out_row) hi = mid;
-                else lo = mid + 1;
+        int64_t out_rows = out_shape0;
+        if (n > 0) {
+            USER_CHECK((int64_t)min_rep_p[0] >= 0) << "repeats can not be negative";
+            USER_CHECK((int64_t)offsets_p[n - 1] == out_rows)
+                << "allocated size (" << out_rows << ") does not match required size (" << (int64_t)offsets_p[n - 1] << ")";
+        }
+        if (total > 0) {
+            int64_t inner = out->num / out_rows;
+            for (int64_t linear = 0; linear < total; ++linear) {
+                int64_t out_row = linear / inner;
+                int lo = 0, hi = n - 1;
+                while (lo < hi) {
+                    int mid = (lo + hi) >> 1;
+                    if ((int64_t)offsets_p[mid] > out_row) hi = mid;
+                    else lo = mid + 1;
+                }
+                out_p[linear] = (out_type)x_p[(int64_t)lo * inner + (linear % inner)];
             }
-            out_p[linear] = (out_type)x_p[(int64_t)lo * inner + (linear % inner)];
         }
         '''
     )
@@ -57,17 +66,34 @@ def _unbind_cpu_source(suffix, n, write_lines):
     )
 
 
-def repeat_interleave(x,repeats,dim=None,output_size=None):
-    # torch-compatible: `repeats` may be a python int (every element repeated the
-    # same number of times) OR a 1-D Var/list giving a per-element repeat count
-    # (len == x.shape[dim]). The per-element form is required by e.g. the Qwen-VL
-    # vision tower (`repeat_interleave(grid_thw[:,1]*grid_thw[:,2], grid_thw[:,0])`).
+def repeat_interleave(x, repeats=None, dim=None, output_size=None):
+    # torch-compatible: supports both the 1-arg counts-only overload
+    # `repeat_interleave(repeats, *, output_size=None)` (generating repeated
+    # indices `0..len-1`) and the 2-arg form where `repeats` is a python int or
+    # a 1-D Var/list giving per-element repeat counts (len == x.shape[dim]).
     from jittor.backends.cuda.kernels.misc.tensor_ops import (
         _repeat_interleave_dim0_cuda, _repeat_interleave_indices_cuda,
         _stack_no_grad_cuda_fast, _unbind_no_grad_cuda_fast,
         _unique_code_cuda, _scan_2d_cuda,
     )
     import jittor as jt
+    if repeats is None:
+        if dim is not None:
+            raise ValueError("repeat_interleave: dim must be None when repeats is omitted")
+        if not isinstance(x, Var):
+            raise TypeError(f"repeat_interleave: expected Tensor for counts-only overload, got {type(x).__name__}")
+        counts = x
+        if counts.ndim != 1:
+            raise RuntimeError("repeat_interleave only accept 1D vector as repeat")
+        count_dtype = _jittor_dtype_name(counts.dtype)
+        if count_dtype not in ("int32", "int64"):
+            raise RuntimeError(
+                f"repeat_interleave: counts-only overload requires int32 or int64 tensor, got {counts.dtype}"
+            )
+        from jittor._core.var import device_scope_like
+        with device_scope_like(counts, prefer_reference=True):
+            indices = jt.arange(int(counts.shape[0]), dtype=count_dtype)
+        return repeat_interleave(indices, counts, dim=0, output_size=output_size)
     if dim is None:
         x = x.reshape(-1)
         dim = 0
@@ -83,6 +109,16 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
     def _empty_like_along_dim():
         sl = tuple(slice(0, 0) if d == dim else slice(None) for d in range(x.ndim))
         return x[sl].clone()
+
+    if isinstance(repeats, Var):
+        if _jittor_dtype_name(repeats.dtype) not in (
+            "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
+        ):
+            raise RuntimeError(
+                f"repeat_interleave: repeats must be an integer tensor, got {repeats.dtype}"
+            )
+    elif isinstance(repeats, bool):
+        raise RuntimeError("repeat_interleave: repeats must be an integer or integer tensor, got bool")
 
     if isinstance(repeats, Var) and repeats.numel() == 1 and output_size is None:
         # A scalar repeat count defines the shape. Keep the values being
@@ -146,6 +182,8 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
 
     # per-element repeats: build a gather index along `dim` then index_select.
     if isinstance(repeats, Var):
+        if _jittor_dtype_name(repeats.dtype) not in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
+            raise RuntimeError(f"repeat_interleave: repeats must be an integer tensor, got {repeats.dtype}")
         rep_list = [int(c) for c in repeats.reshape(-1).tolist()]
     else:
         rep_list = [int(c) for c in repeats]
@@ -170,7 +208,7 @@ def repeat_interleave(x,repeats,dim=None,output_size=None):
     idx = []
     for i, c in enumerate(rep_list):
         idx.extend([i] * c)
-    with device_scope_like(x):
+    with device_scope_like(x, prefer_reference=True):
         index = jt.array(idx).int64()
         if dim == 0 and n == 1 and x.ndim == 1 and _jittor_dtype_name(x.dtype) in (
             "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"
@@ -468,15 +506,16 @@ def view_as(x,y):
 
 
 def diag(x,diagonal=0):
-    if not (x.ndim == 1 or (x.ndim == 2 and x.shape[0] == x.shape[1])):
-        raise ValueError("diag: input must be a vector or square matrix")
+    if not (x.ndim == 1 or x.ndim == 2):
+        raise ValueError("diag: input must be a 1-D vector or 2-D matrix")
+    diagonal = int(diagonal)
     if isinstance(x, Var):
         if x.ndim == 1:
-            res = _BACKEND_SHAPE(x, 0, int(diagonal), 5)
+            res = _BACKEND_SHAPE(x, 0, diagonal, 5)
             if res is not None:
                 return res
-        elif x.ndim == 2 and x.shape[0] - abs(int(diagonal)) >= 0:
-            res = _BACKEND_SHAPE(x, 0, int(diagonal), 6)
+        elif x.ndim == 2 and x.shape[0] == x.shape[1] and x.shape[0] - abs(diagonal) >= 0:
+            res = _BACKEND_SHAPE(x, 0, diagonal, 6)
             if res is not None:
                 return res
     d = diagonal if diagonal>=0 else -diagonal
@@ -486,7 +525,11 @@ def diag(x,diagonal=0):
         output_shape = (x.shape[0]+d,)*2
         return x.reindex(output_shape,[f'i1-{d}' if diagonal>=0 else f'i0-{d}'],overflow_conditions=[f'i0{d_str}!=i1'])
     else:
-        output_shape = (x.shape[0]-d,)
+        rows, cols = int(x.shape[0]), int(x.shape[1])
+        diag_len = max(0, min(rows, cols - diagonal)) if diagonal >= 0 else max(0, min(rows + diagonal, cols))
+        if diag_len == 0:
+            return x.reshape((-1,))[:0]
+        output_shape = (diag_len,)
         return x.reindex(output_shape,[f'i0+{d}' if diagonal<=0 else 'i0',f'i0+{d}' if diagonal>=0 else 'i0'])
 
 
@@ -589,18 +632,21 @@ Examples::
             if res is not None:
                 return res
     ids = [ f'i{i}' for i in range(x.ndim) ]
+    axis_shifts = {}
     for i in range(len(dims)):
-        shift = shifts[i]
         # normalize negative dims: f'i{d}' with d=-1 emits the literal 'i-1' (an
         # undeclared codegen variable -> "'op0_i' was not declared" compile error).
-        # torch allows dims=-1; map it to a real axis index for the reindex expression.
+        # torch allows dims=-1 and repeated dims; accumulate shifts per axis.
         d = dims[i] % x.ndim
+        axis_shifts[d] = axis_shifts.get(d, 0) + shifts[i]
+    for d, shift in axis_shifts.items():
         size = x.shape[d]
         if size == 0:
             # torch.roll is a no-op on an empty dim; avoid modulo-by-zero.
             continue
         shift = shift % size
-        if shift<0: shift += size
+        if shift < 0:
+            shift += size
         ids[d] = f'(i{d}<{shift}?i{d}+{size-shift}:(i{d}-{shift}))'
     return x.reindex(x.shape, ids)
 

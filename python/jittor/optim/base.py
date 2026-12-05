@@ -193,10 +193,30 @@ class Optimizer(object):
             raise ValueError("Length of parameters should not be zero")
         if not isinstance(params[0], dict):
             params = [{'params': params}]
+        seen_params = set()
         for pg in params:
             if not isinstance(pg, dict):
                 raise TypeError("optimizer parameter groups must be dictionaries")
             _normalize_param_group(pg)
+            group_params = pg.get("params", ())
+            group_ids = set()
+            has_within_dup = False
+            for p in group_params:
+                pid = id(p)
+                if pid in group_ids:
+                    has_within_dup = True
+                else:
+                    group_ids.add(pid)
+            if has_within_dup:
+                import warnings as _warnings
+                _warnings.warn(
+                    "optimizer contains a parameter group with duplicate parameters",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if seen_params.intersection(group_ids):
+                raise ValueError("some parameters appear in more than one parameter group")
+            seen_params.update(group_ids)
             self.param_groups.append(pg)
         self.n_step = 0
         # __zero_grad is a value for fast determ the grad is zero or not
@@ -209,6 +229,25 @@ class Optimizer(object):
         self.__input_params = []
 
     def _apply_group_defaults(self, group):
+        existing = {id(p) for pg in self.param_groups for p in pg.get("params", ())}
+        group_params = group.get("params", ())
+        group_ids = set()
+        has_within_dup = False
+        for p in group_params:
+            pid = id(p)
+            if pid in group_ids:
+                has_within_dup = True
+            else:
+                group_ids.add(pid)
+        if has_within_dup:
+            import warnings as _warnings
+            _warnings.warn(
+                "optimizer contains a parameter group with duplicate parameters",
+                UserWarning,
+                stacklevel=3,
+            )
+        if existing.intersection(group_ids):
+            raise ValueError("some parameters appear in more than one parameter group")
         if hasattr(self, "lr"):
             group.setdefault("lr", self.lr)
         defaults = getattr(self, "defaults", None)

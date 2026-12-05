@@ -201,10 +201,22 @@ _CUDA_EAGER_DOT = None
 _DOT_BOUND = False
 
 
+def _check_out_autograd(op_name, out, *tensors):
+    from . import jt
+    if out is None or jt.flags.no_grad:
+        return
+    if any(getattr(t, "requires_grad", False) for t in (*tensors, out) if t is not None):
+        raise RuntimeError(
+            "%s(): functions with out=... arguments don't support automatic "
+            "differentiation, but one of the arguments requires grad." % op_name
+        )
+
+
 def dot(input, tensor, *, out=None):
     """torch.dot: 1-D inner product returning a 0-D scalar tensor."""
     global _CUDA_EAGER_DOT, _DOT_BOUND
     from . import jt
+    _check_out_autograd("dot", out, input, tensor)
     if not _DOT_BOUND:
         _CUDA_EAGER_DOT = getattr(jt.core, "_cuda_eager_dot", None)
         _DOT_BOUND = True
@@ -228,12 +240,35 @@ def dot(input, tensor, *, out=None):
     return result
 
 
+def _canonical_dtype_name(dtype):
+    return str(dtype).replace("torch.", "")
+
+
+def _same_device(a, b):
+    da = getattr(a, "device", None)
+    db = getattr(b, "device", None)
+    if da is None or db is None:
+        return True
+    ta = getattr(da, "type", None)
+    tb = getattr(db, "type", None)
+    if ta is not None and tb is not None:
+        return str(ta) == str(tb) and (getattr(da, "index", None) or 0) == (getattr(db, "index", None) or 0)
+    return str(da) == str(db)
+
+
 def inner(input, other, *, out=None):
     """torch.inner: sum product over the last dimension of both inputs."""
     from . import jt
+    _check_out_autograd("inner", out, input, other)
+    in_dname = _canonical_dtype_name(input.dtype)
+    other_dname = _canonical_dtype_name(other.dtype)
     if input.ndim == 0 or other.ndim == 0:
         result = _run_in_frontend(lambda a, b: a * b, input, other)
+        target_dtype = result.dtype
     else:
+        if in_dname != other_dname:
+            raise RuntimeError("both inputs should have same dtype")
+        target_dtype = input.dtype
         if int(input.shape[-1]) != int(other.shape[-1]):
             raise RuntimeError(
                 "inner: last dimensions must match, got %d and %d"
@@ -249,7 +284,19 @@ def inner(input, other, *, out=None):
         if result is None:
             result = _run_in_frontend(
                 lambda a, b: jt.tensordot(a, b, dims=([-1], [-1])), input, other)
+    if _canonical_dtype_name(result.dtype) != _canonical_dtype_name(target_dtype):
+        result = result.cast(target_dtype)
     if out is not None:
+        if not _same_device(out, result):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {result.device} and {out.device}!"
+            )
+        if _canonical_dtype_name(out.dtype) != _canonical_dtype_name(result.dtype):
+            raise RuntimeError(
+                f"inner: Expected out tensor to have dtype {result.dtype}, but got {out.dtype}"
+            )
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
         out.copy_(result)
         return out
     return result
@@ -258,8 +305,37 @@ def inner(input, other, *, out=None):
 def cross(input, other, *, dim=-1, out=None):
     """torch.linalg.cross: 3-element vector cross product along ``dim``."""
     from . import jt
-    result = _run_in_frontend(jt.cross, input, other, dim=dim)
+    _check_out_autograd("linalg.cross", out, input, other)
+    if input.ndim != other.ndim:
+        raise RuntimeError("linalg.cross: inputs must have the same number of dimensions.")
+    ndim = input.ndim
+    orig_dim = int(dim)
+    axis = orig_dim + ndim if orig_dim < 0 else orig_dim
+    if axis < 0 or axis >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
+        )
+    if int(input.shape[axis]) != 3 or int(other.shape[axis]) != 3:
+        raise RuntimeError(
+            f"linalg.cross: inputs dimension {orig_dim} must have length 3. "
+            f"Got {int(input.shape[axis])} and {int(other.shape[axis])}"
+        )
+    if _canonical_dtype_name(input.dtype) != _canonical_dtype_name(other.dtype):
+        raise RuntimeError(
+            f"expected scalar type {input.dtype} but found {other.dtype}"
+        )
+    result = _run_in_frontend(jt.cross, input, other, dim=axis)
     if out is not None:
+        if not _same_device(out, result):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {result.device} and {out.device}!"
+            )
+        if _canonical_dtype_name(out.dtype) != _canonical_dtype_name(result.dtype):
+            raise RuntimeError(
+                f"linalg.cross: expected out tensor to have dtype {result.dtype}, got {out.dtype}"
+            )
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
         out.copy_(result)
         return out
     return result
@@ -593,8 +669,48 @@ def _diag_embed_impl(input, offset=0, dim1=-2, dim2=-1):
     from . import (
         jt,
     )
-    size = int(input.shape[-1])
-    return input.unsqueeze(-1) * jt.init.eye(size)
+    from jittor._core.var import device_scope_like
+    if input.ndim < 1:
+        raise RuntimeError("diag_embed: input must have at least 1 dimension")
+    out_ndim = input.ndim + 1
+    d1 = int(dim1) + out_ndim if int(dim1) < 0 else int(dim1)
+    d2 = int(dim2) + out_ndim if int(dim2) < 0 else int(dim2)
+    if not (0 <= d1 < out_ndim and 0 <= d2 < out_ndim) or d1 == d2:
+        raise IndexError(f"diag_embed: invalid dim1={dim1}, dim2={dim2} for output rank {out_ndim}")
+    off = int(offset)
+    diag_len = int(input.shape[-1])
+    mat_size = diag_len + abs(off)
+    n_batch = input.ndim - 1
+    out_shape = list(input.shape[:-1]) + [mat_size, mat_size]
+    with device_scope_like(input, prefer_reference=True):
+        if mat_size == 0 or diag_len == 0 or input.numel() == 0:
+            dname = _canonical_dtype_name(input.dtype)
+            if dname in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
+                zero_anchor = input.reshape((-1,))[:0].sum().cast(input.dtype)
+                out = zero_anchor.broadcast(tuple(out_shape))
+            else:
+                out = jt.zeros(tuple(out_shape), dtype=input.dtype)
+        else:
+            src_idx = [f"i{k}" for k in range(n_batch)] + [
+                f"i{n_batch}" if off >= 0 else f"i{n_batch + 1}"
+            ]
+            overflow = (
+                [f"i{n_batch}+{off}!=i{n_batch + 1}"]
+                if off >= 0
+                else [f"i{n_batch}!=i{n_batch + 1}+{-off}"]
+            )
+            out = input.reindex(out_shape, src_idx, overflow_conditions=overflow)
+    if (d1, d2) != (out_ndim - 2, out_ndim - 1):
+        perm = [None] * out_ndim
+        perm[d1] = n_batch
+        perm[d2] = n_batch + 1
+        bi = 0
+        for axis in range(out_ndim):
+            if perm[axis] is None:
+                perm[axis] = bi
+                bi += 1
+        out = out.permute(*perm)
+    return out
 
 
 def diag_embed(input, offset=0, dim1=-2, dim2=-1):

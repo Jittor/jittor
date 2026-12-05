@@ -57,6 +57,7 @@ struct Op : Node {
     static constexpr bool mutates_storage_inputs = false;
     static constexpr bool accepts_cpu_scalar_operands = false;
     virtual bool is_storage_view() const { return false; }
+    virtual bool needs_shape_reinfer() const { return false; }
     static constexpr uint32 backend_mask = OpBackendAny;
     // The outputs until the op maker takes them over. Inline: almost every op
     // has exactly one, and a heap vector here was an allocation per operator.

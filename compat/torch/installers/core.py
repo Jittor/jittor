@@ -987,7 +987,7 @@ def as_strided(input, size, stride, storage_offset=None):
     then indexed past the end of it ("index 10751 is out of bounds for
     dimension 0 with size 5376").
     """
-    return input.as_strided(size, stride, 0 if storage_offset is None else storage_offset)
+    return input.as_strided(size, stride, storage_offset)
 
 
 def empty_strided(size, stride, *, dtype=None, layout=None, device=None,

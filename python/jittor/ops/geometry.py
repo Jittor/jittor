@@ -128,8 +128,8 @@ def cross(input, other, dim=-1):
         _JT_GEOM = jt
         _GEOM_BOUND = True
     jt = _JT_GEOM
-    if input.shape != other.shape:
-        raise ValueError("geometry: input shape and other shape must be same")
+    if len(input.shape) != len(other.shape):
+        raise RuntimeError("geometry: input and other must have the same number of dimensions")
     ndim = len(input.shape)
     orig_dim = dim
     if dim < 0:
@@ -138,8 +138,40 @@ def cross(input, other, dim=-1):
         raise IndexError(
             f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
         )
-    if input.shape[dim] != 3:
-        raise ValueError("geometry: input dimension must have size 3")
+    if int(input.shape[dim]) != 3 or int(other.shape[dim]) != 3:
+        raise ValueError(
+            f"geometry: input dimension {orig_dim} must have size 3, "
+            f"got {int(input.shape[dim])} and {int(other.shape[dim])}"
+        )
+    orig_input, orig_other = input, other
+    bshape = tuple(int(s) for s in input.shape)
+    if tuple(input.shape) != tuple(other.shape):
+        bshape_list = []
+        for k in range(ndim):
+            da = int(input.shape[k])
+            db = int(other.shape[k])
+            if da == db:
+                bshape_list.append(da)
+            elif da == 1:
+                bshape_list.append(db)
+            elif db == 1:
+                bshape_list.append(da)
+            else:
+                raise ValueError(
+                    f"geometry: input shape {list(input.shape)} and other shape {list(other.shape)} are not broadcastable"
+                )
+        bshape = tuple(bshape_list)
+    if 0 in bshape:
+        from jittor._core.var import device_scope_like
+        out_dtype = (orig_input.reshape((-1,))[:0] + orig_other.reshape((-1,))[:0]).dtype
+        with device_scope_like(orig_input, prefer_reference=True):
+            zero_a = orig_input.reshape((-1,))[:0].sum().cast(out_dtype)
+            zero_b = orig_other.reshape((-1,))[:0].sum().cast(out_dtype)
+            return (zero_a + zero_b).broadcast(bshape)
+    if tuple(input.shape) != bshape:
+        input = jt.broadcast(input, bshape)
+    if tuple(other.shape) != bshape:
+        other = jt.broadcast(other, bshape)
     if input.dtype == other.dtype:
         from jittor._runtime.dispatch import backend_op
         res = backend_op("linalg_pair")(input, other, int(dim), 3)

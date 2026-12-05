@@ -193,6 +193,10 @@ class _ConcatDataset(_TorchDataset):
         return self.cumulative_sizes[-1] if self.cumulative_sizes else 0
     def __getitem__(self, idx):
         import bisect as _bisect
+        if idx < 0:
+            if -idx > len(self):
+                raise ValueError("absolute value of index should not exceed dataset length")
+            idx = len(self) + idx
         dataset_idx = _bisect.bisect_right(self.cumulative_sizes, idx)
         prev = self.cumulative_sizes[dataset_idx - 1] if dataset_idx else 0
         return self.datasets[dataset_idx][idx - prev]
@@ -434,6 +438,10 @@ class _IterableBatchSampler(_Sampler):
                 batch = []
         if batch and not self.drop_last:
             yield batch
+
+    def __len__(self):
+        n = len(self.dataset)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
 
 
 class _DistributedSampler(_Sampler):

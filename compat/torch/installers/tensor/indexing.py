@@ -99,6 +99,16 @@ def unfold(input, dimension, size, step):
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
     rank = input.ndim
+    if rank == 0:
+        if int(dimension) not in (0, -1):
+            raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {dimension})")
+        if int(step) <= 0:
+            raise ValueError(f"step is {step} but must be > 0")
+        if int(size) < 0 or int(size) > 1:
+            raise RuntimeError(f"maximum size for tensor at dimension 0 is 1 but size is {size}")
+        if int(size) == 0:
+            return input.reshape((1,))[:0]
+        return input.reshape((1,))
     axis = dimension if dimension >= 0 else dimension + rank
     count = (input.shape[axis] - size) // step + 1
     out_shape = list(input.shape)

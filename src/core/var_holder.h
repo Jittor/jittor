@@ -66,9 +66,11 @@ VarPtr device_copy(Var* x, int device);
  * this record would outlive.
  */
 struct VarViewStep {
-    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret } kind;
+    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided } kind;
     VarSlices slices;
     NanoVector axes;
+    NanoVector strides;
+    int64 storage_offset = 0;
     NanoString dtype = ns_void;
     explicit VarViewStep(VarSlices&& value)
         : kind(Slice), slices(move(value)) {}
@@ -78,6 +80,10 @@ struct VarViewStep {
         : kind(kind), slices(0), axes(move(value)) {}
     VarViewStep(NanoVector shape, NanoString dtype)
         : kind(Reinterpret), slices(0), axes(move(shape)), dtype(dtype) {}
+    VarViewStep(NanoVector shape, NanoVector strides, int64 storage_offset,
+                NanoString dtype = ns_void)
+        : kind(Strided), slices(0), axes(move(shape)), strides(move(strides)),
+          storage_offset(storage_offset), dtype(dtype) {}
 };
 
 struct VarView {
@@ -91,6 +97,10 @@ struct VarView {
     // Logical transpose/writeback provenance need not share an allocation.
     // Keep the actual physical relationship after a temporary base expires.
     bool physical_storage = false;
+    // When `!physical_storage`, the number of leading logical steps up to the
+    // nearest materialized physical allocation and that allocation's size in bytes.
+    size_t physical_step_offset = 0;
+    int64 physical_root_bytes = -1;
     // Optional frontend ownership of the actual Python root. The native
     // writeback pointer above remains weak and may be severed by .data.
     PyObject* base_owner = nullptr;
@@ -565,12 +575,26 @@ private:
     void record_inplace_write_impl(
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
     void copy_into_impl(VarHolder* src, bool sync_src,
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        bool check_autograd = true);
+    bool copy_view_into_impl(VarHolder* src, bool check_autograd = true);
 public:
     void observe_alias_history();
     Var* grad_input();
     // @pyjt(_storage_data_alias)
     VarHolder* storage_data_alias();
+    // @pyjt(_strided_view)
+    VarHolder* strided_view(NanoVector shape, NanoVector strides, int64 storage_offset);
+    // @pyjt(_strided_view_from)
+    VarHolder* strided_view_from(
+        VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset);
+    // @pyjt(_strided_view_in_allocation)
+    VarHolder* strided_view_in_allocation(
+        NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset, int64 allocation_numel);
+    // @pyjt(_physical_storage_numel)
+    int64 physical_storage_numel();
 
     /** 
      * enable the gradient calculation for the Var.
@@ -1150,7 +1174,7 @@ public:
     // the first one alone when a holder is re-pointed.
     void drop_view();
     void orphan_views();
-    void attach_view(VarHolder* base, VarViewStep step);
+    void attach_view(VarHolder* base, VarViewStep step, VarHolder* grad_source = nullptr);
     void refresh_transpose_views(bool preserve_grad_policy = true, VarView* only = nullptr, bool preserve_copy_storage=false);
 };
 
