@@ -183,9 +183,18 @@ def test_portable_snapshot_fills_one_value_per_operand_including_views():
         np.arange(24, dtype=np.float64).reshape(2, 3, 4)).permute(2, 0, 1)
     contiguous = base[0:1]
     before = (view.data_ptr(), tuple(view.stride()))
-    snapshot = portable._snapshot_tensors(
-        {"base": base, "view": view, "permuted": permuted,
-         "contiguous": contiguous})
+    operands = {"base": base, "view": view, "permuted": permuted,
+                "contiguous": contiguous}
+    values, shared_storages, tensor_groups = portable._snapshot_tensors(operands)
+    assert set(tensor_groups) == {id(value) for value in operands.values()}
+    base_group = tensor_groups[id(base)]
+    assert tensor_groups[id(view)] == tensor_groups[id(contiguous)] == base_group
+    assert tensor_groups[id(permuted)] != base_group
+    assert set(shared_storages) == set(tensor_groups.values())
+    assert shared_storages[base_group]["dtype"] == "float64"
+    assert shared_storages[base_group]["device"] == str(base.device)
+    snapshot = {id(value): safe_owner._snapshot_array(
+        value, values, shared_storages, tensor_groups) for value in operands.values()}
     assert len(snapshot) == 4
     np.testing.assert_array_equal(snapshot[id(view)], np.arange(6).reshape(2, 3).T)
     np.testing.assert_array_equal(
@@ -232,16 +241,21 @@ def test_portable_snapshot_waits_for_fetch_callback(monkeypatch):
     monkeypatch.setattr(core, "submit_pending_fetches", lambda: submit_calls.append(True))
     monkeypatch.setattr(portable.jt, "sync", record_sync)
 
-    values = portable._snapshot_tensors(value)
+    values, shared_storages, tensor_groups = portable._snapshot_tensors(value)
+    assert shared_storages == {}
+    assert set(tensor_groups) == {id(value)}
 
     assert len(queued["variables"]) == 1
-    assert queued["variables"][0] is sync_calls[0][0][0]
+    assert queued["variables"][0] is sync_calls[1][0][0]
     assert submit_calls == [True]
-    assert len(sync_calls) == 2
+    assert len(sync_calls) == 3
+    # The producer now materializes source/root storage before grouping it.
     assert len(sync_calls[0][0]) == 1 and sync_calls[0][0][0] is value
     assert sync_calls[0][1:] == (False, False)
-    assert len(sync_calls[1][0]) == 1 and sync_calls[1][0][0] is fetch_node
-    assert sync_calls[1][1:] == (True, False)
+    assert len(sync_calls[1][0]) == 1 and sync_calls[1][0][0] is value
+    assert sync_calls[1][1:] == (False, False)
+    assert len(sync_calls[2][0]) == 1 and sync_calls[2][0][0] is fetch_node
+    assert sync_calls[2][1:] == (True, False)
     assert len(event_instances) == 1 and event_instances[0].waited
     np.testing.assert_array_equal(values[id(value)], [1.25, -2.5])
 
@@ -371,7 +385,9 @@ def test_snapshot_waits_for_delayed_host_publication(monkeypatch):
     monkeypatch.setattr(jt.core.ops, 'fetch', delayed_fetch)
     value = torch.tensor([1.25, -2.5])
     try:
-        result = portable._snapshot_tensors(value)
+        result, shared_storages, tensor_groups = portable._snapshot_tensors(value)
+        assert shared_storages == {}
+        assert set(tensor_groups) == {id(value)}
         np.testing.assert_array_equal(result[id(value)], [1.25, -2.5])
     finally:
         for thread in workers:
@@ -383,15 +399,22 @@ def test_snapshot_propagates_capture_failure(monkeypatch):
     torch = compatibility_owner(jt)
     failure = ValueError("injected checkpoint capture failure")
 
-    def fail_capture(self, *arrays):
+    value = torch.tensor([1.25, -2.5])
+
+    def fail_capture(*args, **kwargs):
         raise failure
 
     with monkeypatch.context() as patch:
-        patch.setattr(portable._TensorSnapshots, "capture", fail_capture)
+        # Host copies are now captured directly rather than through the old
+        # _TensorSnapshots.capture method. Keep fault injection local to owner.
+        patch.setattr(portable, "np", types.SimpleNamespace(array=fail_capture))
         with pytest.raises(ValueError) as caught:
-            portable._snapshot_tensors(torch.tensor([1.25, -2.5]))
+            portable._snapshot_tensors(value)
     assert caught.value is failure
     # A Python encoding error must not leave a failed native fetch node.
     value = torch.tensor([3., 4.])
-    np.testing.assert_array_equal(portable._snapshot_tensors(value)[id(value)], [3., 4.])
+    values, shared_storages, tensor_groups = portable._snapshot_tensors(value)
+    assert shared_storages == {}
+    assert set(tensor_groups) == {id(value)}
+    np.testing.assert_array_equal(values[id(value)], [3., 4.])
     jt.sync_all()
