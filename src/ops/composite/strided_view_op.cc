@@ -227,16 +227,19 @@ void StridedViewOp::infer_shape() {
         for (size_t i = 0; i < shape.size(); ++i) {
             if (shape[i] > 1) hi += (shape[i] - 1) * strides[i];
         }
-        int64 x_offset = static_cast<int64>(x->storage_offset_bytes / x->dsize());
+        int64 elem_bytes = static_cast<int64>(x->dsize());
+        int64 x_offset_bytes = static_cast<int64>(x->storage_offset_bytes);
         int64 max_elems = allocation_numel >= 0
             ? allocation_numel
             : static_cast<int64>(x->storage_span_bytes() / x->dsize());
         USER_CHECK(hi < max_elems)
             << "strided_view bounds [" << storage_offset << ", " << hi
             << "] exceed base storage span of" << max_elems << "elements";
-        int64 rel_offset = allocation_numel >= 0 ? (storage_offset - x_offset) : storage_offset;
+        int64 rel_offset_bytes = allocation_numel >= 0
+            ? (storage_offset * elem_bytes - x_offset_bytes)
+            : (storage_offset * elem_bytes);
         y->set_storage_strides(strides);
-        y->share_with(x, rel_offset * static_cast<int64>(x->dsize()));
+        y->share_with(x, rel_offset_bytes);
     } else {
         y->set_storage_strides(strides);
         y->share_with(x, 0);

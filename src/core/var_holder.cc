@@ -814,8 +814,9 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 }
 
 void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions) {
-    check_inplace_autograd();
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        bool check_autograd) {
+    if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     // Preserve saved values before a physical write can invalidate their
     // recomputation inputs. Holder sinks may have fused those values away.
@@ -1026,11 +1027,38 @@ static auto make_storage_broadcast = op_constructor<VarPtr, Var*, NanoVector, Na
 static auto make_dtype_view = op_constructor<VarPtr, Var*, NanoVector, NanoString>("reinterpret_view");
 static auto make_strided_view = op_constructor<VarPtr, Var*, NanoVector, NanoVector, int64, int64>("strided_view");
 static auto make_strided_view_grad = op_constructor<VarPtr, Var*, Var*, NanoVector, NanoVector, int64, NanoVector, int64, int64>("strided_view");
+static VarPtr flat_typed_view(Var* value, NanoString target_dtype) {
+    auto dense = contiguous_storage(value);
+    if (target_dtype == ns_void || target_dtype == dense->dtype())
+        return make_storage_reshape(dense.ptr, NanoVector({dense->num}));
+    int64 total_bytes = dense->num * static_cast<int64>(dense->dsize());
+    int64 elem_bytes = static_cast<int64>(target_dtype.dsize());
+    USER_CHECK(elem_bytes > 0) << "Invalid reinterpret target dtype";
+    int64 typed_elems = total_bytes / elem_bytes;
+    int64 used_bytes = typed_elems * elem_bytes;
+    if (used_bytes == total_bytes)
+        return make_dtype_view(dense.ptr, NanoVector({typed_elems}), target_dtype);
+    auto u8 = make_dtype_view(dense.ptr, NanoVector({total_bytes}), ns_uint8);
+    VarSlices vs(1);
+    vs.slices[0].slice = Slice{0, used_bytes, 1, 0};
+    auto prefix = make_getitem(u8.ptr, move(vs));
+    return make_dtype_view(prefix.ptr, NanoVector({typed_elems}), target_dtype);
+}
+
 static VarPtr apply_view_step(Var* value, const VarViewStep& step,
                              bool physical = false) {
-    if (step.kind == VarViewStep::Strided)
+    if (step.kind == VarViewStep::Strided) {
+        if (step.dtype != ns_void && step.dtype != value->dtype()) {
+            auto reinterp = flat_typed_view(value, step.dtype);
+            auto result = make_strided_view(
+                reinterp.ptr, NanoVector(step.axes), NanoVector(step.strides),
+                step.storage_offset, -1);
+            result.set_stop_grad(true);
+            return result;
+        }
         return make_strided_view(value, NanoVector(step.axes), NanoVector(step.strides),
                                  step.storage_offset, -1);
+    }
     if (step.kind == VarViewStep::Expand)
         return make_storage_broadcast(value, NanoVector(step.axes), NanoVector());
     if (step.kind == VarViewStep::Reshape)
@@ -1298,7 +1326,8 @@ VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
     return this;
 }
 
-void VarHolder::attach_view(VarHolder* base, VarViewStep final_step) {
+void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
+                            VarHolder* grad_source) {
     // Flatten: a view of a view is recorded against the root, so that the
     // intermediates of `y[1][2]` are free to die with the expression.
     bool physical = shares_physical_storage(var, base->var)
@@ -1312,17 +1341,18 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step) {
     }
     if (root == this) return;
     if (autograd_policy.stop_outputs_when_inputs_stopped) {
-        auto source = base->ensure_autograd_alias();
+        VarHolder* alias_src = grad_source ? grad_source : base;
+        auto source = alias_src->ensure_autograd_alias();
         auto state = std::make_shared<AutogradAliasState>();
         state->source = source;
-        state->version = source->version;
+        state->version = base->ensure_autograd_alias()->version;
         state->custom_backward_view = source->custom_backward_view;
         state->creation_version = source->custom_backward_view
             ? source->creation_version : *state->version;
         state->created_without_grad = no_grad;
         state->recorded_view_history = !no_grad && backward_grad_fn(var);
-        state->source_edge_enabled = base->get_requires_grad();
-        state->inherit_requires_grad = no_grad || !base->get_requires_grad();
+        state->source_edge_enabled = alias_src->get_requires_grad();
+        state->inherit_requires_grad = no_grad || !alias_src->get_requires_grad();
         state->own_requires_grad = !state->inherit_requires_grad && get_requires_grad();
         var->autograd_alias = move(state);
         if (var->autograd_alias->inherit_requires_grad) {
@@ -1491,7 +1521,13 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
             if (step.axes[i] > 1) hi += (step.axes[i] - 1) * step.strides[i];
         }
         if (empty) return true;
-        int64 max_elems = static_cast<int64>(value->storage_span_bytes() / value->dsize());
+        NanoString step_dtype = (step.dtype != ns_void) ? step.dtype : value->dtype();
+        int64 elem_bytes = static_cast<int64>(step_dtype.dsize());
+        if (elem_bytes <= 0) return false;
+        int64 total_bytes = (step_dtype != value->dtype())
+            ? value->num * static_cast<int64>(value->dsize())
+            : value->storage_span_bytes();
+        int64 max_elems = total_bytes / elem_bytes;
         return hi < max_elems;
     }
     if (step.kind == VarViewStep::Reinterpret) {
@@ -1654,18 +1690,65 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
                 int64 hi = step.storage_offset;
                 for (size_t d = 0; d < step.axes.size(); ++d)
                     if (step.axes[d] > 1) hi += (step.axes[d] - 1) * step.strides[d];
-                USER_CHECK(hi < target->num)
-                    << "Strided view writeback offset" << hi << "exceeds target size" << target->num;
-                auto out_pos = strided_flat_offsets(
-                    step.axes, step.strides, step.storage_offset, target);
-                auto flat_target = make_storage_reshape(
-                    contiguous_storage(target).ptr, NanoVector({target->num}));
-                auto flat_value = make_storage_reshape(
-                    contiguous_storage(value).ptr, NanoVector({value->num}));
-                VarSlices vs(1);
-                vs.slices[0].set_var(out_pos.ptr);
-                auto flat_updated = make_setitem(flat_target.ptr, move(vs), flat_value.ptr, ns_void);
-                updated = make_storage_reshape(flat_updated.ptr, NanoVector(target->shape));
+                NanoString step_dtype = (step.dtype != ns_void) ? step.dtype : target->dtype();
+                if (step_dtype == target->dtype()) {
+                    USER_CHECK(hi < target->num)
+                        << "Strided view writeback offset" << hi << "exceeds target size" << target->num;
+                    auto out_pos = strided_flat_offsets(
+                        step.axes, step.strides, step.storage_offset, target);
+                    auto flat_target = make_storage_reshape(
+                        contiguous_storage(target).ptr, NanoVector({target->num}));
+                    auto flat_value = make_storage_reshape(
+                        contiguous_storage(value).ptr, NanoVector({value->num}));
+                    VarSlices vs(1);
+                    vs.slices[0].set_var(out_pos.ptr);
+                    auto flat_updated = make_setitem(flat_target.ptr, move(vs), flat_value.ptr, ns_void);
+                    updated = make_storage_reshape(flat_updated.ptr, NanoVector(target->shape));
+                } else {
+                    auto dense_target = contiguous_storage(target);
+                    int64 target_bytes = dense_target->num * static_cast<int64>(dense_target->dsize());
+                    int64 elem_bytes = static_cast<int64>(step_dtype.dsize());
+                    USER_CHECK(elem_bytes > 0) << "Invalid strided writeback dtype";
+                    int64 target_elems = target_bytes / elem_bytes;
+                    int64 used_bytes = target_elems * elem_bytes;
+                    USER_CHECK(hi < target_elems)
+                        << "Strided view writeback offset" << hi
+                        << "exceeds target size" << target_elems;
+                    VarPtr target_u8;
+                    VarPtr flat_target;
+                    if (used_bytes == target_bytes) {
+                        flat_target = make_dtype_view(
+                            dense_target.ptr, NanoVector({target_elems}), step_dtype);
+                    } else {
+                        target_u8 = make_dtype_view(
+                            dense_target.ptr, NanoVector({target_bytes}), ns_uint8);
+                        VarSlices pvs(1);
+                        pvs.slices[0].slice = Slice{0, used_bytes, 1, 0};
+                        auto prefix_u8 = make_getitem(target_u8.ptr, move(pvs));
+                        flat_target = make_dtype_view(
+                            prefix_u8.ptr, NanoVector({target_elems}), step_dtype);
+                    }
+                    auto out_pos = strided_flat_offsets(
+                        step.axes, step.strides, step.storage_offset, flat_target.ptr);
+                    auto flat_value = make_storage_reshape(
+                        contiguous_storage(value).ptr, NanoVector({value->num}));
+                    VarSlices vs(1);
+                    vs.slices[0].set_var(out_pos.ptr);
+                    auto flat_updated = make_setitem(flat_target.ptr, move(vs), flat_value.ptr, ns_void);
+                    if (used_bytes == target_bytes) {
+                        updated = make_dtype_view(
+                            flat_updated.ptr, NanoVector(target->shape), target->dtype());
+                    } else {
+                        auto updated_prefix_u8 = make_dtype_view(
+                            flat_updated.ptr, NanoVector({used_bytes}), ns_uint8);
+                        VarSlices put_vs(1);
+                        put_vs.slices[0].slice = Slice{0, used_bytes, 1, 0};
+                        auto updated_u8 = make_setitem(
+                            target_u8.ptr, move(put_vs), updated_prefix_u8.ptr, ns_void);
+                        updated = make_dtype_view(
+                            updated_u8.ptr, NanoVector(target->shape), target->dtype());
+                    }
+                }
             }
         } else if (steps[i].kind == VarViewStep::Reinterpret) {
             // Invert the byte interpretation, never a numeric cast. This
@@ -1739,6 +1822,7 @@ bool VarHolder::copy_view_into(VarHolder* src) {
         staged = make_copy(src->var);
     }
     unique_ptr<VarHolder> updated(new VarHolder(move(staged)));
+    base->sync(false, false);
     updated->sync(false, false);
     validate_storage_copy(base->var, updated->var);
     vector<VarHolder*> destinations;
@@ -1801,12 +1885,12 @@ bool VarHolder::copy_view_into(VarHolder* src) {
                 && record.second.back().kind == VarViewStep::Strided) {
             int64 span_elems = static_cast<int64>(
                 destination->var->storage_span_bytes() / destination->var->dsize());
-            int64 off_elems = record.second.back().storage_offset;
+            const auto& last_step = record.second.back();
+            int64 off_elems = last_step.storage_offset;
             unique_ptr<VarHolder> backing(new VarHolder(
                 make_strided_view(destination->var, NanoVector({span_elems}), NanoVector({1}), 0, -1)));
             backing->sync(false, false);
-            auto flat_prefix = make_storage_reshape(
-                contiguous_storage(prefix_value.ptr).ptr, NanoVector({prefix_value->num}));
+            auto flat_prefix = flat_typed_view(prefix_value.ptr, last_step.dtype);
             prepared.reset(new VarHolder(
                 make_strided_view(flat_prefix.ptr, NanoVector({span_elems}), NanoVector({1}), off_elems, -1)));
             prepared->sync(false, false);
@@ -1843,6 +1927,7 @@ bool VarHolder::copy_view_into(VarHolder* src) {
             unique_destinations.push_back(move(backing));
         }
         // Validate all destinations before changing the first original byte.
+        destination->sync(false, false);
         validate_storage_copy(destination->var, prepared->var);
         destinations.push_back(destination);
         values.push_back(move(prepared));
@@ -1850,10 +1935,12 @@ bool VarHolder::copy_view_into(VarHolder* src) {
     // One public copy may refresh several real buffers of the same logical
     // view owner. Hold each version owner and advance it once per transaction;
     // physical mutation/readers/copies still run for every allocation.
+    // The user-facing autograd check already ran on `this` at entry; internal
+    // root and sibling buffer refreshes must not throw mid-commit.
     std::unordered_set<std::shared_ptr<uint64>> logical_versions;
-    base->copy_into_impl(updated.get(), true, &logical_versions);
+    base->copy_into_impl(updated.get(), true, &logical_versions, false);
     for (size_t i=0; i<destinations.size(); ++i)
-        destinations[i]->copy_into_impl(values[i].get(), true, &logical_versions);
+        destinations[i]->copy_into_impl(values[i].get(), true, &logical_versions, false);
     return true;
 }
 
@@ -2090,7 +2177,7 @@ VarHolder* VarHolder::strided_view(
         NanoVector shape, NanoVector strides, int64 storage_offset) {
     auto* out = new VarHolder(make_strided_view(
         grad_input(), NanoVector(shape), NanoVector(strides), storage_offset, -1));
-    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset));
+    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
     return out;
 }
 
@@ -2116,26 +2203,10 @@ VarHolder* VarHolder::strided_view_from(
         no_grad = prev_no_grad;
     }
     auto* out = new VarHolder(move(out_var));
-    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset));
-    if (!grad_enabled) {
-        bool is_detached_source = grad_src->var->is_stop_grad()
-            && (!grad_src->var->autograd_alias || !grad_src->var->autograd_alias->inherit_requires_grad);
-        if (is_detached_source) {
-            if (out->var->autograd_alias) {
-                auto state = out->var->autograd_alias;
-                state->source.reset();
-                state->inherit_requires_grad = false;
-                state->own_requires_grad = false;
-                state->created_without_grad = false;
-                state->recorded_view_history = false;
-                state->source_edge_enabled = false;
-            }
-            out->var->set_flag(VarFlags::_unrecorded_view, 0);
-            out->stop_grad();
-        } else if (!no_grad && !grad_src->get_requires_grad()) {
-            out->var->set_flag(VarFlags::_requires_grad_disabled, 1);
-        }
-    }
+    out->attach_view(
+        this,
+        VarViewStep(move(shape), move(strides), storage_offset, grad_src->var->dtype()),
+        grad_src);
     return out;
 }
 
@@ -2187,12 +2258,12 @@ VarHolder* VarHolder::strided_view_in_allocation(
         steps.reserve(prefix_len + 1);
         for (size_t i = 0; i < prefix_len; ++i)
             steps.push_back(view->steps[i]);
-        steps.emplace_back(move(shape), move(strides), storage_offset);
+        steps.emplace_back(move(shape), move(strides), storage_offset, var->dtype());
         if (autograd_policy.stop_outputs_when_inputs_stopped) {
             auto source = ensure_autograd_alias();
             auto state = std::make_shared<AutogradAliasState>();
             state->source = source;
-            state->version = source->version;
+            state->version = root->ensure_autograd_alias()->version;
             state->custom_backward_view = source->custom_backward_view;
             state->creation_version = source->custom_backward_view
                 ? source->creation_version : *state->version;
@@ -2215,13 +2286,27 @@ VarHolder* VarHolder::strided_view_in_allocation(
                 out->var->refresh_alias_requires_grad();
             }
         }
-        out->view = new VarView{root, out, move(steps), nullptr, root->views, false,
+        bool out_physical = view->physical_storage && shares_physical_storage(out->var, root->var);
+        out->view = new VarView{root, out, move(steps), nullptr, root->views, out_physical,
                                 prefix_len, allocation_numel * static_cast<int64>(var->dsize())};
         if (root->views) root->views->prev = out->view;
         root->views = out->view;
         out->retain_python_view_base();
     } else {
-        out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset));
+        int64 hi = storage_offset;
+        bool empty = false;
+        for (size_t d = 0; d < shape.size(); ++d) {
+            if (shape[d] == 0) empty = true;
+            if (shape[d] > 1) hi += (shape[d] - 1) * strides[d];
+        }
+        if (var->storage_offset_bytes == 0) {
+            out->attach_view(
+                this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
+        } else if (empty || (storage_offset >= self_offset && hi < self_offset + var->num)) {
+            int64 rel = empty ? 0 : (storage_offset - self_offset);
+            out->attach_view(
+                this, VarViewStep(move(shape), move(strides), rel, var->dtype()));
+        }
     }
     return out;
 }

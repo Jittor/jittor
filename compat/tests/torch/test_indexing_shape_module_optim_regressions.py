@@ -513,21 +513,47 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 vb_saved.backward()
                 self.assertEqual(vb_leaf.grad.cpu().tolist(), [0.0, 8.0, 16.0, 24.0])
 
-                # Non-differentiable dtype view must not reconnect grad via as_strided.
+                # Materialized transpose created under no_grad must refresh cleanly
+                # when a differentiable non-leaf root is updated via as_strided copy_.
+                ng_base = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev, requires_grad=True)
+                ng_nl = ng_base * 2.0
+                with torch.no_grad():
+                    ng_t = jt.transpose(ng_nl, (1, 0))
+                    _ = ng_t.cpu().tolist()
+                ng_dst = ng_nl.as_strided(ng_nl.shape, ng_nl.stride())
+                ng_src = torch.tensor([[5.0, 6.0], [7.0, 8.0]], device=dev, requires_grad=True)
+                ng_dst.copy_(ng_src)
+                self.assertEqual(ng_nl.detach().cpu().tolist(), [[5.0, 6.0], [7.0, 8.0]])
+                self.assertEqual(ng_t.detach().cpu().tolist(), [[5.0, 7.0], [6.0, 8.0]])
+                ng_nl.sum().backward()
+                self.assertEqual(ng_src.grad.cpu().tolist(), [[1.0, 1.0], [1.0, 1.0]])
+
+                # Non-differentiable dtype view must not reconnect grad via empty or non-empty
+                # as_strided, including when the root starts frozen and later enables grad.
                 dv_x = torch.tensor([1.0, 2.0, 3.0], device=dev, requires_grad=True)
                 dv_v = dv_x.view(torch.float32)
                 dv_w = dv_v.as_strided(dv_v.shape, dv_v.stride())
                 self.assertFalse(dv_w.requires_grad)
                 self.assertIsNone(dv_w.grad_fn)
+                dv_empty = dv_v.as_strided((0,), (1,))
+                self.assertFalse(dv_empty.requires_grad)
+                self.assertIsNone(dv_empty.grad_fn)
+                dv_frozen = torch.tensor([1.0, 2.0, 3.0], device=dev, requires_grad=False)
+                dv_sub = dv_frozen.view(torch.float32)[1:].as_strided((1,), (1,))
+                dv_frozen.requires_grad_(True)
+                self.assertFalse(dv_sub.requires_grad)
 
                 # FP16 expand with large multiplicity (65536) must accumulate/divide in FP32.
                 fp16_x = torch.tensor([[1.0], [2.0]], dtype=torch.float16, device=dev, requires_grad=True)
                 fp16_x.expand(2, 65536).as_strided((), ()).backward()
                 self.assertEqual(fp16_x.grad.cpu().tolist(), [[1.0], [0.0]])
 
-                # Sub-slice of materialized transpose keeps nearest allocation bounds/offset and writeback.
+                # Sub-slices (offset 0 and nonzero) of materialized transpose and nonzero-offset
+                # dtype views must address their physical allocation origin and preserve dtype writeback.
                 ms_x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev)
-                ms_s = jt.transpose(ms_x, (1, 0))[1]
+                ms_t = jt.transpose(ms_x, (1, 0))
+                self.assertEqual(ms_t[0].as_strided((), (), 2).item(), 2.0)
+                ms_s = ms_t[1]
                 ms_y2 = ms_s.as_strided((), (), 2)
                 ms_y0 = ms_s.as_strided((), (), 0)
                 self.assertEqual(ms_y2.item(), 2.0)
@@ -536,6 +562,22 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 self.assertEqual(ms_x.cpu().tolist(), [[1.0, 99.0], [3.0, 4.0]])
                 ms_y0.fill_(77.0)
                 self.assertEqual(ms_x.cpu().tolist(), [[77.0, 99.0], [3.0, 4.0]])
+
+                i16_base = torch.tensor([257, 514, 771], dtype=torch.int16, device=dev)
+                u8_from_off = i16_base[1:].view(torch.uint8).as_strided((), (), 0)
+                self.assertEqual(u8_from_off.item(), 1)
+                u8_from_off.fill_(9)
+                self.assertEqual(i16_base.cpu().tolist(), [265, 514, 771])
+
+                mt_byte_x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
+                mt_byte_t = jt.transpose(mt_byte_x, (1, 0))
+                mt_byte_v8 = mt_byte_t[1].view(torch.uint8).as_strided((), (), 8)
+                mt_byte_v8.fill_(0)
+                mt_byte_v11 = mt_byte_t[1].view(torch.uint8).as_strided((), (), 11)
+                self.assertEqual(mt_byte_v11.item(), 64)
+                mt_byte_v11.fill_(0)
+                self.assertEqual(mt_byte_t.cpu().tolist(), [[1.0, 3.0], [0.0, 4.0]])
+                self.assertEqual(mt_byte_x.cpu().tolist(), [[1.0, 0.0], [3.0, 4.0]])
 
                 # Large 3-D modular-disjoint strided view (> 2^24 span and > 2^20 numel) must write through.
                 big = torch.zeros(16_777_298, dtype=torch.float32, device=dev)

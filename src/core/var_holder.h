@@ -80,9 +80,10 @@ struct VarViewStep {
         : kind(kind), slices(0), axes(move(value)) {}
     VarViewStep(NanoVector shape, NanoString dtype)
         : kind(Reinterpret), slices(0), axes(move(shape)), dtype(dtype) {}
-    VarViewStep(NanoVector shape, NanoVector strides, int64 storage_offset)
+    VarViewStep(NanoVector shape, NanoVector strides, int64 storage_offset,
+                NanoString dtype = ns_void)
         : kind(Strided), slices(0), axes(move(shape)), strides(move(strides)),
-          storage_offset(storage_offset) {}
+          storage_offset(storage_offset), dtype(dtype) {}
 };
 
 struct VarView {
@@ -574,7 +575,8 @@ private:
     void record_inplace_write_impl(
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
     void copy_into_impl(VarHolder* src, bool sync_src,
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        bool check_autograd = true);
 public:
     void observe_alias_history();
     Var* grad_input();
@@ -1171,7 +1173,7 @@ public:
     // the first one alone when a holder is re-pointed.
     void drop_view();
     void orphan_views();
-    void attach_view(VarHolder* base, VarViewStep step);
+    void attach_view(VarHolder* base, VarViewStep step, VarHolder* grad_source = nullptr);
     void refresh_transpose_views(bool preserve_grad_policy = true, VarView* only = nullptr, bool preserve_copy_storage=false);
 };
 

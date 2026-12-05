@@ -2330,18 +2330,12 @@ def _as_strided(self, size, stride, storage_offset=None):
             "as_strided: sizes %s, strides %s, storage_offset %d are too large "
             "for the %d element(s) this tensor can address (the view would span "
             "[%d, %d])" % (tuple(size), tuple(stride), storage_offset, n, lo, hi))
-    if empty:
-        empty_src = base if (use_base and not self.requires_grad) else self
-        view = empty_src.reshape(-1)[:0].reshape(size)
-        view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
-        return view
-    # Native zero-copy strided storage view over the underlying contiguous root
-    # for all non-negative strides (including non-divisible and 3-D+ strides),
-    # preserving standard differentiable view history, shared version counters,
-    # and write-through aliasing.
+    # Native zero-copy strided storage view over the underlying physical
+    # allocation for all non-negative strides (both empty and non-empty),
+    # preserving caller grad history, shared version counters, and write-through.
     if all(st >= 0 for st in stride):
         if use_base:
-            return base._strided_view_from(
+            view = base._strided_view_from(
                 self,
                 size,
                 stride,
@@ -2349,10 +2343,14 @@ def _as_strided(self, size, stride, storage_offset=None):
                 [int(st) for st in self.stride()],
                 self_offset,
             )
-        if int(self._storage_offset()) == 0 and self._storage_is_contiguous():
-            return self._strided_view(size, stride, storage_offset)
-        if self._has_view_provenance() and not self._storage_view_is_physical():
-            return self._strided_view_in_allocation(
+        elif (
+            int(self._storage_offset()) == 0
+            and self._storage_is_contiguous()
+            and int(self.numel()) == phys_numel
+        ):
+            view = self._strided_view(size, stride, storage_offset)
+        else:
+            view = self._strided_view_in_allocation(
                 size,
                 stride,
                 storage_offset,
@@ -2360,6 +2358,13 @@ def _as_strided(self, size, stride, storage_offset=None):
                 self_offset,
                 phys_numel,
             )
+        if empty:
+            view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
+        return view
+    if empty:
+        view = self.reshape(-1)[:0].reshape(size)
+        view._jittor_torch_meta_layout = (tuple(stride), int(storage_offset))
+        return view
     flat = self.reshape(-1)
     return _as_strided_from_flat(flat, size, stride, storage_offset - self_offset)
 

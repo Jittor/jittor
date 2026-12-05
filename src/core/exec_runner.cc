@@ -511,7 +511,9 @@ static void release_kept_storage(Var* v, const std::unordered_set<Var*>& release
     if (!may_release_kept(v, &pinned)) return;
     if (!v->share_next) {
         Var* view_of = aliased_input(v);
-        size_t offset = view_of ? v->storage_offset_bytes - view_of->storage_offset_bytes : 0;
+        int64 offset = view_of
+            ? static_cast<int64>(v->storage_offset_bytes) - static_cast<int64>(view_of->storage_offset_bytes)
+            : 0;
         free_var_mem(v);
         if (view_of) v->share_with(view_of, offset);
         return;
@@ -522,7 +524,7 @@ static void release_kept_storage(Var* v, const std::unordered_set<Var*>& release
         group.push_back(m);
     }
     waiting.insert(v);
-    struct Rebind { Var* var; Var* base; size_t offset; };
+    struct Rebind { Var* var; Var* base; int64 offset; };
     vector<Rebind> rebinds;
     int roots = 0;
     for (Var* m : group) {
@@ -530,7 +532,10 @@ static void release_kept_storage(Var* v, const std::unordered_set<Var*>& release
         if (!may_release_kept(m, &pinned)) return;
         Var* base = aliased_input(m);
         if (!base) { ++roots; continue; }
-        rebinds.push_back({m, base, m->storage_offset_bytes - base->storage_offset_bytes});
+        rebinds.push_back({
+            m, base,
+            static_cast<int64>(m->storage_offset_bytes) - static_cast<int64>(base->storage_offset_bytes)
+        });
     }
     if (roots != 1) return;
     for (Var* m : group) {
