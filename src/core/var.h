@@ -6,6 +6,7 @@
 // ***************************************************************
 #pragma once
 #include <atomic>
+#include <limits>
 #include "runtime/tensor_placement.h"
 #include "core/common.h"
 #include "core/node.h"
@@ -199,9 +200,13 @@ struct Var final : Node {
         share_src = x;
         share_offset = offset;
         storage_offset_bytes = static_cast<size_t>(new_offset);
-        int64 src_cap = x->storage_capacity_bytes >= 0
-            ? x->storage_capacity_bytes
-            : (x->num >= 0 ? x->num * static_cast<int64>(x->dsize()) : -1);
+        int64 src_cap = x->storage_capacity_bytes;
+        if (src_cap < 0 && x->num >= 0) {
+            int64 span = x->storage_span_bytes();
+            int64 off = static_cast<int64>(x->storage_offset_bytes);
+            if (span >= 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
+                src_cap = off + span;
+        }
         if (src_cap >= 0 && src_cap > storage_capacity_bytes)
             storage_capacity_bytes = src_cap;
     }

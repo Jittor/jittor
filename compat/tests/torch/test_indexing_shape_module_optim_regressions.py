@@ -624,9 +624,12 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
 
                 # Zero-stride view must bound as_strided by physical storage capacity, not logical numel.
                 zs_base = torch.arange(4, device=dev)
+                zs_raw = zs_base.as_strided((2, 4), (0, 1), 0)
                 for zs_view in (
-                    zs_base.as_strided((2, 4), (0, 1), 0),
-                    zs_base.as_strided((2, 4), (0, 1), 0).detach(),
+                    zs_raw,
+                    zs_raw.detach(),
+                    torch.from_dlpack(zs_raw),
+                    torch.from_dlpack(zs_raw).detach(),
                 ):
                     self.assertEqual(zs_view.as_strided((), (), 3).item(), 3)
                     with self.assertRaises(ValueError):
