@@ -2304,16 +2304,17 @@ def _as_strided(self, size, stride, storage_offset=None):
     size = [int(s) for s in size]
     stride = [int(s) for s in stride]
     base = _as_strided_storage_base(self)
+    phys_numel = int(self._physical_storage_numel())
     use_base = (
         base is not self
         and self._storage_view_is_physical()
         and _jittor_dtype_name(base.dtype) == _jittor_dtype_name(self.dtype)
         and int(base._storage_offset()) == 0
         and base._storage_is_contiguous()
+        and int(base.numel()) == phys_numel
     )
     self_offset = int(self.storage_offset())
     storage_offset = self_offset if storage_offset is None else int(storage_offset)
-    phys_numel = int(self._physical_storage_numel())
     n = int(base.numel()) if use_base else phys_numel
     empty = any(s == 0 for s in size)
     lo = hi = storage_offset

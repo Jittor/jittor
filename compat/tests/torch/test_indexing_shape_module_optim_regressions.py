@@ -594,6 +594,11 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 self.assertEqual(sw_z.item(), 3)
                 sw_z.fill_(99)
                 self.assertEqual(sw_x.cpu().tolist(), [0, 1, 2, 99])
+                sw_y0 = sw_y.as_strided((), (), 0)
+                sw_z2 = sw_y0.as_strided((), (), 2)
+                self.assertEqual(sw_z2.item(), 2)
+                sw_z2.fill_(88)
+                self.assertEqual(sw_x.cpu().tolist(), [0, 1, 88, 99])
 
                 # Differentiable copy_ into detached dtype-view strided target on a trainable leaf
                 # updates storage and attaches RHS grad on the view without failing leaf check on root.
@@ -608,6 +613,14 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 dl_x2 = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
                 with self.assertRaises(RuntimeError):
                     dl_x2.as_strided((1,), (1,)).copy_(dl_src)
+
+                # Deep (> 64-hop) differentiable view chain from a trainable leaf still enforces leaf check.
+                deep_leaf = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
+                deep_view = deep_leaf
+                for _ in range(70):
+                    deep_view = deep_view.as_strided((2,), (1,), 0)
+                with self.assertRaises(RuntimeError):
+                    deep_view.copy_(torch.tensor([3.0, 4.0], device=dev, requires_grad=True))
 
                 # Large 3-D modular-disjoint strided view (> 2^24 span and > 2^20 numel) must write through.
                 big = torch.zeros(16_777_298, dtype=torch.float32, device=dev)

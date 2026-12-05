@@ -1252,11 +1252,18 @@ bool VarHolder::storage_view_is_physical() {
 static bool autograd_alias_reaches(VarHolder* holder, VarHolder* base) {
     if (!holder || !base) return false;
     auto base_state = base->var->autograd_alias;
-    auto cur = holder->var->autograd_alias;
-    if (!cur || !base_state) return true;
-    for (int hop = 0; hop < 64 && cur; ++hop) {
-        if (cur == base_state) return true;
-        cur = cur->source;
+    auto slow = holder->var->autograd_alias;
+    if (!slow || !base_state) return true;
+    auto fast = slow;
+    while (slow) {
+        if (slow == base_state) return true;
+        slow = slow->source;
+        if (fast) fast = fast->source;
+        if (fast) {
+            if (fast == base_state) return true;
+            fast = fast->source;
+        }
+        if (slow && slow == fast) return false;
     }
     return false;
 }
@@ -2233,18 +2240,26 @@ VarHolder* VarHolder::strided_view_from(
 
 int64 VarHolder::physical_storage_numel() {
     size_t elem_bytes = var->dsize();
-    if (view && !view->physical_storage && view->physical_root_bytes >= 0)
+    if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
+        int64 cap_bytes = std::max(view->physical_root_bytes, var->storage_capacity_bytes);
         return elem_bytes > 0
-            ? view->physical_root_bytes / static_cast<int64>(elem_bytes)
+            ? cap_bytes / static_cast<int64>(elem_bytes)
             : var->num;
-    if (view && view->physical_storage && view->base) {
-        int64 base_bytes = view->base->var->num
-            * static_cast<int64>(view->base->var->dsize());
-        return elem_bytes > 0
-            ? base_bytes / static_cast<int64>(elem_bytes)
-            : view->base->var->num;
     }
     int64 cap_bytes = var->storage_capacity_bytes;
+    if (view && view->physical_storage && view->base) {
+        Var* base_var = view->base->var;
+        int64 base_bytes = base_var->num * static_cast<int64>(base_var->dsize());
+        cap_bytes = std::max(cap_bytes, base_bytes);
+        cap_bytes = std::max(cap_bytes, base_var->storage_capacity_bytes);
+        if (base_var->storage_offset_bytes > 0) {
+            int64 base_reach = static_cast<int64>(
+                base_var->storage_offset_bytes + static_cast<size_t>(base_var->storage_span_bytes()));
+            cap_bytes = std::max(cap_bytes, base_reach);
+        }
+        if (view->physical_root_bytes >= 0)
+            cap_bytes = std::max(cap_bytes, view->physical_root_bytes);
+    }
     if (elem_bytes > 0) {
         if (var->storage_offset_bytes > 0) {
             int64 reach_bytes = static_cast<int64>(
@@ -2276,91 +2291,76 @@ VarHolder* VarHolder::strided_view_in_allocation(
     int64 alloc_bytes = allocation_numel * static_cast<int64>(var->dsize());
     if (alloc_bytes > out->var->storage_capacity_bytes)
         out->var->storage_capacity_bytes = alloc_bytes;
-    if (view && view->base) {
-        // Attach onto the logical writeback root using only the prefix steps
-        // up to the materialized allocation, followed by the new Strided step.
-        VarHolder* root = view->base;
-        vector<VarViewStep> steps;
-        size_t prefix_len = std::min(view->physical_step_offset, view->steps.size());
-        steps.reserve(prefix_len + 1);
-        for (size_t i = 0; i < prefix_len; ++i)
-            steps.push_back(view->steps[i]);
-        steps.emplace_back(move(shape), move(strides), storage_offset, var->dtype());
-        if (autograd_policy.stop_outputs_when_inputs_stopped) {
-            auto source = ensure_autograd_alias();
-            auto state = std::make_shared<AutogradAliasState>();
-            state->source = source;
-            state->version = root->ensure_autograd_alias()->version;
-            state->custom_backward_view = source->custom_backward_view;
-            state->creation_version = source->custom_backward_view
-                ? source->creation_version : *state->version;
-            state->created_without_grad = no_grad;
-            state->recorded_view_history = !no_grad && backward_grad_fn(out->var);
-            state->source_edge_enabled = get_requires_grad();
-            state->inherit_requires_grad = no_grad || !get_requires_grad();
-            state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
-            out->var->autograd_alias = move(state);
-            if (out->var->autograd_alias->inherit_requires_grad) {
-                if (out->var->is_stop_grad()
-                        && (out->var->dtype().is_float() || out->var->dtype().is_complex())) {
-                    auto st = out->var->autograd_alias;
-                    bool own_rg = st->own_requires_grad;
-                    out->start_grad();
-                    st->own_requires_grad = own_rg;
-                    out->var->autograd_alias = move(st);
-                }
-                out->var->set_flag(VarFlags::_unrecorded_view);
-                out->var->refresh_alias_requires_grad();
+    auto link_detached_alias = [&](VarHolder* version_owner) {
+        if (!autograd_policy.stop_outputs_when_inputs_stopped) return;
+        auto source = ensure_autograd_alias();
+        auto state = std::make_shared<AutogradAliasState>();
+        state->source = source;
+        state->version = version_owner->ensure_autograd_alias()->version;
+        state->custom_backward_view = source->custom_backward_view;
+        state->creation_version = source->custom_backward_view
+            ? source->creation_version : *state->version;
+        state->created_without_grad = no_grad;
+        state->recorded_view_history = !no_grad && backward_grad_fn(out->var);
+        state->source_edge_enabled = get_requires_grad();
+        state->inherit_requires_grad = no_grad || !get_requires_grad();
+        state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
+        out->var->autograd_alias = move(state);
+        if (out->var->autograd_alias->inherit_requires_grad) {
+            if (out->var->is_stop_grad()
+                    && (out->var->dtype().is_float() || out->var->dtype().is_complex())) {
+                auto st = out->var->autograd_alias;
+                bool own_rg = st->own_requires_grad;
+                out->start_grad();
+                st->own_requires_grad = own_rg;
+                out->var->autograd_alias = move(st);
             }
+            out->var->set_flag(VarFlags::_unrecorded_view);
+            out->var->refresh_alias_requires_grad();
         }
-        bool out_physical = view->physical_storage && shares_physical_storage(out->var, root->var);
-        out->view = new VarView{root, out, move(steps), nullptr, root->views, out_physical,
-                                prefix_len, alloc_bytes};
-        if (root->views) root->views->prev = out->view;
-        root->views = out->view;
-        out->retain_python_view_base();
+    };
+    int64 hi = storage_offset;
+    bool empty = false;
+    for (size_t d = 0; d < shape.size(); ++d) {
+        if (shape[d] == 0) empty = true;
+        if (shape[d] > 1) hi += (shape[d] - 1) * strides[d];
+    }
+    if (view && view->base) {
+        VarHolder* root = view->base;
+        bool fits_root = true;
+        if (view->physical_storage && !empty) {
+            int64 root_bytes = root->var->num * static_cast<int64>(root->var->dsize());
+            int64 root_elems = var->dsize() > 0 ? root_bytes / static_cast<int64>(var->dsize()) : 0;
+            fits_root = hi < root_elems;
+        }
+        link_detached_alias(root);
+        if (fits_root) {
+            // Attach onto the logical writeback root using only the prefix steps
+            // up to the materialized allocation, followed by the new Strided step.
+            vector<VarViewStep> steps;
+            size_t prefix_len = std::min(view->physical_step_offset, view->steps.size());
+            steps.reserve(prefix_len + 1);
+            for (size_t i = 0; i < prefix_len; ++i)
+                steps.push_back(view->steps[i]);
+            steps.emplace_back(move(shape), move(strides), storage_offset, var->dtype());
+            bool out_physical = view->physical_storage && shares_physical_storage(out->var, root->var);
+            out->view = new VarView{root, out, move(steps), nullptr, root->views, out_physical,
+                                    prefix_len, alloc_bytes};
+            if (root->views) root->views->prev = out->view;
+            root->views = out->view;
+            out->retain_python_view_base();
+        }
     } else {
-        int64 hi = storage_offset;
-        bool empty = false;
-        for (size_t d = 0; d < shape.size(); ++d) {
-            if (shape[d] == 0) empty = true;
-            if (shape[d] > 1) hi += (shape[d] - 1) * strides[d];
-        }
-        if (var->storage_offset_bytes == 0) {
+        if (var->storage_offset_bytes == 0 && (empty || hi < var->num)) {
             out->attach_view(
                 this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
-        } else if (empty || (storage_offset >= self_offset && hi < self_offset + var->num)) {
+        } else if (var->storage_offset_bytes > 0
+                && (empty || (storage_offset >= self_offset && hi < self_offset + var->num))) {
             int64 rel = empty ? 0 : (storage_offset - self_offset);
             out->attach_view(
                 this, VarViewStep(move(shape), move(strides), rel, var->dtype()));
-        } else if (autograd_policy.stop_outputs_when_inputs_stopped) {
-            // Even when stepping outside `this`'s logical window without a
-            // writeback VarView, preserve shared mutation version & grad history.
-            auto source = ensure_autograd_alias();
-            auto state = std::make_shared<AutogradAliasState>();
-            state->source = source;
-            state->version = source->version;
-            state->custom_backward_view = source->custom_backward_view;
-            state->creation_version = source->custom_backward_view
-                ? source->creation_version : *state->version;
-            state->created_without_grad = no_grad;
-            state->recorded_view_history = !no_grad && backward_grad_fn(out->var);
-            state->source_edge_enabled = get_requires_grad();
-            state->inherit_requires_grad = no_grad || !get_requires_grad();
-            state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
-            out->var->autograd_alias = move(state);
-            if (out->var->autograd_alias->inherit_requires_grad) {
-                if (out->var->is_stop_grad()
-                        && (out->var->dtype().is_float() || out->var->dtype().is_complex())) {
-                    auto st = out->var->autograd_alias;
-                    bool own_rg = st->own_requires_grad;
-                    out->start_grad();
-                    st->own_requires_grad = own_rg;
-                    out->var->autograd_alias = move(st);
-                }
-                out->var->set_flag(VarFlags::_unrecorded_view);
-                out->var->refresh_alias_requires_grad();
-            }
+        } else {
+            link_detached_alias(this);
         }
     }
     return out;
