@@ -769,6 +769,15 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
             checkCudaErrors(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToHost,
                                             cudaStreamPerThread));
             checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+        } else if (target.backend != BackendId::Cpu && source.backend != BackendId::Cpu) {
+            checkCudaErrors(cudaMemcpyAsync(dst, src, size,
+                                            copy_kind(target, source),
+                                            cudaStreamPerThread));
+            if (!capturing() && target.index != source.index) {
+                LaunchErrorScope error_scope(
+                    target, true, reinterpret_cast<uintptr_t>(cudaStreamPerThread));
+                checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+            }
         } else if (capturing()) {
             // A blocking copy is impossible while the stream is being
             // recorded -- `cudaMemcpy` reports cudaErrorStreamCaptureImplicit

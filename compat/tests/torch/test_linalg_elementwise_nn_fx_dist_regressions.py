@@ -62,6 +62,25 @@ class _SlowInitWorker:
         time.sleep(self.delay_sec)
 
 
+class _SlowUnpickleDataset(torch.utils.data.Dataset):
+    def __init__(self, delay_sec=5.0):
+        self.delay_sec = float(delay_sec)
+
+    def __getstate__(self):
+        return {"delay_sec": self.delay_sec}
+
+    def __setstate__(self, state):
+        import time
+        self.delay_sec = float(state["delay_sec"])
+        time.sleep(self.delay_sec)
+
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, idx):
+        return idx
+
+
 class _ShardedRangeIterableDataset(torch.utils.data.IterableDataset):
     """Top-level IterableDataset sharded by worker_info.id."""
 
@@ -265,6 +284,32 @@ def test_svd_complex_singular_values_are_real_and_accurate(device):
                 assert _jt_decomp._CUSOLVER_DISPATCH_COUNTS["svd"] > c_before
             recon_r = (ur @ torch.diag(sr.to(ur.dtype)) @ vhr).cpu().numpy()
             np.testing.assert_allclose(recon_r, rect.cpu().numpy(), atol=tol, rtol=tol)
+
+            # full_matrices=True / torch.svd(some=False) on rectangular complex matrices
+            m_r, n_r = rect.shape
+            k_r = min(m_r, n_r)
+            c_before_full = _jt_decomp._CUSOLVER_DISPATCH_COUNTS["svd"]
+            uf, sf, vhf = torch.linalg.svd(rect, full_matrices=True)
+            if device == "cuda":
+                assert _jt_decomp._CUSOLVER_DISPATCH_COUNTS["svd"] > c_before_full
+            assert tuple(uf.shape) == (m_r, m_r)
+            assert tuple(sf.shape) == (k_r,)
+            assert tuple(vhf.shape) == (n_r, n_r)
+            np.testing.assert_allclose(
+                (uf @ uf.mH).cpu().numpy(), np.eye(m_r, dtype=rect.cpu().numpy().dtype), atol=tol, rtol=tol
+            )
+            np.testing.assert_allclose(
+                (vhf @ vhf.mH).cpu().numpy(), np.eye(n_r, dtype=rect.cpu().numpy().dtype), atol=tol, rtol=tol
+            )
+            recon_f = (uf[:, :k_r] @ torch.diag(sf.to(uf.dtype)) @ vhf[:k_r, :]).cpu().numpy()
+            np.testing.assert_allclose(recon_f, rect.cpu().numpy(), atol=tol, rtol=tol)
+
+            u_leg, s_leg, v_leg = torch.svd(rect, some=False)
+            assert tuple(u_leg.shape) == (m_r, m_r)
+            assert tuple(s_leg.shape) == (k_r,)
+            assert tuple(v_leg.shape) == (n_r, n_r)
+            recon_leg = (u_leg[:, :k_r] @ torch.diag(s_leg.to(u_leg.dtype)) @ v_leg[:, :k_r].mH).cpu().numpy()
+            np.testing.assert_allclose(recon_leg, rect.cpu().numpy(), atol=tol, rtol=tol)
 
 
 def test_matrix_power_zero_device_values_and_autograd(device):
@@ -508,6 +553,20 @@ def test_resize_channels_last_memory_format_and_repeat_preserves_data(device):
     assert float(base_det[14].item()) == 321.0
     base_det[13] = 654.0  # local offset 10 -> (0, 0, 1, 2)
     assert float(x_det[0, 0, 1, 2].item()) == 654.0
+
+    # Child view of a detached offset slice expanding within original physical allocation keeps aliasing
+    base_c = torch.arange(32, dtype=torch.float32, device=device)
+    root_c = base_c[3:11].detach()
+    x_c = root_c[1:3]
+    base_c_ptr = base_c.untyped_storage().data_ptr()
+    x_c.resize_((1, 2, 2, 3), memory_format=torch.channels_last)
+    assert x_c.is_contiguous(memory_format=torch.channels_last)
+    assert int(x_c.storage_offset()) == 4
+    assert x_c.untyped_storage().data_ptr() == base_c_ptr
+    x_c[0, 1, 1, 2] = 777.0  # local offset 11 -> base_c[15]
+    assert float(base_c[15].item()) == 777.0
+    base_c[14] = 888.0  # local offset 10 -> (0, 0, 1, 2)
+    assert float(x_c[0, 0, 1, 2].item()) == 888.0
 
 
 def test_index_select_scalar_input(device):
@@ -879,6 +938,39 @@ def test_dataloader_worker_info_present_on_first_batch():
     with pytest.raises(RuntimeError, match="timed out"):
         next(iter(stalled_loader))
 
+    # Worker __setstate__ stall during unpickling must also honor DataLoader.timeout promptly (not 60s)
+    import time as _time_dl
+    t0 = _time_dl.monotonic()
+    stalled_unpickle_loader = DataLoader(
+        _SlowUnpickleDataset(delay_sec=5.0),
+        batch_size=2,
+        num_workers=1,
+        timeout=0.3,
+    )
+    with pytest.raises(RuntimeError, match="timed out"):
+        next(iter(stalled_unpickle_loader))
+    assert (_time_dl.monotonic() - t0) < 15.0
+
+    # references_main_module detects both __main__ and multiprocessing spawn's __mp_main__
+    import sys as _sys_dl
+    import types as _types_dl
+    from jittor.compat.torch._dataloader_ipc import HAS_CLOUDPICKLE, references_main_module
+    if not HAS_CLOUDPICKLE:
+        prev_mp_main = _sys_dl.modules.get("__mp_main__")
+        mp_mod = _types_dl.ModuleType("__mp_main__")
+        _MpMainSyntheticDataset = type(
+            "_MpMainSyntheticDataset", (), {"__module__": "__mp_main__"}
+        )
+        mp_mod._MpMainSyntheticDataset = _MpMainSyntheticDataset
+        _sys_dl.modules["__mp_main__"] = mp_mod
+        try:
+            assert references_main_module(_MpMainSyntheticDataset()) is True
+        finally:
+            if prev_mp_main is None:
+                _sys_dl.modules.pop("__mp_main__", None)
+            else:
+                _sys_dl.modules["__mp_main__"] = prev_mp_main
+
     # Dataset defined in __main__ works cleanly with num_workers > 0 even without cloudpickle
     main_script = """
 import torch
@@ -1160,12 +1252,15 @@ def test_cuda_set_stream_and_per_device_stream_isolation():
             assert int(jt.core._cuda_user_stream_get_current(0)) == int(s0_b.cuda_stream)
             s0_b.wait_event(ev0)
             z0 = y0 * 2.0 + 3.0
+            # Materialized same-device copy_ must also respect active user stream & wait_event
+            z0_copy = torch.empty_like(z0)
+            z0_copy.copy_(z0)
             ev0_b = s0_b.record_event()
         assert int(jt.core._cuda_user_stream_get_current(0)) == 0
         with torch.cuda.stream(s1):
             assert int(jt.core._cuda_user_stream_get_current(1)) == int(s1.cuda_stream)
             s1.wait_event(ev0_b)
-            w1 = z0.to("cuda:1") - 1.0
+            w1 = z0_copy.to("cuda:1") - 1.0
             ev1 = s1.record_event()
         assert int(jt.core._cuda_user_stream_get_current(1)) == 0
         assert torch.cuda.current_device() == 0
@@ -1257,6 +1352,17 @@ try:
         dt_uneven.redistribute(placements=[Replicate()])
     except ValueError:
         uneven_rejected = isinstance(dt_uneven.placements[0], _StridedShard)
+    # Mismatched non-sharded axis across ranks ((2, 2) vs (2, 3) for global (4, 2))
+    # must raise ValueError cleanly on BOTH ranks without deadlocking in all_gather
+    mismatch_local = torch.zeros((2, 2) if rank == 0 else (2, 3), dtype=torch.float32)
+    dt_mismatch = DTensor.from_local(
+        mismatch_local, mesh, [_StridedShard(0, split_factor=2)], shape=(4, 2)
+    )
+    mismatch_rejected = False
+    try:
+        dt_mismatch.redistribute(placements=[Replicate()])
+    except ValueError:
+        mismatch_rejected = isinstance(dt_mismatch.placements[0], _StridedShard)
     res5 = distribute_tensor(
         torch.arange(5), mesh, [_StridedShard(0, split_factor=2)], src_data_rank=None
     )
@@ -1278,6 +1384,7 @@ try:
         "rep_inferred_size": list(rep_inferred.size()),
         "rep_inferred_full": rep_inferred.full_tensor().tolist(),
         "uneven_rejected": uneven_rejected,
+        "mismatch_rejected": mismatch_rejected,
         "rep5_full": rep5.full_tensor().tolist(),
         "local8": res8.to_local().tolist(),
         "local6": res6.to_local().tolist(),
@@ -1335,6 +1442,8 @@ finally:
     assert outputs[1]["rep_inferred_full"] == [0, 1, 2, 3]
     assert outputs[0]["uneven_rejected"] is True
     assert outputs[1]["uneven_rejected"] is True
+    assert outputs[0]["mismatch_rejected"] is True
+    assert outputs[1]["mismatch_rejected"] is True
     assert outputs[0]["rep5_full"] == [0, 1, 2, 3, 4]
     assert outputs[1]["rep5_full"] == [0, 1, 2, 3, 4]
     assert outputs[0]["local8"] == [0, 1, 4, 5]

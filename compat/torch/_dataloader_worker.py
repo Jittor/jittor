@@ -22,20 +22,21 @@ def main():
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     channel = socket.socket(fileno=int(sys.argv[1]))
     channel.set_inheritable(False)
-    initialization = receive_frame(channel).decode()
-    worker_id = initialization.pop('worker_id')
-    seed = initialization.pop('seed')
-    worker_init = initialization.pop('worker_init_fn')
-    loader = types.SimpleNamespace(**initialization)
+    send_frame(channel, 'booted', None, os.getpid())
+    worker_id = -1
     dataset_iter = None
     try:
+        initialization = receive_frame(channel).decode()
+        worker_id = initialization.pop('worker_id')
+        seed = initialization.pop('seed')
+        worker_init = initialization.pop('worker_init_fn')
+        loader = types.SimpleNamespace(**initialization)
         jt.core.set_num_threads(1)
         torch.manual_seed(seed)
         random.seed(seed)
         np.random.seed(seed % (2 ** 32))
         loader_api._worker_state.info = loader_api._WorkerInfo(
             worker_id, loader.num_workers, seed, loader.dataset)
-        send_frame(channel, 'booted', None, os.getpid())
         if worker_init is not None:
             worker_init(worker_id)
         if getattr(loader, '_iterable_dataset', False):

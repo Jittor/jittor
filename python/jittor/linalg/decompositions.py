@@ -370,10 +370,11 @@ def svd(x, full_matrices=False, *, compute_uv=True, driver=None):
             "jittor.linalg.svd", "driver", driver,
             "the decomposition always goes through numpy/cupy's default driver")
     if _is_native_complex(x):
-        # Reduced form only, as before (a complex full_matrices completion is
-        # not implemented). S is real but carried as the input's complex
-        # dtype for a uniform native-complex return.
-        u, s, v = _svd_reduced(x)
+        m, n = x.shape[-2:]
+        if (not full_matrices) or m == n:
+            u, s, v = _svd_reduced(x)
+        else:
+            u, s, v = _svd_full(x)
         return SVD(u, s, v)
     if isinstance(x, ComplexNumber):
         # complex_svd is the reduced form; full_matrices for complex is not

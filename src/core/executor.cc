@@ -22,6 +22,7 @@
 #include "runtime/submission_pipeline.h"
 #include "runtime/backend.h"
 #include "runtime/backend_fallback.h"
+#include "runtime/backend_streams.h"
 #include "ops/op_register.h"
 #include "ops/composite/contiguous_op.h"
 #include "core/executor.h"
@@ -798,7 +799,8 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     plan.epoch.reset();
 
     // == phases 6-7: execution plan -> executed kernels ==
-    if (may_defer && !device_sync && may_run_async(plan)) {
+    if (may_defer && !device_sync && !backend_compute_stream_has_active_user_stream()
+            && may_run_async(plan)) {
         // On the worker, while this thread returns to building the graph. The
         // bindings this thread is inside of keep running C++ after it returns,
         // so they take the graph lock first.

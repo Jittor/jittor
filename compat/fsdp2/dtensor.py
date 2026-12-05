@@ -325,16 +325,6 @@ def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferr
         dim += len(global_shape)
     if dim < 0 or dim >= len(global_shape):
         raise IndexError("Shard dimension out of range")
-    if len(local.shape) != len(global_shape):
-        raise ValueError(
-            f"DTensor local rank {len(local.shape)} does not match global shape {global_shape}"
-        )
-    for axis, expected_size in enumerate(global_shape):
-        if axis != dim and int(local.shape[axis]) != int(expected_size):
-            raise ValueError(
-                f"DTensor local shape {tuple(int(d) for d in local.shape)} disagrees with "
-                f"global shape {global_shape} on non-sharded axis {axis}"
-            )
     dim_size = int(global_shape[dim])
     split_factor = int(getattr(placement, "split_factor", 1))
     outer_blocks = _split_ranges(dim_size, split_factor)
@@ -347,15 +337,34 @@ def _all_gather_shard_to_full(local, mesh, placement, global_shape, shape_inferr
             rank_lengths[r] += max(0, re - rs)
     from jittor._core.var import device_scope_like
     group = mesh.get_group()
-    cur_len = int(local.shape[dim])
+    local_shape = tuple(int(d) for d in local.shape)
+    expected_ndim = len(global_shape)
+    # Exchange rank ndims and local shapes collectively before raising so no rank
+    # can deadlock waiting in all_gather while another rank raises locally.
     with device_scope_like(local, prefer_reference=True):
-        local_len_var = jt.array([cur_len], dtype="int64")
-        gathered_lens = _dist.all_gather(local_len_var, group=group)
-    actual_lengths = [int(v) for v in gathered_lens.numpy().reshape(-1)]
-    if len(actual_lengths) != world_size:
+        local_ndim_var = jt.array([len(local_shape)], dtype="int64")
+        gathered_ndims = _dist.all_gather(local_ndim_var, group=group)
+    actual_ndims = [int(v) for v in gathered_ndims.numpy().reshape(-1)]
+    if len(actual_ndims) != world_size or any(nd != expected_ndim for nd in actual_ndims):
         raise ValueError(
-            f"DTensor all_gather returned {len(actual_lengths)} rank lengths for world_size={world_size}"
+            f"DTensor local ranks {actual_ndims} do not match global shape {global_shape}"
         )
+    with device_scope_like(local, prefer_reference=True):
+        local_shape_var = jt.array(list(local_shape), dtype="int64").unsqueeze(0)
+        gathered_shapes = _dist.all_gather(local_shape_var, group=group)
+    all_shapes = [
+        tuple(int(v) for v in row)
+        for row in gathered_shapes.numpy().reshape((world_size, expected_ndim))
+    ]
+    for r, r_shape in enumerate(all_shapes):
+        for axis, expected_size in enumerate(global_shape):
+            if axis != dim and r_shape[axis] != int(expected_size):
+                raise ValueError(
+                    f"DTensor rank {r} local shape {r_shape} disagrees with "
+                    f"global shape {global_shape} on non-sharded axis {axis}"
+                )
+    actual_lengths = [r_shape[dim] for r_shape in all_shapes]
+    cur_len = local_shape[dim]
     if shape_inferred and len(set(actual_lengths)) > 1:
         raise ValueError(
             "DTensor.from_local(..., shape=None) cannot redistribute uneven shards "

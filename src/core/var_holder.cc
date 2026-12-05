@@ -873,6 +873,24 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
     };
     auto destination_device = device_of(var);
     auto source_device = device_of(src->var);
+    uint64 copy_devices = 0;
+    if (destination_device.backend != BackendId::Cpu
+            && destination_device.index >= 0 && destination_device.index < 64)
+        copy_devices |= (1ull << destination_device.index);
+    if (source_device.backend != BackendId::Cpu
+            && source_device.index >= 0 && source_device.index < 64)
+        copy_devices |= (1ull << source_device.index);
+    struct CopyStreamGuard {
+        uint64 devices;
+        explicit CopyStreamGuard(uint64 devs) : devices(devs) {
+            if (devices) backend_compute_stream_acquire();
+        }
+        ~CopyStreamGuard() {
+            if (devices) {
+                try { backend_compute_stream_release(devices); } catch (...) {}
+            }
+        }
+    } copy_stream_guard(copy_devices);
     if (var->is_contiguous()) {
         backend_copy(var->mem_ptr, destination_device,
                      src->var->mem_ptr, source_device, var->size, true);

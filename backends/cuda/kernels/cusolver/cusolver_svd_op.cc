@@ -11,6 +11,7 @@
 #include "cusolver_layout.h"
 #include "stream_compat.h"
 #include "runtime/device.h"
+#include "runtime/graph_capture.h"
 
 using namespace std;
 
@@ -92,7 +93,7 @@ void CusolverSvdOp::jit_run() {
     signed char job = full_matrices ? 'A' : 'S';
     auto d_s_buf = exe.alloc_temp(sizeof(Tr) * (size_t)k);
     auto d_rwork_buf = exe.alloc_temp(sizeof(Tr) * (size_t)std::max(k, 1));
-    auto d_info_buf = exe.alloc_temp(sizeof(int));
+    auto d_info_buf = exe.alloc_temp(sizeof(int) * (size_t)batch);
     Tr* d_s = (Tr*)d_s_buf.ptr;
     Tr* d_rwork = (Tr*)d_rwork_buf.ptr;
     int* d_info = (int*)d_info_buf.ptr;
@@ -119,7 +120,7 @@ void CusolverSvdOp::jit_run() {
             cusolver_copy2d_ext<Tc>(m, n, a_ptr + b * mn, n, 1, d_a, 1, m, 0, false, stream);
             checkCudaErrors(cusolverDn@LPREFIX@@gesvd(
                 handle, job, job, m, n, d_a, m, d_s, d_u, m, d_vt, vh_rows,
-                d_work, lwork, d_rwork, d_info));
+                d_work, lwork, d_rwork, d_info + b));
             cusolver_copy2d_ext<Tc>(m, u_cols, d_u, 1, m, u_ptr + b * u_stride, u_cols, 1, 0, false, stream);
             cusolver_copy2d_ext<Tc>(vh_rows, n, d_vt, 1, vh_rows, vh_ptr + b * vh_stride, n, 1, 0, false, stream);
             cusolver_real_to_elem<Tc, Tr>(k, d_s, s_ptr + b * k, stream);
@@ -142,11 +143,27 @@ void CusolverSvdOp::jit_run() {
             cusolver_copy2d_ext<Tc>(n, m, a_ptr + b * mn, 1, n, d_b, 1, n, 0, true, stream);
             checkCudaErrors(cusolverDn@LPREFIX@@gesvd(
                 handle, job, job, n, m, d_b, n, d_s, d_ut, n, d_vht, u_cols,
-                d_work, lwork, d_rwork, d_info));
+                d_work, lwork, d_rwork, d_info + b));
             cusolver_copy2d_ext<Tc>(m, u_cols, d_vht, u_cols, 1, u_ptr + b * u_stride, u_cols, 1, 0, true, stream);
             cusolver_copy2d_ext<Tc>(vh_rows, n, d_ut, n, 1, vh_ptr + b * vh_stride, n, 1, 0, true, stream);
             cusolver_real_to_elem<Tc, Tr>(k, d_s, s_ptr + b * k, stream);
         }
+    }
+    if (graph_capture_recording) {
+        graph_capture_refuse("SVD reads its convergence statuses back on the host");
+        return;
+    }
+    vector<int> host_info(batch);
+    checkCudaErrors(cudaMemcpyAsync(host_info.data(), d_info, sizeof(int) * (size_t)batch,
+                                    cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
+    for (int64 b = 0; b < batch; ++b) {
+        ASSERT(host_info[b] >= 0)
+            << "linalg.svd: cuSOLVER gesvd reported an illegal argument (batch" << b
+            << "devInfo" << host_info[b] << ")";
+        _TYPED_ERROR_IF(UserLinAlgError, host_info[b] > 0)
+            << "linalg.svd: cuSOLVER gesvd failed to converge (batch" << b
+            << "devInfo" << host_info[b] << ")";
     }
 }
 

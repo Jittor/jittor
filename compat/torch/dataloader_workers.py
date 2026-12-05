@@ -305,7 +305,6 @@ class ProcessPrefetch:
                     raise UnsupportedProcessBatchError('batch requires main-thread fallback')
                 if frame.kind == 'done':
                     self._fill()
-                    deadline = time.monotonic() + self.timeout if self.timeout else None
                     continue
                 self._fill()
                 if frame.kind == 'error':

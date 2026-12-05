@@ -16,10 +16,11 @@ except ImportError:
 
 
 _PICKLE_MARK = object()
+_MAIN_MODULES = ("__main__", "__mp_main__")
 
 
 def references_main_module(value):
-    """Return True if stdlib pickle would emit any ``__main__`` global reference."""
+    """Return True if stdlib pickle would emit any ``__main__`` or ``__mp_main__`` global reference."""
     if HAS_CLOUDPICKLE:
         return False
     import pickletools
@@ -31,11 +32,11 @@ def references_main_module(value):
     for op, arg, _ in pickletools.genops(data):
         name = op.name
         if name == "GLOBAL":
-            if isinstance(arg, str) and arg.startswith("__main__ "):
+            if isinstance(arg, str) and arg.split(" ", 1)[0] in _MAIN_MODULES:
                 return True
             stack.append(None)
         elif name == "STACK_GLOBAL":
-            if len(stack) >= 2 and stack[-2] == "__main__":
+            if len(stack) >= 2 and stack[-2] in _MAIN_MODULES:
                 return True
             if len(stack) >= 2:
                 stack.pop()

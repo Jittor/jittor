@@ -713,6 +713,30 @@ def _shape_resize_(self, *size, memory_format=None):
                     if hasattr(self, "_jittor_torch_meta_layout"):
                         del self._jittor_torch_meta_layout
                     return self
+    if is_view:
+        flat_fn = getattr(self, "_storage_flat_view", None)
+        is_phys = bool(getattr(self, "_storage_view_is_physical", lambda: False)())
+        if callable(flat_fn) and is_phys:
+            from ...frontend import tensor_frontend
+            with device_scope_like(self, prefer_reference=True):
+                with tensor_frontend(type(self), like=self):
+                    flat_origin = flat_fn()
+                abs_offset = int(self.storage_offset())
+                flat_n = int(flat_origin.numel())
+                self_ptr = int(self.untyped_storage().data_ptr())
+                flat_ptr = int(flat_origin.untyped_storage().data_ptr())
+                if (_jittor_dtype_name(flat_origin.dtype) == _jittor_dtype_name(self.dtype)
+                        and self_ptr != 0 and self_ptr == flat_ptr
+                        and abs_offset >= 0 and abs_offset + new_n <= flat_n):
+                    sliced = (
+                        flat_origin
+                        if abs_offset == 0 and new_n == flat_n
+                        else flat_origin[abs_offset : abs_offset + new_n]
+                    )
+                    _bind_layout_view(self, sliced)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
     if not is_view:
         flat_fn = getattr(self, "_storage_flat_view", None)
         reanchor_fn = getattr(self, "_reanchor_views_to_flat", None)
