@@ -372,6 +372,7 @@ bool Var::alloc(Allocator* allocator) {
         mem_ptr = allocator->alloc(storage_span_bytes(), allocation);
     }
     storage_offset_bytes = 0;
+    storage_capacity_bytes = -1;
     this->allocator = allocator;
     // A failed allocation throws (see AlignedAllocator::alloc and
     // CudaDeviceAllocator::alloc), so a null pointer here only means a

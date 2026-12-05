@@ -579,6 +579,36 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 self.assertEqual(mt_byte_t.cpu().tolist(), [[1.0, 3.0], [0.0, 4.0]])
                 self.assertEqual(mt_byte_x.cpu().tolist(), [[1.0, 0.0], [3.0, 4.0]])
 
+                # Failed empty as_strided rank mismatch must restore grad mode (RAII guard).
+                with self.assertRaises((RuntimeError, ValueError)):
+                    torch.arange(4, device=dev)[1:].as_strided((0,), ())
+                self.assertTrue(torch.is_grad_enabled())
+                rg_after = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
+                self.assertTrue((rg_after * 2.0).requires_grad)
+
+                # Chained out-of-window as_strided after set_ preserves allocation capacity & writeback.
+                sw_x = torch.arange(4, device=dev)
+                sw_s = torch.empty(0, dtype=sw_x.dtype, device=dev).set_(sw_x, 2, (2,), (1,))
+                sw_y = sw_s.as_strided((1,), (1,), 0)
+                sw_z = sw_y.as_strided((), (), 3)
+                self.assertEqual(sw_z.item(), 3)
+                sw_z.fill_(99)
+                self.assertEqual(sw_x.cpu().tolist(), [0, 1, 2, 99])
+
+                # Differentiable copy_ into detached dtype-view strided target on a trainable leaf
+                # updates storage and attaches RHS grad on the view without failing leaf check on root.
+                dl_x = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
+                dl_v = dl_x.view(torch.float32).as_strided((1,), (1,))
+                dl_src = torch.tensor([5.0], device=dev, requires_grad=True)
+                dl_v.copy_(dl_src)
+                self.assertEqual(dl_x.detach().cpu().tolist(), [5.0, 2.0])
+                self.assertTrue(dl_x.is_leaf)
+                dl_v.sum().backward()
+                self.assertEqual(dl_src.grad.cpu().tolist(), [1.0])
+                dl_x2 = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
+                with self.assertRaises(RuntimeError):
+                    dl_x2.as_strided((1,), (1,)).copy_(dl_src)
+
                 # Large 3-D modular-disjoint strided view (> 2^24 span and > 2^20 numel) must write through.
                 big = torch.zeros(16_777_298, dtype=torch.float32, device=dev)
                 big.as_strided((2, 2, 262145), (32, 49, 64)).fill_(42.0)

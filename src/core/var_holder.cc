@@ -1249,11 +1249,24 @@ bool VarHolder::storage_view_is_physical() {
     return !view->base || shares_physical_storage(var, view->base->var);
 }
 
+static bool autograd_alias_reaches(VarHolder* holder, VarHolder* base) {
+    if (!holder || !base) return false;
+    auto base_state = base->var->autograd_alias;
+    auto cur = holder->var->autograd_alias;
+    if (!cur || !base_state) return true;
+    for (int hop = 0; hop < 64 && cur; ++hop) {
+        if (cur == base_state) return true;
+        cur = cur->source;
+    }
+    return false;
+}
+
 bool VarHolder::view_base_is_trainable_leaf() {
     if (!view) return false;
     auto* owner = this;
     while (owner->view && owner->view->base)
         owner = owner->view->base;
+    if (owner != this && !autograd_alias_reaches(this, owner)) return false;
     Var* base = owner->var;
     if (owner->view) {
         // A Python owner may expire while the differentiable view still owns
@@ -1779,7 +1792,11 @@ bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy) {
 }
 
 bool VarHolder::copy_view_into(VarHolder* src) {
-    check_inplace_autograd();
+    return copy_view_into_impl(src, true);
+}
+
+bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
+    if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     auto* base = view && view->base ? view->base : this;
     bool materialized = false;
@@ -2181,6 +2198,12 @@ VarHolder* VarHolder::strided_view(
     return out;
 }
 
+struct ScopedNoGrad {
+    bool prev;
+    explicit ScopedNoGrad(bool val) : prev(no_grad) { no_grad = val; }
+    ~ScopedNoGrad() { no_grad = prev; }
+};
+
 VarHolder* VarHolder::strided_view_from(
         VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
         NanoVector self_strides, int64 self_offset) {
@@ -2196,11 +2219,9 @@ VarHolder* VarHolder::strided_view_from(
         // Non-differentiable grad_src (e.g. dtype view `x.view(torch.float32)`
         // or no_grad): share storage and version with `this`, never reconnect
         // gradient tracking to `this`.
-        bool prev_no_grad = no_grad;
-        no_grad = true;
+        ScopedNoGrad guard(true);
         out_var = make_strided_view(
             var, NanoVector(shape), NanoVector(strides), storage_offset, -1);
-        no_grad = prev_no_grad;
     }
     auto* out = new VarHolder(move(out_var));
     out->attach_view(
@@ -2223,10 +2244,15 @@ int64 VarHolder::physical_storage_numel() {
             ? base_bytes / static_cast<int64>(elem_bytes)
             : view->base->var->num;
     }
-    if (elem_bytes > 0 && var->storage_offset_bytes > 0) {
-        size_t reach_bytes = var->storage_offset_bytes
-            + static_cast<size_t>(var->storage_span_bytes());
-        return std::max(var->num, static_cast<int64>(reach_bytes / elem_bytes));
+    int64 cap_bytes = var->storage_capacity_bytes;
+    if (elem_bytes > 0) {
+        if (var->storage_offset_bytes > 0) {
+            int64 reach_bytes = static_cast<int64>(
+                var->storage_offset_bytes + static_cast<size_t>(var->storage_span_bytes()));
+            if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
+        }
+        if (cap_bytes >= 0)
+            return std::max(var->num, cap_bytes / static_cast<int64>(elem_bytes));
     }
     return var->num;
 }
@@ -2242,13 +2268,14 @@ VarHolder* VarHolder::strided_view_in_allocation(
             src, src, NanoVector(shape), NanoVector(strides), storage_offset,
             move(self_strides), self_offset, allocation_numel);
     } else {
-        bool prev_no_grad = no_grad;
-        no_grad = true;
+        ScopedNoGrad guard(true);
         out_var = make_strided_view(
             var, NanoVector(shape), NanoVector(strides), storage_offset, allocation_numel);
-        no_grad = prev_no_grad;
     }
     auto* out = new VarHolder(move(out_var));
+    int64 alloc_bytes = allocation_numel * static_cast<int64>(var->dsize());
+    if (alloc_bytes > out->var->storage_capacity_bytes)
+        out->var->storage_capacity_bytes = alloc_bytes;
     if (view && view->base) {
         // Attach onto the logical writeback root using only the prefix steps
         // up to the materialized allocation, followed by the new Strided step.
@@ -2288,7 +2315,7 @@ VarHolder* VarHolder::strided_view_in_allocation(
         }
         bool out_physical = view->physical_storage && shares_physical_storage(out->var, root->var);
         out->view = new VarView{root, out, move(steps), nullptr, root->views, out_physical,
-                                prefix_len, allocation_numel * static_cast<int64>(var->dsize())};
+                                prefix_len, alloc_bytes};
         if (root->views) root->views->prev = out->view;
         root->views = out->view;
         out->retain_python_view_base();
@@ -2306,6 +2333,34 @@ VarHolder* VarHolder::strided_view_in_allocation(
             int64 rel = empty ? 0 : (storage_offset - self_offset);
             out->attach_view(
                 this, VarViewStep(move(shape), move(strides), rel, var->dtype()));
+        } else if (autograd_policy.stop_outputs_when_inputs_stopped) {
+            // Even when stepping outside `this`'s logical window without a
+            // writeback VarView, preserve shared mutation version & grad history.
+            auto source = ensure_autograd_alias();
+            auto state = std::make_shared<AutogradAliasState>();
+            state->source = source;
+            state->version = source->version;
+            state->custom_backward_view = source->custom_backward_view;
+            state->creation_version = source->custom_backward_view
+                ? source->creation_version : *state->version;
+            state->created_without_grad = no_grad;
+            state->recorded_view_history = !no_grad && backward_grad_fn(out->var);
+            state->source_edge_enabled = get_requires_grad();
+            state->inherit_requires_grad = no_grad || !get_requires_grad();
+            state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
+            out->var->autograd_alias = move(state);
+            if (out->var->autograd_alias->inherit_requires_grad) {
+                if (out->var->is_stop_grad()
+                        && (out->var->dtype().is_float() || out->var->dtype().is_complex())) {
+                    auto st = out->var->autograd_alias;
+                    bool own_rg = st->own_requires_grad;
+                    out->start_grad();
+                    st->own_requires_grad = own_rg;
+                    out->var->autograd_alias = move(st);
+                }
+                out->var->set_flag(VarFlags::_unrecorded_view);
+                out->var->refresh_alias_requires_grad();
+            }
         }
     }
     return out;
@@ -2665,16 +2720,32 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
         CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
     const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
         && !get_requires_grad() && value->get_requires_grad());
-    unique_ptr<VarHolder> updated(new VarHolder(
-        view_assignment_value(base->var, view->steps, value->var)));
-    updated->sync(false, false);
-    // This is the existing physical store owner. Its current native ledger
-    // deduplicates one logical write across root/materialized sibling buffers.
-    // Use the full root result, avoiding a same-layout target alias no-op that
-    // would skip the retained materialized siblings.
-    if (!base->copy_view_into(updated.get())) base->copy_into(updated.get());
-    VarPtr result(updated->var);
-    base->rebind_view_result(move(result), preserve_policy, true);
+    const bool linked_to_base = autograd_alias_reaches(this, base);
+    unique_ptr<VarHolder> updated;
+    if (linked_to_base) {
+        updated.reset(new VarHolder(
+            view_assignment_value(base->var, view->steps, value->var)));
+        updated->sync(false, false);
+    } else {
+        // Target is autograd-detached from `base` (e.g., via a dtype view).
+        // Compute updated bytes without creating a grad edge on `base`.
+        ScopedNoGrad guard(true);
+        updated.reset(new VarHolder(
+            view_assignment_value(base->var, view->steps, value->var)));
+        updated->sync(false, false);
+    }
+    // User-facing autograd validation already ran on `this` above. Commit
+    // storage bytes through the internal path so a detached dtype view over
+    // a trainable leaf updates storage without triggering a leaf check on `base`.
+    if (!base->copy_view_into_impl(updated.get(), false))
+        base->copy_into_impl(updated.get(), true, nullptr, false);
+    if (linked_to_base) {
+        VarPtr result(updated->var);
+        base->rebind_view_result(move(result), preserve_policy, true);
+    } else {
+        VarPtr result(value->var);
+        rebind_view_result(move(result), preserve_policy, true);
+    }
     return this;
 }
 

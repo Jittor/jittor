@@ -577,6 +577,7 @@ private:
     void copy_into_impl(VarHolder* src, bool sync_src,
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
         bool check_autograd = true);
+    bool copy_view_into_impl(VarHolder* src, bool check_autograd = true);
 public:
     void observe_alias_history();
     Var* grad_input();

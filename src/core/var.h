@@ -56,6 +56,9 @@ struct Var final : Node {
     // represented by mem_ptr relative to the shared allocation's base.
     NanoVector storage_strides;
     size_t storage_offset_bytes = 0;
+    // Verified physical allocation size in bytes propagated across shared views,
+    // independent of whether a logical writeback VarView is attached.
+    int64 storage_capacity_bytes = -1;
     int64 storage_stride(uint axis) const;
     int64 storage_span_bytes() const;
     bool is_contiguous() const;
@@ -196,6 +199,11 @@ struct Var final : Node {
         share_src = x;
         share_offset = offset;
         storage_offset_bytes = static_cast<size_t>(new_offset);
+        int64 src_cap = x->storage_capacity_bytes >= 0
+            ? x->storage_capacity_bytes
+            : (x->num >= 0 ? x->num * static_cast<int64>(x->dsize()) : -1);
+        if (src_cap >= 0 && src_cap > storage_capacity_bytes)
+            storage_capacity_bytes = src_cap;
     }
     // Whether alloc() still owes this var an aliased buffer.
     inline bool is_sharing() const { CHECK_EXIST; return share_src != nullptr; }
