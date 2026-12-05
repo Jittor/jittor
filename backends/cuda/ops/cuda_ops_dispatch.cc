@@ -19,7 +19,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 namespace {
 
@@ -225,7 +225,7 @@ PyObject* cuda_dispatch_nll_loss(PyObject* const* args, Py_ssize_t nargs) {
         VarHolder* w = check_cuda_vh(args[2], kDtypeFloat3);
         if (!w || w->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, w->var))
             return nullptr;
-        if (!no_grad && !w->var->is_stop_grad() && !w->var->flag(VarFlags::_requires_grad_disabled))
+        if (!runtime_flag_no_grad() && !w->var->is_stop_grad() && !w->var->flag(VarFlags::_requires_grad_disabled))
             return nullptr;
         int64 ignore_idx = -100;
         int red_mode = 2;
@@ -264,7 +264,7 @@ PyObject* cuda_dispatch_layer_norm(PyObject* const* args, Py_ssize_t nargs) {
     auto grad_off = [](const Var* v) {
         return !v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    if (!no_grad && !grad_off(x->var)) return nullptr;
+    if (!runtime_flag_no_grad() && !grad_off(x->var)) return nullptr;
     if (nargs == 1 || (nargs == 2 && !PyObject_TypeCheck(args[1], &PyjtVarHolder.ht_type))) {
         double eps = 1e-5;
         if (nargs == 2 && !parse_double(args[1], eps)) return nullptr;
@@ -274,7 +274,7 @@ PyObject* cuda_dispatch_layer_norm(PyObject* const* args, Py_ssize_t nargs) {
     VarHolder* w = check_cuda_vh(args[1], kDtypeFloat3);
     if (!w || w->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, w->var))
         return nullptr;
-    if (!no_grad && !grad_off(w->var)) return nullptr;
+    if (!runtime_flag_no_grad() && !grad_off(w->var)) return nullptr;
     if (nargs == 2 || (nargs == 3 && !PyObject_TypeCheck(args[2], &PyjtVarHolder.ht_type))) {
         double eps = 1e-5;
         if (nargs == 3 && !parse_double(args[2], eps)) return nullptr;
@@ -284,7 +284,7 @@ PyObject* cuda_dispatch_layer_norm(PyObject* const* args, Py_ssize_t nargs) {
     VarHolder* b = check_cuda_vh(args[2], kDtypeFloat3);
     if (!b || b->var->dtype() != x->var->dtype() || !same_cuda_device(x->var, b->var))
         return nullptr;
-    if (!no_grad && !grad_off(b->var)) return nullptr;
+    if (!runtime_flag_no_grad() && !grad_off(b->var)) return nullptr;
     double eps = 1e-5;
     if (nargs == 4 && !parse_double(args[3], eps)) return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, float64>("fast_layer_norm");
@@ -300,7 +300,7 @@ PyObject* cuda_dispatch_rms_norm(PyObject* const* args, Py_ssize_t nargs) {
     auto grad_off = [](const Var* v) {
         return !v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    if (!no_grad && (!grad_off(x->var) || !grad_off(w->var))) return nullptr;
+    if (!runtime_flag_no_grad() && (!grad_off(x->var) || !grad_off(w->var))) return nullptr;
     double eps = 1e-6;
     if (nargs == 3 && !parse_double(args[2], eps)) return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*, Var*, float64>("fast_rms_norm");
@@ -455,7 +455,7 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
     VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
     if (!x || !idx || !dsize_1_2_4_8(x->var) || !same_cuda_device(x->var, idx->var))
         return nullptr;
-    const bool need_grad = !no_grad
+    const bool need_grad = !runtime_flag_no_grad()
         && !x->var->is_stop_grad()
         && !x->var->flag(VarFlags::_requires_grad_disabled);
     if (need_grad && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)

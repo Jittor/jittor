@@ -14,7 +14,7 @@ namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastScatterOp)
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static inline int fast_scatter_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -76,7 +76,7 @@ FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, in
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, src->dtype());
-    bool grad_off = no_grad
+    bool grad_off = runtime_flag_no_grad()
         || ((x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled))
             && (src->is_stop_grad() || src->flag(VarFlags::_requires_grad_disabled)));
     if (!grad_off) {
@@ -127,7 +127,7 @@ FastScatterOp::FastScatterOp(Var* idx, Var* src, NanoVector shape, int d, double
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, src->dtype());
-    bool grad_off = no_grad || src->is_stop_grad() || src->flag(VarFlags::_requires_grad_disabled);
+    bool grad_off = runtime_flag_no_grad() || src->is_stop_grad() || src->flag(VarFlags::_requires_grad_disabled);
     if (!grad_off) {
         idx->set_flag(VarFlags::_needed_by_backward);
     }

@@ -21,10 +21,10 @@ DEFINE_FLAG(int, propagate_storage_layout, 1,
     "gradient on as a view (TransposeOp::grad). 0 disables it.");
 
 DECLARE_FLAG(int, transpose_storage_view);
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 bool storage_layout_records_grad(const vector<Var*>& inputs) {
-    if (no_grad) return false;
+    if (runtime_flag_no_grad()) return false;
     for (auto* value : inputs)
         if (!value->is_stop_grad()
                 && !value->flag(VarFlags::_requires_grad_disabled))
@@ -32,10 +32,10 @@ bool storage_layout_records_grad(const vector<Var*>& inputs) {
     return false;
 }
 
-StorageLayoutForwardScope::StorageLayoutForwardScope() : previous(no_grad) {
-    no_grad = true;
+StorageLayoutForwardScope::StorageLayoutForwardScope() : previous(runtime_flag_no_grad()) {
+    runtime_flag_no_grad() = true;
 }
-StorageLayoutForwardScope::~StorageLayoutForwardScope() { no_grad = previous; }
+StorageLayoutForwardScope::~StorageLayoutForwardScope() { runtime_flag_no_grad() = previous; }
 
 StorageLayoutRewriteScope::StorageLayoutRewriteScope()
     : previous(propagate_storage_layout) {

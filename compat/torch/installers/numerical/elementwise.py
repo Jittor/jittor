@@ -221,7 +221,9 @@ def reciprocal(input, *, out=None):
     from jittor._runtime.dispatch import backend_op, try_dispatch
     val = input
     if isinstance(val, jt.Var) and not dtype_name(val.dtype).startswith(("float", "bfloat", "complex")):
-        val = val.cast("float32")
+        from ...tensor_state import compatibility_owner
+        default_dt = dtype_name(compatibility_owner(jt).get_default_dtype())
+        val = val.cast(default_dt)
     res = backend_op("unary_ext")(val, 8, 0.0, 0.0, 0)
     if res is None:
         from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
@@ -249,7 +251,16 @@ def remainder(input, other):
 
 def lerp(input, end, weight):
     """Linearly interpolate between ``input`` and ``end``."""
-    return input + weight * (end - input)
+    from . import jt
+    if isinstance(weight, jt.Var):
+        return jt.where(
+            jt.abs(weight) < 0.5,
+            input + weight * (end - input),
+            end - (end - input) * (1.0 - weight),
+        )
+    if abs(weight) < 0.5:
+        return input + weight * (end - input)
+    return end - (end - input) * (1.0 - weight)
 
 
 def softmax(input, dim=None, dtype=None, **kwargs):
@@ -337,20 +348,32 @@ def ndtri(input, *, out=None):
     from . import jt
     from jittor._core.var import device_scope_like
 
-    with device_scope_like(input):
+    class _NdtriFn(jt.Function):
+        def execute(self, x):
+            self.x = x
+            with device_scope_like(x, prefer_reference=True):
+                p = jt.minimum(x, 1.0 - x)
+                tail = (p > 0) & (p < 0.075)
+                r = jt.sqrt(-jt.log(jt.where(tail, p, 0.05)))
+                near, far = _NDTRI_TAIL
+                u, v = r - 1.6, r - 5.0
+                magnitude = jt.where(r <= 5,
+                                     _polynomial(u, near[0]) / _polynomial(u, near[1]),
+                                     _polynomial(v, far[0]) / _polynomial(v, far[1]))
+                central = jt.erfinv(2.0 * jt.where(p >= 0.075, x, 0.5) - 1.0) * math.sqrt(2.0)
+                result = jt.where(tail, jt.where(x < 0.5, -magnitude, magnitude), central)
+                result = jt.where(p == 0, jt.where(x == 0, -float("inf"), float("inf")), result)
+                result = jt.where((x >= 0) & (x <= 1), result, float("nan"))
+            return result
+
+        def grad(self, dout):
+            with device_scope_like(dout, prefer_reference=True):
+                y = _NdtriFn.apply(self.x)
+                return dout * math.sqrt(2.0 * math.pi) * jt.exp(0.5 * y * y)
+
+    with device_scope_like(input, prefer_reference=True):
         x, dtype, compute = _promote_special_real(input, "ndtri")
-        p = jt.minimum(x, 1.0 - x)
-        tail = (p > 0) & (p < 0.075)
-        r = jt.sqrt(-jt.log(jt.where(tail, p, 0.05)))
-        near, far = _NDTRI_TAIL
-        u, v = r - 1.6, r - 5.0
-        magnitude = jt.where(r <= 5,
-                             _polynomial(u, near[0]) / _polynomial(u, near[1]),
-                             _polynomial(v, far[0]) / _polynomial(v, far[1]))
-        central = jt.erfinv(2.0 * jt.where(p >= 0.075, x, 0.5) - 1.0) * math.sqrt(2.0)
-        result = jt.where(tail, jt.where(x < 0.5, -magnitude, magnitude), central)
-        result = jt.where(p == 0, jt.where(x == 0, -float("inf"), float("inf")), result)
-        result = jt.where((x >= 0) & (x <= 1), result, float("nan"))
+        result = _NdtriFn.apply(x)
     return _finalize_special(result, dtype, compute, out)
 
 
@@ -557,6 +580,16 @@ def heaviside(input, values):
 
 
 def _signbit_impl(input):
+    from . import jt
+    from jittor._core.dtypes import dtype_name
+    dt = dtype_name(input.dtype)
+    int_map = {"float16": "int16", "bfloat16": "int16", "float32": "int32", "float64": "int64"}
+    if dt in int_map:
+        reinterpret = getattr(jt, "reinterpret_view", None)
+        if reinterpret is not None:
+            bits = reinterpret(input.contiguous(), list(input.shape), int_map[dt])
+            return bits < 0
+        return (input < 0) | ((input == 0) & ((1.0 / input) < 0))
     return input < 0
 
 
@@ -987,17 +1020,23 @@ def _fminmax_impl(input, other, is_max, *, out=None):
             out_shape = tuple(reversed(res_dims))
         is_scalar = (len(out_shape) == 0)
         bshape = (1,) if is_scalar else out_shape
-        aa = a.reshape(bshape) if tuple(int(d) for d in a.shape) == () else (
-            a if tuple(int(d) for d in a.shape) == bshape else a.broadcast(bshape)
+        a_shape = tuple(int(d) for d in a.shape)
+        b_shape = tuple(int(d) for d in b.shape)
+        aa = a.reshape((1,) * len(bshape)).broadcast(bshape) if a_shape == () else (
+            a if a_shape == bshape else a.broadcast(bshape)
         )
-        bb = b.reshape(bshape) if tuple(int(d) for d in b.shape) == () else (
-            b if tuple(int(d) for d in b.shape) == bshape else b.broadcast(bshape)
+        bb = b.reshape((1,) * len(bshape)).broadcast(bshape) if b_shape == () else (
+            b if b_shape == bshape else b.broadcast(bshape)
         )
-        base = jt.maximum(aa, bb) if is_max else jt.minimum(aa, bb)
         if p_name.startswith(("float", "bfloat")):
-            result = jt.ternary(jt.isnan(aa), bb, jt.ternary(jt.isnan(bb), aa, base))
+            a_nan = jt.isnan(aa)
+            b_nan = jt.isnan(bb)
+            cmp = (aa >= bb) if is_max else (aa <= bb)
+            pick_a = (a_nan & b_nan) | ((~a_nan) & (b_nan | cmp))
+            result = jt.where(pick_a, aa, bb)
         else:
-            result = base
+            cmp = (aa >= bb) if is_max else (aa <= bb)
+            result = jt.where(cmp, aa, bb)
         if is_scalar and result.ndim != 0:
             result = result.reshape(())
     if out is not None:

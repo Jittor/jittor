@@ -622,9 +622,17 @@ def _shape_resize_(self, *size, memory_format=None):
         target_shape = tuple(int(s) for s in size[0])
     else:
         target_shape = tuple(int(s) for s in size)
+    fmt = None if memory_format is None else str(memory_format).replace("torch.", "")
+    if fmt == "channels_last" and len(target_shape) != 4:
+        raise RuntimeError("required rank 4 tensor to use channels_last format")
+    if fmt == "channels_last_3d" and len(target_shape) != 5:
+        raise RuntimeError("required rank 5 tensor to use channels_last_3d format")
     cur_shape = tuple(int(s) for s in self.shape)
     if cur_shape == target_shape:
-        return self
+        if fmt not in ("channels_last", "channels_last_3d"):
+            return self
+        if self.is_contiguous(memory_format=fmt):
+            return self
     old_n = int(self.numel())
     new_n = 1
     for s in target_shape:
@@ -632,6 +640,47 @@ def _shape_resize_(self, *size, memory_format=None):
             raise RuntimeError(f"Trying to resize storage to negative size {target_shape}")
         new_n *= s
     from jittor._core.var import device_scope_like
+
+    def _raw_flat_storage(tensor):
+        if tensor._storage_is_contiguous():
+            return jt.Var.copy(tensor).reshape((-1,))
+        if tensor.ndim == 4 and tensor.is_contiguous(memory_format="channels_last"):
+            return jt.Var.copy(tensor._storage_permute((0, 2, 3, 1))).reshape((-1,))
+        if tensor.ndim == 5 and tensor.is_contiguous(memory_format="channels_last_3d"):
+            return jt.Var.copy(tensor._storage_permute((0, 2, 3, 4, 1))).reshape((-1,))
+        return jt.Var.copy(tensor.contiguous()).reshape((-1,))
+
+    def _apply_format(flat_buf):
+        if fmt == "channels_last":
+            nhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[1])
+            return flat_buf.reshape(nhwc)._storage_permute((0, 3, 1, 2))
+        if fmt == "channels_last_3d":
+            ndhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[4], target_shape[1])
+            return flat_buf.reshape(ndhwc)._storage_permute((0, 4, 1, 2, 3))
+        return flat_buf.reshape(target_shape)
+
+    def _bind_layout_view(target_var, sliced):
+        if fmt == "channels_last":
+            nhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[1])
+            base_nhwc = sliced.reshape(nhwc)
+            new_view = base_nhwc._storage_permute((0, 3, 1, 2))
+            target_var._rebind_detached(new_view)
+            target_var._set_transpose_view_of(base_nhwc, (0, 3, 1, 2))
+        elif fmt == "channels_last_3d":
+            ndhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[4], target_shape[1])
+            base_ndhwc = sliced.reshape(ndhwc)
+            new_view = base_ndhwc._storage_permute((0, 4, 1, 2, 3))
+            target_var._rebind_detached(new_view)
+            target_var._set_transpose_view_of(base_ndhwc, (0, 4, 1, 2, 3))
+        else:
+            new_view = (
+                sliced
+                if tuple(int(d) for d in sliced.shape) == target_shape
+                else sliced.reshape(target_shape)
+            )
+            target_var._rebind_detached(new_view)
+            target_var._set_storage_view_of(sliced, False)
+
     base_fn = getattr(self, "_storage_view_base_object", None)
     root = base_fn() if callable(base_fn) else None
     base_id = int(getattr(self, "_view_base_id", lambda: -1)())
@@ -655,27 +704,73 @@ def _shape_resize_(self, *size, memory_format=None):
                 if rel_offset >= 0 and rel_offset + new_n <= int(root.numel()):
                     with device_scope_like(self, prefer_reference=True):
                         flat_root = root if root.ndim == 1 else root.reshape((-1,))
-                        sliced = flat_root[rel_offset : rel_offset + new_n]
-                        new_view = (
-                            sliced
-                            if tuple(int(d) for d in sliced.shape) == target_shape
-                            else sliced.reshape(target_shape)
+                        sliced = (
+                            flat_root
+                            if rel_offset == 0 and new_n == int(flat_root.numel())
+                            else flat_root[rel_offset : rel_offset + new_n]
                         )
-                    self._rebind_detached(new_view)
-                    self._set_storage_view_of(sliced, False)
+                        _bind_layout_view(self, sliced)
                     if hasattr(self, "_jittor_torch_meta_layout"):
                         del self._jittor_torch_meta_layout
                     return self
-    if not is_view and new_n == old_n:
-        self.assign(self.reshape(target_shape))
-        return self
+    if is_view:
+        flat_fn = getattr(self, "_storage_flat_view", None)
+        is_phys = bool(getattr(self, "_storage_view_is_physical", lambda: False)())
+        if callable(flat_fn) and is_phys:
+            from ...frontend import tensor_frontend
+            with device_scope_like(self, prefer_reference=True):
+                with tensor_frontend(type(self), like=self):
+                    flat_origin = flat_fn()
+                abs_offset = int(self.storage_offset())
+                flat_n = int(flat_origin.numel())
+                self_ptr = int(self.untyped_storage().data_ptr())
+                flat_ptr = int(flat_origin.untyped_storage().data_ptr())
+                if (_jittor_dtype_name(flat_origin.dtype) == _jittor_dtype_name(self.dtype)
+                        and self_ptr != 0 and self_ptr == flat_ptr
+                        and abs_offset >= 0 and abs_offset + new_n <= flat_n):
+                    sliced = (
+                        flat_origin
+                        if abs_offset == 0 and new_n == flat_n
+                        else flat_origin[abs_offset : abs_offset + new_n]
+                    )
+                    _bind_layout_view(self, sliced)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+    if not is_view:
+        flat_fn = getattr(self, "_storage_flat_view", None)
+        reanchor_fn = getattr(self, "_reanchor_views_to_flat", None)
+        if callable(flat_fn) and callable(reanchor_fn):
+            from ...frontend import tensor_frontend
+            with device_scope_like(self, prefer_reference=True):
+                with tensor_frontend(type(self), like=self):
+                    flat = flat_fn()
+                rel_offset = int(self.storage_offset())
+                flat_n = int(flat.numel())
+                if (_jittor_dtype_name(flat.dtype) == _jittor_dtype_name(self.dtype)
+                        and rel_offset >= 0 and rel_offset + new_n <= flat_n
+                        and reanchor_fn(flat)):
+                    sliced = (
+                        flat
+                        if rel_offset == 0 and new_n == flat_n
+                        else flat[rel_offset : rel_offset + new_n]
+                    )
+                    _bind_layout_view(self, sliced)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+        if new_n == old_n and fmt not in ("channels_last", "channels_last_3d"):
+            self.assign(self.reshape(target_shape))
+            if hasattr(self, "_jittor_torch_meta_layout"):
+                del self._jittor_torch_meta_layout
+            return self
     with device_scope_like(self, prefer_reference=True):
         buf = jt.empty((new_n,), dtype=self.dtype).stop_grad()
         keep = min(old_n, new_n)
         if keep > 0:
-            flat = self.contiguous().reshape((-1,))
+            flat = _raw_flat_storage(self)
             buf[:keep] = flat[:keep]
-        new_val = buf.reshape(target_shape)
+        new_val = _apply_format(buf)
     if is_view:
         self._rebind_detached(new_val)
     else:

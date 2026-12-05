@@ -96,7 +96,7 @@ DECLARE_FLAG(int, profile_memory_enable);
 DECLARE_FLAG(int, use_threading);
 DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 DEFINE_FLAG(int, eager_other_op_dispatch, 0,
     "Directly dispatch ready native CUDA OpType::other ops at Op::init() tail "
@@ -2322,9 +2322,9 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         return false;
 
     if (mode == 1) {
-        if (no_grad || !op->liveness.forward.active())
+        if (runtime_flag_no_grad() || !op->liveness.forward.active())
             return false;
-    } else if (no_grad) {
+    } else if (runtime_flag_no_grad()) {
         // Mode 2 also allows no_grad ops except ones whose pending producer
         // name is matched by inference fusions or structure checks.
         const char* oname = op->name();

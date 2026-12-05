@@ -138,10 +138,10 @@ VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_vers
     return ready_storage_alias_var_impl(original, move(alias_version), false);
 }
 
-extern bool no_grad;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* VarHolder::physical_storage_window() {
-    USER_CHECK(no_grad && var->is_finished() && var->num > 0
+    USER_CHECK(runtime_flag_no_grad() && var->is_finished() && var->num > 0
             && var->allocator && allocation_device(var->allocator).backend == BackendId::Cuda)
         << "physical storage window requires a materialized CUDA tensor in no_grad mode";
     for (int axis = 0; axis < var->shape.size(); ++axis)
@@ -670,7 +670,7 @@ void finish_step_readouts(const vector<VarHolder*>& roots) {
 
 bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
                                 const vector<VarHolder*>& sources, bool resolve_pending) {
-    if (!no_grad || targets.size() != sources.size()
+    if (!runtime_flag_no_grad() || targets.size() != sources.size()
             || state_capture_active() || graph_capture_active())
         return false;
     if (targets.empty()) return true;
@@ -787,7 +787,7 @@ void VarHolder::copy_into(VarHolder* src, bool sync_src) {
 
 bool VarHolder::try_fill_bool_cuda(bool value) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || state_capture_active() || graph_capture_active()
+    if (!runtime_flag_no_grad() || state_capture_active() || graph_capture_active()
             || var->dtype() != ns_bool || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
             || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
@@ -873,6 +873,24 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
     };
     auto destination_device = device_of(var);
     auto source_device = device_of(src->var);
+    uint64 copy_devices = 0;
+    if (destination_device.backend != BackendId::Cpu
+            && destination_device.index >= 0 && destination_device.index < 64)
+        copy_devices |= (1ull << destination_device.index);
+    if (source_device.backend != BackendId::Cpu
+            && source_device.index >= 0 && source_device.index < 64)
+        copy_devices |= (1ull << source_device.index);
+    struct CopyStreamGuard {
+        uint64 devices;
+        explicit CopyStreamGuard(uint64 devs) : devices(devs) {
+            if (devices) backend_compute_stream_acquire();
+        }
+        ~CopyStreamGuard() {
+            if (devices) {
+                try { backend_compute_stream_release(devices); } catch (...) {}
+            }
+        }
+    } copy_stream_guard(copy_devices);
     if (var->is_contiguous()) {
         backend_copy(var->mem_ptr, destination_device,
                      src->var->mem_ptr, source_device, var->size, true);
@@ -1151,13 +1169,25 @@ VarHolder* VarHolder::storage_flat_view() {
     }
     size_t dsize = var->dsize();
     size_t span = (size_t)var->storage_span_bytes();
-    size_t total_bytes = var->storage_offset_bytes + span;
+    size_t reach = var->storage_offset_bytes + span;
+    size_t total_bytes = reach;
+    if (var->storage_capacity_bytes >= 0)
+        total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage_capacity_bytes));
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
+            if (peer->storage_capacity_bytes >= 0)
+                total_bytes = std::max(total_bytes, static_cast<size_t>(peer->storage_capacity_bytes));
+            total_bytes = std::max(total_bytes, peer->storage_offset_bytes + (size_t)peer->storage_span_bytes());
+        }
+    }
     if (total_bytes == 0) {
         NanoVector flat_shape;
         flat_shape.push_back(0);
         return new VarHolder(make_storage_reshape(var, flat_shape));
     }
-    if (var->storage_offset_bytes == 0 && var->is_contiguous() && var->shape.size() == 1) {
+    if (var->storage_offset_bytes == 0 && var->is_contiguous() && var->shape.size() == 1
+            && total_bytes == span) {
         return new VarHolder(ready_storage_alias(this));
     }
     NanoVector flat_shape;
@@ -1178,6 +1208,7 @@ VarHolder* VarHolder::storage_flat_view() {
         flat->set_storage_version(var->storage_version_token());
         flat->mem_ptr = ((char*)var->mem_ptr) - var->storage_offset_bytes;
         flat->storage_offset_bytes = 0;
+        flat->storage_capacity_bytes = static_cast<int64>(total_bytes);
         flat->allocation = var->allocation;
         flat->allocator = var->allocator;
         share_group_link(var, flat.ptr);
@@ -1188,6 +1219,115 @@ VarHolder* VarHolder::storage_flat_view() {
         return new VarHolder(move(flat));
     }
     return new VarHolder(ready_storage_alias(this));
+}
+
+static bool shares_physical_storage(Var* value, Var* base);
+
+static bool matches_channels_last_strides(const Var* var) {
+    int rank = var->shape.size();
+    if ((rank != 4 && rank != 5) || (int)var->storage_strides.size() != rank)
+        return false;
+    int64 c = var->shape[1];
+    if (rank == 4) {
+        int64 h = var->shape[2], w = var->shape[3];
+        int64 exp[4] = {h * w * c, 1, w * c, c};
+        for (int i = 0; i < 4; ++i)
+            if (var->shape[i] > 1 && var->storage_strides[i] != exp[i]) return false;
+        return true;
+    }
+    int64 d = var->shape[2], h = var->shape[3], w = var->shape[4];
+    int64 exp[5] = {d * h * w * c, 1, h * w * c, w * c, c};
+    for (int i = 0; i < 5; ++i)
+        if (var->shape[i] > 1 && var->storage_strides[i] != exp[i]) return false;
+    return true;
+}
+
+bool VarHolder::reanchor_views_to_flat(VarHolder* flat) {
+    if (!flat || flat == this || view) return false;
+    if (!var->is_finished() || !flat->var->is_finished()) {
+        ExecutorEntryScope entry;
+        vector<Var*> to_sync;
+        if (!var->is_finished()) to_sync.push_back(var);
+        if (!flat->var->is_finished()) to_sync.push_back(flat->var);
+        for (auto* w = views; w; w = w->next)
+            if (w->owner && w->owner->var && !w->owner->var->is_finished())
+                to_sync.push_back(w->owner->var);
+        if (!to_sync.empty())
+            runtime_executor().run_sync(to_sync, false, false);
+    } else if (views) {
+        vector<Var*> to_sync;
+        for (auto* w = views; w; w = w->next)
+            if (w->owner && w->owner->var && !w->owner->var->is_finished())
+                to_sync.push_back(w->owner->var);
+        if (!to_sync.empty()) {
+            ExecutorEntryScope entry;
+            runtime_executor().run_sync(to_sync, false, false);
+        }
+    }
+    if (!shares_physical_storage(var, flat->var)) return false;
+    if (!flat->var->is_contiguous() || flat->var->shape.size() != 1) return false;
+    if (flat->var->dtype() != var->dtype()) return false;
+    vector<VarViewStep> prefix;
+    size_t dsize = var->dsize();
+    if (dsize == 0 || var->storage_offset_bytes % dsize != 0) return false;
+    int64 off = (int64)(var->storage_offset_bytes / dsize);
+    if (off > 0 || var->num != flat->var->num) {
+        VarSlices slices(1);
+        slices.slices[0].slice = Slice{off, off + var->num, 1, 0};
+        prefix.emplace_back(move(slices));
+    }
+    if (var->is_contiguous()) {
+        if (var->shape.size() != 1)
+            prefix.emplace_back(VarViewStep::Reshape, NanoVector(var->shape));
+    } else if (matches_channels_last_strides(var)) {
+        if (var->shape.size() == 4) {
+            NanoVector nhwc;
+            nhwc.push_back(var->shape[0]);
+            nhwc.push_back(var->shape[2]);
+            nhwc.push_back(var->shape[3]);
+            nhwc.push_back(var->shape[1]);
+            NanoVector perm;
+            perm.push_back(0); perm.push_back(3); perm.push_back(1); perm.push_back(2);
+            prefix.emplace_back(VarViewStep::Reshape, move(nhwc));
+            prefix.emplace_back(move(perm));
+        } else {
+            NanoVector ndhwc;
+            ndhwc.push_back(var->shape[0]);
+            ndhwc.push_back(var->shape[2]);
+            ndhwc.push_back(var->shape[3]);
+            ndhwc.push_back(var->shape[4]);
+            ndhwc.push_back(var->shape[1]);
+            NanoVector perm;
+            perm.push_back(0); perm.push_back(4); perm.push_back(1); perm.push_back(2); perm.push_back(3);
+            prefix.emplace_back(VarViewStep::Reshape, move(ndhwc));
+            prefix.emplace_back(move(perm));
+        }
+    } else if (views) {
+        return false;
+    }
+    for (auto* w = views; w; ) {
+        auto* next = w->next;
+        if (!prefix.empty()) {
+            vector<VarViewStep> combined;
+            combined.reserve(prefix.size() + w->steps.size());
+            for (const auto& s : prefix) combined.push_back(s);
+            for (auto& s : w->steps) combined.push_back(move(s));
+            w->steps = move(combined);
+        }
+        w->base = flat;
+        w->prev = nullptr;
+        w->next = flat->views;
+        if (flat->views) flat->views->prev = w;
+        flat->views = w;
+        w->physical_storage = w->physical_storage
+            && w->owner && shares_physical_storage(w->owner->var, flat->var);
+        Py_XDECREF(w->base_owner);
+        w->base_owner = nullptr;
+        if (w->owner) w->owner->retain_python_view_base();
+        w = next;
+    }
+    views = nullptr;
+    return true;
 }
 
 void VarHolder::drop_view() {
@@ -1320,7 +1460,7 @@ void VarHolder::orphan_views() {
     views = nullptr;
 }
 
-extern bool no_grad;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
                                 bool inherit_requires_grad) {
     drop_view();
@@ -1334,7 +1474,7 @@ VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
         // A view whose creation recorded no edge can inherit a later source
         // activation. Its public flag must not create an accumulator or turn
         // an already constructed consumer into a recorded edge.
-        bool unrecorded = no_grad || !enabled;
+        bool unrecorded = runtime_flag_no_grad() || !enabled;
         if (unrecorded && var->is_stop_grad()
                 && (var->dtype().is_float() || var->dtype().is_complex()))
             start_grad();
@@ -1369,10 +1509,10 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
         state->custom_backward_view = source->custom_backward_view;
         state->creation_version = source->custom_backward_view
             ? source->creation_version : *state->version;
-        state->created_without_grad = no_grad;
-        state->recorded_view_history = !no_grad && backward_grad_fn(var);
+        state->created_without_grad = runtime_flag_no_grad();
+        state->recorded_view_history = !runtime_flag_no_grad() && backward_grad_fn(var);
         state->source_edge_enabled = alias_src->get_requires_grad();
-        state->inherit_requires_grad = no_grad || !alias_src->get_requires_grad();
+        state->inherit_requires_grad = runtime_flag_no_grad() || !alias_src->get_requires_grad();
         state->own_requires_grad = !state->inherit_requires_grad && get_requires_grad();
         var->autograd_alias = move(state);
         if (var->autograd_alias->inherit_requires_grad) {
@@ -1625,14 +1765,14 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
             Var* source;
             bool disabled;
             RecordingScope(bool record, Var* source, bool freeze_edge)
-                : previous(no_grad), source(source),
+                : previous(runtime_flag_no_grad()), source(source),
                   disabled(source->flag(VarFlags::_requires_grad_disabled)) {
-                if (record) no_grad = false;
+                if (record) runtime_flag_no_grad() = false;
                 if (freeze_edge) source->set_flag(VarFlags::_requires_grad_disabled);
             }
             ~RecordingScope() {
                 source->set_flag(VarFlags::_requires_grad_disabled, disabled);
-                no_grad = previous;
+                runtime_flag_no_grad() = previous;
             }
         } recording(rebase, var, rebase && state->recorded_view_history
                     && !get_requires_grad());
@@ -2046,7 +2186,7 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
     refresh_transpose_views(preserve_grad_policy, nullptr, preserve_copy_storage);
 }
 
-extern bool no_grad;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 void VarHolder::set_requires_grad(bool flag) {
     if (autograd_policy.stop_outputs_when_inputs_stopped
             && !flag && get_requires_grad()) {
@@ -2110,7 +2250,7 @@ void VarHolder::mark_custom_backward_view(VarHolder* base) {
 }
 
 VarHolder* VarHolder::check_inplace_autograd() {
-    if (no_grad || !autograd_policy.stop_outputs_when_inputs_stopped) return this;
+    if (runtime_flag_no_grad() || !autograd_policy.stop_outputs_when_inputs_stopped) return this;
     if (get_requires_grad() && var->autograd_alias
             && var->autograd_alias->created_without_grad
             && var->autograd_alias->source
@@ -2180,7 +2320,7 @@ void VarHolder::observe_alias_history() {
 }
 
 Var* VarHolder::grad_input() {
-    if (!no_grad) observe_alias_history();
+    if (!runtime_flag_no_grad()) observe_alias_history();
     return var;
 }
 
@@ -2207,15 +2347,15 @@ VarHolder* VarHolder::strided_view(
 
 struct ScopedNoGrad {
     bool prev;
-    explicit ScopedNoGrad(bool val) : prev(no_grad) { no_grad = val; }
-    ~ScopedNoGrad() { no_grad = prev; }
+    explicit ScopedNoGrad(bool val) : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = val; }
+    ~ScopedNoGrad() { runtime_flag_no_grad() = prev; }
 };
 
 VarHolder* VarHolder::strided_view_from(
         VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
         NanoVector self_strides, int64 self_offset) {
     USER_CHECK(grad_src) << "strided_view_from requires a source tensor";
-    bool grad_enabled = !no_grad && grad_src->get_requires_grad();
+    bool grad_enabled = !runtime_flag_no_grad() && grad_src->get_requires_grad();
     VarPtr out_var;
     if (grad_enabled) {
         out_var = make_strided_view_grad(
@@ -2266,7 +2406,7 @@ int64 VarHolder::physical_storage_numel() {
 VarHolder* VarHolder::strided_view_in_allocation(
         NanoVector shape, NanoVector strides, int64 storage_offset,
         NanoVector self_strides, int64 self_offset, int64 allocation_numel) {
-    bool grad_enabled = !no_grad && get_requires_grad();
+    bool grad_enabled = !runtime_flag_no_grad() && get_requires_grad();
     VarPtr out_var;
     if (grad_enabled) {
         Var* src = grad_input();
@@ -2291,10 +2431,10 @@ VarHolder* VarHolder::strided_view_in_allocation(
         state->custom_backward_view = source->custom_backward_view;
         state->creation_version = source->custom_backward_view
             ? source->creation_version : *state->version;
-        state->created_without_grad = no_grad;
-        state->recorded_view_history = !no_grad && backward_grad_fn(out->var);
+        state->created_without_grad = runtime_flag_no_grad();
+        state->recorded_view_history = !runtime_flag_no_grad() && backward_grad_fn(out->var);
         state->source_edge_enabled = get_requires_grad();
-        state->inherit_requires_grad = no_grad || !get_requires_grad();
+        state->inherit_requires_grad = runtime_flag_no_grad() || !get_requires_grad();
         state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
         out->var->autograd_alias = move(state);
         if (out->var->autograd_alias->inherit_requires_grad) {
@@ -2416,9 +2556,9 @@ VarHolder* VarHolder::start_grad() {
             << " Var: only floating-point and complex values have gradients.";
         user_warning(message.str());
     }
-    bool no_grad_bk = no_grad;
+    bool no_grad_bk = runtime_flag_no_grad();
     AutogradPolicyOverride policy_guard({});
-    no_grad = 0;
+    runtime_flag_no_grad() = 0;
     auto alias_state = var->autograd_alias;
     auto dvar = jittor::detach(var);
     dvar->grad_hook = var->grad_hook;
@@ -2430,7 +2570,7 @@ VarHolder* VarHolder::start_grad() {
     if (var->autograd_alias) {
         var->autograd_alias->own_requires_grad = true;
     }
-    no_grad = no_grad_bk;
+    runtime_flag_no_grad() = no_grad_bk;
     var->set_flag(VarFlags::_explicit_requires_grad);
     var->set_flag(VarFlags::_requires_grad_disabled, 0);
     return this;
@@ -2699,7 +2839,7 @@ void copy_wait(VarHolder* dst) {
 VarHolder* VarHolder::update_copy_result(VarHolder* value) {
     if (!view || !view->base) return _update(value);
     check_inplace_autograd();
-    USER_CHECK(!no_grad) << "recorded view copy commit requires grad mode";
+    USER_CHECK(!runtime_flag_no_grad()) << "recorded view copy commit requires grad mode";
     USER_CHECK(!state_capture) << "differentiable view copy commit during step capture is unsupported";
     ExecutorEntryScope entry;
     auto* base = view->base;
@@ -2742,7 +2882,7 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
 
 bool VarHolder::try_indexed_storage_write(VarHolder* values,
         vector<VarHolder*>&& indices, NanoVector axes) {
-    if (!no_grad || graph_capture_active()) return false;
+    if (!runtime_flag_no_grad() || graph_capture_active()) return false;
     const bool capturing_step = state_capture_active();
     auto* root = is_view() ? view->base : this;
     if (!root || (view && !view->physical_storage)) return false;
@@ -2785,7 +2925,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
             || prod->is_op(op_ids::array());
         if (!fresh_prod) return false;
     } else if (!capturing_step) {
-        if (allocation->flag(VarFlags::_kept)) return false;
+        if (allocation->share_next || allocation->flag(VarFlags::_kept)) return false;
         if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
             return false;
         for (Op* reader : allocation->outputs())
@@ -2857,10 +2997,11 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
 bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
         NanoVector steps, float64 fill_val) {
     Var* target = var;
-    bool grad_free = no_grad
+    bool grad_free = runtime_flag_no_grad()
         || target->is_stop_grad()
         || target->flag(VarFlags::_requires_grad_disabled);
-    if (!grad_free || graph_capture_active() || is_view() || views) return false;
+    if (!grad_free || graph_capture_active() || is_view() || views || target->share_next)
+        return false;
     if (!has_op("fast_slice_fill")) return false;
     const bool capturing_step = state_capture_active();
     const int rank = (int)target->shape.size();
@@ -2917,7 +3058,7 @@ bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
             || (has_op("clone") && prod->is_op(clone_id));
         if (!fresh_prod) return false;
     } else if (!capturing_step) {
-        if (allocation->flag(VarFlags::_kept)) return false;
+        if (allocation->share_next || allocation->flag(VarFlags::_kept)) return false;
         if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
             return false;
         for (Op* reader : allocation->outputs())
@@ -3219,7 +3360,7 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
 }
 
 static bool can_guard_step_readback() {
-    return no_grad && state_capture && !capture_saw_readback && keep_graph == 2;
+    return runtime_flag_no_grad() && state_capture && !capture_saw_readback && keep_graph == 2;
 }
 
 PyObject* VarHolder::step_guarded_scalar(int64 epoch) {
@@ -3341,7 +3482,7 @@ ScalarRead* scalar_read_slot(const ScalarReadKey& key) {
 }
 
 bool use_scalar_read_cache(const Var* value, bool migrate) {
-    return !migrate && no_grad && !keep_graph && !save_mem
+    return !migrate && runtime_flag_no_grad() && !keep_graph && !save_mem
         && value->placement.explicit_backend && value->placement.device.backend == BackendId::Cuda
         && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
 }
@@ -3694,10 +3835,10 @@ your code as below::
 
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
 
-extern bool no_grad;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* ternary_out_hint(VarHolder* cond, VarHolder* x, VarHolder* y) {
-    if (!no_grad)
+    if (!runtime_flag_no_grad())
         cond->var->set_flag(VarFlags::_out_hint);
     return new VarHolder(make_ternary(cond->var, x->var, y->var));
 }

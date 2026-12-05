@@ -11,7 +11,7 @@
 namespace jittor {
 
 DECLARE_FLAG(int, amp_reg);
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 namespace {
 auto make_cublas_batched_matmul =
@@ -59,7 +59,7 @@ PyObject* matmul_contraction_call(PyObject* body, PyObject* fallback,
 
 PyObject* cublas_matmul_matching_batch(PyObject* a, PyObject* b,
                                       bool trans_a, bool trans_b, float alpha) {
-    if (!no_grad || accelerator_backend_id() != BackendId::Cuda
+    if (!runtime_flag_no_grad() || accelerator_backend_id() != BackendId::Cuda
             || !has_op("cublas_batched_matmul")
             || !PyObject_TypeCheck(a, &PyjtVarHolder.ht_type)
             || !PyObject_TypeCheck(b, &PyjtVarHolder.ht_type))
@@ -82,7 +82,7 @@ PyObject* cublas_matmul_matching_batch(PyObject* a, PyObject* b,
 
 PyObject* cublas_matmul_frontend(PyObject* a, PyObject* b,
                                 PyObject* tensor_type, PyObject* provider) {
-    if (!no_grad || amp_reg || graph_capture_active()
+    if (!runtime_flag_no_grad() || amp_reg || graph_capture_active()
             || reinterpret_cast<PyObject*>(Py_TYPE(a)) != tensor_type
             || reinterpret_cast<PyObject*>(Py_TYPE(b)) != tensor_type
             || !PyObject_TypeCheck(a, &PyjtVarHolder.ht_type)

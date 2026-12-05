@@ -13,7 +13,7 @@ namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastLayerNormOp)
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static int fast_ln_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -26,7 +26,7 @@ static void init_fast_ln(FastLayerNormOp* self, Var* x, Var* weight, Var* bias, 
     auto grad_off = [](const Var* v) {
         return !v || v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    bool grad_free = no_grad || (grad_off(x) && grad_off(weight) && grad_off(bias));
+    bool grad_free = runtime_flag_no_grad() || (grad_off(x) && grad_off(weight) && grad_off(bias));
     USER_CHECK(grad_free) << "fast_layer_norm requires no_grad or non-differentiable inputs";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_layer_norm requires CUDA";
     if (!x->is_contiguous() || (weight && !weight->is_contiguous()) || (bias && !bias->is_contiguous())) {

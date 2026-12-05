@@ -13,7 +13,7 @@ namespace jittor {
 
 JT_DEFINE_NODE_POOL(FastRmsNormOp)
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static int fast_rms_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
@@ -24,7 +24,7 @@ static int fast_rms_dtype_id(NanoString dt) {
 
 FastRmsNormOp::FastRmsNormOp(Var* x, Var* weight, float64 eps)
     : x(x), weight(weight), out(nullptr), eps(static_cast<float>(eps)) {
-    bool grad_free = no_grad
+    bool grad_free = runtime_flag_no_grad()
         || ((x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled))
             && (weight->is_stop_grad() || weight->flag(VarFlags::_requires_grad_disabled)));
     USER_CHECK(grad_free) << "fast_rms_norm requires no_grad or non-differentiable inputs";

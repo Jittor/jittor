@@ -53,7 +53,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // Defer 4-D dim=1 inference concat on CUDA when any input is a channels-last
     // (NHWC) view to `jittor.concat` -> `try_concat_nhwc_channels_cuda` so it
     // stays in NHWC instead of transposing every NHWC input to NCHW.
-    if (ndim == 4 && dim == 1 && no_grad && runtime_use_cuda()
+    if (ndim == 4 && dim == 1 && runtime_flag_no_grad() && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda
             && (dtype == ns_float16 || dtype == ns_bfloat16 || dtype == ns_float32)) {
         for (auto* v : vars) {
@@ -141,7 +141,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // CUDA outside capture: launches directly without constructing graph nodes.
     constexpr int64 max_pair_elements = 1 << 24;
     constexpr int64 max_scalar_elements = 1 << 20;
-    if (n == 2 && no_grad && runtime_use_cuda()
+    if (n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
             && vars[1]->num <= max_pair_elements - vars[0]->num
@@ -219,7 +219,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     }
 #if defined(IS_CUDA) && !defined(IS_COREX)
     // Fallback vectorized pair copy for dtypes outside FastCat2Op's 1..8B set.
-    if (n == 2 && no_grad && runtime_use_cuda()
+    if (n == 2 && runtime_flag_no_grad() && runtime_use_cuda()
             && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
             && vars[0]->num <= max_pair_elements
             && vars[1]->num <= max_pair_elements - vars[0]->num
@@ -292,7 +292,7 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
     if ((registered || getitem_selector_state) && !getitem_selector_unchanged())
         return not_implemented();
     if (registered) {
-        if (!no_grad) return not_implemented();
+        if (!runtime_flag_no_grad()) return not_implemented();
         if (PyTuple_CheckExact(index)) {
             for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(index); ++i) {
                 int accepted = positive_basic_item(PyTuple_GET_ITEM(index, i));
@@ -351,7 +351,7 @@ PyObject* fast_getitem(PyObject* self, PyObject* index) {
             }
         }
     }
-    if (!registered && no_grad && var->placement.explicit_backend
+    if (!registered && runtime_flag_no_grad() && var->placement.explicit_backend
 #if PY_VERSION_HEX >= 0x03090000
             && eager_tensor_type && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
 #else
@@ -643,7 +643,7 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
     auto* holder = GET_RAW_PTR(VarHolder, x);
     auto* cosine = GET_RAW_PTR(VarHolder, cos);
     auto* sine = GET_RAW_PTR(VarHolder, sin);
-    if (!no_grad && (holder->get_requires_grad() || cosine->get_requires_grad()
+    if (!runtime_flag_no_grad() && (holder->get_requires_grad() || cosine->get_requires_grad()
                     || sine->get_requires_grad()))
         Py_RETURN_NONE;
 
@@ -912,7 +912,7 @@ const string* inference_code_source(PyObject* source, PyObject* header) {
 
 VarHolder* cuda_inference_unary_code(VarHolder* input, PyObject* source, PyObject* header,
                                     bool plain_row_softmax, PyObject* scaled_source) {
-    USER_CHECK(no_grad) << "unary inference code requires no_grad";
+    USER_CHECK(runtime_flag_no_grad()) << "unary inference code requires no_grad";
     auto* value = input->grad_input();
     if (plain_row_softmax && !graph_capture_active()) {
         if (auto fused = try_masked_row_softmax(value))
@@ -945,7 +945,7 @@ VarHolder* cuda_inference_unary_code(VarHolder* input, PyObject* source, PyObjec
 
 PyObject* cuda_inference_gelu(PyObject* input, bool tanh) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (no_grad && !amp_reg && !keep_graph && accelerator_backend_id() == BackendId::Cuda
+    if (runtime_flag_no_grad() && !amp_reg && !keep_graph && accelerator_backend_id() == BackendId::Cuda
             && PyObject_TypeCheck(input, &PyjtVarHolder.ht_type)
             && runtime_flag_cuda_kernel_math() == "strict") {
         auto* value = GET_RAW_PTR(VarHolder, input)->grad_input();
@@ -971,7 +971,7 @@ PyObject* cuda_inference_gelu(PyObject* input, bool tanh) {
 PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var* bias,
                                     int64 width, double eps) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || keep_graph || width < 128 || width > 4096 || width % 4
+    if (!runtime_flag_no_grad() || keep_graph || width < 128 || width > 4096 || width % 4
             || input->num <= 0 || input->num / width >= 1024
             || ((input->storage_offset_bytes | reinterpret_cast<uintptr_t>(input->mem_ptr)) & 15)
             || !input->placement.explicit_backend
@@ -1000,7 +1000,7 @@ PyObject* cuda_inference_layer_norm(PyObject* like, Var* input, Var* weight, Var
 
 VarPtr cuda_inference_row_linear(Var* input, Var* weight) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || amp_reg || keep_graph || !weight->is_finished() || !weight->mem_ptr)
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph || !weight->is_finished() || !weight->mem_ptr)
         return {};
     Var* in_ready = input;
 #if !defined(_WIN32)
@@ -1065,7 +1065,7 @@ VarPtr cuda_inference_row_linear(Var* input, Var* weight) {
 
 VarPtr cuda_inference_row_linear_bias(Var* input, Var* weight, Var* bias) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || amp_reg || keep_graph
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph
             || !input->is_finished() || !weight->is_finished() || !bias->is_finished()
             || !input->mem_ptr || !weight->mem_ptr || !bias->mem_ptr)
         return {};
@@ -1097,7 +1097,7 @@ VarPtr cuda_inference_row_linear_bias(Var* input, Var* weight, Var* bias) {
 
 VarHolder* cuda_inference_code(NanoVector shape, NanoString dtype,
                               vector<VarHolder*>&& inputs, PyObject* source, PyObject* header) {
-    USER_CHECK(no_grad) << "inference code requires no_grad";
+    USER_CHECK(runtime_flag_no_grad()) << "inference code requires no_grad";
     vector<Var*> values;
     values.reserve(inputs.size());
     for (auto* input : inputs) values.push_back(input->grad_input());
@@ -1107,7 +1107,7 @@ VarHolder* cuda_inference_code(NanoVector shape, NanoString dtype,
 
 PyObject* cuda_dense_attention_code(PyObject* query, PyObject* key, PyObject* value,
                                     PyObject* scale, bool grouped, PyObject* prepare) {
-    if (!no_grad || amp_reg || keep_graph || graph_capture_active()
+    if (!runtime_flag_no_grad() || amp_reg || keep_graph || graph_capture_active()
             || (scale != Py_None && !PyFloat_CheckExact(scale) && !PyLong_CheckExact(scale)))
         Py_RETURN_NONE;
     PyObject* operands[] = {query, key, value};
@@ -1498,7 +1498,7 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
     // Eager single-kernel float4 CUDA clamp for materialized float32 tensors
-    if (dtype == ns_float32 && (no_grad || x->is_stop_grad()) && !graph_capture_active()
+    if (dtype == ns_float32 && (runtime_flag_no_grad() || x->is_stop_grad()) && !graph_capture_active()
             && accelerator_backend_id() == BackendId::Cuda
             && x->mem_ptr && x->is_finished() && x->allocator && x->allocator->is_cuda()
             && x->is_contiguous() && x->device_id >= 0) {
@@ -1528,7 +1528,7 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
         return bound == Py_None || PyLong_CheckExact(bound)
             || std::isfinite(PyFloat_AS_DOUBLE(bound));
     };
-    const bool finite_cuda = is_float && no_grad && !amp_reg
+    const bool finite_cuda = is_float && runtime_flag_no_grad() && !amp_reg
         && construction_target_backend(x) == BackendId::Cuda
         && binary_dtype_infer(ns_maximum, dtype, dtype) == dtype
         && finite_bound(min_v) && finite_bound(max_v);

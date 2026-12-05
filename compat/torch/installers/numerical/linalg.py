@@ -69,12 +69,14 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
 
 def svd(x, some=True, compute_uv=True, **kwargs):
     """Compute a singular value decomposition via Jittor's native linalg owner."""
-    from jittor.linalg._helpers import _conj_T
+    from jittor.linalg._helpers import _conj_T, _is_native_complex
 
     from . import (
         jt,
     )
     u, s, vh = jt.linalg.svd(x, full_matrices=not bool(some))
+    if _is_native_complex(x):
+        s = s.real
     v = _conj_T(vh)
     return u, s, v
 
@@ -139,7 +141,10 @@ def slogdet(input):
 def logdet(input):
     """torch.logdet: log determinant for positive-det matrices, -inf for 0, nan for <0."""
     from . import jt
+    from jittor._core.dtypes import dtype_name
     sign, logabsdet = slogdet(input)
+    if dtype_name(input.dtype).startswith("complex"):
+        return jt.log(sign) + logabsdet
     neg_inf = jt.full_like(logabsdet, float("-inf"))
     nan_val = jt.full_like(logabsdet, float("nan"))
     return jt.where(sign > 0, logabsdet, jt.where(sign == 0, neg_inf, nan_val))
@@ -157,25 +162,23 @@ def _get_cholesky_ex_result():
 
 
 def cholesky_ex(input, *, upper=False, check_errors=False, out=None):
-    """torch.linalg.cholesky_ex: return ``(L, info)`` with optional error suppression."""
+    """torch.linalg.cholesky_ex: return ``(L, info)`` with real per-batch potrf info."""
     import jittor as jt
-    import jittor.linalg as native_linalg
+    from jittor.linalg.decompositions import cholesky_ex as _native_cholesky_ex
     from ...frontend import tensor_frontend
     from ...tensor_state import compatibility_owner
     _CholeskyEx = _get_cholesky_ex_result()
     target = compatibility_owner(jt)
-    batch_shape = tuple(input.shape[:-2])
     with tensor_frontend(target.Var, like=input):
         try:
-            factor = native_linalg.cholesky(input)
-            if upper:
-                factor = factor.transpose(-2, -1)
-            info = jt.zeros(batch_shape, dtype="int32")
-        except (RuntimeError, ValueError):
-            if check_errors:
-                raise
-            factor = jt.full_like(input, float("nan"))
-            info = jt.ones(batch_shape, dtype="int32")
+            factor, info = _native_cholesky_ex(
+                input, upper=bool(upper), check_errors=bool(check_errors)
+            )
+        except RuntimeError as exc:
+            err_cls = getattr(getattr(target, "linalg", None), "LinAlgError", RuntimeError)
+            if check_errors and "positive-definite" in str(exc) and err_cls is not RuntimeError:
+                raise err_cls(str(exc)) from exc
+            raise
     if out is not None:
         out_l, out_info = out
         if out_l.shape != factor.shape:
@@ -463,34 +466,68 @@ def cov(input, *, correction=1, fweights=None, aweights=None):
         w = None
         fw = None
         aw = None
+        raw_weights = []
         if fweights is not None:
-            fw = fweights if isinstance(fweights, jt.Var) else target.as_tensor(fweights, device=x.device)
-            if fw.ndim > 1 or int(fw.numel()) != n:
+            fw_raw = fweights if isinstance(fweights, jt.Var) else target.as_tensor(fweights, device=x.device)
+            if fw_raw.ndim > 1 or int(fw_raw.numel()) != n:
                 raise RuntimeError("cov(): expected fweights to be 1D with length equal to input.size(-1)")
-            fw = fw.reshape(1, n).cast(work_dtype)
+            raw_weights.append(fw_raw)
+            fw_name = dtype_name(fw_raw.dtype)
+            fw = fw_raw.reshape(1, n)
+            if fw_name == "bool" or fw_name.startswith(("int", "uint")):
+                fw = fw.cast("float64")
             w = fw
         if aweights is not None:
-            aw = aweights if isinstance(aweights, jt.Var) else target.as_tensor(aweights, device=x.device)
-            if aw.ndim > 1 or int(aw.numel()) != n:
+            aw_raw = aweights if isinstance(aweights, jt.Var) else target.as_tensor(aweights, device=x.device)
+            if aw_raw.ndim > 1 or int(aw_raw.numel()) != n:
                 raise RuntimeError("cov(): expected aweights to be 1D with length equal to input.size(-1)")
-            aw = aw.reshape(1, n).cast(work_dtype)
-            w = aw if w is None else (w * aw)
+            raw_weights.append(aw_raw)
+            aw_name = dtype_name(aw_raw.dtype)
+            aw = aw_raw.reshape(1, n)
+            if aw_name == "bool" or aw_name.startswith(("int", "uint")):
+                aw = aw.cast(_dtype_to_str(target.get_default_dtype()))
+            if w is None:
+                w = aw
+            else:
+                w_promo = _dtype_to_str(target.result_type(w, aw))
+                w = w.cast(w_promo) * aw.cast(w_promo)
 
         corr = int(correction)
         if w is None:
+            is_cplx = str(work_dtype).startswith("complex")
             avg = jt.mean(x, dim=1, keepdims=True)
             xc = x - avg
             fact = float(max(n - corr, 0))
-            cov_mat = jt.matmul(xc, xc.transpose(1, 0)) / fact
+            xc_h = xc.transpose(1, 0).conj() if is_cplx else xc.transpose(1, 0)
+            cov_mat = jt.matmul(xc, xc_h) / fact
         else:
-            w_sum = jt.sum(w)
-            avg = jt.sum(x * w, dim=1, keepdims=True) / w_sum
-            xc = x - avg
+            # Follow ATen Correlation.cpp promotion rules on original dtypes:
+            # float64 weights with complex64 input promote to complex128 instead
+            # of downcasting weights to float32 -> inf, while int64 fweights do
+            # not spuriously widen float32/complex64 outputs to 64-bit.
+            out_dt = x
+            for rw in raw_weights:
+                out_dt = target.result_type(out_dt, rw)
+            out_dtype = _dtype_to_str(out_dt)
+            is_cplx = str(out_dtype).startswith("complex")
+            w_real_dtype = _dtype_to_str(w.dtype)
+            if is_cplx and out_dtype == "complex128" and w_real_dtype != "float64":
+                w_real_dtype = "float64"
+            elif not is_cplx and out_dtype == "float64" and w_real_dtype != "float64":
+                w_real_dtype = "float64"
+            w_r = w.cast(w_real_dtype)
+            x_work = x if _dtype_to_str(x.dtype) == out_dtype else x.cast(out_dtype)
+            w_sum = jt.sum(w_r)
+            w_norm = w_r / w_sum
+            avg = jt.sum(x_work * w_norm.cast(out_dtype), dim=1, keepdims=True)
+            xc = x_work - avg
             if aw is None:
                 fact = jt.maximum(w_sum - corr, 0.0)
             else:
-                fact = jt.maximum(w_sum - corr * jt.sum(w * aw) / w_sum, 0.0)
-            cov_mat = jt.matmul(xc * w, xc.transpose(1, 0)) / fact
+                aw_r = aw.cast(w_real_dtype)
+                fact = jt.maximum(w_sum - corr * jt.sum(w_norm * aw_r), 0.0)
+            xc_h = xc.transpose(1, 0).conj() if is_cplx else xc.transpose(1, 0)
+            cov_mat = jt.matmul(xc * (w_r / fact).cast(out_dtype), xc_h)
 
         if squeeze_scalar:
             return cov_mat.reshape(())
@@ -785,6 +822,37 @@ def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1):
     if alpha != 1:
         result = result * alpha
     if beta == 0:
+        if isinstance(input, jt.Var):
+            if input.device != result.device:
+                raise RuntimeError(
+                    f"Expected all tensors to be on the same device, but found {input.device} and {result.device}"
+                )
+            if str(input.dtype) != str(result.dtype):
+                raise RuntimeError(
+                    f"expected scalar type {input.dtype} but found {result.dtype}"
+                )
+            in_shape = tuple(int(s) for s in input.shape)
+            res_shape = tuple(int(s) for s in result.shape)
+            if len(in_shape) > len(res_shape) or any(
+                a != 1 and a != b
+                for a, b in zip(reversed(in_shape), reversed(res_shape))
+            ):
+                raise RuntimeError(
+                    f"The expanded size of the tensor ({res_shape}) must match the existing size ({in_shape})"
+                )
+        if not jt.flags.no_grad and isinstance(input, jt.Var) and not input.is_stop_grad():
+            class _ZeroGradEdge(jt.Function):
+                def execute(self, out_val, dep):
+                    self.dep_shape = tuple(int(s) for s in dep.shape)
+                    self.dep_dtype = dep.dtype
+                    out = jt.Var.copy(out_val)
+                    out.start_grad()
+                    return out
+                def grad(self, dout):
+                    from jittor._core.var import device_scope_like
+                    with device_scope_like(dout, prefer_reference=True):
+                        return dout, jt.zeros(self.dep_shape, dtype=self.dep_dtype)
+            return _ZeroGradEdge.apply(result, input)
         return result
     return beta * input + result
 
@@ -933,28 +1001,54 @@ def _real_eigenvalues(w):
     return w.real if jt.core._checked_dtype_name(w.dtype).startswith("complex") else w
 
 
+def _prepare_torch_eigh_input(input, uplo):
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    is_cplx = dtype_name(input.dtype) in ("complex64", "complex128")
+
+    class _TorchEighInput(jt.Function):
+        def execute(self, x):
+            self.is_cplx = is_cplx
+            if uplo == "U":
+                strict_up = jt.triu(x, diagonal=1).transpose(-2, -1)
+                if is_cplx:
+                    strict_up = strict_up.conj()
+                mat = jt.triu(x, diagonal=0) + strict_up
+            else:
+                mat = jt.Var.copy(x)
+                if not x.is_stop_grad():
+                    mat.start_grad()
+            return mat
+
+        def grad(self, dout):
+            adj = dout.transpose(-2, -1)
+            if self.is_cplx:
+                adj = adj.conj()
+            return 0.5 * (dout + adj)
+
+    return _TorchEighInput.apply(input)
+
+
 def eigvalsh(input, UPLO="L", *, out=None):
     """torch.linalg.eigvalsh: real eigenvalues, also for a complex Hermitian input."""
     import jittor.linalg as native_linalg
     if out is not None:
         raise NotImplementedError("torch.linalg.eigvalsh(out=...) is not supported")
-    return _real_eigenvalues(native_linalg.eigvalsh(input, UPLO))
+    uplo = str(UPLO).upper()
+    if uplo not in ("L", "U"):
+        raise ValueError(f"torch.linalg.eigvalsh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
+    mat = _prepare_torch_eigh_input(input, uplo)
+    w, _ = native_linalg.eigh(mat)
+    return _real_eigenvalues(w)
 
 
 def eigh(input, UPLO="L", *, out=None):
     """torch.linalg.eigh: (real eigenvalues, eigenvectors)."""
-    import jittor as jt
     import jittor.linalg as native_linalg
-    from jittor._core.dtypes import dtype_name
     uplo = str(UPLO).upper()
     if uplo not in ("L", "U"):
         raise ValueError(f"torch.linalg.eigh: expected UPLO to be 'L' or 'U', got {UPLO!r}")
-    mat = input
-    if uplo == "U":
-        upper_strict = jt.triu(mat, diagonal=1).transpose(-2, -1)
-        if dtype_name(mat.dtype) in ("complex64", "complex128"):
-            upper_strict = upper_strict.conj()
-        mat = jt.triu(mat, diagonal=0) + upper_strict
+    mat = _prepare_torch_eigh_input(input, uplo)
     w, v = native_linalg.eigh(mat)
     w = _real_eigenvalues(w)
     if out is not None:

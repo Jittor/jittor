@@ -161,7 +161,7 @@ class _SparseCSR:
                 return (dense + values.sum()).reshape(self._size)
             positions = jt.arange(values.shape[-1], dtype="int64").broadcast(values.shape)
             rows = searchsorted(self._crow_indices[..., 1:], positions, right=True)
-            indices = rows * ncols + self._col_indices
+            indices = rows.cast("int64") * ncols + self._col_indices.cast("int64")
             return dense.scatter_add(-1, indices, values).reshape(self._size)
 
 
@@ -176,8 +176,18 @@ def sparse_csr_tensor(crow_indices, col_indices, values, size=None, *, dtype=Non
     val_dt = _dtype_to_str(dtype)
     val_t = owner.as_tensor(values, dtype=val_dt, device=device)
     dev = device if device is not None else val_t.device
-    crow_t = owner.as_tensor(crow_indices, dtype=owner.int64, device=dev)
-    col_t = owner.as_tensor(col_indices, dtype=owner.int64, device=dev)
+    crow_dt = (
+        crow_indices.dtype
+        if isinstance(crow_indices, jt.Var) and _jittor_dtype_name(crow_indices.dtype) in ("int32", "int64")
+        else owner.int64
+    )
+    col_dt = (
+        col_indices.dtype
+        if isinstance(col_indices, jt.Var) and _jittor_dtype_name(col_indices.dtype) in ("int32", "int64")
+        else owner.int64
+    )
+    crow_t = owner.as_tensor(crow_indices, dtype=crow_dt, device=dev)
+    col_t = owner.as_tensor(col_indices, dtype=col_dt, device=dev)
     if requires_grad and not val_t.requires_grad:
         val_t = val_t.detach().requires_grad_(True)
     if size is None:
@@ -259,12 +269,33 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
 
 
 def sparse_mm(left, right):
+    from . import jt
     from jittor._core.var import device_scope_like
-    from jittor.sparse import spmm
+    from jittor.sparse import sparse_array, spmm
 
-    coo = left._scalar_coo()
     if left.device != right.device or left.dtype != right.dtype:
         raise RuntimeError("torch.sparse.mm requires matching devices and dtypes")
+    if isinstance(left, _SparseCSR):
+        if len(left._size) != 2:
+            raise RuntimeError("torch.sparse.mm expects 2-D sparse CSR matrix")
+        with device_scope_like(right, prefer_reference=True):
+            values = left._values
+            nnz = int(values.shape[-1])
+            if nnz == 0:
+                indices = jt.empty((2, 0), dtype="int64")
+            else:
+                from jittor.ops.search import searchsorted
+                positions = jt.arange(nnz, dtype="int64")
+                crow_i64 = left._crow_indices.int64()
+                col_i64 = left._col_indices.int64()
+                rows = searchsorted(crow_i64[1:], positions, right=True).int64()
+                indices = jt.stack([rows, col_i64], dim=0)
+            coo = sparse_array(indices, values, jt.NanoVector(left._size))
+            output = spmm(coo, right)
+            if not nnz:
+                output = output + values.sum() + right[:0].sum()
+            return output
+    coo = left._scalar_coo()
     with device_scope_like(right):
         output = spmm(coo, right)
         if not coo.nnz:

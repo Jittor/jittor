@@ -1119,11 +1119,11 @@ def test_torch_load_callable_map_location_storage_and_subset_list_index(device):
     base_d.data = torch.full((6,), 9.0, dtype=torch.float32, device=device)
     sub_post_d = carrier_d[1:2]
 
-    # _Storage.cpu() / .to() preserve full flat storage from offset 0
+    # _Storage.cpu() / .to() preserve full flat storage from offset 0 (all 6 floats = 24 bytes)
     for moved_st in (carrier_d.untyped_storage().cpu(), carrier_d.untyped_storage().to("cpu")):
         assert moved_st.device.type == "cpu"
-        assert moved_st.nbytes() == 20
-        assert moved_st._var.tolist() == [0.0, 1.0, 2.0, 3.0, 4.0]
+        assert moved_st.nbytes() == 24
+        assert moved_st._var.tolist() == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
 
     # Saving carrier alone and subviews alone
     for single_t, exp_vals, exp_off in (

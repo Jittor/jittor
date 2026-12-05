@@ -24,7 +24,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);
 
@@ -42,7 +42,7 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
         Py_RETURN_NONE;
     Var* input = GET_RAW_PTR(VarHolder, x)->var;
     Var* gamma = GET_RAW_PTR(VarHolder, weight)->var;
-    if (!no_grad
+    if (!runtime_flag_no_grad()
             && ((!input->is_stop_grad() && !input->flag(VarFlags::_requires_grad_disabled))
                 || (!gamma->is_stop_grad() && !gamma->flag(VarFlags::_requires_grad_disabled))))
         Py_RETURN_NONE;
@@ -93,7 +93,7 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
 }
 
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {
-    if ((!no_grad && !allow_grad) || state_capture_active() || graph_capture_active()
+    if ((!runtime_flag_no_grad() && !allow_grad) || state_capture_active() || graph_capture_active()
             || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type))
         Py_RETURN_NONE;
     Var* value = GET_RAW_PTR(VarHolder, source)->var;
@@ -108,7 +108,7 @@ PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {
     VarPtr snapshot(value->shape, value->dtype());
     snapshot->placement = value->placement;
     snapshot->device_id = value->device_id;
-    if (allow_grad && !no_grad && (value->dtype().is_float() || value->dtype().is_complex())) {
+    if (allow_grad && !runtime_flag_no_grad() && (value->dtype().is_float() || value->dtype().is_complex())) {
         snapshot->flags.set(NodeFlags::_stop_grad, 0);
         snapshot->set_flag(VarFlags::_requires_grad_disabled, 0);
     } else {
@@ -1180,7 +1180,7 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
     auto* state = static_cast<FastCudaStepReplay*>(
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); return false; }
-    if (bool(no_grad) != state->expect_no_grad) return false;
+    if (bool(runtime_flag_no_grad()) != state->expect_no_grad) return false;
     vector<VarHolder*> given(state->targets.size(), nullptr);
     return match_call_args(*state, args, kwargs, &given);
 }
@@ -1193,7 +1193,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     auto* state = static_cast<FastCudaStepReplay*>(
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); Py_RETURN_NONE; }
-    if (bool(no_grad) != state->expect_no_grad) Py_RETURN_NONE;
+    if (bool(runtime_flag_no_grad()) != state->expect_no_grad) Py_RETURN_NONE;
 
     const size_t n_inputs = state->targets.size();
     vector<VarHolder*> given(n_inputs, nullptr);
@@ -1347,7 +1347,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         if (!res.obj) return nullptr;
     }
 
-    const bool outer_no_grad = no_grad;
+    const bool outer_no_grad = runtime_flag_no_grad();
     const size_t n_outs = state->graph_outs.size();
     vector<VarPtr> snapshots;
     snapshots.reserve(n_outs);
@@ -1359,9 +1359,9 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
             ~KeepGraphTwoScope() { keep_graph = previous; }
         } keep_two;
         struct NoGradScope {
-            bool previous = no_grad;
-            NoGradScope() { no_grad = true; }
-            ~NoGradScope() { no_grad = previous; }
+            bool previous = runtime_flag_no_grad();
+            NoGradScope() { runtime_flag_no_grad() = true; }
+            ~NoGradScope() { runtime_flag_no_grad() = previous; }
         } no_grad_scope;
 
         vector<VarPtr> held_sources;
@@ -1432,7 +1432,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     // Build differentiable leaf list once only if any output requires grad.
     vector<Var*> diff_vars;
     bool need_diff = false;
-    if (!no_grad) {
+    if (!runtime_flag_no_grad()) {
         for (bool req : state->out_requires_grad) {
             if (req) { need_diff = true; break; }
         }
@@ -1446,7 +1446,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     }
 
     auto wrap_out = [&](size_t i) -> PyObject* {
-        if (!no_grad && state->out_requires_grad[i] && !diff_vars.empty()) {
+        if (!runtime_flag_no_grad() && state->out_requires_grad[i] && !diff_vars.empty()) {
             PyObject* tagged = make_replayed_result_obj(
                 snapshots[i].ptr, state->graph_out_types[i], diff_vars);
             if (tagged) return tagged;

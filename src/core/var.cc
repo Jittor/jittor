@@ -69,7 +69,20 @@ VarPtr cast_operand_to_compute_dtype(Var* value, NanoString dtype) {
 
 DEFINE_FLAG(fast_shared_ptr<loop_options_t>, compile_options, {}, 
     "Override the default loop transfrom options");
-DEFINE_FLAG(bool, no_grad, 0, 
+static bool default_no_grad_value() {
+    static bool val = jittor::get_from_env<bool>("no_grad", 0);
+    return val;
+}
+thread_local bool tls_no_grad_inited = false;
+thread_local bool tls_no_grad = false;
+bool& runtime_flag_no_grad() {
+    if (!tls_no_grad_inited) {
+        tls_no_grad = default_no_grad_value();
+        tls_no_grad_inited = true;
+    }
+    return tls_no_grad;
+}
+DEFINE_RUNTIME_FLAG(bool, no_grad, 0,
     "No grad for all jittor Var creation");
 DEFINE_FLAG(bool, no_fuse, 0, 
     "No fusion optimization for all jittor Var creation");
@@ -205,7 +218,7 @@ Var::Var(NanoVector shape, NanoString dtype)
         device_id = placement.device.backend == BackendId::Cpu ? -1 : placement.device.index;
     // complex dtypes are differentiable too (Wirtinger autograd), so they must not be
     // auto-stop_grad like integer/bool vars are. Only non-float AND non-complex stops grad.
-    flags.set(NodeFlags::_stop_grad, (!dtype.is_float() && !dtype.is_complex()) || no_grad);
+    flags.set(NodeFlags::_stop_grad, (!dtype.is_float() && !dtype.is_complex()) || runtime_flag_no_grad());
     set_flag(VarFlags::_stop_fuse, no_fuse);
     ns = dtype;
     ASSERT(ns.is_dtype());
@@ -344,6 +357,15 @@ bool Var::alloc(Allocator* allocator) {
                                             static_cast<size_t>(abs_offset))) {
             mem_ptr = ((char*) x->mem_ptr) + share_offset;
             storage_offset_bytes = static_cast<size_t>(abs_offset);
+            int64 src_cap = x->storage_capacity_bytes;
+            if (src_cap < 0 && x->num >= 0) {
+                int64 span = x->storage_span_bytes();
+                int64 off = static_cast<int64>(x->storage_offset_bytes);
+                if (span >= 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
+                    src_cap = off + span;
+            }
+            if (src_cap >= 0 && src_cap > storage_capacity_bytes)
+                storage_capacity_bytes = src_cap;
             allocation = x->allocation;
             this->allocator = x->allocator;
             // The request is consumed. This is what overwriting `allocator`
@@ -372,7 +394,7 @@ bool Var::alloc(Allocator* allocator) {
         mem_ptr = allocator->alloc(storage_span_bytes(), allocation);
     }
     storage_offset_bytes = 0;
-    storage_capacity_bytes = -1;
+    storage_capacity_bytes = storage_span_bytes();
     this->allocator = allocator;
     // A failed allocation throws (see AlignedAllocator::alloc and
     // CudaDeviceAllocator::alloc), so a null pointer here only means a
@@ -386,11 +408,11 @@ void VarPtr::set_stop_grad(bool stop_grad) {
     if (stop_grad)
         ptr->set_stop_grad();
     else {
-        bool no_grad_bk = no_grad;
+        bool no_grad_bk = runtime_flag_no_grad();
         AutogradPolicyOverride policy_guard({});
-        no_grad = 0;
+        runtime_flag_no_grad() = 0;
         *this = clone(ptr);
-        no_grad = no_grad_bk;
+        runtime_flag_no_grad() = no_grad_bk;
     }
 }
 

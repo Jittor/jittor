@@ -264,12 +264,16 @@ include backends/cuda/kernels/cufft/cufft_fft_op.h
 include backends/cuda/kernels/curand/curand_capabilities.cc
 include backends/cuda/kernels/curand/curand_random_op.cc
 include backends/cuda/kernels/curand/curand_random_op.h
+include backends/cuda/kernels/cusolver/cusolver_cholesky_ex_op.cc
+include backends/cuda/kernels/cusolver/cusolver_cholesky_ex_op.h
 include backends/cuda/kernels/cusolver/cusolver_inv_op.cc
 include backends/cuda/kernels/cusolver/cusolver_inv_op.h
 include backends/cuda/kernels/cusolver/cusolver_qr_op.cc
 include backends/cuda/kernels/cusolver/cusolver_qr_op.h
 include backends/cuda/kernels/cusolver/cusolver_solve_op.cc
 include backends/cuda/kernels/cusolver/cusolver_solve_op.h
+include backends/cuda/kernels/cusolver/cusolver_svd_op.cc
+include backends/cuda/kernels/cusolver/cusolver_svd_op.h
 include backends/cuda/kernels/cusparse/cusparse_spmmcoo_op.cc
 include backends/cuda/kernels/cusparse/cusparse_spmmcoo_op.h
 include backends/cuda/kernels/cusparse/cusparse_spmmcsr_op.cc

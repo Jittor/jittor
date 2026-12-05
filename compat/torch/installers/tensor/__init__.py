@@ -481,7 +481,8 @@ def _grad_compat(loss, targets, *a, **k):
 def _index_select(input, dim, index, *, out=None):
     src = input
     d = int(dim)
-    if src.ndim == 0 and d in (0, -1):
+    scalar_input = src.ndim == 0
+    if scalar_input and d in (0, -1):
         src = src.reshape((1,))
         d = 0
     elif d < 0:
@@ -489,7 +490,13 @@ def _index_select(input, dim, index, *, out=None):
     idx = index
     if isinstance(idx, jt.Var) and idx.ndim == 0:
         idx = idx.reshape((1,))
+    if scalar_input:
+        n_idx = int(idx.numel()) if isinstance(idx, jt.Var) else len(idx)
+        if n_idx != 1:
+            raise RuntimeError(f"index_select(): Index to scalar can have only 1 value, got {n_idx} value(s)")
     result = _native_index_select(src, d, idx)
+    if scalar_input and int(result.numel()) == 1:
+        result = result.reshape(())
     if out is not None:
         if tuple(out.shape) != tuple(result.shape):
             out.assign(result.cast(out.dtype))
@@ -500,17 +507,7 @@ def _index_select(input, dim, index, *, out=None):
 
 
 def _tensor_index_select(self, dim, index):
-    src = self
-    d = int(dim)
-    if src.ndim == 0 and d in (0, -1):
-        src = src.reshape((1,))
-        d = 0
-    elif d < 0:
-        d += src.ndim
-    idx = index
-    if isinstance(idx, jt.Var) and idx.ndim == 0:
-        idx = idx.reshape((1,))
-    return _native_index_select(src, d, idx)
+    return _index_select(self, dim, index)
 
 
 def _as_tensor_fullprec(t):
@@ -830,6 +827,8 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
             if requires_grad:
                 r.requires_grad_(True)
                 _torch_register_leaf(r)
+            elif r.requires_grad:
+                r = r.detach()
             return r
         if isinstance(obj, _numpy.ndarray):
             arr_dtype = _jittor_dtype_name(obj.dtype)
@@ -849,6 +848,8 @@ def asarray(obj, *, dtype=None, device=None, copy=None, requires_grad=False):
             r = r.clone().detach()
             r.requires_grad_(True)
             _torch_register_leaf(r)
+    elif r.requires_grad:
+        r = r.detach()
     return r
 
 
