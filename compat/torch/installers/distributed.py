@@ -1094,23 +1094,23 @@ def _futures_collect_all(futures):
     result = Future()
     remaining = len(items)
     settled = False
+    first_error = None
     lock = threading.Lock()
 
     def completed(child):
-        nonlocal remaining, settled
+        nonlocal remaining, settled, first_error
         error = child._future.exception()
         to_fail = None
         to_succeed = False
         with lock:
             if not settled:
-                if error is not None:
+                if error is not None and first_error is None:
+                    first_error = error
+                remaining -= 1
+                if remaining == 0:
                     settled = True
-                    to_fail = error
-                else:
-                    remaining -= 1
-                    if remaining == 0:
-                        settled = True
-                        to_succeed = True
+                    to_fail = first_error
+                    to_succeed = first_error is None
         if to_fail is not None:
             result.set_exception(to_fail)
         elif to_succeed:

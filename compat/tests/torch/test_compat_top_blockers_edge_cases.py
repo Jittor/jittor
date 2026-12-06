@@ -134,6 +134,115 @@ def test_collect_all_waits_for_last_child():
         aggregate.wait()
 
 
+
+@pytest.mark.parametrize("failed_index", [0, 2])
+def test_collect_all_error_waits_for_every_child(failed_index):
+    children = [torch.futures.Future() for _ in range(3)]
+    aggregate = torch.futures.collect_all(child for child in children)
+    notifications = []
+
+    def observe(ready):
+        assert ready.done()
+        assert all(child.done() for child in children)
+        with pytest.raises(ValueError, match="saved child failure"):
+            ready.wait()
+        notifications.append(True)
+        return "observed"
+
+    continuation = aggregate.then(observe)
+    children[failed_index].set_exception(ValueError("saved child failure"))
+    assert not aggregate.done() and not continuation.done()
+    others = [i for i in range(3) if i != failed_index]
+    children[others[0]].set_result(10)
+    assert not aggregate.done() and not continuation.done()
+    children[others[1]].set_result(20)
+    with pytest.raises(ValueError, match="saved child failure"):
+        aggregate.wait()
+    assert continuation.wait() == "observed"
+    assert notifications == [True]
+
+
+def test_collect_all_completed_duplicates_and_then_error():
+    first, second = torch.futures.Future(), torch.futures.Future()
+    first.set_result(4)
+    second.set_result(9)
+    aggregate = torch.futures.collect_all(x for x in (first, second, first))
+    assert aggregate.done()
+    assert aggregate.wait() == [first, second, first]
+    assert [child.wait() for child in aggregate.wait()] == [4, 9, 4]
+
+    def broken(ready):
+        assert ready.wait() == 4
+        raise ValueError("then failure")
+
+    failed = first.then(broken)
+    pending = torch.futures.Future()
+    errors = torch.futures.collect_all([failed, pending, failed])
+    assert not errors.done()
+    pending.set_result(1)
+    with pytest.raises(ValueError, match="then failure"):
+        errors.wait()
+
+
+def test_collect_all_multiple_errors_wait_for_last_success():
+    children = [torch.futures.Future() for _ in range(3)]
+    aggregate = torch.futures.collect_all(children)
+    children[0].set_exception(ValueError("first failure"))
+    children[1].set_exception(RuntimeError("other failure"))
+    assert not aggregate.done()
+    children[2].set_result(7)
+    # Multiple failures do not promise which error wins, but must not disappear.
+    with pytest.raises((ValueError, RuntimeError), match="failure"):
+        aggregate.wait()
+
+
+def test_collect_all_concurrent_completion_settles_once_outside_callback_locks():
+    import threading
+
+    for failed_index in (None, 0, 7):
+        children = [torch.futures.Future() for _ in range(8)]
+        aggregate = torch.futures.collect_all(children + children[:2])
+        notifications = []
+
+        def observe(ready):
+            assert all(child.done() for child in children)
+            notifications.append(True)
+            if failed_index is None:
+                nested = torch.futures.collect_all(ready.wait())
+                assert [child.wait() for child in nested.wait()] == list(range(8)) + [0, 1]
+                return "success"
+            with pytest.raises(ValueError, match="concurrent failure"):
+                ready.wait()
+            return "failure"
+
+        continuation = aggregate.then(observe)
+        barrier = threading.Barrier(len(children) + 1)
+        failures = []
+
+        def finish(index):
+            try:
+                barrier.wait(timeout=10)
+                if index == failed_index:
+                    children[index].set_exception(ValueError("concurrent failure"))
+                else:
+                    children[index].set_result(index)
+            except Exception as error:
+                failures.append(error)
+
+        workers = [threading.Thread(target=finish, args=(i,)) for i in range(8)]
+        for worker in workers:
+            worker.start()
+        try:
+            barrier.wait(timeout=10)
+        finally:
+            for worker in workers:
+                worker.join(timeout=10)
+        assert not any(worker.is_alive() for worker in workers)
+        assert not failures
+        assert continuation.wait() == ("success" if failed_index is None else "failure")
+        assert notifications == [True]
+
+
 def test_checkpoint_generator_scopes_one_forward():
     calls = []
 
