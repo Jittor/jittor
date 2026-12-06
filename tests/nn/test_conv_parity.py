@@ -181,20 +181,24 @@ class _ConvParity:
         x = jt.array(source)
         inputs = [x, weight] + ([] if bias is None else [bias])
         snapshots = []
-        for value in inputs:
-            snapshot = value.numpy().copy()
+        for value, host_value in zip(inputs, jt.fetch_sync(inputs)):
+            snapshot = host_value.copy()
+            pointer = value.device_raw_ptr if self.use_cuda else value.raw_ptr
             snapshots.append((snapshot, tuple(value.shape), value.dtype,
-                              value.raw_ptr, value.is_stop_grad()))
+                              pointer, value.is_stop_grad()))
         unbatched = call(x)
         batched = call(x.unsqueeze(0)).squeeze(0)
         self.assertEqual(tuple(unbatched.shape), (6, 7, 8))
         self.assertEqual(unbatched.dtype, batched.dtype)
         self.assertEqual(unbatched.dtype, x.dtype)
         np.testing.assert_array_equal(unbatched.numpy(), batched.numpy())
-        for value, (snapshot, shape, dtype, pointer, stopped) in zip(inputs, snapshots):
-            np.testing.assert_array_equal(value.numpy(), snapshot)
-            self.assertEqual((tuple(value.shape), value.dtype, value.raw_ptr,
+        for value, (_, shape, dtype, pointer, stopped) in zip(inputs, snapshots):
+            # Check storage before fetching owning host copies for comparison.
+            actual_pointer = value.device_raw_ptr if self.use_cuda else value.raw_ptr
+            self.assertEqual((tuple(value.shape), value.dtype, actual_pointer,
                               value.is_stop_grad()), (shape, dtype, pointer, stopped))
+        for host_value, snapshot in zip(jt.fetch_sync(inputs), snapshots):
+            np.testing.assert_array_equal(host_value, snapshot[0])
 
     def test_functional_validates_what_the_module_used_to_validate_alone(self):
         weight = jt.array(self.rng.standard_normal((6, 4, 3, 3)).astype("float32"))

@@ -430,7 +430,11 @@ class TestShapeErrorsNameTheCallersApi(unittest.TestCase):
         source = np.arange(64, dtype="float32").reshape(1, 4, 4, 4)
         x = jt.array(source)
         x.sync()
-        before = (tuple(x.shape), x.dtype, x.raw_ptr, x.is_stop_grad())
+        def input_metadata():
+            pointer = (x.device_raw_ptr if jt.introspection.policy.runtime.use_cuda
+                       else x.raw_ptr)
+            return tuple(x.shape), x.dtype, pointer, x.is_stop_grad()
+        before = input_metadata()
         pool = jt.nn.MaxPool3d(2)
         unbatched = pool(x)
         batched = pool(x.unsqueeze(0)).squeeze(0)
@@ -439,8 +443,9 @@ class TestShapeErrorsNameTheCallersApi(unittest.TestCase):
         np.testing.assert_array_equal(unbatched.numpy(), batched.numpy())
         np.testing.assert_array_equal(unbatched.numpy(),
                                       [[[[21, 23], [29, 31]], [[53, 55], [61, 63]]]])
-        np.testing.assert_array_equal(x.numpy(), source)
-        self.assertEqual((tuple(x.shape), x.dtype, x.raw_ptr, x.is_stop_grad()), before)
+        # Check storage before fetching an owning host copy for comparison.
+        self.assertEqual(input_metadata(), before)
+        np.testing.assert_array_equal(jt.fetch_sync([x])[0], source)
 
     def test_batch_norm_channels(self):
         self._raises(lambda: jt.nn.BatchNorm2d(3)(jt.ones((2, 4, 5, 5))),
