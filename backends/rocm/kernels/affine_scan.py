@@ -9,7 +9,6 @@ from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 _HEADER = r'''
 #include <hip/hip_runtime.h>
 namespace jittor {
-constexpr int affine_lanes = 32;
 
 __device__ static void compose_affine_prefix(float* scale, float* bias, int dst, int src) {
     const float right_scale = scale[dst];
@@ -17,6 +16,7 @@ __device__ static void compose_affine_prefix(float* scale, float* bias, int dst,
     bias[dst] = __fadd_rn(__fmul_rn(right_scale, bias[src]), bias[dst]);
 }
 
+template<unsigned affine_lanes>
 __global__ static void affine_prefix_rows(const float* in_scale, const float* in_bias,
     float* out_scale, float* out_bias, unsigned rows, unsigned length, unsigned inner) {
     extern __shared__ float storage[];
@@ -74,16 +74,22 @@ __global__ static void affine_prefix_rows(const float* in_scale, const float* in
 
 
 @lru_cache(maxsize=16)
-def _source(dim):
+def _source(dim, narrow_tile):
     return f'''
 const unsigned length = in0->shape[{dim}];
 unsigned inner = 1;
 for (unsigned i = {dim}+1; i < in0->shape.size(); ++i)
     inner *= in0->shape[i];
 const unsigned rows = in0->num / length;
-const unsigned blocks = (rows + affine_lanes - 1) / affine_lanes;
-affine_prefix_rows<<<blocks, 256, 2 * affine_lanes * length * sizeof(float)>>>(
-    in0_p, in1_p, out0_p, out1_p, rows, length, inner);
+// Narrower row tiles for medium-length scans reduce LDS per block
+// while aligning each tile with the contiguous inner dimension.
+if ({'true' if narrow_tile else 'false'} && length > 32 && length <= 64 && inner % 16 == 0 && rows >= 4096) {{
+    affine_prefix_rows<16><<<(rows+15)/16, 256, 2 * 16 * length * sizeof(float)>>>(
+        in0_p, in1_p, out0_p, out1_p, rows, length, inner);
+}} else {{
+    affine_prefix_rows<32><<<(rows+31)/32, 256, 2 * 32 * length * sizeof(float)>>>(
+        in0_p, in1_p, out0_p, out1_p, rows, length, inner);
+}}
 CHECK(hipGetLastError() == hipSuccess);
 '''
 
@@ -102,6 +108,8 @@ def affine_scan(scale, bias, dim):
     backend, device = jt.core.dispatch_context([scale, bias])
     if backend != 'rocm' or device != jt.current_device():
         return None
+    from .triton_causal import _device_arch
     outputs = jt.code([scale.shape, bias.shape], [scale.dtype, bias.dtype],
-                      [scale, bias], backend='rocm', cuda_header=_HEADER, cuda_src=_source(dim))
+                      [scale, bias], backend='rocm', cuda_header=_HEADER,
+                      cuda_src=_source(dim, _device_arch(device) == 'gfx928'))
     return tuple(_stop_grad_outputs(outputs))

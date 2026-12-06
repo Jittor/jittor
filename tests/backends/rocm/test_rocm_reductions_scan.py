@@ -41,6 +41,37 @@ def test_materialized_reductions_match_full_fp64_oracle(axes, keep, mean):
         np.testing.assert_array_equal(x.numpy(),raw)
 
 
+@pytest.mark.parametrize('length,inner', [(48,16), (64,32), (65,16), (64,17)])
+def test_affine_prefix_tree_aligned_rows(length, inner):
+    from jittor.backends.rocm.kernels.affine_scan import affine_scan
+    rng = np.random.default_rng(151)
+    shape = (257, length, inner)
+    a = rng.uniform(.8, 1.1, shape).astype('float32')
+    b = rng.normal(size=shape).astype('float32')
+    a[0, 0, 0] = np.nan
+    b[0, 1, 1] = np.inf
+    expected_a, expected_b = a.copy(), b.copy()
+    half = 1
+    with np.errstate(invalid='ignore'):
+        while 2*half <= length:
+            dst = np.arange(2*half-1, length, 2*half)
+            src = dst-half
+            expected_b[:, dst] = expected_a[:, dst]*expected_b[:, src] + expected_b[:, dst]
+            expected_a[:, dst] = expected_a[:, src]*expected_a[:, dst]
+            half *= 2
+        while half:
+            dst = np.arange(3*half-1, length, 2*half)
+            src = dst-half
+            expected_b[:, dst] = expected_a[:, dst]*expected_b[:, src] + expected_b[:, dst]
+            expected_a[:, dst] = expected_a[:, src]*expected_a[:, dst]
+            half //= 2
+    with jt.no_grad():
+        outputs = affine_scan(jt.array(a).sync(), jt.array(b).sync(), 1)
+        for out, expected in zip(outputs, (expected_a, expected_b)):
+            assert out.sync().location() == 'device'
+            np.testing.assert_array_equal(out.numpy(), expected)
+
+
 def test_nonfinite_rows_and_mean_prescaling_near_fp32_max():
     raw = np.ones((4096,1024), dtype='float32')
     raw[0,-1] = np.inf

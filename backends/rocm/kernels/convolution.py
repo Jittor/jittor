@@ -112,7 +112,7 @@ def _pointwise_vector_shape(x, weight, bias, stride, padding, dilation, groups):
 _POINTWISE_VECTOR_SOURCE = r'''
 __global__ static void pointwise_vector(const in0_type* x,const in1_type* w,
         const in2_type* b,out0_type* y,int batch,int channels,int oc) {
-    const int group=threadIdx.x/32,lane=threadIdx.x%32,row=blockIdx.x*8+group;
+    const int group=threadIdx.x/32,lane=threadIdx.x%32,row=blockIdx.x*4+group;
     float sum=0.f;
     if (row<batch*oc) {
         int n=row/oc,c=row%oc;
@@ -125,7 +125,9 @@ __global__ static void pointwise_vector(const in0_type* x,const in1_type* w,
         y[row]=out0_type(float(out0_type(sum))+float(b[row%oc]));
 }
 const int batch=in0->shape[0],channels=in0->shape[1],oc=in1->shape[0];
-pointwise_vector<<<(batch*oc+7)/8,256>>>(in0_p,in1_p,in2_p,out0_p,batch,channels,oc);
+// More independent blocks for the small output vectors, without changing
+// the per-row arithmetic or the logical 32-lane reduction.
+pointwise_vector<<<(batch*oc+3)/4,128>>>(in0_p,in1_p,in2_p,out0_p,batch,channels,oc);
 CHECK(hipGetLastError()==hipSuccess);
 '''
 
