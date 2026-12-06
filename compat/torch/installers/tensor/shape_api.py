@@ -485,11 +485,12 @@ def _method_prod(self, *a, **k):
             raise RuntimeError("prod(): dtype must match the dtype of out")
         if reduce_dtype is None:
             reduce_dtype = out.dtype
-    if reduce_dtype is None and _jittor_dtype_name(self.dtype) in (
+    if reduce_dtype is not None:
+        reduce_dtype = _reduction_dtype('prod', reduce_dtype)
+    elif _jittor_dtype_name(self.dtype) in (
             "bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64"):
         reduce_dtype = "int64"
     if reduce_dtype is not None:
-        reduce_dtype = reduce_dtype if isinstance(reduce_dtype, str) else _reduction_dtype('prod', reduce_dtype)
         self = self.cast(reduce_dtype)
     if self.ndim == 0:
         a_norm, k_norm = _norm_reduce_kw(a, dict(k))
