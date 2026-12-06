@@ -154,19 +154,23 @@ bool prefer_row_batch_trials(int device, int64 rows, int64 cols, int64 inner) {
         && is_wave64_gfx928(device);
 }
 
-// Only time calls which would be executed anyway. Do not record events,
-// query a pending event, or select a cached alternate in a device graph.
-// The ordinary product remains the recording path for every geometry.
+// Only time calls which would be executed anyway. During capture reuse an
+// already settled plan, but never create/query timing events or change the
+// selected algorithm. This keeps graph replay on the measured geometry.
 template<class Gemm>
 bool try_row_batch_plan(int device, hipStream_t stream, int dtype,
         int rows, int cols, int inner, Gemm gemm) {
     hipStreamCaptureStatus capture;
     check_row_batch_hip(hipStreamIsCapturing(stream, &capture), "HIP row-batch capture query");
-    if (capture != hipStreamCaptureStatusNone) return false;
     using Key = std::tuple<int, hipStream_t, int, int, int, int>;
     static thread_local std::map<Key, RowBatchPlan> plans;
     auto key = std::make_tuple(device, stream, dtype, rows, cols, inner);
     auto found = plans.find(key);
+    if (capture != hipStreamCaptureStatusNone) {
+        if (found == plans.end() || !found->second.selected) return false;
+        check_hipblas(gemm(found->second.selected), "hipBLAS captured narrow matmul");
+        return true;
+    }
     if (found == plans.end()) {
         if (plans.size() >= 64) return false;
         found = plans.try_emplace(key).first;

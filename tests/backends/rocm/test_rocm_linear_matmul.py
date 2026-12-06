@@ -723,6 +723,32 @@ def test_row_batch_lazy_released_training_graph(dtype):
 
 
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+def test_narrow_training_row_batch_graph_replay(dtype):
+    rng = np.random.default_rng(173)
+    rows, cols, inner = 1024, 1024, 2048
+    raw = rng.integers(-4, 5, size=(rows, inner)).astype('float32') / 32
+    weight = rng.integers(-4, 5, size=(cols, inner)).astype('float32') / 32
+    w = jt.array(weight).cast(dtype).start_grad()
+    matmul = get_library_ops('hipblas').hipblas_matmul
+    with jt.enable_grad(), jt.flag_scope(auto_graph_replay=0):
+        # Settle the ordinary-call timing plan before capture. The same
+        # geometry must subsequently accept fresh operands in the graph.
+        for _ in range(7):
+            x = jt.array(raw).cast(dtype).start_grad()
+            matmul(x, w, False, True).sync()
+        step = jt.capture_step(lambda x, y: matmul(x, y, False, True), record=True)
+        try:
+            for i in range(7):
+                data = raw + np.float32(i) / 32
+                x = jt.array(data).cast(dtype).start_grad()
+                _assert_device_equal(step(x, w), data @ weight.T, dtype)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
 def test_row_batch_preserves_fp32_accumulator_and_inference_boundary(dtype):
     rng = np.random.default_rng(172)
     shape, cols = (1024, 2048), 1024

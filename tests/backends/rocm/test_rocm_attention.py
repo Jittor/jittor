@@ -162,6 +162,10 @@ def test_channel_major_products_preserve_nonfinite_classification(causal):
 
 @pytest.mark.parametrize('dtype,geometry,causal,scale',[
     ('bfloat16',(2,3,137,173,64,65),False,.125),
+    # Aligned channel-major GEMM: transpose the FP32 result directly into
+    # narrow output, retaining the same single rounding as the strict path.
+    ('bfloat16',(1,3,256,384,64,64),True,.125),
+    ('float16',(1,3,256,384,64,64),False,.125),
     ('float16',(1,4,193,177,128,127),True,-2.25),
     ('bfloat16',(1,4,193,177,17,19),True,0.),
 ])

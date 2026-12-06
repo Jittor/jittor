@@ -35,7 +35,8 @@ bool channel_major_product(int device, int queries, int keys, int channels) {
 
 void probability_product(int device, const float* scores, const float* values,
                          float* scratch, float* output, int heads, int queries,
-                         int keys, int channels, hipStream_t stream) {
+                         int keys, int channels, hipStream_t stream,
+                         void* cast_output = nullptr, SdpaStorage dtype = SdpaStorage::Float32) {
     if (!scratch) {
         hipblas_sgemm_policy(device,HIPBLAS_OP_N,HIPBLAS_OP_N,channels,queries,keys,
             values,channels,scores,keys,output,channels,false,
@@ -47,7 +48,9 @@ void probability_product(int device, const float* scores, const float* values,
     hipblas_sgemm_policy(device,HIPBLAS_OP_T,HIPBLAS_OP_T,queries,channels,keys,
         scores,keys,values,channels,scratch,queries,false,
         int64(queries)*keys,int64(keys)*channels,int64(queries)*channels,heads);
-    auto status = hip_sdpa_transpose_training_output(scratch,output,heads,queries,channels,stream);
+    auto status = cast_output
+        ? hip_sdpa_transpose_cast_output(scratch,cast_output,heads,queries,channels,dtype,stream)
+        : hip_sdpa_transpose_training_output(scratch,output,heads,queries,channels,stream);
     CHECK(status==hipSuccess) << "HIP training attention transpose: " << hipGetErrorString(status);
 }
 
@@ -177,8 +180,9 @@ void HipblasAttentionRowsOp::run() {
     const bool result_key = finish_key && (narrow_query || narrow(b));
     const int64 input_elements = pack ? int64(capacity) * ((stage_query ? qa : 0)
         + (stage_key ? kb : 0) + (stage_value ? vv : 0) + (stage_cotangent ? oo : 0)) : 0;
+    const bool direct_forward = !dy && transpose && result_query;
     const int64 result_elements = pack ? int64(capacity) * (dy ? (result_query ? qa : 0)
-        + (result_key ? kb : 0) + (finish_value ? vv : 0) : (result_query ? oo : 0)) : 0;
+        + (result_key ? kb : 0) + (finish_value ? vv : 0) : (result_query && !direct_forward ? oo : 0)) : 0;
     const int64 result_offset=(input_elements+7)/8*8;
     Allocation staging=pack?Allocation(allocator,size_t(result_offset+result_elements)*sizeof(float)):Allocation();
     auto* staged=static_cast<float*>(staging.ptr);
@@ -224,9 +228,14 @@ void HipblasAttentionRowsOp::run() {
         auto status=hip_sdpa_training_rows(p,nullptr,count*queries,keys,queries,causal,stream,keep);
         CHECK(status==hipSuccess) << "HIP training attention normalize: " << hipGetErrorString(status);
         if (!dy) {
+            // The channel-major GEMM already holds a full FP32 accumulator.
+            // Transpose directly to narrow storage to avoid an intermediate
+            // FP32 output traversal followed by a separate cast launch.
+            void* direct = direct_forward
+                ? first->ptr<char>() + offset * oo * first->dsize() : nullptr;
             probability_product(device,p,vptr,transpose?ds:nullptr,oq,
-                                count,queries,keys,vd,stream);
-            if(result_query) {
+                                count,queries,keys,vd,stream,direct,storage(first));
+            if(result_query && !direct) {
                 status = hip_sdpa_training_finish(finish_operand(first, oq, offset * oo,
                     count * oo, 1.f), {}, {}, stream);
                 CHECK(status==hipSuccess) << "HIP training attention output: " << hipGetErrorString(status);
