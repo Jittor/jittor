@@ -3370,6 +3370,30 @@ def _fill_captured_state(self, val):
     return True
 
 
+from math import copysign as _copysign
+from jittor._runtime.graph_replay import _capture_state as _replay_capture_state
+
+
+def _in_replay_or_capture():
+    jt = _owner.jt
+    return (
+        bool(getattr(_replay_capture_state, "stack", ()))
+        or jt.core._state_capture_active()
+        or jt.core.graph_capture_active()
+    )
+
+
+def _is_positive_zero_scalar(val):
+    if val is False:
+        return True
+    t = type(val)
+    if t is int:
+        return val == 0
+    if t is float:
+        return val == 0.0 and _copysign(1.0, val) > 0.0
+    return False
+
+
 def _api_fill(self, val):
     if _fill_captured_state(self, val):
         return self
@@ -3377,17 +3401,20 @@ def _api_fill(self, val):
     own_dtype = _jittor_dtype_name(self.dtype)
     if own_dtype == "bool":
         val = bool(val)
-    direct_bool = (
-        type(val) is bool and own_dtype == "bool"
-        and not jt.flags.auto_graph_replay and not jt.core._state_capture_active()
-        and not jt.core.graph_capture_active()
+    can_direct_cuda = (
+        getattr(self, "_torch_data_owner", None) is None
+        and not _in_replay_or_capture()
     )
+    direct_bool = type(val) is bool and own_dtype == "bool" and can_direct_cuda
     if direct_bool and not self.numel():
         # The empty view has no bytes to change. The native self-copy still
         # advances the shared write version without constructing a source.
         self._copy_into(self, False)
         return self
-    if direct_bool and jt.flags.no_grad and self._try_fill_bool_cuda(val):
+    if direct_bool and (jt.flags.no_grad or not self.requires_grad) and self._try_fill_bool_cuda(val):
+        return self
+    if (can_direct_cuda and (jt.flags.no_grad or not self.requires_grad)
+            and _is_positive_zero_scalar(val) and self._try_fill_zero_cuda()):
         return self
     with _new_scope(self, None):
         if direct_bool:
@@ -3427,12 +3454,18 @@ def _api_fill_diagonal(self, fill_value, wrap=False):
 def _api_zero(self):
     if _fill_captured_state(self, 0):
         return self
-    with _new_scope(self, None), _owner.jt.no_grad():
-        zeros = _owner.jt.zeros(self.shape, self.dtype)
-    if self.requires_grad and not _owner.jt.flags.no_grad and not self.is_leaf:
+    jt = _owner.jt
+    if (getattr(self, "_torch_data_owner", None) is None
+            and (jt.flags.no_grad or not self.requires_grad)
+            and not _in_replay_or_capture()
+            and self._try_fill_zero_cuda()):
+        return self
+    with _new_scope(self, None), jt.no_grad():
+        zeros = jt.zeros(self.shape, self.dtype)
+    if self.requires_grad and not jt.flags.no_grad and not self.is_leaf:
         # Select rather than multiply by zero: NaN/Inf values must clear to
         # exact zero while the old non-leaf graph receives a zero derivative.
-        zeros = _owner.jt.ternary(zeros.cast("bool"), self, zeros)
+        zeros = jt.ternary(zeros.cast("bool"), self, zeros)
     return _ip(self, zeros, preserve_storage=True)
 
 

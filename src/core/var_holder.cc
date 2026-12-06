@@ -802,7 +802,8 @@ void VarHolder::copy_into(VarHolder* src, bool sync_src) {
 
 bool VarHolder::try_fill_bool_cuda(bool value) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!runtime_flag_no_grad() || state_capture_active() || graph_capture_active()
+    if ((!runtime_flag_no_grad() && !var->is_stop_grad())
+            || state_capture_active() || graph_capture_active()
             || var->dtype() != ns_bool || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
             || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
@@ -824,6 +825,39 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
     return true;
 #else
     (void)value;
+    return false;
+#endif
+}
+
+bool VarHolder::try_fill_zero_cuda() {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if ((!runtime_flag_no_grad() && !var->is_stop_grad())
+            || state_capture_active() || graph_capture_active()
+            || var->num <= 0 || !var->is_contiguous()
+            || var->capture_owners || var->flag(VarFlags::_kept)
+            || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
+        return false;
+    NanoString dt = var->dtype();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_float64
+            && dt != ns_int8 && dt != ns_int16 && dt != ns_int32 && dt != ns_int64
+            && dt != ns_uint8 && dt != ns_bool && dt != ns_complex64 && dt != ns_complex128)
+        return false;
+    ExecutorEntryScope entry;
+    if (var->device_id != current_device() || (view && !storage_view_is_physical())
+            || (var->allocator && !var->allocator->is_cuda()))
+        return false;
+    auto* base = view && view->base ? view->base : this;
+    for (auto* record = base->views; record; record = record->next)
+        if (!record->owner->storage_view_is_physical()) return false;
+
+    // A self-copy preserves prior readers, materializes the destination and
+    // records one mutation; the zero memset is stream-ordered with no sync_all.
+    copy_into(this, false);
+    const Device device = allocation_device(var->allocator);
+    USER_CHECK(device.backend == BackendId::Cuda) << "zero fill destination left CUDA";
+    cuda_fill_bytes(var->mem_ptr, device, 0, var->size);
+    return true;
+#else
     return false;
 #endif
 }

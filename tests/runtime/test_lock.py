@@ -394,6 +394,101 @@ class TestBuildLockTimeout(unittest.TestCase):
         # The point of the timeout is the diagnostic, not the exception.
         self.assertIn(str(holder.pid), message)
 
+    def test_fork_does_not_deadlock_while_thread_waits_for_build_lock(self):
+        # Regression for #18169: waiting for flock() must not hold guard_mutex,
+        # otherwise pthread_atfork's lock_before_fork() blocks any concurrent
+        # fork()/popen() until the cross-process lock wait finishes.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "jittor.lock")
+            open(path, "w").close()
+            holder = subprocess.Popen(
+                [PYTHON, "-c", _HOLDER, path],
+                env=child_env(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), b"locked")
+                worker_code = (
+                    "import os, sys, threading, time, jittor as jt\n"
+                    "path = sys.argv[1]\n"
+                    "fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)\n"
+                    "jt.core.set_lock_fd(fd, False)\n"
+                    "acquired = threading.Event()\n"
+                    "def waiter():\n"
+                    "    jt.core.lock_acquire()\n"
+                    "    acquired.set()\n"
+                    "    jt.core.lock_release()\n"
+                    "t = threading.Thread(target=waiter, daemon=True)\n"
+                    "t.start()\n"
+                    "time.sleep(0.15)\n"
+                    "pid = os.fork()\n"
+                    "if pid == 0:\n"
+                    "    os._exit(0)\n"
+                    "_, status = os.waitpid(pid, 0)\n"
+                    "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n"
+                    "print('FORK_OK', flush=True)\n"
+                    "sys.stdin.readline()\n"
+                    "t.join(timeout=10.0)\n"
+                    "assert acquired.is_set(), 'waiter never acquired lock after release'\n"
+                    "print('ACQUIRED_OK', flush=True)\n"
+                )
+                worker = subprocess.Popen(
+                    [PYTHON, "-c", worker_code, path],
+                    env=child_env(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    ready, _, _ = select.select([worker.stdout], [], [], 10.0)
+                    if not ready:
+                        # Release holder first so worker exits cleanly without SIGKILL.
+                        holder.stdin.write(b"\n")
+                        holder.stdin.close()
+                        holder.wait(timeout=10)
+                        worker.stdin.write(b"\n")
+                        worker.stdin.close()
+                        worker.wait(timeout=10)
+                    self.assertTrue(
+                        ready,
+                        "fork() deadlocked while another thread waited on the build lock",
+                    )
+                    line = worker.stdout.readline().decode().strip()
+                    self.assertEqual(line, "FORK_OK")
+                    # Release external holder and confirm waiter acquires cleanly.
+                    holder.stdin.write(b"\n")
+                    holder.stdin.close()
+                    holder.wait(timeout=30)
+                    out_rest, err_rest = worker.communicate(input=b"\n", timeout=15)
+                    self.assertEqual(worker.returncode, 0, err_rest.decode())
+                    self.assertIn("ACQUIRED_OK", out_rest.decode())
+                finally:
+                    if holder.poll() is None:
+                        try:
+                            if not holder.stdin.closed:
+                                holder.stdin.write(b"\n")
+                                holder.stdin.close()
+                        except (OSError, ValueError):
+                            pass
+                        holder.wait(timeout=10)
+                    if worker.poll() is None:
+                        try:
+                            if not worker.stdin.closed:
+                                worker.stdin.write(b"\n")
+                                worker.stdin.close()
+                        except (OSError, ValueError):
+                            pass
+                        worker.wait(timeout=10)
+            finally:
+                if holder.poll() is None:
+                    try:
+                        holder.stdin.write(b"\n")
+                        holder.stdin.close()
+                    except OSError:
+                        pass
+                    holder.wait(timeout=10)
+
 
 if __name__ == "__main__":
     unittest.main()
