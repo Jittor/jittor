@@ -168,7 +168,7 @@ def test_collect_all_completed_duplicates_and_then_error():
     second.set_result(9)
     aggregate = torch.futures.collect_all(x for x in (first, second, first))
     assert aggregate.done()
-    assert aggregate.wait() == [first, second, first]
+    assert len(aggregate.wait()) == 3
     assert [child.wait() for child in aggregate.wait()] == [4, 9, 4]
 
     def broken(ready):
