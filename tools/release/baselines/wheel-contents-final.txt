@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 759339f03aac52b7044b842d2f786957d486cb48338a824ab3f75645051f2bc6
+# source-wheel-sha256: e3579f714f7bec30b07f1a568f25881ec7b24672d46e1dd17fca570c47fcc42c
 # entries: 1409
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-18a5aa3af5def0c3152d2649f3fb168434e84a728ddf5397b967f6d2e3e3c484  jittor-2.0.2.dist-info/RECORD
+2ee8d1aa5d8f5abc9184b173026f6dcaaf31c3972c3981435278d3b508483512  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -938,7 +938,7 @@ a16be09232b7d3305784dbdb1c1802214f930d17927fec88b05fb744480bf864  jittor/src/bin
 07a41d315d47abc3b4ee0d30d96413d966cbd008869c8f6763c17454c989fc71  jittor/src/bindings/pyjt/dlpack_api.h
 8118f807db4fd680546bc498185e02b939e1832409d94b7363ea9949f3c9d718  jittor/src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 a1ef184d6a146d84d545278d7e424e8a60d1bbd5139755132d5fc66571b5efd6  jittor/src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
-d09ce16fe3b1911974b03f625748f47483052ebc4d015466e072f839a0c92100  jittor/src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
+1d160011d9c186be9c6fc5af440589fe8de994b967c9f69adb450e78911f52af  jittor/src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
 85a5661b71e8b1cf25ef37563375598b3bd60bd423528a396301cd5c90ccb449  jittor/src/bindings/pyjt/fast/py_fast_indexing_rope.cc
 ca0e764b8fdb15efcbf280e77c2b6d6481f4dfa48338b0e4205b8a54b897cd43  jittor/src/bindings/pyjt/fast/py_fast_internal.h
 543e3f9f557fef440e31d17e9010315d5ca849e338e18c9bb808a98ea116d3fc  jittor/src/bindings/pyjt/fast/py_fast_nvrtc_cublas.cc
@@ -952,7 +952,7 @@ a9ace6a44dae3d4ebd30cef1d2144d1290c96fabd99bb9944d45ef49c4d421f5  jittor/src/bin
 76750900f611a7dfbd34fba717dffdec0d82622fc5b79a8f59ddc9dc59a2a8d5  jittor/src/bindings/pyjt/py_array_op.cc
 88100b5247332602941e62d6df9d65533a1d39226669c8675e378605f33445aa  jittor/src/bindings/pyjt/py_caller.cc
 8f6c813ad8a5ae7c02132cd38591b4320f2eb344ec3decd69c3230d3c921a171  jittor/src/bindings/pyjt/py_caller.h
-a26e3780f90e790ee48409ec860c2c4a03ff02e2046ab62a9336fb29c9e4293b  jittor/src/bindings/pyjt/py_compat_fast.h
+b935d234e0cb945e4059a35127df4f92dac054fcfca6ef3487ed5fb6d9484501  jittor/src/bindings/pyjt/py_compat_fast.h
 33cbb45d65c56843120031d7fb1fb5b31c723d7988daf32fc46232551bf43193  jittor/src/bindings/pyjt/py_converter.h
 a18325567df6eae9061e045f4473b0a6c170579016bce36c0d2ff75fcbd8f200  jittor/src/bindings/pyjt/py_cuda_linalg.cc
 aacf251e999ccdfa5e9bf0c1420545251bd979d0f3e76359766d40871cbe85ad  jittor/src/bindings/pyjt/py_cuda_linalg.h
@@ -1110,8 +1110,8 @@ ca45dfb4e5d0aec39e532f960b3e4799799a8557e53c3e48677de5628cc509e5  jittor/src/cor
 9e6c4068099aa1722b2dacbbea15ca698e349266079056ad7b08ec0ac7b9c57c  jittor/src/core/types.h
 5b925344d8bc12d903ca1df064d7c07228603b60d388aa25869724449195e288  jittor/src/core/var.cc
 fa144618ebc6642964cd665dfb6e453ba8c26e27f6aef36fe3e6cd7c94677485  jittor/src/core/var.h
-c895defb6838f0f362ed41e61694be9c3fb26a1b23888b7e51f0aefb534adf9f  jittor/src/core/var_holder.cc
-ec738f940f307f6469cb4a0e1b16639c5730c22601270f5f30ee28c4763f966f  jittor/src/core/var_holder.h
+9b224c7fa98a38cb77acc0a5f38d59f21837cf8aeefe4550e8efdb8fdf7927ae  jittor/src/core/var_holder.cc
+c27dfa4e7e4d473155f0d66b7f7e39de536bc9726067c55755063d48008ff5e2  jittor/src/core/var_holder.h
 98359e2b9ec5017d964f196e0ab4903a3276d5a2da99b7de008e0bdac3168d61  jittor/src/core/var_slices.cc
 8cf95158bd2f9623900ecb64d814c868143a3cb66433f0dd4013d9345c89303e  jittor/src/core/var_slices.h
 4f606fbda014fff793c68793d140bd6ebe98a3b9f81de29911098e44f9cbca12  jittor/src/debug/nan_checker.cc
@@ -1294,7 +1294,7 @@ ee349756a188ddb86558ab6427b6aaa9ed50d48a43eb318b118bb496b552121e  jittor/src/run
 04df5ded8e2cbc3ececac86e7101d990ad95bd75b4c8b536d40f269485c16d5b  jittor/src/runtime/jit_policy.h
 9be3e5cc8cdc04560ad9bbbeda809010797eadf29ed098e1324a5b3631122bb1  jittor/src/runtime/launch_diagnostics.cc
 743949de2a6b089b9d56d451d2adc49f110065ad65dbf9b2582b4c84e704113d  jittor/src/runtime/launch_diagnostics.h
-4cb41ba9b77d073de2c555d1f35940fa9b685bc97de39fcb50878bf1df47d50b  jittor/src/runtime/lock.cc
+78dafe9f44bc647299179923ec422b715884a6c3739014e5db1e0054dc5fdc2e  jittor/src/runtime/lock.cc
 ff9a7e2c27b0de8a643cae7e3fa051a97cb83448a3059656a8678ee310b194ae  jittor/src/runtime/lock.h
 220bab2d029384934422266243acc2ecc06fc0ac16cac52932027497c0698f27  jittor/src/runtime/node_index.h
 acdc3e162a1cf765c758c91797e062c48d2704967a5b6dcebac1293aa0638dec  jittor/src/runtime/profiler/cache_info.cc
