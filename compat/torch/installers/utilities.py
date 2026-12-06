@@ -1086,6 +1086,197 @@ def assert_allclose(actual, expected, rtol=None, atol=None, equal_nan=True, msg=
     np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=msg or "")
 
 
+def assert_equal(actual, expected, *, msg=None, **kwargs):
+    assert_close(actual, expected, rtol=0.0, atol=0.0, equal_nan=True, msg=msg, **kwargs)
+
+
+class ErrorMeta:
+    """Lightweight comparison mismatch descriptor matching torch.testing._comparison.ErrorMeta."""
+
+    def __init__(self, type, msg, id=()):
+        self.type = type
+        self.msg = msg
+        self.id = tuple(id) if isinstance(id, (list, tuple)) else (id,)
+
+    def to_error(self, msg=None):
+        text = self.msg if msg is None else (msg(self.msg) if callable(msg) else str(msg))
+        return self.type(text)
+
+
+class Pair:
+    """Base comparison pair for torch.testing._comparison."""
+
+    def __init__(self, actual, expected, *, id=(), **other_parameters):
+        self.actual = actual
+        self.expected = expected
+        self.id = tuple(id)
+        self._other_parameters = other_parameters
+
+    def _fail(self, type, msg, *, id=None):
+        raise ErrorMeta(type, msg, id=self.id if id is None else id).to_error()
+
+    def compare(self):
+        if self.actual != self.expected:
+            self._fail(AssertionError, f"Values are not equal: {self.actual!r} != {self.expected!r}")
+
+
+class ObjectPair(Pair):
+    pass
+
+
+class NonePair(Pair):
+    def compare(self):
+        if self.actual is not None or self.expected is not None:
+            self._fail(AssertionError, f"Expected both values to be None, got {self.actual!r} and {self.expected!r}")
+
+
+class BooleanPair(Pair):
+    def compare(self):
+        if bool(self.actual) != bool(self.expected):
+            self._fail(AssertionError, f"Boolean mismatch: {self.actual!r} != {self.expected!r}")
+
+
+class NumberPair(Pair):
+    def __init__(self, actual, expected, *, rtol=None, atol=None, equal_nan=False, check_dtype=False, **kwargs):
+        super().__init__(actual, expected, **kwargs)
+        self.rtol = rtol
+        self.atol = atol
+        self.equal_nan = equal_nan
+        self.check_dtype = check_dtype
+
+    def compare(self):
+        assert_close(
+            self.actual,
+            self.expected,
+            rtol=self.rtol,
+            atol=self.atol,
+            equal_nan=self.equal_nan,
+            check_dtype=self.check_dtype,
+        )
+
+
+class TensorLikePair(Pair):
+    def __init__(
+        self,
+        actual,
+        expected,
+        *,
+        allow_subclasses=True,
+        rtol=None,
+        atol=None,
+        equal_nan=False,
+        check_device=True,
+        check_dtype=True,
+        check_layout=True,
+        check_stride=False,
+        **kwargs,
+    ):
+        super().__init__(actual, expected, **kwargs)
+        self.allow_subclasses = allow_subclasses
+        self.rtol = rtol
+        self.atol = atol
+        self.equal_nan = equal_nan
+        self.check_device = check_device
+        self.check_dtype = check_dtype
+        self.check_layout = check_layout
+        self.check_stride = check_stride
+
+    def compare(self):
+        if self.check_device and isinstance(self.actual, jt.Var) and isinstance(self.expected, jt.Var):
+            if getattr(self.actual, "device", None) != getattr(self.expected, "device", None):
+                self._fail(
+                    AssertionError,
+                    f"Tensor device mismatch: {self.actual.device} != {self.expected.device}",
+                )
+        assert_close(
+            self.actual,
+            self.expected,
+            rtol=self.rtol,
+            atol=self.atol,
+            equal_nan=self.equal_nan,
+            check_device=self.check_device,
+            check_dtype=self.check_dtype,
+            check_layout=self.check_layout,
+            check_stride=self.check_stride,
+        )
+
+
+TensorOrArrayPair = TensorLikePair
+
+
+def _make_comparison_pair(actual, expected, pair_types, **kwargs):
+    import numpy as _np
+    if actual is None and expected is None:
+        return NonePair(actual, expected, **kwargs)
+    if isinstance(actual, bool) and isinstance(expected, bool):
+        return BooleanPair(actual, expected, **kwargs)
+    if isinstance(actual, (int, float, complex)) and isinstance(expected, (int, float, complex)):
+        return NumberPair(actual, expected, **kwargs)
+    if isinstance(actual, (jt.Var, _np.ndarray)) or isinstance(expected, (jt.Var, _np.ndarray)):
+        for cls in pair_types:
+            if issubclass(cls, TensorLikePair):
+                return cls(actual, expected, **kwargs)
+        return TensorLikePair(actual, expected, **kwargs)
+    return ObjectPair(actual, expected, **kwargs)
+
+
+def not_close_error_metas(
+    actual,
+    expected,
+    *,
+    pair_types=(TensorLikePair,),
+    sequence_types=(tuple, list),
+    mapping_types=(dict,),
+    rtol=None,
+    atol=None,
+    equal_nan=False,
+    check_device=True,
+    check_dtype=True,
+    check_layout=True,
+    check_stride=False,
+    **kwargs,
+):
+    """Return a list of ErrorMeta objects describing any differences between actual and expected."""
+    metas = []
+
+    def _walk(a, e, path):
+        if isinstance(a, sequence_types) and isinstance(e, sequence_types):
+            if len(a) != len(e):
+                metas.append(ErrorMeta(AssertionError, f"Sequence length mismatch: {len(a)} != {len(e)}", id=path))
+                return
+            for idx, (ai, ei) in enumerate(zip(a, e)):
+                _walk(ai, ei, path + (idx,))
+            return
+        if isinstance(a, mapping_types) and isinstance(e, mapping_types):
+            if set(a.keys()) != set(e.keys()):
+                metas.append(ErrorMeta(AssertionError, f"Mapping keys mismatch: {set(a.keys())} != {set(e.keys())}", id=path))
+                return
+            for key in a:
+                _walk(a[key], e[key], path + (key,))
+            return
+        pair = _make_comparison_pair(
+            a,
+            e,
+            pair_types,
+            id=path,
+            rtol=rtol,
+            atol=atol,
+            equal_nan=equal_nan,
+            check_device=check_device,
+            check_dtype=check_dtype,
+            check_layout=check_layout,
+            check_stride=check_stride,
+            **kwargs,
+        )
+        try:
+            pair.compare()
+        except AssertionError as exc:
+            metas.append(ErrorMeta(AssertionError, str(exc), id=path))
+
+    _walk(actual, expected, ())
+    return metas
+
+
 load_url = _load_state_dict_from_url
 
 
@@ -1247,8 +1438,8 @@ _UTILITY_PLACEHOLDERS = frozenset((
 def _register_utility_fidelity(ctx):
     namespaces = [("torch", ctx.target_namespace)]
     namespaces.extend((name, module) for name, module in ctx.registry.module_map.items()
-                      if name in ("torch._utils", "torch._environment", "torch.hub", "torch.profiler", "torch.testing")
-                      or name.startswith(("torch.utils", "torch._subclasses")))
+                      if name in ("torch._utils", "torch._environment", "torch.hub", "torch.profiler")
+                      or name.startswith(("torch.utils", "torch._subclasses", "torch.testing")))
     for namespace, module in namespaces:
         for name, implementation in tuple(vars(module).items()):
             if not callable(implementation) or getattr(implementation, "__module__", None) != __name__:
@@ -1626,10 +1817,27 @@ def install_parity(ctx):
     registry = ctx.registry
     module = registry.ensure
     testing = module("torch.testing")
+    testing.__path__ = []
+    testing.__package__ = "torch.testing"
     if not hasattr(testing, "assert_close"):
         testing.assert_close = assert_close
     if not hasattr(testing, "assert_allclose"):
         testing.assert_allclose = assert_allclose
+    if not hasattr(testing, "assert_equal"):
+        testing.assert_equal = assert_equal
+    comparison = module("torch.testing._comparison")
+    comparison.ErrorMeta = ErrorMeta
+    comparison.Pair = Pair
+    comparison.ObjectPair = ObjectPair
+    comparison.NonePair = NonePair
+    comparison.BooleanPair = BooleanPair
+    comparison.NumberPair = NumberPair
+    comparison.TensorLikePair = TensorLikePair
+    comparison.TensorOrArrayPair = TensorOrArrayPair
+    comparison.not_close_error_metas = not_close_error_metas
+    comparison.assert_close = assert_close
+    comparison.assert_equal = assert_equal
+    testing._comparison = comparison
     g.testing = testing
 
     model_zoo = module("torch.utils.model_zoo")
