@@ -109,6 +109,138 @@ def test_rocm_native_fast_graph_replay_preserves_snapshots(monkeypatch):
             cap.invalidate()
 
 
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16', 'float32', 'float64', 'int32', 'int64'])
+@pytest.mark.parametrize('index_dtype', ['int32', 'int64'])
+@pytest.mark.parametrize('descending', [False, True])
+def test_rocprim_block_argsort_exact_bits(dtype, index_dtype, descending):
+    host_dtype = np.dtype('float32' if dtype == 'bfloat16' else dtype)
+    bits_dtype = np.dtype(f'uint{host_dtype.itemsize * 8}')
+    rng = np.random.default_rng(81)
+    for width in (1, 63, 65, 257, 513, 1024, 1025, 2047, 2048, 2049):
+        raw = rng.integers(-8, 9, size=(3, width)).astype(host_dtype)
+        if width > 8:
+            if host_dtype.kind == 'f':
+                raw[:, :8] = [0.0, -0.0, np.nan, np.inf, -np.inf, -np.nan, 0.0, -0.0]
+                if dtype != 'bfloat16':
+                    raw.view(bits_dtype)[:, 2] |= 3  # Different NaN payloads, same sort key.
+            else:
+                limits = np.iinfo(host_dtype)
+                raw[:, :4] = [limits.min, limits.max, limits.min, limits.max]
+        x = jt.array(raw, dtype=dtype)
+        indices, values = jt.argsort(x, descending=descending, dtype=index_dtype, stable=True)
+        jt.sync([indices, values])
+        assert indices.location() == values.location() == 'device'
+        assert str(indices.dtype) == index_dtype and str(values.dtype) == dtype
+        if dtype == 'bfloat16':
+            raw = x.float32().numpy()
+            actual = values.float32().numpy()
+        else:
+            actual = values.numpy()
+        if host_dtype.kind == 'i':
+            order = np.argsort(~raw if descending else raw, kind='stable')
+        elif descending:
+            order = np.lexsort((-raw, ~np.isnan(raw)), axis=-1)
+        else:
+            order = np.argsort(raw, kind='stable')
+        np.testing.assert_array_equal(indices.numpy(), order)
+        expected = np.take_along_axis(raw, order, axis=-1)
+        np.testing.assert_array_equal(actual.view(bits_dtype), expected.view(bits_dtype))
+
+
+def test_rocm_block_argsort_graph_replays_large_batch():
+    shape = (4, 512, 2048)
+    rng = np.random.default_rng(19)
+    with jt.no_grad():
+        cap = jt.capture_step(lambda x: jt.argsort(x, stable=True), record=True)
+        try:
+            for i in range(6):
+                row = rng.permutation(shape[-1]).astype('float32') + i
+                x = jt.array(np.broadcast_to(row, shape).copy())
+                indices, values = cap(x)
+                jt.sync([indices, values])
+                if i >= 4:
+                    assert indices.location() == values.location() == 'device'
+                    np.testing.assert_array_equal(indices.numpy(), np.broadcast_to(np.argsort(row), shape))
+                    np.testing.assert_array_equal(values.numpy(), np.broadcast_to(np.sort(row), shape))
+            assert cap.refused is None
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()
+
+
+def test_rocm_topk_graph_replays_large_batch_under_torch_shim():
+    # Frontend composition is process-wide. Keep the native test process native.
+    from _helpers.child_process import run_child_script
+    result = run_child_script(r'''
+import numpy as np
+import jittor as jt
+import torch
+from jittor._runtime import forbid_backend_fallbacks
+
+shape = (4, 512, 2048)
+rng = np.random.default_rng(31)
+with torch.no_grad(), forbid_backend_fallbacks():
+    cap = jt.capture_step(lambda x: tuple(torch.topk(x, 16)), record=True)
+    try:
+        for i in range(6):
+            row = rng.permutation(shape[-1]).astype('float32') + i
+            x = torch.tensor(np.broadcast_to(row, shape).copy(), device='cuda')
+            values, indices = cap(x)
+            jt.sync([indices, values])
+            if i >= 4:
+                assert values.is_cuda and indices.is_cuda
+                order = np.argsort(-row)[:16]
+                np.testing.assert_array_equal(indices.cpu().numpy(), np.broadcast_to(order, (4, 512, 16)))
+                np.testing.assert_array_equal(values.cpu().numpy(), np.broadcast_to(row[order], (4, 512, 16)))
+        assert cap.refused is None
+        assert cap.stats['graph'] > 0, cap.graph_refused
+    finally:
+        cap.invalidate()
+''', env={'JITTOR_TORCH_SHIM': '1', 'REAL_TORCH_SITE': ''}, text=True, merge_stderr=True)
+    assert result.returncode == 0, result.stdout
+
+
+def test_rocm_wide_argsort_refusal_does_not_poison_compute_stream():
+    width = 2049
+    # Enough rows to take rocPRIM's segment partitioning path outside capture.
+    row = np.random.default_rng(84).permutation(width).astype('float32')
+    raw = np.broadcast_to(row, (1024, width)).copy()
+    with jt.no_grad():
+        cap = jt.capture_step(lambda x: jt.argsort(x, stable=True), record=True)
+        try:
+            for i in range(6):
+                x = jt.array(raw + i)
+                indices, values = cap(x)
+                jt.sync([indices, values])
+                if i >= 4:
+                    np.testing.assert_array_equal(indices.numpy()[0], np.argsort(row))
+                    np.testing.assert_array_equal(values.numpy()[-1], np.sort(row) + i)
+            assert cap.stats['graph'] == 0
+            assert cap.graph_refused == 'rocprim_argsort wide rows require host sync'
+        finally:
+            cap.invalidate()
+        # A fresh same-stream D2D copy, then a host readback, must still work.
+        src, dst = jt.full((16,), 3.0), jt.empty((16,))
+        jt.sync([src, dst])
+        dst._copy_into(src)
+        assert_device_value(dst, np.full(16, 3.0), rtol=0, atol=0)
+
+
+def test_rocm_sync_d2h_refusal_does_not_poison_compute_stream():
+    with jt.no_grad():
+        value = jt.full((1,), 3.0)
+        value.sync()
+        assert value.location() == 'device'
+        assert jt.core.graph_capture_begin()
+        try:
+            with pytest.raises(RuntimeError, match='ROCm D2H copy during graph capture'):
+                value._item_without_migration()
+        finally:
+            assert jt.core.graph_capture_end() == 0
+        assert jt.core.graph_capture_refusal() == 'ROCm D2H copy during graph capture'
+        assert value._item_without_migration() == 3.0
+
+
 def test_elementwise_reduction_and_gradient():
     x = jt.array([1.0, 2.0, 3.0])
     y = (x * 2 + 1).sqr().sum()

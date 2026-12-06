@@ -567,15 +567,17 @@ bool graph_capture_begin_host_prefix(const vector<VarHolder*>& roots, bool dynam
 }
 
 int64 graph_capture_end() {
-    graph_capture_recording = false;
     int64 graph;
     try {
+        // Let the backend report why recording failed while refusal is active.
         graph = reinterpret_cast<int64>(backend_graph_capture_end());
     } catch (...) {
+        graph_capture_recording = false;
         recording_host_prefix.reset();
         auto held = end_capture_hold();
         throw;
     }
+    graph_capture_recording = false;
     if (graph_capture_saw_host_work && graph_capture_refusal_reason.empty())
         graph_capture_refusal_reason = "host work ran inside the recording";
     if (graph && graph_capture_saw_host_work) {

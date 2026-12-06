@@ -254,6 +254,12 @@ hipMemcpyKind copy_kind(Device dst, Device src) {
 void copy_async(void* dst, Device target, const void* src, Device source, size_t size, BackendStream stream) { if (size) on_device_void(stream.device.index, [&] { hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source), (hipStream_t)stream.handle), "hipMemcpyAsync"); }); }
 void copy(void* dst, Device target, const void* src, Device source, size_t size, bool ordered) {
     if (!size) return;
+    if (graph_capture_active() && target.backend == BackendId::Cpu && source.backend != BackendId::Cpu) {
+        constexpr auto reason = "ROCm D2H copy during graph capture";
+        graph_capture_refuse(reason, false);
+        // A synchronous caller must not consume a buffer we did not fill.
+        USER_CHECK(false) << reason;
+    }
     int device = target.backend == BackendId::Cpu ? source.index : target.index;
     on_device_void(device, [&] {
         if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {

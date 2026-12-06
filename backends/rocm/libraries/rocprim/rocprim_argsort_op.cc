@@ -5,6 +5,7 @@
 #include "mem/allocator.h"
 #include "ops/composite/argsort_op.h"
 #include "ops/composite/op_capability.h"
+#include "runtime/graph_capture.h"
 #include <climits>
 
 namespace jittor {
@@ -68,13 +69,26 @@ void RocprimArgsortOp::run() {
     if (!x->num) return;
     const int width = x->shape[x->shape.size() - 1];
     const int rows = x->num / width;
+    const bool block_sort = width <= rocprim_block_sort_max_width;
+    if (!block_sort && graph_capture_active()) {
+        // DTK 26.10 cannot recover its per-thread stream if rocPRIM's
+        // segment partitioning invalidates capture with a host sync.
+        graph_capture_refuse("rocprim_argsort wide rows require host sync", false);
+        return;
+    }
     auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(values->device_id));
-    auto& allocator = runtime_executor().temp_allocator;
-    const size_t keys_bytes = size_t(x->num) * x->dtype().dsize();
-    Allocation packed(allocator, keys_bytes), sorted(allocator, keys_bytes);
     size_t workspace_bytes = 0;
     const auto type = sort_type(x->dtype());
     const bool index64 = indices->dtype() == ns_int64;
+    if (block_sort) {
+        check_sort(rocprim_argsort_rows(nullptr, workspace_bytes, nullptr, nullptr,
+            x->mem_ptr, input_indices->mem_ptr, nullptr, rows, width,
+            values->mem_ptr, indices->mem_ptr, type, index64, descending, stream));
+        return;
+    }
+    auto& allocator = runtime_executor().temp_allocator;
+    const size_t keys_bytes = size_t(x->num) * x->dtype().dsize();
+    Allocation packed(allocator, keys_bytes), sorted(allocator, keys_bytes);
     auto sort = [&](void* workspace) {
         check_sort(rocprim_argsort_rows(workspace, workspace_bytes, packed.ptr, sorted.ptr,
             x->mem_ptr, input_indices->mem_ptr, offsets->ptr<int>(), rows, width,
