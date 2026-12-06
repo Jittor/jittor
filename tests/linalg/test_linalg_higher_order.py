@@ -17,6 +17,7 @@ Also pins first-order complex gradients that were silently wrong: det
 conjugate and sign term, covered by its case below).
 """
 
+import zlib
 import numpy as np
 import pytest
 import jittor as jt
@@ -132,19 +133,64 @@ def _rel(a, b):
     return np.abs(a - b).max() / max(1.0, np.abs(b).max())
 
 
+def _stable_seed(name, kind):
+    return zlib.crc32(f"{name}:{kind}".encode("utf-8")) & 0xFFFFFFFF
+
+
+def _conditioned_input(rng, shape, cplx):
+    """Draw a deterministic matrix with well-separated spectrum and bounded condition number."""
+    n_diag = min(shape)
+    diag = np.zeros(shape, dtype=np.complex128 if cplx else np.float64)
+    np.fill_diagonal(diag, np.linspace(2.5, 4.5, n_diag))
+    for _ in range(32):
+        noise = rng.standard_normal(shape) + (1j * rng.standard_normal(shape) if cplx else 0)
+        x = 0.5 * noise + diag
+        if shape[0] != shape[1] or np.linalg.cond(x) < 10.0:
+            return x
+    return diag
+
+
 @pytest.mark.parametrize("kind", ["real", "complex"])
 @pytest.mark.parametrize("name", _CASES_NAMES)
 def test_first_and_second_order_match_finite_differences(device, name, kind):
     f, shape = _cases()[name]
-    rng = np.random.default_rng(abs(hash((name, kind))) % (2 ** 32))
+    rng = np.random.default_rng(_stable_seed(name, kind))
     cplx = kind == "complex"
-    x = rng.standard_normal(shape) + (1j * rng.standard_normal(shape) if cplx else 0)
-    x = x + 2 * np.eye(*shape)          # well separated singular values / pivots
+    x = _conditioned_input(rng, shape, cplx)
     v = rng.standard_normal(shape) + (1j * rng.standard_normal(shape) if cplx else 0)
     assert _rel(_grad(f, x), _fd_grad(f, x)) < 1e-6
     eps = 1e-5
     fd_hvp = (_grad(f, x + eps * v) - _grad(f, x - eps * v)) / (2 * eps)
     assert _rel(_hvp(f, x, v), fd_hvp) < 1e-5
+
+
+def test_inv_first_order_matches_analytic_oracle(device):
+    # Includes both an explicitly well-conditioned matrix and the cond~278
+    # matrix from #18171 where eps=1e-6 finite differences had truncation error
+    # while the analytic derivative oracle checks inv's gradient directly.
+    matrices = [
+        np.array(
+            [
+                [3.1, 0.4, -0.2],
+                [-0.3, 3.7, 0.5],
+                [0.2, -0.4, 4.2],
+            ],
+            dtype=np.float64,
+        ),
+        np.array(
+            [
+                [1.22154311, 0.56722336, -0.38961364],
+                [-1.22835627, 0.97279536, 0.09620575],
+                [0.46751319, -0.55262053, 0.00631314],
+            ],
+            dtype=np.float64,
+        ),
+    ]
+    f = lambda x: _smooth(jt.linalg.inv(x))
+    for x in matrices:
+        y = np.linalg.inv(x)
+        analytic = -y.T @ (1.1 * np.cos(1.1 * y)) @ y.T
+        assert _rel(_grad(f, x), analytic) < 1e-6
 
 
 @pytest.mark.parametrize("kind", ["real", "complex"])
