@@ -155,14 +155,31 @@ def test_portable_roundtrip_dtype_parameter_view_and_map_location(tmp_path, dest
     assert restored["parameter"].requires_grad
     for name in ("view", "parameter", "wide", "bf16"):
         assert restored[name].dtype is values[name].dtype
+        assert tuple(restored[name].shape) == tuple(values[name].shape)
+        assert restored[name].stride() == values[name].stride()
+        assert restored[name].storage_offset() == values[name].storage_offset()
+        assert restored[name] is not values[name]
         np.testing.assert_array_equal(restored[name].numpy(), values[name].numpy())
     assert tuple(restored["bf16"].shape) == ()
-    # The callback is handed where each tensor was *saved* from, which is
-    # wherever the factories put them -- the default device follows the
-    # runtime policy, so it is not always "cpu".
-    assert seen == [str(values["view"].device)] * 4
+    # The callback runs once per saved storage. The view and Parameter are
+    # distinct tensors sharing one storage; wide and bf16 have one each.
+    # The saved source device follows the runtime policy, not always "cpu".
+    assert seen == [str(values["view"].device)] * 3
+    assert restored["view"] is not restored["parameter"]
+    assert restored["view"].stride() == restored["parameter"].stride() == (1, 3)
+    assert restored["view"].storage_offset() == restored["parameter"].storage_offset() == 0
+    shared = restored["view"].untyped_storage()
+    assert shared.nbytes() == 48 and shared.data_ptr() != 0
+    assert shared.data_ptr() == restored["parameter"].untyped_storage().data_ptr()
+    assert len({restored[name].untyped_storage().data_ptr()
+                for name in ("view", "parameter", "wide", "bf16")}) == 3
     parameter.requires_grad_(False)
     restored["parameter"].requires_grad_(False)
+    restored["parameter"].add_(10)
+    np.testing.assert_array_equal(restored["view"].numpy(), view.numpy() + 10)
+    np.testing.assert_array_equal(view.numpy(), np.arange(6).reshape(2, 3).T)
+    np.testing.assert_array_equal(parameter.numpy(), view.numpy())
+    assert (view.data_ptr(), tuple(view.stride())) == before
     from jittor.compat.torch.nested import _torch_prune_leaf_registry
     _torch_prune_leaf_registry()
 

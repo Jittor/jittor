@@ -18,14 +18,22 @@ def test_unbatched_loader_calls_collate_on_each_sample(workers, dataset):
     loader = torch.utils.data.DataLoader(
         dataset, batch_size=None, num_workers=workers,
         collate_fn=lambda sample: ("sample", sample * 10))
-    assert list(loader) == [("sample", 10), ("sample", 20), ("sample", 30)]
+    expected = [("sample", 10), ("sample", 20), ("sample", 30)]
+    if workers == 2 and isinstance(dataset, torch.utils.data.IterableDataset):
+        # Each worker iterates its own unsharded stream, in worker order.
+        expected = [("sample", 10), ("sample", 10), ("sample", 20),
+                    ("sample", 20), ("sample", 30), ("sample", 30)]
+    assert list(loader) == expected
 
 
 @pytest.mark.parametrize("workers", (0, 2))
 def test_sized_iterable_dataset_batches_without_indexing(workers):
     loader = torch.utils.data.DataLoader(
         SizedStream(), batch_size=2, num_workers=workers, collate_fn=tuple)
-    assert list(loader) == [(1, 2), (3,)]
+    expected = [(1, 2), (3,)]
+    if workers == 2:
+        expected = [(1, 2), (1, 2), (3,), (3,)]
+    assert list(loader) == expected
 
 
 def test_unbatched_default_preserves_sample_structure():

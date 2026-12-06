@@ -4,7 +4,7 @@ Each exported operation is a stable module object. Its implementation remains
 the native backend's function, executed under the frontend's result-type and
 autograd policy. Native-only utilities are not exposed through missing reads.
 """
-from typing import Any
+from typing import Any, Callable, Tuple, cast
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend
@@ -340,7 +340,10 @@ class NativeOperation:
                     and len(result) == 3 and hasattr(result[1], "dtype")):
                 from jittor._core.dtypes import dtype_name as _dt_name
                 if _dt_name(result[1].dtype).startswith("complex"):
-                    result = type(result)(result[0], result[1].real, result[2])
+                    result = cast(
+                        "Callable[[Any, Any, Any], Tuple[Any, Any, Any]]",
+                        type(result),
+                    )(result[0], result[1].real, result[2])
             if out_target is not None:
                 if self._operation_key in ("atan2", "arctan2", "hypot"):
                     from .installers.core import _write_tensor_out

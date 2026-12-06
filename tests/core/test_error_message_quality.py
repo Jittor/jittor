@@ -425,8 +425,22 @@ class TestShapeErrorsNameTheCallersApi(unittest.TestCase):
 
     def test_pooling_rank(self):
         self._raises(lambda: jt.nn.MaxPool2d(2)(jt.ones((8,))), "max_pool2d", "[8]")
-        self._raises(lambda: jt.nn.MaxPool3d(2)(jt.ones((1, 4, 4, 4))), "max_pool3d")
+        self._raises(lambda: jt.nn.MaxPool3d(2)(jt.ones((4, 4, 4))), "max_pool3d")
         self._raises(lambda: jt.nn.MaxPool1d(2)(jt.ones((8,))), "pool1d", "[8]")
+        source = np.arange(64, dtype="float32").reshape(1, 4, 4, 4)
+        x = jt.array(source)
+        x.sync()
+        before = (tuple(x.shape), x.dtype, x.raw_ptr, x.is_stop_grad())
+        pool = jt.nn.MaxPool3d(2)
+        unbatched = pool(x)
+        batched = pool(x.unsqueeze(0)).squeeze(0)
+        self.assertEqual(tuple(unbatched.shape), (1, 2, 2, 2))
+        self.assertEqual(unbatched.dtype, x.dtype)
+        np.testing.assert_array_equal(unbatched.numpy(), batched.numpy())
+        np.testing.assert_array_equal(unbatched.numpy(),
+                                      [[[[21, 23], [29, 31]], [[53, 55], [61, 63]]]])
+        np.testing.assert_array_equal(x.numpy(), source)
+        self.assertEqual((tuple(x.shape), x.dtype, x.raw_ptr, x.is_stop_grad()), before)
 
     def test_batch_norm_channels(self):
         self._raises(lambda: jt.nn.BatchNorm2d(3)(jt.ones((2, 4, 5, 5))),

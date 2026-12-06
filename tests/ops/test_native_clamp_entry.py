@@ -104,7 +104,40 @@ class _Clamp:
         b = jt.array(np.array([True, False]))
         np.testing.assert_array_equal(b.clamp(0, 1).numpy(), jt.array(np.array([True, False])).clamp(0, 1).numpy())
         empty = jt.zeros((0,), "float32")
-        self.assertIs(empty.clamp(0, 1), empty)
+        before = empty.numpy().copy()
+        self.assertFalse(empty.is_stop_grad())
+        result = empty.clamp(0, 1)
+        self.assertIsNot(result, empty)
+        self.assertEqual(tuple(result.shape), (0,))
+        self.assertEqual(result.dtype, empty.dtype)
+        self.assertFalse(result.is_stop_grad())
+        gradient = jt.grad(result.sum(), empty)
+        self.assertEqual(tuple(gradient.shape), (0,))
+        self.assertEqual(gradient.dtype, empty.dtype)
+        np.testing.assert_array_equal(gradient.numpy(), before)
+        np.testing.assert_array_equal(empty.numpy(), before)
+        self.assertEqual(tuple(empty.shape), (0,))
+        self.assertEqual(str(empty.dtype), "float32")
+        self.assertFalse(empty.is_stop_grad())
+
+    def test_empty_frozen_and_no_grad_preserve_native_identity(self):
+        # Native empty clamp returns its input when gradients are disabled.
+        # In particular, a trainable input under no_grad remains trainable;
+        # Torch instead returns a distinct frozen result in that case.
+        # Empty sentinel addresses do not demonstrate storage aliasing.
+        for frozen, no_grad in ((True, False), (True, True), (False, True)):
+            with self.subTest(frozen=frozen, no_grad=no_grad):
+                empty = jt.zeros((0,), "float32")
+                if frozen:
+                    empty.stop_grad()
+                before = empty.numpy().copy()
+                with jt.flag_scope(no_grad=no_grad):
+                    result = empty.clamp(0, 1)
+                self.assertIs(result, empty)
+                self.assertEqual(result.is_stop_grad(), frozen)
+                self.assertEqual(tuple(result.shape), (0,))
+                self.assertEqual(str(result.dtype), "float32")
+                np.testing.assert_array_equal(result.numpy(), before)
 
     def test_a_registered_kernel_is_still_dispatched(self):
         calls = []
