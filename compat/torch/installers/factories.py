@@ -154,7 +154,9 @@ def _is_floating_bound(value):
 
 _CUDA_EAGER_ARANGE_I64 = getattr(jt.core, "_cuda_eager_arange_i64", None)
 _CUDA_FAST_EMPTY = getattr(jt.core, "_cuda_fast_empty", None)
+_CUDA_FAST_ZEROS = getattr(jt.core, "_cuda_fast_zeros", None)
 _MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
+_MAKE_FAST_ZEROS = getattr(jt.core, "_make_fast_zeros", None)
 _EMPTY_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad"))
 _DEFAULT_EMPTY_IMPL = None
 _EMPTY_FAST_TARGET = None
@@ -356,6 +358,9 @@ def zeros(*args, **kwargs):
     return _invoke_factory("zeros", args, kwargs)
 
 
+_PY_ZEROS = zeros
+
+
 def zeros_like(*args, **kwargs):
     return _invoke_factory("zeros_like", args, kwargs)
 
@@ -370,6 +375,10 @@ for _name, _api in FACTORY_APIS.items():
          if _name == "empty_like" else _FACTORY_FIDELITY_DETAIL),
     )
 del _name, _api
+
+
+def _resolve_default_dtype(root):
+    return root.get_default_dtype()
 
 
 def _publish_factory(root, name, implementation):
@@ -399,6 +408,7 @@ def _publish_factory(root, name, implementation):
                     published = _MAKE_FAST_EMPTY(
                         _PY_EMPTY, tensor_type, globals(), _ORIG_FRESH_CUDA_EMPTY,
                         _EMPTY_DTYPE_CACHE, implementation, context.state,
+                        functools.partial(_resolve_default_dtype, root),
                     )
                     globals()["empty"] = published
                     FACTORY_APIS["empty"] = published
@@ -409,6 +419,26 @@ def _publish_factory(root, name, implementation):
         else:
             _DEFAULT_EMPTY_IMPL = None
             _EMPTY_FAST_TARGET = None
+    elif name == "zeros" and globals().get("_MAKE_FAST_ZEROS") is not None:
+        if (type(implementation) is functools.partial
+                and implementation.func is _constructor_adapter
+                and implementation.args == ("zeros", _native_creation.zeros, True)
+                and not implementation.keywords):
+            tensor_type = getattr(root, "Var", None)
+            if getattr(tensor_type, "_frontend_backend", None) is jt and _MAKE_FAST_ZEROS is not None:
+                for dt_name in ("float32", "float16", "bfloat16", "float64",
+                                "int64", "int32", "int16", "int8", "uint8", "bool"):
+                    dt_obj = getattr(root, dt_name, None)
+                    if dt_obj is not None:
+                        _EMPTY_DTYPE_CACHE[dt_obj] = dt_name
+                published = _MAKE_FAST_ZEROS(
+                    _PY_ZEROS, tensor_type, _EMPTY_DTYPE_CACHE, implementation,
+                    context.state, functools.partial(_resolve_default_dtype, root),
+                )
+                globals()["zeros"] = published
+                FACTORY_APIS["zeros"] = published
+                register_fidelity("torch.zeros", published, Fidelity.APPROXIMATE,
+                                  _FACTORY_FIDELITY_DETAIL)
     setattr(root, name, published)
 
 
