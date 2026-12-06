@@ -63,6 +63,18 @@ def _is_user_helper_callable(value):
     return not mod.startswith(("builtins", "jittor.", "compat.", "numpy."))
 
 
+def _is_user_object_instance(value):
+    if isinstance(value, (Var, Module, type, types.ModuleType,
+                          types.FunctionType, types.MethodType,
+                          functools.partial, dict, list, tuple, set, frozenset,
+                          str, bytes, bytearray, int, float, bool, complex)):
+        return False
+    if value is None or not hasattr(value, "__dict__"):
+        return False
+    mod = getattr(type(value), "__module__", None) or ""
+    return not mod.startswith(("builtins", "jittor.", "compat.", "numpy.", "torch."))
+
+
 def _contains_tensor(value, replacements, seen):
     # Keep recursion at module scope: a local recursive function closes over
     # itself and replacements, retaining replay tensors until cyclic GC.
@@ -71,6 +83,9 @@ def _contains_tensor(value, replacements, seen):
     if id(value) in seen:
         return False
     seen.add(id(value))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return any(_contains_tensor(getattr(value, f.name), replacements, seen)
+                   for f in dataclasses.fields(value))
     if isinstance(value, dict):
         return any(_contains_tensor(v, replacements, seen) for v in value.values())
     if isinstance(value, (tuple, list)):
@@ -89,7 +104,9 @@ def _contains_tensor(value, replacements, seen):
             return True
         for name in value.__code__.co_names:
             candidate = value.__globals__.get(name)
-            if isinstance(candidate, (Var, tuple, list, dict)) or _is_user_helper_callable(candidate):
+            if (isinstance(candidate, (Var, tuple, list, dict))
+                    or (dataclasses.is_dataclass(candidate) and not isinstance(candidate, type))
+                    or _is_user_helper_callable(candidate)):
                 if _contains_tensor(candidate, replacements, seen):
                     return True
     return False
@@ -136,10 +153,13 @@ class Capture:
         self.memo = {}
         self.spec = flatten((args, kwargs), self.values, self.memo)
         self.slots = []
+        self.attr_slots = []
         self.buffer_slots = []
         self._seen = set()
         self._slot_seen = set()
         self._visit(function)
+        self._visit(args)
+        self._visit(kwargs)
 
     def _add(self, value):
         flatten(value, self.values, self.memo)
@@ -162,6 +182,9 @@ class Capture:
                         self.slots.append((owner, name, tensor.id))
                     elif role in ("buffer", "non_persistent_buffer"):
                         self.buffer_slots.append((owner, name, tensor.id, tensor))
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            for field in dataclasses.fields(value):
+                self._visit(getattr(value, field.name))
         elif isinstance(value, functools.partial):
             self._visit(value.func)
             self._visit(value.args)
@@ -176,7 +199,10 @@ class Capture:
                 self._visit(cell.cell_contents)
             for name in value.__code__.co_names:
                 candidate = value.__globals__.get(name)
-                if isinstance(candidate, (Var, Module, tuple, list, dict)) or _is_user_helper_callable(candidate):
+                if (isinstance(candidate, (Var, Module, tuple, list, dict))
+                        or (dataclasses.is_dataclass(candidate) and not isinstance(candidate, type))
+                        or _is_user_helper_callable(candidate)
+                        or _is_user_object_instance(candidate)):
                     self._visit(candidate)
         elif isinstance(value, dict):
             for item in value.values():
@@ -184,6 +210,22 @@ class Capture:
         elif isinstance(value, (tuple, list)):
             for item in value:
                 self._visit(item)
+        elif _is_user_object_instance(value):
+            for attr_name, attr_val in vars(value).items():
+                key = (id(value), attr_name)
+                if isinstance(attr_val, Var):
+                    if key not in self._slot_seen:
+                        self._slot_seen.add(key)
+                        self._add(attr_val)
+                        self.slots.append((value, attr_name, attr_val.id))
+                else:
+                    before = len(self.values)
+                    self._visit(attr_val)
+                    if (len(self.values) > before
+                            and not isinstance(attr_val, Module)
+                            and key not in self._slot_seen):
+                        self._slot_seen.add(key)
+                        self.attr_slots.append((value, attr_name))
 
     def prepare_buffers(self):
         import jittor as jt
@@ -205,6 +247,19 @@ class Capture:
             return memo[id(value)]
         if isinstance(value, Module):
             return value
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            if not _contains_tensor(value, replacements, set()):
+                return value
+            init_kwargs = {
+                f.name: self._rebind(getattr(value, f.name), replacements, memo)
+                for f in dataclasses.fields(value) if f.init
+            }
+            rebuilt = type(value)(**init_kwargs)
+            for f in dataclasses.fields(value):
+                if not f.init and hasattr(value, f.name):
+                    object.__setattr__(rebuilt, f.name, self._rebind(getattr(value, f.name), replacements, memo))
+            memo[id(value)] = rebuilt
+            return rebuilt
         if isinstance(value, (dict, list, tuple)):
             if not _contains_tensor(value, replacements, set()):
                 return value
@@ -229,7 +284,9 @@ class Capture:
             for name in value.__code__.co_names:
                 if name in value.__globals__:
                     orig = value.__globals__[name]
-                    if isinstance(orig, (Var, tuple, list, dict)) or _is_user_helper_callable(orig):
+                    if (isinstance(orig, (Var, tuple, list, dict))
+                            or (dataclasses.is_dataclass(orig) and not isinstance(orig, type))
+                            or _is_user_helper_callable(orig)):
                         rebound = self._rebind(orig, replacements, memo)
                         if rebound is not orig:
                             namespace[name] = rebound
@@ -245,15 +302,42 @@ class Capture:
         return value
 
     @contextmanager
+    def bind_parameters(self, values):
+        replacements = {old.id: new for old, new in zip(self.values, values)}
+        saved = []
+        memo = {}
+        try:
+            for owner, name, key in self.slots:
+                saved.append((owner, name, _read_slot(owner, name)))
+                _write_slot(owner, name, replacements[key])
+            for owner, name in self.attr_slots:
+                previous = _read_slot(owner, name)
+                rebound = self._rebind(previous, replacements, memo)
+                if rebound is not previous:
+                    saved.append((owner, name, previous))
+                    _write_slot(owner, name, rebound)
+            yield self._rebind(self.function, replacements, memo)
+        finally:
+            for owner, name, previous in reversed(saved):
+                _write_slot(owner, name, previous)
+
+    @contextmanager
     def replay(self, values):
         import jittor as jt
 
         replacements = {old.id: new for old, new in zip(self.values, values)}
         saved = []
+        memo = {}
         try:
             for owner, name, key in self.slots:
                 saved.append((owner, name, _read_slot(owner, name)))
                 _write_slot(owner, name, replacements[key])
+            for owner, name in self.attr_slots:
+                previous = _read_slot(owner, name)
+                rebound = self._rebind(previous, replacements, memo)
+                if rebound is not previous:
+                    saved.append((owner, name, previous))
+                    _write_slot(owner, name, rebound)
             # Restore original objects afterwards, including any once-updated
             # running buffers from the first forward. Replay changes only copies.
             with jt.no_grad():
@@ -263,7 +347,7 @@ class Capture:
             for owner, name, key, _ in self.buffer_slots:
                 saved.append((owner, name, _read_slot(owner, name)))
                 _write_slot(owner, name, buffers[key])
-            yield self._rebind(self.function, replacements, {})
+            yield self._rebind(self.function, replacements, memo)
         finally:
             for owner, name, previous in reversed(saved):
                 _write_slot(owner, name, previous)

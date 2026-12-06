@@ -282,9 +282,12 @@ class SGD(Optimizer):
             # torch.optim.SGD skips a None .grad: no weight decay, and no
             # momentum buffer seeded from a zero that was never a gradient.
             absent = getattr(self, "_absent_grads", ())
+            grads = pg.get("grads")
+            if not grads:
+                continue
             active_index = [
                 i
-                for i, (p, g) in enumerate(zip(pg["params"], pg["grads"]))
+                for i, (p, g) in enumerate(zip(pg["params"], grads))
                 if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
             ]
             if not active_index:

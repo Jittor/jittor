@@ -5,6 +5,8 @@ bindings stay in optimizer_api; this module owns their state-view helpers.
 """
 from collections.abc import Mapping
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import placement_scope_like as _placement_scope_like
 from .context import get_install_context
 from .optimizer_adam import _AdamStep
 from .. import optimizer_kinds as _optimizer_kinds
@@ -27,7 +29,8 @@ _TORCH_TO_NATIVE_STATE = {
     "adam": {"exp_avg": "m", "exp_avg_sq": "values"},
     "adamw": {"exp_avg": "m", "exp_avg_sq": "values"},
     "sgd": {"momentum_buffer": "values"},
-    "rmsprop": {"square_avg": "values"},
+    "rmsprop": {"square_avg": "values", "grad_avg": "grad_avgs",
+                "momentum_buffer": "momentum_buffers"},
     "adagrad": {"sum": "values"},
     "adan": {"exp_avg": "m", "exp_avg_sq": "v",
              "exp_avg_diff": "d", "pre_grad": "pre_grad"},
@@ -63,6 +66,43 @@ def _native_optimizer_buffer(value, existing=None):
             and isinstance(value, jt.Var) and type(value) is not jt.Var):
         return jt.Var(value)
     return value
+
+
+def _rmsprop_state_enabled(pg, torch_key):
+    if torch_key == "grad_avg":
+        return bool(pg.get("centered", False))
+    if torch_key == "momentum_buffer":
+        return float(pg.get("momentum", 0) or 0) > 0
+    return True
+
+
+def _restore_state_buffer(value, param, existing, kind):
+    """Align a loaded state tensor to ``param``'s dtype/device in owned storage."""
+    if not isinstance(value, jt.Var):
+        return value
+    p_dtype = _jittor_dtype_name(param.dtype)
+    cast_dtype = (param.dtype if kind != "adagrad"
+                  and p_dtype.startswith(("float", "bfloat", "complex")) else None)
+    target_dev = getattr(param, "device", None)
+    with _placement_scope_like(param):
+        if target_dev is not None and hasattr(value, "to") and type(value) is not jt.Var:
+            kw = {"device": target_dev}
+            if cast_dtype is not None:
+                kw["dtype"] = cast_dtype
+            aligned = value.to(**kw)
+        else:
+            aligned = value
+            if cast_dtype is not None and _jittor_dtype_name(aligned.dtype) != p_dtype:
+                aligned = aligned.cast(p_dtype)
+            p_backend = int(getattr(param, "placement_backend", -1))
+            if p_backend == 0:
+                aligned = aligned._copy_to_cpu()
+            elif p_backend > 0:
+                aligned = aligned.to_device(int(param.device_id))
+            elif target_dev is not None and str(target_dev).startswith("cpu"):
+                aligned = aligned._copy_to_cpu()
+        owned = aligned.clone().stop_grad()
+        return _native_optimizer_buffer(owned, existing)
 
 
 def _adagrad_step_tensor(value):
@@ -161,7 +201,7 @@ class _OptState:
             list.__setitem__(steps, i, 0)
         if _torch_optimizer_kind(self._opt) == "sgd":
             _momentum_initialized_flags(pg)[i] = False
-        for key in ("m", "values", "v", "d", "pre_grad"):
+        for key in ("m", "values", "v", "d", "pre_grad", "grad_avgs", "momentum_buffers"):
             buffers = pg.get(key)
             if not isinstance(buffers, list) or i >= len(buffers):
                 continue
@@ -231,7 +271,9 @@ class _OptState:
             return default
         if kind == "rmsprop" and "values" in pg:
             return _ParamState(self, param, {
-                **present(), "step": float(steps[i])})
+                **{k: v for k, v in present().items() if _rmsprop_state_enabled(pg, k)},
+                "step": float(steps[i]),
+            })
         if kind == "adan":
             return _ParamState(self, param, {
                 **present(), "step": float(steps[i])})

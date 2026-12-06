@@ -5,6 +5,7 @@ the compatibility layer's per-file line budget, and named after the module torch
 itself puts the class in (``torch.amp.grad_scaler``).
 """
 
+import collections.abc as _collections_abc
 import enum as _enum
 
 import numpy as np
@@ -77,13 +78,25 @@ class GradScaler(_NativeGradScaler):
     _allow_empty_gradients = False
 
     def scale(self, outputs):
-        if self._enabled and isinstance(outputs, jt.Var) and not self._scale_initialized:
-            with np.errstate(over="ignore", invalid="ignore"):
-                initial = np.float32(self._scale)
-            if np.isfinite(self._scale) and not np.isfinite(initial):
-                raise RuntimeError("value cannot be converted to type float without overflow")
-            self._scale = float(initial)
-            self._scale_initialized = True
+        if not self._enabled:
+            return outputs
+        if isinstance(outputs, jt.Var):
+            if not self._scale_initialized:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    initial = np.float32(self._scale)
+                if np.isfinite(self._scale) and not np.isfinite(initial):
+                    raise RuntimeError("value cannot be converted to type float without overflow")
+                self._scale = float(initial)
+                self._scale_initialized = True
+            # PyTorch multiplies by a float32 scale tensor: a 0-D float16 or
+            # bfloat16 scalar promotes to float32, preventing 65536*loss -> inf.
+            if outputs.ndim == 0 and dtype_name(outputs.dtype) in ("float16", "bfloat16"):
+                outputs = outputs.float32()
+            return super().scale(outputs)
+        if isinstance(outputs, (list, tuple)):
+            return type(outputs)(self.scale(item) for item in outputs)
+        if isinstance(outputs, _collections_abc.Iterable):
+            return (self.scale(item) for item in outputs)
         return super().scale(outputs)
 
     def _check_initialized(self, operation):

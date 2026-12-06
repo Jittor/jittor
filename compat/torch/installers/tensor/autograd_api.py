@@ -249,31 +249,35 @@ def _optimizer_maybe_has_fsdp_params(opt):
     return False
 
 
-def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None, **kw):
+def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
     with _get_autograd_mod()._backward_callbacks():
-        return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs, **kw)
+        return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs)
 
 
-def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None, **kw):
-    # torch's signature is (gradient=None, retain_graph=None,
-    # create_graph=False, inputs=None) and retain_graph defaults to
-    # create_graph. The default here was False, not None, so the line below
-    # could never see None: `loss.backward(create_graph=True)` freed the
-    # graph anyway and the second-order backward it was asked for then
-    # failed. In the common loss.backward() case both are false, so the
-    # graph is still freed.
-    # torch refuses a backward from any tensor outside the graph -- a constant,
-    # a detached value, a no_grad result -- instead of silently doing nothing.
+def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
     if not self.requires_grad or not self._has_gradient_edge():
         raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    self_complex = _dtype_name(self.dtype).startswith("complex")
     retain_graph = bool(create_graph) if retain_graph is None else bool(retain_graph)
-    # torch's `gradient` is the vector of the vector-Jacobian product:
-    # y.backward(v) computes d(sum(y*v))/dx. It used to be accepted and
-    # dropped, so every weighted backward -- per-sample loss weights, a
-    # manual chain rule from a custom head -- silently computed the
-    # UNWEIGHTED gradient d(sum(y))/dx and trained on the wrong numbers.
-    if gradient is not None:
-        grad_var = gradient if isinstance(gradient, _NativeVar) else _owner.jt.array(gradient)
+    if gradient is None:
+        if self.numel() != 1:
+            raise RuntimeError("grad can be implicitly created only for scalar outputs")
+        if self_complex:
+            raise RuntimeError("grad can be implicitly created only for real scalar outputs")
+    else:
+        if not isinstance(gradient, _NativeVar):
+            raise TypeError(
+                "Tensor.backward() expected Tensor or None for gradient, got %s"
+                % type(gradient).__name__)
+        grad_complex = _dtype_name(gradient.dtype).startswith("complex")
+        if self_complex and not grad_complex:
+            raise RuntimeError(
+                "Expected complex gradient for complex output, got %s" % gradient.dtype)
+        if not self_complex and grad_complex:
+            raise RuntimeError(
+                "Expected real gradient for real output, got %s" % gradient.dtype)
+        grad_var = gradient
         if tuple(grad_var.shape) != tuple(self.shape):
             try:
                 grad_var = grad_var.broadcast(self.shape)
@@ -289,8 +293,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
             else:
                 grad_det = grad_cast.detach()
                 grad_det.stop_grad()
-                from jittor._core.dtypes import dtype_name as _dtype_name
-                if _dtype_name(self.dtype).startswith("complex"):
+                if self_complex:
                     self = (self * grad_det.conj()).real.sum()
                 else:
                     self = (self * grad_det).sum()

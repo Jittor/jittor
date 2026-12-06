@@ -14,6 +14,7 @@ from ._checkpoint_capture import Capture, flatten, unflatten, structure
 
 
 _rematerializing = ContextVar("jittor_checkpoint_rematerializing", default=False)
+_checkpoint_forward = ContextVar("jittor_checkpoint_forward", default=False)
 
 
 @contextmanager
@@ -25,57 +26,125 @@ def _rematerialization_scope():
         _rematerializing.reset(token)
 
 
-def _rng_snapshot():
+@contextmanager
+def _checkpoint_forward_scope():
+    token = _checkpoint_forward.set(True)
+    try:
+        yield
+    finally:
+        _checkpoint_forward.reset(token)
+
+
+def _active_accelerator_devices(values=()):
+    import jittor as jt
+
+    devices = set()
+    if jt.flags.use_cuda:
+        devices.add(int(jt.current_device()))
+    for value in values or ():
+        backend = int(getattr(value, "placement_backend", -1))
+        if backend > 0:
+            dev_id = int(getattr(value, "device_id", -1))
+            devices.add(dev_id if dev_id >= 0 else int(jt.current_device()))
+    return tuple(sorted(devices))
+
+
+def _rng_snapshot(devices=None):
     import jittor as jt
 
     jt.sync_all(True)
     cpu = jt.core.rng_state("cpu")
-    if jt.flags.use_cuda and jt.compiler.has_acl:
-        device = int(jt.current_device())
-        return cpu, "acl", device, jt.core.rng_state("acl", device)
-    if jt.flags.use_cuda:
-        device = int(jt.current_device())
+    if devices is None:
+        devices = (int(jt.current_device()),) if jt.flags.use_cuda else ()
+    if devices and jt.compiler.has_acl:
+        return cpu, "acl", tuple((dev, jt.core.rng_state("acl", dev)) for dev in devices)
+    if devices and jt.has_cuda:
         backend = jt.compile_extern.get_library("curand", load=True)
-        return cpu, "cuda", device, (int(backend.curand_generator_seed(device)),
-                                     int(backend.curand_generator_offset(device)))
-    return cpu, "cpu", 0, None
+        payload = tuple(
+            (dev, int(backend.curand_generator_seed(dev)), int(backend.curand_generator_offset(dev)))
+            for dev in devices
+        )
+        return cpu, "cuda", payload
+    return cpu, "cpu", ()
 
 
 def _rng_restore(state):
     import jittor as jt
 
     jt.sync_all(True)
-    cpu, backend, device, payload = state
+    cpu, backend, payload = state
     jt.core.set_rng_state("cpu", cpu)
     if backend == "acl":
-        jt.core.set_rng_state("acl", payload, device)
+        for device, data in payload:
+            jt.core.set_rng_state("acl", data, device)
     elif backend == "cuda":
-        jt.compile_extern.get_library("curand", load=True).curand_restore_state(
-            device, payload[0] & ((1 << 64) - 1), payload[1])
+        lib = jt.compile_extern.get_library("curand", load=True)
+        for device, seed, offset in payload:
+            lib.curand_restore_state(device, seed & ((1 << 64) - 1), offset)
+
+
+def _is_differentiable_dtype(dtype):
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    return bool(dtype.is_float() or _jittor_dtype_name(dtype).startswith("complex"))
+
+
+def _make_detached_leaves(capture, needs_grad):
+    import jittor as jt
+
+    parameter_ids = {key for _, _, key in capture.slots}
+    leaves = []
+    for value, enabled in zip(capture.values, needs_grad):
+        if not enabled and value.id in parameter_ids and not value.requires_grad:
+            # Frozen parameters do not need new autograd leaves. Reuse
+            # their holders so replay can read subtype metadata.
+            leaves.append(value)
+            continue
+        # Parameter operations normally return plain frontend Tensors.
+        # A functional parameter binding must retain its actual subtype,
+        # without invoking a constructor or copying hooks/runtime caches.
+        token = jt.core._set_tensor_frontend_type(type(value))
+        try:
+            leaf = value.detach()
+        finally:
+            jt.core._reset_tensor_frontend_type(token)
+        leaf.start_grad() if enabled else leaf.stop_grad()
+        leaves.append(leaf)
+    return leaves
 
 
 class _Rematerialize(Function):
     def execute(self, *values):
         import jittor as jt
 
-        args, kwargs = unflatten(self.capture.spec, values)
-        # This is a training forward, despite no_grad. Automatic inference
-        # replay would retain a second graph and can replay mutable buffers.
-        with _rematerialization_scope(), jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
-            outputs = self.capture.function(*args, **kwargs)
+        leaves = _make_detached_leaves(self.capture, self.needs_grad)
+        args, kwargs = unflatten(self.capture.spec, leaves)
+        # Run forward with detached probe leaves under enable_grad so genuine
+        # .detach()/no_grad() outputs stay non-differentiable, while nested
+        # checkpoints stay un-taped and no forward activations survive sync().
+        with _rematerialization_scope(), _checkpoint_forward_scope(), jt.enable_grad(), jt.flag_scope(
+            auto_graph_replay=0
+        ), self.capture.bind_parameters(leaves) as fn:
+            outputs = fn(*args, **kwargs)
             flat = []
             self.output_spec = flatten(outputs, flat, {})
+            self.output_diff = [
+                bool(_is_differentiable_dtype(v.dtype) and not v.is_stop_grad())
+                for v in flat
+            ]
+            self.output_meta = [(tuple(v.shape), str(v.dtype)) for v in flat]
             # Function.tape_together stops execute's outputs. Never lend it an
             # original input/parameter returned by an identity function.
             boundary = [output.detach() for output in flat]
+            del outputs, flat, leaves, args, kwargs
             # Submit the unrecorded forward now: no Python reference to an
             # internal activation or its graph survives this boundary.
             for output in boundary:
                 output.sync()
-        self.output_meta = [(tuple(v.shape), str(v.dtype)) for v in flat]
-        for output in boundary:
-            if output.dtype.is_float():
+        for output, diff in zip(boundary, self.output_diff):
+            if diff:
                 output.start_grad()
+            else:
+                output.stop_grad()
         return tuple(boundary)
 
     def grad(self, *grad_outputs):
@@ -84,25 +153,8 @@ class _Rematerialize(Function):
         if ([(value.id, value._autograd_version()) for value in self.capture.values]
                 != self.input_versions):
             raise RuntimeError("checkpoint input or captured parameter was modified before backward")
-        parameter_ids = {key for _, _, key in self.capture.slots}
-        leaves = []
-        for value, enabled in zip(self.capture.values, self.needs_grad):
-            if not enabled and value.id in parameter_ids and not value.requires_grad:
-                # Frozen parameters do not need new autograd leaves. Reuse
-                # their holders so replay can read subtype metadata.
-                leaves.append(value)
-                continue
-            # Parameter operations normally return plain frontend Tensors.
-            # A functional parameter binding must retain its actual subtype,
-            # without invoking a constructor or copying hooks/runtime caches.
-            token = jt.core._set_tensor_frontend_type(type(value))
-            try:
-                leaf = value.detach()
-            finally:
-                jt.core._reset_tensor_frontend_type(token)
-            leaf.start_grad() if enabled else leaf.stop_grad()
-            leaves.append(leaf)
-        current_rng = _rng_snapshot() if self.preserve_rng_state else None
+        leaves = _make_detached_leaves(self.capture, self.needs_grad)
+        current_rng = _rng_snapshot(self.rng_devices) if self.preserve_rng_state else None
         try:
             if self.preserve_rng_state:
                 _rng_restore(self.rng_before)
@@ -118,7 +170,7 @@ class _Rematerialize(Function):
                 if [(tuple(v.shape), str(v.dtype)) for v in flat] != self.output_meta:
                     raise RuntimeError("checkpoint replay changed output shapes or dtypes")
                 terms = [(out * grad.detach()).sum() for out, grad in zip(flat, grad_outputs)
-                         if grad is not None and out.dtype.is_float() and not out.is_stop_grad()]
+                         if grad is not None and _is_differentiable_dtype(out.dtype) and not out.is_stop_grad()]
                 if not terms:
                     raise RuntimeError("checkpoint replay has no differentiable output")
                 loss = terms[0]
@@ -150,10 +202,11 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     """
     import jittor as jt
 
-    if jt.flags.no_grad:
+    if jt.flags.no_grad or _checkpoint_forward.get():
         return function(*args, **kwargs)
     capture = Capture(function, args, kwargs)
-    needs_grad = [value.dtype.is_float() and bool(value.requires_grad) for value in capture.values]
+    needs_grad = [_is_differentiable_dtype(value.dtype) and bool(value.requires_grad)
+                  for value in capture.values]
     if not any(needs_grad):
         return function(*args, **kwargs)
     capture.prepare_buffers()
@@ -163,11 +216,17 @@ def checkpoint(function, *args, preserve_rng_state=True, context_fn=None, **kwar
     op.input_versions = [(value.id, value._autograd_version()) for value in capture.values]
     op.context_fn = context_fn or nullcontext
     op.preserve_rng_state = bool(preserve_rng_state)
-    op.rng_before = _rng_snapshot() if preserve_rng_state else None
+    op.rng_devices = _active_accelerator_devices(capture.values) if preserve_rng_state else ()
+    op.rng_before = _rng_snapshot(op.rng_devices) if preserve_rng_state else None
     op.amp_flags = {key: int(getattr(jt.flags, key))
                     for key in ("amp_reg", "auto_mixed_precision_level")}
     ctx = op._new_call_context()
-    flat = ctx._run_call(*capture.values)
+    flat = list(ctx._run_call(*capture.values))
+    for i, diff in enumerate(ctx.output_diff):
+        if not diff:
+            v = flat[i].detach()
+            v.stop_grad()
+            flat[i] = v
     return unflatten(ctx.output_spec, flat)
 
 

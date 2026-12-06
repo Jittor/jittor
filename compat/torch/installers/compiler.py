@@ -365,7 +365,8 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
             merged.update(d)
         parameters_and_buffers = merged
     alias_groups = {}
-    if tie_weights:
+    expected_names = set()
+    if tie_weights or strict:
         for iter_fn in (getattr(module, "named_parameters", None),
                         getattr(module, "named_buffers", None)):
             if not callable(iter_fn):
@@ -376,16 +377,24 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
                 pairs = list(iter_fn())
             for full_name, tensor in pairs:
                 if isinstance(tensor, jt.Var):
-                    alias_groups.setdefault(id(tensor), []).append(full_name)
+                    expected_names.add(full_name)
+                    if tie_weights:
+                        alias_groups.setdefault(id(tensor), []).append(full_name)
     resolved_targets = []
     seen_targets = {}
+    covered_names = set()
+    unexpected_keys = []
     for name, val in parameters_and_buffers.items():
+        if strict and name not in expected_names:
+            unexpected_keys.append(name)
+            continue
         owner, attr = _func_resolve(module, name)
         orig = getattr(owner, attr, None)
         names_to_set = [name]
         if tie_weights and isinstance(orig, jt.Var) and id(orig) in alias_groups:
             names_to_set = alias_groups[id(orig)]
         for target_name in names_to_set:
+            covered_names.add(target_name)
             t_owner, t_attr = _func_resolve(module, target_name)
             key = (id(t_owner), t_attr)
             if key in seen_targets:
@@ -396,6 +405,13 @@ def _functional_call(module, parameters_and_buffers, args=None, kwargs=None,
                 continue
             seen_targets[key] = val
             resolved_targets.append((t_owner, t_attr, getattr(t_owner, t_attr, None), val))
+    if strict:
+        missing_keys = sorted(expected_names - covered_names)
+        if missing_keys or unexpected_keys:
+            raise RuntimeError(
+                f"Error(s) in functional_call: missing keys: {missing_keys}; "
+                f"unexpected keys: {sorted(unexpected_keys)}"
+            )
     saved = []
     try:
         for owner, attr, orig, val in resolved_targets:
