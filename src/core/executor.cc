@@ -65,6 +65,7 @@ DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, profiler_enable);
 DECLARE_FLAG(int, trace_py_var);
+EXTERN_LIB list<VarPtr> fetcher_to_free;
 
 struct PendingSubmissionScope {
     SubmissionPipeline& pipeline;
@@ -641,9 +642,12 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync, boo
     // work to submit. Optimizer stores repeatedly reach this case for both
     // sides of an already completed storage-alias update. Keep the worker
     // wait and entry lock above, but do not plan an empty batch or reset the
-    // pending-operator budget. Weak/device syncs, kept graphs and failures
-    // must still take their ordinary execution path.
-    if (!device_sync && !weak_sync && !may_defer && !keep_graph
+    // pending-operator budget. A keep_graph=2 replay also synchronizes its
+    // already-materialized copy buffers while staging inputs and results.
+    // Those roots have no kept work to re-execute; the predicate below still
+    // excludes kept roots, unresolved shapes and failed execution.
+    if (!device_sync && !weak_sync && !may_defer
+            && (!keep_graph || (keep_graph == 2 && fetcher_to_free.empty()))
             && !graph_capture_active() && !vars.empty()
             && std::all_of(vars.begin(), vars.end(), [](Var* v) {
                 return v->is_finished() && !v->flag(VarFlags::_kept)

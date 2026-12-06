@@ -35,6 +35,27 @@ def assert_device_value(value, expected, **tolerances):
     np.testing.assert_allclose(value.numpy(), expected, **tolerances)
 
 
+def test_kept_replay_skips_only_materialized_copy_buffers():
+    with jt.no_grad(), jt.flag_scope(auto_flush_ops=0):
+        source = jt.array(np.arange(64, dtype='float32'))
+        feed = jt.ones_like(source)
+        jt.sync([feed, source], True, False)
+        value = feed * 3 + 2
+        out = jt.empty(value.shape, value.dtype)
+        out.sync(False, False)
+        with jt.flag_scope(keep_graph=2):
+            value.sync(False, False)
+            before = jt.flags.exec_called
+            jt.sync([feed, source, out], False, False)
+            assert jt.flags.exec_called == before
+            feed._copy_into(source)
+            value.sync(False, False)
+            assert jt.flags.exec_called > before
+            out._copy_into(value, False)
+        assert_device_value(out, np.arange(64, dtype='float32') * 3 + 2,
+                            rtol=0, atol=0)
+
+
 def test_elementwise_reduction_and_gradient():
     x = jt.array([1.0, 2.0, 3.0])
     y = (x * 2 + 1).sqr().sum()
