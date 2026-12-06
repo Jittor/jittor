@@ -587,7 +587,7 @@ class TestRawNativePortable(Base):
             root.start_grad()
             physical = root._storage_permute((1, 0))
             packed = physical.contiguous()
-            front = torch.Tensor(root)
+            front = torch.Tensor(root, device=dev)
             parameter = torch.nn.Parameter(front, requires_grad=True)
             seed = root[:, 0:1]
             seed.sync()
