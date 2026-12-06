@@ -13,6 +13,7 @@ namespace jittor {
 
 struct SetitemOp : Op {
     VarSlices vs;
+    VarSlices raw_vs;
     // map i to related var slice
     NanoVector i_to_vs;
     // map i to related o

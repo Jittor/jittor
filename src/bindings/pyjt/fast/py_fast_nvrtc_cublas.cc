@@ -1007,7 +1007,7 @@ void run_eager_gather_rows_2d_f32(Var* const* inputs, Var* out, const NativeCuda
     const int idx_i32 = static_cast<int>(kernel.second & 1);
     CHECK(FastMeanNvrtc::instance().launch_gather_rows_2d_f32(
         inputs[0]->ptr<float>(), inputs[1]->mem_ptr, out->ptr<float>(),
-        N, inputs[1]->shape[0], C, idx_i32, out->device_id));
+        N, inputs[1]->num, C, idx_i32, out->device_id));
 }
 
 void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
@@ -1017,7 +1017,7 @@ void run_eager_gather_pairs_2d_f32(Var* const* inputs, Var* out, const NativeCud
     const int i1_i32 = static_cast<int>(kernel.second & 1);
     CHECK(FastMeanNvrtc::instance().launch_gather_pairs_2d_f32(
         inputs[0]->ptr<float>(), inputs[1]->mem_ptr, inputs[2]->mem_ptr, out->ptr<float>(),
-        N, K, inputs[1]->shape[0], i0_i32, i1_i32, out->device_id));
+        N, K, inputs[1]->num, i0_i32, i1_i32, out->device_id));
 }
 
 bool fast_mean_nvrtc_available() { return FastMeanNvrtc::instance().available; }

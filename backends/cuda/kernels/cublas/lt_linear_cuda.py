@@ -1165,6 +1165,18 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
                 add_candidates(broadcast_op_nn, la_nn, bias_layout, nn_ws, true, true);
         }}
 """ if fp32_nn else ""
+    # cuBLASLt's GELU epilogue uses a fast low-precision approximation (~5e-6 /
+    # ~700 ULP error in float32 vs IEEE tanhf). Keep it for 16-bit dtypes where
+    # it is far below 1 ULP, and run exact tanhf post-activation for float32.
+    force_post_act = (dtype == "float32" and act == "gelu_tanh")
+    nn_post_act = f"""
+            if (status == CUBLAS_STATUS_SUCCESS) {{
+                const int64_t act_total = (int64_t)rows * cout;
+                constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
+                int act_blocks = (int)std::min<int64_t>(
+                    std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
+                jt_lt_act_gelu<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
+            }}""" if force_post_act else ""
     nn_launch = f"""if (transpose_w) {{
             if (!ws || size < {wt_bytes}ULL) return CUBLAS_STATUS_ALLOC_FAILED;
             dim3 grid((cin + 31) / 32, (cout + 31) / 32);
@@ -1173,10 +1185,11 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
                 reinterpret_cast<const float*>(in1_p), reinterpret_cast<float*>(ws), cout, cin);
             void* gemm_ws = reinterpret_cast<char*>(ws) + {wt_bytes}ULL;
             size_t gemm_sz = size - {wt_bytes}ULL;
-            return cublasLtMatmul(lt, bias_as_c ? broadcast_op_nn : op_nn, &alpha,
-                                  ws, la_nn, in0_p, lb, bias_as_c ? &alpha : &beta,
-                                  bias_as_c ? in2_p : out0_p, bias_as_c ? bias_layout : lc,
-                                  out0_p, lc, &algo, gemm_ws, gemm_sz, cudaStreamPerThread);
+            auto status = cublasLtMatmul(lt, bias_as_c ? broadcast_op_nn : op_nn, &alpha,
+                                         ws, la_nn, in0_p, lb, bias_as_c ? &alpha : &beta,
+                                         bias_as_c ? in2_p : out0_p, bias_as_c ? bias_layout : lc,
+                                         out0_p, lc, &algo, gemm_ws, gemm_sz, cudaStreamPerThread);{nn_post_act}
+            return status;
         }}""" if fp32_nn else "(void)transpose_w;"
     deep_dot_plans = f"""
         jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {split_max_chunks}, {int(compute_bound_large)});
@@ -1220,18 +1233,18 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
         "relu": "jt_lt_add_bias_relu",
     }.get(act, "jt_lt_add_bias")
     epilogue_enum = {
-        "gelu_tanh": "CUBLASLT_EPILOGUE_GELU_BIAS",
+        "gelu_tanh": "CUBLASLT_EPILOGUE_BIAS" if force_post_act else "CUBLASLT_EPILOGUE_GELU_BIAS",
         "relu": "CUBLASLT_EPILOGUE_RELU_BIAS",
     }.get(act, "CUBLASLT_EPILOGUE_BIAS")
     bep_enum = {
-        "gelu_tanh": "CUBLASLT_EPILOGUE_GELU",
+        "gelu_tanh": None if force_post_act else "CUBLASLT_EPILOGUE_GELU",
         "relu": "CUBLASLT_EPILOGUE_RELU",
     }.get(act)
     post_act_kernel = {
         "gelu_tanh": "jt_lt_act_gelu",
         "relu": "jt_lt_act_relu",
     }.get(act)
-    has_post_act = bool(post_act_kernel)
+    has_post_act = bool(post_act_kernel) and not force_post_act
     broadcast_epilogue_set = f"""
             cublasLtEpilogue_t bep = {bep_enum};
             CHECK(cublasLtMatmulDescSetAttribute(broadcast_op, CUBLASLT_MATMUL_DESC_EPILOGUE,
@@ -1262,14 +1275,27 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
     cublasLtMatmulDesc_t plain_broadcast_op = plain_broadcast_ops[slot];
 """ if has_post_act else ""
     post_act_desc = "post_act ? (bias_as_c ? plain_broadcast_op : plain_op) : (bias_as_c ? broadcast_op : op)" if has_post_act else "(bias_as_c ? broadcast_op : op)"
-    post_act_run = f"""
+    if force_post_act:
+        post_act_run = f"""
+        (void)post_act;
+        if (status == CUBLAS_STATUS_SUCCESS) {{
+            const int64_t act_total = (int64_t)rows * cout;
+            constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
+            int act_blocks = (int)std::min<int64_t>(
+                std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
+            {post_act_kernel}<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
+        }}"""
+    elif has_post_act:
+        post_act_run = f"""
         if (status == CUBLAS_STATUS_SUCCESS && post_act) {{
             const int64_t act_total = (int64_t)rows * cout;
             constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
             int act_blocks = (int)std::min<int64_t>(
                 std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
             {post_act_kernel}<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
-        }}""" if has_post_act else "(void)post_act;"
+        }}"""
+    else:
+        post_act_run = "(void)post_act;"
     post_act_candidates = """
         add_candidates(plain_op, la, lc, wsize, false, false, true);
         if (wsize > (8 << 20)) add_candidates(plain_op, la, lc, 8 << 20, false, false, true);
@@ -1625,11 +1651,13 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     blas_stream = "" if bf16_inference else """
         CHECK(cublasSetStream(h, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
 """
+    gemm_force_post_act = (dtype == "float32" and act == "gelu_tanh"
+                           and not forward_bias and not fold_bias)
     if forward_bias:
         epilogue = "CUBLASLT_EPILOGUE_BIAS"
     elif fold_bias:
         epilogue = "CUBLASLT_EPILOGUE_BGRADA" if transposed_weight else "CUBLASLT_EPILOGUE_BGRADB"
-    elif act == "gelu_tanh":
+    elif act == "gelu_tanh" and not gemm_force_post_act:
         epilogue = "CUBLASLT_EPILOGUE_GELU"
     elif act == "relu":
         epilogue = "CUBLASLT_EPILOGUE_RELU"
@@ -1657,6 +1685,14 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     beta_expr = "bias_as_c ? &alpha : &beta" if use_broadcast else "&beta"
     tn_desc_expr = "bias_as_c ? broadcast_op : op" if use_broadcast else "op"
     nn_desc_expr = "bias_as_c ? broadcast_op_nn : op_nn" if use_broadcast else "op_nn"
+    gemm_nn_post_act = f"""
+            if (status == CUBLAS_STATUS_SUCCESS) {{
+                const int64_t act_total = (int64_t)rows * cout;
+                constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
+                int act_blocks = (int)std::min<int64_t>(
+                    std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
+                jt_lt_act_gelu<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
+            }}""" if gemm_force_post_act else ""
     gemm_nn_launch = f"""if (transpose_w) {{
             if (!ws || size < {wt_bytes}ULL) return CUBLAS_STATUS_ALLOC_FAILED;
             dim3 grid((cin + 31) / 32, (cout + 31) / 32);
@@ -1665,9 +1701,10 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
                 reinterpret_cast<const float*>(in1_p), reinterpret_cast<float*>(ws), cout, cin);
             void* gemm_ws = reinterpret_cast<char*>(ws) + {wt_bytes}ULL;
             size_t gemm_sz = size - {wt_bytes}ULL;
-            return cublasLtMatmul(lt, {nn_desc_expr}, &alpha, ws, la_nn, {b}, lb,
-                                  {beta_expr}, {c_ptr_expr}, {c_lay_expr},
-                                  out0_p, lc, &algo, gemm_ws, gemm_sz, cudaStreamPerThread);
+            auto status = cublasLtMatmul(lt, {nn_desc_expr}, &alpha, ws, la_nn, {b}, lb,
+                                         {beta_expr}, {c_ptr_expr}, {c_lay_expr},
+                                         out0_p, lc, &algo, gemm_ws, gemm_sz, cudaStreamPerThread);{gemm_nn_post_act}
+            return status;
         }}""" if fp32_nn else "(void)transpose_w;"
     gemm_nn_candidates = f"""if (tier == jittor::F32_HIGHEST && la_nn && wsize > {wt_bytes}ULL) {{
             size_t nn_ws = wsize - {wt_bytes}ULL;
@@ -1679,7 +1716,7 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         "gelu_tanh": "jt_lt_act_gelu",
         "relu": "jt_lt_act_relu",
     }.get(act)
-    gemm_has_post_act = bool(gemm_post_act_kernel)
+    gemm_has_post_act = bool(gemm_post_act_kernel) and not gemm_force_post_act
     gemm_post_act_init = f"""
     static cublasLtMatmulDesc_t plain_ops[3] = {{}};
     if (!plain_ops[slot]) {{
@@ -1691,14 +1728,27 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
     cublasLtMatmulDesc_t plain_op = plain_ops[slot];
 """ if gemm_has_post_act else ""
     gemm_tn_desc = f"(post_act ? plain_op : ({tn_desc_expr}))" if gemm_has_post_act else tn_desc_expr
-    gemm_post_act_run = f"""
+    if gemm_force_post_act:
+        gemm_post_act_run = f"""
+        (void)post_act;
+        if (status == CUBLAS_STATUS_SUCCESS) {{
+            const int64_t act_total = (int64_t)rows * cout;
+            constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
+            int act_blocks = (int)std::min<int64_t>(
+                std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
+            {gemm_post_act_kernel}<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
+        }}"""
+    elif gemm_has_post_act:
+        gemm_post_act_run = f"""
         if (status == CUBLAS_STATUS_SUCCESS && post_act) {{
             const int64_t act_total = (int64_t)rows * cout;
             constexpr int64_t act_v = 16 / (int64_t)sizeof({kt});
             int act_blocks = (int)std::min<int64_t>(
                 std::max<int64_t>(1, ((act_total + act_v - 1) / act_v + 255) / 256), 65535);
             {gemm_post_act_kernel}<{kt}><<<act_blocks, 256, 0, cudaStreamPerThread>>>(out0_p, act_total);
-        }}""" if gemm_has_post_act else "(void)post_act;"
+        }}"""
+    else:
+        gemm_post_act_run = "(void)post_act;"
     gemm_post_act_candidates = """
         add_group(plain_op, la, lc, wsize, false, false, true);
         if (small_workspace < wsize) add_group(plain_op, la, lc, small_workspace, false, false, true);
@@ -2623,19 +2673,19 @@ _GATED_ACT_PACKED_SRC = r"""
 __device__ __forceinline__ float jt_gated_act_fn(float v) {
     if (%(is_silu)d) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        return v / (1.0f + __expf(-v));
-#else
-        return v / (1.0f + expf(-v));
+        if constexpr (sizeof(in0_type) == 2) return v / (1.0f + __expf(-v));
 #endif
+        return v / (1.0f + expf(-v));
     }
     const float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    float t;
-    asm("tanh.approx.f32 %%0, %%1;" : "=f"(t) : "f"(c));
-    return 0.5f * v * (1.0f + t);
-#else
-    return 0.5f * v * (1.0f + tanhf(c));
+    if constexpr (sizeof(in0_type) == 2) {
+        float t;
+        asm("tanh.approx.f32 %%0, %%1;" : "=f"(t) : "f"(c));
+        return 0.5f * v * (1.0f + t);
+    }
 #endif
+    return 0.5f * v * (1.0f + tanhf(c));
 }
 __global__ static void jt_gated_act_packed_vec16(
         const in0_type* __restrict__ gate_up,
@@ -2701,19 +2751,19 @@ _GATED_ACT_PAIR_SRC = r"""
 __device__ __forceinline__ float jt_gated_pair_act_fn(float v) {
     if (%(is_silu)d) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        return v / (1.0f + __expf(-v));
-#else
-        return v / (1.0f + expf(-v));
+        if constexpr (sizeof(in0_type) == 2) return v / (1.0f + __expf(-v));
 #endif
+        return v / (1.0f + expf(-v));
     }
     const float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-    float t;
-    asm("tanh.approx.f32 %%0, %%1;" : "=f"(t) : "f"(c));
-    return 0.5f * v * (1.0f + t);
-#else
-    return 0.5f * v * (1.0f + tanhf(c));
+    if constexpr (sizeof(in0_type) == 2) {
+        float t;
+        asm("tanh.approx.f32 %%0, %%1;" : "=f"(t) : "f"(c));
+        return 0.5f * v * (1.0f + t);
+    }
 #endif
+    return 0.5f * v * (1.0f + tanhf(c));
 }
 __global__ static void jt_gated_act_pair_vec16(
         const in0_type* __restrict__ gate,
