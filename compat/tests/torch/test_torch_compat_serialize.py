@@ -546,3 +546,216 @@ class TestStateDictTorchKeywords(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class TestRawNativePortable(Base):
+    """Portable save accepts native Vars without installing Torch methods."""
+
+    def _roundtrip(self, values, name):
+        import io
+        from jittor.compat.torch.serialization import portable
+        jt.sync(list(values.values()), device_sync=False, weak_sync=False)
+        before = {k: (type(v), int(v._storage_address), str(v.device),
+                      int(v.placement_backend), int(v.device_id),
+                      tuple(v.shape), tuple(v._storage_strides()),
+                      int(v._storage_offset()), bool(v.requires_grad))
+                  for k, v in values.items()}
+        stream = io.BytesIO()
+        torch.save(values, stream)
+        after = {k: (type(v), int(v._storage_address), str(v.device),
+                     int(v.placement_backend), int(v.device_id),
+                     tuple(v.shape), tuple(v._storage_strides()),
+                     int(v._storage_offset()), bool(v.requires_grad))
+                 for k, v in values.items()}
+        self.assertEqual(before, after, name)
+        stream.seek(0)
+        loaded = torch.load(stream, map_location='cpu')
+        for k, v in values.items():
+            self.assertEqual(tuple(loaded[k].shape), tuple(v.shape), k)
+            self.assertEqual(loaded[k].stride(), tuple(v._storage_strides()), k)
+            self.assertEqual(loaded[k].storage_offset(), int(v._storage_offset()), k)
+            self.assertEqual(bool(loaded[k].requires_grad), bool(v.requires_grad), k)
+            self.assertEqual(str(loaded[k].device), 'cpu', k)
+            self.assertEqual(portable._jittor_dtype_name(loaded[k].dtype),
+                             portable._jittor_dtype_name(v.dtype), k)
+        self.assertFalse(hasattr(jt.Var, 'untyped_storage'))
+        return loaded
+
+    def test_raw_layouts_mixed_frontend_aliases_and_parameters(self):
+        def body(dev):
+            ref = np.arange(12, dtype=np.float32).reshape(3, 4)
+            root = jt.array(ref)
+            root.start_grad()
+            physical = root._storage_permute((1, 0))
+            packed = physical.contiguous()
+            front = torch.Tensor(root)
+            parameter = torch.nn.Parameter(front, requires_grad=True)
+            seed = root[:, 0:1]
+            seed.sync()
+            values = dict(root=root, offset=root[1:, 1:], overlap=root[:, 1:3],
+                          transpose=physical, packed=packed, frontend=front,
+                          parameter=parameter, repeated=root,
+                          expanded=seed.expand((3, 3)),
+                          scalar=jt.array(np.array(2.5, dtype=np.float32)),
+                          empty=jt.empty((0,), 'float32'),
+                          other_empty=jt.empty((0,), 'float32'),
+                          empty_offset=root[3:3])
+            expected = dict(root=ref, offset=ref[1:, 1:], overlap=ref[:, 1:3],
+                            transpose=ref.T, packed=ref.T, frontend=ref,
+                            parameter=ref, repeated=ref,
+                            expanded=np.repeat(ref[:, 0:1], 3, axis=1),
+                            scalar=np.array(2.5, dtype=np.float32),
+                            empty=np.empty((0,), dtype=np.float32),
+                            other_empty=np.empty((0,), dtype=np.float32),
+                            empty_offset=ref[3:3])
+            from jittor.compat.torch.serialization import portable
+            _, _, groups = portable._snapshot_tensors(values)
+            self.assertNotEqual(groups[id(values['empty'])], groups[id(values['other_empty'])])
+            self.assertEqual(tuple(values['expanded']._storage_strides()), (4, 0))
+            self.assertEqual(groups[id(values['expanded'])], groups[id(root)])
+            loaded = self._roundtrip(values, dev)
+            self.assertIs(loaded['root'], loaded['repeated'])
+            self.assertIsNot(loaded['empty'], loaded['other_empty'])
+            self.assertIsInstance(loaded['parameter'], torch.nn.Parameter)
+            self.assertNotIsInstance(loaded['root'], torch.nn.Parameter)
+            ptr = loaded['root'].untyped_storage().data_ptr()
+            self.assertNotEqual(ptr, 0)
+            for key in ('offset', 'overlap', 'transpose', 'frontend', 'parameter', 'expanded'):
+                self.assertEqual(loaded[key].untyped_storage().data_ptr(), ptr, key)
+            self.assertNotEqual(loaded['packed'].untyped_storage().data_ptr(), ptr)
+            for key, want in expected.items():
+                self.ae(loaded[key].numpy(), want)
+                self.ae(values[key].numpy(), want)
+            with torch.no_grad():
+                loaded['root'][1, 1] = 77
+            self.assertEqual(float(loaded['offset'][0, 0]), 77)
+            self.assertEqual(float(loaded['transpose'][1, 1]), 77)
+            self.ae(root.numpy(), ref)
+        both_devices(body)
+
+    def test_raw_siblings_keep_allocation_after_python_parent_release(self):
+        import gc
+        def body(dev):
+            root = jt.array(np.arange(16, dtype=np.float32))
+            left, right = root[1:5], root[10:16:2]
+            jt.sync([left, right], device_sync=False, weak_sync=False)
+            del root
+            gc.collect()
+            self.assertIsNone(left._storage_view_base_object())
+            loaded = self._roundtrip({'left': left, 'right': right}, dev)
+            self.ae(loaded['left'].numpy(), [1, 2, 3, 4])
+            self.ae(loaded['right'].numpy(), [10, 12, 14])
+            self.assertEqual(loaded['left'].untyped_storage().data_ptr(),
+                             loaded['right'].untyped_storage().data_ptr())
+            # A surviving short sibling still carries the original allocation.
+            del right
+            gc.collect()
+            only = self._roundtrip({'left': left}, dev)['left']
+            self.ae(only.numpy(), [1, 2, 3, 4])
+        both_devices(body)
+
+    def test_raw_wide_and_dtype_views_preserve_physical_bytes(self):
+        def body(dev):
+            samples = [
+                np.array([0x8000000000000000, 0x7ff8000000001234,
+                          0x3ff0000000000001, 0], dtype=np.uint64).view(np.float64),
+                np.array([2**60 + 3, -(2**60) + 7, 0, -1], dtype=np.int64),
+                np.array([2**63 + 9, 2**64 - 1, 0, 1], dtype=np.uint64),
+            ]
+            for sample in samples:
+                raw = jt.array(sample, dtype=sample.dtype.name)
+                byte = jt.reinterpret_view(raw, (sample.nbytes,), 'uint8')
+                loaded = self._roundtrip({'raw': raw, 'bytes': byte, 'tail': raw[1:]}, dev)
+                self.ae(loaded['bytes'].numpy(), sample.view(np.uint8))
+                self.assertEqual(loaded['raw'].numpy().tobytes(), sample.tobytes())
+                self.assertEqual(raw.numpy().tobytes(), sample.tobytes())
+                self.assertEqual(loaded['raw'].untyped_storage().data_ptr(),
+                                 loaded['bytes'].untyped_storage().data_ptr())
+            complex_values = np.array([1 + 2j, -3 - 4j], dtype=np.complex128)
+            raw = jt.array(complex_values, dtype=complex_values.dtype.name)
+            loaded = self._roundtrip({'raw': raw, 'tail': raw[1:]}, dev)
+            self.assertEqual(loaded['raw'].numpy().tobytes(), complex_values.tobytes())
+            bits = np.array([0x8000, 0x7fc3, 0x3f80, 0x0000], dtype=np.uint16)
+            words = jt.array(bits, dtype=bits.dtype.name)
+            bf16 = jt.reinterpret_view(words, (4,), 'bfloat16')
+            loaded = self._roundtrip({'bf16': bf16, 'words': words}, dev)
+            self.ae(loaded['bf16'].view(torch.uint16).numpy(), bits)
+            self.ae(loaded['words'].numpy(), bits)
+            # BF16 alone must not pass through a numeric float32 snapshot.
+            loaded = self._roundtrip({'bf16': bf16}, dev)
+            self.ae(loaded['bf16'].view(torch.uint16).numpy(), bits)
+        both_devices(body)
+
+    def test_raw_save_keeps_lazy_old_readers_and_pending_updates(self):
+        def body(dev):
+            raw = jt.array(np.arange(6, dtype=np.float32))
+            raw.sync()
+            old = raw + 10
+            raw.update(raw + 3)
+            loaded = self._roundtrip({'raw': raw}, dev)['raw']
+            self.ae(loaded.numpy(), np.arange(6, dtype=np.float32) + 3)
+            self.ae(raw.numpy(), np.arange(6, dtype=np.float32) + 3)
+            self.ae(old.numpy(), np.arange(6, dtype=np.float32) + 10)
+        both_devices(body)
+
+    def test_raw_grouped_fetch_waits_and_recovers_after_copy_error(self):
+        import threading
+        import types
+        from unittest import mock
+        from jittor.compat.torch.serialization import portable
+        real_fetch = jt.core.ops.fetch
+        threads, calls = [], []
+        raw = jt.array(np.arange(8, dtype=np.float32))
+        values = {'left': raw[1:4], 'right': raw[4:8]}
+        def delayed_fetch(operands, callback):
+            calls.append(len(operands))
+            def publish(*arrays):
+                copies = [np.array(a, copy=True) for a in arrays]
+                worker = threading.Timer(0.05, lambda: callback(*copies))
+                threads.append(worker)
+                worker.start()
+            return real_fetch(operands, publish)
+        try:
+            with mock.patch.object(jt.core.ops, 'fetch', delayed_fetch):
+                loaded = self._roundtrip(values, 'delayed')
+            self.assertEqual(calls, [1])
+            self.ae(loaded['right'].numpy(), [4, 5, 6, 7])
+        finally:
+            for worker in threads:
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+        failure = ValueError('raw checkpoint copy failed')
+        with mock.patch.object(portable, 'np', types.SimpleNamespace(
+                array=mock.Mock(side_effect=failure))):
+            with self.assertRaises(ValueError) as caught:
+                portable._snapshot_tensors(values)
+        self.assertIs(caught.exception, failure)
+        loaded = self._roundtrip(values, 'after failure')
+        self.ae(loaded['left'].numpy(), [1, 2, 3])
+        self.ae(raw.numpy(), np.arange(8, dtype=np.float32))
+        jt.sync_all()
+
+    def test_raw_insufficient_storage_carrier_is_refused(self):
+        from unittest import mock
+        from jittor.compat.torch.serialization import portable
+        raw = jt.array(np.arange(8, dtype=np.float32))
+        values = {'left': raw[1:4], 'right': raw[4:8]}
+        short = jt.array([0.0])
+        with mock.patch.object(jt.Var, '_storage_flat_view', return_value=short):
+            with self.assertRaisesRegex(RuntimeError, 'carrier does not cover saved views'):
+                portable._snapshot_tensors(values)
+        loaded = self._roundtrip(values, 'valid carrier')
+        self.ae(loaded['right'].numpy(), [4, 5, 6, 7])
+        self.ae(raw.numpy(), np.arange(8, dtype=np.float32))
+
+    def test_raw_unknown_storage_width_is_refused(self):
+        from unittest import mock
+        from jittor.compat.torch.serialization import portable
+        raw = jt.array([1.0])
+        with mock.patch.object(portable, '_jittor_dtype_name', return_value='unknown'):
+            with self.assertRaisesRegex(TypeError, 'unsupported checkpoint storage dtype'):
+                portable._snapshot_tensors(raw)
+        self.ae(self._roundtrip({'raw': raw}, 'known dtype')['raw'].numpy(), [1.0])
+
+
+if __name__ == "__main__":
+    unittest.main()
