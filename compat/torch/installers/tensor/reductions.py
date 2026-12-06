@@ -251,26 +251,40 @@ def _correction_to_unbiased(unbiased, correction):
     return True                       # torch default
 
 
-def _multidim_var(input, dims, unbiased, keepdim):
+def _resolve_correction(unbiased, correction, op_name):
+    if correction is not None and unbiased is not None:
+        raise RuntimeError(f"{op_name}(): cannot specify both 'unbiased' and 'correction'")
+    if correction is not None:
+        return float(correction)
+    if unbiased is not None:
+        return 1.0 if bool(unbiased) else 0.0
+    return 1.0
+
+
+def _multidim_var(input, dims, unbiased, keepdim, correction=None):
     """Variance over a LIST/TUPLE of axes, which the native op cannot do.
 
     jittor's native ``var()`` ``dim=`` slot is scalar-only (a list crashes with
     ``is_type<int64>(oi)``), and its separate ``dims=`` path returns a
     wrong-shaped/valued result for partial multi-axis reductions. Compute
     directly from mean/sum (which DO accept a tuple) so every axis subset
-    matches torch exactly, preserving unbiased (Bessel) + keepdim semantics.
+    matches torch exactly, preserving correction/Bessel + keepdim semantics.
     """
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
     dims = [int(d) % input.ndim for d in dims]
     mean = _owner.jt.mean(input, dims, keepdims=True)
-    out = _owner.jt.sum((input - mean).sqr(), dims=dims, keepdims=keepdim)
+    diff = input - mean
+    sq = (diff * diff.conj()).real if input.dtype.is_complex() else diff.sqr()
+    out = _owner.jt.sum(sq, dims=dims, keepdims=keepdim)
     count = 1
     for d in dims:
         count *= input.shape[d]
-    if unbiased:
-        count = count - 1
-    return out / count
+    eff_corr = float(correction) if correction is not None else (1.0 if unbiased else 0.0)
+    denom = float(count) - eff_corr
+    if denom < 0.0:
+        denom = 0.0
+    return out / denom
 
 
 def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
@@ -280,10 +294,11 @@ def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     _owner = _import_module(__package__)
     if axis is not None:
         dim = axis
-    biased = _owner._correction_to_unbiased(unbiased, correction)
+    corr_val = _resolve_correction(unbiased, correction, "var")
+    biased = corr_val != 0.0
     kept = bool(keepdim) or bool(keepdims)
-    if isinstance(dim, int):
-        corr_val = (float(correction) if correction is not None else (1.0 if biased else 0.0))
+    is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
+    if isinstance(dim, int) and not is_complex:
         fast_v = _try_fast_var_std(_owner.jt, input, dim, corr_val, kept, False)
         if fast_v is not None:
             return fast_v
@@ -293,8 +308,10 @@ def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
         if fast is not None:
             return fast
     if isinstance(dim, (list, tuple)):
-        return _owner._multidim_var(input, dim, biased, kept)
-    return _owner._NATIVE_VAR_METHOD(input, dim=dim, unbiased=biased, keepdims=kept)
+        return _owner._multidim_var(input, dim, biased, kept, correction=corr_val)
+    return _owner._NATIVE_VAR_METHOD(
+        input, dim=dim, unbiased=(corr_val == 1.0), keepdims=kept, correction=corr_val
+    )
 
 
 def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
@@ -302,15 +319,16 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     """Return Torch's standard deviation, derived from ``var``.
 
     jittor's native std is hardcoded unbiased AND floors at
-    ``maximum(1e-6)``, which torch does not, so take the square root here.
+    ``maximum(1e-6)``, which torch does not, so take the zero-safe square root here.
     """
     from importlib import import_module as _import_module
+    from jittor._core.var import _std_sqrt
     _owner = _import_module(__package__)
     eff_dim = axis if axis is not None else dim
-    if isinstance(eff_dim, int):
-        biased = _owner._correction_to_unbiased(unbiased, correction)
+    corr_val = _resolve_correction(unbiased, correction, "std")
+    is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
+    if isinstance(eff_dim, int) and not is_complex:
         kept = bool(keepdim) or bool(keepdims)
-        corr_val = (float(correction) if correction is not None else (1.0 if biased else 0.0))
         fast_s = _try_fast_var_std(_owner.jt, input, eff_dim, corr_val, kept, True)
         if fast_s is not None:
             return fast_s
@@ -319,5 +337,8 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
         fast = try_dispatch("math.var_std_lastdim", input, eff_dim, corr_val, kept, True)
         if fast is not None:
             return fast
-    return _owner.var(input, dim=dim, unbiased=unbiased, keepdim=keepdim,
-               keepdims=keepdims, correction=correction, axis=axis).sqrt()
+    variance = _owner.var(
+        input, dim=dim, unbiased=unbiased, keepdim=keepdim,
+        keepdims=keepdims, correction=correction, axis=axis,
+    )
+    return _std_sqrt(variance)
