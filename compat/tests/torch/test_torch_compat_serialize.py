@@ -653,6 +653,31 @@ class TestRawNativePortable(Base):
             self.ae(only.numpy(), [1, 2, 3, 4])
         both_devices(body)
 
+    def test_raw_sole_prefix_and_empty_survivors_preserve_backing_bytes(self):
+        import gc
+        def body(dev):
+            ref = np.arange(16, dtype=np.float32)
+            ref.view(np.uint32)[-2:] = [0x80000000, 0x7fc01234]
+            for count in (4, 0):
+                with self.subTest(device=dev, count=count):
+                    root = jt.array(ref)
+                    view = root[:count]
+                    view.sync()
+                    del root
+                    gc.collect()
+                    self.assertIsNone(view._storage_view_base_object())
+                    self.assertEqual(int(view._storage_offset()), 0)
+                    self.assertTrue(view._storage_is_contiguous())
+                    original = view._storage_flat_view()
+                    self.assertEqual(original.numpy().tobytes(), ref.tobytes())
+                    del original
+                    restored = self._roundtrip({'view': view}, dev)['view']
+                    flat = restored._storage_flat_view()
+                    self.assertEqual(int(flat.numel()) * int(flat.element_size()), ref.nbytes)
+                    self.assertEqual(flat.numpy().tobytes(), ref.tobytes())
+                    self.ae(restored.numpy(), ref[:count])
+        both_devices(body)
+
     def test_raw_wide_and_dtype_views_preserve_physical_bytes(self):
         def body(dev):
             samples = [

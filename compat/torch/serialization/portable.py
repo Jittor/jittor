@@ -51,7 +51,7 @@ class _StorageLayout:
         self.device = str(getattr(owner, "device", "cpu"))
         self.frontend = isinstance(owner, get_install_context(jt).target_namespace.Tensor)
         self.storage = owner.untyped_storage() if self.frontend else None
-        self.empty_carrier = None
+        self.carrier = None
         if self.frontend:
             self.stride = tuple(int(s) for s in owner.stride())
             self.offset = int(owner.storage_offset())
@@ -65,6 +65,12 @@ class _StorageLayout:
                 self.offset + 1 + sum(max(0, (int(n) - 1) * s)
                                       for n, s in zip(owner.shape, self.stride))))
 
+    def flat(self):
+        if self.carrier is None:
+            flat_fn = getattr(self.owner, "_storage_flat_view", None)
+            self.carrier = flat_fn() if callable(flat_fn) else self.owner
+        return self.carrier
+
     def origin(self):
         if getattr(self.owner, "is_meta", False):
             return 0
@@ -74,9 +80,7 @@ class _StorageLayout:
             # Independent empty allocations can share a nonzero allocator
             # sentinel. Only an empty view with real backing bytes has a
             # physical origin suitable for alias grouping.
-            if self.empty_carrier is None:
-                self.empty_carrier = self.owner._storage_flat_view()
-            if int(self.empty_carrier.numel()) == 0:
+            if int(self.flat().numel()) == 0:
                 return 0
         jt.graph_replay_barrier(
             "checkpoint storage exposes storage to an external consumer")
@@ -331,6 +335,7 @@ def _snapshot_tensors(obj):
     for v in snapshot.tensors:
         root = _storage_root(v)
         info = layout(v)
+        native_carrier = layout(info.flat()) if not info.frontend else None
         v_ptr = info.origin()
         r_ptr = layout(root).origin()
         if root is not v:
@@ -347,6 +352,9 @@ def _snapshot_tensors(obj):
                 or info.offset != 0
                 or getattr(v, "_jittor_torch_meta_layout", None) is not None
                 or not info.contiguous
+                # A sole surviving prefix (including an empty prefix) still
+                # owns backing bytes after its Python parent is released.
+                or (native_carrier is not None and native_carrier.nbytes > info.nbytes)
                 or (not info.frontend and info.dtype == "bfloat16")):
             view_groups.add(gkey)
     shared_groups = {gk for gk, members in group_members.items() if len(members) > 1} | view_groups
@@ -369,8 +377,7 @@ def _snapshot_tensors(obj):
                 layout(t).contiguous,
             ),
         )
-        flat_fn = getattr(best, "_storage_flat_view", None)
-        flat_var = flat_fn() if callable(flat_fn) else best
+        flat_var = layout(best).flat()
         flat_layout = layout(flat_var)
         required = max(layout(v).nbytes for v, _ in group_members[gkey])
         if (flat_layout.offset != 0 or not flat_layout.contiguous
