@@ -262,6 +262,8 @@ def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
     gradient flows through them: a kept Var must not carry one step's
     graph into the next.
     """
+    weight = 1.0 if weight is None else weight
+    bias = 0.0 if bias is None else bias
     tracked = isinstance(running_var, jt.Var) and isinstance(running_mean, jt.Var)
     inputs = (weight, bias, running_mean, running_var)
     keep = tracked and (jt.flags.no_grad or all(
@@ -301,6 +303,8 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     were separate transcriptions and this one never reached the fused CUDA
     kernel in training mode.
     """
+    weight = 1.0 if weight is None else weight
+    bias = 0.0 if bias is None else bias
     num_features = next((int(v.shape[0]) for v in (running_mean, weight)
                          if isinstance(v, jt.Var)), None)
     _check_batch_norm_input(x, num_features, "batch_norm")
@@ -376,13 +380,12 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
     # (overriding the composite path inside execute).
     class _LN(jt.Function):
         def _run_call(self, *inputs):
-            if cpu_bf16_affine:
-                # New holders retain the original graph for higher derivatives
-                # and survive caller assign/rebinding. Public reshape is a
-                # replayable view and a direct Python reference is mutable.
-                self.saved = tuple(jt.ops.reshape(value, value.shape)
-                                   if isinstance(value, jt.Var) else value
-                                   for value in inputs)
+            # New holders retain the original graph for higher derivatives
+            # and survive caller assign/rebinding. Public reshape is a
+            # replayable view and a direct Python reference is mutable.
+            self.saved = tuple(jt.ops.reshape(value, value.shape)
+                               if isinstance(value, jt.Var) else value
+                               for value in inputs)
             return super()._run_call(*inputs)
 
         def execute(self, x, weight=1.0, bias=0.0):
@@ -440,8 +443,17 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
                 if isinstance(bias, jt.Var):
                     db = (g.sum(outer) if outer else g).cast(bias.dtype)
                 return dx, dw, db
-            # dL/dx = rstd*(g - mean(g) - xhat*mean(g*xhat)) over the normalized dims
-            xhat, rstd = self.xhat, self.rstd
+            # dL/dx = rstd*(g - mean(g) - xhat*mean(g*xhat)) over the normalized dims.
+            # When higher-order gradients can be requested (no_grad is False),
+            # recompute statistics from the differentiable saved input so second
+            # derivatives capture the dependence of xhat and rstd on x.
+            if jt.flags.no_grad:
+                xhat, rstd = self.xhat, self.rstd
+            else:
+                x_in = self.saved[0]
+                if self.narrow_dtype is not None:
+                    x_in = x_in.float32()
+                _, rstd, xhat = _ln_statistics(x_in, dims, eps)
             # Same reason as the forward: the saved `xhat`/`rstd` are float32
             # for a half input, so the seed joins them there rather than
             # dragging the whole closed form down to the input's width.
@@ -481,6 +493,8 @@ def group_norm(x,
     else:
         output_shape = (N, C)
     assert C % num_groups == 0
+    weight = 1.0 if weight is None else weight
+    bias = 0.0 if bias is None else bias
     backend = _backend_hooks.group_norm_cuda or _group_norm_cuda
     fast = _restore_half_dtype(backend(x, num_groups, weight, bias, eps), x)
     if fast is not None:

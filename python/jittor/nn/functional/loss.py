@@ -340,6 +340,81 @@ def huber_loss(input, target, reduction="mean", delta=1.0):
     return _reduce(loss, reduction)
 
 
+def _reduce_broadcast_grad(grad, target_shape):
+    target_shape = tuple(int(s) for s in target_shape)
+    if tuple(int(s) for s in grad.shape) == target_shape:
+        return grad
+    while len(grad.shape) > len(target_shape):
+        grad = grad.sum(0)
+    for axis, size in enumerate(target_shape):
+        if size == 1 and int(grad.shape[axis]) != 1:
+            grad = grad.sum(axis, keepdims=True)
+    return grad
+
+
+class _BinaryCrossEntropy(jt.Function):
+    """Per-element BCE with PyTorch's clamped forward log and 1e-12 backward floor."""
+
+    def _run_call(self, x, target):
+        self.saved = (jt.ops.reshape(x, x.shape), jt.ops.reshape(target, target.shape))
+        return super()._run_call(x, target)
+
+    def execute(self, x, target):
+        narrow = _jittor_dtype_name(x.dtype) in ("float16", "bfloat16")
+        self.narrow_dtype = x.dtype if narrow else None
+        if narrow:
+            x_c = x.float32()
+            t_c = target.float32()
+        else:
+            x_c = x
+            t_c = target if _jittor_dtype_name(target.dtype) == _jittor_dtype_name(x.dtype) else target.cast(x.dtype)
+        log_input = jt.maximum(jt.log(jt.maximum(x_c, 1e-44)), -100.0)
+        log_inverse = jt.maximum(jt.log(jt.maximum(1.0 - x_c, 1e-44)), -100.0)
+        out = -(t_c * log_input + (1.0 - t_c) * log_inverse)
+        return out.cast(self.narrow_dtype) if narrow else out
+
+    def grad(self, g):
+        x, target = self.saved
+        narrow = self.narrow_dtype is not None
+        x_c = x.float32() if narrow else x
+        t_c = target.float32() if narrow else (
+            target if _jittor_dtype_name(target.dtype) == _jittor_dtype_name(x_c.dtype) else target.cast(x_c.dtype)
+        )
+        g_c = g.float32() if narrow else (
+            g if _jittor_dtype_name(g.dtype) == _jittor_dtype_name(x_c.dtype) else g.cast(x_c.dtype)
+        )
+        omx = 1.0 - x_c
+        dx = None
+        if not x.is_stop_grad():
+            denom = jt.maximum(x_c * omx, 1e-12)
+            dx = _reduce_broadcast_grad(g_c * (x_c - t_c) / denom, x.shape)
+            if narrow:
+                dx = dx.cast(x.dtype)
+        dt = None
+        if not target.is_stop_grad():
+            log_input = jt.maximum(jt.log(jt.maximum(x_c, 1e-44)), -100.0)
+            log_inverse = jt.maximum(jt.log(jt.maximum(omx, 1e-44)), -100.0)
+            dt = _reduce_broadcast_grad(g_c * (log_inverse - log_input), target.shape)
+            if _jittor_dtype_name(dt.dtype) != _jittor_dtype_name(target.dtype):
+                dt = dt.cast(target.dtype)
+        return dx, dt
+
+
+class _StableSoftplusNeg(jt.Function):
+    """Numerically stable ``log(1 + exp(-x))`` with smooth analytical derivative at ``x == 0``."""
+
+    def _run_call(self, x):
+        self.saved_x = jt.ops.reshape(x, x.shape)
+        return super()._run_call(x)
+
+    def execute(self, x):
+        max_val = jt.maximum(-x, 0.0)
+        return max_val + jt.log1p((-jt.abs(x)).exp())
+
+    def grad(self, g):
+        return -g * jt.sigmoid(-self.saved_x)
+
+
 def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=None,
                         reduction="mean"):
     """Binary cross entropy for probabilities in ``[0, 1]``."""
@@ -349,9 +424,9 @@ def binary_cross_entropy(input, target, weight=None, size_average=None, reduce=N
         res = _try_backend_loss(input, target, 2, 1.0, _RED_MODE[reduction])
         if res is not None:
             return res
-    log_input = jt.maximum(jt.log(jt.maximum(input, 1e-44)), -100.0)
-    log_inverse = jt.maximum(jt.log(jt.maximum(1.0 - input, 1e-44)), -100.0)
-    loss = -(target * log_input + (1.0 - target) * log_inverse)
+    if not isinstance(target, jt.Var):
+        target = jt.array(target, dtype=input.dtype)
+    loss = _BinaryCrossEntropy.apply(input, target)
     if weight is not None:
         loss = loss * weight
     return _reduce(loss, reduction)
@@ -525,13 +600,12 @@ def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=Non
     # large finite wrong-sign logits retain accurate loss and non-zero gradients.
     clamped = jt.minimum(jt.maximum(output, -50.0), 50.0)
     output = jt.ternary(jt.isfinite(output), output, clamped)
-    max_val = jt.maximum(-output, 0.0)
-    log_term = jt.log1p((-jt.abs(output)).exp())
+    softplus_neg = _StableSoftplusNeg.apply(output)
     if pos_weight is not None:
         log_weight = (pos_weight-1)*target + 1
-        loss = (1-target)*output + log_weight * (log_term + max_val)
+        loss = (1-target)*output + log_weight * softplus_neg
     else:
-        loss = (1-target)*output + max_val + log_term
+        loss = (1-target)*output + softplus_neg
     if weight is not None:
         loss *=weight
 

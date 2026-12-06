@@ -707,6 +707,28 @@ def _resize_bilinear_bwd_code(dout, in_shape, align_corners, tf_mode):
     return dx_acc.cast(dout.dtype) if acc_dtype != dname else dx_acc
 
 
+class _ResizeBilinear2dBwdCuda(jt.Function):
+    def __init__(self, in_shape, out_h, out_w, align_corners, tf_mode):
+        self.in_shape = in_shape
+        self.out_h = out_h
+        self.out_w = out_w
+        self.align_corners = align_corners
+        self.tf_mode = tf_mode
+
+    def execute(self, dout):
+        return _resize_bilinear_bwd_code(
+            dout.contiguous(), self.in_shape, self.align_corners, self.tf_mode
+        )
+
+    def grad(self, ddx):
+        if ddx is None:
+            return None
+        with device_scope_like(ddx):
+            return _ResizeBilinear2dCuda(
+                self.out_h, self.out_w, self.align_corners, self.tf_mode
+            )(ddx)
+
+
 class _ResizeBilinear2dCuda(jt.Function):
     def __init__(self, out_h, out_w, align_corners, tf_mode):
         self.out_h = out_h
@@ -724,9 +746,13 @@ class _ResizeBilinear2dCuda(jt.Function):
         if dout is None:
             return None
         with device_scope_like(dout):
-            return _resize_bilinear_bwd_code(
-                dout.contiguous(), self.in_shape, self.align_corners, self.tf_mode
-            )
+            if jt.flags.no_grad:
+                return _resize_bilinear_bwd_code(
+                    dout.contiguous(), self.in_shape, self.align_corners, self.tf_mode
+                )
+            return _ResizeBilinear2dBwdCuda(
+                self.in_shape, self.out_h, self.out_w, self.align_corners, self.tf_mode
+            )(dout)
 
 
 def _nearest2x_nhwc_fwd_code(source):

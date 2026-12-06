@@ -732,14 +732,26 @@ class ConvTranspose1d(nn.Module):
 
     reset_parameters = _conv_reset_parameters
 
-    def execute(self, x):
+    def execute(self, x, output_size=None):
         import jittor as _jt2
         from jittor.nn.functional._amp import bias_for_compute_dtype
+        from jittor.nn.functional.convolution_transpose import _compute_output_padding
+        unbatched = x.dim() == 2
+        if unbatched:
+            x = x.unsqueeze(0)
+        eff_op = (
+            _compute_output_padding(
+                x.shape[2:], output_size, self.stride, self.padding,
+                self.kernel_size, 1, self.dilation,
+            )[0]
+            if output_size is not None
+            else self.output_padding[0]
+        )
         x2 = x.unsqueeze(2)                       # (N,Cin,1,L)
         w2 = self.weight.unsqueeze(2)             # (Cin,Cout/g,1,K)
         y = _jt2.nn.conv_transpose2d(
             x2, w2, None, (1, self.stride[0]), (0, self.padding[0]),
-            (0, self.output_padding[0]), self.groups, (1, self.dilation[0]))
+            (0, eff_op), self.groups, (1, self.dilation[0]))
         y = y.squeeze(2)                          # (N,Cout,Lout)
         if self.bias is not None:
             # The bias is added here rather than inside the fused conv, so it
@@ -747,7 +759,7 @@ class ConvTranspose1d(nn.Module):
             # the fp16 result back to float32. See
             # `jittor.nn.functional._amp`.
             y = y + bias_for_compute_dtype(y, self.bias).broadcast(y.shape, [0, 2])
-        return y
+        return y.squeeze(0) if unbatched else y
 
 
 def _local_response_norm(input, size, alpha=1e-4, beta=0.75, k=1.0):
@@ -1504,8 +1516,7 @@ class _Reduction:
 def _adaptive_max_pool2d(input, output_size, return_indices=False):
     _context = get_install_context(jt)
     nn = _context.target_namespace.nn
-    out = nn.AdaptiveMaxPool2d(output_size)(input)
-    return (out, None) if return_indices else out
+    return nn.AdaptiveMaxPool2d(output_size, return_indices=return_indices)(input)
 
 
 @_fx_wrap

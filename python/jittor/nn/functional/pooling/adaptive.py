@@ -4,6 +4,8 @@ import math
 import operator
 import numpy as np
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like
 from ._checks import expect_rank
 from .core_3d import _triple
 from .entrypoints import max_pool2d, max_pool3d
@@ -41,12 +43,17 @@ def _normalize_adaptive_output_size(x, output_size, spatial_rank, api):
 
 
 def _max_overflow_value(dtype):
-    dname = str(dtype)
+    dname = _jittor_dtype_name(dtype)
     if dname in ("float16", "bfloat16", "float32", "float64"):
         return float("-inf")
     if dname == "bool":
         return False
     return int(np.iinfo(np.dtype(dname)).min)
+
+
+def _argmax_indices(x, dim):
+    res = jt.argmax(x, dim)
+    return res[0] if isinstance(res, tuple) else res
 
 
 def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
@@ -68,7 +75,7 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
             y = x.reduce("maximum", spatial_dims, keepdims=True)
             return y.squeeze(0) if unbatched else y
         flat_spatial = x.reshape([x.shape[0], x.shape[1], -1])
-        win_idx, _ = flat_spatial.argmax(-1)
+        win_idx = _argmax_indices(flat_spatial, -1)
         y = flat_spatial.gather(-1, win_idx.unsqueeze(-1)).reshape(
             [x.shape[0], x.shape[1]] + [1] * spatial_rank
         )
@@ -97,7 +104,7 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
             )
             return y.squeeze(0) if unbatched else y
         flat_win = windowed.reshape([N, C] + list(out_sizes) + [-1])
-        win_idx, _ = flat_win.argmax(-1)
+        win_idx = _argmax_indices(flat_win, -1)
         y = flat_win.gather(-1, win_idx.unsqueeze(-1)).squeeze(-1)
         return y.squeeze(0) if unbatched else y
 
@@ -107,13 +114,14 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     starts = []
     lengths = []
     max_ks = []
-    for in_s, out_s in zip(in_sizes, out_sizes):
-        st = [(i * in_s) // out_s for i in range(out_s)]
-        en = [((i + 1) * in_s + out_s - 1) // out_s for i in range(out_s)]
-        ln = [e - s for s, e in zip(st, en)]
-        starts.append(jt.array(st, dtype="int32"))
-        lengths.append(jt.array(ln, dtype="int32"))
-        max_ks.append(max(ln))
+    with device_scope_like(x, prefer_reference=True):
+        for in_s, out_s in zip(in_sizes, out_sizes):
+            st = [(i * in_s) // out_s for i in range(out_s)]
+            en = [((i + 1) * in_s + out_s - 1) // out_s for i in range(out_s)]
+            ln = [e - s for s, e in zip(st, en)]
+            starts.append(jt.array(st, dtype="int32"))
+            lengths.append(jt.array(ln, dtype="int32"))
+            max_ks.append(max(ln))
 
     extras = starts + lengths
     window_shape = [N, C] + list(out_sizes) + max_ks
@@ -139,7 +147,7 @@ def _adaptive_max_pool_nd(x, output_size, spatial_rank, return_indices, api):
     for k in max_ks:
         win_vol *= k
     flat_win = windowed.reshape([N, C] + list(out_sizes) + [win_vol])
-    local_idx, _ = flat_win.argmax(-1)
+    local_idx = _argmax_indices(flat_win, -1)
     y = flat_win.gather(-1, local_idx.unsqueeze(-1)).squeeze(-1)
     if not return_indices:
         return y.squeeze(0) if unbatched else y
@@ -185,13 +193,14 @@ def _adaptive_avg_pool3d_general(x, output_size):
     in_sizes = (D, H, W)
     out_sizes = (od, oh, ow)
     starts, lengths, max_ks = [], [], []
-    for in_s, out_s in zip(in_sizes, out_sizes):
-        st = [(i * in_s) // out_s for i in range(out_s)]
-        en = [((i + 1) * in_s + out_s - 1) // out_s for i in range(out_s)]
-        ln = [e - s for s, e in zip(st, en)]
-        starts.append(jt.array(st, dtype="int32"))
-        lengths.append(jt.array(ln, dtype="int32"))
-        max_ks.append(max(ln))
+    with device_scope_like(x, prefer_reference=True):
+        for in_s, out_s in zip(in_sizes, out_sizes):
+            st = [(i * in_s) // out_s for i in range(out_s)]
+            en = [((i + 1) * in_s + out_s - 1) // out_s for i in range(out_s)]
+            ln = [e - s for s, e in zip(st, en)]
+            starts.append(jt.array(st, dtype="int32"))
+            lengths.append(jt.array(ln, dtype="int32"))
+            max_ks.append(max(ln))
     extras = starts + lengths
     windowed = x.reindex(
         [N, C, od, oh, ow] + max_ks,
@@ -205,7 +214,7 @@ def _adaptive_avg_pool3d_general(x, output_size):
         * lengths[1].reshape((1, 1, 1, oh, 1))
         * lengths[2].reshape((1, 1, 1, 1, ow))
     )
-    if str(x.dtype) in ("float16", "bfloat16"):
+    if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         y = (windowed.float32().reduce("sum", [5, 6, 7]) / counts.float32()).cast(x.dtype)
     else:
         y = windowed.reduce("sum", [5, 6, 7]) / counts.cast(x.dtype)

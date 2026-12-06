@@ -2,7 +2,9 @@
 
 import math
 import jittor as jt
+from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import backend_op
+from .average import _window_counts
 
 _BACKEND_AVG_POOL = backend_op("avg_pool")
 _BACKEND_MAX_POOL = backend_op("max_pool")
@@ -139,7 +141,12 @@ def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding
     idx = ["i0", "i1", f"i2*{s}+i3-{p}"]
     summed = x.reindex([N, C, lo, k], idx, overflow_value=0.0).reduce("add", [3])
     if count_include_pad:
-        return summed / k
+        counts = _window_counts(L, k, s, p, lo, True)
+        if all(c == k for c in counts):
+            return summed / k
+        with device_scope_like(x, prefer_reference=True):
+            divisor = jt.array(counts).reshape([1, 1, lo]).cast(summed.dtype)
+        return summed / divisor
     # denominator = count of real (non-pad) elements per window
     ones = jt.ones([N, C, L]).reindex([N, C, lo, k], idx, overflow_value=0.0)
     return summed / ones.reduce("add", [3]).maximum(1.0)
