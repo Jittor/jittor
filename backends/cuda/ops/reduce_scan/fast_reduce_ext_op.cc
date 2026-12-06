@@ -125,9 +125,11 @@ VarPtr FastReduceExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     Var* of = out_v;
     if (widen) {
         xf_h = make_unary(x, ns_float32);
-        of_h = make_unary(out_v, ns_float32);
         xf = xf_h.ptr;
-        of = of_h.ptr;
+        if (kind == 1 || kind == 2 || kind == 4) {
+            of_h = make_unary(out_v, ns_float32);
+            of = of_h.ptr;
+        }
         if (dout->dtype() != ns_float32) {
             df_h = make_unary(dout, ns_float32);
             df = df_h.ptr;

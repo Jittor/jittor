@@ -206,7 +206,7 @@ struct Var final : Node {
         if (src_cap < 0 && x->num >= 0) {
             int64 span = x->storage_span_bytes();
             int64 off = static_cast<int64>(x->storage_offset_bytes);
-            if (span >= 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
+            if (span > 0 && off >= 0 && off <= std::numeric_limits<int64>::max() - span)
                 src_cap = off + span;
         }
         if (src_cap >= 0 && src_cap > storage_capacity_bytes)

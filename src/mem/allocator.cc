@@ -357,6 +357,7 @@ static void migrate_empty_var(Var* var, Allocator* allocator) {
     if (var->mem_ptr && var->allocator)
         var->allocator->free(var->mem_ptr, var->storage_span_bytes(), var->allocation);
     var->mem_ptr = target.ptr;
+    var->storage_capacity_bytes = 0;
     var->allocation = target.allocation;
     var->allocator = target.allocator;
     target.ptr = nullptr;
@@ -376,6 +377,14 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
     // the pin here, outside the ring lock, keeps the documented order: the
     // ring lock never waits for the graph mutation lock.
     VarPtr var_hold(var);
+    auto member_end = [](Var* m) -> char* {
+        char* mp = (char*)m->mem_ptr;
+        size_t span = static_cast<size_t>(m->storage_span_bytes());
+        if (span > 0) return mp + span;
+        size_t cap = m->storage_capacity_bytes > 0
+            ? static_cast<size_t>(m->storage_capacity_bytes) : 0;
+        return mp + cap;
+    };
     for (;;) {
         Allocator* old_allocator;
         size_t old_allocation;
@@ -436,11 +445,12 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
                 return false;
             }
             base = (char*)var->mem_ptr;
-            char* end = base + var->storage_span_bytes();
+            char* end = member_end(var);
             for (auto* v : members) {
                 char* vp = (char*)v->mem_ptr;
                 if (vp < base) base = vp;
-                if (vp + v->storage_span_bytes() > end) end = vp + v->storage_span_bytes();
+                char* ve = member_end(v);
+                if (ve > end) end = ve;
             }
             total = end - base;
             // Pin the old block's bytes across the unlocked copy below. One
@@ -496,7 +506,7 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
                 if (v->mem_ptr && v->allocator == old_allocator
                         && v->allocation == old_allocation) {
                     char* vp = (char*)v->mem_ptr;
-                    if (vp < base || vp + v->storage_span_bytes() > base + total) {
+                    if (vp < base || member_end(v) > base + total) {
                         // The ring grew past the block that was copied (or a
                         // member moved): the copy cannot describe it.
                         valid = false;
@@ -540,7 +550,8 @@ static bool migrate_group(Var* var, Allocator* allocator, bool to_gpu) {
         for (size_t i=0; i<members.size(); i++) {
             auto* v = members[i];
             v->mem_ptr = (char*)a.ptr + offsets[i];
-            v->storage_offset_bytes = offsets[i];
+            if (v->storage_span_bytes() > 0)
+                v->storage_offset_bytes = offsets[i];
             v->storage_capacity_bytes = static_cast<int64>(a.size);
             v->allocation = a.allocation;
             v->allocator = allocator;
@@ -560,11 +571,19 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
     if (!var->allocator || !var->allocator->is_managed())
         allocator = cpu_allocator;
     #endif
-    if (var->storage_span_bytes() == 0) {
-        migrate_empty_var(var, allocator);
+    if (!save_mem) {
+        #ifdef HAS_ACCELERATOR
+        if (!var->allocator || !var->allocator->is_cuda()) return;
+        if (var->allocator != &delay_free && var->allocator->is_managed()) return;
+        #else
         return;
+        #endif
     }
     if (save_mem) {
+        if (var->storage_span_bytes() == 0) {
+            migrate_empty_var(var, allocator);
+            return;
+        }
         if (swap_timestamp != var->tflag) {
             TraversalEpoch epoch("migrate_to_cpu");
             swap_timestamp = epoch.stamp;
@@ -576,18 +595,30 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
         return;
     }
     #ifdef HAS_ACCELERATOR
-    // An aliased var can only move together with the rest of its group; if it
-    // turns out not to be aliased after all, migrate_group says so and the
-    // plain path below runs instead (see migrate_group).
+    // An aliased var (including a backed empty view) can only move together
+    // with the rest of its group; if it turns out not to be aliased after all,
+    // migrate_group says so and the plain path below runs instead.
     if (PREDICT_BRANCH_NOT_TAKEN(var->share_next != nullptr)
-        && var->mem_ptr && var->allocator->is_cuda()
+        && var->mem_ptr && var->allocator && var->allocator->is_cuda()
         && (var->allocator == &delay_free || !var->allocator->is_managed())
         && migrate_group(var, allocator, false))
         return;
+    const bool backed_empty = var->storage_span_bytes() == 0
+        && var->mem_ptr && var->storage_capacity_bytes > 0;
+    if (var->storage_span_bytes() == 0 && !backed_empty) {
+        migrate_empty_var(var, allocator);
+        return;
+    }
+    const size_t move_bytes = backed_empty
+        ? static_cast<size_t>(var->storage_capacity_bytes)
+        : static_cast<size_t>(var->storage_span_bytes());
     if (var->allocator == &delay_free) {
         delay_free.migrate_to_cpu(
-            var->mem_ptr, var->allocation, var->storage_span_bytes(), allocator
+            var->mem_ptr, var->allocation, move_bytes, allocator
         );
+        if (!backed_empty)
+            var->storage_offset_bytes = 0;
+        var->storage_capacity_bytes = static_cast<int64>(move_bytes);
         var->allocator = allocator;
     } else
     if (!var->allocator->is_managed()) {
@@ -595,14 +626,16 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
         // must be a device allocator. Issue the copy with the var's own
         // device current, so it is ordered after the kernels that produced it
         // rather than after whatever the current device happens to be running.
-        Allocation a(allocator, var->storage_span_bytes());
+        Allocation a(allocator, move_bytes);
         // backend_copy releases the GIL only for its blocking SDK call;
         // allocation and release bookkeeping stay under the GIL.
         backend_copy(a.ptr, allocation_device(allocator), var->mem_ptr,
-                     allocation_device(var->allocator), var->storage_span_bytes());
+                     allocation_device(var->allocator), move_bytes);
         var->allocator->free(var->mem_ptr, var->storage_span_bytes(), var->allocation);
         var->mem_ptr = a.ptr;
-        var->storage_offset_bytes = 0;
+        if (!backed_empty)
+            var->storage_offset_bytes = 0;
+        var->storage_capacity_bytes = static_cast<int64>(a.size);
         var->allocation = a.allocation;
         var->allocator = a.allocator;
         a.ptr = nullptr;
@@ -614,11 +647,14 @@ void migrate_to_cpu(Var* var, Allocator* allocator) {
 void migrate_to_gpu(Var* var, Allocator* allocator) {
     #ifdef HAS_ACCELERATOR
     // only happend when not using use_cuda_managed_allocator
-    if (var->storage_span_bytes() == 0) {
-        migrate_empty_var(var, allocator);
+    if (!save_mem && var->allocator && var->allocator->is_cuda()
+            && var->allocator == allocator)
         return;
-    }
     if (save_mem) {
+        if (var->storage_span_bytes() == 0) {
+            migrate_empty_var(var, allocator);
+            return;
+        }
         if (swap_timestamp != var->tflag) {
             TraversalEpoch epoch("migrate_to_gpu");
             swap_timestamp = epoch.stamp;
@@ -629,18 +665,29 @@ void migrate_to_gpu(Var* var, Allocator* allocator) {
         move_with_swap(var, allocator, true);
         return;
     }
-    // aliased: all or nothing (see migrate_group)
+    // aliased: all or nothing (see migrate_group), including backed empty views
     if (PREDICT_BRANCH_NOT_TAKEN(var->share_next != nullptr)
         && var->mem_ptr && migrate_group(var, allocator, true))
         return;
-    Allocation a(allocator, var->storage_span_bytes());
+    const bool backed_empty = var->storage_span_bytes() == 0
+        && var->mem_ptr && var->storage_capacity_bytes > 0;
+    if (var->storage_span_bytes() == 0 && !backed_empty) {
+        migrate_empty_var(var, allocator);
+        return;
+    }
+    const size_t move_bytes = backed_empty
+        ? static_cast<size_t>(var->storage_capacity_bytes)
+        : static_cast<size_t>(var->storage_span_bytes());
+    Allocation a(allocator, move_bytes);
     // Upload onto the pool's own device: a cache hit inside the pool skips
     // cudaMalloc, so the current device is not guaranteed to be right here.
     backend_copy(a.ptr, allocation_device(allocator), var->mem_ptr,
-                 allocation_device(var->allocator), var->storage_span_bytes());
+                 allocation_device(var->allocator), move_bytes);
     var->allocator->free(var->mem_ptr, var->storage_span_bytes(), var->allocation);
     var->mem_ptr = a.ptr;
-    var->storage_offset_bytes = 0;
+    if (!backed_empty)
+        var->storage_offset_bytes = 0;
+    var->storage_capacity_bytes = static_cast<int64>(a.size);
     var->allocation = a.allocation;
     var->allocator = a.allocator;
     a.ptr = nullptr;

@@ -83,7 +83,8 @@ __device__ __forceinline__ float jt_gelu_fwd(float v) {
 _GELU_EXACT_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_gelu_exact_bwd(float dy, float v) {
     float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865476f));
-    float pdf = 0.3989422804014327f * __expf(-0.5f * v * v);
+    float pdf = 0.3989422804014327f
+        * ((sizeof(in0_type) == 2) ? __expf(-0.5f * v * v) : expf(-0.5f * v * v));
     return dy * fmaf(v, pdf, cdf);
 }
 """
@@ -238,12 +239,13 @@ _GELU_BIAS_BACKWARD = (_GELU_EXACT_DERIVATIVE
 _GELU_TANH_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_fast_tanhf(float x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-#else
-    return tanhf(x);
+    if constexpr (sizeof(in0_type) == 2) {
+        float y;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
 #endif
+    return tanhf(x);
 }
 __device__ __forceinline__ float jt_gelu_tanh_bwd(float dy, float v) {
     float v2 = v * v;
@@ -288,12 +290,13 @@ def _gelu_backward_bias_cuda(grad):
 _GELU_TANH_FWD = r"""
 __device__ __forceinline__ float jt_fast_tanhf(float x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-#else
-    return tanhf(x);
+    if constexpr (sizeof(in0_type) == 2) {
+        float y;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
 #endif
+    return tanhf(x);
 }
 __device__ __forceinline__ float jt_gelu_fwd(float v) {
     float inner = 0.7978845608028654f * fmaf(0.044715f * v * v, v, v);

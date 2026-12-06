@@ -737,7 +737,10 @@ public:
         // it merely to observe the first element's address.
         sync(true, false);
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
-        return (uint64)var->mem_ptr;
+        return var->mem_ptr
+            ? reinterpret_cast<uint64>(var->mem_ptr)
+                + (var->storage_span_bytes() == 0 ? var->storage_offset_bytes : 0)
+            : 0;
     }
 
     /**

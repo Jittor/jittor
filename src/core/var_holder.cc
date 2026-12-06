@@ -69,8 +69,9 @@ PyObject* new_var_data_owner(VarHolder* vh) {
     // it back to the device and release the host block exported by .data.
     // Hold that exact allocation independently of the Var's current storage.
     if (var->mem_ptr) {
-        CHECK(var->allocator->share_with(var->storage_span_bytes(),
-            var->allocation, var->storage_offset_bytes))
+        size_t span = static_cast<size_t>(var->storage_span_bytes());
+        CHECK(var->allocator->share_with(span,
+            var->allocation, span == 0 ? 0 : var->storage_offset_bytes))
             << "Cannot retain storage exported by Var.data";
         owner->allocation.ptr = var->mem_ptr;
         owner->allocation.allocation = var->allocation;
@@ -413,11 +414,25 @@ DataView VarHolder::data() {
                 sync_owned_vars({snapshot.var}, readback_waits_for_devices(), false);
                 snapshot.var->set_flag(VarFlags::_execution_failed, 0);
 #ifdef HAS_ACCELERATOR
-                migrate_to_cpu(snapshot.var, runtime_executor().allocator);
+                bool cuda_empty_readback = snapshot.var->storage_span_bytes() == 0
+                    && snapshot.var->allocator && snapshot.var->allocator->is_cuda()
+                    && !snapshot.var->allocator->is_managed();
+                if (!cuda_empty_readback)
+                    migrate_to_cpu(snapshot.var, runtime_executor().allocator);
+#else
+                constexpr bool cuda_empty_readback = false;
 #endif
                 if (snapshot.var == var) {
-                    view = {this, snapshot.var->mem_ptr, snapshot.var->shape,
-                            snapshot.var->dtype(), snapshot.var->storage_strides};
+                    if (cuda_empty_readback) {
+                        // Return a NumPy-owned empty host array rather than exposing
+                        // a device pointer through __array_interface__ or detaching
+                        // the tensor's CUDA backing allocation.
+                        view = {nullptr, nullptr, snapshot.var->shape,
+                                snapshot.var->dtype(), {}};
+                    } else {
+                        view = {this, snapshot.var->mem_ptr, snapshot.var->shape,
+                                snapshot.var->dtype(), snapshot.var->storage_strides};
+                    }
                     stable = true;
                 }
             }
@@ -1175,8 +1190,7 @@ VarHolder* VarHolder::storage_flat_view() {
     }
     size_t dsize = var->dsize();
     size_t span = (size_t)var->storage_span_bytes();
-    size_t reach = var->storage_offset_bytes + span;
-    size_t total_bytes = reach;
+    size_t total_bytes = span > 0 ? (var->storage_offset_bytes + span) : 0;
     if (var->storage_capacity_bytes >= 0)
         total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage_capacity_bytes));
     {
@@ -1184,7 +1198,9 @@ VarHolder* VarHolder::storage_flat_view() {
         for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
             if (peer->storage_capacity_bytes >= 0)
                 total_bytes = std::max(total_bytes, static_cast<size_t>(peer->storage_capacity_bytes));
-            total_bytes = std::max(total_bytes, peer->storage_offset_bytes + (size_t)peer->storage_span_bytes());
+            size_t peer_span = (size_t)peer->storage_span_bytes();
+            if (peer_span > 0)
+                total_bytes = std::max(total_bytes, peer->storage_offset_bytes + peer_span);
         }
     }
     if (total_bytes == 0) {
@@ -1212,7 +1228,9 @@ VarHolder* VarHolder::storage_flat_view() {
         flat->set_flag(VarFlags::_host_resident, var->flag(VarFlags::_host_resident));
         flat->set_stop_grad();
         flat->set_storage_version(var->storage_version_token());
-        flat->mem_ptr = ((char*)var->mem_ptr) - var->storage_offset_bytes;
+        flat->mem_ptr = span == 0
+            ? var->mem_ptr
+            : ((char*)var->mem_ptr) - var->storage_offset_bytes;
         flat->storage_offset_bytes = 0;
         flat->storage_capacity_bytes = static_cast<int64>(total_bytes);
         flat->allocation = var->allocation;
@@ -2395,15 +2413,21 @@ int64 VarHolder::physical_storage_numel() {
     if (view && view->physical_storage && view->base) {
         Var* base_var = view->base->var;
         cap_bytes = std::max(cap_bytes, base_var->storage_capacity_bytes);
-        int64 base_reach = static_cast<int64>(
-            base_var->storage_offset_bytes + static_cast<size_t>(base_var->storage_span_bytes()));
-        cap_bytes = std::max(cap_bytes, base_reach);
+        int64 base_span = base_var->storage_span_bytes();
+        if (base_span > 0) {
+            int64 base_reach = static_cast<int64>(
+                base_var->storage_offset_bytes + static_cast<size_t>(base_span));
+            cap_bytes = std::max(cap_bytes, base_reach);
+        }
         if (view->physical_root_bytes >= 0)
             cap_bytes = std::max(cap_bytes, view->physical_root_bytes);
     }
-    int64 reach_bytes = static_cast<int64>(
-        var->storage_offset_bytes + static_cast<size_t>(var->storage_span_bytes()));
-    if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
+    int64 self_span = var->storage_span_bytes();
+    if (self_span > 0) {
+        int64 reach_bytes = static_cast<int64>(
+            var->storage_offset_bytes + static_cast<size_t>(self_span));
+        if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
+    }
     return cap_bytes >= 0
         ? (cap_bytes / static_cast<int64>(elem_bytes))
         : (var->is_contiguous() ? var->num : 0);
@@ -2748,8 +2772,9 @@ void cleanup_storage_copies() {
 }
 
 void retain_copy_storage(Allocation& held, Var* var) {
-    USER_CHECK(var->allocator->share_with(var->storage_span_bytes(),
-        var->allocation, var->storage_offset_bytes))
+    size_t span = static_cast<size_t>(var->storage_span_bytes());
+    USER_CHECK(var->allocator->share_with(span,
+        var->allocation, span == 0 ? 0 : var->storage_offset_bytes))
         << "copy_into_async requires shareable storage";
     held.ptr = var->mem_ptr;
     held.allocation = var->allocation;
