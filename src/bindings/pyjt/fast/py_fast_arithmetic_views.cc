@@ -1139,9 +1139,15 @@ PyObject* fast_view(PyObject* self, PyObject* shape) {
     PyObject* items = shape;
     if (PyTuple_GET_SIZE(shape) == 1) {
         PyObject* first = PyTuple_GET_ITEM(shape, 0);
-        if (PyTuple_CheckExact(first) || PyList_CheckExact(first)) items = first;
+        // torch.Size is a tuple subclass. Its ordinary tuple iterator has
+        // the same integer-shape contract; a user-defined iterator keeps the
+        // established Python normalization path and its observable effects.
+        if (PyTuple_CheckExact(first) || PyList_CheckExact(first)
+                || (PyTuple_Check(first) && Py_TYPE(first)->tp_iter == PyTuple_Type.tp_iter))
+            items = first;
     }
     PyObjHolder seq(PySequence_Fast(items, "shape"));
+    if (!seq.obj) return nullptr;
     Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
     if (n == 0 || n > 10) return none();
     PyObject** values = PySequence_Fast_ITEMS(seq.obj);
