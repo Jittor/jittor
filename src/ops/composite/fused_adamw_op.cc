@@ -95,7 +95,14 @@ void FusedAdamwOp::jit_prepare(JK& jk) {
 // inputs' storage (see infer_shape), so the update is in place.
 namespace {
 constexpr int kTensors = 64;
+#if defined(IS_ROCM) && defined(BF16_STAGED)
+// Staged narrow updates have many live intermediates from the mandatory
+// per-expression rounding. Smaller blocks improve wave occupancy on ROCm
+// without changing the vectorized element arithmetic or storage boundaries.
+constexpr int kThreads = 256;
+#else
 constexpr int kThreads = 512;
+#endif
 constexpr int kPerThread = (sizeof(T) == 2 ? 8 : 4);
 constexpr int64 kPerBlock = (int64)kThreads * kPerThread;
 

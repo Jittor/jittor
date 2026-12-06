@@ -283,7 +283,11 @@ void HipblasMatmulOp::run() {
                 batches, hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT);
         };
         if (!trans_a && trans_b && c->dtype() == a->dtype() && a->is_contiguous()
-                && b->is_contiguous() && !c->is_stop_grad()
+                && b->is_contiguous()
+                // Backward may release an intermediate before its lazy GEMM
+                // runs (including executor replay). It is still a training
+                // product, unlike an output constructed under no_grad.
+                && (!c->is_stop_grad() || c->flag(VarFlags::_graph_freed))
                 && ((uintptr_t(a->mem_ptr) | uintptr_t(b->mem_ptr) | uintptr_t(c->mem_ptr)) & 15) == 0
                 && prefer_row_batch_trials(device, layout.rows, layout.columns, layout.inner)) {
             auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));

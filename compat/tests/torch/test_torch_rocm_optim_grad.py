@@ -177,9 +177,12 @@ def snap(tensor):
 
 def trajectory(*, compiled=False, unfused=False, rebind=False):
     rng = np.random.default_rng(173)
+    # Exercise scalar, 64-bit and 128-bit vector paths across multiple
+    # staged AdamW blocks, including an incomplete final block.
+    sizes = (1031, 4100, 8200)
     params = [torch.nn.Parameter(torch.tensor(rng.normal(0., .3, n).astype('float32'),
                                               device='cuda', dtype=torch.bfloat16))
-              for n in (19, 257, 1031)]
+              for n in sizes]
     opt = torch.optim.AdamW(params, lr=.013, weight_decay=.13, betas=(.853, .971), eps=.002,
                             **({'fused': False, 'foreach': False} if unfused else {}))
     group = opt.param_groups[0]
@@ -206,7 +209,7 @@ def trajectory(*, compiled=False, unfused=False, rebind=False):
             # The retained graph must not keep writing the preceding mapping.
             opt.state[params[1]]['exp_avg'] = torch.empty_like(params[1]).fill_(.03)
         inputs = [torch.tensor(rng.normal(0., .3, n).astype('float32'),
-                               device='cuda', dtype=torch.bfloat16) for n in (19,257,1031)]
+                               device='cuda', dtype=torch.bfloat16) for n in sizes]
         with jt.flag_scope(auto_graph_replay=0):
             loss, grads = run(*inputs)
         history.append([snap(loss), *map(snap, grads), *map(snap, params),

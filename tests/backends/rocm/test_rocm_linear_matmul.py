@@ -704,6 +704,25 @@ def test_narrow_training_row_batch_forward_and_vjp(dtype, rows, inner, cols):
 
 
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+def test_row_batch_lazy_released_training_graph(dtype):
+    rng = np.random.default_rng(174)
+    raw = rng.integers(-4, 5, size=(1024, 2048)).astype('float32') / 32
+    weight = rng.integers(-4, 5, size=(1024, 2048)).astype('float32') / 32
+    w = jt.array(weight).cast(dtype).stop_grad()
+    matmul = get_library_ops('hipblas').hipblas_matmul
+    with jt.flag_scope(auto_graph_replay=0, auto_flush_ops=0, async_flush_ops=0), jt.enable_grad():
+        for i in range(6):
+            values = raw + np.float32(i % 3) / 32
+            x = jt.array(values).cast(dtype).start_grad()
+            # Do not hold the intermediate or materialize it before backward.
+            # Its saved value is needed by the derivative of the square.
+            loss = matmul(x, w, False, True).float32().sqr().sum()
+            dx, = jt.grad(loss, [x], retain_graph=False)
+            upstream = _cast_reference(2 * _cast_reference(values @ weight.T, dtype), dtype)
+            _assert_device_equal(dx, upstream @ weight, dtype)
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
 def test_row_batch_preserves_fp32_accumulator_and_inference_boundary(dtype):
     rng = np.random.default_rng(172)
     shape, cols = (1024, 2048), 1024
