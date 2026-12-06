@@ -76,6 +76,39 @@ def test_rocm_hip_graph_capture_and_live_random_replay():
         cap.invalidate()
 
 
+def test_rocm_native_fast_graph_replay_preserves_snapshots(monkeypatch):
+    def step(x, y):
+        return x * 2 + y, x - y
+
+    with jt.no_grad():
+        cap = jt.capture_step(step, record=True)
+        try:
+            x = jt.full((64, 64), 3.0)
+            y = jt.full((64, 64), 1.0)
+            jt.sync([x, y], True)
+            for _ in range(8):
+                jt.sync(cap(x, y), True)
+            assert cap._fast_replay is not None
+
+            def unexpected_slow_replay(*args, **kwargs):
+                pytest.fail('eligible ROCm replay fell back to the Python executor')
+
+            monkeypatch.setattr(cap, '_replay', unexpected_slow_replay)
+            results = []
+            for i in range(4):
+                a = jt.full((64, 64), float(i))
+                b = jt.full((64, 64), float(i + 1))
+                jt.sync([a, b], True)
+                results.append(cap(a, b))
+            # Keep all results alive across subsequent replays. The recorded
+            # graph reuses its buffers, but the public results must not alias.
+            for i, (first, second) in enumerate(results):
+                assert_device_value(first, np.full((64, 64), 3 * i + 1))
+                assert_device_value(second, np.full((64, 64), -1))
+        finally:
+            cap.invalidate()
+
+
 def test_elementwise_reduction_and_gradient():
     x = jt.array([1.0, 2.0, 3.0])
     y = (x * 2 + 1).sqr().sum()

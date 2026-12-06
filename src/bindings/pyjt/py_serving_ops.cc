@@ -320,6 +320,7 @@ struct FastConstInput {
 struct FastCudaStepReplay {
     int64 graph_handle = 0;
     int64 pool_handle = 0;
+    BackendId backend = BackendId::Cpu;
     bool guard_external_backward = false;
     bool expect_no_grad = true;
     int output_kind = 3; // 0=single var, 1=tuple, 2=list, 3=list for _rebuild
@@ -882,6 +883,7 @@ PyObject* build_fast_cuda_step_replay(
     unique_ptr<FastCudaStepReplay> state(new FastCudaStepReplay());
     state->graph_handle = graph_handle;
     state->pool_handle = pool_handle;
+    state->backend = accelerator_backend_id();
     state->guard_external_backward = guard_external_backward;
     state->expect_no_grad = expect_no_grad;
     state->output_kind = output_kind;
@@ -1186,14 +1188,16 @@ bool match_fast_cuda_step_replay_args(PyObject* capsule, PyObject* args, PyObjec
 }
 
 PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject* kwargs) {
+    const auto backend = accelerator_backend_id();
     if (graph_capture_active() || state_capture_active()
             || !runtime_flag_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda)
+            || (backend != BackendId::Cuda && backend != BackendId::Rocm))
         Py_RETURN_NONE;
     auto* state = static_cast<FastCudaStepReplay*>(
         PyCapsule_GetPointer(capsule, kFastCudaStepReplayCapsule));
     if (!state) { PyErr_Clear(); Py_RETURN_NONE; }
-    if (bool(runtime_flag_no_grad()) != state->expect_no_grad) Py_RETURN_NONE;
+    if (state->backend != backend || bool(runtime_flag_no_grad()) != state->expect_no_grad)
+        Py_RETURN_NONE;
 
     const size_t n_inputs = state->targets.size();
     vector<VarHolder*> given(n_inputs, nullptr);
@@ -1219,7 +1223,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
 
     for (const auto& ci : state->const_inputs) {
         VarHolder* src = given[ci.input_idx];
-        if (src->placement_backend() != 1) Py_RETURN_NONE;
+        if (src->placement_backend() != int(backend)) Py_RETURN_NONE;
         auto v = src->step_guarded_storage_version();
         if (v.size() != 3 || v[0] != ci.var_id || v[1] != ci.identity || v[2] != ci.version)
             Py_RETURN_NONE;
@@ -1250,7 +1254,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         if (eq != 1) Py_RETURN_NONE;
     }
 
-    const Device device{BackendId::Cuda, current_device()};
+    const Device device{backend, current_device()};
     auto ready_on_device = [device](Var* value) {
         if (!value->is_finished() || !value->is_contiguous() || !value->size
                 || !value->mem_ptr || !value->allocator
