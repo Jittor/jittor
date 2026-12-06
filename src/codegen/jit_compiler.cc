@@ -799,6 +799,11 @@ static string strip_hip_runtime_include(const string& flags) {
             ++i;
             continue;
         }
+        if (tokens[i] == "-x" && i + 1 < tokens.size() &&
+            tokens[i + 1] == "hip") {
+            ++i;
+            continue;
+        }
         out += " ";
         out += tokens[i];
     }
@@ -980,7 +985,7 @@ static string build_hip_pch_cmd(const string& dev_h, const string& host_h, bool 
                                 const string& jit_lib_path,
                                 const string& kernel_flags) {
     return "\"" + accelerator_compiler.path + "\""
-        + " -DJIT=1 -DJIT_cuda=1"
+        + " -x hip -DJIT=1 -DJIT_cuda=1"
         + (has_werror ? "" : " -Winvalid-pch")
         + " -Xarch_device --include=" + dev_h
         + " -Xarch_host --include=" + host_h

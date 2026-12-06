@@ -22,6 +22,7 @@
 #include "ops/composite/tape_op.h"
 #include "ops/composite/device_copy_op.h"
 #include "ops/composite/where_op.h"
+#include "ops/composite/indexed_storage_write_op.h"
 #include "core/executor.h"
 #include <cstring>
 #include <limits>
@@ -42,6 +43,7 @@ static std::unordered_map<int64, vector<Allocation>> held_by_graph;
 struct GraphLeaves {
     vector<VarPtr> vars;
     vector<void*> addresses;
+    vector<size_t> mutated_leaf_indices;
 };
 static std::unordered_map<int64, GraphLeaves> leaves_by_graph;
 
@@ -414,6 +416,7 @@ vector<Var*> graph_capture_held_vars() {
 void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
     GraphLeaves leaves;
     std::unordered_set<Var*> seen;
+    std::unordered_set<Var*> mutated_roots;
     vector<Var*> stack;
     for (auto* holder : roots)
         if (seen.insert(holder->var).second) stack.push_back(holder->var);
@@ -429,10 +432,31 @@ void graph_bind_leaves(int64 graph, const vector<VarHolder*>& roots) {
             leaves.addresses.push_back(v->mem_ptr);
             continue;
         }
+        if (auto* store = dynamic_cast<IndexedStorageWriteOp*>(op)) {
+            if (store->storage_root) mutated_roots.insert(store->storage_root);
+            if (store->x) mutated_roots.insert(store->x);
+        }
         for (Var* in : op->inputs())
             if (seen.insert(in).second) stack.push_back(in);
     }
+    if (!mutated_roots.empty()) {
+        for (size_t i = 0; i < leaves.vars.size(); ++i)
+            if (mutated_roots.count(leaves.vars[i].ptr))
+                leaves.mutated_leaf_indices.push_back(i);
+    }
     leaves_by_graph[graph] = std::move(leaves);
+}
+
+void graph_note_mutated_storage(int64 graph) {
+    auto found = leaves_by_graph.find(graph);
+    if (found == leaves_by_graph.end()) return;
+    const auto& leaves = found->second;
+    for (size_t idx : leaves.mutated_leaf_indices) {
+        Var* v = leaves.vars[idx].ptr;
+        v->note_storage_mutation();
+        if (v->autograd_alias && v->autograd_alias->version)
+            ++*v->autograd_alias->version;
+    }
 }
 
 bool graph_leaves_moved(int64 graph) {
@@ -608,6 +632,7 @@ bool graph_launch_host_prefix(int64 graph) {
     note_graph_launch_begin();
     backend_graph_launch(reinterpret_cast<void*>(graph));
     note_graph_launch_end();
+    graph_note_mutated_storage(graph);
     int dev = current_device();
     if (dev >= 0 && dev < 64)
         backend_compute_stream_release(1ull << dev);
@@ -631,6 +656,7 @@ void graph_launch(int64 graph) {
         note_graph_launch_begin();
         backend_graph_launch(reinterpret_cast<void*>(graph));
         note_graph_launch_end();
+        graph_note_mutated_storage(graph);
         int dev = current_device();
         if (dev >= 0 && dev < 64)
             backend_compute_stream_release(1ull << dev);

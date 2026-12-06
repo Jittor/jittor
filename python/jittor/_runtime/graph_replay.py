@@ -131,7 +131,7 @@ _MATCH_FAST_CUDA_STEP_REPLAY_ARGS = getattr(_core, "_match_fast_cuda_step_replay
 #: Ops whose output depends on more than their inputs. A captured graph
 #: replays the values it recorded, so a graph containing one of these is not
 #: re-runnable at all and capture refuses rather than repeating a draw.
-_NONDETERMINISTIC_OPS = ("random", "curand_random")
+_NONDETERMINISTIC_OPS = ("random", "curand_random", "hiprand_random")
 
 
 _capture_state = threading.local()

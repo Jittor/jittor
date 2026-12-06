@@ -56,6 +56,26 @@ def test_kept_replay_skips_only_materialized_copy_buffers():
                             rtol=0, atol=0)
 
 
+def test_rocm_hip_graph_capture_and_live_random_replay():
+    assert jt.core.graph_capture_supported()
+
+    def step(x):
+        return [x * 2.0 + jt.random(x.shape)]
+
+    cap = jt.capture_step(step, record=True)
+    try:
+        x = jt.full((8, 8), 3.0, dtype='float32')
+        draws = [cap(x)[0].numpy() for _ in range(7)]
+        assert cap.refused is None
+        assert cap.stats['graph'] > 0, cap._graph_refused
+        for a, b in zip(draws, draws[1:]):
+            assert not np.allclose(a, b)
+        for d in draws:
+            assert ((d >= 6.0) & (d < 7.0)).all()
+    finally:
+        cap.invalidate()
+
+
 def test_elementwise_reduction_and_gradient():
     x = jt.array([1.0, 2.0, 3.0])
     y = (x * 2 + 1).sqr().sum()

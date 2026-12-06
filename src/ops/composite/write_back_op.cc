@@ -118,8 +118,8 @@ void WriteBackOp::jit_run() {
                 size_t aid = 0;
                 void* tmp = alloc->alloc(bytes, aid);
 #ifdef IS_ROCM
-                CHECK(hipMemcpyAsync(tmp, src_ptr, bytes, hipMemcpyDeviceToDevice, 0) == hipSuccess);
-                CHECK(hipMemcpyAsync(dst_ptr, tmp, bytes, hipMemcpyDeviceToDevice, 0) == hipSuccess);
+                CHECK(hipMemcpyAsync(tmp, src_ptr, bytes, hipMemcpyDeviceToDevice, hipStreamPerThread) == hipSuccess);
+                CHECK(hipMemcpyAsync(dst_ptr, tmp, bytes, hipMemcpyDeviceToDevice, hipStreamPerThread) == hipSuccess);
 #else
                 CHECK(cudaMemcpyAsync(tmp, src_ptr, bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess);
                 CHECK(cudaMemcpyAsync(dst_ptr, tmp, bytes, cudaMemcpyDeviceToDevice, 0) == cudaSuccess);

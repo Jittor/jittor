@@ -135,12 +135,13 @@ def configure(context: BuildContext) -> BuildConfig:
         cc_flags = _cxx17_minimum(cc_flags)
     flags = cc_flags + " -DHAS_CUDA -DIS_ROCM -DHAS_ACCELERATOR" + sdk_flags + " -I" + shlex.quote(str(cuda_root / "include"))
     runtime = root / "runtime" / "driver.cc"
+    ptds_flag = " -fgpu-default-stream=per-thread"
     return config.evolve(backend="rocm", has_rocm=True, has_cuda=True, is_cuda=False,
         has_accelerator=True, hipcc_path=hipcc, nvcc_path=hipcc, cc_flags=flags,
-        nvcc_flags=flags + " -x hip" + arch_flags, kernel_compiler=hipcc, kernel_language="hip",
-        kernel_compile_flags=sdk_flags + " -x hip" + arch_flags + " --gpu-max-threads-per-block=1024 -include hip/hip_runtime.h -I" + shlex.quote(str(cuda_root / "include")),
+        nvcc_flags=flags + " -x hip" + ptds_flag + arch_flags, kernel_compiler=hipcc, kernel_language="hip",
+        kernel_compile_flags=sdk_flags + " -x hip" + ptds_flag + arch_flags + " --gpu-max-threads-per-block=1024 -include hip/hip_runtime.h -I" + shlex.quote(str(cuda_root / "include")),
         backend_link_flags=config.backend_link_flags + link_flags,
-        backend_sources=config.backend_sources + (BuildSource(str(runtime), language="hip", flags=flags),),
+        backend_sources=config.backend_sources + (BuildSource(str(runtime), language="hip", flags=flags + ptds_flag),),
         backend_op_roots=(),
         resources=dict(config.resources, rocm_home=home, rocm_runtime=runtime,
                        hip_version=hip_version, rocm_archs=rocm_archs),

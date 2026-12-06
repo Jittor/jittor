@@ -427,13 +427,34 @@ def _materialize(var):
 #: same counter. It used to set up a cuRAND state per element, a skip-ahead to
 #: the element's subsequence, and draw in double precision: a BERT-base
 #: dropout's mask took 26 us for 3 M elements, compute-bound.
-_PHILOX = r"""
+_PHILOX_PREFIX = (
+    r"""
+#include <hip/hip_runtime.h>
+__device__ __forceinline__ uint4 jt_philox4x32_10(uint4 c, uint2 k) {
+    for (int r = 0; r < 10; ++r) {
+        unsigned long long p0 = 0xD2511F53ull * c.x;
+        unsigned long long p1 = 0xCD9E8D57ull * c.z;
+        c = make_uint4(
+            unsigned(p1 >> 32) ^ c.y ^ k.x, unsigned(p1),
+            unsigned(p0 >> 32) ^ c.w ^ k.y, unsigned(p0));
+        k.x += 0x9E3779B9u;
+        k.y += 0xBB67AE85u;
+    }
+    return c;
+}
+"""
+    if getattr(jt.compiler, "has_rocm", False)
+    else r"""
 #include <curand_kernel.h>
+#define jt_philox4x32_10 curand_Philox4x32_10
+"""
+)
+_PHILOX = _PHILOX_PREFIX + r"""
 __device__ __forceinline__ uint4 jt_capture_bits(const long long* state, long long draw,
                                                  unsigned long long block) {
     unsigned long long slot = (unsigned long long)(state[1] + draw);
     unsigned long long seed = (unsigned long long)state[0];
-    return curand_Philox4x32_10(
+    return jt_philox4x32_10(
         make_uint4((unsigned)block, (unsigned)(block >> 32), (unsigned)slot, (unsigned)(slot >> 32)),
         make_uint2((unsigned)seed, (unsigned)(seed >> 32)));
 }
@@ -504,11 +525,12 @@ class _StepRandom:
         return [self._seed, self.base]
 
 
-#: The Philox kernels below are CUDA source. `use_cuda` is set on ACL and ROCm
-#: builds as well; there a step's draws stay the runtime's own random ops,
-#: which a capture refuses (`_graph_has_nondeterministic_op`), so the step
+#: The Philox kernels below compile under both CUDA and ROCm/HIP. `use_cuda` is
+#: set on ACL builds as well; there a step's draws stay the runtime's own random
+#: ops, which a capture refuses (`_graph_has_nondeterministic_op`), so the step
 #: runs as written instead of failing to compile.
-_CUDA_BUILD = bool(getattr(jt.compiler, "is_cuda", False))
+_CUDA_BUILD = bool(getattr(jt.compiler, "is_cuda", False)
+                   or getattr(jt.compiler, "has_rocm", False))
 
 
 def random_draw(shape, dtype, type):

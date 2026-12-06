@@ -1403,6 +1403,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 note_graph_launch_begin();
                 backend_graph_launch(reinterpret_cast<void*>(state->graph_handle));
                 note_graph_launch_end();
+                graph_note_mutated_storage(state->graph_handle);
             } catch (...) {
                 graph_pool_leave_launch(launch_scope);
                 throw;

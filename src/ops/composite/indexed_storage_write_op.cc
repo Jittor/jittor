@@ -3,6 +3,7 @@
 #include "ops/composite/indexed_storage_write_op.h"
 #include "core/var.h"
 #include "runtime/device.h"
+#include "runtime/graph_capture.h"
 #include "ops/op_register.h"
 #ifdef JIT_cuda
 #include "ops/composite/indexed_storage_write_cuda.h"
@@ -116,8 +117,10 @@ void IndexedStorageWriteOp::jit_run() {
             launch_work = outer * layout.index_rows * (inner / VEC);
         }
     }
-    x->note_storage_mutation();
-    if (x->autograd_alias) ++*x->autograd_alias->version;
+    if (!graph_capture_active()) {
+        x->note_storage_mutation();
+        if (x->autograd_alias) ++*x->autograd_alias->version;
+    }
     if (launch_work) ::jittor::indexed_storage_write_cuda<T><<<std::min<int64>((launch_work+255)/256,4096),256>>>(
         x->ptr<T>(),values->ptr<T>(),layout,device_index_fault());
 }
