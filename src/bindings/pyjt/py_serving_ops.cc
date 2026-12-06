@@ -101,7 +101,7 @@ PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {
             || !value->mem_ptr || !value->allocator || value->flag(VarFlags::_execution_failed))
         Py_RETURN_NONE;
     const Device device = allocation_device(value->allocator);
-    if (device.backend != BackendId::Cuda) Py_RETURN_NONE;
+    if (device.backend != BackendId::Cuda && device.backend != BackendId::Rocm) Py_RETURN_NONE;
 
     PyTensorFrontendScope frontend(Py_TYPE(source));
     ExecutorEntryScope entry;

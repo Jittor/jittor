@@ -99,7 +99,7 @@ DECLARE_FLAG(int, trace_py_var);
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 DEFINE_FLAG(int, eager_other_op_dispatch, 0,
-    "Directly dispatch ready native CUDA OpType::other ops at Op::init() tail "
+    "Directly dispatch ready native CUDA or ROCm OpType::other ops at Op::init() tail "
     "without building a full BFS/ExecPlan. 0=off (default, preserves full batch "
     "coalescing for micro-op fwbw), 1=opt-in training-safe eager overlap "
     "(keeps Op attached to out->input() so autograd and saved_storage_versions "
@@ -2020,15 +2020,16 @@ bool try_run_single_cuda_op_fast(
     Executor& exe, Op* op, const vector<Var*>& vars,
     bool device_sync, bool weak_sync, int entry_device
 ) {
-#if !defined(IS_CUDA) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
+#if (!defined(IS_CUDA) && !defined(IS_ROCM)) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
     (void)exe; (void)op; (void)vars; (void)device_sync; (void)weak_sync; (void)entry_device;
     return false;
 #else
+    const auto accelerator = accelerator_backend_id();
     if (!op || check_graph || keep_graph || save_mem || use_threading
             || graph_capture_active() || profiler_enable || profile_memory_enable
             || trace_py_var || step_trace_active() || reuse_dying_inputs == 2
             || V_ON(1) || !runtime_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda)
+            || (accelerator != BackendId::Cuda && accelerator != BackendId::Rocm))
         return false;
     if (op->is_finished()
             || op->flag(OpFlags::_has_gopt)
@@ -2065,10 +2066,10 @@ bool try_run_single_cuda_op_fast(
     const auto placement = op->graph_placement();
     const auto requested_backend = placement.explicit_backend
         ? placement.device.backend : execution_target_backend();
-    if (requested_backend != BackendId::Cuda)
+    if (requested_backend != accelerator)
         return false;
     const auto execution_backend = op->execution_backend_for(requested_backend);
-    if (execution_backend != BackendId::Cuda)
+    if (execution_backend != requested_backend)
         return false;
     const int execution_device = op_target_device(op);
     if (execution_device < 0 || execution_device >= 64)
@@ -2089,6 +2090,7 @@ bool try_run_single_cuda_op_fast(
         if (in->size > 0) {
             if (!in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
                 return false;
+            // Accelerator allocators belong to the process's selected backend.
             if (in->allocator->device() != execution_device)
                 return false;
             if (in->device_id >= 0 && in->device_id != execution_device)
@@ -2096,12 +2098,14 @@ bool try_run_single_cuda_op_fast(
         }
     }
 
-    Allocator* allocator = get_allocator({BackendId::Cuda, execution_device}, false);
+    Allocator* allocator = get_allocator({execution_backend, execution_device}, false);
 
     enum class FastMode : uint8_t { StorageView, Precompiled, NativeOther, CachedJitOther };
     FastMode mode = FastMode::StorageView;
+#ifdef IS_CUDA
     PrecompiledDesc precompiled;
-    using native_fn_t = decltype(op->implementation_on(BackendId::Cuda).kernel.native);
+#endif
+    using native_fn_t = decltype(op->implementation_on(execution_backend).kernel.native);
     native_fn_t native_fn = nullptr;
     jit_op_entry_t jit_entry = nullptr;
 
@@ -2114,26 +2118,28 @@ bool try_run_single_cuda_op_fast(
                 || (source->size > 0 && (!source->mem_ptr || source->allocator != allocator)))
             return false;
         mode = FastMode::StorageView;
-    } else if (match_precompiled_single_cuda_op(op, precompiled)) {
+#ifdef IS_CUDA
+    } else if (execution_backend == BackendId::Cuda && match_precompiled_single_cuda_op(op, precompiled)) {
         mode = FastMode::Precompiled;
+#endif
     } else if (op->type() == OpType::other) {
-        const auto& kernel = op->implementation_on(BackendId::Cuda).kernel;
+        const auto& kernel = op->implementation_on(execution_backend).kernel;
         if (!kernel.jit && kernel.native) {
             native_fn = kernel.native;
             mode = FastMode::NativeOther;
         } else if (kernel.jit == execute_registered_jit && jit_tier_mode() != 0) {
             CodeOp* code_op = op->is_op(op_ids::code()) ? static_cast<CodeOp*>(op) : nullptr;
-            bool use_cached_code = (code_op && code_op->cached_entry_matches(BackendId::Cuda));
+            bool use_cached_code = (code_op && code_op->cached_entry_matches(execution_backend));
             if (use_cached_code) {
                 jit_entry = code_op->cached_jit_entry;
                 mode = FastMode::CachedJitOther;
             } else {
-                ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+                ExecutionBackendScope op_backend_scope(execution_backend);
                 TensorPlacementScope placement_scope(placement);
                 Float32PrecisionScope precision_scope(op->float32_precision);
                 JK& jkl = get_jk();
                 try {
-                    op->prepare_execution_on(jkl, BackendId::Cuda);
+                    op->prepare_execution_on(jkl, execution_backend);
                 } catch (const std::exception& e) {
                     for (Var* v : op->outputs())
                         v->set_flag(VarFlags::_execution_failed);
@@ -2147,7 +2153,7 @@ bool try_run_single_cuda_op_fast(
                     if (!jit_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, jit_entry))
                         return false;
                     if (code_op) {
-                        if (jit_entry == &nvrtc_code_op_entry) {
+                        if (execution_backend == BackendId::Cuda && jit_entry == &nvrtc_code_op_entry) {
                             code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jkl.to_cstring(), (size_t)jkl.size);
                         } else {
                             code_op->nvrtc_code_kernel = nullptr;
@@ -2156,7 +2162,7 @@ bool try_run_single_cuda_op_fast(
                             code_op->entry_cache_slot->try_publish(
                                 jit_entry,
                                 code_op->nvrtc_code_kernel,
-                                static_cast<int>(BackendId::Cuda),
+                                static_cast<int>(execution_backend),
                                 code_op->uses_int64_index() ? 1 : 0,
                                 current_code_math_policy_tag());
                         }
@@ -2199,7 +2205,7 @@ bool try_run_single_cuda_op_fast(
     } else {
         backend_compute_stream_acquire();
         ComputeHandoffScope compute_handoff{touched_devices};
-        ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+        ExecutionBackendScope op_backend_scope(execution_backend);
         TensorPlacementScope placement_scope(placement);
         Float32PrecisionScope precision_scope(op->float32_precision);
         LaunchOriginScope origin_scope(op->launch_origin);
@@ -2221,10 +2227,13 @@ bool try_run_single_cuda_op_fast(
             touched_devices |= 1ull << execution_device;
             exe.last_is_cuda = true;
             record_active_launch(
-                backend_stream({BackendId::Cuda, execution_device}, BackendStreamKind::Compute));
+                backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
+#ifdef IS_CUDA
             if (mode == FastMode::Precompiled) {
                 launch_precompiled_single_cuda_op(precompiled);
-            } else if (mode == FastMode::NativeOther) {
+            } else
+#endif
+            if (mode == FastMode::NativeOther) {
                 native_fn(op);
             } else {
                 jit_entry(op);
@@ -2286,13 +2295,14 @@ int64 eager_other_dispatch_count() {
 }
 
 bool try_eager_dispatch_cuda_other_op(Op* op) {
-#if !defined(IS_CUDA) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
+#if (!defined(IS_CUDA) && !defined(IS_ROCM)) || defined(IS_COREX) || defined(JT_CHECK_NAN) || defined(JT_SYNC)
     (void)op;
     return false;
 #else
     const int mode = eager_other_op_dispatch;
     if (mode <= 0 || !op)
         return false;
+    const auto accelerator = accelerator_backend_id();
     if (op->type() != OpType::other || op->is_storage_view()
             || op->_inputs.empty() || op->_outputs.empty())
         return false;
@@ -2300,7 +2310,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
             || profiler_enable || profile_memory_enable
             || trace_py_var || reuse_dying_inputs == 2 || V_ON(1)
             || !runtime_use_cuda()
-            || accelerator_backend_id() != BackendId::Cuda
+            || (accelerator != BackendId::Cuda && accelerator != BackendId::Rocm)
             || graph_capture_active() || state_capture_active()
             || step_trace_active()
             || rematerialization_has_recording_owner()
@@ -2355,17 +2365,17 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     const auto placement = op->graph_placement();
     const auto requested_backend = placement.explicit_backend
         ? placement.device.backend : execution_target_backend();
-    if (requested_backend != BackendId::Cuda)
+    if (requested_backend != accelerator)
         return false;
     const auto execution_backend = op->execution_backend_for(requested_backend);
-    if (execution_backend != BackendId::Cuda)
+    if (execution_backend != requested_backend)
         return false;
     const int execution_device = op_target_device(op);
     if (execution_device < 0 || execution_device >= 64
             || execution_device != current_device())
         return false;
 
-    const auto& kernel = op->implementation_on(BackendId::Cuda).kernel;
+    const auto& kernel = op->implementation_on(execution_backend).kernel;
     if (kernel.jit || !kernel.native)
         return false;
 
@@ -2403,7 +2413,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         ~ReentryGuard() { flag = false; }
     } reentry(in_eager_other_dispatch);
 
-    Allocator* allocator = get_allocator({BackendId::Cuda, execution_device}, false);
+    Allocator* allocator = get_allocator({execution_backend, execution_device}, false);
     Executor& exe = runtime_executor();
     exe.allocator = allocator;
     exe.temp_allocator = allocator;
@@ -2419,7 +2429,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
     thread_local vector<Var*> eager_outputs_bk;
     backend_compute_stream_acquire();
     ComputeHandoffScope compute_handoff{touched_devices};
-    ExecutionBackendScope op_backend_scope(BackendId::Cuda);
+    ExecutionBackendScope op_backend_scope(execution_backend);
     TensorPlacementScope placement_scope(placement);
     Float32PrecisionScope precision_scope(op->float32_precision);
     LaunchOriginScope origin_scope(op->launch_origin);
@@ -2441,7 +2451,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         touched_devices |= 1ull << execution_device;
         exe.last_is_cuda = true;
         record_active_launch(
-            backend_stream({BackendId::Cuda, execution_device}, BackendStreamKind::Compute));
+            backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
         kernel.native(op);
         finish_unfused(op, eager_outputs_bk);
     } catch (const std::exception& e) {

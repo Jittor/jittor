@@ -241,6 +241,36 @@ def test_rocm_sync_d2h_refusal_does_not_poison_compute_stream():
         assert value._item_without_migration() == 3.0
 
 
+def test_rocm_native_eager_dispatch_preserves_matmul_gradients():
+    with jt.flag_scope(eager_other_op_dispatch=1, async_execution=0):
+        a = jt.full((3, 4), 2.0).start_grad()
+        b = jt.full((4, 5), 3.0).start_grad()
+        jt.sync([a, b])
+        before = jt.core._eager_other_dispatch_count()
+        out = get_library_ops('hipblas').hipblas_matmul(a, b, False, False)
+        assert jt.core._eager_other_dispatch_count() == before + 1
+        da, db = jt.grad(out.sum(), [a, b])
+        assert_device_value(out, np.full((3, 5), 24.0), rtol=0, atol=0)
+        assert_device_value(da, np.full((3, 4), 15.0), rtol=0, atol=0)
+        assert_device_value(db, np.full((4, 5), 6.0), rtol=0, atol=0)
+
+
+def test_rocm_fast_dense_fills_and_snapshot_preserve_storage():
+    with jt.no_grad():
+        x = jt.full((16,), 7.0).cuda()
+        flag = jt.full((16,), False, dtype='bool').cuda()
+        jt.sync([x, flag])
+        snapshot = jt.core._try_snapshot_cuda_step_output(x, False)
+        assert snapshot is not None
+        saved_flag = flag.copy()
+        assert x._try_fill_zero_cuda()
+        assert flag._try_fill_bool_cuda(True)
+        assert_device_value(x, np.zeros(16), rtol=0, atol=0)
+        assert_device_value(snapshot, np.full(16, 7.0), rtol=0, atol=0)
+        assert_device_value(saved_flag, np.zeros(16, dtype=bool), rtol=0, atol=0)
+        assert_device_value(flag, np.ones(16, dtype=bool), rtol=0, atol=0)
+
+
 def test_elementwise_reduction_and_gradient():
     x = jt.array([1.0, 2.0, 3.0])
     y = (x * 2 + 1).sqr().sum()

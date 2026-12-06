@@ -297,11 +297,10 @@ void FusedOp::prepare_fused_key(JK& jk) {
         jk << "«opkey" << i << JK::val;
         jk << op->name();
         const auto backend = uniform ? op->execution_backend_for(requested) : op->execution_backend();
-        if ((backend == BackendId::Cpu || backend == BackendId::Cuda)
+        if ((backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
                 && ops.size() == 1 && op->is_op(op_ids::array())
                 && op->output(0)->num == 1) {
-            // Avoid resolving a codegen callback for a standalone CPU or
-            // CUDA scalar array. Its fragment is just the output dtype.
+            // ArrayOp's scalar fragment on these backends is just its output dtype.
             jk << "«T:" << op->output(0)->dtype();
         } else {
             op->prepare_fragment_on(jk, backend);

@@ -295,6 +295,15 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
     });
 }
 }
+
+EXTERN_LIB void rocm_fill_bytes(void* dst, Device device, int value, size_t size) {
+    const auto stream = backend_stream(device, BackendStreamKind::Compute);
+    on_device_void(device.index, [&] {
+        hip_check(hipMemsetAsync(dst, value, size, static_cast<hipStream_t>(stream.handle)),
+                  "hipMemsetAsync");
+    });
+}
+
 BackendOps make_rocm_backend() {
     BackendOps ops; ops.id = BackendId::Rocm; ops.name = "rocm"; ops.execution.supports_auto_flush = true;
     ops.execution.async_requires_strict_fallback = true;

@@ -142,9 +142,10 @@ VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_vers
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* VarHolder::physical_storage_window() {
+    const auto backend = allocation_device(var->allocator).backend;
     USER_CHECK(runtime_flag_no_grad() && var->is_finished() && var->num > 0
-            && var->allocator && allocation_device(var->allocator).backend == BackendId::Cuda)
-        << "physical storage window requires a materialized CUDA tensor in no_grad mode";
+            && (backend == BackendId::Cuda || backend == BackendId::Rocm))
+        << "physical storage window requires a materialized CUDA or ROCm tensor in no_grad mode";
     for (int axis = 0; axis < var->shape.size(); ++axis)
         USER_CHECK(var->storage_stride(axis) > 0)
             << "physical storage window requires positive strides";
@@ -689,10 +690,12 @@ bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
             || state_capture_active() || graph_capture_active())
         return false;
     if (targets.empty()) return true;
+    const auto backend = accelerator_backend_id();
+    if (backend != BackendId::Cuda && backend != BackendId::Rocm) return false;
 
     async_exec_wait();
     ExecutorEntryScope entry;
-    const Device device{BackendId::Cuda, current_device()};
+    const Device device{backend, current_device()};
     auto ready_on_device = [device](Var* value) {
         if (!value->is_finished() || !value->is_contiguous() || !value->size
                 || !value->mem_ptr || !value->allocator
@@ -800,13 +803,41 @@ void VarHolder::copy_into(VarHolder* src, bool sync_src) {
     copy_into_impl(src, sync_src, nullptr);
 }
 
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+#ifdef IS_ROCM
+EXTERN_LIB void rocm_fill_bytes(void* dst, Device device, int value, size_t size);
+#endif
+
+namespace {
+constexpr BackendId byte_fill_backend =
+#ifdef IS_ROCM
+    BackendId::Rocm;
+#else
+    BackendId::Cuda;
+#endif
+
+void fill_device_bytes(Var* var, int value) {
+    const Device device = allocation_device(var->allocator);
+    USER_CHECK(device.backend == byte_fill_backend) << "fill destination left its accelerator";
+    backend_compute_stream_acquire();
+#ifdef IS_ROCM
+    rocm_fill_bytes(var->mem_ptr, device, value, var->size);
+#else
+    cuda_fill_bytes(var->mem_ptr, device, value, var->size);
+#endif
+    if (device.index >= 0 && device.index < 64)
+        backend_compute_stream_release(1ull << device.index);
+}
+} // namespace
+#endif
+
 bool VarHolder::try_fill_bool_cuda(bool value) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
     if ((!runtime_flag_no_grad() && !var->is_stop_grad())
             || state_capture_active() || graph_capture_active()
             || var->dtype() != ns_bool || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
-            || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
+            || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
         return false;
     ExecutorEntryScope entry;
     if (var->device_id != current_device() || (view && !storage_view_is_physical())
@@ -819,9 +850,7 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation. It never copies bytes or rebinds the storage.
     copy_into(this, false);
-    const Device device = allocation_device(var->allocator);
-    USER_CHECK(device.backend == BackendId::Cuda) << "bool fill destination left CUDA";
-    cuda_fill_bytes(var->mem_ptr, device, int(value), var->size);
+    fill_device_bytes(var, int(value));
     return true;
 #else
     (void)value;
@@ -830,12 +859,12 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 }
 
 bool VarHolder::try_fill_zero_cuda() {
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
     if ((!runtime_flag_no_grad() && !var->is_stop_grad())
             || state_capture_active() || graph_capture_active()
             || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
-            || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
+            || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
         return false;
     NanoString dt = var->dtype();
     if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_float64
@@ -853,9 +882,7 @@ bool VarHolder::try_fill_zero_cuda() {
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation; the zero memset is stream-ordered with no sync_all.
     copy_into(this, false);
-    const Device device = allocation_device(var->allocator);
-    USER_CHECK(device.backend == BackendId::Cuda) << "zero fill destination left CUDA";
-    cuda_fill_bytes(var->mem_ptr, device, 0, var->size);
+    fill_device_bytes(var, 0);
     return true;
 #else
     return false;
@@ -3425,9 +3452,10 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                 // checked by value before every replay.
                 if (exposed_bytes <= 0 || value->size > exposed_bytes || !value->is_contiguous()
                         || !(value->dtype().is_int() || value->dtype().is_bool())
-                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator)
-                        || allocation_device(value->allocator).backend != BackendId::Cuda)
+                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator))
                     Py_RETURN_NONE;
+                const auto backend = allocation_device(value->allocator).backend;
+                if (backend != BackendId::Cuda && backend != BackendId::Rocm) Py_RETURN_NONE;
                 version = owner->saved_storage_version();
                 const int64 size = value->size;
                 auto array = owner->read_array(false);
@@ -3586,7 +3614,9 @@ ScalarRead* scalar_read_slot(const ScalarReadKey& key) {
 
 bool use_scalar_read_cache(const Var* value, bool migrate) {
     return !migrate && runtime_flag_no_grad() && !keep_graph && !save_mem
-        && value->placement.explicit_backend && value->placement.device.backend == BackendId::Cuda
+        && value->placement.explicit_backend
+        && (value->placement.device.backend == BackendId::Cuda
+            || value->placement.device.backend == BackendId::Rocm)
         && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
 }
 
