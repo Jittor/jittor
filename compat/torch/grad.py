@@ -175,20 +175,6 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             "linalg.vector_norm cannot compute the %s norm on an empty tensor "
             "because the operation does not have an identity" % norm_type
         )
-    real_dtypes = set()
-    for g in grads:
-        name = _jittor_dtype_name(g.dtype)
-        real_dtypes.add("float64" if name == "complex128" else
-                        "float32" if name == "complex64" else name)
-    if "float64" in real_dtypes:
-        acc_dtype = out_dtype = "float64"
-    elif real_dtypes == {"float16"}:
-        acc_dtype, out_dtype = "float32", "float16"
-    elif real_dtypes == {"bfloat16"}:
-        acc_dtype, out_dtype = "float32", "bfloat16"
-    else:
-        acc_dtype = out_dtype = "float32"
-
     provider_norm = None
     if p == 2.0 and not shard_reduce:
         from jittor._runtime.dispatch import select_kernel
@@ -201,9 +187,30 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             provider = select_kernel('nn.grad_norm.narrow_l2', grads)
             if provider is not None:
                 provider_norm = provider(grads)
+    # Native providers already return the public norm dtype. Avoid walking
+    # every gradient again to infer a dtype for the portable implementation.
     if provider_norm is not None:
         total = provider_norm
-    elif p == 0.0:
+    else:
+        names = {_jittor_dtype_name(g.dtype) for g in grads}
+        acc_dtype = "float64" if names & {"float64", "complex128"} else "float32"
+        out_dtype = next(iter(names)) if names in ({"float16"}, {"bfloat16"}) else acc_dtype
+        total = _portable_total_norm(grads, p, _across, acc_dtype)
+        if out_dtype != acc_dtype:
+            total = total.cast(out_dtype)
+    if error_if_nonfinite:
+        total_value = float(total.item())
+        if not _math.isfinite(total_value):
+            raise RuntimeError(
+                "The total norm of order %s for gradients is non-finite, so it "
+                "cannot be clipped. To disable this error set "
+                "error_if_nonfinite=False." % norm_type
+            )
+    return total
+
+
+def _portable_total_norm(grads, p, _across, acc_dtype):
+    if p == 0.0:
         # torch first computes each tensor's zero-norm, then the zero-norm of
         # those scalars: this counts tensors containing at least one nonzero.
         nonempty = []
@@ -234,16 +241,6 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         else:
             total = _across((ax ** p).sum(), "sum") ** (1.0 / p)
 
-    if out_dtype != acc_dtype:
-        total = total.cast(out_dtype)
-    if error_if_nonfinite:
-        total_value = float(total.item())
-        if not _math.isfinite(total_value):
-            raise RuntimeError(
-                "The total norm of order %s for gradients is non-finite, so it "
-                "cannot be clipped. To disable this error set "
-                "error_if_nonfinite=False." % norm_type
-            )
     return total
 
 

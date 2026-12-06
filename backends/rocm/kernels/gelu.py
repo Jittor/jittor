@@ -23,7 +23,12 @@ constexpr unsigned gelu_alignment = 16;
 _SOURCE = r'''
 __device__ __forceinline__ static out0_type gelu_value(in0_type value) {
     const float v = float(value);
-    const float cdf = %(cdf)s;
+    const float z = 0.7978845608028654f * (v + 0.044715f * (v * v * v));
+    // Evaluate tanh with a native exp and reciprocal. Round tanh before
+    // adding 1, just like the scalar expression (not a sigmoid rewrite).
+    // The nonpositive exponent cannot overflow, even for infinite inputs.
+    const float e = __expf(-2.0f * fabsf(z));
+    const float cdf = copysignf(fmaf(-2.0f * e, __frcp_rn(1.0f + e), 1.0f), z);
     return out0_type((0.5f * v) * (1.0f + cdf));
 }
 
@@ -67,11 +72,10 @@ if (n >= (1 << 20) && n <= std::numeric_limits<unsigned>::max()
 }
 CHECK(hipGetLastError()==hipSuccess);
 '''
-_TANH_SOURCE = _SOURCE % {'cdf':'tanhf(0.7978845608028654f*(v+0.044715f*(v*v*v)))'}
 
 
 def gelu(x, approximate='none'):
     if not supported(x,approximate):
         return None
     return _stop_grad_outputs(jt.code(x.shape,x.dtype,[x],cuda_header=_HEADER,
-        cuda_src=_TANH_SOURCE,backend='rocm'))
+        cuda_src=_SOURCE,backend='rocm'))

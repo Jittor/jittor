@@ -485,13 +485,15 @@ from jittor._runtime.dispatch import select_kernel, override_kernel
 
 
 
-@pytest.mark.parametrize('count', [2, 31, 32, 33, 128])
+@pytest.mark.parametrize('count', [2, 31, 32, 33, 128, 129])
 def test_clip_grad_norm_multi_input(count):
     rng = np.random.default_rng(776+count)
     # Nonuniform and non-tile-aligned tensors, including a scalar and small
     # gradients. The stock API must scale the full live gradients, not only
     # return the correct scalar norm.
     inputs = [rng.normal(size=(1+(i*57)%4097,)).astype('float32') for i in range(count)]
+    # Include an aligned full tile and an odd tail in the same batch.
+    inputs[-1] = rng.normal(size=(4099,)).astype('float32')
     params = [torch.nn.Parameter(torch.zeros(v.shape, device='cuda')) for v in inputs]
     for p,v in zip(params,inputs):
         p.grad = torch.tensor(v, device='cuda')
