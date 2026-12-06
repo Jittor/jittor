@@ -4,34 +4,221 @@
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/backend.h"
+#include "linear_bias.h"
+#include <hip/hip_runtime.h>
+#include <cstring>
+#include <map>
+#include <array>
+#include <algorithm>
+#include <tuple>
 
 namespace jittor {
+namespace {
+int64 dense_rows(Var* a, Var* b, bool trans_a) {
+    USER_CHECK(a->shape.size() >= 2 && b->shape.size() == 2
+               && (a->shape.size() == 2 || (!trans_a && (a->dtype() == ns_float32 || a->dtype() == ns_float16
+                   || a->dtype() == ns_bfloat16))))
+        << "hipBLAS matmul requires rank-2 inputs or an untransposed FP32/FP16/BF16 left tensor";
+    int64 rows = 1;
+    for (int i = 0; i + 1 < a->shape.size(); ++i) {
+        const int64 size = a->shape[i];
+        USER_CHECK(size >= 0 && (size == 0 || rows <= INT_MAX / size))
+            << "hipBLAS flattened rows must fit nonnegative int32";
+        rows *= size;
+    }
+    return rows;
+}
+
+bool is_wave64_gfx928(int device) {
+    static thread_local std::map<int, bool> supported_devices;
+    auto found = supported_devices.find(device);
+    if (found != supported_devices.end()) return found->second;
+    hipDeviceProp_t props{};
+    CHECK(hipGetDeviceProperties(&props, device) == hipSuccess);
+    const bool supported = std::strncmp(props.gcnArchName, "gfx928", 6) == 0
+        && props.warpSize == 64;
+    supported_devices.emplace(device, supported);
+    return supported;
+}
+
+bool prefer_row_gemv(int device, int64 outputs, int64 inner) {
+    // A wave reads one contiguous output row.  On gfx928 aligned, long
+    // output vectors with modest reduction widths leave ample independent
+    // rows and avoid the vendor GEMM tile's unused input-row reuse.
+    return outputs >= 16384 && inner >= 512 && inner <= 1024
+        && inner % 8 == 0 && is_wave64_gfx928(device);
+}
+
+// Some wide reductions run faster as independent groups of input rows. Both
+// paths give each output element the same FP32 accumulation width. Timing
+// ordinary calls on their stream avoids an extra launch or a host wait.
+void check_row_batch_hip(hipError_t result, const char* operation) {
+    CHECK(result == hipSuccess) << operation << ": " << hipGetErrorString(result);
+}
+
+struct RowBatchPlan {
+    static constexpr std::array<int, 4> options{{1, 8, 8, 1}};
+    struct Sample { hipEvent_t begin = nullptr, end = nullptr; };
+    std::array<Sample, options.size()> samples{};
+    size_t submitted = 0;
+    bool observed = false;
+    int selected = 0;
+
+    void release_samples() {
+        for (auto& sample : samples) {
+            if (sample.begin) hipEventDestroy(sample.begin);
+            if (sample.end) hipEventDestroy(sample.end);
+            sample = {};
+        }
+    }
+
+    ~RowBatchPlan() { release_samples(); }
+
+    float elapsed(size_t i) const {
+        float ms = 0.f;
+        auto status = hipEventElapsedTime(&ms, samples[i].begin, samples[i].end);
+        check_row_batch_hip(status, "HIP row-batch elapsed time");
+        return ms;
+    }
+
+    void settle() {
+        // A losing first alternate need not be paid for twice. Otherwise
+        // finish the ABBA bracket, requiring both alternate samples to show
+        // a clear win over both ordinary samples instead of averaging away
+        // an unfavourable launch. Every queried event is already complete.
+        if (submitted == 2 && elapsed(1) >= 0.95f * elapsed(0))
+            selected = 1;
+        if (submitted == samples.size()) {
+            const float baseline = std::min(elapsed(0), elapsed(3));
+            const float batched = std::max(elapsed(1), elapsed(2));
+            selected = batched < 0.86f * baseline ? 8 : 1;
+        }
+        if (selected) release_samples();
+    }
+
+    template<class Gemm>
+    void run(hipStream_t stream, Gemm gemm) {
+        if (selected) {
+            submit(gemm, selected);
+            return;
+        }
+        // First observation uses the original library path without timing
+        // events. Avoid amortisation overhead for one-off shapes and keep
+        // initial SDK solution loading out of the ordinary timing sample.
+        if (!observed) {
+            observed = true;
+            submit(gemm, 1);
+            return;
+        }
+        if (submitted) {
+            const auto status = hipEventQuery(samples[submitted-1].end);
+            if (status == hipErrorNotReady) {
+                submit(gemm, 1);
+                return;
+            }
+            check_row_batch_hip(status, "HIP row-batch event query");
+            settle();
+            if (selected) {
+                submit(gemm, selected);
+                return;
+            }
+        }
+        auto& sample = samples[submitted];
+        check_row_batch_hip(hipEventCreate(&sample.begin), "HIP row-batch start event");
+        check_row_batch_hip(hipEventCreate(&sample.end), "HIP row-batch end event");
+        check_row_batch_hip(hipEventRecord(sample.begin, stream), "HIP row-batch record start");
+        submit(gemm, options[submitted]);
+        if (selected) return;  // The SDK declined the batched candidate.
+        check_row_batch_hip(hipEventRecord(sample.end, stream), "HIP row-batch record end");
+        ++submitted;
+    }
+
+    template<class Gemm>
+    void submit(Gemm gemm, int batches) {
+        auto status = gemm(batches);
+        if (batches == 8 && (status == HIPBLAS_STATUS_NOT_SUPPORTED ||
+                status == HIPBLAS_STATUS_ARCH_MISMATCH)) {
+            selected = 1;
+            release_samples();
+            status = gemm(1);
+        }
+        check_hipblas(status, "hipBLAS narrow matmul");
+    }
+};
+
+constexpr std::array<int, 4> RowBatchPlan::options;
+
+bool prefer_row_batch_trials(int device, int64 rows, int64 cols, int64 inner) {
+    return rows >= 1024 && rows % 8 == 0 && cols >= 256 && inner >= 2 * cols
+        && rows * cols >= (1 << 20) && cols % 16 == 0 && inner % 16 == 0
+        && is_wave64_gfx928(device);
+}
+
+// Only time calls which would be executed anyway. Do not record events,
+// query a pending event, or select a cached alternate in a device graph.
+// The ordinary product remains the recording path for every geometry.
+template<class Gemm>
+bool try_row_batch_plan(int device, hipStream_t stream, int dtype,
+        int rows, int cols, int inner, Gemm gemm) {
+    hipStreamCaptureStatus capture;
+    check_row_batch_hip(hipStreamIsCapturing(stream, &capture), "HIP row-batch capture query");
+    if (capture != hipStreamCaptureStatusNone) return false;
+    using Key = std::tuple<int, hipStream_t, int, int, int, int>;
+    static thread_local std::map<Key, RowBatchPlan> plans;
+    auto key = std::make_tuple(device, stream, dtype, rows, cols, inner);
+    auto found = plans.find(key);
+    if (found == plans.end()) {
+        if (plans.size() >= 64) return false;
+        found = plans.try_emplace(key).first;
+    }
+    found->second.run(stream, gemm);
+    return true;
+}
+
+} // namespace
+
 
 HipblasMatmulOp::HipblasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b)
+    : HipblasMatmulOp(a, b, trans_a, trans_b, false) {}
+
+HipblasMatmulOp::HipblasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool fp32_output)
     : a(a), b(b), trans_a(trans_a), trans_b(trans_b) {
     USER_CHECK(a->dtype() == b->dtype()
-               && (a->dtype() == ns_float32 || a->dtype() == ns_float64))
-        << "hipBLAS matmul requires matching float32 or float64 inputs";
+               && (a->dtype() == ns_float32 || a->dtype() == ns_float64
+                   || a->dtype() == ns_float16 || a->dtype() == ns_bfloat16
+                   || a->dtype() == ns_int8))
+        << "hipBLAS matmul requires matching float32, float64, float16, bfloat16 or int8 inputs";
+    if (a->dtype() == ns_float64) hipblas_require_fp64(a->device_id);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_manual_set_vnbb);
     a->set_flag(VarFlags::_needed_by_backward);
     b->set_flag(VarFlags::_needed_by_backward);
-    c = create_output(nullptr, a->dtype());
+    USER_CHECK(!fp32_output || a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
+        << "hipBLAS FP32 accumulator output requires FP16 or BF16 operands";
+    c = create_output(nullptr, fp32_output ? ns_float32
+        : (a->dtype() == ns_int8 ? ns_int32 : a->dtype()));
 }
 
 void HipblasMatmulOp::infer_shape() {
-    USER_CHECK(a->shape.size() == 2 && b->shape.size() == 2)
-        << "hipBLAS matmul requires rank-2 inputs";
+    const int64 rows = dense_rows(a, b, trans_a);
     const auto layout = hipblas_gemm_layout(
-        a->shape[0], a->shape[1], b->shape[0], b->shape[1], trans_a, trans_b);
-    c->set_shape({layout.rows, layout.columns});
+        rows, a->shape[a->shape.size()-1],
+        b->shape[0], b->shape[1], trans_a, trans_b);
+    NanoVector shape;
+    if (a->shape.size() > 2) {
+        for (int i = 0; i + 1 < a->shape.size(); ++i) shape.push_back(a->shape[i]);
+    } else shape.push_back(layout.rows);
+    shape.push_back(layout.columns);
+    c->set_shape(shape);
 }
 
 void HipblasMatmulOp::run() {
     if (!c->num) return;
+    const int64 rows = dense_rows(a, b, trans_a);
     const auto layout = hipblas_gemm_layout(
-        a->shape[0], a->shape[1], b->shape[0], b->shape[1], trans_a, trans_b);
+        rows, a->shape[a->shape.size()-1],
+        b->shape[0], b->shape[1], trans_a, trans_b);
     const int device = c->device_id;
     if (!layout.inner) {
         auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
@@ -40,29 +227,100 @@ void HipblasMatmulOp::run() {
         CHECK(status == hipSuccess) << "hipBLAS empty matmul: " << hipGetErrorString(status);
         return;
     }
-    auto handle = hipblas_bind_stream(device);
     const auto left = trans_b ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     const auto right = trans_a ? HIPBLAS_OP_T : HIPBLAS_OP_N;
     if (a->dtype() == ns_float32) {
-        const float alpha = 1, beta = 0;
-        check_hipblas(hipblasSgemm(handle, left, right,
-            layout.columns, layout.rows, layout.inner, &alpha,
+        hipblas_sgemm_policy(device, left, right, layout.columns, layout.rows, layout.inner,
             b->ptr<float>(), layout.lda, a->ptr<float>(), layout.ldb,
-            &beta, c->ptr<float>(), layout.ldc), "hipblasSgemm");
-    } else {
+            c->ptr<float>(), layout.ldc, c->is_stop_grad());
+        return;
+    }
+    // Var::mem_ptr already points to the first logical element. Aligned
+    // dense subviews therefore have the same vector-load contract as leaves;
+    // test the actual addresses rather than disallow every storage offset.
+    if (!trans_a && trans_b && layout.rows == 1 && c->is_stop_grad()
+            && (a->dtype() == ns_float16 || a->dtype() == ns_bfloat16)
+            && c->dtype() == a->dtype() && a->is_contiguous() && b->is_contiguous()
+            && ((uintptr_t(a->mem_ptr) | uintptr_t(b->mem_ptr)) & 15) == 0
+            && prefer_row_gemv(device, layout.columns, layout.inner)) {
+        auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
+        auto error = hip_linear_row_gemv(a->mem_ptr,b->mem_ptr,c->mem_ptr,
+            int(layout.columns),int(layout.inner),a->dtype() == ns_bfloat16,stream);
+        CHECK(error == hipSuccess) << "HIP row GEMV: " << hipGetErrorString(error);
+        return;
+    }
+    auto handle = hipblas_bind_stream(device);
+    if (a->dtype() == ns_float64) {
+        hipblas_require_fp64(device);
         const double alpha = 1, beta = 0;
         check_hipblas(hipblasDgemm(handle, left, right,
             layout.columns, layout.rows, layout.inner, &alpha,
             b->ptr<double>(), layout.lda, a->ptr<double>(), layout.ldb,
             &beta, c->ptr<double>(), layout.ldc), "hipblasDgemm");
+    } else if (a->dtype() == ns_int8) {
+        const int32 alpha = 1, beta = 0;
+        check_hipblas(hipblasGemmEx(handle, left, right,
+            layout.columns, layout.rows, layout.inner, &alpha,
+            b->mem_ptr, hipblas_gemm_types::i8, layout.lda, a->mem_ptr, hipblas_gemm_types::i8, layout.ldb,
+            &beta, c->mem_ptr, hipblas_gemm_types::i32, layout.ldc, hipblas_gemm_types::compute_i32,
+            HIPBLAS_GEMM_DEFAULT), "hipblasGemmEx int8");
+    } else {
+        const float alpha = 1, beta = 0;
+        const auto type = a->dtype() == ns_float16 ? hipblas_gemm_types::f16 : hipblas_gemm_types::bf16;
+        auto gemm = [&](int batches) {
+            if (batches == 1)
+                return hipblasGemmEx(handle, left, right,
+                    layout.columns, layout.rows, layout.inner, &alpha,
+                    b->mem_ptr, type, layout.lda, a->mem_ptr, type, layout.ldb,
+                    &beta, c->mem_ptr, c->dtype() == ns_float32 ? hipblas_gemm_types::f32 : type,
+                    layout.ldc, hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT);
+            const auto group_rows = layout.rows / batches;
+            return hipblasGemmStridedBatchedEx(handle, left, right,
+                layout.columns, group_rows, layout.inner, &alpha,
+                b->mem_ptr, type, layout.lda, 0,
+                a->mem_ptr, type, layout.ldb, int64(group_rows) * layout.ldb,
+                &beta, c->mem_ptr, type, layout.ldc, int64(group_rows) * layout.ldc,
+                batches, hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT);
+        };
+        if (!trans_a && trans_b && c->dtype() == a->dtype() && a->is_contiguous()
+                && b->is_contiguous() && !c->is_stop_grad()
+                && ((uintptr_t(a->mem_ptr) | uintptr_t(b->mem_ptr) | uintptr_t(c->mem_ptr)) & 15) == 0
+                && prefer_row_batch_trials(device, layout.rows, layout.columns, layout.inner)) {
+            auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
+            if (try_row_batch_plan(device, stream, int(type), int(layout.rows),
+                    int(layout.columns), int(layout.inner), gemm)) return;
+        }
+        check_hipblas(gemm(1), "hipblasGemmEx half");
     }
 }
 
 VarPtr HipblasMatmulOp::grad(Var*, Var* dout, Var*, int v_index) {
+    // A FP32 consumer (e.g. autocast LayerNorm or cross entropy) can
+    // supply a wider upstream gradient than the saved half GEMM operands.
+    VarPtr cast_dout;
+    if (dout->dtype() != a->dtype()) {
+        auto cast = op_constructor<VarPtr, Var*, NanoString>("unary");
+        cast_dout = cast(dout, a->dtype());
+        dout = cast_dout.ptr;
+    }
     auto matmul = op_constructor<VarPtr, Var*, Var*, bool, bool>("hipblas_matmul");
     if (v_index == 0)
         return trans_a ? matmul(b, dout, trans_b, true)
                        : matmul(dout, b, false, !trans_b);
+    if (a->shape.size() > 2) {
+        // The weight gradient contracts every leading input dimension. Keep
+        // these reshape edges in backward so higher derivatives retain both
+        // original operands; inference needs neither view node.
+        auto reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+        const int64 rows = dense_rows(a, b, false);
+        VarPtr aa = reshape(a, {rows, a->shape[a->shape.size()-1]});
+        // A view cotangent can have disjoint leading stride groups. Pack it
+        // before contracting the flattened rows of the weight gradient.
+        VarPtr packed_dout = contiguous_storage(dout);
+        VarPtr dd = reshape(packed_dout.ptr, {rows, dout->shape[dout->shape.size()-1]});
+        return trans_b ? matmul(dd, aa, true, false)
+                       : matmul(aa, dd, true, false);
+    }
     return trans_b ? matmul(dout, a, true, trans_a)
                    : matmul(a, dout, !trans_a, false);
 }

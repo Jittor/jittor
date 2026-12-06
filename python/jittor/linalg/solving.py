@@ -596,9 +596,8 @@ class _Solve(Function):
             self.x = eager
             return self.x
         kernel = select_kernel("linalg_solve", at, bt)
-        if kernel is not None:
-            self.x = kernel(at, bt)
-        else:
+        self.x = kernel(at, bt) if kernel is not None else None
+        if self.x is None:
             self.x = jt.numpy_code([bt.shape], [bt.dtype], [at, bt], _solve_forward)[0]
         return self.x
 
@@ -760,6 +759,12 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
         a = a.transpose(-2, -1)
         b = b.transpose(-2, -1)
         upper = not upper
+
+    kernel = select_kernel("linalg.solve_triangular", a, b, upper, unitriangular)
+    if kernel is not None:
+        result = kernel(a, b, upper, unitriangular)
+        if result is not None:
+            return result if left else result.transpose(-2, -1)
 
     # Mask the unused triangle (and the diagonal for unitriangular=True) via
     # triu/tril reindex rather than multiplication so NaNs outside the active

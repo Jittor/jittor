@@ -561,6 +561,10 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
     # Register lazily, then retain the shared dispatch entry for every backend.
     from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda  # noqa: F401
     fast = try_dispatch("nn.silu", x, inplace=inplace)
+    if fast is None:
+        # The inference-opmath provider is the default after any user-supplied
+        # SiLU implementation and the normalization-fusion contract above.
+        fast = try_dispatch("nn.silu.inference", x)
     if fast is not None:
         result = fast if inplace else _remember_silu_operand(x, fast)
         if cse_key is not None:
@@ -653,6 +657,9 @@ def hardswish(x):
     res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("nn.hardswish", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
     if _CUDA_EAGER_UNARY is not None:
@@ -675,6 +682,9 @@ def hardsigmoid(x):
     res = _BACKEND_UNARY_EXT(x, 29, 0.0, 0.0, 0)
     if res is not None:
         return res
+    fast = try_dispatch("nn.hardsigmoid", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
     if _CUDA_EAGER_UNARY is not None:

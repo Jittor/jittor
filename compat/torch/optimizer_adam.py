@@ -389,6 +389,21 @@ def _get_step_capture():
     return _CACHED_STEP_CAPTURE
 
 
+def _bf16_replay_signature(opt, group):
+    # Replacing a list slot is different from changing its existing tensor:
+    # the retained step graph owns the old Python holder, not the mapping.
+    params = group['params']
+    return (tuple(map(id, opt.param_groups)), id(group.get('_torch_steps')),
+            tuple((id(p), p.requires_grad,
+                   bool(getattr(getattr(p, '_jittor_gradient_hooks', None), 'hooks', None)),
+                   bool(getattr(p, '_torch_post_accumulate_hooks', None)),
+                   hasattr(p, '_jittor_ddp_state'), hasattr(p, '_jittor_fsdp2_entry')) for p in params),
+            tuple(map(id, group['m'])), tuple(map(id, group['values'])), int(jt.flags.amp_reg),
+            tuple(group.get(k) for k in ('fused', 'foreach', 'amsgrad', 'maximize',
+                                         'differentiable', 'capturable')),
+            opt.__dict__.get('_amp_found_inf') is None)
+
+
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
     _api = _get_opt_api()
     for group in self.param_groups:
@@ -515,6 +530,26 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 # CUDA provider also accepts Adam's live step/LR accounting.
                 if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
                     fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                    # Narrow Torch AdamW has more rounding boundaries than the
+                    # FP32/native fused update. Keep custom kernels above first,
+                    # and retain the original sharded/scaled optimizer paths.
+                    if (fused_impl is None and group_decoupled
+                            and _fsdp2_step is None
+                            and closure is None and self.__dict__.get('_amp_found_inf') is None
+                            and all(type(x) in (float, int) for x in (lr, b0, b1, weight_decay, eps))
+                            and _dispatch.dispatch_context(active[0][0]).backend == 'rocm'):
+                        frontend = get_install_context(jt).target_namespace
+                        types = (jt.core.Var, frontend.Tensor, frontend.nn.Parameter)
+                        if (all(type(t) in types for row in active for t in row[:4])
+                                and all(type(t) is jt.Var or getattr(type(t), '_optimizer_update', None)
+                                        is _optimizer_update for row in active for t in row[:3])):
+                            fused_impl = _dispatch.select_kernel('optim.torch_adamw_bf16', active)
+                        if fused_impl is not None and step_capture.active():
+                            # An optimizer-only closure could be reading stale external
+                            # .grad objects on every replay. Do not extend admission to it.
+                            if not step_capture.captures_gradients_of([row[0] for row in active]):
+                                step_capture.refuse('BF16 AdamW needs gradients from the captured backward')
+                            step_capture.guard(lambda g=pg: _bf16_replay_signature(self, g))
         if fused_impl is not None:
             # Provider selection is an observable callback boundary: rebuild
             # eligibility and read counters after it, independently of active.

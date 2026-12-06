@@ -52,6 +52,44 @@ def _make_step(w, b, lr, readback=False):
 @_test_preserve_policy(jt, "keep_graph", "auto_graph_replay")
 class TestStepCapture(unittest.TestCase):
 
+    def test_stable_feed_runs_can_recapture_after_many_signature_changes(self):
+        limit = step_capture._GIVE_UP_AFTER
+        state = jt.array([0.]).stop_grad()
+        state.sync()
+
+        def step(x):
+            state.update(state + x.sum())
+            return state + 1
+
+        with jt.no_grad(), jt.flag_scope(use_cuda=0):
+            runner = jt.capture_step(step, record=False)
+            expected = 0.
+            try:
+                for size in range(1, limit + 3):
+                    for value in range(1, limit + 3):
+                        feed = jt.full((size,), float(value))
+                        expected += size * value
+                        np.testing.assert_array_equal(runner(feed).numpy(), [expected + 1])
+                    self.assertIsNone(runner.refused)
+                self.assertGreater(runner.stats['captured'], limit)
+                self.assertGreaterEqual(runner.stats['replayed'], limit ** 2)
+            finally:
+                runner.invalidate()
+
+    def test_short_lived_captures_still_give_up(self):
+        limit = step_capture._GIVE_UP_AFTER
+        with jt.no_grad(), jt.flag_scope(use_cuda=0):
+            runner = jt.capture_step(lambda x: x + 1, record=False)
+            try:
+                for size in range(1, limit + 3):
+                    for value in (1., 2.):
+                        observed = runner(jt.full((size,), value))
+                        np.testing.assert_array_equal(observed.numpy(), np.full(size, value + 1))
+                self.assertIn('re-captured too often', runner.refused)
+                self.assertEqual(runner.stats['replayed'], 0)
+            finally:
+                runner.invalidate()
+
     def test_step_capture_disables_both_automatic_submission_paths(self):
         active_policy = []
 

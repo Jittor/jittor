@@ -10,16 +10,20 @@ FusedAdamwOp::FusedAdamwOp(
     vector<Var*>&& parameters, vector<Var*>&& moments,
     vector<Var*>&& variances, vector<Var*>&& gradients, Var* step,
     float64 lr, float64 beta1, float64 beta2,
-    float64 weight_decay, float64 eps)
+    float64 weight_decay, float64 eps, bool torch_bf16_rounds)
     : parameters(parameters), moments(moments), variances(variances),
       gradients(gradients), step(step), lr(lr), beta1(beta1), beta2(beta2),
-      weight_decay(weight_decay), eps(eps) {
+      weight_decay(weight_decay), eps(eps), torch_bf16_rounds(torch_bf16_rounds) {
     USER_CHECKop(parameters.size(),>,0);
     USER_CHECKop(parameters.size(),==,moments.size());
     USER_CHECKop(parameters.size(),==,variances.size());
     USER_CHECKop(parameters.size(),==,gradients.size());
     USER_CHECK(step->num >= 1 && (step->dtype() == ns_float32 || step->dtype() == ns_float64))
         << "fused_adamw step metadata must contain float32 or float64 scalars";
+    if (torch_bf16_rounds) {
+        USER_CHECK(step->num == 8 && step->dtype() == ns_float32 && parameters[0]->dtype() == ns_bfloat16)
+            << "staged BF16 fused_adamw requires an 8-element float32 header and bfloat16 parameters";
+    }
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
     const auto param_dtype = parameters[0]->dtype();
@@ -70,6 +74,7 @@ void FusedAdamwOp::jit_prepare(JK& jk) {
     jk << "«N=" << parameters.size();
     add_jit_define(jk, "T", parameters[0]->dtype());
     add_jit_define(jk, "StepT", step->dtype());
+    if (torch_bf16_rounds) jk << "«BF16_STAGED=1";
 }
 
 #else // JIT
@@ -155,6 +160,20 @@ __device__ __forceinline__ void adamw_element(const AdamwStep& s, ElemT grad, El
 }
 
 __device__ __forceinline__ void adamw_element_half(const AdamwStep& s, T gt, T& pt, T& mt, T& vt) {
+#ifdef BF16_STAGED
+    // Match the Torch frontend BF16 update's exact rounding boundaries:
+    // grad_sq = grad * grad (in bf16), then Python-scalar products promote
+    // to FP32 and narrow back; bias-correction scalar and eps narrow to bf16.
+    const float grad = float(gt);
+    const T m_new = T(float(mt) * s.beta1) + T(grad * s.one_minus_beta1);
+    const T grad_sq = gt * gt;
+    const T v_new = T(float(vt) * s.beta2) + T(float(grad_sq) * s.one_minus_beta2);
+    const T den = T(T(sqrtf(float(v_new))) / T(s.correction)) + T(s.eps);
+    const T delta = T(float(m_new) * s.step_size) / den;
+    mt = m_new;
+    vt = v_new;
+    pt = T(float(pt) * s.decay) - delta;
+#else
     const float grad = float(gt);
     const float param = float(T(float(pt) * s.decay));
     const T m_new = T(s.beta1 * float(mt) + s.one_minus_beta1 * grad);
@@ -164,16 +183,24 @@ __device__ __forceinline__ void adamw_element_half(const AdamwStep& s, T gt, T& 
     mt = m_new;
     vt = v_new;
     pt = T(param - mf * s.step_size / (sqrtf(vf) / s.correction + s.eps));
+#endif
 }
 
 __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
     AdamwLaunch launch, const StepT* step, double lr,
-    bool lr_in_step, bool skip_in_step, bool hyper_in_step, double beta1,
+    bool lr_in_step, bool skip_in_step, bool hyper_in_step,
+    bool correction_in_step, double beta1,
     double beta2, double weight_decay, double eps) {
     // The step's scalars, once per block. Every thread used to compute them,
     // and in double: two `pow`s per thread, 1.5e8 of them for a 0.6B-parameter
     // model, on parts where double runs at 1/64 the float rate -- the update
     // took 46 ms where its memory traffic needs 18.
+#ifdef BF16_STAGED
+    const AdamwStep scalars{
+        AccT(step[5]), AccT(step[6]), AccT(step[4]),
+        AccT(step[0]), AccT(step[2]), AccT(step[1]), AccT(step[3]), AccT(step[7])};
+    const bool shared_zero_update = false;
+#else
     __shared__ AdamwStep shared_scalars;
     __shared__ bool shared_skip, shared_zero_update;
     if (threadIdx.x == 0) {
@@ -194,9 +221,22 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
         shared_skip = skip_in_step && step[2] != 0.f;
         // Preserve the precision of the configured betas until after
         // computing their complements and bias corrections.
-        const double n = *step;
-        shared_scalars.step_size = rate / (1.0 - ::pow(b1, n));
-        shared_scalars.correction = sqrt(1.0 - ::pow(b2, n));
+        if (correction_in_step) {
+            shared_scalars.step_size = step[7];
+            shared_scalars.correction = step[8];
+        } else {
+#ifdef IS_ROCM
+            // Some ROCm devices do not implement FP64 arithmetic. The normal
+            // ROCm provider supplies host-computed corrections; direct dynamic
+            // calls use expm1f to avoid subtracting nearly equal FP32 numbers.
+            shared_scalars.step_size = float(rate) / -expm1f(float(*step) * logf(float(b1)));
+            shared_scalars.correction = sqrtf(-expm1f(float(*step) * logf(float(b2))));
+#else
+            const double n = *step;
+            shared_scalars.step_size = rate / (1.0 - ::pow(b1, n));
+            shared_scalars.correction = sqrt(1.0 - ::pow(b2, n));
+#endif
+        }
         shared_scalars.decay = 1.0 - rate * decay;
         shared_scalars.beta1 = b1;
         shared_scalars.beta2 = b2;
@@ -212,6 +252,7 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
     __syncthreads();
     if (shared_skip) return;
     const AdamwStep scalars = shared_scalars;
+#endif
     // A block per kPerBlock consecutive elements of one tensor, the whole
     // launch's worth of them at once. A grid of eight blocks per SM walking
     // them moved 771 GB/s of the update's traffic on a 4090, this 805 -- what
@@ -329,11 +370,19 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
         for (int k = 0; k < kPerThread; k++) {
             const int64 i = base + (int64)k * kThreads + threadIdx.x;
             if (i >= launch.numel[t]) break;
-            AccT param = AccT(p[i]), moment = AccT(m[i]), variance = AccT(v[i]);
-            adamw_element(scalars, AccT(g[i]), param, moment, variance);
-            m[i] = T(moment);
-            v[i] = T(variance);
-            p[i] = T(param);
+            if constexpr (sizeof(T) == 2) {
+                T pt = p[i], mt = m[i], vt = v[i];
+                adamw_element_half(scalars, g[i], pt, mt, vt);
+                p[i] = pt;
+                m[i] = mt;
+                v[i] = vt;
+            } else {
+                AccT param = AccT(p[i]), moment = AccT(m[i]), variance = AccT(v[i]);
+                adamw_element(scalars, AccT(g[i]), param, moment, variance);
+                m[i] = T(moment);
+                v[i] = T(variance);
+                p[i] = T(param);
+            }
         }
     }
 }
@@ -343,19 +392,29 @@ void FusedAdamwOp::jit_run() {
     const StepT* step_ptr = step->ptr<StepT>();
     const bool lr_in_step = step->num >= 2;
     const bool skip_in_step = step->num >= 3;
-    const bool hyper_in_step = step->num == 7;
+    const bool correction_in_step = step->num == 9;
+    const bool hyper_in_step = step->num == 7 || correction_in_step;
     AdamwLaunch launch;
     launch.count = 0;
     int blocks = 0;
     int block_limit = 1 << 30;
     {
         int device = 0;
+#ifdef IS_ROCM
+        CHECK(hipGetDevice(&device) == hipSuccess) << "Unable to read the AdamW device";
+#else
         CHECK(cudaGetDevice(&device) == cudaSuccess) << "Unable to read the AdamW device";
+#endif
         static int cached_sm[64] = {0};
         int multiprocessors = (device >= 0 && device < 64) ? cached_sm[device] : 0;
         if (multiprocessors <= 0) {
+#ifdef IS_ROCM
+            CHECK(hipDeviceGetAttribute(&multiprocessors, hipDeviceAttributeMultiprocessorCount, device) == hipSuccess)
+                << "Unable to read the AdamW device's multiprocessor count";
+#else
             CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) == cudaSuccess)
                 << "Unable to read the AdamW device's multiprocessor count";
+#endif
             if (device >= 0 && device < 64) cached_sm[device] = multiprocessors;
         }
         if (step->loop_options && step->loop_options.data().count("adamw_collective_overlap")) {
@@ -374,8 +433,8 @@ void FusedAdamwOp::jit_run() {
         launch.first_block[launch.count] = blocks;
         const int grid = std::min(blocks, block_limit);
         fused_adamw_kernel<<<grid, kThreads>>>(launch, step_ptr, lr, lr_in_step,
-                                                 skip_in_step, hyper_in_step, beta1, beta2,
-                                                 weight_decay, eps);
+                                                 skip_in_step, hyper_in_step, correction_in_step,
+                                                 beta1, beta2, weight_decay, eps);
         launch.count = 0;
         blocks = 0;
     };

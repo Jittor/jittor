@@ -6,9 +6,6 @@
 #include "nccl_recv_op.h"
 #include "utils/str_utils.h"
 
-#include <nccl.h>
-#include <cuda_runtime.h>
-#include "helper_cuda.h"
 #include "nccl_wrapper.h"
 #include "ops/op_register.h"
 namespace jittor {
@@ -45,7 +42,7 @@ void NcclRecvOp::jit_run() {
     // nccl_wrapper.cc (see runtime/collective_dtype.h).
     auto* __restrict__ yp = y->ptr<Tx>();
     auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclRecv(
+    checkNcclErrors(ncclRecv(
         yp, (size_t)y->num, nccl_dtype(y->dtype()), src,
         nccl_process_group_comm(group_id), stream));
     // No input Var: only the received buffer has to stay reserved until the

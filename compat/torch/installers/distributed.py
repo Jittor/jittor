@@ -153,7 +153,7 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
             "Jittor dynamic torch.distributed bootstrap currently supports NCCL only"
         )
     if not getattr(jt, "has_cuda", False):
-        raise RuntimeError("Jittor dynamic NCCL bootstrap requires CUDA")
+        raise RuntimeError("Jittor dynamic NCCL bootstrap requires CUDA or ROCm")
 
     rank = int(rank)
     world_size = int(world_size)
@@ -194,8 +194,10 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None):
     # artifact. Still rank 0 only, and still before rank 0 creates the store.
     _clear_stale_rendezvous(rootinfo, rank)
 
-    visible = [item for item in os.environ.get(
-        "CUDA_VISIBLE_DEVICES", "").split(",") if item.strip()]
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if getattr(getattr(jt, "compiler", None), "has_rocm", False):
+        visible_devices = os.environ.get("HIP_VISIBLE_DEVICES", visible_devices)
+    visible = [item for item in visible_devices.split(",") if item.strip()]
     local_rank = 0 if len(visible) == 1 else int(os.environ.get("LOCAL_RANK", rank))
     set_env("JT_NCCL_WORLD_SIZE", world_size)
     set_env("JT_NCCL_RANK", rank)

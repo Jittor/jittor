@@ -283,6 +283,14 @@ def publish_gradients(leaves):
         _ACTIVE.published_gradients.extend(leaves)
 
 
+def captures_gradients_of(parameters):
+    """Whether this step's own backward published each parameter gradient."""
+    if _ACTIVE is None:
+        return False
+    own = {id(p) for p in _ACTIVE.published_gradients}
+    return all(id(p) in own for p in parameters)
+
+
 def keep_shape_dependency(indices):
     # Some dynamic outputs are used only through their Python shape. Their
     # coordinate producers still need to run during replay preflight, before
@@ -345,6 +353,10 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
     `owner`, and taken off the step the kernel sees -- the bias correction of
     the step after a skip is what it would have been in eager mode.
     """
+    pack = getattr(impl, 'pack_live_adam_hyperparameters', None)
+    if pack is not None and found_inf is not None:
+        refuse("this optimizer header does not handle a device GradScaler skip")
+        return lr
     if (not getattr(impl, "accepts_live_step", False) or not indices
             or len({int(steps[i]) for i in indices}) != 1):
         refuse("this optimizer update cannot read its step count on the device")
@@ -367,6 +379,11 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
     first = indices[0]
     live_hyper = bool(getattr(impl, 'accepts_live_hyperparameters', False))
     dtype = getattr(impl, "live_hyperparameter_dtype", "float32")
+    if pack is not None:
+        def refresh_packed():
+            betas, decay, epsilon = frozen()
+            return pack(float(steps[first]), float(read_lr()), betas, decay, epsilon)
+        return live_array(refresh_packed(), refresh_packed, dtype=dtype)
     if live_hyper:
         def refresh():
             betas, decay, epsilon = frozen()

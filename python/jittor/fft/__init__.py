@@ -14,7 +14,7 @@ import jittor as jt
 from jittor import _arg_policy
 from jittor._core.var import device_scope_like
 from jittor._runtime.backend_libraries import get_library, get_library_ops
-from jittor._runtime.dispatch import dispatch_context
+from jittor._runtime.dispatch import dispatch_context, try_dispatch
 
 
 _ComplexNumber = jt.nn.ComplexNumber
@@ -534,6 +534,9 @@ def ifftn(input, s=None, dim=None, norm=None):
 
 def rfft(input, n=None, dim=-1, norm=None):
     n = _validate_1d_fft_n(n)
+    transformed = try_dispatch("fft.rfft", input, n, dim, norm)
+    if transformed is not None:
+        return transformed
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -644,6 +647,9 @@ def _cufft_irfft_1d(value, length, dim, norm=None):
 
 
 def irfft(input, n=None, dim=-1, norm=None):
+    transformed = try_dispatch("fft.irfft", input, n, dim, norm)
+    if transformed is not None:
+        return transformed
     # Check eager cuFFT BEFORE `_real_imag(input)`, which allocates two lazy
     # views (`.real` and `.imag`) on every call for native complex Vars.
     if isinstance(input, jt.Var) and input.ndim > 0 and (dim == -1 or dim == input.ndim - 1):

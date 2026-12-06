@@ -94,6 +94,32 @@ def _invoke_factory(name, args, kwargs):
     if tensor_frontend is None:
         from ..frontend import tensor_frontend
         _TENSOR_FRONTEND = tensor_frontend
+    if "layout" in kwargs:
+        from .tensor import _SPARSE_LAYOUTS
+        if any(kwargs["layout"] is value for value in _SPARSE_LAYOUTS.values()):
+            raise NotImplementedError(
+                f"torch.{name} does not allocate tensors with layout={kwargs['layout']!r}")
+    if not kwargs and name in _CONSTANT_LIKE_VALUES and len(args) == 1:
+        reference = args[0]
+        tensor_type = context.target_namespace.Var
+        if (type(reference) is tensor_type
+                and not getattr(reference, "_jittor_torch_meta", False)
+                and type(implementation) is functools.partial
+                and implementation.func is _constructor_adapter
+                and implementation.args[:2] == (name, _FRESH_CONSTANT_LIKE[name])
+                and not implementation.keywords):
+            # The frontend scope already resolves placement, so the native
+            # like factory's inner device lookup would repeat that work. A
+            # plain Tensor also supplies a validated shape and dtype.
+            with tensor_frontend(tensor_type, like=reference):
+                output = _native_creation.full(reference.shape,
+                                               _CONSTANT_LIKE_VALUES[name], reference.dtype)
+                if not reference._storage_is_contiguous():
+                    output = _format_constant_like(output, reference, None).detach()
+                else:
+                    output.stop_grad()
+                output._jittor_torch_ext_mutable = True
+                return output
     like = args[0] if args and (name.endswith("_like") or name in _TENSOR_FIRST_ARGUMENT) else None
     if name == "randn_like" and not args:
         like = kwargs.get("input", kwargs.get("x"))
@@ -449,6 +475,35 @@ def _factory_implementation(value):
     return value
 
 
+def _format_constant_like(output, reference, memory_format):
+    """Give a freshly filled tensor the requested dense physical order."""
+    if memory_format in ("channels_last", CHANNELS_LAST_3D):
+        shape = tuple(output.shape)
+        rank = len(shape)
+        required_rank = 4 if memory_format == "channels_last" else 5
+        if rank != required_rank:
+            raise RuntimeError(f"required rank {required_rank} tensor to use {memory_format} format")
+        order = [0, *range(2, rank), 1]
+    elif memory_format in (None, "preserve_format") and not reference._storage_is_contiguous():
+        shape = tuple(output.shape)
+        rank = len(shape)
+        strides = reference._storage_strides()
+        # Use the physical order for transposes and positive-stride slices.
+        # Expanded axes do not designate a distinct storage dimension.
+        if any(size > 1 and stride <= 0 for size, stride in zip(shape, strides)):
+            return output
+        order = sorted(range(rank), key=lambda axis: (strides[axis], shape[axis]), reverse=True)
+    else:
+        return output
+    if order == list(range(rank)):
+        return output
+    inverse = [0] * rank
+    for position, axis in enumerate(order):
+        inverse[axis] = position
+    physical = output.reshape(tuple(shape[axis] for axis in order))
+    return physical._storage_permute(jt.NanoVector(inverse))
+
+
 def _allocate_empty_like(input, dtype=None, memory_format=None):
     shape = tuple(input.shape)
     dtype = input.dtype if dtype is None else dtype
@@ -471,9 +526,15 @@ def _allocate_empty_like(input, dtype=None, memory_format=None):
 
 
 def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, like):
+    # Exact dense ROCm no-grad empty_like can retain the ordinary fresh
+    # stopped leaf instead of an additional detached storage alias.
+    rocm_like = (name == "empty_like" and jt.compiler.has_rocm and jt.flags.no_grad
+                 and type(like) is namespace.Var and like.placement_backend == 3
+                 and like._storage_is_contiguous())
     if (not args or kwargs.keys() - {"dtype", "device", "requires_grad"}
             or kwargs.get("requires_grad", False) is not False
-            or (device is None and (not isinstance(like, jt.Var) or like.placement_backend != 1))
+            or (device is None and (not isinstance(like, jt.Var)
+                                    or (like.placement_backend != 1 and not rocm_like)))
             or (device is not None and not _device_is_cuda(device))):
         return None
     if name == "empty":
@@ -502,14 +563,16 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
     if getattr(tensor_type, "_frontend_backend", None) is not jt:
         return None
     placement = _placement_request(jt, device, like)
-    if placement[0] != 1:
+    # The plain EmptyOp also handles explicitly placed ROCm leaves.
+    if placement[0] != 1 and not (placement[0] == 3
+                                  and ((name == "empty" and device is not None) or rocm_like)):
         return None
     dtype = kwargs.get("dtype")
     if dtype is None:
         dtype = namespace.get_default_dtype() if like is None else like.dtype
     dtype = _dtype_to_str(dtype)
 
-    if like is None and _CUDA_FAST_EMPTY is not None:
+    if like is None and placement[0] == 1 and _CUDA_FAST_EMPTY is not None:
         shape_arg = args[0] if len(args) == 1 else args
         fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
         if fast is not None:
@@ -595,6 +658,7 @@ _FRESH_LEAF_FACTORIES = frozenset({
 })
 # Identity proves that these allocate from shape/scalar metadata only. A
 # replaced factory may return an existing tensor, which still needs detach.
+_CONSTANT_LIKE_VALUES = {"zeros_like": 0, "ones_like": 1}
 _FRESH_CONSTANT_LIKE = {
     "zeros_like": _native_creation.zeros_like,
     "ones_like": _native_creation.ones_like,
@@ -709,7 +773,11 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         # Placement is already scoped; native like factories inherit dtype.
         # Stop the fresh result's internal constant/broadcast history without
         # creating a second holder through detach or changing the input leaf.
-        out = orig(*args).stop_grad()
+        out = orig(*args)
+        if name in _CONSTANT_LIKE_VALUES and not args[0]._storage_is_contiguous():
+            out = _format_constant_like(out, args[0], None).detach()
+        else:
+            out.stop_grad()
         out._jittor_torch_ext_mutable = True
         return out
     g = get_install_context(jt).target_namespace
@@ -740,6 +808,7 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     input_requires_grad = not fresh_leaf and any(
         isinstance(value, jt.Var) and value.requires_grad
         for value in tuple(args) + tuple(kwargs.values()))
+    memory_format = kwargs.get("memory_format")
     for k in _DROP:
         kwargs.pop(k, None)
     # Jittor shape conversion rejects numpy scalars; normalize them.
@@ -875,6 +944,8 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     if (_cast_to is not None and
             _jittor_dtype_name(out.dtype) != _jittor_dtype_name(_cast_to)):
         out = out.cast(_cast_to)
+    if name in _CONSTANT_LIKE_VALUES and orig is _FRESH_CONSTANT_LIKE[name] and args:
+        out = _format_constant_like(out, args[0], memory_format)
     if fresh_leaf or not (_requires_grad or input_requires_grad):
         # Internal allocation/cast nodes do not create public history for a
         # fresh factory, or for an operation whose tensor inputs are stopped.

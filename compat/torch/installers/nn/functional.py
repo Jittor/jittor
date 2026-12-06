@@ -623,6 +623,10 @@ def _interpolate(input=None, size=None, scale_factor=None,
                  **_kw):
     if input is None:
         input = _kw.pop("X")
+    # Tensor.shape slices carry concrete dimensions in a native NanoVector.
+    # Give interpolation the same spatial tuple as Tensor.size()[2:].
+    if isinstance(size, jt.NanoVector):
+        size = tuple(size)
     if size is not None and recompute_scale_factor:
         raise ValueError(
             "recompute_scale_factor is not meaningful with an explicit size."
@@ -637,6 +641,15 @@ def _interpolate(input=None, size=None, scale_factor=None,
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
         if mode == "linear":
             return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
+        # The optional dense inference provider can carry Torch's explicit
+        # scale and round once to the input dtype, before entering the legacy
+        # native resize graph (whose bilinear arithmetic promotes to float32).
+        if not _kw:
+            from jittor._runtime.dispatch import try_dispatch
+            result = try_dispatch('nn.interpolate.inference', input, size, scale_factor,
+                                  mode, ac, recompute_scale_factor)
+            if result is not None:
+                return result
         if (scale_factor is not None and size is None
                 and input.ndim == 4 and mode in ("nearest", "bilinear", "bicubic")):
             return _interpolate_2d_scale_factor(
@@ -653,6 +666,17 @@ def _interpolate(input=None, size=None, scale_factor=None,
 def _cross_entropy(input, target, weight=None, size_average=None,
                    ignore_index=-100, reduce=None, reduction="mean",
                    label_smoothing=0.0):
+    from jittor._runtime.amp_context import torch_autocast_active
+    from jittor.nn.functional._amp import prefers_half
+    # Cross entropy is a float32 autocast operation, including its reduction
+    # and log-softmax. Merely casting the input leaves the AMP register able
+    # to lower the intermediates again.
+    if (torch_autocast_active() and prefers_half()
+            and _jittor_dtype_name(input.dtype) in ("float32", "float16", "bfloat16")):
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return _cross_entropy(input.float32(), target,
+                None if weight is None else weight.float32(), size_average,
+                ignore_index, reduce, reduction, label_smoothing)
     # torch: a floating-point target with the SAME shape as input is a
     # class-probability ("soft label") target (mixup / distillation / soft
     # label-smoothing). jittor's cross_entropy_loss only understands integer
@@ -1111,6 +1135,9 @@ def _install_functional(ctx):
         F.ctc_loss = _ctc_loss
     if hasattr(nn, "layer_norm"): F.layer_norm = nn.layer_norm
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
+    if getattr(jt.compiler, "has_rocm", False):
+        from .pooling import install as install_pooling
+        install_pooling(nn, F)
     nn.functional = F
     g.nn.functional = nn.functional
     _top_functional = ctx.registry.get("torch.functional")

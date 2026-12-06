@@ -49,6 +49,9 @@ bool kernel_cuda_sole_candidate(const char* op, PyObject* expected_impl);
 // True iff the CUDA candidate list for `op` is empty (or `op` is unregistered).
 bool kernel_cuda_has_no_candidates(const char* op);
 
+// True iff the candidate list for `op` on `backend` is empty (or `op` is unregistered).
+bool kernel_backend_has_no_candidates(const char* op, const char* backend);
+
 // True iff every CUDA candidate for `op` declines under `no_grad` via the
 // native `rms_training` rule (or `op` has no CUDA candidates).
 bool kernel_cuda_declines_no_grad_rms_training(const char* op);

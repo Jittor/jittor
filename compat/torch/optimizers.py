@@ -123,6 +123,7 @@ def _adamw_skips_step_on_device(self):
             continue
         impl = select_kernel("optim.adamw_fused", active)
         if (impl is None or not getattr(impl, "accepts_live_step", False)
+                or getattr(impl, "pack_live_adam_hyperparameters", None) is not None
                 or len({entry[4] for entry in active}) != 1):
             return False
     return True

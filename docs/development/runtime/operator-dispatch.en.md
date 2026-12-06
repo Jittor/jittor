@@ -119,6 +119,12 @@ exit. **Direct assignment to the historical hook/library attributes is rejected.
 transformer remains a separate migration; Python kernel publication no longer replaces the native
 public API.
 
+### Coverage of accelerated paths
+
+When a kernel's `supports` predicate changes, verify dispatch through the public API. In addition to the shape that motivated the optimization, exercise unseen shapes: odd lengths and partial tiles, different batch and channel counts, noncontiguous views, every advertised dtype, and calls that require gradients. Document the resource limit, SDK capability, or measured performance crossover behind a shape threshold. For dtype changes check accumulation, output rounding, nonfinite values, and gradients. Measure compilation and warmed execution separately on the same physical device.
+
+On native ROCm, dense 1D, 2D, and 3D ordinary and transposed convolutions use device convolution paths. Plan selection may depend on the descriptor, workspace, precision policy, and forward or adjoint direction. The public entry reports a missing implementation with tensor shapes, dtypes, and geometry. Exercise successful dispatch, an absent provider, and a selected provider declining the call. Check the actual convolution or GEMM operation: the cross-device fallback counter cannot distinguish two computations on the same device.
+
 ## ACL kernel registration
 
 The ACL build entry point is `jittor.backends.acl`. The SDK support translation units are in

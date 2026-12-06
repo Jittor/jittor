@@ -532,9 +532,11 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     # Torch's default fused attention rounds probability products in BF16.
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.
+    rocm_backend = _dispatch_module.dispatch_context(query, key, value).backend == "rocm"
     precision_options = (
         {"allow_reduced_precision": True}
-        if _jittor_dtype_name(query.dtype) == "bfloat16" else {}
+        if (_jittor_dtype_name(query.dtype) == "bfloat16" or
+            (_jittor_dtype_name(query.dtype) == "float16" and rocm_backend)) else {}
     )
     selected = _requested_attention(query, key, value, attn_mask, dropout_p,
                                      is_causal, scale, enable_gqa, precision_options,
@@ -556,7 +558,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                 pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
             out = kernel(pq, pk, pv, attn_mask=attn_mask, dropout_p=0.0,
                          is_causal=is_causal, scale=pscale, enable_gqa=enable_gqa,
-                         **({} if enable_gqa else precision_options))
+                         **({} if (enable_gqa and not rocm_backend) else precision_options))
             if out is not None:
                 _sdpa_flash_miss(miss)
                 return out

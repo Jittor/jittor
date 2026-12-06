@@ -191,6 +191,13 @@ def _indexing_index(op, x, dim, index, bounded):
 
 def _scatter_into(x, dim, index, src, reduce='void'):
     '''The in-place core shared by ``scatter`` and ``scatter_``: writes into ``x``.'''
+    # A reducing native builder returns the same SetitemOp. Keep assignment
+    # with scatter_ so live alias/version and method ownership remain intact.
+    native = getattr(try_dispatch, "_native_scatter_add", None)
+    if native is not None and type(reduce) is str and reduce == 'add':
+        result = native(x, dim, index, src)
+        if result is not NotImplemented:
+            return result
     import jittor as jt
     dim = _indexing_dim("scatter", x, dim)
     _indexing_index("scatter", x, dim, index, bounded=False)
@@ -450,6 +457,14 @@ Example::
     assert (data.data == [[ 1,  2], [ 3,  2]]).all()
 
     '''
+    # The native builder validates the ordinary integer-index contract and
+    # builds the same GetitemOp. Custom selectors, tensor methods, invalid
+    # arguments and all other index dtypes continue through this Python owner.
+    native = getattr(try_dispatch, "_native_gather", None)
+    if native is not None:
+        result = native(x, dim, index, None)
+        if result is not NotImplemented:
+            return result
     dim = _indexing_dim("gather", x, dim)
     if not isinstance(index, Var):
         raise TypeError("gather: index must be a jt.Var, got %s"

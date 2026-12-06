@@ -1,0 +1,22 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#pragma once
+#include <Python.h>
+#include "core/common.h"
+
+namespace jittor {
+
+void rocm_module_call_bind(PyObject* dispatch_parts);
+bool rocm_rms_contract_match(PyObject* module, PyObject* dict, PyObject* args,
+                             PyObject* kwargs, bool rms_named);
+PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject* x,
+                                      PyObject* rms_selector_state, bool acl_possible);
+PyObject* rocm_torch_conv2d_inference(PyObject* module, PyObject* dict, PyObject* x);
+PyObject* rocm_linear_module_inference(PyObject* module, PyObject* dict, PyObject* x);
+PyObject* rocm_conv_module_inference(PyObject* module, PyObject* dict, PyObject* x);
+PyObject* rocm_norm_module_inference(PyObject* module, PyObject* dict, PyObject* x, bool group);
+
+} // namespace jittor

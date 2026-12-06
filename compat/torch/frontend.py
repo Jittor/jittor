@@ -337,18 +337,31 @@ def clone(input, *, memory_format=None):
     import jittor as backend
     from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
     from .tensor_state import compatibility_owner
-    from .types import _var_is_cpu_resident
     if not isinstance(input, backend.Var):
         raise TypeError("clone expects a tensor")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
         raise NotImplementedError("clone supports preserve_format, contiguous_format and channels_last_3d")
+
+    target = compatibility_owner(backend)
+    core = backend.core
+    if (type(input) is target.Var and memory_format is None and input.placement_backend >= 0
+            and core._current_tensor_placement() is None):
+        # The native copy binding already enters the Tensor autograd policy
+        # and inherits an explicitly placed operand's device. Select the
+        # public result type here so an outer frontend scope cannot change it.
+        token = core._set_tensor_frontend_type(target.Var)
+        try:
+            return backend.Var.copy(input, True)
+        finally:
+            core._reset_tensor_frontend_type(token)
+
+    from .types import _var_is_cpu_resident
 
     def copy_storage():
         if memory_format == CHANNELS_LAST_3D:
             return copy_channels_last_3d(input)
         return backend.Var.copy(input, memory_format != "contiguous_format")
 
-    target = compatibility_owner(backend)
     with tensor_frontend(target.Var, like=input):
         if input.placement_backend < 0 and backend.flags.use_cuda and _var_is_cpu_resident(input):
             with backend.flag_scope(use_cuda=0):

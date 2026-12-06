@@ -7,9 +7,9 @@ packed query/key. Each already exists here as an inference CUDA kernel; this
 module is where they are named, so a serving stack can reach them without
 reaching into private modules.
 
-Every entry point takes an accelerator fused path when its preconditions hold --
-inference mode, a supported backend and dtype -- and otherwise computes the same
-result from ordinary ops, so the same call works on CPU and under autograd.
+Entry points with a portable implementation use ordinary ops when no fused
+kernel is eligible. The ``try_`` entry point delegates unsupported inputs to
+its caller by returning ``None``.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
@@ -27,10 +27,40 @@ from jittor.backends.cuda.kernels.nn.rope_cuda import _rotary_embedding_cuda
 from jittor.backends.cuda.kernels.nn.swiglu_cuda import _silu_and_mul_cuda
 
 __all__ = [
-    "silu_and_mul", "rms_norm", "dual_rms_norm",
+    "silu_and_mul", "rms_norm", "rms_norm_gated", "dual_rms_norm",
     "fused_add_rms_norm", "rotary_embedding", "rotary_emb",
-    "has_qk_rms_norm_rotary", "qk_rms_norm_rotary",
+    "has_qk_rms_norm_rotary", "qk_rms_norm_rotary", "try_causal_conv1d_decode",
+    "try_gated_delta_decode",
 ]
+
+
+def try_causal_conv1d_decode(x, state, weight, bias=None, activation=None):
+    """Return a convolved token and shifted history on a supported backend.
+
+    Inputs are a single token shaped ``[batch, channels, 1]``, the history
+    ``[batch, channels, taps]``, and weights ``[channels, taps]``. The history
+    is returned as a new tensor. Return ``None`` for an unsupported call.
+    """
+    return try_dispatch("nn.causal_conv1d.decode", x, state, weight, bias, activation)
+
+
+def try_gated_delta_decode(query, key, value, g, beta, initial_state=None, *,
+                           output_final_state=True, use_qk_l2norm_in_kernel=False):
+    """Try fused single-token gated delta recurrence on the input device.
+
+    Query, key and value have shape ``[B, 1, H, K or V]``, and ``g``
+    (log-decay) and ``beta`` (update scale) have shape ``[B, 1, H]``.
+    The optional state is FP32 ``[B, H, K, V]``. Returns output in query
+    dtype and a fresh FP32 state, or ``(output, None)`` when state output
+    is disabled. The kernel uses fixed-order FP32 reductions and accepts
+    FP32, FP16 and BF16 inputs, with ``K`` and ``V`` up to 256 on HIP.
+
+    Higher-level callers retain ownership of unsupported inputs. A call
+    without an eligible kernel (including autograd) returns ``None``.
+    """
+    return try_dispatch("nn.gated_delta.decode.inference", query, key, value, g,
+                        beta, initial_state, output_final_state=output_final_state,
+                        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel)
 
 
 def rotary_emb(xq, xk, freqs_cis=None, freq_sin=None, freq_cos=None):
@@ -72,13 +102,17 @@ def silu_and_mul(x):
     return jt.nn.silu(x[..., :d]) * x[..., d:]
 
 
-def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
+def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0):
     """Normalize the last axis and scale.
 
     By default the normalized input is rounded before applying the weight.
     With ``round_before_weight=False`` both operations use the accumulation
-    dtype and the completed result is cast to the input dtype.
+    dtype and the completed result is cast to the input dtype. In this mode
+    ``weight_offset`` is added to the weight in the accumulation dtype.
     """
+    offset = float(weight_offset)
+    if offset and round_before_weight:
+        raise ValueError("weight_offset requires round_before_weight=False")
     backend_weight = weight
     if (
         round_before_weight and _query_backend(dispatch_context, x, weight) == "acl"
@@ -99,7 +133,11 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
             return fused
     operation = ("nn.rms_norm.inference" if round_before_weight
                  else "nn.rms_norm.single_round.inference")
-    fused = try_dispatch(operation, x, backend_weight, eps)
+    fused = None
+    if not offset:
+        fused = try_dispatch(operation, x, backend_weight, eps)
+    elif _query_backend(dispatch_context, x, weight) == "rocm":
+        fused = try_dispatch(operation, x, backend_weight, eps, offset)
     if fused is not None:
         return fused
     dtype = x.dtype
@@ -117,7 +155,25 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
     normalized = value * scale
     if round_before_weight:
         return normalized.cast(dtype) * weight
-    return (normalized * weight.cast(value.dtype)).cast(dtype)
+    scale_weight = weight.cast(value.dtype)
+    if offset:
+        scale_weight = offset + scale_weight
+    return (normalized * scale_weight).cast(dtype)
+
+
+def rms_norm_gated(x, weight, gate, eps=1e-6):
+    """Apply RMSNorm and multiply by the FP32 SiLU of ``gate``.
+
+    Normalize in FP32, cast to the input dtype, and apply the affine weight
+    before multiplying by the gate. The gated result uses the input dtype.
+    """
+    fused = try_dispatch("nn.rms_norm.gated.inference", x, weight, gate, eps)
+    if fused is not None:
+        return fused
+    value = x.float32()
+    inv = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
+    scaled = weight * (value * inv).cast(x.dtype)
+    return (scaled * jt.nn.silu(gate.float32())).cast(x.dtype)
 
 
 def dual_rms_norm(first, second, first_weight, second_weight, eps=1e-6):

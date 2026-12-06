@@ -136,6 +136,26 @@ _NONDETERMINISTIC_OPS = ("random", "curand_random")
 
 _capture_state = threading.local()
 _module_regions = ContextVar("module regions", default=None)
+_live_replays = weakref.WeakSet()
+_runtime_exiting = False
+
+
+def _prepare_runtime_exit(release_resources):
+    """Retire global inference captures before native runtime cleanup.
+
+    On successful exit the caller has already waited for submitted device
+    work. Releasing the marks and graph handles must not execute the kept
+    graph again, or evaluate any unrelated lazy output. On an error exit the
+    device context may already be lost; only disable subsequent native work
+    in the destructor and let process teardown reclaim the remaining state.
+    """
+    global _runtime_exiting
+    if _runtime_exiting:
+        return
+    _runtime_exiting = True
+    if release_resources:
+        for replay in list(_live_replays):
+            replay._discard_capture_without_execution()
 
 
 def graph_replay_barrier(reason):
@@ -842,6 +862,7 @@ class GraphReplay:
         # `jt.profile` reports these counters and any refusal for the region.
         from jittor.profiling import register_replay_source
         register_replay_source(self)
+        _live_replays.add(self)
         if example_inputs:
             self(*example_inputs)
 
@@ -856,7 +877,11 @@ class GraphReplay:
         # Without this a capture outlives everything: its nodes are marked so
         # the executor never finishes them, and nobody else knows to ask.
         try:
-            self.invalidate()
+            # Python may drop globally held modules only after the native
+            # atexit cleanup. Invalidation would execute the kept graph and
+            # recreate already destroyed library plans in that late phase.
+            if not _runtime_exiting and not sys.is_finalizing():
+                self.invalidate()
         except Exception:
             pass
 
@@ -1380,6 +1405,25 @@ class GraphReplay:
                 self._record_cuda_graph(cap)
         return out
 
+    def _detach_capture(self):
+        # The recording points into this graph's buffers, so it dies with it.
+        if self._cuda_graph:
+            _core.graph_release(self._cuda_graph)
+            self._cuda_graph = 0
+        self._graph_has_host_prefix = False
+        self._graph_host_prefix_bytes = 0
+        self._graph_out = None
+        self._graph_refused = None
+        cap, self._capture = self._capture, None
+        return cap
+
+    def _discard_capture_without_execution(self):
+        cap = self._detach_capture()
+        if cap is not None:
+            for output in cap.outputs:
+                if not output.is_finished:
+                    output._release_kept()
+
     def invalidate(self):
         """Release the captured graph; the next call captures again.
 
@@ -1393,15 +1437,9 @@ class GraphReplay:
         extra execution per invalidation, which is the price of not leaving a
         zombie behind.
         """
-        # The recording points into this graph's buffers, so it dies with it.
-        if self._cuda_graph:
-            _core.graph_release(self._cuda_graph)
-            self._cuda_graph = 0
-        self._graph_has_host_prefix = False
-        self._graph_host_prefix_bytes = 0
-        self._graph_out = None
-        self._graph_refused = None
-        cap, self._capture = self._capture, None
+        if _runtime_exiting:
+            return
+        cap = self._detach_capture()
         if cap is None:
             return
         pending = [o for o in cap.outputs if not o.is_finished]

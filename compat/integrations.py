@@ -114,24 +114,57 @@ apply_external_runtime_patches.last_report = {}
 # adaptation belongs, and torch.library looks it up by name.
 # ---------------------------------------------------------------------------
 
-def _transformers_grouped_mm_fallback(input, weight, offsets, *args, **kwargs):
-    """Grouped matmul over row ranges delimited by `offsets`.
+def _transformers_grouped_mm_fallback(input, weight, offs=None, *, offsets=None):
+    """Row-grouped matmul for the existing Transformers custom op.
 
-    transformers registers this op as a fallback for a fused CUDA kernel that
-    Jittor does not provide; its own body is written against torch primitives
-    that do not survive the shim, so the adaptation is done here.
+    Transformers' schema uses ``offs``; older callers use the ``offsets``
+    keyword. The offsets are cumulative row counts. Empty experts are allowed
+    and the original fallback promises zeros after the final offset (unlike
+    the public grouped GEMM, whose uncovered output rows are unspecified).
     """
     import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    from .torch.context import get_install_context
+    from .torch.frontend import tensor_frontend
 
-    output = jt.zeros((input.shape[0], weight.shape[2]), dtype=input.dtype)
-    values = offsets.numpy().tolist() if hasattr(offsets, "numpy") else list(offsets)
-    start = 0
-    for index, end in enumerate(values):
-        end = int(end)
-        if end > start:
-            output[start:end] = jt.matmul(input[start:end], weight[index])
+    if offs is not None and offsets is not None:
+        raise TypeError("grouped_mm received both offs and offsets")
+    offs = offsets if offs is None else offs
+    if not all(isinstance(value, jt.Var) for value in (input, weight, offs)):
+        raise TypeError("grouped_mm requires input, weight and integer offsets tensors")
+    if input.ndim != 2 or weight.ndim != 3 or input.shape[1] != weight.shape[1]:
+        raise RuntimeError("grouped_mm requires (rows, K) and (groups, K, N) operands")
+    if offs.ndim != 1 or offs.shape[0] != weight.shape[0]:
+        raise RuntimeError("grouped_mm needs one offset per expert")
+    if dtype_name(offs.dtype) not in ("int32", "int64"):
+        raise RuntimeError("grouped_mm requires int32 or int64 offsets")
+    if input.device != weight.device:
+        raise RuntimeError("grouped_mm requires matrix operands on the same device")
+    if dtype_name(input.dtype) != dtype_name(weight.dtype):
+        raise RuntimeError("grouped_mm requires matrix operands of the same dtype")
+
+    # One host read of the small offset vector (the original custom op also
+    # obtains it through tolist()). Validate before building any GEMMs.
+    values = offs.numpy().tolist()
+    start, rows, width = 0, input.shape[0], weight.shape[2]
+    for end in values:
+        if end < start or end > rows:
+            raise RuntimeError("grouped_mm offsets must be nondecreasing and within the input rows")
         start = end
-    return output
+    context = get_install_context(jt)
+    with tensor_frontend(context.state["Var"], like=input):
+        # Each weight's existing transpose/view is passed to matmul. One join
+        # replaces repeated writes through slices of a large destination; no
+        # operand data are transferred through the host.
+        start = 0
+        pieces = []
+        for index, end in enumerate(values):
+            if end > start:
+                pieces.append(jt.matmul(input[start:end], weight[index]))
+            start = end
+        if start < rows or not pieces:
+            pieces.append(jt.zeros((rows - start, width), dtype=input.dtype))
+        return pieces[0] if len(pieces) == 1 else jt.concat(pieces, dim=0)
 
 
 _CUSTOM_OP_OVERRIDES = {

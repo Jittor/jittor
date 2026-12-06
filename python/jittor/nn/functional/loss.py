@@ -238,7 +238,9 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
     # Give that boundary its own storage: a fused mask producer otherwise
     # leaves the parallel CPU denominator with only one worker's partial sum.
     target_weight = target_weight.clone()
-    loss = _CrossEntropyRows.apply(output, target, target_weight)
+    loss = try_dispatch("nn.cross_entropy.rows", output, target, target_weight)
+    if loss is None:
+        loss = _CrossEntropyRows.apply(output, target, target_weight)
     _check_reduction(reduction)
     if reduction == 'sum':
         return loss.sum()

@@ -189,7 +189,21 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     else:
         acc_dtype = out_dtype = "float32"
 
-    if p == 0.0:
+    provider_norm = None
+    if p == 2.0 and not shard_reduce:
+        from jittor._runtime.dispatch import select_kernel
+        provider = select_kernel('nn.grad_norm.l2_squared', grads)
+        if provider is not None:
+            squared_norm = provider(grads)
+            if squared_norm is not None:
+                provider_norm = jt.sqrt(squared_norm)
+        else:
+            provider = select_kernel('nn.grad_norm.narrow_l2', grads)
+            if provider is not None:
+                provider_norm = provider(grads)
+    if provider_norm is not None:
+        total = provider_norm
+    elif p == 0.0:
         # torch first computes each tensor's zero-norm, then the zero-norm of
         # those scalars: this counts tensors containing at least one nonzero.
         nonempty = []
@@ -248,6 +262,23 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     # CUDA fmin-style minimum may select the finite operand for NaN. Torch
     # propagates a NaN total norm into every gradient when errors are disabled.
     coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
+    if jt.compiler.has_rocm and len(grads) > 1:
+        from .context import get_install_context
+        from jittor._runtime.core_api import _output_requires_grad
+        from jittor._runtime.dispatch import select_kernel
+
+        # A tensor subclass may customize arithmetic or the update itself.
+        context = get_install_context(jt, required=False)
+        tensor = context.target_namespace.Tensor if context is not None else jt.core.Var
+        if (not _output_requires_grad(grads, total_norm)
+                and all(type(g) in (jt.core.Var, tensor) and 'update' not in getattr(g, '__dict__', ())
+                        for g in grads)):
+            # The native clamp literal can carry a default grad flag. The
+            # coefficient has no differentiable inputs on this path.
+            scale = coef.detach()
+            provider = select_kernel('nn.clip_grad.scale', grads, scale)
+            if provider is not None and provider(grads, scale):
+                return
     for g in grads:
         g_dtype = _jittor_dtype_name(g.dtype)
         if g_dtype == "complex128":

@@ -1051,7 +1051,12 @@ VarHolder::VarHolder(VarPtr&& v) {
 }
 
 VarHolder::VarHolder(VarHolder* v) : var(v->var) {
-    own_holder();
+    var_owner_link = v->var_owner_link;
+    var_owner_next = v->var_owner_next;
+    if (var_owner_link) *var_owner_link = this;
+    if (var_owner_next) var_owner_next->var_owner_link = &var_owner_next;
+    v->var_owner_link = nullptr;
+    v->var_owner_next = nullptr;
     runtime_holder_state().replace(v->holder_link, holder_link,
                                    v->pending_link, pending_link, this);
     capture_record = v->capture_record;
@@ -1077,10 +1082,9 @@ static inline void unlink_from_hold_vars(VarHolder* self) {
 
 void VarHolder::release_from_holders() {
     if (PREDICT_BRANCH_NOT_TAKEN(!var)) return;
-    if (runtime_holder_state().contains(holder_link)) {
+    if (runtime_holder_state().contains(holder_link))
         unlink_from_hold_vars(this);
-        release_holder();
-    }
+    release_holder();
 }
 
 static auto make_array_from_pyobj = op_constructor<VarPtr, PyObject*>("array");
@@ -2945,6 +2949,12 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         vector<VarHolder*>&& indices, NanoVector axes) {
     if (!runtime_flag_no_grad() || graph_capture_active()) return false;
     const bool capturing_step = state_capture_active();
+    if (!capturing_step && construction_target_backend(var) == BackendId::Rocm) {
+        if (keep_graph) return false;
+        async_exec_wait();
+        if (!runtime_flag_no_grad() || graph_capture_active() || state_capture_active() || keep_graph
+                || async_exec_inflight.load(std::memory_order_acquire)) return false;
+    }
     auto* root = is_view() ? view->base : this;
     if (!root || (view && !view->physical_storage)) return false;
     for (auto* sibling = root->views; sibling; sibling = sibling->next)
@@ -2954,21 +2964,34 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int rank = target->shape.size();
     const int count = indices.size();
     const auto dtype = target->dtype();
+    const auto target_backend = construction_target_backend(target);
+    const bool hip_slice = target_backend == BackendId::Rocm;
     const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
+    if (hip_slice && !capturing_step && keep_graph) return false;
     if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
-            || (!single_axis && axes[0] != 0)
+            || (hip_slice ? count != 1 : (!single_axis && axes[0] != 0))
             || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
             || !source->is_contiguous() || source->shape.size() != rank - count + 1
-            || construction_target_backend(target) != BackendId::Cuda
-            || construction_target_backend(source) != BackendId::Cuda) return false;
+            || (target_backend != BackendId::Cuda && target_backend != BackendId::Rocm)
+            || construction_target_backend(source) != target_backend
+            || (hip_slice && source->device_id != target->device_id)) return false;
+    if (hip_slice && (root != this || !target->is_contiguous() || target->num <= 0
+            || axes[0] < 0 || axes[0] >= rank
+            || (!capturing_step && (!target->is_finished() || target->flag(VarFlags::_kept))))) return false;
 
     auto canonical = [](Var* value) {
         while (value->share_src) value = value->share_src;
         return value;
     };
     auto* allocation = canonical(root->var);
-    if (!allocation->mem_ptr) {
+    if (hip_slice) {
+        if (!allocation->mem_ptr) return false;
+        if (!allocation->allocator || !allocation->allocator->can_share()
+                || allocation_device(allocation->allocator).backend != BackendId::Rocm
+                || allocation_device(allocation->allocator).index != target->device_id)
+            return false;
+    } else if (!allocation->mem_ptr) {
         // Outside step capture, allow writing directly into a freshly created,
         // unaliased, unread tensor (e.g. StaticCache prefill into torch.zeros)
         // by stopping fusion on the fresh producer so its buffer materializes
@@ -2995,18 +3018,26 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     auto may_alias = [&](Var* value) {
         Var* cur = value;
         for (int hop = 0; hop < 8 && cur; ++hop) {
-            if (canonical(cur) == allocation || cur->shares_allocation_with(allocation)) return true;
+            auto* root_value = canonical(cur);
+            if (root_value == allocation || cur->shares_allocation_with(allocation)
+                    || (hip_slice && root_value->shares_allocation_with(allocation))) return true;
+            if (hip_slice && !cur->mem_ptr && root_value->mem_ptr) {
+                const uintptr_t start = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
+                const uintptr_t other = reinterpret_cast<uintptr_t>(root_value->mem_ptr);
+                if (other < start + allocation->storage_span_bytes()
+                        && other + root_value->storage_span_bytes() > start) return true;
+            }
             if (cur->mem_ptr && allocation->mem_ptr) {
                 const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
                 const uintptr_t end = begin + allocation->storage_span_bytes();
                 const uintptr_t candidate = reinterpret_cast<uintptr_t>(cur->mem_ptr);
                 return candidate < end && candidate + cur->storage_span_bytes() > begin;
             }
-            auto* producer = cur->input();
+            auto* producer = (hip_slice ? root_value : cur)->input();
             if (!producer) return false;
             if (producer->is_op(op_ids::getitem()) || producer->is_op(op_ids::setitem())) return true;
             if (producer->is_storage_view()) {
-                if (producer->_inputs.empty()) return true;
+                if (hip_slice || producer->_inputs.empty()) return true;
                 cur = producer->input(0);
                 continue;
             }
@@ -3016,8 +3047,8 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     };
     if (may_alias(source)) return false;
     const int64 rows = indices[0]->var->num;
-    const int64 src_rows = single_axis ? source->shape[axes[0]] : source->shape[0];
-    if (!rows || src_rows != rows || !source->num) return false;
+    const int64 src_rows = (hip_slice || single_axis) ? source->shape[axes[0]] : source->shape[0];
+    if (!rows || src_rows != rows || !source->num || (hip_slice && rows != 1)) return false;
     vector<bool> indexed(rank, false);
     vector<Var*> native_indices;
     for (int i = 0; i < count; ++i) {
@@ -3026,7 +3057,9 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (axis < 0 || axis >= rank || (i && axes[i-1] >= axis)
                 || index->shape.size() != 1 || index->num != rows || !index->is_contiguous()
                 || (index->dtype() != ns_int32 && index->dtype() != ns_int64)
-                || construction_target_backend(index) != BackendId::Cuda || may_alias(index)) return false;
+                || construction_target_backend(index) != target_backend
+                || (hip_slice && index->device_id != target->device_id)
+                || may_alias(index)) return false;
         indexed[axis] = true;
         native_indices.push_back(index);
     }
@@ -3034,7 +3067,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     int dimension = 1;
     for (int i = 0; i < rank; ++i) {
         const int64 stride = target->storage_stride(i);
-        const int src_dim = single_axis ? i : dimension;
+        const int src_dim = (hip_slice || single_axis) ? i : dimension;
         if (stride < 0 || (!indexed[i] && source->shape[src_dim] != target->shape[i])) return false;
         if (!indexed[i]) ++dimension;
         if (target->shape[i] > 1) layout.emplace_back(stride, target->shape[i]);
@@ -3050,8 +3083,17 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
         "indexed_storage_write");
+    if (hip_slice) root->ensure_autograd_alias();
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
-    *root = move(updated);
+    if (hip_slice && !capturing_step) {
+        // Submit the store while the caller still owns the result. In eager
+        // mode callers may discard the target holder immediately and retain
+        // only a view that shares its allocation.
+        VarHolder store(move(updated));
+        store.sync(false, false);
+    } else {
+        *root = move(updated);
+    }
     return true;
 }
 

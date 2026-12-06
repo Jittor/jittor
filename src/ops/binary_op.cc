@@ -12,6 +12,7 @@
 #include "ops/broadcast_to_op.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
+#include "ops/rocm_rotary_fusion.h"
 #if defined(IS_CUDA) && !defined(IS_COREX)
 #include "mem/allocator.h"
 #include "runtime/async_exec.h"
@@ -699,6 +700,9 @@ inline VarPtr try_eager_cuda_compare(Var* x, Var* y, NanoString op) {
 #endif
 
 VarPtr BinaryOp::forward_before_construct(Var* x, Var* y, NanoString op) {
+    if (op == ns_add) {
+        if (auto fused = try_rocm_rotary_mix(x, y)) return fused;
+    }
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (VarPtr eager = try_eager_cuda_compare(x, y, op))
         return eager;

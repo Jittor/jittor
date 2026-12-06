@@ -66,7 +66,8 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
 // may opt in for a cast when the update is its own temporary, which can be
 // assigned without copying an externally owned RHS. False keeps the store.
 // @pyjt(_try_defer_unaliased_inplace)
-bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result = false);
+bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result = false,
+                                 bool fresh_basic_result = false);
 
 // An already allocated, unaliased CUDA destination can be updated by a fresh
 // write_back op. Its reader dependencies preserve snapshots without draining
@@ -81,6 +82,19 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value);
 // @pyjt(_compat_fast_bind)
 void compat_fast_bind(PyObject* tracing, PyObject* concat_fallback=nullptr,
                       PyObject* selector_state=nullptr, PyObject* getitem_selector_state=nullptr);
+
+// @pyjt(_rocm_join_bind)
+void rocm_join_bind(PyObject* state);
+// @pyjt(_scatter_add_bind)
+void scatter_add_bind(PyObject* bindings, PyObject* types, PyObject* setitem_owner);
+// @pyjt(_jt_scatter_add_update)
+PyObject* jt_scatter_add_update(PyObject* self, PyObject* dim, PyObject* index, PyObject* src);
+// @pyjt(_gather_fast_bind)
+void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner);
+// @pyjt(_jt_gather)
+PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
+// @pyjt(_clamp_tensor_bind)
+void clamp_tensor_bind(PyObject* bindings, PyObject* types);
 
 // `torch.cat(tensors, dim)` for the common case -- two to 64 non-empty Vars
 // of one dtype, same rank, on the current device -- calls the selected backend

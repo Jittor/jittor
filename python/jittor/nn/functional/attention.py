@@ -48,7 +48,7 @@ def _make_on_device(ref, factory):
                 cpu_fn = getattr(out, "cpu", None)
                 return cpu_fn() if cpu_fn is not None else out
         return factory()
-    if ctx.backend == "cuda" and flag_scope is not None:
+    if ctx.backend in ("cuda", "rocm") and flag_scope is not None:
         with flag_scope(use_cuda=1):
             out = factory()
             to_device = getattr(out, "to_device", None)
@@ -511,7 +511,9 @@ def _scaled_dot_product_attention(
         {"allow_reduced_precision": True}
         if allow_reduced_precision
         and not enable_gqa
-        and _jittor_dtype_name(query.dtype) == "bfloat16"
+        and (_jittor_dtype_name(query.dtype) == "bfloat16" or
+             (_jittor_dtype_name(query.dtype) == "float16" and
+              dispatch_context(query, key, value).backend == "rocm"))
         else {}
     )
     if use_fused and not enable_gqa and len(query.shape) == 4:
@@ -538,8 +540,19 @@ def _scaled_dot_product_attention(
     if enable_gqa and (
         int(key.shape[-3]) != int(query.shape[-3]) or int(value.shape[-3]) != int(query.shape[-3])
     ):
+        # The ROCm compact-KV provider has its own validated reduced-precision
+        # fused contract. Preserve the older strict GQA policy on other
+        # backends, and do not leak this permission into the expanded-head
+        # math fallback when the provider declines.
+        gqa_precision = (
+            {"allow_reduced_precision": True}
+            if use_fused and allow_reduced_precision
+            and _jittor_dtype_name(query.dtype) in ("float16", "bfloat16")
+            and dispatch_context(query, key, value).backend == "rocm"
+            else precision_options
+        )
         options = dict(attn_mask=attn_mask, dropout_p=float(dropout_p or 0.0),
-                       is_causal=is_causal, scale=scale, **precision_options)
+                       is_causal=is_causal, scale=scale, **gqa_precision)
         grouped_kernel = select_kernel("nn.fused_attention_gqa", query, key, value,
                                        **options) if use_fused else None
         if grouped_kernel is not None:
@@ -658,9 +671,27 @@ def _scaled_dot_product_attention(
                 query, key, value, attn_mask, probability, is_causal,
                 scale_factor, query_dtype
             )
+        # This is a strict math provider even when explicit MATH disables
+        # fused/reduced-precision attention. Unhandled layouts, masks and
+        # workspace sizes retain the original recomputing owner below.
+        out = try_dispatch("nn.math_attention.training", query, key, value,
+                           attn_mask=attn_mask, is_causal=is_causal, scale=scale_factor)
+        if out is not None:
+            return out
         return _MemoryEfficientAttention.apply(
             query, key, value, attn_mask, bool(is_causal), float(scale_factor)
         )
+    # A backend may implement the same FP32-opmath sequence as one native
+    # inference op. This is a math provider, not a fused-attention backend:
+    # explicit Torch MATH policy can use it too, without changing fused stats.
+    if not enable_gqa:
+        math_output = try_dispatch(
+            "nn.math_attention.inference", query, key, value,
+            attn_mask=attn_mask, dropout_p=probability,
+            is_causal=is_causal, scale=scale_factor,
+        )
+        if math_output is not None:
+            return math_output
     block = _query_block(query, key, is_causal)
     if block is None:
         return _composite(
@@ -769,11 +800,14 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
     softmax_options = dict(log=False, zero_all_neg_inf=attn_mask is not None, dim=-1)
     fast_softmax = select_kernel("nn.softmax", scores, **softmax_options)
     skip_row_valid = fast_softmax is not None and (is_causal or attn_mask is not None)
-    negative = _make_on_device(
-        scores,
-        lambda: jt.array(float("-inf")).cast(scores.dtype),
-    )
     valid_positions = None
+    if is_causal or attn_mask is not None:
+        negative = _make_on_device(
+            scores,
+            lambda: jt.array(float("-inf")).cast(scores.dtype),
+        )
+        if hasattr(negative, "stop_grad"):
+            negative = negative.stop_grad()
 
     if is_causal:
         causal = _make_on_device(
@@ -819,8 +853,10 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
     weights = (
         fast_softmax(scores, **softmax_options)
         if fast_softmax is not None
-        else jt.nn.softmax(scores, dim=-1)
+        else None
     )
+    if weights is None:
+        weights = jt.nn.softmax(scores, dim=-1)
     if row_valid is not None:
         weights = jt.ternary(row_valid, weights, jt.zeros_like(weights))
     if probability > 0.0:

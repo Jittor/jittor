@@ -14,6 +14,7 @@
 #include <omp.h>
 #include "core/var.h"
 #include "ops/op_register.h"
+#include "ops/reduce_op.h"
 #include "codegen/opt/expr.h"
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/atomic_tuner_pass.h"
@@ -99,9 +100,55 @@ struct DirectReduceFlush {
 
 struct DirectReduceInfo {
     bool eligible = false;
+    bool rocm_wide_mean = false;
+    bool rocm_column_sum = false;
     vector<DirectReduceFlush> flushes;
     std::unordered_set<string> output_ptrs;
 };
+
+static bool guarded_in_nest(KernelIR* stmt, KernelIR* root) {
+    for (auto* parent = stmt->father; parent && parent != root; parent = parent->father)
+        if (parent->type == KernelIRType::branch) return true;
+    return false;
+}
+
+static ReduceOp* fp32_atomic_reducer(Pass* pass, KernelIR* stmt) {
+    auto& code = stmt->attrs[kir::code];
+    if (code.empty() || code.back() != ';') return nullptr;
+    vector<unique_ptr<expr::Expr>> args, address;
+    auto call = expr::make(code.substr(0, code.size() - 1));
+    if (!expr::match(call.get(), expr::make("atomicAdd(&a,b)").get(),
+                     {"a", "b"}, {}, args)) return nullptr;
+    if (!expr::match(args[0].get(), expr::make("(c[d])").get(),
+                     {"c", "d"}, {}, address)) return nullptr;
+    auto ptr = address[0]->to_string();
+    if (ptr.empty() || ptr.back() != 'p') return nullptr;
+    uint op_id, var_id;
+    Op* owner;
+    Var* out;
+    if (!pass->pm->oc->try_get_op_var_by_name(ptr.substr(0, ptr.size() - 1),
+                op_id, var_id, owner, out)
+            || out->dtype() != ns_float32) return nullptr;
+    auto* reduction = dynamic_cast<ReduceOp*>(owner);
+    return reduction && out == reduction->y ? reduction : nullptr;
+}
+
+static bool is_fp32_column_sum(Pass* pass, KernelIR* stmt) {
+    auto* sum = fp32_atomic_reducer(pass, stmt);
+    return sum && sum->name_ex() == "reduce.add"
+        && sum->x->shape.size() == 2 && sum->reduce_mask == 1;
+}
+
+static bool is_fp32_dense_suffix_mean(Pass* pass, KernelIR* stmt) {
+    auto* mean = fp32_atomic_reducer(pass, stmt);
+    if (!mean || (mean->name_ex() != "reduce.mean" && mean->name_ex() != "reduce.add")
+            || mean->x->dtype() != ns_float32
+            || !mean->x->is_contiguous()) return false;
+    const auto rank = mean->x->shape.size();
+    if (rank < 2 || rank > 32) return false;
+    const uint32 unreduced = ((uint64(1) << rank) - 1) & ~mean->reduce_mask;
+    return mean->reduce_mask && unreduced && !(unreduced & (unreduced + 1));
+}
 
 static bool reduce_ident_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
 
@@ -473,6 +520,19 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
         direct_infos.emplace_back();
         auto& dinfo = direct_infos.back();
         dinfo.eligible = is_cuda && top_level_loops == 1 && loops.size() >= 2;
+        const bool is_rocm = is_cuda && pass->pm->oc->op->execution_backend() == BackendId::Rocm;
+        if (is_rocm && loops.size() == 2 && new_order == vector<int>{0, 1}) {
+            const auto& row = loop_lvalues.front();
+            dinfo.rocm_wide_mean = std::all_of(atomic_stmts.begin(), atomic_stmts.end(), [&](KernelIR* stmt) {
+                const auto relies = split(stmt->get_attr(kir::rely), ",");
+                return std::find(relies.begin(), relies.end(), row) != relies.end()
+                    && std::find(relies.begin(), relies.end(), loop_lvalues.back()) == relies.end()
+                    && !guarded_in_nest(stmt, child.get())
+                    && is_fp32_dense_suffix_mean(pass, stmt);
+            });
+        }
+        dinfo.rocm_column_sum = is_rocm && loops.size() == 2 && new_order == vector<int>{1, 0}
+            && atomic_stmts.size() == 1 && is_fp32_column_sum(pass, atomic_stmts.front());
 
         // Interchange the loop headers so that nesting position p holds the
         // loop named loop_lvalues[order[p]].
@@ -535,8 +595,19 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                     return true;
                 }
                 auto& target = loops.at(last_rely_pos + 1);
-                target->push_back(OpCompiler::precompile(smap, is_cuda ? cuda_flush : cpu_flush) + ";",
-                                  &target->after);
+                auto flush_code = OpCompiler::precompile(smap, is_cuda ? cuda_flush : cpu_flush) + ";";
+                if (guarded_in_nest(stmt, child.get())) {
+                    string has_value = tmp_name + "_has_value";
+                    target->push_back("bool " + has_value + "=false;", &target->before);
+                    auto* parent = stmt->father;
+                    uint pos = 0;
+                    for (; pos < parent->children.size(); pos++)
+                        if (parent->children[pos].get() == stmt) break;
+                    ASSERT(pos < parent->children.size());
+                    parent->insert(pos, has_value + "=true;");
+                    flush_code = "if (" + has_value + " != false) { " + flush_code + " }";
+                }
+                target->push_back(flush_code, &target->after);
                 uint op_id, opvar_id;
                 Op* op;
                 Var* var;
@@ -722,12 +793,41 @@ void AtomicTunerPass::run() {
                 }
             }
             call->rebuild_scope();
+            const auto& dinfo = direct_infos[fi];
+            if (dinfo.rocm_wide_mean && para_opt_level <= 3
+                    && !op->loop_options->count("cuda_block_num")) {
+                auto* budget = call->find_define("thread_num");
+                auto* outer = call->find_define("tn0");
+                auto* inner = call->find_define("tn1");
+                if (budget && outer && inner && budget->father == call.get()
+                        && budget->attrs[kir::rvalue] == "std::max((65536)/4, 32)") {
+                    auto range_argument = [](KernelIR* threads) {
+                        auto args = split(threads->attrs[kir::rvalue], ",");
+                        return args.size() == 2 ? split(args[1], ")").at(0) : string();
+                    };
+                    const auto rows = range_argument(outer);
+                    const auto width = range_argument(inner);
+                    if (!rows.empty() && !width.empty()) {
+                        budget->attrs[kir::rvalue] = "((" + rows + ")>=512 && (" + rows +
+                            ")<=1024 && (" + width + ")>=16384 && (" + width +
+                            ")<=32768 && !( (" + width + ") & 255) ? 32768 : 16384)";
+                    }
+                }
+            }
+            if (dinfo.rocm_column_sum && para_opt_level <= 3
+                    && call->find_define("range0") && call->find_define("range1")) {
+                auto* budget = call->find_define("thread_num");
+                if (budget && budget->father == call.get() && budget->attrs[kir::rvalue] == "65536") {
+                    budget->attrs[kir::rvalue] =
+                        "(range0 >= 32768 && range1 >= 64 && range1 <= 512 && !(range1 & 63)"
+                        " ? 131072 : 65536)";
+                }
+            }
             if (para_opt_level <= 3) {
                 // The innermost loop after reordering is the one carrying the
                 // atomic. For eligible single-axis reductions (`dinfo.eligible`),
                 // `loop_orders[fi].back()` is always the reduced axis (even when
                 // reducing a non-last dimension like dim=1 of a 3D tensor).
-                const auto& dinfo = direct_infos[fi];
                 int target_tn = 0;
                 int target_pos = 0;
                 bool apply_tune = false;
@@ -833,8 +933,14 @@ void AtomicTunerPass::run() {
                                     rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
                                              ", std::max<int64>(" + range + "/4,32)))";
                                 }
+                                // WarpReducePass only runs on 32-lane backends (see warp_reduce_pass.cc).
+                                // On wave64 backends like ROCm, wrap additive direct-store inline here;
+                                // otherwise direct_store_tnum is never consumed while init_call is skipped.
+                                const bool warp_pass_runs =
+                                    policy.supports_generated_device_kernels
+                                    && policy.warp_shuffle_width == 32;
                                 for (const auto& fl : dinfo.flushes) {
-                                    if (fl.is_add) {
+                                    if (fl.is_add && warp_pass_runs) {
                                         fl.ir->attrs[kir::direct_store_tnum] = tnum_inner;
                                         if (can_warp_direct) {
                                             fl.ir->attrs[kir::warp_direct_tnum] = tnum_inner;

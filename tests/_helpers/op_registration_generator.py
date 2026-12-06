@@ -51,6 +51,7 @@ def load_op_registration_generator(cache_path=None):
         "json": json,
         "cache_path": os.fspath(cache_path) if cache_path is not None else None,
         "jittor_path": str(JITTOR),
+        "has_rocm": False,
         "LOG": SimpleNamespace(vv=lambda *args: None, vvvv=lambda *args: None),
     }
     resource_path = ROOT / "python/jittor/build/utils/backend_resources.py"

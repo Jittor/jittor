@@ -204,6 +204,60 @@ def _bind_native_fast_paths(jt):
                              selector_state, getitem_selector_state)
 
 
+def _bind_rocm_join_builder(jt, Var):
+    """Freeze the ordinary ROCm concat owners only at frontend installation."""
+    if not getattr(jt.compiler, 'has_rocm', False):
+        return
+    from jittor._runtime import dispatch, step_capture
+    from jittor.ops import concatenation as native
+    from jittor.backends.rocm import kernels
+    from jittor.backends.rocm.kernels import concatenation as provider
+    import inspect
+
+    bind = jt.core._rocm_join_bind
+    key = ('tensor.concat', 'rocm')
+    wildcard = ('tensor.concat', '*')
+    entries = dispatch._kernels.get(key, ())
+    # User code may have re-registered the very same functions before this
+    # frontend was installed. Their dtype/mode restrictions are still part of
+    # selection, not implied by the callable identities alone.
+    expected_dtypes = frozenset(('bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32',
+                                 'int64', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'))
+    if (len(entries) != 1 or entries[0].implementation is not kernels._concat
+            or entries[0].supports is not kernels._supports_concat
+            or entries[0].dtypes != expected_dtypes or entries[0].runtime_modes is not None
+            or provider.DTYPES != expected_dtypes or provider._MAX_INPUTS != 32
+            or provider._MAX_NUMEL != (1 << 31) - 1
+            or provider._CL_MIN_ELEMENTS != (1 << 18) or dispatch._kernels.get(wildcard)):
+        bind(None)
+        return
+    checks = [(dispatch._kernels, key, entries),
+              (dispatch._kernels, wildcard, None)]
+    owners = (
+        (dispatch, ('_kernels', '_candidates', 'select_kernel', 'dispatch_context', '_NATIVE_SELECT')),
+        (step_capture, ('tracing',)),
+        (kernels, ('_concat', '_supports_concat')),
+        (provider, ('concat', 'supported', '_geometry', '_copy', '_source', '_JOIN_HEADER',
+                    '_output_requires_grad', '_stop_grad_outputs', 'dtype_name', 'DTYPES',
+                    '_MAX_INPUTS', '_MAX_NUMEL', '_MEAN_MIN_ELEMENTS',
+                    '_CL_MIN_ELEMENTS', '_dense_channels_last')),
+        (native, ('_concat_after_kernel', '_concat_bounded', '_concat_direct', '_empty_where_the_inputs_are',
+                  '_allocate_where_the_inputs_are')),
+        (jt, ('code', 'empty', 'current_device')),
+        (jt.core, ('dispatch_context', '_current_tensor_placement')),
+    )
+    checks.extend((vars(module), name, getattr(module, name))
+                  for module, names in owners for name in names)
+    attrs = ('dtype', 'shape', 'ndim', 'numel', '_storage_is_contiguous', 'placement_backend',
+             'device_id', '_jittor_torch_force_cpu', '_has_view_provenance', '_autograd_version',
+             '_storage_offset', '_storage_strides',
+             'setitem', 'stop_grad', '__getattribute__', '__torch_function__')
+    types = tuple((kind, tuple((name, inspect.getattr_static(kind, name, None)) for name in attrs))
+                  for kind in dict.fromkeys((jt.Var, Var)))
+    bind((tuple(checks), types, provider._source, provider._JOIN_HEADER,
+          provider._MEAN_MIN_ELEMENTS, vars(native)))
+
+
 def _install_expand_shape_adapter(Var):
     """Accept scalar tensor dimensions in ``Tensor.expand`` shape arguments.
 
@@ -844,6 +898,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         '_norm_via': locals().get('_norm_via'),
         '_orig_getitem': locals().get('_orig_getitem'),
         '_orig_setitem': locals().get('_orig_setitem'),
+        '_native_functional_setitem': _type_attribute(Var, 'setitem'),
     })
 
     for name, implementation in _BINARY_APIS.items():
@@ -867,3 +922,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         Fidelity.APPROXIMATE, 'Tensor operations share the native Var/Op graph and explicit frontend state; unsupported layouts, device capabilities, and retained compatibility approximations remain restricted')
     register_api_bindings(Var, 'torch.Tensor', ('bernoulli_',), Fidelity.APPROXIMATE,
         'Device RNG sampling with scalar or broadcast floating probabilities, generator ownership, dtype and shared in-place write semantics; native streams do not match PyTorch sample sequences')
+    _bind_rocm_join_builder(_owner.jt, Var)
+    from jittor._runtime.dispatch import _bind_native_clamp, _bind_native_scatter
+    _bind_native_scatter(Var)
+    _bind_native_clamp(Var)

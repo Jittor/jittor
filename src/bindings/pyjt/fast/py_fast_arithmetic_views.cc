@@ -1046,6 +1046,9 @@ PyObject* fast_gelu(PyObject* x) {
     NanoString own = var->dtype();
     if (!is_floating(own)) return none();
     bool low = own == ns_float16 || own == ns_bfloat16;
+    if (PyObject* rocm_gelu = try_rocm_fast_gelu(x, var, own, low))
+        return rocm_gelu;
+    if (PyErr_Occurred()) return nullptr;
     Op* producer = var->input();
     // A CUDA kernel source: only where the accelerator is CUDA (`use_cuda` is
     // also set on ACL).
@@ -1228,7 +1231,10 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value) {
     return true;
 }
 
-bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result) {
+bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result,
+                                 bool fresh_basic_result) {
+    if (accelerator_backend_id() == BackendId::Rocm)
+        return fresh_basic_result && try_defer_rocm_basic_setitem(self, value);
     if (!runtime_flag_no_grad() || graph_capture_active() || !runtime_use_cuda()
             || accelerator_backend_id() != BackendId::Cuda
             || !is_var(self) || !is_var(value)) return false;

@@ -2,9 +2,42 @@
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/setitem_op.h"
 #include "codegen/opt/kernel_ir.h"
+#include "runtime/backend.h"
 #include "utils/str_utils.h"
+#include <climits>
 
 namespace jittor {
+
+// Dense aligned row gathers on ROCm benefit from grouping contiguous vector
+// reads into one row. This is a copy route only:
+// GetitemOp still owns the view/gradient contract, negative indices and faults.
+static int rocm_vector_row_group(GetitemOp* op) {
+    if (accelerator_backend_id() != BackendId::Rocm || op->storage_view
+        || op->outputs().size() != 1 || op->first_oid_of_var != 0
+        || op->var_dim != 1 || op->i_to_vs.size() < 2 || op->i_to_vs[0] != 0)
+        return 0;
+    auto* input = op->inputs().front();
+    auto* output = op->outputs().front();
+    if (!op->vs.slices[0].is_var()) return 0;
+    auto* index = op->vs.slices[0].var;
+    if ((index->dtype() != ns_int32 && index->dtype() != ns_int64)
+        || index->shape.size() != 1 || index->num <= 0 || index->num > INT_MAX
+        || input->num <= 0 || output->num <= 0 || input->shape[0] <= 0
+        || !input->is_contiguous() || !output->is_contiguous() || !index->is_contiguous()
+        || input->storage_offset_bytes % 16 || output->storage_offset_bytes % 16)
+        return 0;
+    if (op->i_to_o[0] != -1 || op->o_shape.size() != input->shape.size()
+        || op->o_shape[0] != index->num) return 0;
+    for (int i = 1; i < input->shape.size(); ++i)
+        if (op->i_to_vs[i] != -1 || op->i_to_o[i] != i) return 0;
+    const int64 row = input->num / input->shape[0];
+    if (input->storage_stride(0) != row || row > 1024 / input->dsize()) return 0;
+    const int64 row_bytes = row * input->dsize();
+    if (row_bytes < 128 || row_bytes % 16) return 0;
+    int group = 1;
+    while (group * 2 <= row_bytes / 16) group *= 2;
+    return index->num >= 128 * (256 / group) ? group : 0;
+}
 
 void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
     auto jd = op->get_jit_define();
@@ -65,6 +98,38 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
                 ? to_string(func->children.back()->type) : "nothing")
         << "-- a statement emitted after the loop in getitem_op.cc or"
         << "setitem_op.cc has to be guarded with @if(@is_def(JIT_cpu), ...)";
+    auto vector_gather = jd_map.find("RG");
+    if (vector_gather != jd_map.end()) {
+        // The contiguous trailing dimensions live in one aligned byte row.
+        // Preserve values bit for bit (including 64-bit integers and NaNs).
+        const int group = std::stoi(vector_gather->second);
+        const int rows_per_block = 256 / group;
+        const string groups = S(group), rpb = S(rows_per_block);
+        func->children.back()->erase();
+        auto body = std::make_unique<KernelIR>();
+        body->attrs[kir::raw] = "1";
+        body->attrs[kir::code] = "const int64 row_bytes = int64(istride0) * sizeof(*ip);"
+            "\nconst auto* source = reinterpret_cast<const char*>(ip);"
+            "\nauto* destination = reinterpret_cast<char*>(op);"
+            "\nconst bool aligned = (reinterpret_cast<uint64>(source) % 16 == 0) &&"
+            " (reinterpret_cast<uint64>(destination) % 16 == 0);"
+            "\nfor (int64 row = int64(blockIdx.x) * " + rpb + " + threadIdx.x / " + groups + ";"
+            " row < oshape0; row += int64(gridDim.x) * " + rpb + ") {"
+            "\n  const int64 at = bounded_index(int64(vp0[row]), ishape0, 0, device_fault);"
+            "\n  for (int64 offset = 16 * (threadIdx.x % " + groups + ");"
+            " offset < row_bytes; offset += " + S(16*group) + ") {"
+            "\n    const char* a = source + at * row_bytes + offset;"
+            "\n    char* b = destination + row * row_bytes + offset;"
+            "\n    if (aligned) __builtin_memcpy(__builtin_assume_aligned(b, 16), __builtin_assume_aligned(a, 16), 16);"
+            "\n    else __builtin_memcpy(b, a, 16);"
+            "\n  }\n}\n";
+        new_func->push_back(std::move(body));
+        func->push_back("unsigned grid_dim = std::min<int64>(65535, (int64(oshape0) + " +
+            S(rows_per_block-1) + ") / " + rpb + ");");
+        func->push_back("slice_func<<<grid_dim, 256>>>("+arg_call+");");
+        src = main.to_string();
+        return;
+    }
     new_func->push_back(func->children.back()->move_out());
     auto& loop = new_func->children.back();
     if (op->execution_backend() == BackendId::Cuda && jd_map["OP"] == "void"
@@ -153,7 +218,10 @@ void GetitemOp::configure_accelerator_codegen(Codegen& codegen) {
         auto* indexing = static_cast<GetitemOp*>(op);
         if (indexing->can_fast_cuda_gather()) return;
         indexing->GetitemOp::jit_prepare(key);
-        append_cuda_indexing_key(indexing->o_shape, key);
+        if (int group = rocm_vector_row_group(indexing))
+            key << "«RG=" << JK::hex(group);
+        else
+            append_cuda_indexing_key(indexing->o_shape, key);
     };
     codegen.optimize = [](Op* op, string& source) {
         cuda_indexing_optimize(op, static_cast<GetitemOp*>(op)->o_shape, source);

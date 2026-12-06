@@ -1,0 +1,420 @@
+"""Bounded, dense multi-input copies for native ROCm cat and stack.
+
+The ordinary differentiable concat graph remains the owner of unsupported
+layouts, promoted dtypes, empty/dynamic dimensions and autograd. This provider
+only removes the temporary destination and the chain of slice-write operators
+from a gradient-free, same-dtype join.
+"""
+from functools import lru_cache
+
+import jittor as jt
+from jittor._core.dtypes import dtype_name
+from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
+
+
+# Plain scalar storage types: the copy must preserve bits, not perform math.
+DTYPES = frozenset(('bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32',
+                    'int64', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'))
+_MAX_NUMEL = 2147483647
+_MAX_INPUTS = 32
+_MEAN_MIN_ELEMENTS = 1 << 15
+_MEAN_TILE = 2048
+_MEAN_MAX_BLOCKS = 1024
+
+
+def _geometry(xs, dim, stack=False, *, channels_last=False):
+    if (not isinstance(xs, (list, tuple)) or not 2 <= len(xs) <= _MAX_INPUTS
+            or type(dim) is not int or not all(isinstance(x, jt.Var) for x in xs)
+            or _output_requires_grad(xs)):
+        return None
+    # concat itself enables keep_reduce during selection; no other AMP policy
+    # is admitted, since those can promote the result rather than just copy it.
+    if jt.flags.amp_reg & ~jt.amp_flags.keep_reduce:
+        return None
+    first = xs[0]
+    shape = tuple(first.shape)
+    rank = len(shape)
+    if not rank:
+        return None  # preserve scalar stack and invalid scalar cat semantics
+    ndim = rank + int(stack)
+    dim = dim + ndim if dim < 0 else dim
+    if not 0 <= dim < ndim:
+        return None
+    dtype = dtype_name(first.dtype)
+    if dtype not in DTYPES:
+        return None
+    if channels_last and (stack or rank != 4 or dim != 1
+                          or dtype not in ('float16', 'bfloat16')):
+        return None
+    total = 0
+    extent = 0
+    for x in xs:
+        # Check layout before materializing the shape of a strided input.
+        # Slicing followed by concatenation often takes the generic path.
+        if ((not _dense_channels_last(x) if channels_last else not x._storage_is_contiguous())
+                or getattr(x, '_jittor_torch_force_cpu', False)):
+            return None
+        dims = shape if x is first else tuple(x.shape)
+        if len(dims) != rank or min(dims) <= 0:
+            return None
+        if x is not first and dtype_name(x.dtype) != dtype:
+            return None
+        if stack:
+            if dims != shape:
+                return None
+        elif dims[:dim] != shape[:dim] or dims[dim+1:] != shape[dim+1:]:
+            return None
+        size = x.numel()
+        if not 0 < size <= _MAX_NUMEL - total:
+            return None
+        total += size
+        if not stack:
+            extent += dims[dim]
+    # The selector has already checked all tensor placements. Recheck here
+    # because the shared stack provider can also be invoked by the ordinary
+    # stack wrapper. Do not change the caller's device to make a copy eligible.
+    backend, device = jt.core.dispatch_context(xs)
+    if (backend != 'rocm' or device != jt.current_device()
+            or any(int(x.device_id) >= 0 and int(x.device_id) != device for x in xs)):
+        return None
+    # Preserve the generic allocation/placement owner for an explicitly
+    # conflicting ambient placement, e.g. CPU values inside a GPU module.
+    ambient = jt.core._current_tensor_placement()
+    placement = int(first.placement_backend)
+    if (placement >= 0 and ambient is not None and ambient[0] >= 0
+            and ambient != (placement, max(int(first.device_id), 0))):
+        return None
+    if channels_last and (total < _CL_MIN_ELEMENTS or shape[0] > 65535
+                            or sum((int(x.shape[1]) + 31) // 32 for x in xs) > 65535):
+        return None
+    if stack:
+        output = shape[:dim] + (len(xs),) + shape[dim:]
+    else:
+        output = shape[:dim] + (extent,) + shape[dim+1:]
+    return rank, dim, output
+
+
+_CL_MIN_ELEMENTS = 1 << 18
+
+
+def _dense_channels_last(x):
+    # Singleton extents do not contribute to physical offsets.
+    if x.ndim != 4 or x._storage_offset():
+        return False
+    expected = 1
+    strides = x._storage_strides()
+    for axis in (1, 3, 2, 0):
+        length = x.shape[axis]
+        if length <= 0 or (length > 1 and strides[axis] != expected):
+            return False
+        expected *= length
+    return True
+
+
+def supported(xs, dim):
+    return (_geometry(xs, dim) is not None
+            or _geometry(xs, dim, channels_last=True) is not None)
+
+
+@lru_cache(maxsize=128)
+def _source(count, rank, axis):
+    # Cache by rank/axis/count, not by the actual extents (or any allocation
+    # address). Read every width from the live CodeOp operands on each run.
+    pointers = ', '.join(f'in{i}_p' for i in range(count))
+    widths = '\n'.join(
+        f'    for (int d = {axis}; d < {rank}; ++d) args.width[{i}] *= in{i}->shape[d];'
+        for i in range(count))
+    return r'''
+    __global__ static void hip_join_copy(HipJoinArgs<in0_type, %(count)d> args, out0_type* out,
+                                        unsigned int rows, unsigned int dst_width,
+                                        bool vectorized, bool interleaved, bool uniform) {
+        // Very short rows (e.g. stack on the last axis) are the opposite
+        // regime: assign contiguous output elements to neighboring lanes so
+        // writes do not stride over all inputs. Search the bounded prefixes
+        // for unequal widths; uniform widths (all stacks) use one divide.
+        if (interleaved) {
+            const unsigned int step = gridDim.x * blockDim.x;
+            for (unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+                 tid < rows * dst_width; tid += step) {
+                const unsigned int row = tid / dst_width;
+                const unsigned int col = tid - row * dst_width;
+                unsigned int input = uniform ? col / args.width[0] : 0;
+                if (!uniform) {
+                    unsigned int hi = %(count)d;
+                    while (input + 1 < hi) {
+                        unsigned int mid = (input + hi) / 2;
+                        if (args.prefix[mid] <= col) input = mid;
+                        else hi = mid;
+                    }
+                }
+                out[tid] = args.ptr[input][row * args.width[input]
+                    + col - args.prefix[input]];
+            }
+            return;
+        }
+        // A whole block copies one input. Neither lane divergence at input
+        // boundaries nor an eight-way scatter from every lane is necessary.
+        const unsigned int input = blockIdx.y;
+        unsigned int width = args.width[input], prefix = args.prefix[input];
+        unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+        const unsigned int step = gridDim.x * blockDim.x;
+        if (vectorized) {
+            constexpr unsigned int pack = 16 / sizeof(in0_type);
+            width /= pack; prefix /= pack; dst_width /= pack;
+            const auto* source = reinterpret_cast<const uint4*>(args.ptr[input]);
+            auto* dest = reinterpret_cast<uint4*>(out);
+            for (; tid < rows * width; tid += step) {
+                const unsigned int row = rows == 1 ? 0 : tid / width;
+                dest[row * dst_width + prefix + tid - row * width] = source[tid];
+            }
+        } else {
+            const auto* source = args.ptr[input];
+            for (; tid < rows * width; tid += step) {
+                const unsigned int row = rows == 1 ? 0 : tid / width;
+                out[row * dst_width + prefix + tid - row * width] = source[tid];
+            }
+        }
+    }
+    HipJoinArgs<in0_type, %(count)d> args{};
+    const in0_type* pointers[%(count)d] = {%(pointers)s};
+    for (int i = 0; i < %(count)d; ++i) {
+        args.ptr[i] = pointers[i]; args.width[i] = 1;
+    }
+%(widths)s
+    unsigned int rows = 1;
+    for (int d = 0; d < %(axis)d; ++d) rows *= in0->shape[d];
+    unsigned int dst_width = 0, max_width = 0;
+    bool vectorized = reinterpret_cast<uintptr_t>(out0_p) %% 16 == 0;
+    bool uniform = true;
+    for (int i = 0; i < %(count)d; ++i) {
+        uniform = uniform && args.width[i] == args.width[0];
+        args.prefix[i] = dst_width;
+        dst_width += args.width[i];
+        max_width = std::max(max_width, args.width[i]);
+        vectorized = vectorized && reinterpret_cast<uintptr_t>(args.ptr[i]) %% 16 == 0
+            && args.width[i] %% (16 / sizeof(in0_type)) == 0;
+    }
+    const bool interleaved = !vectorized && rows > 1 && max_width < 16;
+    const uint64_t work = uint64_t(rows) * (interleaved ? dst_width : max_width)
+        / (vectorized ? 16 / sizeof(in0_type) : 1);
+    const unsigned int blocks = std::min<uint64_t>((work + 255) / 256, 65535);
+    if (blocks) hip_join_copy<<<dim3(blocks, interleaved ? 1 : %(count)d), 256>>>(
+        args, out0_p, rows, dst_width, vectorized, interleaved, uniform);
+    CHECK(hipGetLastError() == hipSuccess);
+    ''' % dict(count=count, rank=rank, axis=axis, pointers=pointers, widths=widths)
+
+
+# Shared by the Python owner and its guarded native frontend builder.
+_JOIN_HEADER = r'''
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cstdint>
+namespace jittor {
+// CodeOp moves leading __global__ definitions to namespace scope. A
+// template header keeps this argument record there too, before the kernel.
+template <typename T, int N> struct HipJoinArgs {
+    const T* ptr[N];
+    unsigned int width[N];
+    unsigned int prefix[N];
+};
+}
+'''
+
+
+def _copy(xs, geometry):
+    rank, axis, output_shape = geometry
+    result = _stop_grad_outputs(jt.code(output_shape, xs[0].dtype, list(xs),
+        cuda_header=_JOIN_HEADER, cuda_src=_source(len(xs), rank, axis), backend='rocm'))
+    if (dtype_name(result.dtype) == 'float32' and result.numel() >= _MEAN_MIN_ELEMENTS
+            and all(not x._has_view_provenance() for x in xs)):
+        # Integer metadata pins the exact producer output and input versions.
+        # Never hold a mutable Python input object or a device pointer here.
+        result._rocm_join_mean_provenance = (
+            result.id, tuple((x.id, x._autograd_version()) for x in xs))
+    return result
+
+
+_CL_HEADER = r'''
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+namespace jittor {
+template <typename T, int N> struct CLJoinArgs {
+    const T* ptr[N]; unsigned int channels[N]; unsigned int tiles[N];
+};
+}
+'''
+
+
+@lru_cache(maxsize=32)
+def _channel_join_source(count):
+    tile, rows = 32, 8
+    pointers = ', '.join(f'in{i}_p' for i in range(count))
+    channels = '\n'.join(f'    args.channels[{i}] = in{i}->shape[3];' for i in range(count))
+    return r'''
+__global__ static void hip_channel_join(CLJoinArgs<in0_type, %(count)d> args, out0_type* out,
+                                      unsigned int spatial, unsigned int channels) {
+    constexpr unsigned int T = %(tile)d;
+    constexpr unsigned int R = %(rows)d;
+    __shared__ unsigned short data[T][T+1];
+    unsigned int input = 0, first = 0, dst = 0;
+    while (input + 1 < %(count)d && blockIdx.y >= first + args.tiles[input]) {
+        first += args.tiles[input]; dst += args.channels[input]; ++input;
+    }
+    const unsigned int c = args.channels[input];
+    const unsigned int a = (blockIdx.y-first)*T;
+    const unsigned int b = blockIdx.x*T;
+    const auto* inp = reinterpret_cast<const unsigned short*>(args.ptr[input]) + blockIdx.z*spatial*c;
+    auto* outp = reinterpret_cast<unsigned short*>(out) + (blockIdx.z*channels+dst)*spatial;
+    const unsigned int j = threadIdx.x%%T, k = threadIdx.x/T;
+    #pragma unroll
+    for (unsigned int t=0; t<T; t+=R) {
+        if (a+j < c && b+k+t < spatial) data[k+t][j] = inp[(b+k+t)*c+a+j];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int t=0; t<T; t+=R) {
+        if (b+j < spatial && a+k+t < c) outp[(a+k+t)*spatial+b+j] = data[j][k+t];
+    }
+}
+CLJoinArgs<in0_type, %(count)d> args{};
+const in0_type* ptrs[%(count)d] = {%(pointers)s};
+for (int i=0;i<%(count)d;++i) args.ptr[i]=ptrs[i];
+%(channels)s
+unsigned int tiles=0, channels=0;
+for (int i=0;i<%(count)d;++i) {
+    args.tiles[i]=(args.channels[i]+%(tile)d-1)/%(tile)d;
+    tiles+=args.tiles[i]; channels+=args.channels[i];
+}
+unsigned int spatial=in0->shape[1]*in0->shape[2];
+hip_channel_join<<<dim3((spatial+%(tile)d-1)/%(tile)d,tiles,in0->shape[0]),%(tile)d*%(rows)d>>>(args,out0_p,spatial,channels);
+CHECK(hipGetLastError()==hipSuccess);
+''' % dict(count=count,tile=tile,rows=rows,pointers = pointers,channels=channels)
+
+
+def _channel_join(xs, geometry):
+    _, _, shape = geometry
+    # The physical NHWC view is dense; CodeOp may directly consume it.
+    physical = [x.permute(0, 2, 3, 1) for x in xs]
+    return _stop_grad_outputs(jt.code(shape, xs[0].dtype, physical,
+        cuda_header=_CL_HEADER, cuda_src=_channel_join_source(len(xs)), backend='rocm'))
+
+
+def concat(xs, dim):
+    geometry = _geometry(xs, dim)
+    if geometry is not None:
+        return _copy(xs, geometry)
+    geometry = _geometry(xs, dim, channels_last=True)
+    if geometry is not None:
+        return _channel_join(xs, geometry)
+    return None
+
+
+def stack(xs, dim):
+    geometry = _geometry(xs, dim, stack=True)
+    if geometry is None:
+        return None
+    return _copy(xs, geometry)
+
+
+def supports_join_mean(x, divisor=None):
+    return (divisor is not None and isinstance(x, jt.Var)
+            and getattr(x, '_rocm_join_mean_provenance', None) is not None)
+
+
+def join_mean(x, divisor=None):
+    """Fold a still-pending dense FP32 join directly from its operands."""
+    if not supports_join_mean(x, divisor):
+        return None
+    output_id, operand_versions = x._rocm_join_mean_provenance
+    if (x.id != output_id or x.is_finished or x._autograd_version()
+            or x._has_view_provenance()
+            or not x.is_stop_grad() or not x._storage_is_contiguous()
+            or x.compile_options or jt.flags.amp_reg
+            or x.numel() != divisor or x._producer_name() != 'code'):
+        return None
+    # Read the exact Var inputs of the live graph atomically. Any extra
+    # dependency or change in the producer's inputs keeps the original mean.
+    inputs = x._inputs()
+    if tuple((v.id, v._autograd_version()) for v in inputs) != operand_versions:
+        return None
+    if (x.is_finished or _output_requires_grad(inputs)
+            or any(not v._storage_is_contiguous() or v.numel() <= 0 for v in inputs)
+            or sum(v.numel() for v in inputs) != divisor):
+        return None
+    backend, device = jt.core.dispatch_context(inputs)
+    if (backend != 'rocm' or device != jt.current_device()
+            or jt.core.dispatch_context([x]) != (backend, device)):
+        return None
+    size = max(v.numel() for v in inputs)
+    blocks = min(_MEAN_MAX_BLOCKS, (size + _MEAN_TILE - 1) // _MEAN_TILE)
+    # Match the native FP32 mean's per-element scaling, avoiding overflow
+    # from summing before division. As with parallel native reductions, a
+    # different legal reduction tree can change the last bits of the mean.
+    result, _ = _stop_grad_outputs(jt.code(
+        [(), (blocks * len(inputs),)], ['float32', 'float32'], inputs,
+        cuda_header=_MEAN_HEADER, cuda_src=_mean_source(len(inputs)), backend='rocm'))
+    return result
+
+
+@lru_cache(maxsize=32)
+def _mean_source(count):
+    pointers = ', '.join(f'in{i}_p' for i in range(count))
+    sizes = ', '.join(f'unsigned(in{i}->num)' for i in range(count))
+    return r'''
+    __global__ static void join_mean_partial(JoinMeanArgs<%(count)d> args,
+                                              float* partial, float scale) {
+        constexpr unsigned tile = %(tile)d;
+        const unsigned input = blockIdx.y;
+        const float* source = args.ptr[input];
+        const unsigned length = args.size[input];
+        float accumulators[8] = {};
+        for (unsigned base = blockIdx.x * tile; base < length; base += gridDim.x * tile) {
+            #pragma unroll
+            for (unsigned item = 0; item < 8; ++item) {
+                const unsigned index = base + item * blockDim.x + threadIdx.x;
+                if (index < length) accumulators[item] += source[index] * scale;
+            }
+        }
+        float total = ((accumulators[0] + accumulators[1]) + (accumulators[2] + accumulators[3]))
+                    + ((accumulators[4] + accumulators[5]) + (accumulators[6] + accumulators[7]));
+        total = join_mean_block_sum(total);
+        if (threadIdx.x == 0) partial[input * gridDim.x + blockIdx.x] = total;
+    }
+    __global__ static void join_mean_finish(const float* partial, float* out, unsigned count) {
+        float total = 0.f;
+        for (unsigned index = threadIdx.x; index < count; index += blockDim.x) total += partial[index];
+        total = join_mean_block_sum(total);
+        if (threadIdx.x == 0) out[0] = total;
+    }
+    JoinMeanArgs<%(count)d> args{{%(pointers)s}, {%(sizes)s}};
+    unsigned total = 0, longest = 0;
+    for (unsigned n : args.size) { total += n; longest = std::max(longest, n); }
+    const unsigned blocks = std::min(%(max_blocks)du, (longest + %(tile)d - 1) / %(tile)d);
+    join_mean_partial<<<dim3(blocks, %(count)d), 256>>>(args, out1_p, float(1.0 / total));
+    join_mean_finish<<<1, 256>>>(out1_p, out0_p, blocks * %(count)d);
+    CHECK(hipGetLastError() == hipSuccess);
+    ''' % dict(count=count, pointers=pointers, sizes=sizes,
+               tile=_MEAN_TILE, max_blocks=_MEAN_MAX_BLOCKS)
+
+
+_MEAN_HEADER = r'''
+#include <hip/hip_runtime.h>
+#include <algorithm>
+namespace jittor {
+template<int N> struct JoinMeanArgs { const float* ptr[N]; unsigned size[N]; };
+__device__ static float join_mean_block_sum(float value) {
+    constexpr unsigned width = 32;
+    const unsigned lane = threadIdx.x % width;
+    const unsigned wave = threadIdx.x / width;
+    __shared__ float sums[8];
+    for (unsigned step = width / 2; step; step /= 2) value += __shfl_down(value, step, width);
+    if (lane == 0) sums[wave] = value;
+    __syncthreads();
+    if (wave == 0) {
+        value = lane < 8 ? sums[lane] : 0.f;
+        for (unsigned step = width / 2; step; step /= 2) value += __shfl_down(value, step, width);
+    }
+    return value;
+}
+}
+'''

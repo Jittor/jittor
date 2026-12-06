@@ -5,6 +5,8 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import dispatch_context, select_kernel
 
 from ._amp import bias_for_compute_dtype
+from . import _convolution_reference
+from ._convolution_dispatch import allow_composite, check_volume_bias
 from ._layout import channels_last_source
 
 
@@ -141,26 +143,13 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         kernel = select_kernel("conv_transpose2d", x, weight, bias, stride,
                                padding, output_padding, dilation, 1)
         if kernel is not None:
-            return kernel(x, weight, bias, stride, padding, output_padding, dilation, 1)
-        shape = (N, i, o, H, W, h, w)
-        # Match the other native contractions: internal multiply/reduce
-        # obeys the contraction AMP policy, not public scalar arithmetic.
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = x.broadcast(shape, (2, 5, 6)) # i,h,w
-            ww = weight.broadcast(shape, (0, 3, 4)) # N,H,W
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0', # N
-                'i2', # o
-                f'i3*{stride_h}-{padding_h}+i5*{dilation_h}', # Hid+Khid
-                f'i4*{stride_w}-{padding_w}+i6*{dilation_w}', # Wid+KWid
-            ])
-        if isinstance(bias, jt.Var):
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3])
-            y = y + b
-        else:
-            if bias:
-                raise jt.JittorTypeError(f"conv_transpose: bias must be None or jt.Var, got {type(bias).__name__}")
-        return y
+            y = kernel(x, weight, bias, stride, padding, output_padding, dilation, 1)
+            if y is not None:
+                return y
+        allow_composite("conv_transpose2d", x, weight, bias, stride, padding, dilation, 1, output_padding)
+        if bias is not None and not isinstance(bias, jt.Var):
+            raise jt.JittorTypeError(f"conv_transpose: bias must be None or jt.Var, got {type(bias).__name__}")
+        return _convolution_reference.conv_transpose2d(x, weight, bias, stride, padding, dilation, 1, out_shape)
     else:
         if input.dim() != 4:
             raise jt.JittorShapeError(f'Expected 4D input to conv_transpose, but got input of size: {list(input.shape)}')
@@ -216,35 +205,12 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         kernel = select_kernel("conv_transpose2d", input, weight, bias, stride,
                                padding, output_padding, dilation, groups)
         if kernel is not None:
-            return kernel(input, weight, bias, stride, padding, output_padding,
-                          dilation, groups)
-        shape = [N, G, CpG, o, H, W, h, w]
-        # Match the other native contractions: internal multiply/reduce
-        # obeys the contraction AMP policy, not public scalar arithmetic.
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = input.reindex(shape, [
-                'i0',
-                f'i1*{CpG}+i2',
-                'i4',
-                'i5'
-            ])
-            ww = weight.reindex(shape, [
-                f'i1*{CpG}+i2',
-                'i3',
-                'i6',
-                'i7'
-            ])
-            ww.compile_options = xx.compile_options = {"G":G,"C":C}
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0', # Nid
-                f'i1*{o}+i3', # output channel in group
-                f'i4*{stride[0]}-{padding[0]}+i6*{dilation[0]}', # Hid+Khid
-                f'i5*{stride[1]}-{padding[1]}+i7*{dilation[1]}', # Wid+KWid
-            ])
-        if bias is not None:
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3])
-            y = y + b
-        return y
+            y = kernel(input, weight, bias, stride, padding, output_padding,
+                       dilation, groups)
+            if y is not None:
+                return y
+        allow_composite("conv_transpose2d", input, weight, bias, stride, padding, dilation, groups, output_padding)
+        return _convolution_reference.conv_transpose2d(input, weight, bias, stride, padding, dilation, groups, out_shape)
 
 
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
@@ -292,60 +258,20 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     w_out = (W-1) * stride_w + output_padding[2] - 2*padding_w + 1 + (w-1)*dilation_w
     out_channels = o * groups
     out_shape = (N, out_channels, d_out, h_out, w_out)
+    if bias is False:
+        bias = None
+    if bias is not None and not isinstance(bias, jt.Var):
+        raise jt.JittorTypeError(f"conv_transpose3d: bias must be None or jt.Var, got {type(bias).__name__}")
+    check_volume_bias("conv_transpose3d", x, weight, bias, out_channels)
     kernel = select_kernel("conv_transpose3d", x, weight, out_shape[2:], stride,
                            padding, dilation, groups)
-    if kernel is not None:
-        y = kernel(x, weight, out_shape[2:], stride, padding, dilation, groups)
-        if isinstance(bias, jt.Var):
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3, 4])
-            y = y + b
-        else:
-            if bias:
-                raise jt.JittorTypeError(f"conv_transpose3d: bias must be None or jt.Var, got {type(bias).__name__}")
-        return y
-    if groups == 1:
-        shape = (N, i, o, D, H, W, d, h, w)
-        xx = x.broadcast(shape, (2, 6, 7, 8)) # i,h,w
-        ww = weight.broadcast(shape, (0, 3, 4, 5)) # N,H,W
-        y = (ww*xx).reindex_reduce("add", out_shape, [
-            'i0', # N
-            'i2', # o
-            f'i3*{stride_d}-{padding_d}+i6*{dilation_d}', # Did+Kdid
-            f'i4*{stride_h}-{padding_h}+i7*{dilation_h}', # Hid+Khid
-            f'i5*{stride_w}-{padding_w}+i8*{dilation_w}', # Wid+KWid
-        ])
-    else:
-        G = groups
-        i_per_g = i // G
-        shape = (N, G, i_per_g, o, D, H, W, d, h, w)
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = x.reindex(shape, [
-                'i0',
-                f'i1*{i_per_g}+i2',
-                'i4',
-                'i5',
-                'i6',
-            ])
-            ww = weight.reindex(shape, [
-                f'i1*{i_per_g}+i2',
-                'i3',
-                'i7',
-                'i8',
-                'i9',
-            ])
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0',
-                f'i1*{o}+i3',
-                f'i4*{stride_d}-{padding_d}+i7*{dilation_d}',
-                f'i5*{stride_h}-{padding_h}+i8*{dilation_h}',
-                f'i6*{stride_w}-{padding_w}+i9*{dilation_w}',
-            ])
-    if isinstance(bias, jt.Var):
-        b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3,4])
+    y = kernel(x, weight, out_shape[2:], stride, padding, dilation, groups) if kernel is not None else None
+    if y is None:
+        allow_composite("conv_transpose3d", x, weight, bias, stride, padding, dilation, groups, output_padding)
+        y = _convolution_reference.conv_transpose3d(x, weight, stride, padding, dilation, out_shape, groups)
+    if bias is not None:
+        b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3, 4])
         y = y + b
-    else:
-        if bias:
-            raise jt.JittorTypeError(f"conv_transpose3d: bias must be None or jt.Var, got {type(bias).__name__}")
     return y
 
 

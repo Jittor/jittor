@@ -88,7 +88,26 @@ void ContiguousOp::jit_prepare(JK& jk) {
     // deliberately no `offset = i` shortcut here, unlike the elementwise ops:
     // this kernel may be handed a view whose every stride is zero, where `i`
     // would index past the four bytes the source actually owns.
-    jk << "«XSMASK=" << JK::hex(x->stride_pattern());
+    uint mask = x->stride_pattern();
+    uint last_log2 = 0;
+#ifdef IS_ROCM
+    // Attention and other blocked layouts often permute outer axes while
+    // keeping a dense, power-of-two inner axis. Specializing just that axis
+    // lets adjacent vector lanes share their row offset; otherwise every
+    // element repeats the runtime division/modulo chain.
+    const int rank = x->shape.size();
+    if (rank > 1 && x->storage_stride(rank-1) == 1) {
+        const int64 width = x->shape[rank-1];
+        if (width >= 16 && width <= 1024 && !(width & (width-1))) {
+            for (int64 w=width; w>1; w>>=1) ++last_log2;
+            for (int d=0; d<rank-1; ++d)
+                if (x->shape[d] == 1) mask &= ~(1u << d);
+        }
+    }
+    if (!last_log2 && x->shape.size() > 1 && (x->dsize() == 2 || x->dsize() == 4))
+        jk << "«XTRANSPOSE_ABI=1";
+#endif
+    jk << "«XSMASK=" << JK::hex(mask) << "«XBLOCK_LOG2=" << JK::hex(last_log2);
     jk << "«COPY_WIDTH=" << JK::hex(cuda_copy_width);
 }
 #else
@@ -321,10 +340,20 @@ void ContiguousOp::jit_run() {
         @for(d, DIM-2, -1, -1, index_t xabove@d = xabove@{d+1} * xshape@{d+1};)
         index_t num = y->num;
         for (index_t i=0; i<num; ++i) {
-            index_t offset = 0;
-            @for(d, 0, DIM,
-                @if(XSMASK>>d&1,
-                    offset += @if(d, (i / xabove@d % xshape@d), (i / xabove@d)) * xstride@d;
+            @if(XBLOCK_LOG2,
+                index_t row = i >> @{XBLOCK_LOG2};
+                index_t offset = i & ((1 << @{XBLOCK_LOG2})-1);
+                @for(d, 0, DIM-1,
+                    @if(XSMASK>>d&1,
+                        offset += @if(d, (row / (xabove@d >> @{XBLOCK_LOG2}) % xshape@d), (row / (xabove@d >> @{XBLOCK_LOG2}))) * xstride@d;
+                    )
+                )
+            ,
+                index_t offset = 0;
+                @for(d, 0, DIM,
+                    @if(XSMASK>>d&1,
+                        offset += @if(d, (i / xabove@d % xshape@d), (i / xabove@d)) * xstride@d;
+                    )
                 )
             )
             yp[i] = xp[offset];

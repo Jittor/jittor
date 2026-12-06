@@ -102,6 +102,22 @@ class TestLaunchFailurePropagation(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
+    def test_rocm_uses_hip_visibility_for_each_rank(self):
+        code = (
+            'import os; print("device=" + os.environ["HIP_VISIBLE_DEVICES"] + "," + '
+            'os.environ["JT_NCCL_LOCAL_RANK"] + "," + os.environ["JT_NCCL_WORLD_SIZE"])'
+        )
+        done = run_python_child(
+            [os.fspath(_LAUNCH), "-n", "2", "--backend", "auto",
+             "--logdir", self.tmp.name, "--", PYTHON, "-c", code],
+            cwd=_REPO_ROOT, merge_stderr=True, timeout=60,
+            env={"JT_BACKEND": "rocm", "HIP_VISIBLE_DEVICES": "4,5"},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout)
+        for rank, device in enumerate((4, 5)):
+            line = (Path(self.tmp.name) / f"rank{rank}.log").read_text().strip()
+            self.assertEqual(line, f"device={device},0,2")
+
     def test_one_failing_rank_ends_the_job(self):
         """Rank 1 exits 7 while rank 0 sleeps for ten minutes.
 

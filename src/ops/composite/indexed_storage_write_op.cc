@@ -13,7 +13,9 @@ DECLARE_RUNTIME_FLAG(bool, no_grad);
 IndexedStorageWriteOp::IndexedStorageWriteOp(Var* storage_root, Var* x, Var* values,
         vector<Var*>&& indices, NanoVector axes)
     : x(x), values(values), storage_root(storage_root), indices(indices), axes(axes) {
-    USER_CHECK(construction_target_backend(x) == BackendId::Cuda) << "CUDA storage write required";
+    const auto backend = construction_target_backend(x);
+    USER_CHECK(backend == BackendId::Cuda || backend == BackendId::Rocm)
+        << "CUDA or HIP storage write required";
     USER_CHECK(runtime_flag_no_grad()) << "indexed storage writes require no_grad";
     USER_CHECK((x->dtype() == ns_float32 || x->dtype() == ns_bfloat16 || x->dtype() == ns_float16)
         && values->dtype() == x->dtype());
@@ -120,7 +122,7 @@ void IndexedStorageWriteOp::jit_run() {
         x->ptr<T>(),values->ptr<T>(),layout,device_index_fault());
 }
 #else
-void IndexedStorageWriteOp::jit_run() {USER_ERROR << "CUDA storage write required";}
+void IndexedStorageWriteOp::jit_run() {USER_ERROR << "CUDA or HIP storage write required";}
 #endif
 #endif
 }

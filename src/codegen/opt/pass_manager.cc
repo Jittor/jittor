@@ -167,6 +167,23 @@ void PassManager::run_passes() {
     run_pass<StreamLoadPass>();
 
     run_pass<FakeMainPass>();
+
+    // Keep every normal fusion decision intact. For a standalone ROCm
+    // materialization, use the dense transpose implementation when its live
+    // strides admit the tiled mapping, otherwise launch the generated loop.
+    if (oc->op->execution_backend() == BackendId::Rocm && generated_parallel
+            && oc->op->ops.size() == 1 && oc->op->ops[0]->is_op(op_ids::contiguous())
+            && oc->op_exist(oc->op->ops[0]) && exclude_pass.empty()
+            && !oc->op->get_loop_option("jtune") && !oc->op->get_loop_option("insert_profile_loop")) {
+        const auto defines = oc->op->ops[0]->get_jit_define();
+        for (const auto& item : defines) {
+            if (item.first != "XTRANSPOSE_ABI") continue;
+            ir.push_front("#include \"ops/composite/contiguous_transpose_rocm.h\"", &ir.before);
+            ir.push_front("if (jittor::try_rocm_dense_transpose(static_cast<ContiguousOp*>(ops[0])->x, "
+                          "static_cast<ContiguousOp*>(ops[0])->y)) { return; }", nullptr, true);
+            break;
+        }
+    }
 }
 
 } // jittor

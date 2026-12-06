@@ -164,6 +164,19 @@ void find_names(string cmd, vector<string>& input_names, string& output_name, ma
                 extra["include"].push_back(inc_file);
                 i = k;
                 continue;
+            } else if ((i+10<=cmd.size() && cmd.compare(i, 10, "--include=") == 0) ||
+                       (i+9<=cmd.size() && cmd.compare(i, 9, "-include=") == 0)) {
+                // --include=header.h or -include=header.h (e.g. Clang -Xarch_* PCH)
+                size_t j = i + (cmd[i+1] == '-' ? 10 : 9);
+                size_t k = j;
+                pass(k);
+                USER_CHECK(j < k)
+                    << "compiler command has an include flag ('--include=') with no "
+                    << "file: " << cmd;
+                auto inc_file = substr(j, k);
+                extra["include"].push_back(inc_file);
+                i = k;
+                continue;
             } else if (i+2<cmd.size() && cmd[i+1]=='x') {
                 // option with space and arg
                 size_t j=i+2;
@@ -382,13 +395,16 @@ static string build_cache_key(const string& cmd, vector<string> input_names,
     if (inc_it != extra.end()) {
         for (const auto& inc_file : inc_it->second) {
             input_names.push_back(inc_file);
-            // When GCC consumes a precompiled header (.gch), its -MD depfile
-            // omits transitive headers inside the .gch. Tracking <inc>.gch.key
-            // (which records SHA-256 of every transitive header in the PCH)
-            // ensures any header edit invalidates all PCH-built consumers.
+            // When GCC (.gch) or Clang/HIP (.pch) consumes a precompiled header,
+            // its -MD depfile may omit transitive headers inside the PCH.
+            // Tracking <inc>.gch.key / <inc>.pch.key ensures any header edit
+            // invalidates all PCH-built consumers.
             string pch_key = inc_file + ".gch.key";
             if (file_exist(pch_key))
                 input_names.push_back(pch_key);
+            string clang_pch_key = inc_file + ".pch.key";
+            if (file_exist(clang_pch_key))
+                input_names.push_back(clang_pch_key);
         }
     }
     unordered_set<string> processed;

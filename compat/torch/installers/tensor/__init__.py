@@ -1000,6 +1000,13 @@ _SPARSE_CSR_LAYOUT = layout("sparse_csr")
 _SPARSE_CSC_LAYOUT = layout("sparse_csc")
 _SPARSE_BSR_LAYOUT = layout("sparse_bsr")
 _SPARSE_BSC_LAYOUT = layout("sparse_bsc")
+_SPARSE_LAYOUTS = {
+    "sparse_coo": _SPARSE_COO_LAYOUT,
+    "sparse_csr": _SPARSE_CSR_LAYOUT,
+    "sparse_csc": _SPARSE_CSC_LAYOUT,
+    "sparse_bsr": _SPARSE_BSR_LAYOUT,
+    "sparse_bsc": _SPARSE_BSC_LAYOUT,
+}
 _JAGGED_LAYOUT = layout("jagged")
 
 

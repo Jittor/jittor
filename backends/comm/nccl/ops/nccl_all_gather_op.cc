@@ -10,9 +10,6 @@
 #include "nccl_all_gather_op.h"
 #include "utils/str_utils.h"
 
-#include <nccl.h>
-#include <cuda_runtime.h>
-#include "helper_cuda.h"
 #include "nccl_wrapper.h"
 #include "ops/op_register.h"
 namespace jittor {
@@ -67,7 +64,7 @@ void NcclAllGatherOp::jit_run() {
         nccl_bucket_begin_deferred(completion.get());
         try {
             auto stream = nccl_stream_begin(true);
-            checkCudaErrors(ncclAllGather(
+            checkNcclErrors(ncclAllGather(
                 in->mem_ptr, out->mem_ptr, in->num, dtype, comm, stream));
             nccl_stream_end(in, out);
         } catch (...) {
@@ -79,7 +76,7 @@ void NcclAllGatherOp::jit_run() {
         return;
     }
     auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclAllGather(
+    checkNcclErrors(ncclAllGather(
         in->mem_ptr, out->mem_ptr, in->num, dtype, comm, stream));
     nccl_stream_end(in, out);
 }

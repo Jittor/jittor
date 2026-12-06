@@ -564,13 +564,21 @@ def _install_version(g, registry=None):
     version = _types.ModuleType("torch.version")
     version.__version__ = torch_api_version
     version.jittor = jittor_version
-    try:
-        nv = getattr(getattr(jt, "compiler", None), "nvcc_version", None)
-        version.cuda = ".".join(map(str, nv[:2])) if nv else None
-    except EXPECTED as exc:
-        swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
+    compiler = getattr(jt, "compiler", None)
+    config = getattr(compiler, "build_config", None)
+    if getattr(config, "has_rocm", False):
         version.cuda = None
-    version.hip = None
+        version.hip = config.resources.get("hip_version")
+        if not isinstance(version.hip, str) or not version.hip:
+            raise RuntimeError("ROCm build metadata is missing the HIP SDK version")
+    else:
+        try:
+            nv = getattr(compiler, "nvcc_version", None)
+            version.cuda = ".".join(map(str, nv[:2])) if nv else None
+        except EXPECTED as exc:
+            swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
+            version.cuda = None
+        version.hip = None
     version.xpu = None
     version.git_version = "jittor"
     _modules["torch.version"] = version
@@ -582,12 +590,31 @@ def _install_version(g, registry=None):
     torch_version_mod.__version__ = TorchVersion(torch_api_version)
     _modules["torch.torch_version"] = torch_version_mod
     g.torch_version = torch_version_mod
-    config = _types.ModuleType("torch.__config__")
-    config.show = lambda: f"Jittor {jittor_version} (Torch API {torch_api_version}, CUDA {version.cuda})"
-    config.parallel_info = lambda: f"Jittor parallel backend (CUDA {version.cuda})"
-    config._cxx_flags = lambda: ""
-    _modules["torch.__config__"] = config
-    g.__config__ = config
+    # Configuration queries describe the actual Jittor build behind the
+    # Torch namespace. Do not advertise PyTorch's MKL sparse implementation
+    # based on Jittor's optional oneDNN/BLAS libraries.
+    build_info = getattr(g, "__config__", None)
+    if build_info is None:
+        build_info = _modules.get("torch.__config__")
+    if build_info is None:
+        build_info = _types.ModuleType("torch.__config__")
+    if not hasattr(build_info, "show"):
+        def _show_config():
+            toolkit = (f"HIP Runtime {version.hip}" if version.hip else
+                       f"CUDA {version.cuda}" if version.cuda else "CPU")
+            return (f"Jittor {jittor_version} (Torch API {torch_api_version})\n"
+                    f"  - {toolkit}\n"
+                    "  - Torch native backend: USE_MKL=OFF")
+        build_info.show = _show_config
+    if not hasattr(build_info, "parallel_info"):
+        build_info.parallel_info = lambda: (
+            f"Jittor parallel backend (HIP {version.hip})" if version.hip
+            else f"Jittor parallel backend (CUDA {version.cuda})"
+        )
+    if not hasattr(build_info, "_cxx_flags"):
+        build_info._cxx_flags = lambda: ""
+    _modules["torch.__config__"] = build_info
+    g.__config__ = build_info
 
 
 def _install_accelerator(g, registry=None):

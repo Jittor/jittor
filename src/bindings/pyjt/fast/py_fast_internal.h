@@ -73,6 +73,11 @@ bool concat_selector_unchanged();
 bool getitem_selector_unchanged();
 bool cached_retain_owner(PyTypeObject* type);
 PyObject* make_py_var_typed(PyTypeObject* vh_type, VarPtr&& vp, bool schedule_pending);
+PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
+                        int64 dim, NanoString dtype, bool& direct);
+int rocm_clamp_tensor_admitted(PyObject* self, Var* x);
+PyObject* try_rocm_fast_gelu(PyObject* x, Var* var, NanoString own, bool low);
+bool try_defer_rocm_basic_setitem(PyObject* self, PyObject* value);
 
 inline bool is_var(PyObject* value) {
     return PyObject_TypeCheck(value, &PyjtVarHolder.ht_type);

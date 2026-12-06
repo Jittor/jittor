@@ -426,8 +426,20 @@ def _torch_setitem(self, slices, value):
         # Detached indexed stores must keep shared allocations (NumPy,
         # DLPack and retained aliases), like copy_ and the other in-place ops.
         fused, pair_tag = interleaved_rope.try_pair_assignment(self, slices, value)
-        result = _ip(self, fused if fused is not None else self.setitem(slices, value),
-                     preserve_storage=True, fresh_result=True)
+        private_result = False
+        if fused is not None:
+            rhs = fused
+        else:
+            functional = self.setitem
+            if (_owner.jt.compiler.has_rocm and _owner.jt.flags.no_grad
+                    and type(self) is _context.target_namespace.Tensor and not self._mem_ptr_now):
+                descriptor = _native['_native_functional_setitem']
+                if descriptor is not None:
+                    expected = descriptor.__get__(self, type(self))
+                    private_result = type(functional) is type(expected) and functional == expected
+            rhs = functional(slices, value)
+        result = _ip(self, rhs, preserve_storage=True, fresh_result=True,
+                     fresh_basic_result=private_result)
         interleaved_rope.remember_pair_assignment(self, pair_tag)
         return result
     result = _orig_setitem(self, slices, value)
@@ -457,7 +469,7 @@ def _optimizer_write_scope():
         _OPTIMIZER_WRITES[0] -= 1
 
 
-def _copy_detached_storage(self, value, *, fresh_result=False):
+def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_result=False):
     # Optimizer buckets retain detached aliases of dense slices. Rebinding a
     # holder would leave those aliases reading the old allocation. Only use
     # the native imperative store when no differentiable RHS edge is needed.
@@ -485,8 +497,10 @@ def _copy_detached_storage(self, value, *, fresh_result=False):
         # pending view may already alias a materialized base; graph rebinding
         # would lose that storage, its overlap guards and its gradient history.
         if not self._mem_ptr_now:
-            if (not _OPTIMIZER_WRITES[0] and not step_capture.tracing()
-                    and _owner.jt.core._try_defer_unaliased_inplace(self, value, fresh_result)):
+            if (not _OPTIMIZER_WRITES[0]
+                    and (not step_capture.tracing() or fresh_basic_result)
+                    and _owner.jt.core._try_defer_unaliased_inplace(
+                        self, value, fresh_result, fresh_basic_result)):
                 return True
             self.sync(False, False)
         if not self._mem_ptr_now:
@@ -519,7 +533,7 @@ def _copy_detached_storage(self, value, *, fresh_result=False):
     return True
 
 
-def _ip(self, value, preserve_storage=False, *, fresh_result=False):
+def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_result=False):
     self._check_inplace_autograd()
     data_owner = getattr(self, "_torch_data_owner", None)
     if (data_owner is not None and not _owner.jt.flags.no_grad and isinstance(value, _NativeVar)
@@ -535,7 +549,8 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False):
                 raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
             if self._view_base_is_trainable_leaf():
                 raise RuntimeError("a view of a leaf Variable that requires grad is being used in an in-place operation.")
-        if _copy_detached_storage(self, value, fresh_result=fresh_result):
+        if _copy_detached_storage(self, value, fresh_result=fresh_result,
+                                  fresh_basic_result=fresh_basic_result):
             return self
     # Keep the RHS graph through an in-place operation. start_grad() on an
     # already connected result would replace its graph with a fresh leaf.
@@ -670,6 +685,20 @@ def _copy_(self, other, non_blocking=False):
     # Preserve no-grad alias diagnostics before the generic leaf checks.
     # All checks still precede constructing or storing a result.
     self._check_inplace_autograd()
+    if (_owner.jt.compiler.has_rocm and _owner.jt.flags.no_grad and isinstance(other, _NativeVar)
+            and not self._mem_ptr_now and self._producer_name() == "empty"
+            and self.shape == other.shape and self.dtype == other.dtype
+            and self.placement_backend > 0 and self.placement_backend == other.placement_backend
+            and self.device_id == other.device_id and self.numel() > 0):
+        # Prepare an unallocated destination and its source together. Use the
+        # same physical/logical storage writers as the generic in-place path.
+        from jittor._runtime import step_capture
+        if not step_capture.tracing() and not step_capture.active() and not _owner.jt.core.graph_capture_active():
+            _owner.jt.sync([self, other], False, False)
+            if self._mem_ptr_now and other._mem_ptr_now:
+                if not self._copy_view_into(other):
+                    self._copy_into(other, False)
+                return self
     if not _owner.jt.flags.no_grad and self.requires_grad:
         if self.is_leaf:
             raise RuntimeError("a leaf Variable that requires grad is being used in an in-place operation.")
@@ -1597,6 +1626,12 @@ def _to(self, *args, **kwargs):
     # (the common .to(dtype) call) leaves placement on the global default.
     if _owner._device_is_cpu(dev):
         out = _owner._make_cpu_resident(out)
+        if getattr(out, "_jittor_torch_meta", False):
+            # Emulated meta tensors already own host storage. A request for a
+            # real CPU tensor must not change the device identity of the source.
+            if out is self:
+                out = out.clone()
+            out._jittor_torch_meta = False
     elif _owner._device_is_cuda(dev):
         if out.placement_backend >= 0:
             out = _owner._make_cuda_resident(out, force=True, device=dev)
@@ -1604,6 +1639,8 @@ def _to(self, *args, **kwargs):
         out = _owner._make_cuda_resident(out, force=True, device=dev)
         if out is not self and getattr(self, "_torch_0d", False):
             out._torch_0d = True
+    elif _owner._is_meta_device_request(dev) and getattr(self, "_jittor_torch_meta", False):
+        out._jittor_torch_meta = True
     if getattr(self, "_torch_0d", False):
         out._torch_0d = True
     return _to_channels_last_3d(self, out, copy) if channels_last else out

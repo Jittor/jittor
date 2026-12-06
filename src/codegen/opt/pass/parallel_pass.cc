@@ -226,8 +226,57 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
         if (stored.count(p))
             stores += "*reinterpret_cast<" + vtype + "*>(" + p + " + jt_iv * " + V + ") = jt_raw_" + p + ";\n";
     }
+    // A standalone contiguous copy of a blocked view is a special case of
+    // the indirect reads above: if the innermost physical stride is one and
+    // its width is a multiple of the vector length, all lanes share one
+    // contiguous source segment. Reuse the original scalar offset at lane 0
+    // rather than evaluating that offset and loading each element separately.
+    string blocked_copy;
+#ifdef IS_ROCM
+    if (pm->oc->op && pm->oc->op->ops.size() == 1
+            && pm->oc->op->ops[0]->is_op(op_ids::contiguous())
+            && pm->oc->op->execution_backend() == BackendId::Rocm
+            && vec_ptrs.size() == 1 && direct.size() == 1 && other.size() == 1) {
+        const string& dst = vec_ptrs[0];
+        const string& src = other.begin()->first;
+        uint op_id, opvar_id; Op* op; Var* v;
+        if (stored.count(dst) && stored[dst] == 1 && direct[dst] == 1
+                && !stored.count(src) && other[src] == 1
+                && pointers[src] == pointers[dst]
+                && pm->oc->try_get_op_var_by_name(src.substr(0, src.size()-1), op_id, opvar_id, op, v)) {
+            int rank = v->shape.size();
+            int64 width = rank > 1 ? v->shape[rank-1] : 0;
+            if (width >= 16 && width <= 1024 && !(width & (width-1))
+                    && width % lanes == 0 && v->storage_stride(rank-1) == 1) {
+                string prefix, offset;
+                bool valid = true;
+                for (size_t i=0; i<loop->children.size(); ++i) {
+                    string text = loop->children[i]->to_string();
+                    auto acc = vec_accesses(text, pointers);
+                    if (acc.empty()) {
+                        prefix += text + "\n";
+                    } else if (i+1 == loop->children.size() && acc.size() == 2
+                            && acc[0].name == dst && acc[1].name == src) {
+                        auto& a = acc[1];
+                        offset = text.substr(a.begin + src.size()+1, a.close-a.begin-src.size()-1);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid && !offset.empty()) {
+                    blocked_copy = "{\n" + index_t + " " + lv + " = jt_iv * " + V + ";\n"
+                        + prefix + "if ((size_t)(" + src + " + " + offset + ") % 16 == 0) {\n"
+                        + "*reinterpret_cast<uint4*>(" + dst + " + jt_iv * " + V + ") = "
+                        + "*reinterpret_cast<const uint4*>(" + src + " + " + offset + ");\n"
+                        + "continue;\n}\n}\n";
+                }
+            }
+        }
+    }
+#endif
     string vec_code = index_t + " jt_vecs = (" + aligned + ") ? (" + loop->attrs[kir::rvalue] + ") / " + V + " : 0;\n"
-        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += tnum0) {\n" + loads +
+        "for (" + index_t + " jt_iv = tid0; jt_iv < jt_vecs; jt_iv += tnum0) {\n" + blocked_copy + loads +
         "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
         index_t + " " + lv + " = jt_iv * " + V + " + jt_k;\n" + body + "}\n" + stores + "}\n";
     // The scalar loop strides by the threads actually launched: fewer than

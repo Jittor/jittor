@@ -261,12 +261,34 @@ def _instance_norm_execute(self, x):
     return out
 
 
+def _reset_multihead_parameters(module, dtype_name=None):
+    # The Torch frontend owns the public init namespace. Resolve it afresh
+    # so normal initialization scopes and user overrides are observed, and
+    # keep existing Parameter objects rather than reassigning casts.
+    owner = type(module)._nn_frontend_owner
+    init = owner.modules[id(owner.backend.nn)].init
+    if module._qkv_same_embed_dim:
+        init.xavier_uniform_(module.in_proj_weight)
+    else:
+        init.xavier_uniform_(module.q_proj_weight)
+        init.xavier_uniform_(module.k_proj_weight)
+        init.xavier_uniform_(module.v_proj_weight)
+    if module.in_proj_bias is not None:
+        init.constant_(module.in_proj_bias, 0.0)
+        init.constant_(module.out_proj.bias, 0.0)
+    if module.bias_k is not None:
+        init.xavier_normal_(module.bias_k)
+    if module.bias_v is not None:
+        init.xavier_normal_(module.bias_v)
+
+
 class LayerInitializer:
     """Descriptor binds one native initializer to one frontend owner."""
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
+        self._conv1d = native is getattr(owner.backend.nn, "Conv1d", None)
         if self._group_norm:
             self.original = partial(_init_group_norm, native.__init__)
         elif (isinstance(native, type)
@@ -298,6 +320,14 @@ class LayerInitializer:
             object.__setattr__(module, "_native_parameter_construction", True)
             try:
                 self.original(module, *args, **kwargs)
+                if self._conv1d:
+                    # The native Conv1d owns a singleton-width Conv2d. Torch
+                    # exposes only the logical (length,) dimension on its
+                    # frontend module; e.g. downstream codecs unpack it.
+                    for name in ("kernel_size", "stride", "padding", "dilation"):
+                        value = getattr(module, name)
+                        if not isinstance(value, str):
+                            object.__setattr__(module, name, tuple(value[:1]))
                 if padding_mode is not None:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
@@ -430,6 +460,8 @@ class NNFrontendOwner:
                 and isinstance(getattr(self.backend.nn, "InstanceNorm", None), type)
                 and issubclass(native, self.backend.nn.InstanceNorm)):
             namespace["execute"] = _instance_norm_execute
+        if native is getattr(self.backend.nn, "MultiheadAttention", None):
+            namespace["_reset_parameters"] = _reset_multihead_parameters
         # `super(nn.Linear, self).__init__()` must reach `nn.Module.__init__`,
         # as it does in torch, where Linear's next base is Module. PEFT's VERA
         # and BoFT adapters write exactly that. The super lookup reads only

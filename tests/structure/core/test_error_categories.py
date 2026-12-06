@@ -391,8 +391,10 @@ MIGRATED_CUDNN_CONV3D_BWD_W_X_RANK_USER_BOUNDARIES = {
 # those four lists straight from the caller, so a mismatch between them is
 # caller input. (The same commit also turned the unmapped-backend `LOGf` in
 # `jit_run` into `USER_ERROR`, which this count does not see.)
+# The staged-BF16 ROCm mode also validates the 8-element float32 header and
+# bfloat16 parameter dtype before any raw device reads.
 MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES = {
-    "src/ops/composite/fused_adamw_op.cc": 13,
+    "src/ops/composite/fused_adamw_op.cc": 14,
 }
 
 MIGRATED_TERNARY_SHAPE_BOUNDARIES = {
@@ -472,10 +474,10 @@ def test_public_dimension_boundary_migration_is_explicit_and_bounded():
             # that guard separately instead of enlarging the dimension ledger.
             backend_guard = (
                 "USER_CHECK(!stable || backend == BackendId::Cpu || "
-                "backend == BackendId::Cuda)"
+                "backend == BackendId::Cuda || backend == BackendId::Rocm)"
             )
             assert source.count(backend_guard) == 1
-            assert "stable argsort is only supported on CPU and CUDA" in source
+            assert "stable argsort is only supported on CPU, CUDA and ROCm" in source
             actual -= 1
         counts[relative] = actual
     # Report every disagreement, not just the first. Three entries went stale
@@ -1067,6 +1069,7 @@ def test_fused_adamw_cardinality_migration_is_explicit_and_bounded():
     # Keep the list, header and per-index contracts visible independently.
     assert source.count("USER_CHECKop(parameters.size(),") == 4
     assert source.count("USER_CHECK(step->num >= 1 &&") == 1
+    assert source.count("USER_CHECK(step->num == 8 && step->dtype() == ns_float32 && parameters[0]->dtype() == ns_bfloat16)") == 1
     for other in ("moments", "variances", "gradients"):
         assert source.count("USER_CHECK(parameters[i]->shape == %s[i]->shape)" % other) == 1
         assert source.count("USER_CHECK(parameters[i]->dtype() == %s[i]->dtype())" % other) == 1

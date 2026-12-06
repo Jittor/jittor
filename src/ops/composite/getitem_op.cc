@@ -5,10 +5,13 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <climits>
 #include "core/var.h"
 #include "core/executor.h"
+#include "core/var_holder.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/index_bounds.h"
+#include "ops/reindex_op.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #ifndef JIT
@@ -24,9 +27,72 @@ static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
+bool GetitemOp::can_read_broadcast_indices(const Var* x, const VarSlices& slices) {
+    if (!runtime_flag_no_grad() || construction_target_backend(x) != BackendId::Rocm) return false;
+    const Var* index = nullptr;
+    for (int i = 0; i < slices.n; ++i) {
+        if (!slices.slices[i].is_var()) continue;
+        if (index) return false;
+        index = slices.slices[i].var;
+    }
+    if (!index || index->num <= 0 || !index->storage_strides.size()
+            || (index->dtype() != ns_int32 && index->dtype() != ns_int64)) return false;
+    int64 compact_stride = 1;
+    bool broadcast = false;
+    for (int d = int(index->shape.size()) - 1; d >= 0; --d) {
+        const int64 extent = index->shape[d];
+        if (extent == 1) continue;
+        const int64 stride = index->storage_stride(d);
+        if (stride == 0) {
+            broadcast = true;
+            continue;
+        }
+        if (stride != compact_stride) return false;
+        compact_stride *= extent;
+    }
+    return broadcast;
+}
+
+// During retained step capture a small dense row read on ROCm can fuse with
+// elementwise consumers via checked ReindexOp instead of materializing a copy.
+static VarPtr try_checked_rows(Var* x, const VarSlices& slices) {
+    if (!runtime_flag_no_grad() || !state_capture_active() || construction_target_backend(x) != BackendId::Rocm
+            || slices.n != 1 || !slices.slices[0].is_var()
+            || x->shape.size() < 2 || x->shape[0] <= 0 || x->num <= 0 || x->num > INT_MAX || !x->is_contiguous()
+            || x->storage_offset_bytes || !x->mem_ptr || !x->is_finished()) return nullptr;
+    Var* ids = slices.slices[0].var;
+    if (ids->shape.size() != 1 || ids->num < 1024 || ids->num > INT_MAX
+            || (ids->dtype() != ns_int32 && ids->dtype() != ns_int64)
+            || !ids->is_contiguous() || construction_target_backend(ids) != BackendId::Rocm
+            || ids->device_id != x->device_id) return nullptr;
+    const int64 bytes = x->num / x->shape[0] * x->dsize();
+    if (bytes <= 0 || bytes > 32 || bytes % x->dsize() || ids->num * bytes > INT_MAX) return nullptr;
+    NanoVector out_shape;
+    out_shape.push_back(ids->num);
+    vector<string> indexes;
+    indexes.emplace_back("@e0(i0)");
+    for (size_t d = 1; d < x->shape.size(); ++d) {
+        out_shape.push_back(x->shape[d]);
+        indexes.emplace_back("i" + S(d));
+    }
+    VarPtr out = make_reindex(x, out_shape, move(indexes), 0, {}, {ids});
+    auto* rop = static_cast<ReindexOp*>(out->input());
+    rop->check_bounds = true;
+    rop->wrap_neg = true;
+    out->set_stop_grad();
+    return out;
+}
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
     : vs(move(slices)), raw_vs(vs) {
+    if (auto result = try_checked_rows(x, vs); result.ptr) {
+        forward(move(result));
+        return;
+    }
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -363,11 +429,10 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
     VarPtr y = dout[0];
     if (!x) {
         auto in = inputs().front();
-        // ns.data represents this is the last split var
-        if (ns.data)
-            x = make_empty(in->shape, in->dtype());
-        else
-            x = make_number(0, in);
+        // Subsequent slices in this chain accumulate with ns_add (dout[1] != nullptr),
+        // so the base buffer must be zero-initialized rather than left uninitialized
+        // via make_empty even when ns.data marks the final split slice.
+        x = make_number(0, in);
     }
     if (!y) {
         y = make_number(0, outputs().front());

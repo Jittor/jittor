@@ -57,7 +57,7 @@ class TestNcclLibraryOverride(unittest.TestCase):
         return root
 
     def _run(self, explicit=None, wheel=True, load_error=None, extra_environment=None,
-             has_mpi=False, mpi_flags=""):
+             has_mpi=False, mpi_flags="", rocm=False):
         def cdll(path, flags):
             self.calls.append(("cdll", path))
             if load_error:
@@ -70,7 +70,9 @@ class TestNcclLibraryOverride(unittest.TestCase):
         def reject_fallback(*args, **kwargs):
             raise AssertionError("Explicit NCCL selection unexpectedly fell back")
         namespace = {
-            "os": os, "has_cuda": True, "is_cuda": True, "has_mpi": has_mpi,
+            "os": os, "has_cuda": True, "is_cuda": not rocm, "has_rocm": rocm, "has_mpi": has_mpi,
+            "build_config": types.SimpleNamespace(resources={"rocm_home": str(self.override_root)},
+                                                  backend_link_flags=" -lamdhip64 "),
             "build_flag": self.env_config.build_flag,
             "build_env": self.env_config.build_env,
             "cuda_wheel_stack": self.stack if wheel else None,
@@ -95,6 +97,7 @@ class TestNcclLibraryOverride(unittest.TestCase):
         launcher = {"os": os, "_MPI_LAUNCHER_VARS": (),
                     "_MPI_LAUNCHER_SIZE_VARS": ("SLURM_NTASKS", "SLURM_NPROCS")}
         namespace["inside_mpi"] = _function(EXTERN, "inside_mpi", launcher)
+        namespace["find_sdk_rccl"] = _function(EXTERN, "find_sdk_rccl", {"os": os})
         setup = _function(EXTERN, "setup_nccl", namespace)
         environment = {"JT_NCCL_WORLD_SIZE": "2", "JT_BUILD_USE_NCCL": "1"}
         if explicit is not None:
@@ -169,3 +172,28 @@ class TestNcclLibraryOverride(unittest.TestCase):
         self.assertNotIn("-DJT_NCCL_NO_MPI", flags)
         self.assertTrue(any(src.endswith("nccl_mpi_bootstrap.cc") for src in self.last_sources))
         self._assert_linked(self.wheel_root)
+
+    def _rccl_component(self, root):
+        (root / "include/rccl").mkdir()
+        (root / "include/rccl/rccl.h").write_text("/* fixture, never compiled */\n")
+        (root / "lib/librccl.so").write_bytes(b"fixture, never loaded")
+
+    def test_rocm_selects_rccl_from_its_sdk(self):
+        self._rccl_component(self.override_root)
+        self._run(rocm=True)
+        self.assertEqual(self.calls[0], ("cdll", str(self.override_root / "lib/librccl.so")))
+        flags = next(value for kind, value in self.calls if kind == "compile")
+        self.assertIn('-I"%s"' % (self.override_root / "include/rccl"), flags)
+        self.assertIn('-l:librccl.so', flags)
+        self.assertIn('-lamdhip64', flags)
+        self.assertEqual(self.calls[-2:], [("init", "fixture-store"), ("publish", "nccl")])
+
+    def test_rocm_explicit_rccl_paths(self):
+        self._rccl_component(self.wheel_root)
+        self._run(rocm=True, explicit=self.wheel_root)
+        self.assertEqual(self.calls[0], ("cdll", str(self.wheel_root / "lib/librccl.so")))
+
+    def test_rocm_missing_rccl_reports_the_sdk(self):
+        with self.assertRaisesRegex(RuntimeError, "RCCL development files"):
+            self._run(rocm=True)
+        self.assertEqual(self.calls, [])

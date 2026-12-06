@@ -1,0 +1,733 @@
+"""Torch-compat ROCm training, BF16/FP32 AdamW, fused SGD, grad norm/scale, and strided linear grad tests."""
+
+import pytest
+import jittor as jt
+
+pytestmark = pytest.mark.skipif(not jt.compiler.has_rocm, reason='ROCm required')
+
+
+# ========================================================================
+# test_rocm_training.py
+# ========================================================================
+
+import numpy as np
+import pytest
+import torch
+import jittor as jt
+from _helpers.rocm import native_rocm
+from jittor._runtime.dispatch import override_kernel, registered_kernel
+
+
+
+def test_rocm_default_adamw_uses_fused_provider_and_matches_opt_out():
+    from jittor.backends.rocm.kernels import optim
+    raw = np.random.RandomState(196).normal(size=(17, 23)).astype("float32")
+    seed = torch.tensor(np.random.RandomState(197).normal(size=raw.shape).astype("float32"),
+                        device="cuda")
+
+    def train(fused=None):
+        parameter = torch.nn.Parameter(torch.tensor(raw, device="cuda"))
+        optimizer = torch.optim.AdamW([parameter], lr=1e-3, weight_decay=.01, fused=fused)
+        for _ in range(4):
+            optimizer.zero_grad(set_to_none=True)
+            (parameter.square() * seed).sum().backward()
+            optimizer.step()
+        parameter.sync()
+        assert parameter.location() == "device"
+        return parameter.detach().cpu().numpy().copy()
+
+    calls = []
+    original = registered_kernel("optim.adamw_fused", "rocm")
+    assert original is not None
+    def traced(*args):
+        calls.append(True)
+        return original(*args)
+    with override_kernel("optim.adamw_fused", "rocm", traced, supports=optim._supports_adamw):
+        reference = train(False)
+        assert calls == []
+        actual = train()
+    assert len(calls) == 4
+    np.testing.assert_allclose(actual, reference, rtol=1e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rocm_amp_conv2d_forward_backward(dtype):
+    raw = np.arange(2*3*7*8, dtype="float32").reshape(2,3,7,8) % 7 / 8
+    weight = np.arange(4*3*3*2, dtype="float32").reshape(4,3,3,2) % 5 / 8
+    x = torch.tensor(raw, device="cuda", requires_grad=True)
+    w = torch.tensor(weight, device="cuda", requires_grad=True)
+    with torch.autocast(device_type="cuda", dtype=dtype):
+        y = torch.nn.functional.conv2d(x, w, stride=(2,1), padding=(1,0))
+    y.sync()
+    assert y.location() == "device" and y.dtype == dtype
+    y.float().sum().backward()
+    for value in (x.grad, w.grad):
+        value.sync()
+        assert value.location() == "device" and value.dtype == torch.float32
+        assert np.isfinite(value.cpu().numpy()).all()
+    with torch.no_grad():
+        reference = torch.nn.functional.conv2d(x.float(), w.float(), stride=(2,1), padding=(1,0))
+        np.testing.assert_allclose(y.float().cpu().numpy(), reference.cpu().numpy(),
+                                   rtol=0.008, atol=0.005)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rocm_amp_layer_norm_and_cross_entropy_use_fp32(dtype):
+    raw = np.random.RandomState(198).normal(size=(4, 17)).astype("float32")
+    labels = torch.tensor([1, 3, 5, 7], device="cuda", dtype=torch.long)
+    x = torch.tensor(raw, device="cuda", requires_grad=True)
+    weight = torch.ones(17, device="cuda", requires_grad=True)
+    bias = torch.zeros(17, device="cuda", requires_grad=True)
+    with torch.autocast(device_type="cuda", dtype=dtype):
+        y = torch.nn.functional.layer_norm(x, (17,), weight, bias)
+        loss = torch.nn.functional.cross_entropy(y, labels)
+    assert y.dtype == torch.float32 and loss.dtype == torch.float32
+    loss.backward()
+    grad = x.grad.detach().cpu().numpy().copy()
+    z = torch.tensor(raw, device="cuda", requires_grad=True)
+    reference = torch.nn.functional.cross_entropy(
+        torch.nn.functional.layer_norm(z, (17,), weight.detach(), bias.detach()), labels)
+    reference.backward()
+    np.testing.assert_allclose(loss.detach().cpu().numpy(), reference.detach().cpu().numpy(),
+                               rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad, z.grad.cpu().numpy(), rtol=2e-5, atol=2e-6)
+
+
+def test_rocm_bfloat16_unary_math_on_torch_frontend():
+    raw = np.array([.25, .5, 1., 2., 4.], dtype="float32")
+    x = torch.tensor(raw, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        for op, reference in ((torch.log, np.log), (torch.sqrt, np.sqrt), (torch.exp, np.exp)):
+            y = op(x)
+            y.sync()
+            assert y.location() == "device" and y.dtype == torch.bfloat16
+            np.testing.assert_allclose(y.float().cpu().numpy(), reference(raw), rtol=0.008, atol=0.002)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rocm_amp_batchnorm_preserves_activation_dtype(dtype):
+    rng = np.random.RandomState(201)
+    x = torch.tensor(rng.normal(size=(2, 4, 5, 7)).astype("float32"),
+                     device="cuda", dtype=dtype, requires_grad=True)
+    w = torch.ones(4, device="cuda", requires_grad=True)
+    b = torch.zeros(4, device="cuda", requires_grad=True)
+    mean = torch.zeros(4, device="cuda")
+    var = torch.ones(4, device="cuda")
+    with torch.autocast(device_type="cuda", dtype=dtype):
+        y = torch.nn.functional.batch_norm(x, mean, var, w, b, training=True)
+    y.sync()
+    assert y.location() == "device" and y.dtype == dtype
+    raw = x.float().detach().cpu().numpy()
+    expected = (raw-raw.mean((0,2,3),keepdims=True))/np.sqrt(raw.var((0,2,3),keepdims=True)+1e-5)
+    np.testing.assert_allclose(y.float().cpu().numpy(), expected, rtol=0.008, atol=0.002)
+    y.float().sum().backward()
+    assert x.grad is not None
+    x.grad.sync()
+    assert x.grad.location() == "device"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rocm_low_precision_maxpool_backward(dtype):
+    raw = np.arange(2*3*8*8,dtype="float32").reshape(2,3,8,8) % 19
+    x = torch.tensor(raw, device="cuda", dtype=dtype, requires_grad=True)
+    y = torch.nn.functional.max_pool2d(x, 2, stride=2)
+    y.sync()
+    assert y.location() == "device" and y.dtype == dtype
+    expected = raw.reshape(2,3,4,2,4,2).max((3,5))
+    np.testing.assert_array_equal(y.float().cpu().numpy(), expected)
+    y.float().sum().backward()
+    x.grad.sync()
+    assert x.grad.location() == "device"
+    np.testing.assert_array_equal(x.grad.float().cpu().numpy().sum((2,3)),
+                                  np.full((2,3),16))
+
+
+def test_rocm_bf16_mixed_ternary_backward():
+    x = torch.tensor(np.linspace(-1,1,128,dtype="float32"),device="cuda",requires_grad=True)
+    mask = x > 0
+    with torch.autocast("cuda",dtype=torch.bfloat16):
+        narrow = x.to(torch.bfloat16)
+        y = torch.where(mask, narrow, x.float())
+        loss = (y.float().square()).sum()
+    loss.backward()
+    x.grad.sync()
+    assert x.grad.location() == "device"
+    assert np.isfinite(x.grad.cpu().numpy()).all()
+
+
+# ========================================================================
+# test_torch_rocm_bf16_adamw.py
+# ========================================================================
+
+import numpy as np
+import pytest
+import torch
+import jittor as jt
+from _helpers.rocm import native_rocm
+from jittor._runtime import step_capture
+from jittor._runtime.dispatch import select_kernel
+
+
+
+def snap(tensor):
+    tensor.sync()
+    assert tensor.location() == 'device'
+    return tensor.detach().float().cpu().numpy().copy()
+
+
+def trajectory(*, compiled=False, unfused=False, rebind=False):
+    rng = np.random.default_rng(173)
+    params = [torch.nn.Parameter(torch.tensor(rng.normal(0., .3, n).astype('float32'),
+                                              device='cuda', dtype=torch.bfloat16))
+              for n in (19, 257, 1031)]
+    opt = torch.optim.AdamW(params, lr=.013, weight_decay=.13, betas=(.853, .971), eps=.002,
+                            **({'fused': False, 'foreach': False} if unfused else {}))
+    group = opt.param_groups[0]
+    def step(x, y, z):
+        opt.zero_grad(set_to_none=True)
+        loss = ((params[0]*x).sum() + (params[1]*y).sum() + (params[2]*z).sum())
+        loss.backward()
+        grads = tuple(p.grad.detach().clone() for p in params)
+        opt.step()
+        return loss.detach(), grads
+    run = step
+    history = []
+    for i in range(11):
+        if i == 1 and compiled:
+            run = step_capture.StepCapture(step, record=False)
+        if i == 4:
+            group['lr'] *= .25
+        if i == 5:
+            group['betas'] = (.877, .985)
+            group['weight_decay'] = 0.
+        if i == 6:
+            group['eps'] *= 5.
+        if i == 7 and rebind:
+            # The retained graph must not keep writing the preceding mapping.
+            opt.state[params[1]]['exp_avg'] = torch.empty_like(params[1]).fill_(.03)
+        inputs = [torch.tensor(rng.normal(0., .3, n).astype('float32'),
+                               device='cuda', dtype=torch.bfloat16) for n in (19,257,1031)]
+        with jt.flag_scope(auto_graph_replay=0):
+            loss, grads = run(*inputs)
+        history.append([snap(loss), *map(snap, grads), *map(snap, params),
+                        *map(snap,group['m']), *map(snap,group['values']),
+                        *[np.array(int(value)) for value in group['_torch_steps']]])
+    if compiled:
+        assert run.stats['replayed'] >= 3, (run.stats, run.refused, run.last_invalidated)
+        run.invalidate()
+    return history
+
+
+@pytest.mark.parametrize('compiled,rebind', [(False, True), (True, False), (True, True)])
+def test_bf16_adamw_step_matches_unfused_parameters_moments_and_gradients(compiled,rebind):
+    expected = trajectory(unfused=True, rebind=rebind)
+    actual = trajectory(compiled=compiled, rebind=rebind)
+    for e, a in zip(expected, actual):
+        for x, y in zip(e,a):
+            np.testing.assert_array_equal(x,y)
+
+
+def test_bf16_adamw_mixed_skipped_and_replaced_parameters():
+    def run(unfused):
+        options = {'fused':False,'foreach':False} if unfused else {}
+        p,q = [torch.nn.Parameter(torch.ones(n,device='cuda',dtype=torch.bfloat16)) for n in (321,17)]
+        w = torch.nn.Parameter(torch.ones(31,device='cuda'))
+        opt = torch.optim.AdamW([p,q],lr=.01, **options)
+        group = opt.param_groups[0]
+        for i in range(6):
+            if i == 3:
+                # Keep the pre-existing FP32 fused policy identical in both twins.
+                group['fused'] = group['foreach'] = None
+                opt.param_groups[0]['params'][0] = w
+            for j,param in enumerate(group['params']):
+                param.grad = None if j == 1 and i % 2 else torch.full_like(param, float(i+.25))
+            opt.step()
+        return [snap(t) for t in (p,q,w,*group['m'],*group['values'])] + [np.array(int(v)) for v in group['_torch_steps']]
+    for v,w in zip(run(False),run(True)):
+        np.testing.assert_array_equal(v,w)
+
+
+def test_bf16_adamw_declines_views_hooks_and_distributed_parameters():
+    p,m,v,g = [torch.tensor(np.full((3,5),i+.5,np.float32),device='cuda',dtype=torch.bfloat16) for i in range(4)]
+    jt.sync([p,m,v,g])
+    p.requires_grad_(True)
+    def selected(): return select_kernel('optim.torch_adamw_bf16', [(p,m,v,g,1)])
+    assert selected() is not None
+    assert select_kernel('optim.torch_adamw_bf16', [(p,p,v,g,1)]) is None
+    assert select_kernel('optim.torch_adamw_bf16', [(p.T,m.T,v.T,g.T,1)]) is None
+    handle = p.register_post_accumulate_grad_hook(lambda param: None)
+    try:
+        assert selected() is None
+    finally:
+        handle.remove()
+    p._jittor_ddp_state = object()
+    try:
+        assert selected() is None
+    finally:
+        del p._jittor_ddp_state
+    with jt.flag_scope(amp_reg=18):
+        assert selected() is None
+
+
+def test_eager_bf16_adamw_keeps_aliases_and_nonfinite_gradients(monkeypatch):
+    from jittor.compat.torch import optimizer_adam
+
+    selected = optimizer_adam._dispatch.select_kernel
+    calls = []
+
+    def observe(name, *args, **kwargs):
+        provider = selected(name, *args, **kwargs)
+        if name == 'optim.torch_adamw_bf16' and provider is not None:
+            calls.append(True)
+        return provider
+
+    monkeypatch.setattr(optimizer_adam._dispatch, 'select_kernel', observe)
+
+    def run(fused):
+        p = torch.nn.Parameter(torch.tensor([-.5, .25, .125, -0.], device='cuda', dtype=torch.bfloat16))
+        opt = torch.optim.AdamW([p], lr=.007, fused=fused)
+        p.grad = torch.full_like(p, .125)
+        opt.step()
+        p.sync()
+        alias = p.detach()
+        moment = opt.state[p]['exp_avg'].detach()
+        variance = opt.state[p]['exp_avg_sq'].detach()
+        history = []
+        for gradient in ([.25, -.5, .75, -0.], [.125, np.inf, -np.inf, np.nan]):
+            opt.param_groups[0]['lr'] *= .5
+            p.grad = torch.tensor(gradient, device='cuda', dtype=torch.bfloat16)
+            grad = p.grad.detach()
+            p.sync()
+            moment.sync()
+            variance.sync()
+            version = p._version
+            opt.step()
+            history.append([*map(snap, (p, alias, moment, variance, p.grad, grad)),
+                            np.array(p._version - version)])
+        return history
+
+    with jt.flag_scope(auto_graph_replay=0):
+        reference = run(False)
+        assert not calls
+        actual = run(None)
+        assert len(calls) == 3
+    for expected_step, actual_step in zip(reference, actual):
+        for expected, value in zip(expected_step, actual_step):
+            np.testing.assert_array_equal(value, expected)
+            if value.dtype.kind == 'f':
+                zeros = expected == 0
+                np.testing.assert_array_equal(np.signbit(value[zeros]), np.signbit(expected[zeros]))
+
+
+def test_eager_bf16_adamw_grad_scaler_skips_overflow():
+    p = torch.nn.Parameter(torch.tensor([.5, -.25, .25], device='cuda', dtype=torch.bfloat16))
+    opt = torch.optim.AdamW([p], lr=.01)
+    scaler = torch.amp.GradScaler('cuda', init_scale=8., growth_interval=4)
+
+    def step(values):
+        opt.zero_grad(set_to_none=True)
+        loss = (p * torch.tensor(values, device='cuda', dtype=p.dtype)).sum()
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        state = opt.state[p]
+        return [snap(p), snap(state['exp_avg']), snap(state['exp_avg_sq']), int(state['step'])]
+
+    with jt.flag_scope(auto_graph_replay=0):
+        before = step([.5, -.25, .25])
+        after = step([.5, np.inf, .25])
+        assert scaler.get_scale() == 4.
+        assert before[-1] == after[-1] == 1
+        for expected, value in zip(before[:-1], after[:-1]):
+            np.testing.assert_array_equal(value, expected)
+        assert step([.25, -.5, .125])[-1] == 2
+
+
+def test_bf16_optimizer_only_capture_declines_external_gradients():
+    p = torch.nn.Parameter(torch.tensor([.5, -.25], device='cuda', dtype=torch.bfloat16))
+    opt = torch.optim.AdamW([p], lr=.01)
+    def step():
+        opt.step()
+        return p.detach().clone()
+    run = step_capture.StepCapture(step, record=False)
+    try:
+        for i in range(4):
+            p.grad = torch.full_like(p, .5*i + .25)
+            run().sync()
+        assert run.stats['replayed'] == 0
+        assert 'gradients from the captured backward' in run.refused
+        assert int(opt.state[p]['step'].item()) == 4
+    finally:
+        run.invalidate()
+
+
+# ========================================================================
+# test_torch_rocm_fp32_adamw_replay.py
+# ========================================================================
+
+import jittor as jt
+import numpy as np
+import pytest
+import torch
+
+from jittor._runtime.fallback import forbid_backend_fallbacks
+
+
+@pytest.mark.skipif(not jt.compiler.has_rocm, reason='ROCm required')
+def test_fp32_adamw_replay_reads_live_step_and_hyperparameters():
+    if not torch.cuda.is_available():
+        pytest.skip('HIP device required')
+
+    def trajectory(captured):
+        first = torch.nn.Parameter(torch.linspace(-.25, .45, 73, device='cuda'))
+        second = torch.nn.Parameter(torch.linspace(.12, -.25, 19, device='cuda'))
+        opt = torch.optim.AdamW([first, second], lr=.002, weight_decay=.01, fused=True)
+
+        def update(scale):
+            loss = ((first * scale).square().mean() + (second + scale).square().mean())
+            loss.backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            return loss.detach()
+
+        runner = torch.compile(update, mode='reduce-overhead') if captured else update
+        values = []
+        try:
+            for i in range(12):
+                group = opt.param_groups[0]
+                group['lr'] = .002 + .00005 * i
+                group['betas'] = (.91, .9991) if i < 4 else (.88, .9987)
+                group['weight_decay'] = .01 + .001 * i
+                group['eps'] = 1e-6 if i < 6 else 2e-6
+                loss = runner(torch.tensor([1. + .125 * i], device='cuda'))
+                values.append(loss.item())
+            if captured:
+                assert runner.stats['replayed'] >= 6, runner.refused
+        finally:
+            if captured:
+                runner.invalidate()
+
+        # Exposing the public step tensor makes it an authoritative alias.
+        # Taking that alias between calls would require device readbacks.
+        for p in (first, second):
+            state = opt.state[p]
+            values.extend((p.detach().cpu().numpy().copy(),
+                           state['exp_avg'].cpu().numpy().copy(),
+                           state['exp_avg_sq'].cpu().numpy().copy(), int(state['step'])))
+        return values
+
+    with forbid_backend_fallbacks(), jt.flag_scope(auto_graph_replay=0):
+        same_eager = trajectory(False)
+        replayed = trajectory(True)
+    for i, (before, after) in enumerate(zip(same_eager, replayed, strict=True)):
+        np.testing.assert_allclose(before, after, atol=1e-7, rtol=1e-6, err_msg=f'value {i}')
+
+
+# ========================================================================
+# test_torch_rocm_fused_sgd.py
+# ========================================================================
+
+import numpy as np
+import pytest
+import torch
+
+import jittor as jt
+from jittor._runtime import forbid_backend_fallbacks
+from jittor._runtime.dispatch import override_kernel
+from jittor.backends.rocm.kernels.optim import _supports_sgd, fused_sgd_updates
+
+
+
+@pytest.mark.parametrize("fused", [None, True, False])
+def test_rocm_sgd_execution_and_state(fused):
+    calls = []
+
+    def counted(entries, *args):
+        calls.append((len(entries), args[-1]))
+        return fused_sgd_updates(entries, *args)
+
+    expected = np.array([1., -2., .25, .5], dtype=np.float32)
+    parameter = torch.nn.Parameter(torch.tensor(expected.copy(), device="cuda"))
+    alias = parameter.detach()
+    optimizer = torch.optim.SGD([parameter], lr=.125, momentum=.9, dampening=.25,
+                                weight_decay=.1, fused=fused)
+    before = jt.core.backend_fallback_count()
+    with forbid_backend_fallbacks(), override_kernel("optim.sgd_fused", "rocm", counted,
+                                                      supports=_supports_sgd):
+        momentum = None
+        for scale in (1., 2., -.5):
+            gradient = np.array([.5, .25, -.5, .75], dtype=np.float32) * scale
+            parameter.grad = torch.tensor(gradient, device="cuda")
+            optimizer.step()
+            assert parameter.is_cuda
+            state = optimizer.state[parameter]["momentum_buffer"]
+            assert state.is_cuda
+            direction = gradient + expected * .1
+            momentum = direction if momentum is None else .9 * momentum + .75 * direction
+            expected -= .125 * momentum
+            np.testing.assert_allclose(alias.cpu().numpy(), expected, rtol=1e-6, atol=2e-7)
+            np.testing.assert_allclose(state.detach().cpu().numpy(), momentum, rtol=1e-6, atol=2e-7)
+            np.testing.assert_array_equal(parameter.grad.cpu().numpy(), gradient)
+    assert calls == ([(1, 1), (1, 2), (1, 2)] if fused is not False else [])
+    assert jt.core.backend_fallback_count() == before
+
+
+# ========================================================================
+# test_torch_rocm_grad_norm.py
+# ========================================================================
+
+import numpy as np
+import pytest
+import torch
+import jittor as jt
+from _helpers.rocm import native_rocm
+from jittor._runtime.dispatch import select_kernel, override_kernel
+
+
+
+@pytest.mark.parametrize('count', [2, 31, 32, 33, 128])
+def test_clip_grad_norm_multi_input(count):
+    rng = np.random.default_rng(776+count)
+    # Nonuniform and non-tile-aligned tensors, including a scalar and small
+    # gradients. The stock API must scale the full live gradients, not only
+    # return the correct scalar norm.
+    inputs = [rng.normal(size=(1+(i*57)%4097,)).astype('float32') for i in range(count)]
+    params = [torch.nn.Parameter(torch.zeros(v.shape, device='cuda')) for v in inputs]
+    for p,v in zip(params,inputs):
+        p.grad = torch.tensor(v, device='cuda')
+    grads = [p.grad for p in params]
+    reference = np.sqrt(sum(np.square(v.astype('float64')).sum() for v in inputs))
+    provider = select_kernel('nn.grad_norm.l2_squared',grads)
+    assert provider is not None
+    calls=[]
+    def tracked(values):
+        calls.append(len(values))
+        return provider(values)
+    with override_kernel('nn.grad_norm.l2_squared','rocm',tracked):
+        actual=torch.nn.utils.clip_grad_norm_(params,0.75)
+    actual.sync()
+    assert actual.location()=='device' and actual.dtype==torch.float32
+    assert calls == [count]
+    np.testing.assert_allclose(actual.item(), reference, rtol=2e-6, atol=2e-6)
+    factor=0.75/(reference+1e-6)
+    for p,expected in zip(params, inputs):
+        p.grad.sync()
+        assert p.grad.location()=='device' and p.grad.dtype==torch.float32
+        np.testing.assert_allclose(p.grad.cpu().numpy(),expected*factor,rtol=3e-6,atol=1e-8)
+
+
+@pytest.mark.parametrize('value',[float('nan'),float('inf'),float('-inf')])
+def test_clip_grad_norm_nonfinite_and_error(value):
+    params=[torch.nn.Parameter(torch.zeros(5,device='cuda')) for _ in range(2)]
+    raw=np.array([1.,2.,value,4.,5.],np.float32)
+    params[0].grad=torch.tensor(raw,device='cuda');params[1].grad=torch.ones(5,device='cuda')
+    with pytest.raises(RuntimeError, match='non-finite'):
+        torch.nn.utils.clip_grad_norm_(params,1.,error_if_nonfinite=True)
+    np.testing.assert_array_equal(params[0].grad.cpu().numpy(),raw)
+    np.testing.assert_array_equal(params[1].grad.cpu().numpy(),np.ones(5,np.float32))
+    total=torch.nn.utils.clip_grad_norm_(params,1.,error_if_nonfinite=False)
+    value_is_nan=np.isnan(value)
+    assert np.isnan(total.item()) if value_is_nan else np.isposinf(total.item())
+    for i,param in enumerate(params):
+        got=param.grad.cpu().numpy()
+        if value_is_nan:
+            assert np.isnan(got).all()
+        elif i==0:
+            assert np.isnan(got[2]) and np.all(got[[0,1,3,4]]==0)
+        else:
+            np.testing.assert_array_equal(got,np.zeros(5,np.float32))
+
+
+def test_norm_repeated_inputs_and_unsupported_routes():
+    from jittor.backends.rocm.kernels.grad_ops import supported_l2_squared as supported, l2_squared
+    from jittor.compat.torch.grad import _get_total_norm_device
+    raw=np.arange(30,dtype=np.float32).reshape(5,6)-10
+    x=torch.tensor(raw,device='cuda')
+    y=torch.tensor(raw[:3],device='cuda')
+    assert supported([x,x,y])
+    total=_get_total_norm_device([x,x,y])
+    np.testing.assert_allclose(total.item(),np.sqrt(2*np.square(raw.astype('float64')).sum()+np.square(raw[:3].astype('float64')).sum()),rtol=2e-6)
+    assert not supported([x])
+    assert not supported([x,x.half()])
+    assert not supported([x,x.T])
+    empty=torch.empty((0,),device='cuda')
+    assert supported([x,empty])
+    np.testing.assert_allclose(l2_squared([x,empty]).item(),np.square(raw).sum(),rtol=2e-6)
+    train=x.clone().requires_grad_(True)
+    assert not supported([x,train])
+    assert l2_squared([x,train]) is None
+    with jt.flag_scope(amp_reg=18): assert not supported([x,y])
+    # Non-L2 norms retain the public implementation and must not call our provider.
+    def invalid(*args): raise AssertionError('L2 provider used for another norm')
+    with override_kernel('nn.grad_norm.l2_squared','rocm',invalid):
+        assert _get_total_norm_device([x,y],1.).item()==float(np.abs(raw).sum()+np.abs(raw[:3]).sum())
+
+
+# ========================================================================
+# test_torch_rocm_narrow_grad_norm.py
+# ========================================================================
+
+import numpy as np
+import pytest
+import jittor as jt
+import torch
+from _helpers.rocm import native_rocm
+from jittor._runtime.dispatch import select_kernel
+
+
+
+@pytest.mark.parametrize('dtypes', [('float16',), ('bfloat16',), ('float16', 'bfloat16', 'float32')])
+def test_narrow_norm_rounding_and_scale(dtypes):
+    values = []
+    parameters = []
+    norms = []
+    for i in range(37):
+        dtype = getattr(torch, dtypes[i % len(dtypes)])
+        # Includes a zero-length gradient and multiple partial blocks.
+        size = (0, 1, 17, 2099)[i % 4]
+        a = np.random.default_rng(81 + i).normal(size=size).astype(np.float32) / 7
+        tensor = torch.tensor(a, dtype=dtype, device='cuda')
+        parameter = torch.nn.Parameter(torch.zeros_like(tensor))
+        parameter.grad = tensor
+        parameters.append(parameter)
+        values.append(tensor.float().cpu().numpy().copy())
+        n = np.linalg.norm(values[-1].astype(np.float64))
+        norms.append(torch.tensor(n, dtype=dtype).float().item())
+    grads = [p.grad for p in parameters]
+    assert select_kernel('nn.grad_norm.narrow_l2', grads) is not None
+    dtype = getattr(torch, dtypes[0]) if len(dtypes) == 1 else torch.float32
+    expected = torch.tensor(np.linalg.norm(norms), dtype=dtype, device='cuda')
+    result = torch.nn.utils.clip_grad_norm_(parameters, .25)
+    assert result.dtype == dtype and result.sync().location() == 'device'
+    np.testing.assert_allclose(result.float().item(),expected.float().item(),rtol=2e-6)
+    factor = .25 / (expected + 1e-6)
+    for p, original in zip(parameters,values):
+        ref = torch.tensor(original, dtype=p.dtype, device='cuda') * factor.to(p.dtype)
+        np.testing.assert_array_equal(p.grad.float().cpu().numpy(), ref.float().cpu().numpy())
+
+
+def test_narrow_norm_nonfinite_and_all_empty():
+    from jittor.compat.torch.grad import _get_total_norm_device
+    empty = torch.empty(0, dtype=torch.float16, device='cuda')
+    total = _get_total_norm_device([empty, empty])
+    assert total.dtype == torch.float16 and total.item() == 0
+    for v in (float('inf'),float('nan')):
+        x = torch.tensor([v], dtype=torch.bfloat16, device='cuda')
+        with pytest.raises(RuntimeError, match='non-finite'):
+            _get_total_norm_device([x,empty], error_if_nonfinite=True)
+
+
+# ========================================================================
+# test_torch_rocm_grad_scale.py
+# ========================================================================
+
+import numpy as np
+import pytest
+import torch
+import jittor as jt
+from _helpers.rocm import native_rocm
+from jittor._runtime.dispatch import registered_kernel, override_kernel
+
+
+_OPERATION = 'nn.clip_grad.scale'
+
+
+@pytest.mark.parametrize('dtypes', [('float32',), ('float16',), ('bfloat16',), ('float32', 'float16', 'bfloat16')])
+def test_multi_tensor_scale_matches_scalar_updates_over_steps(dtypes):
+    rng = np.random.default_rng(384)
+    values = [rng.normal(size=(3, (i * 43) % 257 + 1)).astype(np.float32) for i in range(35)]
+
+    def parameters():
+        result = []
+        for i, value in enumerate(values):
+            dtype = getattr(torch, dtypes[i % len(dtypes)])
+            grad = torch.tensor(value, dtype=dtype, device='cuda').clone()
+            p = torch.nn.Parameter(torch.zeros_like(grad))
+            p.grad = grad
+            result.append(p)
+        return result
+
+    reference, actual = parameters(), parameters()
+    refs = [p.grad for p in actual]
+    provider = registered_kernel(_OPERATION, 'rocm')
+    calls = []
+
+    def tracked(grads, coefficient):
+        calls.append(len(grads))
+        return provider(grads, coefficient)
+
+    for limit in (0.75, 400.0, 0.15):
+        with override_kernel(_OPERATION, 'rocm', lambda *_: False):
+            want = torch.nn.utils.clip_grad_norm_(reference, limit)
+        with override_kernel(_OPERATION, 'rocm', tracked):
+            got = torch.nn.utils.clip_grad_norm_(actual, limit)
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(got.float().cpu().numpy(), want.float().cpu().numpy())
+        for p, q, grad in zip(actual, reference, refs):
+            assert p.grad is grad and p.grad.dtype == q.grad.dtype
+            assert p.grad.sync().location() == 'device'
+            np.testing.assert_array_equal(p.grad.float().cpu().numpy(), q.grad.float().cpu().numpy())
+    assert calls == [35, 35, 35]
+
+
+def test_scale_provider_keeps_aliased_and_view_gradients_on_existing_path():
+    from jittor.backends.rocm.kernels.grad_ops import supports_scale as supported
+    from jittor.compat.torch.grad import _clip_grads_with_norm_device
+
+    x = torch.ones((3, 5), device='cuda')
+    y = torch.ones((3, 5), device='cuda')
+    total = torch.tensor(2, dtype=torch.float32, device='cuda')
+    assert supported([x, y], total)
+    assert not supported([x, x], total)
+    assert not supported([x.T, y], total)
+    assert not supported([x, y.requires_grad_()], total)
+    _clip_grads_with_norm_device([x, x], 1.0, total)
+    np.testing.assert_allclose(x.cpu().numpy(), 0.25, rtol=2e-6)
+
+
+# ========================================================================
+# test_torch_rocm_strided_linear_grad.py
+# ========================================================================
+
+import jittor as jt
+import numpy as np
+import pytest
+import torch
+from torch.nn import functional as F
+
+from _helpers.rocm import assert_torch_rocm_tensor
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('layout', ['transposed', 'broadcast'])
+def test_weight_gradient_accepts_noncontiguous_cotangent(dtype, layout):
+    if not jt.compiler.has_rocm or not torch.cuda.is_available():
+        pytest.skip('requires a real ROCm device')
+
+    rng = np.random.default_rng(257)
+    inputs = rng.integers(-3, 4, size=(2, 3, 17)).astype(np.float32) / 8
+    weights = rng.integers(-3, 4, size=(29, 17)).astype(np.float32) / 8
+    if layout == 'transposed':
+        storage = rng.integers(-3, 4, size=(3, 2, 29)).astype(np.float32) / 8
+        expected_seed = storage.transpose(1, 0, 2)
+    else:
+        storage = rng.integers(-3, 4, size=(1, 3, 29)).astype(np.float32) / 8
+        expected_seed = np.broadcast_to(storage, (2, 3, 29))
+
+    with jt.flag_scope(backend_fallback='error', auto_graph_replay=0):
+        x = torch.tensor(inputs, dtype=dtype, device='cuda', requires_grad=True)
+        w = torch.tensor(weights, dtype=dtype, device='cuda', requires_grad=True)
+        seed_base = torch.tensor(storage, dtype=dtype, device='cuda')
+        seed = seed_base.transpose(0, 1) if layout == 'transposed' else seed_base.expand(2, 3, 29)
+        assert not seed.is_contiguous()
+        y = F.linear(x, w)
+        assert y._producer_name() == 'hipblas_matmul'
+        dx, dw = torch.autograd.grad(y, (x, w), grad_outputs=seed, create_graph=True)
+        expected_dx = expected_seed @ weights
+        expected_dw = expected_seed.reshape(-1, 29).T @ inputs.reshape(-1, 17)
+        (dxdw,) = torch.autograd.grad(dw.sum(), (x,))
+        expected_dxdw = np.broadcast_to(expected_seed.sum(axis=-1, keepdims=True), inputs.shape)
+        for actual, expected in ((dx, expected_dx), (dw, expected_dw), (dxdw, expected_dxdw)):
+            assert_torch_rocm_tensor(actual)
+            rounded = torch.tensor(expected.copy(), dtype=dtype, device='cpu').float().numpy()
+            np.testing.assert_array_equal(actual.float().cpu().numpy(), rounded)

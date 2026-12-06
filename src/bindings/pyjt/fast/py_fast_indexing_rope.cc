@@ -97,7 +97,17 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     // those casts, including the cast back to torch.cat's common input dtype.
     if (binary_dtype_infer(ns_add, dtype, dtype) != dtype) return not_implemented();
     PyTensorFrontendScope scope(nullptr, items, n, false);
+    bool direct = false;
     if (registered) {
+        PyObject* rocm_result = try_rocm_join(items, n, vars, dim, dtype, direct);
+        if (rocm_result || PyErr_Occurred()) return rocm_result;
+    }
+    if (direct) {
+        shape = vars[0]->shape;
+        total = 0;
+        for (auto* v : vars) total += v->shape[dim];
+    }
+    if (registered && !direct) {
         // torch.cat normalizes to a list before selection; concat then passes
         // a tuple of the promoted inputs to its provider. Keep that observable
         // distinction for custom supports predicates and implementations.
@@ -1229,13 +1239,14 @@ VarPtr clamp_prepare(VarPtr& value, PyObject* bound) {
 }
 
 // `select_bound` in `_clamp_cpu`.
-VarPtr clamp_select(Var* value, Var* bound, bool lower) {
+VarPtr clamp_select(Var* value, Var* bound, bool lower, bool tensor_frontend = false) {
     VarPtr keep = make_clamp_binary(value, bound, lower ? ns_greater_equal : ns_less_equal);
     VarPtr result = make_clamp_ternary(keep.ptr, value, bound);
     if (clamp_float_dtype(value->dtype())) {
         VarPtr nan_value = make_clamp_clone(value);
         clamp_stop_grad(nan_value.ptr);
-        VarPtr is_nan = make_clamp_binary(value, value, ns_not_equal);
+        VarPtr is_nan = tensor_frontend ? make_clamp_unary(value, ns_isnan)
+                                        : make_clamp_binary(value, value, ns_not_equal);
         result = make_clamp_ternary(is_nan.ptr, nan_value.ptr, result.ptr);
     }
     return result;
@@ -1532,8 +1543,13 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
         && construction_target_backend(x) == BackendId::Cuda
         && binary_dtype_infer(ns_maximum, dtype, dtype) == dtype
         && finite_bound(min_v) && finite_bound(max_v);
-    if (!finite_cuda && self_type != &PyjtVarHolder.ht_type)
-        return not_implemented();
+    bool rocm_tensor_frontend = false;
+    if (!finite_cuda && self_type != &PyjtVarHolder.ht_type) {
+        int admitted = rocm_clamp_tensor_admitted(self, x);
+        if (admitted < 0) return nullptr;
+        if (!admitted) return not_implemented();
+        rocm_tensor_frontend = true;
+    }
 
     PyTensorFrontendScope scope(self, nullptr, 0, false);
     if (!is_float && PyLong_CheckExact(min_v) && PyLong_CheckExact(max_v)) {
@@ -1566,8 +1582,8 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
     }
     if (min_v != Py_None) low = clamp_prepare(value, min_v);
     if (max_v != Py_None) high = clamp_prepare(value, max_v);
-    if (low) value = clamp_select(value.ptr, low.ptr, true);
-    if (high) value = clamp_select(value.ptr, high.ptr, false);
+    if (low) value = clamp_select(value.ptr, low.ptr, true, rocm_tensor_frontend);
+    if (high) value = clamp_select(value.ptr, high.ptr, false, rocm_tensor_frontend);
     return to_py_object<VarHolder*>(new VarHolder(move(value)));
 }
 
