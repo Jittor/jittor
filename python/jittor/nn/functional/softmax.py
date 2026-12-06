@@ -76,7 +76,11 @@ def logsumexp(x, dim, keepdims=False, keepdim=False):
             if res is not None:
                 return res
     maximum = jt.max(x, dim, keepdims=True)
-    result = (x - maximum).exp().sum(dim, keepdims=True).log() + maximum
+    finite_max = jt.isfinite(maximum)
+    safe_max = jt.ternary(finite_max, maximum, jt.zeros_like(maximum))
+    shifted = jt.ternary(finite_max, x - safe_max, jt.zeros_like(x))
+    lse_finite = shifted.exp().sum(dim, keepdims=True).log() + safe_max
+    result = jt.ternary(finite_max, lse_finite, maximum)
     # The shift-exp-sum-log chain runs in float32 for a half input -- `exp` is
     # a white-list op, so it widens whatever it is handed -- and that is the
     # right place to compute it. But the *result* has to come back at the

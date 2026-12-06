@@ -1159,9 +1159,13 @@ def _tensor_abs(value):
     return _native_abs(value)
 
 
-def _sparse_sum(x, dim=None):
-    d = x.to_dense() if isinstance(x, _SparseCOO) else x
-    return _SparseCOO(d.sum(dim) if dim is not None else d.sum())
+def _sparse_sum(x, dim=None, dtype=None):
+    if isinstance(x, _SparseCOO):
+        return x.sum(dim=dim, dtype=dtype)
+    from ...types import _dtype_to_str
+    if dtype is not None:
+        x = x.cast(_dtype_to_str(dtype))
+    return x.sum() if dim is None else x.sum(dim=dim)
 
 
 def _vdet(self):

@@ -4,10 +4,12 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 class _SparseCOO:
     is_sparse = True
 
-    def __init__(self, dense=None, *, coo=None, coalesced=False):
+    def __init__(self, dense=None, *, coo=None, coalesced=False, indices=None, values=None):
         self._dense = dense
         self._coo = coo
         self._coalesced = coalesced
+        self._indices = indices
+        self._values = values
 
     def to_dense(self):
         if self._coo is not None:
@@ -42,29 +44,60 @@ class _SparseCOO:
         return self._coo
 
     def _nnz(self):
-        return int(self._scalar_coo().nnz)
+        if self._coo is not None:
+            return int(self._coo.nnz)
+        if self._values is not None:
+            return int(self._values.shape[0])
+        return int(self.coalesce()._values.shape[0])
 
     def is_coalesced(self):
         return self._coalesced
 
     def coalesce(self):
+        from . import jt
         from jittor._core.var import device_scope_like
+        from ...frontend import tensor_frontend
+        from ...tensor_state import compatibility_owner
 
-        coo = self._scalar_coo()
         if self._coalesced:
             return self
-        with device_scope_like(coo.values):
-            return _SparseCOO(coo=coo.coalesce(), coalesced=True)
+        if self._coo is not None:
+            with device_scope_like(self._coo.values, prefer_reference=True):
+                return _SparseCOO(coo=self._coo.coalesce(), coalesced=True)
+        dense = self._dense
+        rank = dense.ndim
+        owner = compatibility_owner(jt)
+        dev = getattr(dense, "device", "cpu")
+        with device_scope_like(dense, prefer_reference=True), tensor_frontend(owner.Var, device=dev):
+            nz = dense != 0
+            coords = jt.where(nz)
+            if isinstance(coords, tuple):
+                nnz = int(coords[0].shape[0]) if len(coords) > 0 else 0
+                if nnz == 0:
+                    idx = jt.empty((rank, 0), dtype="int64")
+                    vals = jt.empty((0,), dtype=dense.dtype)
+                else:
+                    idx = jt.stack([c.int64() for c in coords], dim=0)
+                    vals = dense[coords]
+            else:
+                nnz = int(coords.shape[0])
+                idx = coords.int64().unsqueeze(0)
+                vals = dense[coords]
+        return _SparseCOO(dense=dense, coalesced=True, indices=idx, values=vals)
 
     def indices(self):
         if not self._coalesced:
             raise RuntimeError("Cannot get indices on an uncoalesced tensor. Call coalesce() first.")
-        return self._scalar_coo().indices
+        if self._coo is not None:
+            return self._coo.indices
+        return self._indices
 
     def values(self):
         if not self._coalesced:
             raise RuntimeError("Cannot get values on an uncoalesced tensor. Call coalesce() first.")
-        return self._scalar_coo().values
+        if self._coo is not None:
+            return self._coo.values
+        return self._values
 
     # Retain the existing dense arithmetic for consumers such as PEFT's SHiRA.
     def __mul__(self, other):
@@ -83,14 +116,26 @@ class _SparseCOO:
         self._dense = self.to_dense() + _as_dense(other)
         self._coo = None
         self._coalesced = False
+        self._indices = None
+        self._values = None
         return self
     def t(self):
         if self._coo is not None:
             return _SparseCOO(coo=self._coo.t())
         return _SparseCOO(self._dense.t())
-    def sum(self, dim=None):
+    def sum(self, dim=None, dtype=None):
+        from ...types import _dtype_to_str
         dense = self.to_dense()
-        return _SparseCOO(dense.sum(dim) if dim is not None else dense.sum())
+        if dtype is not None:
+            dense = dense.cast(_dtype_to_str(dtype))
+        if dim is None:
+            return dense.sum()
+        dims = (int(dim),) if isinstance(dim, int) else tuple(int(d) for d in dim)
+        norm_dims = tuple(d + dense.ndim if d < 0 else d for d in dims)
+        reduced = dense.sum(dim=norm_dims)
+        if len(set(norm_dims)) >= dense.ndim:
+            return reduced.reshape(())
+        return _SparseCOO(reduced)
 
 
 def _as_dense(value):
@@ -225,28 +270,40 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
             values = owner.empty((0,), dtype=val_dt, device=device)
         else:
             raise TypeError("sparse_coo_tensor() missing required argument 'values'")
-    if not isinstance(indices, jt.Var):
-        indices = jt.array(indices)
-    if not isinstance(values, jt.Var):
-        values = jt.array(values, dtype=selected)
-    elif selected is not None:
-        values = values.cast(selected)
+    from jittor._core.var import device_scope_like
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    owner = compatibility_owner(jt)
+    if device is not None:
+        val_device = device
+    elif isinstance(values, owner.Var):
+        val_device = None
+    elif isinstance(indices, owner.Var):
+        val_device = indices.device
+    else:
+        val_device = "cpu"
+    values = owner.as_tensor(values, dtype=selected, device=val_device)
+    idx_device = (
+        values.device
+        if (device is not None or not isinstance(indices, owner.Var) or indices.device != values.device)
+        else None
+    )
+    indices = owner.as_tensor(indices, dtype=owner.int64, device=idx_device)
+    if requires_grad and not values.requires_grad:
+        values = values.detach().requires_grad_(True)
+    target_device = values.device
+
     rank = int(indices.shape[0])
     nnz = int(indices.shape[1]) if indices.ndim == 2 else int(indices.shape[0])
     tail = [int(d) for d in values.shape[1:]]
     if indices.ndim == 2 and rank == 2 and values.ndim == 1 and (size is None or len(size) == 2):
         from jittor.sparse import sparse_array
-        from ...tensor_state import compatibility_owner
 
-        owner = compatibility_owner(jt)
-        values = owner.as_tensor(values, device=device)
-        indices = owner.as_tensor(indices, dtype=owner.int64, device=values.device)
-        if requires_grad and not values.requires_grad:
-            values = values.detach().requires_grad_(True)
-        if size is None:
-            size = tuple(int(indices[axis].max().item()) + 1 if nnz else 0 for axis in range(rank))
-        coalesced = nnz < 2 if is_coalesced is None else bool(is_coalesced)
-        return _SparseCOO(coo=sparse_array(indices, values, jt.NanoVector(size)), coalesced=coalesced)
+        with device_scope_like(values, prefer_reference=True):
+            if size is None:
+                size = tuple(int(indices[axis].max().item()) + 1 if nnz else 0 for axis in range(rank))
+            coalesced = nnz < 2 if is_coalesced is None else bool(is_coalesced)
+            return _SparseCOO(coo=sparse_array(indices, values, jt.NanoVector(size)), coalesced=coalesced)
 
     idx_np = indices.numpy().astype("int64").reshape(rank, -1)
     if size is not None:
@@ -262,10 +319,15 @@ def sparse_coo_tensor(indices=None, values=None, size=None, dtype=None, device=N
     for s in range(rank - 1, -1, -1):
         linear = linear + idx_np[s] * stride
         stride *= int(sparse_shape[s])
-    flat = jt.zeros([prod] + tail_shape, dtype=_jittor_dtype_name(values.dtype))
-    if nnz > 0:
-        flat.index_add_(0, jt.array(linear), values.reshape([nnz] + tail_shape))
-    return _SparseCOO(flat.reshape(sparse_shape + tail_shape))
+    with device_scope_like(values, prefer_reference=True), tensor_frontend(
+        owner.Var, device=target_device
+    ):
+        flat = jt.zeros([prod] + tail_shape, dtype=_jittor_dtype_name(values.dtype))
+        if nnz > 0:
+            linear_t = jt.array(linear).int64()
+            flat = flat.index_add(0, linear_t, values.reshape([nnz] + tail_shape))
+        dense_out = flat.reshape(sparse_shape + tail_shape)
+    return _SparseCOO(dense_out)
 
 
 def sparse_mm(left, right):

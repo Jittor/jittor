@@ -353,6 +353,8 @@ def _torch_sum(input, *a, **k):
         return _torch_var_sum(input, *a, **k)
     if getattr(input, "is_nested", False) and hasattr(input, "sum"):
         return input.sum(*a, **k)
+    if getattr(input, "is_sparse", False) and hasattr(input, "sum"):
+        return input.sum(*a, **k)
     return _orig_module_sum(input, *a, **k)
 
 
