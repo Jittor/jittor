@@ -6,6 +6,8 @@ from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor.nn.functional.activation import offer_activation
 
+from .rms_norm_training import _dense, _forward, _row_contract
+
 
 _HEADER = r'''#include <hip/hip_runtime.h>
     template<class T> __device__ static T hip_norm_sum(T value,T* scratch) {
@@ -402,4 +404,104 @@ def group_norm(x,num_groups,weight=1,bias=0,eps=1e-5):
 
 def layer_norm(x,normalized_shape,weight=1,bias=0,eps=1e-5,**kwargs):
     if not supports_layer_norm(x,normalized_shape,weight,bias,eps):return None
-    return _normalize(x,weight,bias,eps,'layer',len(normalized_shape))
+    y = _normalize(x,weight,bias,eps,'layer',len(normalized_shape))
+    # Publish the same provenance as CUDA for the compat multiply/add
+    # matcher. Nontrivial affine parameters must never be bypassed.
+    if (len(normalized_shape) == 1 and x.ndim in (2, 3)
+            and not isinstance(weight, jt.Var) and float(weight) == 1.0
+            and not isinstance(bias, jt.Var) and float(bias) == 0.0):
+        y._jt_plain_ln = (x, float(eps))
+    return y
+
+
+def _modulation_repeat(shape, mod_shape):
+    if not mod_shape or mod_shape[-1] != shape[-1]:
+        return None
+    if math.prod(mod_shape[:-1]) == 1:
+        return math.prod(shape[:-1])
+    if mod_shape == shape:
+        return 1
+    if len(shape) == 3 and mod_shape in ((shape[0], shape[-1]), (shape[0], 1, shape[-1])):
+        return shape[1]
+    return None
+
+
+def _modulation_storage(v, width, rows):
+    """Resolve a uniformly pitched row view without materializing it."""
+    strides = v._storage_strides()
+    if strides[-1] != 1:
+        return None
+    pitch = width
+    outer = 1
+    for extent, stride in reversed(tuple(zip(v.shape[:-1], strides[:-1]))):
+        if extent == 1:
+            continue
+        if outer == 1:
+            pitch = stride
+            if pitch < width:
+                return None
+        elif stride != outer * pitch:
+            return None
+        outer *= extent
+    root = v
+    while not root._storage_is_contiguous():
+        parent = root._view_base_object()
+        if parent is None and not root.is_finished and root._producer_is_view():
+            parent = root._input(0)
+        if parent is None or parent.var_ptr == root.var_ptr:
+            return None
+        root = parent
+    offset = v._storage_offset() - root._storage_offset()
+    if root.dtype != v.dtype or offset < 0 or offset + (rows - 1) * pitch + width > root.numel():
+        return None
+    return root, pitch, offset
+
+
+def _modulated_contract(x, scale, shift, eps, output_dtype):
+    if (not _row_contract(x, eps) or x.ndim not in (2, 3)
+            or not isinstance(scale, jt.Var) or not isinstance(shift, jt.Var)
+            or _output_requires_grad(x, scale, shift)):
+        return None
+    dt, mt = dtype_name(x.dtype), dtype_name(scale.dtype)
+    if mt != dtype_name(shift.dtype):
+        return None
+    if output_dtype is None:
+        if mt != dt:
+            return None
+    elif dt == 'float32' or mt not in (dt, 'float32') or output_dtype not in (dt, 'float32'):
+        return None
+    shape = tuple(x.shape)
+    repeat = _modulation_repeat(shape, tuple(scale.shape))
+    if repeat is None or repeat != _modulation_repeat(shape, tuple(shift.shape)):
+        return None
+    return repeat
+
+
+def supports_modulated(x, scale, shift, eps, one_plus=True, ignore_consumer=None):
+    return _modulated_contract(x, scale, shift, eps, None) is not None
+
+
+def supports_modulated_mixed(x, scale, shift, eps, one_plus=True, *, output_dtype, ignore_consumer=None):
+    return _modulated_contract(x, scale, shift, eps, output_dtype) is not None
+
+
+def _modulated(x, scale, shift, eps, one_plus, output_dtype):
+    repeat = _modulated_contract(x, scale, shift, eps, output_dtype)
+    if repeat is None:
+        return None
+    width = int(x.shape[-1])
+    rows = x.numel() // (width * repeat)
+    weight, sw, woff = _modulation_storage(scale, width, rows) or (_dense(scale), width, 0)
+    bias, sb, boff = _modulation_storage(shift, width, rows) or (_dense(shift), width, 0)
+    data = dict(repeat=repeat, sw=sw, sb=sb, scale_offset=woff, shift_offset=boff,
+                mixed=output_dtype is not None, one_plus=bool(one_plus))
+    return _stop_grad_outputs(_forward(x, weight, bias, None, eps, centered=True,
+                                      modulation=data, output_dtype=output_dtype)[0])
+
+
+def modulated_layer_norm(x, scale, shift, eps, one_plus=True, ignore_consumer=None):
+    return _modulated(x, scale, shift, eps, one_plus, None)
+
+
+def modulated_layer_norm_mixed(x, scale, shift, eps, one_plus=True, *, output_dtype, ignore_consumer=None):
+    return _modulated(x, scale, shift, eps, one_plus, output_dtype)

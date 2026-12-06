@@ -442,7 +442,10 @@ def test_nested_rmsnorm_matches_default_provider(dtype, shape):
             actual = _as_array(result)
             np.testing.assert_array_equal(actual, expected)
             if dtype == torch.bfloat16:
-                assert RoundBeforeWeightRMSNorm not in calls
+                # The C++ inference shortcut is bound only when ROCm has no
+                # training provider. With training registered the standard
+                # Python dispatcher still selects the same HIP inference op.
+                assert RoundBeforeWeightRMSNorm in calls
                 if shape == (1, 1) and epsilon == 0.3:
                     np.testing.assert_array_equal(actual, [[0.1962890625]])
 
@@ -469,7 +472,7 @@ def test_nested_bfloat16_rmsnorm_observes_live_owners(monkeypatch):
             assert [item[0] for item in seen] == ['supports', 'provider']
             assert all(item[1] is module.norm.weight and item[2] == .3 for item in seen)
             _, calls = _standard_calls(lambda: module(x))
-            assert RoundBeforeWeightRMSNorm not in calls
+            assert RoundBeforeWeightRMSNorm in calls
 
         # Module hooks and explicitly supplied forward methods run normally.
         hook = module.norm.register_forward_hook(lambda mod, args, out: x * 8)
@@ -937,3 +940,74 @@ def test_short_row_replay_reads_dynamic_inputs_and_affine():
             assert fn.refused is None and fn.stats['replayed']>0
         finally:
             fn.invalidate()
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('frozen', [False, True])
+def test_rocm_single_round_rms_training_vjp(dtype, frozen):
+    rng = np.random.default_rng(1733)
+    raw = rng.normal(size=(65, 129)).astype('float32')
+    weight = rng.normal(size=65).astype('float32')
+    seed = rng.normal(size=(129, 65)).astype('float32')
+    op = 'nn.rms_norm.single_round.training'
+    with jt.runtime.scope(use_rocm=1, use_parallel_op_compiler=0), forbid_backend_fallbacks():
+        def run(fused):
+            x = torch.tensor(raw, device='cuda', dtype=dtype).transpose(0, 1).requires_grad_()
+            w = torch.tensor(weight, device='cuda', dtype=dtype, requires_grad=not frozen)
+            dy = torch.tensor(seed, device='cuda', dtype=dtype)
+            assert (select_kernel(op, x, w, 1e-6) is not None) == fused
+            y = torch.nn.functional.rms_norm(x, (65,), w, eps=1e-6)
+            grads = torch.autograd.grad(y, (x,) if frozen else (x, w), dy)
+            assert y.dtype == dtype and y.requires_grad and w.requires_grad == (not frozen)
+            assert all(v.sync().location() == 'device' for v in (y, *grads))
+            return [v.float().cpu().numpy() for v in (y, *grads)]
+
+        provider = registered_kernel(op, 'rocm')
+        calls = []
+        def tracked(*args):
+            calls.append(True)
+            return provider(*args)
+        with override_kernel(op, 'rocm', tracked):
+            actual = run(True)
+        assert calls == [True]
+        with override_kernel(op, 'rocm', None):
+            expected = run(False)
+        tol = {torch.float32: 4e-5, torch.float16: .002, torch.bfloat16: .012}[dtype]
+        for a, e in zip(actual, expected):
+            np.testing.assert_allclose(a, e, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('one_plus', [False, True])
+def test_rocm_modulated_layer_norm_broadcast_and_pitched_views(mixed, one_plus):
+    from jittor._runtime.dispatch import try_dispatch
+    rng = np.random.default_rng(1734)
+    with jt.runtime.scope(use_rocm=1, use_parallel_op_compiler=0), forbid_backend_fallbacks(), torch.no_grad():
+        x = torch.tensor(rng.normal(size=(3, 5, 256)), device='cuda', dtype=torch.bfloat16)
+        mods = torch.tensor(rng.normal(size=(3, 4, 256)), device='cuda',
+                            dtype=torch.float32 if mixed else x.dtype)
+        scale, shift = mods[:, 1:2], mods[:, 3:4]
+        assert not scale._storage_is_contiguous()
+        op = 'nn.layer_norm.modulated' + ('.mixed' if mixed else '')
+        kwargs = {'output_dtype': 'bfloat16'} if mixed else {}
+        assert select_kernel(op, x, scale, shift, 1e-5, one_plus=one_plus, **kwargs) is not None
+        if mixed or not one_plus:
+            y = try_dispatch(op, x, scale, shift, 1e-5, one_plus=one_plus, **kwargs)
+        else:
+            # Exercise the add/mul frontend matcher, not just the registry.
+            provider = registered_kernel(op, 'rocm')
+            calls = []
+            def tracked(*args, **kw):
+                calls.append(True)
+                return provider(*args, **kw)
+            with override_kernel(op, 'rocm', tracked):
+                y = torch.nn.functional.layer_norm(x, (256,)) * (1 + scale if one_plus else scale) + shift
+            assert calls == [True]
+        wide = x.float()
+        center = wide - wide.mean(-1, keepdim=True)
+        norm = center * (center.square().mean(-1, keepdim=True) + 1e-5).rsqrt()
+        if not mixed:
+            norm = norm.bfloat16()
+        ref = (norm * (1 + scale if one_plus else scale) + shift).bfloat16()
+        assert y.sync().location() == 'device' and y.dtype == x.dtype and not y.requires_grad
+        np.testing.assert_allclose(y.float().cpu().numpy(), ref.float().cpu().numpy(), rtol=.008, atol=.001)

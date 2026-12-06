@@ -7,6 +7,8 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
+from .rms_norm_training import _affine_contract, _forward, _residual_contract, _row_contract
+
 
 def _supported(x, weight, epsilon, *, single_round):
     if not isinstance(x, jt.Var) or not isinstance(weight, jt.Var):
@@ -288,3 +290,40 @@ def _rms_norm(x, weight, epsilon, *, single_round, weight_offset, gate=None):
     source = _source(width, threads, float(epsilon), single_round, float(weight_offset), gate is not None)
     return _stop_grad_outputs(jt.code(x.shape, x.dtype, inputs,
         cuda_header='#include <hip/hip_runtime.h>', cuda_src=source))
+
+
+def supports_weightless(x, epsilon=1e-6):
+    return _row_contract(x, epsilon) and not _output_requires_grad(x)
+
+
+def rms_norm_weightless(x, epsilon=1e-6):
+    return _stop_grad_outputs(_forward(x, None, None, None, epsilon)[0])
+
+
+def supports_add(x, residual, weight, epsilon=1e-6):
+    return (_row_contract(x, epsilon) and _residual_contract(x, residual)
+            and not _output_requires_grad(x, residual, weight)
+            and (weight is None or _affine_contract(x, weight, (dtype_name(x.dtype),))))
+
+
+def add_rms_norm(x, residual, weight, epsilon=1e-6):
+    return _stop_grad_outputs(_forward(x, weight, None, residual, epsilon, round_norm=True))
+
+
+def add_rms_norm_single_round(x, residual, weight, epsilon=1e-6):
+    return _stop_grad_outputs(_forward(x, weight, None, residual, epsilon))
+
+
+def supports_multihead(x, weight, scale=None, min_norm=1e-12):
+    return (_row_contract(x, min_norm) and x.ndim >= 2 and x.shape[-1] <= 4096
+            and dtype_name(x.dtype) == 'bfloat16' and isinstance(weight, jt.Var)
+            and dtype_name(weight.dtype) == 'float32' and tuple(weight.shape) == tuple(x.shape[-2:])
+            and not _output_requires_grad(x, weight)
+            and (scale is None or type(scale) in (int, float) and abs(scale) < 3.402823466e38))
+
+
+def multihead_rms_norm(x, weight, scale=None, min_norm=1e-12):
+    if scale is None:
+        scale = math.sqrt(x.shape[-1])
+    return _stop_grad_outputs(_forward(x, weight, None, None, min_norm,
+                                      multihead=(int(x.shape[-2]), float(scale)))[0])

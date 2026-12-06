@@ -806,3 +806,185 @@ def test_wide_groups_extremes_and_fallback_boundaries():
         with jt.flag_scope(amp_reg=18): assert not _rocm_group_norm_wide.supports_wide(x,g,w,b)
     with jt.enable_grad():
         x.start_grad();assert not _rocm_group_norm_wide.supports_wide(x,g,w,b)
+
+
+@pytest.mark.parametrize('kind,dtype,width,rows,affine', [
+    ('rms', 'float32', 65, 5, 'trainable'),
+    ('rms', 'float16', 256, 131, 'frozen'),
+    ('rms', 'bfloat16', 2048, 129, 'trainable'),
+    ('rms', 'float32', 33, 5, 'none'),
+    ('layer', 'float32', 768, 1025, 'trainable'),
+    ('layer', 'float16', 256, 129, 'trainable'),
+    ('layer', 'bfloat16', 65, 5, 'none'),
+])
+def test_fused_rocm_row_training(kind, dtype, width, rows, affine):
+    from pathlib import Path
+    from jittor._runtime.dispatch import override_kernel, try_dispatch
+
+    rng = np.random.default_rng(1794)
+    # The odd widths exercise scalar tails and a strided activation.
+    raw = rng.normal(size=(width, rows)).astype('float32')
+    seed = rng.normal(size=(rows, width)).astype('float32')
+    wr, br = (rng.normal(size=width).astype('float32') for _ in range(2))
+    op = f'nn.{kind}_norm.training'
+
+    def run(fused):
+        x = jt.array(raw).cast(dtype).transpose(1, 0)
+        w = jt.array(wr).cast(dtype) if affine != 'none' else None
+        b = jt.array(br).cast(dtype) if kind == 'layer' and affine == 'trainable' else None
+        if affine == 'frozen':
+            w.stop_grad()
+        dy = jt.array(seed).cast(dtype).stop_grad()
+        args = (x, w, 1e-5) if kind == 'rms' else (x, (width,), w, b, 1e-5)
+        assert (select_kernel(op, *args) is not None) == fused
+        if kind == 'layer':
+            y = jt.nn.layer_norm(*args)
+        elif w is not None:
+            y = jt.nn.rms_norm(*args)
+        elif fused:
+            y = try_dispatch(op, *args)
+        else:
+            wide = x.float32()
+            y = (wide * (wide.sqr().mean(-1, keepdims=True) + 1e-5).rsqrt()).cast(dtype)
+        assert y.requires_grad
+        grad_inputs = [t for t in (x, w, b) if t is not None and t.requires_grad]
+        grads = jt.grad((y * dy).sum(), grad_inputs)
+        values = [v.sync() for v in (y, *grads)]
+        assert all(v.location() == 'device' for v in values)
+        return [v.float32().numpy().copy() for v in values], (x, w, b, dy)
+
+    with jt.profile_scope() as report:
+        actual, inputs = run(True)
+    generated = '\n'.join(Path(row[1]).read_text() for row in report[1:]
+                          if len(row) > 1 and Path(row[1]).is_file())
+    assert f'hip_{kind}_norm_forward' in generated
+    assert f'hip_{kind}_norm_backward' in generated
+    assert ('hip_norm_affine_finish' in generated) == (affine == 'trainable')
+    with override_kernel(op, 'rocm', None):
+        expected, _ = run(False)
+    tol = {'float32': 5e-5, 'float16': .003, 'bfloat16': .02}[dtype]
+    # The unfused path can round every affine contribution before its sum.
+    # Check affine VJPs against FP32 accumulation, including cancellation
+    # near zero (where agreement with the narrow sum is not meaningful).
+    for a, e in zip(actual[:2], expected[:2]):
+        np.testing.assert_allclose(a, e, rtol=tol, atol=tol)
+    if affine == 'trainable':
+        x, w, b, dy = (v.float32().numpy() if v is not None else None for v in inputs)
+        if kind == 'rms':
+            h = _rms_reference(x, 1.0, 1e-5)
+            h = jt.array(h.astype('float32')).cast(dtype).float32().numpy()
+        else:
+            h, _ = normalized(x, 'layer', (width,))
+        ref = [jt.array((dy * h).sum(0).astype('float32')).cast(dtype).float32().numpy()]
+        if b is not None:
+            ref.append(jt.array(dy.sum(0)).cast(dtype).float32().numpy())
+        for a, e in zip(actual[2:], ref):
+            np.testing.assert_allclose(a, e, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize('kind', ['rms', 'layer', 'residual'])
+def test_fused_rocm_row_training_higher_derivative(kind):
+    from jittor._runtime.dispatch import override_kernel
+    rng = np.random.default_rng(1795)
+    raw, residual, seed, probe = (rng.normal(size=(3, 65)).astype('float32') for _ in range(4))
+    wr = rng.normal(size=65).astype('float32')
+    op = {'rms': 'nn.rms_norm.training', 'layer': 'nn.layer_norm.training',
+          'residual': 'nn.add_rms_norm.training'}[kind]
+
+    def run():
+        x, r, w = map(jt.array, (raw, residual, wr))
+        d, p = (jt.array(t).stop_grad() for t in (seed, probe))
+        if kind == 'rms':
+            y = jt.nn.rms_norm(x, w)
+        elif kind == 'layer':
+            y = jt.nn.layer_norm(x, (65,), w, None)
+        else:
+            y, total = jt.nn.fused_add_rms_norm(x, r, w)
+            y = y + total * 0.25
+        dx, dw = jt.grad((y * d).sum(), [x, w])
+        second = jt.grad((dx * p).sum() + dw.sum() * .125, [x, w])
+        return [v.numpy().copy() for v in (y, dx, dw, *second)]
+
+    actual = run()
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for name in {op, 'nn.rms_norm.training'}:
+            stack.enter_context(override_kernel(name, 'rocm', None))
+        expected = run()
+    for a, e in zip(actual, expected):
+        np.testing.assert_allclose(a, e, rtol=5e-5, atol=2e-5)
+
+
+def test_fused_rocm_residual_rms_inference_and_multihead():
+    from jittor._runtime.dispatch import try_dispatch
+    rng = np.random.default_rng(1796)
+    with jt.no_grad():
+        x = jt.array(rng.normal(size=(2, 3, 128)).astype('float32')).bfloat16()
+        r = jt.array(rng.normal(size=x.shape).astype('float32')).bfloat16()
+        w = jt.array(rng.normal(size=128).astype('float32')).bfloat16()
+        total = x + r
+        for single_round in (False, True):
+            op = 'nn.add_rms_norm.' + ('single_round.' if single_round else '') + 'inference'
+            assert select_kernel(op, x, r, w, 1e-6) is not None
+            y, saved = jt.nn.fused_add_rms_norm(x, r, w, round_before_weight=not single_round)
+            wide = total.float32()
+            unit = wide * (wide.sqr().mean(-1, keepdims=True) + 1e-6).rsqrt()
+            ref = (unit * w.float32()).bfloat16() if single_round else unit.bfloat16() * w
+            np.testing.assert_array_equal(saved.float32().numpy(), total.float32().numpy())
+            np.testing.assert_allclose(y.float32().numpy(), ref.float32().numpy(), rtol=.008, atol=.001)
+        weightless = try_dispatch('nn.rms_norm.weightless.inference', total, 1e-6)
+        np.testing.assert_allclose(weightless.float32().numpy(), unit.bfloat16().float32().numpy(), rtol=.008, atol=.001)
+        mw = jt.array(rng.normal(size=(3, 128)).astype('float32'))
+        y = jt.nn.multihead_rms_norm_cuda(x, mw, scale=2.0, min_norm=16.0)
+        x_np = x.float32().numpy()
+        ref = x_np * mw.numpy() * (2.0 / np.maximum(16.0, np.linalg.norm(x_np, axis=-1, keepdims=True)))
+        assert y.sync().location() == 'device' and not y.requires_grad
+        np.testing.assert_allclose(y.float32().numpy(), ref, rtol=.005, atol=1e-4)
+
+
+def test_fused_rocm_residual_layer_norm_amp():
+    from jittor._runtime.dispatch import try_dispatch
+    rng = np.random.default_rng(1812)
+    a = jt.array(rng.normal(size=(129, 256)).astype('float32')).bfloat16()
+    b = jt.array(rng.normal(size=a.shape).astype('float32')).bfloat16().stop_grad()
+    w = jt.array(rng.normal(size=256).astype('float32'))
+    beta = jt.array(rng.normal(size=256).astype('float32'))
+    seed = jt.array(rng.normal(size=a.shape).astype('float32')).stop_grad()
+    total = a + b
+    value = try_dispatch('nn.add_layer_norm.amp_training', total, (256,), w, beta, 1e-5)
+    assert value is not None and str(value.dtype) == 'float32'
+    grads = jt.grad((value * seed).sum() + total.float32().sum(), [a, w, beta])
+    xhat, inverse = normalized(total.float32().numpy(), 'layer', (256,))
+    g = seed.numpy() * w.numpy()
+    dx = inverse * (g - g.mean(-1, keepdims=True) - xhat * (g * xhat).mean(-1, keepdims=True))
+    # The VJP of the normalization is cast before adding the residual cotangent.
+    dx = (jt.array(dx.astype('float32')).bfloat16() + 1).float32().numpy()
+    for v, ref, atol in zip((value, *grads), (xhat*w.numpy()+beta.numpy(), dx,
+                            (seed.numpy()*xhat).sum(0), seed.numpy().sum(0)), (5e-5, .015, 5e-5, 5e-5)):
+        assert v.sync().location() == 'device'
+        np.testing.assert_allclose(v.float32().numpy(), ref, rtol=atol, atol=atol)
+
+
+def test_fused_rocm_training_hip_graph_replay():
+    assert jt.core.graph_capture_supported()
+    rng = np.random.default_rng(1813)
+    weight = jt.array(rng.normal(size=256).astype('float32')).sync()
+    seed = jt.array(rng.normal(size=(129, 256)).astype('float32')).stop_grad().sync()
+
+    def train(x):
+        y = jt.nn.rms_norm(x, weight)
+        return jt.grad((y * seed).sum(), [x, weight])
+
+    cap = jt.capture_step(train, record=True)
+    try:
+        for _ in range(6):
+            raw = rng.normal(size=seed.shape).astype('float32')
+            dx, dw = cap(jt.array(raw))
+            h = _rms_reference(raw, 1.0, 1e-6)
+            r = 1.0 / np.sqrt((raw.astype('float64')**2).mean(-1, keepdims=True) + 1e-6)
+            g = seed.numpy() * weight.numpy()
+            np.testing.assert_allclose(dx.numpy(), r * (g - h * (h*g).mean(-1, keepdims=True)), rtol=4e-5, atol=4e-5)
+            np.testing.assert_allclose(dw.numpy(), (seed.numpy() * h).sum(0), rtol=4e-5, atol=4e-5)
+        assert cap.refused is None and cap.stats['graph'] > 0, cap._graph_refused
+    finally:
+        cap.invalidate()
