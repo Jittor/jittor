@@ -52,12 +52,20 @@ def _make_on_device(ref, factory):
         with flag_scope(use_cuda=1):
             out = factory()
             to_device = getattr(out, "to_device", None)
-            if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+            if (
+                to_device is not None
+                and ctx.device_id >= 0
+                and getattr(out, "device_id", -1) != ctx.device_id
+            ):
                 out = to_device(ctx.device_id)
             return out
     out = factory()
     to_device = getattr(out, "to_device", None)
-    if to_device is not None and ctx.device_id >= 0 and getattr(out, "device_id", -1) != ctx.device_id:
+    if (
+        to_device is not None
+        and ctx.device_id >= 0
+        and getattr(out, "device_id", -1) != ctx.device_id
+    ):
         out = to_device(ctx.device_id)
     return out
 
@@ -84,9 +92,14 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
         return False
     try:
         base = mask._view_base_id() if mask._is_view() else -1
-        key = (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-               mask._storage_offset(), tuple(mask._storage_strides()),
-               mask._saved_storage_version())
+        key = (
+            base,
+            mask.var_ptr if base < 0 else 0,
+            tuple(mask.shape),
+            mask._storage_offset(),
+            tuple(mask._storage_strides()),
+            mask._saved_storage_version(),
+        )
     except Exception:
         key = None
     if key is not None and _EXACT_CAUSAL[0] == key:
@@ -102,9 +115,7 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
                 (blocks_value.reshape((query_length, source_length)) == expected).all().item()
             )
         else:
-            verdict = bool(
-                (blocks_value == expected.broadcast(blocks_value.shape)).all().item()
-            )
+            verdict = bool((blocks_value == expected.broadcast(blocks_value.shape)).all().item())
     if key is not None:
         _EXACT_CAUSAL[0], _EXACT_CAUSAL[1] = key, verdict
     return verdict
@@ -122,6 +133,7 @@ def _exactly_causal_traced(mask, query_length, source_length, batch=1, *, pure_c
     if int(mask.shape[-2]) != query_length or int(mask.shape[-1]) != source_length:
         return False
     from jittor._runtime.step_capture import guarded_predicate
+
     with jt.no_grad():
         expected = _make_on_device(
             mask,
@@ -159,6 +171,7 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
     if dispatch_context().backend not in ("cuda", "cpu"):
         return False
     from jittor._runtime import graph_replay, step_capture
+
     if bool(graph_replay._TRACING[0]):
         return False
     if step_capture.tracing():
@@ -171,11 +184,11 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         if cached is not None:
             return cached
         verdict = _exactly_causal_traced(
-            attn_mask, q_len, k_len, batch, pure_const=(cap.scalar_epoch is None))
+            attn_mask, q_len, k_len, batch, pure_const=(cap.scalar_epoch is None)
+        )
         cap.mask_terms[cache_key] = verdict
         return verdict
-    return _exactly_causal(attn_mask, int(query.shape[-2]), int(key.shape[-2]),
-                           int(query.shape[0]))
+    return _exactly_causal(attn_mask, int(query.shape[-2]), int(key.shape[-2]), int(query.shape[0]))
 
 
 def _product(a, b, trans_a=False, trans_b=False):
@@ -235,8 +248,9 @@ def _attention_probabilities(query, key, attn_mask, is_causal, scale):
     """Softmax over keys, in float32 or wider."""
     query, key = _softmax_precision(query), _softmax_precision(key)
     query_scale, key_scale = _attention_scale_factors(query, scale)
-    scores = _product(query * query_scale,
-                      key if key_scale == 1.0 else key * key_scale, trans_b=True)
+    scores = _product(
+        query * query_scale, key if key_scale == 1.0 else key * key_scale, trans_b=True
+    )
     scores = _attention_bias(_softmax_precision(scores), attn_mask, is_causal)
     if 0 in scores.shape:
         return scores
@@ -248,8 +262,17 @@ def _attention_probabilities(query, key, attn_mask, is_causal, scale):
     return weights / jt.ternary(total > 0, total, jt.ones_like(total))
 
 
-def _attention_gradients(query, key, value, probabilities, grad_out, scale, *,
-                         rounded_output=None, return_score_gradients=False):
+def _attention_gradients(
+    query,
+    key,
+    value,
+    probabilities,
+    grad_out,
+    scale,
+    *,
+    rounded_output=None,
+    return_score_gradients=False,
+):
     """Native attention backward, optionally preserving fused BF16 rounding.
 
     Short fused BF16 attention forms the softmax row term from its rounded
@@ -351,7 +374,12 @@ class _MemoryEfficientAttention(jt.Function):
         with _opmath_scope(query):
             probabilities = self._probabilities(query, key)
             result, score_gradients = _attention_gradients(
-                query, key, value, probabilities, grad_out, self.scale,
+                query,
+                key,
+                value,
+                probabilities,
+                grad_out,
+                self.scale,
                 return_score_gradients=True,
             )
         # An additive floating mask participates in the scores, so its
@@ -360,9 +388,11 @@ class _MemoryEfficientAttention(jt.Function):
         # gradient (Torch returns None for it as well).
         grad_mask = None
         if self.attn_mask is not None and _jittor_dtype_name(self.attn_mask.dtype) != "bool":
-            grad_mask = _reduce_broadcast_gradient(
-                score_gradients, self.attn_mask.shape).cast(self.attn_mask.dtype)
+            grad_mask = _reduce_broadcast_gradient(score_gradients, self.attn_mask.shape).cast(
+                self.attn_mask.dtype
+            )
         return result + (grad_mask, None, None)
+
 
 def _expand_heads(query, tensor, name):
     """`tensor` with each head repeated to match `query`'s head count."""
@@ -442,8 +472,12 @@ LAST_GROUPED_KERNEL = [None]
 def _capture_prefers_batched_fp32(query, key):
     from jittor._runtime import step_capture
 
-    if (not step_capture.active() or len(query.shape) != 4 or len(key.shape) != 4
-            or tuple(query.shape[:2]) != tuple(key.shape[:2])):
+    if (
+        not step_capture.active()
+        or len(query.shape) != 4
+        or len(key.shape) != 4
+        or tuple(query.shape[:2]) != tuple(key.shape[:2])
+    ):
         return False
     batch, heads, queries, width = (int(size) for size in query.shape)
     keys = int(key.shape[-2])
@@ -491,9 +525,14 @@ def _scaled_dot_product_attention(
     if use_fused and len(query.shape) == 4 and int(query.shape[2]) == 1:
         decoded = try_dispatch(
             "nn.sdpa_decode",
-            query, key, value,
-            attn_mask=attn_mask, dropout_p=dropout_p,
-            is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
         )
         if decoded is not None:
             return decoded
@@ -532,10 +571,18 @@ def _scaled_dot_product_attention(
     if enable_gqa and (
         int(key.shape[-3]) != int(query.shape[-3]) or int(value.shape[-3]) != int(query.shape[-3])
     ):
-        options = dict(attn_mask=attn_mask, dropout_p=float(dropout_p or 0.0),
-                       is_causal=is_causal, scale=scale, **precision_options)
-        grouped_kernel = select_kernel("nn.fused_attention_gqa", query, key, value,
-                                       **options) if use_fused else None
+        options = dict(
+            attn_mask=attn_mask,
+            dropout_p=float(dropout_p or 0.0),
+            is_causal=is_causal,
+            scale=scale,
+            **precision_options,
+        )
+        grouped_kernel = (
+            select_kernel("nn.fused_attention_gqa", query, key, value, **options)
+            if use_fused
+            else None
+        )
         if grouped_kernel is not None:
             fused = grouped_kernel(query, key, value, **options)
             if fused is not None:
@@ -565,16 +612,20 @@ def _scaled_dot_product_attention(
             and not (mask_dtype == "float32" and query_dtype in ("bfloat16", "float16", "float64"))
         ):
             raise RuntimeError("attention mask dtype must match query dtype or be float32")
-    fast = try_dispatch(
-        "nn.scaled_dot_product_attention",
-        query,
-        key,
-        value,
-        attn_mask=attn_mask,
-        dropout_p=probability,
-        is_causal=is_causal,
-        scale=scale,
-    ) if use_fused else None
+    fast = (
+        try_dispatch(
+            "nn.scaled_dot_product_attention",
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=probability,
+            is_causal=is_causal,
+            scale=scale,
+        )
+        if use_fused
+        else None
+    )
     if fast is not None:
         return fast
     # A fused kernel never writes the [..., Lq, Lk] scores to memory; see
@@ -584,22 +635,25 @@ def _scaled_dot_product_attention(
     flags = getattr(jt, "flags", None)
     if use_fused and flags is not None and flags.no_grad and not flags.amp_reg:
         from ._layout import peel_attention_qkv_views
-        fused_q, fused_k, fused_v, fused_scale = peel_attention_qkv_views(
-            query, key, value, scale
-        )
+
+        fused_q, fused_k, fused_v, fused_scale = peel_attention_qkv_views(query, key, value, scale)
     else:
         fused_q, fused_k, fused_v = query, key, value
-    fused_kernel = select_kernel(
-        "nn.fused_attention",
-        fused_q,
-        fused_k,
-        fused_v,
-        attn_mask=attn_mask,
-        dropout_p=probability,
-        is_causal=is_causal,
-        scale=fused_scale,
-        **precision_options,
-    ) if use_fused else None
+    fused_kernel = (
+        select_kernel(
+            "nn.fused_attention",
+            fused_q,
+            fused_k,
+            fused_v,
+            attn_mask=attn_mask,
+            dropout_p=probability,
+            is_causal=is_causal,
+            scale=fused_scale,
+            **precision_options,
+        )
+        if use_fused
+        else None
+    )
     fused = (
         None
         if fused_kernel is None
@@ -625,17 +679,23 @@ def _scaled_dot_product_attention(
     query_length = int(query.shape[-2])
     scale_factor = 1.0 / math.sqrt(int(query.shape[-1])) if scale is None else scale
     if probability == 0.0 and _output_requires_grad(query, key, value):
-        if (use_fused and query_dtype in ("float16", "bfloat16")
-                and dispatch_context(query, key, value).backend == "cuda"):
+        if (
+            use_fused
+            and query_dtype in ("float16", "bfloat16")
+            and dispatch_context(query, key, value).backend == "cuda"
+        ):
             # The math path widens these operands and builds full score
             # matrices in backward. A CUDA tile can use that opmath dtype
             # without materializing the matrices.
             with _opmath_scope(query):
                 out = try_dispatch(
                     "nn.fused_attention",
-                    _softmax_precision(query), _softmax_precision(key), _softmax_precision(value),
+                    _softmax_precision(query),
+                    _softmax_precision(key),
+                    _softmax_precision(value),
                     attn_mask=_softmax_precision(attn_mask) if attn_mask is not None else None,
-                    is_causal=is_causal, scale=scale,
+                    is_causal=is_causal,
+                    scale=scale,
                 )
             if out is not None:
                 return out.cast(query_dtype)
@@ -644,13 +704,15 @@ def _scaled_dot_product_attention(
         # Keep them on `_composite` so probabilities are computed once with
         # the fused CUB softmax forward and backward instead of recomputing
         # Q@K^T and scalar max/sum reductions inside `_MemoryEfficientAttention`.
-        if (use_fused and query_dtype == "float32"
-                and dispatch_context(query, key, value).backend == "cuda"
-                and _capture_prefers_batched_fp32(query, key)
-                and (attn_mask is None or not _output_requires_grad(attn_mask))):
+        if (
+            use_fused
+            and query_dtype == "float32"
+            and dispatch_context(query, key, value).backend == "cuda"
+            and _capture_prefers_batched_fp32(query, key)
+            and (attn_mask is None or not _output_requires_grad(attn_mask))
+        ):
             return _composite(
-                query, key, value, attn_mask, probability, is_causal,
-                scale_factor, query_dtype
+                query, key, value, attn_mask, probability, is_causal, scale_factor, query_dtype
             )
         return _MemoryEfficientAttention.apply(
             query, key, value, attn_mask, bool(is_causal), float(scale_factor)
@@ -684,13 +746,30 @@ def _scaled_dot_product_attention(
     return jt.concat(outputs, dim=-2)
 
 
-def scaled_dot_product_attention(query, key, value, attn_mask=None, dropout_p=0.0,
-                                 is_causal=False, scale=None, enable_gqa=False, *,
-                                 allow_reduced_precision=False):
+def scaled_dot_product_attention(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    scale=None,
+    enable_gqa=False,
+    *,
+    allow_reduced_precision=False,
+):
     """Compute scaled dot-product attention with backend fusion when available."""
     return _scaled_dot_product_attention(
-        query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa,
-        allow_reduced_precision=allow_reduced_precision)
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout_p,
+        is_causal,
+        scale,
+        enable_gqa,
+        allow_reduced_precision=allow_reduced_precision,
+    )
 
 
 scaled_dot_product_attention.__doc__ = _scaled_dot_product_attention.__doc__
@@ -747,11 +826,15 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
     query_length = int(query.shape[-2])
     source_length = int(key.shape[-2])
     scores = None
-    if (compute_dtype == "float32" and len(query.shape) == len(key.shape) == 4
-            and query.shape[:2] == key.shape[:2]
-            and dispatch_context(query, key).backend == "cuda"):
+    if (
+        compute_dtype == "float32"
+        and len(query.shape) == len(key.shape) == 4
+        and query.shape[:2] == key.shape[:2]
+        and dispatch_context(query, key).backend == "cuda"
+    ):
         kernel = select_kernel("batched_matmul", query, key, False, True)
         from jittor.nn.functional.matrix import _cublas_batched_matmul
+
         if kernel is _cublas_batched_matmul:
             # The op's storage adapter keeps the logical inputs in the gradient
             # graph, including inputs backed by strided transpose views.
@@ -822,9 +905,13 @@ def _composite(query, key, value, attn_mask, probability, is_causal, scale_facto
     if _jittor_dtype_name(weights.dtype) != _jittor_dtype_name(value.dtype):
         weights = weights.cast(value.dtype)
     output = None
-    if (compute_dtype == "float32" and len(query.shape) == len(value.shape) == 4
-            and dispatch_context(query, value).backend == "cuda"
-            and query.numel() >= (1 << 18) and not query._storage_is_contiguous()):
+    if (
+        compute_dtype == "float32"
+        and len(query.shape) == len(value.shape) == 4
+        and dispatch_context(query, value).backend == "cuda"
+        and query.numel() >= (1 << 18)
+        and not query._storage_is_contiguous()
+    ):
         _, heads, rows, width = query.shape
         if tuple(query._storage_strides()) == (rows * heads * width, width, heads * width, 1):
             from jittor.nn.functional.matrix import _cublas_batched_matmul

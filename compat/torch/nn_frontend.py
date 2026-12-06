@@ -4,6 +4,7 @@ import inspect
 from contextlib import contextmanager
 from functools import partial
 from threading import Lock
+from typing import Any, Callable, Optional, Tuple, cast
 
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
@@ -56,11 +57,11 @@ def module_setattr(module, name, value):
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
-_NATIVE_CALL = None
+_NATIVE_CALL: Optional[Callable[..., Any]] = None
 _GLOBAL_HOOKS_ACTIVE = False
 _region_scope_lock = Lock()
 _region_scope_count = 0
-_region_dispatch = None
+_region_dispatch: Optional[Tuple[Optional[Callable[..., Any]], Callable[..., Any]]] = None
 
 
 def module_call(module, *args, **kwargs):
@@ -89,7 +90,7 @@ def module_replay_scope(replay):
         if _region_scope_count == 0:
             original = _NATIVE_CALL
             eager = _python_call if original is None else original
-            dispatch = partial(_call_replay_region, eager)
+            dispatch: Callable[..., Any] = partial(_call_replay_region, eager)
             _region_dispatch = original, dispatch
             _NATIVE_CALL = dispatch
         _region_scope_count += 1
@@ -101,7 +102,7 @@ def module_replay_scope(replay):
         with _region_scope_lock:
             _region_scope_count -= 1
             if _region_scope_count == 0:
-                original, dispatch = _region_dispatch
+                original, dispatch = cast(Tuple[Optional[Callable[..., Any]], Callable[..., Any]], _region_dispatch)
                 if _NATIVE_CALL is dispatch:
                     _NATIVE_CALL = original
                 _region_dispatch = None
@@ -266,15 +267,17 @@ class LayerInitializer:
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
+        native_init: Callable[..., Any] = getattr(native, "__init__")
+        self.original: Callable[..., Any]
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
         if self._group_norm:
-            self.original = partial(_init_group_norm, native.__init__)
+            self.original = partial(_init_group_norm, native_init)
         elif (isinstance(native, type)
               and isinstance(getattr(owner.backend.nn, "InstanceNorm", None), type)
               and issubclass(native, owner.backend.nn.InstanceNorm)):
-            self.original = partial(_init_instance_norm, native.__init__)
+            self.original = partial(_init_instance_norm, native_init)
         else:
-            self.original = native.__init__
+            self.original = native_init
         self.signature = inspect.signature(self.original)
         self.__wrapped__ = self.original
         self.__name__ = "__init__"

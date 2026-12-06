@@ -137,5 +137,88 @@ with jt.flag_scope(use_cuda=0, lazy_execution=1, auto_flush_ops=0, use_threading
             + output[-4000:])
 
 
+def test_exact_var_holder_membership_survives_relocation_swap_and_release():
+    """Exercise real C++ ownership transitions, including destructor-free moves."""
+    import jittor as jt
+    import jittor_utils
+    probe = jittor_utils.compile_module(r'''
+#include "core/var_holder.h"
+#include <memory>
+namespace jittor {
+static void check_members(Var* value, size_t expected) {
+    size_t count = 0;
+    if (auto* head = value->holder) {
+        auto* cur = head;
+        do {
+            CHECK(cur->var == value);
+            CHECK(cur->var_holder_next->var_holder_prev == cur);
+            CHECK(cur->var_holder_prev->var_holder_next == cur);
+            CHECK(++count <= expected);
+            cur = cur->var_holder_next;
+        } while (cur != head);
+    }
+    CHECK(count == expected);
+}
+// @pyjt(check_lifecycle)
+void check_lifecycle(VarHolder* source, VarHolder* other) {
+    Var* x = source->var;
+    Var* y = other->var;
+    check_members(x, 1); check_members(y, 1);
+    // A VarPtr keeps the Var alive without publishing a holder: cover the
+    // empty ring, its first member, relocation, and its final unlink.
+    VarPtr isolated(new Var(NanoVector{1}, ns_float32));
+    check_members(isolated.ptr, 0);
+    std::unique_ptr<VarHolder> only(new VarHolder(isolated.ptr));
+    check_members(isolated.ptr, 1);
+    only.reset(new VarHolder(only.release()));
+    check_members(isolated.ptr, 1);
+    only.reset();
+    check_members(isolated.ptr, 0);
+    for (int repeat=0; repeat<32; ++repeat) {
+        std::unique_ptr<VarHolder> first(new VarHolder(x));
+        std::unique_ptr<VarHolder> second(new VarHolder(VarPtr(x)));
+        first->own_holder(); // repeated ownership must not duplicate a link
+        check_members(x, 3);
+        // Relocate a non-head holder, then the representative, with no source
+        // destructor. Every surviving neighbour must refer to the new address.
+        second.reset(new VarHolder(second.release()));
+        check_members(x, 3);
+        second.reset(new VarHolder(second.release()));
+        check_members(x, 3);
+        first.reset(); check_members(x, 2);
+        second.reset(); check_members(x, 1);
+        first.reset(new VarHolder(x));
+        second.reset(new VarHolder(x));
+        second.reset(); check_members(x, 2);
+        first->release_from_holders();
+        first->release_from_holders();
+        check_members(x, 1);
+        first.reset(new VarHolder(first.release()));
+        CHECK(!runtime_holder_state().contains(first->holder_link));
+        check_members(x, 1);
+        first.reset(); check_members(x, 1);
+        first.reset(new VarHolder(x));
+        second.reset(new VarHolder(y));
+        first->swap(first.get());
+        first->swap(second.get());
+        CHECK(first->var == y && second->var == x);
+        check_members(x, 2); check_members(y, 2);
+        // Rebinding onto a Var already owned by another holder, then swapping
+        // two holders of the same Var, must leave the ring well formed.
+        *first = VarPtr(x);
+        check_members(x, 3); check_members(y, 1);
+        first->swap(second.get());
+        check_members(x, 3);
+        first.reset(); second.reset();
+        check_members(x, 1); check_members(y, 1);
+    }
+}
+}
+''', jt.compiler.cc_flags)
+    with jt.no_grad(), jt.flag_scope(use_cuda=0, auto_flush_ops=0):
+        source, other = jt.array([1., 2.]), jt.array([3., 4.])
+        probe.check_lifecycle(source, other)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -181,7 +181,7 @@ def _selu(input, inplace=False):
     a = 1.6732632423543772848170429916717
     s = 1.0507009873554804934193349852946
     negative_input = jt.ternary(input > 0, 0.0, input)
-    negative = a * jt.expm1(negative_input)
+    negative = a * _stable_expm1(negative_input)
     output = jt.ternary(input > 0, s * input, s * negative)
     return _activation_result(input, output, inplace)
 
@@ -891,7 +891,7 @@ def _api_F_celu(input, alpha=1.0, inplace=False):
     if fast is not None:
         return _activation_result(input, fast, inplace)
     negative_input = jt.ternary(input > 0, 0.0, input)
-    negative = alpha * jt.expm1(negative_input / alpha)
+    negative = alpha * _stable_expm1(negative_input / alpha)
     output = jt.ternary(input > 0, input, negative)
     return _activation_result(input, output, inplace)
 

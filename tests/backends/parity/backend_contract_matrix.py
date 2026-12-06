@@ -180,6 +180,79 @@ def _fixed(shape, offset=0.0, dtype="float32"):
     return np.asarray(values.reshape(shape), dtype=dtype)
 
 
+def _probe_fast_cat2(jt_):
+    # These precompiled operators are CUDA-only. CPU runs the public composite
+    # oracle; CUDA must invoke the declared operator itself, not a fallback.
+    with jt_.no_grad():
+        a, b = jt_.array(_fixed((2, 3))), jt_.array(_fixed((2, 2), 1.0))
+        if jt_.flags.use_cuda:
+            result = jt_.core.ops.fast_cat2(a, b, 1)
+            assert result._producer_name() == "fast_cat2"
+        else:
+            result = jt_.concat([a, b], dim=1)
+        return result.numpy()
+
+
+def _probe_fast_cat_n(jt_):
+    with jt_.no_grad():
+        inputs = [jt_.array(_fixed((2, width), offset))
+                  for width, offset in ((1, 0.0), (2, 1.0), (3, 2.0))]
+        if jt_.flags.use_cuda:
+            result = jt_.core.ops.fast_cat_n(inputs, 1)
+            assert result._producer_name() == "fast_cat_n"
+        else:
+            result = jt_.concat(inputs, dim=1)
+        return result.numpy()
+
+
+def _probe_sdpa_decode(jt_):
+    with jt_.no_grad():
+        query = jt_.array(_fixed((1, 2, 1, 16)) * 0.1)
+        key = jt_.array(_fixed((1, 2, 5, 16), 1.0) * 0.1)
+        value = jt_.array(_fixed((1, 2, 5, 16), 2.0))
+        if jt_.flags.use_cuda:
+            result = jt_.core.ops.sdpa_decode(query, key, value, 0.25)
+            assert result._producer_name() == "sdpa_decode"
+        else:
+            scores = jt_.matmul(query, key.transpose(0, 1, 3, 2)) * 0.25
+            result = jt_.matmul(jt_.nn.softmax(scores, dim=-1), value)
+        return result.numpy()
+
+
+def _probe_fast_layer_norm(jt_):
+    with jt_.no_grad():
+        x = jt_.array(_fixed((2, 8)))
+        weight, bias = jt_.array(_fixed((8,), 1.0)), jt_.array(_fixed((8,), 2.0))
+        if jt_.flags.use_cuda:
+            result = jt_.core.ops.fast_layer_norm(x, weight, bias, 1e-5)
+            assert result._producer_name() == "fast_layer_norm"
+        else:
+            result = jt_.nn.layer_norm(x, (8,), weight, bias, 1e-5)
+        return result.numpy()
+
+
+def _probe_fast_rms_norm(jt_):
+    with jt_.no_grad():
+        x, weight = jt_.array(_fixed((2, 8))), jt_.array(_fixed((8,), 1.0))
+        if jt_.flags.use_cuda:
+            result = jt_.core.ops.fast_rms_norm(x, weight, 1e-6)
+            assert result._producer_name() == "fast_rms_norm"
+        else:
+            result = x / ((x * x).mean(-1, keepdims=True) + 1e-6).sqrt() * weight
+        return result.numpy()
+
+
+def _probe_fast_silu(jt_):
+    with jt_.no_grad():
+        x = jt_.array(_fixed((2, 8)))
+        if jt_.flags.use_cuda:
+            result = jt_.core.ops.fast_silu(x)
+            assert result._producer_name() == "fast_silu"
+        else:
+            result = x * x.sigmoid()
+        return result.numpy()
+
+
 def _probe_binary(jt_):
     return (jt_.array(_fixed((4, 5))) * jt_.array(_fixed((4, 5), 1.0))).numpy()
 
@@ -280,6 +353,15 @@ def _probe_reshape(jt_):
 
 def _probe_reinterpret_view(jt_):
     return jt_.array(_fixed((4, 6))).view(3, 8).numpy()
+
+
+def _probe_strided_view(jt_):
+    # Reach the registered native view for a non-contiguous layout and rank0.
+    # Concatenate on the selected backend before taking the one host snapshot.
+    x = jt_.array(_fixed((4, 6)))
+    view = x._strided_view((2, 3), (6, 2), 1)
+    scalar = x._strided_view((), (), 4)
+    return jt_.concat([view.reshape(-1), scalar.reshape(1)]).numpy()
 
 
 def _probe_empty(jt_):
@@ -528,6 +610,12 @@ PROBES = {
     "empty": _probe_empty,
     "external_kernel": _probe_external_kernel,
     "fetch": _probe_fetch,
+    "fast_cat2": _probe_fast_cat2,
+    "fast_cat_n": _probe_fast_cat_n,
+    "fast_layer_norm": _probe_fast_layer_norm,
+    "fast_rms_norm": _probe_fast_rms_norm,
+    "fast_silu": _probe_fast_silu,
+    "sdpa_decode": _probe_sdpa_decode,
     "fuse_transpose": _probe_fuse_transpose,
     "fused": _probe_fused,
     "getitem": _probe_getitem,
@@ -540,6 +628,7 @@ PROBES = {
     "reshape": _probe_reshape,
     "safe_clip": _probe_safe_clip,
     "setitem": _probe_setitem,
+    "strided_view": _probe_strided_view,
     "tape": _probe_tape,
     "transpose": _probe_transpose,
     "cutt_transpose": _probe_transpose,

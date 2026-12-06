@@ -192,7 +192,8 @@ print("差了多少        :", ["%.4f" % (a - b) for a, b in
 
 ## 4. 静默失败：`load_state_dict` 不报错
 
-比"忘记存"更危险的是"以为读成功了"。`load_state_dict` 在参数对不上时**不会抛异常**：
+比"忘记存"更危险的是"以为读成功了"。键缺失或多余时，`load_state_dict` 可能不抛异常；
+形状不匹配会报错，但加载不是事务性的，其他合法参数可能已经被写入。先看键缺失的情况：
 
 ```{code-cell} ipython3
 class TwoLayer(nn.Module):
@@ -221,17 +222,32 @@ print("没被覆盖的 head.weight 还是初始值:",
 注意 `load_state_dict` 的返回值是 `None`——它**不**像 PyTorch 那样回报 `missing_keys`。
 只载入了一部分，另一部分保持初始化时的随机值，没有任何异常，没有任何返回值可以检查。
 
-形状对不上也一样，只是往日志里写一行：
+形状不匹配会被明确拒绝：`load_state_dict` 抛出 `RuntimeError`。被拒绝的参数保持原值和存储，
+但这不保证整个模型回滚：其他形状合法的参数仍可能已被加载。
 
 ```{code-cell} ipython3
 wrong_shape = dict(full)
 wrong_shape["trunk.weight"] = jt.randn((5, 5))       # 形状是错的：应是 [4, 2]
 
 victim = TwoLayer()
-victim.load_state_dict(wrong_shape)
-print("形状不匹配也没有抛异常；上面那行 [e] 日志就是全部提示")
-print("trunk.weight 仍是初始值:",
-      not np.allclose(victim.trunk.weight.numpy(), reference.trunk.weight.numpy()))
+rejected = victim.trunk.weight
+original_value = rejected.numpy().copy()
+original_shape = tuple(rejected.shape)
+original_dtype = rejected.dtype
+original_pointer = rejected.raw_ptr
+try:
+    victim.load_state_dict(wrong_shape)
+except RuntimeError as error:
+    assert "size mismatch for trunk.weight" in str(error)
+    print("形状不匹配被拒绝:", error)
+else:
+    raise AssertionError("形状不匹配必须被拒绝")
+assert victim.trunk.weight is rejected
+assert tuple(rejected.shape) == original_shape
+assert rejected.dtype == original_dtype
+assert rejected.raw_ptr == original_pointer
+np.testing.assert_array_equal(rejected.numpy(), original_value)
+print("被拒绝的 trunk.weight 保持原来的引用、形状、dtype、值和存储")
 ```
 
 **所以"没报错"不能当作"载入成功"。** 要确认，就得自己比：
@@ -283,9 +299,9 @@ print("        不一致", mismatched)
 
 - 检查点里放了**优化器状态**吗？只放权重会让续训悄悄跑偏。
 - 还缺什么？epoch / step、学习率调度器、随机数状态、实验配置——凡是"重跑会对不上"的都要存。
-- 载入后核对过吗？`load_state_dict` 不报错、返回 `None`，形状不符只写日志。
+- 载入后核对过吗？键缺失时 `load_state_dict` 可能不报错、返回 `None`；形状不符会抛 `RuntimeError`。
   用上面 `check_loaded` 那样自己比一遍。
-- 存完改过模型定义吗？改了名字或形状，对应参数会被静默跳过。
+- 存完改过模型定义吗？改了名字的参数可能被跳过；形状不符会报错，但不保证其他参数回滚。
 - 文件损坏能发现吗？`jt.save` 写了 sha1 校验和，`jt.load` 会校验；
   自己用 `pickle` 存的东西没有这层保护。
 

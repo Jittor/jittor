@@ -1596,6 +1596,10 @@ def _default_tensor_str(tensor, indent=0):
     return str(tensor)
 
 
+# Preserve the existing importable owner alias for installation clients.
+_tensor_str = _default_tensor_str
+
+
 def install_misc(ctx):
     """Bind stable misc objects and initialize their per-installation state."""
     modules = ctx.registry.module_map

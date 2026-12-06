@@ -445,6 +445,17 @@ def repair_stub_content(content, properties):
                         a, b = location(default)
                         edits.append((a, b, "[]"))
     additions = []
+    # Existing native methods can be omitted by reflection of private or magic names.
+    native_methods = {
+        "cpu": "def cpu(self) -> Var: ...",
+        "to": "def to(self, *args: object, device: object = None, dtype: object = None, non_blocking: _builtins.bool = False, copy: _builtins.bool = False) -> Var: ...",
+        "_saved_storage_version": "def _saved_storage_version(self) -> List[_builtins.int]: ...",
+        "__truediv__": "def __truediv__(self, other: object) -> Var: ...",
+        "__rtruediv__": "def __rtruediv__(self, other: object) -> Var: ...",
+    }
+    for name, declaration in native_methods.items():
+        if name not in methods:
+            additions.append("\t" + declaration + "\n")
     for name, spec in properties.items():
         typ = spec.get("type")
         if not typ:
@@ -476,6 +487,9 @@ def repair_stub_content(content, properties):
         edits.append((a, a, "".join(additions)))
     for a, b, replacement in sorted(edits, reverse=True):
         content = content[:a] + replacement + content[b:]
+    # _core.var.array accepts dtype; the generated native array_ signature does not.
+    content = re.sub(r"^def array\([^\n]*\)\s*->\s*Var:",
+                     "def array(data: object, dtype: object = None) -> Var:", content, flags=re.M)
     ast.parse(content)
     return content
 

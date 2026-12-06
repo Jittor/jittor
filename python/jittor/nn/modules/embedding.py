@@ -48,11 +48,19 @@ class Embedding(jt.Module):
             self.weight.start_grad()
 
     def execute(self, x):
-        dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
+        dispatch = getattr(self.weight, "_jt_op_dispatch", None) or getattr(
+            x, "_jt_op_dispatch", None
+        )
         if dispatch is not None:
             return dispatch(
-                "embedding", self.weight, x, self.padding_idx, self.max_norm,
-                self.norm_type, self.scale_grad_by_freq, self.sparse,
+                "embedding",
+                self.weight,
+                x,
+                self.padding_idx,
+                self.max_norm,
+                self.norm_type,
+                self.scale_grad_by_freq,
+                self.sparse,
             )
         return jt.nn.embedding(
             x,

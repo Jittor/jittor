@@ -2,7 +2,7 @@
 from contextlib import nullcontext
 from functools import wraps
 from types import MappingProxyType
-from typing import Any, ContextManager, cast
+from typing import Any, Callable, ContextManager, Tuple, cast
 import jittor as jt
 from jittor import nn
 from ..diagnostics import EXPECTED, swallowed
@@ -108,7 +108,7 @@ class Gumbel(jt.distributions.Distribution):
                 shapes.append(tuple(int(s) for s in p.shape))
             else:
                 shapes.append(())
-        out = ()
+        out: Tuple[int, ...] = ()
         for shape in shapes:
             res = []
             for i in range(1, max(len(out), len(shape)) + 1):
@@ -246,7 +246,7 @@ class Transform:
 
 
 def _broadcast_shapes(*shapes):
-    out = ()
+    out: Tuple[int, ...] = ()
     for s in shapes:
         res = []
         for i in range(1, max(len(out), len(s)) + 1):
@@ -344,7 +344,7 @@ class AffineTransform(Transform):
     @property
     def sign(self):
         if isinstance(self.scale, jt.Var):
-            return jt.sign(self.scale)
+            return get_install_context(jt).target_namespace.sign(self.scale)
         return 1 if self.scale >= 0 else -1
 
     def _call(self, x):
@@ -522,7 +522,7 @@ class StudentT(jt.distributions.Distribution):
         ref = t_args[0] if t_args else None
         df_dt = _dn(df.dtype) if isinstance(df, jt.Var) else None
         samp_dt = df_dt if df_dt in ("float64", "float32", "bfloat16", "float16") else "float32"
-        ctx = (tensor_frontend(self._frontend_type, device=ref.device)
+        ctx = (tensor_frontend(self._frontend_type, device=cast(Any, ref).device)
                if (ref is not None and self._frontend_type is not None)
                else (device_scope_like(ref, prefer_reference=True) if ref is not None else nullcontext()))
         with ctx:
@@ -660,7 +660,7 @@ def _as_float_var(value, reference=None):
 def _broadcast_vars(*values):
     ref = next((v for v in values if isinstance(v, jt.Var)), None)
     tensors = [_as_float_var(v, ref) for v in values]
-    out_shape = ()
+    out_shape: Tuple[int, ...] = ()
     for tensor in tensors:
         shape = tuple(int(s) for s in tensor.shape)
         merged = []
@@ -770,7 +770,7 @@ class Binomial(jt.distributions.Distribution):
             log_factorial_n = jt.lgamma.apply(self.total_count + 1.0)
             log_factorial_k = jt.lgamma.apply(v + 1.0)
             log_factorial_nmk = jt.lgamma.apply(self.total_count - v + 1.0)
-            clamped_logits = jt.maximum(self.logits, 0.0)
+            clamped_logits = cast("Callable[[jt.Var, float], jt.Var]", jt.maximum)(self.logits, 0.0)
             normalize_term = (
                 self.total_count * clamped_logits
                 + self.total_count * jt.log1p(jt.exp(-jt.abs(self.logits)))

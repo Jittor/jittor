@@ -23,6 +23,7 @@
 #include "utils/cgroup_memory.h"
 #endif
 #include "core/parallel_compiler.h"
+#include "ops/op_register.h"
 #include "runtime/launch_diagnostics.h"
 #include "bindings/pyjt/gil.h"
 #include "codegen/op_compiler.h"
@@ -196,6 +197,7 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         // Its kind, which costs nothing to take: what the handler names when
         // the full description was never formatted.
         const char* op_kind = nullptr;
+        bool is_user_code = false;
         try {
         if (op->type() != OpType::other) {
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
@@ -218,6 +220,7 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         // for an operator that needs compiling or failed: formatting it for
         // every operator of every batch was a fifth of this pass.
         op_kind = op->name();
+        is_user_code = !is_fused_op && op->is_op(op_ids::code());
         // The operator's name is what the user can act on; its internal
         // representation (`Op(1:0:1:1:i0:o1:s0:g1,code->2)`) only at log_v>=1.
         auto describe = [&]() {
@@ -257,7 +260,6 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         } else {
             task_rid = rid;
         }
-        bool is_user_code = !is_fused_op && op->name() && !std::strcmp(op->name(), "code");
         tasks.push_back({task_rid, string(jit_key), describe(), is_user_code});
 
 
@@ -292,7 +294,7 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
             const char* named = op_desc.size() ? op_desc.c_str()
                 : op_kind ? op_kind : "(operator not yet identified)";
             string reason = e.what();
-            bool is_user_code_err = (!is_fused_op && op_kind && !std::strcmp(op_kind, "code"))
+            bool is_user_code_err = is_user_code
                 || reason.find("jt.code source:") != string::npos
                 || reason.find("jt.code header:") != string::npos;
             std::stringstream ss;
