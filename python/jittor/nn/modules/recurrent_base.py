@@ -174,28 +174,189 @@ class RNNBase(jt.Module):
             )
             return ret[0], ret[1]
 
+    @staticmethod
+    def _slice_hidden(hidden, start, end):
+        if isinstance(hidden, (tuple, list)):
+            return tuple(h[start:end] for h in hidden)
+        return hidden[start:end]
+
+    @staticmethod
+    def _concat_hidden(chunks):
+        if isinstance(chunks[0], (tuple, list)):
+            return tuple(jt.concat(part, dim=0) for part in zip(*chunks))
+        return jt.concat(chunks, dim=0)
+
+    @staticmethod
+    def _reorder_batch_hidden(hx, indices):
+        order = (
+            indices.numpy().tolist()
+            if isinstance(indices, jt.Var)
+            else list(indices)
+        )
+        order = [int(i) for i in order]
+        if isinstance(hx, tuple):
+            return tuple(jt.stack([h[:, i] for i in order], dim=1) for h in hx)
+        return jt.stack([hx[:, i] for i in order], dim=1)
+
+    def _call_packed_sequence(self, data, batch_sizes, hidden, suffix):
+        reverse = 'reverse' in suffix
+        offsets = []
+        off = 0
+        for bs in batch_sizes:
+            offsets.append((off, off + bs))
+            off += bs
+
+        if not offsets:
+            out_dim = self.proj_size if (self.mode == 'LSTM' and self.proj_size > 0) else self.hidden_size
+            return jt.zeros((0, out_dim), dtype=data.dtype), hidden
+
+        max_batch = batch_sizes[0]
+        if not reverse:
+            cur_h = hidden
+            prev_bs = max_batch
+            finished = []
+            out_pieces = []
+            for start, end in offsets:
+                bs = end - start
+                if bs < prev_bs:
+                    finished.append(self._slice_hidden(cur_h, bs, prev_bs))
+                    cur_h = self._slice_hidden(cur_h, 0, bs)
+                out_t, cur_h = self.call_rnn_cell(data[start:end], cur_h, suffix)
+                out_pieces.append(out_t)
+                prev_bs = bs
+            finished.append(cur_h)
+            finished.reverse()
+            final_h = self._concat_hidden(finished)
+            return jt.concat(out_pieces, dim=0), final_h
+
+        out_pieces = [None] * len(offsets)
+        last_bs = batch_sizes[-1]
+        cur_h = self._slice_hidden(hidden, 0, last_bs)
+        prev_bs = last_bs
+        for step in range(len(offsets) - 1, -1, -1):
+            start, end = offsets[step]
+            bs = end - start
+            if bs > prev_bs:
+                cur_h = self._concat_hidden([cur_h, self._slice_hidden(hidden, prev_bs, bs)])
+            out_t, cur_h = self.call_rnn_cell(data[start:end], cur_h, suffix)
+            out_pieces[step] = out_t
+            prev_bs = bs
+        return jt.concat(out_pieces, dim=0), cur_h
+
+    def _execute_packed(self, packed, hx=None):
+        from jittor._core.var import device_scope_like
+
+        data = packed.data
+        raw_bs = packed.batch_sizes
+        batch_sizes = [
+            int(v)
+            for v in (raw_bs.numpy().tolist() if isinstance(raw_bs, jt.Var) else list(raw_bs))
+        ]
+        max_batch = batch_sizes[0] if batch_sizes else 0
+        num_directions = 2 if self.bidirectional else 1
+
+        if hx is None:
+            with device_scope_like(data, prefer_reference=True):
+                if self.mode in ['RNN', 'GRU']:
+                    hx = jt.zeros(
+                        (num_directions * self.num_layers, max_batch, self.hidden_size),
+                        dtype=data.dtype,
+                    )
+                elif self.mode == 'LSTM':
+                    h_size = self.proj_size if self.proj_size > 0 else self.hidden_size
+                    hx = (
+                        jt.zeros((num_directions * self.num_layers, max_batch, h_size), dtype=data.dtype),
+                        jt.zeros((num_directions * self.num_layers, max_batch, self.hidden_size), dtype=data.dtype),
+                    )
+        elif packed.sorted_indices is not None:
+            hx = self._reorder_batch_hidden(hx, packed.sorted_indices)
+
+        hidden_n = []
+        layer_data = data
+        for l in range(self.num_layers):
+            if isinstance(hx, tuple):
+                hidden = tuple(h[l * num_directions] for h in hx)
+            else:
+                hidden = hx[l * num_directions]
+
+            output, _hidden = self._call_packed_sequence(layer_data, batch_sizes, hidden, f'l{l}')
+            hidden_n.append(_hidden)
+
+            if self.bidirectional:
+                if isinstance(hx, tuple):
+                    hidden = tuple(h[l * num_directions + 1] for h in hx)
+                else:
+                    hidden = hx[l * num_directions + 1]
+                output_b, _hidden = self._call_packed_sequence(layer_data, batch_sizes, hidden, f'l{l}_reverse')
+                output = jt.concat([output, output_b], dim=-1)
+                hidden_n.append(_hidden)
+
+            if self.dropout > 0 and l < self.num_layers - 1:
+                layer_data = jt.nn.dropout(output, p=self.dropout, is_train=self.is_training())
+            else:
+                layer_data = output
+
+        if isinstance(hx, tuple):
+            hidden_n = tuple(jt.stack(hn, dim=0) for hn in zip(*hidden_n))
+        else:
+            hidden_n = jt.stack(hidden_n, dim=0)
+
+        if packed.unsorted_indices is not None:
+            hidden_n = self._reorder_batch_hidden(hidden_n, packed.unsorted_indices)
+
+        packed_out = type(packed)(
+            layer_data,
+            packed.batch_sizes,
+            packed.sorted_indices,
+            packed.unsorted_indices,
+        )
+        return packed_out, hidden_n
+
     def execute(self, input, hx=None):
-        if self.batch_first:
+        if not isinstance(input, jt.Var) and hasattr(input, "data") and hasattr(input, "batch_sizes"):
+            return self._execute_packed(input, hx)
+
+        is_batched = input.ndim == 3
+        if input.ndim == 2:
+            # PyTorch accepts unbatched 2D inputs (L, H_in) and ignores batch_first.
+            input = input.unsqueeze(1)
+            if hx is not None:
+                if isinstance(hx, tuple):
+                    hx = tuple(h.unsqueeze(1) if h.ndim == 2 else h for h in hx)
+                elif hx.ndim == 2:
+                    hx = hx.unsqueeze(1)
+        elif not is_batched:
+            raise jt.JittorShapeError(
+                f"Expected 2D or 3D input to {self.mode}, got {input.ndim}D input of shape {list(input.shape)}"
+            )
+
+        if is_batched and self.batch_first:
             input = input.permute(1, 0, 2)
 
         num_directions = 2 if self.bidirectional else 1
 
         if hx is None:
-            if self.mode in ['RNN', 'GRU']:
-                hx = jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype)
-            elif self.mode == 'LSTM':
-                h_size = self.proj_size if self.proj_size > 0 else self.hidden_size
-                hx = (jt.zeros((num_directions * self.num_layers, input.shape[1], h_size), dtype=input.dtype),
-                      jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype))
+            from jittor._core.var import device_scope_like
+            with device_scope_like(input, prefer_reference=True):
+                if self.mode in ['RNN', 'GRU']:
+                    hx = jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype)
+                elif self.mode == 'LSTM':
+                    h_size = self.proj_size if self.proj_size > 0 else self.hidden_size
+                    hx = (jt.zeros((num_directions * self.num_layers, input.shape[1], h_size), dtype=input.dtype),
+                          jt.zeros((num_directions * self.num_layers, input.shape[1], self.hidden_size), dtype=input.dtype))
 
         parameters = tuple(self.parameters())
         kernel = select_kernel("rnn", input, hx, self, parameters)
         if kernel is not None:
             output, hidden_n = kernel(input, hx, self, parameters)
-            # batch_first: the input was permuted to (seq,batch,feat) above; permute the
-            # output back to (batch,seq,feat) to match torch (and jittor's own docstring).
-            if self.batch_first:
+            if is_batched and self.batch_first:
                 output = output.permute(1, 0, 2)
+            elif not is_batched:
+                output = output.squeeze(1)
+                if isinstance(hidden_n, tuple):
+                    hidden_n = tuple(h.squeeze(1) for h in hidden_n)
+                else:
+                    hidden_n = hidden_n.squeeze(1)
             return output, hidden_n
         else:
             hidden_n = []
@@ -231,11 +392,14 @@ class RNNBase(jt.Module):
             else:
                 hidden_n = jt.stack(hidden_n, dim=0)
 
-            # batch_first: permute output back to (batch, seq, feat) -- it was computed in
-            # (seq, batch, feat) from the permuted input. h_n/c_n stay (layers*dirs, batch,
-            # hidden) regardless, matching torch.
-            if self.batch_first:
+            if is_batched and self.batch_first:
                 output = output.permute(1, 0, 2)
+            elif not is_batched:
+                output = output.squeeze(1)
+                if isinstance(hidden_n, tuple):
+                    hidden_n = tuple(h.squeeze(1) for h in hidden_n)
+                else:
+                    hidden_n = hidden_n.squeeze(1)
             return output, hidden_n
 
 

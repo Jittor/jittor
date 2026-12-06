@@ -812,6 +812,35 @@ def _grid_sample_2d_bwd_code(x, grid, dout, mode_id, pad_id, align_corners):
     dname = _dtype_name(x.dtype)
     acc_t = "double" if dname == "float64" else "float"
     acc_dtype = "float64" if dname == "float64" else "float32"
+    if acc_t == "float":
+        dispatch_src = f"""
+            if (mode_i == 0 && HW > 0 && HW <= 4096 && oHW >= HW * 2 && oHW >= 1024) {{
+                const int64_t raw_gx = (oHW + threads - 1) / threads;
+                const int64_t gx = raw_gx > 64 ? 64 : raw_gx;
+                const dim3 smem_blocks((unsigned)gx, (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_bwd_smem_k<in0_type><<<smem_blocks, threads, (size_t)HW * sizeof(float)>>>(
+                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW, pad_i, align_i
+                );
+            }} else {{
+                const int64_t raw_gx = (oHW + threads - 1) / threads;
+                const dim3 b_blocks(
+                    (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
+                    (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
+                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
+                    mode_i, pad_i, align_i
+                );
+            }}"""
+    else:
+        dispatch_src = f"""
+            const int64_t raw_gx = (oHW + threads - 1) / threads;
+            const dim3 b_blocks(
+                (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
+                (unsigned)(N > 65535 ? 65535 : N));
+            _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
+                in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
+                mode_i, pad_i, align_i
+            );"""
     dx_acc, dgrid = jt.code(
         [list(x.shape), list(grid.shape)],
         [acc_dtype, grid.dtype],
@@ -832,23 +861,7 @@ def _grid_sample_2d_bwd_code(x, grid, dout, mode_id, pad_id, align_corners):
             const int mode_i = (int)data["mode"];
             const int pad_i = (int)data["pad"];
             const int align_i = (int)data["align"];
-            {"if (mode_i == 0 && HW > 0 && HW <= 4096 && oHW >= HW * 2 && oHW >= 1024) {" if acc_t == "float" else "if (false) {"}
-                const int64_t raw_gx = (oHW + threads - 1) / threads;
-                const int64_t gx = raw_gx > 64 ? 64 : raw_gx;
-                const dim3 smem_blocks((unsigned)gx, (unsigned)(N > 65535 ? 65535 : N));
-                _jt_grid_sample_2d_bwd_smem_k<in0_type><<<smem_blocks, threads, (size_t)HW * sizeof(float)>>>(
-                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW, pad_i, align_i
-                );
-            }} else {{
-                const int64_t raw_gx = (oHW + threads - 1) / threads;
-                const dim3 b_blocks(
-                    (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
-                    (unsigned)(N > 65535 ? 65535 : N));
-                _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
-                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
-                    mode_i, pad_i, align_i
-                );
-            }}
+            {dispatch_src}
             CHECK(0 == cudaGetLastError());
         }}
         """,

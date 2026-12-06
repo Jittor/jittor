@@ -38,9 +38,48 @@ def _peel_pending_nhwc_to_nchw(x):
         return None
     return src
 
+def _compute_output_padding(input_spatial, output_size, stride, padding, kernel_size, num_spatial_dims, dilation):
+    """Compute effective output_padding from PyTorch's ``output_size`` argument."""
+    if output_size is None:
+        return None
+    output_size = tuple(int(v) for v in output_size)
+    if len(output_size) == num_spatial_dims + 2:
+        output_size = output_size[2:]
+    elif len(output_size) == num_spatial_dims + 1:
+        output_size = output_size[1:]
+    elif len(output_size) != num_spatial_dims:
+        raise ValueError(
+            f"requested an output size with {len(output_size)} dimensions, "
+            f"but expected {num_spatial_dims}, {num_spatial_dims + 1}, or {num_spatial_dims + 2}"
+        )
+    min_sizes = []
+    max_sizes = []
+    for d in range(num_spatial_dims):
+        dim_size = (
+            (int(input_spatial[d]) - 1) * int(stride[d])
+            - 2 * int(padding[d])
+            + int(dilation[d]) * (int(kernel_size[d]) - 1)
+            + 1
+        )
+        min_sizes.append(dim_size)
+        max_sizes.append(dim_size + int(stride[d]) - 1)
+    for d in range(num_spatial_dims):
+        size = output_size[d]
+        if size < min_sizes[d] or size > max_sizes[d]:
+            raise ValueError(
+                f"requested an output size of {list(output_size)}, but valid sizes range "
+                f"from {min_sizes} to {max_sizes} (for an input of {list(input_spatial)})"
+            )
+    return tuple(output_size[d] - min_sizes[d] for d in range(num_spatial_dims))
+
+
 def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
     if bias is False:
         bias = None
+    if input.dim() == 3:
+        return conv_transpose(
+            input.unsqueeze(0), weight, bias, stride, padding, output_padding, groups, dilation
+        ).squeeze(0)
     if groups == 1:
         x = input
         if x.dim() != 4:
@@ -179,18 +218,18 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         if kernel is not None:
             return kernel(input, weight, bias, stride, padding, output_padding,
                           dilation, groups)
-        shape = [N,G,oc//G,CpG,oh,ow,h,w]
+        shape = [N, G, CpG, o, H, W, h, w]
         # Match the other native contractions: internal multiply/reduce
         # obeys the contraction AMP policy, not public scalar arithmetic.
         with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
             xx = input.reindex(shape, [
                 'i0',
-                f'i1*{oc//G}+i2',
+                f'i1*{CpG}+i2',
                 'i4',
                 'i5'
             ])
             ww = weight.reindex(shape, [
-                f'i1*{oc//G}+i2',
+                f'i1*{CpG}+i2',
                 'i3',
                 'i6',
                 'i7'
@@ -198,7 +237,7 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
             ww.compile_options = xx.compile_options = {"G":G,"C":C}
             y = (ww*xx).reindex_reduce("add", out_shape, [
                 'i0', # Nid
-                f'i1*{CpG}+i3', # Gid
+                f'i1*{o}+i3', # output channel in group
                 f'i4*{stride[0]}-{padding[0]}+i6*{dilation[0]}', # Hid+Khid
                 f'i5*{stride[1]}-{padding[1]}+i7*{dilation[1]}', # Wid+KWid
             ])
@@ -209,6 +248,10 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
 
 
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if input.dim() == 4:
+        return conv_transpose3d(
+            input.unsqueeze(0), weight, bias, stride, padding, output_padding, groups, dilation
+        ).squeeze(0)
     x = input
     if x.dim() != 5:
         raise jt.JittorShapeError(f'Expected 5D input to conv_transpose3d, but got input of size: {list(x.shape)}')
@@ -330,6 +373,10 @@ def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_paddi
         >>> w = jt.randn(8, 16, 3)
         >>> y = nn.conv_transpose1d(x, w, stride=2)
     '''
+    if input.dim() == 2:
+        return conv_transpose1d(
+            input.unsqueeze(0), weight, bias, stride, padding, output_padding, groups, dilation
+        ).squeeze(0)
     if input.dim() != 3:
         raise jt.JittorShapeError(f'Expected 3D input to conv_transpose1d, but got input of size: {list(input.shape)}')
     if weight.dim() != 3:
