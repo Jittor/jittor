@@ -1251,3 +1251,23 @@ def test_pointwise_spatial_mean_replay_live_input_weight_bias(dtype):
         for old,expected in saved:
             np.testing.assert_array_equal(old.float().cpu().numpy(),expected)
         assert run.stats['replayed'] > 0
+
+
+def test_hip_fp32_depthwise_conv1d_short_filter():
+    from jittor.backends.rocm.kernels import convolution
+
+    rng = np.random.default_rng(47)
+    x = rng.integers(-8, 9, (2, 17, 64)).astype('float32') / 16
+    w = rng.integers(-8, 9, (17, 1, 4)).astype('float32') / 16
+    b = rng.integers(-8, 9, (17,)).astype('float32') / 16
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(x, ((0, 0), (0, 0), (3, 3))), 4, axis=-1)
+    want = (windows * w[None]).sum(-1) + b[None, :, None]
+    with torch.no_grad(), mock.patch.object(
+            convolution, '_depthwise_conv2d', wraps=convolution._depthwise_conv2d) as called:
+        # The input axes match the projected activation layout used by Mamba.
+        sample = torch.tensor(x.transpose(0, 2, 1).copy(), device='cuda').transpose(1, 2)
+        y = torch.nn.functional.conv1d(sample, torch.tensor(w, device='cuda'),
+                                      torch.tensor(b, device='cuda'), padding=3, groups=17)
+        assert_torch_rocm_tensor(y)
+        assert called.call_count == 1
+        np.testing.assert_array_equal(y.cpu().numpy(), want)

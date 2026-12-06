@@ -13,13 +13,18 @@ from jittor.nn.functional._amp import bias_for_compute_dtype, prefers_half
 def _depthwise_shape(x, weight, bias, stride, padding, dilation, groups, enabled):
     # The grouped fallback also handles channel multipliers, AMP, and autograd.
     dtype = dtype_name(x.dtype)
-    if (not enabled or jt.flags.amp_reg or dtype not in ('float16', 'bfloat16')
+    if (not enabled or jt.flags.amp_reg or dtype not in ('float16', 'bfloat16', 'float32')
             or x.ndim != 4 or weight.ndim != 4 or dtype_name(weight.dtype) != dtype
             or groups <= 1 or groups != x.shape[1] or tuple(weight.shape[:2]) != (groups, 1)
             or (bias is not None and (tuple(bias.shape) != (groups,) or dtype_name(bias.dtype) != dtype))
             or _output_requires_grad(x, weight, bias)):
         return None
     kh, kw = weight.shape[-2:]
+    # Conv1d lowers to 2-D with a singleton spatial axis. Keep FP32 2-D
+    # filtering on its existing provider, and reserve this path for short taps.
+    if dtype == 'float32' and not (
+            kw == x.shape[-1] == 1 and padding[1] == 0 and 1 < kh <= 9):
+        return None
     if not (0 < kh * kw <= 49 and kh > 0 and kw > 0
             and all(0 < size <= 2147483647 for size in x.shape)
             and all(0 < step <= 2147483647 for steps in (stride, dilation) for step in steps)

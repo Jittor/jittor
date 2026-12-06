@@ -1016,3 +1016,97 @@ def test_rocm_real_fft_preserves_gradients():
         hx, = torch.autograd.grad((gx * weights).sum(), x)
         np.testing.assert_allclose(gx.detach().cpu().numpy(), 2 * values, atol=3e-5, rtol=3e-5)
         np.testing.assert_allclose(hx.cpu().numpy(), 2 * values[::-1], atol=3e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize('name,kw', [('silu', {}), ('softplus', {'beta': 1.5}),
+                                      ('gelu', {}), ('gelu', {'approximate': 'tanh'})])
+def test_hip_dense_activation_double_backward(name, kw):
+    raw = np.random.default_rng(425).uniform(-2, 2, (4, 37)).astype('float32')
+    x = torch.tensor(raw, device='cuda', requires_grad=True)
+    seed = torch.tensor(np.cos(raw), device='cuda', requires_grad=True)
+    op = 'nn.gelu.training' if name == 'gelu' else 'nn.' + name
+    fn = getattr(torch.nn.functional, name)
+    with jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        assert select_kernel(op, x, **kw) is not None
+        y = fn(x, **kw)
+        (dx,) = torch.autograd.grad(y, (x,), seed, create_graph=True)
+        h, mix = torch.autograd.grad(dx.sum(), (x, seed))
+        with override_kernel(op, 'rocm', None):
+            ref = fn(x, **kw)
+            (dref,) = torch.autograd.grad(ref, (x,), seed, create_graph=True)
+            href, mixref = torch.autograd.grad(dref.sum(), (x, seed))
+        for a, b in [(y, ref), (dx, dref), (h, href), (mix, mixref)]:
+            assert_torch_rocm_tensor(a)
+            np.testing.assert_allclose(a.detach().cpu().numpy(), b.detach().cpu().numpy(),
+                                       rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize('kind', ['silu', 'gelu'])
+@pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16])
+def test_hip_gated_activation_rounds_before_multiply(kind, dtype):
+    from jittor._runtime.dispatch import try_dispatch
+
+    raw = np.random.default_rng(31).normal(size=(7, 32)).astype('float32')
+    with torch.no_grad(), jt.flag_scope(backend_fallback='error'):
+        x = torch.tensor(raw, dtype=dtype, device='cuda')
+        g, v = x[..., :16], x[..., 16:]
+        if kind == 'silu':
+            out = try_dispatch('nn.silu_and_mul.split', g, v)
+            fn = torch.nn.functional.silu
+        else:
+            out = try_dispatch('nn.gelu_and_mul.inference', g, v, dense_gate=False)
+            fn = lambda g: torch.nn.functional.gelu(g, approximate='tanh')
+        assert out is not None
+        ref = fn(g.contiguous()).float().cpu().numpy() * v.float().cpu().numpy()
+        ref = torch.tensor(ref, device='cuda', dtype=dtype).float().cpu().numpy()
+        assert_torch_rocm_tensor(out)
+        np.testing.assert_array_equal(out.float().cpu().numpy(), ref)
+
+
+def test_hip_swiglu_split_double_backward():
+    from jittor._runtime.dispatch import try_dispatch
+
+    raw = np.linspace(-2, 2, 153, dtype='float32').reshape(3, 51)
+    g = torch.tensor(raw, device='cuda', requires_grad=True)
+    v = torch.tensor(raw[::-1].copy(), device='cuda', requires_grad=True)
+    seed = torch.tensor(np.cos(raw), device='cuda', requires_grad=True)
+    y = try_dispatch('nn.silu_and_mul.split', g, v)
+    assert y is not None
+    ref = g * g.sigmoid() * v
+    def derivatives(out):
+        dg, dv = torch.autograd.grad(out, (g, v), seed, create_graph=True)
+        return (dg, dv, *torch.autograd.grad((dg + dv).sum(), (g, v, seed)))
+    for actual, expected in zip(derivatives(y), derivatives(ref)):
+        assert_torch_rocm_tensor(actual)
+        np.testing.assert_allclose(actual.detach().cpu().numpy(), expected.detach().cpu().numpy(),
+                                   rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize('width', [14,32])
+@pytest.mark.parametrize('interleaved', [True,False])
+def test_hip_rope_view_and_broadcast_factors(width, interleaved):
+    from jittor._runtime.dispatch import try_dispatch
+
+    rng = np.random.default_rng(396)
+    with torch.no_grad(), jt.flag_scope(backend_fallback='error', keep_graph=2):
+        def tensor(shape):
+            return torch.tensor(rng.normal(size=shape).astype('float32'), device='cuda')
+        x = tensor((2,5,3,width)).transpose(1,2)
+        c, s = tensor((5,width)), tensor((5,width))
+        if interleaved:
+            y = try_dispatch('nn.interleaved_rope.inference', x, c, s)
+            ref_rot = torch.stack((-x[...,1::2], x[...,::2]), dim=-1).reshape(x.shape)
+        else:
+            y = try_dispatch('nn.neox_rope.inference', x, c, s)
+            ref_rot = torch.cat((-x[...,width//2:], x[...,:width//2]), dim=-1)
+            prefix = tensor((2,3,2,width))
+            merged = try_dispatch('nn.neox_rope_concat.inference', prefix, y)
+            assert merged is not None
+        assert y is not None
+        ref = x * c + ref_rot * s
+        assert_torch_rocm_tensor(y)
+        np.testing.assert_allclose(y.cpu().numpy(), ref.cpu().numpy(), rtol=1e-6, atol=1e-6)
+        if not interleaved:
+            assert_torch_rocm_tensor(merged)
+            np.testing.assert_allclose(merged.cpu().numpy(), torch.cat((prefix, ref), dim=2).cpu().numpy(),
+                                       rtol=1e-6, atol=1e-6)

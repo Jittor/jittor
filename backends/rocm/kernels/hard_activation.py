@@ -55,18 +55,14 @@ def hardsigmoid(x):
 
 
 def silu(x):
-    # Keep inexpensive activations on the single CodeOp. For large dense
-    # operands, constructing the scalar expression lets the ordinary fuser
-    # absorb an adjacent consumer (for example the public gate product),
-    # without recognizing its caller. The crossover was measured with both
-    # standalone and consumer timings, including unaligned element counts.
-    if (x.numel() < (1 << 21) or not x._storage_is_contiguous()
-            or x._storage_offset()):
+    # Keep the scalar/layout-aware path for small or offset tensors. For a
+    # dense gate, the multiply frontend can replace the unexecuted activation
+    # with a single rounded SwiGLU launch.
+    if not x._storage_is_contiguous() or x._storage_offset() or x.numel() < 1024:
         return hard_activation(x, 'silu')
-    wide = jt.unary(x, 'float32')
-    neg = jt.unary(wide, 'negative')
-    denominator = jt.binary(jt.unary(neg, 'exp'), 1., 'add')
-    value = jt.binary(wide, denominator, 'divide')
-    # The public activation rounds to its own dtype even when the result
-    # remains in registers inside the consumer's generated kernel.
-    return _stop_grad_outputs(jt.unary(value, dtype_name(x.dtype)))
+    from .pointwise import activation
+
+    out = activation(x, ('silu',))
+    out._jt_silu_operand = (x, x.var_ptr, x._saved_storage_version(),
+                            out.var_ptr, out._saved_storage_version())
+    return out

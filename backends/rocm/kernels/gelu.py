@@ -3,6 +3,8 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 
+from .pointwise import activation, dense
+
 
 def supported(x, approximate='none'):
     return (isinstance(x,jt.Var) and approximate == 'tanh'
@@ -44,14 +46,13 @@ __global__ static void hip_gelu_vector(const in0_type* x, out0_type* y, unsigned
     const unsigned start = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned packs = n / gelu_pack;
     for (unsigned i = start; i < packs; i += stride) {
-        alignas(gelu_alignment) in0_type input[gelu_pack];
-        alignas(gelu_alignment) out0_type output[gelu_pack];
-        __builtin_memcpy(input, __builtin_assume_aligned(x + i * gelu_pack, gelu_alignment),
-                         gelu_alignment);
+        const uint4 input = reinterpret_cast<const uint4*>(x)[i];
+        uint4 output;
+        const auto* values = reinterpret_cast<const in0_type*>(&input);
+        auto* result = reinterpret_cast<out0_type*>(&output);
         #pragma unroll
-        for (unsigned lane = 0; lane < gelu_pack; ++lane) output[lane] = gelu_value(input[lane]);
-        __builtin_memcpy(__builtin_assume_aligned(y + i * gelu_pack, gelu_alignment), output,
-                         gelu_alignment);
+        for (unsigned lane = 0; lane < gelu_pack; ++lane) result[lane] = gelu_value(values[lane]);
+        reinterpret_cast<uint4*>(y)[i] = output;
     }
     const unsigned tail = packs * gelu_pack;
     if (start < n - tail) y[tail + start] = gelu_value(x[tail + start]);
@@ -79,3 +80,11 @@ def gelu(x, approximate='none'):
         return None
     return _stop_grad_outputs(jt.code(x.shape,x.dtype,[x],cuda_header=_HEADER,
         cuda_src=_SOURCE,backend='rocm'))
+
+
+def supports_training(x, approximate='none'):
+    return approximate in ('none', 'tanh') and dense(x) and _output_requires_grad(x)
+
+
+def gelu_training(x, approximate='none'):
+    return activation(x, ('gelu_tanh' if approximate == 'tanh' else 'gelu_exact',))

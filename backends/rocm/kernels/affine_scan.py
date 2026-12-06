@@ -16,24 +16,32 @@ __device__ static void compose_affine_prefix(float* scale, float* bias, int dst,
     bias[dst] = __fadd_rn(__fmul_rn(right_scale, bias[src]), bias[dst]);
 }
 
-template<unsigned affine_lanes>
+template<unsigned affine_lanes, unsigned pack = 1>
 __global__ static void affine_prefix_rows(const float* in_scale, const float* in_bias,
     float* out_scale, float* out_bias, unsigned rows, unsigned length, unsigned inner) {
-    extern __shared__ float storage[];
+    extern __shared__ __align__(16) float storage[];
     const unsigned tile_size = length * affine_lanes;
     float* scale = storage;
     float* bias = storage + tile_size;
-    for (unsigned i = threadIdx.x; i < tile_size; i += blockDim.x) {
+    for (unsigned i = threadIdx.x * pack; i < tile_size; i += blockDim.x * pack) {
         const unsigned lane = i % affine_lanes;
         const unsigned time = i / affine_lanes;
         const unsigned row = blockIdx.x * affine_lanes + lane;
         if (row < rows) {
             const unsigned pos = (row / inner * length + time) * inner + row % inner;
-            scale[i] = in_scale[pos];
-            bias[i] = in_bias[pos];
+            if constexpr (pack == 4) {
+                *reinterpret_cast<float4*>(scale + i) = *reinterpret_cast<const float4*>(in_scale + pos);
+                *reinterpret_cast<float4*>(bias + i) = *reinterpret_cast<const float4*>(in_bias + pos);
+            } else {
+                scale[i] = in_scale[pos];
+                bias[i] = in_bias[pos];
+            }
         } else {
-            scale[i] = 1.0f;
-            bias[i] = 0.0f;
+            #pragma unroll
+            for (unsigned j = 0; j < pack; ++j) {
+                scale[i + j] = 1.0f;
+                bias[i + j] = 0.0f;
+            }
         }
     }
     __syncthreads();
@@ -58,14 +66,19 @@ __global__ static void affine_prefix_rows(const float* in_scale, const float* in
         }
         __syncthreads();
     }
-    for (unsigned i = threadIdx.x; i < tile_size; i += blockDim.x) {
+    for (unsigned i = threadIdx.x * pack; i < tile_size; i += blockDim.x * pack) {
         const unsigned lane = i % affine_lanes;
         const unsigned time = i / affine_lanes;
         const unsigned row = blockIdx.x * affine_lanes + lane;
         if (row < rows) {
             const unsigned pos = (row / inner * length + time) * inner + row % inner;
-            out_scale[pos] = scale[i];
-            out_bias[pos] = bias[i];
+            if constexpr (pack == 4) {
+                *reinterpret_cast<float4*>(out_scale + pos) = *reinterpret_cast<const float4*>(scale + i);
+                *reinterpret_cast<float4*>(out_bias + pos) = *reinterpret_cast<const float4*>(bias + i);
+            } else {
+                out_scale[pos] = scale[i];
+                out_bias[pos] = bias[i];
+            }
         }
     }
 }
@@ -84,8 +97,14 @@ const unsigned rows = in0->num / length;
 // Narrower row tiles for medium-length scans reduce LDS per block
 // while aligning each tile with the contiguous inner dimension.
 if ({'true' if narrow_tile else 'false'} && length > 32 && length <= 64 && inner % 16 == 0 && rows >= 4096) {{
-    affine_prefix_rows<16><<<(rows+15)/16, 256, 2 * 16 * length * sizeof(float)>>>(
-        in0_p, in1_p, out0_p, out1_p, rows, length, inner);
+    const auto addresses = reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)
+        | reinterpret_cast<uintptr_t>(out0_p) | reinterpret_cast<uintptr_t>(out1_p);
+    if ((addresses & 15) == 0)
+        affine_prefix_rows<16, 4><<<(rows+15)/16, 256, 2 * 16 * length * sizeof(float)>>>(
+            in0_p, in1_p, out0_p, out1_p, rows, length, inner);
+    else
+        affine_prefix_rows<16><<<(rows+15)/16, 256, 2 * 16 * length * sizeof(float)>>>(
+            in0_p, in1_p, out0_p, out1_p, rows, length, inner);
 }} else {{
     affine_prefix_rows<32><<<(rows+31)/32, 256, 2 * 32 * length * sizeof(float)>>>(
         in0_p, in1_p, out0_p, out1_p, rows, length, inner);

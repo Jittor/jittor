@@ -461,3 +461,88 @@ def test_where_noncontiguous_values():
     for value, expected in zip(jt.where(mask), np.where(raw.T)):
         assert value.sync(True).location() == 'device'
         np.testing.assert_array_equal(value.numpy(), expected)
+
+
+@pytest.mark.parametrize('kind,op,kwargs', [
+    ('silu', 'nn.silu', {}),
+    ('softplus', 'nn.softplus', dict(beta=1.25, threshold=2.5)),
+    ('gelu', 'nn.gelu.training', dict(approximate='none')),
+    ('gelu', 'nn.gelu.training', dict(approximate='tanh')),
+])
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+def test_hip_dense_activation_vjp(kind, op, kwargs, dtype):
+    from jittor._runtime.dispatch import override_kernel
+
+    raw = np.linspace(-3., 3., 1031, dtype=np.float32)
+    if kind == 'softplus':
+        raw[:3] = [1.99, 2., 2.01]  # below, on, and above the strict threshold
+    x = jt.array(raw).cast(dtype).start_grad()
+    seed = jt.array(np.cos(raw)).cast(dtype).stop_grad()
+    fn = getattr(jt.nn, kind)
+    with jt.flag_scope(backend_fallback='error'):
+        assert select_kernel(op, x, **kwargs) is not None
+        y = fn(x, **kwargs)
+        dy = jt.grad((y * seed).sum(), x, retain_graph=True)
+        with override_kernel(op, 'rocm', None):
+            ref = fn(x, **kwargs)
+            dref = jt.grad((ref * seed).sum(), x)
+        assert y.sync().location() == dy.sync().location() == 'device'
+        for a, b in [(y, ref), (dy, dref)]:
+            np.testing.assert_allclose(a.float32().numpy(), b.float32().numpy(),
+                                       rtol=0.012, atol=0.001)
+
+
+@pytest.mark.parametrize('width', [13, 16])
+def test_hip_swiglu_packed_forward_and_backward(width):
+    from jittor._runtime.dispatch import override_kernel
+
+    x = jt.array(np.linspace(-2, 2, 6 * width, dtype=np.float32).reshape(3, -1)).start_grad()
+    assert select_kernel('nn.silu_and_mul', x) is not None
+    y = jt.nn.silu_and_mul(x)
+    grad = jt.grad(y.sum(), x)
+    with override_kernel('nn.silu_and_mul', 'rocm', None):
+        ref = jt.nn.silu_and_mul(x)
+        dref = jt.grad(ref.sum(), x)
+    assert y.sync().location() == grad.sync().location() == 'device'
+    np.testing.assert_allclose(y.numpy(), ref.numpy(), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad.numpy(), dref.numpy(), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize('dtype,width,span', [('float32',32,16), ('bfloat16',24,16), ('float16',14,10)])
+def test_hip_indexed_rope_gqa_partial_head(dtype, width, span):
+    from jittor._runtime.dispatch import override_kernel
+
+    rng = np.random.default_rng(391)
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error'):
+        p = jt.array(np.array([3, -1, 0], dtype=np.int32))
+        q, k, cache = [jt.array(rng.normal(size=s).astype('float32')).cast(dtype)
+                       for s in ((3,2*width), (3,width), (5,span))]
+        op = 'nn.rotary_embedding.inference'
+        kw = dict(head_size=width, rotary_dim=span, is_neox_style=True)
+        assert select_kernel(op, p, q, k, cache, **kw) is not None
+        y = jt.nn.rotary_embedding(p, q, k, cache, width, True, span)
+        with override_kernel(op, 'rocm', None):
+            ref = jt.nn.rotary_embedding(p, q, k, cache, width, True, span)
+        for a, b in zip(y, ref):
+            assert a.sync().location() == 'device' and a.dtype == b.dtype
+            np.testing.assert_allclose(a.float32().numpy(), b.float32().numpy(), rtol=1e-6, atol=2e-6)
+
+
+def test_hip_partial_rope_prefix_and_tail():
+    from jittor._runtime.dispatch import override_kernel
+
+    rng = np.random.default_rng(54)
+    with jt.no_grad():
+        args = [jt.array(rng.normal(size=s).astype('float32'))
+                for s in ((2,3,5,24), (2,3,5,24), (3,16), (3,16))]
+        op = 'nn.partial_rotary_embedding.inference'
+        kw = dict(prefix_tokens=2, rotary_dim=16)
+        assert select_kernel(op, *args, **kw) is not None
+        a, b = jt.nn.partial_rotary_embedding_cuda(*args, **kw)
+        for out, raw in zip((a,b), args):
+            assert out.sync().location() == 'device'
+            expected = raw.numpy().copy()
+            part = expected[..., 2:, :16].copy()
+            expected[..., 2:, :16] = part * args[2].numpy() + np.concatenate(
+                (-part[..., 8:], part[..., :8]), axis=-1) * args[3].numpy()
+            np.testing.assert_allclose(out.numpy(), expected, rtol=1e-6, atol=1e-6)

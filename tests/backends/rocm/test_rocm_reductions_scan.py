@@ -41,7 +41,7 @@ def test_materialized_reductions_match_full_fp64_oracle(axes, keep, mean):
         np.testing.assert_array_equal(x.numpy(),raw)
 
 
-@pytest.mark.parametrize('length,inner', [(48,16), (64,32), (65,16), (64,17)])
+@pytest.mark.parametrize('length,inner', [(48,16), (64,16), (64,32), (65,16), (64,17)])
 def test_affine_prefix_tree_aligned_rows(length, inner):
     from jittor.backends.rocm.kernels.affine_scan import affine_scan
     rng = np.random.default_rng(151)
