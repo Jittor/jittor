@@ -188,18 +188,21 @@ def _consume_prefix_in_state_dict_if_present(state_dict, prefix):
             metadata[renamed] = metadata.pop(key)
 
 
-def _conv_transpose2d_execute(self, x):
-    if (jt.flags.no_grad and not jt.flags.amp_reg
+def _conv_transpose2d_execute(self, x, output_size=None):
+    if (output_size is None
+            and jt.flags.no_grad and not jt.flags.amp_reg
             and self.groups == 1 and self.stride == self.kernel_size
             and self.padding == (0, 0) and self.output_padding == (0, 0)
             and self.dilation == (1, 1)
-            and isinstance(x, jt.Var) and x._is_pending_contiguous()):
+            and isinstance(x, jt.Var) and x.dim() == 4 and x._is_pending_contiguous()):
         return jt.nn.conv_transpose(
             x, self.weight, self.bias,
             self.stride, self.padding, self.output_padding,
             self.groups, self.dilation,
         )
-    return type(self)._torch_native_ct2d_execute(self, x)
+    if output_size is None:
+        return type(self)._torch_native_ct2d_execute(self, x)
+    return type(self)._torch_native_ct2d_execute(self, x, output_size=output_size)
 
 
 def _bind_conv_transpose2d(nn):

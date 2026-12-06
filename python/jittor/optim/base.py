@@ -322,7 +322,7 @@ class Optimizer(object):
         _realign_state_buffers(self.param_groups)
         grads = []
         for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
+            for p, g in zip(pg["params"], pg.get("grads") or ()):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 grads.append(g)
         if len(grads) == 0: return
@@ -689,7 +689,7 @@ class Optimizer(object):
         self.pre_step(loss, retain_graph)
         for pg in self.param_groups:
             lr = pg.get("lr", self.lr)
-            for p, g in zip(pg["params"], pg["grads"]):
+            for p, g in zip(pg["params"], pg.get("grads") or ()):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 _update_preserve_dtype(p, p - g * lr)
         self.post_step()
@@ -697,7 +697,7 @@ class Optimizer(object):
     def _build_grad_map(self):
         _grad_map = {}
         for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
+            for p, g in zip(pg["params"], pg.get("grads") or ()):
                 if not _grad_matches_param(p, g):
                     continue
                 _grad_map[id(p)] = g

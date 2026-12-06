@@ -293,6 +293,28 @@ def _norm_pool_tuple(value, ndim, name):
     return (v,) * ndim
 
 
+def _max_pool2d(input, kernel_size, stride=None, padding=0, dilation=1,
+                ceil_mode=False, return_indices=False):
+    from jittor._core.var import device_scope_like
+    from jittor.nn.functional.pooling.entrypoints import max_pool2d as _native_max_pool2d
+    unbatched = (input.ndim == 3)
+    x = input.unsqueeze(0) if unbatched else input
+    ks = _norm_pool_tuple(kernel_size, 2, "kernel_size")
+    st = _norm_pool_tuple(stride, 2, "stride") if stride is not None else None
+    pd = _norm_pool_tuple(padding, 2, "padding")
+    dl = _norm_pool_tuple(dilation, 2, "dilation") if dilation is not None else 1
+    with device_scope_like(input):
+        out = _native_max_pool2d(
+            x, ks, stride=st, padding=pd, dilation=dl,
+            return_indices=bool(return_indices), ceil_mode=bool(ceil_mode),
+        )
+    if unbatched:
+        if return_indices:
+            return out[0].squeeze(0), out[1].squeeze(0)
+        return out.squeeze(0)
+    return out
+
+
 def _max_pool3d(input, kernel_size, stride=None, padding=0, dilation=1,
                 ceil_mode=False, return_indices=False):
     from jittor._core.var import device_scope_like
@@ -1036,6 +1058,7 @@ def _install_functional(ctx):
         F.threshold = _threshold
     if not hasattr(F, "max_pool1d"):
         F.max_pool1d = _max_pool1d
+    F.max_pool2d = _max_pool2d
     F.max_pool3d = _max_pool3d
     if not hasattr(F, "max_unpool2d"):
         F.max_unpool2d = _max_unpool2d
@@ -1108,7 +1131,7 @@ def _install_functional(ctx):
     })
 
     register_api_bindings(F, 'torch.nn.functional',
-        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
+        ('adaptive_avg_pool1d', 'adaptive_avg_pool3d', 'avg_pool1d', 'celu', 'celu_', 'cross_entropy', 'ctc_loss', 'dropout1d', 'elu_', 'embedding', 'gelu', 'gumbel_softmax', 'hardtanh', 'hardtanh_', 'interpolate', 'layer_norm', 'leaky_relu_', 'linear', 'log_softmax', 'logsigmoid', 'max_pool1d', 'max_pool2d', 'max_pool3d', 'max_unpool2d', 'max_unpool3d', 'pixel_shuffle', 'pixel_unshuffle', 'poisson_nll_loss', 'relu', 'rms_norm', 'rrelu_', 'selu', 'selu_', 'softmax', 'softmin', 'tanhshrink', 'threshold', 'triplet_margin_loss') + tuple(()),
         Fidelity.APPROXIMATE, 'Native neural-network mathematics with Torch argument adaptation; dtype, backend, and optional parameter restrictions apply')
     register_api_bindings(F, "torch.nn.functional",
         ("binary_cross_entropy", "cosine_embedding_loss", "gaussian_nll_loss",

@@ -265,28 +265,33 @@ def cumprod(x,dim=None):
         res = _BACKEND_SCAN(x, int(dim), True)
         if res is not None:
             return res
-    mag = jt.abs(x)
-    is_zero = (mag == 0)
-    mag_safe = jt.ternary(is_zero, jt.ones_like(mag), mag)
-    mag_cp = jt.exp(jt.misc.cumsum(jt.log(mag_safe), dim=dim))
-    zero_seen = jt.misc.cumsum(is_zero.int32(), dim=dim) > 0
-    mag_cp = jt.ternary(zero_seen, jt.zeros_like(mag_cp), mag_cp)
-    sign = (
-        1 - 2 * (jt.misc.cumsum((x < 0).int32(), dim=dim) % 2)
-    ).float32()
-    out = sign * mag_cp
-    # Back to the input's dtype for the two half types. `jt.exp` is on the
-    # white list (`src/type/nano_string.cc`) so it answers in float32 whatever
-    # it was given, and `sign` is float32 outright, so a float16 input came out
-    # of here as a float32 -- a silent widening in the middle of a half model,
-    # where torch 2.13 returns float16 for a float16 input on both devices.
-    # The narrowing also restores torch's overflow: the magnitudes are carried
-    # through exp/log in float32, so a product that leaves float16's range came
-    # back finite here where torch gives `inf`.
+    # Exact O(log L) Hillis-Steele parallel prefix product: preserves exact
+    # forward values and arbitrary-order derivatives at zeros, negatives,
+    # integers, and complex inputs without log/exp rounding or zero-masking
+    # gradient loss.
     from jittor._core.dtypes import dtype_name as _dtype_name
-    if _dtype_name(x.dtype) in ("float16", "bfloat16"):
-        return out.cast(x.dtype)
-    return out
+    from jittor._core.var import device_scope_like
+    L = int(x.shape[dim])
+    if L <= 1:
+        return x.clone()
+    dname = _dtype_name(x.dtype)
+    is_complex = dname in ("complex64", "complex128")
+    one_dtype = ("float32" if dname == "complex64" else "float64") if is_complex else x.dtype
+    y = x
+    step = 1
+    with device_scope_like(x, prefer_reference=True):
+        while step < L:
+            pad_shape = list(y.shape)
+            pad_shape[dim] = step
+            ones = jt.ones(pad_shape, dtype=one_dtype).stop_grad()
+            if is_complex:
+                ones = ones.cast(y.dtype).stop_grad()
+            sl = [slice(None)] * y.ndim
+            sl[dim] = slice(0, L - step)
+            shifted = jt.concat([ones, y[tuple(sl)]], dim=dim)
+            y = y * shifted
+            step *= 2
+    return y
 
 
 _CumMax = _collections.namedtuple("cummax", ["values", "indices"])

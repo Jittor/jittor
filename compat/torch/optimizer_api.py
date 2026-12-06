@@ -16,6 +16,7 @@ from .optimizer_state import (
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE, _NATIVE_TO_TORCH_STATE,
     _adagrad_step_tensor, _native_optimizer_buffer, _torch_optimizer_kind,
     _load_custom_parameter_state, _optimizer_extra_state, _uses_native_state,
+    _restore_state_buffer, _rmsprop_state_enabled,
 )
 from jittor.optim.algorithms.sgd import (
     MOMENTUM_INITIALIZED as _MOMENTUM_INITIALIZED,
@@ -222,9 +223,9 @@ def _state_dict_torch(self):
                 param_ids[id(p)] = pid
             params.append(pid)
         for k, v in pg.items():
-            if k in ("params", "grads", "m", "values", "v", "d",
-                     "pre_grad", "_torch_steps", "_adagrad_steps",
-                     "_torch_adam_params", _MOMENTUM_INITIALIZED):
+            if k in ("params", "grads", "m", "values", "v", "d", "pre_grad",
+                     "grad_avgs", "momentum_buffers", "_torch_steps",
+                     "_adagrad_steps", "_torch_adam_params", _MOMENTUM_INITIALIZED):
                 continue
             group[k] = v
         group.setdefault("lr", pg.get("lr", getattr(self, "lr", 0.0)))
@@ -282,6 +283,8 @@ def _state_dict_torch(self):
                     entry["momentum_buffer"] = pg["values"][i]
             else:
                 for native, torch_key in _NATIVE_TO_TORCH_STATE.get(kind, {}).items():
+                    if kind == "rmsprop" and not _rmsprop_state_enabled(pg, torch_key):
+                        continue
                     if native in pg and i < len(pg[native]):
                         entry[torch_key] = pg[native][i]
                 # A parameter with no native buffer keeps no state entry,
@@ -413,7 +416,7 @@ def _load_state_dict_torch(self, state_dict):
             flags = _momentum_initialized_flags(pg)
             for i in range(len(flags)):
                 flags[i] = False
-        for key in ("m", "values", "v", "d", "pre_grad"):
+        for key in ("m", "values", "v", "d", "pre_grad", "grad_avgs", "momentum_buffers"):
             buffers = pg.get(key)
             if not isinstance(buffers, list):
                 continue
@@ -439,14 +442,10 @@ def _load_state_dict_torch(self, state_dict):
                     continue
                 if i >= len(pg.get(native, ())):
                     continue
-                existing = pg[native][i]
-                value = _native_optimizer_buffer(st[torch_key], existing)
-                if kind == "adagrad":
-                    pg[native][i] = value.clone().stop_grad()
-                else:
-                    pg[native][i] = _owned_state(value)
-                    if kind == "sgd" and torch_key == "momentum_buffer":
-                        _momentum_initialized_flags(pg)[i] = True
+                pg[native][i] = _restore_state_buffer(
+                    st[torch_key], pg["params"][i], pg[native][i], kind)
+                if kind == "sgd" and torch_key == "momentum_buffer":
+                    _momentum_initialized_flags(pg)[i] = True
             if kind == "adagrad":
                 steps[i].update(_adagrad_step_tensor(step))
             elif kind in ("adam", "adamw") and isinstance(st.get("step"), jt.Var):
@@ -752,9 +751,12 @@ def adamw_init(self, params, lr=1e-3, *args, **kwargs):
 def rmsprop_init(self, params, lr=1e-2, alpha=0.99, eps=1e-8,
                  weight_decay=0, momentum=0, centered=False, **kwargs):
     # Torch RMSprop defaults to lr=1e-2 and orders positional args (alpha, eps).
+    if momentum < 0.0:
+        raise ValueError("Invalid momentum value: {}".format(momentum))
     res = _initialize_default(self, params, lr, (), dict(kwargs, alpha=alpha, eps=eps, weight_decay=weight_decay), 'RMSprop')
+    self.momentum = momentum; self.centered = bool(centered)
     for pg in getattr(self, "param_groups", ()):
-        for k, v in (("alpha", alpha), ("eps", eps), ("weight_decay", weight_decay), ("momentum", momentum), ("centered", centered)):
+        for k, v in (("alpha", alpha), ("eps", eps), ("weight_decay", weight_decay), ("momentum", momentum), ("centered", bool(centered))):
             pg.setdefault(k, v)
     return res
 

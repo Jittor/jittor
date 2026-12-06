@@ -3,10 +3,31 @@
 The public implementation is stable. Each invocation constructs a transform
 over its callable and batching dimensions; no installer-owned closure is used.
 """
+import contextlib as _contextlib
+import threading as _threading
 import jittor as jt
 from builtins import any as _py_any
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ...context import get_install_context, getitem_transform_active
+
+_vmap_rng_state = _threading.local()
+
+
+def current_vmap_randomness():
+    stack = getattr(_vmap_rng_state, "stack", None)
+    return stack[-1] if stack else None
+
+
+@_contextlib.contextmanager
+def _vmap_randomness_scope(mode):
+    stack = getattr(_vmap_rng_state, "stack", None)
+    if stack is None:
+        stack = _vmap_rng_state.stack = []
+    stack.append(mode)
+    try:
+        yield
+    finally:
+        stack.pop()
 
 def _compile_getitem_vmap_plan(specs):
     """Precompute Cartesian broadcast layout for nested pointwise vmaps."""
@@ -201,7 +222,9 @@ def _stack_vmap_outputs(outs, out_dims):
     return jt.stack(leaves, dim=od)
 
 
-def vmap(func, in_dims=0, out_dims=0, *_a, **_k):
+def vmap(func, in_dims=0, out_dims=0, randomness="error", *, chunk_size=None):
+    if randomness not in ("error", "same", "different"):
+        raise ValueError(f"vmap: expected randomness to be 'error', 'same', or 'different', got {randomness!r}")
     base_func = getattr(func, "_jittor_vmap_base", func)
     specs = getattr(func, "_jittor_vmap_specs", ()) + ((in_dims, out_dims),)
     plan = _compile_getitem_vmap_plan(specs)
@@ -217,22 +240,30 @@ def vmap(func, in_dims=0, out_dims=0, *_a, **_k):
             if d is not None:
                 size = int(a.shape[d]); break
         if size is None:
-            return func(*args)
+            with _vmap_randomness_scope(randomness):
+                return func(*args)
+        rng_snap = None
+        if randomness == "same" and size > 0:
+            from jittor.autograd.checkpoint import _active_accelerator_devices, _rng_snapshot, _rng_restore
+            rng_snap = _rng_snapshot(_active_accelerator_devices(args))
         outs = []
-        for i in range(size):
-            sub = []
-            for a, d in zip(args, ids):
-                if d is None:
-                    if (not isinstance(a, jt.Var)
-                            and hasattr(type(a), "__torch_function__")
-                            and hasattr(a, "copy")):
-                        sub.append(a.copy())
+        with _vmap_randomness_scope(randomness):
+            for i in range(size):
+                if rng_snap is not None and i > 0:
+                    _rng_restore(rng_snap)
+                sub = []
+                for a, d in zip(args, ids):
+                    if d is None:
+                        if (not isinstance(a, jt.Var)
+                                and hasattr(type(a), "__torch_function__")
+                                and hasattr(a, "copy")):
+                            sub.append(a.copy())
+                        else:
+                            sub.append(a)
                     else:
-                        sub.append(a)
-                else:
-                    idx = [slice(None)] * a.ndim; idx[d] = i
-                    sub.append(a[tuple(idx)])
-            outs.append(func(*sub))
+                        idx = [slice(None)] * a.ndim; idx[d] = i
+                        sub.append(a[tuple(idx)])
+                outs.append(func(*sub))
         if not outs:
             od = out_dims if isinstance(out_dims, int) else (out_dims[0] if out_dims else 0)
             return jt.stack(outs, dim=od)

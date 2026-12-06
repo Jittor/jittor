@@ -1609,24 +1609,26 @@ VarHolder* VarHolder::set_storage_view_of(VarHolder* base, bool expand) {
     return this;
 }
 
-VarHolder* VarHolder::set_dtype_view_of(VarHolder* base) {
+VarHolder* VarHolder::set_dtype_view_of(VarHolder* base, bool preserve_grad) {
     USER_CHECK(base && shares_physical_storage(var, base->var))
         << "dtype view requires shared physical storage";
     drop_view();
     attach_view(base, VarViewStep(NanoVector(var->shape), var->dtype()));
-    // Tensor.view(dtype) shares the mutation version but has no autograd
-    // relationship, even for a same-dtype view of a trainable source.
-    if (var->autograd_alias) {
-        auto state = var->autograd_alias;
-        state->source.reset();
-        state->inherit_requires_grad = false;
-        state->own_requires_grad = false;
-        state->created_without_grad = false;
-        state->recorded_view_history = false;
-        state->source_edge_enabled = false;
+    if (!preserve_grad) {
+        // Tensor.view(dtype) shares the mutation version but has no autograd
+        // relationship, even for a same-dtype view of a trainable source.
+        if (var->autograd_alias) {
+            auto state = var->autograd_alias;
+            state->source.reset();
+            state->inherit_requires_grad = false;
+            state->own_requires_grad = false;
+            state->created_without_grad = false;
+            state->recorded_view_history = false;
+            state->source_edge_enabled = false;
+        }
+        var->set_flag(VarFlags::_unrecorded_view, 0);
+        stop_grad();
     }
-    var->set_flag(VarFlags::_unrecorded_view, 0);
-    stop_grad();
     return this;
 }
 

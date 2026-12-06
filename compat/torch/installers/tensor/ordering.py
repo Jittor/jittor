@@ -80,7 +80,9 @@ def sort(input, dim=-1, descending=False, **kwargs):
                 indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
                 res = _owner._Sort(values, indices.int64())
         else:
-            indices, values = _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)
+            indices, values = _owner._NATIVE_ARGSORT(
+                input, dim=axis, descending=descending, stable=True
+            )
             res = _owner._Sort(values, indices.int64())
     if out is not None:
         return _write_ordering_out(out, res.values, res.indices, _owner._Sort, "sort")
@@ -114,7 +116,9 @@ def argsort(input, dim=-1, descending=False, **kwargs):
         fast = _try_backend_order(_owner.jt, input, axis, 0, descending, 4, False)
         if fast is not None:
             return fast[1]
-    return _owner._NATIVE_ARGSORT(input, dim=axis, descending=descending)[0].int64()
+    return _owner._NATIVE_ARGSORT(
+        input, dim=axis, descending=descending, stable=bool(kwargs.get("stable", False))
+    )[0].int64()
 
 
 def topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):

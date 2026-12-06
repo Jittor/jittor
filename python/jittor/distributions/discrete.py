@@ -53,7 +53,9 @@ class OneHotCategorical(Distribution):
         return Categorical.log_prob(self, idx)
 
     def entropy(self):
-        p_log_p = self.logits * self.probs
+        import jittor as jt
+        safe_logits = jt.ternary(self.probs > 0, self.logits, jt.zeros_like(self.logits))
+        p_log_p = safe_logits * self.probs
         return -p_log_p.sum(-1)
 
     @property
@@ -116,14 +118,24 @@ class Categorical(Distribution):
         return (one_hot * index).sum(-1)
 
     def log_prob(self, x):
-        a = self.logits.ndim
-        b = x.ndim
-        indexes = tuple( f'i{i}' for i in range(b-a+1, b) )
-        indexes = indexes + (x,)
-        return self.logits.getitem(indexes)
+        import jittor as jt
+        from jittor._core.var import device_scope_like
+        if not isinstance(x, jt.Var):
+            with device_scope_like(self.logits, prefer_reference=True):
+                x = jt.array(x)
+        idx = x.int64().unsqueeze(-1)
+        batch_shape = np.broadcast_shapes(
+            tuple(int(d) for d in idx.shape[:-1]),
+            tuple(int(d) for d in self.logits.shape[:-1]),
+        )
+        idx_b = idx.broadcast(batch_shape + (1,))
+        logits_b = self.logits.broadcast(batch_shape + (int(self.logits.shape[-1]),))
+        return logits_b.gather(-1, idx_b).squeeze(-1)
 
     def entropy(self):
-        p_log_p = self.logits * self.probs
+        import jittor as jt
+        safe_logits = jt.ternary(self.probs > 0, self.logits, jt.zeros_like(self.logits))
+        p_log_p = safe_logits * self.probs
         return -p_log_p.sum(-1)
 
     @property

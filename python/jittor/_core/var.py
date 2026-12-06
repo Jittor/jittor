@@ -696,7 +696,43 @@ def zeros_like(x, dtype=None) -> Var:
     with device_scope_like(x):
         return zeros(x.shape, dtype)
 
-def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None):
+def _abs_sq(diff):
+    """Squared magnitude ``|diff|^2`` (real for complex inputs, ``diff**2`` otherwise)."""
+    return (diff * diff.conj()).real if diff.dtype.is_complex() else diff.sqr()
+
+
+_STD_SQRT_CLS = None
+
+
+def _std_sqrt(v):
+    global _STD_SQRT_CLS
+    if _STD_SQRT_CLS is None:
+        from .function import Function as _Function
+
+        class _StdSqrt(_Function):
+            """Square root for ``std`` with zero gradient at ``v == 0`` (matching PyTorch)."""
+
+            def _run_call(self, x):
+                self.saved_v = ops.reshape(x, x.shape)
+                return super()._run_call(x)
+
+            def execute(self, x):
+                self.out = x.sqrt()
+                return self.out
+
+            def grad(self, g):
+                import jittor as jt
+                x = self.saved_v
+                out = x.sqrt() if not jt.flags.no_grad else self.out
+                pos = x > 0
+                safe_denom = jt.ternary(pos, 2.0 * out, jt.ones_like(out))
+                return jt.ternary(pos, g / safe_denom, jt.zeros_like(g))
+
+        _STD_SQRT_CLS = _StdSqrt
+    return _STD_SQRT_CLS.apply(v)
+
+
+def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None, correction=None):
     """ return the sample variance. If unbiased is True, Bessel's correction will be used.
 
     :param x: the input jittor Var.
@@ -741,11 +777,17 @@ def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None):
         n *= shape[d]
         new_shape[d] = 1
 
-    sqr = (x - mean).sqr()
+    sqr = _abs_sq(x - mean)
     sqr = jt.sum(sqr, dims=dims, keepdims=False)
-    if unbiased:
-        n -= 1
-    sqr /= n
+    if correction is not None:
+        denom = ori_float(n) - ori_float(correction)
+        if denom < 0.0:
+            denom = 0.0
+        sqr = sqr / denom
+    else:
+        if unbiased:
+            n -= 1
+        sqr /= n
 
     if keepdims:
         sqr = sqr.view(new_shape)
@@ -763,14 +805,14 @@ def std(x, dim=None, keepdim=False, keepdims=None):
         matsize=1
         for i in x.shape:
             matsize *= i
-        out=(x-x.mean()).sqr().sum()
+        out=_abs_sq(x - x.mean()).sum()
         out=out/(matsize-1)
         out=out.maximum(1e-6).sqrt()
         return out
     else:
         dimsize=x.size(dim)
         mean=jt.mean(x, dim, keepdim=True)
-        out=(x - mean).sqr().sum(dim=dim, keepdim=keepdim)
+        out=_abs_sq(x - mean).sum(dim=dim, keepdim=keepdim)
         out=out/(dimsize-1)
         out=out.maximum(1e-6).sqrt()
         return out

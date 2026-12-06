@@ -230,29 +230,11 @@ def _var_mean_impl(input, dim=None, unbiased=None, keepdim=False,
             mean = mean.reshape((1,) * input.ndim)
     else:
         mean = input.mean(dim=dim, keepdim=keepdim)
-    if eff_correction in (0.0, 1.0):
-        variance = _tensor_var(
-            input, dim=dim, unbiased=(eff_correction == 1.0), keepdim=keepdim,
-        )
-        if dim is None and keepdim and input.ndim > 0 and tuple(variance.shape) != (1,) * input.ndim:
-            variance = variance.reshape((1,) * input.ndim)
-    else:
-        if dim is None:
-            dims = tuple(range(input.ndim))
-        elif isinstance(dim, (tuple, list)):
-            dims = tuple(int(d) % input.ndim for d in dim) if input.ndim > 0 else ()
-        else:
-            dims = (int(dim) % input.ndim,) if input.ndim > 0 else ()
-        mean_keep = (input.mean().reshape((1,) * input.ndim)
-                     if dim is None else input.mean(dim=dims, keepdim=True))
-        sq_sum = (input - mean_keep).sqr().sum(dim=dims if dims else None, keepdim=keepdim)
-        if dim is None and keepdim and input.ndim > 0:
-            sq_sum = sq_sum.reshape((1,) * input.ndim)
-        count = 1
-        for d in dims:
-            count *= int(input.shape[d])
-        denom = max(float(count) - eff_correction, 0.0)
-        variance = sq_sum / denom
+    variance = _tensor_var(
+        input, dim=dim, keepdim=keepdim, correction=eff_correction,
+    )
+    if dim is None and keepdim and input.ndim > 0 and tuple(variance.shape) != (1,) * input.ndim:
+        variance = variance.reshape((1,) * input.ndim)
     if out is not None:
         out_var, out_mean = out
         if tuple(out_var.shape) != tuple(variance.shape):
@@ -269,10 +251,11 @@ def _var_mean_impl(input, dim=None, unbiased=None, keepdim=False,
 
 def _std_mean_impl(input, dim=None, unbiased=None, keepdim=False,
                    correction=None, out=None, keepdims=None, **kwargs):
+    from jittor._core.var import _std_sqrt
     variance, mean = _var_mean_impl(
         input, dim=dim, unbiased=unbiased, keepdim=keepdim,
         correction=correction, out=None, keepdims=keepdims, **kwargs)
-    std = variance.sqrt()
+    std = _std_sqrt(variance)
     if out is not None:
         out_std, out_mean = out
         if tuple(out_std.shape) != tuple(std.shape):

@@ -40,27 +40,31 @@ def embedding(
     )
     if result is not None:
         return result
-    if (
-        not scale_grad_by_freq
-        and not sparse
-        and max_norm is None
-        and isinstance(input, jt.Var)
-        and isinstance(weight, jt.Var)
-        and weight.ndim == 2
-    ):
-        pad_i = -1
-        if padding_idx is not None:
-            pad_i = int(padding_idx)
-            if pad_i < 0:
-                pad_i += int(weight.shape[0])
-        res = _BACKEND_EMBEDDING(weight, input, pad_i, False, 0.0, float(norm_type))
+    pad_i = None
+    if padding_idx is not None:
+        pad_i = int(padding_idx)
+        if pad_i < 0:
+            pad_i += int(weight.shape[0])
+    if (not scale_grad_by_freq and not sparse
+            and max_norm is None
+            and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
+            and weight.ndim == 2):
+        res = _BACKEND_EMBEDDING(weight, input, -1 if pad_i is None else pad_i, False, 0.0, float(norm_type))
         if res is not None:
             return res
     if max_norm is not None:
         with jt.no_grad():
             indices = select_kernel("nn.embedding_renorm_indices", input)(input)
             rows = weight[indices]
-            norm = (rows.abs() ** norm_type).sum(dim=-1, keepdims=True) ** (1.0 / norm_type)
+            p = float(norm_type)
+            if p == float("inf"):
+                norm = rows.abs().reduce("maximum", [-1], keepdims=True)
+            elif p == float("-inf"):
+                norm = rows.abs().reduce("minimum", [-1], keepdims=True)
+            elif p == 0.0:
+                norm = (rows != 0).cast(rows.dtype).sum(dim=-1, keepdims=True)
+            else:
+                norm = (rows.abs() ** p).sum(dim=-1, keepdims=True) ** (1.0 / p)
             scale = jt.ternary(
                 norm > max_norm,
                 max_norm / jt.maximum(norm, 1e-7),
@@ -73,8 +77,8 @@ def embedding(
             elif not was_trainable and not weight.is_stop_grad():
                 weight.stop_grad()
     result = weight[input]
-    if padding_idx is not None:
-        keep = (input != padding_idx).unsqueeze(-1)
+    if pad_i is not None:
+        keep = (input != pad_i).unsqueeze(-1)
         # Padding rows retain their stored values without contributing weight gradients.
         result = jt.ternary(keep, result, result.detach())
     if scale_grad_by_freq and not jt.flags.no_grad and not weight.is_stop_grad():

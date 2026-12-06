@@ -348,28 +348,59 @@ def scatter_reduce(x, dim, index, src, reduce, include_self=True):
             )
     if tuple(src.shape) != tuple(index.shape):
         src = src[tuple(slice(0, int(s)) for s in index.shape)]
-    # count of src elements landing in each output cell (race-free reindex_reduce)
-    ones_like_index = jt.ones(index.shape, x.dtype)
-    count = jt.misc._segment_reduce(x, d, index, ones_like_index, "add")
-    hit = count > 0
-    if reduce == 'mean':
-        s = jt.misc._segment_reduce(
-            x, d, index, src, "add",
-        )                                                            # sum of src per cell
+    from .._core.dtypes import dtype_name as _dt_name
+    from .._core.var import device_scope_like
+    x_dname = _dt_name(x.dtype)
+    is_int = x_dname in ("int8", "int16", "int32", "int64", "uint8")
+    is_float = x_dname in ("float16", "bfloat16", "float32", "float64")
+    # Allocate helper buffers on `x`'s placement even when invoked through
+    # Torch's functional wrapper (`torch.scatter_reduce`) under CPU frontend default.
+    with device_scope_like(x, prefer_reference=True):
+        ones_like_index = jt.ones(index.shape, x.dtype)
+        count = jt.misc._segment_reduce(x, d, index, ones_like_index, "add")
+        hit = count > 0
+        if reduce == 'mean':
+            s = jt.misc._segment_reduce(
+                x, d, index, src, "add",
+            )                                                            # sum of src per cell
+            ones_x = jt.ones(x.shape, x.dtype)
+            if include_self:
+                denom = count + ones_x
+                if is_int:
+                    return jt.floor_divide(x + s, denom).cast(x.dtype)
+                return (x + s) / denom
+            safe_count = count.maximum(ones_x)
+            if is_int:
+                return jt.ternary(hit, jt.floor_divide(s, safe_count).cast(x.dtype), x)
+            return jt.ternary(hit, s / safe_count, x)
+        jr = jt.misc._SCATTER_REDUCE_JT[reduce]
+        contrib = jt.misc._segment_reduce(
+            x, d, index, src, jr,
+        )                                                               # identity where unreceived
         if include_self:
-            return (x + s) / (count + jt.ones(x.shape, x.dtype))
-        return jt.ternary(hit, s / count.maximum(jt.ones(x.shape, x.dtype)), x)
-    jr = jt.misc._SCATTER_REDUCE_JT[reduce]
-    contrib = jt.misc._segment_reduce(
-        x, d, index, src, jr,
-    )                                                               # identity where unreceived
-    if include_self:
-        if jr == 'add':       return x + contrib
-        if jr == 'multiply':  return x * contrib
-        if jr == 'maximum':   return jt.maximum(x, contrib)
-        return jt.minimum(x, contrib)                              # minimum
-    # include_self=False: receiving cells use contrib, non-receiving keep self
-    return jt.ternary(hit, contrib, x)
+            if jr == 'add':       return x + contrib
+            if jr == 'multiply':  return x * contrib
+            out = jt.maximum(x, contrib) if jr == 'maximum' else jt.minimum(x, contrib)
+        else:
+            # include_self=False: receiving cells use contrib, non-receiving keep self
+            out = jt.ternary(hit, contrib, x)
+        if (jr in ('maximum', 'minimum') and is_float and not jt.flags.no_grad
+                and (not x.is_stop_grad() or not src.is_stop_grad())):
+            # PyTorch splits extremum gradients equally across all tied participants
+            # (including `self` when `include_self=True`).
+            out_det = out.detach()
+            out_at_idx = out_det.gather(d, index)
+            src_eq = (src.detach() == out_at_idx).cast(x.dtype).stop_grad()
+            tied_src_cnt = jt.misc._segment_reduce(x, d, index, src_eq, "add").stop_grad()
+            if include_self:
+                self_eq = (x.detach() == out_det).cast(x.dtype).stop_grad()
+            else:
+                self_eq = jt.logical_not(hit).cast(x.dtype).stop_grad()
+            total_tied = (self_eq + tied_src_cnt).maximum(1.0).stop_grad()
+            src_tied_sum = jt.misc._segment_reduce(x, d, index, src * src_eq, "add")
+            tied_avg = (x * self_eq + src_tied_sum) / total_tied
+            out = out_det + (tied_avg - tied_avg.detach())
+        return out
 
 
 def index_add(x, dim, index, source, alpha=1):

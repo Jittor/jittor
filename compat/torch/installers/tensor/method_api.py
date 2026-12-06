@@ -1063,6 +1063,7 @@ def _dense_arithmetic_operand(other):
 
 
 def _add(input, other, *, alpha=1, out=None):
+    input = _dense_arithmetic_operand(input)
     other = _dense_arithmetic_operand(other)
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
@@ -1070,6 +1071,23 @@ def _add(input, other, *, alpha=1, out=None):
     if alpha != 1:
         other = other * alpha
     result = _native_add(input, other)
+    if out is not None:
+        return _owner._assign_out(out, result)
+    return result
+
+
+def _sub(input, other, *, alpha=1, out=None):
+    input = _dense_arithmetic_operand(input)
+    other = _dense_arithmetic_operand(other)
+    if _preserve_autocast_arithmetic():
+        with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
+            if alpha != 1:
+                other = other * alpha
+            result = input - other
+    else:
+        if alpha != 1:
+            other = other * alpha
+        result = input - other
     if out is not None:
         return _owner._assign_out(out, result)
     return result

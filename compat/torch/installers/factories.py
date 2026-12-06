@@ -1234,6 +1234,13 @@ def _randint_adapter(original, *args, generator=None, **kwargs):
 
 
 def _random_adapter(original, *args, generator=None, _name=None, **kwargs):
+    from jittor.compat.torch.installers.numerical.batching import current_vmap_randomness
+    if current_vmap_randomness() == "error":
+        raise RuntimeError(
+            "vmap: called random operation while in randomness error mode. "
+            "Please use the 'randomness' argument to vmap to specify a randomness "
+            "mode ('same' or 'different')."
+        )
     if _name == "bernoulli":
         return _bernoulli_adapter(original, *args, generator=generator, **kwargs)
     if generator is None:

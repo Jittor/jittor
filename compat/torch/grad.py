@@ -170,7 +170,24 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             return _reduce_norm_group(value, how, shard_reduce)
         return _collectives._reduce_scalar(value, how)
     p = float(norm_type)
-    acc_dtype = "float64" if any(_jittor_dtype_name(g.dtype) == "float64" for g in grads) else "float32"
+    if p < 0.0 and any(int(g.numel()) == 0 for g in grads):
+        raise RuntimeError(
+            "linalg.vector_norm cannot compute the %s norm on an empty tensor "
+            "because the operation does not have an identity" % norm_type
+        )
+    real_dtypes = set()
+    for g in grads:
+        name = _jittor_dtype_name(g.dtype)
+        real_dtypes.add("float64" if name == "complex128" else
+                        "float32" if name == "complex64" else name)
+    if "float64" in real_dtypes:
+        acc_dtype = out_dtype = "float64"
+    elif real_dtypes == {"float16"}:
+        acc_dtype, out_dtype = "float32", "float16"
+    elif real_dtypes == {"bfloat16"}:
+        acc_dtype, out_dtype = "float32", "bfloat16"
+    else:
+        acc_dtype = out_dtype = "float32"
 
     if p == 0.0:
         # torch first computes each tensor's zero-norm, then the zero-norm of
@@ -188,7 +205,7 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         flat = jt.concat(parts)
         ax = flat.abs()
         if p == float("inf"):
-            local = ax.max() if int(flat.numel()) else jt.array(float("-inf")).cast(acc_dtype)
+            local = ax.max() if int(flat.numel()) else jt.array(0.0).cast(acc_dtype)
             total = _across(local, "max")
         elif p == float("-inf"):
             local = ax.min() if int(flat.numel()) else jt.array(float("inf")).cast(acc_dtype)
@@ -203,6 +220,8 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         else:
             total = _across((ax ** p).sum(), "sum") ** (1.0 / p)
 
+    if out_dtype != acc_dtype:
+        total = total.cast(out_dtype)
     if error_if_nonfinite:
         total_value = float(total.item())
         if not _math.isfinite(total_value):
@@ -222,16 +241,21 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
 
     acc_dtype = "float64" if _jittor_dtype_name(total_norm.dtype) == "float64" else "float32"
     limit = float(max_norm)
-    if limit == float("inf"):
-        return
-    scalar_type = np.float64 if _jittor_dtype_name(acc_dtype) == "float64" else np.float32
-    raw_coef = scalar_type(limit) / (total_norm + scalar_type(1e-6))
+    norm_val = total_norm if _jittor_dtype_name(total_norm.dtype) == acc_dtype else total_norm.cast(acc_dtype)
+    scalar_type = np.float64 if acc_dtype == "float64" else np.float32
+    raw_coef = scalar_type(limit) / (norm_val + scalar_type(1e-6))
     coef = jt.minimum(cast(Any, raw_coef), jt.array(float(scalar_type(1.0))).cast(acc_dtype))
     # CUDA fmin-style minimum may select the finite operand for NaN. Torch
     # propagates a NaN total norm into every gradient when errors are disabled.
     coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
     for g in grads:
-        g.update(g * coef.cast(_jittor_dtype_name(g.dtype)))
+        g_dtype = _jittor_dtype_name(g.dtype)
+        if g_dtype == "complex128":
+            g.update(g * coef.cast("float64"))
+        elif g_dtype == "complex64":
+            g.update(g * coef.cast("float32"))
+        else:
+            g.update(g * coef.cast(g_dtype))
 
 
 def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,

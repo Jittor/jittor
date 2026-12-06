@@ -32,15 +32,31 @@ def sort(input, dim=-1, descending=False, stable=False):
     return value, index
 
 
+def _apply_tied_median_grad(orig_x, m, keepdim):
+    import jittor as jt
+    if (not jt.flags.no_grad and isinstance(orig_x, Var)
+            and not orig_x.is_stop_grad() and orig_x.numel() > 0):
+        # PyTorch full-reduction median splits gradient equally among all elements
+        # equal to the median value.
+        m_det = m.detach().reshape(())
+        mask = (orig_x == m_det).cast(orig_x.dtype).stop_grad()
+        raw_cnt = mask.sum().stop_grad()
+        tied_mean = (orig_x * mask).sum() / raw_cnt.maximum(1.0)
+        m_tied = m_det + (tied_mean - tied_mean.detach())
+        m = jt.ternary(raw_cnt > 0, m_tied, m.reshape(()))
+    return m.reshape(()) if not keepdim else m.reshape((1,) * orig_x.ndim)
+
+
 def median(x, dim=None, keepdim=False, keepdims=False):
     import jittor as jt
     keepdim = keepdim or keepdims
-    if dim is None:
+    full_reduction = dim is None
+    orig_x = x
+    if full_reduction:
         if isinstance(x, Var) and 0 < x.numel() <= 2048:
             res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
             if res is not None:
-                v = res[0]
-                return v.reshape(()) if not keepdim else v.reshape((1,) * x.ndim)
+                return _apply_tied_median_grad(orig_x, res[0], keepdim)
         x = x.reshape(-1)
         dim = 0
         requested_dim = dim
@@ -56,6 +72,8 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     res = _try_backend_order(x, dim, 0, False, 2, keepdim)
     if res is not None:
         v = res[0]
+        if full_reduction:
+            return _apply_tied_median_grad(orig_x, v, keepdim)
         if x.ndim == 1 and not keepdim:
             return v.reshape(())
         return v
@@ -72,7 +90,10 @@ def median(x, dim=None, keepdim=False, keepdims=False):
         slices[dim] = slice(k, k + 1)
     else:
         slices[dim] = k
-    return values[tuple(slices)]
+    out = values[tuple(slices)]
+    if full_reduction:
+        return _apply_tied_median_grad(orig_x, out, keepdim)
+    return out
 
 
 def _unique_code_generic(*args, **kwargs):
@@ -416,9 +437,13 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         index = _srt
         values = jt.gather(input, dim, index)
     dims = (slice(None),)*dim+(slice(k-1,k),)
-    indices = index[dims]
+    indices = index[dims].int64()
     values = values[dims]
-    if not keepdim and indices.ndim>1:
-        indices = indices.squeeze(dim)
-        values = values.squeeze(dim)
+    if not keepdim:
+        if indices.ndim == 1:
+            indices = indices.reshape(())
+            values = values.reshape(())
+        else:
+            indices = indices.squeeze(dim)
+            values = values.squeeze(dim)
     return _KthValueResult(values, indices)

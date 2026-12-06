@@ -1072,7 +1072,7 @@ public:
     VarHolder* set_storage_view_of(VarHolder* base, bool expand);
     // @pyjt(_set_dtype_view_of)
     // @attrs(return_self)
-    VarHolder* set_dtype_view_of(VarHolder* base);
+    VarHolder* set_dtype_view_of(VarHolder* base, bool preserve_grad=false);
     // @pyjt(_storage_is_contiguous)
     bool storage_is_contiguous() { return var->is_contiguous(); }
     // Whether a step capture holds this Var as the state it replays; an

@@ -310,6 +310,12 @@ def _attention_gradients(
         grad_scores = _softmax_precision(grad_scores.cast(query.dtype))
         grad_query = _product(grad_scores, wide_key) * scale
         grad_key = _product(grad_scores, wide_query, trans_a=True) * scale
+    if tuple(int(s) for s in grad_query.shape) != tuple(int(s) for s in query.shape):
+        grad_query = _reduce_broadcast_gradient(grad_query, query.shape)
+    if tuple(int(s) for s in grad_key.shape) != tuple(int(s) for s in key.shape):
+        grad_key = _reduce_broadcast_gradient(grad_key, key.shape)
+    if tuple(int(s) for s in grad_value.shape) != tuple(int(s) for s in value.shape):
+        grad_value = _reduce_broadcast_gradient(grad_value, value.shape)
     result = (grad_query.cast(query.dtype), grad_key.cast(key.dtype), grad_value.cast(value.dtype))
     if return_score_gradients:
         return result, grad_scores
