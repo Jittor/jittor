@@ -309,3 +309,21 @@ Record the card model, CANN version, selected node, device residency and the
 zero fallback-attempt delta with the result (see
 [NPU validation templates](../testing/npu-validation-templates.en.md)). A host-only or static
 pass never closes device acceptance.
+
+
+## BF16 Linear bias rounding boundary
+
+The ACL `linear_bias_accumulator` registration retains BF16 GEMM operands and
+asks the existing `MatMul` runner for an FP32 accumulator. It adds the FP32
+bias before the single rounding at Linear's return. The existing typed attribute
+channel carries transpose mode and the per-call cube math flag. The caller's
+residual remains a separate addition. Public `nn.linear` retains shape validation;
+empty contractions stay inside the native `Function` to preserve gradients, and
+saved values and recursive gradients follow the CPU accumulator contract.
+
+This path requires target CANN support for BF16-input, FP32-output MatMul.
+Query or execution failures propagate without CPU retry or the old separately
+rounded BF16 product. Host source contracts and independent NativeCPU references
+do not replace real ACL value, gradient, residency and zero-fallback validation.
+Backend Python files participate in `core_source_signature`: unchanged C++ does
+not establish that an old Core stamp can be reused.

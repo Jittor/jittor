@@ -25,6 +25,7 @@ The three branches the CodeOp path carried are all still here:
 import jittor as jt
 
 from .._soc import allow_reduced_precision
+from ._code import acl_code
 
 
 def _allow_reduced_precision():
@@ -96,6 +97,36 @@ class MatmulACL:
         return mapped_matmul(x1, x2, False, self.trans_x2)
 
 
+class BFloat16MatmulAccumulatorACL(jt.Function):
+    """BF16 operands, FP32 output before Linear adds and rounds its bias.
+
+    The existing MatMul runner already describes the supplied output dtype.
+    Keep the input dtype rather than promoting both GEMM operands to FP32.
+    """
+
+    def _run_call(self, a, b):
+        # Match the native CPU accumulator's saved-value/higher-order contract.
+        self.a, self.b = (jt.ops.reshape(value, value.shape) for value in (a, b))
+        return super()._run_call(a, b)
+
+    def execute(self, a, b):
+        shape = (a.shape[0], b.shape[0])
+        if a.shape[0] == 0 or b.shape[0] == 0 or a.shape[1] == 0:
+            # Stay inside Function so empty inputs still receive empty/zero grads.
+            return jt.zeros(shape, "float32")
+        output = jt.empty(shape, "float32")
+        return acl_code(
+            "MatMul", inputs=[a.contiguous(), b.contiguous()], outputs=[output],
+            attributes={"mode": 1, "cube_math_type": int(_allow_reduced_precision())},
+        )[0]
+
+    def grad(self, g):
+        g = g.cast(self.a.dtype)
+        da = BFloat16MatmulAccumulatorACL.apply(g, self.b.transpose()).cast(self.a.dtype)
+        db = BFloat16MatmulAccumulatorACL.apply(g.transpose(), self.a.transpose()).cast(self.b.dtype)
+        return da, db
+
+
 class PackedMatmulACL:
     """Apply an explicitly packed FP16 weight to an activation's final axis."""
 
@@ -103,4 +134,5 @@ class PackedMatmulACL:
         return jt.core.ops.mapped_packed_matmul(x, packed_weight, in_features, out_features)
 
 
-__all__ = ["MatmulACL", "PackedMatmulACL", "align_operands", "mapped_matmul"]
+__all__ = ["MatmulACL", "PackedMatmulACL", "BFloat16MatmulAccumulatorACL",
+           "align_operands", "mapped_matmul"]

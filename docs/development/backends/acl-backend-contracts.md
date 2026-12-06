@@ -238,3 +238,17 @@ JITTOR_TEST_DEVICES=npu backend_fallback=error sync_run=1 \
 
 把卡型号、CANN 版本、所选节点、设备驻留与零回退尝试增量随结果一起记录（见
 [NPU 验证模板](../testing/npu-validation-templates.md)）。仅主机或静态通过永远不能关闭设备验收。
+
+
+## BF16 Linear 的偏置舍入边界
+
+`linear_bias_accumulator` 的 ACL 注册保留 BF16 GEMM 输入，让既有 `MatMul` runner
+写出 FP32 accumulator，再加 FP32 偏置并且只在 Linear 返回前舍入一次。它使用既有类型化
+属性通道传递转置模式和每次调用的 cube math flag；残差仍是调用方原有的单独加法。
+输入 shape 检查继续由公共 `nn.linear` 执行；空收缩留在原生 `Function` 内以保留梯度，
+保存值与递归梯度结构沿用 CPU accumulator 的合同。
+
+这条路径要求目标 CANN 支持 BF16 输入与 FP32 输出的 MatMul。查询或执行失败必须原样
+传播，不能退回 CPU 或先舍入 BF16 产品的旧路径。纯 Host 源码合同与独立 NativeCPU
+参考不能代替真实 ACL 的值、梯度、驻留和零回退验证。后端 Python 文件也在
+`core_source_signature` 的范围内；没有 C++ 变更不构成复用旧 Core stamp 的依据。

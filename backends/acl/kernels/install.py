@@ -30,6 +30,7 @@ KERNELS = (
     ("conv3d", neural.conv3d_acl),
     ("conv_transpose2d", neural.conv_transpose2d_acl),
     ("matmul", neural.matmul_acl),
+    ("linear_bias_accumulator", neural.linear_bias_accumulator_acl),
     ("batched_matmul", neural.bmm_acl),
     ("nn.resize", neural.resize_acl),
     ("nn.grid_sample", neural.grid_sample_acl),
@@ -64,7 +65,9 @@ def install():
     for operation, implementation in KERNELS:
         register_kernel(
             operation, "acl", implementation,
-            supports=(neural.softmax_supported
+            supports=(neural.linear_bias_accumulator_supported
+                      if implementation is neural.linear_bias_accumulator_acl else
+                      neural.softmax_supported
                       if implementation is neural.softmax_acl else
                       neural.conv_transpose2d_supported
                       if implementation is neural.conv_transpose2d_acl else

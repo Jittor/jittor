@@ -10,7 +10,8 @@ from .ops.bmm_op import BmmACL
 from .ops.cross_entropy_loss_op import CrossEntropyLossACL
 from .ops.gelu_op import GeluACL
 from .ops.grid_sample_op import GridSampler2DACL
-from .ops.matmul_op import MatmulACL
+from .ops.matmul_op import MatmulACL, BFloat16MatmulAccumulatorACL
+from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import compute_dtype_name
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
@@ -132,6 +133,31 @@ def matmul_acl(x1, x2, trans_a=False, trans_b=False):
         output_shape = x1.shape[:-1]
         return MatmulACL()(x1, x2.reshape((-1, 1))).reshape(output_shape)
     return MatmulACL()(x1, x2)
+
+
+def linear_bias_accumulator_supported(x, weight, bias):
+    # Same dtype/autocast acceptance as the native CPU Linear accumulator.
+    return (
+        isinstance(bias, jt.Var)
+        and x.dtype.is_float()
+        and weight.dtype.is_float()
+        and compute_dtype_name(x, weight) == "bfloat16"
+        and (_jittor_dtype_name(bias.dtype) == "bfloat16" or jt.flags.amp_reg)
+    )
+
+
+def linear_bias_accumulator_acl(x, weight, bias):
+    """Add bias to the FP32 accumulator, then round once to BF16."""
+    with jt.flag_scope(amp_reg=0):
+        x, weight, bias = (value.cast("bfloat16") for value in (x, weight, bias))
+        shape = x.shape[:-1] + (weight.shape[0],)
+        rows = 1
+        for extent in x.shape[:-1]:
+            rows *= int(extent)
+        matrix = x.reshape((rows, x.shape[-1])).contiguous()
+        product = BFloat16MatmulAccumulatorACL.apply(
+            matrix, weight.contiguous()).reshape(shape)
+        return (product + bias.float32()).cast("bfloat16")
 
 
 def _transpose_last_two(x):
