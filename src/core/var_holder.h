@@ -902,6 +902,11 @@ public:
     // @pyjt(_try_fill_bool_cuda)
     bool try_fill_bool_cuda(bool value);
 
+    // Zero contiguous CUDA numeric/bool storage and its physical aliases in place
+    // via a stream-ordered memset without constructing a temporary source Var.
+    // @pyjt(_try_fill_zero_cuda)
+    bool try_fill_zero_cuda();
+
     /**
         No-grad frontend writeback when retained views include materialized
         permutations. Stage the existing view-assignment mathematics and all

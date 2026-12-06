@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -645,7 +646,7 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
 static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
-    const char* dtype_name, PyObject* tensor_type, int dev_id) {
+    const char* dtype_name, PyObject* tensor_type, int dev_id, bool zero_fill = false) {
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
@@ -693,6 +694,9 @@ static PyObject* cuda_fast_empty_args(PyObject* const* args, Py_ssize_t n,
 
     FastEagerCudaScope entry(dev_id, false);
     VarPtr out = alloc_cuda_var(shape, dtype, dev_id);
+    if (zero_fill && out->mem_ptr && out->size > 0) {
+        cuda_fill_bytes(out->mem_ptr, Device{BackendId::Cuda, dev_id}, 0, out->size);
+    }
     PyObjHolder result(make_py_var_typed(
         reinterpret_cast<PyTypeObject*>(tensor_type), std::move(out), false));
     if (!result.obj) return nullptr;
@@ -706,7 +710,18 @@ PyObject* cuda_fast_empty(PyObject* shape_obj, const char* dtype_name,
     PyObject* tensor_type, int dev_id) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     PyObject* arg = shape_obj;
-    return cuda_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id);
+    return cuda_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id, false);
+#else
+    (void)shape_obj; (void)dtype_name; (void)tensor_type; (void)dev_id;
+    return none();
+#endif
+}
+
+PyObject* cuda_fast_zeros(PyObject* shape_obj, const char* dtype_name,
+    PyObject* tensor_type, int dev_id) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    PyObject* arg = shape_obj;
+    return cuda_fast_empty_args(&arg, 1, dtype_name, tensor_type, dev_id, true);
 #else
     (void)shape_obj; (void)dtype_name; (void)tensor_type; (void)dev_id;
     return none();
@@ -721,6 +736,7 @@ PyObject* empty_kw_requires_grad = nullptr;
 PyObject* empty_fresh_key = nullptr;
 PyObject* empty_fimpls_key = nullptr;
 PyObject* empty_name_key = nullptr;
+PyObject* zeros_name_key = nullptr;
 PyObject* empty_type_attr = nullptr;
 PyObject* empty_index_attr = nullptr;
 
@@ -759,7 +775,7 @@ int parse_cuda_dev_c(PyObject* dev) {
 }
 #endif
 
-PyObject* eager_empty_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+PyObject* eager_alloc_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords, bool zero_fill) {
     maybe_install_eager_mean();
     PyObject* fallback = PyTuple_GET_ITEM(state, 0);
 #if defined(IS_CUDA) && !defined(IS_COREX)
@@ -772,7 +788,9 @@ PyObject* eager_empty_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
             PyObject* dtype_cache = PyTuple_GET_ITEM(state, 4);
             PyObject* default_impl = PyTuple_GET_ITEM(state, 5);
             PyObject* ctx_state = PyTuple_GET_ITEM(state, 6);
-            if (PyDict_GetItem(factories_dict, empty_fresh_key) == orig_fresh) {
+            PyObject* get_default_dtype = PyTuple_GET_ITEM(state, 7);
+            bool fresh_ok = zero_fill || (PyDict_GetItem(factories_dict, empty_fresh_key) == orig_fresh);
+            if (fresh_ok) {
                 PyObject* dev = nullptr;
                 PyObject* req_dtype = nullptr;
                 bool ok = true;
@@ -789,26 +807,38 @@ PyObject* eager_empty_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
                         ok = false; break;
                     }
                 }
-                if (ok && dev && dev != Py_None && req_dtype && req_dtype != Py_None) {
+                if (ok && dev && dev != Py_None) {
                     int dev_id = parse_cuda_dev_c(dev);
                     if (dev_id >= -1) {
+                        PyObjHolder default_dt_owned;
+                        if ((!req_dtype || req_dtype == Py_None) && get_default_dtype && get_default_dtype != Py_None) {
+                            default_dt_owned.assign(PyObject_CallNoArgs(get_default_dtype));
+                            if (!default_dt_owned.obj) {
+                                PyErr_Clear();
+                            } else {
+                                req_dtype = default_dt_owned.obj;
+                            }
+                        }
                         const char* dt_cstr = nullptr;
-                        if (PyUnicode_CheckExact(req_dtype)) {
-                            dt_cstr = PyUnicode_AsUTF8(req_dtype);
-                        } else {
-                            PyObject* cached = PyDict_GetItem(dtype_cache, req_dtype);
-                            if (cached && PyUnicode_CheckExact(cached))
-                                dt_cstr = PyUnicode_AsUTF8(cached);
+                        if (req_dtype && req_dtype != Py_None) {
+                            if (PyUnicode_CheckExact(req_dtype)) {
+                                dt_cstr = PyUnicode_AsUTF8(req_dtype);
+                            } else {
+                                PyObject* cached = PyDict_GetItem(dtype_cache, req_dtype);
+                                if (cached && PyUnicode_CheckExact(cached))
+                                    dt_cstr = PyUnicode_AsUTF8(cached);
+                            }
                         }
                         if (dt_cstr) {
                             PyObject* fimpls = PyDict_GetItem(ctx_state, empty_fimpls_key);
+                            PyObject* name_key = zero_fill ? zeros_name_key : empty_name_key;
                             PyObject* cur_impl_borrowed = nullptr;
                             PyObjHolder cur_impl_owned;
                             if (fimpls) {
                                 if (PyDict_CheckExact(fimpls)) {
-                                    cur_impl_borrowed = PyDict_GetItem(fimpls, empty_name_key);
+                                    cur_impl_borrowed = PyDict_GetItem(fimpls, name_key);
                                 } else {
-                                    cur_impl_owned.assign(PyObject_GetItem(fimpls, empty_name_key));
+                                    cur_impl_owned.assign(PyObject_GetItem(fimpls, name_key));
                                     if (!cur_impl_owned.obj) PyErr_Clear();
                                     cur_impl_borrowed = cur_impl_owned.obj;
                                 }
@@ -817,7 +847,7 @@ PyObject* eager_empty_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
                                 try {
                                     GraphEntryScope entry{true};
                                     PyObject* res = cuda_fast_empty_args(
-                                        args, n, dt_cstr, tensor_type, dev_id);
+                                        args, n, dt_cstr, tensor_type, dev_id, zero_fill);
                                     if (!res) return nullptr;
                                     if (res != Py_None) return res;
                                     Py_DECREF(res);
@@ -834,17 +864,20 @@ PyObject* eager_empty_call(PyObject* state, PyObject* const* args, Py_ssize_t n,
         }
     }
 #else
-    (void)state;
+    (void)state; (void)zero_fill;
 #endif
     return PyObject_Vectorcall(fallback, args, size_t(n), keywords);
 }
-#endif
-} // namespace
 
-PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
-    PyObject* factories_dict, PyObject* orig_fresh_empty,
-    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state) {
-#if PY_VERSION_HEX >= 0x03090000
+PyObject* eager_empty_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    return eager_alloc_call(state, args, n, keywords, false);
+}
+
+PyObject* eager_zeros_call(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    return eager_alloc_call(state, args, n, keywords, true);
+}
+
+void init_empty_interns() {
     if (!empty_kw_device) {
         empty_kw_device = PyUnicode_InternFromString("device");
         empty_kw_dtype = PyUnicode_InternFromString("dtype");
@@ -852,21 +885,55 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
         empty_fresh_key = PyUnicode_InternFromString("_fresh_cuda_empty");
         empty_fimpls_key = PyUnicode_InternFromString("factory_implementations");
         empty_name_key = PyUnicode_InternFromString("empty");
+        zeros_name_key = PyUnicode_InternFromString("zeros");
         empty_type_attr = PyUnicode_InternFromString("type");
         empty_index_attr = PyUnicode_InternFromString("index");
     }
+}
+#endif
+} // namespace
+
+PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
+    PyObject* factories_dict, PyObject* orig_fresh_empty,
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
+    PyObject* get_default_dtype) {
+#if PY_VERSION_HEX >= 0x03090000
+    init_empty_interns();
     static PyMethodDef empty_method = {
         "empty", reinterpret_cast<PyCFunction>(eager_empty_call),
         METH_FASTCALL | METH_KEYWORDS, nullptr};
-    PyObjHolder state(PyTuple_Pack(7, fallback, tensor_type, factories_dict,
-        orig_fresh_empty, dtype_cache, default_impl, ctx_state));
+    PyObject* def_dt = get_default_dtype ? get_default_dtype : Py_None;
+    PyObjHolder state(PyTuple_Pack(8, fallback, tensor_type, factories_dict,
+        orig_fresh_empty, dtype_cache, default_impl, ctx_state, def_dt));
     if (!state.obj) return nullptr;
     PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
     if (!owner.obj) PyErr_Clear();
     return PyCFunction_NewEx(&empty_method, state.obj, owner.obj);
 #else
     (void)tensor_type; (void)factories_dict; (void)orig_fresh_empty;
-    (void)dtype_cache; (void)default_impl; (void)ctx_state;
+    (void)dtype_cache; (void)default_impl; (void)ctx_state; (void)get_default_dtype;
+    Py_INCREF(fallback);
+    return fallback;
+#endif
+}
+
+PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
+    PyObject* get_default_dtype) {
+#if PY_VERSION_HEX >= 0x03090000
+    init_empty_interns();
+    static PyMethodDef zeros_method = {
+        "zeros", reinterpret_cast<PyCFunction>(eager_zeros_call),
+        METH_FASTCALL | METH_KEYWORDS, nullptr};
+    PyObject* def_dt = get_default_dtype ? get_default_dtype : Py_None;
+    PyObjHolder state(PyTuple_Pack(8, fallback, tensor_type, Py_None,
+        Py_None, dtype_cache, default_impl, ctx_state, def_dt));
+    if (!state.obj) return nullptr;
+    PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
+    if (!owner.obj) PyErr_Clear();
+    return PyCFunction_NewEx(&zeros_method, state.obj, owner.obj);
+#else
+    (void)tensor_type; (void)dtype_cache; (void)default_impl; (void)ctx_state; (void)get_default_dtype;
     Py_INCREF(fallback);
     return fallback;
 #endif

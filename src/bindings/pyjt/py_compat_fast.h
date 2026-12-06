@@ -331,10 +331,18 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 // @pyjt(_cuda_fast_empty)
 PyObject* cuda_fast_empty(PyObject* shape_obj, const char* dtype_name,
     PyObject* tensor_type, int dev_id);
+// @pyjt(_cuda_fast_zeros)
+PyObject* cuda_fast_zeros(PyObject* shape_obj, const char* dtype_name,
+    PyObject* tensor_type, int dev_id);
 // @pyjt(_make_fast_empty)
 PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
     PyObject* factories_dict, PyObject* orig_fresh_empty,
-    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state);
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
+    PyObject* get_default_dtype = nullptr);
+// @pyjt(_make_fast_zeros)
+PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
+    PyObject* get_default_dtype = nullptr);
 // @pyjt(_cuda_fast_copy)
 bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj);
 // @pyjt(_fast_sdpa_decode)

@@ -7,6 +7,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include "bindings/pyjt/gil.h"
 #include <stdio.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -25,6 +26,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <mutex>
 
@@ -54,7 +56,9 @@ int _has_lock = 0;
 // Fork children need an independent flock open-file description and must not
 // inherit a reentrant build-lock scope from the parent process.
 static std::mutex guard_mutex;
+static std::condition_variable guard_cv;
 static int guard_depth = 0;
+static bool guard_acquiring = false;
 
 #ifndef _WIN32
 static void lock_before_fork() {
@@ -67,6 +71,7 @@ static void lock_after_fork_parent() {
 
 static void lock_after_fork_child() {
     guard_depth = 0;
+    guard_acquiring = false;
     _has_lock = 0;
     lock_rebind_required = 1;
     guard_mutex.unlock();
@@ -218,7 +223,10 @@ void unlock() {
 }
 
 bool build_lock_enter() {
-    std::lock_guard<std::mutex> hold(guard_mutex);
+    GILReleaseScope gil_release;
+    std::unique_lock<std::mutex> hold(guard_mutex);
+    while (guard_acquiring)
+        guard_cv.wait(hold);
     // Another guard in this process already took it: join that hold rather
     // than flock() a second time, so that the release is the last one out.
     if (guard_depth) {
@@ -228,13 +236,23 @@ bool build_lock_enter() {
     // Held by the Python side (import runs inside lock_scope). Not ours to
     // release, so do not count it and do not unlock on the way out.
     if (_has_lock) return false;
-    // lock() can wait for minutes on a cold build in another process. Holding
-    // guard_mutex across that wait is deliberate: a second thread that wants
-    // the lock has to wait for it anyway, and waiting on the mutex means it
-    // joins the hold the moment the first thread gets it instead of queueing
-    // behind it on flock.
-    lock();
+    // Release guard_mutex while polling flock() so concurrent fork()/popen()
+    // calls (whose pthread_atfork prepare handler locks guard_mutex) cannot
+    // stall or deadlock behind a cross-process build lock wait.
+    guard_acquiring = true;
+    hold.unlock();
+    try {
+        lock();
+    } catch (...) {
+        hold.lock();
+        guard_acquiring = false;
+        guard_cv.notify_all();
+        throw;
+    }
+    hold.lock();
+    guard_acquiring = false;
     guard_depth = 1;
+    guard_cv.notify_all();
     return true;
 }
 
@@ -244,12 +262,32 @@ void build_lock_leave() {
 }
 
 void lock_acquire() {
+    GILReleaseScope gil_release;
+    std::unique_lock<std::mutex> hold(guard_mutex);
+    while (guard_acquiring)
+        guard_cv.wait(hold);
     if (_has_lock) return;
-    lock();
+    guard_acquiring = true;
+    hold.unlock();
+    try {
+        lock();
+    } catch (...) {
+        hold.lock();
+        guard_acquiring = false;
+        guard_cv.notify_all();
+        throw;
+    }
+    hold.lock();
+    guard_acquiring = false;
+    guard_cv.notify_all();
 }
 
 void lock_release() {
-    if (!_has_lock) return;
+    GILReleaseScope gil_release;
+    std::unique_lock<std::mutex> hold(guard_mutex);
+    while (guard_acquiring)
+        guard_cv.wait(hold);
+    if (!_has_lock || guard_depth > 0) return;
     unlock();
 }
 
