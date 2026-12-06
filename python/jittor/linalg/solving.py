@@ -584,7 +584,12 @@ class _Solve(Function):
     def execute(self, at, bt):
         import jittor as jt
         if self.known is not None:
-            self.x = self.known
+            # Create a fresh differentiable view so Torch-mode taped outputs do
+            # not inherit `self.known`'s stop_grad bit and drop second derivatives
+            # through `x` in `dA = -db @ x^H`.
+            self.x = jt.ops.reshape(self.known, self.known.shape)
+            if self.x.is_stop_grad() and not jt.flags.no_grad:
+                self.x.start_grad()
             return self.x
         eager = _try_cuda_eager_solve_f32(jt, at, bt, materialize=True)
         if eager is not None:
@@ -678,7 +683,7 @@ class _SolveTriangular(Function):
 
 
 def _validate_solve_triangular_dtype(dtype):
-    name = str(dtype)
+    name = _jittor_dtype_name(dtype)
     if name not in ("float32", "float64", "complex64", "complex128"):
         raise RuntimeError(
             "linalg.solve_triangular: expected float32, float64, complex64 or "
@@ -696,7 +701,7 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
     backward passes.
     """
     import jittor as jt
-    from jittor._core.var import placement_scope_like
+    from jittor._core.var import device_scope_like
 
     upper = bool(upper)
     left = bool(left)
@@ -727,18 +732,23 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
             )
 
     common_dtype = jt.binary_dtype_infer("add", a.dtype, b.dtype)
+    common_dname = _jittor_dtype_name(common_dtype)
     _validate_solve_triangular_dtype(common_dtype)
-    if str(a.dtype) != str(common_dtype):
+    if _jittor_dtype_name(a.dtype) != common_dname:
         a = a.cast(common_dtype)
-    if str(b.dtype) != str(common_dtype):
+    if _jittor_dtype_name(b.dtype) != common_dname:
         b = b.cast(common_dtype)
 
     batch = list(np.broadcast_shapes(tuple(a.shape[:-2]), tuple(b.shape[:-2])))
     a_full = batch + list(a.shape[-2:])
     b_full = batch + list(b.shape[-2:])
     if 0 in b_full:
-        with placement_scope_like(b):
-            return jt.zeros(b_full, dtype=common_dtype)
+        with device_scope_like(b, prefer_reference=True):
+            zero = jt.zeros(b_full, dtype=common_dtype)
+        if not jt.flags.no_grad and (not a.is_stop_grad() or not b.is_stop_grad()):
+            anchor = (a.sum() * 0) + (b.sum() * 0)
+            return zero + anchor.cast(common_dtype)
+        return zero
 
     if list(a.shape) != a_full:
         a = a.broadcast(a_full)
@@ -757,10 +767,10 @@ def solve_triangular(a, b, *, upper, left=True, unitriangular=False):
     # outside the active triangle automatically.
     if unitriangular:
         strict = jt.triu(a, 1) if upper else jt.tril(a, -1)
-        with placement_scope_like(a):
-            real_dtype = "float64" if str(common_dtype) in ("float64", "complex128") else "float32"
+        with device_scope_like(a, prefer_reference=True):
+            real_dtype = "float64" if common_dname in ("float64", "complex128") else "float32"
             eye = jt.init.eye((n, n), dtype=real_dtype)
-            if str(common_dtype) != real_dtype:
+            if common_dname != real_dtype:
                 eye = eye.cast(common_dtype)
         a_eff = strict + eye
     else:

@@ -1186,8 +1186,13 @@ def _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname):
     if dim_size < 2:
         return
     yid = y.id
-    _CUMPROD_PENDING[yid] = (weakref.ref(x), int(dim), int(outer), int(dim_size), int(inner), dname)
-    weakref.finalize(y, _CUMPROD_PENDING.pop, yid, None)
+    try:
+        x_ref = weakref.ref(x)
+        weakref.finalize(y, _CUMPROD_PENDING.pop, yid, None)
+    except TypeError:
+        # Native jittor_core.Var does not support weakrefs; skip optional fusion cache.
+        return
+    _CUMPROD_PENDING[yid] = (x_ref, int(dim), int(outer), int(dim_size), int(inner), dname)
 
 
 def _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=False):
