@@ -84,8 +84,13 @@ class LRScheduler:
     def step(self, epoch=None):
         self._step_count += 1
         with _enable_get_lr_call(self):
-            self.last_epoch = self.last_epoch + 1 if epoch is None else epoch
-            lrs = self.get_lr()
+            if epoch is None:
+                self.last_epoch += 1
+                lrs = self.get_lr()
+            else:
+                self.last_epoch = epoch
+                closed = getattr(self, "_get_closed_form_lr", None)
+                lrs = closed() if closed is not None else self.get_lr()
         _set_lrs(self.optimizer, lrs)
         self._last_lr = _base_lrs(self.optimizer)
 
@@ -155,6 +160,11 @@ class ConstantLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        cur = _base_lrs(self.optimizer)
+        if self.last_epoch == 0: return [lr * self.factor for lr in cur]
+        if self.last_epoch != self.total_iters: return cur
+        return [lr / self.factor for lr in cur] if self.factor else list(self.base_lrs)
+    def _get_closed_form_lr(self):
         f = self.factor if self.last_epoch < self.total_iters else 1.0
         return [b * f for b in self.base_lrs]
 
@@ -166,9 +176,16 @@ class LinearLR(LRScheduler):
         self.total_iters = total_iters; self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        cur = _base_lrs(self.optimizer)
+        if self.last_epoch == 0: return [lr * self.start_factor for lr in cur]
+        if self.last_epoch > self.total_iters or not self.total_iters: return cur
+        d = self.end_factor - self.start_factor
+        prev_f = self.start_factor + d * (self.last_epoch - 1) / self.total_iters
+        cur_f = self.start_factor + d * self.last_epoch / self.total_iters
+        return [lr * (cur_f / prev_f) for lr in cur] if prev_f else [b * cur_f for b in self.base_lrs]
+    def _get_closed_form_lr(self):
         t = min(max(self.last_epoch, 0), self.total_iters)
-        frac = t / self.total_iters if self.total_iters else 1.0
-        f = self.start_factor + (self.end_factor - self.start_factor) * frac
+        f = self.start_factor + (self.end_factor - self.start_factor) * (t / self.total_iters if self.total_iters else 1.0)
         return [b * f for b in self.base_lrs]
 
 
@@ -178,18 +195,10 @@ class StepLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
-        if self.last_epoch == 0 or self.last_epoch % self.step_size:
-            return _base_lrs(self.optimizer)
+        if self.last_epoch == 0 or self.last_epoch % self.step_size: return _base_lrs(self.optimizer)
         return [lr * self.gamma for lr in _base_lrs(self.optimizer)]
-
-    def step(self, epoch=None):
-        if epoch is None:
-            return super().step()
-        self.last_epoch = epoch
-        self._step_count += 1
-        self._last_lr = [
-            lr * self.gamma ** (epoch // self.step_size) for lr in self.base_lrs]
-        _set_lrs(self.optimizer, self._last_lr)
+    def _get_closed_form_lr(self):
+        return [b * self.gamma ** (self.last_epoch // self.step_size) for b in self.base_lrs]
 
 
 class MultiStepLR(LRScheduler):
@@ -198,6 +207,9 @@ class MultiStepLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        count = self.milestones.count(self.last_epoch)
+        return [lr * self.gamma ** count for lr in _base_lrs(self.optimizer)] if count else _base_lrs(self.optimizer)
+    def _get_closed_form_lr(self):
         n = sum(1 for m in self.milestones if m <= self.last_epoch)
         return [b * self.gamma ** n for b in self.base_lrs]
 
@@ -207,6 +219,8 @@ class ExponentialLR(LRScheduler):
         self.gamma = gamma; self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        return _base_lrs(self.optimizer) if self.last_epoch == 0 else [lr * self.gamma for lr in _base_lrs(self.optimizer)]
+    def _get_closed_form_lr(self):
         return [b * self.gamma ** max(self.last_epoch, 0) for b in self.base_lrs]
 
 
@@ -216,6 +230,18 @@ class CosineAnnealingLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        cur = _base_lrs(self.optimizer)
+        if self.last_epoch == 0:
+            return cur
+        if self._step_count == 1 and self.last_epoch > 0:
+            return self._get_closed_form_lr()
+        if (self.last_epoch - 1 - self.T_max) % (2 * self.T_max) == 0:
+            return [lr + (b - self.eta_min) * (1 - _math.cos(_math.pi / self.T_max)) / 2
+                    for b, lr in zip(self.base_lrs, cur)]
+        ratio = (1 + _math.cos(_math.pi * self.last_epoch / self.T_max)) / (
+            1 + _math.cos(_math.pi * (self.last_epoch - 1) / self.T_max))
+        return [ratio * (lr - self.eta_min) + self.eta_min for lr in cur]
+    def _get_closed_form_lr(self):
         e = max(self.last_epoch, 0)
         return [self.eta_min + (b - self.eta_min) * (1 + _math.cos(_math.pi * e / self.T_max)) / 2
                 for b in self.base_lrs]
@@ -275,6 +301,13 @@ class PolynomialLR(LRScheduler):
         self.base_lrs = _base_lrs(optimizer)
         super().__init__(optimizer, last_epoch, verbose)
     def get_lr(self):
+        cur = _base_lrs(self.optimizer)
+        if self.last_epoch == 0 or self.last_epoch > self.total_iters or not self.total_iters:
+            return cur
+        decay = ((1.0 - self.last_epoch / self.total_iters) / (
+            1.0 - (self.last_epoch - 1) / self.total_iters)) ** self.power
+        return [lr * decay for lr in cur]
+    def _get_closed_form_lr(self):
         t = min(max(self.last_epoch, 0), self.total_iters)
         f = (1 - t / self.total_iters) ** self.power if self.total_iters else 1.0
         return [b * f for b in self.base_lrs]

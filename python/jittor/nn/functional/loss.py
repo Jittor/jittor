@@ -256,8 +256,21 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
 cross_entropy = cross_entropy_loss
 
 
+def _is_half_var(value):
+    from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+    return isinstance(value, jt.Var) and _jittor_dtype_name(value.dtype) in ("float16", "bfloat16")
+
+
+def _to_fp32_if_half(value):
+    return value.float32() if _is_half_var(value) else value
+
+
 def mse_loss(output, target, reduction="mean"):
     _check_reduction(reduction)
+    from jittor._runtime.amp_context import torch_autocast_active_for
+    if torch_autocast_active_for(output) and (_is_half_var(output) or _is_half_var(target)):
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return mse_loss(_to_fp32_if_half(output), _to_fp32_if_half(target), reduction=reduction)
     res = _try_backend_loss(output, target, 3, 1.0, _RED_MODE[reduction])
     if res is not None:
         return res
@@ -485,6 +498,15 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
 def binary_cross_entropy_with_logits(output, target, weight=None, pos_weight=None, size_average=True, reduction=None):
     if not (target.shape == output.shape):
         raise ValueError(f"Target size ({target.shape}) must be the same as output size ({output.shape})")
+
+    from jittor._runtime.amp_context import torch_autocast_active_for
+    if (torch_autocast_active_for(output)
+            and any(_is_half_var(v) for v in (output, target, weight, pos_weight))):
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return binary_cross_entropy_with_logits(
+                _to_fp32_if_half(output), _to_fp32_if_half(target),
+                weight=_to_fp32_if_half(weight), pos_weight=_to_fp32_if_half(pos_weight),
+                size_average=size_average, reduction=reduction)
 
     eff_reduction = reduction if reduction is not None else ("mean" if size_average else "sum")
     if weight is None and pos_weight is None and eff_reduction in _REDUCTIONS:

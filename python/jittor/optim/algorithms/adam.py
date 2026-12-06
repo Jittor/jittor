@@ -194,7 +194,10 @@ class Adam(Optimizer):
             eps = pg.get("eps", self.eps)
             weight_decay = pg.get("weight_decay", self.weight_decay)
             b0, b1 = pg.get("betas", self.betas)
-            for i, (p, g, v, m) in enumerate(zip(pg["params"], pg["grads"], pg["values"], pg["m"])):
+            grads = pg.get("grads")
+            if not grads:
+                continue
+            for i, (p, g, v, m) in enumerate(zip(pg["params"], grads, pg["values"], pg["m"])):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g) or id(p) in absent:
                     continue
                 param_steps[i] += 1
@@ -257,8 +260,11 @@ class AdamW(Optimizer):
             eps = pg.get("eps", self.eps)
             weight_decay = pg.get("weight_decay", self.weight_decay)
             b0, b1 = pg.get("betas", self.betas)
+            grads = pg.get("grads")
+            if not grads:
+                continue
             active_indices = [
-                i for i, (p, g) in enumerate(zip(pg["params"], pg["grads"]))
+                i for i, (p, g) in enumerate(zip(pg["params"], grads))
                 if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
             ]
             if not active_indices:

@@ -298,15 +298,41 @@ class _VJPSeed(jt.Function):
         return grad_out * self._seed, None
 
 
+def _materialized_zero_like(inp, create_graph):
+    torch_ns = get_install_context(jt).target_namespace
+    zero = torch_ns.zeros(tuple(inp.shape), dtype=inp.dtype, device=inp.device)
+    if create_graph:
+        zero.start_grad()
+    else:
+        zero.stop_grad()
+    return zero
+
+
 def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
+    out_complex = _is_complex_var(out)
     if weight is None:
         if not allow_non_scalar_none and isinstance(out, jt.Var) and out.numel() != 1:
             raise RuntimeError(
                 "grad can be implicitly created only for scalar outputs "
                 "(got output shape(s) %s); pass grad_outputs="
                 % str(tuple(out.shape)))
-        return out.real.sum() if _is_complex_var(out) else out.sum()
-    w = weight if isinstance(weight, jt.Var) else jt.array(weight)
+        if out_complex:
+            raise RuntimeError(
+                "grad can be implicitly created only for real scalar outputs, "
+                "got %s" % out.dtype)
+        return out.sum()
+    if not isinstance(weight, jt.Var):
+        raise TypeError(
+            "grad_outputs must contain Tensors or None, got %s"
+            % type(weight).__name__)
+    w_complex = _is_complex_var(weight)
+    if out_complex and not w_complex:
+        raise RuntimeError(
+            "Expected complex grad_output for complex output, got %s" % weight.dtype)
+    if not out_complex and w_complex:
+        raise RuntimeError(
+            "Expected real grad_output for real output, got %s" % weight.dtype)
+    w = weight
     if tuple(w.shape) != tuple(out.shape):
         raise RuntimeError(
             "Mismatch in shape: grad_output[0] has a shape of %s and "
@@ -316,7 +342,7 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
         return _VJPSeed()(out, w)
     w_det = w.detach()
     w_det.stop_grad()
-    if _is_complex_var(out):
+    if out_complex:
         return (out * w_det.conj()).real.sum()
     return (out * w_det).sum()
 
@@ -345,7 +371,7 @@ def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
 
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
          create_graph=False, only_inputs=True, allow_unused=None,
-         is_grads_batched=False, materialize_grads=False, **kw):
+         is_grads_batched=False, materialize_grads=False):
     # torch.autograd.grad(outputs, inputs, ...) -> tuple of grads, one per
     # input. jittor's jt.grad takes a single scalar loss; when several
     # outputs (or grad_outputs weights) are given, reduce them to one scalar
@@ -354,6 +380,9 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     ins = _as_list(inputs)
     if any(not o._has_gradient_edge() for o in outs):
         raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
+    for inp in ins:
+        if not isinstance(inp, jt.Var) or not getattr(inp, "requires_grad", False):
+            raise RuntimeError("One of the differentiated Tensors does not require grad")
     # torch keeps these two separate: retain_graph decides whether the graph
     # survives the call, create_graph decides whether the RETURNED grads are
     # themselves differentiable. Folding create_graph into retain_graph made
@@ -379,7 +408,11 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
             if w is None:
                 raise RuntimeError(
                     "grad_outputs cannot contain None when is_grads_batched=True")
-            w_var = w if isinstance(w, jt.Var) else jt.array(w)
+            if not isinstance(w, jt.Var):
+                raise TypeError(
+                    "grad_outputs must contain Tensors when is_grads_batched=True, got %s"
+                    % type(w).__name__)
+            w_var = w
             if w_var.ndim < 1 or tuple(w_var.shape[1:]) != tuple(o.shape):
                 raise RuntimeError(
                     "Mismatch in batched grad_output shape %s for output shape %s"
@@ -397,22 +430,38 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                 outs, ins, grad_outputs=slice_gos,
                 retain_graph=(True if idx + 1 < batch_size else rg),
                 create_graph=create_graph, only_inputs=only_inputs,
-                allow_unused=allow_unused, is_grads_batched=False,
-                materialize_grads=materialize_grads))
+                allow_unused=True, is_grads_batched=False,
+                materialize_grads=False))
+        torch_ns = get_install_context(jt).target_namespace
         stacked = []
         for inp_idx, inp in enumerate(ins):
             items = [row[inp_idx] for row in per_batch]
-            if all(item is None for item in items):
-                stacked.append(None)
-            elif batch_size == 0:
-                empty = jt.zeros((0,) + tuple(inp.shape), dtype=inp.dtype)
+            if batch_size == 0:
+                empty = torch_ns.zeros((0,) + tuple(inp.shape), dtype=inp.dtype, device=inp.device)
                 if create_graph:
                     empty.start_grad()
                 else:
                     empty.stop_grad()
                 stacked.append(empty)
+            elif all(item is None for item in items):
+                if materialize_grads:
+                    stacked.append(_materialized_zero_like(inp, create_graph))
+                elif not allow_unused:
+                    raise RuntimeError(
+                        "One of the differentiated Tensors appears to not have been "
+                        "used in the graph. Set allow_unused=True if this is desired.")
+                else:
+                    stacked.append(None)
             else:
-                stacked.append(jt.stack(items, dim=0))
+                filled = [
+                    _materialized_zero_like(inp, create_graph) if item is None else item
+                    for item in items
+                ]
+                s = torch_ns.stack(filled, dim=0)
+                if not create_graph:
+                    s = s.detach()
+                    s.stop_grad()
+                stacked.append(s)
         return tuple(stacked)
     gos = None if grad_outputs is None else _as_list(grad_outputs)
     with jt.enable_grad():
@@ -424,11 +473,7 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     missing = [i for i, value in enumerate(gs) if value is None]
     if missing and materialize_grads:
         for i in missing:
-            gs[i] = jt.zeros_like(ins[i])
-            if create_graph:
-                gs[i].start_grad()
-            else:
-                gs[i].stop_grad()
+            gs[i] = _materialized_zero_like(ins[i], create_graph)
     elif missing and not allow_unused:
         raise RuntimeError(
             "One of the differentiated Tensors appears to not have been "
@@ -463,7 +508,7 @@ from .grad import (  # noqa: E402, F401
 
 
 def backward(tensors, grad_tensors=None, retain_graph=None,
-             create_graph=False, inputs=None, **kw):
+             create_graph=False, inputs=None):
     # torch.autograd.backward(tensors, ...) accumulates grads into leaf
     # .grad in a single backward traversal so hooks fire once and
     # retain_graph=False can differentiate multiple roots together.
@@ -484,7 +529,7 @@ def backward(tensors, grad_tensors=None, retain_graph=None,
             "element 0 of tensors does not require grad and does not have a grad_fn")
     with jt.enable_grad():
         loss = _build_vjp_loss(ts, gts, create_graph=bool(create_graph),
-                               allow_non_scalar_none=True)
+                               allow_non_scalar_none=False)
     loss.backward(retain_graph=retain_graph, create_graph=create_graph,
                   inputs=inputs)
     return None

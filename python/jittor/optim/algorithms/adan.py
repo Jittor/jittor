@@ -122,9 +122,12 @@ class Adan(Optimizer):
             weight_decay = pg.get("weight_decay", self.weight_decay)
             beta1, beta2, beta3 = betas
 
+            grads = pg.get("grads")
+            if not grads:
+                continue
             for i, (p, g, m, v, d, pre_g) in enumerate(zip(
                 pg["params"],
-                pg["grads"],
+                grads,
                 pg["m"],
                 pg["v"],
                 pg["d"],
