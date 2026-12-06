@@ -52,8 +52,12 @@ Cache& cache() {
     return *cache;
 }
 
-void clear_modules() {
-    auto& c = cache();
+Cache& training_cache() {
+    static Cache* cache = new Cache;
+    return *cache;
+}
+
+void clear_cache(Cache& c) {
     // Forked children must not touch the parent's GPU handles.
     if (c.pid != getpid()) return;
     std::lock_guard<std::mutex> lock(c.mutex);
@@ -89,17 +93,20 @@ void clear_modules() {
     c.registered = false;
 }
 
-Module& module_for(Cache& c, const Key& key) {
+void clear_modules() { clear_cache(cache()); }
+void clear_training_modules() { clear_cache(training_cache()); }
+
+Module& module_for(Cache& c, const Key& key, bool persistent = false) {
     auto found = c.modules.find(key);
     if (found != c.modules.end()) {
         found->second.touched = ++c.clock;
         return found->second;
     }
     if (!c.registered) {
-        register_cleanup_callback(&clear_modules);
+        register_cleanup_callback(persistent ? &clear_training_modules : &clear_modules);
         c.registered = true;
     }
-    if (c.modules.size() >= max_modules) {
+    if (!persistent && c.modules.size() >= max_modules) {
         // A code object can still be referenced by submitted device work.
         // Synchronize only on the exceptional cache eviction path, never
         // on routine inference. Modules are shared by runtime sequence lengths,
@@ -214,6 +221,7 @@ HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
         string binary_path, string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output)
     : q(q), k(k), v(v), binary_path(std::move(binary_path)), kernel_name(std::move(kernel_name)),
       length(length), heads(heads), group(group), bm(bm), warps(warps), shared(shared), is_causal(is_causal), short_strided(short_strided), token_major(token_major), token_output(token_output) {
+    saved_output = lse = dout = second = third = delta = nullptr;
     USER_CHECK(runtime_flag_no_grad()) << "HCU fused attention is an inference-only operator";
     geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output);
     USER_CHECK(!this->binary_path.empty() && !this->kernel_name.empty());
@@ -222,12 +230,121 @@ HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
     result = create_output(nullptr, q->dtype());
 }
 
+namespace {
+void check_training_layout(Var* x) {
+    USER_CHECK(x->shape.size()==4 && x->storage_stride(3)==1);
+    int64 span=0;
+    for (int axis=0; axis<4; ++axis) {
+        const int64 stride=x->storage_stride(axis), extent=x->shape[axis]-1;
+        USER_CHECK(extent>=0 && stride>=0 && stride<=INT32_MAX
+            && (extent==0 || stride<=(INT32_MAX-span)/extent));
+        span+=extent*stride;
+    }
+}
+}
+
+HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
+        vector<Var*>&& saved, vector<string> paths, vector<string> names,
+        vector<int> tiles, vector<int> shared_sizes, double scale)
+    : q(q), k(k), v(v), training(true), paths(std::move(paths)), names(std::move(names)),
+      tiles(std::move(tiles)), shared_sizes(std::move(shared_sizes)), scale(float(scale)) {
+    saved_output = lse = dout = second = third = delta = nullptr;
+    USER_CHECK(saved.empty() || saved.size()==3);
+    for (Var* x : {q,k,v}) check_training_layout(x);
+    USER_CHECK((q->dtype()==ns_float16 || q->dtype()==ns_bfloat16)
+        && k->dtype()==q->dtype() && v->dtype()==q->dtype()
+        && k->shape==v->shape && q->shape[0]==k->shape[0]
+        && q->shape[3]==k->shape[3] && (q->shape[3]==64 || q->shape[3]==128)
+        && k->shape[1]>0 && q->shape[1]>0 && q->shape[1]%k->shape[1]==0
+        && q->shape[0]>0 && q->shape[2]>0 && k->shape[2]>0
+        && q->shape[2]<=4096 && k->shape[2]<=4096
+        && q->num<=INT32_MAX && k->num<=INT32_MAX
+        && int64(q->shape[0])*q->shape[1]<=65535 && std::isfinite(scale));
+    const size_t count=saved.empty()?1:3;
+    USER_CHECK(this->paths.size()==count && this->names.size()==count
+        && this->tiles.size()==count && this->shared_sizes.size()==count);
+    for (size_t i=0; i<count; ++i) {
+        USER_CHECK(!this->paths[i].empty() && !this->names[i].empty()
+            && (this->tiles[i]==32 || this->tiles[i]==64 || this->tiles[i]==128)
+            && this->shared_sizes[i]>=0 && this->shared_sizes[i]<=65536);
+    }
+    set_flag(OpFlags::_cpu,0);
+    set_flag(OpFlags::_cuda,1);
+    NanoVector rows{q->shape[0]*q->shape[1],q->shape[2]};
+    if (saved.empty()) {
+        result=create_output(NanoVector{q->shape[0],q->shape[2],q->shape[1],q->shape[3]},q->dtype());
+        second=create_output(rows,ns_float32);
+    } else {
+        saved_output=saved[0]; lse=saved[1]; dout=saved[2];
+        check_training_layout(saved_output); check_training_layout(dout);
+        USER_CHECK(saved_output->shape==q->shape && dout->shape==q->shape
+            && saved_output->dtype()==q->dtype() && dout->dtype()==q->dtype()
+            && lse->shape==rows && lse->dtype()==ns_float32 && lse->is_contiguous());
+        result=create_output(q->shape,q->dtype());
+        second=create_output(k->shape,k->dtype());
+        third=create_output(v->shape,v->dtype());
+        delta=create_output(rows,ns_float32);
+    }
+}
+
+void HipblasTritonCausalOp::run_training() {
+    const auto& backend=backend_ops(BackendId::Rocm);
+    int device=result->device_id;
+    CHECK(device==backend.current_device());
+    auto stream=static_cast<hipStream_t>(backend.compute_stream(device));
+    int m=q->shape[2], n=k->shape[2], h=q->shape[1], g=h/k->shape[1];
+    int bh=q->shape[0]*h;
+    int strides[15];
+    int i=0;
+    for (Var* x : {q,k,v,saved_output,dout}) {
+        if (!x) break;
+        check_training_layout(x);
+        for (int axis=0; axis<3; ++axis) strides[i++]=int(x->storage_stride(axis));
+    }
+    auto& c=training_cache();
+    CHECK(c.pid==getpid());
+    std::lock_guard<std::mutex> lock(c.mutex);
+    // Training modules must outlive every captured graph referring to them.
+    // No eviction or device synchronization on the training launch path.
+    void* scratch=nullptr;
+    auto launch=[&](int stage,int rows,int heads,void** params) {
+        auto& mod=module_for(c,Key(device,paths[stage],names[stage]),true);
+        int tile=tiles[stage];
+        check_hip(hipModuleLaunchKernel(mod.function,(rows+tile-1)/tile,heads,1,
+            256,1,1,shared_sizes[stage],stream,params,nullptr),"HCU Triton training attention launch");
+    };
+    void *qp=q->mem_ptr,*kp=k->mem_ptr,*vp=v->mem_ptr;
+    void *rp=result->mem_ptr,*sp=second->mem_ptr;
+    if (!dout) {
+        void* args[]={&qp,&kp,&vp,&rp,&sp,&m,&n,&h,&g,
+            &strides[0],&strides[1],&strides[2],&strides[3],&strides[4],&strides[5],
+            &strides[6],&strides[7],&strides[8],&scale,&scratch,&scratch};
+        launch(0,m,bh,args);
+    } else {
+        void *op=saved_output->mem_ptr,*lp=lse->mem_ptr,*dy=dout->mem_ptr;
+        void *dp=delta->mem_ptr,*tp=third->mem_ptr;
+        void* preprocess[]={&op,&dy,&dp,&m,&h,&strides[9],&strides[10],&strides[11],
+            &strides[12],&strides[13],&strides[14],&scratch,&scratch};
+        launch(0,m,bh,preprocess);
+        void* dkdv[]={&qp,&kp,&vp,&dy,&lp,&dp,&sp,&tp,&m,&n,&h,&g,
+            &strides[0],&strides[1],&strides[2],&strides[3],&strides[4],&strides[5],
+            &strides[6],&strides[7],&strides[8],&strides[12],&strides[13],&strides[14],&scale,&scratch,&scratch};
+        launch(1,n,bh/g,dkdv);
+        void* dq[]={&qp,&kp,&vp,&dy,&lp,&dp,&rp,&m,&n,&h,&g,
+            &strides[0],&strides[1],&strides[2],&strides[3],&strides[4],&strides[5],
+            &strides[6],&strides[7],&strides[8],&strides[12],&strides[13],&strides[14],&scale,&scratch,&scratch};
+        launch(2,m,bh,dq);
+    }
+}
+
 void HipblasTritonCausalOp::infer_shape() {
+    if (training) return;
     if (short_strided || token_output) result->set_shape(NanoVector{q->shape[0],q->shape[2],q->shape[1],q->shape[3]});
     else result->set_shape(q->shape);
 }
 
 void HipblasTritonCausalOp::run() {
+    if (training) { run_training(); return; }
     const int bh = geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output);
     const auto& backend = backend_ops(BackendId::Rocm);
     const int device = result->device_id;

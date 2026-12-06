@@ -395,3 +395,31 @@ def supported_gqa(query, key, value, enable_gqa=True, **kwargs):
 
 def inference_gqa(query, key, value, enable_gqa=True, **kwargs):
     return inference(query, key, value, enable_gqa=True, **kwargs)
+
+
+def fused_supported(q, k, v, **kwargs):
+    if jt.flags.no_grad:
+        return supported(q, k, v, **kwargs)
+    from .triton_flash_training import supported as training_supported
+    return training_supported(q, k, v, **kwargs)
+
+
+def fused(q, k, v, **kwargs):
+    if jt.flags.no_grad:
+        return inference(q, k, v, **kwargs)
+    from .triton_flash_training import training
+    return training(q, k, v, **kwargs)
+
+
+def fused_supported_gqa(q, k, v, enable_gqa=True, **kwargs):
+    if jt.flags.no_grad:
+        return supported_gqa(q, k, v, **kwargs)
+    from .triton_flash_training import supported_gqa as training_supported
+    return training_supported(q, k, v, **kwargs)
+
+
+def fused_gqa(q, k, v, enable_gqa=True, **kwargs):
+    if jt.flags.no_grad:
+        return inference_gqa(q, k, v, **kwargs)
+    from .triton_flash_training import training_gqa
+    return training_gqa(q, k, v, **kwargs)

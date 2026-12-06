@@ -15,6 +15,16 @@ struct HipblasTritonCausalOp : Op {
     Var* k;
     Var* v;
     Var* result;
+    Var* saved_output;
+    Var* lse;
+    Var* dout;
+    Var* second;
+    Var* third;
+    Var* delta;
+    bool training = false;
+    vector<string> paths, names;
+    vector<int> tiles, shared_sizes;
+    float scale = 0;
     string binary_path, kernel_name;
     int length, heads, group, bm, warps, shared;
     bool is_causal, short_strided, token_major, token_output;
@@ -23,6 +33,11 @@ struct HipblasTritonCausalOp : Op {
     static VarPtr forward_before_construct(Var* q, Var* k, Var* v, string binary_path,
         string kernel_name, int length, int heads, int group, int bm, int warps,
         int shared, bool is_causal, bool short_strided, bool token_major, bool token_output);
+    // @pybind(hipblas_triton_flash_train)
+    // @attrs(multiple_outputs)
+    HipblasTritonCausalOp(Var* q, Var* k, Var* v, vector<Var*>&& saved,
+        vector<string> paths, vector<string> names, vector<int> tiles, vector<int> shared_sizes, double scale);
+    void run_training();
     const char* name() const override { return "hipblas_triton_causal"; }
     void infer_shape() override;
     void run() override;

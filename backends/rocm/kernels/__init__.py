@@ -78,8 +78,8 @@ _KERNEL_SPECS = (
     ('nn.full_reduce', ('reduction', 'full_reduce'), ('reduction', 'supports_full_reduce'), {'float32'}, 50),
     ('nn.axis_reduce', ('reduction', 'axis_reduce'), ('reduction', 'supports_axis_reduce'), {'float32'}, 100),
     ('nn.spatial_mean', ('spatial_mean', 'spatial_mean'), ('spatial_mean', 'supported'), _FP16_BF16, 100),
-    ('nn.fused_attention', ('triton_causal', 'inference'), ('triton_causal', 'supported'), _FP16_BF16, 100),
-    ('nn.fused_attention_gqa', ('triton_causal', 'inference_gqa'), ('triton_causal', 'supported_gqa'), _FP16_BF16, 100),
+    ('nn.fused_attention', _lazy('triton_causal', 'fused', name='_triton_causal'), ('triton_causal', 'fused_supported'), _FP16_BF16, 100),
+    ('nn.fused_attention_gqa', _lazy('triton_causal', 'fused_gqa', name='_triton_causal_gqa'), ('triton_causal', 'fused_supported_gqa'), _FP16_BF16, 100),
     # The registry sees both the data and mask dtypes; the predicate checks compatibility.
     ('nn.fused_attention', ('single_query_attention', 'inference'), ('single_query_attention', 'supported'), _ATTENTION_DTYPES, 90),
     ('nn.fused_attention_gqa', _single_query_attention_gqa, _supports_single_query_attention_gqa, _ATTENTION_DTYPES, 90),

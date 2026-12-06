@@ -1251,6 +1251,91 @@ def require_hcu():
         pytest.skip('Optional vendor HCU Triton 3.8 unavailable')
 
 
+@pytest.mark.parametrize('dtype,causal,m,n,d,group', [
+    ('float16', True, 17, 17, 64, 1),
+    ('bfloat16', False, 64, 129, 128, 2),
+    ('bfloat16', True, 129, 67, 64, 3),
+    ('float16', False, 256, 256, 128, 1),
+    ('bfloat16', True, 512, 512, 64, 1),
+    ('float16', True, 1024, 1024, 128, 2),
+])
+def test_hcu_flash_training(dtype, causal, m, n, d, group):
+    from jittor.backends.rocm.kernels import triton_flash_training as flash
+    require_hcu()
+    rng=np.random.default_rng(930)
+    with jt.flag_scope(auto_graph_replay=0, transpose_storage_view=1):
+        q,k,v=[jt.array(rng.normal(size=(2,l,h,d)).astype('float32')).cast(dtype)
+               .permute(0,2,1,3).start_grad() for l,h in ((m,2*group),(n,2),(n,2))]
+        dy=jt.array(rng.normal(size=q.shape).astype('float32')).cast(dtype).stop_grad()
+        options=dict(is_causal=causal,enable_gqa=group!=1,allow_reduced_precision=True)
+        assert flash.supported(q,k,v,**options)
+        assert not flash.supported(q,k,v,**{**options,'allow_reduced_precision':False})
+        with pytest.MonkeyPatch.context() as patch:
+            calls=[]
+            launch=flash._call
+            def traced(*args,**kwargs):
+                calls.append(len(args[4]))
+                return launch(*args,**kwargs)
+            patch.setattr(flash,'_call',traced)
+            y=jt.nn.scaled_dot_product_attention(q,k,v,**options)
+            grads=jt.grad((y*dy).sum(),[q,k,v])
+            assert calls==[1,3]
+        for t in (y,*grads):
+            t.sync(); assert t.location()=='device' and t.dtype==q.dtype
+        a,b,c,g=[t.float32().numpy() for t in (q,k,v,dy)]
+        b=np.repeat(b,group,axis=1); c=np.repeat(c,group,axis=1)
+        s=a@b.swapaxes(-1,-2)/np.sqrt(d)
+        if causal:
+            s=np.where(np.arange(m)[:,None]>=np.arange(n)[None,:],s,-np.inf)
+        p=np.exp(s-s.max(-1,keepdims=True)); p/=p.sum(-1,keepdims=True)
+        dp=g@c.swapaxes(-1,-2)
+        ds=p*(dp-(p*dp).sum(-1,keepdims=True))/np.sqrt(d)
+        dk=(ds.swapaxes(-1,-2)@a).reshape(2,2,group,n,d).sum(2)
+        dv=(p.swapaxes(-1,-2)@g).reshape(2,2,group,n,d).sum(2)
+        for t,ref in zip((y,*grads),(p@c,ds@b,dk,dv)):
+            actual=t.float32().numpy()
+            np.testing.assert_allclose(actual,ref,rtol=.035 if dtype=='bfloat16' else .008,
+                                       atol=.025 if dtype=='bfloat16' else .004)
+
+
+def test_hcu_flash_training_hvp():
+    require_hcu()
+    rng=np.random.default_rng(71)
+    raw=[rng.normal(0,.3,size=(1,h,17,64)).astype('float32') for h in (2,1,1)]
+    upstream=jt.array(rng.normal(0,.3,size=raw[0].shape).astype('float32')).bfloat16().stop_grad()
+    directions=[jt.array(rng.normal(0,.3,size=x.shape).astype('float32')).bfloat16().stop_grad() for x in raw]
+    def run(fused):
+        q,k,v=[jt.array(x).bfloat16().start_grad() for x in raw]
+        y=jt.nn.scaled_dot_product_attention(q,k,v,enable_gqa=True,is_causal=True,
+                                            allow_reduced_precision=fused)
+        first=jt.grad((y*upstream).sum(),[q,k,v],retain_graph=True)
+        return [x.float32().numpy() for x in jt.grad(sum((x*d).sum() for x,d in zip(first,directions)),[q,k,v])]
+    with jt.flag_scope(auto_graph_replay=0):
+        for got,ref in zip(run(True),run(False)):
+            np.testing.assert_allclose(got,ref,rtol=.04,atol=.003)
+
+
+def test_hcu_flash_training_graph_replay():
+    from jittor.backends.rocm.kernels import triton_flash_training as flash
+    require_hcu()
+    def step(q,k,v,dy):
+        y=jt.nn.scaled_dot_product_attention(q,k,v,is_causal=True,allow_reduced_precision=True)
+        return [y,*jt.grad((y*dy).sum(),[q,k,v])]
+    cap=jt.capture_step(step,record=True)
+    try:
+        for i in range(5):
+            args=[jt.randn((1,2,129,64)).bfloat16().start_grad() for _ in range(4)]
+            assert flash.supported(*args[:3],is_causal=True,allow_reduced_precision=True)
+            expected=[x.float32().numpy() for x in step(*args)]
+            actual=cap(*args)
+            for x,ref in zip(actual,expected):
+                np.testing.assert_allclose(x.float32().numpy(),ref,rtol=.01,atol=.005)
+        assert cap.refused is None
+        assert cap.stats['graph']>0,cap._graph_refused
+    finally:
+        cap.invalidate()
+
+
 def materialize(value):
     value.sync()
     assert value.location()=='device' and jt.core.dispatch_context([value])[0]=='rocm'
