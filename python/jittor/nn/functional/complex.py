@@ -32,7 +32,7 @@ def _complex64_imag_unit():
 def _complex64_to_real2_raw(z):
     reinterpret_view = getattr(jt, "reinterpret_view", None)
     if reinterpret_view is not None:
-        return reinterpret_view(z, list(z.shape) + [2], "float32")
+        return reinterpret_view(z, list(z.shape) + [2], "float32")._set_dtype_view_of(z, True)
     # flatten to 1-D so the jt.code kernel is shape-agnostic, then restore the [..., 2] tail.
     n = 1
     for s in z.shape:
@@ -74,7 +74,7 @@ def _real2_to_complex64_raw(x):
         )
     reinterpret_view = getattr(jt, "reinterpret_view", None)
     if reinterpret_view is not None:
-        return reinterpret_view(x, list(x.shape[:-1]), "complex64")
+        return reinterpret_view(x, list(x.shape[:-1]), "complex64")._set_dtype_view_of(x, True)
     # real[..., 2] -> native complex64. Use one code kernel instead of two getitem ops
     # plus mixed complex arithmetic; this is the hot path for RoPE view_as_complex.
     n = 1
@@ -132,7 +132,7 @@ def _complex_to_real2_raw(z):
     real_dtype = _COMPLEX_REAL_DTYPE[_jittor_dtype_name(z.dtype)]
     reinterpret_view = getattr(jt, "reinterpret_view", None)
     if reinterpret_view is not None:
-        return reinterpret_view(z, list(z.shape) + [2], real_dtype)
+        return reinterpret_view(z, list(z.shape) + [2], real_dtype)._set_dtype_view_of(z, True)
     n = 1
     for s in z.shape:
         n *= s
@@ -165,7 +165,7 @@ def _real2_to_complex_raw(x):
     complex_dtype = _REAL_COMPLEX_DTYPE[real_name]
     reinterpret_view = getattr(jt, "reinterpret_view", None)
     if reinterpret_view is not None:
-        return reinterpret_view(x, list(x.shape[:-1]), complex_dtype)
+        return reinterpret_view(x, list(x.shape[:-1]), complex_dtype)._set_dtype_view_of(x, True)
     n = 1
     for s in x.shape[:-1]:
         n *= s

@@ -1335,8 +1335,19 @@ def _module_to(self, *args, **kwargs):
 def _module_to_empty(self, *, device, recurse=True):
     """Torch's ``to_empty``; Jittor has no meta storage, so values survive."""
     # Jittor does not expose meta storage. Models are already materialized,
-    # so preserve their values while honoring the requested residency.
-    return _module_to(self, device=device)
+    # so preserve their values while honoring the requested residency and recurse flag.
+    dev = _normalize_device_arg(device, "torch.nn.Module.to_empty")
+    dev_kind = _device_type_name(dev)
+    if dev_kind in ("cuda", "npu"):
+        from ...frontend import _placement_request
+        _placement_request(jt, dev)
+    from jittor.compat.torch.installers.tensor.method_api import (
+        _optimizer_write_scope)
+    with _optimizer_write_scope():
+        return self._apply(
+            _functools.partial(_module_to_conversion, None, dev, False),
+            recurse=bool(recurse),
+        )
 
 
 def _module_accelerator_device(kind, dev):
