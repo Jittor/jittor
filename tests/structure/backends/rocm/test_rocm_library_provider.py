@@ -387,7 +387,6 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
         'nn.causal_conv1d.decode', 'linalg.cdist_l2.inference']
     assert all(args[1] == 'rocm' for args, _ in calls)
     expected = {'linalg.vector_norm': {'float32', 'float16', 'bfloat16'},
-                'nn.grid_sample': {'float32'},
                 'nn.gelu.inference': {'float16', 'bfloat16'},
                 'nn.gelu_and_mul.inference': {'float16', 'bfloat16'},
                 'nn.grad_norm.l2_squared': {'float32'},
@@ -412,6 +411,8 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
             assert kwargs['dtypes'] == {'float16', 'float32', 'bfloat16', 'float64'}
             if op_name == 'conv2d':
                 assert impl is not module._conv2d
+        elif op_name == 'nn.grid_sample' and kwargs['priority'] == 90:
+            assert kwargs['dtypes'] == {'float32'}
         elif op_name == 'nn.group_norm' and kwargs['priority'] in (105, 110):
             assert kwargs['dtypes'] == {'float16'}
         elif op_name in ('nn.fused_attention', 'nn.fused_attention_gqa') and kwargs['priority'] == 90:

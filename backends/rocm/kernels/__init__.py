@@ -72,7 +72,7 @@ _CONCAT_DTYPES = frozenset((
 # either a pre-bound callable or a (submodule, attr) pair resolved lazily.
 _KERNEL_SPECS = (
     ('linalg.vector_norm', ('vector_norm', 'vector_norm'), ('vector_norm', 'supported'), _FP16_BF16_FP32, 100),
-    ('nn.grid_sample', ('grid_sample', 'border_sample'), ('grid_sample', 'supports_border'), {'float32'}, 100),
+    ('nn.grid_sample', ('grid_sample', 'border_sample'), ('grid_sample', 'supports_border'), _FP16_BF16_FP32, 100),
     ('nn.grid_sample', ('grid_sample', 'training_grid_sample'), ('grid_sample', 'supports_training'), {'float32'}, 90),
     ('nn.gelu.inference', ('gelu', 'gelu'), ('gelu', 'supported'), _FP16_BF16, 100),
     ('nn.gelu.training', ('gelu', 'gelu_training'), ('gelu', 'supports_training'), _FP16_BF16_FP32, 100),

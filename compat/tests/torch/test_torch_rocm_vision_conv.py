@@ -1301,3 +1301,23 @@ def test_strided_concat_graph_reads_live_packed_views(dtype):
                 b.sub_(1)
         assert provider.call_count > 0
         assert run.stats['graph'] > 0
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('align', [True, False])
+def test_narrow_grid_sample_border_dispatch(dtype, align):
+    from jittor.backends.rocm.kernels import grid_sample
+    from _helpers.grid_sample_reference import bilinear_grid_sample
+
+    rng = np.random.default_rng(109)
+    with torch.no_grad():
+        x = torch.tensor(rng.normal(size=(2, 5, 7, 11)).astype('float32'), device='cuda', dtype=dtype)
+        g = torch.tensor(rng.uniform(-2, 2, size=(2, 257, 1, 2)).astype('float32'), device='cuda', dtype=dtype)
+        with mock.patch.object(grid_sample, 'border_sample', wraps=grid_sample.border_sample) as provider:
+            y = torch.nn.functional.grid_sample(x, g, padding_mode='border', align_corners=align)
+            assert_torch_rocm_tensor(y)
+            assert provider.call_count == 1
+        assert y.dtype == dtype and not y.requires_grad
+        ref = bilinear_grid_sample(x.float().cpu().numpy(), g.float().cpu().numpy(), 'border', align)
+        expected = torch.tensor(ref.astype('float32'), device='cuda', dtype=dtype).float().cpu().numpy()
+        np.testing.assert_allclose(y.float().cpu().numpy(), expected, rtol=.008, atol=.002)

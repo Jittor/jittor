@@ -1,4 +1,4 @@
-"""Dense FP32 bilinear border grid sampling (inference and training) on ROCm."""
+"""Dense bilinear border grid sampling on ROCm (FP32 opmath)."""
 from functools import lru_cache
 
 import jittor as jt
@@ -16,8 +16,8 @@ __device__ static inline float border_position(float normalized, unsigned extent
     return position < 0.f ? 0.f : position > float(extent - 1) ? float(extent - 1) : position;
 }
 
-template<int CHANNELS>
-__global__ void rocm_border_grid_sample(const float* input, const float* grid, float* output,
+template<int CHANNELS, typename T>
+__global__ __launch_bounds__(128) void rocm_border_grid_sample(const T* input, const T* grid, T* output,
     unsigned channels, unsigned height, unsigned width, unsigned points,
     unsigned channel_blocks, bool align) {
 #pragma clang fp contract(off)
@@ -26,11 +26,11 @@ __global__ void rocm_border_grid_sample(const float* input, const float* grid, f
     unsigned batch = blockIdx.y / channel_blocks;
     unsigned channel = (blockIdx.y % channel_blocks) * CHANNELS;
     unsigned position = 2 * (batch * points + point);
-    float x = border_position(grid[position], width, align);
-    float y = border_position(grid[position + 1], height, align);
+    float x = border_position(float(grid[position]), width, align);
+    float y = border_position(float(grid[position + 1]), height, align);
     if (isnan(x) || isnan(y)) {
         for (unsigned c = channel; c < channels && c < channel + CHANNELS; ++c)
-            output[(batch * channels + c) * points + point] = x + y;
+            output[(batch * channels + c) * points + point] = T(x + y);
         return;
     }
     unsigned ix = unsigned(x), iy = unsigned(y);
@@ -38,13 +38,13 @@ __global__ void rocm_border_grid_sample(const float* input, const float* grid, f
     float dnx = float(ix + 1) - x, dny = float(iy + 1) - y;
     unsigned offset = iy * width + ix;
     for (unsigned c = channel; c < channels && c < channel + CHANNELS; ++c) {
-        const float* channel_input = input + (batch * channels + c) * height * width + offset;
-        float a = channel_input[0];
-        float b = iy + 1 < height ? channel_input[width] : 0.f;
-        float d = ix + 1 < width ? channel_input[1] : 0.f;
-        float e = iy + 1 < height && ix + 1 < width ? channel_input[width + 1] : 0.f;
+        const T* channel_input = input + (batch * channels + c) * height * width + offset;
+        float a = float(channel_input[0]);
+        float b = iy + 1 < height ? float(channel_input[width]) : 0.f;
+        float d = ix + 1 < width ? float(channel_input[1]) : 0.f;
+        float e = iy + 1 < height && ix + 1 < width ? float(channel_input[width + 1]) : 0.f;
         output[(batch * channels + c) * points + point] =
-            a * dnx * dny + b * dnx * dy + d * dx * dny + e * dx * dy;
+            T(a * dnx * dny + b * dnx * dy + d * dx * dny + e * dx * dy);
     }
 }
 }
@@ -71,7 +71,7 @@ def supports_border(input, grid, mode, padding_mode, align_corners):
             or jt.flags.amp_reg or jt.flags.cuda_kernel_math != 'strict'
             or _output_requires_grad(input, grid)
             or input.ndim != 4 or grid.ndim != 4
-            or dtype_name(input.dtype) != 'float32' or input.dtype != grid.dtype
+            or dtype_name(input.dtype) not in ('float32', 'float16', 'bfloat16') or input.dtype != grid.dtype
             or not input._storage_is_contiguous() or not grid._storage_is_contiguous()
             or input._storage_offset() or grid._storage_offset()):
         return False
