@@ -587,3 +587,31 @@ def test_public_storage_capacity_query_preserves_gradient_cpu():
 @pytest.mark.cuda
 def test_public_storage_capacity_query_preserves_gradient_cuda(cuda_contiguous_scope):
     _check_public_backing_capacity_gradient("cuda")
+
+
+
+def _check_materialized_view_byte_units(device):
+    source = torch.arange(24, dtype=torch.float32, device=device)
+    owned = source.clone()
+    owned.sync()
+    source.sync()
+    assert owned.data_ptr() != source.data_ptr()
+    # The existing provider protocol may record logical view provenance for
+    # an independently materialized result. Its storage is still its own.
+    owned._set_view_of(source, Ellipsis)
+    assert not owned._storage_view_is_physical()
+    assert owned._physical_storage_nbytes() == 96
+    assert owned._physical_storage_numel() == 24
+    assert owned.untyped_storage().nbytes() == 96
+    np.testing.assert_array_equal(owned.cpu().numpy(), np.arange(24, dtype=np.float32))
+
+
+@pytest.mark.cpu
+def test_storage_byte_units_for_materialized_view_provenance_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_materialized_view_byte_units("cpu")
+
+
+@pytest.mark.cuda
+def test_storage_byte_units_for_materialized_view_provenance_cuda(cuda_contiguous_scope):
+    _check_materialized_view_byte_units("cuda")
