@@ -322,6 +322,7 @@ class InstallContext:
 
 
 _context_cache: Optional[Dict[Any, Any]] = None
+_CONTEXT_ATTR = InstallContext.CONTEXT_ATTR
 
 
 def get_install_context(module, *, required=True):
@@ -350,8 +351,8 @@ def get_install_context(module, *, required=True):
     entry = cache.get(module)
     if entry is not None:
         target, context = entry
-        if target.__dict__.get(InstallContext.CONTEXT_ATTR) is context:
-            if isinstance(context, InstallContext):
+        if target.__dict__.get(_CONTEXT_ATTR) is context:
+            if type(context) is InstallContext or isinstance(context, InstallContext):
                 return context
             # A memoized "nothing installed yet", only ever stored by an
             # optional lookup. Answer that again instead of re-resolving.

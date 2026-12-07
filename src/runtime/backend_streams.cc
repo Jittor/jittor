@@ -198,6 +198,17 @@ uint64 cuda_user_stream_get_current(int device) {
     if (device < 0 || device >= kMaxUserStreamDevices) return 0;
     return tl_user_streams.handles[device];
 }
+void cuda_compute_stream_wait_user_stream(int device, uint64 handle) {
+    if (!handle || device < 0 || device >= kMaxUserStreamDevices) return;
+    if (graph_capture_active()) return;
+    const auto& ops = backend_ops(accelerator_backend_id());
+    if (!ops.event_record || !ops.stream_wait_event) return;
+    auto& relay = ensure_user_stream_relay(ops, device);
+    BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
+    BackendStream comp_s = backend_stream({ops.id, device}, BackendStreamKind::Compute);
+    ops.event_record(relay.in_event, user_s);
+    ops.stream_wait_event(comp_s, relay.in_event);
+}
 void cuda_user_stream_synchronize(int device, uint64 handle) {
     const auto& ops = backend_ops(accelerator_backend_id());
     ops.stream_synchronize(BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)});

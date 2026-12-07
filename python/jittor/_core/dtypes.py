@@ -46,6 +46,8 @@ _CANONICAL_NAMES_LIMIT = 256
 #: dtype has neither attribute the general arm probes for, so it paid two
 #: failed lookups before its `str`; indexing asks this of every index Var.
 _NATIVE_DTYPE_TYPE = None
+_SINGLETON_DTYPE_CACHE = {}
+_SINGLETON_DTYPE_CACHE_LIMIT = 128
 
 
 def dtype_name(value):
@@ -55,12 +57,18 @@ def dtype_name(value):
     if cls is str:
         # The overwhelmingly common non-native spelling, and the one the two
         # attribute probes below can never answer for.
+        canonical = _CANONICAL_NAMES.get(value)
+        if canonical is not None:
+            return canonical
         name = value
-    elif cls is _NATIVE_DTYPE_TYPE:
-        name = str(value)
     elif value is None:
         return None
+    elif cls is _NATIVE_DTYPE_TYPE:
+        name = str(value)
     else:
+        cached = _SINGLETON_DTYPE_CACHE.get(id(value))
+        if cached is not None and cached[0] is value:
+            return cached[1]
         name = getattr(value, "name", None)
         if not isinstance(name, str):
             name = getattr(value, "__name__", None)
@@ -74,6 +82,10 @@ def dtype_name(value):
         canonical = _CANONICAL_ALIASES.get(canonical, canonical)
         if len(_CANONICAL_NAMES) < _CANONICAL_NAMES_LIMIT:
             _CANONICAL_NAMES[name] = canonical
+    if (cls is not str and cls is not _NATIVE_DTYPE_TYPE
+            and (cls is type or cls.__name__ == "dtype")
+            and len(_SINGLETON_DTYPE_CACHE) < _SINGLETON_DTYPE_CACHE_LIMIT):
+        _SINGLETON_DTYPE_CACHE[id(value)] = (value, canonical)
     return canonical
 
 

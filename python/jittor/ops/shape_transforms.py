@@ -127,15 +127,28 @@ def chunk(x, chunks, dim=0):
             res.append(x[(slice(None,),) * dim + (slice(0, 0),)])
         return res
     if l <= chunks:
+        fast_narrow = getattr(getattr(__import__("jittor"), "core", None), "_cuda_fast_narrow", None) if dim == 0 else None
         for i in range(l):
+            if fast_narrow is not None:
+                part = fast_narrow(x, 0, i, 1)
+                if part is not None:
+                    res.append(part)
+                    continue
             res.append(x[(slice(None,),)*dim+(slice(i, i+1),)])
     else:
         # ceil(l/chunks) per chunk, last may be shorter -- matches torch.chunk.
         # NB: iterate by start offset, not `range(chunks-1)`; the latter left `i`
         # unbound (UnboundLocalError) for chunks==1 (e.g. single-GPU dispatch).
         nums = (l-1) // chunks + 1
+        fast_narrow = getattr(getattr(__import__("jittor"), "core", None), "_cuda_fast_narrow", None) if dim == 0 else None
         for start in range(0, l, nums):
-            res.append(x[(slice(None,),)*dim+(slice(start, min(start+nums, l)),)])
+            end = min(start+nums, l)
+            if fast_narrow is not None:
+                part = fast_narrow(x, 0, start, end - start)
+                if part is not None:
+                    res.append(part)
+                    continue
+            res.append(x[(slice(None,),)*dim+(slice(start, end),)])
     return res
 
 

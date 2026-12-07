@@ -109,6 +109,27 @@ EXTERN_LIB void cuda_fast_unary_f32(
 EXTERN_LIB void cuda_fast_binary_f32(
     FastBinaryOp op, const float* x, const float* y, float* z, int64_t n);
 
+EXTERN_LIB void cuda_fast_cast_copy(
+    void* dst, int dst_dtype_id, const void* src, int src_dtype_id, int64_t n);
+
+EXTERN_LIB void cuda_fast_inplace_add_f32(
+    float* dst, const void* src, int src_dtype_id, float alpha, int64_t n);
+
+EXTERN_LIB void cuda_fast_inplace_add_same16(
+    void* dst, const void* src, int dtype_id, float alpha, int64_t n);
+
+EXTERN_LIB void cuda_fast_inplace_mul_scalar(
+    void* dst, int dtype_id, float scale, int64_t n);
+
+EXTERN_LIB void cuda_fast_inplace_mul_scalar_ptr(
+    void* dst, int dtype_id, const float* scale_ptr, int64_t n);
+
+EXTERN_LIB void cuda_fast_inplace_mul_scalar_ptr_f64(
+    void* dst, int dtype_id, const double* scale_ptr, int64_t n);
+
+EXTERN_LIB void cuda_fast_inplace_div_scalar(
+    void* dst, int dtype_id, float divisor, int64_t n);
+
 EXTERN_LIB void cuda_fast_var_std_lastdim_f32(
     const float* x, float* out, int64_t rows, int64_t width,
     float correction, int take_sqrt);

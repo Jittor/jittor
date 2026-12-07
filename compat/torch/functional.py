@@ -12,6 +12,8 @@ from ..diagnostics import swallowed
 def _sqrt_norm(total):
     if _jittor_dtype_name(total.dtype).startswith("complex"):
         return jt.sqrt(total)
+    if jt.flags.no_grad or total.is_stop_grad():
+        return jt.sqrt(total)
     zero = total == 0
     # Avoid the singular sqrt derivative at zero while retaining NaN inputs.
     safe = jt.ternary(zero, jt.ones_like(total).stop_grad(), total)

@@ -20,6 +20,9 @@
 #include "ops/unary_op.h"
 #include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
+#include "runtime/async_exec.h"
+#include "runtime/backend_streams.h"
+#include <mutex>
 #include "stream_compat.h"
 #include "core/var.h"
 #include "core/var_holder.h"
@@ -1557,6 +1560,228 @@ void nccl_init_with_unique_id(vector<int> unique_id) {
     nccl_pending_unique_id = move(unique_id);
     nccl_init();
     nccl_pending_unique_id.clear();
+}
+
+namespace {
+bool nccl_direct_dtype_supported(NanoString dtype, ncclDataType_t& out) {
+    if (dtype == ns_float32) { out = ncclFloat; return true; }
+    if (dtype == ns_float16) { out = ncclHalf; return true; }
+    if (dtype == ns_bfloat16) { out = ncclBfloat16; return true; }
+    if (dtype == ns_float64) { out = ncclFloat64; return true; }
+    if (dtype == ns_int32) { out = ncclInt; return true; }
+    if (dtype == ns_int64) { out = ncclInt64; return true; }
+    if (dtype == ns_uint8) { out = ncclUint8; return true; }
+    return false;
+}
+
+bool nccl_direct_reduce_op(const string& op, NanoString dtype, ncclRedOp_t& out) {
+    if (op == "sum") { out = ncclSum; return true; }
+    if (op == "prod" || op == "product") { out = ncclProd; return true; }
+    if (op == "max") { out = ncclMax; return true; }
+    if (op == "min") { out = ncclMin; return true; }
+    if (op == "mean" && (dtype == ns_float32 || dtype == ns_float16
+            || dtype == ns_bfloat16 || dtype == ns_float64)) {
+        out = ncclAvg;
+        return true;
+    }
+    return false;
+}
+
+bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!h || !h->var) return false;
+    Var* dst = h->var;
+    if (dst->num <= 0 || !dst->mem_ptr || !dst->is_finished()
+            || !dst->allocator || !dst->allocator->is_cuda()
+            || !dst->is_contiguous())
+        return false;
+    if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cuda)
+        return false;
+    if (!no_grad) {
+        if (!dst->is_stop_grad()) return false;
+        if (h->view && h->view->base && h->view->base->var && !h->view->base->var->is_stop_grad())
+            return false;
+    }
+    if (h->view && !h->storage_view_is_physical()) return false;
+    VarHolder* view_base = (h->view && h->view->base) ? h->view->base : h;
+    for (auto* record = view_base->views; record; record = record->next) {
+        if (!record->owner->storage_view_is_physical()) return false;
+    }
+    const int dev_id = dst->device_id < 0 ? allocation_device(dst->allocator).index : dst->device_id;
+    if (dev_id < 0 || dev_id != current_device()) return false;
+
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto check_member = [&](Var* m) -> bool {
+            if (!m) return true;
+            bool overlaps = (m == dst);
+            if (!overlaps && m->mem_ptr && m->allocator == dst->allocator
+                    && m->allocation == dst->allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (!overlaps) return true;
+            if (m->capture_owners) return false;
+            if (m->input() && !m->input()->saved_storage_versions.empty()) return false;
+            if (!m->_outputs.empty()) return false;
+            return true;
+        };
+        if (!check_member(dst)) return false;
+        if (dst->share_next) {
+            for (Var* m = dst->share_next; m != dst; m = m->share_next)
+                if (!check_member(m)) return false;
+        }
+    }
+    dev_out = dev_id;
+    return true;
+}
+
+void nccl_direct_note_written(VarHolder* h) {
+    Var* dst = h->var;
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto bump_member = [&](Var* m) {
+            if (!m) return;
+            bool overlaps = (m == dst);
+            if (!overlaps && m->mem_ptr && m->allocator == dst->allocator
+                    && m->allocation == dst->allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (overlaps && m->peek_storage_version()) m->note_storage_mutation();
+        };
+        bump_member(dst);
+        if (dst->share_next) {
+            for (Var* m = dst->share_next; m != dst; m = m->share_next)
+                bump_member(m);
+        }
+    }
+    auto ver = h->ensure_autograd_alias()->version;
+    ++*ver;
+    if (h->view && h->view->base) {
+        auto bver = h->view->base->ensure_autograd_alias()->version;
+        if (bver != ver) ++*bver;
+    }
+}
+} // namespace
+
+bool nccl_direct_all_reduce(VarHolder* dst_h, int group_id, string op, bool no_grad) {
+    if (!dst_h || !dst_h->var) return false;
+    ncclDataType_t dt;
+    ncclRedOp_t red_op;
+    if (!nccl_direct_dtype_supported(dst_h->var->dtype(), dt)) return false;
+    if (!nccl_direct_reduce_op(op, dst_h->var->dtype(), red_op)) return false;
+    if (!dst_h->var->is_finished()) dst_h->sync(false, false);
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(dst_h, no_grad, dev_id)) return false;
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(dst_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    checkCudaErrors(ncclAllReduce(
+        dst_h->var->mem_ptr, dst_h->var->mem_ptr,
+        dst_h->var->num, dt, red_op, comm, stream));
+    nccl_stream_end(dst_h->var, nullptr);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
+}
+
+bool nccl_direct_all_gather(VarHolder* out_h, VarHolder* in_h, int group_id, bool no_grad) {
+    if (!out_h || !out_h->var || !in_h || !in_h->var) return false;
+    if (out_h->var->dtype() != in_h->var->dtype()) return false;
+    ncclDataType_t dt;
+    if (!nccl_direct_dtype_supported(in_h->var->dtype(), dt)) return false;
+    const int world_size = nccl_process_group_size(group_id);
+    const int rank = nccl_process_group_rank(group_id);
+    if (world_size <= 1 || rank < 0) return false;
+    if (in_h->var->num <= 0 || out_h->var->num != in_h->var->num * world_size) return false;
+    if (!in_h->var->is_finished()) in_h->sync(false, false);
+    if (!out_h->var->is_finished()) out_h->sync(false, false);
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(out_h, no_grad, dev_id)) return false;
+    Var* in = in_h->var;
+    Var* out = out_h->var;
+    if (!in->mem_ptr || !in->is_finished() || !in->allocator || !in->allocator->is_cuda()
+            || !in->is_contiguous())
+        return false;
+    const int in_dev = in->device_id < 0 ? allocation_device(in->allocator).index : in->device_id;
+    if (in_dev != dev_id) return false;
+    if (in->allocator == out->allocator && in->allocation == out->allocation) {
+        auto in_lo = reinterpret_cast<uintptr_t>(in->mem_ptr);
+        auto in_hi = in_lo + static_cast<size_t>(in->size);
+        auto out_lo = reinterpret_cast<uintptr_t>(out->mem_ptr);
+        auto out_hi = out_lo + static_cast<size_t>(out->size);
+        bool overlaps = !(in_hi <= out_lo || out_hi <= in_lo);
+        bool inplace_slot = (in_lo == out_lo + static_cast<size_t>(rank) * static_cast<size_t>(in->size));
+        if (overlaps && !inplace_slot) return false;
+    }
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(out_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    checkCudaErrors(ncclAllGather(
+        in->mem_ptr, out->mem_ptr, in->num, dt, comm, stream));
+    nccl_stream_end(in, out);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
+}
+
+bool nccl_direct_reduce_scatter(VarHolder* out_h, VarHolder* in_h, int group_id, string op, bool no_grad) {
+    if (!out_h || !out_h->var || !in_h || !in_h->var) return false;
+    if (out_h->var->dtype() != in_h->var->dtype()) return false;
+    ncclDataType_t dt;
+    ncclRedOp_t red_op;
+    if (!nccl_direct_dtype_supported(in_h->var->dtype(), dt)) return false;
+    if (!nccl_direct_reduce_op(op, in_h->var->dtype(), red_op)) return false;
+    const int world_size = nccl_process_group_size(group_id);
+    const int rank = nccl_process_group_rank(group_id);
+    if (world_size <= 1 || rank < 0) return false;
+    if (out_h->var->num <= 0 || in_h->var->num != out_h->var->num * world_size) return false;
+    if (!in_h->var->is_finished()) in_h->sync(false, false);
+    if (!out_h->var->is_finished()) out_h->sync(false, false);
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(out_h, no_grad, dev_id)) return false;
+    Var* in = in_h->var;
+    Var* out = out_h->var;
+    if (!in->mem_ptr || !in->is_finished() || !in->allocator || !in->allocator->is_cuda()
+            || !in->is_contiguous())
+        return false;
+    const int in_dev = in->device_id < 0 ? allocation_device(in->allocator).index : in->device_id;
+    if (in_dev != dev_id) return false;
+    if (in->allocator == out->allocator && in->allocation == out->allocation) {
+        auto in_lo = reinterpret_cast<uintptr_t>(in->mem_ptr);
+        auto in_hi = in_lo + static_cast<size_t>(in->size);
+        auto out_lo = reinterpret_cast<uintptr_t>(out->mem_ptr);
+        auto out_hi = out_lo + static_cast<size_t>(out->size);
+        bool overlaps = !(in_hi <= out_lo || out_hi <= in_lo);
+        bool inplace_slot = (out_lo == in_lo + static_cast<size_t>(rank) * static_cast<size_t>(out->size));
+        if (overlaps && !inplace_slot) return false;
+    }
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(out_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    checkCudaErrors(ncclReduceScatter(
+        in->mem_ptr, out->mem_ptr, out->num, dt, red_op, comm, stream));
+    nccl_stream_end(in, out);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
 }
 
 // The communicator is built by nccl_init() now, but something still has to
