@@ -586,6 +586,51 @@ def test_rocm_gather_broadcast_indices(index_dtype, shape, axis, index_shape):
             np.testing.assert_array_equal(result.cpu().numpy(), expected)
 
 
+@pytest.mark.parametrize('mask_shape', [(1, 5, 1), (5, 1)])
+def test_rocm_broadcast_masked_scatter_guarded_count(mask_shape):
+    # The expanded mask is larger than the guarded scalar-read budget.
+    # Validation depends only on the small original mask and broadcast factor.
+    raw = np.array([False, True, False, True, False]).reshape(mask_shape)
+    with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_replay=0):
+        mask = torch.tensor(raw, device='cuda')
+        mask.sync()
+        source = torch.arange(2 * 1025, dtype=torch.float32, device='cuda')
+        source.sync()
+
+        def forward(x):
+            return x.masked_scatter(mask, source)
+
+        step = torch.compile(forward, mode='reduce-overhead')
+        try:
+            def check(value):
+                x = torch.full((1, 5, 1025), float(value), device='cuda')
+                expected = np.full((1, 5, 1025), value, dtype=np.float32)
+                expanded = np.broadcast_to(raw, expected.shape)
+                expected[expanded] = np.arange(np.count_nonzero(expanded), dtype=np.float32)
+                out = step(x)
+                assert_torch_rocm_tensor(out)
+                np.testing.assert_array_equal(out.cpu().numpy(), expected)
+
+            for i in range(8):
+                check(i)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step.graph_refused
+
+            # Change coordinates at fixed count, then shrink the count to zero.
+            raw.reshape(-1)[:] = [True, False, True, False, False]
+            mask.copy_(torch.tensor(raw, device='cuda'))
+            check(9)
+            raw.fill(False)
+            mask.zero_()
+            check(10)
+            # A larger count must still raise rather than silently clamping.
+            mask.fill_(True)
+            with pytest.raises(RuntimeError, match='number of elements of source'):
+                step(torch.zeros((1, 5, 1025), device='cuda'))
+        finally:
+            step.invalidate()
+
+
 @pytest.mark.parametrize('index_dtype', [torch.int32, torch.int64])
 def test_rocm_masked_edge_indices_and_scatter_replay(index_dtype):
     # The edge tensor has fixed shape, but a boolean selection has a genuine
