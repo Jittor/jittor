@@ -332,6 +332,8 @@ class TestCleanupStructure(unittest.TestCase):
         reviewed_test_tree_names = {
             "Base": "compat tests: a per-file unittest base with its own asserts",
             "both_devices": "a two-line parametrisation over the device list",
+            "_devices": "per-file CPU/CUDA test parametrisation using backend availability",
+            "_check_loc": "per-file device assertion before an explicit host-value readback",
             "setUpModule": "the unittest module hook; seeding and guards are per-file",
             "pytest_addoption": "the pytest hook, once per conftest",
             "_cuda_available": "the capability probe, repeated per compat test file",

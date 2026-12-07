@@ -91,3 +91,61 @@ def test_adaptive_and_avg_pool_cuda_cpu_parity():
     yg.sum().backward()
     np.testing.assert_allclose(yg.cpu().numpy(), yc.numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(xg.grad.cpu().numpy(), xc.grad.numpy(), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("kind", ["adaptive2d", "avg2d", "avg3d", "resize2d"])
+def test_backward_kernel_gradients_have_exact_numpy_references(kind, dtype):
+    """Exercise each Python backward owner's own gradient, without dispatch ambiguity."""
+    import itertools
+    import jittor as jt
+    from jittor.backends.cuda.kernels.pooling import avg_pool_cuda as pool
+    from jittor.backends.cuda.kernels.nn import resize_cuda as resize
+
+    shape = (1, 1, 4, 4, 4) if kind == "avg3d" else (1, 1, 2, 2) if kind == "resize2d" else (1, 1, 4, 4)
+    out_shape = (1, 1, 2, 2, 2) if kind == "avg3d" else (1, 1, 4, 4) if kind == "resize2d" else (1, 1, 2, 2)
+    seed = np.arange(np.prod(out_shape), dtype=dtype).reshape(out_shape) / 8
+    incoming = np.arange(np.prod(shape), dtype=dtype).reshape(shape) / 16
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"), torch.device("cuda"):
+        dout = jt.array(seed, dtype=dtype).start_grad()
+        ddx = jt.array(incoming, dtype=dtype).stop_grad()
+        dout.sync()
+        pointer = int(dout._storage_address)
+        if kind == "adaptive2d":
+            fn = pool._AdaptiveAvgPool2dBwdCuda(shape, 2, 2)
+        elif kind == "avg2d":
+            fn = pool._AvgPool2dBwdCuda(shape, (2, 2, 2, 2, 2, 2, 0, 0, True))
+        elif kind == "avg3d":
+            fn = pool._AvgPool3dBwdCuda(shape, (2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, True))
+        else:
+            fn = resize._ResizeBilinear2dBwdCuda(shape, 4, 4, False, False)
+        value = fn(dout)
+        grad = jt.grad((value * ddx).sum(), dout)
+        grad.sync()
+        value.sync()
+        assert grad.location() == value.location() == dout.location() == "device"
+        if kind == "resize2d":
+            expected = np.empty(out_shape, dtype=dtype)
+            for y, x in itertools.product(range(4), repeat=2):
+                fy, fx = max((y + .5) / 2 - .5, 0.), max((x + .5) / 2 - .5, 0.)
+                iy, ix = int(fy), int(fx)
+                wy, wx = fy - iy, fx - ix
+                expected[0, 0, y, x] = (
+                    incoming[0, 0, iy, ix] * (1 - wy) * (1 - wx)
+                    + incoming[0, 0, min(iy + 1, 1), ix] * wy * (1 - wx)
+                    + incoming[0, 0, iy, min(ix + 1, 1)] * (1 - wy) * wx
+                    + incoming[0, 0, min(iy + 1, 1), min(ix + 1, 1)] * wy * wx
+                )
+        else:
+            dimensions = 3 if kind == "avg3d" else 2
+            expected = np.empty(out_shape, dtype=dtype)
+            for index in itertools.product(range(2), repeat=dimensions):
+                region = (0, 0) + tuple(slice(i * 2, i * 2 + 2) for i in index)
+                expected[(0, 0) + index] = incoming[region].mean()
+        actual = grad.numpy()
+        assert actual.dtype == expected.dtype and np.isfinite(actual).all()
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(dout.clone().numpy(), seed)
+        assert int(dout._storage_address) == pointer and dout.location() == "device"

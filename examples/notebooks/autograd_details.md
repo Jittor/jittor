@@ -146,8 +146,11 @@ loss = nn.mse_loss(model(data), target)
 
 try:
     model.weight.opt_grad(optimizer)
-except KeyError as exc:
+except RuntimeError as exc:
+    assert str(exc) == "This variable is not managed by this optimizer"
     print("backward 之前取梯度:", repr(exc), " <- 还没算呢")
+else:
+    raise AssertionError("backward 之前还没有计算梯度")
 
 optimizer.backward(loss)                   # 求梯度，存进优化器
 gradient = model.weight.opt_grad(optimizer)

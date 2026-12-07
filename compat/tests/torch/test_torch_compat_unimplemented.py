@@ -613,9 +613,22 @@ class TestBackwardGradient(StubPolicyBase):
         x = torch.tensor(np.arange(4, dtype="float32"))
         x.requires_grad = True
         y = x * x
-        y.backward()
+        y.sum().backward()
         np.testing.assert_allclose(x.grad.numpy(),
                                    2 * np.arange(4, dtype="float32"), rtol=1e-5)
+
+    def test_implicit_vector_gradient_rejects_before_writing(self):
+        source = np.arange(4, dtype="float32")
+        x = torch.tensor(source.copy(), requires_grad=True)
+        alias = x.detach()
+        pointer = x.data_ptr()
+        with self.assertRaisesRegex(RuntimeError, "only for scalar outputs"):
+            (x * x).backward()
+        self.assertIsNone(x.grad)
+        self.assertEqual(x.data_ptr(), pointer)
+        self.assertEqual(alias.data_ptr(), pointer)
+        np.testing.assert_array_equal(x.detach().numpy(), source)
+        np.testing.assert_array_equal(alias.numpy(), source)
 
     def test_gradient_of_the_wrong_shape_is_rejected(self):
         x = torch.tensor(np.arange(4, dtype="float32"))
