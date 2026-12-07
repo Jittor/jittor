@@ -18,6 +18,27 @@ from _helpers.child_process import run_child_script
 
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('shape,axes', [
+    ((3, 127, 5, 80), (0, 2, 1, 3)),
+    ((2, 7, 9, 11, 5, 40), (0, 1, 3, 2, 4, 5)),
+    ((2, 5, 257, 64), (0, 2, 1, 3)),
+])
+def test_materialized_dense_suffix_permutation(shape, axes, dtype):
+    raw = (np.arange(np.prod(shape), dtype=np.int32) % 127 - 63).astype(np.float32).reshape(shape)
+    raw.flat[:4] = [0., -0., np.inf, np.nan]
+    with jt.no_grad():
+        x = jt.array(raw).cast(dtype).sync()
+        view = x._storage_permute(axes)
+        assert not view._storage_is_contiguous()
+        out = view.contiguous().sync()
+        assert out.location() == 'device' and out._storage_is_contiguous()
+        actual = out.float32().numpy()
+        expected = raw.transpose(axes)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(np.signbit(actual[expected == 0]), np.signbit(expected[expected == 0]))
+
+
 @pytest.mark.parametrize('shape', [(1, 1536, 64), (3, 257, 7), (1, 65, 3)])
 @pytest.mark.parametrize('dtype', ['float32', 'float16', 'int64'])
 def test_skinny_slice_assignment(shape, dtype):

@@ -33,6 +33,13 @@ def check_device():
     ((2,3,67,5,73), (0,3,4,1,2), 0, 'dense'),
     ((2,142,45,43), (0,2,3,1), 0, 'strided'),
     ((2,71,45,43), (0,2,3,1), 0, 'broadcast'),
+    ((3,127,5,80), (0,2,1,3), 0, 'dense'),
+    ((3,127,5,80), (0,2,1,3), 1, 'dense'),  # unaligned pointer fallback
+    ((2,254,5,80), (0,2,1,3), 0, 'strided'),
+    ((3,127,5,80), (0,2,1,3), 0, 'broadcast'),
+    ((2,7,9,11,5,40), (0,1,3,2,4,5), 0, 'dense'),
+    ((2,5,257,64), (0,2,1,3), 0, 'dense'),
+    ((3,127,5,81), (0,2,1,3), 0, 'dense'),  # partial vector fallback
 ])
 def test_materialized_dense_group_transpose(dtype, shape, axes, offset, layout):
     check_device()

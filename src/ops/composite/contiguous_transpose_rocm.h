@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <climits>
+#include <algorithm>
 
 namespace jittor {
 namespace {
@@ -100,6 +101,94 @@ static bool try_rocm_dense_transpose(Var* x, Var* y) {
         rocm_dense_transpose_copy<uint32_t,tile,vectors><<<grid,256>>>(
             x->ptr<uint32_t>(), y->ptr<uint32_t>(), g, c, matrix, total);
     return true;
+}
+// Copy complete aligned suffix vectors rather than decoding the same outer
+// coordinates for every scalar lane. Strides are proved on the live view.
+template<int Rank>
+struct PackedCopyGeometry {
+    unsigned extent[Rank], stride[Rank], reciprocal[Rank];
+    unsigned count;
+};
+
+template<int Rank>
+__global__ __launch_bounds__(256) static void rocm_packed_suffix_copy(
+        const uint4* __restrict__ input, uint4* __restrict__ output,
+        PackedCopyGeometry<Rank> g) {
+    const unsigned step = gridDim.x * blockDim.x;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < g.count; i += step) {
+        unsigned index = i, offset = 0;
+        #pragma unroll
+        for (int d = Rank-1; d > 0; --d) {
+            if (g.extent[d] == 1) continue;
+            // The floor reciprocal underestimates the quotient by at most one.
+            unsigned quotient = __umulhi(index, g.reciprocal[d]);
+            unsigned remainder = index - quotient * g.extent[d];
+            if (remainder >= g.extent[d]) {
+                ++quotient;
+                remainder -= g.extent[d];
+            }
+            offset += remainder * g.stride[d];
+            index = quotient;
+        }
+        offset += index * g.stride[0];
+        output[i] = input[offset];
+    }
+    return;
+}
+
+template<int Rank>
+static bool try_rocm_packed_suffix(Var* x, Var* y) {
+    if (x->num < (1 << 17) || x->num > INT_MAX ||
+            (x->dsize() != 2 && x->dsize() != 4)) return false;
+    const unsigned width = 16 / x->dsize();
+    int64 suffix = 1;
+    int first = Rank;
+    for (int d = Rank-1; d >= 0; --d) {
+        if (x->shape[d] <= 0) return false;
+        if (x->shape[d] != 1 && x->storage_stride(d) != suffix) break;
+        suffix *= x->shape[d];
+        first = d;
+    }
+    if (first == Rank || suffix % width) return false;
+    PackedCopyGeometry<Rank> g{};
+    int64 span = suffix;
+    // Bound the physical span as well as the logical count. Zero-stride
+    // broadcasts are safe provided the suffix itself is genuinely dense.
+    for (int d = 0; d < first; ++d) {
+        const int64 size = x->shape[d], stride = x->storage_stride(d);
+        if (size <= 0 || stride < 0 || stride > INT_MAX ||
+                (size > 1 && stride % width)) return false;
+        span += (size-1) * stride;
+        if (span > INT_MAX) return false;
+        g.extent[d] = unsigned(size);
+        g.stride[d] = size == 1 ? 0 : unsigned(stride / width);
+    }
+    for (int d = first; d < Rank; ++d) g.extent[d] = 1;
+    g.extent[Rank-1] = unsigned(suffix / width);
+    g.stride[Rank-1] = 1;
+    for (int d = 1; d < Rank; ++d) {
+        if (g.extent[d] > 1)
+            g.reciprocal[d] = unsigned((uint64_t(1) << 32) / g.extent[d]);
+    }
+    auto* input = x->ptr<uint4>();
+    auto* output = y->ptr<uint4>();
+    // Var::ptr includes storage offsets, including imported allocations.
+    if ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 15)
+        return false;
+    g.count = unsigned(x->num / width);
+    const unsigned blocks = std::min((g.count+255)/256, 65535u);
+    rocm_packed_suffix_copy<Rank><<<blocks,256>>>(input, output, g);
+    return true;
+}
+
+template<int Rank>
+static bool try_rocm_contiguous_copy(Var* x, Var* y) {
+    // Limit the unrolled coordinate decoder's register footprint. Higher
+    // ranks retain the previous tiled-transpose or generated fallback.
+    if constexpr (Rank <= 6) {
+        if (try_rocm_packed_suffix<Rank>(x, y)) return true;
+    }
+    return try_rocm_dense_transpose(x, y);
 }
 } // namespace
 } // namespace jittor

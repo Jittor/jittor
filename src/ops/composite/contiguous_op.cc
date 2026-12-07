@@ -104,8 +104,10 @@ void ContiguousOp::jit_prepare(JK& jk) {
                 if (x->shape[d] == 1) mask &= ~(1u << d);
         }
     }
-    if (!last_log2 && x->shape.size() > 1 && (x->dsize() == 2 || x->dsize() == 4))
-        jk << "«XTRANSPOSE_ABI=1";
+    if (rank > 1 && (x->dsize() == 2 || x->dsize() == 4)) {
+        if (!last_log2 || rank <= 6)
+            jk << "«XTRANSPOSE_ABI=2";
+    }
 #endif
     jk << "«XSMASK=" << JK::hex(mask) << "«XBLOCK_LOG2=" << JK::hex(last_log2);
     jk << "«COPY_WIDTH=" << JK::hex(cuda_copy_width);
