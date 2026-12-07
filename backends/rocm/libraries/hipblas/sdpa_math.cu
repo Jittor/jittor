@@ -40,16 +40,15 @@ __global__ void cast_output(const float* input, T* output, int64_t count) {
         output[i] = T(input[i]);
 }
 
-// Same 32-lane subgroup reductions as backends/rocm/kernels/softmax.py.
-// Width=32 is explicit, so this is valid for either wave32 or wave64.
-__device__ float group_max(float value) {
-    for (int offset=16; offset; offset>>=1)
-        value=fmaxf(value,__shfl_down(value,offset,32));
+// Use full hardware waves for medium rows, logical subgroups for short rows.
+__device__ float group_max(float value, int group=32) {
+    for (int offset=group/2; offset; offset>>=1)
+        value=fmaxf(value,__shfl_down(value,offset,group));
     return value;
 }
-__device__ float group_sum(float value) {
-    for (int offset=16; offset; offset>>=1)
-        value+=__shfl_down(value,offset,32);
+__device__ float group_sum(float value, int group=32) {
+    for (int offset=group/2; offset; offset>>=1)
+        value+=__shfl_down(value,offset,group);
     return value;
 }
 
@@ -90,10 +89,12 @@ __device__ float load_score(const float* scores, int64_t base, int col,
 }
 
 template<int Items, bool Masked, bool Causal, bool KeepMask>
-__global__ void softmax_small(float* scores, int width, int64_t rows,
+__global__ __launch_bounds__(256) void softmax_small(float* scores, int width, int64_t rows,
         MaskLayout mask) {
-    const int lane=threadIdx.x%32;
-    const int64_t row=int64_t(blockIdx.x)*8+threadIdx.x/32;
+    const int group=Items>=4?warpSize:32;
+    const int per_thread=(Items*32+group-1)/group;
+    const int lane=threadIdx.x%group;
+    const int64_t row=int64_t(blockIdx.x)*(256/group)+threadIdx.x/group;
     if(row>=rows)return;
     const int64_t base=row*width;
     const int64_t mb=Masked?mask.offset(row):0;
@@ -101,28 +102,29 @@ __global__ void softmax_small(float* scores, int width, int64_t rows,
     float values[Items];
     float maxval=-INFINITY, valid=Masked?0.f:1.f;
     #pragma unroll
-    for (int i=0;i<Items;i++) {
-        const int col=lane+i*32;
+    for (int i=0;i<per_thread;i++) {
+        const int col=lane+i*group;
         float value=load_score<Masked,Causal,KeepMask>(scores,base,col,width,mask,mb,last_visible,valid);
         values[i]=value;maxval=fmaxf(maxval,value);
     }
-    const float maximum=__shfl(group_max(maxval),0,32);
-    const float row_valid=Masked?__shfl(group_max(valid),0,32):1.f;
+    const float maximum=__shfl(group_max(maxval,group),0,group);
+    const float row_valid=Masked?__shfl(group_max(valid,group),0,group):1.f;
     float total=0.f;
     #pragma unroll
-    for (int i=0;i<Items;i++) {values[i]=expf(values[i]-maximum);total+=values[i];}
-    const float denom=__shfl(group_sum(total),0,32);
+    for (int i=0;i<per_thread;i++) {values[i]=expf(values[i]-maximum);total+=values[i];}
+    const float inverse=__frcp_rn(__shfl(group_sum(total,group),0,group));
     // All reads for this subgroup's row are complete before it writes its
     // disjoint locations back in place.
     #pragma unroll
-    for (int i=0;i<Items;i++) {
-        const int col=lane+i*32;
-        if(col<width)scores[base+col]=row_valid?values[i]/denom:0.f;
+    for (int i=0;i<per_thread;i++) {
+        const int col=lane+i*group;
+        if(col<width)scores[base+col]=row_valid?values[i]*inverse:0.f;
     }
+    return;
 }
 
 template<int Items, bool Masked, bool Causal, bool KeepMask>
-__global__ void softmax_large(float* scores, int width, MaskLayout mask) {
+__global__ __launch_bounds__(256) void softmax_large(float* scores, int width, MaskLayout mask) {
     const int64_t row=blockIdx.x;
     const int64_t base=row*width;
     const int64_t mb=Masked?mask.offset(row):0;
@@ -159,12 +161,13 @@ __global__ void softmax_large(float* scores, int width, MaskLayout mask) {
         if(lane==0)sums[0]=s;
     }
     __syncthreads();
-    const float denom=sums[0];
+    const float inverse=__frcp_rn(sums[0]);
     #pragma unroll
     for(int i=0;i<Items;i++) {
         const int col=tid+i*256;
-        if(col<width)scores[base+col]=row_valid?values[i]/denom:0.f;
+        if(col<width)scores[base+col]=row_valid?values[i]*inverse:0.f;
     }
+    return;
 }
 
 } // namespace
@@ -207,7 +210,9 @@ template<bool Masked, bool Causal, bool KeepMask=false>
 static hipError_t launch_softmax(float* scores,int64_t rows,int width,
         MaskLayout layout,hipStream_t stream) {
     if(width<=256) {
-        int blocks=int((rows+7)/8);
+        // Conservative on wave32: excess groups exit before accessing scores.
+        const int rows_per_block=width>96?4:8;
+        int blocks=int((rows+rows_per_block-1)/rows_per_block);
         switch((width+31)/32) {
 #define SDPA_SMALL(N) case N: softmax_small<N,Masked,Causal,KeepMask><<<blocks,threads,0,stream>>>(scores,width,rows,layout);break
             SDPA_SMALL(1); SDPA_SMALL(2); SDPA_SMALL(3); SDPA_SMALL(4);

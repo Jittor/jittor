@@ -695,7 +695,7 @@ def test_packed_transpose_qkv_layout_and_swin_relative_bias(dtype, masked):
     np.testing.assert_array_equal(_np(base),saved)
 
 
-@pytest.mark.parametrize("width", [1, 256, 257, 1101, 8192])
+@pytest.mark.parametrize("width", [1, 96, 97, 129, 197, 256, 257, 1101, 8192])
 def test_softmax_width_boundaries(width):
     rng=np.random.default_rng(315)
     tensors=[jt.array(rng.normal(size=s).astype("float32")) for s in

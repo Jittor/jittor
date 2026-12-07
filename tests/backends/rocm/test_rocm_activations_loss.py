@@ -81,6 +81,25 @@ def test_nonfinite_rows_and_extreme_values_follow_softmax_semantics(width):
         np.testing.assert_allclose(y.numpy(), reference(raw), rtol=2e-5, atol=2e-6, equal_nan=True)
 
 
+@pytest.mark.parametrize('width', [512, 1024, 4096, 4608])
+@pytest.mark.parametrize('offset', [0, 1])
+def test_fp32_wide_softmax_alignment_and_nonfinite(width, offset):
+    raw = np.random.default_rng(681).normal(size=(257, width)).astype('float32') * 8
+    raw[0, :] = -np.inf
+    raw[1, 3] = np.nan
+    raw[2, -1] = np.inf
+    raw[3, ::4] = -np.inf
+    raw[4, :2] = [0., -100.]
+    storage = np.concatenate((np.zeros(offset, dtype='float32'), raw.ravel()))
+    with jt.no_grad():
+        base = jt.array(storage).sync()
+        x = base[offset:].reshape(raw.shape)
+        y = jt.nn.softmax(x, -1).sync()
+        assert y.location() == 'device'
+        np.testing.assert_allclose(y.numpy(), reference(raw), rtol=2e-5, atol=2e-6, equal_nan=True)
+        np.testing.assert_array_equal(base.numpy(), storage)
+
+
 def test_noncontiguous_input_is_read_without_mutating_its_base():
     raw = np.random.RandomState(104).normal(size=(3, 65, 2)).astype('float32')
     with jt.no_grad():
@@ -130,7 +149,7 @@ def test_empty_leading_dimension():
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
-@pytest.mark.parametrize("rows,width", [(9, 197), (9, 4608), (256, 2048), (256, 4096),
+@pytest.mark.parametrize("rows,width", [(9, 197), (9, 4608), (257, 1024), (256, 2048), (256, 4096),
                                          (257, 4608), (256, 4609), (256, 8192)])
 def test_low_precision_softmax_uses_fp32_accumulation(dtype, rows, width):
     raw = np.random.RandomState(182).normal(size=(rows, width)).astype("float32")

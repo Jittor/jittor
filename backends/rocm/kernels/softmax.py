@@ -33,14 +33,14 @@ def supported(x, log=False, zero_all_neg_inf=False, dim=-1):
 # HIP supports 32-lane shuffle subgroups on both wave32 and wave64 devices.
 _HEADER = r'''
 #include <hip/hip_runtime.h>
-__device__ static float hip_softmax_group_max(float value) {
-    for (int offset=16; offset; offset>>=1)
-        value=fmaxf(value,__shfl_down(value,offset,32));
+__device__ static float hip_softmax_group_max(float value, int group=32) {
+    for (int offset=group/2; offset; offset>>=1)
+        value=fmaxf(value,__shfl_down(value,offset,group));
     return value;
 }
-__device__ static float hip_softmax_group_sum(float value) {
-    for (int offset=16; offset; offset>>=1)
-        value+=__shfl_down(value,offset,32);
+__device__ static float hip_softmax_group_sum(float value, int group=32) {
+    for (int offset=group/2; offset; offset>>=1)
+        value+=__shfl_down(value,offset,group);
     return value;
 }
 '''
@@ -48,35 +48,41 @@ __device__ static float hip_softmax_group_sum(float value) {
 
 @lru_cache(maxsize=128)
 def _small_source(items):
-    # Eight independent short rows per block avoid a block-wide reduction.
+    # A full hardware wave reduces the shuffle and register pressure of
+    # medium rows on wave64; keep logical half waves for very short rows.
     return r'''
  __global__ __launch_bounds__(256) static void hip_softmax_small(const in0_type* x,out0_type* y,int width,long long rows) {
-    const int lane=threadIdx.x%%32;
-    const long long row=(long long)blockIdx.x*8+threadIdx.x/32;
+    const int group=%(items)d>=4?warpSize:32;
+    const int per_thread=(%(items)d*32+group-1)/group;
+    const int lane=threadIdx.x%%group;
+    const long long row=(long long)blockIdx.x*(256/group)+threadIdx.x/group;
     if(row>=rows)return;
     const long long base=row*width;
     float values[%(items)d];
     float maxval=-INFINITY;
     #pragma unroll
-    for(int i=0;i<%(items)d;i++) {
-        const int col=lane+i*32;
+    for(int i=0;i<per_thread;i++) {
+        const int col=lane+i*group;
         float v=col<width?float(x[base+col]):-INFINITY;
         values[i]=v;maxval=fmaxf(maxval,v);
     }
-    const float maximum=__shfl(hip_softmax_group_max(maxval),0,32);
+    const float maximum=__shfl(hip_softmax_group_max(maxval,group),0,group);
     float total=0.f;
     #pragma unroll
-    for(int i=0;i<%(items)d;i++) {values[i]=expf(values[i]-maximum);total+=values[i];}
-    const float denom=__shfl(hip_softmax_group_sum(total),0,32);
+    for(int i=0;i<per_thread;i++) {values[i]=expf(values[i]-maximum);total+=values[i];}
+    const float inverse=__frcp_rn(__shfl(hip_softmax_group_sum(total,group),0,group));
     #pragma unroll
-    for(int i=0;i<%(items)d;i++) {
-        const int col=lane+i*32;
-        if(col<width)y[base+col]=out0_type(values[i]/denom);
+    for(int i=0;i<per_thread;i++) {
+        const int col=lane+i*group;
+        if(col<width)y[base+col]=out0_type(values[i]*inverse);
     }
+    return;
  }
  const int width=in0->shape[in0->shape.size()-1];
  const long long rows=in0->num/width;
- if(rows) {hip_softmax_small<<<(rows+7)/8,256>>>(in0_p,out0_p,width,rows);CHECK(hipGetLastError()==hipSuccess);}
+ // On wave32 this conservatively overlaunches; out-of-range rows exit.
+ constexpr int rows_per_block=%(items)d>=4?4:8;
+ if(rows) {hip_softmax_small<<<(rows+rows_per_block-1)/rows_per_block,256>>>(in0_p,out0_p,width,rows);CHECK(hipGetLastError()==hipSuccess);}
  ''' % {'items': items}
 
 
@@ -116,12 +122,13 @@ def _source(items, kernel_only=False):
         if(lane==0)sums[0]=s;
     }
     __syncthreads();
-    const float denom=sums[0];
+    const float inverse=__frcp_rn(sums[0]);
     #pragma unroll
     for(int i=0;i<%(items)d;i++) {
         const int col=tid+i*256;
-        if(col<width)y[base+col]=out0_type(values[i]/denom);
+        if(col<width)y[base+col]=out0_type(values[i]*inverse);
     }
+    return;
  }
  ''' % {'items': items}
     if kernel_only:
@@ -143,7 +150,7 @@ template<class T, int N> struct alignas(N*sizeof(T)) HipSoftmaxPack { T values[N
 
 @lru_cache(maxsize=32)
 def _wide_source(packs_per_thread, threads, pack_size):
-    scalar_source = _source(packs_per_thread * threads * pack_size // 256, kernel_only=True)
+    scalar_source = _source((packs_per_thread * threads * pack_size + 255) // 256, kernel_only=True)
     vector_source = r'''
  __global__ __launch_bounds__(%(threads)d) static void hip_softmax_wide(const in0_type* x, out0_type* y, int width) {
     constexpr int threads = %(threads)d;
@@ -200,6 +207,7 @@ def _wide_source(packs_per_thread, threads, pack_size):
         for (int k = 0; k < pack_size; ++k) result.values[k] = out0_type(values[i][k] * inverse);
         output[i * threads + tid] = result;
     }
+    return;
  }
  const int width=in0->shape[in0->shape.size()-1];
  const long long rows=in0->num/width;
@@ -230,9 +238,11 @@ __global__ __launch_bounds__(256) static void hip_spatial_softmax_infer(const fl
         float sum=0.f;
         #pragma unroll
         for(int k=0;k<width;k++){z[k]=expf(z[k]-maximum);sum+=z[k];}
+        const float inverse=__frcp_rn(sum);
         #pragma unroll
-        for(int k=0;k<width;k++) y[base+k*inner]=z[k]/sum;
+        for(int k=0;k<width;k++) y[base+k*inner]=z[k]*inverse;
     }
+    return;
 }
 unsigned inner=1;
 for(int i=%(axis)d+1;i<in0->shape.size();++i)inner*=in0->shape[i];
@@ -254,9 +264,12 @@ def softmax(x, log=False, zero_all_neg_inf=False, dim=-1):
                                          backend='rocm'))
     width = int(x.shape[-1])
     threads = 128 if width <= 2048 else 256
-    if (width >= 2048 and width % (2 * threads) == 0 and x.numel() // width >= 256
-            and dtype_name(x.dtype) in ('float16', 'bfloat16') and x._storage_is_contiguous()):
-        pack_size = 8 if width % (8 * threads) == 0 else 2
+    if (width >= 512 and width % (2 * threads) == 0 and x.numel() // width >= 256
+            and x._storage_is_contiguous()):
+        # Use a full 16-byte transaction where the row tiles evenly; narrower
+        # packs retain coalescing for widths not divisible by the full tile.
+        preferred = 4 if dtype_name(x.dtype) == 'float32' else 8
+        pack_size = preferred if width % (preferred * threads) == 0 else 2
         source = _wide_source(width // (pack_size * threads), threads, pack_size)
         header = _WIDE_HEADER
     else:
