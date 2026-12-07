@@ -879,8 +879,10 @@ from _helpers.rocm import native_rocm
 
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16', 'float32', 'float64', 'int32', 'int64'])
 @pytest.mark.parametrize('descending', [False, True])
-def test_rocprim_argsort_keys_and_indices(dtype, descending):
-    raw = np.random.default_rng(112).integers(-20, 21, size=(3, 1307)).astype(
+@pytest.mark.parametrize('width', [63, 193, 511, 1001, 1307, 2051])
+@pytest.mark.parametrize('index_dtype', ['int32', 'int64'])
+def test_rocprim_argsort_keys_and_indices(dtype, descending, width, index_dtype):
+    raw = np.random.default_rng(112).integers(-20, 21, size=(3, width)).astype(
         'float32' if dtype == 'bfloat16' else dtype)
     if dtype.startswith('int'):
         limits = np.iinfo(dtype)
@@ -889,11 +891,11 @@ def test_rocprim_argsort_keys_and_indices(dtype, descending):
         raw[:, :5] = [0.0, -0.0, np.inf, -np.inf, np.nan]
         raw[:, 6] = -np.nan
     x = jt.array(raw, dtype=dtype)
-    order, result = jt.argsort(x, dim=-1, descending=descending, dtype='int64', stable=True)
+    order, result = jt.argsort(x, dim=-1, descending=descending, dtype=index_dtype, stable=True)
     for tensor in (order, result):
         tensor.sync()
         assert tensor.location() == 'device'
-    assert str(order.dtype) == 'int64'
+    assert str(order.dtype) == index_dtype
     assert str(result.dtype) == dtype
     if dtype == 'bfloat16':
         raw = x.float32().numpy()

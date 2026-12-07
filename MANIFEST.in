@@ -492,6 +492,10 @@ include backends/rocm/libraries/rocprim/arg_reduce.cu
 include backends/rocm/libraries/rocprim/arg_reduce.h
 include backends/rocm/libraries/rocprim/argsort.cu
 include backends/rocm/libraries/rocprim/argsort.h
+include backends/rocm/libraries/rocprim/argsort_impl.h
+include backends/rocm/libraries/rocprim/argsort_u16.cu
+include backends/rocm/libraries/rocprim/argsort_u32.cu
+include backends/rocm/libraries/rocprim/argsort_u64.cu
 include backends/rocm/libraries/rocprim/rocm_arg_reduce_op.cc
 include backends/rocm/libraries/rocprim/rocm_arg_reduce_op.h
 include backends/rocm/libraries/rocprim/rocprim_argsort_op.cc

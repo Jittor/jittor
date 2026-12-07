@@ -57,7 +57,8 @@ _LIBRARIES = {
          "rocprim/scan.h", "rocprim/scan.cu", "rocprim/arg_reduce.h", "rocprim/arg_reduce.cu",
          "rocprim/rocm_arg_reduce_op.h", "rocprim/rocm_arg_reduce_op.cc",
          "rocprim/rocprim_argsort_op.h", "rocprim/rocprim_argsort_op.cc",
-         "rocprim/argsort.h", "rocprim/argsort.cu"),
+         "rocprim/argsort.h", "rocprim/argsort.cu", "rocprim/argsort_impl.h",
+         "rocprim/argsort_u16.cu", "rocprim/argsort_u32.cu", "rocprim/argsort_u64.cu"),
     ),
 }
 
