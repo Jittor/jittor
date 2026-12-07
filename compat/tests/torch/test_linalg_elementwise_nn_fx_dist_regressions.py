@@ -1299,6 +1299,11 @@ def test_cuda_set_stream_and_per_device_stream_isolation():
 
 
 def test_futures_collect_all_fails_fast_without_callback_deadlock():
+    """Historical Node ID retained; approved aggregate contract waits for all inputs.
+
+    Native callback-origin errors may settle early. That compatibility difference
+    is recorded separately; this test does not claim Native equivalence there.
+    """
     from torch.futures import Future, collect_all
 
     def fail(_):
@@ -1309,17 +1314,28 @@ def test_futures_collect_all_fails_fast_without_callback_deadlock():
     failed = source.then(fail)
     combined = collect_all([failed, pending])
     cb_ran = []
+    callback_future = Future()
 
     def on_combined(_):
+        assert failed.done() and pending.done()
+        assert combined.done()
+        with pytest.raises(RuntimeError, match="callback failed"):
+            combined.wait()
         cb_ran.append(True)
-        if not pending.done():
-            pending.set_result(None)
+        callback_future.set_result("callback completed")
 
     combined.add_done_callback(on_combined)
     source.set_result(None)
     assert failed.done()
+    assert not pending.done()
+    assert not combined.done()
+    assert cb_ran == []
+    assert not callback_future.done()
+    pending.set_result(None)
+    assert pending.done()
     assert combined.done()
     assert cb_ran == [True]
+    assert callback_future.wait() == "callback completed"
     with pytest.raises(RuntimeError, match="callback failed"):
         combined.wait()
 
