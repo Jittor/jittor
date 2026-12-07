@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: e3579f714f7bec30b07f1a568f25881ec7b24672d46e1dd17fca570c47fcc42c
-# entries: 1409
+# source-wheel-sha256: 156cd730ec25dddc0553022bca1660bd634e11a76cc4c819e6139b6770dc8652
+# entries: 1410
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-2ee8d1aa5d8f5abc9184b173026f6dcaaf31c3972c3981435278d3b508483512  jittor-2.0.2.dist-info/RECORD
+a8f3914070f94793227b9ad7bef8165bd551314690c7adddb07f6a8cf7428bc6  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -937,8 +937,9 @@ fe0be168c67d9557b0234820b17c851b2b985143b3fbcf2fd78783afe42fbe1a  jittor/src/bin
 a16be09232b7d3305784dbdb1c1802214f930d17927fec88b05fb744480bf864  jittor/src/bindings/pyjt/dlpack.h
 07a41d315d47abc3b4ee0d30d96413d966cbd008869c8f6763c17454c989fc71  jittor/src/bindings/pyjt/dlpack_api.h
 8118f807db4fd680546bc498185e02b939e1832409d94b7363ea9949f3c9d718  jittor/src/bindings/pyjt/fast/py_fast_accessors_optim.cc
-a1ef184d6a146d84d545278d7e424e8a60d1bbd5139755132d5fc66571b5efd6  jittor/src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
+5b27faa9575f99479674f6cf64a55c27aef6c8a2fd488f28665e8197c297ad3a  jittor/src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 1d160011d9c186be9c6fc5af440589fe8de994b967c9f69adb450e78911f52af  jittor/src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
+1c4536e9be69589486c29b95c4f26c4c8b9501f71b84405895efa2ed71514db8  jittor/src/bindings/pyjt/fast/py_fast_data_alias.cc
 85a5661b71e8b1cf25ef37563375598b3bd60bd423528a396301cd5c90ccb449  jittor/src/bindings/pyjt/fast/py_fast_indexing_rope.cc
 ca0e764b8fdb15efcbf280e77c2b6d6481f4dfa48338b0e4205b8a54b897cd43  jittor/src/bindings/pyjt/fast/py_fast_internal.h
 543e3f9f557fef440e31d17e9010315d5ca849e338e18c9bb808a98ea116d3fc  jittor/src/bindings/pyjt/fast/py_fast_nvrtc_cublas.cc
@@ -952,7 +953,7 @@ a9ace6a44dae3d4ebd30cef1d2144d1290c96fabd99bb9944d45ef49c4d421f5  jittor/src/bin
 76750900f611a7dfbd34fba717dffdec0d82622fc5b79a8f59ddc9dc59a2a8d5  jittor/src/bindings/pyjt/py_array_op.cc
 88100b5247332602941e62d6df9d65533a1d39226669c8675e378605f33445aa  jittor/src/bindings/pyjt/py_caller.cc
 8f6c813ad8a5ae7c02132cd38591b4320f2eb344ec3decd69c3230d3c921a171  jittor/src/bindings/pyjt/py_caller.h
-b935d234e0cb945e4059a35127df4f92dac054fcfca6ef3487ed5fb6d9484501  jittor/src/bindings/pyjt/py_compat_fast.h
+9de8169ccf35d8cc7243e2bde81f97bfaacd348f2394eb9cd46409b8bef8eb51  jittor/src/bindings/pyjt/py_compat_fast.h
 33cbb45d65c56843120031d7fb1fb5b31c723d7988daf32fc46232551bf43193  jittor/src/bindings/pyjt/py_converter.h
 a18325567df6eae9061e045f4473b0a6c170579016bce36c0d2ff75fcbd8f200  jittor/src/bindings/pyjt/py_cuda_linalg.cc
 aacf251e999ccdfa5e9bf0c1420545251bd979d0f3e76359766d40871cbe85ad  jittor/src/bindings/pyjt/py_cuda_linalg.h
