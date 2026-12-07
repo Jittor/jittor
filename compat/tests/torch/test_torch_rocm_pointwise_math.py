@@ -560,6 +560,41 @@ def test_torch_product_stable_zero_gradient_and_special_values():
         np.testing.assert_allclose(x.grad.cpu().numpy(),expected,equal_nan=True)
 
 
+@pytest.mark.parametrize('width', [16, 33, 127, 129])
+def test_last_axis_scan_tile_autograd(width):
+    rng = np.random.default_rng(721)
+    raw = rng.uniform(.9, 1.01, (259, width)).astype('float32')
+    seed = rng.normal(size=raw.shape).astype('float32')
+    x = torch.tensor(raw.T.copy(), device='cuda').transpose(0, 1).requires_grad_(True)
+    g = torch.tensor(seed, device='cuda')
+    prod, total = x.cumprod(-1), x.cumsum(-1)
+    for out, expected in [(prod, np.cumprod(raw, axis=-1)), (total, np.cumsum(raw, axis=-1))]:
+        assert_torch_rocm_tensor(out)
+        np.testing.assert_array_equal(out.detach().cpu().numpy(), expected)
+    dprod, = torch.autograd.grad((prod * g).sum(), x)
+    dsum, = torch.autograd.grad((total * g).sum(), x)
+    expected_prod = np.cumsum((np.cumprod(raw, axis=-1) * seed)[:, ::-1], axis=-1)[:, ::-1] / raw
+    for out, expected in [(dprod, expected_prod), (dsum, np.cumsum(seed[:, ::-1], axis=-1)[:, ::-1])]:
+        assert_torch_rocm_tensor(out)
+        np.testing.assert_allclose(out.cpu().numpy(), expected, rtol=2e-5, atol=2e-6)
+
+
+def test_last_axis_scan_tile_graph_replay():
+    with torch.no_grad():
+        run = torch.compile(lambda x: (x.cumprod(-1), x.cumsum(-1)), mode='reduce-overhead')
+        history = []
+        for i in range(7):
+            raw = np.full((263, 35), 0.75 + i / 32, dtype='float32')
+            a, b = run(torch.tensor(raw, device='cuda'))
+            assert_torch_rocm_tensor(a)
+            assert_torch_rocm_tensor(b)
+            history.append((a, b, raw))
+        assert run.stats['graph'] > 0
+        for a, b, raw in history:
+            np.testing.assert_array_equal(a.cpu().numpy(), np.cumprod(raw, axis=-1))
+            np.testing.assert_array_equal(b.cpu().numpy(), np.cumsum(raw, axis=-1))
+
+
 def test_cumprod_replay_and_view_snapshot():
     with torch.no_grad():
         def forward(x):

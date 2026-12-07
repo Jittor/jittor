@@ -555,6 +555,51 @@ def test_scans_noncontiguous_views_preserve_input_and_shape(dim):
         np.testing.assert_array_equal(base.numpy(),raw)
 
 
+@pytest.mark.parametrize('rows,width', [(255, 33), (256, 16), (257, 33), (513, 128), (257, 129)])
+@pytest.mark.parametrize('view', [False, True])
+def test_last_axis_scan_tile_edges(rows, width, view):
+    rng = np.random.default_rng(812)
+    raw = rng.uniform(-1.1, 1.1, (rows, width)).astype('float32')
+    raw[0, :4] = [-0., -2., np.inf, np.nan]
+    raw[-1, :4] = [np.inf, -np.inf, 0., -0.]
+    with jt.no_grad(), np.errstate(invalid='ignore'):
+        x = jt.array(raw.T.copy()).transpose(1, 0) if view else jt.array(raw)
+        for name, reference in [('cumsum', np.cumsum), ('cumprod', np.cumprod)]:
+            y = getattr(jt, name)(x, -1).sync()
+            assert y.location() == 'device'
+            actual = y.numpy()
+            expected = reference(raw, axis=-1)
+            np.testing.assert_array_equal(actual, expected)
+            np.testing.assert_array_equal(np.signbit(actual[expected == 0]),
+                                          np.signbit(expected[expected == 0]))
+        np.testing.assert_array_equal(x.numpy(), raw)
+
+
+def test_last_axis_scan_tile_reverse_gradient():
+    rng = np.random.default_rng(911)
+    raw = rng.normal(size=(273, 39)).astype('float32')
+    seed = rng.normal(size=raw.shape).astype('float32')
+    x, g = jt.array(raw), jt.array(seed)
+    dx = jt.grad((jt.cumsum(x, -1) * g).sum(), x).sync()
+    assert dx.location() == 'device'
+    np.testing.assert_array_equal(dx.numpy(), np.cumsum(seed[:, ::-1], axis=-1)[:, ::-1])
+
+
+def test_last_axis_scan_tile_graph():
+    with jt.no_grad():
+        cap = jt.capture_step(lambda x: (jt.cumprod(x, -1), jt.cumsum(x, -1)), record=True)
+        try:
+            for i in range(7):
+                raw = np.full((259, 37), 0.75 + i / 32, dtype='float32')
+                product, total = cap(jt.array(raw))
+                assert product.sync().location() == total.sync().location() == 'device'
+                np.testing.assert_array_equal(product.numpy(), np.cumprod(raw, axis=-1))
+                np.testing.assert_array_equal(total.numpy(), np.cumsum(raw, axis=-1))
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()
+
+
 def test_native_product_nonfinite_and_signed_zero():
     raw = np.array([[2.,0.,np.inf,-1.,np.nan],[-0.,-2.,3.,-1.,2.],
                     [np.inf,0.,2.,3.,4.],[np.nan,0.,-1.,2.,3.],[2.,-3.,4.,-5.,0.]],dtype='float32')

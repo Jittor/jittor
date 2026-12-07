@@ -53,12 +53,54 @@ def _acc_type(dtype):
 _HEADER = '#include <hip/hip_runtime.h>\n#include <stdint.h>'
 
 
+# Last-axis scans have a different memory access pattern from column scans:
+# consecutive lanes of the serial kernel touch different cache lines. Stage
+# a tile of rows with coalesced loads, transpose into LDS, then walk each row
+# in its original order. The extra column avoids a 32-bank conflict when
+# transposing a power-of-two row width. No reassociation of floating point
+# sums/products (including signed zeros and nonfinite values) is necessary.
+def _row_tile_source(operation, reverse):
+    coordinate = 'width - 1 - k' if reverse else 'k'
+    return r'''
+__global__ __launch_bounds__(64) static void hip_scan_row_tile(
+        const in0_type* x, out0_type* y, unsigned int width, unsigned int scans) {
+    constexpr unsigned int rows = 32, pitch = rows + 1;
+    extern __shared__ float tile[];
+    const unsigned int base = blockIdx.x * rows;
+    const unsigned int valid = min(rows, scans - base);
+    for (unsigned int i = threadIdx.x; i < valid * width; i += blockDim.x)
+        tile[(i %% width) * pitch + i / width] = x[base * width + i];
+    __syncthreads();
+    if (threadIdx.x < valid) {
+        float value = 0.f;
+        for (unsigned int k = 0; k < width; ++k) {
+            const unsigned int offset = (%(coordinate)s) * pitch + threadIdx.x;
+            const float item = tile[offset];
+            value = k == 0 ? item : value %(op)s item;
+            tile[offset] = value;
+        }
+    }
+    __syncthreads();
+    for (unsigned int i = threadIdx.x; i < valid * width; i += blockDim.x)
+        y[base * width + i] = tile[(i %% width) * pitch + i / width];
+    return;
+}
+''' % dict(coordinate=coordinate, op=operation)
+
+
+_ROW_TILE_DISPATCH = r'''
+    if (inner == 1 && width >= 16 && width <= 128 && scans >= 256) {
+        hip_scan_row_tile<<<(scans+31)/32,64,33*width*sizeof(float)>>>(in0_p,out0_p,width,scans);
+    } else
+'''
+
+
 @lru_cache(maxsize=128)
 def _source(dim, dtype, product, reverse):
     operation = '*' if product else '+'
     coordinate = 'width - 1 - k' if reverse else 'k'
     return r'''
-__global__ static void hip_batched_scan(const in0_type* x, out0_type* y,
+__global__ __launch_bounds__(256) static void hip_batched_scan(const in0_type* x, out0_type* y,
         unsigned int width, unsigned int inner, unsigned int scans) {
     using Acc = %(acc)s;
     unsigned int scan = blockIdx.x * blockDim.x + threadIdx.x;
@@ -73,16 +115,21 @@ __global__ static void hip_batched_scan(const in0_type* x, out0_type* y,
         value = k == 0 ? item : value %(op)s item;
         y[offset] = out0_type(value);
     }
+    return;
 }
+%(tile_kernel)s
 const unsigned int width = in0->shape[%(dim)d];
 unsigned int inner = 1;
 for (int d = %(dim)d + 1; d < in0->shape.size(); ++d) inner *= in0->shape[d];
 const unsigned int scans = in0->num / width;
 if (scans) {
+    %(tile_dispatch)s
     hip_batched_scan<<<(scans+255)/256,256>>>(in0_p,out0_p,width,inner,scans);
     CHECK(hipGetLastError()==hipSuccess);
 }
-''' % dict(acc=_acc_type(dtype), coordinate=coordinate, op=operation, dim=dim)
+''' % dict(acc=_acc_type(dtype), coordinate=coordinate, op=operation, dim=dim,
+           tile_kernel=_row_tile_source(operation, reverse) if dtype == 'float32' else '',
+           tile_dispatch=_ROW_TILE_DISPATCH if dtype == 'float32' else '')
 
 
 def _scan(x, dim, product=False, reverse=False):
