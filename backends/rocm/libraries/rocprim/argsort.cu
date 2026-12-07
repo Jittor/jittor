@@ -58,6 +58,8 @@ __global__ void block_sort_rows(const Key* input, const Index* input_indices,
             values[base + column] = input[base + source_column];
         }
     }
+    // DTK's device compiler diagnoses implicit returns in this void kernel.
+    return;
 }
 
 template<class Key, Key Infinity, class Index>
