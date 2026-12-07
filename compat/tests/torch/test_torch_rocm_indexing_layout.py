@@ -325,19 +325,53 @@ def test_fresh_copy_orders_reads_and_updates_outstanding_views():
 
 @pytest.mark.parametrize('offset', [0, 1, 16])
 @pytest.mark.parametrize('length', [1, 255, 1048593])
-def test_fresh_dense_copy_is_independent_and_versioned(offset, length):
+def test_fresh_dense_copy_is_independent_and_versioned(offset, length, monkeypatch):
     raw = np.random.default_rng(92).integers(0, 256, length + offset, dtype=np.uint8)
-    with torch.no_grad():
+    with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
         src = torch.tensor(raw, device='cuda')
+        view = src[offset:]
         dst = torch.empty(length, dtype=torch.uint8, device='cuda')
         version = dst._version
-        assert dst.copy_(src[offset:]) is dst
+        assert not dst._mem_ptr_now
+
+        def python_sync(*args, **kwargs):
+            pytest.fail("ordinary fresh copy re-entered the Python storage writer")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(jt, "sync", python_sync)
+            assert dst.copy_(view) is dst
         assert dst._version == version + 1
         src.fill_(0)
         np.testing.assert_array_equal(dst.cpu().numpy(), raw[offset:])
         assert dst.location() == 'device'
         dst.fill_(1)
         np.testing.assert_array_equal(src.cpu().numpy(), np.zeros_like(raw))
+
+
+def test_rocm_explicit_empty_and_copy_survive_hip_graph_replay():
+    # Keep a materialized destination for raw HIP capture. The public copy
+    # must route around both eager storage shortcuts while capture is active.
+    with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
+        src = torch.full((3, 5), 1, device="cuda")
+        dst = torch.empty(src.shape, device=src.device, dtype=src.dtype)
+        dst.copy_(src)
+        jt.sync([src, dst], True, False)
+        ptr = dst.data_ptr()
+        assert jt.core.graph_capture_begin()
+        try:
+            assert dst.copy_(src) is dst
+        finally:
+            graph = jt.core.graph_capture_end()
+        assert graph
+        try:
+            for value in (3, 7):
+                src.fill_(value)
+                jt.core.graph_launch(graph)
+                jt.sync_all(True)
+                assert dst.data_ptr() == ptr
+                np.testing.assert_array_equal(dst.cpu().numpy(), np.full((3, 5), value))
+        finally:
+            jt.core.graph_release(graph)
 
 
 def test_fresh_copy_keeps_broadcast_and_gradients():
@@ -401,6 +435,76 @@ def test_explicit_rocm_empty_keeps_dtype_placement_and_independent_storage(monke
         with pytest.raises(RuntimeError, match="Invalid cuda device index"):
             torch.empty(1, device="cuda:9999")
         assert hits == ["empty", "empty", "empty_like"]
+
+
+def test_rocm_empty_fast_path_uses_live_dtype_and_respects_overrides(monkeypatch):
+    original_dtype = torch.get_default_dtype()
+
+    def slow_path(*args, **kwargs):
+        pytest.fail("ordinary explicit ROCm allocation re-entered the Python factory")
+
+    try:
+        with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
+            with monkeypatch.context() as patch:
+                patch.setattr(factories, "_invoke_factory", slow_path)
+                for dtype in (torch.float32, torch.float64):
+                    torch.set_default_dtype(dtype)
+                    out = torch.empty(torch.Size((3, 5)), device=torch.device("cuda"))
+                    assert out.dtype == dtype and out.is_leaf and not out.requires_grad
+                    assert not out._mem_ptr_now
+                    assert jt.core.dispatch_context([out]) == ("rocm", 0)
+            with monkeypatch.context() as patch:
+                patch.setattr(torch, "get_default_dtype", lambda: torch.int64)
+                assert torch.empty(3, 5, device="cuda").dtype == torch.int64
+            with monkeypatch.context() as patch:
+                original = torch.Tensor.requires_grad_
+                calls = []
+
+                def record_requires_grad(tensor, enabled=True):
+                    calls.append(enabled)
+                    return original(tensor, enabled)
+
+                patch.setattr(torch.Tensor, "requires_grad_", record_requires_grad)
+                assert not torch.empty(3, 5, device="cuda").requires_grad
+                assert calls == [False]
+            # The common wrapper must not consume options it does not own.
+            image = torch.empty((2, 3, 4, 5, 6), device="cuda", pin_memory=False,
+                                layout=torch.strided, memory_format=torch.channels_last_3d)
+            assert image.is_contiguous(memory_format=torch.channels_last_3d)
+            assert jt.core.dispatch_context([image]) == ("rocm", 0)
+    finally:
+        torch.set_default_dtype(original_dtype)
+
+
+def test_rocm_copy_fallbacks_keep_placement_aliases_and_versions(monkeypatch):
+    with torch.no_grad():
+        host = torch.arange(12, dtype=torch.int32).reshape(3, 4)
+        dst = torch.empty((3, 4), device="cuda", dtype=torch.float32)
+        assert dst.copy_(host, non_blocking=True) is dst
+        assert jt.core.dispatch_context([dst]) == ("rocm", 0)
+        expected = np.arange(12, dtype=np.float32).reshape(3, 4)
+        np.testing.assert_array_equal(dst.cpu().numpy(), expected)
+        host_dst = torch.empty((3, 4), device="cpu")
+        assert host_dst.copy_(dst) is host_dst and host_dst.device.type == "cpu"
+        np.testing.assert_array_equal(host_dst.numpy(), expected)
+        with pytest.raises(RuntimeError, match="overlap"):
+            dst[:, 1:].copy_(dst[:, :-1])
+        np.testing.assert_array_equal(dst.cpu().numpy(), expected)
+        version = dst._version
+        assert dst.copy_(dst) is dst and dst._version == version + 1
+
+        fresh = torch.empty((3, 4), dtype=dst.dtype, device=dst.device)
+        native_writer = torch.Tensor._copy_into
+        calls = []
+
+        def writer(self, source, sync_source=True):
+            calls.append(self)
+            return native_writer(self, source, sync_source)
+
+        monkeypatch.setattr(torch.Tensor, "_copy_into", writer)
+        assert fresh.copy_(dst) is fresh
+        assert len(calls) == 1 and calls[0] is fresh
+        np.testing.assert_array_equal(fresh.cpu().numpy(), expected)
 
 
 def test_explicit_rocm_empty_with_grad_still_creates_a_leaf():

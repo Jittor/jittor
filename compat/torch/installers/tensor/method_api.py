@@ -694,7 +694,8 @@ def _copy_(self, other, non_blocking=False):
         # Prepare an unallocated destination and its source together. Use the
         # same physical/logical storage writers as the generic in-place path.
         from jittor._runtime import step_capture
-        if not step_capture.tracing() and not step_capture.active() and not _owner.jt.core.graph_capture_active():
+        if (not getattr(_GRAPH_REPLAY_STATE, "stack", ()) and not step_capture.tracing()
+                and not _owner.jt.core.graph_capture_active()):
             _owner.jt.sync([self, other], False, False)
             if self._mem_ptr_now and other._mem_ptr_now:
                 if not self._copy_view_into(other):

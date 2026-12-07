@@ -23,9 +23,9 @@ import numpy as np
 
 from ..types import (
     _device_is_cpu, _device_is_cuda, _dtype_to_str,
-    _make_cpu_resident, _make_cuda_resident, in_meta_device_context,
+    _make_cpu_resident, _make_cuda_resident, device as _Device, in_meta_device_context,
 )
-from ..nested import _torch_register_leaf
+from ..nested import _TorchSize, _torch_register_leaf
 from ..tensor_layout import CHANNELS_LAST_3D, empty_channels_last_3d
 from ..fidelity import Fidelity, register_fidelity
 from ...diagnostics import EXPECTED, swallowed
@@ -179,7 +179,7 @@ def _is_floating_bound(value):
 
 
 _CUDA_EAGER_ARANGE_I64 = getattr(jt.core, "_cuda_eager_arange_i64", None)
-_CUDA_FAST_EMPTY = getattr(jt.core, "_cuda_fast_empty", None)
+_CUDA_FAST_EMPTY = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fast_empty", None))
 _CUDA_FAST_ZEROS = getattr(jt.core, "_cuda_fast_zeros", None)
 _MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
 _MAKE_FAST_ZEROS = getattr(jt.core, "_make_fast_zeros", None)
@@ -431,10 +431,18 @@ def _publish_factory(root, name, implementation):
                         dt_obj = getattr(root, dt_name, None)
                         if dt_obj is not None:
                             _EMPTY_DTYPE_CACHE[dt_obj] = dt_name
+                    default_dtype = functools.partial(_resolve_default_dtype, root)
+                    if jt.compiler.has_rocm:
+                        # core.extended publishes the getter later in installation.
+                        # The binding checks its live identity before reading
+                        # the same mutable default-dtype state directly.
+                        from .core import get_default_dtype
+                        from .tensor.autograd_api import requires_grad_
+                        default_dtype = (vars(root), get_default_dtype, _Device, _TorchSize,
+                                         requires_grad_)
                     published = _MAKE_FAST_EMPTY(
                         _PY_EMPTY, tensor_type, globals(), _ORIG_FRESH_CUDA_EMPTY,
-                        _EMPTY_DTYPE_CACHE, implementation, context.state,
-                        functools.partial(_resolve_default_dtype, root),
+                        _EMPTY_DTYPE_CACHE, implementation, context.state, default_dtype,
                     )
                     globals()["empty"] = published
                     FACTORY_APIS["empty"] = published

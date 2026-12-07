@@ -646,7 +646,11 @@ PyObject* eager_copy_call(PyObject* self, PyObject* const* args, Py_ssize_t n, P
             && !graph_replay_stack_active()) {
         try {
             GraphEntryScope entry{true};
+#if defined(IS_ROCM) && !defined(IS_COREX)
+            if (try_rocm_fresh_copy(self, args[0])) {
+#else
             if (cuda_fast_copy_impl(self, args[0])) {
+#endif
                 Py_INCREF(self);
                 return self;
             }

@@ -85,6 +85,21 @@ def test_rocm_large_overlapping_copy_is_rejected():
         np.testing.assert_array_equal(base.numpy(), raw)
 
 
+def test_rocm_native_empty_then_copy_owns_storage():
+    with jt.no_grad(), jt.flag_scope(auto_flush_ops=0):
+        raw = np.arange(77, dtype=np.int32).reshape(7, 11)
+        base = jt.array(raw).cuda()
+        source = base[2:6, :]
+        target = jt.empty(source.shape, dtype=source.dtype)
+        jt.sync([target, source], False, False)
+        target._copy_into(source, False)
+        assert_device_value(target, raw[2:6], rtol=0, atol=0)
+        source._copy_into(jt.zeros_like(source))
+        assert_device_value(target, raw[2:6], rtol=0, atol=0)
+        raw[2:6] = 0
+        assert_device_value(base, raw, rtol=0, atol=0)
+
+
 def test_rocm_large_copy_capture_replay():
     with jt.no_grad():
         cap = jt.capture_step(lambda x: x.clone(), record=True)
