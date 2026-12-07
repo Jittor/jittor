@@ -627,6 +627,9 @@ public:
     VarHolder* strided_view_in_allocation(
         NanoVector shape, NanoVector strides, int64 storage_offset,
         NanoVector self_strides, int64 self_offset, int64 allocation_numel);
+    // Exact logical backing extent in bytes, before dtype element rounding.
+    // @pyjt(_physical_storage_nbytes)
+    int64 physical_storage_nbytes();
     // @pyjt(_physical_storage_numel)
     int64 physical_storage_numel();
 

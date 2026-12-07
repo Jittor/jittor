@@ -463,3 +463,127 @@ def test_contiguous_storage_and_gradient_npu():
         pytest.skip("No ACL found")
     with jt.flag_scope(use_acl=1, use_cuda=1):
         _check_contiguous("npu")
+
+
+
+def _check_public_backing_capacity(device, dtype, kind):
+    import gc
+
+    original = np.arange(24).reshape(3, 8)
+    base = torch.arange(24, dtype=dtype, device=device).reshape(3, 8)
+    if kind == "prefix":
+        view, expected = base[:1], original[:1]
+    elif kind == "interior":
+        view, expected = base[1:2], original[1:2]
+    elif kind == "tail":
+        view, expected = base[2:], original[2:]
+    elif kind == "empty":
+        view, expected = base[:0], original[:0]
+    elif kind == "strided":
+        view, expected = base[:, ::2], original[:, ::2]
+    elif kind == "transpose":
+        view, expected = base.T, original.T
+    else:
+        assert kind == "detached"
+        view, expected = base[:1].detach(), original[:1]
+    storage = view.untyped_storage()
+    pointer = storage.data_ptr()
+    expected_bytes = 24 * base.element_size()
+    assert pointer == base.untyped_storage().data_ptr()
+    # Empty Tensor.data_ptr() need not equal its retained Storage pointer.
+    if view.numel():
+        assert view.data_ptr() == pointer + view.storage_offset() * view.element_size()
+    assert storage.nbytes() == expected_bytes
+    previous = view + 0
+    with torch.no_grad():
+        base.add_(2)
+    np.testing.assert_array_equal(view.cpu().numpy(), expected + 2)
+    np.testing.assert_array_equal(previous.cpu().numpy(), expected)
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == expected_bytes
+    del base, view
+    gc.collect()
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == expected_bytes
+    assert torch.empty(0, dtype=dtype, device=device).untyped_storage().nbytes() == 0
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64, torch.uint8])
+@pytest.mark.parametrize(
+    "kind", ["prefix", "interior", "tail", "empty", "strided", "transpose", "detached"]
+)
+def test_public_storage_backing_capacity_cpu(dtype, kind):
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_public_backing_capacity("cpu", dtype, kind)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int64, torch.uint8])
+@pytest.mark.parametrize(
+    "kind", ["prefix", "interior", "tail", "empty", "strided", "transpose", "detached"]
+)
+def test_public_storage_backing_capacity_cuda(cuda_contiguous_scope, dtype, kind):
+    _check_public_backing_capacity("cuda", dtype, kind)
+
+
+def _check_public_odd_byte_capacity(device):
+    import gc
+
+    base = torch.arange(5, dtype=torch.uint8, device=device)
+    typed = base[:4].view(torch.int16)
+    view = typed.detach()
+    storage = view.untyped_storage()
+    pointer = storage.data_ptr()
+    assert pointer == base.untyped_storage().data_ptr()
+    assert typed.untyped_storage().nbytes() == storage.nbytes() == 5
+    previous = view + 0
+    with torch.no_grad():
+        base.add_(1)
+    np.testing.assert_array_equal(
+        view.cpu().numpy(), np.array([1, 2, 3, 4], np.uint8).view(np.int16)
+    )
+    np.testing.assert_array_equal(
+        previous.cpu().numpy(), np.array([0, 1, 2, 3], np.uint8).view(np.int16)
+    )
+    del base, typed, view
+    gc.collect()
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == 5
+
+
+@pytest.mark.cpu
+def test_public_storage_odd_byte_capacity_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_public_odd_byte_capacity("cpu")
+
+
+@pytest.mark.cuda
+def test_public_storage_odd_byte_capacity_cuda(cuda_contiguous_scope):
+    _check_public_odd_byte_capacity("cuda")
+
+
+def _check_public_backing_capacity_gradient(device):
+    source = torch.arange(24, dtype=torch.float32, device=device, requires_grad=True)
+    view = source.reshape(3, 8)[1:2]
+    storage = view.untyped_storage()
+    pointer = storage.data_ptr()
+    assert storage.nbytes() == 96
+    gradient, = torch.autograd.grad((view * view).sum(), source)
+    expected = np.zeros(24, dtype=np.float32)
+    expected[8:16] = 2 * np.arange(8, 16, dtype=np.float32)
+    np.testing.assert_array_equal(gradient.cpu().numpy(), expected)
+    assert storage.data_ptr() == pointer
+    assert storage.nbytes() == 96
+    assert view.requires_grad
+
+
+@pytest.mark.cpu
+def test_public_storage_capacity_query_preserves_gradient_cpu():
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_public_backing_capacity_gradient("cpu")
+
+
+@pytest.mark.cuda
+def test_public_storage_capacity_query_preserves_gradient_cuda(cuda_contiguous_scope):
+    _check_public_backing_capacity_gradient("cuda")
