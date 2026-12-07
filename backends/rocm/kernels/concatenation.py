@@ -309,6 +309,92 @@ def concat(xs, dim):
     return None
 
 
+def _packed_view(x, pack):
+    """Return dense storage and the packed view's relative element offset."""
+    shape = tuple(x.shape)
+    strides = tuple(x._storage_strides())
+    if strides[-1] != 1 or any(s < 0 or s % pack for s in strides[:-1]):
+        return None
+    base = x
+    seen = set()
+    while not base._storage_is_contiguous():
+        if base.id in seen:
+            return None
+        seen.add(base.id)
+        base = base._storage_view_base_object()
+        if not isinstance(base, jt.Var):
+            return None
+    offset = x._storage_offset() - base._storage_offset()
+    if (base.dtype != x.dtype or base.placement_backend != x.placement_backend
+            or base.device_id != x.device_id or offset < 0 or offset % pack
+            or offset + sum((n - 1) * s for n, s in zip(shape, strides)) >= base.numel()):
+        return None
+    return base, strides, offset
+
+
+@lru_cache(maxsize=128)
+def _strided_source(shape, axis, split, layouts):
+    def offset(strides, base, start):
+        terms = [f'{base - start * strides[axis]}LL', 'column']
+        span = 1
+        for size, stride in zip(reversed(shape[:-1]), reversed(strides[:-1])):
+            if size > 1 and stride:
+                terms.append(f'(row / {span} % {size}) * {stride}LL')
+            span *= size
+        return ' + '.join(terms)
+
+    inner = 1
+    for extent in shape[axis+1:-1]:
+        inner *= extent
+    a = offset(*layouts[0], 0)
+    b = offset(*layouts[1], split)
+    return f'''
+__global__ __launch_bounds__(256) static void hip_join_strided(const in0_type* a, const in1_type* b,
+                                      out0_type* out, unsigned count) {{
+    constexpr unsigned pack = 16 / sizeof(out0_type);
+    constexpr unsigned row_packs = {shape[-1]} / pack;
+    const unsigned step = blockDim.x * gridDim.x;
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {{
+        const unsigned row = i / row_packs, column = i % row_packs * pack;
+        const bool left = row / {inner} % {shape[axis]} < {split};
+        const auto* src = left ? a + ({a}) : b + ({b});
+        auto* dst = out + i * pack;
+        if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15) == 0) {{
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+        }} else {{
+            #pragma unroll
+            for (unsigned j = 0; j < pack; ++j) dst[j] = src[j];
+        }}
+    }}
+}}
+const unsigned count = out0->num / (16 / sizeof(out0_type));
+hip_join_strided<<<std::min((count + 255) / 256, 4096u), 256>>>(in0_p, in1_p, out0_p, count);
+CHECK(hipGetLastError() == hipSuccess);
+'''
+
+
+def concat_strided_inference(xs, dim):
+    if (not jt.flags.no_grad or jt.flags.amp_reg & ~jt.amp_flags.keep_reduce
+            or len(xs) != 2 or not all(isinstance(x, jt.Var) for x in xs)
+            or all(x._storage_is_contiguous() for x in xs)):
+        return None
+    a, b = xs
+    shape, other = tuple(a.shape), tuple(b.shape)
+    pack = {'float32': 4, 'float16': 8, 'bfloat16': 8}.get(dtype_name(a.dtype))
+    if (pack is None or a.dtype != b.dtype or len(shape) != len(other)
+            or not 0 <= dim < len(shape) - 1 or min(*shape, *other) <= 0
+            or shape[:dim] != other[:dim] or shape[dim+1:] != other[dim+1:]
+            or shape[-1] % pack or not (1 << 16 <= a.numel() + b.numel() <= 1 << 24)):
+        return None
+    layouts = [_packed_view(x, pack) for x in xs]
+    if any(layout is None for layout in layouts):
+        return None
+    output = shape[:dim] + (shape[dim] + other[dim],) + shape[dim+1:]
+    return _stop_grad_outputs(jt.code(output, a.dtype, [l[0] for l in layouts],
+        cuda_header='#include <hip/hip_runtime.h>\n#include <algorithm>\n#include <cstdint>',
+        cuda_src=_strided_source(output, dim, shape[dim], tuple(l[1:] for l in layouts)), backend='rocm'))
+
+
 def stack(xs, dim):
     geometry = _geometry(xs, dim, stack=True)
     if geometry is None:

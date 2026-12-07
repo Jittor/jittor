@@ -1,5 +1,6 @@
 """Narrow dense max pooling and ordered value-only pooling on NCHW HIP operands."""
 from functools import lru_cache
+from math import prod
 from numbers import Integral
 
 import jittor as jt
@@ -168,3 +169,129 @@ def torch_values(x, kernel_size, stride, padding, ceil_mode):
     if hw is None:
         return None
     return _pool_windows(x, hw, kernel_size, stride, padding, True)
+
+
+def _dense_average(x, rank):
+    return (isinstance(x, jt.Var) and x.ndim == rank + 2
+            and dtype_name(x.dtype) in ('float16', 'bfloat16', 'float32')
+            and not jt.flags.amp_reg and not _output_requires_grad(x)
+            and x._storage_is_contiguous() and min(x.shape) > 0 and x.numel() <= _INT_MAX)
+
+
+def _adaptive_geometry(x, size):
+    if (not _dense_average(x, 2) or not isinstance(size, (tuple, list)) or len(size) != 2
+            or any(type(v) is not int or not 0 < v <= _INT_MAX for v in size)):
+        return None
+    h, w = x.shape[2:]
+    H, W = size
+    # Large reductions and the global-mean case belong to the parallel mean
+    # path. This kernel assigns a small bin to each output lane.
+    if (H * W == 1 or prod(x.shape[:2]) * H * W > _INT_MAX
+            or ((h + H - 1) // H + 1) * ((w + W - 1) // W + 1) > 256):
+        return None
+    return h, w, H, W
+
+
+def supports_adaptive_avg_pool2d(x, size):
+    return _adaptive_geometry(x, size) is not None
+
+
+@lru_cache(maxsize=128)
+def _adaptive_source(h, w, H, W):
+    return f'''
+__global__ __launch_bounds__(256) static void hip_adaptive_avg_pool2d(const in0_type* x, out0_type* y, unsigned n) {{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    constexpr unsigned h = {h}, w = {w}, H = {H}, W = {W};
+    const unsigned plane = i / (H*W), oy = i / W % H, ox = i % W;
+    const unsigned y0 = (uint64_t(oy)*h)/H, y1 = (uint64_t(oy+1)*h+H-1)/H;
+    const unsigned x0 = (uint64_t(ox)*w)/W, x1 = (uint64_t(ox+1)*w+W-1)/W;
+    const auto* src = x + plane*h*w;
+    float sum = 0.f;
+    for (unsigned row=y0; row<y1; ++row)
+        for (unsigned col=x0; col<x1; ++col)
+            sum += float(src[row*w+col]);
+    y[i] = out0_type(sum / float((y1-y0)*(x1-x0)));
+}}
+const unsigned n = out0->num;
+hip_adaptive_avg_pool2d<<<(n+255)/256,256>>>(in0_p,out0_p,n);
+CHECK(hipGetLastError() == hipSuccess);
+'''
+
+
+_AVERAGE_HEADER = '#include <hip/hip_runtime.h>\n#include <cstdint>'
+
+
+def adaptive_avg_pool2d(x, size):
+    geometry = _adaptive_geometry(x, size)
+    if geometry is None:
+        return None
+    return _stop_grad_outputs(jt.code((*x.shape[:2], *size), x.dtype, [x], backend='rocm',
+        cuda_header=_AVERAGE_HEADER, cuda_src=_adaptive_source(*geometry)))
+
+
+def _avg3d_geometry(x, kernel, stride, padding, ceil, include_pad):
+    if (not _dense_average(x, 3) or type(ceil) is not bool or type(include_pad) is not bool
+            or any(not isinstance(v, (tuple, list)) or len(v) != 3 for v in (kernel, stride, padding))
+            or any(type(v) is not int for values in (kernel, stride, padding) for v in values)
+            or not 0 < prod(kernel) <= 256):
+        return None
+    output = []
+    for size, k, s, p in zip(x.shape[2:], kernel, stride, padding):
+        if k < 1 or not 1 <= s <= _INT_MAX or not 0 <= p <= k // 2:
+            return None
+        out = (size + 2*p - k + (s-1 if ceil else 0)) // s + 1
+        if ceil and (out-1)*s >= size+p:
+            out -= 1
+        if out <= 0:
+            return None
+        output.append(out)
+    return tuple(output) if prod(x.shape[:2]) * prod(output) <= _INT_MAX else None
+
+
+def supports_avg_pool3d(x, kernel, stride, padding, ceil, include_pad):
+    return _avg3d_geometry(x, kernel, stride, padding, ceil, include_pad) is not None
+
+
+@lru_cache(maxsize=128)
+def _avg3d_source(kernel, stride, padding, include_pad):
+    kd, kh, kw = kernel
+    sd, sh, sw = stride
+    pd, ph, pw = padding
+    counts = ('max(1LL, min(start+width, size+pad)-start)' if include_pad else
+              'max(1LL, min(start+width, size)-max(start, 0LL))')
+    return f'''
+__device__ static int hip_avg3d_count(long long start, long long size, int width, int pad) {{
+    {'(void)pad;' if not include_pad else ''}
+    return int({counts});
+}}
+__global__ __launch_bounds__(256) static void hip_avg_pool3d(const in0_type* x, out0_type* y, unsigned n,
+                                      unsigned d, unsigned h, unsigned w,
+                                      unsigned D, unsigned H, unsigned W) {{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const unsigned plane = i/(D*H*W), od = i/(H*W)%D, oh = i/W%H, ow = i%W;
+    const long long z = (long long)od*{sd}-{pd}, a = (long long)oh*{sh}-{ph}, b = (long long)ow*{sw}-{pw};
+    const auto* src = x + plane*d*h*w;
+    float sum = 0.f;
+    for (long long iz=max(z,0LL); iz<min(z+{kd},(long long)d); ++iz)
+        for (long long iy=max(a,0LL); iy<min(a+{kh},(long long)h); ++iy)
+            for (long long ix=max(b,0LL); ix<min(b+{kw},(long long)w); ++ix)
+                sum += float(src[(iz*h+iy)*w+ix]);
+    const int count = hip_avg3d_count(z,d,{kd},{pd}) * hip_avg3d_count(a,h,{kh},{ph}) * hip_avg3d_count(b,w,{kw},{pw});
+    y[i] = out0_type(sum / count);
+}}
+const unsigned n = out0->num;
+hip_avg_pool3d<<<(n+255)/256,256>>>(in0_p,out0_p,n,
+    in0->shape[2],in0->shape[3],in0->shape[4],out0->shape[2],out0->shape[3],out0->shape[4]);
+CHECK(hipGetLastError() == hipSuccess);
+'''
+
+
+def avg_pool3d(x, kernel, stride, padding, ceil, include_pad):
+    output = _avg3d_geometry(x, kernel, stride, padding, ceil, include_pad)
+    if output is None:
+        return None
+    return _stop_grad_outputs(jt.code((*x.shape[:2], *output), x.dtype, [x], backend='rocm',
+        cuda_header=_AVERAGE_HEADER,
+        cuda_src=_avg3d_source(tuple(kernel), tuple(stride), tuple(padding), include_pad)))

@@ -59,6 +59,8 @@ import pytest
 from _helpers.rocm import native_rocm
 from jittor._runtime.dispatch import select_kernel
 from jittor.backends.rocm.kernels import pooling, resize
+from jittor._runtime.fallback import forbid_backend_fallbacks
+from jittor.nn.functional import adaptive_avg_pool2d, avg_pool3d
 
 
 
@@ -135,6 +137,52 @@ def test_extended_max_pool_matches_previous_native_ties_and_nan(kernel, stride, 
         got, expected = y.float32().numpy(), old.float32().numpy()
         np.testing.assert_array_equal(got, expected)
         np.testing.assert_array_equal(np.signbit(got[got==0]), np.signbit(expected[expected==0]))
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('out', [(3, 4), (10, 9)])
+def test_adaptive_average_uses_overlapping_bins(dtype, out):
+    with jt.no_grad(), forbid_backend_fallbacks():
+        raw = np.arange(2*3*7*8, dtype=np.float32).reshape(2, 3, 7, 8) % 17 - 8
+        x = jt.array(raw).cast(dtype)
+        assert select_kernel('nn.adaptive_avg_pool2d', x, out) is not None
+        result = adaptive_avg_pool2d(x, out).sync()
+        assert result.location() == 'device' and result.dtype == x.dtype
+        expected = np.empty((*raw.shape[:2], *out), dtype=np.float32)
+        for i in range(out[0]):
+            for j in range(out[1]):
+                expected[..., i, j] = raw[..., i*7//out[0]:((i+1)*7+out[0]-1)//out[0],
+                                         j*8//out[1]:((j+1)*8+out[1]-1)//out[1]].mean((-2, -1))
+        tolerance = {'float32': 1e-6, 'float16': .002, 'bfloat16': .016}[dtype]
+        np.testing.assert_allclose(result.float32().numpy(), expected, atol=tolerance, rtol=0)
+
+
+@pytest.mark.parametrize('count_pad', [False, True])
+@pytest.mark.parametrize('ceil_mode', [False, True])
+def test_average_pool3d_clips_each_edge_divisor(count_pad, ceil_mode):
+    kernel, stride, padding = (2, 3, 3), (2, 3, 2), (1, 1, 1)
+    raw = (np.arange(2*3*5*6*8, dtype=np.float32).reshape(2, 3, 5, 6, 8) % 13 - 6)
+    with jt.no_grad(), forbid_backend_fallbacks():
+        x = jt.array(raw).float16()
+        args = (kernel, stride, padding, ceil_mode, count_pad)
+        assert select_kernel('nn.avg_pool3d', x, *args) is not None
+        y = avg_pool3d(x, *args).sync()
+        assert y.location() == 'device' and y.dtype == x.dtype
+        # Ceil mode admits the final partially padded row; padding beyond
+        # the padded rectangle does not count toward the divisor.
+        assert tuple(y.shape[2:]) == ((3, 3, 5) if ceil_mode else (3, 2, 4))
+        expected = np.empty(y.shape, dtype=np.float32)
+        for position in np.ndindex(*y.shape[2:]):
+            start = [i*s-p for i, s, p in zip(position, stride, padding)]
+            end = [a+k for a, k in zip(start, kernel)]
+            slices = tuple(slice(max(a, 0), min(b, n)) for a, b, n in zip(start, end, raw.shape[2:]))
+            volume = np.prod([min(b, n+p)-a if count_pad else min(b,n)-max(a,0)
+                              for a, b, n, p in zip(start, end, raw.shape[2:], padding)])
+            expected[(slice(None), slice(None), *position)] = raw[(..., *slices)].sum((-3,-2,-1)) / volume
+        np.testing.assert_array_equal(y.float32().numpy(), expected.astype(np.float16).astype(np.float32))
+    x = jt.array(raw).start_grad()
+    assert select_kernel('nn.avg_pool3d', x, *args) is None
+    assert select_kernel('nn.adaptive_avg_pool2d', x[:, :, 0], (2, 2)) is None
 
 
 def test_resize_pooling_grad_layout_amp_and_invalid_geometry_decline():

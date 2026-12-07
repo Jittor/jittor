@@ -1271,3 +1271,33 @@ def test_hip_fp32_depthwise_conv1d_short_filter():
         assert_torch_rocm_tensor(y)
         assert called.call_count == 1
         np.testing.assert_array_equal(y.cpu().numpy(), want)
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16, torch.float32])
+def test_strided_concat_graph_reads_live_packed_views(dtype):
+    from jittor.backends.rocm.kernels import concatenation
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    rng = np.random.default_rng(121)
+    raw = rng.integers(-12, 13, size=(2, 40, 1024)).astype(np.float32)
+    other = rng.integers(-12, 13, size=(2, 32, 1024)).astype(np.float32)
+    with torch.no_grad(), forbid_backend_fallbacks():
+        a = torch.tensor(raw, device='cuda', dtype=dtype)
+        b = torch.tensor(other, device='cuda', dtype=dtype)
+
+        def join(x, y):
+            return torch.cat((x[:, 1::2, :], y[:, 2:-2, :]), dim=1)
+
+        run = torch.compile(join, mode='reduce-overhead')
+        with mock.patch.object(concatenation, 'concat_strided_inference',
+                               wraps=concatenation.concat_strided_inference) as provider:
+            for step in range(7):
+                result = run(a, b)
+                assert_torch_rocm_tensor(result)
+                assert result.dtype == dtype and result.is_contiguous()
+                expected = np.concatenate((raw[:, 1::2] + step, other[:, 2:-2] - step), axis=1)
+                np.testing.assert_array_equal(result.float().cpu().numpy(), expected)
+                a.add_(1)
+                b.sub_(1)
+        assert provider.call_count > 0
+        assert run.stats['graph'] > 0
