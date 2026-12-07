@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cstring>
+#include <type_traits>
 
 namespace jittor {
 
@@ -105,7 +106,11 @@ constexpr int kThreads = 256;
 constexpr int kThreads = 512;
 #endif
 constexpr int kPerThread = (sizeof(T) == 2 ? 8 : 4);
+#if defined(IS_ROCM) && defined(BF16_STAGED)
 constexpr int64 kPerBlock = (int64)kThreads * kPerThread;
+#elif defined(IS_ROCM)
+constexpr int kGfx928FP32Threads = 128;
+#endif
 
 struct AdamwLaunch {
     T* p[kTensors];
@@ -317,8 +322,9 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_staged_kernel(
     return;
 }
 #else
-__global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
-    AdamwLaunch launch, const StepT* step, double lr,
+template <int Threads>
+__global__ void __launch_bounds__(Threads) fused_adamw_kernel(
+    const AdamwLaunch launch, const StepT* step, double lr,
     bool lr_in_step, bool skip_in_step, bool hyper_in_step,
     bool correction_in_step, double beta1,
     double beta2, double weight_decay, double eps) {
@@ -399,7 +405,7 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
             int mid = (lo + hi + 1) >> 1;
             if (launch.first_block[mid] <= block) lo = mid; else hi = mid - 1;
         }
-        const int64 base = (int64)(block - launch.first_block[t]) * kPerBlock;
+        const int64 base = (int64)(block - launch.first_block[t]) * Threads * kPerThread;
         T* p = launch.p[t];
         T* m = launch.m[t];
         T* v = launch.v[t];
@@ -474,7 +480,7 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
                 const int64 base4 = base / 4;
                 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
-                    const int64 i = base4 + (int64)s * kThreads + threadIdx.x;
+                    const int64 i = base4 + (int64)s * Threads + threadIdx.x;
                     if (i * 4 >= launch.numel[t]) break;
                     uint2 gr = adamw_ld(reinterpret_cast<const uint2*>(g) + i);
                     uint2 pr = reinterpret_cast<const uint2*>(p)[i];
@@ -490,7 +496,7 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
             }
         }
         for (int k = 0; k < kPerThread; k++) {
-            const int64 i = base + (int64)k * kThreads + threadIdx.x;
+            const int64 i = base + (int64)k * Threads + threadIdx.x;
             if (i >= launch.numel[t]) break;
             if constexpr (sizeof(T) == 2) {
                 T pt = p[i], mt = m[i], vt = v[i];
@@ -507,6 +513,7 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
             }
         }
     }
+    return;
 }
 #endif
 } // namespace
@@ -523,6 +530,7 @@ void FusedAdamwOp::jit_run() {
     launch.count = 0;
     int blocks = 0;
     int block_limit = 1 << 30;
+    int threads = kThreads;
     {
         int device = 0;
 #ifdef IS_ROCM
@@ -530,8 +538,24 @@ void FusedAdamwOp::jit_run() {
 #else
         CHECK(cudaGetDevice(&device) == cudaSuccess) << "Unable to read the AdamW device";
 #endif
-        static int cached_sm[64] = {0};
+        static thread_local int cached_sm[64] = {0};
         int multiprocessors = (device >= 0 && device < 64) ? cached_sm[device] : 0;
+#if defined(IS_ROCM) && !defined(BF16_STAGED)
+        if constexpr (sizeof(T) == sizeof(float)) {
+            static thread_local bool gfx928[64] = {};
+            if (!multiprocessors && device >= 0 && device < 64) {
+                hipDeviceProp_t props{};
+                CHECK(hipGetDeviceProperties(&props, device) == hipSuccess)
+                    << "Unable to read the AdamW device properties";
+                multiprocessors = cached_sm[device] = props.multiProcessorCount;
+                gfx928[device] = std::strncmp(props.gcnArchName, "gfx928", 6) == 0
+                    && (props.gcnArchName[6] == '\0' || props.gcnArchName[6] == ':');
+            }
+            // Two waves per workgroup improve scheduling of the FP32
+            // vector update on gfx928; keep the original plan elsewhere.
+            if (device >= 0 && device < 64 && gfx928[device]) threads = kGfx928FP32Threads;
+        }
+#endif
         if (multiprocessors <= 0) {
 #ifdef IS_ROCM
             CHECK(hipDeviceGetAttribute(&multiprocessors, hipDeviceAttributeMultiprocessorCount, device) == hipSuccess)
@@ -545,6 +569,7 @@ void FusedAdamwOp::jit_run() {
         if (step->loop_options && step->loop_options.data().count("adamw_collective_overlap")) {
             // Host-staged collectives and AdamW share device bandwidth. A small
             // grid lets the update progress without holding up the NCCL kernels.
+            threads = kThreads;
             block_limit = std::max(1, multiprocessors / 8);
         } else {
             // Launch one block per contiguous tile (no artificial 4096-block cap)
@@ -553,6 +578,7 @@ void FusedAdamwOp::jit_run() {
             block_limit = 1 << 30;
         }
     }
+    const int64 elements_per_block = int64(threads) * kPerThread;
     auto flush = [&]() {
         if (!launch.count) return;
         launch.first_block[launch.count] = blocks;
@@ -560,9 +586,21 @@ void FusedAdamwOp::jit_run() {
 #if defined(IS_ROCM) && defined(BF16_STAGED)
         fused_adamw_staged_kernel<<<grid, kThreads>>>(launch, step_ptr);
 #else
-        fused_adamw_kernel<<<grid, kThreads>>>(launch, step_ptr, lr, lr_in_step,
-                                                 skip_in_step, hyper_in_step, correction_in_step,
-                                                 beta1, beta2, weight_decay, eps);
+        auto submit = [&](auto block_size) {
+            constexpr int block_threads = decltype(block_size)::value;
+            fused_adamw_kernel<block_threads><<<grid, block_threads>>>(launch, step_ptr, lr,
+                lr_in_step, skip_in_step, hyper_in_step, correction_in_step,
+                beta1, beta2, weight_decay, eps);
+        };
+#ifdef IS_ROCM
+        if constexpr (sizeof(T) == sizeof(float)) {
+            if (threads == kGfx928FP32Threads)
+                submit(std::integral_constant<int, kGfx928FP32Threads>{});
+            else
+                submit(std::integral_constant<int, kThreads>{});
+        } else
+#endif
+        submit(std::integral_constant<int, kThreads>{});
 #endif
         launch.count = 0;
         blocks = 0;
@@ -570,7 +608,7 @@ void FusedAdamwOp::jit_run() {
     for (uint i = 0; i < parameters.size(); ++i) {
         const int64 numel = parameters[i]->num;
         if (!numel) continue;
-        const int64 need = (numel + kPerBlock - 1) / kPerBlock;
+        const int64 need = (numel + elements_per_block - 1) / elements_per_block;
         // One launch's grid stays within int range and the table stays full.
         if (launch.count == kTensors || blocks + need > (int64)(1 << 30)) flush();
         int c = launch.count++;

@@ -424,8 +424,10 @@ def test_fp32_adamw_replay_reads_live_step_and_hyperparameters():
         pytest.skip('HIP device required')
 
     def trajectory(captured):
-        first = torch.nn.Parameter(torch.linspace(-.25, .45, 73, device='cuda'))
-        second = torch.nn.Parameter(torch.linspace(.12, -.25, 19, device='cuda'))
+        # A split launch with a vectorized tensor and an odd-sized tensor
+        # whose final workgroup straddles the element bound.
+        first = torch.nn.Parameter(torch.linspace(-.25, .45, 5432, device='cuda'))
+        second = torch.nn.Parameter(torch.linspace(.12, -.25, 1171, device='cuda'))
         opt = torch.optim.AdamW([first, second], lr=.002, weight_decay=.01, fused=True)
 
         def update(scale):

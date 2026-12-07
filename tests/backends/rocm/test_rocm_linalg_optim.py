@@ -1,4 +1,4 @@
-"""ROCm rocSOLVER linear algebra and fused SGD optimizer tests."""
+"""ROCm rocSOLVER linear algebra and fused optimizer tests."""
 
 import pytest
 import jittor as jt
@@ -265,6 +265,64 @@ def test_fused_sgd_repeated_updates(momentum, dampening, nesterov):
             assert parameters[i]._mem_ptr_now == parameter._mem_ptr_now
             np.testing.assert_array_equal(gradients[i].numpy(), grad)
         parameters, velocities = map(list, zip(*result))
+
+
+@pytest.mark.parametrize('size,offset', [(32768, 0), (1163, 1)])
+def test_fp32_adamw_hip_graph_live_metadata(size, offset):
+    from jittor.backends.rocm.kernels.optim import _adamw_header
+
+    rng = np.random.default_rng(82)
+    with jt.no_grad():
+        def make(values):
+            return jt.array(np.pad(values, (offset, 0)))[offset:]
+
+        p_ref, m_ref, v_ref, g_ref = [rng.uniform(.1, .8, size).astype('float32') for _ in range(4)]
+        p, m, v, g = map(make, (p_ref, m_ref, v_ref, g_ref))
+        # Multiple tensors exercise the launch table's block search. The
+        # second tensor has fewer blocks and a different partial final block.
+        small = [jt.full((117,), .25, dtype='float32') for _ in range(4)]
+        header = jt.zeros((9,), dtype='float32')
+        jt.sync([p, m, v, g, header, *small], True)
+
+        def update():
+            return jt.fused_adamw([p, small[0]], [m, small[1]], [v, small[2]],
+                                 [g, small[3]], header, 0., .9, .999, 0., 1e-8)
+
+        # Compile the kernel without changing any tensor. Device capture
+        # uses the same pointers but must read metadata afresh on replay.
+        guard = np.zeros(9, dtype='float32'); guard[2] = 1
+        header._copy_into(jt.array(guard))
+        jt.sync(update(), True)
+        assert jt.core.graph_capture_begin()
+        try:
+            outputs = update()
+            jt.sync(outputs, False, False)
+        finally:
+            graph = jt.core.graph_capture_end()
+        assert graph, jt.core.graph_capture_refusal()
+        try:
+            for step in range(1, 5):
+                rate = .003 * step
+                betas = (.82 + .02 * step, .994 + .001 * step)
+                decay, eps = .17, 1e-5
+                raw = np.array(_adamw_header(step, rate, betas, decay, eps), dtype='float32')
+                if step >= 2:
+                    g_ref[:3] = [np.inf, -np.inf, np.nan]
+                    g._copy_into(jt.array(g_ref))
+                if step == 2:
+                    raw[2] = 1  # skip even with a nonfinite gradient
+                header._copy_into(jt.array(raw))
+                jt.core.graph_launch(graph)
+                if raw[2] == 0:
+                    with np.errstate(invalid='ignore'):
+                        m_ref = raw[3]*m_ref + (np.float32(1)-raw[3])*g_ref
+                        v_ref = raw[4]*v_ref + (np.float32(1)-raw[4])*g_ref*g_ref
+                        p_ref = p_ref*(np.float32(1)-raw[1]*raw[5]) - raw[7]*m_ref/(np.sqrt(v_ref)/raw[8]+raw[6])
+                for alias, value, ref in zip((p, m, v), outputs[::2], (p_ref, m_ref, v_ref)):
+                    assert value._storage_address == alias._storage_address
+                    assert_device_value(value, ref)
+        finally:
+            jt.core.graph_release(graph)
 
 
 def test_fused_sgd_declines_overlapping_operands_and_mixed_dtype():
