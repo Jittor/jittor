@@ -1297,6 +1297,22 @@ def test_native_eager_join_metadata_route(dtype, strided):
         np.testing.assert_array_equal(x.float().cpu().numpy(), raw + 1)
 
 
+def test_native_eager_join_reuses_code_across_length_and_dtype_changes():
+    with jt.flag_scope(auto_graph_replay=0), torch.no_grad():
+        # Keep rank, axis and arity fixed but interleave dtype signatures and
+        # change both row count and widths. Do not reuse any operand storage.
+        for rows, width, append in ((2, 5, 1), (3, 8, 4), (1, 21, 7)):
+            for dtype in (torch.bfloat16, torch.int32, torch.float32):
+                raw = np.arange(rows * (width + append), dtype=np.float32)
+                raw = (raw % 43).reshape(rows, width + append)
+                left = torch.tensor(raw[:, :width].copy(), device='cuda', dtype=dtype)
+                right = torch.tensor(raw[:, width:].copy(), device='cuda', dtype=dtype)
+                result = torch.cat((left, right), dim=-1)
+                assert result.dtype == dtype and not result.requires_grad
+                assert_torch_rocm_tensor(result)
+                np.testing.assert_array_equal(result.float().cpu().numpy(), raw)
+
+
 def test_large_float_join_only_bypasses_marker_for_views():
     import cProfile
     with jt.flag_scope(auto_graph_replay=0), torch.no_grad():

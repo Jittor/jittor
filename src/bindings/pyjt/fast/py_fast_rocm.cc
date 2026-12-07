@@ -24,10 +24,14 @@ PyObject* clamp_tensor_types = nullptr;
 PyObject* rocm_join_state = nullptr;
 string rocm_join_header;
 int64 rocm_join_mean_min = 0;
-std::map<std::tuple<int, int, int>, string> rocm_join_sources;
-
-auto make_rocm_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&,
-    vector<string>&&, string&&, string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
+#ifdef IS_ROCM
+std::map<std::tuple<int, int, int>, const string*> rocm_join_sources;
+// CodeOp's compiled ABI includes ranks and dtypes, but not tensor extents.
+std::map<std::tuple<int, int, int, uint32>, std::shared_ptr<CodeEntrySlot>> rocm_join_entries;
+auto make_rocm_join_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+#endif
 auto make_rocm_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
 auto make_rocm_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 auto make_rocm_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
@@ -53,6 +57,7 @@ bool bound_tensor_type_unchanged(PyObject* value, PyObject* types) {
     return false;
 }
 
+#ifdef IS_ROCM
 bool rocm_join_owners_match() {
     if (!rocm_join_state || !tracing_fn) return false;
     PyObject* checks = PyTuple_GET_ITEM(rocm_join_state, 0);
@@ -65,6 +70,7 @@ bool rocm_join_owners_match() {
     auto* tracing = PyDict_GetItemString(PyTuple_GET_ITEM(rocm_join_state, 5), "_tracing");
     return tracing && (tracing == Py_None || tracing == tracing_fn);
 }
+#endif
 
 int gather_logical_scalar(PyObject* obj) {
     PyObjHolder marker(PyObject_GetAttrString(obj, "_torch_0d"));
@@ -106,6 +112,10 @@ namespace compat_fast_detail {
 
 PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
                         int64 dim, NanoString dtype, bool& direct) {
+#ifndef IS_ROCM
+    (void)items; (void)count; (void)vars; (void)dim; (void)dtype; (void)direct;
+    return nullptr;
+#else
     if (!runtime_flag_no_grad() || (amp_reg & ~amp_keep_reduce) || !runtime_flag_use_cuda()
             || accelerator_backend_id() != BackendId::Rocm || !rocm_join_state
             || count > 32 || kernel_op_registered("tensor.setitem")) return nullptr;
@@ -192,13 +202,22 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
         const char* ptr = PyUnicode_AsUTF8AndSize(text.obj, &length);
         if (!ptr) return nullptr;
         if (rocm_join_sources.size() >= 128) rocm_join_sources.clear();
-        source = rocm_join_sources.emplace(key, string(ptr, length)).first;
+        const auto& token = code_source_token(rocm_join_header, string(ptr, length));
+        source = rocm_join_sources.emplace(key, &token).first;
     }
-    vector<Var*> inputs(vars);
-    unique_ptr<VarHolder> out(new VarHolder(make_rocm_code(output_shape, dtype, move(inputs),
-        "", {}, "", string(source->second), {}, string(rocm_join_header), {}, "rocm")));
+    const auto abi = std::make_tuple(int(count), rank, int(dim), uint32(dtype));
+    auto entry = rocm_join_entries.find(abi);
+    if (entry == rocm_join_entries.end()) {
+        if (rocm_join_entries.size() >= 128) rocm_join_entries.clear();
+        entry = rocm_join_entries.emplace(abi, std::make_shared<CodeEntrySlot>()).first;
+    }
+    // Existing CodeOps hold the slot across binding changes. Each launch still
+    // reads live shape and storage from the current graph operands.
+    unique_ptr<VarHolder> out(new VarHolder(make_rocm_join_code(output_shape, dtype, vector<Var*>(vars),
+        nullptr, source->second, {}, {}, "rocm", entry->second, {}, "", {}, "")));
     out->stop_grad();
     return to_py_object<VarHolder*>(out.release());
+#endif
 }
 
 int rocm_clamp_tensor_admitted(PyObject* self, Var* x) {
@@ -361,7 +380,10 @@ void rocm_join_bind(PyObject* state) {
     rocm_join_state = state;
     rocm_join_header = move(header);
     rocm_join_mean_min = limit;
+#ifdef IS_ROCM
     rocm_join_sources.clear();
+    rocm_join_entries.clear();
+#endif
 }
 
 void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner) {
