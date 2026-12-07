@@ -145,14 +145,17 @@ Module& module_for(Cache& c, const Key& key, bool persistent = false) {
     return c.modules.emplace(key, loaded).first->second;
 }
 
-int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output) {
+int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length) {
     USER_CHECK(q->shape.size() == 4 && k->shape.size() == 4 && k->shape == v->shape
-        && q->shape[0] == k->shape[0] && q->shape[2] == k->shape[2]
-        && q->shape[3] == k->shape[3]
+        && q->shape[0] == k->shape[0] && q->shape[3] == k->shape[3]
         && (q->dtype() == ns_bfloat16 || q->dtype() == ns_float16)
         && k->dtype() == q->dtype() && v->dtype() == q->dtype())
         << "HCU fused attention needs matching FP16/BF16 [B,H,L,D] tensors";
     const int64 dim = q->shape[3];
+    USER_CHECK(k->shape[2] == (key_length ? key_length : length)
+        && (!key_length || (!is_causal && !short_strided && key_length >= 64
+            && key_length <= 256 && key_length * 2 <= length && dim >= 32 && dim % 8 == 0)))
+        << "HCU fused rectangular attention needs a short unmasked key sequence";
     const bool valid_short = short_strided && !is_causal && group==1 && bm==32
         && length>=64 && length<=256 && dim>=16 && dim<=64 && (dim & (dim-1))==0;
     USER_CHECK(q->shape[2] == length && (valid_short || (!short_strided && length >= 512 && length <= 4096 && bm==64))
@@ -160,7 +163,7 @@ int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, i
         && heads == q->shape[1] && heads > 0 && heads % group == 0
         && k->shape[1] == heads/group && warps == 4 && shared >= 0 && shared <= (1 << 20))
         << "Invalid HCU fused attention geometry or launch metadata";
-    USER_CHECK(q->shape[0] > 0 && int64(q->shape[0])*heads <= 65535 && q->num <= INT32_MAX)
+    USER_CHECK(q->shape[0] > 0 && int64(q->shape[0])*heads <= 65535 && q->num <= INT32_MAX && k->num <= INT32_MAX)
         << "HCU fused attention exceeds the grid or 32-bit offset range";
     USER_CHECK(!short_strided || !token_major) << "HCU attention layout flags are mutually exclusive";
     USER_CHECK(!token_output || (token_major && !short_strided))
@@ -172,7 +175,7 @@ int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, i
         for (Var* operand : {q, k, v}) {
             const auto& strides = operand->storage_strides;
             USER_CHECK(!operand->storage_offset_bytes && strides.size() == 4
-                && strides[0] == length * row_stride && strides[1] == dim
+                && strides[0] == operand->shape[2] * row_stride && strides[1] == dim
                 && strides[2] == row_stride && strides[3] == 1)
                 << "HCU token-major attention requires a packed [B,L,H,D] view";
         }
@@ -202,7 +205,7 @@ string rocm_triton_causal_arch(int device) {
 
 VarPtr HipblasTritonCausalOp::forward_before_construct(Var* q, Var* k, Var* v,
         string binary_path, string kernel_name, int length, int heads, int group,
-        int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output) {
+        int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length) {
     if (short_strided || token_major || token_output || (q->is_contiguous() && k->is_contiguous() && v->is_contiguous()))
         return nullptr;
     // Long kernels still consume dense BHLD. The generated binding now
@@ -212,18 +215,18 @@ VarPtr HipblasTritonCausalOp::forward_before_construct(Var* q, Var* k, Var* v,
     auto dense_k = contiguous_storage(k);
     auto dense_v = contiguous_storage(v);
     auto make = op_constructor<VarPtr, Var*, Var*, Var*, string, string,
-        int, int, int, int, int, int, bool, bool, bool, bool>("hipblas_triton_causal");
+        int, int, int, int, int, int, bool, bool, bool, bool, int>("hipblas_triton_causal");
     return make(dense_q.ptr, dense_k.ptr, dense_v.ptr, std::move(binary_path), std::move(kernel_name),
-                length, heads, group, bm, warps, shared, is_causal, false, false, false);
+                length, heads, group, bm, warps, shared, is_causal, false, false, false, key_length);
 }
 
 HipblasTritonCausalOp::HipblasTritonCausalOp(Var* q, Var* k, Var* v,
-        string binary_path, string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output)
+        string binary_path, string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length)
     : q(q), k(k), v(v), binary_path(std::move(binary_path)), kernel_name(std::move(kernel_name)),
-      length(length), heads(heads), group(group), bm(bm), warps(warps), shared(shared), is_causal(is_causal), short_strided(short_strided), token_major(token_major), token_output(token_output) {
+      length(length), heads(heads), group(group), bm(bm), warps(warps), shared(shared), key_length(key_length), is_causal(is_causal), short_strided(short_strided), token_major(token_major), token_output(token_output) {
     saved_output = lse = dout = second = third = delta = nullptr;
     USER_CHECK(runtime_flag_no_grad()) << "HCU fused attention is an inference-only operator";
-    geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output);
+    geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output,key_length);
     USER_CHECK(!this->binary_path.empty() && !this->kernel_name.empty());
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_cuda, 1);
@@ -345,7 +348,7 @@ void HipblasTritonCausalOp::infer_shape() {
 
 void HipblasTritonCausalOp::run() {
     if (training) { run_training(); return; }
-    const int bh = geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output);
+    const int bh = geometry(q,k,v,length,heads,group,bm,warps,shared,is_causal,short_strided,token_major,token_output,key_length);
     const auto& backend = backend_ops(BackendId::Rocm);
     const int device = result->device_id;
     CHECK(device == backend.current_device()) << "HCU attention wrong execution device";

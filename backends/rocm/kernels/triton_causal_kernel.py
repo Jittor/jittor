@@ -15,7 +15,7 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
                     ALIGNED_LENGTH: tl.constexpr, EXACT_DIM: tl.constexpr,
                     STATIC_GROUP: tl.constexpr, STATIC_SCALE: tl.constexpr,
                     STATIC_DIM: tl.constexpr, TOKEN_HEADS: tl.constexpr,
-                    TOKEN_OUTPUT: tl.constexpr):
+                    TOKEN_OUTPUT: tl.constexpr, KEY_LENGTH: tl.constexpr):
     # Aligned tiles retain constant addressing and loop bounds. Odd tails
     # still reuse a runtime-geometry artifact instead of compiling for each L.
     if ALIGNED_LENGTH:
@@ -31,10 +31,11 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
     bh = tl.program_id(1)
     m = qm * BM + tl.arange(0, BM)
     dd = tl.arange(0, BD)
+    key_length = KEY_LENGTH if KEY_LENGTH else length
     base = bh * length * dim
     # Divisibility of Hq by group makes this flattened index correct across
     # both batch and head boundaries (including GQA ratios other than two).
-    kv_base = (bh // group) * length * dim
+    kv_base = (bh // group) * key_length * dim
     row_stride = dim
     q_base = base
     if TOKEN_HEADS:
@@ -42,7 +43,7 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
         batch = bh // TOKEN_HEADS
         head = bh % TOKEN_HEADS
         q_base = batch * length * row_stride + head * dim
-        kv_base = q_base
+        kv_base = batch * key_length * row_stride + head * dim
     q = tl.load(Q + q_base + m[:, None] * row_stride + dd[None, :],
                 mask=(m[:, None] < length) & (dd[None, :] < dim), other=0)
     row_max = tl.full((BM,), float("-inf"), tl.float32)
@@ -53,13 +54,13 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
     if CAUSAL:
         end = tl.minimum(length, tl.cdiv((qm + 1) * BM, VISIT) * VISIT)
     else:
-        end = length
+        end = key_length
     for start_n in range(0, end, BN):
         n = start_n + tl.arange(0, BN)
         k = tl.load(K + kv_base + dd[:, None] + n[None, :] * row_stride,
-                    mask=(n[None, :] < length) & (dd[:, None] < dim), other=0)
+                    mask=(n[None, :] < key_length) & (dd[:, None] < dim), other=0)
         score = tl.dot(q, k) * log2_scale
-        valid = n[None, :] < length
+        valid = n[None, :] < key_length
         if CAUSAL:
             valid = valid & (m[:, None] >= n[None, :])
         score = tl.where(valid, score, float("-inf"))
@@ -67,7 +68,7 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
         alpha = tl.math.exp2(row_max - new_max)
         prob = tl.math.exp2(score - new_max[:, None])
         v = tl.load(V + kv_base + n[:, None] * row_stride + dd[None, :],
-                    mask=(n[:, None] < length) & (dd[None, :] < dim), other=0)
+                    mask=(n[:, None] < key_length) & (dd[None, :] < dim), other=0)
         accum = accum * alpha[:, None] + tl.dot(prob.to(v.dtype), v)
         row_sum = row_sum * alpha + tl.sum(prob, 1)
         row_max = new_max

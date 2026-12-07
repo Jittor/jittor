@@ -17,18 +17,14 @@ namespace jittor {
 namespace {
 constexpr int workspace_elements = (32 << 20) / sizeof(float);
 
-bool channel_major_product(int device, int queries, int keys, int channels) {
-    // On gfx928, the ordinary FP32 product can choose a narrow-output GEMM
-    // with poor reuse. Use the transposed product for the aligned, long-K
-    // region where accepting a separate transpose pays for the extra traffic.
-    if (channels != 64 || queries < 256 || keys < 256 || queries % 128 || keys % 128)
-        return false;
+bool is_gfx928_wave64(int device) {
     static thread_local std::map<int, bool> eligible_devices;
     auto found = eligible_devices.find(device);
     if (found != eligible_devices.end()) return found->second;
     hipDeviceProp_t properties{};
     CHECK(hipGetDeviceProperties(&properties, device)==hipSuccess);
-    const bool eligible = std::strncmp(properties.gcnArchName, "gfx928", 6)==0;
+    const bool eligible = properties.warpSize == 64
+        && std::strncmp(properties.gcnArchName, "gfx928", 6)==0;
     eligible_devices.emplace(device, eligible);
     return eligible;
 }
@@ -149,7 +145,13 @@ void HipblasAttentionRowsOp::run() {
     }
     const int64 qa=int64(queries)*dim, kb=int64(keys)*dim, vv=int64(keys)*vd;
     const int64 oo=int64(queries)*vd, ss=int64(queries)*keys;
-    const bool transpose = channel_major_product(device,queries,keys,dy?dim:vd);
+    // On gfx928, the ordinary FP32 product can choose a narrow-output GEMM
+    // with poor reuse. Use the transposed product for the aligned, long-K
+    // region where accepting a separate transpose pays for the extra traffic.
+    const bool gfx928 = is_gfx928_wave64(device);
+    const bool transpose = gfx928 && (dy ? dim : vd) == 64 && queries >= 256
+        && keys >= 256 && queries % 128 == 0 && keys % 128 == 0;
+    const bool wave64_rows = gfx928 && a->dtype() == ns_float32;
     const int64 per_head = dy ? 2*ss : ss + (transpose?oo:0);
     const int capacity=std::min(heads,int(workspace_elements/per_head));
     CHECK(capacity>0);
@@ -225,7 +227,7 @@ void HipblasAttentionRowsOp::run() {
         hipblas_sgemm_policy(device,HIPBLAS_OP_T,HIPBLAS_OP_N,keys,queries,dim,
             kptr,dim,qptr,dim,p,keys,false,kb,qa,ss,count);
         keep.head_offset=offset;
-        auto status=hip_sdpa_training_rows(p,nullptr,count*queries,keys,queries,causal,stream,keep);
+        auto status=hip_sdpa_training_rows(p,nullptr,count*queries,keys,queries,causal,stream,keep,wave64_rows);
         CHECK(status==hipSuccess) << "HIP training attention normalize: " << hipGetErrorString(status);
         if (!dy) {
             // The channel-major GEMM already holds a full FP32 accumulator.
@@ -247,7 +249,7 @@ void HipblasAttentionRowsOp::run() {
             g,vd,p,keys,ov,vd,false,oo,ss,vv,count);
         hipblas_sgemm_policy(device,HIPBLAS_OP_T,HIPBLAS_OP_N,keys,queries,vd,
             vptr,vd,g,vd,ds,keys,false,vv,oo,ss,count);
-        status=hip_sdpa_training_rows(ds,p,count*queries,keys,queries,false,stream);
+        status=hip_sdpa_training_rows(ds,p,count*queries,keys,queries,false,stream,{},wave64_rows);
         CHECK(status==hipSuccess) << "HIP training attention projection: " << hipGetErrorString(status);
         // dA = dS @ B, dB = dS^T @ A; final scales/casts remain outside.
         // The probabilities are dead after projection. Reuse their tile

@@ -41,7 +41,7 @@ struct TrainingBoolMask {
 };
 hipError_t hip_sdpa_training_rows(float* scores, const float* probabilities,
     int rows, int width, int queries, bool causal, hipStream_t stream,
-    TrainingBoolMask mask={});
+    TrainingBoolMask mask={}, bool wave64_rows=false);
 
 // Row-major logical [batch,head,token,channel], with an input pointer already
 // relative to its first logical element. The pack destination is dense FP32.

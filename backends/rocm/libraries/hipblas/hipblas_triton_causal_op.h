@@ -26,13 +26,13 @@ struct HipblasTritonCausalOp : Op {
     vector<int> tiles, shared_sizes;
     float scale = 0;
     string binary_path, kernel_name;
-    int length, heads, group, bm, warps, shared;
+    int length, heads, group, bm, warps, shared, key_length;
     bool is_causal, short_strided, token_major, token_output;
     HipblasTritonCausalOp(Var* q, Var* k, Var* v, string binary_path,
-        string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal=true, bool short_strided=false, bool token_major=false, bool token_output=false);
+        string kernel_name, int length, int heads, int group, int bm, int warps, int shared, bool is_causal=true, bool short_strided=false, bool token_major=false, bool token_output=false, int key_length=0);
     static VarPtr forward_before_construct(Var* q, Var* k, Var* v, string binary_path,
         string kernel_name, int length, int heads, int group, int bm, int warps,
-        int shared, bool is_causal, bool short_strided, bool token_major, bool token_output);
+        int shared, bool is_causal, bool short_strided, bool token_major, bool token_output, int key_length);
     // @pybind(hipblas_triton_flash_train)
     // @attrs(multiple_outputs)
     HipblasTritonCausalOp(Var* q, Var* k, Var* v, vector<Var*>&& saved,

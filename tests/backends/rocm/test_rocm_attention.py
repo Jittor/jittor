@@ -300,6 +300,40 @@ def test_masked_training_preserves_the_canonical_output_and_gradient(boolean):
     np.testing.assert_array_equal(actual[1][..., 0, :], 0.)
 
 
+@pytest.mark.parametrize('keys,causal', [(128, True), (197, False)])
+def test_fp32_training_wave_rows_keep_mask_and_partial_block(keys, causal):
+    # One tile with >3072 rows, neither the number of rows nor (in one
+    # case) the key width divisible by the wave-row launch geometry.
+    rng = np.random.default_rng(742)
+    shape = (1, 13, 241, 16)
+    raw = [rng.normal(size=s).astype(np.float32) * .25 for s in
+           (shape, (1, 13, keys, 16), (1, 13, keys, 16), shape)]
+    mask = rng.random((1, 1, 241, keys)) > .25
+    mask[..., 7, :] = False
+    mask[..., 0, 0] = True
+    q, k, v, dout = [jt.array(x) for x in raw]
+    keep = jt.array(mask)
+    with jt.no_grad():
+        scale = .25
+        result = [hip_rows._packed_compute(q, k, v, None, causal, scale, keep)[0],
+                  *hip_rows._packed_compute(q, k, v, dout, causal, scale, keep)]
+        jt.sync(result)
+        assert all(t.location() == 'device' for t in result)
+    a, b, v, dy = [x.astype(np.float64) for x in raw]
+    valid = mask & (np.arange(keys) <= np.arange(shape[2])[:, None]) if causal else mask
+    score = np.where(valid, (scale * a) @ b.swapaxes(-1, -2), -np.inf)
+    maxima = np.max(score, axis=-1, keepdims=True)
+    p = np.exp(score - np.where(np.isfinite(maxima), maxima, 0))
+    total = p.sum(axis=-1, keepdims=True)
+    p /= np.where(total > 0, total, 1)
+    dp = dy @ v.swapaxes(-1, -2)
+    ds = p * (dp - (dp * p).sum(axis=-1, keepdims=True))
+    expected = p @ v, (ds @ b) * scale, ds.swapaxes(-1, -2) @ (scale * a), p.swapaxes(-1, -2) @ dy
+    for actual, want in zip(result, expected, strict=True):
+        np.testing.assert_allclose(actual.numpy(), want, atol=2e-6, rtol=2e-4)
+    np.testing.assert_array_equal(result[0].numpy()[..., 7, :], 0.)
+
+
 # ========================================================================
 # test_rocm_attention_gqa_rows.py
 # ========================================================================
@@ -1563,6 +1597,38 @@ def test_hcu_noncausal_values_tail_and_layout(length,dim):
         result=materialize(_scaled_dot_product_attention(z,z,tail,**options))
         np.testing.assert_allclose(result,16./length,rtol=.01,atol=1e-5)
         assert not triton_causal.supported(tensors[0],tensors[1][:,:,:length-1],tensors[2][:,:,:length-1],**options)
+
+
+@pytest.mark.parametrize('lq,lk,dim,group,token_major', [
+    (768, 123, 72, 1, True),
+    (617, 205, 64, 2, False),
+])
+def test_hcu_rectangular_fused_attention(lq, lk, dim, group, token_major):
+    require_hcu()
+    rng = np.random.default_rng(732)
+    b, h = 2, 6
+    def tensor(heads, length):
+        shape = (b, length, heads, dim) if token_major else (b, heads, length, dim)
+        data = jt.array(rng.normal(0, .5, size=shape).astype('float32')).bfloat16()
+        return data.permute(0, 2, 1, 3) if token_major else data
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, transpose_storage_view=1):
+        q, k, v = tensor(h, lq), tensor(h // group, lk), tensor(h // group, lk)
+        assert q._storage_is_contiguous() != token_major
+        options = dict(allow_reduced_precision=True, enable_gqa=group != 1)
+        assert triton_causal.supported(q, k, v, **options)
+        assert not triton_causal.supported(q, k, v, **options, is_causal=True)
+        assert not triton_causal.supported(q, k, v, **{**options, 'allow_reduced_precision': False})
+        out = triton_causal.inference(q, k, v, **options)
+        got = materialize(out)
+        assert out.location() == 'device'
+        if token_major:
+            assert out.permute(0, 2, 1, 3)._storage_is_contiguous()
+        qa, ka, va = [materialize(t).astype(np.float64) for t in (q, k, v)]
+        score = (qa / np.sqrt(dim)) @ ka.repeat(group, axis=1).swapaxes(-1, -2)
+        weights = np.exp(score - score.max(axis=-1, keepdims=True))
+        weights /= weights.sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(got, round_bf16(weights @ va.repeat(group, axis=1)),
+                                   atol=.002, rtol=.01)
 
 
 @pytest.mark.parametrize('length,dim',[(512,64),(1101,64),(2048,128)])

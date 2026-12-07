@@ -3,6 +3,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 #include <algorithm>
+#include <cstdint>
 
 namespace jittor {
 namespace {
@@ -433,9 +434,93 @@ __global__ void training_paired_rows(float* scores,const float* prob,int rows,in
 }
 
 
+// A whole wave owns each score row. Unlike the paired-row kernel this
+// variant does not exchange max/sum/NaN state through LDS or block barriers.
+template<int Items, bool Causal, bool Project, bool Masked, bool Vectorized>
+__global__ __launch_bounds__(threads) void training_wave_rows(float* scores, const float* prob, int rows,
+                                  int width, int queries, TrainingBoolMask mask) {
+    constexpr int Wave = 64;
+    const int lane = threadIdx.x % Wave;
+    const int row = int(blockIdx.x) * (threads / Wave) + threadIdx.x / Wave;
+    if (row >= rows) return;
+    const int64_t base = int64_t(row) * width;
+    const int query = Causal ? row % queries : 0;
+    const bool* keep = Masked ? training_mask_row(mask,row,queries) : nullptr;
+    float val[Items], grad[Items];
+    float maxval = -INFINITY;
+    bool invalid = false;
+    using Vec = float __attribute__((ext_vector_type(Items)));
+    if constexpr (Vectorized) {
+        auto input = reinterpret_cast<const Vec*>((Project ? prob : scores) + base)[lane];
+        auto upstream = Project ? reinterpret_cast<const Vec*>(scores+base)[lane] : Vec{};
+        #pragma unroll
+        for (int i=0;i<Items;++i) {
+            const int col=lane*Items+i;
+            val[i]=(!Causal || col<=query) && (!Masked || keep[int64_t(col)*mask.sk]) ? input[i] : -INFINITY;
+            grad[i]=upstream[i];
+        }
+    } else {
+        #pragma unroll
+        for (int i=0;i<Items;++i) {
+            const int col=lane+i*Wave;
+            if (Project) {
+                val[i]=col<width?prob[base+col]:0.f;
+                grad[i]=col<width?scores[base+col]:0.f;
+            } else {
+                val[i]=col<width && (!Causal || col<=query) && (!Masked || keep[int64_t(col)*mask.sk]) ? scores[base+col] : -INFINITY;
+            }
+        }
+    }
+    if (!Project) {
+        #pragma unroll
+        for (int i=0;i<Items;++i) {
+            invalid=invalid || isnan(val[i]);
+            maxval=fmaxf(maxval,val[i]);
+        }
+        for (int s=Wave/2;s;s>>=1) maxval=fmaxf(maxval,__shfl_down(maxval,s,Wave));
+        maxval=__shfl(maxval,0,Wave);
+        if (isinf(maxval)) maxval=0.f;
+        if (__any(invalid)) maxval=NAN;
+    }
+    float total=0.f;
+    #pragma unroll
+    for (int i=0;i<Items;++i) {
+        if (Project) total+=val[i]*grad[i];
+        else {val[i]=expf(val[i]-maxval); total+=val[i];}
+    }
+    for (int s=Wave/2;s;s>>=1) total+=__shfl_down(total,s,Wave);
+    total=__shfl(total,0,Wave);
+    const float inv=1.f/(total>0.f?total:1.f);
+    Vec result{};
+    #pragma unroll
+    for (int i=0;i<Items;++i) {
+        const float out=Project?val[i]*(grad[i]-total):val[i]*inv;
+        if constexpr (Vectorized) result[i]=out;
+        else if (lane+i*Wave<width) scores[base+lane+i*Wave]=out;
+    }
+    if constexpr (Vectorized) reinterpret_cast<Vec*>(scores+base)[lane]=result;
+    return;
+}
+
 template<bool Causal, bool Project, bool Masked>
 hipError_t launch_training(float* scores, const float* p, int rows, int width,
-                           int queries, hipStream_t stream, TrainingBoolMask mask) {
+                           int queries, hipStream_t stream, TrainingBoolMask mask,
+                           bool wave64_rows) {
+    // Short rows in large FP32 tiles benefit from a single wave per row;
+    // the long projection needs more lanes and retains the existing plan.
+    if (wave64_rows && rows >= 3072 && width > 64 && width <= (Project ? 128 : 256)) {
+        const int blocks = (rows + 3) / 4;
+        const auto bits = reinterpret_cast<uintptr_t>(scores) | reinterpret_cast<uintptr_t>(p);
+        #define WAVE_ROWS(Items, Vectorized) training_wave_rows<Items,Causal,Project,Masked,Vectorized> \
+            <<<blocks,threads,0,stream>>>(scores,p,rows,width,queries,mask)
+        if (width == 128 && !(bits & 7)) WAVE_ROWS(2,true);
+        else if (width <= 128) WAVE_ROWS(2,false);
+        else if (!Project && width == 256 && !(bits & 15)) WAVE_ROWS(4,true);
+        else if (!Project && width <= 192) WAVE_ROWS(3,false);
+        else if (!Project) WAVE_ROWS(4,false);
+        #undef WAVE_ROWS
+        return hipGetLastError();
+    }
     // Two warp-pairs per block give short/medium rows more useful lanes
     // without serializing the longer projection. Each half-block owns its
     // complete row; the last partial block still participates in barriers.
@@ -459,16 +544,17 @@ hipError_t launch_training(float* scores, const float* p, int rows, int width,
 } // namespace
 
 hipError_t hip_sdpa_training_rows(float* scores, const float* p, int rows, int width,
-                                  int queries, bool causal, hipStream_t stream, TrainingBoolMask mask) {
+                                  int queries, bool causal, hipStream_t stream,
+                                  TrainingBoolMask mask, bool wave64_rows) {
     if (width<=0 || width>4096 || queries<=0 || rows<=0) return hipErrorInvalidValue;
-    if (p) return launch_training<false,true,false>(scores,p,rows,width,queries,stream,{});
+    if (p) return launch_training<false,true,false>(scores,p,rows,width,queries,stream,{},wave64_rows);
     if (mask.data) {
         if (mask.heads<=0 || mask.head_offset<0) return hipErrorInvalidValue;
-        return causal?launch_training<true,false,true>(scores,p,rows,width,queries,stream,mask)
-                     :launch_training<false,false,true>(scores,p,rows,width,queries,stream,mask);
+        return causal?launch_training<true,false,true>(scores,p,rows,width,queries,stream,mask,wave64_rows)
+                     :launch_training<false,false,true>(scores,p,rows,width,queries,stream,mask,wave64_rows);
     }
-    return causal?launch_training<true,false,false>(scores,p,rows,width,queries,stream,{})
-                 :launch_training<false,false,false>(scores,p,rows,width,queries,stream,{});
+    return causal?launch_training<true,false,false>(scores,p,rows,width,queries,stream,{},wave64_rows)
+                 :launch_training<false,false,false>(scores,p,rows,width,queries,stream,{},wave64_rows);
 }
 
 namespace {

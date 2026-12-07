@@ -1,4 +1,4 @@
-"""Optional compile-only HCU Triton provider for square FP16/BF16 fused inference.
+"""Optional compile-only HCU Triton provider for FP16/BF16 fused inference.
 
 Only Torch's admitted fused/reduced-precision policy selects this kernel.
 The strict FP32 math backend, gradients and unsupported geometries remain
@@ -121,14 +121,20 @@ def _geometry(query, key, value, attn_mask, dropout_p, is_causal, scale,
         return None
     b, h, length, dim = tuple(query.shape)
     bk, hk, lk, dk = tuple(key.shape)
-    short = (not is_causal and h == hk and 64 <= length <= 256
+    rectangular = length != lk
+    # Start with compact, unmasked K/V and vectorizable channels. Causal
+    # rectangles retain the existing top-left/bottom-right dispatch rules.
+    if rectangular and (is_causal or not 64 <= lk <= 256 or lk * 2 > length
+                        or dim < 32 or dim % 8):
+        return None
+    short = (not rectangular and not is_causal and h == hk and 64 <= length <= 256
              and 16 <= dim <= 64 and dim & (dim - 1) == 0
              and query.numel() >= 1 << 16)
-    if (tuple(value.shape) != tuple(key.shape) or (b, length, dim) != (bk, lk, dk)
+    if (tuple(value.shape) != tuple(key.shape) or (b, dim) != (bk, dk)
             or min(b,h,hk) <= 0 or h % hk or bool(enable_gqa) != (h != hk)
             or (not short and not _MIN_LENGTH <= length <= _MAX_LENGTH)
             or not 1 <= dim <= _MAX_DIM
-            or b*h > 65535 or query.numel() > 2147483647):
+            or b*h > 65535 or max(query.numel(), key.numel()) > 2147483647):
         return None
     # Native HCU selects mathematical SDPA when the channel stride is not
     # one. Its causal nonfinite propagation differs from the fused tile's.
@@ -157,7 +163,7 @@ def _geometry(query, key, value, attn_mask, dropout_p, is_causal, scale,
         return None
     if not hasattr(get_library_ops('hipblas'), 'hipblas_triton_causal'):
         return None
-    return length, dim, h, group, bool(is_causal), short
+    return length, lk, dim, h, group, bool(is_causal), short
 
 
 def supported(query, key, value, *, attn_mask=None, dropout_p=0.0,
@@ -247,7 +253,8 @@ def _cache_root(path):
 
 
 @lru_cache(maxsize=64)
-def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_dim, static_group, cache_root, short_tile=0, token_heads=0, token_output=False):
+def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_dim, static_group,
+              cache_root, short_tile=0, token_heads=0, token_output=False, key_length=0):
     # The in-process memo hits after one compile/validated cache read; the
     # content-keyed disk cache includes Triton's own source/toolchain/options
     # identity and invalidating environment variables.
@@ -258,7 +265,9 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
         return None
     triton, target, backend, ASTSource, env_vars, cache_key, HSACOError, kernel_fn = state
     bm = 32 if short_tile else 64
-    bn = short_tile or 64
+    # Compact K/V sequences benefit from a smaller key tile. Keep the
+    # established square schedule and causal nonfinite traversal unchanged.
+    bn = short_tile or (32 if key_length else 64)
     signature = {name: '*bf16' if dtype == 'bfloat16' else '*fp16' for name in ('Q','K','V','O')}
     if short_tile:
         from .triton_causal_kernel import fused_short_attention as kernel_fn
@@ -270,7 +279,7 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
         constants = dict(BD=dim_tile, BM=bm, BN=bn, VISIT=visit, CAUSAL=causal,
                          ALIGNED_LENGTH=aligned_length, EXACT_DIM=exact_dim,
                          STATIC_GROUP=static_group, STATIC_DIM=static_dim, TOKEN_HEADS=token_heads,
-                         TOKEN_OUTPUT=token_output,
+                         TOKEN_OUTPUT=token_output, KEY_LENGTH=key_length,
                          STATIC_SCALE=math.log2(math.e)/math.sqrt(static_dim or dim_tile) if (exact_dim or static_dim) else 0.)
         signature.update(length='i32', dim='i32', group='i32', log2_scale='fp32')
     signature.update({name: 'constexpr' for name in constants})
@@ -332,7 +341,7 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
                          allow_reduced_precision,enable_gqa)
     if geometry is None or _compiler_state() is None:
         return None
-    length,dim,heads,group,causal,short=geometry
+    length,key_length,dim,heads,group,causal,short=geometry
     if short:
         artifact = _artifact(dim, dtype_name(query.dtype), 0, False, 0, True, 0, 0,
                              _cache_root(jt.flags.cache_path), 1 << (length-1).bit_length())
@@ -365,9 +374,9 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
     inputs = (query, key, value)
     token_heads = 0
     if not causal and group == 1 and heads > 1 and dim % 8 == 0:
-        token_strides = (length * heads * dim, dim, heads * dim, 1)
-        if all(tuple(t._storage_strides()) == token_strides and t._storage_offset() == 0
-               for t in inputs):
+        row_stride = heads * dim
+        if all(tuple(t._storage_strides()) == (t.shape[2] * row_stride, dim, row_stride, 1)
+               and t._storage_offset() == 0 for t in inputs):
             token_heads = heads
     # A packed token-major result preserves the usual Torch fused-attention
     # layout, so a following transpose/reshape into projection rows can stay
@@ -376,14 +385,16 @@ def inference(query, key, value, *, attn_mask=None, dropout_p=0.0,
     artifact = _artifact(dim_tile, dtype_name(query.dtype), visit, causal,
                          aligned_length, exact_dim, static_dim, group if aligned_length else 0,
                          _cache_root(jt.flags.cache_path), token_heads=token_heads,
-                         token_output=token_output)
+                         token_output=token_output,
+                         key_length=key_length if key_length != length else 0)
     if artifact is None:
         return None
     path,name,bm,warps,shared=artifact
     if not token_heads:
         inputs = tuple(t if t._storage_is_contiguous() else t.contiguous() for t in inputs)
     result = get_library_ops('hipblas').hipblas_triton_causal(
-        *inputs,path,name,length,heads,group,bm,warps,shared,causal,False,bool(token_heads),token_output)
+        *inputs,path,name,length,heads,group,bm,warps,shared,causal,False,
+        bool(token_heads),token_output,key_length if key_length != length else 0)
     return _stop_grad_outputs(result.permute(0,2,1,3) if token_output else result)
 
 
