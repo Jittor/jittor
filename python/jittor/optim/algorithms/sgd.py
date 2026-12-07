@@ -171,14 +171,18 @@ register_kernel("optim.sgd_fused", "acl", _acl_fused_sgd_updates, dtypes=("float
 
 
 def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
-    if not tensors:
+    if not tensors or len(tensors) % 3 != 0:
         return False
-    for p in tensors:
-        if not isinstance(p, jt.Var):
+    for i in range(0, len(tensors), 3):
+        p, g, v = tensors[i], tensors[i + 1], tensors[i + 2]
+        if not (isinstance(p, jt.Var) and isinstance(g, jt.Var) and isinstance(v, jt.Var)):
             return False
-        if dtype_name(p.dtype) not in ("float32", "float64"):
+        dt = dtype_name(p.dtype)
+        if dt not in ("float32", "float64"):
             return False
-        if not p._storage_is_contiguous():
+        if dtype_name(g.dtype) != dt or dtype_name(v.dtype) != dt:
+            return False
+        if not (p._storage_is_contiguous() and g._storage_is_contiguous() and v._storage_is_contiguous()):
             return False
     return True
 
@@ -373,10 +377,9 @@ class SGD(Optimizer):
                 # at `src/ops/composite/code_op.cc`, so native mixed-precision
                 # training on CUDA did not run at all. On CPU there is no fused
                 # kernel to select and the same script trained.
-                fused = select_kernel(
-                    "optim.sgd_fused",
-                    [var for item in active for var in item if isinstance(var, jt.Var)],
-                )
+                fused_vars = [var for item in active for var in item]
+                if all(isinstance(var, jt.Var) for var in fused_vars):
+                    fused = select_kernel("optim.sgd_fused", fused_vars)
             if fused is not None:
                 rate = lr
                 if step_capture.active():

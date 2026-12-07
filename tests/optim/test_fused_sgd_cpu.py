@@ -115,6 +115,46 @@ class TestFusedSgdCpu(unittest.TestCase):
         opt.step((model(self.x.float16()) ** 2).mean())
         self.assertFalse(np.array_equal(model.weight.numpy(), before))
 
+    def test_mixed_f32_param_and_f64_grad_falls_back_cleanly(self):
+        p_fused = jt.array(np.array([1.0, 2.0, 3.0, 4.0], dtype="float32"))
+        p_port = p_fused.clone()
+        p_fused.start_grad()
+        p_port.start_grad()
+        g64 = jt.array(np.array([0.5, -0.25, 1.0, 0.75], dtype="float64"))
+        opt_f = nn.SGD([p_fused], lr=0.1, momentum=0.5, fused=True)
+        opt_p = nn.SGD([p_port], lr=0.1, momentum=0.5, fused=False)
+        opt_f.param_groups[0]["grads"] = [g64.clone()]
+        opt_p.param_groups[0]["grads"] = [g64.clone()]
+        opt_f.step()
+        opt_p.step()
+        np.testing.assert_allclose(p_fused.numpy(), p_port.numpy(), rtol=1e-6, atol=1e-6)
+
+    def test_unshared_foreign_storage_reads_source_values(self):
+        # Foreign/DLPack buffers cannot be shared by FusedSgdOp::infer_shape;
+        # the CPU path must read from the input param/velocity pointers rather
+        # than the freshly allocated output buffers.
+        arr_p = np.array([2.0, 4.0, 6.0, 8.0], dtype="float32")
+        arr_v = np.array([1.0, 1.0, 1.0, 1.0], dtype="float32")
+        p = jt.from_dlpack(arr_p)
+        v = jt.from_dlpack(arr_v)
+        g = jt.array(np.array([0.5, 1.0, 1.5, 2.0], dtype="float32"))
+        new_p, new_v = jt.fused_sgd(
+            [p], [v], [g], 0.1, 0.5, 0.0, 0.0, False, False, False, []
+        )
+        np.testing.assert_allclose(new_v.numpy(), [1.0, 1.5, 2.0, 2.5], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(new_p.numpy(), [1.9, 3.85, 5.8, 7.75], rtol=1e-6, atol=1e-6)
+
+    def test_env_config_lookup_respects_rebound_os_environ(self):
+        import os
+        from jittor.build.utils import env_config
+
+        saved = os.environ
+        try:
+            os.environ = {"JT_BUILD_USE_MKL": "0"}
+            self.assertEqual(env_config.lookup("use_mkl", "build", default="1"), "0")
+        finally:
+            os.environ = saved
+
 
 if __name__ == "__main__":
     unittest.main()

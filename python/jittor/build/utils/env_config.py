@@ -129,7 +129,8 @@ def prefixed_name(name, namespace):
 #: Only lookups against the real process environment are recorded -- a caller
 #: that passes its own ``environ`` is asking a question, not being configured.
 _resolved: Dict[str, Tuple[str, str, str]] = {}
-_ENV_DATA = getattr(os.environ, "_data", None) if os.name == "posix" else None
+_ORIG_ENVIRON = os.environ
+_ENV_DATA = getattr(_ORIG_ENVIRON, "_data", None) if os.name == "posix" else None
 _LOOKUP_KEY_CACHE = {}
 
 
@@ -173,7 +174,7 @@ def lookup(name, namespace, default=None, environ=None):
     to force a CPU-only build).
     """
     environ = os.environ if environ is None else environ
-    if environ is os.environ and _ENV_DATA is not None:
+    if environ is _ORIG_ENVIRON and _ENV_DATA is not None:
         canonical, canonical_b, legacy, legacy_b = _lookup_keys(name, namespace)
         raw = _ENV_DATA.get(canonical_b)
         if raw is not None:
