@@ -430,7 +430,11 @@ def index_add(x, dim, index, source, alpha=1):
     src = source if alpha == 1 else source * alpha
     shp = [1] * source.ndim
     shp[d] = index.shape[0]
-    full_idx = index.int32().reshape(shp).broadcast(source.shape)
+    # Keep int64 offsets intact until bounds checking: an invalid offset
+    # could otherwise truncate to a valid row. Preserve the old conversion
+    # for the other index dtypes accepted by the composite path.
+    idx = index if _jittor_dtype_name(index.dtype) == 'int64' else index.int32()
+    full_idx = idx.reshape(shp).broadcast(source.shape)
     return x.scatter_add(d, full_idx, src)
 
 

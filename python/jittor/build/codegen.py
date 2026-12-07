@@ -318,8 +318,11 @@ def gen_jit_op_maker(op_headers, export=False, extra_flags="", backend=None):
             if argument.startswith("VarSlices"):
                 argument_name = argument.split()[-1].split("=")[0]
                 adapt = f"adapt_index_storage({argument_name}, _storage_owners);"
-                # Only the single-output read uses storage-aware index offsets.
-                if op_name == "GetitemOp" and "multiple_outputs" not in attrs:
+                # These kernels use storage-aware index offsets. In particular,
+                # a scatter with a broadcast index need not copy that index
+                # once per feature channel.
+                if (op_name in ("GetitemOp", "SetitemOp")
+                        and "multiple_outputs" not in attrs):
                     data_name = cc_make_args[0].split()[-1]
                     adapt = f"if (!GetitemOp::can_read_broadcast_indices({data_name}, {argument_name})) " + adapt
                 storage_inputs.append(adapt)

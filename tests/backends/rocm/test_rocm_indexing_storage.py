@@ -127,8 +127,46 @@ def test_wide_row_gather_scatter(shape, index_dtype):
         np.testing.assert_array_equal(accum.numpy(), ref)
 
 
-@pytest.mark.parametrize('op', ['getitem', 'gather', 'scatter_add'])
-@pytest.mark.parametrize('bad', [5, -6])
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+def test_index_add_and_gather_backward_with_repeated_negative_indices(dtype):
+    raw = (np.arange(35, dtype=np.float32).reshape(7, 5) % 9) - 4
+    seeds = np.arange(15, dtype=np.float32).reshape(3, 5) - 7
+    ids = np.array([2, -5, -1], dtype=np.int64)
+    x = jt.array(raw, dtype=dtype).start_grad()
+    src = jt.array(seeds, dtype=dtype).start_grad()
+    index = jt.array(ids)
+    out = jt.index_add(x, 0, index, src, alpha=2)
+    # Gather each destination once per occurrence in the original index.
+    gathered = jt.gather(out, 0, index.reshape((-1, 1)).broadcast(src.shape))
+    dx, ds = jt.grad(gathered.sum(), [x, src])
+    expected = raw.copy()
+    np.add.at(expected, ids, 2 * seeds)
+    counts = np.zeros_like(raw)
+    np.add.at(counts, ids, 1)
+    for result, reference in ((out, expected), (gathered, expected[ids]),
+                              (dx, counts), (ds, 2 * counts[ids])):
+        assert result.sync(True).location() == 'device'
+        np.testing.assert_array_equal(result.float32().numpy(), reference)
+
+
+@pytest.mark.parametrize('count', [0, 255, 4095, 4096, 65539])
+@pytest.mark.parametrize('dtype', ['int32', 'int64'])
+def test_where_rank_one_compacts_in_order(count, dtype):
+    rng = np.random.default_rng(16)
+    # Strided and offset predicate storage, with a partial final block.
+    raw = rng.integers(-2, 3, 2 * count + 1, dtype=np.int32)
+    x = jt.array(raw, dtype='int32').sync()[1::2]
+    ids, = jt.where(x, dtype=dtype)
+    assert ids.sync(True).location() == 'device'
+    assert str(ids.dtype) == dtype
+    np.testing.assert_array_equal(ids.numpy(), np.flatnonzero(raw[1::2]))
+
+
+@pytest.mark.parametrize('op,bad', [
+    ('getitem', 5), ('getitem', -6), ('gather', 5), ('gather', -6),
+    ('scatter_add', 5), ('scatter_add', -6),
+    ('index_add', (1 << 32) + 1), ('index_add', -(1 << 32) + 1),
+])
 def test_generic_index_kernels_refuse_invalid_rows(op, bad):
     # HIP traps invalidate a queue/context; isolate each call in a fresh child.
     # A fully materialized input avoids constant-folding an invalid selection.
@@ -140,7 +178,8 @@ jt.flags.use_cuda = 1
 x = jt.array(np.arange(20, dtype=np.float32).reshape(5, 4))
 x.sync(True)
 raw = np.array([0, {bad}, -1], dtype=np.int64)
-ids = jt.array(raw if {op!r} == 'getitem' else np.tile(raw[:, None], (1, 4)))
+ids = jt.array(raw if {op!r} in ('getitem', 'index_add') else np.tile(raw[:, None], (1, 4)),
+               dtype='int64')
 ids.sync(True)
 print('READY', x.location(), ids.location(), flush=True)
 with forbid_backend_fallbacks():
@@ -149,6 +188,8 @@ with forbid_backend_fallbacks():
             result = x[ids]
         elif {op!r} == 'gather':
             result = jt.gather(x, 0, ids)
+        elif {op!r} == 'index_add':
+            result = jt.index_add(x, 0, ids, jt.ones((3, 4)))
         else:
             result = jt.scatter_add(x, 0, ids, jt.ones((3, 4)))
         result.sync(True)
