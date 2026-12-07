@@ -128,7 +128,7 @@ def _residual_source(width, threads, epsilon, packed=False):
     # reduction, so there is no score-sized residual buffer or second read.
     items = (width + threads - 1)//threads
     scalar = r'''
-    __global__ static void hip_residual_rms_norm(const in0_type* a, const in1_type* weight,
+    __global__ __launch_bounds__(%(threads)d) static void hip_residual_rms_norm(const in0_type* a, const in1_type* weight,
             const in2_type* b, out0_type* y) {
         const long long row = blockIdx.x;
         const int tid = threadIdx.x, lane = tid %% 32, group = tid / 32;
@@ -173,18 +173,18 @@ def _residual_source(width, threads, epsilon, packed=False):
     ''' % dict(width=width, threads=threads)
     if not packed:
         return scalar + launch
-    return scalar + _packed_residual_source(width, epsilon)
+    return scalar + _packed_residual_source(width, epsilon, 8 if width % 8 == 0 else 4)
 
 
-def _packed_residual_source(width, epsilon):
+def _packed_residual_source(width, epsilon, pack):
     # One wave64 reduction per 64 threads and one barrier for the block.
     # Retain the narrow-rounded residual in registers through the reduction.
     return r'''
-    __global__ static void hip_packed_residual_rms_norm(const in0_type* a,
+    __global__ __launch_bounds__(256) static void hip_packed_residual_rms_norm(const in0_type* a,
             const in1_type* weight, const in2_type* b, out0_type* y) {
         constexpr int width = %(width)d;
         constexpr int threads = 256;
-        constexpr int pack = 4;
+        constexpr int pack = %(pack)d;
         constexpr int alignment = pack * sizeof(in0_type);
         constexpr int groups = threads / 64;
         constexpr int items = (width / pack + threads - 1) / threads;
@@ -232,7 +232,7 @@ def _packed_residual_source(width, epsilon):
     }
     const long long rows = in0->num / %(width)d;
     if (rows) {
-        constexpr unsigned alignment = 4 * sizeof(in0_type);
+        constexpr unsigned alignment = %(pack)d * sizeof(in0_type);
         const auto addresses = reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)
                              | reinterpret_cast<uintptr_t>(in2_p) | reinterpret_cast<uintptr_t>(out0_p);
         if ((addresses & (alignment - 1)) == 0)
@@ -241,11 +241,11 @@ def _packed_residual_source(width, epsilon):
             hip_residual_rms_norm<<<rows,256>>>(in0_p,in1_p,in2_p,out0_p);
         CHECK(hipGetLastError() == hipSuccess);
     }
-    ''' % dict(width=width, epsilon=float(epsilon))
+    ''' % dict(width=width, epsilon=float(epsilon), pack=pack)
 
 
 def _use_packed_residual(a, weight, b, width):
-    # Four elements per thread provide useful coalescing for wide rows.
+    # A 16-byte pack provides coalesced reads and writes for wide narrow rows.
     if (width < 1024 or width > 4096 or width % 4 or a.numel() // width < 256
             or dtype_name(a.dtype) not in ('float16', 'bfloat16') or weight.dtype != a.dtype):
         return False

@@ -565,6 +565,22 @@ def test_single_round_residual_norm_fuses_only_exact_lazy_add(dtype,width):
         np.testing.assert_array_equal(b.float32().numpy(),bb)
 
 
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+@pytest.mark.parametrize('width', [1028, 1032, 2048, 4096])
+def test_packed_residual_norm_matches_materialized(dtype, width):
+    from jittor.backends.rocm.kernels.rms_norm import rms_norm_single_round
+    rng = np.random.default_rng(width)
+    with jt.no_grad():
+        a = jt.array(rng.normal(size=(257, width)).astype('float32')).cast(dtype).sync()
+        b = jt.array(rng.normal(size=(257, width)).astype('float32')).cast(dtype).sync()
+        w = jt.array(rng.normal(size=width).astype('float32')).cast(dtype).sync()
+        actual = rms_norm_single_round(a + b, w).sync()
+        expected = rms_norm_single_round((a + b).sync(), w).sync()
+        assert actual.location() == expected.location() == 'device'
+        np.testing.assert_allclose(actual.float32().numpy(), expected.float32().numpy(),
+                                   rtol=0.008 if dtype == 'bfloat16' else 0.002, atol=1e-5)
+
+
 # ========================================================================
 # test_rocm_layer_vector.py
 # ========================================================================

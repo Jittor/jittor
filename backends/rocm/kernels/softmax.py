@@ -50,7 +50,7 @@ __device__ static float hip_softmax_group_sum(float value) {
 def _small_source(items):
     # Eight independent short rows per block avoid a block-wide reduction.
     return r'''
- __global__ static void hip_softmax_small(const in0_type* x,out0_type* y,int width,long long rows) {
+ __global__ __launch_bounds__(256) static void hip_softmax_small(const in0_type* x,out0_type* y,int width,long long rows) {
     const int lane=threadIdx.x%%32;
     const long long row=(long long)blockIdx.x*8+threadIdx.x/32;
     if(row>=rows)return;
@@ -84,7 +84,7 @@ def _small_source(items):
 def _source(items, kernel_only=False):
     # Long rows use all 256 threads and reduce each 32-lane subgroup first.
     kernel = r'''
- __global__ static void hip_softmax(const in0_type* x,out0_type* y,int width) {
+ __global__ __launch_bounds__(256) static void hip_softmax(const in0_type* x,out0_type* y,int width) {
     const long long base=(long long)blockIdx.x*width;
     const int tid=threadIdx.x,lane=tid%%32,group=tid/32;
     __shared__ float maxima[8],sums[8];
@@ -136,35 +136,39 @@ def _source(items, kernel_only=False):
 _WIDE_HEADER = _HEADER + r'''
 #include <cstdint>
 namespace jittor {
-template<class T> struct alignas(4) HipSoftmaxPair { T values[2]; };
+template<class T, int N> struct alignas(N*sizeof(T)) HipSoftmaxPack { T values[N]; };
 }
 '''
 
 
 @lru_cache(maxsize=32)
-def _wide_source(pairs_per_thread, threads):
-    scalar_source = _source(pairs_per_thread * threads // 128, kernel_only=True)
+def _wide_source(packs_per_thread, threads, pack_size):
+    scalar_source = _source(packs_per_thread * threads * pack_size // 256, kernel_only=True)
     vector_source = r'''
- __global__ static void hip_softmax_wide(const in0_type* x, out0_type* y, int width) {
+ __global__ __launch_bounds__(%(threads)d) static void hip_softmax_wide(const in0_type* x, out0_type* y, int width) {
     constexpr int threads = %(threads)d;
-    constexpr int groups = threads / 32;
-    constexpr int pairs = %(pairs)d;
-    using Pair = HipSoftmaxPair<in0_type>;
-    const long long base = (long long)blockIdx.x * (width / 2);
-    const auto* input = reinterpret_cast<const Pair*>(x) + base;
-    auto* output = reinterpret_cast<Pair*>(y) + base;
-    const int tid = threadIdx.x, lane = tid %% 32, group = tid / 32;
-    __shared__ float maxima[groups], sums[groups];
-    float values[pairs][2];
+    const int wave = warpSize, groups = threads / wave;
+    constexpr int packs = %(packs)d;
+    constexpr int pack_size = %(pack_size)d;
+    using Pack = HipSoftmaxPack<in0_type, pack_size>;
+    const long long base = (long long)blockIdx.x * (width / pack_size);
+    const auto* input = reinterpret_cast<const Pack*>(x) + base;
+    auto* output = reinterpret_cast<Pack*>(y) + base;
+    const int tid = threadIdx.x, lane = tid %% wave, group = tid / wave;
+    __shared__ float maxima[threads / 32], sums[threads / 32];
+    float values[packs][pack_size];
     float maximum = -INFINITY;
     #pragma unroll
-    for (int i = 0; i < pairs; ++i) {
-        const Pair item = input[i * threads + tid];
-        values[i][0] = float(item.values[0]);
-        values[i][1] = float(item.values[1]);
-        maximum = fmaxf(maximum, fmaxf(values[i][0], values[i][1]));
+    for (int i = 0; i < packs; ++i) {
+        const Pack item = input[i * threads + tid];
+        #pragma unroll
+        for (int k = 0; k < pack_size; ++k) {
+            values[i][k] = float(item.values[k]);
+            maximum = fmaxf(maximum, values[i][k]);
+        }
     }
-    maximum = hip_softmax_group_max(maximum);
+    for (int d = wave / 2; d; d >>= 1)
+        maximum = fmaxf(maximum, __shfl_down(maximum, d, wave));
     if (lane == 0) maxima[group] = maximum;
     __syncthreads();
     // Every group reads the small array of partial reductions. A second
@@ -174,43 +178,48 @@ def _wide_source(pairs_per_thread, threads):
     for (int i = 1; i < groups; ++i) maximum = fmaxf(maximum, maxima[i]);
     float sum = 0.f;
     #pragma unroll
-    for (int i = 0; i < pairs; ++i) {
-        values[i][0] = expf(values[i][0] - maximum);
-        values[i][1] = expf(values[i][1] - maximum);
-        sum += values[i][0];
-        sum += values[i][1];
+    for (int i = 0; i < packs; ++i) {
+        #pragma unroll
+        for (int k = 0; k < pack_size; ++k) {
+            values[i][k] = expf(values[i][k] - maximum);
+            sum += values[i][k];
+        }
     }
-    sum = hip_softmax_group_sum(sum);
+    for (int d = wave / 2; d; d >>= 1)
+        sum += __shfl_down(sum, d, wave);
     if (lane == 0) sums[group] = sum;
     __syncthreads();
     sum = sums[0];
     #pragma unroll
     for (int i = 1; i < groups; ++i) sum += sums[i];
-    const float inverse = 1.f / sum;
+    const float inverse = __frcp_rn(sum);
     #pragma unroll
-    for (int i = 0; i < pairs; ++i) {
-        output[i * threads + tid] = Pair{{out0_type(values[i][0] * inverse),
-                                         out0_type(values[i][1] * inverse)}};
+    for (int i = 0; i < packs; ++i) {
+        Pack result;
+        #pragma unroll
+        for (int k = 0; k < pack_size; ++k) result.values[k] = out0_type(values[i][k] * inverse);
+        output[i * threads + tid] = result;
     }
  }
  const int width=in0->shape[in0->shape.size()-1];
  const long long rows=in0->num/width;
  if (rows) {
      const auto addresses = reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(out0_p);
-     if ((addresses & 3) == 0 && width == 2 * %(threads)d * %(pairs)d)
+     if ((addresses & (%(pack_size)d * sizeof(in0_type) - 1)) == 0
+         && width == %(pack_size)d * %(threads)d * %(packs)d)
          hip_softmax_wide<<<rows, %(threads)d>>>(in0_p, out0_p, width);
      else
          hip_softmax<<<rows, 256>>>(in0_p, out0_p, width);
      CHECK(hipGetLastError() == hipSuccess);
  }
- ''' % dict(pairs=pairs_per_thread, threads=threads)
+ ''' % dict(packs=packs_per_thread, threads=threads, pack_size=pack_size)
     return scalar_source + vector_source
 
 
 @lru_cache(maxsize=128)
 def _interior_source(axis, width):
     return r'''
-__global__ static void hip_spatial_softmax_infer(const float* x,float* y,unsigned rows,unsigned inner) {
+__global__ __launch_bounds__(256) static void hip_spatial_softmax_infer(const float* x,float* y,unsigned rows,unsigned inner) {
     constexpr int width = %(width)d;
     const unsigned n = rows*inner;
     for(unsigned u=blockIdx.x*blockDim.x+threadIdx.x;u<n;u+=gridDim.x*blockDim.x){
@@ -247,7 +256,8 @@ def softmax(x, log=False, zero_all_neg_inf=False, dim=-1):
     threads = 128 if width <= 2048 else 256
     if (width >= 2048 and width % (2 * threads) == 0 and x.numel() // width >= 256
             and dtype_name(x.dtype) in ('float16', 'bfloat16') and x._storage_is_contiguous()):
-        source = _wide_source(width // (2 * threads), threads)
+        pack_size = 8 if width % (8 * threads) == 0 else 2
+        source = _wide_source(width // (pack_size * threads), threads, pack_size)
         header = _WIDE_HEADER
     else:
         source = (_small_source((width + 31) // 32) if width <= 256

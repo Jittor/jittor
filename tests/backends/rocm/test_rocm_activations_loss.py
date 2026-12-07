@@ -110,7 +110,7 @@ def test_empty_leading_dimension():
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("rows,width", [(9, 197), (9, 4608), (256, 2048), (256, 4096),
-                                         (256, 4609), (256, 8192)])
+                                         (257, 4608), (256, 4609), (256, 8192)])
 def test_low_precision_softmax_uses_fp32_accumulation(dtype, rows, width):
     raw = np.random.RandomState(182).normal(size=(rows, width)).astype("float32")
     raw[0, -1] = np.inf
