@@ -1770,6 +1770,7 @@ def _linear_training_dispatch_state(nn, dispatch):
 def _rocm_bfloat16_rms_state(nn, dispatch, kernels):
     """Guard the stock hooks and the round-before-weight HIP registration."""
     import inspect
+    from jittor.backends.rocm.kernels import rms_norm
 
     registry = dispatch._kernels
     inference = ('nn.rms_norm.inference', 'rocm')
@@ -1792,7 +1793,9 @@ def _rocm_bfloat16_rms_state(nn, dispatch, kernels):
     # Direct names on the hook module would take precedence over __getattr__.
     checks.extend((hooks, name, None) for name in ('rms_norm_cuda', 'rms_norm_training_cuda'))
     checks.extend((vars(dispatch), name, getattr(dispatch, name)) for name in (
-        '_kernels', 'try_dispatch', 'registered_kernel'))
+        '_kernels', 'try_dispatch', 'registered_kernel', 'dispatch_context', 'select_kernel', '_NATIVE_SELECT'))
+    checks.extend((vars(rms_norm), name, getattr(rms_norm, name)) for name in (
+        'supported', '_supported', 'rms_norm', '_rms_norm', '_source'))
     checks.append((globals(), '_jittor_dtype_name', _jittor_dtype_name))
     hook_entries = []
     for name, operation in (('rms_norm_cuda', 'nn.rms_norm.inference'),
@@ -1808,7 +1811,8 @@ def _rocm_bfloat16_rms_state(nn, dispatch, kernels):
     tensor_slots, parameter_slots = (tuple(inspect.getattr_static(kind, name) for name in ('dtype', 'shape'))
                                      for kind in (tensor, parameter))
     return (tuple(checks), kernels._rms_norm, tensor, parameter, tensor_slots, parameter_slots,
-            type(_backend_hooks), _backend_hooks._HookCall, _backend_hooks._HookCall.__call__, tuple(hook_entries))
+            type(_backend_hooks), _backend_hooks._HookCall, _backend_hooks._HookCall.__call__,
+            tuple(hook_entries), rms_norm._source)
 
 
 def _rocm_linear_dispatch_bindings(dispatch):

@@ -81,7 +81,6 @@ PyObject* k_int8_matmul = nullptr;
 PyObject* k_linear_bias = nullptr;
 PyObject* k_group_norm = nullptr;
 PyObject* k_layer_norm = nullptr;
-PyObject* k_rms_inference = nullptr;
 PyObject* k_fuse_activation = nullptr;
 PyObject* k_rms_eps = nullptr;
 PyObject* k_rms_norm = nullptr;
@@ -91,6 +90,14 @@ PyObject* k_rms_variance = nullptr;
 string rocm_norm_header_text;
 string rocm_layer_header_text;
 std::map<std::tuple<string, int64, double, string>, string> rocm_norm_sources;
+struct RmsSource {
+    const string* token;
+    std::shared_ptr<CodeEntrySlot> entry;
+};
+std::map<std::tuple<int64, double, uint64, int>, RmsSource> rocm_rms_sources;
+auto make_rocm_rms_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
 
 auto make_rocm_bias_add = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 auto make_rocm_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&,
@@ -400,7 +407,7 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
     part(conv_forward, "conv_forward");
     part(rocm_bfloat16_rms_state, "rocm_bfloat16_rms_state");
     if (rocm_bfloat16_rms_state && (!PyTuple_CheckExact(rocm_bfloat16_rms_state)
-            || PyTuple_GET_SIZE(rocm_bfloat16_rms_state) != 10
+            || PyTuple_GET_SIZE(rocm_bfloat16_rms_state) != 11
             || !PyTuple_CheckExact(PyTuple_GET_ITEM(rocm_bfloat16_rms_state, 0))))
         throw std::invalid_argument("invalid ROCm bfloat16 RMSNorm state");
     part(rocm_linear_kernel, "rocm_linear_kernel");
@@ -428,6 +435,7 @@ void rocm_module_call_bind(PyObject* dispatch_parts) {
     part(rocm_layer_header, "rocm_layer_header");
     part(rocm_group_build, "rocm_group_build");
     rocm_norm_sources.clear();
+    rocm_rms_sources.clear();
     rocm_norm_header_text.clear();
     if (rocm_norm_header && PyUnicode_Check(rocm_norm_header)) {
         Py_ssize_t size;
@@ -506,17 +514,46 @@ PyObject* rocm_bfloat16_rms_inference(PyObject* module, PyObject* dict, PyObject
         if (!actual.obj && PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
         if (actual.obj != PyTuple_GET_ITEM(entry, 2)) return nullptr;
     }
-    PyObjHolder args(PyTuple_Pack(3, x, weight, eps));
-    if (!args.obj) return nullptr;
-    PyObjHolder selected(kernel_select(interned(k_rms_inference, "nn.rms_norm.inference"), args.obj, nullptr));
-    if (!selected.obj) return nullptr;
-    if (selected.obj == Py_None) {
-        Py_INCREF(Py_None);
-        return Py_None;
+    // The live registry and hook owners still select the stock provider.
+    // Reuse that provider's source but validate the plain, explicitly placed
+    // BF16 operands natively; neither its Python predicate nor its wrapper
+    // needs to inspect the same operands again.
+    auto request = frontend_placement_request();
+    if (request.explicit_backend && (request.device.backend != BackendId::Rocm
+            || request.device.index != a->device_id)) return nullptr;
+    const int rank = a->shape.size();
+    const int64 width = rank ? a->shape[rank - 1] : 0;
+    if (a->dtype() != ns_bfloat16 || width <= 0 || width > 8192 || a->num <= 0
+            || a->num / width > INT_MAX || w->shape.size() != 1 || w->shape[0] != width
+            || !a->is_contiguous() || !w->is_contiguous()) return nullptr;
+    double epsilon = PyFloat_AsDouble(eps);
+    if (PyErr_Occurred()) return nullptr;
+    if (!std::isfinite(epsilon) || epsilon <= 0) return nullptr;
+    auto key = std::make_tuple(width, epsilon, a->dtype().data, rank);
+    auto it = rocm_rms_sources.find(key);
+    if (it == rocm_rms_sources.end()) {
+        int threads = 1;
+        while (threads < std::min<int64>(width, 256)) threads *= 2;
+        PyObjHolder text(PyObject_CallFunction(PyTuple_GET_ITEM(state, 10), "LidOdO",
+            (long long)width, threads, epsilon, Py_False, 0.0, Py_False));
+        if (!text.obj) return nullptr;
+        Py_ssize_t size;
+        const char* source = PyUnicode_AsUTF8AndSize(text.obj, &size);
+        if (!source) return nullptr;
+        if (rocm_rms_sources.size() >= 128) rocm_rms_sources.clear();
+        it = rocm_rms_sources.emplace(key, RmsSource{
+            &code_source_token("#include <hip/hip_runtime.h>", string(source, size)),
+            std::make_shared<CodeEntrySlot>()}).first;
+        // Python source generation can re-enter the frontend. Do not retain
+        // borrowed input Vars across it or use a kernel for changed operands.
+        if (a != GET_RAW_PTR(VarHolder, x)->var || w != GET_RAW_PTR(VarHolder, weight)->var)
+            return nullptr;
     }
-    if (selected.obj != PyTuple_GET_ITEM(state, 1)) return nullptr;
-    GraphLockSuspend python_call;
-    return PyObject_CallObject(selected.obj, args.obj);
+    PyTensorFrontendScope scope(x, nullptr, 0, false);
+    unique_ptr<VarHolder> out(new VarHolder(make_rocm_rms_code(a->shape, a->dtype(), {a, w},
+        nullptr, it->second.token, {}, {}, "", it->second.entry, {}, "", {}, "")));
+    out->stop_grad();
+    return to_py_object<VarHolder*>(out.release());
 }
 
 PyObject* rocm_torch_conv2d_inference(PyObject* module, PyObject* dict, PyObject* x) {

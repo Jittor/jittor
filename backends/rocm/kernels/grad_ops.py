@@ -4,7 +4,7 @@ from functools import lru_cache
 import jittor as jt
 from jittor._core.dtypes import var_dtype_name
 from jittor._runtime import step_capture
-from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
+from jittor._runtime.core_api import _stop_grad_outputs
 
 # The largest by-value HIP launch argument (the scale batch) is 3 KiB.
 _CHUNK = 128
@@ -88,17 +88,19 @@ __global__ static void scale_clip_gradients(const S* coefficient, ClipScaleBatch
 def _eligible(grads, dtypes):
     # Exclude differentiable, distributed/mixed-device and unusual storage
     # contracts. Repeated operands are intentionally counted once per input.
-    if (not isinstance(grads, (tuple, list)) or len(grads) < 2
-            or jt.flags.amp_reg or not all(isinstance(g, jt.Var) for g in grads)
-            or _output_requires_grad(grads)):
+    if not isinstance(grads, (tuple, list)) or len(grads) < 2 or jt.flags.amp_reg:
         return False
-    if any(var_dtype_name(g) not in dtypes or not g._storage_is_contiguous()
-           or getattr(g, '_jittor_torch_force_cpu', False)
-           for g in grads):
-        return False
-    backend, device = jt.core.dispatch_context(grads)
-    return (backend == 'rocm' and device == jt.current_device()
-            and all(int(g.device_id) < 0 or int(g.device_id) == device for g in grads))
+    device = jt.current_device()
+    no_grad = jt.flags.no_grad
+    for g in grads:
+        if (not isinstance(g, jt.Var) or (not no_grad and g.requires_grad)
+                or var_dtype_name(g) not in dtypes or not g._storage_is_contiguous()
+                or getattr(g, '_jittor_torch_force_cpu', False)):
+            return False
+        index = g.device_id
+        if index >= 0 and index != device:
+            return False
+    return jt.core.dispatch_context(grads) == ('rocm', device)
 
 
 def supported_l2_squared(grads):
@@ -233,12 +235,15 @@ def _scale_kernel(count):
 def supports_scale(grads, coefficient):
     if (len(grads) < 2 or coefficient.numel() != 1 or var_dtype_name(coefficient) not in _DTYPES
             or jt.flags.amp_reg
-            or step_capture.active() or step_capture.tracing() or jt.core.graph_capture_active()
-            or _output_requires_grad(grads, coefficient)):
+            or step_capture.active() or step_capture.tracing() or jt.core.graph_capture_active()):
+        return False
+    no_grad = jt.flags.no_grad
+    if not no_grad and coefficient.requires_grad:
         return False
     nodes = set()
     for grad in grads:
-        if (var_dtype_name(grad) not in _DTYPES or not grad._storage_is_contiguous() or grad._has_view_provenance()
+        if ((not no_grad and grad.requires_grad)
+                or var_dtype_name(grad) not in _DTYPES or not grad._storage_is_contiguous() or grad._has_view_provenance()
                 or grad._storage_offset() or getattr(grad, '_torch_data_owner', None) is not None
                 or getattr(grad, '_jittor_torch_force_cpu', False)):
             return False

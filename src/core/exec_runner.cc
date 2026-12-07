@@ -2290,6 +2290,53 @@ namespace {
 std::atomic<int64> g_eager_other_dispatch_count{0};
 } // namespace
 
+// A plain, already materialized ROCm tensor with no gradient edge needs
+// only new storage and a same-stream copy. Do not drain pending graphs to
+// make a tensor eligible. In particular, capture must see the normal CopyOp.
+VarPtr try_eager_rocm_clone(Var* value) {
+#if defined(IS_ROCM) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    if (!runtime_use_cuda() || check_graph || keep_graph || save_mem || use_threading
+            || profiler_enable || profile_memory_enable || trace_py_var || V_ON(1)
+            || graph_capture_active() || state_capture_active() || step_trace_active()
+            || rematerialization_has_recording_owner() || !value->is_finished()
+            || !value->size || !value->mem_ptr || !value->allocator
+            || value->flag(VarFlags::_kept) || value->flag(VarFlags::_execution_failed)
+            || value->flag(VarFlags::_first_order_only) || value->capture_owners
+            || !value->placement.explicit_backend || !value->is_contiguous()
+            || value->storage_offset_bytes
+            || (value->autograd_alias && (value->autograd_alias->inherit_requires_grad
+                                          || value->autograd_alias->custom_backward_view))
+            || (!runtime_flag_no_grad() && !value->is_stop_grad())) return {};
+    const Device device = value->placement.device;
+    if (device.backend != BackendId::Rocm || device.index < 0 || device.index >= 64
+            || device.index != value->device_id || device.index != current_device()) return {};
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return {};
+    TryExecutorEntryScope entry;
+    if (!entry.owns || async_exec_inflight.load(std::memory_order_acquire) != 0) return {};
+    auto* allocator = get_regular_allocator(device, false);
+    if (value->allocator != allocator) return {}; // excludes external and graph-pool storage
+    check_backward_storage_read(value);
+    VarPtr out(value->shape, value->dtype());
+    out->storage_strides = value->storage_strides;
+    out->name = value->name;
+    out->placement = value->placement;
+    out->device_id = value->device_id;
+    out->set_stop_grad();
+    CHECK(out->alloc(allocator));
+    uint64 touched = 1ull << device.index;
+    OutstandingDevicesPublishGuard publish{touched};
+    backend_compute_stream_acquire();
+    backend_copy_async(out->mem_ptr, device, value->mem_ptr, device, value->size,
+                       backend_stream(device, BackendStreamKind::Compute));
+    backend_compute_stream_release(touched);
+    out->finish_pending_liveness();
+    return out;
+#else
+    (void)value;
+    return {};
+#endif
+}
+
 int64 eager_other_dispatch_count() {
     return g_eager_other_dispatch_count.load(std::memory_order_relaxed);
 }

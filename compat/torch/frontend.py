@@ -335,25 +335,23 @@ def clone(input, *, memory_format=None):
         from .wrapper_subclass import _w_clone
         return _w_clone(input, memory_format=memory_format)
     import jittor as backend
-    from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
     from .tensor_state import compatibility_owner
+
+    target = compatibility_owner(backend)
+    core = backend.core
+    if type(input) is target.Var and memory_format is None:
+        if backend.compiler.has_rocm:
+            result = core._try_eager_rocm_clone(input)
+            if result is not None:
+                return result
+        if input.placement_backend >= 0 and core._current_tensor_placement() is None:
+            return _copy_placed_tensor(backend, target.Var, input)
+
+    from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
     if not isinstance(input, backend.Var):
         raise TypeError("clone expects a tensor")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
         raise NotImplementedError("clone supports preserve_format, contiguous_format and channels_last_3d")
-
-    target = compatibility_owner(backend)
-    core = backend.core
-    if (type(input) is target.Var and memory_format is None and input.placement_backend >= 0
-            and core._current_tensor_placement() is None):
-        # The native copy binding already enters the Tensor autograd policy
-        # and inherits an explicitly placed operand's device. Select the
-        # public result type here so an outer frontend scope cannot change it.
-        token = core._set_tensor_frontend_type(target.Var)
-        try:
-            return backend.Var.copy(input, True)
-        finally:
-            core._reset_tensor_frontend_type(token)
 
     from .types import _var_is_cpu_resident
 
@@ -370,6 +368,16 @@ def clone(input, *, memory_format=None):
                 setattr(result, "_jittor_torch_force_cpu", True)
             return result
         return copy_storage()
+
+
+def _copy_placed_tensor(backend, tensor_type, input):
+    # The native copy binding already enters the Tensor autograd policy and
+    # inherits the operand's device. Pin the public result type as before.
+    token = backend.core._set_tensor_frontend_type(tensor_type)
+    try:
+        return backend.Var.copy(input, True)
+    finally:
+        backend.core._reset_tensor_frontend_type(token)
 
 
 def tensor_make_subclass(cls, data, requires_grad=False):

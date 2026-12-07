@@ -13,6 +13,10 @@ namespace jittor {
 PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
                            PyObject* source_fn);
 
+// Try an independent, stopped-gradient copy of a materialized ROCm tensor.
+// @pyjt(_try_eager_rocm_clone)
+PyObject* try_eager_rocm_clone_tensor(PyObject* source);
+
 // Copy a materialized graph output into caller-owned CUDA storage.
 // @pyjt(_try_snapshot_cuda_step_output)
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad=false);

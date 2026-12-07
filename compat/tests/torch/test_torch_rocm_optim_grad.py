@@ -488,6 +488,70 @@ from jittor._runtime.dispatch import select_kernel, override_kernel
 
 
 
+def test_materialized_clone_has_independent_storage_and_gradient_history():
+    raw = np.arange(32, dtype=np.float32).reshape(4, 8)
+    x = torch.tensor(raw, device='cuda').sync()
+    original_version = x._version
+    y = torch.clone(x)
+    assert type(y) is torch.Tensor and y.is_finished and not y.requires_grad
+    assert y.device == x.device and y.data_ptr() != x.data_ptr()
+    assert y._version == 0
+    x.fill_(3.)
+    assert x._version == original_version + 1 and y._version == 0
+    np.testing.assert_array_equal(y.cpu().numpy(), raw)
+
+    trainable = torch.tensor(raw, device='cuda', requires_grad=True).sync()
+    assert jt.core._try_eager_rocm_clone(trainable) is None
+    clone = trainable.clone()
+    clone.sum().backward()
+    np.testing.assert_array_equal(trainable.grad.cpu().numpy(), np.ones_like(raw))
+    with torch.no_grad():
+        stopped = trainable.clone()
+        assert stopped.is_finished and not stopped.requires_grad
+        view = trainable.T
+        assert jt.core._try_eager_rocm_clone(view) is None
+        preserved = view.clone()
+        assert preserved.stride() == view.stride()
+        np.testing.assert_array_equal(preserved.cpu().numpy(), raw.T)
+
+
+class _RoundBeforeWeightRMSNorm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.linspace(.25, 1.25, 64, device='cuda').bfloat16())
+        self.variance_epsilon = 1.e-6
+
+    def forward(self, hidden_states):
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return self.weight * hidden_states.to(input_dtype)
+
+
+def test_bfloat16_rms_dispatch_reads_live_epsilon_and_provider():
+    module = _RoundBeforeWeightRMSNorm().eval()
+    raw = np.random.default_rng(31).normal(size=(1, 7, 64)).astype(np.float32)
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        for eps in (1.e-6, .5, 1.e-6):
+            module.variance_epsilon = eps
+            # Different rank and row count with the same width and epsilon.
+            for shape in ((1, 7, 64), (7, 64), (1, 1, 64)):
+                x = torch.tensor(raw.reshape(-1, 64)[:np.prod(shape[:-1])].reshape(shape),
+                                 dtype=torch.bfloat16, device='cuda')
+                y = module(x).sync()
+                assert y.location() == 'device' and not y.requires_grad
+                provider = select_kernel('nn.rms_norm.inference', x, module.weight, eps)
+                assert provider is not None
+                expected = provider(x, module.weight, eps)
+                np.testing.assert_array_equal(y.float().cpu().numpy(), expected.float().cpu().numpy())
+        with override_kernel('nn.rms_norm.inference', 'rocm', lambda x, *_: torch.zeros_like(x)):
+            # A replaced provider must not reuse a cached stock launch.
+            np.testing.assert_array_equal(module(x).float().cpu().numpy(), np.zeros((1, 1, 64)))
+        np.testing.assert_allclose(module(x).float().cpu().numpy(),
+                                   module.forward(x).float().cpu().numpy(), atol=.015625, rtol=.008)
+
+
 @pytest.mark.parametrize('count', [2, 31, 32, 33, 128, 129])
 def test_clip_grad_norm_multi_input(count):
     rng = np.random.default_rng(776+count)
