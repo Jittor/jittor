@@ -605,6 +605,7 @@ def _layer_vec_reference(raw, w, b, extent):
     ((4097, 260), (260,)), ((4096, 2, 384), (2, 384)),
     ((4096, 1024), (1024,)), ((4096, 513), (513,)),
     ((4095, 512), (512,)), ((4096, 1028), (1028,)),
+    ((257, 1920), (1920,)), ((259, 3072), (3072,)),
 ])
 def test_medium_layer_norm_stable_statistics_and_tails(shape, extent):
     rng = np.random.default_rng(239)
@@ -629,10 +630,10 @@ def test_medium_layer_norm_stable_statistics_and_tails(shape, extent):
 
 
 @pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
-@pytest.mark.parametrize('layout', ['offset', 'transposed'])
+@pytest.mark.parametrize('layout', ['offset', 'transposed', 'aligned_wide'])
 def test_medium_layer_norm_layout_and_dtype_guards(dtype, layout):
     rng = np.random.default_rng(240)
-    rows, width = 4096, 260
+    rows, width = (257, 3072) if layout == 'aligned_wide' else (4096, 260)
     raw = rng.normal(size=(rows, width)).astype(np.float32)
     w, b = (rng.normal(size=width).astype(np.float32) for _ in range(2))
     with jt.no_grad(), forbid_backend_fallbacks():
@@ -640,9 +641,12 @@ def test_medium_layer_norm_layout_and_dtype_guards(dtype, layout):
             base = jt.array(np.concatenate((np.zeros(1, dtype=np.float32), raw.flatten()))).cast(dtype)
             x = base[1:].reshape(rows, width)
             weight = jt.array(np.concatenate((np.zeros(1, dtype=np.float32), w))).cast(dtype)[1:]
-        else:
+        elif layout == 'transposed':
             base = jt.array(raw.T.copy()).cast(dtype)
             x = base.transpose((1, 0))
+            weight = jt.array(w).cast(dtype)
+        else:
+            base = x = jt.array(raw).cast(dtype)
             weight = jt.array(w).cast(dtype)
         bias = jt.array(b).cast(dtype)
         actual_x, actual_w, actual_b = (v.float32().numpy() for v in (x, weight, bias))

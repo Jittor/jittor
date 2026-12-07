@@ -33,9 +33,10 @@ _HEADER = r'''#include <hip/hip_runtime.h>
 '''
 
 _LAYER_VECTOR = r'''
-    // Aligned medium rows: each thread keeps four adjacent columns.
-    template<class T> struct alignas(4*sizeof(T)) HipLayerPack { T a[4]; };
-    template<bool MAX=false> __device__ static float hip_layer_vector_reduce(float value,float* scratch) {
+    // Aligned rows: cache 16-byte packs in registers for both moments and
+    // the affine pass. The tile size is bounded to limit VGPR pressure.
+    template<class T, int N> struct alignas(N*sizeof(T)) HipLayerPack { T a[N]; };
+    template<int Threads, bool MAX=false> __device__ static float hip_layer_vector_reduce(float value,float* scratch) {
         const int wave=warpSize;
         for(int d=wave/2;d;d/=2) {
             float other=__shfl_down(value,d,wave);
@@ -45,65 +46,78 @@ _LAYER_VECTOR = r'''
         __syncthreads();
         value=scratch[0];
         #pragma unroll
-        for(int w=1;w<256/wave;w++)value=MAX?fmaxf(value,scratch[w]):value+scratch[w];
+        for(int w=1;w<Threads/wave;w++)value=MAX?fmaxf(value,scratch[w]):value+scratch[w];
         __syncthreads();
         return value;
     }
-    template<class T> __global__ static void hip_layer_vector(const T* __restrict__ x,T* __restrict__ y,
+    template<class T, int Threads, int Items, int N> __global__ __launch_bounds__(Threads)
+    static void hip_layer_vector(const T* __restrict__ x,T* __restrict__ y,
             const T* __restrict__ weight,const T* __restrict__ bias,unsigned width,float eps) {
-        using Pack = HipLayerPack<T>;
-        const unsigned tid=threadIdx.x,packs=width/4;
+        using Pack = HipLayerPack<T,N>;
+        const unsigned tid=threadIdx.x,packs=width/N;
         const size_t base=(size_t)blockIdx.x*packs;
         const auto* xp=reinterpret_cast<const Pack*>(x)+base;
         auto* yp=reinterpret_cast<Pack*>(y)+base;
-        __shared__ float scratch[8];  // one partial per hardware wave (32 or 64 lanes)
-        float centered[4];
-        float anchor=float(xp[0].a[0]),sum=0.f;
-        if(tid<packs) {
-            Pack values=xp[tid];
-            #pragma unroll
-            for(int k=0;k<4;k++) {centered[k]=float(values.a[k])-anchor;sum+=centered[k];}
+        __shared__ float scratch[Threads/32];
+        float centered[Items][N];
+        const float anchor=float(xp[0].a[0]);
+        float sum=0.f;
+        #pragma unroll
+        for(int i=0;i<Items;i++) {
+            unsigned j=tid+i*Threads;
+            if(j<packs) {
+                Pack values=xp[j];
+                #pragma unroll
+                for(int k=0;k<N;k++) {centered[i][k]=float(values.a[k])-anchor;sum+=centered[i][k];}
+            }
         }
-        float mean=hip_layer_vector_reduce(sum,scratch)/width,variance=0.f;
-        if(tid<packs) {
+        float mean=hip_layer_vector_reduce<Threads>(sum,scratch)/width,variance=0.f;
+        #pragma unroll
+        for(int i=0;i<Items;i++) if(tid+i*Threads<packs) {
             #pragma unroll
-            for(int k=0;k<4;k++) {float d=centered[k]-mean;variance+=d*d;}
+            for(int k=0;k<N;k++) {float d=centered[i][k]-mean;variance+=d*d;}
         }
-        variance=hip_layer_vector_reduce(variance,scratch)/width;
-        // Retain the ordinary norm's scaled FP32 recovery for large finite
-        // extremes, plus the corresponding IEEE exceptional-row behavior.
+        variance=hip_layer_vector_reduce<Threads>(variance,scratch)/width;
+        // Reload only on exceptional rows, where subtracting the anchor or
+        // squaring may overflow. Retain the existing scaled FP32 recovery.
         if(!isfinite(mean)||!isfinite(variance)) {
             float magnitude=0.f;
-            if(tid<packs) {
-                Pack values=xp[tid];
+            #pragma unroll
+            for(int i=0;i<Items;i++) if(tid+i*Threads<packs) {
+                Pack values=xp[tid+i*Threads];
                 #pragma unroll
-                for(int k=0;k<4;k++)magnitude=fmaxf(magnitude,fabsf(float(values.a[k])));
+                for(int k=0;k<N;k++)magnitude=fmaxf(magnitude,fabsf(float(values.a[k])));
             }
-            magnitude=hip_layer_vector_reduce<true>(magnitude,scratch);
+            magnitude=hip_layer_vector_reduce<Threads,true>(magnitude,scratch);
             sum=0.f;
-            if(tid<packs) {
-                Pack values=xp[tid];
+            #pragma unroll
+            for(int i=0;i<Items;i++) if(tid+i*Threads<packs) {
+                Pack values=xp[tid+i*Threads];
                 #pragma unroll
-                for(int k=0;k<4;k++) {centered[k]=float(values.a[k])/magnitude;sum+=centered[k];}
+                for(int k=0;k<N;k++) {centered[i][k]=float(values.a[k])/magnitude;sum+=centered[i][k];}
             }
-            mean=hip_layer_vector_reduce(sum,scratch)/width;
+            mean=hip_layer_vector_reduce<Threads>(sum,scratch)/width;
             variance=0.f;
-            if(tid<packs) {
+            #pragma unroll
+            for(int i=0;i<Items;i++) if(tid+i*Threads<packs) {
                 #pragma unroll
-                for(int k=0;k<4;k++) {float d=centered[k]-mean;variance+=d*d;}
+                for(int k=0;k<N;k++) {float d=centered[i][k]-mean;variance+=d*d;}
             }
-            variance=hip_layer_vector_reduce(variance,scratch)/width;
+            variance=hip_layer_vector_reduce<Threads>(variance,scratch)/width;
             eps=(eps/magnitude)/magnitude;
         }
-        float inverse=rsqrtf(variance+eps);
-        if(tid<packs) {
-            Pack w=reinterpret_cast<const Pack*>(weight)[tid];
-            Pack b=reinterpret_cast<const Pack*>(bias)[tid],out;
+        const float inverse=rsqrtf(variance+eps);
+        #pragma unroll
+        for(int i=0;i<Items;i++) if(tid+i*Threads<packs) {
+            unsigned j=tid+i*Threads;
+            Pack w=reinterpret_cast<const Pack*>(weight)[j];
+            Pack b=reinterpret_cast<const Pack*>(bias)[j],out;
             #pragma unroll
-            for(int k=0;k<4;k++)
-                out.a[k]=T((centered[k]-mean)*inverse*float(w.a[k])+float(b.a[k]));
-            yp[tid]=out;
+            for(int k=0;k<N;k++)
+                out.a[k]=T((centered[i][k]-mean)*inverse*float(w.a[k])+float(b.a[k]));
+            yp[j]=out;
         }
+        return;
     }
 '''
 
@@ -177,18 +191,19 @@ def _source(kind, extent, eps, scale, shift, act):
         # Preserve the standalone normalization's output rounding before
         # applying the activation, including FP16/BF16 inputs.
         apply += 'value = float(out0_type(value)); value = value / (1.f + expf(-value));'
+    sum_func = 'hip_norm_cached_sum' if kind == 'layer' else 'hip_norm_sum'
     moments = r'''
         // Subtract an anchor before summing: a large common offset must not
         // round away a small variance, nor round the mean back onto the input.
         float anchor=float(x[base]),sum=0.f;
         for(long long j=tid;j<width;j+=256)sum+=float(x[base+j])-anchor;
-        float mean=hip_norm_sum(sum,scratch)/width;
+        float mean=%(sum_func)s(sum,scratch)/width;
         float variance=0.f;
         for(long long j=tid;j<width;j+=256) {
             float d=(float(x[base+j])-anchor)-mean;variance+=d*d;
         }
-        variance=hip_norm_sum(variance,scratch)/width;
-    '''
+        variance=%(sum_func)s(variance,scratch)/width;
+    ''' % dict(sum_func=sum_func)
     apply_loop = r'''
             for(long long j=tid;j<width;j+=256) {
                 float value=((float(x[base+j])-anchor)-mean)*inverse;
@@ -198,7 +213,7 @@ def _source(kind, extent, eps, scale, shift, act):
             }
     ''' % dict(affine=affine,apply=apply)
     kernel = r'''
-    __global__ static void %(kernel_name)s(const in0_type* x,out0_type* y%(args)s,
+    __global__ __launch_bounds__(256) static void %(kernel_name)s(const in0_type* x,out0_type* y%(args)s,
             long long width,long long spatial,long long channels) {
         const long long base=(long long)blockIdx.x*width;
         const int tid=threadIdx.x;
@@ -233,20 +248,21 @@ def _source(kind, extent, eps, scale, shift, act):
                 y[base+j]=out0_type(value);
             }
         }
+        return;
     }
     '''
     common = dict(args=args,eps=eps,affine=affine,apply=apply)
-    source = kernel % dict(common,kernel_name='hip_norm',sum_func='hip_norm_sum',
+    source = kernel % dict(common,kernel_name='hip_norm',sum_func=sum_func,
                            moments=moments,apply_loop=apply_loop)
     launch = f"hip_norm<<<rows,256>>>({pointers},width,spatial,channels);"
     if kind == 'layer':
         cached_moments = r'''
-        // Each thread owns at most four elements when this path is selected.
-        // Keep the centered inputs in registers for both variance and apply.
+        // Keep a bounded tile of centered inputs in registers for both
+        // variance and apply.
         float anchor=float(x[base]),sum=0.f;
-        float centered[4];
+        float centered[%(items)d];
         #pragma unroll
-        for(int i=0;i<4;i++) {
+        for(int i=0;i<%(items)d;i++) {
             int j=tid+i*256;
             centered[i]=j<width?float(x[base+j])-anchor:0.f;
             sum+=centered[i];
@@ -254,7 +270,7 @@ def _source(kind, extent, eps, scale, shift, act):
         float mean=hip_norm_cached_sum(sum,scratch)/width;
         float variance=0.f;
         #pragma unroll
-        for(int i=0;i<4;i++) {
+        for(int i=0;i<%(items)d;i++) {
             int j=tid+i*256;
             if(j<width){float d=centered[i]-mean;variance+=d*d;}
         }
@@ -262,7 +278,7 @@ def _source(kind, extent, eps, scale, shift, act):
         '''
         cached_apply = r'''
             #pragma unroll
-            for(int i=0;i<4;i++) {
+            for(int i=0;i<%(items)d;i++) {
                 int j=tid+i*256;
                 if(j<width) {
                     float value=(centered[i]-mean)*inverse;
@@ -271,32 +287,45 @@ def _source(kind, extent, eps, scale, shift, act):
                     y[base+j]=out0_type(value);
                 }
             }
-        ''' % dict(affine=affine,apply=apply)
-        source += kernel % dict(common,kernel_name='hip_norm_cached',sum_func='hip_norm_cached_sum',
-                                moments=cached_moments,apply_loop=cached_apply)
-        # Large batches of medium rows occupy the GPU well, and removing two
-        # loads of each input element pays for the four-register tile. Keep
-        # the existing block path for other shapes or GroupNorm: these choices
-        # are performance dispatch, not semantic limits on accepted inputs.
-        launch = (f"if(rows>=4096 && width>=256 && width<=1024) "
+        '''
+        # Cache wider layer rows even when the affine terms are scalar or
+        # pointers are unaligned. Bound the per-lane tile to sixteen values.
+        for items in (4, 8, 16):
+            source += kernel % dict(common, kernel_name='hip_norm_cached' if items == 4 else f'hip_norm_cached_{items}',
+                                    sum_func='hip_norm_cached_sum',
+                                    moments=cached_moments % dict(items=items),
+                                    apply_loop=cached_apply % dict(items=items, affine=affine, apply=apply))
+        launch = (f"if(rows>=64 && width>=256 && width<=1024) "
                   f"hip_norm_cached<<<rows,256>>>({pointers},width,spatial,channels); "
+                  f"else if(rows>=64 && width>1024 && width<=2048) "
+                  f"hip_norm_cached_8<<<rows,256>>>({pointers},width,spatial,channels); "
+                  f"else if(rows>=64 && width>2048 && width<=4096) "
+                  f"hip_norm_cached_16<<<rows,256>>>({pointers},width,spatial,channels); "
                   f"else {launch}")
         if scale == 'tensor' and shift == 'tensor':
             # CodeOp supplies dense inputs; check actual runtime alignment, as
             # an offset view (or a replay-bound input) may have a different
             # address. The ordinary cached path handles all other inputs.
             launch = (
-                "if(rows>=(sizeof(in0_type)==2 ? 64 : 4096) && width>=256 && width<=1024 && width%4==0 "
+                "if(rows>=64 && width>=256 && width<=4096 && width%(16/sizeof(in0_type))==0 "
                 "&& ((reinterpret_cast<size_t>(in0_p)|reinterpret_cast<size_t>(in1_p)"
-                "|reinterpret_cast<size_t>(in2_p)|reinterpret_cast<size_t>(out0_p))"
-                "&(4*sizeof(in0_type)-1))==0) "
-                f"hip_layer_vector<<<rows,256>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); else {launch}")
+                "|reinterpret_cast<size_t>(in2_p)|reinterpret_cast<size_t>(out0_p))&15)==0) {"
+                "constexpr int pack=16/sizeof(in0_type); "
+                f"if(width<=128*pack) hip_layer_vector<in0_type,128,1,pack><<<rows,128>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); "
+                f"else if(width<=256*pack) hip_layer_vector<in0_type,256,1,pack><<<rows,256>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); "
+                f"else if(width<=512*pack) hip_layer_vector<in0_type,256,2,pack><<<rows,256>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); "
+                f"else hip_layer_vector<in0_type,256,4,pack><<<rows,256>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); "
+                "} else if(sizeof(in0_type)==2 && rows>=64 && width>=256 && width<=1024 && width%4==0 "
+                "&& ((reinterpret_cast<size_t>(in0_p)|reinterpret_cast<size_t>(in1_p)"
+                "|reinterpret_cast<size_t>(in2_p)|reinterpret_cast<size_t>(out0_p))&7)==0) "
+                f"hip_layer_vector<in0_type,256,1,4><<<rows,256>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); "
+                f"else {launch}")
         # Many short FP32 rows run one logical 32-lane group per row. Four
         # cached elements per lane eliminate repeated reads, and independent
         # groups avoid the block reductions. Keep the medium-row schedule and
         # every other normalization case unchanged.
         short_kernel = r'''
-    __global__ static void hip_norm_short(const in0_type* x,out0_type* y%(args)s,
+    __global__ __launch_bounds__(256) static void hip_norm_short(const in0_type* x,out0_type* y%(args)s,
             long long rows,long long width) {
         // Use logical groups of 32 on both wave32 and wave64 ROCm devices.
         // Each independent subgroup handles a row, with no block-wide shared
@@ -369,6 +398,7 @@ def _source(kind, extent, eps, scale, shift, act):
                 y[base+j]=out0_type(value);
             }
         }
+        return;
     }
         ''' % common
         source += short_kernel
