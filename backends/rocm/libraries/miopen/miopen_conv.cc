@@ -4,11 +4,14 @@
 #include "core/executor.h"
 #include "mem/allocator.h"
 #include "runtime/backend.h"
+#include "runtime/graph_capture.h"
 #include "utils/log.h"
 #include <hip/hip_runtime_api.h>
 #include <miopen/miopen.h>
 #include <array>
+#include <chrono>
 #include <climits>
+#include <limits>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -21,6 +24,10 @@ EXTERN_LIB void register_cleanup_callback(void (*cb)());
 namespace {
 
 constexpr size_t workspace_limit = 256ULL << 20;
+constexpr size_t max_timed_solutions = 4;
+// Do not start another speculative compile after the budget is spent.
+// This cannot interrupt a compile already in progress inside MIOpen.
+constexpr auto tuning_budget = std::chrono::milliseconds(100);
 
 void check_miopen(miopenStatus_t status, const char* operation) {
     CHECK(status == miopenStatusSuccess)
@@ -126,12 +133,17 @@ struct Descriptors {
 // 2-D and 3-D keys even when a depth dimension is one.
 using Geometry = std::array<int64, 5 + 3 * max_rank + 3 * max_spatial>;
 
+struct Solution {
+    uint64_t id = 0;
+    size_t workspace = 0;
+};
+
 struct Plan {
     Descriptors descriptors;
+    std::vector<Solution> candidates;
+    Solution selected;
     bool available = false;
-    uint64_t solution = 0;
-    size_t workspace = 0;
-    bool method_tuned = false;
+    bool settled = false;
     bool use_gemm = false;
 };
 
@@ -164,10 +176,12 @@ void find_plan(miopenHandle_t handle, Plan& plan, MiopenDirection direction) {
     for (size_t i=0; i<found; ++i) {
         const auto& solution = solutions[i];
         if (solution.workspace_size > workspace_limit) continue;
+        if (plan.candidates.size() == max_timed_solutions) break;
+        plan.candidates.push_back({solution.solution_id, solution.workspace_size});
+    }
+    if (!plan.candidates.empty()) {
         plan.available = true;
-        plan.solution = solution.solution_id;
-        plan.workspace = solution.workspace_size;
-        return;
+        plan.selected = plan.candidates.front();
     }
 }
 
@@ -227,7 +241,13 @@ miopenHandle_t bind_handle(State& s, int device, hipStream_t stream) {
     return entry.handle;
 }
 
-Plan& plan_for(State& s, miopenHandle_t handle, int device, const NanoVector& x,
+bool stream_capturing(hipStream_t stream) {
+    hipStreamCaptureStatus capture;
+    check_hip(hipStreamIsCapturing(stream, &capture), "hipStreamIsCapturing");
+    return capture != hipStreamCaptureStatusNone;
+}
+
+Plan* plan_for(State& s, hipStream_t stream, int device, const NanoVector& x,
     const NanoVector& w, const NanoVector& y, NanoString dtype, MiopenDirection direction,
     const NanoVector& stride, const NanoVector& padding, const NanoVector& dilation, int groups=1) {
     auto type = tensor_type(dtype);
@@ -236,29 +256,31 @@ Plan& plan_for(State& s, miopenHandle_t handle, int device, const NanoVector& x,
     for (auto* values : {&x, &w, &y, &stride, &padding, &dilation})
         for (int i = 0; i < values->size(); ++i) *out++ = (*values)[i];
     auto found = s.plans.find(key);
-    if (found != s.plans.end()) return *found->second;
+    if (found != s.plans.end()) return found->second.get();
+    // Even a query may initialize the SDK/handle. Do not do that while a
+    // stream is recording, and do not cache a negative result for a miss.
+    if (stream_capturing(stream)) return nullptr;
     unique_ptr<Plan> plan(new Plan);
     plan->descriptors.init(x, w, y, type, stride, padding, dilation, groups);
-    find_plan(handle, *plan, direction);
-    return *s.plans.emplace(key, move(plan)).first->second;
+    find_plan(bind_handle(s, device, stream), *plan, direction);
+    return s.plans.emplace(key, move(plan)).first->second.get();
 }
 
-void launch_miopen(miopenHandle_t handle, const Plan& plan, MiopenDirection direction,
-                   Var* x, Var* w, Var* y) {
-    const auto& d = plan.descriptors;
-    Allocation workspace(runtime_executor().temp_allocator, plan.workspace);
+miopenStatus_t launch_miopen(miopenHandle_t handle, const Descriptors& d,
+    MiopenDirection direction, Solution solution, Var* x, Var* w, Var* y) {
+    auto workspace = solution.workspace
+        ? Allocation(runtime_executor().temp_allocator, solution.workspace) : Allocation();
     if (direction == MiopenDirection::Forward)
-        check_miopen(miopenConvolutionForwardImmediate(handle,
+        return miopenConvolutionForwardImmediate(handle,
             d.w, w->mem_ptr, d.x, x->mem_ptr, d.conv, d.y, y->mem_ptr,
-            workspace.ptr, plan.workspace, plan.solution), "miopenConvolutionForwardImmediate");
-    else if (direction == MiopenDirection::BackwardData)
-        check_miopen(miopenConvolutionBackwardDataImmediate(handle,
+            workspace.ptr, solution.workspace, solution.id);
+    if (direction == MiopenDirection::BackwardData)
+        return miopenConvolutionBackwardDataImmediate(handle,
             d.y, y->mem_ptr, d.w, w->mem_ptr, d.conv, d.x, x->mem_ptr,
-            workspace.ptr, plan.workspace, plan.solution), "miopenConvolutionBackwardDataImmediate");
-    else
-        check_miopen(miopenConvolutionBackwardWeightsImmediate(handle,
-            d.y, y->mem_ptr, d.x, x->mem_ptr, d.conv, d.w, w->mem_ptr,
-            workspace.ptr, plan.workspace, plan.solution), "miopenConvolutionBackwardWeightsImmediate");
+            workspace.ptr, solution.workspace, solution.id);
+    return miopenConvolutionBackwardWeightsImmediate(handle,
+        d.y, y->mem_ptr, d.x, x->mem_ptr, d.conv, d.w, w->mem_ptr,
+        workspace.ptr, solution.workspace, solution.id);
 }
 
 bool pointwise(Var* w, const NanoVector& stride, const NanoVector& padding) {
@@ -349,61 +371,125 @@ void launch_gemm_forward(Var* x, Var* w, Var* y,
                 "hipblas batched convolution forward");
     } else {
         auto type=x->dtype()==ns_bfloat16 ? hipblas_gemm_types::bf16 : hipblas_gemm_types::f16;
-        for (int n=0; n<batch; ++n)
+        if (batch == 1)
             check_hipblas(hipblasGemmEx(handle,HIPBLAS_OP_N,HIPBLAS_OP_N,
-                spatial,oc,inner,&alpha,static_cast<const char*>(columns)+int64(n)*plane*bytes,
-                type,spatial,w->mem_ptr,type,inner,&beta,
-                static_cast<char*>(y->mem_ptr)+int64(n)*oc*spatial*bytes,type,spatial,
-                hipblas_gemm_types::compute_f32,HIPBLAS_GEMM_DEFAULT),"hipblas low precision convolution forward");
+                spatial,oc,inner,&alpha,columns,type,spatial,w->mem_ptr,type,inner,&beta,
+                y->mem_ptr,type,spatial,hipblas_gemm_types::compute_f32,HIPBLAS_GEMM_DEFAULT),
+                "hipblas low precision convolution forward");
+        else
+            check_hipblas(hipblasGemmStridedBatchedEx(handle,HIPBLAS_OP_N,HIPBLAS_OP_N,
+                spatial,oc,inner,&alpha,columns,type,spatial,plane,w->mem_ptr,type,inner,0,
+                &beta,y->mem_ptr,type,spatial,int64(oc)*spatial,batch,
+                hipblas_gemm_types::compute_f32,HIPBLAS_GEMM_DEFAULT),
+                "hipblas batched low precision convolution forward");
     }
 }
 
 struct Events {
     hipEvent_t start = nullptr, end = nullptr;
     ~Events() {
-        if (start) hipEventDestroy(start);
-        if (end) hipEventDestroy(end);
+        if (start) (void)hipEventDestroy(start);
+        if (end) (void)hipEventDestroy(end);
     }
 };
+
+// Pointwise, unit-stride data adjoint: dX = dY * W in column-major
+// spatial-by-channel layout. No col2im scatter or intermediate is needed.
+void launch_gemm_pointwise_data(Var* x, Var* w, Var* y) {
+    const int batch=x->shape[0], channels=x->shape[1], oc=y->shape[1];
+    const int spatial=x->shape[2]*x->shape[3];
+    const int64 input_stride=int64(spatial)*oc, output_stride=int64(spatial)*channels;
+    auto handle=hipblas_bind_stream(x->device_id);
+    const float alpha=1.f,beta=0.f;
+    if (x->dtype() == ns_float32) {
+        if (batch == 1)
+            check_hipblas(hipblasSgemm(handle,HIPBLAS_OP_N,HIPBLAS_OP_T,spatial,channels,oc,
+                &alpha,y->ptr<float>(),spatial,w->ptr<float>(),channels,&beta,x->ptr<float>(),spatial),
+                "hipblas pointwise data adjoint");
+        else
+            check_hipblas(hipblasSgemmStridedBatched(handle,HIPBLAS_OP_N,HIPBLAS_OP_T,
+                spatial,channels,oc,&alpha,y->ptr<float>(),spatial,input_stride,
+                w->ptr<float>(),channels,0,&beta,x->ptr<float>(),spatial,output_stride,batch),
+                "hipblas batched pointwise data adjoint");
+    } else {
+        auto type=x->dtype()==ns_bfloat16 ? hipblas_gemm_types::bf16 : hipblas_gemm_types::f16;
+        if (batch == 1)
+            check_hipblas(hipblasGemmEx(handle,HIPBLAS_OP_N,HIPBLAS_OP_T,spatial,channels,oc,
+                &alpha,y->mem_ptr,type,spatial,w->mem_ptr,type,channels,&beta,x->mem_ptr,type,spatial,
+                hipblas_gemm_types::compute_f32,HIPBLAS_GEMM_DEFAULT),"hipblas narrow pointwise data adjoint");
+        else
+            check_hipblas(hipblasGemmStridedBatchedEx(handle,HIPBLAS_OP_N,HIPBLAS_OP_T,
+                spatial,channels,oc,&alpha,y->mem_ptr,type,spatial,input_stride,
+                w->mem_ptr,type,channels,0,&beta,x->mem_ptr,type,spatial,output_stride,batch,
+                hipblas_gemm_types::compute_f32,HIPBLAS_GEMM_DEFAULT),"hipblas batched narrow pointwise data adjoint");
+    }
+}
 
 void launch_alternative(MiopenDirection direction, Var* x, Var* w, Var* y,
     const NanoVector& stride, const NanoVector& padding, const NanoVector& dilation,
     hipStream_t stream) {
     if (direction == MiopenDirection::Forward)
         launch_gemm_forward(x,w,y,stride,padding,dilation,stream);
+    else if (direction == MiopenDirection::BackwardData)
+        launch_gemm_pointwise_data(x,w,y);
     else
         launch_gemm_weights(x,w,y,stride,padding,dilation,stream);
 }
 
+// Called only on the first non-capture execution of a geometry. Every trial
+// overwrites the direction's fresh output (MIOpen Immediate and GEMM beta=0),
+// never the other two operands. The caller launches the winner once more.
 void choose_method(Plan& plan, miopenHandle_t handle, MiopenDirection direction,
     Var* x, Var* w, Var* y, const NanoVector& stride, const NanoVector& padding,
-    const NanoVector& dilation, hipStream_t stream) {
-    if (plan.method_tuned || direction == MiopenDirection::BackwardData) return;
-    bool supported = direction == MiopenDirection::Forward
-        ? gemm_forward_supported(x,w,y,stride,padding)
-        : gemm_weights_supported(x,w,y,stride,padding);
-    if (!supported) return;
-    hipStreamCaptureStatus capture;
-    check_hip(hipStreamIsCapturing(stream, &capture), "hipStreamIsCapturing");
-    if (capture != hipStreamCaptureStatusNone) return;
+    const NanoVector& dilation, hipStream_t stream, int groups) {
+    const bool gemm_supported = groups == 1 && x->shape.size() == 4 &&
+        (direction == MiopenDirection::Forward ? gemm_forward_supported(x,w,y,stride,padding)
+        : direction == MiopenDirection::BackwardData ? pointwise(w,stride,padding)
+        : gemm_weights_supported(x,w,y,stride,padding));
+    if (plan.candidates.size() == 1 && !gemm_supported) return;
+
     Events events;
     check_hip(hipEventCreate(&events.start), "hipEventCreate");
     check_hip(hipEventCreate(&events.end), "hipEventCreate");
-    auto measure = [&](auto launch) {
-        launch();
+    auto measure = [&](auto launch, bool optional) {
+        auto status = launch(); // Compile and warm up outside the timing interval.
+        if (optional && unsupported(status)) return std::numeric_limits<float>::infinity();
+        check_miopen(status, "MIOpen convolution warmup");
         check_hip(hipEventRecord(events.start, stream), "hipEventRecord");
-        for (int i=0; i<3; ++i) launch();
+        for (int i=0; i<2; ++i) check_miopen(launch(), "MIOpen convolution timing");
         check_hip(hipEventRecord(events.end, stream), "hipEventRecord");
         check_hip(hipEventSynchronize(events.end), "hipEventSynchronize");
         float elapsed=0;
         check_hip(hipEventElapsedTime(&elapsed, events.start, events.end), "hipEventElapsedTime");
         return elapsed;
     };
-    float native = measure([&] { launch_miopen(handle,plan,direction,x,w,y); });
-    float gemm = measure([&] { launch_alternative(direction,x,w,y,stride,padding,dilation,stream); });
-    // Keep the library convolution when performance is close.
-    plan.use_gemm = gemm < native * .9f;
-    plan.method_tuned = true;
+    auto measure_solution = [&](Solution candidate, bool optional) {
+        return measure([&] { return launch_miopen(handle,plan.descriptors,direction,candidate,x,w,y); }, optional);
+    };
+    float best = measure_solution(plan.selected, false);
+    const auto start = std::chrono::steady_clock::now();
+    // Retain the first library choice unless an improvement clears a small
+    // margin. This avoids churn from event noise and favors the SDK ranking.
+    for (size_t i=1; i<plan.candidates.size(); ++i) {
+        if (std::chrono::steady_clock::now() - start >= tuning_budget) break;
+        auto candidate = plan.candidates[i];
+        float elapsed = measure_solution(candidate, true);
+        LOGvv << "MIOpen convolution candidate" << int(direction) << x->shape << w->shape
+              << candidate.id << candidate.workspace << elapsed;
+        if (elapsed < best * .95f) {
+            best = elapsed;
+            plan.selected = candidate;
+        }
+    }
+    if (gemm_supported) {
+        float gemm = measure([&] {
+            launch_alternative(direction,x,w,y,stride,padding,dilation,stream);
+            return miopenStatusSuccess;
+        }, false);
+        plan.use_gemm = gemm < best * .9f;
+    }
+    LOGvv << "MIOpen convolution selected" << int(direction) << x->shape << w->shape
+          << plan.selected.id << plan.selected.workspace << best << "GEMM" << plan.use_gemm;
 }
 
 } // namespace
@@ -426,11 +512,11 @@ bool miopen_training_available(const NanoVector& x, const NanoVector& w,
     auto stream = static_cast<hipStream_t>(backend.compute_stream(device));
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto handle = bind_handle(s, device, stream);
     for (auto direction : {MiopenDirection::Forward, MiopenDirection::BackwardData,
-                           MiopenDirection::BackwardWeights})
-        if (!plan_for(s, handle, device, x,w,y,dtype,direction,stride,padding,dilation,groups).available)
-            return false;
+                           MiopenDirection::BackwardWeights}) {
+        auto* plan = plan_for(s, stream, device, x,w,y,dtype,direction,stride,padding,dilation,groups);
+        if (!plan || !plan->available) return false;
+    }
     return true;
 }
 
@@ -443,9 +529,8 @@ bool miopen_direction_available(MiopenDirection direction, const NanoVector& x, 
     auto stream = static_cast<hipStream_t>(backend.compute_stream(device));
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto handle = bind_handle(s, device, stream);
-    return plan_for(s, handle, device, x, w, y, dtype, direction,
-                    stride, padding, dilation, groups).available;
+    auto* plan = plan_for(s, stream, device, x, w, y, dtype, direction, stride, padding, dilation, groups);
+    return plan && plan->available;
 }
 
 bool try_miopen_conv(Var* x, Var* weight, Var* y, MiopenDirection direction,
@@ -461,18 +546,29 @@ bool try_miopen_conv(Var* x, Var* weight, Var* y, MiopenDirection direction,
     auto stream = static_cast<hipStream_t>(backend.compute_stream(device));
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto handle = bind_handle(s, device, stream);
-    auto& plan = plan_for(s, handle, device, x->shape,weight->shape,y->shape,
+    auto* plan = plan_for(s, stream, device, x->shape,weight->shape,y->shape,
         x->dtype(),direction,stride,padding,dilation,groups);
-    if (!plan.available) return false;
-    // The GEMM alternatives operate on dense, ungrouped channel matrices.
-    if (groups == 1 && x->shape.size() == 4)
-        choose_method(plan,handle,direction,x,weight,y,stride,padding,dilation,stream);
-    if (plan.use_gemm) {
-        launch_alternative(direction,x,weight,y,stride,padding,dilation,stream);
+    if (plan && !plan->available) return false;
+    if (!plan || (!plan->settled && stream_capturing(stream))) {
+        // Immediate mode can compile/load kernels on first launch, even if
+        // the descriptors already passed the metadata availability query.
+        // Let Jittor discard this recording and run the step outside capture.
+        USER_CHECK(graph_capture_active()) << "MIOpen convolution requires warmup before HIP graph capture";
+        graph_capture_refuse("MIOpen convolution plan requires warmup", true);
         return true;
     }
-    launch_miopen(handle,plan,direction,x,weight,y);
+    auto handle = bind_handle(s, device, stream);
+    if (!plan->settled)
+        choose_method(*plan,handle,direction,x,weight,y,stride,padding,dilation,stream,groups);
+    if (plan->use_gemm)
+        launch_alternative(direction,x,weight,y,stride,padding,dilation,stream);
+    else
+        check_miopen(launch_miopen(handle,plan->descriptors,direction,plan->selected,x,weight,y),
+                     "MIOpen convolution immediate launch");
+    if (!plan->settled) {
+        std::vector<Solution>().swap(plan->candidates);
+        plan->settled = true;
+    }
     return true;
 }
 

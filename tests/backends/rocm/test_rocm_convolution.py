@@ -1139,6 +1139,93 @@ def test_causal_conv1d_decode_matches_rounded_reference(dtype, taps, channels, b
         previous = actual
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('rank,groups,pointwise', [(2, 1, False), (2, 1, True), (2, 2, False), (3, 2, False)])
+def test_miopen_convolution_plan_values_and_replay(dtype, rank, groups, pointwise):
+    from jittor._runtime.backend_libraries import get_library
+    # Drive the native direction ops with nonuniform operands; the 2D op
+    # requires a bounded vendor plan and the volume op may fall back to HIP.
+    query = getattr(get_library('hipblas'), 'miopen_conv_transpose2d_available', None)
+    ops = get_library_ops('hipblas')
+    if query is None or not hasattr(ops, 'miopen_conv2d'):
+        pytest.skip('MIOpen provider unavailable')
+    rng = np.random.default_rng(7181)
+    shape = (2, 8, 14, 12) if rank == 2 else (2, 8, 5, 8, 9)
+    kernel = (1, 1) if pointwise else (3, 3) if rank == 2 else (2, 3, 2)
+    wshape = (12, shape[1] // groups, *kernel)
+    stride = (1, 1) if pointwise else (2, 1) if rank == 2 else (1, 2, 1)
+    padding = (0 if pointwise else 1,) * rank
+    dilation = (1,) * rank
+    spatial = tuple((n + 2*p - k) // s + 1 for n, p, k, s in zip(shape[2:], padding, kernel, stride))
+    yshape = (shape[0], wshape[0], *spatial)
+    extra = tuple((n + 2*p - k) % s for n, p, k, s in zip(shape[2:], padding, kernel, stride))
+    weights = rng.integers(-7, 8, wshape).astype('float32') / 64
+    weight = jt.array(weights).cast(dtype).sync()
+    tol = {'float32': 2e-5, 'float16': .001, 'bfloat16': .008}[dtype]
+    if rank == 2:
+        _, device = jt.core.dispatch_context([weight])
+        if not query(yshape, wshape, shape, dtype, device, stride, padding, dilation, groups):
+            pytest.skip('SDK has no bounded transpose plan for this geometry')
+
+    def step(x, dy):
+        if rank == 2:
+            y = ops.miopen_conv2d(x, weight, yshape, stride, padding, dilation, 0, groups)
+            dx = ops.miopen_conv2d(dy, weight, shape, stride, padding, dilation, 1, groups)
+            dw = ops.miopen_conv2d(dy, x, wshape, stride, padding, dilation, 2, groups)
+            with jt.no_grad():
+                transpose = jt.nn.conv_transpose2d(dy, weight, stride=stride, padding=padding,
+                                                   output_padding=extra, groups=groups)
+            return y, dx, dw, transpose
+        return tuple(ops.rocm_conv3d(a, b, out, stride, padding, dilation, groups, i)
+                     for i, (a, b, out) in enumerate(((x, weight, yshape), (dy, weight, shape), (dy, x, wshape))))
+
+    cap = jt.capture_step(step, record=True)
+    try:
+        for _ in range(5):
+            raw = rng.integers(-7, 8, shape).astype('float32') / 32
+            seed = rng.integers(-7, 8, yshape).astype('float32') / 64
+            x, dy = (jt.array(v).cast(dtype).sync() for v in (raw, seed))
+            out = cap(x, dy)
+            want = _vol_conv_reference(raw, weights, seed, stride, padding, dilation, groups)
+            if rank == 2:
+                want += (want[1],)
+            for actual, expected in zip(out, want):
+                assert actual.sync().location() == 'device'
+                assert str(actual.dtype) == dtype
+                np.testing.assert_allclose(actual.float32().numpy(), expected, rtol=tol, atol=tol)
+            for actual, expected in ((x, raw), (dy, seed)):
+                np.testing.assert_array_equal(actual.float32().numpy(), expected)
+        assert cap.refused is None and cap.stats['graph'] > 0, cap.graph_refused
+        np.testing.assert_array_equal(weight.float32().numpy(), weights)
+    finally:
+        cap.invalidate()
+
+
+def test_miopen_cold_execution_refuses_graph_then_warms():
+    ops = get_library_ops('hipblas')
+    if not hasattr(ops, 'miopen_conv2d'):
+        pytest.skip('MIOpen provider unavailable')
+    # Constructing the Op admits the geometry without executing it. A raw
+    # recording of that first execution must not trigger compilation or timing.
+    with jt.flag_scope(eager_other_op_dispatch=0, keep_graph=2):
+        x = jt.ones((2, 4, 11, 13)).sync()
+        w = jt.ones((8, 4, 3, 3)).sync()
+
+        def forward():
+            return ops.miopen_conv2d(x, w, (2, 8, 9, 11), (1, 1), (0, 0), (1, 1), 0)
+
+        first = forward()
+        assert jt.core.graph_capture_begin()
+        try:
+            jt.sync([first], False, False)
+        finally:
+            assert jt.core.graph_capture_end() == 0
+        assert jt.core.graph_capture_refusal() == 'retryable: MIOpen convolution plan requires warmup'
+        actual = forward().sync()
+        assert actual.location() == 'device'
+        np.testing.assert_allclose(actual.numpy(), 36, rtol=1e-6, atol=1e-6)
+
+
 def test_causal_conv1d_decode_declines_multi_token_and_autograd():
     state = jt.ones((1, 32, 4)).stop_grad()
     weight = jt.ones((32, 4)).stop_grad()
