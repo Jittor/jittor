@@ -615,3 +615,50 @@ def test_storage_byte_units_for_materialized_view_provenance_cpu():
 @pytest.mark.cuda
 def test_storage_byte_units_for_materialized_view_provenance_cuda(cuda_contiguous_scope):
     _check_materialized_view_byte_units("cuda")
+
+
+
+def _check_storage_set_follows_carrier_device(device, ambient_cuda, dtype):
+    source = torch.arange(128, dtype=dtype, device=device).reshape(16, 8)
+    shard = source[8:]
+    storage = shard.untyped_storage()
+    source_pointer = storage.data_ptr()
+    destination = torch.empty(0, dtype=dtype, device=device)
+    before_default_device = str(torch.get_default_device())
+    with jt.flag_scope(use_cuda=ambient_cuda):
+        returned = destination.set_(
+            storage, shard.storage_offset(), tuple(shard.shape), tuple(shard.stride())
+        )
+        assert returned is destination
+        assert str(destination.device) == str(source.device)
+        assert int(jt.flags.use_cuda) == ambient_cuda
+        assert str(torch.get_default_device()) == before_default_device
+        expected = np.arange(128, dtype=np.float32).reshape(16, 8)
+        np.testing.assert_array_equal(destination.float().cpu().numpy(), expected[8:])
+        np.testing.assert_array_equal(source.float().cpu().numpy(), expected)
+        assert storage.data_ptr() == source_pointer
+        previous = destination.float().cpu().numpy().copy()
+        destination_pointer = destination.data_ptr()
+        with pytest.raises(ValueError, match="set_"):
+            destination.set_(storage, -1, (1,), (1,))
+        assert destination.data_ptr() == destination_pointer
+        np.testing.assert_array_equal(destination.float().cpu().numpy(), previous)
+        assert int(jt.flags.use_cuda) == ambient_cuda
+    assert str(torch.get_default_device()) == before_default_device
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.uint8])
+def test_storage_set_input_device_cpu(dtype):
+    with jt.flag_scope(use_cuda=0), forbid_backend_fallbacks():
+        _check_storage_set_follows_carrier_device("cpu", 0, dtype)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("ambient_cuda", [0, 1])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.uint8])
+def test_storage_set_input_device_cuda_cross_context(
+    cuda_contiguous_scope, device, ambient_cuda, dtype
+):
+    _check_storage_set_follows_carrier_device(device, ambient_cuda, dtype)

@@ -2072,7 +2072,8 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
                 % (start, start + n, origin, origin + avail))
         seg = view[start - origin : start - origin + n]
         flat = (seg.view(self.dtype) if dsize != 1 else seg).reshape(-1)
-        result = flat[_strided_index(size, stride, lo)].reshape(size)
+        with _new_scope(flat, flat.device):
+            result = flat[_strided_index(size, stride, lo)].reshape(size)
     else:
         result = base.as_strided(size, stride, int(storage_offset))
     self._update(result)
