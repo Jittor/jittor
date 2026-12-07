@@ -586,6 +586,92 @@ def test_rocm_gather_broadcast_indices(index_dtype, shape, axis, index_shape):
             np.testing.assert_array_equal(result.cpu().numpy(), expected)
 
 
+@pytest.mark.parametrize('index_dtype', [torch.int32, torch.int64])
+def test_rocm_masked_edge_indices_and_scatter_replay(index_dtype):
+    # The edge tensor has fixed shape, but a boolean selection has a genuine
+    # dynamic extent. Changing the selected positions without changing the
+    # count must refresh the coordinates before HIP graph launch.
+    data = np.arange(35, dtype=np.float32).reshape(7, 5)
+    with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_replay=0):
+        table = torch.tensor(data, device='cuda')
+
+        def aggregate(edges):
+            pairs = edges[:, edges[0] != edges[1]]
+            source, target = pairs[0], pairs[1]
+            messages = table.index_select(0, source)
+            out = torch.zeros_like(table)
+            out.scatter_add_(0, target[:, None].expand_as(messages), messages)
+            return out
+
+        step = jt.capture_step(aggregate, record=True)
+        try:
+            def check(i, remove):
+                source = (np.arange(43) * 3 + i) % len(data)
+                target = (source + 1 + i % 4) % len(data)
+                loops = (np.arange(len(source)) + i) % len(source) < remove
+                target[loops] = source[loops]
+                keep = source != target
+                expected = np.zeros_like(data)
+                np.add.at(expected, target[keep], data[source[keep]])
+                edges = torch.tensor(np.stack([source, target]), dtype=index_dtype, device='cuda')
+                result = step(edges)
+                assert_torch_rocm_tensor(result)
+                np.testing.assert_array_equal(result.cpu().numpy(), expected)
+
+            for i in range(8):
+                check(i, 9)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step.graph_refused
+            check(9, 0)  # The next compaction grows up to its original capacity.
+            assert 'dynamic prefix changed' in step.last_invalidated
+            launches = step.stats['graph']
+            for i in range(10, 18):
+                check(i, 0)
+            assert step.refused is None
+            assert step.stats['graph'] > launches, step.graph_refused
+        finally:
+            step.invalidate()
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16, torch.float32, torch.int32, torch.int64])
+def test_rocm_fixed_shape_scatter_replays_live_strided_indices(dtype):
+    shape = (9, 13)
+    raw = (np.arange(np.prod(shape)).reshape(shape) % 17).astype(np.int64)
+    with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_replay=0):
+        # Keep offset/strided views inside the captured step, not in its feeds.
+        storage = np.empty((shape[1] * 2, shape[0]), dtype=np.int64)
+        storage[::2], storage[1::2] = 99, raw.T
+        backing = torch.tensor(storage, device='cuda', dtype=dtype)
+
+        def body(packed):
+            table = backing[1::2].transpose(0, 1)
+            ids = packed[1::2]
+            messages = table[ids]
+            out = torch.ones_like(table)
+            out.scatter_add_(0, ids[:, None].expand_as(messages), messages)
+            return out, table.index_add(0, ids, messages)
+
+        step = jt.capture_step(body, record=True)
+        try:
+            for i in range(8):
+                ids = (np.arange(21, dtype=np.int64) * 5 + i) % shape[0] - shape[0]
+                packed_ids = np.zeros(2 * len(ids), dtype=np.int64)
+                packed_ids[1::2] = ids
+                packed = torch.tensor(packed_ids, device='cuda')
+                expected = np.zeros_like(raw)
+                np.add.at(expected, ids, raw[ids])
+                out, added = step(packed)
+                for actual, reference in ((out, expected + 1), (added, raw + expected)):
+                    assert_torch_rocm_tensor(actual)
+                    readout = actual.float() if dtype == torch.bfloat16 else actual
+                    np.testing.assert_array_equal(readout.cpu().numpy(), reference,
+                                                  err_msg=f'iteration {i}: {step.stats}')
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step.graph_refused
+        finally:
+            step.invalidate()
+
+
 def test_rocm_gather_broadcast_indices_replay_reads_new_values():
     with torch.no_grad(), forbid_backend_fallbacks(), jt.flag_scope(auto_graph_replay=0):
         data = np.arange(7 * 9 * 13, dtype=np.float32).reshape(7, 9, 13)
