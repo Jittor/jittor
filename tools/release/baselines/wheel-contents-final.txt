@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 4d25701be38b327972ca6c21fa207e09e98abb36bb8d76eaca1306c525a3878e
+# source-wheel-sha256: 810a469dea20a7e0fe3431a8e929a19e40abe83d5475ae9a365cf9338946ab54
 # entries: 1410
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-1c963d18a8676e6660987423bdc298e375d01285d74d6b74d7efbdea5a89aad9  jittor-2.0.2.dist-info/RECORD
+f4c40a0d4bd5b427d678d1f4ed52f7420799de6b0c8514762a9b84c008ab38b6  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -1111,8 +1111,8 @@ ca45dfb4e5d0aec39e532f960b3e4799799a8557e53c3e48677de5628cc509e5  jittor/src/cor
 9e6c4068099aa1722b2dacbbea15ca698e349266079056ad7b08ec0ac7b9c57c  jittor/src/core/types.h
 5b925344d8bc12d903ca1df064d7c07228603b60d388aa25869724449195e288  jittor/src/core/var.cc
 fa144618ebc6642964cd665dfb6e453ba8c26e27f6aef36fe3e6cd7c94677485  jittor/src/core/var.h
-9b224c7fa98a38cb77acc0a5f38d59f21837cf8aeefe4550e8efdb8fdf7927ae  jittor/src/core/var_holder.cc
-c27dfa4e7e4d473155f0d66b7f7e39de536bc9726067c55755063d48008ff5e2  jittor/src/core/var_holder.h
+5cf4daee50aebdae97c2ccbb25d12bfccf7e1e4487bdba2d4a80efe49a21861e  jittor/src/core/var_holder.cc
+5be54d347d76619a386359f67c8c8ed0e9f040b59dad3535dd9eff77859d8816  jittor/src/core/var_holder.h
 98359e2b9ec5017d964f196e0ab4903a3276d5a2da99b7de008e0bdac3168d61  jittor/src/core/var_slices.cc
 8cf95158bd2f9623900ecb64d814c868143a3cb66433f0dd4013d9345c89303e  jittor/src/core/var_slices.h
 4f606fbda014fff793c68793d140bd6ebe98a3b9f81de29911098e44f9cbca12  jittor/src/debug/nan_checker.cc
