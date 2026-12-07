@@ -614,8 +614,8 @@ def test_fp64_remains_on_existing_scan_providers():
 def test_rocm_small_direct_store_reduction_overwrites_dirty_memory():
     # AtomicTunerPass skips the zero-init kernel for small/medium reductions
     # with ample outer parallelism (range < 32 & outer >= 256, or range <= 128
-    # & outer >= 65536). On wave64 ROCm, WarpReducePass does not run, so the
-    # direct-store overwrite guard must be emitted inline by AtomicTunerPass.
+    # & outer >= 65536). The direct-store overwrite guard must be preserved
+    # when the wave64 atomic aggregation path is enabled.
     rng = np.random.default_rng(1234)
     with jt.no_grad():
         for outer, inner in ((512, 8), (1024, 16), (2048, 31), (70000, 64)):
@@ -629,3 +629,33 @@ def test_rocm_small_direct_store_reduction_overwrites_dirty_memory():
             jt.sync_all(True)
             np.testing.assert_allclose(s.numpy(), raw.sum(axis=1), rtol=1e-4, atol=1e-4)
             np.testing.assert_allclose(m.numpy(), raw.mean(axis=1), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16', 'int32', 'int64'])
+@pytest.mark.parametrize('shape,axis', [((17, 257), 1), ((259, 7), 0), ((3, 65), 1), ((1, 31), 1)])
+def test_wave64_generated_sum(dtype, shape, axis):
+    # Force generated reductions rather than a materialized row provider.
+    # Small integral values are exact in every tested dtype.
+    raw = np.random.default_rng(51).integers(-2, 3, shape).astype('int32')
+    with jt.no_grad(), jt.flag_scope(compile_options={'use_shared_reduce': 0}):
+        x = jt.array(raw).cast(dtype).sync()
+        out = (x + x).sum(axis).sync()
+        assert out.location() == 'device'
+        actual = out.float32().numpy() if dtype in ('float16', 'bfloat16') else out.numpy()
+        np.testing.assert_array_equal(actual, (raw * 2).sum(axis))
+
+
+@pytest.mark.parametrize('width', [63, 64, 65])
+def test_direct_store_middle_axis(width):
+    # Enough output elements to exercise the enlarged direct-store budget,
+    # including a non-power-of-two trailing dimension.
+    shape = (1537, 48, width)
+    rng = np.random.default_rng(72)
+    raw = rng.integers(-4, 5, (shape[0], shape[1], 1)).astype('float32')
+    weight = rng.integers(-4, 5, (1, shape[1], shape[2])).astype('float32')
+    with jt.no_grad(), jt.flag_scope(compile_options={'use_shared_reduce': 0}):
+        a = jt.array(raw).sync().broadcast(shape)
+        b = jt.array(weight).sync().broadcast(shape)
+        out = (a * b).sum(1).sync()
+        assert out.location() == 'device'
+        np.testing.assert_array_equal(out.numpy(), (raw * weight).sum(1))

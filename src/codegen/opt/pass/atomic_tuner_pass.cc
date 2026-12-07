@@ -918,6 +918,19 @@ void AtomicTunerPass::run() {
                                 // directly without atomics and skip the zero-init kernel.
                                 small_cond = "(((" + range + ")<32 && (" + range_product + ")>=256)"
                                     " || ((" + range + ")<=128 && (" + range_product + ")>=65536))";
+                                // Direct-store reductions have no atomic contention. In
+                                // particular, a short non-last-axis reduction with many
+                                // output columns needs enough independent threads to fill
+                                // the device, not the reduced atomic thread budget.
+                                if (op->execution_backend() == BackendId::Rocm
+                                        && target_tn != (int)loop_orders[fi].size() - 1) {
+                                    auto* budget = call->find_define("thread_num");
+                                    if (budget && !op->get_loop_option("fix_thread_num", 0)
+                                            && !op->loop_options->count("cuda_block_num")) {
+                                        auto& expr = budget->attrs[kir::rvalue];
+                                        expr = "(" + small_cond + " ? std::max(131072, " + expr + ") : " + expr + ")";
+                                    }
+                                }
                                 if (can_warp_direct) {
                                     // For medium last-axis additive reductions with ample
                                     // outer parallelism, pin tnum_inner = 32 (1 warp per
@@ -933,12 +946,12 @@ void AtomicTunerPass::run() {
                                     rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
                                              ", std::max<int64>(" + range + "/4,32)))";
                                 }
-                                // WarpReducePass only runs on 32-lane backends (see warp_reduce_pass.cc).
-                                // On wave64 backends like ROCm, wrap additive direct-store inline here;
-                                // otherwise direct_store_tnum is never consumed while init_call is skipped.
-                                const bool warp_pass_runs =
-                                    policy.supports_generated_device_kernels
-                                    && policy.warp_shuffle_width == 32;
+                                // The warp pass consumes the direct-store attribute on
+                                // CUDA and ROCm; other backends need an inline guard.
+                                const bool warp_pass_runs = policy.supports_generated_device_kernels
+                                    && (policy.warp_shuffle_width == 32
+                                        || (policy.warp_shuffle_width == 64
+                                            && op->execution_backend() == BackendId::Rocm));
                                 for (const auto& fl : dinfo.flushes) {
                                     if (fl.is_add && warp_pass_runs) {
                                         fl.ir->attrs[kir::direct_store_tnum] = tnum_inner;

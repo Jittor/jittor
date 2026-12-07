@@ -307,10 +307,21 @@ EXTERN_LIB void rocm_fill_bytes(void* dst, Device device, int value, size_t size
 BackendOps make_rocm_backend() {
     BackendOps ops; ops.id = BackendId::Rocm; ops.name = "rocm"; ops.execution.supports_auto_flush = true;
     ops.execution.async_requires_strict_fallback = true;
-    // Generated CUDA warp reductions require the *_sync shuffle intrinsics.
-    // HIP uses its own wavefront primitives; retain device atomics until a
-    // native collective implementation is selected for this provider.
-    ops.execution.warp_shuffle_width = 0;
+    // The wave64 generated path is valid only on homogeneous wave64 devices.
+    // Do not require a device for CPU-only use of a ROCm build.
+    int count = 0;
+    if (hipGetDeviceCount(&count) == hipSuccess && count > 0) {
+        ops.execution.warp_shuffle_width = 64;
+        for (int device = 0; device < count; ++device) {
+            int width = 0;
+            if (hipDeviceGetAttribute(&width, hipDeviceAttributeWarpSize, device) != hipSuccess || width != 64) {
+                ops.execution.warp_shuffle_width = 0;
+                break;
+            }
+        }
+    } else {
+        ops.execution.warp_shuffle_width = 0;
+    }
     ops.caller_device = caller_device; ops.restore_caller_device = restore_caller_device;
     ops.device_count = device_count; ops.current_device = active_device; ops.set_device = set_device; ops.allocator = accelerator_allocator_for;
     ops.copy = copy; ops.copy_async = copy_async; ops.synchronize = synchronize; ops.stream = accelerator_backend_stream; ops.enable_peer = enable_peer;
