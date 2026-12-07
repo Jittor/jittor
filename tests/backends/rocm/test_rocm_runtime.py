@@ -56,6 +56,54 @@ def test_kept_replay_skips_only_materialized_copy_buffers():
                             rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('size', [0, 1, 3, 7, 15, 17, 255, 1048593])
+@pytest.mark.parametrize('offset', [0, 1, 16])
+def test_rocm_d2d_byte_copy(size, offset):
+    raw = np.random.default_rng(18).integers(0, 256, size=size + offset + 16, dtype=np.uint8)
+    with jt.no_grad():
+        source = jt.array(raw).cuda()
+        destination = jt.array(np.zeros_like(raw)).cuda()
+        src = source[offset:offset + size]
+        dst = destination[offset:offset + size]
+        jt.sync([src, dst], True)
+        dst._copy_into(src)
+        expected = np.zeros_like(raw)
+        expected[offset:offset + size] = raw[offset:offset + size]
+        np.testing.assert_array_equal(destination.numpy(), expected)
+        copied = src.clone()
+        assert_device_value(copied, raw[offset:offset + size], rtol=0, atol=0)
+
+
+def test_rocm_large_overlapping_copy_is_rejected():
+    raw = np.arange(1048594, dtype=np.int32).astype(np.uint8)
+    with jt.no_grad():
+        base = jt.array(raw).cuda()
+        src, dst = base[:-1], base[1:]
+        jt.sync([src, dst], True)
+        with pytest.raises(RuntimeError, match='overlap'):
+            dst._copy_into(src)
+        np.testing.assert_array_equal(base.numpy(), raw)
+
+
+def test_rocm_large_copy_capture_replay():
+    with jt.no_grad():
+        cap = jt.capture_step(lambda x: x.clone(), record=True)
+        try:
+            results = []
+            for i in range(6):
+                x = jt.full((262149,), i, dtype='int32').cuda()
+                x.sync()
+                y = cap(x)
+                y.sync()
+                results.append(y)
+            assert cap.refused is None
+            assert cap.stats['graph'] > 0, cap.graph_refused
+            for i, y in enumerate(results):
+                assert_device_value(y, np.full(262149, i, dtype=np.int32), rtol=0, atol=0)
+        finally:
+            cap.invalidate()
+
+
 def test_rocm_hip_graph_capture_and_live_random_replay():
     assert jt.core.graph_capture_supported()
 

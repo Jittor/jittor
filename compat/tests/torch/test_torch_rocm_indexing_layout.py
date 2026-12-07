@@ -316,6 +316,23 @@ def test_fresh_copy_orders_reads_and_updates_outstanding_views():
         assert dst.location() == 'device'
 
 
+@pytest.mark.parametrize('offset', [0, 1, 16])
+@pytest.mark.parametrize('length', [1, 255, 1048593])
+def test_fresh_dense_copy_is_independent_and_versioned(offset, length):
+    raw = np.random.default_rng(92).integers(0, 256, length + offset, dtype=np.uint8)
+    with torch.no_grad():
+        src = torch.tensor(raw, device='cuda')
+        dst = torch.empty(length, dtype=torch.uint8, device='cuda')
+        version = dst._version
+        assert dst.copy_(src[offset:]) is dst
+        assert dst._version == version + 1
+        src.fill_(0)
+        np.testing.assert_array_equal(dst.cpu().numpy(), raw[offset:])
+        assert dst.location() == 'device'
+        dst.fill_(1)
+        np.testing.assert_array_equal(src.cpu().numpy(), np.zeros_like(raw))
+
+
 def test_fresh_copy_keeps_broadcast_and_gradients():
     row = torch.tensor([1., 2., 3.], device='cuda')
     with torch.no_grad():
