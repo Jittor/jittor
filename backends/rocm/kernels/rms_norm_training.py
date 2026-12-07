@@ -214,7 +214,7 @@ def _forward_source(width, group, groups, pack, centered, residual, weight, bias
         save = 'if (!tid) { rstd[row] = r; ' + ('mean[row] = mu; ' if centered else '') + '}'
     src = f'''
     template <int N>
-    __global__ static void hip_{'modulated_layer' if modulated else 'layer' if centered else 'rms'}_norm_forward(
+    __global__ static void __launch_bounds__({group * groups}) hip_{'modulated_layer' if modulated else 'layer' if centered else 'rms'}_norm_forward(
             {signature}, long long rows, float eps, float scale, int heads,
             long long repeat, long long sw, long long sb) {{
         constexpr int width = {width};
@@ -368,7 +368,7 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
     # where a 64-thread row uses the shared-memory reduction instead.
     src = f'''
     template <int N>
-    __global__ static void hip_{'layer' if centered else 'rms'}_norm_backward(
+    __global__ static void __launch_bounds__({group * groups}) hip_{'layer' if centered else 'rms'}_norm_backward(
             {_ptrs(ins, 'in', True)}{', out0_type* dx' if need_x else ''}{partial_param}, long long rows) {{
         constexpr int width = {width};
         constexpr int items = (width / N + {group} - 1) / {group};
@@ -431,7 +431,7 @@ def _backward_source(width, group, groups, pack, centered, weight, round_norm,
         # Coalesced reads from the partials, then sum the eight row groups.
         finish_out = ', '.join(f'out{int(need_x) + i}_type* d{a}' for i, a in enumerate(affine))
         src += f'''
-    __global__ static void hip_norm_affine_finish(const float* partial, {finish_out}) {{
+    __global__ static void __launch_bounds__(256) hip_norm_affine_finish(const float* partial, {finish_out}) {{
         constexpr int width = {width};
         const int col = blockIdx.x * 32 + threadIdx.x;
         const int t = threadIdx.y;

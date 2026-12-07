@@ -2,6 +2,7 @@
 #include "core/var.h"
 #include <algorithm>
 #include <cfloat>
+#include <cstring>
 
 namespace jittor {
 
@@ -193,6 +194,36 @@ __device__ __forceinline__ void adamw_element_half(const AdamwStep& s, T gt, T& 
 #endif
 }
 
+template <typename ElemT>
+__device__ __forceinline__ void adamw_pair_half(
+    const AdamwStep& s, uint32_t g2, uint32_t& p2, uint32_t& m2, uint32_t& v2) {
+    static_assert(sizeof(ElemT) == 2, "half pair helper requires 16-bit element type");
+    struct Pair { ElemT lo, hi; };
+    Pair gp, pp, mp, vp;
+    memcpy(&gp, &g2, sizeof(Pair));
+    memcpy(&pp, &p2, sizeof(Pair));
+    memcpy(&mp, &m2, sizeof(Pair));
+    memcpy(&vp, &v2, sizeof(Pair));
+    adamw_element_half(s, gp.lo, pp.lo, mp.lo, vp.lo);
+    adamw_element_half(s, gp.hi, pp.hi, mp.hi, vp.hi);
+    memcpy(&p2, &pp, sizeof(Pair));
+    memcpy(&m2, &mp, sizeof(Pair));
+    memcpy(&v2, &vp, sizeof(Pair));
+    return;
+}
+
+template <typename ElemT>
+__device__ __forceinline__ void adamw_decay_pair_half(float decay, uint32_t& p2) {
+    static_assert(sizeof(ElemT) == 2, "half pair helper requires 16-bit element type");
+    struct Pair { ElemT lo, hi; };
+    Pair pp;
+    memcpy(&pp, &p2, sizeof(Pair));
+    pp.lo = ElemT(float(pp.lo) * decay);
+    pp.hi = ElemT(float(pp.hi) * decay);
+    memcpy(&p2, &pp, sizeof(Pair));
+    return;
+}
+
 __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
     AdamwLaunch launch, const StepT* step, double lr,
     bool lr_in_step, bool skip_in_step, bool hyper_in_step,
@@ -326,22 +357,19 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
                     positive_zero(gr) && positive_zero(mr) && positive_zero(vr)) {
                     if (scalars.decay != 1.0f) {
                         uint4 pr = reinterpret_cast<const uint4*>(p)[i];
-                        T* pe = reinterpret_cast<T*>(&pr);
-                        #pragma unroll
-                        for (int k = 0; k < 8; ++k) pe[k] = T(float(pe[k]) * scalars.decay);
+                        adamw_decay_pair_half<T>(scalars.decay, pr.x);
+                        adamw_decay_pair_half<T>(scalars.decay, pr.y);
+                        adamw_decay_pair_half<T>(scalars.decay, pr.z);
+                        adamw_decay_pair_half<T>(scalars.decay, pr.w);
                         reinterpret_cast<uint4*>(p)[i] = pr;
                     }
                     continue;
                 }
                 uint4 pr = reinterpret_cast<const uint4*>(p)[i];
-                const T* ge = reinterpret_cast<const T*>(&gr);
-                T* pe = reinterpret_cast<T*>(&pr);
-                T* me = reinterpret_cast<T*>(&mr);
-                T* ve = reinterpret_cast<T*>(&vr);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    adamw_element_half(scalars, ge[k], pe[k], me[k], ve[k]);
-                }
+                adamw_pair_half<T>(scalars, gr.x, pr.x, mr.x, vr.x);
+                adamw_pair_half<T>(scalars, gr.y, pr.y, mr.y, vr.y);
+                adamw_pair_half<T>(scalars, gr.z, pr.z, mr.z, vr.z);
+                adamw_pair_half<T>(scalars, gr.w, pr.w, mr.w, vr.w);
                 reinterpret_cast<uint4*>(p)[i] = pr;
                 adamw_st(reinterpret_cast<uint4*>(m) + i, mr);
                 adamw_st(reinterpret_cast<uint4*>(v) + i, vr);
@@ -359,14 +387,8 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
                     uint2 pr = reinterpret_cast<const uint2*>(p)[i];
                     uint2 mr = adamw_ld(reinterpret_cast<const uint2*>(m) + i);
                     uint2 vr = adamw_ld(reinterpret_cast<const uint2*>(v) + i);
-                    const T* ge = reinterpret_cast<const T*>(&gr);
-                    T* pe = reinterpret_cast<T*>(&pr);
-                    T* me = reinterpret_cast<T*>(&mr);
-                    T* ve = reinterpret_cast<T*>(&vr);
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        adamw_element_half(scalars, ge[k], pe[k], me[k], ve[k]);
-                    }
+                    adamw_pair_half<T>(scalars, gr.x, pr.x, mr.x, vr.x);
+                    adamw_pair_half<T>(scalars, gr.y, pr.y, mr.y, vr.y);
                     reinterpret_cast<uint2*>(p)[i] = pr;
                     adamw_st(reinterpret_cast<uint2*>(m) + i, mr);
                     adamw_st(reinterpret_cast<uint2*>(v) + i, vr);
