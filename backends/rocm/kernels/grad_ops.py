@@ -114,11 +114,7 @@ def supports_narrow(grads):
             and any(var_dtype_name(g) != 'float32' for g in grads))
 
 
-@lru_cache(maxsize=_CHUNK)
-def _norm_source(count, finish):
-    pointers = ', '.join(f'in{i}_p' for i in range(count))
-    lengths = ', '.join(f'uint64_t(in{i}->num)' for i in range(count))
-    return r'''
+_NORM_PARTIALS = r'''
 __global__ static void __launch_bounds__(256) hip_norm_partials(HipNormInputs<in0_type, %(count)d> args, float* output) {
     const unsigned input = blockIdx.y;
     const uint64_t size = args.size[input];
@@ -155,15 +151,80 @@ __global__ static void __launch_bounds__(256) hip_norm_partials(HipNormInputs<in
     if (threadIdx.x == 0) output[input * gridDim.x + blockIdx.x] = total;
     return;
 }
-HipNormInputs<in0_type, %(count)d> args{{%(pointers)s},{%(lengths)s}};
-const unsigned blocks = %(partial)s->num / %(count)d;
-hip_norm_partials<<<dim3(blocks,%(count)d),256>>>(args,%(partial)s_p);
+'''
+
+
+def _norm_launch(count, partial, pointers, lengths):
+    return f'''
+HipNormInputs<in0_type, {count}> args{{{{{pointers}}}, {{{lengths}}}}};
+const unsigned blocks = {partial}->num / {count};
+hip_norm_partials<<<dim3(blocks,{count}),256>>>(args,{partial}_p);
 CHECK(hipGetLastError()==hipSuccess);
-%(finish)s
-''' % dict(count=count, pointers=pointers, lengths=lengths, tile=_TILE,
-           partial='out1' if finish else 'out0', finish=(
-               'hip_finish_grad_norm<<<1,256>>>(out1_p,out0_p,out1->num);\n'
+'''
+
+
+@lru_cache(maxsize=_CHUNK)
+def _norm_source(count, finish):
+    pointers = ', '.join(f'in{i}_p' for i in range(count))
+    lengths = ', '.join(f'uint64_t(in{i}->num)' for i in range(count))
+    return (_NORM_PARTIALS % dict(count=count, tile=_TILE)
+            + _norm_launch(count, 'out1' if finish else 'out0', pointers, lengths)
+            + ('hip_finish_grad_norm<<<1,256>>>(out1_p,out0_p,out1->num);\n'
                'CHECK(hipGetLastError()==hipSuccess);' if finish else ''))
+
+
+@lru_cache(maxsize=_CHUNK)
+def _clip_l2_source(count):
+    # The second pass reduces a small L2-resident workspace per block, then
+    # applies the same coefficient to a tile. No extra scalar op or readback.
+    partial = f'out{count + 1}'
+    srcs = ', '.join(f'in{i}_p' for i in range(count))
+    dsts = ', '.join(f'out{i + 1}_p' for i in range(count))
+    sizes = ', '.join(f'uint64_t(in{i}->num)' for i in range(count))
+    scale = f'''
+namespace jittor {{
+template<int N> struct HipClipBatch {{
+    HipNormInputs<float, N> inputs;
+    float* outputs[N];
+}};
+
+__global__ static void __launch_bounds__(256) hip_clip_l2_scale(
+        HipClipBatch<{count}> batch, const float* partials, unsigned n,
+        float limit, float* norm) {{
+    float sum = 0.f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x)
+        sum += partials[i];
+    sum = hip_grad_norm_block_sum(sum);
+    __shared__ float coefficient;
+    if (threadIdx.x == 0) {{
+        const float total = sqrtf(sum);
+        const float raw = limit / (total + 1e-6f);
+        coefficient = raw > 1.f ? 1.f : raw; // Preserve NaN.
+        if (blockIdx.x == 0 && blockIdx.y == 0) *norm = total;
+    }}
+    __syncthreads();
+    const auto* src = batch.inputs.ptr[blockIdx.y];
+    auto* dst = batch.outputs[blockIdx.y];
+    const auto size = batch.inputs.size[blockIdx.y];
+    const auto start = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto step = uint64_t(gridDim.x) * blockDim.x;
+    for (auto i = start; i < size; i += step)
+        dst[i] = src[i] * coefficient;
+    return;
+}}
+}}
+'''
+    partials = _NORM_PARTIALS % dict(count=count, tile=_TILE)
+    header = _NORM_HEADER + '\nnamespace jittor {\n' + partials + '}\n' + scale
+    return header, _norm_launch(count, partial, srcs, sizes) + f'''
+const HipClipBatch<{count}> clip{{args, {{{dsts}}}}};
+uint64_t longest = 0;
+for (auto n : clip.inputs.size) longest = std::max(longest, n);
+const unsigned tiles = std::min<uint64_t>(128, (longest + 2047) / 2048);
+hip_clip_l2_scale<<<dim3(tiles, {count}), 256>>>(
+    clip, {partial}_p, {partial}->num, float(scalar_args[0]), out0_p);
+CHECK(hipGetLastError() == hipSuccess);
+'''
 
 
 @lru_cache(maxsize=2 * _CHUNK)

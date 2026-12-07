@@ -20,6 +20,10 @@ _rms_norm = _lazy('rms_norm', 'rms_norm', name='_rms_norm')
 _supports_rms_norm = _lazy('rms_norm', 'supported', name='_supports_rms_norm')
 _rms_norm_training = _lazy('rms_norm_training', 'training', name='_rms_norm_training')
 _supports_rms_norm_training = _lazy('rms_norm_training', 'supports_training', name='_supports_rms_norm_training')
+_grad_norm_l2 = _lazy('grad_ops', 'l2_squared', name='_grad_norm_l2')
+_supports_grad_norm_l2 = _lazy('grad_ops', 'supported_l2_squared', name='_supports_grad_norm_l2')
+_grad_clip_scale = _lazy('grad_ops', 'scale', name='_grad_clip_scale')
+_supports_grad_clip_scale = _lazy('grad_ops', 'supports_scale', name='_supports_grad_clip_scale')
 _conv2d = _lazy('convolution', 'conv2d', name='_conv2d')
 _supports_conv2d = _lazy('convolution', 'supports_fast_path', name='_supports_conv2d')
 _group_norm = _lazy('normalization', 'group_norm', name='_group_norm')
@@ -77,9 +81,9 @@ _KERNEL_SPECS = (
     ('nn.gelu.inference', ('gelu', 'gelu'), ('gelu', 'supported'), _FP16_BF16, 100),
     ('nn.gelu.training', ('gelu', 'gelu_training'), ('gelu', 'supports_training'), _FP16_BF16_FP32, 100),
     ('nn.gelu_and_mul.inference', ('swiglu', 'gelu_and_mul'), None, _FP16_BF16, 100),
-    ('nn.grad_norm.l2_squared', ('grad_ops', 'l2_squared'), ('grad_ops', 'supported_l2_squared'), {'float32'}, 100),
+    ('nn.grad_norm.l2_squared', _grad_norm_l2, _supports_grad_norm_l2, {'float32'}, 100),
     ('nn.grad_norm.narrow_l2', ('grad_ops', 'narrow_l2'), ('grad_ops', 'supports_narrow'), _FP16_BF16_FP32, 100),
-    ('nn.clip_grad.scale', ('grad_ops', 'scale'), ('grad_ops', 'supports_scale'), _FP16_BF16_FP32, 100),
+    ('nn.clip_grad.scale', _grad_clip_scale, _supports_grad_clip_scale, _FP16_BF16_FP32, 100),
     ('nn.pool2d', ('pooling', 'pool2d'), ('pooling', 'supported'), _FP16_BF16, 100),
     ('nn.max_pool2d.torch_values', ('pooling', 'torch_values'), ('pooling', 'supports_torch_values'), _FP16_BF16, 100),
     ('nn.adaptive_avg_pool2d', ('pooling', 'adaptive_avg_pool2d'), ('pooling', 'supports_adaptive_avg_pool2d'), _FP16_BF16_FP32, 100),

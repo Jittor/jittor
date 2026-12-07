@@ -5,6 +5,7 @@
 #include "core/var_holder.h"
 #include "mem/allocator.h"
 #include "ops/composite/code_op.h"
+#include "ops/composite/code_source.h"
 #include "ops/composite/tape_op.h"
 #include "ops/op_register.h"
 #include "runtime/async_exec.h"
@@ -18,6 +19,7 @@
 #include "runtime/runtime.h"
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -104,6 +106,122 @@ PyObject* try_eager_rocm_clone_tensor(PyObject* source) {
     if (!copy.ptr) Py_RETURN_NONE;
     PyTensorFrontendScope frontend(Py_TYPE(source));
     return to_py_object<VarHolder*>(new VarHolder(move(copy)));
+}
+
+PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
+                               double max_norm, PyObject* source) {
+#if defined(IS_ROCM)
+    // Leave stateful replay, ordinary view/alias updates and differentiable
+    // gradients to the existing front-end path. Decline before publishing a
+    // write so the fallback never sees a partially updated batch.
+    if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Rocm
+            || amp_reg || keep_graph || graph_capture_active() || state_capture_active()
+            || step_trace_active() || !PyList_CheckExact(grads)) Py_RETURN_NONE;
+    const auto count = PyList_GET_SIZE(grads);
+    if (count < 2 || count > 128) Py_RETURN_NONE;
+    const Device device{BackendId::Rocm, current_device()};
+    const auto requested = frontend_placement_request();
+    if (requested.explicit_backend && (requested.device.backend != device.backend
+            || requested.device.index != device.index)) Py_RETURN_NONE;
+    const auto workspace_blocks = 1024 / count;
+    vector<Var*> inputs;
+    vector<VarHolder*> holders;
+    vector<NanoVector> shapes(1); // scalar norm
+    inputs.reserve(count);
+    holders.reserve(count);
+    shapes.reserve(count + 2);
+    std::unordered_set<Var*> seen;
+    seen.reserve(count);
+    int64 longest = 0;
+    static auto* update_key = PyUnicode_InternFromString("update");
+    static auto* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    static auto* force_cpu_key = PyUnicode_InternFromString("_jittor_torch_force_cpu");
+    const auto* update = _PyType_Lookup(&PyjtVarHolder.ht_type, update_key);
+    auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
+    if ((PyObject*)type != (PyObject*)&PyjtVarHolder.ht_type
+            && (!PyType_Check(tensor_type) || !PyType_IsSubtype(type, &PyjtVarHolder.ht_type)
+                || type->tp_getattro != PyObject_GenericGetAttr
+                || _PyType_Lookup(type, update_key) != update)) Py_RETURN_NONE;
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        auto* obj = PyList_GET_ITEM(grads, i);
+        if ((Py_TYPE(obj) != type && Py_TYPE(obj) != &PyjtVarHolder.ht_type)
+                || !GET_INITED_FLAG(VarHolder, 1, obj)) Py_RETURN_NONE;
+        auto** attrs = _PyObject_GetDictPtr(obj);
+        if (attrs && *attrs && (PyDict_GetItem(*attrs, update_key)
+                || PyDict_GetItem(*attrs, data_owner_key) || PyDict_GetItem(*attrs, force_cpu_key)))
+            Py_RETURN_NONE;
+        auto* holder = GET_RAW_PTR(VarHolder, obj);
+        Var* value = holder->var;
+        if (holder->has_view_provenance() || holder->get_requires_grad()
+                || value->dtype() != ns_float32 || value->num <= 0
+                || !value->is_contiguous() || value->storage_offset_bytes
+                || !value->placement.explicit_backend || value->placement.device.backend != device.backend
+                || value->placement.device.index != device.index
+                || !seen.insert(value).second) Py_RETURN_NONE;
+        holders.push_back(holder);
+        inputs.push_back(value);
+        shapes.push_back(value->shape);
+        longest = std::max(longest, value->num);
+    }
+    const auto blocks = std::min<int64>(workspace_blocks, 1 + (longest - 1) / 2048);
+    shapes.emplace_back(NanoVector{count * blocks});
+
+    // This source is specialized only by arity. The result/source pointers
+    // and max_norm remain runtime arguments.
+    struct ClipSource {
+        PyObject* source;
+        const string* token;
+        std::shared_ptr<CodeEntrySlot> entry;
+    };
+    // CodeOp's JIT key also specializes on input ranks; do not share a
+    // cached entry across a different shape signature.
+    const bool same_rank = std::all_of(shapes.begin() + 1, shapes.end() - 1,
+        [&](const NanoVector& shape) { return shape.size() == shapes[1].size(); });
+    static std::map<std::pair<Py_ssize_t, int>, ClipSource> sources;
+    const auto key = std::make_pair(count, same_rank ? int(shapes[1].size()) : -1);
+    auto found = sources.find(key);
+    if (found == sources.end() || found->second.source != source) {
+        USER_CHECK(PyTuple_CheckExact(source) && PyTuple_GET_SIZE(source) == 2);
+        Py_ssize_t header_size, body_size;
+        const auto* header = PyUnicode_AsUTF8AndSize(PyTuple_GET_ITEM(source, 0), &header_size);
+        if (!header) return nullptr;
+        const auto* body = PyUnicode_AsUTF8AndSize(PyTuple_GET_ITEM(source, 1), &body_size);
+        if (!body) return nullptr;
+        const auto& token = code_source_token(string(header, header_size), string(body, body_size));
+        // Own the source tuple for the identity check. CodeOp itself needs
+        // only the interned token, which outlives this bounded cache.
+        if (sources.size() >= 256) {
+            for (auto& item : sources) Py_DECREF(item.second.source);
+            sources.clear();
+            found = sources.end();
+        }
+        if (found != sources.end()) {
+            Py_DECREF(found->second.source);
+            sources.erase(found);
+        }
+        found = sources.emplace(key, ClipSource{source, &token, same_rank
+            ? std::make_shared<CodeEntrySlot>() : nullptr}).first;
+        Py_INCREF(source);
+    }
+    static auto build = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&,
+        vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+        std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
+    PyTensorFrontendScope frontend(PyList_GET_ITEM(grads, 0), nullptr, 0, false);
+    CodeScalars scalars;
+    scalars.push_back(max_norm);
+    auto results = build(move(shapes), vector<NanoString>(count + 2, ns_float32), move(inputs),
+                         nullptr, found->second.token, move(scalars), {}, "rocm",
+                         found->second.entry, {}, "", {}, "");
+    for (auto& result : results) result->set_stop_grad();
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        VarHolder replacement(move(results[i + 1]));
+        holders[i]->update(&replacement);
+    }
+    return to_py_object<VarHolder*>(new VarHolder(move(results[0])));
+#else
+    (void)grads; (void)tensor_type; (void)max_norm; (void)source;
+    Py_RETURN_NONE;
+#endif
 }
 
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {

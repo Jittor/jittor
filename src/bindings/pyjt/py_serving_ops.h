@@ -17,6 +17,11 @@ PyObject* try_rms_norm_cuda(PyObject* x, PyObject* weight, PyObject* epsilon,
 // @pyjt(_try_eager_rocm_clone)
 PyObject* try_eager_rocm_clone_tensor(PyObject* source);
 
+// Build a batched FP32 ROCm norm and publish the scaled gradients.
+// @pyjt(_try_rocm_clip_grad_l2)
+PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
+                               double max_norm, PyObject* source);
+
 // Copy a materialized graph output into caller-owned CUDA storage.
 // @pyjt(_try_snapshot_cuda_step_output)
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad=false);

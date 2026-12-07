@@ -572,6 +572,12 @@ class _RoundBeforeWeightRMSNorm(torch.nn.Module):
 
 
 def test_bfloat16_rms_dispatch_reads_live_epsilon_and_provider():
+    from jittor._runtime import dispatch
+    from jittor.backends.rocm import kernels
+    from jittor.compat.torch.installers.nn.module_methods import _rocm_bfloat16_rms_state
+
+    assert registered_kernel('nn.rms_norm.training', 'rocm') is kernels._rms_norm_training
+    assert _rocm_bfloat16_rms_state(torch.nn, dispatch, kernels) is not None
     module = _RoundBeforeWeightRMSNorm().eval()
     raw = np.random.default_rng(31).normal(size=(1, 7, 64)).astype(np.float32)
     with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
@@ -590,6 +596,9 @@ def test_bfloat16_rms_dispatch_reads_live_epsilon_and_provider():
         with override_kernel('nn.rms_norm.inference', 'rocm', lambda x, *_: torch.zeros_like(x)):
             # A replaced provider must not reuse a cached stock launch.
             np.testing.assert_array_equal(module(x).float().cpu().numpy(), np.zeros((1, 1, 64)))
+        with override_kernel('nn.rms_norm.training', 'rocm', lambda x, *_: torch.ones_like(x)):
+            assert _rocm_bfloat16_rms_state(torch.nn, dispatch, kernels) is None
+            np.testing.assert_array_equal(module(x).float().cpu().numpy(), np.ones((1, 1, 64)))
         np.testing.assert_allclose(module(x).float().cpu().numpy(),
                                    module.forward(x).float().cpu().numpy(), atol=.015625, rtol=.008)
 
@@ -798,6 +807,59 @@ def test_multi_tensor_scale_matches_scalar_updates_over_steps(dtypes):
             assert p.grad.sync().location() == 'device'
             np.testing.assert_array_equal(p.grad.float().cpu().numpy(), q.grad.float().cpu().numpy())
     assert calls == [35, 35, 35]
+
+
+@pytest.mark.parametrize('max_norm', [0.5, 1000., -0.5, float('nan')])
+def test_rocm_clip_l2_native_matches_unfused_and_preserves_old_readers(max_norm, monkeypatch):
+    from jittor.compat.torch import grad as compat_grad
+
+    values = [np.linspace(-2., 3., 4099, dtype=np.float32),
+              np.arange(15, dtype=np.float32).reshape(3, 5)]
+
+    def make_params():
+        params = []
+        for value in values:
+            param = torch.nn.Parameter(torch.zeros(value.shape, device='cuda'))
+            param.grad = torch.tensor(value, device='cuda').clone()
+            params.append(param)
+        return params
+
+    reference, actual = make_params(), make_params()
+    original = [p.grad for p in actual]
+    old_readers = [g + 1 for g in original]
+    build = jt.core._try_rocm_clip_grad_l2
+    called = []
+
+    def tracked(*args):
+        out = build(*args)
+        called.append(out is not None)
+        return out
+
+    monkeypatch.setattr(jt.core, '_try_rocm_clip_grad_l2', tracked)
+    with monkeypatch.context() as fallback:
+        fallback.setattr(compat_grad, '_rocm_clip_bindings', None)
+        want = torch.nn.utils.clip_grad_norm_(reference, max_norm)
+    got = torch.nn.utils.clip_grad_norm_(actual, max_norm)
+    assert called == [True]
+    assert got.sync().location() == 'device'
+    np.testing.assert_allclose(got.cpu().numpy(), want.cpu().numpy(), rtol=2e-6)
+    for p, q, g, read, value in zip(actual, reference, original, old_readers, values):
+        assert p.grad is g and g.sync().location() == 'device'
+        np.testing.assert_allclose(g.cpu().numpy(), q.grad.cpu().numpy(), rtol=2e-6)
+        np.testing.assert_array_equal(read.cpu().numpy(), value + 1)
+
+
+def test_rocm_clip_l2_native_declines_view_and_duplicate_before_updating():
+    from jittor.compat.torch.grad import _try_rocm_clip_l2
+
+    x = torch.ones((4, 3), device='cuda')
+    y = torch.ones_like(x)
+    version = x._version
+    assert _try_rocm_clip_l2([x, x], 0.25) is None
+    assert _try_rocm_clip_l2([x, y[:, :2]], 0.25) is None
+    assert _try_rocm_clip_l2([x, y.requires_grad_()], 0.25) is None
+    assert x._version == version
+    np.testing.assert_array_equal(x.cpu().numpy(), np.ones((4, 3)))
 
 
 def test_scale_provider_keeps_aliased_and_view_gradients_on_existing_path():

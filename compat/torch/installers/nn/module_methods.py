@@ -1906,8 +1906,10 @@ def _install_module_methods(nn, registry=None):
     M = nn.Module
     if getattr(jt.compiler, 'has_rocm', False):
         from ...context import get_install_context
+        from ...grad import _bind_rocm_clip_l2
         from .rms_contract import bind_tensor_contract
         bind_tensor_contract(get_install_context(jt))
+        _bind_rocm_clip_l2()
 
     # A fresh install re-reads the pipelining env var and forgets any threshold a
     # previous one had been asked for.

@@ -286,6 +286,50 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
             g.update(g * coef.cast(g_dtype))
 
 
+_ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')
+_rocm_clip_bindings = None
+
+
+def _bind_rocm_clip_l2():
+    """Remember the stock dispatch entries at Torch installation time."""
+    global _rocm_clip_bindings
+    from jittor._runtime import dispatch
+    from jittor.backends.rocm import kernels
+
+    _rocm_clip_bindings = None
+    entries = []
+    providers = ((kernels._grad_norm_l2, kernels._supports_grad_norm_l2),
+                 (kernels._grad_clip_scale, kernels._supports_grad_clip_scale))
+    for op, (implementation, supports) in zip(_ROCM_CLIP_OPS, providers):
+        candidates = dispatch._candidates(op, 'rocm')
+        if (len(candidates) != 1 or candidates[0].implementation is not implementation
+                or candidates[0].supports is not supports or candidates[0].runtime_modes is not None
+                or 'float32' not in (candidates[0].dtypes or ())):
+            return
+        entries.append(candidates[0])
+    _rocm_clip_bindings = dispatch.select_kernel, dispatch.dispatch_context, tuple(entries)
+
+
+def _try_rocm_clip_l2(grads, max_norm):
+    from jittor._runtime import dispatch, step_capture
+
+    if _rocm_clip_bindings is None or step_capture.active() or step_capture.tracing():
+        return None
+    selector, context_query, entries = _rocm_clip_bindings
+    if dispatch.select_kernel is not selector or dispatch.dispatch_context is not context_query:
+        return None
+    for op, entry in zip(_ROCM_CLIP_OPS, entries):
+        candidates = dispatch._candidates(op, 'rocm')
+        if len(candidates) != 1 or candidates[0] is not entry:
+            return None
+    from .context import get_install_context
+    from jittor.backends.rocm.kernels.grad_ops import _clip_l2_source
+
+    context = get_install_context(jt, required=False)
+    tensor_type = context.target_namespace.Tensor if context is not None else jt.core.Var
+    return jt.core._try_rocm_clip_grad_l2(grads, tensor_type, max_norm, _clip_l2_source(len(grads)))
+
+
 def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                            error_if_nonfinite=False, shard_reduce=False):
     """Clip a list of gradient Vars without a host-side coefficient branch.
@@ -296,6 +340,13 @@ def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
     than the single flat reduction used here. The device coefficient removes
     the per-step D2H sync previously caused by ``total.item()``.
     """
+    if (jt.compiler.has_rocm and type(grads) is list and 2 <= len(grads) <= 128
+            and not error_if_nonfinite
+            and not shard_reduce and type(norm_type) in (int, float) and norm_type == 2
+            and type(max_norm) in (int, float)):
+        total = _try_rocm_clip_l2(grads, float(max_norm))
+        if total is not None:
+            return total
     grads = [g for g in grads if isinstance(g, jt.Var)]
     total = _get_total_norm_device(grads, norm_type, error_if_nonfinite,
                                    shard_reduce=shard_reduce)
