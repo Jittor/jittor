@@ -343,6 +343,15 @@ def _query_backend(context_query, *args, **kwargs):
     device checks; a replacement (including a wrapper) still runs in full.
     """
     if context_query is _NATIVE_DISPATCH_CONTEXT:
+        # Flat tensor-only queries (attention, normalization, etc.) already
+        # have the complete argument list. Avoid allocating another list and
+        # walking it in Python. The native placement query still validates
+        # every operand, including mixed devices and runtime placement.
+        var_type = _VAR_TYPE
+        if var_type is not None and not kwargs and args and all(
+                isinstance(value, var_type) for value in args):
+            backend = _DISPATCH_CONTEXT_NATIVE(args)[0]
+            return "acl" if backend == "acl_legacy" else backend
         return _dispatch_placement(args, kwargs)[1]
     return context_query(*args, **kwargs).backend
 
@@ -633,7 +642,12 @@ def optional_kernel(op, backend, *, dtypes=None, supports=None, priority=0,
             # of every optional kernel -- `nn.gelu`, `nn.softmax`,
             # `nn.layer_norm.training`, `tensor.transpose` -- so the extra
             # frame is on the hot path of every one of them.
-            selected = select_kernel(op, *args, **kwargs)
+            native = _NATIVE_SELECT
+            if (native and select_kernel is _NATIVE_SELECT_OWNER
+                    and dispatch_context is _NATIVE_DISPATCH_CONTEXT):
+                selected = native(op, args, kwargs)
+            else:
+                selected = select_kernel(op, *args, **kwargs)
             return None if selected is None else selected(*args, **kwargs)
 
         return optional

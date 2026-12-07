@@ -83,7 +83,11 @@ def gelu(x, approximate='none'):
 
 
 def supports_training(x, approximate='none'):
-    return approximate in ('none', 'tanh') and dense(x) and _output_requires_grad(x)
+    # Inference probes this training provider before its own provider. The
+    # grad-mode check is cheap and avoids dtype/layout queries on every
+    # inference call. Keep the dense check for grad-enabled inputs.
+    return (approximate in ('none', 'tanh') and not jt.flags.no_grad
+            and dense(x) and _output_requires_grad(x))
 
 
 def gelu_training(x, approximate='none'):

@@ -45,6 +45,27 @@ def test_inference_matches_wide_reference_and_preserves_input(shape):
         np.testing.assert_array_equal(x.numpy(), raw)
 
 
+def test_rocm_explicit_code_source_cache_gelu():
+    # The inference provider passes backend='rocm' explicitly. Repeated
+    # calls must reuse the source token while retaining actual input values.
+    raw = np.linspace(-3, 3, 129, dtype=np.float32)
+    with jt.no_grad():
+        x = jt.array(raw).cast('bfloat16')
+        x.sync()
+        provider = select_kernel('nn.gelu.inference', x, approximate='tanh')
+        assert provider is not None
+        a = provider(x, approximate='tanh')
+        a.sync()
+        before, _ = jt.core._code_source_cache_stats()
+        b = provider(x, approximate='tanh')
+        b.sync()
+        after, _ = jt.core._code_source_cache_stats()
+        assert after > before
+        assert a.location() == b.location() == 'device'
+        assert not b.requires_grad
+        np.testing.assert_array_equal(a.float32().numpy(), b.float32().numpy())
+
+
 @pytest.mark.parametrize('width', [3, 4096, 4609])
 def test_nonfinite_rows_and_extreme_values_follow_softmax_semantics(width):
     raw = np.zeros((5, width), dtype='float32')

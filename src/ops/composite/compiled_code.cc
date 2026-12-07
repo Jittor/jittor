@@ -738,7 +738,11 @@ static PyObject* fast_code_vectorcall(
         const char* bp = PyUnicode_AsUTF8AndSize(backend_obj, &blen);
         if (!bp) { PyErr_Clear(); return fallback(); }
         backend_str.assign(bp, static_cast<size_t>(blen));
-        if (!backend_str.empty() && backend_str != "cuda") return fallback();
+        // Prepared CodeOp carries the explicit backend through unchanged.
+        // ROCm providers use backend="rocm" to reject cross-backend execution;
+        // that must not force them through the string-copying legacy overload.
+        if (!backend_str.empty() && backend_str != "cuda" && backend_str != "rocm")
+            return fallback();
     }
 
     // Must not match the explicit-output (inputs, outputs) overload.

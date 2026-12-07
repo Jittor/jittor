@@ -44,6 +44,40 @@ def test_rocm_gelu_narrow_public_values(dtype):
         np.testing.assert_allclose(y.float().cpu().numpy(),ref,rtol=.005 if dtype==torch.bfloat16 else .001,atol=2e-6,equal_nan=True)
 
 
+def test_rocm_gelu_cached_source_hooks_and_replay():
+    raw = np.linspace(-2, 2, 35, dtype=np.float32).reshape(5, 7)
+    module = torch.nn.GELU(approximate='tanh').cuda()
+    with torch.no_grad():
+        x = torch.tensor(raw, dtype=torch.bfloat16, device='cuda')
+        calls = []
+        hook = module.register_forward_hook(lambda m, args, out: calls.append(out))
+        try:
+            result = module(x)
+            assert calls == [result]
+        finally:
+            hook.remove()
+        result.sync()
+        before, _ = jt.core._code_source_cache_stats()
+        module(x).sync()
+        assert jt.core._code_source_cache_stats()[0] > before
+        step = torch.compile(lambda t: torch.nn.functional.gelu(t, approximate='tanh'),
+                             mode='reduce-overhead')
+        saved = []
+        try:
+            for i in range(5):
+                value = torch.tensor(raw + i / 2, dtype=torch.bfloat16, device='cuda')
+                expected = module(value)
+                actual = step(value)
+                actual.sync()
+                assert actual.location() == 'device' and not actual.requires_grad
+                saved.append((actual, expected.float().cpu().numpy()))
+            assert step.stats['replayed'] > 0
+            for actual, expected in saved:
+                np.testing.assert_array_equal(actual.float().cpu().numpy(), expected)
+        finally:
+            step.invalidate()
+
+
 def test_rocm_gelu_preserves_unsupported_and_training_paths():
     from jittor.backends.rocm.kernels.gelu import supported
     x=torch.ones((3,5),dtype=torch.bfloat16,device='cuda')

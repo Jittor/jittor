@@ -490,7 +490,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     if ac_dtype is None:
         from ...amp import autocast_dtype as ac_dtype
         _autocast_dtype_fn = ac_dtype
-    backend = _dispatch_module.dispatch_context(query, key, value).backend
+    backend = _dispatch_module._query_backend(
+        _dispatch_module.dispatch_context, query, key, value)
     target = ac_dtype(backend) if backend in ('cuda', 'cpu') else None
     if target is not None:
         eligible = ('float32', 'float16', 'bfloat16')
@@ -532,7 +533,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
     # Torch's default fused attention rounds probability products in BF16.
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.
-    rocm_backend = _dispatch_module.dispatch_context(query, key, value).backend == "rocm"
+    rocm_backend = _dispatch_module._query_backend(
+        _dispatch_module.dispatch_context, query, key, value) == "rocm"
     precision_options = (
         {"allow_reduced_precision": True}
         if (_jittor_dtype_name(query.dtype) == "bfloat16" or
