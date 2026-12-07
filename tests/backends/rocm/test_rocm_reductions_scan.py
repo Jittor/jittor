@@ -114,6 +114,34 @@ def test_reduction_gradient_uses_incoming_nonuniform_values(axes,keep,mean):
     np.testing.assert_allclose(result.numpy(),wanted,rtol=2e-6,atol=1e-7)
 
 
+@pytest.mark.parametrize('shape,strided,keep', [((3, 1031, 701), False, False),
+                                                ((3, 1031, 701), True, True),
+                                                ((2063, 1152), False, True)])
+def test_prefix_sum_nonfinite_and_vjp(shape, strided, keep):
+    rng = np.random.default_rng(329)
+    raw = rng.integers(-16, 17, size=shape).astype('float32') / 16
+    raw.reshape(-1, shape[-1])[:2, :3] = [[np.inf, -np.inf, np.nan], [1., np.inf, 2.]]
+    if strided:
+        order = tuple(reversed(range(len(shape))))
+        x = jt.array(raw.transpose(order).copy()).transpose(order)
+    else:
+        x = jt.array(raw)
+    axes = tuple(range(len(shape) - 1))
+    # Exercise the generated reduction used by broadcast/bias backward, not
+    # the Python dispatch for an already materialized dense sum.
+    y = jt.ops.reduce(x, 'add', axes, keep)
+    assert y.sync().location() == 'device'
+    with np.errstate(invalid='ignore'):
+        expected = raw.sum(axis=axes, keepdims=keep, dtype='float64')
+    np.testing.assert_array_equal(y.numpy(), expected)
+    seed = jt.array(rng.uniform(-1, 1, tuple(y.shape)).astype('float32'))
+    # Do not multiply the nonfinite forward values into a scalar loss.
+    _, (dx,) = jt.autograd.functional.vjp(
+        lambda value: jt.ops.reduce(value, 'add', axes, keep), (x,), (seed,))
+    assert dx.sync().location() == 'device'
+    np.testing.assert_array_equal(dx.numpy(), np.broadcast_to(seed.numpy(), shape))
+
+
 def test_small_rows_and_explicit_decline_conditions():
     raw=np.random.default_rng(319).normal(size=(2,65536,4)).astype('float32')
     with jt.no_grad():

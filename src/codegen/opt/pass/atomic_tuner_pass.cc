@@ -102,6 +102,7 @@ struct DirectReduceInfo {
     bool eligible = false;
     bool rocm_wide_mean = false;
     bool rocm_column_sum = false;
+    bool rocm_dense_prefix_sum = false;
     vector<DirectReduceFlush> flushes;
     std::unordered_set<string> output_ptrs;
 };
@@ -137,6 +138,14 @@ static bool is_fp32_column_sum(Pass* pass, KernelIR* stmt) {
     auto* sum = fp32_atomic_reducer(pass, stmt);
     return sum && sum->name_ex() == "reduce.add"
         && sum->x->shape.size() == 2 && sum->reduce_mask == 1;
+}
+
+static bool is_fp32_dense_prefix_sum(Pass* pass, KernelIR* stmt) {
+    auto* sum = fp32_atomic_reducer(pass, stmt);
+    if (!sum || sum->name_ex() != "reduce.add" || sum->x->dtype() != ns_float32
+            || !sum->x->is_contiguous()) return false;
+    const auto rank = sum->x->shape.size();
+    return rank >= 2 && rank <= 32 && sum->reduce_mask == (uint32(1) << (rank - 1)) - 1;
 }
 
 static bool is_fp32_dense_suffix_mean(Pass* pass, KernelIR* stmt) {
@@ -533,6 +542,12 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
         }
         dinfo.rocm_column_sum = is_rocm && loops.size() == 2 && new_order == vector<int>{1, 0}
             && atomic_stmts.size() == 1 && is_fp32_column_sum(pass, atomic_stmts.front());
+        // After collapsing the contiguous prefix there must be just two
+        // loops: columns outside, the combined row axis inside. Leave
+        // producer/consumer fusions and their thread budgets unchanged.
+        dinfo.rocm_dense_prefix_sum = is_rocm && dinfo.eligible
+            && pass->op->ops.size() == 1 && new_order == vector<int>{1, 0}
+            && atomic_stmts.size() == 1 && is_fp32_dense_prefix_sum(pass, atomic_stmts.front());
 
         // Interchange the loop headers so that nesting position p holds the
         // loop named loop_lvalues[order[p]].
@@ -929,6 +944,21 @@ void AtomicTunerPass::run() {
                                             && !op->loop_options->count("cuda_block_num")) {
                                         auto& expr = budget->attrs[kir::rvalue];
                                         expr = "(" + small_cond + " ? std::max(131072, " + expr + ") : " + expr + ")";
+                                    }
+                                }
+                                // Each wave already covers adjacent columns. Large dense
+                                // prefix sums with hundreds of columns can have too few
+                                // workgroups to hide the strided row loads. Split the rows
+                                // further, but retain the small and very wide schedules.
+                                if (dinfo.rocm_dense_prefix_sum && !op->get_loop_option("fix_thread_num", 0)
+                                        && !op->loop_options->count("cuda_block_num")) {
+                                    auto* budget = call->find_define("thread_num");
+                                    if (budget && budget->father == call.get()) {
+                                        auto& expr = budget->attrs[kir::rvalue];
+                                        expr = "((" + range + ")>=1024 && (" + range_product +
+                                            ")>=512 && (" + range_product + ")<=4096 && int64(" +
+                                            range + ")*(" + range_product + ")>=(1<<20)"
+                                            " ? std::max(131072, " + expr + ") : " + expr + ")";
                                     }
                                 }
                                 if (can_warp_direct) {
