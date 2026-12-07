@@ -442,10 +442,7 @@ def test_nested_rmsnorm_matches_default_provider(dtype, shape):
             actual = _as_array(result)
             np.testing.assert_array_equal(actual, expected)
             if dtype == torch.bfloat16:
-                # The C++ inference shortcut is bound only when ROCm has no
-                # training provider. With training registered the standard
-                # Python dispatcher still selects the same HIP inference op.
-                assert RoundBeforeWeightRMSNorm in calls
+                assert RoundBeforeWeightRMSNorm not in calls
                 if shape == (1, 1) and epsilon == 0.3:
                     np.testing.assert_array_equal(actual, [[0.1962890625]])
 
@@ -472,7 +469,7 @@ def test_nested_bfloat16_rmsnorm_observes_live_owners(monkeypatch):
             assert [item[0] for item in seen] == ['supports', 'provider']
             assert all(item[1] is module.norm.weight and item[2] == .3 for item in seen)
             _, calls = _standard_calls(lambda: module(x))
-            assert RoundBeforeWeightRMSNorm in calls
+            assert RoundBeforeWeightRMSNorm not in calls
 
         # Module hooks and explicitly supplied forward methods run normally.
         hook = module.norm.register_forward_hook(lambda mod, args, out: x * 8)

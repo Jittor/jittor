@@ -4,8 +4,13 @@ from importlib import import_module
 
 def _lazy(module, attr, *, name=None):
     """Build a lazy-import forwarding callable without importing tensor APIs at bootstrap."""
+    loaded = None
+
     def _call(*args, **kwargs):
-        return getattr(import_module(f'.{module}', __name__), attr)(*args, **kwargs)
+        nonlocal loaded
+        if loaded is None:
+            loaded = import_module(f'.{module}', __name__)
+        return getattr(loaded, attr)(*args, **kwargs)
     _call.__name__ = name or f'_{module}_{attr}'
     return _call
 
@@ -13,6 +18,8 @@ def _lazy(module, attr, *, name=None):
 # Module-level callables referenced directly by compat/torch native fast-path bindings.
 _rms_norm = _lazy('rms_norm', 'rms_norm', name='_rms_norm')
 _supports_rms_norm = _lazy('rms_norm', 'supported', name='_supports_rms_norm')
+_rms_norm_training = _lazy('rms_norm_training', 'training', name='_rms_norm_training')
+_supports_rms_norm_training = _lazy('rms_norm_training', 'supports_training', name='_supports_rms_norm_training')
 _conv2d = _lazy('convolution', 'conv2d', name='_conv2d')
 _supports_conv2d = _lazy('convolution', 'supports_fast_path', name='_supports_conv2d')
 _group_norm = _lazy('normalization', 'group_norm', name='_group_norm')
@@ -112,7 +119,7 @@ _KERNEL_SPECS = (
     ('nn.rms_norm.inference', _rms_norm, _supports_rms_norm, _FP16_BF16_FP32, 100),
     ('nn.rms_norm.single_round.inference', ('rms_norm', 'rms_norm_single_round'), ('rms_norm', 'supports_single_round'), _FP16_BF16_FP32, 100),
     ('nn.rms_norm.gated.inference', ('rms_norm', 'rms_norm_gated'), ('rms_norm', 'supports_gated'), _FP16_BF16_FP32, 100),
-    ('nn.rms_norm.training', ('rms_norm_training', 'training'), ('rms_norm_training', 'supports_training'), _FP16_BF16_FP32, 100),
+    ('nn.rms_norm.training', _rms_norm_training, _supports_rms_norm_training, _FP16_BF16_FP32, 100),
     ('nn.rms_norm.single_round.training', ('rms_norm_training', 'single_round_training'), ('rms_norm_training', 'supports_single_round_training'), _FP16_BF16_FP32, 100),
     ('nn.add_rms_norm.training', ('rms_norm_training', 'add_training'), ('rms_norm_training', 'supports_add_training'), _FP16_BF16_FP32, 100),
     ('nn.add_rms_norm.inference', ('rms_norm', 'add_rms_norm'), ('rms_norm', 'supports_add'), _FP16_BF16_FP32, 100),

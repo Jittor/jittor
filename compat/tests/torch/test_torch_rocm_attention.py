@@ -1257,7 +1257,7 @@ def test_compositional_rotary_matches_materialized_products(dtype, case):
         reversed_slices = case == 'different_slices'
         p, q = rotary_products(x, cosine, sine, reverse=reversed_slices)
         actual = p + q
-        assert (actual._producer_name() == 'code') == (case in ('suffix', 'vector'))
+        assert (actual._producer_name() == 'code') == (case in ('suffix', 'vector', 'middle_broadcast'))
         assert_torch_rocm_tensor(actual)
         got = actual.float().cpu().numpy()
         p.sync()

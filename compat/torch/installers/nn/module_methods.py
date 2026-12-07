@@ -1781,8 +1781,20 @@ def _rocm_bfloat16_rms_state(nn, dispatch, kernels):
             or entries[0].dtypes != frozenset(('float16', 'bfloat16', 'float32'))):
         return None
     checks = [(registry, inference, entries)]
-    for key in (('nn.rms_norm.training', 'rocm'), ('nn.rms_norm.training', '*'),
-                ('nn.rms_norm.inference', '*')):
+    training = ('nn.rms_norm.training', 'rocm')
+    training_entries = registry.get(training)
+    if training_entries:
+        from jittor.backends.rocm.kernels import rms_norm_training
+        if (len(training_entries) != 1
+                or training_entries[0].implementation is not kernels._rms_norm_training
+                or training_entries[0].supports is not kernels._supports_rms_norm_training
+                or training_entries[0].runtime_modes is not None
+                or training_entries[0].dtypes != frozenset(('float16', 'bfloat16', 'float32'))):
+            return None
+        checks.extend((vars(rms_norm_training), name, getattr(rms_norm_training, name)) for name in (
+            'supports_training', '_supports', '_output_requires_grad'))
+    checks.append((registry, training, training_entries))
+    for key in (('nn.rms_norm.training', '*'), ('nn.rms_norm.inference', '*')):
         if registry.get(key):
             return None
         checks.append((registry, key, registry.get(key)))
