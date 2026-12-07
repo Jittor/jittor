@@ -1014,3 +1014,69 @@ def test_fused_rocm_training_hip_graph_replay():
         assert cap.refused is None and cap.stats['graph'] > 0, cap._graph_refused
     finally:
         cap.invalidate()
+
+
+@pytest.mark.parametrize('dtype,shape,groups,offset', [
+    ('float32', (2, 6, 5, 7), 3, 1),
+    ('float32', (2, 8, 32, 64), 4, 0),
+    ('float16', (3, 12, 13, 16), 4, 0),
+    ('bfloat16', (2, 6, 9, 9), 2, 1),
+])
+def test_group_norm_training_tiled_gradients(dtype, shape, groups, offset):
+    rng = np.random.default_rng(2891)
+    raw = rng.normal(size=int(np.prod(shape)) + offset).astype('float32')
+    x = jt.array(raw).cast(dtype)[offset:].reshape(shape).start_grad()
+    w, b = [jt.array(rng.normal(size=shape[1]).astype('float32')).cast(dtype) for _ in range(2)]
+    dy = jt.array(rng.normal(size=shape).astype('float32')).cast(dtype).stop_grad()
+    assert select_kernel('nn.group_norm.training', x, groups, w, b, 1e-5) is not None
+    y = jt.nn.group_norm(x, groups, w, b)
+    grads = jt.grad((y * dy).sum(), [x, w, b])
+    raw, scale, shift, seed = [t.float32().numpy() for t in (x, w, b, dy)]
+    h, inv = normalized(raw, 'group', groups)
+    g = (seed * scale.reshape(1, -1, 1, 1)).reshape(shape[0], groups, -1)
+    hg = h.reshape(g.shape)
+    dx = (inv * (g - g.mean(-1, keepdims=True) - hg * (g * hg).mean(-1, keepdims=True))).reshape(shape)
+    expected = [h * scale.reshape(1, -1, 1, 1) + shift.reshape(1, -1, 1, 1), dx,
+                (seed * h).sum((0, 2, 3)), seed.sum((0, 2, 3))]
+    tol = {'float32': 5e-5, 'float16': .003, 'bfloat16': .02}[dtype]
+    for actual, wanted in zip((y, *grads), expected):
+        actual.sync()
+        assert actual.location() == 'device' and actual.dtype == x.dtype
+        np.testing.assert_allclose(actual.float32().numpy(), wanted, rtol=tol, atol=tol)
+
+
+def test_group_norm_training_higher_derivative_and_graph():
+    from jittor._runtime.dispatch import override_kernel
+    rng = np.random.default_rng(2892)
+    shape = (2, 6, 5, 7)
+    w, b = [jt.array(rng.normal(size=6).astype('float32')).sync() for _ in range(2)]
+    seed, probe = [jt.array(rng.normal(size=shape).astype('float32')).stop_grad().sync() for _ in range(2)]
+
+    def train(x):
+        y = jt.nn.group_norm(x, 3, w, b)
+        return jt.grad((y * seed).sum(), [x, w, b])
+
+    raw = rng.normal(size=shape).astype('float32')
+    def second():
+        x = jt.array(raw)
+        dx, dw, db = train(x)
+        return [v.numpy() for v in jt.grad((dx * probe).sum() + dw.sum() * .125 + db.sum(), [x, w])]
+
+    actual = second()
+    with override_kernel('nn.group_norm.training', 'rocm', None):
+        expected = second()
+    for a, e in zip(actual, expected):
+        np.testing.assert_allclose(a, e, rtol=1e-4, atol=1e-4)
+
+    cap = jt.capture_step(train, record=True)
+    try:
+        for _ in range(6):
+            raw = rng.normal(size=shape).astype('float32')
+            grads = cap(jt.array(raw))
+            with override_kernel('nn.group_norm.training', 'rocm', None):
+                ref = train(jt.array(raw))
+            for a, e in zip(grads, ref):
+                np.testing.assert_allclose(a.numpy(), e.numpy(), rtol=5e-5, atol=5e-5)
+        assert cap.refused is None and cap.stats['graph'] > 0, cap._graph_refused
+    finally:
+        cap.invalidate()

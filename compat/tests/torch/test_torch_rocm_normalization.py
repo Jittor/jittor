@@ -1008,3 +1008,41 @@ def test_rocm_modulated_layer_norm_broadcast_and_pitched_views(mixed, one_plus):
         ref = (norm * (1 + scale if one_plus else scale) + shift).bfloat16()
         assert y.sync().location() == 'device' and y.dtype == x.dtype and not y.requires_grad
         np.testing.assert_allclose(y.float().cpu().numpy(), ref.float().cpu().numpy(), rtol=.008, atol=.001)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float16, torch.bfloat16])
+def test_rocm_group_norm_training_module_and_function(dtype):
+    rng = np.random.default_rng(2893)
+    shape = (2, 12, 9, 11)
+    raw = rng.normal(size=shape).astype('float32')
+    seed = torch.tensor(rng.normal(size=shape).astype('float32'), device='cuda', dtype=dtype)
+    layer = torch.nn.GroupNorm(3, 12, device='cuda', dtype=dtype)
+    with torch.no_grad():
+        layer.weight.copy_(torch.tensor(rng.normal(size=12).astype('float32'), device='cuda', dtype=dtype))
+        layer.bias.copy_(torch.tensor(rng.normal(size=12).astype('float32'), device='cuda', dtype=dtype))
+
+    def run(module):
+        x = torch.tensor(raw, device='cuda', dtype=dtype, requires_grad=True)
+        assert select_kernel('nn.group_norm.training', x, 3, layer.weight, layer.bias, layer.eps) is not None
+        y = layer(x) if module else torch.nn.functional.group_norm(x, 3, layer.weight, layer.bias, layer.eps)
+        grads = torch.autograd.grad(y, (x, layer.weight, layer.bias), seed)
+        for v in (y, *grads):
+            assert_torch_rocm_tensor(v)
+        return [v.float().detach().cpu().numpy() for v in (y, *grads)]
+
+    actual = run(True)
+    functional = run(False)
+    for a, e in zip(actual, functional):
+        np.testing.assert_array_equal(a, e)
+    x = torch.tensor(raw, device='cuda', dtype=dtype).float().cpu().numpy().astype('float64')
+    d = seed.float().cpu().numpy().astype('float64')
+    w, b = [v.detach().float().cpu().numpy().reshape(1, -1, 1, 1) for v in (layer.weight, layer.bias)]
+    z = x.reshape(2, 3, -1)
+    z = z - z.mean(-1, keepdims=True)
+    r = 1 / np.sqrt((z*z).mean(-1, keepdims=True) + layer.eps)
+    h = (z*r).reshape(shape)
+    g, hg = (d*w).reshape(2, 3, -1), h.reshape(2, 3, -1)
+    dx = (r * (g - g.mean(-1, keepdims=True) - hg*(g*hg).mean(-1, keepdims=True))).reshape(shape)
+    tol = {torch.float32: 5e-5, torch.float16: .003, torch.bfloat16: .02}[dtype]
+    for a, e in zip(actual, (h*w+b, dx, (d*h).sum((0,2,3)), d.sum((0,2,3)))):
+        np.testing.assert_allclose(a, e, rtol=tol, atol=tol)

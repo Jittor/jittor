@@ -507,6 +507,12 @@ def group_norm(x,
     assert C % num_groups == 0
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    if _output_requires_grad(x, weight, bias):
+        training = _select_kernel('nn.group_norm.training', x, num_groups, weight, bias, eps)
+        if training is not None:
+            fast = training(x, num_groups, weight, bias, eps)
+            if fast is not None:
+                return fast
     backend = _backend_hooks.group_norm_cuda or _group_norm_cuda
     fast = _restore_half_dtype(backend(x, num_groups, weight, bias, eps), x)
     if fast is not None:

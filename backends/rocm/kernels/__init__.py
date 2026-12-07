@@ -141,6 +141,7 @@ _KERNEL_SPECS = (
     ('conv3d', _conv3d, _supports_conv3d, _FLOATING, 100),
     ('conv_transpose2d', ('convolution_transpose', 'conv_transpose2d'), ('convolution_transpose', 'supported'), _FLOATING, 100),
     ('conv_transpose3d', ('convolution_transpose', 'conv_transpose3d'), ('convolution_transpose', 'supported3d'), _FLOATING, 100),
+    ('nn.group_norm.training', ('group_norm', 'training_group_norm'), ('group_norm', 'supports_training'), _FP16_BF16_FP32, 100),
     ('nn.group_norm', _group_norm, _supports_group_norm, _FP16_BF16_FP32, 100),
     ('nn.group_norm', ('group_norm', 'dense_group_norm'), ('group_norm', 'supports_dense'), {'float16'}, 105),
     # Sparse wide rows benefit from segmented statistics first.

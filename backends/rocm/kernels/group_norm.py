@@ -1,4 +1,4 @@
-"""Specialized FP16 GroupNorm inference kernels (dense channel-tiled and segmented wide-row) for HIP."""
+"""HIP GroupNorm inference and channel-tiled training kernels."""
 from functools import lru_cache
 import math
 
@@ -330,3 +330,325 @@ def wide_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
     y = build('')
     offer_activation(y, build)
     return y
+
+
+# Training uses channel-aligned spatial tiles so both group and affine
+# reductions can reuse the same partials without atomics or full-size scratch.
+_TRAIN_HEADER = r'''
+#include <hip/hip_runtime.h>
+namespace jittor {
+constexpr int tile = 1024;
+constexpr int threads = 128;
+template<class T, int N> struct alignas(N == 1 ? alignof(T) : 16) GroupTrainPack { T values[N]; };
+__device__ static float2 group_pair_sum(float2 v, float2* scratch) {
+    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
+    for (int d = warpSize / 2; d; d /= 2) {
+        v.x += __shfl_down(v.x, d, warpSize);
+        v.y += __shfl_down(v.y, d, warpSize);
+    }
+    if (!lane) scratch[wave] = v;
+    __syncthreads();
+    v = {0.f, 0.f};
+    for (int i = 0; i < threads / warpSize; ++i) {
+        v.x += scratch[i].x; v.y += scratch[i].y;
+    }
+    __syncthreads();  // All waves have consumed the LDS partials.
+    return v;
+}
+}
+'''
+
+_TRAIN_FORWARD = r'''
+template<int Pack>
+__global__ __launch_bounds__(threads) static void gn_train_partial(const in0_type* x,
+        float* partial, int spatial, int tiles, int cpg) {
+    const int plane = blockIdx.x / tiles, t = blockIdx.x % tiles;
+    const int begin = t * tile, end = min(begin + tile, spatial);
+    const float anchor = float(x[(plane / cpg) * cpg * spatial]);
+    float2 v = {0.f, 0.f};
+    using P = GroupTrainPack<in0_type, Pack>;
+    for (int i = begin + threadIdx.x * Pack; i < end; i += threads * Pack) {
+        const P p = *reinterpret_cast<const P*>(x + plane * spatial + i);
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k) {
+            float d = float(p.values[k]) - anchor;
+            v.x += d; v.y = fmaf(d, d, v.y);
+        }
+    }
+    __shared__ float2 scratch[8];
+    v = group_pair_sum(v, scratch);
+    if (!threadIdx.x) {
+        partial[2 * blockIdx.x] = v.x;
+        partial[2 * blockIdx.x + 1] = v.y;
+    }
+    return;
+}
+__global__ __launch_bounds__(threads) static void gn_train_stats(const in0_type* x,
+        const float* partial, float* stats, int width, int parts, float eps) {
+    float2 v = {0.f, 0.f};
+    for (int i = threadIdx.x; i < parts; i += threads) {
+        v.x += partial[2 * (blockIdx.x * parts + i)];
+        v.y += partial[2 * (blockIdx.x * parts + i) + 1];
+    }
+    __shared__ float2 scratch[8];
+    v = group_pair_sum(v, scratch);
+    float center = v.x / width;
+    float variance = fmaf(-center, center, v.y / width);
+    if (variance <= .03125f * (v.y / width)) {
+        // Recover accurately when the first sample is an outlier relative
+        // to the variance. All waves enter the same block-wide reduction.
+        float anchor = float(x[blockIdx.x * width]);
+        float sum = 0.f;
+        for (int i = threadIdx.x; i < width; i += threads) {
+            float d = (float(x[blockIdx.x * width + i]) - anchor) - center;
+            sum = fmaf(d, d, sum);
+        }
+        variance = group_pair_sum({sum, 0.f}, scratch).x / width;
+    }
+    if (!threadIdx.x) {
+        stats[2 * blockIdx.x] = center;
+        stats[2 * blockIdx.x + 1] = rsqrtf(variance + eps);
+    }
+    return;
+}
+template<int Pack>
+__global__ __launch_bounds__(threads) static void gn_train_apply(const in0_type* x,
+        const in1_type* w, const in2_type* b, const float* stats,
+        out0_type* y, int spatial, int tiles, int channels, int cpg) {
+    int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, row = plane / cpg;
+    float anchor = float(x[row * cpg * spatial]);
+    float center = stats[2 * row], inv = stats[2 * row + 1];
+    float scale = float(w[plane % channels]), shift = float(b[plane % channels]);
+    using P = GroupTrainPack<in0_type, Pack>;
+    using Q = GroupTrainPack<out0_type, Pack>;
+    for (int i = t * tile + threadIdx.x * Pack; i < min((t + 1) * tile, spatial); i += threads * Pack) {
+        int j = plane * spatial + i;
+        P p = *reinterpret_cast<const P*>(x + j);
+        Q q;
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k)
+            q.values[k] = out0_type(((float(p.values[k]) - anchor) - center) * inv * scale + shift);
+        *reinterpret_cast<Q*>(y + j) = q;
+    }
+    return;
+}
+'''
+_TRAIN_FORWARD_LAUNCH = r'''
+int spatial = in0->num / (in0->shape[0] * in0->shape[1]);
+int channels = in0->shape[1], cpg = channels / int(data["groups"]);
+int tiles = (spatial + tile - 1) / tile, planes = in0->num / spatial;
+constexpr int pack = 16 / sizeof(in0_type);
+bool aligned = spatial % pack == 0 && ((reinterpret_cast<uintptr_t>(in0_p) |
+    reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0;
+if (aligned) gn_train_partial<pack><<<planes * tiles, threads>>>(in0_p, out1_p, spatial, tiles, cpg);
+else gn_train_partial<1><<<planes * tiles, threads>>>(in0_p, out1_p, spatial, tiles, cpg);
+gn_train_stats<<<planes / cpg, threads>>>(in0_p, out1_p, out2_p, spatial * cpg,
+    tiles * cpg, float(data["eps"]));
+if (aligned) gn_train_apply<pack><<<planes * tiles, threads>>>(in0_p, in1_p, in2_p, out2_p, out0_p,
+    spatial, tiles, channels, cpg);
+else gn_train_apply<1><<<planes * tiles, threads>>>(in0_p, in1_p, in2_p, out2_p, out0_p,
+    spatial, tiles, channels, cpg);
+CHECK(hipGetLastError() == hipSuccess);
+'''
+
+_TRAIN_BACKWARD = r'''
+template<int Pack>
+__global__ __launch_bounds__(threads) static void gn_grad_partial(const in0_type* x,
+        const in1_type* dy, const float* stats, float* partial,
+        int spatial, int tiles, int cpg) {
+    int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, row = plane / cpg;
+    float anchor = float(x[row * cpg * spatial]);
+    float center = stats[2 * row], inv = stats[2 * row + 1];
+    float2 v = {0.f, 0.f};
+    using P = GroupTrainPack<in0_type, Pack>;
+    using D = GroupTrainPack<in1_type, Pack>;
+    for (int i = t * tile + threadIdx.x * Pack; i < min((t + 1) * tile, spatial); i += threads * Pack) {
+        int j = plane * spatial + i;
+        const P p = *reinterpret_cast<const P*>(x + j);
+        const D d = *reinterpret_cast<const D*>(dy + j);
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k) {
+            float h = ((float(p.values[k]) - anchor) - center) * inv;
+            float g = float(d.values[k]);
+            v.x += g; v.y = fmaf(g, h, v.y);
+        }
+    }
+    __shared__ float2 scratch[8];
+    v = group_pair_sum(v, scratch);
+    if (!threadIdx.x) {
+        partial[2 * blockIdx.x] = v.x;
+        partial[2 * blockIdx.x + 1] = v.y;
+    }
+    return;
+}
+__global__ __launch_bounds__(threads) static void gn_grad_group(const float* partial,
+        const in2_type* w, float* sums, int spatial, int tiles, int channels, int cpg) {
+    int row = blockIdx.x, parts = cpg * tiles;
+    float2 v = {0.f, 0.f};
+    for (int i = threadIdx.x; i < parts; i += threads) {
+        float scale = float(w[(row * cpg + i / tiles) % channels]);
+        int j = 2 * (row * parts + i);
+        v.x = fmaf(scale, partial[j], v.x);
+        v.y = fmaf(scale, partial[j+1], v.y);
+    }
+    __shared__ float2 scratch[8];
+    v = group_pair_sum(v, scratch);
+    if (!threadIdx.x) {
+        sums[2 * row] = v.x / (spatial * cpg);
+        sums[2 * row + 1] = v.y / (spatial * cpg);
+    }
+    return;
+}
+__global__ __launch_bounds__(threads) static void gn_grad_affine(const float* partial,
+        out1_type* dw, out2_type* db, int tiles, int channels, int batch) {
+    int c = blockIdx.x;
+    float2 v = {0.f, 0.f};
+    for (int i = threadIdx.x; i < batch * tiles; i += threads) {
+        int j = 2 * ((i / tiles * channels + c) * tiles + i % tiles);
+        v.x += partial[j]; v.y += partial[j+1];
+    }
+    __shared__ float2 scratch[8];
+    v = group_pair_sum(v, scratch);
+    if (!threadIdx.x) { db[c] = out2_type(v.x); dw[c] = out1_type(v.y); }
+    return;
+}
+template<int Pack>
+__global__ __launch_bounds__(threads) static void gn_grad_apply(const in0_type* x,
+        const in1_type* dy, const in2_type* w, const float* stats, const float* sums,
+        out0_type* dx, int spatial, int tiles, int channels, int cpg) {
+    int plane = blockIdx.x / tiles, t = blockIdx.x % tiles, row = plane / cpg;
+    float anchor = float(x[row * cpg * spatial]);
+    float center = stats[2 * row], inv = stats[2 * row + 1];
+    float scale = float(w[plane % channels]);
+    float a = sums[2 * row], b = sums[2 * row + 1];
+    using P = GroupTrainPack<in0_type, Pack>;
+    using D = GroupTrainPack<in1_type, Pack>;
+    using Q = GroupTrainPack<out0_type, Pack>;
+    for (int i = t * tile + threadIdx.x * Pack; i < min((t + 1) * tile, spatial); i += threads * Pack) {
+        int j = plane * spatial + i;
+        const P p = *reinterpret_cast<const P*>(x + j);
+        const D d = *reinterpret_cast<const D*>(dy + j);
+        Q q;
+        #pragma unroll
+        for (int k = 0; k < Pack; ++k) {
+            float h = ((float(p.values[k]) - anchor) - center) * inv;
+            q.values[k] = out0_type(inv * (float(d.values[k]) * scale - a - h * b));
+        }
+        *reinterpret_cast<Q*>(dx + j) = q;
+    }
+    return;
+}
+'''
+_TRAIN_BACKWARD_LAUNCH = r'''
+int spatial = in0->num / (in0->shape[0] * in0->shape[1]);
+int channels = in0->shape[1], cpg = channels / int(data["groups"]);
+int tiles = (spatial + tile - 1) / tile, planes = in0->num / spatial;
+constexpr int pack = sizeof(in0_type) == sizeof(in1_type) ? 16 / sizeof(in0_type) : 1;
+bool aligned = spatial % pack == 0 && ((reinterpret_cast<uintptr_t>(in0_p) |
+    reinterpret_cast<uintptr_t>(in1_p) | reinterpret_cast<uintptr_t>(out0_p)) & 15) == 0;
+if (aligned) gn_grad_partial<pack><<<planes * tiles, threads>>>(in0_p, in1_p, in3_p, out3_p, spatial, tiles, cpg);
+else gn_grad_partial<1><<<planes * tiles, threads>>>(in0_p, in1_p, in3_p, out3_p, spatial, tiles, cpg);
+gn_grad_group<<<planes / cpg, threads>>>(out3_p, in2_p, out4_p, spatial, tiles, channels, cpg);
+gn_grad_affine<<<channels, threads>>>(out3_p, out1_p, out2_p, tiles, channels, in0->shape[0]);
+if (aligned) gn_grad_apply<pack><<<planes * tiles, threads>>>(in0_p, in1_p, in2_p, in3_p, out4_p, out0_p,
+    spatial, tiles, channels, cpg);
+else gn_grad_apply<1><<<planes * tiles, threads>>>(in0_p, in1_p, in2_p, in3_p, out4_p, out0_p,
+    spatial, tiles, channels, cpg);
+CHECK(hipGetLastError() == hipSuccess);
+'''
+
+
+_TRAIN_FORWARD_HEADER = _TRAIN_HEADER + '\nnamespace jittor {\n' + _TRAIN_FORWARD + '\n}'
+_TRAIN_BACKWARD_HEADER = _TRAIN_HEADER + '\nnamespace jittor {\n' + _TRAIN_BACKWARD + '\n}'
+
+
+def supports_training(x, groups, weight, bias, eps):
+    return (isinstance(x, jt.Var) and x.ndim >= 2 and not jt.flags.amp_reg
+            and dtype_name(x.dtype) in ('float32', 'float16', 'bfloat16')
+            and type(groups) is int and 0 < groups <= x.shape[1] and x.shape[1] % groups == 0
+            and 0 < x.numel() <= 2**30 and math.prod(x.shape[2:]) >= 32
+            and all(isinstance(v, jt.Var) and v.dtype == x.dtype and tuple(v.shape) == (x.shape[1],)
+                    for v in (weight, bias))
+            and _output_requires_grad(x, weight, bias)
+            and type(eps) in (float, int) and 2.0**-126 <= eps < 3.402823466e38)
+
+
+def _training_shapes(x, groups):
+    spatial = math.prod(x.shape[2:])
+    return (x.shape[0] * x.shape[1] * ((spatial + 1023) // 1024), 2), (x.shape[0] * groups, 2)
+
+
+class _GroupBackward(jt.Function):
+    def __init__(self, groups, eps):
+        self.groups, self.eps = groups, eps
+
+    def execute(self, x, dy, weight, stats):
+        self.saved = x, dy, weight
+        partial, rows = _training_shapes(x, self.groups)
+        outputs = jt.code([x.shape, weight.shape, weight.shape, partial, rows],
+                          [x.dtype, weight.dtype, weight.dtype, 'float32', 'float32'],
+                          [x, dy, weight, stats], cuda_header=_TRAIN_BACKWARD_HEADER,
+                          cuda_src=_TRAIN_BACKWARD_LAUNCH, data={'groups': self.groups}, backend='rocm')
+        return outputs[:3]
+
+    def grad(self, u, a, b):
+        # Differentiate the VJP for higher-order autograd; the saved statistics
+        # are detached and must not be used to differentiate the normalization.
+        x, dy, w = self.saved
+        shape = (x.shape[0], self.groups, -1)
+        affine = (1, x.shape[1]) + (1,) * (x.ndim - 2)
+        axes = (0,) + tuple(range(2, x.ndim))
+        with jt.enable_grad(), jt.flag_scope(amp_reg=0):
+            z = x.float32().reshape(shape)
+            d = dy.float32()
+            c = z - z.mean(-1, keepdims=True)
+            r = (c.sqr().mean(-1, keepdims=True) + self.eps).rsqrt()
+            h = c * r
+            def avg(v):
+                return v.mean(-1, keepdims=True)
+            def project(v):
+                return r * (v - avg(v) - h * avg(v * h))
+            g = (d * w.float32().reshape(affine)).reshape(shape)
+            gx = gd = gw = None
+            if u is not None:
+                u = u.float32().reshape(shape)
+                gh, uh = avg(g * h), avg(u * h)
+                gx = project(-r * (u * gh + g * uh)) - r.sqr() * h * avg(u * (g - avg(g) - h * gh))
+                t = project(u).reshape(x.shape)
+                gd = t * w.float32().reshape(affine)
+                gw = (t * d).sum(axes).cast(w.dtype)
+            if a is not None:
+                term = project((d * a.float32().reshape(affine)).reshape(shape))
+                gx = term if gx is None else gx + term
+                term = h.reshape(x.shape) * a.float32().reshape(affine)
+                gd = term if gd is None else gd + term
+            if b is not None:
+                term = b.float32().reshape(affine).broadcast(x.shape)
+                gd = term if gd is None else gd + term
+        return (gx.reshape(x.shape).cast(x.dtype) if gx is not None else None,
+                gd.cast(dy.dtype) if gd is not None else None, gw, None)
+
+
+class _GroupTraining(jt.Function):
+    def __init__(self, groups, eps):
+        self.groups, self.eps = groups, eps
+
+    def execute(self, x, weight, bias):
+        self.saved = x, weight
+        partial, rows = _training_shapes(x, self.groups)
+        y, _, stats = jt.code([x.shape, partial, rows], [x.dtype, 'float32', 'float32'],
+                              [x, weight, bias], cuda_header=_TRAIN_FORWARD_HEADER,
+                              cuda_src=_TRAIN_FORWARD_LAUNCH,
+                              data={'groups': self.groups, 'eps': self.eps}, backend='rocm')
+        self.stats = stats.stop_grad()
+        return y
+
+    def grad(self, dy):
+        x, weight = self.saved
+        return _GroupBackward(self.groups, self.eps)(x, dy.contiguous(), weight, self.stats)
+
+
+def training_group_norm(x, groups, weight, bias, eps):
+    if not supports_training(x, groups, weight, bias, eps):
+        return None
+    return _GroupTraining(groups, float(eps))(x.contiguous(), weight.contiguous(), bias.contiguous())

@@ -386,7 +386,7 @@ def test_inference_kernels_register_without_importing_tensor_implementations(mon
         'nn.softmax',
         'nn.softmax', 'nn.cross_entropy.rows', 'conv2d',
         'conv2d', 'conv3d', 'conv_transpose2d', 'conv_transpose3d',
-        'nn.group_norm', 'nn.group_norm', 'nn.group_norm', 'nn.layer_norm.inference',
+        'nn.group_norm.training', 'nn.group_norm', 'nn.group_norm', 'nn.group_norm', 'nn.layer_norm.inference',
         'nn.layer_norm.training', 'nn.add_layer_norm.amp_training',
         'nn.layer_norm.modulated', 'nn.layer_norm.modulated.mixed',
         'nn.batch_norm.training.statistics',
