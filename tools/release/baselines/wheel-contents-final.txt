@@ -1,10 +1,10 @@
 # Jittor wheel contents baseline (SHA-256 and exact archive member paths)
 # source-wheel: jittor-2.0.2-py3-none-any.whl
-# source-wheel-sha256: 156cd730ec25dddc0553022bca1660bd634e11a76cc4c819e6139b6770dc8652
+# source-wheel-sha256: 4d25701be38b327972ca6c21fa207e09e98abb36bb8d76eaca1306c525a3878e
 # entries: 1410
 # Regenerate only after reviewing every path and content change.
 f3c7bffab18807439f8978b02b09507ddee012b2ceca5516d23dc6cc3a6ff5ba  jittor-2.0.2.dist-info/METADATA
-a8f3914070f94793227b9ad7bef8165bd551314690c7adddb07f6a8cf7428bc6  jittor-2.0.2.dist-info/RECORD
+1c963d18a8676e6660987423bdc298e375d01285d74d6b74d7efbdea5a89aad9  jittor-2.0.2.dist-info/RECORD
 2b6eb4118ce7cd7b09601406aa623c553c4476265836f0d9c16f5c061f7efcc0  jittor-2.0.2.dist-info/WHEEL
 435a22ada7651633d681246096725d6b8a5d15b729df61706c5637cbc58c39c7  jittor-2.0.2.dist-info/entry_points.txt
 8b18f18c9c43b17e6e2bcdefc8df9d423c12e6769d5d13cf6a46fed31e7e1666  jittor-2.0.2.dist-info/licenses/LICENSE.txt
@@ -829,7 +829,7 @@ c146a9bbd647d920dd0dc0947a311dd3c2752ba9f659af22e55840897bff9d55  jittor/nn/func
 f52da97988fa8ff4c4b396906dc5904670b2e417c4191e61c2e9666d8d8c076f  jittor/nn/functional/pooling/_checks.py
 f8b3f02374d6801dd5551b19a9e879f11a07b1b384dea9038a4e3ea65c047b17  jittor/nn/functional/pooling/_state.py
 1aca9439f47af4186922cd07997a70cf97cb302445d9981b80970b6e455e0e3f  jittor/nn/functional/pooling/adaptive.py
-ec005f980ed9ff10fe7d2e965d4f964b125886288dd531debde36e4cf798d79f  jittor/nn/functional/pooling/average.py
+b2861b6d55a39679bb8e00bb3976850cb6e5c535270c473fc09e444fd7b9b2df  jittor/nn/functional/pooling/average.py
 d50fe7cec78b60c75d8d08019641cddd9b226a6e28770f373b3d277af57ded11  jittor/nn/functional/pooling/core_2d.py
 71e5c7484799510a9bee5685a7abd7ae42840c8926e5d255d40a2dfc467cceb2  jittor/nn/functional/pooling/core_3d.py
 f69a166ea5ae23b54395c4c6d5022ce029911b1f792ddebd5de8c8a1505d3377  jittor/nn/functional/pooling/entrypoints.py
