@@ -77,7 +77,10 @@ def test_bias_rounding_is_inside_linear_and_residual_remains_an_original_separat
     assert "BFloat16MatmulAccumulatorACL.apply" in code
     assert "residual" not in [arg.arg for arg in function.args.args]
     # Original shared operator still validates shapes before calling the selected accumulator.
-    native = ast.unparse(_function(_tree("python/jittor/nn/functional/linear.py"), "linear"))
+    tree = _tree("python/jittor/nn/functional/linear.py")
+    public = ast.unparse(_function(tree, "linear"))
+    assert "return _unpacked_linear(x, weight, bias)" in public
+    native = ast.unparse(_function(tree, "_unpacked_linear"))
     assert native.index("_check_matmul_shapes(") < native.index("return accumulator_kernel(")
 
 

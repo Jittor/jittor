@@ -446,6 +446,9 @@ BACKEND_GRAD_COVERAGE = (
     ("backends/acl/kernels/ops/arg_reduce_op.py", "ArgReduceACL",
      "tests/backends/acl/test_acl.py::TestACL::test_float_arg_reduce_backward_runs_on_acl",
      "npu_hardware"),
+    ("backends/acl/kernels/ops/matmul_op.py", "BFloat16MatmulAccumulatorACL",
+     "tests/backends/acl/test_acl_bfloat16_linear_bias.py::test_first_gradients_keep_native_bfloat16_rounding",
+     "npu_hardware"),
     # `BmmACL` used to carry the ACL batched product's gradient as a
     # `jt.Function`. Both products are the core `MappedMatmulOp` now
     # (`src/ops/composite/mapped_matmul_op.cc`), whose gradient is C++ in the
