@@ -39,6 +39,39 @@ def test_linear_preserves_fp32_bias_and_all_gradients_on_views(dtype, rows):
         _check(db, g.sum(0), dtype)
 
 
+def test_fp32_linear_bias_vjp_uses_live_cotangent_in_hip_graph():
+    rng = np.random.default_rng(89)
+    batch, rows, inner, cols = 3, 701, 17, 577
+    a, w, b = (rng.integers(-3, 4, shape).astype('float32') / 64 for shape in
+               [(batch, rows, inner), (cols, inner), (cols,)])
+
+    def gpu(raw, grad=False):
+        return torch.tensor(raw, device='cuda', requires_grad=grad)
+
+    x = gpu(np.swapaxes(a, 0, 1).copy()).transpose(0, 1).requires_grad_()
+    weight, bias = gpu(w, True), gpu(b, True)
+    shape = (batch, rows, cols)
+
+    def forward_and_vjp(seed):
+        y = torch.nn.functional.linear(x, weight, bias)
+        return y, *torch.autograd.grad(y, (x, weight, bias), seed)
+
+    with jt.flag_scope(auto_graph_replay=0, amp_reg=0, float32_matmul_precision='highest'):
+        runner = jt.capture_step(forward_and_vjp, record=True)
+        try:
+            for _ in range(6):
+                g = rng.integers(-3, 4, shape).astype('float32') / 64
+                y, dx, dw, db = runner(gpu(g))
+                _check(y, a @ w.T + b, torch.float32)
+                _check(dx, g @ w, torch.float32)
+                _check(dw, g.reshape(-1, cols).T @ a.reshape(-1, inner), torch.float32)
+                _check(db, g.sum((0, 1)), torch.float32)
+            assert runner.refused is None
+            assert runner.stats['graph'] > 0, runner._graph_refused
+        finally:
+            runner.invalidate()
+
+
 @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
 def test_mixed_matmul_and_torch_linear_hip_graph_replay(dtype):
     rng = np.random.default_rng(73)
