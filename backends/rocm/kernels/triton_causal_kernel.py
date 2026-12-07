@@ -65,8 +65,15 @@ def fused_attention(Q, K, V, O, length, dim, group, log2_scale,
             valid = valid & (m[:, None] >= n[None, :])
         score = tl.where(valid, score, float("-inf"))
         new_max = tl.maximum(row_max, tl.max(score, 1))
-        alpha = tl.math.exp2(row_max - new_max)
-        prob = tl.math.exp2(score - new_max[:, None])
+        norm_max = new_max
+        if BN == 32 and not KEY_LENGTH:
+            # Splitting the first logical 64-key tile must not introduce
+            # -Inf - -Inf if only its first half lacks a finite score.
+            # Keep the running max at -Inf: an entirely -Inf logical tile
+            # still produces NaN when the second half is processed.
+            norm_max = tl.where((start_n == 0) & (new_max == float('-inf')), 0., new_max)
+        alpha = tl.math.exp2(row_max - norm_max)
+        prob = tl.math.exp2(score - norm_max[:, None])
         v = tl.load(V + kv_base + n[:, None] * row_stride + dd[None, :],
                     mask=(n[:, None] < key_length) & (dd[None, :] < dim), other=0)
         accum = accum * alpha[:, None] + tl.dot(prob.to(v.dtype), v)

@@ -124,7 +124,7 @@ def _geometry(query, key, value, attn_mask, dropout_p, is_causal, scale,
     rectangular = length != lk
     # Start with compact, unmasked K/V and vectorizable channels. Causal
     # rectangles retain the existing top-left/bottom-right dispatch rules.
-    if rectangular and (is_causal or not 64 <= lk <= 256 or lk * 2 > length
+    if rectangular and (is_causal or not 64 <= lk <= 512 or lk * 2 > length
                         or dim < 32 or dim % 8):
         return None
     short = (not rectangular and not is_causal and h == hk and 64 <= length <= 256
@@ -265,9 +265,13 @@ def _artifact(dim_tile, dtype, visit, causal, aligned_length, exact_dim, static_
         return None
     triton, target, backend, ASTSource, env_vars, cache_key, HSACOError, kernel_fn = state
     bm = 32 if short_tile else 64
-    # Compact K/V sequences benefit from a smaller key tile. Keep the
-    # established square schedule and causal nonfinite traversal unchanged.
-    bn = short_tile or (32 if key_length else 64)
+    # A padded 128-wide tile carries the large output accumulator plus
+    # dimension masks. Halving BN reduces the live VGPR footprint there.
+    # At exact width, K/V reuse wins even with the causal mask. BN still
+    # divides VISIT, so masked nonfinite V in the last logical tile is
+    # visited in the same way when the physical tile is narrowed.
+    narrow_k = key_length or (dim_tile == 128 and not exact_dim)
+    bn = short_tile or (32 if narrow_k else 64)
     signature = {name: '*bf16' if dtype == 'bfloat16' else '*fp16' for name in ('Q','K','V','O')}
     if short_tile:
         from .triton_causal_kernel import fused_short_attention as kernel_fn

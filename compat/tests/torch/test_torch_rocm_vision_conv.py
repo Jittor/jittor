@@ -75,6 +75,32 @@ def test_native_module_builds_same_kernel_without_python_provider(kind, strided)
         np.testing.assert_allclose(actual.cpu().numpy(), expected, rtol=2e-5, atol=3e-6)
 
 
+@pytest.mark.parametrize('spatial,channels_per_group', [(4096, 4), (2050, 8)])
+def test_torch_dense_half_group_norm_and_silu(spatial, channels_per_group):
+    from jittor.backends.rocm.kernels import group_norm
+    groups = 32
+    shape = (5, groups * channels_per_group, 1, spatial)
+    rng = np.random.default_rng(845)
+    raw = rng.normal(size=shape).astype(np.float16)
+    raw[0, :channels_per_group] += np.float16(1000)
+    flat = raw.reshape(shape[0], groups, -1).astype(np.float64)
+    centered = flat - flat.mean(-1, keepdims=True)
+    normalized = centered / np.sqrt((centered**2).mean(-1, keepdims=True) + 1e-5)
+    with torch.no_grad():
+        x = torch.tensor(raw, device='cuda', dtype=torch.float16)
+        weight = torch.full((shape[1],), .75, device='cuda', dtype=torch.float16)
+        bias = torch.full((shape[1],), .125, device='cuda', dtype=torch.float16)
+        assert group_norm.supports_dense(x, groups, weight, bias)
+        with mock.patch.object(group_norm, 'dense_group_norm', wraps=group_norm.dense_group_norm) as used:
+            y = torch.nn.functional.silu(torch.nn.functional.group_norm(x, groups, weight, bias)).sync()
+            assert used.called
+        assert y.location() == 'device' and jt.core.dispatch_context([y])[0] == 'rocm'
+        assert y.dtype == torch.float16 and not y.requires_grad
+        rounded = (normalized.reshape(shape) * .75 + .125).astype(np.float16).astype(np.float64)
+        expected = (rounded / (1 + np.exp(-rounded))).astype(np.float16)
+        np.testing.assert_allclose(y.float().cpu().numpy(), expected, rtol=.002, atol=.0003)
+
+
 def test_native_layer_norm_keeps_the_vector_kernel_header():
     from jittor.backends.rocm.kernels import normalization
     raw = np.random.default_rng(242).normal(size=(4096, 260)).astype('float32')

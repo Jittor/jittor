@@ -171,6 +171,29 @@ def test_public_noncausal_default_and_math_policy(length,dim):
         np.testing.assert_array_equal(output.float().cpu().numpy(),actual)
 
 
+@pytest.mark.parametrize('length,keys,dim,dtype', [
+    (1024, 512, 72, torch.bfloat16), (1103, 415, 128, torch.float16),
+])
+def test_public_compact_cross_attention_and_math_dispatch(length, keys, dim, dtype):
+    require_hcu()
+    rng = np.random.default_rng(714)
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0, amp_reg=jt.amp_flags.disabled):
+        q, k, v = [torch.tensor(rng.normal(0, .5, (1, n, 4, dim)).astype('float32'),
+                               device='cuda', dtype=dtype).transpose(1, 2)
+                   for n in (length, keys, keys)]
+        with mock.patch.object(triton_causal, 'inference', wraps=triton_causal.inference) as provider:
+            result = torch.nn.functional.scaled_dot_product_attention(q, k, v).sync()
+            assert provider.called
+        assert result.location() == 'device' and jt.core.dispatch_context([result])[0] == 'rocm'
+        assert result.dtype == dtype and not result.requires_grad
+        assert result.transpose(1, 2).is_contiguous()
+        with sdpa_kernel(SDPBackend.MATH), mock.patch.object(
+                triton_causal, 'inference', side_effect=AssertionError('fused provider reached')):
+            expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        np.testing.assert_allclose(result.float().cpu().numpy(), expected.float().cpu().numpy(),
+                                   rtol=.02, atol=.002)
+
+
 def test_noncausal_explicit_flash_policy_is_not_claimed():
     q=torch.ones((1,1,769,64),device='cuda',dtype=torch.bfloat16)
     with torch.no_grad(),sdpa_kernel(SDPBackend.FLASH_ATTENTION), \

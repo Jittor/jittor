@@ -65,9 +65,15 @@ def _artifacts(dim,dtype,causal,root):
     from . import triton_flash_training_kernel as kernels
     narrow='*bf16' if dtype=='bfloat16' else '*fp16'
     result=[]
-    for fn,bm,bn in ((kernels.flash_attn_fwd_train,64,64),
+    # Unlike exact-width inference, training keeps runtime strides and
+    # saves row log-sum-exp. For a 128-wide head, a 32-key forward tile
+    # lowers VGPR demand without changing the causal traversal limit.
+    key_tile = 32 if dim == 128 else 64
+    for fn,bm,bn in ((kernels.flash_attn_fwd_train,64,key_tile),
                      (kernels.flash_attn_bwd_preprocess,64,0),
-                     (kernels.flash_attn_bwd_dkdv,32,64),
+                     # A smaller owner tile also halves both dK/dV
+                     # accumulators, avoiding private-memory spills.
+                     (kernels.flash_attn_bwd_dkdv,32,key_tile),
                      (kernels.flash_attn_bwd_dq,64,32)):
         constants=dict(D=dim,BM=bm)
         if bn:

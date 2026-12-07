@@ -34,8 +34,14 @@ def flash_attn_fwd_train(Q,K,V,O,L,M,N,H,G,QBS,QHS,QRS,KBS,KHS,KRS,VBS,VHS,VRS,S
             valid = valid & (m[:,None]>=n[None,:])
         s = tl.where(valid,s,float('-inf'))
         new = tl.maximum(mx,tl.max(s,1))
-        alpha = tl.math.exp2(mx-new)
-        p = tl.math.exp2(s-new[:,None])
+        norm_max = new
+        if BN == 32:
+            # Preserve normalization over the first logical 64-key tile
+            # when the first half has only -Inf scores.
+            split_first = (start == 0) & (end > BN)
+            norm_max = tl.where(split_first & (new == float('-inf')), 0., new)
+        alpha = tl.math.exp2(mx-norm_max)
+        p = tl.math.exp2(s-norm_max[:,None])
         acc = acc*alpha[:,None] + tl.dot(p.to(v.dtype),v)
         total = total*alpha + tl.sum(p,1)
         mx = new
@@ -107,7 +113,10 @@ def flash_attn_bwd_dkdv(Q,K,V,DO,L,DELTA,DK,DV,M,N,H,G,QBS,QHS,QRS,KBS,KHS,KRS,V
     dv=tl.full((BN,D),0,tl.float32)
     begin=0
     if CAUSAL:
-        begin=block*BN//BM*BM
+        # Keep the original 64-key tile's causal query traversal even
+        # when two independent owners now compute its dK/dV rows. A
+        # masked probability times nonfinite Q or dO can be observable.
+        begin=block*BN//64*64
     for g in range(G):
         h=hk*G+g
         bh=b*H+h

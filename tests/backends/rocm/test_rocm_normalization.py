@@ -697,11 +697,14 @@ def tensor(x):
     return jt.array(x.astype(np.float32)).float16()
 
 
-@pytest.mark.parametrize('shape,groups,silu', [
-    ((8, 64, 32, 128), 32, False),
-    ((8, 96, 33, 63), 24, True),
+@pytest.mark.parametrize('shape,groups,silu,offset', [
+    ((8, 64, 32, 128), 32, False, 0),       # 256-thread aligned row
+    ((8, 96, 33, 63), 24, True, 0),        # odd spatial stride
+    ((5, 128, 16, 256), 32, True, 0),     # wide stats, 128-bit channel packs
+    ((5, 128, 16, 256), 32, False, 1),    # misaligned wide input
+    ((5, 128, 25, 82), 32, False, 0),     # packed half2 but not 128-bit aligned
 ])
-def test_dense_group_norm_statistics_affine_and_activation(shape, groups, silu):
+def test_dense_group_norm_statistics_affine_and_activation(shape, groups, silu, offset):
     rng = np.random.default_rng(809)
     raw = rng.normal(size=shape).astype(np.float16)
     rows = raw.reshape(shape[0] * groups, -1)
@@ -719,7 +722,7 @@ def test_dense_group_norm_statistics_affine_and_activation(shape, groups, silu):
     w_raw[5 * cpg:6 * cpg] = 1
     b_raw[5 * cpg:6 * cpg] = -0.0
     wide = rows.astype(np.float64)
-    with np.errstate(invalid='ignore'):
+    with np.errstate(invalid='ignore', over='ignore'):
         centered = wide - wide.mean(-1, keepdims=True)
         normalized = centered / np.sqrt((centered * centered).mean(-1, keepdims=True) + 1e-5)
         ref = (normalized.reshape(shape) * w_raw.reshape(1, -1, 1, 1)
@@ -728,7 +731,10 @@ def test_dense_group_norm_statistics_affine_and_activation(shape, groups, silu):
             ref = (ref / (1 + np.exp(-ref))).astype(np.float16).astype(np.float32)
 
     with jt.no_grad(), forbid_backend_fallbacks():
-        x, w, b = map(tensor, (raw, w_raw, b_raw))
+        w, b = map(tensor, (w_raw, b_raw))
+        x = tensor(np.pad(raw.ravel(), (offset, 0))).sync()
+        x = (x[offset:] if offset else x).reshape(shape)
+        assert x._storage_offset() == offset
         assert select_kernel('nn.group_norm', x, groups, w, b, 1e-5).__name__ == '_group_norm_dense_group_norm'
         out = jt.nn.group_norm(x, groups, w, b, 1e-5)
         signed_zeros = ordinary_group_norm(x, groups, w, b, 1e-5).float32().numpy()

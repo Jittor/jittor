@@ -1292,6 +1292,7 @@ def require_hcu():
     ('float16', False, 256, 256, 128, 1),
     ('bfloat16', True, 512, 512, 64, 1),
     ('float16', True, 1024, 1024, 128, 2),
+    ('bfloat16', True, 193, 157, 128, 3),
 ])
 def test_hcu_flash_training(dtype, causal, m, n, d, group):
     from jittor.backends.rocm.kernels import triton_flash_training as flash
@@ -1444,6 +1445,29 @@ def test_hcu_nonfinite_causal_boundaries(length):
         assert np.isneginf(out[0,2,pos:,1]).all()
         np.testing.assert_array_equal(out[0,1,:,1:],1.)
         np.testing.assert_array_equal(out[0,2,:,2:],1.)
+
+
+@pytest.mark.parametrize('causal', [False, True])
+def test_hcu_split_first_key_tile_preserves_nonfinite_normalization(causal):
+    require_hcu()
+    shape = (1, 3, 512, 96)
+    keys = np.zeros(shape, dtype=np.float32)
+    keys[0, 0, :32, 0] = -np.inf
+    keys[0, 1, :64, 0] = -np.inf
+    keys[0, 2, :32, 0] = -np.inf
+    values = np.ones(shape, dtype=np.float32)
+    values[0, 2, 0, 0] = np.inf
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        q = jt.ones(shape, dtype='bfloat16')
+        k, v = (jt.array(x).bfloat16() for x in (keys, values))
+        out = triton_causal.inference(q, k, v, is_causal=causal, allow_reduced_precision=True)
+        got = materialize(out)
+        if causal:
+            assert np.isnan(got[0, 0, :32]).all()
+        np.testing.assert_array_equal(got[0, 0, 32 if causal else 0:], 1.)
+        assert np.isnan(got[0, 1]).all()
+        assert np.isnan(got[0, 2, :, 0]).all()
+        np.testing.assert_array_equal(got[0, 2, 32:, 1:], 1.)
 
 
 def test_hcu_guards_and_math_provider_independence(monkeypatch):
@@ -1602,6 +1626,8 @@ def test_hcu_noncausal_values_tail_and_layout(length,dim):
 @pytest.mark.parametrize('lq,lk,dim,group,token_major', [
     (768, 123, 72, 1, True),
     (617, 205, 64, 2, False),
+    (1024, 512, 96, 1, True),
+    (1009, 497, 128, 3, False),
 ])
 def test_hcu_rectangular_fused_attention(lq, lk, dim, group, token_major):
     require_hcu()
@@ -1629,6 +1655,30 @@ def test_hcu_rectangular_fused_attention(lq, lk, dim, group, token_major):
         weights /= weights.sum(axis=-1, keepdims=True)
         np.testing.assert_allclose(got, round_bf16(weights @ va.repeat(group, axis=1)),
                                    atol=.002, rtol=.01)
+
+
+def test_hcu_compact_key_limit_and_nonfinite_tail():
+    require_hcu()
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        q = jt.zeros((1, 4, 1024, 72), dtype='float16')
+        k = jt.zeros((1, 4, 513, 72), dtype='float16')
+        raw = np.ones((1, 4, 513, 72), dtype=np.float32)
+        raw[0, 0, 510, 0] = np.inf
+        raw[0, 1, 510, 1] = np.nan
+        raw[0, 2, 511:] = np.nan  # Outside the logical key length.
+        v = jt.array(raw).float16()
+        opts = dict(allow_reduced_precision=True)
+        assert not triton_causal.supported(q, k, v, **opts)
+        assert not triton_causal.supported(q[:, :, :-3], k[:, :, :511], v[:, :, :511], **opts)
+        out = triton_causal.inference(q, k[:, :, :511], v[:, :, :511], **opts)
+        assert out is not None
+        out.sync()
+        assert out.location() == 'device' and jt.core.dispatch_context([out])[0] == 'rocm'
+        assert str(out.dtype) == 'float16' and not out.requires_grad
+        got = out.float32().numpy()
+        assert np.isposinf(got[0, 0, :, 0]).all()
+        assert np.isnan(got[0, 1, :, 1]).all()
+        np.testing.assert_array_equal(got[0, 2:], 1.)
 
 
 @pytest.mark.parametrize('length,dim',[(512,64),(1101,64),(2048,128)])

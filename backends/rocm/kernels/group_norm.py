@@ -16,32 +16,42 @@ _DENSE_HEADER = r'''
 namespace jittor {
 struct alignas(16) GroupHalfPack { __half2 values[4]; };
 
+template<int Threads>
 __device__ static float2 gn_reduce(float2 value, float2* scratch) {
-    const int lane = threadIdx.x % 32;
-    const int subgroup = threadIdx.x / 32;
-    for (int offset = 16; offset; offset >>= 1) {
-        value.x += __shfl_down(value.x, offset, 32);
-        value.y += __shfl_down(value.y, offset, 32);
+    const int wave = warpSize;
+    const int lane = threadIdx.x % wave;
+    const int subgroup = threadIdx.x / wave;
+    for (int offset = wave / 2; offset; offset >>= 1) {
+        value.x += __shfl_down(value.x, offset, wave);
+        value.y += __shfl_down(value.y, offset, wave);
     }
     if (!lane) scratch[subgroup] = value;
     __syncthreads();
-    float2 total{0.f, 0.f};
-    for (int i = 0; i < 8; ++i) {
-        total.x += scratch[i].x;
-        total.y += scratch[i].y;
+    if (!subgroup) {
+        const int waves = Threads / wave;
+        value = lane < waves ? scratch[lane] : float2{0.f, 0.f};
+        for (int offset = waves / 2; offset; offset >>= 1) {
+            value.x += __shfl_down(value.x, offset, wave);
+            value.y += __shfl_down(value.y, offset, wave);
+        }
+        if (!lane) scratch[0] = value;
     }
     __syncthreads();
+    const float2 total = scratch[0];
+    __syncthreads();  // All waves must read the result before reusing scratch.
     return total;
 }
 
-__global__ static void gn_row_stats(const in0_type* input, float* stats, int width, float eps) {
+template<int Threads>
+__global__ __launch_bounds__(Threads) static void gn_row_stats(
+        const in0_type* input, float* stats, int width, float eps) {
     const auto* row = reinterpret_cast<const __half*>(input) + int64_t(blockIdx.x) * width;
     const int thread = threadIdx.x;
-    __shared__ float2 scratch[8];
+    __shared__ float2 scratch[Threads / 32];
     float2 moments[4] = {};
     if (!(width % 8) && !(reinterpret_cast<uintptr_t>(row) % 16)) {
         const auto* packed = reinterpret_cast<const GroupHalfPack*>(row);
-        for (int i = thread; i < width / 8; i += 256) {
+        for (int i = thread; i < width / 8; i += Threads) {
             const GroupHalfPack pack = packed[i];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -51,13 +61,13 @@ __global__ static void gn_row_stats(const in0_type* input, float* stats, int wid
             }
         }
     } else {
-        for (int i = thread; i < width; i += 256) {
+        for (int i = thread; i < width; i += Threads) {
             const float x = __half2float(row[i]);
             moments[0].x += x;
             moments[0].y = fmaf(x, x, moments[0].y);
         }
     }
-    const float2 total = gn_reduce({(moments[0].x + moments[1].x) + (moments[2].x + moments[3].x),
+    const float2 total = gn_reduce<Threads>({(moments[0].x + moments[1].x) + (moments[2].x + moments[3].x),
                                     (moments[0].y + moments[1].y) + (moments[2].y + moments[3].y)}, scratch);
     float center = total.x / width;
     const float average_square = total.y / width;
@@ -68,20 +78,21 @@ __global__ static void gn_row_stats(const in0_type* input, float* stats, int wid
         // magnify their rounding error. Keep the anchor separate in the output.
         anchor = __half2float(row[0]);
         float sum = 0.f;
-        for (int i = thread; i < width; i += 256) sum += __half2float(row[i]) - anchor;
-        center = gn_reduce({sum, 0.f}, scratch).x / width;
+        for (int i = thread; i < width; i += Threads) sum += __half2float(row[i]) - anchor;
+        center = gn_reduce<Threads>({sum, 0.f}, scratch).x / width;
         float squares = 0.f;
-        for (int i = thread; i < width; i += 256) {
+        for (int i = thread; i < width; i += Threads) {
             const float d = (__half2float(row[i]) - anchor) - center;
             squares = fmaf(d, d, squares);
         }
-        variance = gn_reduce({squares, 0.f}, scratch).x / width;
+        variance = gn_reduce<Threads>({squares, 0.f}, scratch).x / width;
     }
     if (!thread) {
         stats[blockIdx.x * 3] = anchor;
         stats[blockIdx.x * 3 + 1] = center;
         stats[blockIdx.x * 3 + 2] = rsqrtf(variance + eps);
     }
+    return;
 }
 
 __device__ static float gn_apply_value(float input, float anchor, float center, float inverse,
@@ -92,9 +103,9 @@ __device__ static float gn_apply_value(float input, float anchor, float center, 
     return value;
 }
 
-__global__ static void gn_channel_tiles(const in0_type* input, const in1_type* weight,
-                                      const in2_type* bias, const float* stats, out0_type* output,
-                                      int spatial, int channels, int channels_per_group, int tiles) {
+__global__ __launch_bounds__(128) static void gn_channel_tiles(
+        const in0_type* input, const in1_type* weight, const in2_type* bias,
+        const float* stats, out0_type* output, int spatial, unsigned channels, unsigned channels_per_group, unsigned tiles) {
     const unsigned plane = blockIdx.x / tiles;
     const unsigned tile = blockIdx.x % tiles;
     const unsigned channel = plane % channels;
@@ -122,26 +133,37 @@ __global__ static void gn_channel_tiles(const in0_type* input, const in1_type* w
             }
             reinterpret_cast<GroupHalfPack*>(y)[j] = pack;
         }
+    } else if (!(spatial % 2) && !(reinterpret_cast<uintptr_t>(x) % 4) && !(reinterpret_cast<uintptr_t>(y) % 4)) {
+        // Rows that cannot promise 128-bit alignment can still use packed pairs.
+        for (int j = start / 2 + threadIdx.x; j < end / 2; j += blockDim.x) {
+            const auto pair = __half22float2(reinterpret_cast<const __half2*>(x)[j]);
+            const float a = gn_apply_value(pair.x, anchor, center, inverse, scale, shift);
+            const float b = gn_apply_value(pair.y, anchor, center, inverse, scale, shift);
+            reinterpret_cast<__half2*>(y)[j] = __floats2half2_rn(a, b);
+        }
     } else {
         for (int j = start + threadIdx.x; j < end; j += blockDim.x) {
             y[j] = __float2half(gn_apply_value(__half2float(x[j]), anchor, center, inverse, scale, shift));
         }
     }
+    return;
 }
 }
 '''
 
 
 @lru_cache(maxsize=128)
-def _dense_source(groups, eps, act):
+def _dense_source(groups, eps, act, wide_block):
     header = _DENSE_HEADER.replace('GN_ACTIVATION',
         'value = float(out0_type(value)); value = value / (1.f + expf(-value));' if act else '')
+    wide_launch = f'''\n    if (width >= 16384 && !(width % 8) && !(reinterpret_cast<uintptr_t>(in0_p) % 16))\n        gn_row_stats<1024><<<rows,1024>>>(in0_p,out1_p,width,{eps:.9e}f);\n    else\n    ''' if wide_block else ''
     source = f'''
     const int channels = in0->shape[1], channels_per_group = channels / {groups};
     const int spatial = in0->shape[2] * in0->shape[3];
     const int rows = in0->shape[0] * {groups};
     const int tiles = (spatial + 1023) / 1024;
-    gn_row_stats<<<rows,256>>>(in0_p,out1_p,channels_per_group*spatial,{eps:.9e}f);
+    const int width = channels_per_group * spatial;
+    {wide_launch}gn_row_stats<256><<<rows,256>>>(in0_p,out1_p,width,{eps:.9e}f);
     gn_channel_tiles<<<in0->shape[0]*channels*tiles,128>>>(in0_p,in1_p,in2_p,out1_p,
         out0_p,spatial,channels,channels_per_group,tiles);
     CHECK(hipGetLastError() == hipSuccess);
@@ -167,11 +189,20 @@ def dense_group_norm(x, num_groups, weight=1, bias=0, eps=1e-5):
     if not supports_dense(x, num_groups, weight, bias, eps):
         return None
     rows = x.shape[0] * num_groups
+    width = x.numel() // rows
+    wide_block = False
+    if width >= 16384 and width % 8 == 0:
+        # The FP16 row exceeds gfx928's 16 KiB vector L1. Use 16 waves
+        # to overlap global reads; each lane still gets at least two
+        # 128-bit packs. Check the live pointer alignment at launch.
+        from .triton_causal import _device_arch
+        backend, device = jt.core.dispatch_context([x, weight, bias])
+        wide_block = backend == 'rocm' and device >= 0 and _device_arch(device) == 'gfx928'
 
     def build(act):
         if act not in ('', 'silu'):
             return None
-        header, source = _dense_source(num_groups, float(eps), act)
+        header, source = _dense_source(num_groups, float(eps), act, wide_block)
         out, _ = jt.code([x.shape, (rows, 3)], [x.dtype, 'float32'], [x, weight, bias],
                          cuda_header=header, cuda_src=source, backend='rocm')
         return _stop_grad_outputs(out)

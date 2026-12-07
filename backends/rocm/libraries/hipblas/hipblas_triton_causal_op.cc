@@ -154,7 +154,7 @@ int geometry(Var* q, Var* k, Var* v, int length, int heads, int group, int bm, i
     const int64 dim = q->shape[3];
     USER_CHECK(k->shape[2] == (key_length ? key_length : length)
         && (!key_length || (!is_causal && !short_strided && key_length >= 64
-            && key_length <= 256 && key_length * 2 <= length && dim >= 32 && dim % 8 == 0)))
+            && key_length <= 512 && key_length * 2 <= length && dim >= 32 && dim % 8 == 0)))
         << "HCU fused rectangular attention needs a short unmasked key sequence";
     const bool valid_short = short_strided && !is_causal && group==1 && bm==32
         && length>=64 && length<=256 && dim>=16 && dim<=64 && (dim & (dim-1))==0;
