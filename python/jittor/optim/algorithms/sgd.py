@@ -11,6 +11,7 @@ from ..base import (
     _normalize_param_group,
     _param_requires_grad,
     _state_buffer,
+    _update_many_preserve_dtype,
     _update_preserve_dtype,
 )
 
@@ -167,6 +168,51 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
 # update instead of failing, and bfloat16 stays out until its parity with the
 # portable update is measured rather than assumed.
 register_kernel("optim.sgd_fused", "acl", _acl_fused_sgd_updates, dtypes=("float32",))
+
+
+def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
+    if not tensors:
+        return False
+    for p in tensors:
+        if not isinstance(p, jt.Var):
+            return False
+        if dtype_name(p.dtype) not in ("float32", "float64"):
+            return False
+        if not p._storage_is_contiguous():
+            return False
+    return True
+
+
+def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
+    live = [lr] if isinstance(lr, jt.Var) else []
+    params = [e[0] for e in entries]
+    grads = [e[1] for e in entries]
+    vels = [e[2] for e in entries]
+    outs = jt.fused_sgd(
+        params,
+        vels,
+        grads,
+        0.0 if live else float(lr),
+        float(momentum),
+        float(weight_decay),
+        float(dampening),
+        bool(nesterov),
+        False,
+        bool(step <= 1),
+        live,
+    )
+    plain = momentum == 0
+    return list(zip(outs[: len(entries)], vels if plain else outs[len(entries) :]))
+
+
+_fused_sgd_cpu.accepts_live_lr = True
+register_kernel(
+    "optim.sgd_fused",
+    "cpu",
+    _fused_sgd_cpu,
+    dtypes=("float32", "float64"),
+    supports=_supports_fused_sgd_cpu,
+)
 
 # Registers the CUDA entry for the same operator. Imported for its side effect
 # and last, so that a build without the CUDA kernels still gets the ACL one.
@@ -362,6 +408,8 @@ class SGD(Optimizer):
                     updates = fused(
                         entries, rate, momentum, weight_decay, dampening, nesterov, step
                     )
+                    targets = []
+                    values = []
                     for (p, _, v), (new_p, new_v) in zip(entries, updates):
                         # Without momentum the velocity buffer holds nothing
                         # the step needs, and a kernel that keeps it updates it
@@ -369,8 +417,11 @@ class SGD(Optimizer):
                         # rebinding it would be a holder write per parameter
                         # for no reason.
                         if new_v is not v:
-                            _update_preserve_dtype(v, new_v)
-                        _update_preserve_dtype(p, new_p)
+                            targets.append(v)
+                            values.append(new_v)
+                        targets.append(p)
+                        values.append(new_p)
+                    _update_many_preserve_dtype(targets, values)
             else:
                 # Baked into the graph as numbers; a captured step re-captures
                 # when they change.

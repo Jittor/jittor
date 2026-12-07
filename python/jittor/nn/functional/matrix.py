@@ -261,6 +261,9 @@ def _supports_mkl(a, b, trans_a=False, trans_b=False):
     ``onednn_matmul_execute`` with the shape alone, so a strided view would be
     read as though it were dense and silently give a wrong product.
     """
+    ops = get_library_ops("mkl", load=True)
+    if ops is None or not hasattr(ops, "mkl_matmul"):
+        return False
     if a.dtype != b.dtype or _jittor_dtype_name(a.dtype) != "float32":
         return False
     if len(a.shape) != 2 or len(b.shape) != 2:
@@ -277,8 +280,7 @@ def _supports_mkl(a, b, trans_a=False, trans_b=False):
         # "support float32 only now". The generic path already writes the
         # requested output dtype, so leave it in place.
         return False
-    ops = get_library_ops("mkl", load=True)
-    return ops is not None and hasattr(ops, "mkl_matmul")
+    return True
 
 
 def _mkl_matmul(a, b, trans_a=False, trans_b=False):
@@ -286,6 +288,9 @@ def _mkl_matmul(a, b, trans_a=False, trans_b=False):
 
 
 def _supports_mkl_batched(a, b, trans_a=False, trans_b=False):
+    ops = get_library_ops("mkl", load=True)
+    if ops is None or not hasattr(ops, "mkl_batched_matmul"):
+        return False
     if a.dtype != b.dtype or _jittor_dtype_name(a.dtype) != "float32":
         return False
     if _amp_retypes_output_to_half():
@@ -294,8 +299,7 @@ def _supports_mkl_batched(a, b, trans_a=False, trans_b=False):
         # rows of the table have to decline together or `bmm` and `matmul` on
         # identical operands stop agreeing about which relay they can use.
         return False
-    ops = get_library_ops("mkl", load=True)
-    return ops is not None and hasattr(ops, "mkl_batched_matmul")
+    return True
 
 
 def _mkl_batched_matmul(a, b, trans_a=False, trans_b=False):

@@ -170,6 +170,24 @@ def _update_preserve_dtype(target, value):
     else:
         writer(target, value)
 
+
+def _update_many_preserve_dtype(targets, values):
+    if not targets:
+        return
+    first_t = type(targets[0])
+    if first_t is not jt.Var:
+        writer = getattr(first_t, "_optimizer_update", None)
+        batch_commit = getattr(writer, "_batch_commit", None)
+        if batch_commit is not None and all(
+            getattr(type(t), "_optimizer_update", None) is writer
+            and (v.dtype == t.dtype or _jittor_dtype_name(v.dtype) == _jittor_dtype_name(t.dtype))
+            for t, v in zip(targets, values)
+        ):
+            if batch_commit(targets, values):
+                return
+    for target, value in zip(targets, values):
+        _update_preserve_dtype(target, value)
+
 def _normalize_param_group(group):
     """Keep parameters reusable before state initialization consumes an iterable."""
     if 'params' in group and not isinstance(group['params'], (list, tuple)):

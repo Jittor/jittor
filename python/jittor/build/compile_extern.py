@@ -219,7 +219,7 @@ def check_mkl_usable(dirname):
 
 
 def _mkl_library_enabled():
-    return bool(use_mkl) and build_flag("use_mkl", True, os.environ) and _mkl_obtainable()
+    return bool(use_mkl) and _mkl_obtainable() and build_flag("use_mkl", True, os.environ)
 
 
 def setup_mkl():
