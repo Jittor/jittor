@@ -301,7 +301,6 @@ def _flex_attention(*args, **kwargs):
 def _grads_of(params):
     _context = get_install_context(jt)
     _torch_target = _context.target_namespace
-    params = list(params)
     opt = latest_optimizer(_torch_target)
     out = []
     for p in params:

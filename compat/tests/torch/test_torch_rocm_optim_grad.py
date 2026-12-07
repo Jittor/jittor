@@ -250,6 +250,48 @@ def test_bf16_adamw_mixed_skipped_and_replaced_parameters():
         np.testing.assert_array_equal(v,w)
 
 
+@pytest.mark.parametrize('size,offset', [(14, 0), (15, 0), (14, 1)])
+def test_staged_bf16_adamw_rounding_bits(size, offset):
+    # Raw BF16 includes signed zeros, subnormals, both infinities, and NaNs
+    # with different signs and payloads. The odd offset also exercises the
+    # scalar path for otherwise pair-sized buffers.
+    samples = np.array([0x3f81, 0x3f82, 0xbf81, 0x0001, 0x0003, 0x007f,
+                        0x0080, 0x8001, 0x0000, 0x8000, 0x7f80, 0xff80,
+                        0x7fa5, 0xffc1, 0x4000], dtype=np.uint16)
+
+    def make(bits):
+        padded = np.pad(np.resize(bits, size), (offset, 0))
+        return torch.tensor(padded.view(np.int16), device='cuda').view(torch.bfloat16)[offset:]
+
+    def round_bf16(x):
+        u = np.asarray(x, dtype=np.float32).view(np.uint32)
+        y = (u + 0x7fff + ((u >> 16) & 1)) >> 16
+        return np.where((u & 0x7fffffff) > 0x7f800000, 0x7fc0, y).astype(np.uint16)
+
+    def widen(bits):
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    p, m, v, g = [make(bits) for bits in (samples, np.roll(samples, 2),
+                 np.full_like(samples, 0x3f80), np.roll(samples, 10))]
+    pp, mm, vv, gg = [widen(np.resize(bits, size)) for bits in (
+        samples, np.roll(samples, 2), np.full_like(samples, 0x3f80), np.roll(samples, 10))]
+    # Multiplication by one half makes the odd subnormal significands exact
+    # halfway cases, including rounding to signed zero and rounding up to even.
+    r = lambda x: widen(round_bf16(x))
+    with np.errstate(invalid='ignore', over='ignore'):
+        mm = r(r(mm * .5) + r(gg * .5))
+        vv = r(r(vv * .5) + r(r(gg * gg) * .5))
+        denom = r(r(r(np.sqrt(vv)) / .75) + .25)
+        pp = r(r(pp * .5) - r(r(mm * .25) / denom))
+    step = torch.tensor([.5, .5, .5, .5, .5, .25, .75, .25], device='cuda')
+    with torch.no_grad(), forbid_backend_fallbacks():
+        results = jt.fused_adamw([p], [m], [v], [g], step, 0., .5, .5, 0., .25, True)
+        for result, expected in zip(results, (pp, mm, vv)):
+            assert result.sync().location() == 'device'
+            actual = result.view(torch.int16).cpu().numpy().view(np.uint16)
+            np.testing.assert_array_equal(actual, round_bf16(expected))
+
+
 def test_bf16_adamw_declines_views_hooks_and_distributed_parameters():
     p,m,v,g = [torch.tensor(np.full((3,5),i+.5,np.float32),device='cuda',dtype=torch.bfloat16) for i in range(4)]
     jt.sync([p,m,v,g])
@@ -583,6 +625,25 @@ def test_clip_grad_norm_multi_input(count):
         p.grad.sync()
         assert p.grad.location()=='device' and p.grad.dtype==torch.float32
         np.testing.assert_allclose(p.grad.cpu().numpy(),expected*factor,rtol=3e-6,atol=1e-8)
+
+
+def test_clip_grad_norm_consumes_parameter_iterator_and_keeps_missing_grad():
+    a, b, missing = [torch.nn.Parameter(torch.zeros(3, device='cuda')) for _ in range(3)]
+    a.grad = torch.tensor([3., 0., 0.], device='cuda')
+    b.grad = torch.tensor([0., 4., 0.], device='cuda')
+    seen = []
+
+    def parameters():
+        for p in (a, missing, b):
+            seen.append(id(p))
+            yield p
+
+    total = torch.nn.utils.clip_grad_norm_(parameters(), 2.5)
+    assert seen == [id(a), id(missing), id(b)] and missing.grad is None
+    assert total.sync().location() == 'device' and total.item() == 5.
+    factor = 2.5 / (5. + 1e-6)
+    np.testing.assert_allclose(a.grad.cpu().numpy(), [3. * factor, 0., 0.], rtol=1e-6)
+    np.testing.assert_allclose(b.grad.cpu().numpy(), [0., 4. * factor, 0.], rtol=1e-6)
 
 
 @pytest.mark.parametrize('value',[float('nan'),float('inf'),float('-inf')])

@@ -33,11 +33,12 @@ __device__ static float hip_grad_norm_block_sum(float value) {
     return value;
 }
 
-__global__ static void hip_finish_grad_norm(const float* partial, float* out, unsigned n) {
+__global__ static void __launch_bounds__(256) hip_finish_grad_norm(const float* partial, float* out, unsigned n) {
     float sum = 0.f;
     for (unsigned i = threadIdx.x; i < n; i += blockDim.x) sum += partial[i];
     sum = hip_grad_norm_block_sum(sum);
     if (threadIdx.x == 0) *out = sum;
+    return;
 }
 }
 '''
@@ -55,7 +56,7 @@ template<class T, int N> struct ClipScaleBatch {
 };
 
 template<class S, class T, int N>
-__global__ static void scale_clip_gradients(const S* coefficient, ClipScaleBatch<T, N> batch) {
+__global__ static void __launch_bounds__(256) scale_clip_gradients(const S* coefficient, ClipScaleBatch<T, N> batch) {
     const unsigned tensor = blockIdx.y;
     // The portable updater casts the coefficient to the gradient dtype first.
     const float scale = float(T(float(*coefficient)));
@@ -80,6 +81,7 @@ __global__ static void scale_clip_gradients(const S* coefficient, ClipScaleBatch
         for (uint64_t i = start; i < size; i += step)
             result[i] = T(float(source[i]) * scale);
     }
+    return;
 }
 }
 '''
@@ -117,7 +119,7 @@ def _norm_source(count, finish):
     pointers = ', '.join(f'in{i}_p' for i in range(count))
     lengths = ', '.join(f'uint64_t(in{i}->num)' for i in range(count))
     return r'''
-__global__ static void hip_norm_partials(HipNormInputs<in0_type, %(count)d> args, float* output) {
+__global__ static void __launch_bounds__(256) hip_norm_partials(HipNormInputs<in0_type, %(count)d> args, float* output) {
     const unsigned input = blockIdx.y;
     const uint64_t size = args.size[input];
     const auto* x = args.ptr[input];
@@ -151,6 +153,7 @@ __global__ static void hip_norm_partials(HipNormInputs<in0_type, %(count)d> args
                 + ((values[4]+values[5])+(values[6]+values[7]));
     total = hip_grad_norm_block_sum(total);
     if (threadIdx.x == 0) output[input * gridDim.x + blockIdx.x] = total;
+    return;
 }
 HipNormInputs<in0_type, %(count)d> args{{%(pointers)s},{%(lengths)s}};
 const unsigned blocks = %(partial)s->num / %(count)d;
