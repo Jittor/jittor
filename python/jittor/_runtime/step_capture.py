@@ -1564,6 +1564,8 @@ class StepCapture:
                 _core._preserve_step_readers(cap.state_lists[1])
             finally:
                 jt.flags.keep_graph = before
+        alias_outputs = (jt.flags.no_grad and getattr(jt.compiler, "has_rocm", False)
+                         and not host and not cap.state and not cap.mutated_inputs)
         outs = [_empty_like(o) for o in cap.outputs]
         before = jt.flags.keep_graph
         rank_before = jt.flags.auto_compile_shapes_rank
@@ -1582,8 +1584,18 @@ class StepCapture:
                     jt.sync(cap.roots, False, False)
                     self._write_back(cap)
                     with jt.no_grad():
-                        for out, src in zip(outs, cap.outputs):
-                            out._copy_into(src, False)
+                        for i, src in enumerate(cap.outputs):
+                            # A retained device output already has its final
+                            # bytes at graph completion. On ROCm, pin that
+                            # allocation instead of recording a second copy
+                            # into an intermediate output slot. Public results
+                            # are still independent snapshots on every replay.
+                            alias = (_core._try_alias_rocm_step_output(src)
+                                     if alias_outputs else None)
+                            if alias is not None:
+                                outs[i] = alias
+                            else:
+                                outs[i]._copy_into(src, False)
                 finally:
                     handle = _core.graph_capture_end()
         except Exception as exc:            # a capture poisons its stream
@@ -1612,7 +1624,7 @@ class StepCapture:
         self._graph_has_dynamic_prefix = _core.graph_has_dynamic_prefix(handle)
         self._graph_host_prefix_bytes = prefix_bytes if host else 0
         self._graph_out = outs
-        _core.graph_bind_leaves(handle, cap.roots)
+        _core.graph_bind_leaves(handle, cap.roots + outs if alias_outputs else cap.roots)
 
     def _replay(self, cap, args, kwargs):
         if (self._pool is None and self._graph_refused is None

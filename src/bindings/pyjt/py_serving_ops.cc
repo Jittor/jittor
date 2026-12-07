@@ -224,6 +224,28 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
 #endif
 }
 
+PyObject* try_alias_rocm_step_output(PyObject* source) {
+#if defined(IS_ROCM)
+    if (!graph_capture_active() || !runtime_flag_no_grad()
+            || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type)) Py_RETURN_NONE;
+    auto* holder = GET_RAW_PTR(VarHolder, source);
+    Var* value = holder->var;
+    if (!value->size || !value->is_contiguous() || !value->mem_ptr
+            || !value->allocator || !value->allocator->can_share()
+            || value->flag(VarFlags::_execution_failed)
+            || allocation_device(value->allocator).backend != BackendId::Rocm)
+        Py_RETURN_NONE;
+    // The step keeps its output roots alive, and a finished alias can be
+    // copied out without re-executing their unfinished producers. Both owners
+    // retain the same allocation; graph_bind_leaves guards its address.
+    PyTensorFrontendScope frontend(Py_TYPE(source));
+    return to_py_object<VarHolder*>(new VarHolder(ready_storage_alias(holder)));
+#else
+    (void)source;
+    Py_RETURN_NONE;
+#endif
+}
+
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad) {
     if ((!runtime_flag_no_grad() && !allow_grad) || state_capture_active() || graph_capture_active()
             || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type))

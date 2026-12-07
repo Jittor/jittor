@@ -172,6 +172,40 @@ def test_rocm_native_fast_graph_replay_preserves_snapshots(monkeypatch):
             cap.invalidate()
 
 
+def test_rocm_graph_private_output_alias_with_live_views(monkeypatch):
+    with jt.no_grad():
+        cap = jt.capture_step(lambda x: (x * 2 + 1, x.reshape(8, 8)), record=True)
+        try:
+            x = jt.zeros((64,), dtype='float32').cuda()
+            for _ in range(8):
+                jt.sync(cap(x), True)
+            assert cap._fast_replay is not None
+            # The internal output slots alias the retained graph roots, not
+            # the public results. Include an output that views the staged input.
+            for root, slot in zip(cap._capture.outputs, cap._graph_out):
+                assert root._same_step_storage(slot)
+            def unexpected_slow_replay(*args, **kwargs):
+                pytest.fail('eligible replay fell back to the executor')
+
+            monkeypatch.setattr(cap, '_replay', unexpected_slow_replay)
+            results = []
+            for i in range(4):
+                x._copy_into(jt.full((64,), float(i)))
+                a, b = cap(x)
+                results.append((a, b))
+                assert_device_value(a, np.full((64,), 2 * i + 1))
+                # Mutating a public output must not change the graph's input
+                # slot or the next replay's output.
+                a._copy_into(jt.full((64,), -1.0))
+                assert_device_value(b, np.full((8, 8), i))
+            cap.invalidate()
+            for i, (a, b) in enumerate(results):
+                assert_device_value(a, np.full((64,), -1.0))
+                assert_device_value(b, np.full((8, 8), i))
+        finally:
+            cap.invalidate()
+
+
 @pytest.mark.parametrize('dtype', ['float16', 'bfloat16', 'float32', 'float64', 'int32', 'int64'])
 @pytest.mark.parametrize('index_dtype', ['int32', 'int64'])
 @pytest.mark.parametrize('descending', [False, True])

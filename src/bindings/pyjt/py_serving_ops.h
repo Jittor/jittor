@@ -22,6 +22,12 @@ PyObject* try_eager_rocm_clone_tensor(PyObject* source);
 PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
                                double max_norm, PyObject* source);
 
+// Make a private, finished alias of a retained ROCm graph result. The alias
+// is only for graph replay's internal copy-out, never returned to a caller.
+// Returns None if storage cannot be retained safely.
+// @pyjt(_try_alias_rocm_step_output)
+PyObject* try_alias_rocm_step_output(PyObject* source);
+
 // Copy a materialized graph output into caller-owned CUDA storage.
 // @pyjt(_try_snapshot_cuda_step_output)
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad=false);
