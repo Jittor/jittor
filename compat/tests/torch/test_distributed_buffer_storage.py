@@ -8,6 +8,26 @@ from _helpers.device_types import instantiate_device_type_tests
 
 
 class TestCollectiveBufferStorage:
+    def test_copy_preserves_old_readers_without_flushing_unrelated_cuda_work(self, device):
+        from jittor.compat.torch.installers.distributed import _copy_tensor
+
+        for materialized in (False, True):
+            target = torch.arange(4, dtype=torch.float32, device=device)
+            if materialized:
+                target.sync()
+            alias = target.detach()
+            snapshot = (alias + 2).clone()
+            source = torch.full_like(target, 8.)
+            independent = torch.arange(7, dtype=torch.float32, device=device).square()
+            if device == "cuda":
+                assert not independent.is_finished
+            _copy_tensor(target, source)
+            if device == "cuda":
+                assert not independent.is_finished
+            np.testing.assert_array_equal(snapshot.cpu().numpy(), [2., 3., 4., 5.])
+            np.testing.assert_array_equal(alias.cpu().numpy(), [8.] * 4)
+            np.testing.assert_array_equal(target.cpu().numpy(), [8.] * 4)
+
     def test_gather_into_tensor_updates_shared_parameter_and_detached_alias(self, device):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -69,6 +89,27 @@ class TestCollectiveBufferStorage:
                 buffer.detach().cpu().numpy(), [2., 3., 4., 5.])
         finally:
             torch.distributed.destroy_process_group()
+
+
+    def test_strided_copy_preserves_pending_snapshots_and_readers(self, device):
+        from jittor.compat.torch.installers import distributed as owner
+
+        for dtype in (torch.uint8, torch.float32):
+            base = torch.tensor([0, 9, 127, 9, 254, 9, 255, 9],
+                                dtype=dtype, device=device)
+            value = base[::2]
+            original = value.cpu().numpy().copy()
+            alias, snapshot = value.detach(), value.clone()
+            reader = value.float() + 1
+            source = torch.tensor([255, 128, 0, 1], dtype=dtype, device=device)
+            pointer = value.data_ptr()
+            owner._copy_tensor(value, source)
+            assert value.data_ptr() == pointer
+            np.testing.assert_array_equal(value.cpu().numpy(), [255, 128, 0, 1])
+            np.testing.assert_array_equal(alias.cpu().numpy(), [255, 128, 0, 1])
+            np.testing.assert_array_equal(snapshot.cpu().numpy(), original)
+            np.testing.assert_array_equal(reader.cpu().numpy(), original.astype(np.float32) + 1)
+            np.testing.assert_array_equal(base.cpu().numpy()[1::2], [9, 9, 9, 9])
 
 
 instantiate_device_type_tests(TestCollectiveBufferStorage, globals())
