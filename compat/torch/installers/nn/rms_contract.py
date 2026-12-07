@@ -90,12 +90,12 @@ def _uses_silu(namespace, torch_module):
     # Only known callable semantics may be replaced by the fused gate.
     # Read mappings without invoking a user lookup or constructing a module.
     if (torch_module.nn.functional.silu is not silu
-            or registered_kernel('nn.silu', 'rocm') is not None
             or registered_kernel('nn.silu', '*') is not None
             or registered_kernel('nn.silu.inference', '*') is not None):
         return False
-    from jittor.backends.rocm.kernels import _silu_inference
-    if registered_kernel('nn.silu.inference', 'rocm') is not _silu_inference:
+    from jittor.backends.rocm.kernels import _silu, _silu_inference
+    if (registered_kernel('nn.silu', 'rocm') not in (None, _silu)
+            or registered_kernel('nn.silu.inference', 'rocm') is not _silu_inference):
         return False
     registry = namespace.get('ACT2FN')
     kind = type(registry)

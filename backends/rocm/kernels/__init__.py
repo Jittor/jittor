@@ -22,6 +22,7 @@ _supports_layer_norm = _lazy('normalization', 'supports_layer_norm', name='_supp
 _concat = _lazy('concatenation', 'concat', name='_concat')
 _supports_concat = _lazy('concatenation', 'supported', name='_supports_concat')
 _silu_inference = _lazy('hard_activation', 'silu', name='_silu_inference')
+_silu = _lazy('pointwise', 'silu', name='_silu')
 _supports_hard_activation = _lazy('hard_activation', 'supported', name='_supports_hard_activation')
 
 
@@ -89,7 +90,7 @@ _KERNEL_SPECS = (
     ('nn.hardswish', ('hard_activation', 'hardswish'), _supports_hard_activation, _FP16_BF16_FP32, 100),
     ('nn.hardsigmoid', ('hard_activation', 'hardsigmoid'), _supports_hard_activation, _FP16_BF16_FP32, 100),
     ('nn.silu.inference', _silu_inference, _supports_hard_activation, _FP16_BF16_FP32, 100),
-    ('nn.silu', ('pointwise', 'silu'), ('pointwise', 'supports_silu'), _FP16_BF16_FP32, 100),
+    ('nn.silu', _silu, ('pointwise', 'supports_silu'), _FP16_BF16_FP32, 100),
     ('nn.softplus', ('pointwise', 'softplus'), ('pointwise', 'supports_softplus'), _FP16_BF16_FP32, 100),
     ('nn.silu_and_mul', ('swiglu', 'packed'), ('swiglu', 'supports_packed'), _FP16_BF16_FP32, 100),
     ('nn.silu_and_mul.split', ('swiglu', 'split'), None, _FP16_BF16_FP32, 100),
