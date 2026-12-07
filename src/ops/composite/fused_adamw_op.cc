@@ -116,6 +116,7 @@ struct AdamwLaunch {
     int first_block[kTensors + 1];
     // 0: scalar, 1: 128-bit (float4 for fp32, uint4 for fp16/bf16),
     // 2: 64-bit (2x uint2 for fp16/bf16 when 8-byte aligned & numel%4==0).
+    // ROCm staged BF16 instead uses 1 for a coalesced 32-bit pair.
     uint8_t vec_mode[kTensors];
     bool skip_zero_moments[kTensors];
     int count;
@@ -127,6 +128,7 @@ struct AdamwStep {
     AccT step_size, correction, decay, beta1, beta2, one_minus_beta1, one_minus_beta2, eps;
 };
 
+#if !defined(IS_ROCM) || !defined(BF16_STAGED)
 template <typename Vec>
 __device__ __forceinline__ Vec adamw_ld(const Vec* ptr) {
     return *ptr;
@@ -224,6 +226,97 @@ __device__ __forceinline__ void adamw_decay_pair_half(float decay, uint32_t& p2)
     return;
 }
 
+#endif
+
+#if defined(IS_ROCM) && defined(BF16_STAGED)
+__device__ __forceinline__ uint16_t bf16_rne(float value) {
+    const uint32_t bits = __float_as_uint(value);
+    const uint32_t rounded = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+    // Select a quiet NaN by bits so neither infinities nor signed zeros
+    // require a special branch, even under the HIP fast-math modes.
+    return (bits & 0x7fffffffu) > 0x7f800000u ? 0x7fc0u : rounded;
+}
+
+__device__ __forceinline__ float bf16_float(uint16_t bits) {
+    return __uint_as_float(uint32_t(bits) << 16);
+}
+
+__device__ __forceinline__ float bf16_round(float value) {
+    return bf16_float(bf16_rne(value));
+}
+
+struct StagedUpdate { uint16_t p, m, v; };
+
+__device__ __forceinline__ StagedUpdate adamw_staged_element(
+        AdamwStep s, float correction, float eps, uint16_t g, uint16_t p,
+        uint16_t m, uint16_t v) {
+    // All arithmetic is FP32, but narrow at each store in the unfused
+    // Torch expression, including the BF16 bias correction and epsilon.
+    const float grad = bf16_float(g);
+    const float grad_sq = bf16_round(grad * grad);
+    const uint16_t next_m = bf16_rne(bf16_round(bf16_float(m) * s.beta1)
+                                  + bf16_round(grad * s.one_minus_beta1));
+    const uint16_t next_v = bf16_rne(bf16_round(bf16_float(v) * s.beta2)
+                                  + bf16_round(grad_sq * s.one_minus_beta2));
+    const float denom = bf16_round(bf16_round(bf16_round(sqrtf(bf16_float(next_v)))
+                                             / correction) + eps);
+    const float delta = bf16_round(bf16_round(bf16_float(next_m) * s.step_size) / denom);
+    return {bf16_rne(bf16_round(bf16_float(p) * s.decay) - delta), next_m, next_v};
+}
+
+__global__ void __launch_bounds__(kThreads) fused_adamw_staged_kernel(
+        const AdamwLaunch launch, const StepT* step) {
+    // Leave the launch table in read-only kernarg storage. Only the active
+    // tensor's addresses are needed, not a thread-local copy of the table.
+    const AdamwStep s{step[5], step[6], step[4], step[0], step[2], step[1], step[3], step[7]};
+    const float correction = bf16_round(s.correction), eps = bf16_round(s.eps);
+    const int total = launch.first_block[launch.count];
+    int t = 0;
+    for (int block = blockIdx.x; block < total; block += gridDim.x) {
+        for (int lo = t, hi = launch.count - 1; ; ) {
+            if (lo >= hi) { t = lo; break; }
+            const int mid = (lo + hi + 1) >> 1;
+            if (launch.first_block[mid] <= block) lo = mid; else hi = mid - 1;
+        }
+        const int64 base = (int64)(block - launch.first_block[t]) * kPerBlock;
+        const int64 size = launch.numel[t];
+        if (launch.vec_mode[t]) {
+            auto* p = reinterpret_cast<uint32_t*>(launch.p[t]);
+            auto* m = reinterpret_cast<uint32_t*>(launch.m[t]);
+            auto* v = reinterpret_cast<uint32_t*>(launch.v[t]);
+            const auto* g = reinterpret_cast<const uint32_t*>(launch.g[t]);
+            // Finish and store one coalesced pair before starting the next.
+            #pragma unroll 1
+            for (int k = 0; k < kPerThread / 2; ++k) {
+                const int64 i = base / 2 + k * kThreads + threadIdx.x;
+                if (i >= size / 2) break;
+                const uint32_t gp = g[i], pp = p[i], mp = m[i], vp = v[i];
+                const auto lo = adamw_staged_element(s, correction, eps, gp, pp, mp, vp);
+                const auto hi = adamw_staged_element(s, correction, eps, gp >> 16, pp >> 16, mp >> 16, vp >> 16);
+                p[i] = uint32_t(lo.p) | (uint32_t(hi.p) << 16);
+                m[i] = uint32_t(lo.m) | (uint32_t(hi.m) << 16);
+                v[i] = uint32_t(lo.v) | (uint32_t(hi.v) << 16);
+            }
+        } else {
+            T* p = launch.p[t];
+            T* m = launch.m[t];
+            T* v = launch.v[t];
+            const T* g = launch.g[t];
+            #pragma unroll 1
+            for (int k = 0; k < kPerThread; ++k) {
+                const int64 i = base + k * kThreads + threadIdx.x;
+                if (i >= size) break;
+                const auto update = adamw_staged_element(s, correction, eps, g[i].data,
+                                                         p[i].data, m[i].data, v[i].data);
+                p[i].data = update.p;
+                m[i].data = update.m;
+                v[i].data = update.v;
+            }
+        }
+    }
+    return;
+}
+#else
 __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
     AdamwLaunch launch, const StepT* step, double lr,
     bool lr_in_step, bool skip_in_step, bool hyper_in_step,
@@ -415,14 +508,17 @@ __global__ void __launch_bounds__(kThreads) fused_adamw_kernel(
         }
     }
 }
+#endif
 } // namespace
 
 void FusedAdamwOp::jit_run() {
     const StepT* step_ptr = step->ptr<StepT>();
+#if !defined(IS_ROCM) || !defined(BF16_STAGED)
     const bool lr_in_step = step->num >= 2;
     const bool skip_in_step = step->num >= 3;
     const bool correction_in_step = step->num == 9;
     const bool hyper_in_step = step->num == 7 || correction_in_step;
+#endif
     AdamwLaunch launch;
     launch.count = 0;
     int blocks = 0;
@@ -461,9 +557,13 @@ void FusedAdamwOp::jit_run() {
         if (!launch.count) return;
         launch.first_block[launch.count] = blocks;
         const int grid = std::min(blocks, block_limit);
+#if defined(IS_ROCM) && defined(BF16_STAGED)
+        fused_adamw_staged_kernel<<<grid, kThreads>>>(launch, step_ptr);
+#else
         fused_adamw_kernel<<<grid, kThreads>>>(launch, step_ptr, lr, lr_in_step,
                                                  skip_in_step, hyper_in_step, correction_in_step,
                                                  beta1, beta2, weight_decay, eps);
+#endif
         launch.count = 0;
         blocks = 0;
     };
@@ -481,6 +581,9 @@ void FusedAdamwOp::jit_run() {
         launch.numel[c] = numel;
         const size_t ptr_bits = (size_t)launch.p[c] | (size_t)launch.m[c]
             | (size_t)launch.v[c] | (size_t)launch.g[c];
+#if defined(IS_ROCM) && defined(BF16_STAGED)
+        launch.vec_mode[c] = (numel % 2 == 0 && (ptr_bits & 3u) == 0);
+#else
         if (sizeof(T) == 4) {
             launch.vec_mode[c] = (numel % 4 == 0 && (ptr_bits & 15u) == 0) ? 1 : 0;
         } else if (sizeof(T) == 2) {
@@ -502,6 +605,7 @@ void FusedAdamwOp::jit_run() {
         launch.skip_zero_moments[c] = (sizeof(T) == 4 || sizeof(T) == 2)
             && launch.vec_mode[c] == 1 && numel >= (1 << 18)
             && disjoint(launch.p[c], launch.m[c]) && disjoint(launch.p[c], launch.v[c]);
+#endif
         launch.first_block[c] = blocks;
         blocks += (int)need;
     }
