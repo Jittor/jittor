@@ -105,11 +105,16 @@ def _supports_linear_bias(x, weight, bias):
     from jittor._core.dtypes import dtype_name
     from jittor._runtime.core_api import _output_requires_grad
     if not (all(isinstance(v, jt.Var) and dtype_name(v.dtype) in ("float32", "float16", "bfloat16")
-                and v._storage_is_contiguous() for v in (x, weight, bias))
+                for v in (x, weight, bias))
             and x.ndim >= 2 and weight.ndim == 2 and bias.ndim == 1
             and x.numel() > 0 and weight.numel() > 0
             and x.shape[-1] == weight.shape[1] and bias.shape[0] == weight.shape[0]):
         return False
+    if max(x.numel() // x.shape[-1], x.shape[-1], weight.shape[0]) > 2147483647:
+        return False
+    # The hipBLAS op adapter packs strided inputs. Keep them on the same
+    # single-rounding path as dense half operands instead of rounding the
+    # matmul before the bias on the generic fallback.
     if _output_requires_grad(x, weight, bias):
         dtype = dtype_name(jt.binary_dtype_infer("multiply", x.dtype, weight.dtype))
         return (dtype in ("float16", "bfloat16")
@@ -117,10 +122,8 @@ def _supports_linear_bias(x, weight, bias):
     dtype = dtype_name(x.dtype)
     if jt.flags.amp_reg or not all(dtype_name(v.dtype) == dtype for v in (weight, bias)):
         return False
-    # Native GEMM dimensions must fit the SDK's signed 32-bit interface.
-    if dtype in ('float16', 'bfloat16'):
-        return max(x.numel() // x.shape[-1], x.shape[-1], weight.shape[0]) <= 2147483647
-    return dtype == 'float32'
+    return (dtype in ('float16', 'bfloat16')
+            or all(v._storage_is_contiguous() for v in (x, weight, bias)))
 
 
 def _rocprim_scan(x, reverse=False):

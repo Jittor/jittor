@@ -1,0 +1,294 @@
+#include "hipblaslt_gemm.h"
+#include "core/executor.h"
+#include "mem/allocator.h"
+#include "runtime/backend.h"
+#include <hipblaslt/hipblaslt.h>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <tuple>
+
+namespace jittor {
+namespace {
+constexpr size_t workspace_limit = 64 << 20;
+constexpr size_t candidate_limit = 12;
+constexpr size_t plan_limit = 256;
+
+void check_hip(hipError_t status, const char* operation) {
+    CHECK(status == hipSuccess) << operation << ": " << hipGetErrorString(status);
+}
+
+bool unavailable(hipblasStatus_t status) {
+    return status == HIPBLAS_STATUS_NOT_SUPPORTED || status == HIPBLAS_STATUS_ARCH_MISMATCH
+        || status == HIPBLAS_STATUS_INVALID_VALUE;
+}
+
+struct Gemm {
+    hipblasOperation_t ta, tb;
+    int m, n, k, lda, ldb, ldc;
+    hipDataType input, output;
+    const void *a, *b, *bias;
+    void* c;
+};
+
+// Include actual pointer alignment (up to a 16-byte vector load) rather than
+// sharing a result tuned on base allocations with an offset view.
+unsigned alignment(const void* p) {
+    auto address = reinterpret_cast<uintptr_t>(p);
+    return unsigned((address | 16) & -(address | 16));
+}
+
+using Key = std::tuple<int,int,int,int,int,int,int,int,int,int,bool,unsigned,unsigned,unsigned,unsigned>;
+Key key_for(const Gemm& g) {
+    return {g.ta, g.tb, g.m, g.n, g.k, g.lda, g.ldb, g.ldc, g.input, g.output,
+        g.bias != nullptr, alignment(g.a), alignment(g.b), alignment(g.c), alignment(g.bias)};
+}
+
+struct Plan {
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+    std::array<hipblasLtMatmulHeuristicResult_t, candidate_limit> candidates;
+    const void* bias = nullptr;
+    int count = 0, selected = -1;
+    uint64_t last_use = 0;
+    bool observed = false, settled = false;
+
+    ~Plan() {
+        if (desc) hipblasLtMatmulDescDestroy(desc);
+        if (a) hipblasLtMatrixLayoutDestroy(a);
+        if (b) hipblasLtMatrixLayoutDestroy(b);
+        if (c) hipblasLtMatrixLayoutDestroy(c);
+    }
+
+    void set_bias(const void* ptr) {
+        if (ptr == bias) return;
+        check_hipblas(hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
+            &ptr, sizeof(ptr)), "hipblasLt bias pointer");
+        bias = ptr;
+    }
+};
+
+struct DeviceState {
+    hipblasLtHandle_t handle = nullptr;
+    std::map<Key, std::unique_ptr<Plan>> plans;
+    uint64_t calls = 0;
+    bool gfx928 = false;
+
+    ~DeviceState() {
+        plans.clear();
+        if (handle) hipblasLtDestroy(handle);
+    }
+};
+
+struct States {
+    std::map<int, std::unique_ptr<DeviceState>> devices;
+    ~States() {
+        int previous = -1;
+        const bool restore = hipGetDevice(&previous) == hipSuccess;
+        for (auto& entry : devices) {
+            if (!entry.second->handle) continue;
+            const auto status = hipSetDevice(entry.first);
+            if (status == hipSuccess) entry.second.reset();
+            else std::fprintf(stderr, "hipBLASLt teardown: %s\n", hipGetErrorString(status));
+        }
+        if (restore && hipSetDevice(previous) != hipSuccess)
+            std::fprintf(stderr, "hipBLASLt teardown: cannot restore device %d\n", previous);
+    }
+};
+
+DeviceState& state_for(int device) {
+    // ROCm uses a per-thread default stream. The handle and mutable bias
+    // descriptors belong to the submitting thread, not to a global lock.
+    static thread_local States states;
+    auto& state = states.devices[device];
+    if (!state) {
+        hipDeviceProp_t props{};
+        check_hip(hipGetDeviceProperties(&props, device), "hipBLASLt device properties");
+        state.reset(new DeviceState);
+        state->gfx928 = !std::strncmp(props.gcnArchName, "gfx928", 6)
+            && (props.gcnArchName[6] == '\0' || props.gcnArchName[6] == ':');
+    }
+    return *state;
+}
+
+void build_plan(DeviceState& state, Plan& p, const Gemm& g, int requested) {
+    if (!state.handle)
+        check_hipblas(hipblasLtCreate(&state.handle), "hipblasLtCreate");
+    check_hipblas(hipblasLtMatmulDescCreate(&p.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F),
+        "hipblasLtMatmulDescCreate");
+    check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSA,
+        &g.ta, sizeof(g.ta)), "hipblasLt TRANSA");
+    check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_TRANSB,
+        &g.tb, sizeof(g.tb)), "hipblasLt TRANSB");
+    if (g.bias) {
+        hipblasLtEpilogue_t epilogue = HIPBLASLT_EPILOGUE_BIAS;
+        check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE,
+            &epilogue, sizeof(epilogue)), "hipblasLt epilogue");
+        check_hipblas(hipblasLtMatmulDescSetAttribute(p.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+            &g.output, sizeof(g.output)), "hipblasLt bias dtype");
+        p.set_bias(g.bias);
+    }
+    const bool ta = g.ta == HIPBLAS_OP_T, tb = g.tb == HIPBLAS_OP_T;
+    check_hipblas(hipblasLtMatrixLayoutCreate(&p.a, g.input, ta ? g.k : g.m, ta ? g.m : g.k,
+        g.lda), "hipblasLt A layout");
+    check_hipblas(hipblasLtMatrixLayoutCreate(&p.b, g.input, tb ? g.n : g.k, tb ? g.k : g.n,
+        g.ldb), "hipblasLt B layout");
+    check_hipblas(hipblasLtMatrixLayoutCreate(&p.c, g.output, g.m, g.n, g.ldc), "hipblasLt C layout");
+    struct Preference {
+        hipblasLtMatmulPreference_t value = nullptr;
+        ~Preference() { if (value) hipblasLtMatmulPreferenceDestroy(value); }
+    } pref;
+    check_hipblas(hipblasLtMatmulPreferenceCreate(&pref.value), "hipblasLt preference");
+    const uint64_t limit = workspace_limit;
+    check_hipblas(hipblasLtMatmulPreferenceSetAttribute(pref.value,
+        HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)), "hipblasLt workspace preference");
+    int count = 0;
+    auto status = hipblasLtMatmulAlgoGetHeuristic(state.handle, p.desc,
+        p.a, p.b, p.c, p.c, pref.value, requested, p.candidates.data(), &count);
+    if (!unavailable(status)) {
+        check_hipblas(status, "hipblasLtMatmulAlgoGetHeuristic");
+        for (int i = 0; i < count; ++i) {
+            const auto& result = p.candidates[i];
+            if (result.state == HIPBLAS_STATUS_SUCCESS && result.workspaceSize <= limit)
+                p.candidates[p.count++] = result;
+        }
+    }
+    if (p.count) p.selected = 0;
+}
+
+bool submit(hipblasLtHandle_t handle, Plan& p, const Gemm& g, int index,
+        void* workspace, hipStream_t stream) {
+    const float alpha = 1, beta = 0;
+    auto& candidate = p.candidates[index];
+    auto status = hipblasLtMatmul(handle, p.desc, &alpha, g.a, p.a, g.b, p.b, &beta,
+        g.c, p.c, g.c, p.c, &candidate.algo, workspace, candidate.workspaceSize, stream);
+    if (unavailable(status)) return false;
+    check_hipblas(status, "hipblasLtMatmul");
+    return true;
+}
+
+void gemm_ex(int device, const Gemm& g) {
+    const float alpha = 1, beta = 0;
+    const auto type = g.input == HIP_R_16BF ? hipblas_gemm_types::bf16 : hipblas_gemm_types::f16;
+    check_hipblas(hipblasGemmEx(hipblas_bind_stream(device), g.ta, g.tb, g.m, g.n, g.k, &alpha,
+        g.a, type, g.lda, g.b, type, g.ldb, &beta, g.c, hipblas_gemm_types::f32, g.ldc,
+        hipblas_gemm_types::compute_f32, HIPBLAS_GEMM_DEFAULT), "hipblasGemmEx mixed output");
+}
+
+struct Timing {
+    hipEvent_t begin = nullptr, end = nullptr;
+
+    Timing() {
+        check_hip(hipEventCreate(&begin), "hipBLASLt start event");
+        check_hip(hipEventCreate(&end), "hipBLASLt end event");
+    }
+    ~Timing() {
+        if (begin) (void)hipEventDestroy(begin);
+        if (end) (void)hipEventDestroy(end);
+    }
+    template<class Launch>
+    float measure(hipStream_t stream, Launch launch) {
+        if (!launch()) return 0;
+        check_hip(hipEventRecord(begin, stream), "hipBLASLt record start");
+        for (int rep = 0; rep < 2; ++rep)
+            if (!launch()) return 0;
+        check_hip(hipEventRecord(end, stream), "hipBLASLt record end");
+        check_hip(hipEventSynchronize(end), "hipBLASLt synchronize timing");
+        float elapsed = 0;
+        check_hip(hipEventElapsedTime(&elapsed, begin, end), "hipBLASLt elapsed time");
+        return elapsed;
+    }
+};
+
+void tune(DeviceState& state, Plan& p, const Gemm& g, int device, hipStream_t stream, bool mixed) {
+    // Each trial overwrites only this op's output (beta=0). There are no
+    // host waits or trial allocations on the capture path. Time GemmEx too:
+    // some layouts (e.g. BF16 NT) already have a fast mixed-output solution.
+    size_t bytes = 0;
+    for (int i = 0; i < p.count; ++i)
+        bytes = std::max(bytes, p.candidates[i].workspaceSize);
+    auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
+    Timing timing;
+    float best = mixed ? 0.9f * timing.measure(stream, [&] {
+        gemm_ex(device, g);
+        return true;
+    }) : 0;
+    int chosen = -1;
+    for (int i = 0; i < p.count; ++i) {
+        const float elapsed = timing.measure(stream, [&] {
+            return submit(state.handle, p, g, i, workspace.ptr, stream);
+        });
+        if (elapsed > 0 && (!best || elapsed < best * (chosen < 0 ? 1.f : 0.95f))) {
+            best = elapsed;
+            chosen = i;
+        }
+    }
+    p.selected = chosen;
+    p.settled = true;
+}
+
+bool try_gemm(int device, hipStream_t stream, const Gemm& g, bool mixed) {
+    const double work = double(g.m) * g.n * g.k;
+    const bool sizeable = g.m >= 16 && g.n >= 16 && work >= (1 << 24);
+    if (mixed && (!sizeable || alignment(g.a) < 16 || alignment(g.b) < 16)) return false;
+    auto& state = state_for(device);
+    if (mixed && !state.gfx928) return false;
+    // Do not autotune small/decode products or expensive same-output
+    // one-off GEMMs. Existing biased dispatch otherwise retains its heuristic.
+    const bool tune_plan = state.gfx928 && sizeable && g.input != HIP_R_32F
+        && (mixed || work <= (1LL << 31));
+    auto key = key_for(g);
+    auto found = state.plans.find(key);
+    if (found == state.plans.end()) {
+        auto p = std::make_unique<Plan>();
+        build_plan(state, *p, g, tune_plan ? candidate_limit : 4);
+        if (state.plans.size() == plan_limit) {
+            const auto oldest = std::min_element(state.plans.begin(), state.plans.end(),
+                [](const auto& a, const auto& b) { return a.second->last_use < b.second->last_use; });
+            state.plans.erase(oldest);
+        }
+        found = state.plans.emplace(key, std::move(p)).first;
+    }
+    auto& p = *found->second;
+    p.last_use = ++state.calls;
+    if (p.selected < 0) return false;
+    p.set_bias(g.bias);
+    if (tune_plan && !p.settled) {
+        hipStreamCaptureStatus capture;
+        check_hip(hipStreamIsCapturing(stream, &capture), "hipBLASLt capture query");
+        if (capture == hipStreamCaptureStatusNone) {
+            // Avoid paying for all candidates on one-off biased projections.
+            // Mixed-output GEMMs can hit the slow fallback on their first call.
+            if (mixed || p.observed) tune(state, p, g, device, stream, mixed);
+            p.observed = true;
+        }
+    }
+    if (p.selected < 0) return false;
+    // Allocate only the already-selected workspace. The executor holds its
+    // recorded address for the lifetime of a captured graph.
+    const auto bytes = p.candidates[p.selected].workspaceSize;
+    auto workspace = bytes ? Allocation(runtime_executor().temp_allocator, bytes) : Allocation();
+    return submit(state.handle, p, g, p.selected, workspace.ptr, stream);
+}
+} // namespace
+
+bool try_hipblaslt_gemm(int device, hipStream_t stream, hipblasOperation_t trans_a,
+    hipblasOperation_t trans_b, int m, int n, int k, const void* a, int lda,
+    const void* b, int ldb, void* c, int ldc, hipDataType input, hipDataType output,
+    const void* bias) {
+    return try_gemm(device, stream, {trans_a, trans_b, m, n, k, lda, ldb, ldc,
+        input, output, a, b, bias, c}, false);
+}
+
+void hipblas_mixed_gemm(int device, hipStream_t stream, hipblasOperation_t trans_a,
+    hipblasOperation_t trans_b, int m, int n, int k, const void* a, int lda,
+    const void* b, int ldb, void* c, int ldc, bool bf16) {
+    const Gemm g{trans_a, trans_b, m, n, k, lda, ldb, ldc,
+        bf16 ? HIP_R_16BF : HIP_R_16F, HIP_R_32F, a, b, nullptr, c};
+    if (!try_gemm(device, stream, g, true)) gemm_ex(device, g);
+}
+
+} // namespace jittor

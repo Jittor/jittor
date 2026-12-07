@@ -38,6 +38,7 @@ _LIBRARIES = {
         "hipblas/hipblas.h", ("hipblas",),
         ("hipblas/hipblas_matmul_op.h", "hipblas/hipblas_matmul_op.cc", "hipblas/gemm_layout.h",
          "hipblas/hipblas_wrapper.h", "hipblas/hipblas_wrapper.cc",
+         "hipblas/linear_bias.h", "hipblas/linear_bias.cu",
          "hipblas/hipblas_batched_matmul_op.h", "hipblas/hipblas_batched_matmul_op.cc",
          "hipblas/tiny_batched_matmul.h", "hipblas/tiny_batched_matmul.cu",
          "hipblas/hipblas_sdpa_math_op.h", "hipblas/hipblas_sdpa_math_op.cc",
@@ -74,8 +75,8 @@ _OPTIONAL_HIPBLAS_PROVIDERS = (
         (("hipblaslt", "hipblaslt/hipblaslt.h"),),
         ("hipblaslt",),
         ("hipblas/hipblas_linear_bias_op.h", "hipblas/hipblas_linear_bias_op.cc",
-         "hipblas/linear_bias.h", "hipblas/linear_bias.cu"),
-        (),
+         "hipblas/hipblaslt_gemm.h", "hipblas/hipblaslt_gemm.cc"),
+        ("HAS_ROCM_HIPBLASLT",),
     ),
     (
         (("MIOpen", "miopen/miopen.h", "miopen"),),

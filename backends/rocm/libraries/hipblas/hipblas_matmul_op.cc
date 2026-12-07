@@ -5,6 +5,9 @@
 #include "ops/op_register.h"
 #include "runtime/backend.h"
 #include "linear_bias.h"
+#ifdef HAS_ROCM_HIPBLASLT
+#include "hipblaslt_gemm.h"
+#endif
 #include <hip/hip_runtime.h>
 #include <cstring>
 #include <map>
@@ -253,6 +256,15 @@ void HipblasMatmulOp::run() {
         CHECK(error == hipSuccess) << "HIP row GEMV: " << hipGetErrorString(error);
         return;
     }
+#ifdef HAS_ROCM_HIPBLASLT
+    if (c->dtype() == ns_float32) {
+        auto stream = static_cast<hipStream_t>(backend_ops(BackendId::Rocm).compute_stream(device));
+        hipblas_mixed_gemm(device, stream, left, right, layout.columns, layout.rows, layout.inner,
+            b->mem_ptr, layout.lda, a->mem_ptr, layout.ldb, c->mem_ptr, layout.ldc,
+            a->dtype() == ns_bfloat16);
+        return;
+    }
+#endif
     auto handle = hipblas_bind_stream(device);
     if (a->dtype() == ns_float64) {
         hipblas_require_fp64(device);

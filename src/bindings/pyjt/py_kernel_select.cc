@@ -190,12 +190,13 @@ Verdict rocm_matmul_rule(PyObject* args, bool batched) {
 Verdict rocm_linear_bias_rule(PyObject* args) {
     if (PyTuple_GET_SIZE(args) != 3) return unknown;
     Var* values[3];
+    bool dense = true;
     for (int i = 0; i < 3; ++i) {
         PyObject* value = PyTuple_GET_ITEM(args, i);
         if (!is_var(value)) return unknown;
         values[i] = GET_RAW_PTR(VarHolder, value)->var;
         if (values[i]->num < 0) return unknown;
-        if (!values[i]->is_contiguous()) return declines;
+        dense &= values[i]->is_contiguous();
         // Autograd and mixed inputs retain the Python autocast predicate.
         if ((!runtime_flag_no_grad() && requires_grad(values[i])) || values[i]->dtype() != values[0]->dtype())
             return unknown;
@@ -209,9 +210,10 @@ Verdict rocm_linear_bias_rule(PyObject* args) {
     if (x->shape.size() < 2 || w->shape.size() != 2 || b->shape.size() != 1
             || x->num <= 0 || w->num <= 0
             || x->shape[x->shape.size()-1] != w->shape[1] || b->shape[0] != w->shape[0]) return declines;
-    if (dtype != ns_float32 && (w->shape[1] > INT_MAX || w->shape[0] > INT_MAX
-            || x->num / w->shape[1] > INT_MAX)) return declines;
-    return accepts;
+    if (w->shape[1] > INT_MAX || w->shape[0] > INT_MAX || x->num / w->shape[1] > INT_MAX)
+        return declines;
+    // Half GEMM packs strided inputs to keep bias addition in FP32.
+    return dense || dtype != ns_float32 ? accepts : declines;
 }
 
 Verdict rocm_norm_rule(PyObject* args, bool group) {

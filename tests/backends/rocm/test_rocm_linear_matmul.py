@@ -658,6 +658,8 @@ from jittor._runtime.backend_libraries import get_library_ops
 
 
 def _cast_reference(x, dtype):
+    if dtype == 'float32':
+        return x.astype('float32', copy=False)
     if dtype == 'float16':
         return x.astype('float16').astype('float32')
     # Reference round-to-nearest-even for the finite, dyadic fixtures.
@@ -764,6 +766,67 @@ def test_row_batch_preserves_fp32_accumulator_and_inference_boundary(dtype):
         assert tuple(jt.core.dispatch_context([wide])) == ('rocm', jt.current_device())
         assert str(wide.dtype) == 'float32'
         np.testing.assert_array_equal(wide.numpy(), expected)
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+@pytest.mark.parametrize('trans_a,trans_b', [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize('view', ['dense', 'offset', 'strided'])
+def test_mixed_output_odd_gemm_values_and_vjp(dtype, trans_a, trans_b, view):
+    rng = np.random.default_rng(81)
+    rows, cols, inner = (65, 257, 1025) if view == 'dense' else (3, 11, 17)
+
+    def operand(shape):
+        raw = rng.integers(-3, 4, shape).astype('float32') / 64
+        if view == 'strided':
+            packed = np.repeat(raw, 2, axis=1)
+            return raw, jt.array(packed).cast(dtype)[:, ::2].start_grad()
+        if view == 'offset':
+            packed = np.concatenate((np.zeros(1, dtype='float32'), raw.ravel()))
+            return raw, jt.array(packed).cast(dtype)[1:].reshape(shape).start_grad()
+        return raw, jt.array(raw).cast(dtype).start_grad()
+
+    with jt.enable_grad(), jt.flag_scope(amp_reg=0, auto_graph_replay=0):
+        a, x = operand((inner, rows) if trans_a else (rows, inner))
+        b, w = operand((cols, inner) if trans_b else (inner, cols))
+        lhs, rhs = (a.T if trans_a else a), (b.T if trans_b else b)
+        seed = rng.integers(-2, 3, (rows, cols)).astype('float32') / 64
+        y = get_library_ops('hipblas').hipblas_matmul(x, w, trans_a, trans_b, True)
+        dx, dw = jt.grad((y * jt.array(seed)).sum(), [x, w])
+        assert str(y.dtype) == 'float32'
+        _assert_device_equal(y, lhs @ rhs, 'float32')
+        da, db = seed @ rhs.T, lhs.T @ seed
+        _assert_device_equal(dx, da.T if trans_a else da, dtype)
+        _assert_device_equal(dw, db.T if trans_b else db, dtype)
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+def test_mixed_output_and_biased_linear_capture_read_live_operands(dtype):
+    rng = np.random.default_rng(82)
+    rows, cols, inner = 65, 257, 1025
+    raw, weight, bias = (rng.integers(-3, 4, shape).astype('float32') / 64
+                         for shape in [(rows, inner), (cols, inner), (cols,)])
+    ops = get_library_ops('hipblas')
+    if not hasattr(ops, 'hipblas_linear_bias'):
+        pytest.skip('hipBLASLt is not installed')
+
+    def run(x, w, b):
+        return (ops.hipblas_matmul(x, w, False, True, True), ops.hipblas_linear_bias(x, w, b))
+
+    with jt.no_grad(), jt.flag_scope(amp_reg=0, auto_graph_replay=0):
+        w = jt.array(weight).cast(dtype)
+        step = jt.capture_step(run, record=True)
+        try:
+            for i in range(6):
+                data, shift = raw + i / 64, bias - i / 64
+                wide, biased = step(jt.array(data).cast(dtype), w, jt.array(shift).cast(dtype))
+                assert str(wide.dtype) == 'float32'
+                expected = data @ weight.T
+                _assert_device_equal(wide, expected, 'float32')
+                _assert_device_equal(biased, expected + shift, dtype)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
 
 
 # ========================================================================

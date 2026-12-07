@@ -135,10 +135,16 @@ def test_optional_hipblaslt_requires_header_and_library(tmp_path):
     header = sdk / "include/hipblaslt/hipblaslt.h"
     header.parent.mkdir(parents=True)
     header.touch()
-    assert "hipblaslt" not in build.library_build(sdk, ROCM, "hipblas").libraries
+    disabled = build.library_build(sdk, ROCM, "hipblas")
+    assert "hipblaslt" not in disabled.libraries
+    assert "HAS_ROCM_HIPBLASLT" not in disabled.defines
+    assert any(path.endswith("/linear_bias.cu") for path in disabled.sources)
+    assert not any(path.endswith("hipblaslt_gemm.cc") for path in disabled.sources)
     (sdk / "lib64/libhipblaslt.so").touch()
     enabled = build.library_build(sdk, ROCM, "hipblas")
     assert "hipblaslt" in enabled.libraries
+    assert "HAS_ROCM_HIPBLASLT" in enabled.defines
+    assert any(path.endswith("hipblaslt_gemm.cc") for path in enabled.sources)
     assert any(path.endswith("hipblas_linear_bias_op.cc") for path in enabled.sources)
 
 

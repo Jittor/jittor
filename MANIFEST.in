@@ -460,6 +460,8 @@ include backends/rocm/libraries/hipblas/hipblas_triton_causal_op.cc
 include backends/rocm/libraries/hipblas/hipblas_triton_causal_op.h
 include backends/rocm/libraries/hipblas/hipblas_wrapper.cc
 include backends/rocm/libraries/hipblas/hipblas_wrapper.h
+include backends/rocm/libraries/hipblas/hipblaslt_gemm.cc
+include backends/rocm/libraries/hipblas/hipblaslt_gemm.h
 include backends/rocm/libraries/hipblas/linear_bias.cu
 include backends/rocm/libraries/hipblas/linear_bias.h
 include backends/rocm/libraries/hipblas/rocm_conv3d_op.cc
