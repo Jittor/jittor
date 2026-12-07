@@ -339,6 +339,23 @@ def _api_iter(self):
     return iter(elems)
 
 
+def _install_data_getter_fastpath(target, tensor_type):
+    backend = get_install_context(target).native_backend
+    factory = getattr(backend.core, "_make_plain_data_metadata", None)
+    if tensor_type is backend.Var or factory is None:
+        return
+    descriptor = vars(tensor_type).get("data")
+    if not isinstance(descriptor, property) or descriptor.fget is not _data_get:
+        return
+    types = (tensor_type,)
+    parameter = getattr(getattr(target, "nn", None), "Parameter", None)
+    if isinstance(parameter, type) and issubclass(parameter, tensor_type):
+        types += (parameter,)
+    # The native lookup reads this exact builtin without invoking a metaclass
+    # or a user descriptor. Its tuple context remains visible to cyclic GC.
+    tensor_type._torch_plain_data_metadata = factory(types)
+
+
 def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # Var.dtype natively returns jittor's NanoString, which is unhashable and
     # not == to torch dtype objects. Return the canonical immutable frontend
@@ -578,6 +595,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     if not getattr(Var, "_data_wrapped", False):
         Var.data = property(_data_get, _data_set)
         Var._data_wrapped = True
+    _install_data_getter_fastpath(g, Var)
 
     # jittor's native Var.__reduce__ is `(Var, (self.data,))`, which assumes
     # .data is a numpy ndarray. The shim above redefines .data to return a Var,

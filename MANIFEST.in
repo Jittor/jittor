@@ -736,6 +736,7 @@ include src/bindings/pyjt/dlpack_api.h
 include src/bindings/pyjt/fast/py_fast_accessors_optim.cc
 include src/bindings/pyjt/fast/py_fast_arithmetic_views.cc
 include src/bindings/pyjt/fast/py_fast_cuda_eager_decode.cc
+include src/bindings/pyjt/fast/py_fast_data_alias.cc
 include src/bindings/pyjt/fast/py_fast_indexing_rope.cc
 include src/bindings/pyjt/fast/py_fast_internal.h
 include src/bindings/pyjt/fast/py_fast_nvrtc_cublas.cc

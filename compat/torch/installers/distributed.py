@@ -14,6 +14,7 @@ import warnings
 import pickle
 
 import numpy as np
+from jittor._runtime import graph_replay as _graph_replay, step_capture as _step_capture
 
 import jittor as jt
 
@@ -276,10 +277,13 @@ def _copy_tensor(dst, src):
     # must not create an autograd in-place operation.
     with jt.no_grad():
         if isinstance(dst, jt.Var) and dst._storage_is_contiguous():
-            # Resolve pending readers of the old storage before overwriting
-            # it. Synchronizing only src/dst leaves lazy clone snapshots
-            # reading the new collective value instead of their original one.
-            jt.sync_all()
+            # The native transaction resolves the destination and preserves its
+            # old readers before issuing the source. Other pending CUDA roots
+            # need not run merely because this buffer is written.
+            if (dst.placement_backend != 1
+                    or _step_capture.active() or _step_capture.tracing()
+                    or getattr(_graph_replay._capture_state, "stack", ())):
+                jt.sync_all()
             try:
                 dst._copy_into(src)
             except jt.JittorError as exc:
@@ -289,11 +293,15 @@ def _copy_tensor(dst, src):
                 # eager call -- where ``dst`` does have its buffer -- is what
                 # supplies the returned value; rebinding here just lets the
                 # traced call finish instead of raising through capture.
-                from jittor._runtime import graph_replay
-                if (not getattr(graph_replay._capture_state, "stack", ())
+                if (not getattr(_graph_replay._capture_state, "stack", ())
                         or "needs an allocated tensor" not in str(exc)):
                     raise
                 dst.update(src)
+        elif isinstance(dst, jt.Var):
+            # A direct reduction may leave readers of an old strided view
+            # pending. Publish those snapshots before the view-aware update.
+            jt.sync_all()
+            dst.update(src)
         elif hasattr(dst, "update"):
             dst.update(src)
         elif hasattr(dst, "assign"):

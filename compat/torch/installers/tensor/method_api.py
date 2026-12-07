@@ -29,6 +29,7 @@ from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_fast_advanced_getitem_cuda as _try_fast_advanced_getitem_cuda,
 )
 _CUDA_FAST_COPY = getattr(_owner.jt.core, "_cuda_fast_copy", None)
+_PLAIN_DATA_METADATA = getattr(_owner.jt.core, "_plain_data_metadata", None)
 
 _DTYPE_BYTES = {
     "float64": 8, "float32": 4, "float16": 2, "bfloat16": 2,
@@ -1413,6 +1414,10 @@ def _data_get(self):
         view._torch_0d = True
     view._torch_data_owner = self
     view._torch_data_path = ()
+    # Scalar-state and owner callbacks run first, as on the generic path.
+    # Only the subsequent shared-memory metadata scan may be elided.
+    if _PLAIN_DATA_METADATA is not None and _PLAIN_DATA_METADATA(self):
+        return view
     # A fresh .data alias must retain the shared-memory descriptor so its
     # multiprocessing reduction reopens the same allocation in the child.
     for name in ("_torch_shared_memory_handle", "_torch_shared_memory_spec"):

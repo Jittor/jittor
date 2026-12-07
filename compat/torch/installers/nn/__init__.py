@@ -70,6 +70,10 @@ from .parity import install_parity
 def install(ctx):
     from ...nn_frontend import prepare_nn_namespace
     target_nn = prepare_nn_namespace(ctx)
+    # Parameter is created after tensor methods; bind its exact type once the
+    # independent NN namespace exists rather than treating it as a user subclass.
+    from ..tensor.methods import _install_data_getter_fastpath
+    _install_data_getter_fastpath(ctx.target_namespace, ctx.state["Var"])
     _install_functional(ctx)
     install_attention(ctx)
     _install_nn_extras(target_nn, ctx.registry)
