@@ -1025,6 +1025,43 @@ def test_pv_plan_accepts_both_value_layouts_for_the_same_geometry(strided_first)
             np.testing.assert_array_equal(vj.numpy(),v)
 
 
+def test_prepared_single_query_attention_reads_live_cache_extents(monkeypatch):
+    from jittor.backends.rocm.kernels import single_query_attention as provider
+
+    if provider._device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('Validated gfx928 device required')
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        # Zero queries make this an exact mean over the allowed positions.
+        # Interleave direct and split launches, also changing the head count
+        # and the mask values while the prepared source stays shape agnostic.
+        for length, heads, fill in ((21, 4, 2), (577, 6, -4), (37, 6, 5), (603, 4, 1)):
+            q = jt.zeros((2, heads, 1, 48), dtype='bfloat16')
+            k = jt.zeros((2, 2, length, 48), dtype=q.dtype)
+            v = jt.full(k.shape, fill, dtype=q.dtype)
+            mask = np.ones((2, 1, 1, length), dtype=bool)
+            mask[1] = False
+            y = provider.inference(q, k, v, attn_mask=jt.array(mask),
+                                   enable_gqa=True, allow_reduced_precision=True)
+            y.sync()
+            assert y.location() == 'device' and not y.requires_grad
+            assert jt.core.dispatch_context([y])[0] == 'rocm'
+            expected = np.zeros((2, heads, 1, 48), dtype=np.float32)
+            expected[0] = fill
+            np.testing.assert_array_equal(y.float32().numpy(), expected)
+        original = jt.code
+        calls = []
+
+        def code(*args, **kwargs):
+            calls.append(kwargs['backend'])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(jt, 'code', code)
+        observed = provider.inference(q, k, v, attn_mask=jt.array(mask),
+                                      enable_gqa=True, allow_reduced_precision=True)
+        np.testing.assert_array_equal(observed.float32().numpy(), expected)
+        assert calls == ['rocm']
+
+
 def test_pv_plan_distinguishes_storage_cast_and_live_value_layout():
     # Exercise one logical geometry across both FP32 layouts and both narrow
     # output types in an alternating order. Narrow native inputs that have a

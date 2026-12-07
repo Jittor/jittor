@@ -554,7 +554,10 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
         route = _ROUTES.get(route_key)
         if route is not None:
             miss, kernel = route
-            if route_key[0]:
+            # The ROCm grouped route was selected on the original compact
+            # operands before the ordinary fused path's QKV peeling. Keep
+            # the cached call on the same inputs as its first call.
+            if route_key[0] or (rocm_backend and enable_gqa):
                 pq, pk, pv, pscale = query, key, value, scale
             else:
                 pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)

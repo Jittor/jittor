@@ -198,6 +198,16 @@ __global__ static void FUNCTION(const in0_type* q, const in1_type* k,
                    for stage,name in variants) + host
 
 
+_CODE_HEADER = '#include <cstdint>\n#include <cmath>\n#include <hip/hip_runtime.h>'
+
+
+@lru_cache(maxsize=160)
+def _prepared(header, source):
+    # Shape extents and tensor addresses are read on each launch. Reuse the
+    # prepared source/entry, not a JIT key or graph specialized to cache length.
+    return jt.compile_code(cuda_header=header, cuda_src=source, backend='rocm')
+
+
 def inference(q, k, v, **kw):
     geometry = _geometry(q, k, v, **kw)
     if geometry is None:
@@ -211,10 +221,13 @@ def inference(q, k, v, **kw):
     # Short queries use one block per head. Long rows use independent score
     # and value-channel tiles with at most 32 MiB of temporary scores.
     split = length > 512 and batch*heads*length <= (1<<23)
-    options = dict(backend='rocm', cuda_header='#include <cstdint>\n#include <cmath>\n#include <hip/hip_runtime.h>',
-                   cuda_src=_source(*geometry, split, (q.shape[-1]+15)//16*16, q.shape[-1]%16==0))
-    if split:
-        out, _ = jt.code([q.shape,(batch*heads,length)], [q.dtype,'float32'], inputs, **options)
+    width = q.shape[-1]
+    source = _source(*geometry, split, (width + 15) // 16 * 16, width % 16 == 0)
+    shape = [q.shape, (batch * heads, length)] if split else q.shape
+    dtype = [q.dtype, 'float32'] if split else q.dtype
+    if jt.code is jt._native_code:
+        out = _prepared(_CODE_HEADER, source)(shape, dtype, inputs)
     else:
-        out = jt.code(q.shape, q.dtype, inputs, **options)
-    return _stop_grad_outputs(out)
+        out = jt.code(shape, dtype, inputs, cuda_header=_CODE_HEADER,
+                      cuda_src=source, backend='rocm')
+    return _stop_grad_outputs(out[0] if split else out)

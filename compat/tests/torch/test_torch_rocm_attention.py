@@ -688,6 +688,34 @@ def test_single_query_public_math_and_live_operands(h,hk,length,dim,kind):
         np.testing.assert_array_equal(y.float().cpu().numpy(),saved)
 
 
+def test_grouped_single_query_cached_route_uses_live_inputs_and_registry(monkeypatch):
+    if provider._device_arch(jt.current_device()) != 'gfx928':
+        pytest.skip('Validated gfx928 device required')
+    from jittor.compat.torch.installers.nn import attention
+
+    # Keep this test independent of the process's existing route cache.
+    monkeypatch.setattr(attention, '_ROUTES', {})
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        q = torch.ones((2, 6, 1, 32), device='cuda', dtype=torch.bfloat16)
+        k = torch.ones((2, 2, 19, 32), device='cuda', dtype=q.dtype)
+        v = torch.ones_like(k)
+
+        def call():
+            result = torch.nn.functional.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+            assert_torch_rocm_tensor(result)
+            return result.float().cpu().numpy()
+
+        np.testing.assert_array_equal(call(), 1.)
+        assert attention._ROUTES
+        with mock.patch.object(attention, '_peel_attention_qkv_views',
+                               side_effect=AssertionError('grouped route must not peel QKV')):
+            v.fill_(3)
+            np.testing.assert_array_equal(call(), 3.)
+        with override_kernel('nn.fused_attention_gqa', 'rocm', lambda q, k, v, **kw: q * 5):
+            np.testing.assert_array_equal(call(), 5.)
+        np.testing.assert_array_equal(call(), 3.)
+
+
 def test_masked_nonfinite_single_query():
     if provider._device_arch(jt.current_device())!='gfx928':
         pytest.skip('Validated gfx928 device required')
