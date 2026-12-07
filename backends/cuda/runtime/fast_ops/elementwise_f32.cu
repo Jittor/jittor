@@ -1279,9 +1279,9 @@ __global__ __launch_bounds__(256) void k_fast_cast_copy(
 
 template <int SRC_DT, bool UNIT_ALPHA>
 __global__ __launch_bounds__(256) void k_fast_inplace_add_f32_vec4(
-    float* __restrict__ dst, const void* __restrict__ src, float alpha, int64_t n4, int64_t n
+    float* dst, const void* src, float alpha, int64_t n4, int64_t n
 ) {
-    float4* __restrict__ d4 = reinterpret_cast<float4*>(dst);
+    float4* d4 = reinterpret_cast<float4*>(dst);
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t step = (int64_t)gridDim.x * blockDim.x;
     for (int64_t i = idx; i < n4; i += step) {
@@ -1317,7 +1317,7 @@ __global__ __launch_bounds__(256) void k_fast_inplace_add_f32_vec4(
 
 template <int SRC_DT, bool UNIT_ALPHA>
 __global__ __launch_bounds__(256) void k_fast_inplace_add_f32_scalar(
-    float* __restrict__ dst, const void* __restrict__ src, float alpha, int64_t n
+    float* dst, const void* src, float alpha, int64_t n
 ) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t step = (int64_t)gridDim.x * blockDim.x;
@@ -1398,7 +1398,7 @@ void cuda_fast_inplace_add_f32(
 
 template <bool IS_BF16, bool UNIT_ALPHA>
 __global__ __launch_bounds__(256) void k_fast_inplace_add_same16(
-    uint16_t* __restrict__ dst, const uint16_t* __restrict__ src, float alpha, int64_t n
+    uint16_t* dst, const uint16_t* src, float alpha, int64_t n
 ) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t step = (int64_t)gridDim.x * blockDim.x;

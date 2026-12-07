@@ -1574,16 +1574,11 @@ bool nccl_direct_dtype_supported(NanoString dtype, ncclDataType_t& out) {
     return false;
 }
 
-bool nccl_direct_reduce_op(const string& op, NanoString dtype, ncclRedOp_t& out) {
+bool nccl_direct_reduce_op(const string& op, NanoString /*dtype*/, ncclRedOp_t& out) {
     if (op == "sum") { out = ncclSum; return true; }
     if (op == "prod" || op == "product") { out = ncclProd; return true; }
     if (op == "max") { out = ncclMax; return true; }
     if (op == "min") { out = ncclMin; return true; }
-    if (op == "mean" && (dtype == ns_float32 || dtype == ns_float16
-            || dtype == ns_bfloat16 || dtype == ns_float64)) {
-        out = ncclAvg;
-        return true;
-    }
     return false;
 }
 

@@ -944,14 +944,23 @@ class _StreamContext:
         if self.stream is not None:
             if self._noop:
                 self._noop = False
-                self.src_prev_stream = None
-                self.previous_index = -1
-                self.target_index = -1
-                return False
+                if (self.previous_index >= 0
+                        and current_device() == self.previous_index
+                        and _current_stream(self.previous_index) is self.src_prev_stream):
+                    self.src_prev_stream = None
+                    self.previous_index = -1
+                    self.target_index = -1
+                    return False
+            cur_on_prev = (
+                _current_stream(self.previous_index)
+                if self.previous_index >= 0 else None
+            )
             same_native = (
                 self.target_index == self.previous_index
                 and self.src_prev_stream is not None
-                and int(self.stream.cuda_stream) == int(self.src_prev_stream.cuda_stream)
+                and cur_on_prev is not None
+                and current_device() == self.previous_index
+                and int(cur_on_prev.cuda_stream) == int(self.src_prev_stream.cuda_stream)
             )
             if not same_native and _has_native_cuda_device(self.target_index):
                 _flush_lazy_ops_async()

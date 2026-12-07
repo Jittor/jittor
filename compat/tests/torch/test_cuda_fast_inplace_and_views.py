@@ -138,5 +138,53 @@ class TestFastInplaceViewsAndStreams:
         assert torch.cuda.nvtx.range_pop() == d1
         assert torch.cuda.nvtx.range_pop() == d0
 
+    def test_narrowing_cast_rounding_preserved_on_copy_and_add(self, device):
+        vals = np.array([1.0003, 1.0007, 1.0012, 1.0021], dtype=np.float32)
+        expected_f16 = vals.astype(np.float16).astype(np.float32)
+        x = torch.tensor(vals, dtype=torch.float32, device=device)
+        if hasattr(torch, "_torch_compat_install_context"):
+            x.sync()
+        dst_copy = torch.zeros(4, dtype=torch.float32, device=device)
+        dst_copy.copy_(x.half().float())
+        np.testing.assert_allclose(dst_copy.cpu().numpy(), expected_f16, rtol=0, atol=0)
+        dst_add = torch.zeros(4, dtype=torch.float32, device=device)
+        dst_add.add_(x.half())
+        np.testing.assert_allclose(dst_add.cpu().numpy(), expected_f16, rtol=0, atol=0)
+
+    def test_inplace_mul_broadcast_rank_large_f64_scale_and_self_add(self, device):
+        t = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
+        with pytest.raises(RuntimeError):
+            t.mul_(torch.ones((1, 1), dtype=torch.float32, device=device))
+
+        # 1-D float64 promotes float32 * float64 -> float64 before narrowing back to float32.
+        small = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
+        small.mul_(torch.tensor([1e40], dtype=torch.float64, device=device))
+        np.testing.assert_allclose(small.cpu().numpy(), [1e20, 2e20, 3e20, 4e20], rtol=1e-5)
+
+        # 0-D float64 scalar tensor narrows to float32 first (PyTorch 0-D scalar promotion rule).
+        small_0d = torch.tensor([1e-20, 2e-20, 3e-20, 4e-20], dtype=torch.float32, device=device)
+        small_0d.mul_(torch.tensor(1e40, dtype=torch.float64, device=device))
+        assert np.all(np.isinf(small_0d.cpu().numpy()))
+
+        self_add = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32, device=device)
+        self_add.add_(self_add, alpha=2.0)
+        np.testing.assert_allclose(self_add.cpu().numpy(), [3.0, 6.0, 9.0, 12.0])
+
+    def test_narrow_high_rank_tensor_falls_back_cleanly(self, device):
+        t11 = torch.arange(4, dtype=torch.float32, device=device).reshape((4,) + (1,) * 10)
+        if hasattr(torch, "_torch_compat_install_context"):
+            t11.sync()
+        sl = t11.narrow(0, 1, 2)
+        assert tuple(sl.shape) == (2,) + (1,) * 10
+        np.testing.assert_allclose(sl.reshape(-1).cpu().numpy(), [1.0, 2.0])
+
+    def test_stream_context_restores_after_inner_set_stream(self, device):
+        default = torch.cuda.current_stream()
+        other = torch.cuda.Stream()
+        with torch.cuda.stream(default):
+            torch.cuda.set_stream(other)
+            assert torch.cuda.current_stream() is other
+        assert torch.cuda.current_stream() is default
+
 
 instantiate_device_type_tests(TestFastInplaceViewsAndStreams, globals())

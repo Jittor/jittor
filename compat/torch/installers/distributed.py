@@ -643,7 +643,7 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
     reduce_name = _reduce_name(op, _ReduceOp)
     if (size > 1 and isinstance(tensor, jt.Var)
             and getattr(tensor, "_torch_wrapper_meta", None) is None
-            and reduce_name in ("sum", "mean", "max", "min", "product")):
+            and reduce_name in ("sum", "max", "min", "product")):
         nccl, handle = _nccl_direct_target(group)
         direct = getattr(nccl, "nccl_direct_all_reduce", None) if nccl is not None else None
         if callable(direct) and direct(tensor, handle, reduce_name, True):

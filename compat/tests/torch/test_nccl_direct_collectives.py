@@ -43,6 +43,15 @@ def test_nccl_all_reduce_ops_and_direct_collectives():
         torch.distributed.all_reduce(bf16, op=torch.distributed.ReduceOp.AVG)
         np.testing.assert_allclose(bf16.float().cpu().numpy(), [1.5, 3.5], rtol=1e-2, atol=1e-2)
 
+        # Asymmetric AVG: rank 0 materialized, rank 1 has a pending reader on the same tensor.
+        asym = torch.tensor([float(rank + 1), float(rank + 5)], dtype=torch.float32, device="cuda")
+        asym.sync()
+        snap_asym = asym * 2.0 if rank == 1 else None
+        torch.distributed.all_reduce(asym, op=torch.distributed.ReduceOp.AVG)
+        np.testing.assert_allclose(asym.cpu().numpy(), [1.5, 5.5], rtol=1e-5, atol=1e-5)
+        if snap_asym is not None:
+            np.testing.assert_allclose(snap_asym.cpu().numpy(), [4.0, 12.0], rtol=1e-5, atol=1e-5)
+
         i64 = torch.tensor([rank * 10 + 1, rank * 10 + 2], dtype=torch.int64, device="cuda")
         torch.distributed.all_reduce(i64, op=torch.distributed.ReduceOp.MAX)
         np.testing.assert_array_equal(i64.cpu().numpy(), [11, 12])

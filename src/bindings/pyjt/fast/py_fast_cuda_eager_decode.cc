@@ -945,6 +945,12 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
 namespace compat_fast_detail {
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
+static inline bool f64_fits_f32(double v) {
+    if (!std::isfinite(v) || v == 0.0) return true;
+    float f = static_cast<float>(v);
+    return std::isfinite(f) && f != 0.0f;
+}
+
 static inline int float_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
     if (dt == ns_float16) return 1;
@@ -1158,9 +1164,10 @@ static bool resolve_cuda_readable_src(
             continue;
         }
         if (allow_float_cast && op->is_op(op_ids::unary())
-                && op->ns == ns_cast && float_dtype_id(sv->dtype()) >= 0) {
+                && op->ns == ns_cast && sv->dtype() == ns_float32) {
             Var* prev = op->inputs().front();
-            if (!prev || prev->num != sv->num || float_dtype_id(prev->dtype()) < 0
+            if (!prev || prev->num != sv->num
+                    || (prev->dtype() != ns_float16 && prev->dtype() != ns_bfloat16)
                     || !prev->is_contiguous())
                 return false;
             sv = prev;
@@ -1290,6 +1297,7 @@ bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj) {
 
 bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!compat_fast_detail::f64_fits_f32(alpha)) return false;
     if (!is_plain_frontend_var(src_obj)) return false;
     auto* src_holder = GET_RAW_PTR(VarHolder, src_obj);
     if (!compat_fast_detail::var_holder_is_detached_or_no_grad(src_holder)) return false;
@@ -1371,6 +1379,7 @@ bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
     if ((PyFloat_Check(scale_obj) || (PyLong_Check(scale_obj) && !PyBool_Check(scale_obj)))) {
         double scale = PyFloat_AsDouble(scale_obj);
         if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+        if (!compat_fast_detail::f64_fits_f32(scale)) return false;
         compat_fast_detail::note_cuda_mutable_dst_written(dst);
         FastEagerCudaScope scope(dst.dev_id);
         cuda_fast_inplace_mul_scalar(dst.ptr, dt_id, static_cast<float>(scale), dst.var->num);
@@ -1382,7 +1391,8 @@ bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj) {
     Var* sv = sh->var;
     const bool is_f32 = sv && sv->dtype() == ns_float32;
     const bool is_f64 = sv && sv->dtype() == ns_float64;
-    if (!sv || sv->num != 1 || (!is_f32 && !is_f64)) return false;
+    if (!sv || sv->num != 1 || sv->shape.size() > dst.var->shape.size()
+            || (!is_f32 && !(is_f64 && sv->shape.size() == 0))) return false;
     if (sv->placement.explicit_backend && sv->placement.device.backend != BackendId::Cuda)
         return false;
     if (!sv->is_finished()) {
@@ -1422,6 +1432,7 @@ bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj) {
         return false;
     double divisor = PyFloat_AsDouble(divisor_obj);
     if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+    if (!compat_fast_detail::f64_fits_f32(divisor)) return false;
     if (is_plain_frontend_var(dst_obj)) {
         auto* dh = GET_RAW_PTR(VarHolder, dst_obj);
         if (dh && dh->var && !dh->var->is_finished() && !dh->var->share_src
@@ -1460,7 +1471,7 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
         return none();
     Var* src = self_holder->var;
     const int nd = src->shape.size();
-    if (nd <= 0 || !src->mem_ptr || !src->is_finished() || !src->allocator
+    if (nd <= 0 || nd > 10 || !src->mem_ptr || !src->is_finished() || !src->allocator
             || !src->allocator->is_cuda() || !src->is_contiguous())
         return none();
     if (src->flag(VarFlags::_kept)) return none();
@@ -1470,7 +1481,7 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     if (dim != 0) return none();
     const int64 axis_len = src->shape[0];
     if (start < 0) start += axis_len;
-    if (start < 0 || length <= 0 || start + length > axis_len) return none();
+    if (start < 0 || length <= 0 || start > axis_len || length > axis_len - start) return none();
 
     int64 row_elems = 1;
     for (int i = 1; i < nd; ++i) row_elems *= src->shape[i];
@@ -1482,7 +1493,6 @@ PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 len
     if (!src->allocator->share_with(slice_bytes, src->allocation, abs_offset))
         return none();
 
-    if (nd > 10) return none();
     NanoVector out_shape;
     out_shape.push_back(length);
     for (int i = 1; i < nd; ++i) out_shape.push_back(src->shape[i]);

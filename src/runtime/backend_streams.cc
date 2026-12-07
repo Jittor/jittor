@@ -1,3 +1,4 @@
+#include <mutex>
 #include <thread>
 #include "runtime/backend_streams.h"
 #include "runtime/cuda_streams.h"
@@ -100,8 +101,10 @@ struct UserStreamRelay {
 };
 vector<UserStreamRelay> user_stream_relays;
 bool user_stream_relay_cleanup_registered = false;
+std::mutex user_stream_relay_mutex;
 
 void cleanup_user_stream_relays() {
+    std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
     const auto& ops = backend_ops(accelerator_backend_id());
     for (auto& item : user_stream_relays) {
         if (!item.created) continue;
@@ -203,6 +206,7 @@ void cuda_compute_stream_wait_user_stream(int device, uint64 handle) {
     if (graph_capture_active()) return;
     const auto& ops = backend_ops(accelerator_backend_id());
     if (!ops.event_record || !ops.stream_wait_event) return;
+    std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
     auto& relay = ensure_user_stream_relay(ops, device);
     BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
     BackendStream comp_s = backend_stream({ops.id, device}, BackendStreamKind::Compute);
@@ -326,6 +330,7 @@ void backend_compute_stream_acquire() {
         }
     }
     if (tl_user_streams.active_mask != 0 && ops.event_record && ops.stream_wait_event) {
+        std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
         uint64 mask = tl_user_streams.active_mask;
         for (int device = 0; mask != 0 && device < kMaxUserStreamDevices; ++device) {
             uint64 bit = 1ull << device;
@@ -381,6 +386,7 @@ void backend_compute_stream_release(uint64 devices) {
     }
     uint64 active = devices & tl_user_streams.active_mask;
     if (active != 0 && ops.event_record && ops.stream_wait_event) {
+        std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
         for (int device = 0; active != 0 && device < kMaxUserStreamDevices; ++device) {
             uint64 bit = 1ull << device;
             if (!(active & bit)) continue;
