@@ -6,6 +6,11 @@
 
 namespace jittor {
 
+// @pyjt(_make_plain_data_metadata)
+PyObject* make_plain_data_metadata(PyObject* types);
+// @pyjt(_plain_data_metadata)
+PyObject* plain_data_metadata(PyObject* value);
+
 // Native fast paths for the torch frontend's per-tensor accessors: each
 // replaces a Python function on a path every operator of a model takes.
 
