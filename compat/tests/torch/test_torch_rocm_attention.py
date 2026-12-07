@@ -1459,3 +1459,35 @@ def test_pending_token_major_rotary_replays_changing_inputs():
             assert step.stats['replayed']>0 and step.refused is None
         finally:
             step.invalidate()
+
+
+def test_rocm_compiled_causal_metadata_mask_live_inputs():
+    require_gfx928()
+    if triton_causal._compiler_state() is None:
+        pytest.skip('Requires optional HCU Triton compiler')
+    length = 512
+
+    def step(q, k, v):
+        positions = torch.arange(length, device=q.device).reshape(1, length)
+        groups = (torch.diff(positions, prepend=positions[:, :1] - 1) != 1).cumsum(-1)
+        mask = (positions[:, :, None] >= positions[:, None, :]) & (groups[:, :, None] == groups[:, None, :])
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None])
+
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        cap = jt.capture_step(step, record=True)
+        try:
+            with mock.patch.object(triton_causal, 'inference', wraps=triton_causal.inference) as fused:
+                for i in range(5):
+                    args = [torch.randn((1, 2, length, 32), dtype=torch.bfloat16, device='cuda') for _ in range(3)]
+                    ref = torch.nn.functional.scaled_dot_product_attention(*args, is_causal=True)
+                    ref = ref.float().cpu().numpy()
+                    fused.reset_mock()
+                    out = cap(*args)
+                    assert_torch_rocm_tensor(out)
+                    np.testing.assert_allclose(out.float().cpu().numpy(), ref, rtol=.03, atol=.025)
+                    if i == 1:
+                        assert fused.call_count > 0
+            assert cap.refused is None
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()

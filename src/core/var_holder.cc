@@ -3422,7 +3422,7 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
     static const std::unordered_set<string> pure_ops{
         "array", "unary", "binary", "ternary", "broadcast_to", "reduce",
         "reindex", "reshape", "transpose", "getitem", "index", "clone",
-        "copy", "where", "contiguous", "cub_cumsum", "cub_where",
+        "copy", "where", "contiguous", "cub_cumsum", "cub_where", "rocprim_cumsum",
     };
     while (!stack.empty()) {
         auto* value = stack.back();
@@ -3528,7 +3528,9 @@ PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
     if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;
     ExecutorEntryScope entry;
-    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 4ll * 1024ll * 1024ll));
+    // Attention predicates reduce a boolean score-sized expression to one
+    // value; permit up to 16 Mi elements while keeping traversal bounded.
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 16ll * 1024ll * 1024ll));
     if (!guards.obj) return nullptr;
     if (guards.obj == Py_None) Py_RETURN_NONE;
     if (pure_const && PyList_GET_SIZE(guards.obj) != 0) Py_RETURN_NONE;

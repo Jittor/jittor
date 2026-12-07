@@ -156,7 +156,11 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
         return False
     if len(query.shape) != 4 or len(key.shape) != 4:
         return False
-    if dispatch_context().backend not in ("cuda", "cpu"):
+    if dispatch_context().backend not in ("cuda", "rocm", "cpu"):
+        return False
+    # The guarded predicate may execute a reduction and read its result.
+    # Only the Python step trace (before stream recording) can do that safely.
+    if jt.core.graph_capture_active():
         return False
     from jittor._runtime import graph_replay, step_capture
     if bool(graph_replay._TRACING[0]):

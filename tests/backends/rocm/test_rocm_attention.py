@@ -2088,3 +2088,45 @@ def test_miopen_rnn_rejects_grad_training_and_unsupported_modes(mode):
         assert select(model, x.float16()) is None
         with jt.flag_scope(amp_reg=jt.amp_flags.prefer16):
             assert select(model) is None
+
+
+@pytest.mark.parametrize('dynamic_mask', [False, True])
+def test_rocm_guarded_causal_mask_graph_replay(dynamic_mask):
+    from jittor.nn.functional.attention import causal_mask_rewrite
+    require_hcu()
+    length = 512
+    verdicts = []
+
+    def step(q, k, v, keep):
+        mask = (jt.index((length, length), 0) >= jt.index((length, length), 1))
+        mask = mask.reshape((1, 1, length, length))
+        if dynamic_mask:
+            mask = mask & keep.reshape((1, 1, 1, length))
+        else:
+            positions = jt.arange(length).reshape((1, length))
+            joined = jt.concat([positions[:, :1] - 1, positions], dim=-1)
+            groups = jt.cumsum((joined[:, 1:] - joined[:, :-1] != 1).int64(), -1)
+            mask = mask & (groups.reshape((1, 1, length, 1)) == groups.reshape((1, 1, 1, length)))
+        causal = causal_mask_rewrite(q, k, mask, False)
+        verdicts.append(causal)
+        return _scaled_dot_product_attention(q, k, v, attn_mask=None if causal else mask,
+            is_causal=causal, allow_reduced_precision=True)
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        cap = jt.capture_step(step, record=True)
+        try:
+            for i in range(5):
+                args = [jt.randn((1, 2, length, 32)).bfloat16() for _ in range(3)]
+                keep = jt.array(np.arange(length) < (length if i < 2 else length // 2))
+                expected = step(*args, keep).float32().numpy()
+                verdicts.clear()
+                result = cap(*args, keep)
+                result.sync()
+                assert result.location() == 'device'
+                np.testing.assert_allclose(result.float32().numpy(), expected, rtol=.03, atol=.025)
+                if i == 1:
+                    assert verdicts == [not dynamic_mask]
+            assert cap.refused is None
+            assert cap.stats['graph'] > 0, cap.graph_refused
+        finally:
+            cap.invalidate()

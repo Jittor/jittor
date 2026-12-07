@@ -2,6 +2,7 @@
 #include "core/var.h"
 #include "ops/op_register.h"
 #include "runtime/backend.h"
+#include "runtime/graph_capture.h"
 #include <hip/hip_runtime_api.h>
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,7 @@ struct Module {
     hipModule_t module = nullptr;
     hipFunction_t function = nullptr;
     uint64 touched = 0;
+    bool recorded = false;
 };
 using Key = std::tuple<int, string, string>;
 struct Cache {
@@ -111,19 +113,25 @@ Module& module_for(Cache& c, const Key& key, bool persistent = false) {
         // Synchronize only on the exceptional cache eviction path, never
         // on routine inference. Modules are shared by runtime sequence lengths,
         // compact head groups and dimensions in the same physical tile.
-        auto oldest = std::min_element(c.modules.begin(), c.modules.end(),
-            [](const auto& a, const auto& b) { return a.second.touched < b.second.touched; });
-        int previous = std::get<0>(key);
-        int victim = std::get<0>(oldest->first);
-        check_hip(hipSetDevice(victim), "HCU attention eviction select device");
-        auto sync_status = hipDeviceSynchronize();
-        auto unload_status = sync_status == hipSuccess
-            ? hipModuleUnload(oldest->second.module) : sync_status;
-        auto restore_status = hipSetDevice(previous);
-        check_hip(restore_status, "HCU attention eviction restore device");
-        check_hip(sync_status, "HCU attention eviction synchronize");
-        check_hip(unload_status, "HCU attention evict module");
-        c.modules.erase(oldest);
+        auto oldest = c.modules.end();
+        for (auto it = c.modules.begin(); it != c.modules.end(); ++it)
+            if (!it->second.recorded && (oldest == c.modules.end()
+                    || it->second.touched < oldest->second.touched)) oldest = it;
+        // Recorded graphs can launch long after this cache lookup. Device
+        // synchronization alone cannot make unloading their modules safe.
+        if (oldest != c.modules.end()) {
+            int previous = std::get<0>(key);
+            int victim = std::get<0>(oldest->first);
+            check_hip(hipSetDevice(victim), "HCU attention eviction select device");
+            auto sync_status = hipDeviceSynchronize();
+            auto unload_status = sync_status == hipSuccess
+                ? hipModuleUnload(oldest->second.module) : sync_status;
+            auto restore_status = hipSetDevice(previous);
+            check_hip(restore_status, "HCU attention eviction restore device");
+            check_hip(sync_status, "HCU attention eviction synchronize");
+            check_hip(unload_status, "HCU attention evict module");
+            c.modules.erase(oldest);
+        }
     }
     const auto& path = std::get<1>(key);
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -356,7 +364,13 @@ void HipblasTritonCausalOp::run() {
     auto& c = cache();
     CHECK(c.pid == getpid()) << "HCU device modules cannot be reused after fork";
     std::lock_guard<std::mutex> lock(c.mutex);
-    auto& loaded = module_for(c, Key(device,binary_path,kernel_name));
+    const Key key(device,binary_path,kernel_name);
+    if (graph_capture_active() && c.modules.find(key) == c.modules.end()) {
+        graph_capture_refuse("HCU attention module is not loaded", true);
+        return;
+    }
+    auto& loaded = module_for(c, key);
+    if (graph_capture_active()) loaded.recorded = true;
     // The installed HCU Triton 3.8 ABI supplies two trailing scratch pointers,
     // both null because the compiler metadata admitted only scratch-free code.
     void *qp=q->mem_ptr, *kp=k->mem_ptr, *vp=v->mem_ptr, *op=result->mem_ptr;
