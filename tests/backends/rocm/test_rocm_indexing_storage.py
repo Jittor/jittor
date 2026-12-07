@@ -49,6 +49,29 @@ def test_native_gather_scatter_keep_legal_negative_and_duplicate_indices():
     np.testing.assert_array_equal(accum.numpy(), ref)
 
 
+@pytest.mark.parametrize('shape', [(64, 4096), (3, 2051), (1, 2048)])
+@pytest.mark.parametrize('index_dtype', ['int32', 'int64'])
+def test_wide_row_gather_scatter(shape, index_dtype):
+    rng = np.random.default_rng(513)
+    raw = rng.integers(-8, 9, size=shape).astype(np.float32)
+    ids = rng.integers(-shape[1], shape[1], size=shape).astype(index_dtype)
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error'):
+        x = jt.array(raw).sync()
+        index = jt.array(ids).sync()
+        gathered = x.gather(-1, index)
+        expected = np.take_along_axis(raw, ids, axis=1)
+        assert gathered.sync(True).location() == 'device'
+        np.testing.assert_array_equal(gathered.numpy(), expected)
+        # Nonzero base and duplicate destinations exercise the reducing
+        # write rather than a plain assignment or an overwrite of the base.
+        accum = jt.ones_like(x)
+        accum.scatter_add_(-1, index, gathered)
+        ref = np.ones_like(raw)
+        np.add.at(ref, (np.arange(shape[0])[:, None], ids), expected)
+        assert accum.sync(True).location() == 'device'
+        np.testing.assert_array_equal(accum.numpy(), ref)
+
+
 @pytest.mark.parametrize('op', ['getitem', 'gather', 'scatter_add'])
 @pytest.mark.parametrize('bad', [5, -6])
 def test_generic_index_kernels_refuse_invalid_rows(op, bad):
