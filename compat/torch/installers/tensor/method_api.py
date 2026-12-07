@@ -1846,7 +1846,12 @@ def _complex_scalar_var(value, like=None):
     dtype = _owner.np.complex64
     if like is not None and _jittor_dtype_name(like.dtype) in ("float64", "complex128"):
         dtype = _owner.np.complex128
-    return _owner.jt.array(_owner.np.asarray(value, dtype=dtype)).stop_grad()
+    data = _owner.np.asarray(value, dtype=dtype)
+    if like is None:
+        return _owner.jt.array(data).stop_grad()
+    from jittor._core.var import device_scope_like
+    with device_scope_like(like, prefer_reference=True):
+        return _owner.jt.array(data).stop_grad()
 
 
 def _ndarray_operand_var(value, like):
@@ -1857,10 +1862,9 @@ def _ndarray_operand_var(value, like):
     default), so ``np_array / t`` reported requires_grad=True for constant
     inputs and NumPy then refused to convert the result.
     """
-    var = _owner.jt.array(_owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
-    if bool(getattr(like, "is_cuda", False)):
-        var = var.cuda()
-    return var
+    from jittor._core.var import device_scope_like
+    with device_scope_like(like, prefer_reference=True):
+        return _owner.jt.array(_owner.np.ascontiguousarray(value), dtype=str(value.dtype)).stop_grad()
 
 
 def _truediv_target(da, db):
@@ -2705,14 +2709,10 @@ def _promoting_binary(self, other, opname, reflected):
             scalar_dtype = own
         else:
             scalar_dtype = _owner._dtype_to_str(g.result_type(self, other))
-        scalar = _owner.jt.array(other, dtype=scalar_dtype)
-        if bool(getattr(self, "is_cuda", False)):
-            scalar = scalar.cuda()
-        elif bool(getattr(self, "is_cpu", False)):
-            scalar = scalar.cpu()
-        # Python numbers are constants in Torch autograd. Placement conversion
-        # creates a new native Var, so stop gradients after that conversion.
-        scalar.stop_grad()
+        from jittor._core.var import device_scope_like
+        with device_scope_like(self, prefer_reference=True):
+            # Python numbers are constants, even when the tensor needs grad.
+            scalar = _owner.jt.array(other, dtype=scalar_dtype).stop_grad()
         result = _promoting_binary(self, scalar, opname, reflected)
         # CUDA native binary ops may mark an output trainable even when both
         # inputs are stopped. The Python scalar contributes no autograd edge.
@@ -2803,8 +2803,9 @@ def _true_division(self, other, opname):
         # UNet2D step on a part whose double rate is 1/64.
         calc_dt = "float32" if src_dt in ("float16", "bfloat16") else tgt
         a = self if src_dt == calc_dt else self.cast(calc_dt)
+        from jittor._core.var import device_scope_like
         if sd.startswith("float") or isinstance(other, _owner.np.generic):
-            with _owner.jt.no_grad():
+            with device_scope_like(a, prefer_reference=True), _owner.jt.no_grad():
                 b = _owner.jt.array(other, dtype=calc_dt)
         else:
             b = other
@@ -2815,7 +2816,7 @@ def _true_division(self, other, opname):
             # bit in both float32 and float64 (0 differ) while an IEEE
             # division differs on 5106 and 5109 of them. Half precision does
             # not follow it, so it keeps the division below.
-            with _owner.jt.no_grad():
+            with device_scope_like(a, prefer_reference=True), _owner.jt.no_grad():
                 one = _owner.jt.array(1, dtype=calc_dt).stop_grad()
             out = _binary_native(
                 "__mul__", b, _binary_native("__truediv__", one, a))

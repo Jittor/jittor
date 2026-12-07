@@ -115,6 +115,25 @@ def test_rocm_gelu_vector_matches_unaligned_scalar_with_tail(dtype):
                                       expected.float().cpu().numpy().view(np.uint32))
 
 
+@pytest.mark.parametrize('device,ambient', [('cpu', 'cuda'), ('cuda', 'cpu')])
+@pytest.mark.parametrize('dtype', [torch.float16, torch.float32])
+def test_scalar_binary_follows_operand_device(device, ambient, dtype):
+    from jittor.compat.torch.frontend import tensor_frontend
+    x = torch.tensor([2., 4.], device=device, dtype=dtype)
+    # An ambient device may differ from the explicit operand placement,
+    # e.g. when a GPU module constructs CPU positional indices.
+    with tensor_frontend(type(x), device=ambient), torch.no_grad():
+        results = [(1. / x, [0.5, 0.25]), (x / 2., [1., 2.]),
+                   (2. ** x, [4., 16.]), (x ** 2., [4., 16.]),
+                   (x / np.array([2., 4.], dtype=np.float32), [1., 1.])]
+        if dtype == torch.float32:
+            results.append((x / 2j, [-1j, -2j]))
+    for out, expected in results:
+        assert out.device == x.device
+        assert out.sync().location() == ('cpu' if device == 'cpu' else 'device')
+        np.testing.assert_array_equal(out.cpu().numpy(), expected)
+
+
 # ========================================================================
 # test_torch_rocm_hard_activation.py
 # ========================================================================
