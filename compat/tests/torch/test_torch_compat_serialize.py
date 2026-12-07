@@ -40,7 +40,11 @@ def both_devices(fn):
     """Run ``fn(device_name)`` once per available device under the right flag scope."""
     for name, use_cuda in _DEVICES:
         with jt.flag_scope(use_cuda=use_cuda):
-            fn(name)
+            actual_device = str(jt.empty((0,), dtype="float32").device)
+            with torch.device(actual_device):
+                probe = torch.empty((0,))
+                assert str(probe.device) == actual_device
+                fn(name)
 
 
 class Base(unittest.TestCase):
