@@ -146,6 +146,19 @@ def npu_swiglu(input, dim=-1):
     return (gate * jt.sigmoid(gate)) * value
 
 
+def _read_device_name(value):
+    with device(value):
+        name = jt.core.backend_device_name("acl")
+    if not name:
+        raise RuntimeError("The ACL runtime returned an empty device name")
+    return name
+
+
+def get_device_name(device=None):
+    """Query the selected device's SoC name from the native ACL runtime."""
+    return _read_device_name(device)
+
+
 def _unsupported(*args, **kw):
     raise NotImplementedError(
         "This NPU API is outside the Jittor ACL device facade")
@@ -155,7 +168,7 @@ def _unsupported(*args, **kw):
 #: answer a question they cannot answer: a zero peak or an absent stream reads
 #: as a measurement, and a caller cannot tell it from one.
 _REFUSED = (
-    "is_initialized", "get_device_name", "get_device_properties",
+    "is_initialized", "get_device_properties",
     "reset_max_memory_allocated", "reset_peak_memory_stats", "memory_stats",
     "memory_allocated", "max_memory_allocated", "memory_reserved",
     "max_memory_reserved", "mem_get_info",
@@ -166,6 +179,7 @@ _REFUSED = (
 _SUPPORTED = ("is_available", "device_count", "current_device", "set_device",
               "device", "synchronize", "empty_cache", "is_bf16_supported",
               "manual_seed", "manual_seed_all",
+              'get_device_name',
               "npu_rms_norm", "npu_rotary_mul", "npu_swiglu")
 
 
@@ -191,6 +205,12 @@ def install(ctx):
         npu, "torch.npu", ("manual_seed", "manual_seed_all"),
         Fidelity.EXACT,
         "Seeds the ACL random generator used by Jittor device operations.")
+    register_api_bindings(
+        npu, "torch.npu",
+        (
+              'get_device_name',
+        ), Fidelity.EXACT,
+        'Query the actual selected ACL device and restore the previous device.')
     register_api_bindings(
         npu, "torch.npu", ("synchronize", "empty_cache"), Fidelity.APPROXIMATE,
         "Submits Jittor's pending work and waits for every device it "
