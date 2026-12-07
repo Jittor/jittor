@@ -170,7 +170,16 @@ def _test_schema(op, args, kwargs, torch):
         value = bound.arguments[name]
         changed = _storage(value)[1] != metadata
         if not changed:
-            changed = not bool(torch.allclose(saved, value, rtol=1e-5, atol=1e-8, equal_nan=True))
+            # Exact equality (including paired NaNs) implies Native allclose
+            # with equal_nan=True. Avoid an unnecessary comparison callback:
+            # downstream FP8 helpers may widen even unchanged inputs to FP64.
+            # Actual differences still use the caller's comparison and the
+            # original tolerances; equality alone must not reject tiny edits.
+            equal = saved == value
+            if saved.is_floating_point() or saved.is_complex():
+                equal = equal | (torch.isnan(saved) & torch.isnan(value))
+            if not bool(torch.all(equal).item()):
+                changed = not bool(torch.allclose(saved, value, rtol=1e-5, atol=1e-8, equal_nan=True))
         if changed and not specs[name][2]:
             raise RuntimeError("Argument %s is not defined as mutable but was mutated" % name)
         for index, output in enumerate(outputs):
