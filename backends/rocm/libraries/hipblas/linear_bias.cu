@@ -7,11 +7,12 @@
 namespace jittor {
 namespace {
 template<class T>
-__global__ void linear_bias_cast(const float* product, const T* bias,
+__global__ __launch_bounds__(256) void linear_bias_cast(const float* product, const T* bias,
                                  T* output, int64_t count, int width) {
     for (int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
             i < count; i += int64_t(gridDim.x)*blockDim.x)
         output[i] = T(product[i] + float(bias[i % width]));
+    return;
 }
 }
 
@@ -39,52 +40,91 @@ hipError_t hip_linear_bias_f32(float* output, const float* bias,
 
 namespace {
 
-// For one untransposed input row and row-contiguous transposed weights,
-// adjacent lanes read adjacent 16-byte packs of one output row.  The
-// reduction stays in FP32 until the one output storage conversion.
+// Wave64, 16-byte aligned input and row-contiguous weights. Cooperating
+// waves finish an output row inside one workgroup instead of spilling
+// split-K partials to global memory. Accumulate and reduce only in FP32.
 constexpr int gemv_wave = 64;
 constexpr int gemv_waves = 4;
 constexpr int gemv_pack = 8;
 
-template<class T> struct alignas(16) GemvPack { T values[gemv_pack]; };
+template<bool Bf16>
+__device__ inline float gemv_unpack(unsigned bits) {
+    if constexpr (Bf16) return __uint_as_float(bits << 16);
+    else return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
+}
 
-template<class T>
-__global__ void linear_row_gemv(const T* input, const T* weights, T* output,
-                                int rows, int columns) {
-    const int row = int(blockIdx.x) * gemv_waves + int(threadIdx.x) / gemv_wave;
-    if (row >= rows) return;
-    const int lane = int(threadIdx.x) % gemv_wave;
-    const auto* w = reinterpret_cast<const GemvPack<T>*>(weights + int64_t(row)*columns);
-    const auto* x = reinterpret_cast<const GemvPack<T>*>(input);
-    float sum0 = 0.f, sum1 = 0.f;
-    for (int p = lane; p < columns/gemv_pack; p += gemv_wave) {
-        auto left = w[p];
-        auto right = x[p];
-        #pragma unroll
-        for (int i=0; i<gemv_pack; i+=2) {
-            sum0 = fmaf(float(left.values[i]), float(right.values[i]), sum0);
-            sum1 = fmaf(float(left.values[i+1]), float(right.values[i+1]), sum1);
+template<bool Bf16, int Waves>
+__global__ __launch_bounds__(256) void linear_row_gemv(
+        const uint16_t* input, const uint16_t* weights, void* output,
+        int rows, int columns) {
+    constexpr int rows_per_block = gemv_waves / Waves;
+    constexpr int lanes = gemv_wave * Waves;
+    const int row = int(blockIdx.x) * rows_per_block + int(threadIdx.x) / lanes;
+    const int lane = int(threadIdx.x) % lanes;
+    float a = 0.f, b = 0.f, c = 0.f, d = 0.f;
+    if (row < rows) {
+        const auto* w = weights + int64_t(row) * columns;
+        for (int j = lane * gemv_pack; j < columns; j += lanes * gemv_pack) {
+            const uint4 u = *reinterpret_cast<const uint4*>(w + j);
+            const uint4 v = *reinterpret_cast<const uint4*>(input + j);
+            a = fmaf(gemv_unpack<Bf16>(u.x), gemv_unpack<Bf16>(v.x), a);
+            b = fmaf(gemv_unpack<Bf16>(u.x >> 16), gemv_unpack<Bf16>(v.x >> 16), b);
+            c = fmaf(gemv_unpack<Bf16>(u.y), gemv_unpack<Bf16>(v.y), c);
+            d = fmaf(gemv_unpack<Bf16>(u.y >> 16), gemv_unpack<Bf16>(v.y >> 16), d);
+            a = fmaf(gemv_unpack<Bf16>(u.z), gemv_unpack<Bf16>(v.z), a);
+            b = fmaf(gemv_unpack<Bf16>(u.z >> 16), gemv_unpack<Bf16>(v.z >> 16), b);
+            c = fmaf(gemv_unpack<Bf16>(u.w), gemv_unpack<Bf16>(v.w), c);
+            d = fmaf(gemv_unpack<Bf16>(u.w >> 16), gemv_unpack<Bf16>(v.w >> 16), d);
         }
     }
-    float value = sum0 + sum1;
+    float value = (a + b) + (c + d);
     #pragma unroll
-    for (int delta = gemv_wave/2; delta; delta /= 2)
+    for (int delta = gemv_wave / 2; delta; delta /= 2)
         value += __shfl_down(value, delta, gemv_wave);
-    if (!lane) output[row] = T(value);
+    if constexpr (Waves > 1) {
+        __shared__ float sums[gemv_waves];
+        if (threadIdx.x % gemv_wave == 0) sums[threadIdx.x / gemv_wave] = value;
+        // Even waves for an out-of-range output row participate in the barrier.
+        __syncthreads();
+        if (!lane) {
+            value = sums[threadIdx.x / gemv_wave];
+            #pragma unroll
+            for (int i = 1; i < Waves; ++i) value += sums[threadIdx.x / gemv_wave + i];
+        }
+    }
+    if (row < rows && !lane) {
+        if constexpr (Bf16) static_cast<hip_bfloat16*>(output)[row] = hip_bfloat16(value);
+        else static_cast<__half*>(output)[row] = __float2half(value);
+    }
+    return;
+}
+
+template<int Waves>
+void launch_row_gemv(const void* input, const void* weight, void* output,
+        int rows, int columns, bool bf16, hipStream_t stream) {
+    constexpr int rows_per_block = gemv_waves / Waves;
+    const unsigned blocks = unsigned((int64_t(rows) + rows_per_block - 1) / rows_per_block);
+    if (bf16)
+        linear_row_gemv<true, Waves><<<blocks, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(input), static_cast<const uint16_t*>(weight), output, rows, columns);
+    else
+        linear_row_gemv<false, Waves><<<blocks, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(input), static_cast<const uint16_t*>(weight), output, rows, columns);
+    return;
 }
 } // namespace
 
 hipError_t hip_linear_row_gemv(const void* input, const void* weight,
         void* output, int rows, int columns, bool bf16, hipStream_t stream) {
-    const unsigned blocks = unsigned((int64_t(rows) + gemv_waves - 1)/gemv_waves);
-    if (bf16)
-        linear_row_gemv<<<blocks, gemv_wave*gemv_waves, 0, stream>>>(
-            static_cast<const hip_bfloat16*>(input), static_cast<const hip_bfloat16*>(weight),
-            static_cast<hip_bfloat16*>(output), rows, columns);
+    // One wave covers 512 elements per vector-load pass. Use more waves
+    // as the reduction grows, but avoid excessive workgroups for narrow
+    // rows and excessive cooperative reduction when two waves suffice.
+    if (columns <= 512 || (columns <= 1536 && columns > 1024 && rows <= 2048))
+        launch_row_gemv<1>(input, weight, output, rows, columns, bf16, stream);
+    else if (columns <= 1024 || (rows >= 768 && rows <= 1280 && columns > 2048))
+        launch_row_gemv<2>(input, weight, output, rows, columns, bf16, stream);
     else
-        linear_row_gemv<<<blocks, gemv_wave*gemv_waves, 0, stream>>>(
-            static_cast<const __half*>(input), static_cast<const __half*>(weight),
-            static_cast<__half*>(output), rows, columns);
+        launch_row_gemv<4>(input, weight, output, rows, columns, bf16, stream);
     return hipGetLastError();
 }
 }

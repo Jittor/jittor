@@ -69,3 +69,25 @@ def test_mixed_matmul_and_torch_linear_hip_graph_replay(dtype):
             assert step.stats['graph'] > 0, step._graph_refused
         finally:
             step.invalidate()
+
+
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize('cols,inner', [(513, 2048), (2049, 1536), (769, 1025)])
+def test_decode_linear_live_projection(dtype, cols, inner):
+    rng = np.random.default_rng(74)
+    a = rng.integers(-4, 5, (1, 1, inner)).astype('float32') / 32
+    w = rng.integers(-4, 5, (cols, inner)).astype('float32') / 32
+    def gpu(raw):
+        return torch.tensor(raw, device='cuda', dtype=dtype)
+
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0, amp_reg=0, backend_fallback='error'):
+        x, weight = gpu(a), gpu(w)
+        # Compare ordinary and offset operands, and update the same weight
+        # allocation between invocations. No plan may retain stale values.
+        _check(torch.nn.functional.linear(x, weight), a @ w.T, dtype)
+        weight.copy_(gpu(-w))
+        _check(torch.nn.functional.linear(x, weight), -a @ w.T, dtype)
+        offset = gpu(np.pad(a, ((0, 0), (0, 0), (1, 0))))[..., 1:]
+        _check(torch.nn.functional.linear(offset, weight), -a @ w.T, dtype)
+        _check(x, a, dtype)
+        _check(weight, -w, dtype)

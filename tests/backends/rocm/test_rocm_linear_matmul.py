@@ -232,7 +232,15 @@ def test_fp32_native_bias_nonfinite_and_small_geometry():
     (16384, 512, 'bfloat16', 'dense'),
     (16401, 776, 'float16', 'dense'),
     (17023, 1000, 'bfloat16', 'dense'),
-    (16383, 512, 'bfloat16', 'dense'),  # below wave-parallel region
+    (16383, 512, 'bfloat16', 'dense'),
+    (511, 2048, 'bfloat16', 'dense'),
+    (769, 1024, 'float16', 'dense'),
+    (2049, 3072, 'bfloat16', 'dense'),
+    (4097, 1536, 'float16', 'dense'),
+    (513, 1025, 'bfloat16', 'dense'),
+    (513, 2050, 'float16', 'dense'),
+    (769, 1024, 'bfloat16', 'offset'),
+    (769, 1024, 'float16', 'strided'),
     (16384, 513, 'float16', 'dense'),  # unaligned row width
     (16384, 512, 'float16', 'offset'),
     (16384, 512, 'bfloat16', 'aligned_offset'),
@@ -314,6 +322,26 @@ def test_large_row_projection_gradient_remains_on_native_path():
         expected_dx=np.zeros_like(raw);expected_dx[:,1]=rows
         np.testing.assert_array_equal(dx.float32().numpy(),expected_dx)
         np.testing.assert_array_equal(dw.float32().numpy(),np.broadcast_to(raw,weights.shape))
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16'])
+@pytest.mark.parametrize('columns,inner', [(513, 768), (257, 4096), (2049, 1024)])
+def test_row_projection_graph_replay_reads_live_operands(dtype, columns, inner):
+    rng = np.random.default_rng(713)
+    raw = rng.integers(-4, 5, (1, 1, inner)).astype('float32') / 32
+    weight = rng.integers(-4, 5, (columns, inner)).astype('float32') / 32
+    matmul = get_library_ops('hipblas').hipblas_matmul
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        step = jt.capture_step(lambda x, w: matmul(x, w, False, True), record=True)
+        try:
+            for i in range(6):
+                a, b = raw + i / 32, weight - i / 32
+                result = step(jt.array(a).cast(dtype), jt.array(b).cast(dtype))
+                _assert_device_equal(result, a @ b.T, dtype)
+            assert step.refused is None
+            assert step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
 
 
 # ========================================================================

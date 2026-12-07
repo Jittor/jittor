@@ -45,10 +45,10 @@ bool is_wave64_gfx928(int device) {
 }
 
 bool prefer_row_gemv(int device, int64 outputs, int64 inner) {
-    // A wave reads one contiguous output row.  On gfx928 aligned, long
-    // output vectors with modest reduction widths leave ample independent
-    // rows and avoid the vendor GEMM tile's unused input-row reuse.
-    return outputs >= 16384 && inner >= 512 && inner <= 1024
+    // Aligned rows with enough workgroups to occupy gfx928, and bounded
+    // reduction width: wider reductions can favor the vendor matrix tiles.
+    // Keep odd K on GEMM rather than reading beyond a row's allocation.
+    return outputs >= 256 && inner >= 512 && inner <= 4096
         && inner % 8 == 0 && is_wave64_gfx928(device);
 }
 
