@@ -18,6 +18,21 @@ from _helpers.child_process import run_child_script
 
 
 
+@pytest.mark.parametrize('shape', [(1, 1536, 64), (3, 257, 7), (1, 65, 3)])
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'int64'])
+def test_skinny_slice_assignment(shape, dtype):
+    raw = np.arange(np.prod(shape), dtype=np.int64).reshape(shape) % 127
+    values = (np.arange(shape[1]) % 23).reshape(1, shape[1], 1)
+    expected = raw.copy()
+    expected[:, :, -2:-1] = values
+    with jt.no_grad():
+        x = jt.array(raw).cast(dtype).sync()
+        y = jt.array(values).cast(dtype).sync()
+        x[:, :, -2:-1] = y
+        assert x.sync().location() == 'device'
+        np.testing.assert_array_equal(x.numpy(), expected)
+
+
 def test_native_gather_scatter_keep_legal_negative_and_duplicate_indices():
     data = np.arange(20, dtype=np.float32).reshape(5, 4)
     ids = np.array([[0, -1, 0, -5], [2, 2, -1, 0], [-3, 0, 4, -2]], dtype=np.int64)
