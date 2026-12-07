@@ -76,6 +76,36 @@ def test_materialized_dense_group_transpose(dtype, shape, axes, offset, layout):
         np.testing.assert_array_equal((source if dtype == torch.int32 else source.float()).cpu().numpy(), reference)
 
 
+def test_fused_remainder_before_index_select_replays_live_indices():
+    check_device()
+    rows, cols = 53, 7
+    raw = np.arange(rows * cols, dtype=np.float32).reshape(rows, cols)
+    source = (np.arange(2053, dtype=np.int64) - 1024) * (1 << 35) + 17
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback='error'), torch.no_grad():
+        table = torch.tensor(raw, device='cuda')
+        table.sync()
+
+        def workload(x, modulus):
+            a = torch.index_select(table, 0, x % modulus)
+            b = torch.index_select(table, 0, (x % modulus) + 7)
+            return a * 2 + b
+
+        step = jt.capture_step(workload, record=False)
+        try:
+            for i, divisor in enumerate((16, 13, 32, 17, 16, 7)):
+                ids = torch.tensor(source + i, device='cuda')
+                modulus = torch.tensor([divisor], device='cuda')
+                output = step(ids, modulus)
+                output.sync()
+                assert_torch_rocm_tensor(output)
+                idx = (source + i) % divisor
+                expected = raw[idx] * 2 + raw[idx + 7]
+                np.testing.assert_array_equal(output.cpu().numpy(), expected)
+            assert step.refused is None and step.stats['replayed'] > 0
+        finally:
+            step.invalidate()
+
+
 def test_materialized_transpose_gradient_and_replay():
     check_device()
     shape = (2, 137, 501)

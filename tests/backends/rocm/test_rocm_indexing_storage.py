@@ -54,6 +54,40 @@ def test_skinny_slice_assignment(shape, dtype):
         np.testing.assert_array_equal(x.numpy(), expected)
 
 
+@pytest.mark.parametrize('dtype', ['int32', 'int64'])
+def test_fused_runtime_floor_remainder(dtype):
+    limits = np.iinfo(dtype)
+    raw = np.resize(np.array([limits.min, limits.max, -17, -1, 0, 1, 17], dtype), 2051)
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error'):
+        x = jt.array(raw, dtype=dtype).sync()
+        for divisor in (1, 16, 7, -16, -7, -1, limits.min):
+            y = (x % jt.array([divisor], dtype=dtype)) + 1
+            assert y.sync(True).location() == 'device'
+            np.testing.assert_array_equal(y.numpy(), raw % divisor + 1)
+
+
+@pytest.mark.parametrize('dtype', ['int32', 'int64'])
+def test_fused_checked_rows_share_table_metadata_on_replay(dtype):
+    raw = np.arange(37 * 7, dtype=np.float32).reshape(37, 7)
+    ids = (np.arange(2053, dtype=dtype) * 11) % 37 - 18
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        table = jt.array(raw).sync()
+
+        def workload(x):
+            return table[x] * 2 + table[x + 1]
+
+        step = jt.capture_step(workload, record=False)
+        try:
+            for shift in range(6):
+                live = ids + shift
+                output = step(jt.array(live, dtype=dtype).sync())
+                assert output.sync(True).location() == 'device'
+                np.testing.assert_array_equal(output.numpy(), raw[live] * 2 + raw[live + 1])
+            assert step.refused is None and step.stats['replayed'] > 0
+        finally:
+            step.invalidate()
+
+
 def test_native_gather_scatter_keep_legal_negative_and_duplicate_indices():
     data = np.arange(20, dtype=np.float32).reshape(5, 4)
     ids = np.array([[0, -1, 0, -5], [2, 2, -1, 0], [-3, 0, 4, -2]], dtype=np.int64)

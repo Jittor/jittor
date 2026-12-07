@@ -744,6 +744,8 @@ void ParallelPass::run() {
                     total_thread_num + ")";
             }
         }
+        if (op->execution_backend() == BackendId::Rocm)
+            func->push_back("return;", nullptr, true);
     }
     ir->remove_all_unused();
 }
