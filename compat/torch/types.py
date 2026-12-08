@@ -71,6 +71,14 @@ class dtype:
         return _CallableBool(self.name.startswith("complex"))
 
     @property
+    def is_signed(self):
+        if self.name.startswith(("qint", "quint")):
+            raise RuntimeError("isSignedType not supported for quantized types")
+        # E8M0 has no sign bit, unlike the other published float8 formats.
+        return (self.name != "bool" and not self.name.startswith("uint")
+                and self.name != "float8_e8m0fnu")
+
+    @property
     def itemsize(self):
         sizes = {
             "bool": 1, "uint8": 1, "int8": 1, "uint16": 2, "int16": 2,
