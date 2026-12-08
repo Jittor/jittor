@@ -1017,14 +1017,13 @@ class _Storage:
     def size(self):
         return int(self._var.numel())
     def nbytes(self):
-        """Bytes from the allocation's origin to this tensor's last element.
+        """Logical backing capacity shared by every physical storage view.
 
-        Not `numel * dsize`: a shard of a fused allocation addresses its own
-        elements from an offset, and callers (`PinnedModuleStager`) place it at
-        `storage_offset()` inside these bytes. Reporting only the shard's own
-        bytes put that placement past the end of the buffer it was given.
+        A prefix, interior or empty view retains the whole backing allocation.
+        Use its native byte extent, not view reach or a dtype-rounded element
+        count: a detached int16 view may still own a five-byte uint8 storage.
         """
-        return _storage_reach_elements(self._var) * _storage_dsize(self._var)
+        return int(self._var._physical_storage_nbytes())
     def _root_var(self):
         cur = self._var
         seen = set()
@@ -2073,7 +2072,8 @@ def _set_(self, source, storage_offset=0, size=None, stride=None):
                 % (start, start + n, origin, origin + avail))
         seg = view[start - origin : start - origin + n]
         flat = (seg.view(self.dtype) if dsize != 1 else seg).reshape(-1)
-        result = flat[_strided_index(size, stride, lo)].reshape(size)
+        with _new_scope(flat, flat.device):
+            result = flat[_strided_index(size, stride, lo)].reshape(size)
     else:
         result = base.as_strided(size, stride, int(storage_offset))
     self._update(result)
@@ -3657,7 +3657,10 @@ def _api_clamp(self, min=None, max=None, min_v=None, max_v=None):
 
 
 def _api_clamp_alias(self, min=None, max=None, min_v=None, max_v=None):
-    return _ip(self, _clamp(self, min, max, min_v, max_v))
+    value = _clamp(_inplace_saved_input(self, self), min, max, min_v, max_v)
+    if not _owner.jt.flags.no_grad and (self.requires_grad or value.requires_grad):
+        return _copy_(self, value)
+    return _ip(self, value, preserve_storage=True)
 
 
 def _api_ne(self, other):
@@ -4154,7 +4157,10 @@ def _api_reciprocal_(self):
 
 
 def _api_rsqrt_(self):
-    return _ip(self, 1.0 / _owner.jt.sqrt(self))
+    value = _owner.jt.rsqrt(_inplace_saved_input(self, self))
+    if not _owner.jt.flags.no_grad and (self.requires_grad or value.requires_grad):
+        return _copy_(self, value)
+    return _ip(self, value, preserve_storage=True)
 
 
 _UNARY_INPLACE_APIS = {

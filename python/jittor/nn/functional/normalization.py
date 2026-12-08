@@ -381,8 +381,74 @@ def _ln_statistics(x, dims, eps):
     return mean, rstd, deviation * rstd
 
 
+class _LayerNormMixedAffineSum(jt.Function):
+    """CPU BF16 row partials with an FP32 result and differentiable adjoint."""
+
+    def execute(self, rows):
+        self.input_shape = tuple(rows.shape)
+        # ATen cf30153, layer_norm_kernel.cpp: mixed affine buffers use the
+        # input dtype; map3 computes in float then writes BF16 after EACH row.
+        # The second pass merges thread buffers in float. ParallelOpenMP.h
+        # assigns ceil(M/min(team_size, M)) contiguous rows per worker.
+        # Obtain the actual OpenMP team at execution, including dynamic or
+        # nested regions, rather than baking a configured thread count into JIT.
+        return jt.code(
+            [rows.shape[1]], "float32", [rows],
+            cpu_header='#ifdef _OPENMP\n#include <omp.h>\n#endif\n#include <vector>\n#include "type/fp16_compute.h"',
+            cpu_src=r"""
+                const int64_t M = in0_shape0, N = in0_shape1;
+                #ifdef _OPENMP
+                const int capacity = omp_in_parallel() ? 1 : omp_get_max_threads();
+                #else
+                const int capacity = 1;
+                #endif
+                std::vector<float> partials(size_t(capacity) * N, 0.0f);
+                #ifdef _OPENMP
+                #pragma omp parallel if(M > 1 && !omp_in_parallel())
+                #endif
+                {
+                    #ifdef _OPENMP
+                    const int tid = omp_get_thread_num();
+                    const int team = omp_get_num_threads();
+                    #else
+                    const int tid = 0, team = 1;
+                    #endif
+                    const int64_t tasks = std::min<int64_t>(team, M);
+                    const int64_t chunk = tasks ? (M + tasks - 1) / tasks : 0;
+                    const int64_t start = tid * chunk;
+                    const int64_t end = std::min(M, start + chunk);
+                    float* partial = partials.data() + size_t(tid) * N;
+                    for (int64_t i = start; i < end; ++i)
+                        for (int64_t j = 0; j < N; ++j)
+                            partial[j] = float(jittor::bfloat16(partial[j] + @in0(i,j)));
+                }
+                for (int64_t j = 0; j < N; ++j) {
+                    volatile float total = 0.0f;
+                    for (int t = 0; t < capacity; ++t)
+                        total += partials[size_t(t) * N + j];
+                    @out(j) = total;
+                }
+            """,
+        )
+
+    def grad(self, g):
+        # Casts have the identity adjoint. Keep this as tensor arithmetic so
+        # differentiating an affine gradient retains its input/cotangent graph.
+        return g.broadcast(self.input_shape, [0])
+
+
+def _ln_mixed_affine_sum(value, rank):
+    columns = 1
+    for size in value.shape[-rank:]:
+        columns *= size
+    rows = 1
+    for size in value.shape[:-rank]:
+        rows *= size
+    return _LayerNormMixedAffineSum.apply(value.reshape((rows, columns))).reshape(value.shape[-rank:])
+
+
 @lru_cache(maxsize=128)
-def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
+def _ln_function_cls(dims, eps, cpu_bf16_affine=False, cpu_bf16_mixed=False):
     # Normalize x -> (x-mean)/sqrt(var+eps) over `dims` with a numerically-STABLE
     # custom backward (the closed form torch's fused LN uses). The composite-autodiff
     # backward forms huge terms (x * d/dx[1/sqrt(var+eps)] ~ (var+eps)^-1.5) that must
@@ -424,19 +490,23 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
             mean, rstd, xhat = _ln_statistics(x, dims, eps)
             self.xhat = xhat
             self.rstd = rstd
+            if cpu_bf16_mixed:
+                # Mixed CPU forward uses FP32 mean/rstd and affine parameters.
+                return ((rstd * x - rstd * mean) * weight + bias).cast(self.narrow_dtype)
             if cpu_bf16_affine:
                 return (xhat * weight + bias).cast(self.narrow_dtype)
             return xhat
         def grad(self, g):
-            if cpu_bf16_affine:
+            if cpu_bf16_affine or cpu_bf16_mixed:
                 x, weight, bias = self.saved
                 x = x.float32()
                 mean, rstd, _ = _ln_statistics(x, dims, eps)
                 # CPU non-mixed BF16 LayerNorm stores statistics in BF16.
                 # Forward uses its unrounded FP32 statistics, while backward
                 # consumes the rounded saved values, including affine grads.
-                mean = mean.cast(self.narrow_dtype).float32()
-                rstd = rstd.cast(self.narrow_dtype).float32()
+                if not cpu_bf16_mixed:
+                    mean = mean.cast(self.narrow_dtype).float32()
+                    rstd = rstd.cast(self.narrow_dtype).float32()
                 g = g.float32()
                 weighted = g * (weight.float32() if isinstance(weight, jt.Var) else weight)
                 average = jt.mean(weighted, dims=dims, keepdims=1)
@@ -446,6 +516,12 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
                 dx = (rstd * weighted + slope * x + intercept).cast(self.narrow_dtype)
                 outer = tuple(range(x.ndim - len(dims)))
                 dw = db = None
+                if cpu_bf16_mixed:
+                    if isinstance(weight, jt.Var):
+                        dw = _ln_mixed_affine_sum(g * (rstd * x - rstd * mean), len(dims))
+                    if isinstance(bias, jt.Var):
+                        db = _ln_mixed_affine_sum(g, len(dims))
+                    return dx, dw, db
                 if isinstance(weight, jt.Var):
                     # CPU's reduced-precision affine partials also live in
                     # BF16. Keeping them wide until the final sum changes the
@@ -579,19 +655,18 @@ def layer_norm(
             raise ValueError("layer_norm {} must match normalized_shape".format(name))
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    if (_amp_prefers_half() and _torch_autocast_active()
+            and _jittor_dtype_name(x.dtype) == "bfloat16"
+            and dispatch_context(x, weight, bias).backend == "cpu"):
+        # CPU autocast keeps the BF16 input/output domain. Widening x before
+        # calling LayerNorm also changes its mixed-affine backward policy.
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            return layer_norm(x, normalized_shape, weight, bias, eps, elementwise_affine)
     if (_amp_prefers_half()
             and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16")):
-        # Widen the whole body, not just the input: every float op built while
-        # the register is set is lowered again, so an fp32-spelled intermediate
-        # does not survive. ATen keeps layer_norm on its float32 autocast list
-        # -- the inputs are cast, the op runs in float32, and the result stays
-        # float32 for the next op to cast -- so a Torch autocast region must
-        # not narrow it back here. Narrowing added one rounding in the middle
-        # of a network: CPU bf16 autocast training ended 29.3% from its
-        # float32 loss, above the 25% gate, and keeping the float32 result
-        # brings it inside (KI-COMPAT-020). Native AMP is a different policy:
-        # it describes itself only through the register, whose inferred result
-        # dtype for a half input is half, so that path keeps the narrowing.
+        # Other autocast policies retain the wide-result path. Disable AMP
+        # for the whole computation so its FP32 intermediates remain wide.
+        # Native AMP, described by the register alone, restores input dtype.
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
             wide = None
             if (_output_requires_grad(x, weight, bias) and len(normalized_shape) == 1
@@ -636,5 +711,12 @@ def layer_norm(
                     or _jittor_dtype_name(value.dtype) == "bfloat16"
                     for value in (weight, bias))):
         return _ln_function_cls(tuple(dims), float(eps), True).apply(x, weight, bias)
+    if (dispatch_context(x, weight, bias).backend == "cpu"
+            and _jittor_dtype_name(x.dtype) == "bfloat16"
+            and isinstance(weight, jt.Var)
+            and all(not isinstance(value, jt.Var)
+                    or _jittor_dtype_name(value.dtype) == "float32"
+                    for value in (weight, bias))):
+        return _ln_function_cls(tuple(dims), float(eps), cpu_bf16_mixed=True).apply(x, weight, bias)
     xhat = _ln_normalize(x, dims, eps)
     return _restore_half_dtype(xhat * weight + bias, x)

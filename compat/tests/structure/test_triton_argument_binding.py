@@ -67,10 +67,14 @@ def test_defaults_are_objects_and_cached_calls_skip_inspect(binding):
 
 
 def test_unusual_signatures_keep_inspect_semantics(binding):
-    def function(a, /, *values, required=1, **extra):
+    def function(a, *values, required=1, **extra):
         pass
 
+    # Construct the cached kernel signature without Python 3.8-only syntax.
     signature = inspect.signature(function)
+    parameters = list(signature.parameters.values())
+    parameters[0] = parameters[0].replace(kind=inspect.Parameter.POSITIONAL_ONLY)
+    signature = signature.replace(parameters=parameters)
     kernel = types.SimpleNamespace(signature=signature)
     for args, kwargs in [((1,), {}), ((1, 2, 3), {"a": 4, "required": 5})]:
         expected = signature.bind(*args, **kwargs)

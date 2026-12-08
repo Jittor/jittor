@@ -384,18 +384,17 @@ class TestAutocastTraining(unittest.TestCase):
                     "bfloat16 autocast reached %.5f against float32's %.5f on %s"
                     % (losses[-1], base[-1], device))
 
-    def test_layer_norm_output_stays_float32_under_autocast(self):
-        # ATen keeps layer_norm on the float32 autocast list: inputs are cast,
-        # the op runs in float32, and the result stays float32 for the next op
-        # to cast. Narrowing it here rounded twice and pushed CPU bf16 autocast
-        # training 29.3% from float32, outside the suite's 25% gate.
+    def test_layer_norm_output_dtype_under_autocast(self):
+        # Native Torch 2.13 CPU BF16 keeps the input/output dtype. The other
+        # device/dtype expectations retain their existing autocast contract.
         for device in _DEVICES:
             for dtype in (torch.float16, torch.bfloat16):
                 with self.subTest(device=device, dtype=dtype):
                     x = torch.randn(4, 8, device=device).to(dtype)
                     with torch.autocast(device_type=device, dtype=dtype):
                         out = torch.nn.functional.layer_norm(x, (8,))
-                    self.assertEqual(str(out.dtype), "torch.float32")
+                    expected = "torch.bfloat16" if device == "cpu" and dtype == torch.bfloat16 else "torch.float32"
+                    self.assertEqual(str(out.dtype), expected)
                     # Leaving the region restores the ordinary half-in,
                     # half-out contract.
                     after = torch.nn.functional.layer_norm(x, (8,))

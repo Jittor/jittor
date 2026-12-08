@@ -233,3 +233,174 @@ def test_tensor_operation_preserves_input_gradient(runtime, name):
     result.sum().backward()
     expected = getattr(np, name)(np.ones((2, 2), dtype="float32"))
     np.testing.assert_array_equal(source.grad.cpu().numpy(), expected)
+
+
+@pytest.mark.parametrize("fill,expected", [
+    (1025, "int64"), (-7, "int64"), (2**60 + 17, "int64"),
+    (True, "bool"), (False, "bool"), (3.75, None),
+    (np.int64(9), "int64"), (np.float32(2.5), None),
+])
+@pytest.mark.parametrize("default_name", ["float32", "float64"])
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_full_infers_scalar_dtype(runtime, fill, expected, default_name, explicit_none):
+    _, torch, device = runtime
+    torch.set_default_dtype(getattr(torch, default_name))
+    kwargs = {"dtype": None} if explicit_none else {}
+    result = torch.full((2, 3), fill, device=device, **kwargs)
+    dtype_name = expected or default_name
+    assert result.dtype is getattr(torch, dtype_name)
+    assert result.device.type == device
+    assert result.is_contiguous() and result.is_leaf and not result.requires_grad
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), fill, dtype=dtype_name))
+
+
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (2, 3)])
+@pytest.mark.parametrize("spelling", ["positional", "fill_keyword", "keywords"])
+def test_full_inference_preserves_shape_and_keyword_forms(runtime, shape, spelling):
+    _, torch, device = runtime
+    if spelling == "positional":
+        result = torch.full(shape, 1025, device=device)
+    elif spelling == "fill_keyword":
+        result = torch.full(shape, fill_value=1025, device=device)
+    else:
+        result = torch.full(size=shape, fill_value=1025, device=device)
+    assert tuple(result.shape) == shape
+    assert result.dtype is torch.int64 and result.device.type == device
+    np.testing.assert_array_equal(result.numpy(), np.full(shape, 1025, dtype="int64"))
+
+
+@pytest.mark.parametrize("fill,dtype_name,expected", [
+    (1025, "int32", 1025), (True, "float32", 1.),
+    (3.75, "int64", 3), (7, "bool", True),
+    (np.int64(9), "float64", 9.),
+])
+def test_full_explicit_dtype_overrides_scalar_inference(runtime, fill, dtype_name, expected):
+    _, torch, device = runtime
+    result = torch.full((2, 3), fill, dtype=getattr(torch, dtype_name), device=device)
+    assert result.dtype is getattr(torch, dtype_name) and result.device.type == device
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), expected, dtype=dtype_name))
+
+
+def test_full_inference_keeps_fresh_storage_and_view_alias(runtime):
+    _, torch, device = runtime
+    first = torch.full((2, 3), 1025, device=device)
+    second = torch.full((2, 3), 1025, device=device)
+    # Materialize both allocations before comparing their actual addresses.
+    np.testing.assert_array_equal(first.numpy(), second.numpy())
+    assert first.data_ptr() != second.data_ptr()
+    view = first.view(-1)
+    assert view.data_ptr() == first.data_ptr()
+    assert first.element_size() == 8
+    assert second.dtype is torch.int64 and first.dtype is torch.int64
+    np.testing.assert_array_equal(view.numpy(), np.full(6, 1025, dtype="int64"))
+
+
+@pytest.mark.parametrize("fill,dtype_name", [
+    (7, None), (True, None), (3.75, "int64"), (7, "bool"),
+])
+def test_full_rejects_integral_gradients(runtime, fill, dtype_name):
+    _, torch, device = runtime
+    dtype = getattr(torch, dtype_name) if dtype_name else None
+    with pytest.raises(RuntimeError, match="Only Tensors of floating point and complex dtype"):
+        torch.full((2, 3), fill, dtype=dtype, device=device, requires_grad=True)
+
+
+@pytest.mark.parametrize("args,kwargs", [
+    (((2,),), {}),
+    (((2,), 7), {"fill_value": 8}),
+    (((2,), 7), {"unknown_option": 1}),
+])
+def test_full_integral_gradient_keeps_argument_binding_errors(runtime, args, kwargs):
+    _, torch, device = runtime
+    with pytest.raises(TypeError):
+        torch.full(*args, dtype=torch.int64, device=device, requires_grad=True, **kwargs)
+
+
+@pytest.mark.parametrize("default_name", ["float32", "float64"])
+@pytest.mark.parametrize("fill,complex_result", [
+    (np.bool_(True), False), (np.complex64(1 + 2j), False),
+    (1 + 2j, True), (np.complex128(1 + 2j), True),
+])
+def test_full_numpy_and_complex_scalars_match_native_parser(runtime, default_name, fill, complex_result):
+    _, torch, device = runtime
+    torch.set_default_dtype(getattr(torch, default_name))
+    if isinstance(fill, np.complex64):
+        with pytest.warns(np.ComplexWarning):
+            result = torch.full((2, 3), fill, device=device)
+        expected_value = 1.
+    else:
+        result = torch.full((2, 3), fill, device=device)
+        expected_value = complex(fill) if complex_result else float(fill)
+    expected_dtype = ("complex128" if default_name == "float64" else "complex64") if complex_result else default_name
+    assert result.dtype is getattr(torch, expected_dtype)
+    assert result.device.type == device
+    assert result.is_leaf and not result.requires_grad
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), expected_value, dtype=expected_dtype))
+
+
+@pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (2, 3)])
+def test_full_explicit_complex_storage(runtime, dtype_name, shape):
+    _, torch, device = runtime
+    first = torch.full(shape, 1.25 - .5j, dtype=getattr(torch, dtype_name), device=device, requires_grad=True)
+    second = torch.full(shape, 1.25 - .5j, dtype=getattr(torch, dtype_name), device=device)
+    assert first.dtype is getattr(torch, dtype_name) and first.device.type == device
+    assert first.is_leaf and first.requires_grad
+    expected = np.full(shape, 1.25 - .5j, dtype=dtype_name)
+    np.testing.assert_array_equal(first.detach().numpy(), expected)
+    np.testing.assert_array_equal(second.numpy(), expected)
+    if first.numel():
+        assert first.data_ptr() != second.data_ptr()
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "bool", "float32", "complex64"])
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_full_out_preserves_holder_alias_and_old_reader(runtime, dtype_name, noncontiguous):
+    _, torch, device = runtime
+    dtype = getattr(torch, dtype_name)
+    out = torch.full((3, 2) if noncontiguous else (2, 3), 0, dtype=dtype, device=device)
+    if noncontiguous:
+        out = out.t()
+    alias = out.detach()
+    before = out.numpy().copy()
+    old_reader = out + 1
+    pointer = out.data_ptr()
+    result = torch.full((2, 3), 7, out=out)
+    assert result is out and result.dtype is dtype and result.device.type == device
+    assert out.data_ptr() == pointer and alias.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 7, dtype=dtype_name))
+    np.testing.assert_array_equal(alias.numpy(), out.numpy())
+    np.testing.assert_array_equal(old_reader.numpy(), before + 1)
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "bool"])
+def test_full_out_integral_gradient_rejection_matches_native_write_order(runtime, dtype_name):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 0, dtype=getattr(torch, dtype_name), device=device)
+    alias = out.detach()
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="Only Tensors of floating point and complex dtype"):
+        torch.full((2, 3), 7, out=out, requires_grad=True)
+    assert out.data_ptr() == alias.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 7, dtype=dtype_name))
+    np.testing.assert_array_equal(alias.numpy(), out.numpy())
+
+
+def test_full_out_rejects_dtype_conflict_without_writing(runtime):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 11, dtype=torch.int64, device=device)
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="dtype"):
+        torch.full((2, 3), 7, out=out, dtype=torch.float32)
+    assert out.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 11, dtype="int64"))
+
+
+def test_full_out_trainable_leaf_is_rejected_without_writing(runtime):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 11., device=device, requires_grad=True)
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="automatic differentiation"):
+        torch.full((2, 3), 7., out=out)
+    assert out.data_ptr() == pointer and out.requires_grad
+    np.testing.assert_array_equal(out.detach().numpy(), np.full((2, 3), 11., dtype="float32"))

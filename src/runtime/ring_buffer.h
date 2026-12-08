@@ -228,6 +228,8 @@ struct RingBuffer {
     }
 
     inline void push(uint64 size, uint64& __restrict__ offset) {
+        // Empty payloads consume no padding, including at a ring boundary.
+        if (!size) return;
         auto rr = offset;
         auto rr_next = rr + size;
         auto c1 = rr >> size_bit;
@@ -255,6 +257,7 @@ struct RingBuffer {
     }
 
     inline void pop(uint64 size, uint64& __restrict__ offset) {
+        if (!size) return;
         auto ll = offset;
         auto ll_next = ll + size;
         auto c1 = ll >> size_bit;

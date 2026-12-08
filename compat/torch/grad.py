@@ -421,12 +421,12 @@ def gradcheck(func, inputs, eps=1e-6, atol=1e-5, rtol=1e-3, raise_exception=True
             for weight in _gradcheck_unit_weights(part):
                 grads = _autograd_grad(part, checked, grad_outputs=weight,
                                        retain_graph=True, allow_unused=True)
-                row = []
+                partials = []
                 for index, gradient in zip(positions, grads):
                     size = int(inputs[index].numel())
-                    row.append(np.zeros(size) if gradient is None
+                    partials.append(np.zeros(size) if gradient is None
                                else _gradcheck_numpy(gradient).reshape(-1))
-                analytic.append(row)
+                analytic.append(partials)
     total = len(analytic)
     if total == 0:
         return True

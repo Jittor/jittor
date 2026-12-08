@@ -275,8 +275,63 @@ def empty_like(*args, **kwargs):
     return _invoke_factory("empty_like", args, kwargs)
 
 
-def full(*args, **kwargs):
-    return _invoke_factory("full", args, kwargs)
+def full(size, fill_value, *, out=None, dtype=None, layout=None, device=None,
+         requires_grad=False, pin_memory=False):
+    namespace = get_install_context(jt).target_namespace
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError("full(): out must be a Tensor")
+        if dtype is not None and _dtype_to_str(dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("full(): dtype must match the dtype of out")
+        if device is not None and namespace.device(device) != out.device:
+            raise RuntimeError("full(): device must match the device of out")
+        if out.requires_grad and not jt.flags.no_grad:
+            raise RuntimeError("full(): functions with out= arguments do not support automatic differentiation")
+        dtype, device = out.dtype, out.device
+    elif dtype is None:
+        # Match the fixed PyTorch scalar parser, including its NumPy scalar
+        # distinction: np.bool_ and np.complex64 use the default real dtype;
+        # np.complex128 is a Python complex subclass and keeps both parts.
+        if isinstance(fill_value, bool):
+            dtype = "bool"
+        elif isinstance(fill_value, (int, np.integer)):
+            dtype = "int64"
+        elif isinstance(fill_value, complex):
+            default = _dtype_to_str(namespace.get_default_dtype())
+            if default not in ("float32", "float64"):
+                raise NotImplementedError("full(): complex fill requires a supported default complex dtype")
+            dtype = "complex128" if default == "float64" else "complex64"
+        elif isinstance(fill_value, (float, np.floating, np.bool_, np.complexfloating)):
+            dtype = namespace.get_default_dtype()
+    if isinstance(fill_value, np.complexfloating) and not isinstance(fill_value, complex):
+        # PyTorch accepts this NumPy scalar through the real-number parser,
+        # with NumPy's ordinary ComplexWarning when its imaginary part is lost.
+        fill_value = float(fill_value)
+    dtype_name = _dtype_to_str(dtype) if dtype is not None else None
+    if isinstance(fill_value, complex) and dtype_name not in _COMPLEX_COMPONENTS:
+        if fill_value.imag:
+            raise RuntimeError("value cannot be converted to the requested dtype without overflow")
+        fill_value = fill_value.real
+    options = dict(dtype=dtype, layout=layout, device=device,
+                   requires_grad=requires_grad if out is None else False,
+                   pin_memory=pin_memory)
+    result = _invoke_factory("full", (size, fill_value), options)
+    if out is not None:
+        # Do not silently replace the caller's output holder. Resizing storage
+        # is a separate native capability, not equivalent to assign/rebinding.
+        if tuple(out.shape) != tuple(result.shape):
+            raise NotImplementedError("full(): resizing out storage is not supported")
+        with jt.no_grad():
+            out.copy_(result)
+        result = out
+    if (requires_grad and _jittor_dtype_name(result.dtype) in (
+            "bool", "uint8", "uint16", "uint32", "uint64",
+            "int8", "int16", "int32", "int64")):
+        # Native full(out=...) writes before rejecting integral gradients.
+        raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
+    if out is not None:
+        result.requires_grad_(requires_grad)
+    return result
 
 
 def full_like(*args, **kwargs):
@@ -864,6 +919,15 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         out = _complex_random(name, shape, _draw_dtype)
     elif _cast_to in _COMPLEX_COMPONENTS and name == "normal":
         _complex_normal_refusal()
+    elif name == "full" and orig is _native_creation.full and _cast_to in _COMPLEX_COMPONENTS:
+        # Native real scalar unary constants cannot represent a complex fill.
+        # ArrayOp supports real complex storage; broadcast that scalar on the
+        # placement already established by _invoke_factory, retaining both parts.
+        shape, value = args
+        for dim in shape:
+            if dim < 0:
+                raise RuntimeError("Trying to create tensor with negative dimension")
+        out = jt.array(np.asarray(value, dtype=_cast_to)).broadcast(shape)._as_tensor()
     else:
         out = None
         if name in ("randn", "randn_like"):

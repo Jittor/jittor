@@ -284,6 +284,8 @@ static VarPtr make_mean_via_sum(
     } else {
         n = make_number(float(red_num), sum);
     }
+    // The reduction count is an internal constant, never a differentiable input.
+    n->set_stop_grad();
     return make_binary(sum, n, ns_divide);
 }
 

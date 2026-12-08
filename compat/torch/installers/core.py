@@ -923,15 +923,26 @@ def set_default_dtype(d):
 
 
 def get_default_device():
-    """torch.get_default_device: CPU until `set_default_device` says otherwise.
+    """Report the public device context before the persistent factory default.
 
-    Used to report cuda whenever `jt.flags.use_cuda` was on, which conflates
-    "the accelerator is enabled" with "the accelerator is the default device".
-    torch keeps those apart: CUDA being available never moves the default off
-    the CPU. See `compat/torch/frontend.py::default_device`.
+    Enabling CUDA alone still leaves the default on CPU. A public
+    ``with torch.device(...)`` overrides it until that context exits; internal
+    input-specific allocation scopes do not constitute such an override.
     """
     ctx = _misc_context()
     g = ctx.jittor_module
+    from ..types import _DEFAULT_DEVICE_CONTEXT
+    # This thread-local stack contains only public torch.device contexts,
+    # including meta. Preserve their full metadata, not the allocation stack.
+    public_stack = getattr(_DEFAULT_DEVICE_CONTEXT, "all_stack", None)
+    active = public_stack[-1] if public_stack else None
+    if active is not None and active.type in ("cpu", "cuda", "meta"):
+        if active.index is not None or active.type in ("cpu", "meta"):
+            return g.device(active)
+        # Native resolves an unindexed accelerator through a factory. Keep
+        # the public request explicit so input-local construction placement
+        # cannot masquerade as the default device or leak into this query.
+        return g.device(g.empty((0,), device=active).device)
     from ..frontend import default_device as _recorded_default
     spelling = _recorded_default()
     if str(spelling).split(":")[0] == "cpu":
@@ -1594,6 +1605,10 @@ class _PrintOptions:
 
 def _default_tensor_str(tensor, indent=0):
     return str(tensor)
+
+
+# Preserve the existing importable owner alias for installation clients.
+_tensor_str = _default_tensor_str
 
 
 def install_misc(ctx):

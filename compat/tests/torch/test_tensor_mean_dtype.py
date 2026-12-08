@@ -108,5 +108,37 @@ class TestTensorMeanDtype(unittest.TestCase):
         np.testing.assert_allclose(tensor.grad.numpy(), [[6.0, 3.0, 2.0], [30.0, 24.0, 20.0]])
 
 
+    def test_product_default_integral_promotion_is_not_a_public_string_dtype(self):
+        values = torch.tensor([[50000, 50000], [2, 3]], dtype=torch.int32)
+        for kwargs in ({}, {"dtype": None}):
+            with self.subTest(kwargs=kwargs):
+                result = values.prod(dim=-1, keepdim=True, **kwargs)
+                self.assertEqual(result.dtype, torch.int64)
+                self.assertEqual(tuple(result.shape), (2, 1))
+                np.testing.assert_array_equal(result.numpy(), [[2500000000], [6]])
+        boolean = torch.tensor([True, False], dtype=torch.bool)
+        self.assertEqual(boolean.prod().dtype, torch.int64)
+        self.assertEqual(boolean.prod().item(), 0)
+
+    def test_product_invalid_dtype_does_not_write_input_or_out(self):
+        tensor = torch.tensor([[2, 3], [4, 5]], dtype=torch.int32)
+        expected = tensor.numpy().copy()
+        source_pointer = tensor.data_ptr()
+        out = torch.tensor([41, 43], dtype=torch.int64)
+        output_pointer = out.data_ptr()
+        for output_dtype in ("int64", "float64", np.dtype("int64"), np.int64, 123, object()):
+            with self.subTest(output_dtype=output_dtype):
+                with self.assertRaises(TypeError):
+                    torch.prod(tensor, dim=-1, dtype=output_dtype, out=out)
+                self.assertEqual(tensor.data_ptr(), source_pointer)
+                self.assertEqual(out.data_ptr(), output_pointer)
+                np.testing.assert_array_equal(tensor.numpy(), expected)
+                np.testing.assert_array_equal(out.numpy(), [41, 43])
+        result = torch.prod(tensor, dim=-1, dtype=torch.int64, out=out)
+        self.assertIs(result, out)
+        self.assertEqual(out.data_ptr(), output_pointer)
+        np.testing.assert_array_equal(out.numpy(), [6, 20])
+
+
 if __name__ == "__main__":
     unittest.main()
