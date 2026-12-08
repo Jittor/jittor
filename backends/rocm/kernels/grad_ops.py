@@ -33,11 +33,12 @@ __device__ static float hip_grad_norm_block_sum(float value) {
     return value;
 }
 
+template<bool take_sqrt = false>
 __global__ static void __launch_bounds__(256) hip_finish_grad_norm(const float* partial, float* out, unsigned n) {
     float sum = 0.f;
     for (unsigned i = threadIdx.x; i < n; i += blockDim.x) sum += partial[i];
     sum = hip_grad_norm_block_sum(sum);
-    if (threadIdx.x == 0) *out = sum;
+    if (threadIdx.x == 0) *out = take_sqrt ? sqrtf(sum) : sum;
     return;
 }
 }
@@ -55,11 +56,17 @@ template<class T, int N> struct ClipScaleBatch {
     uint64_t sizes[N];
 };
 
-template<class S, class T, int N>
-__global__ static void __launch_bounds__(256) scale_clip_gradients(const S* coefficient, ClipScaleBatch<T, N> batch) {
+template<class S, class T, int N, bool from_norm = false>
+__global__ static void __launch_bounds__(256) scale_clip_gradients(
+        const S* coefficient, ClipScaleBatch<T, N> batch, float limit) {
     const unsigned tensor = blockIdx.y;
+    float factor = float(*coefficient);
+    if constexpr (from_norm) {
+        const float raw = limit / (factor + 1e-6f);
+        factor = raw > 1.f ? 1.f : raw; // Preserve NaN.
+    }
     // The portable updater casts the coefficient to the gradient dtype first.
-    const float scale = float(T(float(*coefficient)));
+    const float scale = float(T(factor));
     const auto* source = batch.source[tensor];
     auto* result = batch.result[tensor];
     const uint64_t start = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -169,60 +176,29 @@ def _norm_source(count, finish):
     lengths = ', '.join(f'uint64_t(in{i}->num)' for i in range(count))
     return (_NORM_PARTIALS % dict(count=count, tile=_TILE)
             + _norm_launch(count, 'out1' if finish else 'out0', pointers, lengths)
-            + ('hip_finish_grad_norm<<<1,256>>>(out1_p,out0_p,out1->num);\n'
+            + ('hip_finish_grad_norm<><<<1,256>>>(out1_p,out0_p,out1->num);\n'
                'CHECK(hipGetLastError()==hipSuccess);' if finish else ''))
 
 
 @lru_cache(maxsize=_CHUNK)
 def _clip_l2_source(count):
-    # The second pass reduces a small L2-resident workspace per block, then
-    # applies the same coefficient to a tile. No extra scalar op or readback.
+    # Finish the reduction once, rather than having every scale block read
+    # the entire workspace. Reuse the vectorized out-of-place scaler.
     partial = f'out{count + 1}'
     srcs = ', '.join(f'in{i}_p' for i in range(count))
     dsts = ', '.join(f'out{i + 1}_p' for i in range(count))
     sizes = ', '.join(f'uint64_t(in{i}->num)' for i in range(count))
-    scale = f'''
-namespace jittor {{
-template<int N> struct HipClipBatch {{
-    HipNormInputs<float, N> inputs;
-    float* outputs[N];
-}};
-
-__global__ static void __launch_bounds__(256) hip_clip_l2_scale(
-        HipClipBatch<{count}> batch, const float* partials, unsigned n,
-        float limit, float* norm) {{
-    float sum = 0.f;
-    for (unsigned i = threadIdx.x; i < n; i += blockDim.x)
-        sum += partials[i];
-    sum = hip_grad_norm_block_sum(sum);
-    __shared__ float coefficient;
-    if (threadIdx.x == 0) {{
-        const float total = sqrtf(sum);
-        const float raw = limit / (total + 1e-6f);
-        coefficient = raw > 1.f ? 1.f : raw; // Preserve NaN.
-        if (blockIdx.x == 0 && blockIdx.y == 0) *norm = total;
-    }}
-    __syncthreads();
-    const auto* src = batch.inputs.ptr[blockIdx.y];
-    auto* dst = batch.outputs[blockIdx.y];
-    const auto size = batch.inputs.size[blockIdx.y];
-    const auto start = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const auto step = uint64_t(gridDim.x) * blockDim.x;
-    for (auto i = start; i < size; i += step)
-        dst[i] = src[i] * coefficient;
-    return;
-}}
-}}
-'''
-    partials = _NORM_PARTIALS % dict(count=count, tile=_TILE)
-    header = _NORM_HEADER + '\nnamespace jittor {\n' + partials + '}\n' + scale
+    partials = (_NORM_PARTIALS % dict(count=count, tile=_TILE)).replace('in0_type', 'float')
+    header = _NORM_HEADER + '\nnamespace jittor {\n' + partials + '}\n' + _SCALE_HEADER
     return header, _norm_launch(count, partial, srcs, sizes) + f'''
-const HipClipBatch<{count}> clip{{args, {{{dsts}}}}};
+hip_finish_grad_norm<true><<<1,256>>>({partial}_p, out0_p, {partial}->num);
+CHECK(hipGetLastError() == hipSuccess);
+const ClipScaleBatch<float, {count}> clip{{{{{srcs}}}, {{{dsts}}}, {{{sizes}}}}};
 uint64_t longest = 0;
-for (auto n : clip.inputs.size) longest = std::max(longest, n);
-const unsigned tiles = std::min<uint64_t>(128, (longest + 2047) / 2048);
-hip_clip_l2_scale<<<dim3(tiles, {count}), 256>>>(
-    clip, {partial}_p, {partial}->num, float(scalar_args[0]), out0_p);
+for (auto n : clip.sizes) longest = std::max(longest, n);
+const unsigned tiles = std::min<uint64_t>(256, 1 + (longest - 1) / 1024);
+scale_clip_gradients<float, float, {count}, true><<<dim3(tiles, {count}), 256>>>(
+    out0_p, clip, float(scalar_args[0]));
 CHECK(hipGetLastError() == hipSuccess);
 '''
 
@@ -284,7 +260,7 @@ uint64_t longest = 0;
 for (auto n : batch.sizes) longest = std::max(longest, n);
 if (longest) {{
     unsigned blocks = std::min<uint64_t>(256, 1 + (longest - 1) / 1024);
-    scale_clip_gradients<in0_type, in1_type, {count}><<<dim3(blocks, {count}), 256>>>(in0_p, batch);
+    scale_clip_gradients<in0_type, in1_type, {count}><<<dim3(blocks, {count}), 256>>>(in0_p, batch, 0.f);
     CHECK(hipGetLastError() == hipSuccess);
 }}
 '''

@@ -179,8 +179,15 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             "linalg.vector_norm cannot compute the %s norm on an empty tensor "
             "because the operation does not have an identity" % norm_type
         )
+    names = {_jittor_dtype_name(g.dtype) for g in grads}
+    acc_dtype = "float64" if names & {"float64", "complex128"} else "float32"
+    out_dtype = next(iter(names)) if names in ({"float16"}, {"bfloat16"}) else acc_dtype
+    take_sqrt = not shard_reduce
+    mt_val = None
+    if p == 2.0 and (shard_reduce or _use_clip_slot(0)):
+        mt_val = _BACKEND_MT_L2_NORM(grads, acc_dtype == "float64", take_sqrt)
     provider_norm = None
-    if p == 2.0 and not shard_reduce:
+    if mt_val is None and p == 2.0 and not shard_reduce:
         from jittor._runtime.dispatch import select_kernel
         provider = select_kernel('nn.grad_norm.l2_squared', grads)
         if provider is not None:
@@ -191,21 +198,9 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
             provider = select_kernel('nn.grad_norm.narrow_l2', grads)
             if provider is not None:
                 provider_norm = provider(grads)
-    # Native providers already return the public norm dtype. Avoid walking
-    # every gradient again to infer a dtype for the portable implementation.
     if provider_norm is not None:
         total = provider_norm
     else:
-        names = {_jittor_dtype_name(g.dtype) for g in grads}
-        acc_dtype = "float64" if names & {"float64", "complex128"} else "float32"
-        out_dtype = next(iter(names)) if names in ({"float16"}, {"bfloat16"}) else acc_dtype
-        mt_val = None
-        take_sqrt = not shard_reduce
-        if p == 2.0 and grads and all(
-                _jittor_dtype_name(g.dtype) in ("float32", "float16", "bfloat16", "float64")
-                for g in grads):
-            out_is_f64 = (acc_dtype == "float64")
-            mt_val = _BACKEND_MT_L2_NORM(grads, out_is_f64, take_sqrt)
         if mt_val is not None:
             total = mt_val if take_sqrt else jt.sqrt(_across(mt_val, "sum"))
         else:
@@ -264,7 +259,8 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     if not grads:
         return
 
-    scaled = _BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
+    scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
+              if _use_clip_slot(1) else None)
     if scaled is not None:
         for g, ng in zip(grads, scaled):
             g.update(ng)
@@ -330,18 +326,28 @@ def _bind_rocm_clip_l2():
     _rocm_clip_bindings = dispatch.select_kernel, dispatch.dispatch_context, tuple(entries)
 
 
-def _try_rocm_clip_l2(grads, max_norm):
-    from jittor._runtime import dispatch, step_capture
+def _use_clip_slot(index):
+    # Respect explicit overrides of the older ROCm provider hooks. Hardware
+    # graph capture is supported by the slots, not a reason to bypass them.
+    if not jt.compiler.has_rocm:
+        return True
+    if _rocm_clip_bindings is None:
+        return False
+    from jittor._runtime import dispatch
 
-    if _rocm_clip_bindings is None or step_capture.active() or step_capture.tracing():
-        return None
     selector, context_query, entries = _rocm_clip_bindings
     if dispatch.select_kernel is not selector or dispatch.dispatch_context is not context_query:
+        return False
+    candidates = dispatch._candidates(_ROCM_CLIP_OPS[index], 'rocm')
+    return len(candidates) == 1 and candidates[0] is entries[index]
+
+
+def _try_rocm_clip_l2(grads, max_norm):
+    from jittor._runtime import step_capture
+    if not (_use_clip_slot(0) and _use_clip_slot(1)):
         return None
-    for op, entry in zip(_ROCM_CLIP_OPS, entries):
-        candidates = dispatch._candidates(op, 'rocm')
-        if len(candidates) != 1 or candidates[0] is not entry:
-            return None
+    if step_capture.active() or step_capture.tracing():
+        return None
     from .context import get_install_context
     from jittor.backends.rocm.kernels.grad_ops import _clip_l2_source
 
@@ -352,22 +358,16 @@ def _try_rocm_clip_l2(grads, max_norm):
 
 def _clip_grad_norm_device(grads, max_norm, norm_type=2.0,
                            error_if_nonfinite=False, shard_reduce=False):
-    """Clip a list of gradient Vars without a host-side coefficient branch.
-
-    A per-gradient reduction is mathematically equivalent for finite p-norms,
-    but it creates one small CUDA reduction per parameter tensor. Transformers
-    commonly have hundreds of tensors, making those launches much more costly
-    than the single flat reduction used here. The device coefficient removes
-    the per-step D2H sync previously caused by ``total.item()``.
-    """
+    """Clip a list of gradient Vars without a host-side coefficient branch."""
+    # Keep the single-op eager route for ordinary FP32 batches: separate
+    # outputs on the two slots add graph construction and versioning overhead.
     if (jt.compiler.has_rocm and type(grads) is list and 2 <= len(grads) <= 128
             and not error_if_nonfinite
             and not shard_reduce and type(norm_type) in (int, float) and norm_type == 2
             and type(max_norm) in (int, float)):
-        total = _try_rocm_clip_l2(grads, float(max_norm))
-        if total is not None:
-            return total
-    grads = [g for g in grads if isinstance(g, jt.Var)]
+        fast = _try_rocm_clip_l2(grads, float(max_norm))
+        if fast is not None:
+            return fast
     total = _get_total_norm_device(grads, norm_type, error_if_nonfinite,
                                    shard_reduce=shard_reduce)
     _clip_grads_with_norm_device(grads, max_norm, total)

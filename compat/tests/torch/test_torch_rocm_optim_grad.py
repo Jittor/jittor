@@ -839,7 +839,7 @@ def test_rocm_clip_l2_native_matches_unfused_and_preserves_old_readers(max_norm,
 
     monkeypatch.setattr(jt.core, '_try_rocm_clip_grad_l2', tracked)
     with monkeypatch.context() as fallback:
-        fallback.setattr(compat_grad, '_rocm_clip_bindings', None)
+        fallback.setattr(compat_grad, '_try_rocm_clip_l2', lambda *_: None)
         want = torch.nn.utils.clip_grad_norm_(reference, max_norm)
     got = torch.nn.utils.clip_grad_norm_(actual, max_norm)
     assert called == [True]
@@ -852,16 +852,49 @@ def test_rocm_clip_l2_native_matches_unfused_and_preserves_old_readers(max_norm,
 
 
 def test_rocm_clip_l2_native_declines_view_and_duplicate_before_updating():
-    from jittor.compat.torch.grad import _try_rocm_clip_l2
+    from jittor.compat.torch.grad import _BACKEND_MT_CLIP_SCALE
 
     x = torch.ones((4, 3), device='cuda')
     y = torch.ones_like(x)
+    total = torch.tensor(2., device='cuda')
     version = x._version
-    assert _try_rocm_clip_l2([x, x], 0.25) is None
-    assert _try_rocm_clip_l2([x, y[:, :2]], 0.25) is None
-    assert _try_rocm_clip_l2([x, y.requires_grad_()], 0.25) is None
+    assert _BACKEND_MT_CLIP_SCALE([x, x], total, 0.25) is None
+    assert _BACKEND_MT_CLIP_SCALE([x, y[:, :2]], total, 0.25) is None
+    assert _BACKEND_MT_CLIP_SCALE([x, y.requires_grad_()], total, 0.25) is None
     assert x._version == version
     np.testing.assert_array_equal(x.cpu().numpy(), np.ones((4, 3)))
+
+
+@pytest.mark.parametrize('order, expected', [(0., 2.), (1., 10.), (2., np.sqrt(30.)), (float('inf'), 4.)])
+def test_public_clip_orders_with_empty_gradient(order, expected):
+    params = [torch.nn.Parameter(torch.zeros(n, device='cuda')) for n in (0, 2, 3)]
+    vals = [[], [1., -2.], [3., 0., -4.]]
+    for p, value in zip(params, vals):
+        p.grad = torch.tensor(value, device='cuda', dtype=torch.float32)
+    total = torch.nn.utils.clip_grad_norm_(params, 1., norm_type=order)
+    assert total.sync().location() == 'device'
+    np.testing.assert_allclose(total.item(), expected, rtol=2e-6)
+    for p, value in zip(params, vals):
+        np.testing.assert_allclose(p.grad.cpu().numpy(), np.asarray(value) / (expected + 1e-6), rtol=2e-6)
+
+
+def test_sharded_l2_reduces_squares_before_root(monkeypatch):
+    from jittor.compat.torch import grad as compat_grad
+
+    grads = [torch.tensor([3., 4.], device='cuda'), torch.empty(0, device='cuda')]
+    reductions = []
+
+    def other_shard(value, how):
+        assert how == 'sum'
+        assert value._producer_name() == 'rocm_multi_tensor_l2_norm'
+        reductions.append(float(value.item()))
+        return value + 144.
+
+    monkeypatch.setattr(compat_grad._collectives, '_reduce_scalar', other_shard)
+    total = compat_grad._clip_grad_norm_device(grads, 1., shard_reduce=True)
+    assert reductions == [25.]
+    assert total.item() == 13.
+    np.testing.assert_allclose(grads[0].cpu().numpy(), np.array([3., 4.]) / (13. + 1e-6), rtol=2e-6)
 
 
 def test_scale_provider_keeps_aliased_and_view_gradients_on_existing_path():

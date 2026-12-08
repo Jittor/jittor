@@ -517,6 +517,11 @@ include backends/rocm/libraries/rocsolver/rocsolver_solve_op.h
 include backends/rocm/libraries/rocsolver/rocsolver_svd_op.cc
 include backends/rocm/libraries/rocsolver/rocsolver_svd_op.h
 include backends/rocm/libraries/rocsolver/rocsolver_utils.h
+include backends/rocm/ops/multi_tensor_clip.cu
+include backends/rocm/ops/multi_tensor_clip.h
+include backends/rocm/ops/rocm_clip_ops.cc
+include backends/rocm/ops/rocm_multi_tensor_clip_scale_op.h
+include backends/rocm/ops/rocm_multi_tensor_l2_norm_op.h
 include backends/rocm/runtime/driver.cc
 include docs/_myst_autodoc.py
 include docs/_static/architecture-layers-en.svg

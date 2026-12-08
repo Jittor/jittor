@@ -63,10 +63,14 @@ def test_native_provider_returns_build_config_without_transform(tmp_path, monkey
     assert "-D__HIP_PLATFORM_AMD__" in shlex.split(result.cc_flags)
     assert "-D__HIP_PLATFORM_AMD__" in shlex.split(result.kernel_compile_flags)
     assert "--gpu-max-threads-per-block=1024" in shlex.split(result.kernel_compile_flags)
-    assert len(result.backend_sources) == 1
-    assert isinstance(result.backend_sources[0], BuildSource)
-    assert result.backend_sources[0].language == "hip"
-    assert result.backend_sources[0].path.endswith("backends/rocm/runtime/driver.cc")
+    assert len(result.backend_sources) == 2
+    driver, clip = result.backend_sources
+    assert all(isinstance(source, BuildSource) and source.language == "hip"
+               for source in (driver, clip))
+    assert driver.path.endswith("backends/rocm/runtime/driver.cc")
+    assert clip.path.endswith("backends/rocm/ops/multi_tensor_clip.cu")
+    assert "-fgpu-default-stream=per-thread" in shlex.split(clip.flags)
+    assert result.backend_op_roots == (str(ROOT / "backends/rocm/ops"),)
     assert "-lamdhip64" in shlex.split(result.backend_link_flags)
     assert "-lretained" in shlex.split(result.backend_link_flags)
     assert "-Wl,-rpath," + str(sdk / library_dir) in shlex.split(result.backend_link_flags)
