@@ -72,6 +72,27 @@ def test_affine_prefix_tree_aligned_rows(length, inner):
             np.testing.assert_array_equal(out.numpy(), expected)
 
 
+@pytest.mark.parametrize('dim,shape', [(1, (273, 48, 16)), (2, (3, 171, 33))])
+def test_affine_scan_graph_reads_current_coefficients(dim, shape):
+    from jittor.backends.rocm.kernels.affine_scan import affine_scan
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        step = jt.capture_step(lambda a, b: affine_scan(a, b, dim), record=True)
+        try:
+            # Affine maps with unit slope sum exactly on these dyadic inputs.
+            a = np.ones(shape, dtype=np.float32)
+            ramp = (np.arange(np.prod(shape), dtype=np.float32).reshape(shape) % 17) / 8
+            for i in range(7):
+                b = ramp + i / 4
+                slope, offset = step(jt.array(a), jt.array(b))
+                assert slope.sync().location() == offset.sync().location() == 'device'
+                np.testing.assert_array_equal(slope.numpy(), a)
+                np.testing.assert_array_equal(offset.numpy(), b.cumsum(axis=dim))
+            assert step.refused is None and step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
 def test_nonfinite_rows_and_mean_prescaling_near_fp32_max():
     raw = np.ones((4096,1024), dtype='float32')
     raw[0,-1] = np.inf

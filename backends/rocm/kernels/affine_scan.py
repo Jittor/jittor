@@ -17,7 +17,7 @@ __device__ static void compose_affine_prefix(float* scale, float* bias, int dst,
 }
 
 template<unsigned affine_lanes, unsigned pack = 1>
-__global__ static void affine_prefix_rows(const float* in_scale, const float* in_bias,
+__global__ __launch_bounds__(256) static void affine_prefix_rows(const float* in_scale, const float* in_bias,
     float* out_scale, float* out_bias, unsigned rows, unsigned length, unsigned inner) {
     extern __shared__ __align__(16) float storage[];
     const unsigned tile_size = length * affine_lanes;
@@ -57,6 +57,9 @@ __global__ static void affine_prefix_rows(const float* in_scale, const float* in
         }
         __syncthreads();
     }
+    // No destination exists until the third branch. Starting there
+    // avoids full workgroup barriers that would not publish any updates.
+    while (half > 1 && length / half < 3) half /= 2;
     for (; half > 0; half /= 2) {
         unsigned branches = length / half;
         unsigned active = (branches - 1) / 2 * affine_lanes;
@@ -81,6 +84,7 @@ __global__ static void affine_prefix_rows(const float* in_scale, const float* in
             }
         }
     }
+    return;
 }
 }
 '''

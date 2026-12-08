@@ -39,6 +39,50 @@ def test_materialized_dense_suffix_permutation(shape, axes, dtype):
         np.testing.assert_array_equal(np.signbit(actual[expected == 0]), np.signbit(expected[expected == 0]))
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16', 'int64', 'uint8'])
+@pytest.mark.parametrize('layout', ['aligned', 'offset', 'strided', 'reversed'])
+def test_materialized_getitem_preserves_bytes(dtype, layout):
+    shape = (9, 11, 23, 128)
+    pad = 1 if layout == 'offset' else 0
+    raw = np.arange(np.prod(shape) + pad, dtype=np.int64)
+    if dtype == 'int64':
+        raw += 1 << 54
+    elif dtype != 'uint8':
+        raw = (raw % 113).astype('float32') / 8
+        raw[pad:pad+4] = [0., -0., np.inf, np.nan]
+    with jt.no_grad(), jt.flag_scope(backend_fallback='error'):
+        x = jt.array(raw, dtype=dtype)[pad:].reshape(shape).sync()
+        host = x.numpy()
+        ids = np.array([0, -1, 4, 2, 1, 7], dtype=np.int64)
+        index = jt.array(ids)
+        if layout == 'strided':
+            y = x[:, index, 1::2, ::2]
+            expected = host[:, ids, 1::2, ::2]
+        elif layout == 'reversed':
+            y = x[:, ::-1, :, :]
+            expected = host[:, ::-1, :, :]
+        else:
+            y = x[:, index, :, :]
+            expected = host[:, ids, :, :]
+        assert y.sync().location() == 'device'
+        np.testing.assert_array_equal(y.numpy().view('uint8'), np.ascontiguousarray(expected).view('uint8'))
+
+
+def test_materialized_getitem_graph_reads_live_indices():
+    raw = np.arange(9*31*128, dtype=np.float32).reshape(9, 31, 128)
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        step = jt.capture_step(lambda x, ids: x[:, ids, :], record=True)
+        try:
+            for i in range(7):
+                ids = (np.arange(23, dtype=np.int64) + i) % 31 - 16
+                y = step(jt.array(raw + i), jt.array(ids))
+                assert y.sync().location() == 'device'
+                np.testing.assert_array_equal(y.numpy(), (raw + i)[:, ids, :])
+            assert step.refused is None and step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
 @pytest.mark.parametrize('shape', [(1, 1536, 64), (3, 257, 7), (1, 65, 3)])
 @pytest.mark.parametrize('dtype', ['float32', 'float16', 'int64'])
 def test_skinny_slice_assignment(shape, dtype):

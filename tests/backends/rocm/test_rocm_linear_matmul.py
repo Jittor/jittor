@@ -526,6 +526,59 @@ def test_small_fp32_products_read_changing_inputs_during_replay():
             run.invalidate()
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('trans_a,trans_b', [(False, False), (False, True),
+                                           (True, False), (True, True)])
+def test_large_strided_batched_gemm_full_precision(dtype, trans_a, trans_b):
+    rng = np.random.default_rng(283)
+    a = rng.normal(0, .125, (2, 3, 160, 192)).astype('float32')
+    b = rng.normal(0, .125, (2, 3, 192, 128)).astype('float32')
+    with jt.no_grad(), jt.flag_scope(float32_matmul_precision='highest', backend_fallback='error'):
+        x = jt.array(a.swapaxes(-1, -2).copy() if trans_a else a).cast(dtype).sync()
+        w = jt.array(b.swapaxes(-1, -2).copy() if trans_b else b).cast(dtype).sync()
+        xh, wh = x.float32().numpy(), w.float32().numpy()
+        expected = (xh.swapaxes(-1, -2) if trans_a else xh).astype('float64') @ (
+            wh.swapaxes(-1, -2) if trans_b else wh).astype('float64')
+        op = get_library_ops('hipblas').hipblas_batched_matmul
+        for _ in range(3):
+            y = op(x, w, trans_a, trans_b).sync()
+            assert tuple(jt.core.dispatch_context([y])) == ('rocm', jt.current_device())
+            assert str(y.dtype) == dtype
+            np.testing.assert_allclose(y.float32().numpy(), expected,
+                                       atol=2e-6, rtol={'float32': 3e-5, 'float16': 5e-4,
+                                                       'bfloat16': 4e-3}[dtype])
+
+
+def test_strict_fp32_matmul_and_bias_graph_replay():
+    rng = np.random.default_rng(284)
+    x = rng.uniform(-.125, .125, (320, 288)).astype('float32')
+    w = rng.uniform(-.125, .125, (256, 288)).astype('float32')
+    b = rng.uniform(-.125, .125, (256,)).astype('float32')
+    ops = get_library_ops('hipblas')
+    if not hasattr(ops, 'hipblas_linear_bias'):
+        pytest.skip('hipBLASLt is not installed')
+
+    def execute(a, weight, bias):
+        return (ops.hipblas_matmul(a, weight, False, True),
+                ops.hipblas_linear_bias(a, weight, bias))
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, float32_matmul_precision='highest',
+                                    backend_fallback='error'):
+        for _ in range(3):
+            jt.sync(execute(*map(jt.array, (x, w, b))), True)
+        step = jt.capture_step(execute, record=True)
+        try:
+            for i in range(7):
+                args = x + i / 128, w - i / 256, b + i / 64
+                expected = args[0].astype('float64') @ args[1].astype('float64').T
+                for y, want in zip(step(*map(jt.array, args)), (expected, expected + args[2])):
+                    assert y.sync().location() == 'device'
+                    np.testing.assert_allclose(y.numpy(), want, atol=3e-6, rtol=3e-5)
+            assert step.refused is None and step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
 # ========================================================================
 # test_rocm_transpose_adjoint.py
 # ========================================================================
