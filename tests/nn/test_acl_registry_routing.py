@@ -85,6 +85,7 @@ def routing(monkeypatch):
     # the real implementations are reused rather than faked.
     import importlib
     real_dtypes = importlib.import_module("jittor._core.dtypes")
+    from jittor.nn.functional._amp import align_mixed_float_operands
     # Activation entry points register optional CUDA providers lazily. Import
     # their real dependencies before replacing the package with this stub.
     importlib.import_module("jittor.backends.cuda.kernels.nn.silu_cuda")
@@ -113,6 +114,7 @@ def routing(monkeypatch):
 
     namespace = {
         "jt": native, "Module": Module, "index": index,
+        "align_mixed_float_operands": align_mixed_float_operands,
         "try_dispatch": dispatch.try_dispatch, "select_kernel": dispatch.select_kernel,
         # matrix.py's own import; the extracted routing functions only reach it
         # for a pair whose two dtypes differ, which these Tensors never are.
