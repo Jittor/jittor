@@ -660,6 +660,54 @@ def test_medium_layer_norm_layout_and_dtype_guards(dtype, layout):
         np.testing.assert_array_equal(base.float32().numpy(), original_device)
 
 
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+@pytest.mark.parametrize('width', [32, 47, 64, 65])
+def test_short_layer_norm_narrow_rows(dtype, width):
+    rng = np.random.default_rng(242)
+    raw = rng.normal(size=(4099, width)).astype(np.float32)
+    raw[0] = 1000 + rng.normal(0, 2, width)
+    raw[1] = 2
+    raw[2, 0] = np.inf
+    raw[3, -1] = np.nan
+    if dtype != 'float16':
+        raw[4, ::2], raw[4, 1::2] = 1e20, -1e20
+    with jt.no_grad(), forbid_backend_fallbacks():
+        x = jt.array(raw).cast(dtype)
+        w, b = (jt.array(rng.normal(size=width).astype(np.float32)).cast(dtype)
+                for _ in range(2))
+        xa, wa, ba = (v.float32().numpy() for v in (x, w, b))
+        out = jt.nn.layer_norm(x, (width,), w, b).sync()
+        assert out.location() == 'device' and str(out.dtype) == dtype
+        np.testing.assert_allclose(out.float32().numpy(),
+                                   _layer_vec_reference(xa, wa, ba, (width,)),
+                                   rtol=3e-5 if dtype == 'float32' else 0.008,
+                                   atol=5e-6 if dtype == 'float32' else 0.007,
+                                   equal_nan=True)
+        np.testing.assert_array_equal(x.float32().numpy(), xa)
+
+
+def test_short_layer_norm_narrow_hip_graph():
+    rng = np.random.default_rng(243)
+    width = 64
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0), forbid_backend_fallbacks():
+        w, b = (jt.array(rng.normal(size=width).astype(np.float32)).bfloat16().sync()
+                for _ in range(2))
+        wa, ba = (v.float32().numpy() for v in (w, b))
+        step = jt.capture_step(lambda x: jt.nn.layer_norm(x, (width,), w, b), record=True)
+        try:
+            for i in range(6):
+                raw = rng.normal(size=(4099, width)).astype(np.float32) + i
+                x = jt.array(raw).bfloat16().sync()
+                out = step(x).sync()
+                assert out.location() == 'device'
+                np.testing.assert_allclose(out.float32().numpy(),
+                                           _layer_vec_reference(x.float32().numpy(), wa, ba, (width,)),
+                                           rtol=0.008, atol=0.007)
+            assert step.refused is None and step.stats['graph'] > 0, step._graph_refused
+        finally:
+            step.invalidate()
+
+
 def test_medium_layer_norm_replay_fresh_values():
     rng = np.random.default_rng(241)
     shape, extent = (4096, 272), (272,)

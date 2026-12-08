@@ -320,10 +320,11 @@ def _source(kind, extent, eps, scale, shift, act):
                 "|reinterpret_cast<size_t>(in2_p)|reinterpret_cast<size_t>(out0_p))&7)==0) "
                 f"hip_layer_vector<in0_type,256,1,4><<<rows,256>>>(in0_p,out0_p,in1_p,in2_p,width,{eps:.9e}f); "
                 f"else {launch}")
-        # Many short FP32 rows run one logical 32-lane group per row. Four
+        # Many short rows run one logical 32-lane group per row. Four
         # cached elements per lane eliminate repeated reads, and independent
-        # groups avoid the block reductions. Keep the medium-row schedule and
-        # every other normalization case unchanged.
+        # groups avoid the block reductions. For narrow data, limit this
+        # schedule to at most two values per lane; wider rows retain the
+        # existing block schedule.
         short_kernel = r'''
     __global__ __launch_bounds__(256) static void hip_norm_short(const in0_type* x,out0_type* y%(args)s,
             long long rows,long long width) {
@@ -402,7 +403,7 @@ def _source(kind, extent, eps, scale, shift, act):
     }
         ''' % common
         source += short_kernel
-        launch = (f"if(sizeof(in0_type)==sizeof(float) && rows>=4096 && width>=32 && width<=128) "
+        launch = (f"if(rows>=4096 && width>=32 && width<=(sizeof(in0_type)==sizeof(float)?128:64)) "
                   f"hip_norm_short<<<((rows+7)/8),256>>>({pointers},rows,width); "
                   f"else {launch}")
     return source + dimensions + "\n" + "if(rows){" + launch + "CHECK(hipGetLastError()==hipSuccess);}\n"
