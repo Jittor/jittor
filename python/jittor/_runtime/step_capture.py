@@ -925,6 +925,7 @@ class StepCapture:
         self._record_delay = int(_record_delay)
         self._capture = None
         self._refused = None
+        self._grad_refused = None
         self._seen = None
         self._input_versions = ()
         self._specialize_inputs = True
@@ -961,7 +962,11 @@ class StepCapture:
     @property
     def refused(self):
         """Why the step is not replayed, or None."""
-        return self._refused
+        if self._refused is not None:
+            return self._refused
+        if self._grad_refused is not None and (not jt.flags.no_grad or self._capture is None):
+            return self._grad_refused
+        return None
 
     @property
     def graph_refused(self):
@@ -977,7 +982,8 @@ class StepCapture:
     def _eager(self, args, kwargs):
         self.stats["eager"] += 1
         with _no_auto():
-            if not self._guard_external_backward or self._refused is not None:
+            if (not self._guard_external_backward or self._refused is not None
+                    or (not jt.flags.no_grad and self._grad_refused is not None)):
                 if (self._regions is not None and jt.flags.no_grad and jt.flags.use_cuda
                         and not _core._state_capture_active() and not _core.graph_capture_active()):
                     launches = self.stats["region_graph"]
@@ -1014,11 +1020,13 @@ class StepCapture:
             if grad_enabled and not consumed:
                 # Frozen or detached outputs do not establish a permanent
                 # no-autograd contract: closure parameters may be unfrozen.
-                self._refused = (
+                # Refuse grad-enabled calls only so later no_grad inference
+                # calls can still capture and replay CUDA graphs.
+                self._grad_refused = (
                     "a grad-enabled call must complete backward for whole-step replay; "
                     "inference replay requires a no_grad scope")
             if any(v.requires_grad and int(v.id) not in consumed for v in outputs):
-                self._refused = (
+                self._grad_refused = (
                     "the call returns differentiable outputs for an external backward; "
                     "whole-step replay has no external autograd boundary")
             return result
@@ -1801,13 +1809,16 @@ class StepCapture:
         if _core.graph_capture_active():
             # Leave leaf synchronization and graph recording to the caller.
             return self._eager(args, kwargs)
-        if self._guard_external_backward and any(
-                v.requires_grad for v in _input_vars((args, kwargs), [])):
+        if (self._guard_external_backward and not jt.flags.no_grad
+                and any(v.requires_grad for v in _input_vars((args, kwargs), []))):
             # A private byte copy is not an autograd edge to the caller's input.
-            # Keep the original CUDA graph rather than publishing missing grads.
+            # Keep the original CUDA graph rather than publishing missing grads,
+            # while still allowing subsequent no_grad inference calls to capture.
             self.invalidate()
-            self._refused = "whole-step replay cannot preserve differentiable input gradients"
+            self._grad_refused = "whole-step replay cannot preserve differentiable input gradients"
         if self._refused is not None:
+            return self._eager(args, kwargs)
+        if not jt.flags.no_grad and self._grad_refused is not None:
             return self._eager(args, kwargs)
         cap = self._capture
         if cap is not None and cap.constant_inputs:

@@ -144,6 +144,20 @@ def _affine(xhat, weight, bias, num_features, ndim):
     return xhat * weight + bias
 
 
+def _cast_half_output(out, x):
+    """Preserve float16/bfloat16 activation dtype after FP32 normalization."""
+    if out.dtype != x.dtype and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        return out.cast(x.dtype)
+    return out
+
+
+def _update_running_stat(buf, target, momentum):
+    updated = buf + (target.reshape((-1,)) - buf) * momentum
+    if updated.dtype != buf.dtype:
+        updated = updated.cast(buf.dtype)
+    buf.update(updated)
+
+
 def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None):
     """Training-mode batch norm. Returns ``(y, mean, var)``.
 
@@ -173,9 +187,10 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
                 return fast
         elif selected is not None:
             return (selected(x, weight, bias, eps),) + _batch_statistics(x, dims, sync)
-    xmean, xvar = _batch_statistics(x, dims, sync, process_group=process_group)
-    xhat = _bn_normalize(x, xmean, xvar, dims, eps)
-    return _affine(xhat, weight, bias, x.shape[1], x.ndim), xmean, xvar
+    x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
+    xmean, xvar = _batch_statistics(x_stats, dims, sync, process_group=process_group)
+    xhat = _bn_normalize(x_stats, xmean, xvar, dims, eps)
+    return _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x), xmean, xvar
 
 
 def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
@@ -243,7 +258,7 @@ def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
 
             offer_activation(fused_view, _conv_activate, residual=_conv_residual, storage=fused_storage)
             return fused_view
-    return x * scale.broadcast(x, dims) + shift.broadcast(x, dims)
+    return _cast_half_output(x * scale.broadcast(x, dims) + shift.broadcast(x, dims), x)
 
 
 #: Where the tracked statistics keep the per-channel scale and shift an
@@ -313,11 +328,8 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     if training:
         norm_x, xmean, xvar = _batch_norm_train(x, dims, weight, bias, eps)
         if tracking:
-            running_mean.update(
-                running_mean + (xmean.reshape((-1,)) - running_mean) * momentum)
-            running_var.update(
-                running_var
-                + (_unbiased(xvar, x, dims).reshape((-1,)) - running_var) * momentum)
+            _update_running_stat(running_mean, xmean, momentum)
+            _update_running_stat(running_var, _unbiased(xvar, x, dims), momentum)
         return norm_x
     return _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps)
 

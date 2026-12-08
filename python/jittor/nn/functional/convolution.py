@@ -8,7 +8,7 @@ from jittor.backends.cuda.kernels.nn.pointwise_pixel_cuda import pointwise_pixel
 from jittor.misc import _pair, _triple
 from jittor._runtime.dispatch import dispatch_context, optional_kernel, select_kernel
 
-from ._amp import bias_for_compute_dtype
+from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 
 def same_padding_pairs(kernel_size, dilation):
     """Torch's per-dimension ``(before, after)`` split for ``padding='same'``.
@@ -190,6 +190,7 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
                 .contiguous()
                 .stop_grad()
             )
+    x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv2d", x, weight, bias, stride, padding, dilation, groups,
                            _depthwise_fast_path=_depthwise_fast_path)
     if kernel is not None:
@@ -298,6 +299,7 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     groups = index(groups)
     if groups <= 0:
         raise ValueError("groups must be a positive integer")
+    x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv3d", x, weight, stride, padding, dilation, groups)
     if kernel is not None:
         y = kernel(x, weight, stride, padding, dilation, groups)

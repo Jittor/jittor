@@ -270,5 +270,38 @@ class TestCompileExternalAutograd:
         assert len(calls) == 3
         assert run.refused is not None
 
+    def test_grad_enabled_refusal_does_not_block_subsequent_no_grad_capture(self, device):
+        model = _Model(device)
+        run = _compiled(model, 'closure')
+        x = torch.tensor([1., 4.], device=device)
+        # First call with gradients enabled must preserve external autograd.
+        model.weight.grad = None
+        run(x).backward()
+        np.testing.assert_array_equal(model.weight.grad.cpu().numpy(), [1., 4.])
+        assert run.refused is not None
+        # Subsequent no_grad inference calls must still capture and replay a graph.
+        with torch.no_grad():
+            for _ in range(6):
+                assert float(run(x)) == 14.
+            assert run.stats['captured'] == 1
+            assert run.stats['graph'] > 0
+            assert run.refused is None
+        # Re-enabling gradients must still preserve external autograd cleanly.
+        model.weight.grad = None
+        run(x).backward()
+        np.testing.assert_array_equal(model.weight.grad.cpu().numpy(), [1., 4.])
+        assert run.refused is not None
+
+    def test_no_grad_capture_accepts_inputs_with_requires_grad_flag(self, device):
+        model = _Model(device)
+        run = _compiled(model, 'closure')
+        x = torch.tensor([1., 4.], device=device, requires_grad=True)
+        with torch.no_grad():
+            for _ in range(6):
+                assert float(run(x)) == 14.
+            assert run.stats['captured'] == 1
+            assert run.stats['graph'] > 0
+            assert run.refused is None
+
 
 instantiate_device_type_tests(TestCompileExternalAutograd, globals(), only_for=('cuda',))
