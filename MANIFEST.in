@@ -361,6 +361,10 @@ include backends/cuda/ops/linalg/fast_linalg_pair_op.cc
 include backends/cuda/ops/linalg/fast_linalg_pair_op.h
 include backends/cuda/ops/nn/fast_cosine_sim_op.cc
 include backends/cuda/ops/nn/fast_cosine_sim_op.h
+include backends/cuda/ops/nn/fast_cross_entropy_bwd_op.cc
+include backends/cuda/ops/nn/fast_cross_entropy_bwd_op.h
+include backends/cuda/ops/nn/fast_cross_entropy_op.cc
+include backends/cuda/ops/nn/fast_cross_entropy_op.h
 include backends/cuda/ops/nn/fast_layer_norm_op.cc
 include backends/cuda/ops/nn/fast_layer_norm_op.h
 include backends/cuda/ops/nn/fast_loss_op.cc
@@ -373,6 +377,10 @@ include backends/cuda/ops/nn/fast_softmax_bwd_op.cc
 include backends/cuda/ops/nn/fast_softmax_bwd_op.h
 include backends/cuda/ops/nn/fast_softmax_op.cc
 include backends/cuda/ops/nn/fast_softmax_op.h
+include backends/cuda/ops/optim/fast_multi_tensor_clip_scale_op.cc
+include backends/cuda/ops/optim/fast_multi_tensor_clip_scale_op.h
+include backends/cuda/ops/optim/fast_multi_tensor_l2_norm_op.cc
+include backends/cuda/ops/optim/fast_multi_tensor_l2_norm_op.h
 include backends/cuda/ops/reduce_scan/fast_arg_reduce_op.cc
 include backends/cuda/ops/reduce_scan/fast_arg_reduce_op.h
 include backends/cuda/ops/reduce_scan/fast_count_nonzero_op.cc

@@ -69,6 +69,9 @@ void maybe_install_eager_mean();
 // Shared helpers across fast modules
 bool extract_pending_host_f32(Var* v, float& out_f32);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
+bool cuda_fast_inplace_arith_impl(
+    PyObject* dst_obj, PyObject* other_obj,
+    double alpha, bool alpha_is_int, int64_t alpha_i64, int op_code);
 bool concat_selector_unchanged();
 bool getitem_selector_unchanged();
 bool cached_retain_owner(PyTypeObject* type);

@@ -6,6 +6,10 @@ re-exported at the bottom of this module so every historical import path keeps
 resolving to the same objects.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime.dispatch import backend_op as _backend_op
+
+_BACKEND_MT_L2_NORM = _backend_op("multi_tensor_l2_norm")
+_BACKEND_MT_CLIP_SCALE = _backend_op("multi_tensor_clip_scale")
 
 import numpy as np
 from typing import Any, Dict, List, cast
@@ -189,6 +193,26 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     else:
         acc_dtype = out_dtype = "float32"
 
+    if p == 2.0 and grads and all(
+            _jittor_dtype_name(g.dtype) in ("float32", "float16", "bfloat16", "float64")
+            for g in grads):
+        out_is_f64 = (acc_dtype == "float64")
+        take_sqrt = not shard_reduce
+        mt_val = _BACKEND_MT_L2_NORM(grads, out_is_f64, take_sqrt)
+        if mt_val is not None:
+            total = mt_val if take_sqrt else jt.sqrt(_across(mt_val, "sum"))
+            if out_dtype != acc_dtype:
+                total = total.cast(out_dtype)
+            if error_if_nonfinite:
+                total_value = float(total.item())
+                if not _math.isfinite(total_value):
+                    raise RuntimeError(
+                        "The total norm of order %s for gradients is non-finite, so it "
+                        "cannot be clipped. To disable this error set "
+                        "error_if_nonfinite=False." % norm_type
+                    )
+            return total
+
     if p == 0.0:
         # torch first computes each tensor's zero-norm, then the zero-norm of
         # those scalars: this counts tensors containing at least one nonzero.
@@ -237,6 +261,12 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     """Scale gradient Vars using an already-computed total norm."""
     grads = [g for g in grads if isinstance(g, jt.Var)]
     if not grads:
+        return
+
+    scaled = _BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
+    if scaled is not None:
+        for g, ng in zip(grads, scaled):
+            g.update(ng)
         return
 
     acc_dtype = "float64" if _jittor_dtype_name(total_norm.dtype) == "float64" else "float32"
