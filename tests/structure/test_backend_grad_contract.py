@@ -534,6 +534,18 @@ BACKEND_GRAD_COVERAGE = (
     ("backends/rocm/kernels/triton_flash_training.py", "_Backward",
      "tests/backends/rocm/test_rocm_attention.py::test_hcu_flash_training_hvp",
      "rocm_hardware"),
+    ("backends/rocm/kernels/group_norm.py", "_GroupTraining",
+     "tests/backends/rocm/test_rocm_normalization.py::test_group_norm_training_tiled_gradients",
+     "rocm_hardware"),
+    ("backends/rocm/kernels/group_norm.py", "_GroupBackward",
+     "tests/backends/rocm/test_rocm_normalization.py::test_group_norm_training_higher_derivative_and_graph",
+     "rocm_hardware"),
+    ("backends/rocm/kernels/softmax.py", "_Softmax",
+     "tests/backends/rocm/test_rocm_activations_loss.py::test_softmax_second_derivative",
+     "rocm_hardware"),
+    ("backends/rocm/kernels/softmax.py", "_SoftmaxGradient",
+     "tests/backends/rocm/test_rocm_activations_loss.py::test_softmax_second_derivative",
+     "rocm_hardware"),
 
     # ---- ACL / Ascend. No NPU on this machine. ----------------------------
     ("backends/acl/kernels/ops/arg_reduce_op.py", "ArgReduceACL",

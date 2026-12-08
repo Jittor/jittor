@@ -225,8 +225,10 @@ def test_noncausal_aligned_padded_head_specialization(dtype,length,dim):
         # independent baseline for non-finite propagation and cache identity.
         make=triton_causal._artifact
         def runtime_geometry(dim_tile,dtype,visit,causal,aligned_length,exact_dim,
-                             static_dim,static_group,cache_root,token_heads=0,token_output=False):
-            return make(dim_tile,dtype,visit,causal,0,False,0,0,cache_root,token_heads=token_heads,token_output=token_output)
+                             static_dim,static_group,cache_root,token_heads=0,token_output=False,
+                             key_length=0):
+            return make(dim_tile,dtype,visit,causal,0,False,0,0,cache_root,
+                        token_heads=token_heads,token_output=token_output,key_length=0)
         q2=q.contiguous().clone();k2=k.contiguous().clone();v2=v.contiguous().clone()
         q2[0,0,0,0]=float('inf'); k2[0,1,-1,0]=float('nan'); v2[0,0,1,1]=float('-inf')
         actual2=triton_causal.inference(q2,k2,v2,allow_reduced_precision=True)
@@ -257,8 +259,10 @@ def test_noncausal_padded_head_offset_storage_and_extreme_nonfinite(dtype):
         actual.sync()
         make=triton_causal._artifact
         def runtime_geometry(dim_tile,dtype,visit,causal,aligned_length,exact_dim,
-                             static_dim,static_group,cache_root,token_heads=0,token_output=False):
-            return make(dim_tile,dtype,visit,causal,0,False,0,0,cache_root,token_heads=token_heads,token_output=token_output)
+                             static_dim,static_group,cache_root,token_heads=0,token_output=False,
+                             key_length=0):
+            return make(dim_tile,dtype,visit,causal,0,False,0,0,cache_root,
+                        token_heads=token_heads,token_output=token_output,key_length=0)
         with mock.patch.object(triton_causal,'_artifact',side_effect=runtime_geometry):
             base=triton_causal.inference(q,k,v,allow_reduced_precision=True);base.sync()
         aa,bb=actual.float().cpu().numpy(),base.float().cpu().numpy()
