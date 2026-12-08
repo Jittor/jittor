@@ -72,6 +72,9 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj);
 #if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
 bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);
 #endif
+bool cuda_fast_inplace_arith_impl(
+    PyObject* dst_obj, PyObject* other_obj,
+    double alpha, bool alpha_is_int, int64_t alpha_i64, int op_code);
 bool concat_selector_unchanged();
 bool getitem_selector_unchanged();
 bool cached_retain_owner(PyTypeObject* type);

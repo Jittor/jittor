@@ -8,7 +8,7 @@ from jittor.backends.cuda.kernels.nn.pointwise_pixel_cuda import pointwise_pixel
 from jittor.misc import _pair, _triple
 from jittor._runtime.dispatch import dispatch_context, optional_kernel, select_kernel
 
-from ._amp import bias_for_compute_dtype
+from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
 from ._convolution_dispatch import allow_composite, check_volume_bias
 
@@ -192,6 +192,7 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
                 .contiguous()
                 .stop_grad()
             )
+    x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv2d", x, weight, bias, stride, padding, dilation, groups,
                            _depthwise_fast_path=_depthwise_fast_path)
     if kernel is not None:
@@ -247,7 +248,9 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         raise jt.JittorShapeError(f"conv3d requires 5-D input and weight, got {x.shape} and {weight.shape}")
     out_channels = weight.shape[0]
     groups = index(groups)
-    if groups <= 0 or out_channels % groups or x.shape[1] != weight.shape[1] * groups:
+    if groups <= 0:
+        raise ValueError("groups must be a positive integer")
+    if out_channels % groups or x.shape[1] != weight.shape[1] * groups:
         raise jt.JittorShapeError(f"conv3d channel mismatch for input={x.shape}, weight={weight.shape}, groups={groups}")
     if (any(len(v) != 3 for v in (stride, padding, dilation)) or min(stride) <= 0
             or min(dilation) <= 0 or min(padding) < 0 or min(weight.shape[-3:]) <= 0):
@@ -256,6 +259,7 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         raise jt.JittorShapeError(f"conv3d output is non-positive for input={x.shape}, weight={weight.shape}, "
                                   f"stride={stride}, padding={padding}, dilation={dilation}")
     check_volume_bias("conv3d", x, weight, bias, out_channels)
+    x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv3d", x, weight, stride, padding, dilation, groups)
     y = kernel(x, weight, stride, padding, dilation, groups) if kernel is not None else None
     if y is None:

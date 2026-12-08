@@ -717,16 +717,22 @@ def _cross_entropy(input, target, weight=None, size_average=None,
             target = _checked_class_target(target, C, ignore_index)
             out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
                          weight=weight, ignore_index=ii, reduction=reduction)
-            return out.reshape(()) if reduction == "none" else out
-        if input.ndim > 2:
+            res = out.reshape(()) if reduction == "none" else out
+        elif input.ndim > 2:
             perm = [0] + list(range(2, input.ndim)) + [1]
             x_flat = input.transpose(perm).reshape((-1, C))
             t_flat = target.reshape((-1,))
             res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ii,
                          reduction=reduction)
-            return res.reshape(target.shape) if reduction == "none" else res
-        return _jt_ce(input, target, weight=weight, ignore_index=ii,
-                      reduction=reduction)
+            if reduction == "none":
+                res = res.reshape(target.shape)
+        else:
+            res = _jt_ce(input, target, weight=weight, ignore_index=ii,
+                         reduction=reduction)
+        in_dt = _jittor_dtype_name(input.dtype)
+        if in_dt in ("float16", "bfloat16") and _jittor_dtype_name(res.dtype) != in_dt:
+            res = res.cast(in_dt)
+        return res
     target = _checked_class_target(target, C, ignore_index)
     if input.ndim == 1:
         x = input.reshape((1, C))

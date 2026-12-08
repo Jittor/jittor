@@ -169,3 +169,31 @@ def test_folded_linear_input_is_revalidated_before_cuda_replay(change):
             step(index, context, value + index)
         assert run.last_invalidated == "a folded input was replaced or mutated"
         assert run.refused is None and run._capture.constant_inputs == ()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocator is required")
+def test_cuda_sfrl_large_segments_not_pinned_by_small_or_mid_tensors():
+    jt.gc()
+    torch.cuda.synchronize()
+    # Allocate oversized (>20 MB) activations with a <1 MB rounding tail and a
+    # 40 MB dedicated segment, then free them and allocate persistent small
+    # (<=1 MB) and mid-sized (<=10 MB) tensors. Neither should pin the >20 MB
+    # segments after jt.gc().
+    tail_act = torch.empty((31 * 1024 * 1024 + 768 * 1024) // 4, dtype=torch.float32, device="cuda")
+    big_act = torch.empty((40 * 1024 * 1024) // 4, dtype=torch.float32, device="cuda")
+    torch.cuda.synchronize()
+    small_keep = [torch.empty(4096, dtype=torch.float32, device="cuda") for _ in range(16)]
+    del tail_act
+    del big_act
+    torch.cuda.synchronize()
+    mid_keep = [torch.empty((2 * 1024 * 1024) // 4, dtype=torch.float32, device="cuda") for _ in range(4)]
+    torch.cuda.synchronize()
+    jt.gc()
+    stats = torch.cuda.memory_stats()
+    inactive_split = stats["inactive_split_bytes.all.current"]
+    # The 32 MB and 40 MB segments must be released rather than pinned.
+    assert inactive_split < 20 * 1024 * 1024, (
+        f"Oversized segments pinned by small/mid tensors: inactive_split={inactive_split / 1048576:.1f} MiB"
+    )
+    del small_keep, mid_keep
+    jt.gc()

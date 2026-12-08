@@ -3,11 +3,15 @@
 import jittor as jt
 from jittor import Module, init
 
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+
 from ..functional.normalization import (
     _check_batch_norm_input,
     _batch_norm_eval,
     _batch_norm_train,
+    _cast_half_output,
     _unbiased,
+    _update_running_stat,
 )
 from ... import _arg_policy
 
@@ -106,11 +110,12 @@ class BatchNorm(Module):
                 _batch_statistics_with_count,
                 _bn_normalize,
             )
+            x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
             xmean, xvar, total_count = _batch_statistics_with_count(
-                x, dims, True, process_group=process_group
+                x_stats, dims, True, process_group=process_group
             )
-            xhat = _bn_normalize(x, xmean, xvar, dims, self.eps)
-            norm_x = _affine(xhat, self.weight, self.bias, x.shape[1], x.ndim)
+            xhat = _bn_normalize(x_stats, xmean, xvar, dims, self.eps)
+            norm_x = _cast_half_output(_affine(xhat, self.weight, self.bias, x.shape[1], x.ndim), x)
         else:
             norm_x, xmean, xvar = _batch_norm_train(
                 x, dims, self.weight, self.bias, self.eps, sync=False
@@ -127,15 +132,12 @@ class BatchNorm(Module):
             else:
                 exp_avg_factor = self.momentum
             if self.running_mean is not None:
-                self.running_mean.update(
-                    self.running_mean
-                    + (xmean.reshape((-1,)) - self.running_mean) * exp_avg_factor
-                )
+                _update_running_stat(self.running_mean, xmean, exp_avg_factor)
             if self.running_var is not None:
-                self.running_var.update(
-                    self.running_var
-                    + (_unbiased(xvar, x, dims, total_count=total_count).reshape((-1,)) - self.running_var)
-                    * exp_avg_factor
+                _update_running_stat(
+                    self.running_var,
+                    _unbiased(xvar, x, dims, total_count=total_count),
+                    exp_avg_factor,
                 )
         return norm_x
 

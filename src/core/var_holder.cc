@@ -34,6 +34,7 @@
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
+#include "runtime/profiler/step_trace.h"
 #include "runtime/holder_state.h"
 #include "runtime/jit_policy.h"
 #include "runtime/submission_pipeline.h"
@@ -816,9 +817,10 @@ constexpr BackendId byte_fill_backend =
     BackendId::Cuda;
 #endif
 
-void fill_device_bytes(Var* var, int value) {
+void fill_device_bytes(Var* var, int value, const char* trace_name) {
     const Device device = allocation_device(var->allocator);
     USER_CHECK(device.backend == byte_fill_backend) << "fill destination left its accelerator";
+    StepTraceDirectOpScope trace(trace_name, device.index, var->size);
     backend_compute_stream_acquire();
 #ifdef IS_ROCM
     rocm_fill_bytes(var->mem_ptr, device, value, var->size);
@@ -850,7 +852,7 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation. It never copies bytes or rebinds the storage.
     copy_into(this, false);
-    fill_device_bytes(var, int(value));
+    fill_device_bytes(var, int(value), "fill_bool");
     return true;
 #else
     (void)value;
@@ -882,7 +884,7 @@ bool VarHolder::try_fill_zero_cuda() {
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation; the zero memset is stream-ordered with no sync_all.
     copy_into(this, false);
-    fill_device_bytes(var, 0);
+    fill_device_bytes(var, 0, "fill_zero");
     return true;
 #else
     return false;
@@ -967,6 +969,10 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
             }
         }
     } copy_stream_guard(copy_devices);
+    const int trace_dev = destination_device.backend != BackendId::Cpu
+        ? destination_device.index
+        : (source_device.backend != BackendId::Cpu ? source_device.index : -1);
+    StepTraceDirectOpScope copy_trace("copy_into", trace_dev, var->size);
     if (var->is_contiguous()) {
         backend_copy(var->mem_ptr, destination_device,
                      src->var->mem_ptr, source_device, var->size, true);

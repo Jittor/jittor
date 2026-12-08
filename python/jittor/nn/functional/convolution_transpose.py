@@ -4,7 +4,7 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import dispatch_context, select_kernel
 
-from ._amp import bias_for_compute_dtype
+from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
 from ._convolution_dispatch import allow_composite, check_volume_bias
 from ._layout import channels_last_source
@@ -140,6 +140,7 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
                     if bias:
                         raise jt.JittorTypeError(f"conv_transpose: bias must be None or jt.Var, got {type(bias).__name__}")
                 return y
+        x, weight, _ = align_mixed_float_operands(x, weight)
         kernel = select_kernel("conv_transpose2d", x, weight, bias, stride,
                                padding, output_padding, dilation, 1)
         if kernel is not None:
@@ -202,6 +203,7 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         # `reindex * -> reindex_reduce` was 79.8% of the whole decode, moving
         # 344 MB/s on a card that does ~3 TB/s, and the decode was 20.1x
         # torch's. That single call is why.
+        input, weight, _ = align_mixed_float_operands(input, weight)
         kernel = select_kernel("conv_transpose2d", input, weight, bias, stride,
                                padding, output_padding, dilation, groups)
         if kernel is not None:
@@ -263,6 +265,7 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     if bias is not None and not isinstance(bias, jt.Var):
         raise jt.JittorTypeError(f"conv_transpose3d: bias must be None or jt.Var, got {type(bias).__name__}")
     check_volume_bias("conv_transpose3d", x, weight, bias, out_channels)
+    x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv_transpose3d", x, weight, out_shape[2:], stride,
                            padding, dilation, groups)
     y = kernel(x, weight, out_shape[2:], stride, padding, dilation, groups) if kernel is not None else None
