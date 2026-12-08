@@ -926,6 +926,7 @@ class StepCapture:
         self._capture = None
         self._refused = None
         self._grad_refused = None
+        self._internal_no_grad = False
         self._seen = None
         self._input_versions = ()
         self._specialize_inputs = True
@@ -1004,31 +1005,43 @@ class StepCapture:
             grad_enabled = not bool(jt.flags.no_grad)
             token = _core._begin_step_backward_probe()
             completed = False
+            internal_no_grad = False
             try:
                 result = self._fn(*args, **kwargs)
                 completed = True
             finally:
+                if completed:
+                    internal_no_grad = bool(_core._step_backward_probe_is_internal_no_grad(token))
                 consumed = set(_core._end_step_backward_probe(token))
                 if not completed:
                     # The failed warmup cannot establish capture eligibility.
                     self._seen = None
+                    self._internal_no_grad = False
             outputs = []
             try:
                 _output_template(result, outputs, {}, _object_ids((args, kwargs)))
             except _Unreplayable as exc:
                 self._refused = str(exc)
-            if grad_enabled and not consumed:
-                # Frozen or detached outputs do not establish a permanent
-                # no-autograd contract: closure parameters may be unfrozen.
-                # Refuse grad-enabled calls only so later no_grad inference
-                # calls can still capture and replay CUDA graphs.
-                self._grad_refused = (
-                    "a grad-enabled call must complete backward for whole-step replay; "
-                    "inference replay requires a no_grad scope")
-            if any(v.requires_grad and int(v.id) not in consumed for v in outputs):
+            has_diff_output = any(v.requires_grad and int(v.id) not in consumed for v in outputs)
+            if has_diff_output:
+                self._internal_no_grad = False
                 self._grad_refused = (
                     "the call returns differentiable outputs for an external backward; "
                     "whole-step replay has no external autograd boundary")
+            elif grad_enabled and not consumed:
+                if internal_no_grad:
+                    self._internal_no_grad = True
+                else:
+                    # Frozen or detached outputs do not establish a permanent
+                    # no-autograd contract: closure parameters may be unfrozen.
+                    # Refuse grad-enabled calls only so later no_grad inference
+                    # calls can still capture and replay CUDA graphs.
+                    self._internal_no_grad = False
+                    self._grad_refused = (
+                        "a grad-enabled call must complete backward for whole-step replay; "
+                        "inference replay requires a no_grad scope")
+            else:
+                self._internal_no_grad = False
             return result
 
     # -- capture -------------------------------------------------------
@@ -1051,9 +1064,10 @@ class StepCapture:
             from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import prepack_gated_mlp_weights
             prepack_gated_mlp_weights(self._gated_mlp_pairs)
             self._gated_mlp_pairs = ()
-        scalar_epoch = _core._step_scalar_epoch() if jt.flags.no_grad else None
+        effective_no_grad = bool(jt.flags.no_grad) or self._internal_no_grad
+        scalar_epoch = _core._step_scalar_epoch() if effective_no_grad else None
         objects = []
-        if jt.flags.no_grad:
+        if effective_no_grad:
             _auto_inputs((args, kwargs), None, objects)
         host_state = _host_state(objects) if objects else None
 
@@ -1093,13 +1107,38 @@ class StepCapture:
             template = None
             readbacks = _core._host_readback_count()
             cap.start_readbacks = readbacks
+            probe_token = (
+                _core._begin_step_backward_probe()
+                if (self._guard_external_backward and not jt.flags.no_grad) else None
+            )
+            cap_internal_no_grad = False
+            cap_consumed = set()
+            cap_grad_refused = None
             try:
                 with _capture_barriers() as barriers, _no_auto(), parallel_linear_scope(grouping):
-                    result = self._fn(*private_args, **private_kwargs)
+                    fn_completed = False
+                    try:
+                        result = self._fn(*private_args, **private_kwargs)
+                        fn_completed = True
+                    finally:
+                        if probe_token is not None:
+                            if fn_completed:
+                                cap_internal_no_grad = bool(
+                                    _core._step_backward_probe_is_internal_no_grad(probe_token))
+                            cap_consumed = set(_core._end_step_backward_probe(probe_token))
                     try:
                         template = _output_template(result, outputs, {}, _object_ids((args, kwargs)))
                     except _Unreplayable as exc:
                         cap.refused = cap.refused or str(exc)
+                    if probe_token is not None and cap.refused is None:
+                        if any(v.requires_grad and int(v.id) not in cap_consumed for v in outputs):
+                            cap_grad_refused = (
+                                "the call returns differentiable outputs for an external backward; "
+                                "whole-step replay has no external autograd boundary")
+                        elif not cap_consumed and not cap_internal_no_grad:
+                            cap_grad_refused = (
+                                "a grad-enabled call must complete backward for whole-step replay; "
+                                "inference replay requires a no_grad scope")
                     if barriers:
                         cap.refused = cap.refused or (
                             "the step contains an opaque operation: " + barriers[0])
@@ -1114,8 +1153,8 @@ class StepCapture:
                     cap.mask_terms.clear()
                     cap.pure_unary.clear()
             if _core._host_readback_count() != readbacks:
-                if (self._module_regions and jt.flags.no_grad and jt.flags.use_cuda
-                        and _core.graph_capture_supported()):
+                if (self._module_regions and (jt.flags.no_grad or cap_internal_no_grad)
+                        and jt.flags.use_cuda and _core.graph_capture_supported()):
                     from .module_replay import ModuleRegions
                     self._regions = ModuleRegions(self.stats)
                 cap.refused = cap.refused or (
@@ -1224,10 +1263,15 @@ class StepCapture:
                                    "read-only device prefix")
                 elif prefix:
                     cap.dynamic_prefix = _ShapePrefix(prefix)
-            if cap.refused is not None:
-                self._refused = cap.refused
+            if cap.refused is not None or cap_grad_refused is not None:
+                if cap.refused is not None:
+                    self._refused = cap.refused
+                else:
+                    self._grad_refused = cap_grad_refused
+                    self._internal_no_grad = False
                 cap.pure_code.clear()
-                if (mutated_arg_aliased
+                if ((mutated_arg_aliased
+                     or (cap_grad_refused is not None and not cap_consumed and not records))
                         and _core._host_readback_count() == readbacks
                         and not barriers):
                     # Private input copies separated an argument from another
@@ -1264,9 +1308,9 @@ class StepCapture:
             # Fold pure input-independent constant subgraphs (e.g. static position
             # biases, shifted-window masks, cuDNN attention mask checks) for
             # stateless inference captures before materializing the kept graph.
-            if (bool(jt.flags.no_grad) and not records and not gradient_sources
-                    and not cap.prologue and not cap.frozen_random
-                    and cap.dynamic_prefix is None):
+            if ((bool(jt.flags.no_grad) or cap_internal_no_grad) and not records
+                    and not gradient_sources and not cap.prologue
+                    and not cap.frozen_random and cap.dynamic_prefix is None):
                 private_ptrs = {v.var_ptr for v in private_inputs}
                 guarded_leaves = [v for v in _core._step_leaf_holders(roots)
                                   if v.var_ptr not in private_ptrs and v._step_guarded_storage_version()]
@@ -1852,6 +1896,7 @@ class StepCapture:
                 # whatever the step creates lazily, which must exist -- and
                 # be executed -- before a capture can treat it as a leaf.
                 self._seen = signature
+                self._internal_no_grad = False
                 if jt.flags.no_grad and jt.flags.use_cuda and self._graph_refused is None:
                     # When ample GPU memory is free before the first eager step,
                     # create the function's private graph pool now while the
@@ -1955,6 +2000,7 @@ class StepCapture:
         self._linear_groups = ()
         self._fp32_nn_candidates = ()
         self._gated_mlp_pairs = ()
+        self._internal_no_grad = False
         cap, self._capture = self._capture, None
         if cap is None:
             self._pool = None

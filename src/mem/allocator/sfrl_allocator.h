@@ -230,6 +230,8 @@ struct CachingBlockPool {
     ~CachingBlockPool();
     // return a block whose size >= input size and delete it from pool, return nullptr if no block is found.
     CachingBlock* pop_block(size_t size);
+    // return a block whose size >= input size and origin_size <= max_origin, or nullptr.
+    CachingBlock* pop_block_max_origin(size_t size, size_t max_origin);
     // insert a free block into the pool.
     void insert(CachingBlock* block);
     // delete a free block from the pool.
@@ -277,6 +279,7 @@ struct SFRLAllocator : Allocator {
     list<SFRLAllocator*>::iterator iter;
     bool registered = false;
     CachingBlockPool* get_blocks(size_t size);
+    CachingBlockPool* block_pool(size_t size, size_t origin_size);
     size_t align_size(size_t size);
     size_t allocation_size(size_t size);
     bool should_split(CachingBlock* block, size_t size);

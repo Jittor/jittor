@@ -4,6 +4,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <atomic>
 #include "ops/composite/tape_op.h"
 #include "core/common.h"
 #include "core/var.h"
@@ -41,8 +42,13 @@ int get_autograd_policy();
 
 // Private, scoped metadata used to admit complete Torch training steps for
 // replay. No graph objects or tensor allocations are retained by a probe.
+EXTERN_LIB std::atomic<int> step_backward_probe_active_count;
+void note_step_backward_probe_no_grad_changed(bool enabled);
+void note_step_backward_probe_grad_enabled_work();
 // @pyjt(_begin_step_backward_probe)
 uint64 begin_step_backward_probe();
+// @pyjt(_step_backward_probe_is_internal_no_grad)
+bool step_backward_probe_is_internal_no_grad(uint64 token);
 // @pyjt(_end_step_backward_probe)
 vector<int64> end_step_backward_probe(uint64 token);
 
