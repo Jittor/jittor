@@ -28,6 +28,9 @@ int64 rocm_join_mean_min = 0;
 std::map<std::tuple<int, int, int>, const string*> rocm_join_sources;
 // CodeOp's compiled ABI includes ranks and dtypes, but not tensor extents.
 std::map<std::tuple<int, int, int, uint32>, std::shared_ptr<CodeEntrySlot>> rocm_join_entries;
+// Bound types are strongly owned by rocm_join_state. Cache descriptor
+// checks only for empty instance dictionaries (no per-instance overrides).
+std::map<PyTypeObject*, unsigned int> rocm_join_type_versions;
 auto make_rocm_join_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, const string*, CodeScalars&&, DataMap&&, string&&,
     std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&>("code");
@@ -58,6 +61,21 @@ bool bound_tensor_type_unchanged(PyObject* value, PyObject* types) {
 }
 
 #ifdef IS_ROCM
+bool join_tensor_type_unchanged(PyObject* value, PyObject* types) {
+    auto** dict = _PyObject_GetDictPtr(value);
+    if (dict && *dict && PyDict_GET_SIZE(*dict))
+        return bound_tensor_type_unchanged(value, types);
+    auto* type = Py_TYPE(value);
+    auto found = rocm_join_type_versions.find(type);
+    if (found != rocm_join_type_versions.end()
+            && PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG)
+            && found->second == type->tp_version_tag) return true;
+    if (!bound_tensor_type_unchanged(value, types)) return false;
+    if (PyType_HasFeature(type, Py_TPFLAGS_VALID_VERSION_TAG))
+        rocm_join_type_versions[type] = type->tp_version_tag;
+    return true;
+}
+
 bool rocm_join_owners_match() {
     if (!rocm_join_state || !tracing_fn) return false;
     PyObject* checks = PyTuple_GET_ITEM(rocm_join_state, 0);
@@ -148,7 +166,7 @@ PyObject* try_rocm_join(PyObject** items, Py_ssize_t count, vector<Var*>& vars,
     int device = current_device();
     PyObject* join_types = PyTuple_GET_ITEM(rocm_join_state, 1);
     for (Py_ssize_t i = 0; i < count; ++i) {
-        if (!bound_tensor_type_unchanged(items[i], join_types)) return nullptr;
+        if (!join_tensor_type_unchanged(items[i], join_types)) return nullptr;
         auto* holder = GET_RAW_PTR(VarHolder, items[i]);
         auto* v = vars[i] = holder->grad_input();
         has_view = has_view || holder->has_view_provenance();
@@ -383,6 +401,7 @@ void rocm_join_bind(PyObject* state) {
 #ifdef IS_ROCM
     rocm_join_sources.clear();
     rocm_join_entries.clear();
+    rocm_join_type_versions.clear();
 #endif
 }
 

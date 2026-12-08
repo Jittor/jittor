@@ -301,9 +301,58 @@ PyObject* eager_rotate_half(PyObject* like, Var* source) {
     return rotated.release();
 }
 
+#ifdef IS_ROCM
+// The ordinary ROCm native binary operator already handles broadcasting,
+// storage history, placement and low-precision opmath. Skip the Python fusion
+// offer scans only for equal-dtype floating operands with no such offers.
+// Keep all scalar, subclass and tagged operands on their existing path.
+template <int Code>
+PyObject* rocm_plain_binary(PyObject* self, PyObject* other) {
+    if (accelerator_backend_id() != BackendId::Rocm || !runtime_use_cuda()
+            || !runtime_flag_no_grad() || keep_graph || amp_reg
+            || PyList_GET_SIZE(eager_autocast_order)
+            || PyThreadState_GetID(PyThreadState_Get()) != eager_binding_thread
+            || Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            || Py_TYPE(other) != Py_TYPE(self)
+            || Py_TYPE(self)->tp_getattro != PyObject_GenericGetAttr
+            || !GET_INITED_FLAG(VarHolder, 1, self) || !GET_INITED_FLAG(VarHolder, 1, other))
+        return none();
+    // Do not bypass a dynamically installed lookup or fusion offer. Most
+    // intermediates have no attributes; externally mutable ones do not qualify.
+    for (auto* obj : {self, other}) {
+        auto** dict = _PyObject_GetDictPtr(obj);
+        if (dict && *dict && PyDict_GET_SIZE(*dict)) return none();
+    }
+    // Class-level offers are also observable by the Python fallback.
+    for (auto* key : add_offers)
+        if (_PyType_Lookup(Py_TYPE(self), key)) return none();
+    for (auto* key : mul_offers)
+        if (_PyType_Lookup(Py_TYPE(self), key)) return none();
+    static auto* nhwc_key = PyUnicode_InternFromString("_jt_nhwc_norm");
+    if (_PyType_Lookup(Py_TYPE(self), rotate_half_key)
+            || _PyType_Lookup(Py_TYPE(self), nhwc_key)) return none();
+    GraphEntryScope entry{true};
+    auto* a = GET_RAW_PTR(VarHolder, self)->var;
+    auto* b = GET_RAW_PTR(VarHolder, other)->var;
+    if (!is_floating(a->dtype()) || a->dtype() != b->dtype()
+            || !a->placement.explicit_backend || a->placement != b->placement
+            || a->placement.device.backend != BackendId::Rocm) return none();
+    return fast_binary(self, other, Code);
+}
+#endif
+
 template <int Code>
 PyObject* eager_binary_method(PyObject* self, PyObject* other) {
     if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+#ifdef IS_ROCM
+    try {
+        PyObjHolder result(rocm_plain_binary<Code>(self, other));
+        if (!result.obj || result.obj != Py_None) return result.release();
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    }
+#endif
     if (Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
             && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
             && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)) {

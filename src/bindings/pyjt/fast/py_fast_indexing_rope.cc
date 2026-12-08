@@ -751,8 +751,32 @@ PyObject* neox_rope(PyObject* x, PyObject* cos, PyObject* sin, PyObject* source_
             sources.emplace(key, code);
         }
     }
-    unique_ptr<VarHolder> out(new VarHolder(make_prepared_code(shape, dtype,
-        {source.ptr, c, s}, code, {}, "")));
+    VarPtr result;
+#ifdef IS_ROCM
+    // CodeOp's generated ABI depends on source, ranks and dtypes, not on
+    // extents. The RoPE source reads live dimensions every launch. Include
+    // both factor ranks and the narrow dtype (FP16/BF16 share source text).
+    if (source->placement.explicit_backend && source->placement.device.backend == BackendId::Rocm
+            && cacheable) {
+        using EntryKey = std::tuple<const string*, uint32, int, int, int>;
+        static std::map<EntryKey, std::shared_ptr<CodeEntrySlot>> entries;
+        static auto make_cached_code = op_constructor<VarPtr, NanoVector, NanoString,
+            vector<Var*>&&, const string*, const string*, CodeScalars&&, DataMap&&,
+            string&&, std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&,
+            vector<string>&&, string&&>("code");
+        EntryKey abi{code, uint32(dtype), int(source->shape.size()),
+                     int(c->shape.size()), int(s->shape.size())};
+        auto entry = entries.find(abi);
+        if (entry == entries.end()) {
+            if (entries.size() >= 256) entries.clear();
+            entry = entries.emplace(abi, std::make_shared<CodeEntrySlot>()).first;
+        }
+        result = make_cached_code(shape, dtype, {source.ptr, c, s}, nullptr, code,
+            {}, {}, "", entry->second, {}, "", {}, "");
+    } else
+#endif
+    result = make_prepared_code(shape, dtype, {source.ptr, c, s}, code, {}, "");
+    unique_ptr<VarHolder> out(new VarHolder(move(result)));
     out->stop_grad();
     return to_py_object<VarHolder*>(out.release());
 }

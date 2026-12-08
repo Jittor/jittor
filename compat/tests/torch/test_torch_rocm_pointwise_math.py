@@ -136,6 +136,71 @@ def test_scalar_binary_follows_operand_device(device, ambient, dtype):
         np.testing.assert_array_equal(out.cpu().numpy(), expected)
 
 
+@pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16, torch.float32])
+def test_rocm_eager_binary_views_and_mutation(dtype):
+    with jt.flag_scope(auto_graph_replay=0, backend_fallback='error'), torch.no_grad():
+        raw = np.arange(24, dtype=np.float32).reshape(4, 6) - 10
+        x = torch.tensor(raw, device='cuda', dtype=dtype)
+        y = torch.tensor([2., 3., 4., 5.], device='cuda', dtype=dtype)
+        view = x.transpose(0, 1)
+        products = (view + y, view - y, view * y, y - view)
+        view.add_(1)
+        for actual, expected in zip(products, (raw.T + [2, 3, 4, 5],
+                raw.T - [2, 3, 4, 5], raw.T * [2, 3, 4, 5], [2, 3, 4, 5] - raw.T)):
+            assert actual.dtype == dtype and not actual.requires_grad
+            assert actual.sync().location() == 'device'
+            np.testing.assert_array_equal(actual.float().cpu().numpy(), expected)
+        np.testing.assert_array_equal(x.float().cpu().numpy(), raw + 1)
+
+
+def test_rocm_eager_binary_respects_grad_and_operator_patch(monkeypatch):
+    a = torch.tensor([2., 4.], device='cuda', requires_grad=True)
+    b = torch.tensor([3., 5.], device='cuda', requires_grad=True)
+    (a * b + a).sum().backward()
+    np.testing.assert_array_equal(a.grad.cpu().numpy(), [4., 6.])
+    np.testing.assert_array_equal(b.grad.cpu().numpy(), [2., 4.])
+    with torch.no_grad():
+        original = torch.Tensor.__add__
+        calls = []
+        def add(self, other):
+            calls.append(True)
+            return original(self, other)
+        monkeypatch.setattr(torch.Tensor, '__add__', add)
+        out = a + b
+        assert calls == [True]
+        np.testing.assert_array_equal(out.cpu().numpy(), [5., 9.])
+
+
+def test_rocm_eager_binary_subclass_and_module_hooks():
+    class CustomTensor(torch.Tensor):
+        def __add__(self, other):
+            return other * 2
+
+    class CustomLinear(torch.nn.Linear):
+        def forward(self, x):
+            return x + x
+
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        a = torch.tensor([[2., 4.]], device='cuda')
+        b = torch.tensor([[3., 5.]], device='cuda')
+        sub = torch.Tensor._make_subclass(CustomTensor, a, False)
+        np.testing.assert_array_equal((sub + b).cpu().numpy(), [[6., 10.]])
+        module = torch.nn.Linear(2, 2, bias=False, device='cuda')
+        module.weight.copy_(torch.tensor([[1., 0.], [0., 1.]], device='cuda'))
+        np.testing.assert_array_equal(module(a).cpu().numpy(), [[2., 4.]])
+        hook = module.register_forward_hook(lambda mod, args, out: out + b)
+        try:
+            out = module(a)
+            assert out.sync().location() == 'device'
+            np.testing.assert_array_equal(out.cpu().numpy(), [[5., 9.]])
+        finally:
+            hook.remove()
+        module.forward = lambda x: x * b
+        np.testing.assert_array_equal(module(a).cpu().numpy(), [[6., 20.]])
+        custom = CustomLinear(2, 2, device='cuda')
+        np.testing.assert_array_equal(custom(a).cpu().numpy(), [[4., 8.]])
+
+
 # ========================================================================
 # test_torch_rocm_hard_activation.py
 # ========================================================================

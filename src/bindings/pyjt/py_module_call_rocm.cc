@@ -106,14 +106,22 @@ auto make_rocm_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*
 bool stored_attributes(PyObject* module, PyObject* dict,
                        std::initializer_list<const char*> fields) {
     if (!dict) return false;
-    PyObjHolder getter(PyUnicode_InternFromString("__getattribute__"));
-    if (!getter.obj || _PyType_Lookup(Py_TYPE(module), getter.obj)
-            != _PyType_Lookup(&PyBaseObject_Type, getter.obj)) return false;
+    static auto* getter = PyUnicode_InternFromString("__getattribute__");
+    if (!getter || _PyType_Lookup(Py_TYPE(module), getter)
+            != _PyType_Lookup(&PyBaseObject_Type, getter)) return false;
     for (const char* field : fields) {
-        if (!PyDict_GetItemString(dict, field)) return false;
-        PyObjHolder name(PyUnicode_InternFromString(field));
-        if (!name.obj) return false;
-        PyObject* inherited = _PyType_Lookup(Py_TYPE(module), name.obj);
+        // All fields are fixed string literals supplied by the shortcuts.
+        // Retain interned keys, not the mutable attribute lookup results.
+        static std::map<string, PyObject*> names;
+        auto it = names.find(field);
+        if (it == names.end()) {
+            auto* name = PyUnicode_InternFromString(field);
+            if (!name) return false;
+            it = names.emplace(field, name).first;
+        }
+        auto* name = it->second;
+        if (!PyDict_GetItem(dict, name)) return false;
+        PyObject* inherited = _PyType_Lookup(Py_TYPE(module), name);
         if (inherited && PyDescr_IsData(inherited)) return false;
     }
     return true;

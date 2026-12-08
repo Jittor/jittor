@@ -570,6 +570,27 @@ def test_hip_indexed_rope_gqa_partial_head(dtype, width, span):
             np.testing.assert_allclose(a.float32().numpy(), b.float32().numpy(), rtol=1e-6, atol=2e-6)
 
 
+@pytest.mark.parametrize('dtype', ['float16', 'bfloat16', 'float32'])
+def test_neox_rope_prepared_entry_live_shapes(dtype):
+    from jittor.backends.rocm.kernels import rope
+
+    with jt.no_grad(), jt.flag_scope(auto_graph_replay=0, backend_fallback='error'):
+        for batch, heads, length in ((1, 3, 1), (2, 4, 5), (1, 7, 3)):
+            raw = (np.arange(batch * heads * length * 32) % 19 - 9).astype(np.float32)
+            raw = raw.reshape(batch, heads, length, 32)
+            x = jt.array(raw).cast(dtype).cuda()
+            # Changing factor rank also changes CodeOp's compiled ABI.
+            # Materialize the factors instead of a broadcast from scalar one.
+            for shape in ((length, 32), (1, 1, length, 32)):
+                c = jt.array(np.ones(shape, dtype=np.float32)).cast(dtype).cuda()
+                s = jt.array(np.ones(shape, dtype=np.float32)).cast(dtype).cuda()
+                out = rope.neox(x, c, s)
+                assert out is not None and out.sync().location() == 'device'
+                assert jt.core.dispatch_context([out])[0] == 'rocm'
+                expected = raw + np.concatenate((-raw[..., 16:], raw[..., :16]), -1)
+                np.testing.assert_array_equal(out.float32().numpy(), expected)
+
+
 def test_hip_partial_rope_prefix_and_tail():
     from jittor._runtime.dispatch import override_kernel
 
