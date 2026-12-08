@@ -1062,6 +1062,141 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj) {
     return false;
 #endif
 }
+
+bool cuda_fast_inplace_arith_impl(
+    PyObject* dst_obj, PyObject* other_obj,
+    double alpha, bool alpha_is_int, int64_t alpha_i64, int op_code
+) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (keep_graph || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Cuda
+            || !is_plain_frontend_var(dst_obj))
+        return false;
+    static PyObject* data_owner_key = PyUnicode_InternFromString("_torch_data_owner");
+    PyObject** dst_dict = _PyObject_GetDictPtr(dst_obj);
+    if (dst_dict && *dst_dict && PyDict_GetItem(*dst_dict, data_owner_key))
+        return false;
+
+    auto* dst_holder = GET_RAW_PTR(VarHolder, dst_obj);
+    Var* dst = dst_holder->var;
+    const bool no_grad_now = runtime_flag_no_grad();
+    if (!no_grad_now && (dst_holder->get_requires_grad() || !dst->is_stop_grad()))
+        return false;
+    if (!dst->mem_ptr || !dst->is_finished() || !dst->allocator
+            || !dst->allocator->is_cuda() || !dst->is_contiguous()
+            || dst->num <= 0
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+        return false;
+    if (dst->placement.explicit_backend && dst->placement.device.backend != BackendId::Cuda)
+        return false;
+    if (dst_holder->view || dst_holder->views || dst->share_src
+            || dst->capture_owners || !dst->_outputs.empty())
+        return false;
+
+    const NanoString dt = dst->dtype();
+    int dtype_id = -1;
+    if (dt == ns_float32) dtype_id = 0;
+    else if (dt == ns_float16) dtype_id = 1;
+    else if (dt == ns_bfloat16) dtype_id = 2;
+    else if (dt == ns_int32 && op_code != 3) dtype_id = 3;
+    else if (dt == ns_int64 && op_code != 3) dtype_id = 4;
+    else return false;
+
+    auto ver = dst->peek_storage_version();
+    if (ver && (ver.use_count() > 2
+            || ver->externally_visible.load(std::memory_order_relaxed)))
+        return false;
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        if (dst->share_next) return false;
+    }
+
+    const int dev_id = dst->device_id < 0
+        ? allocation_device(dst->allocator).index : dst->device_id;
+    if (dev_id < 0) return false;
+
+    static const char* kScalarTraceNames[4] = {
+        "cuda_fast_inplace_add_scalar", "cuda_fast_inplace_sub_scalar",
+        "cuda_fast_inplace_mul_scalar", "cuda_fast_inplace_div_scalar"
+    };
+    static const char* kTensorTraceNames[4] = {
+        "cuda_fast_inplace_add", "cuda_fast_inplace_sub",
+        "cuda_fast_inplace_mul", "cuda_fast_inplace_div"
+    };
+    const FastInplaceOp fop = static_cast<FastInplaceOp>(op_code);
+
+    // Case 1: Python scalar operand (int or float, excluding bool)
+    if (!PyBool_Check(other_obj) && (PyLong_CheckExact(other_obj) || PyFloat_CheckExact(other_obj))) {
+        double val_d = 0.0;
+        int64_t val_i64 = 0;
+        if (dtype_id >= 3) {
+            if (!PyLong_CheckExact(other_obj) || !alpha_is_int) return false;
+            int ovf = 0;
+            long long ov = PyLong_AsLongLongAndOverflow(other_obj, &ovf);
+            if (ovf != 0 || PyErr_Occurred()) { PyErr_Clear(); return false; }
+            if (op_code == 0 || op_code == 1) {
+                __int128 prod = static_cast<__int128>(ov) * static_cast<__int128>(alpha_i64);
+                if (prod < INT64_MIN || prod > INT64_MAX) return false;
+                val_i64 = static_cast<int64_t>(prod);
+            } else {
+                val_i64 = static_cast<int64_t>(ov);
+            }
+            if (dtype_id == 3 && (val_i64 < INT32_MIN || val_i64 > INT32_MAX)) return false;
+            val_d = static_cast<double>(val_i64);
+        } else {
+            double raw = PyFloat_CheckExact(other_obj)
+                ? PyFloat_AS_DOUBLE(other_obj)
+                : PyLong_AsDouble(other_obj);
+            if (PyErr_Occurred()) { PyErr_Clear(); return false; }
+            val_d = (op_code == 0 || op_code == 1) ? (raw * alpha) : raw;
+        }
+        if (ver) dst->note_storage_mutation();
+        ++*dst_holder->ensure_autograd_alias()->version;
+        EagerCudaStreamScope stream_scope(dev_id);
+        StepTraceDirectOpScope trace(kScalarTraceNames[op_code], dev_id, dst->size);
+        cuda_fast_inplace_scalar(fop, dst->mem_ptr, val_d, val_i64, dst->num, dtype_id);
+        return true;
+    }
+
+    // Case 2: Same-shape, same-dtype contiguous finished CUDA tensor operand
+    if (is_plain_frontend_var(other_obj)) {
+        auto* src_holder = GET_RAW_PTR(VarHolder, other_obj);
+        Var* src = src_holder->var;
+        if (!no_grad_now && (src_holder->get_requires_grad() || !src->is_stop_grad()))
+            return false;
+        if (!src->mem_ptr || !src->is_finished() || !src->allocator
+                || !src->allocator->is_cuda() || !src->is_contiguous()
+                || src->dtype() != dt || src->shape != dst->shape
+                || src->flag(VarFlags::_kept) || src->flag(VarFlags::_execution_failed))
+            return false;
+        if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
+            return false;
+        const int src_dev = src->device_id < 0
+            ? allocation_device(src->allocator).index : src->device_id;
+        if (src_dev != dev_id) return false;
+        if (dtype_id >= 3 && !alpha_is_int) return false;
+        if (dtype_id == 3 && (alpha_i64 < INT32_MIN || alpha_i64 > INT32_MAX)) return false;
+        if (dst->mem_ptr != src->mem_ptr && dst->allocator == src->allocator
+                && dst->allocation == src->allocation) {
+            auto dst_addr = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+            auto src_addr = reinterpret_cast<uintptr_t>(src->mem_ptr);
+            if (!(dst_addr + dst->size <= src_addr || src_addr + dst->size <= dst_addr))
+                return false;
+        }
+        if (ver) dst->note_storage_mutation();
+        ++*dst_holder->ensure_autograd_alias()->version;
+        EagerCudaStreamScope stream_scope(dev_id);
+        StepTraceDirectOpScope trace(kTensorTraceNames[op_code], dev_id, dst->size);
+        cuda_fast_inplace_tensor(fop, dst->mem_ptr, src->mem_ptr, alpha, alpha_i64, dst->num, dtype_id);
+        return true;
+    }
+    return false;
+#else
+    (void)dst_obj; (void)other_obj; (void)alpha; (void)alpha_is_int; (void)alpha_i64; (void)op_code;
+    return false;
+#endif
+}
 } // namespace compat_fast_detail
 
 bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj) {
